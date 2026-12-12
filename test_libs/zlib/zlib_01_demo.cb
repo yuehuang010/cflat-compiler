@@ -52,10 +52,11 @@ extern int main(int argc, char** argv)
     printf("Read %d bytes of source from %s\n", srcLen, path);
 
     // Compress.
-    u32 bound = compressBound((u32)srcLen);
+    // uLong / uLongf are C unsigned long: ulong on every target (64-bit LP64, 32-bit Windows).
+    ulong bound = compressBound((ulong)srcLen);
     u8* comp = new u8[bound];
-    u32 compLen = bound;
-    int rc = compress(comp, &compLen, srcData, (u32)srcLen);
+    ulong compLen = bound;
+    int rc = compress(comp, &compLen, srcData, (ulong)srcLen);
     if (rc != 0)
     {
         printf("compress() failed with code %d\n", rc);
@@ -63,11 +64,11 @@ extern int main(int argc, char** argv)
         return 1;
     }
     printf("Compressed to %d bytes (%d%% of original)\n",
-           (i32)compLen, (i32)((compLen * 100) / (u32)srcLen));
+           (i32)compLen, (i32)((compLen * 100) / (ulong)srcLen));
 
     // Decompress.
     u8* decomp = new u8[srcLen];
-    u32 decompLen = (u32)srcLen;
+    ulong decompLen = (ulong)srcLen;
     rc = uncompress(decomp, &decompLen, comp, compLen);
     if (rc != 0)
     {

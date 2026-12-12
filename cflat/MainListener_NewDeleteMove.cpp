@@ -3049,7 +3049,11 @@ bool MainListener::RejectStoreIntoBorrowedField(
         if (!destNV.RootIsBorrowedByValueParam && !destNV.RootIsAliasBorrowLocal) return false;
         // An alias call result is the live slot the callee handed out, so the drop-old frees exactly
         // the value being replaced (as `+=` does) - unless that slot was reached through a borrow copy.
+        // `alias T r = a` shares a's slot, so the storage walk cannot tell `r[0]` from `a[0]` (its
+        // lookup picks whichever binding hashes first); the NAMED root settles it.
+        const auto* namedRoot = compiler->FindInnermostNamedVariable(FieldPathRootName(destNV));
         if (!destNV.RootIsBorrowedByValueParam && destNV.RootIsAliasCallResult
+            && !(namedRoot != nullptr && IsAliasBorrowLocalBinding(*namedRoot))
             && !AliasCallSlotMayBeBorrowCopy(compiler, destNV.Storage))
             return false;
         const bool ownsValue = compiler->IsOwningValueType(destNV.TypeAndValue.TypeName)

@@ -1658,10 +1658,18 @@ int t320uULDel = 0;
     static void* operator new(i64 n) { t320uNNew = t320uNNew + 1; return malloc(n); }
     T320UN(int x) { z = x; }
 };
+// The sized delete's second parameter must be size_t: ulong on LP64, u64 (unsigned long long) on LLP64.
+if const (__WINDOWS__) {
+[cpp] struct T320UL : cppon.Cls { int z = 0;
+    void operator delete(void* p, u64 n) { t320uULDel = t320uULDel + 1; free(p); }   // implicitly static
+    T320UL(int x) { z = x; }
+};
+} else {
 [cpp] struct T320UL : cppon.Cls { int z = 0;
     void operator delete(void* p, ulong n) { t320uULDel = t320uULDel + 1; free(p); }   // implicitly static
     T320UL(int x) { z = x; }
 };
+}
 int T320UniqD(int x) { unique<T320UD> p = new T320UD(x); return p->z; }
 int T320UniqN(int x) { unique<T320UN> p = new T320UN(x); return p->z; }
 int T320UniqUL(int x) { unique<T320UL> p = new T320UL(x); return p->z; }
@@ -10051,8 +10059,14 @@ int SpaceqBothConvLegs()
 int SpaceqPtrLhsLegs()
 {
     spaceqo.BothConv c = spaceqo.BothConv(7);
-    if (c + 5LL != 12) return 300815;
-    if (5LL + c != 12) return 300816;
+    if const (__WINDOWS__) {
+        // LLP64: long long is exactly ptrdiff_t, so `c + 5LL` is ambiguous (clang-cl); the other 64-bit name takes operator int.
+        if (c + 5ULL != 12) return 300815;
+        if (5ULL + c != 12) return 300816;
+    } else {
+        if (c + 5LL != 12) return 300815;
+        if (5LL + c != 12) return 300816;
+    }
     if (c + (unsigned long)5 != 12) return 300817;
     if (5L - c != -2) return 300818;
     if (c * 5L != 35) return 300819;
@@ -10361,7 +10375,13 @@ int SpaceqEnumopsLegs()
     if (!equal || !notEqual || spenum.conv != 2) return 301930;
     spenum.Color color = spenum.Green;
     spenum.conv = 0;
-    if (((color <=> uv) > 0) != 1 || ((uv <=> color) < 0) != 1) return 301931;
+    if const (__WINDOWS__) {
+        // MSVC: an unfixed enum is int-backed, so `Color <=> unsigned` narrows (clang-cl refuses); compare at int.
+        int cv = 3;
+        if (((color <=> cv) > 0) != 1 || ((cv <=> color) < 0) != 1) return 301931;
+    } else {
+        if (((color <=> uv) > 0) != 1 || ((uv <=> color) < 0) != 1) return 301931;
+    }
     long lv = 3;
     if (((color <=> lv) > 0) != 1 || ((lv <=> color) < 0) != 1) return 301932;
     spenum.Neg neg = spenum.NA;
@@ -10409,11 +10429,20 @@ int SpaceqSpenumLegs()
     spenum.SEIN sin = spenum.SEIN(3);
     spenum.conv = 0;
     if (((n <=> sin) < 0) != 1 || spenum.conv != 2) return 301856;
-    spenum.conv = 0;
-    if (((b <=> 3u) > 0) != 1 || spenum.conv != 1) return 301857;
-    spenum.SEU su = spenum.SEU(3u);
-    spenum.conv = 0;
-    if (((b <=> su) > 0) != 1 || spenum.conv != 2) return 301858;
+    if const (__WINDOWS__) {
+        // MSVC: Color is int-backed, so it compares at int (an unsigned operand narrows; clang-cl refuses).
+        spenum.conv = 0;
+        if (((b <=> 3) > 0) != 1 || spenum.conv != 1) return 301857;
+        spenum.SEI su = spenum.SEI(3);
+        spenum.conv = 0;
+        if (((b <=> su) > 0) != 1 || spenum.conv != 2) return 301858;
+    } else {
+        spenum.conv = 0;
+        if (((b <=> 3u) > 0) != 1 || spenum.conv != 1) return 301857;
+        spenum.SEU su = spenum.SEU(3u);
+        spenum.conv = 0;
+        if (((b <=> su) > 0) != 1 || spenum.conv != 2) return 301858;
+    }
     // F1: sub-int backing promotes to int; F2: enum promotes, then usual arithmetic conversions.
     spenum.SU8 u7 = spenum.SU8(7);
     spenum.SU8 u1 = spenum.SU8(1);
@@ -16243,11 +16272,14 @@ extern int main()
             || cpi_t98.fixedRvalPick(cpi_t98.T98_FIXED_VALUE) != 56 || fixedCrefCtor.n != 58) return 98922;
     }
     // BVALUE B2: an unnamed enum's enumerator (and an auto copy) picks ov(int) (clang 1); one beside a
-    // past-INT_MAX enumerator stays unsigned (clang 2).
+    // past-INT_MAX enumerator stays unsigned (clang 2). MSVC fixes an unscoped enum at int (clang-cl 1).
     {
         auto b2Local = cpi_t98.T98_B2_NARROW;
         if (cpi_t98.b2Pick(cpi_t98.T98_B2_NARROW) != 1 || cpi_t98.b2Pick(b2Local) != 1) return 99598;
-        if (cpi_t98.b2Pick(cpi_t98.T98_B2_WIDE) != 2 || cpi_t98.b2Pick(cpi_t98.T98_B2_WIDE_BIG) != 2) return 99599;
+        int b2Wide = 2;
+        if const (__WINDOWS__) { b2Wide = 1; }
+        if (cpi_t98.b2Pick(cpi_t98.T98_B2_WIDE) != b2Wide || cpi_t98.b2Pick(cpi_t98.T98_B2_WIDE_BIG) != b2Wide)
+            return 99599;
     }
     // T98: enum macros retain their type for template deduction and paren construction.
     if (cpi_t98.macroTypeTemplate(T98_NAMED_MACRO) != 1) return 99300;
@@ -18012,16 +18044,9 @@ extern int main()
         || t58SrcX * (t58SrcUlong + 1) != 1007
         || t58SrcIntX * (t58SrcInt + 1) != 2002
         || t58SrcDoubleX * (t58SrcLong + 1.0) != 3002) return 27088;
-    if const (__WINDOWS__)
-    {
-        // LLP64 alias ruling: long is int, so int + 1 matches operator*(ArithmeticX, long) exactly.
-        if (t58SrcX * (t58SrcInt + 1) != 902) return 27090;
-    }
-    else
-    {
-        expect_error("ambiguous call to 't27ptr.operator*': no candidate ranks better than the others") {
-            long t58SrcAmbiguous = t58SrcX * (t58SrcInt + 1);
-        }
+    // long is its own type on LLP64 too: int -> long and int -> unsigned long tie (clang and clang-cl).
+    expect_error("ambiguous call to 't27ptr.operator*': no candidate ranks better than the others") {
+        long t58SrcAmbiguous = t58SrcX * (t58SrcInt + 1);
     }
     // T439: constant-folded comparisons keep bool for C++ template deduction.
     if (t27ptr.bool_kind(1e3 > 1) != 1 || t27ptr.bool_kind(1e3 == 1) != 1

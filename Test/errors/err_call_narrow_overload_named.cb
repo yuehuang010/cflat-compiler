@@ -1,5 +1,5 @@
 // No viable overload where a char* candidate and an int candidate both refuse: the message names the
-// argument's real type (long, double) and the int candidate that refuses only by narrowing, not the
+// argument's real type (i64 or LP64 long, double) and the int candidate that refuses only by narrowing, not the
 // unrelated char* candidate. Call narrowing stays refused (no implicit narrowing at a call).
 int narrowNamedF(const char* s) { return 1; }
 int narrowNamedF(int x) { return 2; }
@@ -19,18 +19,30 @@ struct NarrowNamedK { int m(const char* s) { return 1; } int m(int x) { return 2
 
 extern int main()
 {
-    expect_error("narrowNamedF(int) would narrow argument 0 from 'long' to 'int'") {
-        long narrowLong = 5;
-        int narrowA = narrowNamedF(narrowLong);
+    expect_error("narrowNamedF(int) would narrow argument 0 from 'i64' to 'int'") {
+        i64 narrowI64 = 5;
+        int narrowA = narrowNamedF(narrowI64);
     }
     expect_error("narrowNamedF(int) would narrow argument 0 from 'double' to 'int'") {
         double narrowDouble = 2.5;
         int narrowB = narrowNamedF(narrowDouble);
     }
-    expect_error("m(NarrowNamedK*, int) would narrow argument 1 from 'long' to 'int'") {
+    expect_error("m(NarrowNamedK*, int) would narrow argument 1 from 'i64' to 'int'") {
         NarrowNamedK narrowK = default;
-        long narrowLong2 = 5;
-        int narrowC = narrowK.m(narrowLong2);
+        i64 narrowI642 = 5;
+        int narrowC = narrowK.m(narrowI642);
+    }
+    if const (!__WINDOWS__)
+    {
+        expect_error("narrowNamedF(int) would narrow argument 0 from 'long' to 'int'") {
+            long narrowLong = 5;
+            int narrowLongA = narrowNamedF(narrowLong);
+        }
+        expect_error("m(NarrowNamedK*, int) would narrow argument 1 from 'long' to 'int'") {
+            NarrowNamedK narrowK = default;
+            long narrowLong2 = 5;
+            int narrowLongC = narrowK.m(narrowLong2);
+        }
     }
     // The int candidate also mismatches argument 1 (int -> char*), so it is not named as narrowing-only.
     expect_error("cannot pass parameter 's' of 'narrowMixH' of type 'char*' from a value of type 'int'") {

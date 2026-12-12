@@ -23,7 +23,7 @@ stdcall i32 _collectWindow(void* window, i64 parameter)
     VisibleWindows* visible = (VisibleWindows*)parameter;
     if (IsWindowVisible(window) != 0 && GetWindow(window, (u32)GW_OWNER) == nullptr)
     {
-        u32 processId = 0;
+        ulong processId = 0;
         GetWindowThreadProcessId(window, &processId);
         if (processId != (u32)0) visible->processIds.add(processId);
     }
@@ -56,7 +56,7 @@ move string _description(string path, string fallback)
     if (path.isEmpty()) return fallback.isEmpty() ? "Unknown" : fallback.copy();
 
     wstring widePath = toWString(path);
-    u32 ignored = 0;
+    ulong ignored = 0;
     u32 size = GetFileVersionInfoSizeW(widePath.data(), &ignored);
     if (size == (u32)0) return fallback.isEmpty() ? _baseName(path) : fallback.copy();
 

@@ -173,7 +173,13 @@ inline int cvs_b3(bool, CVS_IL) { return 1; } inline int cvs_b3(CvsSe, CVS_IL) {
 inline int cvs_c1(CvsFr, CVS_IL) { return 1; } inline int cvs_c1(bool, CVS_IL) { return 2; }
 inline int cvs_c2(bool, CVS_IL) { return 1; } inline int cvs_c2(void*, CVS_IL) { return 2; }
 inline int cvs_d1(void (*)(const int&), CVS_IL) { return 1; } inline int cvs_d1(bool, CVS_IL) { return 2; }
+// The parameter differs from cvs_getl()'s 'long' only in a spelling the CFlat mapping erases: 'long long'
+// on LP64, 'int' on LLP64 (both 32-bit there).
+#if defined(_WIN32)
+inline int cvs_d2(void (*)(int), CVS_IL) { return 1; } inline int cvs_d2(bool, CVS_IL) { return 2; }
+#else
 inline int cvs_d2(void (*)(long long), CVS_IL) { return 1; } inline int cvs_d2(bool, CVS_IL) { return 2; }
+#endif
 struct CvsC { int k; CvsC(CvsE, CVS_IL) : k(2) { } CvsC(bool, CVS_IL) : k(1) { } };
 inline int cvs_e2(void*, CVS_IL) { return 2; } inline int cvs_e2(bool, CVS_IL) { return 1; }
 inline int cvs_u(CvsFp, CVS_IL) { return 2; } inline int cvs_u(bool, CVS_IL) { return 1; }

@@ -17,7 +17,7 @@ int NarrowDouble()
 int NarrowLong()
 {
     cxxcall.CI u = cxxcall.CI(4);
-    long n = 5;
+    i64 n = 5; // 64-bit on every target (long is 32-bit on LLP64)
     expect_error("(no implicit narrowing at a call)") {
         return cxxcall.takeN(u, n);
     }

@@ -69,7 +69,7 @@ ID3DBlob* compileShader((const char)* src, (const char)* entry, (const char)* ta
     ID3DBlob* code = nullptr;
     ID3DBlob* errors = nullptr;
     i32 hr = D3DCompile((void*)src, cstrlen(src), nullptr, nullptr, nullptr,
-                        entry, target, 0, 0, &code, &errors);
+                        entry, target, 0, 0, (void**)&code, (void**)&errors);
     if (hr != 0 || code == nullptr)
     {
         if (errors != nullptr)
@@ -167,7 +167,7 @@ extern int main()
     i32 hr = D3D11CreateDeviceAndSwapChain(
         nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
         &levels[0], 1, D3D11_SDK_VERSION,
-        &scd, g_swap.put(), dev.put(), &gotFL, g_ctx.put());
+        &scd, (void**)g_swap.put(), (void**)dev.put(), &gotFL, (void**)g_ctx.put());
     if (hr != 0 || !dev.valid())
     {
         printf("D3D11CreateDeviceAndSwapChain failed: hr=0x%08X\n", hr);
@@ -179,7 +179,7 @@ extern int main()
     // from the header's __declspec(uuid); GetBuffer wants it as a REFIID.
     ComPtr<ID3D11Texture2D> backbuf = default;
     g_swap->GetBuffer(0, iidof(ID3D11Texture2D), (void**)backbuf.put());
-    dev->CreateRenderTargetView((ID3D11Resource*)backbuf.get(), nullptr, g_rtv.put());
+    dev->CreateRenderTargetView((ID3D11Resource*)backbuf.get(), nullptr, (void**)g_rtv.put());
 
     // 3. Depth-stencil buffer + view (so cube faces occlude correctly).
     D3D11_TEXTURE2D_DESC dd = default;
@@ -187,8 +187,8 @@ extern int main()
     dd.Format = DXGI_FORMAT_D24_UNORM_S8_UINT; dd.SampleDesc.Count = 1;
     dd.Usage = D3D11_USAGE_DEFAULT; dd.BindFlags = D3D11_BIND_DEPTH_STENCIL;
     ComPtr<ID3D11Texture2D> depth = default;
-    dev->CreateTexture2D(&dd, nullptr, depth.put());
-    dev->CreateDepthStencilView((ID3D11Resource*)depth.get(), nullptr, g_dsv.put());
+    dev->CreateTexture2D(&dd, nullptr, (void**)depth.put());
+    dev->CreateDepthStencilView((ID3D11Resource*)depth.get(), nullptr, (void**)g_dsv.put());
 
     // 4. Compile + create the shaders. compileShader returns an already-owned ID3DBlob*; attach()
     // adopts that ref into the ComPtr without an extra AddRef.
@@ -199,8 +199,8 @@ extern int main()
     if (!vsb.valid() || !psb.valid()) return 3;
     ComPtr<ID3D11VertexShader> vs = default;
     ComPtr<ID3D11PixelShader> ps = default;
-    dev->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr, vs.put());
-    dev->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, ps.put());
+    dev->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr, (void**)vs.put());
+    dev->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, (void**)ps.put());
 
     // 5. Input layout: float3 POSITION at 0, float3 COLOR at 12.
     D3D11_INPUT_ELEMENT_DESC[2] ied = default;
@@ -209,7 +209,7 @@ extern int main()
     ied[1].SemanticName = "COLOR"; ied[1].Format = DXGI_FORMAT_R32G32B32_FLOAT;
     ied[1].AlignedByteOffset = 12; ied[1].InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
     ComPtr<ID3D11InputLayout> il = default;
-    dev->CreateInputLayout(&ied[0], 2, vsb->GetBufferPointer(), vsb->GetBufferSize(), il.put());
+    dev->CreateInputLayout(&ied[0], 2, vsb->GetBufferPointer(), vsb->GetBufferSize(), (void**)il.put());
 
     // 6. Cube geometry: 8 corners at +-1, color = position mapped to [0,1]; 36 indices.
     float[48] verts = {
@@ -234,26 +234,26 @@ extern int main()
     D3D11_SUBRESOURCE_DATA vsrd = default;
     vsrd.pSysMem = &verts[0];
     ComPtr<ID3D11Buffer> vb = default;
-    dev->CreateBuffer(&vbd, &vsrd, vb.put());
+    dev->CreateBuffer(&vbd, &vsrd, (void**)vb.put());
 
     D3D11_BUFFER_DESC ibd = default;
     ibd.ByteWidth = 36 * 2; ibd.Usage = D3D11_USAGE_DEFAULT; ibd.BindFlags = D3D11_BIND_INDEX_BUFFER;
     D3D11_SUBRESOURCE_DATA isrd = default;
     isrd.pSysMem = &idx[0];
     ComPtr<ID3D11Buffer> ib = default;
-    dev->CreateBuffer(&ibd, &isrd, ib.put());
+    dev->CreateBuffer(&ibd, &isrd, (void**)ib.put());
 
     // 7. Dynamic constant buffer for the 64-byte MVP matrix.
     D3D11_BUFFER_DESC cbd = default;
     cbd.ByteWidth = 64; cbd.Usage = D3D11_USAGE_DYNAMIC; cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-    dev->CreateBuffer(&cbd, nullptr, g_cb.put());
+    dev->CreateBuffer(&cbd, nullptr, (void**)g_cb.put());
 
     // 8. Cull nothing so winding never hides a face; depth test (default state) handles occlusion.
     D3D11_RASTERIZER_DESC rd = default;
     rd.FillMode = D3D11_FILL_SOLID; rd.CullMode = D3D11_CULL_NONE;
     ComPtr<ID3D11RasterizerState> rs = default;
-    dev->CreateRasterizerState(&rd, rs.put());
+    dev->CreateRasterizerState(&rd, (void**)rs.put());
 
     // 9. Bind the pipeline once - state persists across Present on the immediate context.
     D3D11_VIEWPORT vp = default;
@@ -265,15 +265,15 @@ extern int main()
     // Array-of-pointer in-params (OMSetRenderTargets, IASetVertexBuffers, VSSetConstantBuffers)
     // take the address of a raw slot, so borrow the pointer via get() into a local first.
     ID3D11RenderTargetView* rtvRaw = g_rtv.get();
-    g_ctx->OMSetRenderTargets(1, &rtvRaw, g_dsv.get());
+    g_ctx->OMSetRenderTargets(1, (void**)&rtvRaw, g_dsv.get());
     g_ctx->IASetInputLayout(il.get());
     ID3D11Buffer* vbRaw = vb.get();
-    g_ctx->IASetVertexBuffers(0, 1, &vbRaw, &stride, &offset);
+    g_ctx->IASetVertexBuffers(0, 1, (void**)&vbRaw, &stride, &offset);
     g_ctx->IASetIndexBuffer(ib.get(), DXGI_FORMAT_R16_UINT, 0);
     g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     g_ctx->VSSetShader(vs.get(), nullptr, 0);
     ID3D11Buffer* cbRaw = g_cb.get();
-    g_ctx->VSSetConstantBuffers(0, 1, &cbRaw);
+    g_ctx->VSSetConstantBuffers(0, 1, (void**)&cbRaw);
     g_ctx->PSSetShader(ps.get(), nullptr, 0);
 
     ShowWindow(hwnd, SW_SHOW);

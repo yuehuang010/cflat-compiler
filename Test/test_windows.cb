@@ -79,14 +79,15 @@ extern int main(int argc, char** argv)
     int passed = 0;
     int total = 0;
 
+    // int/unsigned are not LONG (C long) even at equal width; the cast is the one C needs too.
     InterlockedIntGuarded interlockedInt = default;
     interlockedInt.counter = 5;
     interlockedInt.guard = 0x12345678;
     total++; passed += Test("Interlocked int compare exchange",
-        InterlockedCompareExchange(&interlockedInt.counter, 9, 5) == 5
+        InterlockedCompareExchange((LONG*)&interlockedInt.counter, 9, 5) == 5
             && interlockedInt.counter == 9 && interlockedInt.guard == 0x12345678, true);
     total++; passed += Test("Interlocked int exchange guard",
-        InterlockedExchange(&interlockedInt.counter, 12) == 9
+        InterlockedExchange((LONG*)&interlockedInt.counter, 12) == 9
             && interlockedInt.counter == 12 && interlockedInt.guard == 0x12345678, true);
 
     InterlockedLongGuarded interlockedLong = default;
@@ -107,7 +108,7 @@ extern int main(int argc, char** argv)
     interlockedUnsigned.counter = 5;
     interlockedUnsigned.guard = 0x456789AB;
     total++; passed += Test("Interlocked unsigned compare exchange",
-        InterlockedCompareExchange((i32*)&interlockedUnsigned.counter, 9, 5) == 5
+        InterlockedCompareExchange((LONG*)&interlockedUnsigned.counter, 9, 5) == 5
             && interlockedUnsigned.counter == 9 && interlockedUnsigned.guard == 0x456789AB, true);
 
     total++; passed += Test("InterlockedIncrement", InterlockedIncrement(&interlockedLONG.counter), 10);

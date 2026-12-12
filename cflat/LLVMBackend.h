@@ -1058,6 +1058,17 @@ public:
         return CanonicalPrimitiveTypeName(name);
     }
 
+    static std::string CanonicalCIntegerIdentity(std::string_view name)
+    {
+        if (name == "int" || name == "i32") return "int";
+        if (name == "uint" || name == "u32") return "uint";
+        if (name == "long") return longBits_ == 64 ? "i64" : "long";
+        if (name == "ulong") return longBits_ == 64 ? "u64" : "ulong";
+        const std::string canonical = CanonicalPrimitiveTypeName(name);
+        if (canonical == "i64" || canonical == "u64") return canonical;
+        return {};
+    }
+
     static void SetTargetLongWidth(bool targetWindows, int platformBits,
                                    bool targetArm64, bool targetMacOS);
 
@@ -2883,6 +2894,9 @@ public:
         // C++ type of a built-in arithmetic result (`l + 1` is `long` though typed i64), for
         // C++ template deduction only (NamedVariable::CxxArithIdentity). Transient.
         std::string  cxxArithIdentity;
+        // A `?:` whose same-width arms differ only through `long` (int/long LLP64, long/i64 LP64):
+        // cxxArithIdentity is the joined C type, carried to C++ operator operands. Transient.
+        bool         cxxLongJoin = false;
         TypeAndValue sourceType;
         bool hasSourceType = false;
         // TypeAndValue::PointeeConstBit() of a pointer operand, so a `?:` join keeps it.

@@ -229,7 +229,12 @@ struct PtrIntOnly { operator int*() const { return ptrOnlyNumbers + 1; } };
 inline int ptrTwoISelected = 0;
 struct PtrTwoI {
     operator int() const { ptrTwoISelected = 1; return 1; }
+    // The exact ptrdiff_t conversion: long on LP64, long long on LLP64.
+#if defined(_WIN32)
+    operator long long() const { ptrTwoISelected = 2; return 1; }
+#else
     operator long() const { ptrTwoISelected = 2; return 1; }
+#endif
 };
 struct PtrOneL { operator long() const { return 2; } };
 // PTRIDX: unsigned and bool sole conversions must zero-extend at a built-in pointer step.
@@ -249,7 +254,7 @@ struct ArrIdxIntDouble { operator int() const { return 2; } operator double() co
 struct ArrIdxLongDouble { operator std::ptrdiff_t() const { return 3; } operator double() const { return 2.0; } };
 struct ArrIdxIntLongDouble { operator int() const { return 2; } operator std::ptrdiff_t() const { return 2; } operator double() const { return 2.0; } };
 // F2 (ARRIDX r1): exact ptrdiff_t pick beats the floating one at p - t; the int pick ties with it.
-struct ArrIdxLongDoubleConstInt { operator long() const { return 1; } operator double() const { return 2.0; } operator const int*() const { return nullptr; } };
+struct ArrIdxLongDoubleConstInt { operator std::ptrdiff_t() const { return 1; } operator double() const { return 2.0; } operator const int*() const { return nullptr; } };
 struct ArrIdxIntDoubleConstInt { operator int() const { return 1; } operator double() const { return 2.0; } operator const int*() const { return nullptr; } };
 struct ArrIdxBoolDouble { operator bool() const { return true; } operator double() const { return 2.0; } };
 struct ArrIdxIntChar { operator int() const { return 2; } operator const char*() const { return "xyz"; } };

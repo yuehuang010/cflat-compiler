@@ -8,8 +8,15 @@ extern int main()
     expect_error("no overload of 'cxxconv6.operator*' matches") {
         int r = c * 2LL;
     }
-    expect_error("no overload of 'cxxconv6.operator*' matches") {
-        int r = c * 2UL;
+    if const (__WINDOWS__) {
+        // LLP64: 'unsigned long' is 32-bit, so neither candidate narrows and clang-cl's tie is the refusal.
+        expect_error("ambiguous call to 'cxxconv6.operator*'") {
+            int r = c * 2UL;
+        }
+    } else {
+        expect_error("no overload of 'cxxconv6.operator*' matches") {
+            int r = c * 2UL;
+        }
     }
     cxxconv6.CmNU u = cxxconv6.CmNU(3);
     expect_error("no overload of 'cxxconv6.operator*' matches") {

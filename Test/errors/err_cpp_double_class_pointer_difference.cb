@@ -143,9 +143,17 @@ int leakedProbeNoOperator()
         int c = ((nb <=> sint) < 0) ? 1 : 0;
     }
     // SPENUM: unscoped enum at its backing type; clang refuses an unsigned-backed enum against int.
-    expect_error("invalid operands to '<=>': 'spenum.Color' and 'int'") {
-        spenum.SEC e = spenum.SEC(5);
-        int c = ((e <=> 3) < 0) ? 1 : 0;
+    if const (__WINDOWS__) {
+        // MSVC: an unfixed enum is int-backed, so the comparison is valid (clang-cl accepts it).
+        {
+            spenum.SEC e = spenum.SEC(5);
+            int c = ((e <=> 3) < 0) ? 1 : 0;
+        }
+    } else {
+        expect_error("invalid operands to '<=>': 'spenum.Color' and 'int'") {
+            spenum.SEC e = spenum.SEC(5);
+            int c = ((e <=> 3) < 0) ? 1 : 0;
+        }
     }
     expect_error("invalid operands to '<=>': 'spenum.Color' and 'spenum.Neg'") {
         spenum.SEC e = spenum.SEC(5);
@@ -163,10 +171,19 @@ int leakedProbeNoOperator()
         int c = ((s <=> u) > 0) ? 1 : 0;
     }
     // SPENUM2: the newly admitted cells must not widen unrelated enum pairs.
-    expect_error("invalid operands to '<=>': 'spenum.Color' and 'int'") {
-        spenum.SEC e = spenum.SEC(5);
-        int i = 3;
-        int c = ((e <=> i) > 0) ? 1 : 0;
+    if const (__WINDOWS__) {
+        // MSVC: an unfixed enum is int-backed, so the comparison is valid (clang-cl accepts it).
+        {
+            spenum.SEC e = spenum.SEC(5);
+            int i = 3;
+            int c = ((e <=> i) > 0) ? 1 : 0;
+        }
+    } else {
+        expect_error("invalid operands to '<=>': 'spenum.Color' and 'int'") {
+            spenum.SEC e = spenum.SEC(5);
+            int i = 3;
+            int c = ((e <=> i) > 0) ? 1 : 0;
+        }
     }
     expect_error("invalid operands to '<=>': 'spenum.Color' and 'double'") {
         spenum.SEC e = spenum.SEC(5);
@@ -178,10 +195,19 @@ int leakedProbeNoOperator()
         bool b = true;
         int c = ((e <=> b) > 0) ? 1 : 0;
     }
-    expect_error("invalid operands to '<=>': 'spenum.Color' and 'int'") {
-        spenum.SEC e = spenum.SEC(5);
-        spenum.SEI i = spenum.SEI(3);
-        int c = ((e <=> i) > 0) ? 1 : 0;
+    if const (__WINDOWS__) {
+        // MSVC: an unfixed enum is int-backed, so the comparison is valid (clang-cl accepts it).
+        {
+            spenum.SEC e = spenum.SEC(5);
+            spenum.SEI i = spenum.SEI(3);
+            int c = ((e <=> i) > 0) ? 1 : 0;
+        }
+    } else {
+        expect_error("invalid operands to '<=>': 'spenum.Color' and 'int'") {
+            spenum.SEC e = spenum.SEC(5);
+            spenum.SEI i = spenum.SEI(3);
+            int c = ((e <=> i) > 0) ? 1 : 0;
+        }
     }
     expect_error("invalid operands to '<=>': 'spenum.Neg' and 'u32'") {
         spenum.SEN e = spenum.SEN(-1);
@@ -363,13 +389,29 @@ int leakedProbeNoOperator()
         double d = 1.0;
         int n = c >> d;
     }
-    expect_error("invalid operands to '<=>': 'spenum.Color' and 'int'") {
-        spenum.Color c = spenum.Green;
-        int n = ((c <=> 3) < 0) ? 1 : 0;
+    if const (__WINDOWS__) {
+        // MSVC: an unfixed enum is int-backed, so the comparison is valid (clang-cl accepts it).
+        {
+            spenum.Color c = spenum.Green;
+            int n = ((c <=> 3) < 0) ? 1 : 0;
+        }
+    } else {
+        expect_error("invalid operands to '<=>': 'spenum.Color' and 'int'") {
+            spenum.Color c = spenum.Green;
+            int n = ((c <=> 3) < 0) ? 1 : 0;
+        }
     }
-    expect_error("invalid operands to '<=>'") {
-        spenum.Color c = spenum.Green;
-        int n = ((3 <=> c) < 0) ? 1 : 0;
+    if const (__WINDOWS__) {
+        // MSVC: an unfixed enum is int-backed, so the comparison is valid (clang-cl accepts it).
+        {
+            spenum.Color c = spenum.Green;
+            int n = ((3 <=> c) < 0) ? 1 : 0;
+        }
+    } else {
+        expect_error("invalid operands to '<=>'") {
+            spenum.Color c = spenum.Green;
+            int n = ((3 <=> c) < 0) ? 1 : 0;
+        }
     }
     expect_error("invalid operands to '<=>'") {
         spenum.Color c = spenum.Green;

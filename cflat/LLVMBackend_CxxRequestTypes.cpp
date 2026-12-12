@@ -5026,8 +5026,13 @@ void LLVMBackend::ConvertCxxCtorThunkArguments(const std::string& wrapperName,
  */
 static bool CtorMayBindScalarByReference(const std::vector<cflat_cinterop::RawCxxMember>& members,
                                          const std::vector<cflat_cinterop::RawCxxCtorTemplate>& templates,
-                                         size_t position, size_t argCount)
+                                         size_t position, size_t argCount, bool constAccepting = false)
 {
+        // constAccepting: instead, does a viable candidate take this position as anything but a mutable `T&`?
+        const auto matches = [constAccepting](const std::string& spelling) {
+            if (!constAccepting) return spelling.ends_with("&");
+            return !(spelling.ends_with("&") && !spelling.ends_with("&&") && !spelling.starts_with("const "));
+        };
         // Arity viability: a candidate takes this call's argument count when it declares enough
         // parameters without defaults, and either no more than it declares or a trailing `...`.
         // `defaulted` is the parameter list's default flags; `first` is the parameters before it.
@@ -5053,7 +5058,7 @@ static bool CtorMayBindScalarByReference(const std::vector<cflat_cinterop::RawCx
             {
                 if (position < params.size() && viable(params.size(), ctorTemplate.defaulted,
                         ctorTemplate.variadic, false)
-                    && params[position].ends_with("&")) return true;
+                    && matches(params[position])) return true;
                 continue;
             }
             /*
@@ -5068,7 +5073,7 @@ static bool CtorMayBindScalarByReference(const std::vector<cflat_cinterop::RawCx
                     afterDefaults.push_back(i < ctorTemplate.defaulted.size() && ctorTemplate.defaulted[i]);
                 if (position < after.size()
                     && viable(after.size(), afterDefaults, ctorTemplate.variadic, false)
-                    && after[position].ends_with("&")) return true;
+                    && matches(after[position])) return true;
                 continue;
             }
             if (!viable(params.size(), ctorTemplate.defaulted, ctorTemplate.variadic,
@@ -5076,7 +5081,7 @@ static bool CtorMayBindScalarByReference(const std::vector<cflat_cinterop::RawCx
             std::string spelling = params[position < pack ? position : pack];
             if (spelling.ends_with("...")) spelling.resize(spelling.size() - 3);
             while (!spelling.empty() && spelling.back() == ' ') spelling.pop_back();
-            if (spelling.ends_with("&")) return true;
+            if (matches(spelling)) return true;
         }
         for (const auto& member : members)
         {
@@ -5089,7 +5094,7 @@ static bool CtorMayBindScalarByReference(const std::vector<cflat_cinterop::RawCx
             if (!viable(member.paramTypes.size() - 1, defaulted, member.variadic, false)) continue;
             const std::string& parameter = member.paramTypes[position + 1];
             if (parameter.ends_with("...")) continue;
-            if (parameter.ends_with("&")) return true;
+            if (matches(parameter)) return true;
         }
         return false;
 }
@@ -5573,7 +5578,16 @@ bool LLVMBackend::RequestCxxVariadicConstructor(
                     if (recordEntry == cxxRecordEntries_.end() || aggregateReferenceElement
                         || CtorMayBindScalarByReference(recordEntry->second.members,
                             recordEntry->second.ctorTemplates, i, arguments.size()))
+                    {
+                        // A const object (MSVC's static constexpr ios_base::in) binds as `const T&`, as in clang,
+                        // unless every viable constructor takes it as a mutable `T&` (refused with that reason).
+                        if (arg.TypeAndValue.IsConstObject() && !spelling.starts_with("const ")
+                            && recordEntry != cxxRecordEntries_.end() && !aggregateReferenceElement
+                            && CtorMayBindScalarByReference(recordEntry->second.members,
+                                recordEntry->second.ctorTemplates, i, arguments.size(), true))
+                            spelling = "const " + spelling;
                         spelling += " &";
+                    }
                 }
                 else if (scalar)
                 {

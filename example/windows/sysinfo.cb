@@ -19,7 +19,7 @@ extern int main()
     // usable directly as a bare identifier - no need to spell out its value.
     void* out = GetStdHandle((u32)STD_OUTPUT_HANDLE);
     string banner = "Hello from windows.h via cflat C-interop!\n";
-    u32 written = 0;
+    ulong written = 0;
     WriteConsoleA(out, banner.data(), (u32)banner.length(), &written, nullptr);
 
     printf("process id : %u\n", pid);

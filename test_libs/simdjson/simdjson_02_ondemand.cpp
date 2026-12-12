@@ -4,14 +4,14 @@
 #include <string>
 #include <simdjson.h>
 
-// The cflat case names the concrete implementation types (arm64 on Apple Silicon, fallback on x64);
-// mirror that here.
+// The cflat case names the concrete implementation types (arm64 on Apple Silicon, the builtin
+// implementation on x64, which follows the target CPU); mirror that here.
 #if defined(__aarch64__)
 using SjImplParser = simdjson::arm64::ondemand::parser;
 using SjImplDocument = simdjson::arm64::ondemand::document;
 #else
-using SjImplParser = simdjson::fallback::ondemand::parser;
-using SjImplDocument = simdjson::fallback::ondemand::document;
+using SjImplParser = simdjson::builtin::ondemand::parser;
+using SjImplDocument = simdjson::builtin::ondemand::document;
 #endif
 
 int main()

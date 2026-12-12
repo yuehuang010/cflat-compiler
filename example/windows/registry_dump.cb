@@ -33,14 +33,14 @@ extern int main()
     // Query two well-known string values with the size-negotiation protocol.
     // sizeof(buf) on a fixed array gives its byte capacity.
     char[128] product;
-    u32 type = 0;
-    u32 size = (u32)sizeof(product);
+    ulong type = 0;
+    ulong size = (ulong)sizeof(product);
     rc = RegQueryValueExA(key, "ProductName", nullptr, &type, (u8*)&product[0], &size);
     if (rc == ERROR_SUCCESS && type == (u32)REG_SZ)
         printf("ProductName : %s\n", product);
 
     char[64] build;
-    size = (u32)sizeof(build);
+    size = (ulong)sizeof(build);
     rc = RegQueryValueExA(key, "CurrentBuild", nullptr, &type, (u8*)&build[0], &size);
     if (rc == ERROR_SUCCESS && type == (u32)REG_SZ)
         printf("CurrentBuild: %s\n", build);
@@ -53,9 +53,9 @@ extern int main()
     while (index < 5u)
     {
         char[256] name;
-        u32 nameLen = (u32)sizeof(name);
+        ulong nameLen = (ulong)sizeof(name);
         char[256] data;
-        u32 dataLen = (u32)sizeof(data);
+        ulong dataLen = (ulong)sizeof(data);
         rc = RegEnumValueA(key, index, name, &nameLen, nullptr, &type, (u8*)&data[0], &dataLen);
         if (rc != ERROR_SUCCESS)
             break;

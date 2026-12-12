@@ -667,7 +667,7 @@ namespace dirord
     {
         T(C first, C second) { record(40); }
         ~T() { record(41); }
-        static void* operator new(unsigned long n) { ++allocations; return ::operator new(n); }
+        static void* operator new(std::size_t n) { ++allocations; return ::operator new(n); }
         static void operator delete(void* p) noexcept { ++frees; ::operator delete(p); }
     };
     struct Host { C s; Host() : s(1) {} };

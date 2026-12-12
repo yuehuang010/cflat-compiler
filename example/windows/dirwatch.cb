@@ -92,7 +92,7 @@ extern int main(int argc, char** argv)
 
     int seen = 0;
     while (seen < maxEvents) {
-        u32 got = 0;
+        ulong got = 0;
         // Synchronous (non-overlapped): blocks until at least one change is buffered.
         if (ReadDirectoryChangesW(hDir, (void*)&backing[0],
                                   (u32)sizeof(backing), 0,

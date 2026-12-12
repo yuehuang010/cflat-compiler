@@ -6,7 +6,7 @@ import "malloc_allocator.cb";
 import cpp "cpp_interop_basic.h";
 
 [cpp] struct UnusableDel { int z = 0;
-    static void* operator new(ulong n) { return malloc(n); }
+    static void* operator new(i64 n) { return malloc(n); }
     static void operator delete(void* p, i64 n) { free(p); }
     UnusableDel(int x) { z = x; }
 };

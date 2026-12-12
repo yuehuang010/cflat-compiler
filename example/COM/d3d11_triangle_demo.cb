@@ -42,7 +42,7 @@ ID3DBlob* compileShader((const char)* src, (const char)* entry, (const char)* ta
     ID3DBlob* code = nullptr;
     ID3DBlob* errors = nullptr;
     i32 hr = D3DCompile((void*)src, cstrlen(src), nullptr, nullptr, nullptr,
-                        entry, target, 0, 0, &code, &errors);
+                        entry, target, 0, 0, (void**)&code, (void**)&errors);
     if (hr != 0 || code == nullptr)
     {
         if (errors != nullptr)
@@ -118,7 +118,7 @@ extern int main()
     ComPtr<ID3D11Device> dev = default;
     ComPtr<ID3D11DeviceContext> ctx = default;
     i32 hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
-                               &levels[0], 1, D3D11_SDK_VERSION, dev.put(), &gotFL, ctx.put());
+                               &levels[0], 1, D3D11_SDK_VERSION, (void**)dev.put(), &gotFL, (void**)ctx.put());
     if (hr != 0 || !dev.valid())
     {
         printf("D3D11CreateDevice failed: hr=0x%08X\n", hr);
@@ -135,8 +135,8 @@ extern int main()
     if (!vsb.valid() || !psb.valid()) return 2;
     ComPtr<ID3D11VertexShader> vs = default;
     ComPtr<ID3D11PixelShader> ps = default;
-    dev->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr, vs.put());
-    dev->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, ps.put());
+    dev->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr, (void**)vs.put());
+    dev->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, (void**)ps.put());
 
     // 3. Input layout: float2 POS at offset 0, float3 COL at offset 8.
     D3D11_INPUT_ELEMENT_DESC[2] ied = default;
@@ -145,7 +145,7 @@ extern int main()
     ied[1].SemanticName = "COL"; ied[1].Format = DXGI_FORMAT_R32G32B32_FLOAT;
     ied[1].AlignedByteOffset = 8; ied[1].InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
     ComPtr<ID3D11InputLayout> il = default;
-    dev->CreateInputLayout(&ied[0], 2, vsb->GetBufferPointer(), vsb->GetBufferSize(), il.put());
+    dev->CreateInputLayout(&ied[0], 2, vsb->GetBufferPointer(), vsb->GetBufferSize(), (void**)il.put());
 
     // 4. Vertex buffer: 3 vertices, each {x, y, r, g, b} = 5 floats = 20 bytes.
     float[15] verts = { 0.0, 0.6, 1.0, 0.0, 0.0,
@@ -156,7 +156,7 @@ extern int main()
     D3D11_SUBRESOURCE_DATA srd = default;
     srd.pSysMem = &verts[0];
     ComPtr<ID3D11Buffer> vb = default;
-    dev->CreateBuffer(&bd, &srd, vb.put());
+    dev->CreateBuffer(&bd, &srd, (void**)vb.put());
 
     // 5. Offscreen render-target texture + view.
     D3D11_TEXTURE2D_DESC td = default;
@@ -164,9 +164,9 @@ extern int main()
     td.Format = DXGI_FORMAT_R8G8B8A8_UNORM; td.SampleDesc.Count = 1;
     td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_RENDER_TARGET;
     ComPtr<ID3D11Texture2D> rt = default;
-    dev->CreateTexture2D(&td, nullptr, rt.put());
+    dev->CreateTexture2D(&td, nullptr, (void**)rt.put());
     ComPtr<ID3D11RenderTargetView> rtv = default;
-    dev->CreateRenderTargetView((ID3D11Resource*)rt.get(), nullptr, rtv.put());
+    dev->CreateRenderTargetView((ID3D11Resource*)rt.get(), nullptr, (void**)rtv.put());
 
     // 6. Bind the pipeline and draw. Array-of-pointer out/in params (OMSetRenderTargets,
     // IASetVertexBuffers) take the address of a raw slot, so borrow it via get() first.
@@ -174,14 +174,14 @@ extern int main()
     vp.Width = (float)W; vp.Height = (float)H; vp.MaxDepth = 1.0;
     ctx->RSSetViewports(1, &vp);
     ID3D11RenderTargetView* rtvRaw = rtv.get();
-    ctx->OMSetRenderTargets(1, &rtvRaw, nullptr);
+    ctx->OMSetRenderTargets(1, (void**)&rtvRaw, nullptr);
     float[4] clear = { 0.1, 0.1, 0.15, 1.0 };
     ctx->ClearRenderTargetView(rtv.get(), &clear[0]);
     u32 stride = 20;
     u32 offset = 0;
     ctx->IASetInputLayout(il.get());
     ID3D11Buffer* vbRaw = vb.get();
-    ctx->IASetVertexBuffers(0, 1, &vbRaw, &stride, &offset);
+    ctx->IASetVertexBuffers(0, 1, (void**)&vbRaw, &stride, &offset);
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ctx->VSSetShader(vs.get(), nullptr, 0);
     ctx->PSSetShader(ps.get(), nullptr, 0);
@@ -193,7 +193,7 @@ extern int main()
     sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM; sd.SampleDesc.Count = 1;
     sd.Usage = D3D11_USAGE_STAGING; sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     ComPtr<ID3D11Texture2D> stg = default;
-    dev->CreateTexture2D(&sd, nullptr, stg.put());
+    dev->CreateTexture2D(&sd, nullptr, (void**)stg.put());
     ctx->CopyResource((ID3D11Resource*)stg.get(), (ID3D11Resource*)rt.get());
     D3D11_MAPPED_SUBRESOURCE ms = default;
     hr = ctx->Map((ID3D11Resource*)stg.get(), 0, D3D11_MAP_READ, 0, &ms);

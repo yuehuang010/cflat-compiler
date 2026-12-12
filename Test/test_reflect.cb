@@ -1110,12 +1110,23 @@ extern int main()
         RsEnums evr = JsonBuilder.fromJson<RsEnums>(JsonBuilder.toJson(ev));
         total++; passed += Test("fromJson_list_enum_int_roundtrip", evr.ei.count() == 2 && evr.ei[1] == RsEnI.RsEB, true);
         RsElems ew = default;
-        ew.lc.add(RsCol.RsB); ew.lch.add('A'); ew.llo.add(-7); ew.lul.add(4294967295); ew.lul.add(9);
+        ew.lc.add(RsCol.RsB); ew.lch.add('A'); ew.llo.add(-7);
+        if const (!__WINDOWS__) ew.lul.add(4294967295);
+        else ew.lul.add((ulong)4294967295);
+        ew.lul.add(9);
         total++; passed += Test("toJson_list_char_long_ulong", JsonBuilder.toJson(ew), "{\"lc\":[2],\"lch\":[65],\"llo\":[-7],\"lul\":[4294967295,9],\"lin\":[]}");
         RsElems ewr = JsonBuilder.fromJson<RsElems>(JsonBuilder.toJson(ew));
         RsElems eu = default;
-        eu.lul.add(18446744073709551615);
-        total++; passed += Test("toJson_list_ulong_high_bit", JsonBuilder.toJson(eu), "{\"lc\":[],\"lch\":[],\"llo\":[],\"lul\":[18446744073709551615],\"lin\":[]}");
+        if const (!__WINDOWS__)
+        {
+            eu.lul.add(18446744073709551615);
+            total++; passed += Test("toJson_list_ulong_high_bit", JsonBuilder.toJson(eu), "{\"lc\":[],\"lch\":[],\"llo\":[],\"lul\":[18446744073709551615],\"lin\":[]}");
+        }
+        else
+        {
+            eu.lul.add((ulong)4294967295);
+            total++; passed += Test("toJson_list_ulong_max32_llp64", JsonBuilder.toJson(eu), "{\"lc\":[],\"lch\":[],\"llo\":[],\"lul\":[4294967295],\"lin\":[]}");
+        }
         total++; passed += Test("fromJson_list_char_long_ulong_roundtrip",ewr.lch.count() == 1 && (int)ewr.lch[0] == 65 && ewr.llo[0] == -7 && (u64)ewr.lul[0] == 4294967295 && ewr.lul.count() == 2, true);
     }
     // JSON parser: \u escapes (surrogate pair -> 4-byte UTF-8), \b, \f, strtod-exact numbers.
@@ -1208,7 +1219,15 @@ extern int main()
         total++; passed += Test("toXml_array_nested", XmlBuilder.toXml(g, "ArrGrid"), "<ArrGrid><m><item><item>0</item><item>2</item></item><item><item>3</item><item>4</item></item></m></ArrGrid>");
         ArrInts ai = default;
         ai.c[0] = 'A'; ai.c[1] = 'B'; ai.l[0] = -5; ai.l[1] = 7; ai.u[0] = (ulong)-1; ai.u[1] = 1; ai.s = 9;
-        total++; passed += Test("toJson_array_char_long_ulong", JsonBuilder.toJson(ai), "{\"c\":[65,66],\"l\":[-5,7],\"u\":[18446744073709551615,1],\"s\":9}");
+        // ulong is C unsigned long: (ulong)-1 is 2^32-1 on LLP64 Windows.
+        if const (__WINDOWS__)
+        {
+            total++; passed += Test("toJson_array_char_long_ulong", JsonBuilder.toJson(ai), "{\"c\":[65,66],\"l\":[-5,7],\"u\":[4294967295,1],\"s\":9}");
+        }
+        else
+        {
+            total++; passed += Test("toJson_array_char_long_ulong", JsonBuilder.toJson(ai), "{\"c\":[65,66],\"l\":[-5,7],\"u\":[18446744073709551615,1],\"s\":9}");
+        }
     }
 
     printf("%d/%d tests passed.\n", passed, total);

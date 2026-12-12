@@ -47,8 +47,13 @@ extern int main()
     expect_error("cannot pass non-trivial C++ class 'cvt.Owned' to the variadic '...' slot of 'printf'") {
         int logOwned = LOG("%d", owned);
     }
-    expect_error("C++ macro 'LOG2' cannot be called with these arguments") {
+    if const (__WINDOWS__) {
+        // clang-cl's MSVC preprocessor drops the comma before an empty __VA_ARGS__: the call is valid.
         int logNoTail = LOG2("x\n");
+    } else {
+        expect_error("C++ macro 'LOG2' cannot be called with these arguments") {
+            int logNoTail = LOG2("x\n");
+        }
     }
     expect_error("clang: cannot pass non-trivial object of type 'cvt::Owned' to variadic function") {
         int e = cvt.fmt(buf, owned);

@@ -927,6 +927,11 @@ bool LLVMBackend::IsConstHeaderGlobal(const llvm::GlobalVariable* global) const
 {
         if (global == nullptr) return false;
         const std::string symbol = global->getName().str();
+        // A folded C++ const object emitted under its mangled symbol (MSVC) answers for its shadow.
+        if (cGlobalSymbols_.count(symbol) == 0 && cxxHeaderGlobalSymbols_.count(symbol) == 0)
+            if (auto folded = cxxFoldedObjectShadows_.find(global);
+                folded != cxxFoldedObjectShadows_.end() && folded->second != global)
+                return IsConstHeaderGlobal(folded->second);
         if (cGlobalSymbols_.count(symbol) == 0 && cxxHeaderGlobalSymbols_.count(symbol) == 0) return false;
         const TypeAndValue* tv = GlobalTypeOf(global);
         return tv != nullptr && tv->IsConstObject();

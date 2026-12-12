@@ -130,8 +130,8 @@ bool _isDarkTheme()
     if (RegOpenKeyExW(HKEY_CURRENT_USER, path.data(), (u32)0, (u32)KEY_READ, &key) != ERROR_SUCCESS)
         return false;
     u32 value = 1;
-    u32 size = (u32)4;
-    u32 type = 0;
+    ulong size = (ulong)4;
+    ulong type = 0;
     wstring name = toWString("AppsUseLightTheme");
     i32 result = RegQueryValueExW(key, name.data(), nullptr, &type, (u8*)&value, &size);
     RegCloseKey(key);

@@ -17,7 +17,7 @@ extern int main()
     }
     // CNARROW: a non-constant local stays refused as a brace argument to a free function (clang refuses too).
     expect_error("a brace-list element narrows in list-initialization") {
-        long nc = 7;
+        i64 nc = 7;
         int taken = cpp_krseg.CnarrowFree({nc, {1}});
     }
     // OVBRACE2: a floating or wider runtime element narrows into the aggregate's int field (clang

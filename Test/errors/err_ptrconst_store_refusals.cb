@@ -10,6 +10,10 @@ string pcGlobalText = "abc";
 unique<PcNs> pcGlobalUnique = default;
 int pcGlobalInt = 7;
 int pcTakeString(string s) { return s.length(); }
+int pcTakeLongPointer(long* p) { return (int)*p; }
+int pcTakeIntPointer(int* p) { return *p; }
+int pcTakeULongPointer(ulong* p) { return (int)*p; }
+int pcTakeUIntPointer(uint* p) { return (int)*p; }
 
 expect_error("cannot convert 'string*' to 'char*' implicitly: the pointee types differ") {
     char* pcStringAddressReturn() { return &pcGlobalText; }
@@ -31,6 +35,37 @@ extern int main()
 {
     string s = "abc";
     PcHolder h = default;
+    if const (__WINDOWS__)
+    {
+        expect_error("the pointee types differ") {
+            int value = 7; int* source = &value; long* target = source;
+        }
+        expect_error("no overload of 'pcTakeLongPointer'") {
+            int value = 7; int* source = &value; int result = pcTakeLongPointer(source);
+        }
+        expect_error("the pointee types differ") {
+            long value = 7; long* source = &value; int* target = source;
+        }
+        expect_error("no overload of 'pcTakeIntPointer'") {
+            long value = 7; long* source = &value; int result = pcTakeIntPointer(source);
+        }
+        expect_error("the pointee types differ") {
+            uint value = 7; uint* source = &value; ulong* target = source;
+        }
+        expect_error("no overload of 'pcTakeULongPointer'") {
+            uint value = 7; uint* source = &value; int result = pcTakeULongPointer(source);
+        }
+        expect_error("the pointee types differ") {
+            ulong value = 7; ulong* source = &value; uint* target = source;
+        }
+        expect_error("no overload of 'pcTakeUIntPointer'") {
+            ulong value = 7; ulong* source = &value; int result = pcTakeUIntPointer(source);
+        }
+        expect_error("cannot convert 'int*' to 'long*' implicitly: the pointee types differ") {
+            i32 narrow = 1; long wide = 2; bool pick = narrow < 2; long* joined = pick ? &narrow : &wide;
+        }
+    }
+
     expect_error("cannot convert 'string*' to 'char*' implicitly: the pointee types differ") {
         char* q = &s;
     }

@@ -12007,12 +12007,13 @@ bool testPointerArithmetic()
     result &= Test("t36 void** arithmetic stays legal", (1 + t36VoidSlot + 2) - t36VoidSlot, 3);
     result &= Test("t36 float* exact in a float pair", t36TwoFloat(t36Fp + 0), 3);
     // T80: unrelated primitive pointees are refused; the accept-set rows stay accepted.
-    // `long` is the target C long: 32-bit on Windows (LLP64), so its equal-width partner is i32.
+    // `long` is the target C long: on LP64 i64 names it; on LLP64 (Windows) no fixed-width type does.
     long t80Long = 9;
     if const (__WINDOWS__)
     {
-        i32* t80WidePtr = &t80Long; long* t80LongPtr = t80WidePtr;
-        result &= Test("t80 long* into equal-width i32* accepted", *t80LongPtr, 9);
+        // LLP64: i32 is int, not long (distinct pointees, as in C); long* stays long*.
+        long* t80WidePtr = &t80Long; long* t80LongPtr = t80WidePtr;
+        result &= Test("t80 long* into long* accepted", *t80LongPtr, 9);
     }
     else
     {

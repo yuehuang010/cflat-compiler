@@ -4803,7 +4803,7 @@ struct SlR4 { int v = 7; };
 int operator-(double l, SlR4 r) { return 20; }
 int operator-(long l, SlR4 r) { return 1; }
 struct SlR5 { int v = 7; };
-int operator-(long l, SlR5 r) { return 1; }
+int operator-(i64 l, SlR5 r) { return 1; }
 int slScalarLhsR2Legs()
 {
     SlR2 c = default;

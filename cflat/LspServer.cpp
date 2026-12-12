@@ -519,8 +519,8 @@ struct OpenDocument
 // peak stack scales with parse-tree depth and import nesting. A std::thread gets the platform
 // default - only 512 KB on macOS and 1 MB on Windows - which the deeper example/ui sources
 // exhaust, faulting the guard page. The CLI compiles on the main thread (8 MB) and never hit
-// this. 16 MB is reserved address space, committed only as touched. Windows matches the CLI's
-// 64 MB main stack (/STACK in CMakeLists.txt): MSVC frames cost ~9x more per nesting level.
+// this. 16 MB is reserved address space, committed only as touched. Windows workers get 64 MB
+// (the CLI reserves 256 MB via /STACK in CMakeLists.txt): MSVC frames cost far more per level.
 #if defined(_WIN32)
 constexpr unsigned kDefaultAnalysisStackBytes = 64u * 1024 * 1024;
 #else

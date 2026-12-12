@@ -3235,6 +3235,8 @@ uint32_t LLVMBackend::StoredConstLevels(const llvm::Value* address, std::string&
                 IsConstHeaderGlobal(global) && !IsCxxMutableFieldAccess(const_cast<llvm::Value*>(address)))
             {
                 name = global->getName().str();
+                if (auto* shadow = CxxFoldedJoinShadow(global); shadow != nullptr && shadow != global)
+                    name = shadow->getName().str();
                 std::string slotName;
                 const auto* tv = DeclaredConstSlot(address, slotName);
                 return 1u | (tv != nullptr ? ExactTopLevels(*tv) : 0u);

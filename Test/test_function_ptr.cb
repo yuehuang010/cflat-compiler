@@ -4577,9 +4577,10 @@ bool testCodeValueJoinAccepts()
     // `long` is the target's C long: i32 on LLP64 Windows, i64 elsewhere.
     if const (__WINDOWS__)
     {
-        i32 synE = 35; long synF = 36;
+        // LLP64: no fixed-width type names C long (int* and long* are incompatible, as in C).
+        long synE = 35; long synF = 36;
         long* synLong = c > 0 ? &synE : &synF;
-        result &= Test("cvj_syn_i32_long", (int)*synLong, 35);
+        result &= Test("cvj_syn_long_long", (int)*synLong, 35);
     }
     else
     {

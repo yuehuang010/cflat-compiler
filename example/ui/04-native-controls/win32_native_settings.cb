@@ -166,7 +166,7 @@ int nativeSelfTest(int argc, char** argv)
         void* scan = FindWindowExA(nullptr, nullptr, "CFlatNativeWindow", nullptr);
         while (scan != nullptr)
         {
-            u32 owner = 0;
+            ulong owner = 0;
             GetWindowThreadProcessId(scan, &owner);
             if (owner == self) { frame = scan; break; }
             scan = FindWindowExA(nullptr, scan, "CFlatNativeWindow", nullptr);

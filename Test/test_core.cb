@@ -1826,6 +1826,17 @@ int testGViewIntegerCoercions()
     passed += Test("local u32 const view widening",
         localConstU32U64[0] == 4294967295 && localConstU32I64[0] == 4294967295, true);
     passed += Test("local u8 enum view widening", localEnumU8I64[0] == 200, true);
+
+    i32[2] sameWidthSigned = { 11, 22 };
+    u32[2] sameWidthUnsigned = { 33, 44 };
+    int[] sameWidthSignedView = sameWidthSigned;
+    int[] sameWidthUnsignedView = sameWidthUnsigned;
+    sameWidthSignedView[0] = 31;
+    sameWidthUnsignedView[0] = 42;
+    passed += Test("int view accepts i32 elements by representation",
+        sameWidthSignedView[0] * 100 + sameWidthSignedView[1], 3122);
+    passed += Test("int view accepts u32 elements by representation",
+        sameWidthUnsignedView[0] * 100 + sameWidthUnsignedView[1], 4244);
     return passed;
 }
 
@@ -7588,14 +7599,36 @@ int testNarrowstrAcceptSet()
     passed += Test("nstr_accept_over_long_ulong_field", NstrPickLong(nstrFields.ulongValue), 2007);
     passed += Test("nstr_accept_over_long_ulong_array", NstrPickLong(nstrArrayUlong[0]), 2007);
     passed += Test("nstr_accept_over_long_ulong_literal", NstrPickLong((ulong)7), 2007);
-    passed += Test("nstr_accept_over_long_i64_var", NstrPickLong(nstrI64), 1995);
-    passed += Test("nstr_accept_over_long_i64_field", NstrPickLong(nstrFields.i64Value), 1995);
-    passed += Test("nstr_accept_over_long_i64_array", NstrPickLong(nstrArrayI64[0]), 1995);
-    passed += Test("nstr_accept_over_long_i64_literal", NstrPickLong((i64)-5), 1995);
-    passed += Test("nstr_accept_over_long_u64_var", NstrPickLong(nstrU64), 2200);
-    passed += Test("nstr_accept_over_long_u64_field", NstrPickLong(nstrFields.u64Value), 2200);
-    passed += Test("nstr_accept_over_long_u64_array", NstrPickLong(nstrArrayU64[0]), 2200);
-    passed += Test("nstr_accept_over_long_u64_literal", NstrPickLong((u64)200), 2200);
+    if const (!__WINDOWS__)
+    {
+        passed += Test("nstr_accept_over_long_i64_var", NstrPickLong(nstrI64), 1995);
+        passed += Test("nstr_accept_over_long_i64_field", NstrPickLong(nstrFields.i64Value), 1995);
+        passed += Test("nstr_accept_over_long_i64_array", NstrPickLong(nstrArrayI64[0]), 1995);
+        passed += Test("nstr_accept_over_long_i64_literal", NstrPickLong((i64)-5), 1995);
+        passed += Test("nstr_accept_over_long_u64_var", NstrPickLong(nstrU64), 2200);
+        passed += Test("nstr_accept_over_long_u64_field", NstrPickLong(nstrFields.u64Value), 2200);
+        passed += Test("nstr_accept_over_long_u64_array", NstrPickLong(nstrArrayU64[0]), 2200);
+        passed += Test("nstr_accept_over_long_u64_literal", NstrPickLong((u64)200), 2200);
+    }
+    else
+    {
+        passed += Test("nstr_accept_over_long_i64_var_llp64",
+            NstrPickLong((long)nstrI64), 1995);
+        passed += Test("nstr_accept_over_long_i64_field_llp64",
+            NstrPickLong((long)nstrFields.i64Value), 1995);
+        passed += Test("nstr_accept_over_long_i64_array_llp64",
+            NstrPickLong((long)nstrArrayI64[0]), 1995);
+        passed += Test("nstr_accept_over_long_i64_literal_llp64",
+            NstrPickLong((long)-5), 1995);
+        passed += Test("nstr_accept_over_long_u64_var_llp64",
+            NstrPickLong((long)nstrU64), 2200);
+        passed += Test("nstr_accept_over_long_u64_field_llp64",
+            NstrPickLong((long)nstrFields.u64Value), 2200);
+        passed += Test("nstr_accept_over_long_u64_array_llp64",
+            NstrPickLong((long)nstrArrayU64[0]), 2200);
+        passed += Test("nstr_accept_over_long_u64_literal_llp64",
+            NstrPickLong((long)200), 2200);
+    }
     passed += Test("nstr_accept_over_double_float_var", NstrPickDouble(nstrFloat), 3000);
     passed += Test("nstr_accept_over_double_float_field", NstrPickDouble(nstrFields.floatValue), 3000);
     passed += Test("nstr_accept_over_double_float_array", NstrPickDouble(nstrArrayFloat[0]), 3000);
@@ -7678,6 +7711,40 @@ int testNarrowstrAcceptSet()
     passed += Test("nstr_accept_zero_double", NstrPointerDouble(0), 31);
     return passed;
 }
+int testPrimitiveIntegerIdentityViews()
+{
+    int passed = 0;
+    int[2] ints = {17, 19};
+    int[] intView = ints;
+    i32[] i32View = intView;
+    int[] intViewAgain = i32View;
+    passed += Test("int and i32 array views share identity", intViewAgain[1], 19);
+
+    uint[2] uints = {23, 29};
+    uint[] uintView = uints;
+    u32[] u32View = uintView;
+    uint[] uintViewAgain = u32View;
+    passed += Test("uint and u32 array views share identity", uintViewAgain[1], 29);
+
+    int scalar = 31; int* intPointer = &scalar; i32* i32Pointer = intPointer;
+    int* intPointerAgain = i32Pointer;
+    passed += Test("int and i32 pointers share identity", *intPointerAgain, 31);
+    uint unsignedScalar = 37; uint* uintPointer = &unsignedScalar; u32* u32Pointer = uintPointer;
+    uint* uintPointerAgain = u32Pointer;
+    passed += Test("uint and u32 pointers share identity", *uintPointerAgain, 37);
+
+    if const (!__WINDOWS__)
+    {
+        long[2] longs = {41, 43}; long[] longView = longs; i64[] i64View = longView;
+        long[] longViewAgain = i64View;
+        passed += Test("LP64 long and i64 array views share identity", longViewAgain[1], 43);
+        ulong[2] ulongs = {47, 53}; ulong[] ulongView = ulongs; u64[] u64View = ulongView;
+        ulong[] ulongViewAgain = u64View;
+        passed += Test("LP64 ulong and u64 array views share identity", ulongViewAgain[1], 53);
+    }
+    return passed;
+}
+
 extern int main()
 {
     int passed = 0;
@@ -7685,6 +7752,8 @@ extern int main()
 
     int r;
 
+    r = testPrimitiveIntegerIdentityViews(); passed += r; total += 4;
+    if const (!__WINDOWS__) total += 2;
     r = testArray();            passed += r; total += 27;
     r = testArrayNewDesugar();  passed += r; total += 23;
     // Two extra legs only exist under --sanitize=ownership (init_capacity poison fill).
@@ -7722,7 +7791,7 @@ extern int main()
     r = testStringSwitchByteExact(); passed += r; total += 7;
     r = testStringBuilder();    passed += r; total += 28;
     r = testNumericRoundTripFormatting(); passed += r; total += 159;
-    r = testStringView();       passed += r; total += 73;
+    r = testStringView();       passed += r; total += 75;
     r = testStringAPI();        passed += r; total += 218;
     r = testNarrowstrAcceptSet(); passed += r; total += 214;
     r = testDiscard();          passed += r; total += 6;

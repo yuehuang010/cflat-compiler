@@ -98,7 +98,7 @@ extern int main(int argc, char** argv)
 
     // Drain the pipe until the child closes its write end (ReadFile -> FALSE).
     i8[4096] buf = default;
-    u32 got = 0;
+    ulong got = 0;
     while (ReadFile(hRead, &buf[0], 4096u, &got, nullptr) != 0) {
         if (got == 0u) break;
         putn((char*)&buf[0], (int)got);
@@ -106,7 +106,7 @@ extern int main(int argc, char** argv)
 
     WaitForSingleObject(pi.hProcess, (u32)INFINITE);
 
-    u32 code = 0;
+    ulong code = 0;
     if (GetExitCodeProcess(pi.hProcess, &code) == 0) {
         printf("GetExitCodeProcess failed (error %u)\n", GetLastError());
         code = 1u;

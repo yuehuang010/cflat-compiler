@@ -2189,7 +2189,8 @@ bool LLVMBackend::IsCxxFunctionReferenceGlobalLoad(const NamedVariable& arg, boo
         const auto* global = llvm::dyn_cast<llvm::GlobalVariable>(load->getPointerOperand()->stripPointerCasts());
         if (global != nullptr && global->getValueType()->isPointerTy())
         {
-            if (!global->getName().starts_with("_Z")
+            // Itanium `_Z` or MSVC `?` mangling: a C++ global, never a CFlat one.
+            if ((!global->getName().starts_with("_Z") && !global->getName().starts_with("?"))
                 || cxxRefToPointerGlobalSymbols_.count(global->getName().str()) != 0)
                 return false;
             return !global->hasInitializer()
@@ -2202,7 +2203,8 @@ bool LLVMBackend::IsCxxFunctionReferenceGlobalLoad(const NamedVariable& arg, boo
         llvm::APInt offset(layout.getIndexTypeSizeInBits(load->getPointerOperand()->getType()), 0);
         global = llvm::dyn_cast<llvm::GlobalVariable>(load->getPointerOperand()->stripAndAccumulateConstantOffsets(
             layout, offset, true));
-        if (global == nullptr || !global->getName().starts_with("_Z") || offset.isNegative())
+        if (global == nullptr || (!global->getName().starts_with("_Z") && !global->getName().starts_with("?"))
+            || offset.isNegative())
             return false;
         // Walk down to the leaf: peel arrays, then descend into the member subobject holding the offset. Only a field
         // declared `R (&)(A)` / `R (&&)(A)` exactly at the remaining offset of its own record is a function reference.

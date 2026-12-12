@@ -55,7 +55,7 @@ extern int main()
     // adapter before receiving the next - the final not-found call leaves the holder empty.
     ComPtr<IDXGIAdapter> adapter = default;
     u32 idx = 0;
-    while (factory->EnumAdapters(idx, adapter.put()) == 0)
+    while (factory->EnumAdapters(idx, (void**)adapter.put()) == 0)
     {
         DXGI_ADAPTER_DESC desc = default;
         adapter->GetDesc(&desc);

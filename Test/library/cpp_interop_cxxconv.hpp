@@ -95,7 +95,12 @@ struct TernExplicit {
     explicit operator int() const { ++explicitHits; return value; }
 };
 struct ScalarAgg { int scalar; };
+// The wide legs need a 64-bit source: 'long' on LP64, 'long long' on LLP64 (Windows 'long' is 32-bit).
+#if defined(_WIN32)
+enum WideEnum : long long { WideEnumFour = 4 };
+#else
 enum WideEnum : long { WideEnumFour = 4 };
+#endif
 struct DoubleAgg { double scalar; };
 struct AmbigConv {
     int value;
@@ -722,14 +727,22 @@ struct CmNU { long v; explicit CmNU(long x) : v(x) {} };
 inline int operator*(const CmNU&, unsigned long) { return 3; }
 inline int operator*(const CmNU&, long) { return 4; }
 // CMPLONG r3: a sole candidate takes a suffixed literal of another 64-bit name (integral conversion).
+#if defined(_WIN32)
+inline int cmplongGL(long long k) { return (int)k * 16; }   // LLP64: the 64-bit signed name
+#else
 inline int cmplongGL(long k) { return (int)k * 16; }
+#endif
 struct CmSL { long v; explicit CmSL(long x) : v(x) {} };
 inline int operator*(const CmSL&, long long k) { return (int)k + 40; }
 // CMPLONG r4: an integer never converts to an enum, so `c * 2LL` has one viable candidate (long).
 enum CmEE { CmEE0, CmEE1 };
 struct CmTE { long v; explicit CmTE(long x) : v(x) {} };
 inline int operator*(const CmTE&, CmEE) { return 1; }
+#if defined(_WIN32)
+inline int operator*(const CmTE&, long long k) { return (int)k + 50; }   // LLP64: the 64-bit name
+#else
 inline int operator*(const CmTE&, long k) { return (int)k + 50; }
+#endif
 // A `?:` of two int lvalues is the `int&` operand of the written operator (clang: r aliases the arm).
 struct HdTw { int v; explicit HdTw(int x) : v(x) {}
     operator int&() & { return v; }
@@ -745,7 +758,11 @@ template <class U> int operator*(const TpTT&, U) { return 1; }
 inline int operator*(const TpTT&, long) { return 2; }
 struct TpTS { int v; explicit TpTS(int x) : v(x) {} };
 template <class U, class = std::enable_if_t<std::is_same_v<U, int>>> int operator*(const TpTS&, U) { return 1; }
+#if defined(_WIN32)
+inline int operator*(const TpTS&, long long) { return 2; }   // LLP64: the 64-bit name
+#else
 inline int operator*(const TpTS&, long) { return 2; }
+#endif
 // TPLRIV r3: a named operand ties the deduced template with an equal non-template (non-template wins);
 // `const U&`, a deduced receiver in a nested namespace and a right-hand class deduce too.
 struct TpXU { int v; explicit TpXU(int x) : v(x) {} };
@@ -777,11 +794,20 @@ struct TpXV { int v; explicit TpXV(int x) : v(x) {} };
 template <class U> int operator*(const TpXV&, const U*) { return 1; }
 inline int operator*(const TpXV&, const void*) { return 2; }
 }
+#if defined(_WIN32)
+#define CXXCONV_WIDE_MACRO 6LL
+#define CXXCONV_WIDE_BIG 5000000000LL
+#else
 #define CXXCONV_WIDE_MACRO 6L
 #define CXXCONV_WIDE_BIG 5000000000L
+#endif
 // CXXBRACE: class sources whose conversion operator yields long / short, and a short field aggregate.
 namespace cxxconv {
+#if defined(_WIN32)
+struct LongSrc { long long value; explicit LongSrc(long long v) : value(v) {} operator long long() const { return value; } };
+#else
 struct LongSrc { long value; explicit LongSrc(long v) : value(v) {} operator long() const { return value; } };
+#endif
 struct ShortSrc { short value; explicit ShortSrc(short v) : value(v) {} operator short() const { return value; } };
 struct ShortAgg { short s; };
 // FIELDNARROW: named-field brace init of bool / unsigned / float fields (clang narrowing rules).

@@ -1015,8 +1015,9 @@ LLVMBackend::NamedVariable MainListener::ParseAssignmentExpressionNamedBody(CFla
                     && (IsCxxMacroPrvalueArm(compilerLLVM, condCtx->expression())
                         || IsCxxMacroPrvalueArm(compilerLLVM, condCtx->conditionalExpression()));
                 // An arithmetic result's C++ type for wrapper deduction; native typing keeps the
-                // width-based TypeName assigned below (e.g. i64). `?:` is not carried here.
-                if (condCtx->Question() == nullptr && condCtx->QuestionQuestion() == nullptr)
+                // width-based TypeName assigned below (e.g. i64). `?:` is not carried here, except an
+                // int/long join's C type, so a C++ operator selects on it as clang does.
+                if ((condCtx->Question() == nullptr && condCtx->QuestionQuestion() == nullptr) || tv.cxxLongJoin)
                     result.CxxArithIdentity = tv.cxxArithIdentity;
                 result.Storage = tv.storage;
                 result.ArithNarrowWidth = tv.arithNarrowWidth;

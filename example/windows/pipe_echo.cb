@@ -77,10 +77,10 @@ u32 waitForIo(void* ioEvent, void* shutdownEvent, u32 timeoutMs)
 // `started` is the BOOL ReadFile/WriteFile returned; `ov`/`ioEvent`/etc. are the
 // shared overlapped state.
 bool completeOverlapped(void* hPipe, OVERLAPPED* ov, void* ioEvent,
-                        void* shutdownEvent, int started, u32* outBytes,
+                        void* shutdownEvent, int started, ulong* outBytes,
                         (const char)* opName)
 {
-    u32 bytes = 0;
+    ulong bytes = 0;
     if (started != 0) {
         // Completed synchronously (rare for overlapped pipes, but valid).
         if (GetOverlappedResult(hPipe, (void*)ov, &bytes, 1) == 0) {
@@ -166,7 +166,7 @@ int runServer(int nMsgs)
                 CloseHandle(ioEvent); CloseHandle(shutdownEvent); CloseHandle(hPipe);
                 return 2;
             }
-            u32 dummy = 0;
+            ulong dummy = 0;
             GetOverlappedResult(hPipe, (void*)&ov, &dummy, 1);
         } else {
             printf("server: ConnectNamedPipe failed (error %u)\n", err);
@@ -182,7 +182,7 @@ int runServer(int nMsgs)
         // Overlapped read.
         ResetEvent(ioEvent);
         armOverlapped(&ov, ioEvent);
-        u32 got = 0;
+        ulong got = 0;
         int rok = ReadFile(hPipe, (void*)&buf[0], (u32)512, &got, (void*)&ov);
         if (completeOverlapped(hPipe, &ov, ioEvent, shutdownEvent, rok, &got, "read") == false) {
             // Treat a clean broken pipe / EOF as the client leaving early.
@@ -193,7 +193,7 @@ int runServer(int nMsgs)
         // Echo the exact bytes back with an overlapped write.
         ResetEvent(ioEvent);
         armOverlapped(&ov, ioEvent);
-        u32 wrote = 0;
+        ulong wrote = 0;
         int wok = WriteFile(hPipe, (void*)&buf[0], got, &wrote, (void*)&ov);
         if (completeOverlapped(hPipe, &ov, ioEvent, shutdownEvent, wok, &wrote, "write") == false) {
             CloseHandle(ioEvent); CloseHandle(shutdownEvent);
@@ -240,7 +240,7 @@ int runClient(int nMsgs)
     }
 
     // Match the server's message framing.
-    u32 mode = (u32)PIPE_READMODE_MESSAGE;
+    ulong mode = (ulong)PIPE_READMODE_MESSAGE;
     SetNamedPipeHandleState(h, &mode, nullptr, nullptr);
 
     printf("client: connected; sending %d message(s)...\n", nMsgs);
@@ -251,14 +251,14 @@ int runClient(int nMsgs)
     int i = 0;
     while (i < nMsgs) {
         int n = sprintf((char*)&msg[0], "echo #%d from client", i);
-        u32 wrote = 0;
+        ulong wrote = 0;
         if (WriteFile(h, (void*)&msg[0], (u32)n, &wrote, nullptr) == 0) {
             printf("client: WriteFile failed (error %u)\n", GetLastError());
             CloseHandle(h);
             return 1;
         }
 
-        u32 got = 0;
+        ulong got = 0;
         if (ReadFile(h, (void*)&reply[0], (u32)512, &got, nullptr) == 0) {
             printf("client: ReadFile failed (error %u)\n", GetLastError());
             CloseHandle(h);

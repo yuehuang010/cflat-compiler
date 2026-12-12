@@ -200,9 +200,16 @@ bool LLVMBackend::IsImplicitIntegerPointeePointerConversion(
             return false;
         if (fromDepth != toDepth) return includeDepthMismatch;
     }
-    // `long` is the target's C long: C headers bind it as the same-width iN, so the two match.
+    const std::string fromIntegerIdentity = CanonicalCIntegerIdentity(fromBase);
+    const std::string toIntegerIdentity = CanonicalCIntegerIdentity(toBase);
+    const bool sameIntegerIdentity = !fromIntegerIdentity.empty() && !toIntegerIdentity.empty()
+        && fromIntegerIdentity == toIntegerIdentity;
+    const bool sameLoweredPointee = CanonicalPointeeTypeName(fromBase)
+        == CanonicalPointeeTypeName(toBase);
+    // Target-width equality is not C type identity on LLP64: `int*` and `long*` lower equally.
     if (fromBase.empty() || toBase.empty() || fromBase == "void" || toBase == "void"
-        || CanonicalPointeeTypeName(fromBase) == CanonicalPointeeTypeName(toBase))
+        || sameIntegerIdentity
+        || ((fromIntegerIdentity.empty() || toIntegerIdentity.empty()) && sameLoweredPointee))
         return false;
 
     // The pointee conversion applies only when both pointers have the same indirection depth.
@@ -10011,9 +10018,10 @@ bool LLVMBackend::CxxBraceCallClassTempParameter(const FunctionSymbol& candidate
             return false;
         const TypeAndValue& parameter = candidate.Parameters[index];
         const std::string type = ResolveTypeAlias(parameter.TypeName);
-        // Caller-destroyed (Itanium) only: the temp stays on this full expression's owned list.
+        // Caller-destroyed (Itanium): the temp stays on this full expression's owned list. A C++
+        // callee's callee-destroyed (MSVC) prvalue crosses too; the capture drops it from that list.
         if (parameter.Pointer || parameter.IsAlias || parameter.IsRvalueRef || parameter.IsArrayView
-            || !IsForeignNontrivialCxxClass(type) || IsCxxParamDestroyedInCallee(type))
+            || !IsForeignNontrivialCxxClass(type) || (IsCxxParamDestroyedInCallee(type) && !candidate.IsCxx))
             return false;
         const AbiSlot* slot = candidate.Recipe.hasLowering ? &candidate.Recipe.paramSlots[index] : nullptr;
         if (slot != nullptr && (slot->kind != AbiSlot::ByVal || slot->structTy == nullptr))
@@ -10143,6 +10151,11 @@ bool LLVMBackend::CxxBraceCallCaptureSignature(const FunctionSymbol& candidate,
                 || !ReturnsViaInPlaceSret(candidate.ReturnType.TypeName))))
             return false;
 
+        // MSVC passes a member's sret after `this`, a free function's before it: a C++ member returning a
+        // class cannot cross as the thin free-function pointer the wrapper calls.
+        if (candidate.IsCxx && candidate.IsMethod && !scalarResult && !indirectCallee
+            && targetWindows_)
+            return false;
         signature = FuncPtrSigOfSymbol(candidate);
         const bool cflatMethodThis = candidate.IsMethod && !candidate.IsCxx
             && !candidate.Parameters.empty();
@@ -12457,6 +12470,12 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                         if (block.empty()) block = CxxRvalueRefBindRefusal(arguments[i], param);
                         if (!block.empty())
                             LogError(std::format("argument {} of '{}': {}", i, shownFunctionName, block));
+                        // A same-type bit-field (MSVC's int storage word) reaches here, not the bitfield check.
+                        else if (arguments[i].IsBitfieldLvalue && !param.IsCxxRefToPointer
+                                 && !BitfieldConvertsToReferent(*this, arguments[i], param))
+                            LogErrorMessage("parameter '{}' of '{}' is an rvalue reference and cannot bind a bitfield: "
+                                            "bit-fields are lvalues",
+                                            { CxxShownParameterName(c, i), shownFunctionName });
                         else if (!deferredRvalueRef)
                             // Only a refusal if no conversion binds the argument: a `T&&`
                             // sibling is not viable for an lvalue, so clang may pick a conversion.
@@ -12477,6 +12496,20 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                         && !(arguments[i].Storage == nullptr && arguments[i].TypeAndValue.IsFunctionPointer
                              && !arguments[i].TypeAndValue.Pointer))
                     {
+                        // A same-width scalar of another C type (`long` vs int / long long) is no `T&` candidate
+                        // at all (clang: no viable overload), whatever its category.
+                        const std::string argIdentity = arguments[i].LiteralIdentity.empty()
+                            ? CanonicalPrimitiveTypeName(ResolveTypeAlias(arguments[i].CxxArithIdentity))
+                            : std::string();
+                        const std::string referentName = CanonicalPrimitiveTypeName(ResolveTypeAlias(param.TypeName));
+                        auto isLong = [](const std::string& n) { return n == "long" || n == "ulong"; };
+                        if (!param.Pointer && !argIdentity.empty() && argIdentity != referentName
+                            && IsPrimitiveTypeName(argIdentity) && IsPrimitiveTypeName(referentName)
+                            && (isLong(argIdentity) || isLong(referentName)))
+                        {
+                            LogError(std::format("no overload of '{}' matches the given arguments.\n", shownFunctionName));
+                            return nullptr;
+                        }
                         if (param.IsCxxRefToPointer)
                             LogError(std::format("the parameter '{}' is a non-const reference to a pointer and "
                                 "cannot bind a pointer rvalue (it is a non-const lvalue reference and cannot bind an rvalue); "
@@ -13731,6 +13764,49 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
             ? SpellFunctionSymbol(*this, functionName) : displayName;
         if (displayName.empty() && diagnosticFunctionName == functionName)
             diagnosticFunctionName = SpellType(*this, TypeAndValue{ .TypeName = functionName });
+
+        // A by-value C++ result is a temporary the caller destroys: an inaccessible destructor refuses the
+        // call itself, whichever conversions reached the candidate (clang [class.temporary]).
+        if (candidate.IsCxx && !candidate.ReturnType.Pointer && !candidate.ReturnType.ElemPointer
+            && !candidate.ReturnType.IsAlias && !candidate.ReturnType.IsRvalueRef
+            && IsCxxRecord(candidate.ReturnType.TypeName))
+        {
+            const std::string& resultType = candidate.ReturnType.TypeName;
+            std::string dtorRefusal;
+            if (auto record = cxxRecordEntries_.find(resultType); record != cxxRecordEntries_.end())
+                for (const auto& member : record->second.members)
+                    if (member.kind == cflat_cinterop::RawCxxMember::Destructor)
+                        dtorRefusal = member.access == cflat_cinterop::AccessPrivate ? "is private"
+                            : member.access == cflat_cinterop::AccessProtected ? "is protected" : "";
+            if (dtorRefusal == "is private" || dtorRefusal == "is protected")
+            {
+                const std::string sourceName = StripCxxConstTwin(candidate.SourceName.empty()
+                    ? functionName : candidate.SourceName);
+                const size_t nameDot = sourceName.rfind('.');
+                std::string signature;
+                bool converted = false;
+                for (size_t i = candidate.IsMethod ? 1u : 0u; i < candidate.Parameters.size(); ++i)
+                {
+                    const TypeAndValue& param = candidate.Parameters[i];
+                    std::string spelled = CxxReferenceParameterSpelling(candidate, i);
+                    if (spelled.empty() && !CxxSpellingForCflatType(param.TypeName, spelled))
+                        spelled = param.TypeName;
+                    signature += (signature.empty() ? "" : ", ") + spelled;
+                    converted = converted || (i < arguments.size() && !param.Pointer
+                        && IsCxxRecord(param.TypeName) && !arguments[i].TypeAndValue.Pointer
+                        && IsCxxRecord(arguments[i].TypeAndValue.TypeName)
+                        && ResolveTypeAlias(arguments[i].TypeAndValue.TypeName) != ResolveTypeAlias(param.TypeName));
+                }
+                const size_t typeDot = resultType.rfind('.');
+                LogError(std::format("{}clang rejected the call through '{}({})' (clang: temporary of type '{}' has {} "
+                                     "destructor)", converted ? "implicit argument conversion refused: " : "",
+                                     nameDot == std::string::npos ? sourceName : sourceName.substr(nameDot + 1),
+                                     signature,
+                                     typeDot == std::string::npos ? resultType : resultType.substr(typeDot + 1),
+                                     dtorRefusal == "is private" ? "private" : "protected"));
+                return nullptr;
+            }
+        }
 
         // A class default built in place: call the C++ declaration itself, as clang does.
         if (candidate.UniqueName.starts_with("__cflat_dflt_"))
@@ -16277,6 +16353,9 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                     argument.TypeAndValue.IsReturnInferredSink = false;
                     argument.TypeAndValue.IsWriteInferredSink = false;
                     argument.Primary = temp;
+                    // MSVC: the captured callee destroys its by-value parameter, never this caller.
+                    if (IsCxxParamDestroyedInCallee(ResolveTypeAlias(candidate.Parameters[i].TypeName)))
+                        UnregisterOwnedStructTemp(temp);
                 }
                 argument.BaseType = argument.Primary != nullptr ? argument.Primary->getType() : nullptr;
                 argument.IsRvalue = true;

@@ -382,8 +382,9 @@ if(WIN32)
   # ws2_32/version for sockets/version info; advapi32 (registry SDK detection),
   # ole32 (WinMD/COM) are default MSVC libs, named here for clarity.
   target_link_libraries(cflat PRIVATE ws2_32 version advapi32 ole32)
-  # 64 MB stack: the recursive-descent codegen walk has very large frames.
-  target_link_options(cflat PRIVATE /STACK:67108864 /ignore:4099)
+  # 256 MB stack reservation (committed only as touched): MSVC frames cost ~1.5 MB per nested
+  # paren level vs ~90 KB under clang, so this keeps the depth macOS reaches with 12 MB (~130).
+  target_link_options(cflat PRIVATE /STACK:268435456 /ignore:4099)
   # Release PDB so crash reports (CompilerManager.cpp) name frames with file:line. /Z7 keeps
   # debug info per object (no shared compile PDB under parallel Ninja); /DEBUG turns
   # /OPT:REF and /OPT:ICF off by default, so they are restored.

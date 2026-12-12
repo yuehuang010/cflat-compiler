@@ -2515,6 +2515,11 @@ static LLVMBackend::TypeAndValue ClassArmJoinTarget(LLVMBackend* compiler,
     if (r.IsFloatingPoint() != -1) return r;
     const int widthP = p.IsInteger(), widthR = r.IsInteger();
     if (widthP == -1 || widthR == -1) return scalarType;
+    // LLP64: `long` outranks a same-width `int`; a signed long beside an unsigned int joins as `ulong`.
+    const std::string resultName = CanonicalPrimitiveTypeName(compiler->ResolveTypeAlias(result));
+    if (widthR == widthP && (resultName == "long" || resultName == "ulong")
+        && CanonicalPrimitiveTypeName(compiler->ResolveTypeAlias(promoted)) != resultName)
+        return p.IsUnsignedInteger() != -1 ? LLVMBackend::TypeAndValue{ .TypeName = "ulong" } : r;
     if (widthR > widthP || (widthR == widthP && r.IsUnsignedInteger() != -1)) return r;
     return p;
 }
@@ -8641,9 +8646,45 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             if (auto* cast = llvm::dyn_cast<llvm::CastInst>(arm)) return cast->getSrcTy();
             return arm->getType();
         };
+        /*
+         * `long` is its own type at the target's width: int/long (LLP64) or long/i64 (LP64) arms share
+         * an LLVM type yet differ in C++, so a join feeding C++ is converted. Named arms only.
+         */
+        auto armPrimitiveName = [&](const LLVMBackend::TypedValue& shape, llvm::Value* storage) -> std::string {
+            if (storage != nullptr)
+                if (const auto* source = compiler->FindVariableByStorage(storage);
+                    source != nullptr && source->TypeAndValue.PointerDepth == 0 && !source->TypeAndValue.Pointer)
+                    return CanonicalPrimitiveTypeName(compiler->ResolveTypeAlias(source->TypeAndValue.TypeName));
+            if (shape.hasSourceType && shape.sourceType.PointerDepth == 0 && !shape.sourceType.Pointer)
+                return CanonicalPrimitiveTypeName(compiler->ResolveTypeAlias(shape.sourceType.TypeName));
+            return {};
+        };
+        // The joined C++ type of same-width arms whose names differ through `long`, else "".
+        auto longArmJoinName = [&]() -> std::string {
+            if (trueValue == nullptr || falseValue == nullptr || !trueValue->getType()->isIntegerTy()
+                || armSourceType(trueValue) != armSourceType(falseValue))
+                return {};
+            const std::string trueName = armPrimitiveName(trueShape, trueStorage);
+            const std::string falseName = armPrimitiveName(falseShape, falseStorage);
+            auto rank = [](const std::string& n) {
+                return (n == "i64" || n == "u64") ? 2 : (n == "long" || n == "ulong") ? 1 : 0;
+            };
+            if (trueName.empty() || falseName.empty() || trueName == falseName
+                || (rank(trueName) != 1 && rank(falseName) != 1)
+                || !compiler->IsPrimitiveTypeName(trueName) || !compiler->IsPrimitiveTypeName(falseName))
+                return {};
+            if (rank(trueName) != rank(falseName))
+                return rank(trueName) > rank(falseName) ? trueName : falseName;
+            return "ulong";
+        };
+        // The C++ identity of the join; only a C++ binding sees it as mixed types - a native '?:'
+        // lvalue join (and '&') stays width-based. A `+=` operand parses before its C++ operator is known,
+        // so the identity itself is kept for overload selection either way.
+        const std::string longJoinName = longArmJoinName();
         // Scalar arms of different types (width or signedness) join through a conversion: a prvalue (clang).
         const bool scalarArmTypesDiffer = trueValue != nullptr && falseValue != nullptr
-            && (armSourceType(trueValue) != armSourceType(falseValue) || trueUnsigned != falseUnsigned);
+            && (armSourceType(trueValue) != armSourceType(falseValue) || trueUnsigned != falseUnsigned
+                || (inCxxCallArgument_ && !longJoinName.empty()));
         if (addressOperand && trueValue != nullptr && falseValue != nullptr
             && !trueValue->getType()->isPointerTy() && !falseValue->getType()->isPointerTy())
         {
@@ -9491,6 +9532,12 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             && (trueArmIsRvalue || falseArmIsRvalue || scalarArmTypesDiffer
                 || isExplicitValueCastArm(expressionTrueCtx) || isExplicitValueCastArm(expressionFalseCtx)))
             result.isRvalue = true;
+        // An int/long (LLP64) or long/i64 (LP64) join feeding C++ is named by its C type, not its width.
+        if (!longJoinName.empty() && result.cxxArithIdentity.empty())
+        {
+            result.cxxArithIdentity = longJoinName;
+            result.cxxLongJoin = true;
+        }
         // r3: a `?:` of narrow int arms keeps the wider arm mark (both arms narrow, one runtime).
         result.arithNarrowWidth = LLVMBackend::ArithResultNarrowWidth(trueShape, falseShape);
         JoinTernaryPointerShape(result, trueShape, falseShape,

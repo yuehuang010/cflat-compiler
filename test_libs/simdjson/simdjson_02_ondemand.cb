@@ -2,13 +2,14 @@
 // FROM: scratch/simdjson_spike/o1.cb scratch/simdjson_spike/o2.cb scratch/simdjson_spike/o3.cb scratch/simdjson_spike/o4.cb scratch/simdjson_spike/o5.cb scratch/simdjson_spike/o6.cb scratch/simdjson_spike/o7.cb scratch/simdjson_spike/o8.cb
 import cpp "simdjson.h";
 // simdjson::ondemand aliases simdjson::<builtin implementation>::ondemand; the concrete
-// namespace is arm64 on Apple Silicon and fallback on x64 with cflat's baseline clang flags.
+// namespace is arm64 on Apple Silicon. On x64 it follows the host CPU cflat targets natively
+// (fallback, westmere, haswell or icelake), so the leg names it through simdjson::builtin.
 if const (__ARM64__) {
     using SjImplParser = simdjson.arm64.ondemand.parser;
     using SjImplDocument = simdjson.arm64.ondemand.document;
 } else {
-    using SjImplParser = simdjson.fallback.ondemand.parser;
-    using SjImplDocument = simdjson.fallback.ondemand.document;
+    using SjImplParser = simdjson.builtin.ondemand.parser;
+    using SjImplDocument = simdjson.builtin.ondemand.document;
 }
 extern int main()
 {

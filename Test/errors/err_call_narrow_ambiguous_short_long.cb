@@ -37,7 +37,15 @@ extern int main()
     expect_error("no overload of 'litargErr32' matches") {
         litargErr32(4294967296);
     }
-    expect_error("ambiguous call to 'litargRank32'") {
+    // On LP64 the literal is long and ties both conversions; on LLP64 it is i64 and binds exactly.
+    if const (!__WINDOWS__)
+    {
+        expect_error("ambiguous call to 'litargRank32'") {
+            int selected = litargRank32(3000000000);
+        }
+    }
+    else
+    {
         int selected = litargRank32(3000000000);
     }
     return 0;

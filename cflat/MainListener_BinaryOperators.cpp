@@ -6126,8 +6126,12 @@ std::optional<LLVMBackend::TypeAndValue> MainListener::SelectCxxPtrdiffIndex(
     const std::string selected = compiler->CxxConversionOperatorTo(className, ptrdiffTarget, false, nullptr,
         &ambiguous, nullptr, source, nullptr, false);
     if (ambiguous || selected.empty()) return std::nullopt;
+    // The pick is published under the CFlat spelling ("operator i64" for a C++ `operator long long`).
+    const std::string cflatName = "operator " + ptrdiffTarget.TypeName;
     for (size_t n = 0; n < integerTargetNames.size(); ++n)
-        if (selected == integerTargetNames[n] || selected == className + "." + integerTargetNames[n])
+        if (selected == integerTargetNames[n] || selected == className + "." + integerTargetNames[n]
+            || ((selected == cflatName || selected == className + "." + cflatName)
+                && integerTargets[n].TypeName == ptrdiffTarget.TypeName))
             return ptrdiffTarget;
     return std::nullopt;
 }
@@ -7242,7 +7246,10 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                 {
                     LLVMBackend::TypeAndValue rung;
                     rung.TypeName = arg.LiteralIdentity;
-                    if (rung.IsInteger() != -1 && arg.TypeAndValue.TypeName == "long long"
+                    // LLP64: a `2L`/`2UL` rung lowers at i32, whose machine name is "int".
+                    const bool llp64LongRung = arg.TypeAndValue.TypeName == "int" && arg.BaseType->isIntegerTy(32)
+                        && (arg.LiteralIdentity == "long" || arg.LiteralIdentity == "ulong");
+                    if (rung.IsInteger() != -1 && (arg.TypeAndValue.TypeName == "long long" || llp64LongRung)
                         && arg.TypeAndValue.TypeName != arg.LiteralIdentity)
                         arg.TypeAndValue.TypeName = arg.LiteralIdentity;
                 }

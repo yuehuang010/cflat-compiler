@@ -217,13 +217,28 @@ bool LLVMBackend::ArrayViewElementMismatch(const LLVMBackend::TypeAndValue& dest
             // it reports "unknown type" and hands back void - so gate on the silent lookup first.
             if (IsKnownTypeName(dest.TypeName) && IsKnownTypeName(src.TypeName))
             {
+                const std::string destCanonical = ResolveTypeAlias(dest.TypeName);
+                const std::string srcCanonical = ResolveTypeAlias(src.TypeName);
+                const std::string destIntegerIdentity = CanonicalCIntegerIdentity(destCanonical);
+                const std::string srcIntegerIdentity = CanonicalCIntegerIdentity(srcCanonical);
+                LLVMBackend::TypeAndValue destInteger;
+                destInteger.TypeName = destCanonical;
+                LLVMBackend::TypeAndValue srcInteger;
+                srcInteger.TypeName = srcCanonical;
+                const bool sameIntegerSignedness = (destInteger.IsUnsignedInteger() != -1)
+                    == (srcInteger.IsUnsignedInteger() != -1);
+                // Keep representation-compatible signed/unsigned views as the existing accept-set requires.
+                const bool cIntegerIdentityDiffers = !destIntegerIdentity.empty()
+                    && !srcIntegerIdentity.empty() && destIntegerIdentity != srcIntegerIdentity
+                    && sameIntegerSignedness;
                 LLVMBackend::TypeAndValue destBase;
                 destBase.TypeName = dest.TypeName;
                 LLVMBackend::TypeAndValue srcBase;
                 srcBase.TypeName = src.TypeName;
                 llvm::Type* destType = GetType(destBase, nullptr, false);
                 llvm::Type* srcType = GetType(srcBase, nullptr, false);
-                nameDiffers = destType != nullptr && srcType != nullptr && destType != srcType;
+                nameDiffers = cIntegerIdentityDiffers
+                    || (destType != nullptr && srcType != nullptr && destType != srcType);
             }
         }
         if (!depthDiffers && !nameDiffers) return false;

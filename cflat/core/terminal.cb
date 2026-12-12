@@ -807,7 +807,8 @@ struct TerminalDriver {
             region.right  = info.winRight;
             region.bottom = info.winBottom;
 
-            return os.windows.ReadConsoleOutputA(_hOut, out->_buf, bufSize, bufCoord, &region) != 0;
+            // _buf holds one packed 4-byte CHAR_INFO per cell (char low, attr high).
+            return os.windows.ReadConsoleOutputA(_hOut, (os.windows._CHAR_INFO*)out->_buf, bufSize, bufCoord, &region) != 0;
         } else {
             // No POSIX equivalent of ReadConsoleOutput (a tty has no readable
             // screen buffer); screen-capture automation is Windows-only.

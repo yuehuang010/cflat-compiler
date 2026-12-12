@@ -69,11 +69,11 @@ extern int main()
     }
     // NEWNARROW: `new T{x}` judges narrowing like the direct form (non-fitting const, non-const long).
     expect_error("brace-list element 1 of 'cpp_krseg.LvrefII' narrows to the C++ parameter's 'int'") {
-        const long nbig = 5000000000;
+        const i64 nbig = 5000000000;
         cpp_krseg.LvrefII* nbp = new cpp_krseg.LvrefII{nbig};
     }
     expect_error("brace-list element 1 of 'cpp_krseg.KrsegBox' narrows to the C++ parameter's 'int'") {
-        long nlg = 5000000000;
+        i64 nlg = 5000000000;
         cpp_krseg.KrsegBox* nlp = new cpp_krseg.KrsegBox{nlg};
     }
     // LVPAR2: a CFlat const global never binds a mutable `int&` on paren / new / temporary forms.
