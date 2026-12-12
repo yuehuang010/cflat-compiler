@@ -886,6 +886,14 @@ bool LLVMBackend::IsProvenCxxScalarLvalue(const NamedVariable& arg, bool thinFnP
         return load != nullptr && load->getPointerOperand() == arg.Storage;
 }
 
+bool LLVMBackend::IsFoldedConstGlobalRead(const NamedVariable& arg) const
+{
+        auto* constGlobal = llvm::dyn_cast_or_null<llvm::GlobalVariable>(arg.Storage);
+        return constGlobal != nullptr && constGlobal->isConstant() && constGlobal->hasInitializer()
+            && arg.Primary == constGlobal->getInitializer() && !arg.IsRvalue && arg.CxxLvalueKind != 0
+            && !arg.IsExplicitMove && !IsCxxEnumeratorPrvalueStorage(constGlobal);
+}
+
 bool LLVMBackend::IsCxxReferenceParameter(const FunctionSymbol& candidate, size_t index) const
 {
         if (!candidate.IsCxx || candidate.UniqueName.starts_with("__cflat_udc_")) return false;

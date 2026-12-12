@@ -2499,7 +2499,7 @@ private:
         // A preceding root declaration is not seeded until after imports. Keep this arm late so the
         // early walk cannot select against a same-named imported constant instead.
         if (ReferencesPriorConst(ifConst->expression(), namespaceName)) return;
-        auto decision = FoldCompileTimeInt(compiler_, ifConst->expression());
+        auto decision = FoldIfConstChecked(compiler_, ifConst->expression());
         if (!decision) return;
 
         const int selected = *decision != 0 ? 1 : 0;
@@ -6149,6 +6149,7 @@ void LLVMBackend::ResetForReanalysis()
     cxxAnonLayoutRefusals_.clear();
     cxxBindingRefusals_.clear();
     cxxByValueRefusedNames_.clear();
+    cxxRefToPointerGlobalSymbols_.clear();
     cxxGroupStatics_.clear();
     cxxImplicitConversionRefusal_.clear();
     cxxUdcByValueClassArgs_.clear();
@@ -8363,6 +8364,7 @@ static llvm::json::Object SerializeTav(const TAV& t)
     if (s.IsCxxConstValueReturn)  o["ccv"] = true;
     if (s.IsCxxPointeeVolatile)   o["cpv"] = true;
     if (s.CxxTopLevelVolatile)    o["ctv"] = true;
+    if (s.CxxTopLevelConst)       o["ctc"] = true;
     if (s.CxxVolatileMask)        o["cvm"] = static_cast<int64_t>(s.CxxVolatileMask);
     if (s.CxxSpelledCvrQualifier) o["cscq"] = true;
     if (s.IsCxxNullptrT)          o["cnt"] = true;
@@ -8483,6 +8485,7 @@ static TAV DeserializeTav(const llvm::json::Object& o)
     if (auto v = o.getBoolean("ccv")) s.IsCxxConstValueReturn = *v;
     if (auto v = o.getBoolean("cpv")) s.IsCxxPointeeVolatile = *v;
     if (auto v = o.getBoolean("ctv")) s.CxxTopLevelVolatile = *v;
+    if (auto v = o.getBoolean("ctc")) s.CxxTopLevelConst = *v;
     if (auto v = o.getInteger("cvm")) s.CxxVolatileMask = static_cast<uint32_t>(*v);
     if (auto v = o.getBoolean("cscq")) s.CxxSpelledCvrQualifier = *v;
     if (auto v = o.getBoolean("cnt")) s.IsCxxNullptrT = *v;

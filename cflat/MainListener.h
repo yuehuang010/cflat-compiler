@@ -462,6 +462,7 @@ struct StaticMemberFoldResult
     bool Found = false;
     bool Accessible = true;
     bool IsIntegerConstant = false;
+    bool IsUnsigned = false;
     int64_t Value = 0;
 };
 StaticMemberFoldResult ResolveCxxStaticMemberPath(
@@ -497,6 +498,9 @@ bool HasTernary(antlr4::tree::ParseTree* node);
 bool IsStructurallyGrouped(antlr4::tree::ParseTree* node);
 bool IsGroupedFoldCandidate(antlr4::tree::ParseTree* node);
 std::optional<int64_t> FoldCompileTimeInt(LLVMBackend* compiler, antlr4::tree::ParseTree* node);
+// FoldCompileTimeInt for an `if const` condition: wide / unsigned operands fold only in sign-agnostic shapes.
+std::optional<int64_t> FoldIfConstChecked(LLVMBackend* compiler, antlr4::tree::ParseTree* node);
+std::optional<int64_t> ParseScannerIntegerLiteralCapped(const std::string& textIn, int64_t cap);
 bool HasUnfoldableCountofCall(LLVMBackend* compiler, antlr4::tree::ParseTree* node);
 void SeedScanTimeLocalVariableTypes(LLVMBackend* compiler,
                                     CFlatParser::DeclarationContext* declaration);
@@ -7259,6 +7263,8 @@ public:
     // > 0 while a C++20 rewrite re-enters TryBinaryOperatorOverload; the ADL infix request is
     // made only for the operator as written, where clang applies the rewrites itself.
     int cxxOperatorRewriteDepth_ = 0;
+    // > 0 while a reversed probe or a pointer-left rewrite runs: its struct-RHS error is left to the forward path.
+    int reversedPointerProbeDepth_ = 0;
     // Set when the last reversed C++20 rewrite (`y <=> x` for `x op y`) produced the result, so
     // rewriteFromSpaceship mirrors its relation: `x > y` reversed is `0 > (y <=> x)`.
     bool lastRewriteWasReversed_ = false;
@@ -7318,6 +7324,16 @@ public:
         OperatorCallReinitScope(const OperatorCallReinitScope&) = delete;
         OperatorCallReinitScope& operator=(const OperatorCallReinitScope&) = delete;
     };
+    // [over.built]: built-in pointer arithmetic and subscript offer only ptrdiff_t. The class conversion
+    // ranked for it (the sole integer target, or clang's pick); nullopt if none, or clang finds it ambiguous.
+    // A non-null tieOp logs the ambiguity for that operator when a floating conversion ties the pick.
+    std::optional<LLVMBackend::TypeAndValue> SelectCxxPtrdiffIndex(
+        antlr4::ParserRuleContext* ctx, const std::string& className, const LLVMBackend::NamedVariable* source,
+        const char* tieOp = nullptr);
+    // The converted index widened to ptrdiff_t: unsigned and bool targets zero-extend, as C++ converts first.
+    llvm::Value* ExtendCxxPtrdiffIndex(antlr4::ParserRuleContext* ctx, llvm::Value* converted,
+        const LLVMBackend::TypeAndValue& target);
+
     llvm::Value* TryBinaryOperatorOverload(
         llvm::Value* lvalue, const std::string& op, llvm::Value* rvalue,
         antlr4::ParserRuleContext* ctx, llvm::Type* lhsElemType = nullptr,
@@ -7361,7 +7377,8 @@ public:
         antlr4::ParserRuleContext* enumCompoundRefusalCtx = nullptr,
         const std::string& enumCompoundOperator = std::string(),
         bool* cxxFreeOperatorSelected = nullptr,
-        const std::string& writtenOperatorForDiagnostic = std::string());
+        const std::string& writtenOperatorForDiagnostic = std::string(),
+        uint32_t lhsCxxVolatileMask = 0, uint32_t rhsCxxVolatileMask = 0);
 
     LLVMBackend::TypedValue ParseMultiplicativeExpression(CFlatParser::MultiplicativeExpressionContext* ctx,
                                                            ResultUse use = ResultUse::Value);

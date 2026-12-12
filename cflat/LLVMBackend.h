@@ -1151,6 +1151,8 @@ public:
         bool IsCxxPointeeVolatile = false;
         // Top-level volatile on the lvalue object itself, such as `int* volatile p`.
         bool CxxTopLevelVolatile = false;
+        // C++ header object whose own pointer level is const (`int* const g`, const field, const ref result); locals never set it.
+        bool CxxTopLevelConst = false;
         // Volatile on outer pointee levels (`int* volatile*`); bit j = level j+1 from outside.
         uint32_t CxxVolatileMask = 0;
         // The imported spelling names volatile or restrict at some declarator level.
@@ -1755,6 +1757,8 @@ public:
          * while an `i32` variable reached the `int` one).
          */
         std::string ToUniqueString(const LLVMBackend& compiler) const;
+        // Refusal text only (never read by analysis): the spelling of a pointer whose TypeName is blank.
+        std::string CxxSpellingHint;
 
     };
 
@@ -1804,6 +1808,7 @@ public:
         bool IsCxxConstValueReturn = false;
         bool IsCxxPointeeVolatile = false;
         bool CxxTopLevelVolatile = false;
+        bool CxxTopLevelConst = false;
         // Volatile on outer pointee levels (`int* volatile*`); bit j = level j+1 from outside.
         uint32_t CxxVolatileMask = 0;
         bool CxxSpelledCvrQualifier = false;
@@ -1900,6 +1905,7 @@ public:
             s.IsCxxConstValueReturn = t.IsCxxConstValueReturn;
             s.IsCxxPointeeVolatile = t.IsCxxPointeeVolatile;
             s.CxxTopLevelVolatile = t.CxxTopLevelVolatile;
+            s.CxxTopLevelConst = t.CxxTopLevelConst;
             s.CxxVolatileMask = t.CxxVolatileMask;
             s.CxxSpelledCvrQualifier = t.CxxSpelledCvrQualifier;
             s.IsCxxNullptrT = t.IsCxxNullptrT;
@@ -1998,6 +2004,7 @@ public:
             t.IsCxxConstValueReturn = IsCxxConstValueReturn;
             t.IsCxxPointeeVolatile = IsCxxPointeeVolatile;
             t.CxxTopLevelVolatile = CxxTopLevelVolatile;
+            t.CxxTopLevelConst = CxxTopLevelConst;
             t.CxxVolatileMask = CxxVolatileMask;
             t.CxxSpelledCvrQualifier = CxxSpelledCvrQualifier;
             t.IsCxxNullptrT = IsCxxNullptrT;
@@ -5503,6 +5510,7 @@ private:
     bool IsCxxScalarTypeUnnamedOk(const NamedVariable& arg) const;
     bool IsCxxMovedConstScalarObject(const NamedVariable& arg) const;
     bool IsCxxMovedScalarBraceObject(const NamedVariable& arg) const;
+    bool IsCxxMovedBorrowedPointerObject(const NamedVariable& arg) const;
     bool IsCxxFoldedConstObject(const NamedVariable& arg) const;
     std::string CxxFoldedConstLvalueText(const NamedVariable& arg, const std::string& spelling,
                                          std::string constant) const;
@@ -8837,6 +8845,11 @@ private:
                                              const std::string& sourceName,
                                              std::string& registeredName, std::string& error);
     bool IsCxxFunctionDesignatorArgument(const NamedVariable& arg) const;
+    // FNREFARG whitelist for a C++ `R (&)(A)` / `(&&)` parameter: a name, a stored C++ reference,
+    // or a C++ call returning a function reference. Everything else is refused.
+    bool IsCxxFunctionCallResultArgument(const NamedVariable& arg) const;
+    bool IsCxxFunctionReferenceArgument(const NamedVariable& arg) const;
+    bool IsCxxFunctionReferenceGlobalLoad(const NamedVariable& arg, bool wholeGlobal) const;
     bool CxxStringLiteralSpelling(const NamedVariable& arg, std::string& spelling) const;
     std::string CxxStringLiteralArrayLvalue(const NamedVariable& arg, size_t parameterIndex) const;
     bool CxxNonTemplateOverloadsTakePointerConstRef(const std::string& name,
@@ -9005,6 +9018,9 @@ private:
     // The C++ type a braced scalar element is ranked as (literal/declared type, enum promotion).
     std::string CxxBraceElementIdentity(const NamedVariable& element) const;
     bool CxxRecordHasForwardingCtorTemplate(const std::string& typeName) const;
+    // FWDTPL: no non-template constructor fits this paren brace call; a constructor template is the shape.
+    bool CxxBraceCtorUsesTemplateShape(const std::string& typeName, size_t argumentCount,
+                                       const std::vector<CxxBraceArgument>& braceArguments) const;
     std::string CxxBraceSelectorElement(const NamedVariable& element,
                                         const std::vector<std::string>& candidateElements);
     bool RequestCxxBraceConstructor(const std::string& typeName,
@@ -9038,6 +9054,7 @@ private:
                                           size_t sourceArgumentCount = 0);
     bool CxxBraceDeferredParameterSpelling(const TypeAndValue& type,
                                            std::string& spelling) const;
+    bool CxxPointerTypeSpelling(const TypeAndValue& type, std::string& spelling) const;
     bool SpellCxxBraceDeferredConstruction(const NamedVariable& construction, size_t& nextParameter,
                                            std::vector<std::string>& parameterTypes,
                                            std::vector<NamedVariable>* forwarded,
@@ -9332,6 +9349,7 @@ public:
     bool FoldableStaticValue(const cflat_cinterop::RawCxxStaticVar& variable, int64_t value);
     CxxStaticDataValueStatus LookupCxxStaticDataValue(
         const std::string& owner, const std::string& member, int64_t& value);
+    bool CxxStaticDataIsUnsigned(const std::string& owner, const std::string& member);
     bool IsCxxAnonymousNamespaceClassName(const std::string& name) const;
 private:
     // Binds a constant C++ namespace-scope variable (or variable-template specialization)
@@ -12313,6 +12331,8 @@ public:
     // the enclosing C++ record refuses with the detail.
     std::map<std::string, std::string> cxxAnonLayoutRefusals_;
     std::map<std::string, std::string> cxxBindingRefusals_;
+    // Mangled C++ globals declared as a reference to a function pointer (`R (*&)(A)`): never a function reference.
+    std::unordered_set<std::string> cxxRefToPointerGlobalSymbols_;
     std::set<std::string> cxxByValueRefusedNames_;
     // Per-import-group C++ statics (folded or __cflat_sv_) bound by name: where the bound one is
     // declared and which import brought it. A second, different one makes the name ambiguous.
@@ -14014,6 +14034,8 @@ public:
     bool IsRvalueReferenceArgument(const NamedVariable& arg) const;
     // thinFnPtrSlot: a thin function pointer argument whose slot a C++ reference may bind.
     bool IsProvenCxxScalarLvalue(const NamedVariable& arg, bool thinFnPtrSlot = false) const;
+    // LVPAR2: a read of a CFlat const global folded to its initializer (no load), still naming the object.
+    bool IsFoldedConstGlobalRead(const NamedVariable& arg) const;
     // The declaration a generated `__cflat_dflt_*` wrapper forwards to; other names unchanged.
     static std::string CxxDeclarationLinkageName(std::string name);
     std::string CxxReferenceParameterSpelling(const FunctionSymbol& candidate, size_t index) const;
@@ -14591,11 +14613,13 @@ public:
         // [over.ics.rank] 4.2: an unscoped enum with a fixed underlying type promoted to that type
         // beats its promotion to the promoted underlying type (both rank 1).
         bool enumUnderlyingPromotion = false;
-        // Same-rank tie-breakers ([over.ics.rank] 3.2.5 / 3.2.6 / 4.4): a reference or pointer
-        // binding to `cvBase` itself, `cv` bit 1 const and bit 2 volatile; a derived-to-base (or
-        // to `void*`) conversion from `from` to `toClass`; an implicit object's ref-qualifier.
+        // Same-rank tie-breakers ([over.ics.rank] 3.2.5 / 3.2.6 / 4.4): cv of `cvBase`,
+        // pointer volatile qualifications by level, pointer-reference binding, and class distance.
         std::string cvBase;
         int cv = 0;
+        uint32_t pointerVolatileCv = 0;
+        bool pointerReference = false;
+        bool pointerReferentConst = false;
         // Element cv for a direct array-reference binding; kept separate from `cv` so it ranks
         // against another array reference without changing its existing comparison to decay paths.
         int arrayReferenceCv = -1;
@@ -14755,7 +14779,8 @@ public:
                                               bool reportNullPointerTemplateAmbiguity = false,
                                               const std::vector<antlr4::ParserRuleContext*>* argumentContexts = nullptr,
                                               const std::string& writtenOperatorForDiagnostic = {},
-                                              const std::string& rewrittenCandidateOperatorForDiagnostic = {});
+                                              const std::string& rewrittenCandidateOperatorForDiagnostic = {},
+                                              const FunctionSymbol* requiredCandidate = nullptr);
 
     llvm::Function* GetFunction(const std::string& functionName);
 
@@ -16053,6 +16078,8 @@ public:
     }
     bool ConversionDiscardsVolatile(const TypeAndValue& source, const TypeAndValue& target,
         std::string& sourceSpelled, std::string& targetSpelled) const;
+    bool CxxCtorParamDropsVolatile(const TypeAndValue& source, const TypeAndValue& param,
+        const std::string& spelling) const;
     bool ConversionDiscardsConst(const llvm::Value* value, const TypeAndValue& source,
                                  const TypeAndValue& target, std::string& sourceSpelled,
                                  std::string& targetSpelled, bool exactTargetLevels = false,
@@ -16993,7 +17020,21 @@ public:
     // 386: preserve top-level volatile on imported C++ pointer objects.
     // 387: C++ type-alias const masks retain multi-level pointee qualifiers (LIVECAST r2).
     // 388: CxxMember "fpc" (ctor whose first required argument is a class) is cached.
-    static constexpr int kCHeaderCacheVersion = 388;
+    // 389: direct-brace pointer wrappers retain nested pointer cv spellings (VOLAMB2).
+    // 390: selectedCalleeWrittenLevels bit 31 = volatile reference-bound pointer object (VOLOBJ).
+    // 391: ctor templates rank beside fitting non-templates (TPLPICK); bits 30 / 29 = const reference-bound pointer object /
+    //      by-value pointer pattern; CxxTopLevelConst ("ctc") on header globals, const fields, const ref results (VOLXV).
+    // 392: paren/new/temp ctor wrappers share the brace path's multi-level pointer cv spelling (VOLPAR).
+    // 393: a multi-level pointer argument keeps its inner const/volatile levels in the template probe (TPLCV).
+    // 394: a brace element that is a volatile pointer object binds `T* volatile &`, not a copy (VOLREF).
+    // 396: top-level volatile pointer-object cv survives ctor and brace-call wrappers (VOLCV).
+    // 400: a const volatile pointer object keeps its const on the paren/temp/new ctor wrapper (VOLCV2).
+    // 401: a const-only pointer object keeps its const on ctor and brace-call wrappers (VOLCV3).
+    // 403: function-template wrappers preserve top-level pointer cv (TDCONST).
+    // 404: a const pointer object keeps its const on the direct-brace ctor wrapper (VOLCV4).
+    // 405: VOLCV4 (404) and TDCONST (403) wrapper spellings combined.
+    // 410: C++ `R (&)(A)` constructor parameters take the FNREFARG whitelist on brace, paren and temp wrappers (FNREFCTOR).
+    static constexpr int kCHeaderCacheVersion = 410;
     static std::string CompilerBuildStamp();
     static std::string EffectiveBuildStamp();
     // THE switch for "the compiler build is part of cache entry validity": header/request

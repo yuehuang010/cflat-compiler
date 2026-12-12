@@ -1497,6 +1497,7 @@ bool LLVMBackend::ParseCFunctionPointerSpelling(const std::string& s, TypeAndVal
         bool functionPointerLvalueRef = false;
         bool functionPointerRvalueRef = false;
         bool functionPointerConst = false;
+        bool functionReferenceMarker = false;   // `R (&)(A)`: the referent is the function itself
         int angleDepth = 0;   // a `(*)` inside template arguments is not this type's declarator
         for (size_t i = 0; i + 2 < s.size(); ++i)
         {
@@ -1508,6 +1509,21 @@ bool LLVMBackend::ParseCFunctionPointerSpelling(const std::string& s, TypeAndVal
             bool candidateConst = false;
             size_t j = i + 1;
             while (j < s.size() && std::isspace((unsigned char)s[j])) ++j;
+            // A C++ function reference `R (&)(A)` (FNREFARG): the same pointer-shaped slot as `R (*&)(A)`.
+            if (cxxBoundary && j < s.size() && s[j] == '&')
+            {
+                const bool rvalue = s.compare(j, 2, "&&") == 0;
+                size_t k = j + (rvalue ? 2 : 1);
+                while (k < s.size() && std::isspace((unsigned char)s[k])) ++k;
+                if (k < s.size() && s[k] == ')')
+                {
+                    markerPos = i;
+                    functionPointerLvalueRef = !rvalue;
+                    functionPointerRvalueRef = rvalue;
+                    functionReferenceMarker = true;
+                    break;
+                }
+            }
             if (j >= s.size() || s[j] != '*') continue;
             ++j;
             while (j < s.size() && std::isspace((unsigned char)s[j])) ++j;
@@ -1620,7 +1636,7 @@ bool LLVMBackend::ParseCFunctionPointerSpelling(const std::string& s, TypeAndVal
             out.Pointer = true;
             out.IsAlias = functionPointerLvalueRef;
             out.IsRvalueRef = functionPointerRvalueRef;
-            out.IsCxxRefToPointer = functionPointerLvalueRef;
+            out.IsCxxRefToPointer = functionPointerLvalueRef && !functionReferenceMarker;
             out.MarkCxxRef();
             out.SetCxxConstRef(functionPointerConst);
         }

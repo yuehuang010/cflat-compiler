@@ -8026,17 +8026,44 @@ std::string MainListener::CxxSoleCallResultClass(antlr4::tree::ParseTree* node,
             || postfix->Dot().size() != postfix->memberNameToken().size())
             return {};
         auto* generic = postfix->primaryExpression()->genericIdentifier();
-        if (generic->Identifier() == nullptr || generic->genericTypeParameters() != nullptr
-            || compiler->IsCFlatVariableBinding(generic->Identifier()->getText()))
+        if (generic->Identifier() == nullptr || generic->genericTypeParameters() != nullptr)
             return {};
         std::string calleeName = generic->Identifier()->getText();
-        for (auto* member : postfix->memberNameToken())
-            calleeName += "." + member->getText();
+        std::string receiverClass;
+        if (compiler->IsCFlatVariableBinding(calleeName))
+        {
+            // ELIDE2: `h.mk(args)` on a local of a foreign C++ class: the method's overloads.
+            const auto receiver = compiler->GetScopedLocalOrArgument(calleeName);
+            const auto& type = receiver.TypeAndValue;
+            if (postfix->memberNameToken().size() != 1 || receiver.Storage == nullptr || type.Pointer
+                || type.PointerDepth != 0 || type.IsAlias || type.IsRvalueRef || type.ElemPointer
+                || !(compiler->IsForeignCxxAggregateClass(type.TypeName)
+                     || compiler->IsForeignCxxClassWithConstructors(type.TypeName)))
+                return {};
+            receiverClass = compiler->ResolveTypeAlias(type.TypeName);
+            calleeName = postfix->memberNameToken().front()->getText();
+        }
+        else
+            for (auto* member : postfix->memberNameToken())
+                calleeName += "." + member->getText();
+        // Instance methods are projected per class on first use.
+        if (!receiverClass.empty()) compiler->EnsureCxxMemberProjected(receiverClass, calleeName);
         auto* overloads = compiler->FindCFlatCallCandidates(calleeName);
         if (overloads == nullptr || overloads->empty())
         {
             compiler->TryBindCxxFunction(calleeName);
             overloads = compiler->FindCFlatCallCandidates(calleeName);
+        }
+        std::vector<LLVMBackend::FunctionSymbol> receiverMethods;
+        if (!receiverClass.empty())
+        {
+            // Instance methods live under their bare name: keep the overloads whose self is the receiver's class.
+            if (overloads != nullptr)
+                for (const auto& symbol : *overloads)
+                    if (symbol.IsMethod && !symbol.Parameters.empty()
+                        && compiler->ResolveTypeAlias(symbol.Parameters.front().TypeName) == receiverClass)
+                        receiverMethods.push_back(symbol);
+            overloads = &receiverMethods;
         }
         if (overloads == nullptr || overloads->empty()) return {};
         std::string result;
@@ -8216,7 +8243,7 @@ int MainListener::TryEmitCxxCtorConvertedSoleCall(const std::string& typeName,
         if (result.empty()) return 0;
         // Only a converted argument: a constructor taking R itself is called directly in place.
         const auto* info = compiler->GetCxxClassInfoWithConstructors(typeName);
-        if (info == nullptr || info->hasCtorTemplate || compiler->IsForeignCxxAggregateClass(typeName))
+        if (info == nullptr || compiler->IsForeignCxxAggregateClass(typeName))
             return 0;
         for (const auto& ctor : info->constructors)
             for (size_t parameter = 1; parameter < ctor.params.size(); ++parameter)
@@ -8649,6 +8676,12 @@ void MainListener::PrepareCxxBraceElement(LLVMBackend::NamedVariable& element,
                                            std::vector<std::string>& targetTypes)
 {
     auto* compiler = compilerLLVM;
+    // FNREFCTOR: a C++ function reference global's Storage is already the function address; the load of it is
+    // one too far. An alias or a reference to a function pointer keeps its slot and its loaded value.
+    if (auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(value);
+        load != nullptr && element.Storage != nullptr && load->getPointerOperand() == element.Storage
+        && element.TypeAndValue.IsFunctionPointer && compiler->IsCxxFunctionReferenceGlobalLoad(element, true))
+        value = element.Storage;
     element.Primary = value;
     element.TypeAndValue.VariableName.clear();
     element.BaseType = value != nullptr ? value->getType() : nullptr;
@@ -8668,12 +8701,23 @@ void MainListener::PrepareCxxBraceElement(LLVMBackend::NamedVariable& element,
         && !compiler->IsCxxMovedScalarBraceObject(element))
     {
         element.CxxImportedLiteral = compiler->CxxImportedConstantLiteral(element);
-        // BRACEGL: a mutable scalar lvalue (name, field, `*p`) stays an lvalue, as on the paren path.
-        const bool mutableLvalue = element.CxxLvalueKind == 1 && element.Storage != nullptr
-            && !element.TypeAndValue.Pointer && !element.TypeAndValue.IsConstObject()
-            && element.CxxImportedLiteral.empty() && value != nullptr
-            && !llvm::isa<llvm::Constant>(value);
-        if (!mutableLvalue)
+        // BRACEGL/CLREF: a named scalar lvalue (name, field, `*p`), const or not, stays an lvalue as on the paren path.
+        const bool namedLvalue = element.CxxLvalueKind == 1 && element.Storage != nullptr
+            && !element.TypeAndValue.Pointer && element.CxxImportedLiteral.empty() && value != nullptr
+            && (!llvm::isa<llvm::Constant>(value) || llvm::isa<llvm::GlobalVariable>(element.Storage));
+        // A folded const global keeps its constant for narrowing and value; the load keeps its object for binding.
+        if (namedLvalue && llvm::isa<llvm::Constant>(value))
+        {
+            auto* global = llvm::cast<llvm::GlobalVariable>(element.Storage);
+            auto* init = global->hasInitializer() ? llvm::dyn_cast<llvm::ConstantInt>(global->getInitializer()) : nullptr;
+            if (init != nullptr && element.TypeAndValue.IsConstObject() && element.TypeAndValue.IsInteger() != -1
+                && compiler->ResolveEnumTypeName(element.TypeAndValue.TypeName).empty())
+                element.ConstFoldInt = element.TypeAndValue.IsUnsignedInteger() != -1
+                    ? static_cast<int64_t>(init->getZExtValue()) : init->getSExtValue();
+            element.Primary = compiler->builder->CreateLoad(compiler->GetType(element.TypeAndValue),
+                element.Storage, "cref.global.load");
+        }
+        if (!namedLvalue)
         {
             compiler->RecordCxxConstantBraceElement(element, value);
             element.Storage = nullptr;
@@ -10932,6 +10976,18 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                     elementNV.CxxLvalueKind = CxxArgumentLvalueKind(expression);
                     PrepareCxxBraceElement(elementNV, elementValue, deferredDefault,
                         targetIsReference, targetSpelling, braceElementTargetTypes);
+                    // A literal keeps its null-pointer-constant identity; only named constants fold here.
+                    auto* literalShape = SolePostfixExpressionShape(expression);
+                    const bool literalElement = literalShape != nullptr
+                        && literalShape->primaryExpression() != nullptr
+                        && literalShape->primaryExpression()->Constant() != nullptr;
+                    // A const local with a fitting constant value stays a constant for clang's narrowing check.
+                    if (!elementNV.ConstFoldInt.has_value() && !elementNV.IsExplicitMove
+                        && elementNV.TypeAndValue.IsInteger() != -1 && !literalElement
+                        && !llvm::isa<llvm::ConstantInt>(elementNV.Primary)
+                        && !llvm::isa_and_nonnull<llvm::GlobalVariable>(elementNV.Storage)
+                        && compiler->ResolveEnumTypeName(elementNV.TypeAndValue.TypeName).empty())
+                        elementNV.ConstFoldInt = FoldCompileTimeInt(compiler, expression);
                     braceElements.push_back(std::move(elementNV));
                     braceElementParameterIndices.push_back(elementParameterIndex);
                     ProcessPlusPlus();
@@ -12222,8 +12278,11 @@ bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
                 addressVar.IsExplicitMove = true;
             }
             // RVMOVE r3: a moved scalar object is bound by address and retires no name (as the brace path).
-            if (compiler->IsCxxMovedScalarBraceObject(addressVar) || compiler->IsCxxMovedConstScalarObject(addressVar))
-                addressVar.CallerName.clear();
+            // FWDTPL: so does a moved non-owning pointer.
+            const bool movedKeepsName = compiler->IsCxxMovedScalarBraceObject(addressVar)
+                || compiler->IsCxxMovedConstScalarObject(addressVar)
+                || compiler->IsCxxMovedBorrowedPointerObject(addressVar);
+            if (movedKeepsName) addressVar.CallerName.clear();
             ctorArgumentAddresses.push_back(std::move(addressVar));
             LLVMBackend::NamedVariable argVar = nv;
             argVar.Primary = argValue;
@@ -12234,9 +12293,7 @@ bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
             // A positional argument keeps its source variable's name here; the wrapper call
             // would read it as a named argument (`T(l1, l2)` -> "named argument 'l1'").
             argVar.TypeAndValue.VariableName.clear();
-            if (compiler->IsCxxMovedScalarBraceObject(ctorArgumentAddresses.back())
-                || compiler->IsCxxMovedConstScalarObject(ctorArgumentAddresses.back()))
-                argVar.CallerName.clear();
+            if (movedKeepsName) argVar.CallerName.clear();
             ctorArguments.push_back(std::move(argVar));
         }
         if (!braceArguments.empty())
@@ -12255,8 +12312,11 @@ bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
                     && (compiler->IsProvenCxxScalarLvalue(ctorArgumentAddresses[ai])
                         || compiler->IsCxxMovedScalarBraceObject(ctorArgumentAddresses[ai])))
                     ctorArguments[ai].Storage = ctorArgumentAddresses[ai].Storage;
+            // FWDTPL: a by-value / `const T&` constructor template shapes the wrapper as a forwarding one does.
+            const bool forwardingShape = compiler->CxxRecordHasForwardingCtorTemplate(typeName)
+                || compiler->CxxBraceCtorUsesTemplateShape(typeName, ctorArguments.size(), braceArguments);
             // FWDBR r7: a pointer lvalue at a forwarding template binds the caller's object (`T* &`).
-            if (compiler->CxxRecordHasForwardingCtorTemplate(typeName))
+            if (forwardingShape)
                 for (size_t ai = 0; ai < ctorArguments.size() && ai < ctorArgumentAddresses.size(); ++ai)
                     if (ctorArguments[ai].TypeAndValue.Pointer && !ctorArguments[ai].IsRvalue
                         && !ctorArguments[ai].IsExplicitMove && ctorArguments[ai].CxxLvalueKind == 1
@@ -12319,7 +12379,7 @@ bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
                     auto& arg = wrapperArguments[i + 1];
                     // FWDBR r4: a class object binds by address to a reference parameter of a
                     // forwarding-template class (the class-argument wrapper spells its own type).
-                    if (compiler->CxxRecordHasForwardingCtorTemplate(typeName)
+                    if (forwardingShape
                         && (param.IsAlias || param.IsRvalueRef) && param.Pointer && !param.ElemPointer
                         && compiler->IsCxxRecord(address.TypeAndValue.TypeName)
                         && !address.TypeAndValue.Pointer && address.Storage != nullptr)
@@ -12358,7 +12418,7 @@ bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
                     // wrapper reports by the enum's backing integer.
                     const std::string enumKey = compiler->ResolveEnumTypeName(address.TypeAndValue.TypeName);
                     const bool sameEnum = !enumKey.empty()
-                        && compiler->CxxRecordHasForwardingCtorTemplate(typeName)
+                        && forwardingShape
                         && compiler->enumBackingTypes.count(enumKey) != 0
                         && compiler->enumBackingTypes.at(enumKey) == referentType;
                     if (CanonicalPrimitiveTypeName(sourceType) != CanonicalPrimitiveTypeName(referentType)

@@ -1369,6 +1369,10 @@ extern int main()
     if (natVoidCompoundLegs() != 10) return 103;
     if (natTernaryLhsCompoundLegs() != 7) return 104;
     if (ternAsgLegs() != 9) return 105;
+    if (slScalarLhsNativeLegs() != 0) return 106;
+    if (slScalarLhsR2Legs() != 0) return 107;
+    int slR3Code = slScalarLhsR3Legs();
+    if (slR3Code != 0) return slR3Code;
     return (callPassed == 12 && terPassed == 23 && ptrOpPassed == 8 && uPassed == 3
         && unsignedLiteralPassed == 8 && unsignedAcceptPassed == 7
         && chainPassed == 11 && softPassed == 1 && promoPassed == 11
@@ -3680,4 +3684,86 @@ int ternAsgLegs()
     { TernAsgDtor x; TernAsgDtor y; TernAsgDtor z; z.v = 5; c = one; (c ? x : y) = z; }
     if (ternAsgDtors - before == plainDtors && plainDtors > 0) passed++;
     return passed;
+}
+// SLNAT: CFlat free operators with a scalar lhs and a native struct rhs (clang: 50 51 50).
+struct SlNativeNs { int v = 7; };
+int operator-(int l, SlNativeNs r) { return 50; }
+int operator-(long l, SlNativeNs r) { return 51; }
+int slScalarLhsNativeLegs()
+{
+    SlNativeNs c = default;
+    if (5 - c != 50) return 1;
+    if (5L - c != 51) return 2;
+    if ('a' - c != 50) return 3;
+    return 0;
+}
+// SLNAT r2: literal, float, u8 and i64 spellings (clang twins: 10 20 200 100 20 1).
+struct SlR2 { int v = 7; };
+int operator-(float l, SlR2 r) { return 10; }
+int operator-(double l, SlR2 r) { return 20; }
+int operator-(char l, SlR2 r) { return 60; }
+int operator-(int l, SlR2 r) { return 200; }
+int operator-(long l, SlR2 r) { return 1; }
+struct SlR3 { int v = 7; };
+int operator-(int l, SlR3 r) { return 100; }
+int operator-(long l, SlR3 r) { return 1; }
+struct SlR4 { int v = 7; };
+int operator-(double l, SlR4 r) { return 20; }
+int operator-(long l, SlR4 r) { return 1; }
+struct SlR5 { int v = 7; };
+int operator-(long l, SlR5 r) { return 1; }
+int slScalarLhsR2Legs()
+{
+    SlR2 c = default;
+    if (2.5f - c != 10) return 1;
+    if (2.5 - c != 20) return 2;
+    if (5 - c != 200) return 3;
+    SlR3 d = default;
+    u8 u = 200;
+    if (u - d != 100) return 4;
+    SlR4 e = default;
+    float f = 2.5f;
+    if (f - e != 20) return 5;
+    SlR5 h = default;
+    if (5000000001 - h != 1) return 6;
+    return 0;
+}
+// SLNAT r3: 2.5f at * < == and small fixed-underlying enums (clang twins: all 8 checks true).
+struct SlR6 { int v = 7; };
+int operator*(float l, SlR6 r) { return 10; }
+int operator*(double l, SlR6 r) { return 20; }
+bool operator<(float l, SlR6 r) { return false; }
+bool operator<(double l, SlR6 r) { return true; }
+bool operator==(float l, SlR6 r) { return true; }
+bool operator==(double l, SlR6 r) { return false; }
+struct SlR7 { int v = 7; };
+int operator-(u8 l, SlR7 r) { return 1; }
+int operator-(int l, SlR7 r) { return 2; }
+enum E8 : u8 { EA = 9 };
+struct SlR8 { int v = 7; };
+int operator-(char l, SlR8 r) { return 1; }
+int operator-(int l, SlR8 r) { return 2; }
+enum EC : char { CA = 9 };
+struct SlR9 { int v = 7; };
+int operator-(short l, SlR9 r) { return 1; }
+int operator-(int l, SlR9 r) { return 2; }
+enum ES : short { SA = 9 };
+int slScalarLhsR3Legs()
+{
+    SlR6 c = default;
+    if (2.5f * c != 10) return 301104;
+    if (2.5f < c) return 301105;
+    if (!(2.5f == c)) return 301106;
+    if (2.5 * c != 20) return 301107;
+    if (!(2.5 < c)) return 301108;
+    SlR7 d = default;
+    E8 ea = E8.EA;
+    if (ea - d != 1) return 301109;
+    SlR8 e = default;
+    EC ca = EC.CA;
+    if (ca - e != 1) return 301110;
+    SlR9 f = default;
+    ES sa = ES.SA;
+    if (sa - f != 1) return 301111;
+    return 0;
 }

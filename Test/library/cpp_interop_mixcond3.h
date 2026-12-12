@@ -72,4 +72,7 @@ struct C10 { int v; C10(A a) noexcept : v(a.v + 10000) {} C10(BV b) noexcept : v
 struct W10 { int v; W10(C10 c) noexcept : v(c.v) {} };
 inline int takeW10(W10 w) noexcept { return w.v; }
 
+// ELIDE2: a member-call sole argument and a constructor template taking the converted call by value.
+struct Elide2H { int z; BV mk(int n) noexcept { return BV(n); } };
+struct Elide2WTT { int v; template <class T> Elide2WTT(T t) noexcept : v(t.v + 5000) {} Elide2WTT(BV b) noexcept : v(b.v) {} };
 }

@@ -53,6 +53,7 @@ std::string SpellType(const LLVMBackend& compiler,
 std::string SpellNestedOwnerKey(const LLVMBackend& compiler, std::string_view key);
 std::string SpellTypeForSymbolDump(const LLVMBackend& compiler,
                                    const LLVMBackend::TypeAndValue& type);
+std::string DisplayTypeNameForDiagnostic(std::string_view typeName);
 std::string SpellDiagnosticType(const LLVMBackend& compiler,
                                 const LLVMBackend::TypeAndValue& type);
 std::string_view MangledBase(std::string_view mangled);

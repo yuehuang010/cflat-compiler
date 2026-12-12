@@ -1,5 +1,30 @@
 import cpp "cpp_interop_basic.h";
 import cpp "cpp_t495_amppick.hpp";
+import cpp "cpp_volptr.hpp";
+
+expect_error("cannot assign to variable 'r' with const-qualified type") {
+    int stored = tdconst.wt(tdconst.globalCp);
+}
+
+expect_error("cannot pass argument 1 ('<argument>') to C++ parameter 1 ('int *&'): the conversion would bind a const pointer object") {
+    int refused = tdconst2.single(tdconst2.globalCp);
+}
+
+expect_error("cannot pass argument 1 ('<argument>') to C++ parameter 1 ('int *&'): the conversion would discard the volatile qualifier") {
+    int refused = tdconst2.two(tdconst2.globalVp);
+}
+
+expect_error("cannot pass argument 1 ('<argument>') to C++ parameter 1 ('int *&'): the conversion would discard the volatile qualifier") {
+    int refused = tdconst2.two(tdconst2.globalCvCp);
+}
+
+expect_error("cannot assign to variable 'r' with const-qualified type") {
+    int refused = tdconst2.mixedWrite(tdconst2.globalCp);
+}
+
+expect_error("cannot assign to variable 'r' with const-qualified type") {
+    int refused = tdconst2.mixedWrite(tdconst2.globalCvCp);
+}
 
 expect_error("cannot pass C++ const pointer argument 1 ('p')") {
     int passConstParameter(const cppi.CrReceiverValue* p) {
@@ -124,4 +149,12 @@ extern int main()
         T324CallHolder holder = T324CallHolder(&cppi.crConst);
     }
     return 0;
+}
+
+expect_error("ambiguous call to 'refcv.amb'") {
+    int refused = refcv.amb(refcv.gp);
+}
+
+expect_error("ambiguous call to 'refcv.vr'") {
+    int refused = refcv.vr(refcv.gp);
 }

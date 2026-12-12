@@ -847,6 +847,10 @@
       "300",
       "i8"
     ],
+    "cclassarg0argumentar...anrvaluepassanlvalueb353599b906227b7": [
+      "RefdiagOE",
+      "3"
+    ],
     "cclassarg0hasnodefau...ctorcflatcancallarg1c2e882f7cd471d85": [
       "cppa.NoDef",
       " (it is deleted)"
@@ -858,6 +862,10 @@
       "(anonymous namespace).AnonDistinctRec",
       "cpp_anon_h1.hpp",
       "cpp_anon_h2.hpp"
+    ],
+    "cclassarg0memberarg1...anrvaluepassanlvalue89409c7f7787d754": [
+      "Reffn2IR",
+      "r"
     ],
     "cdeclarationconflict...1inarg2butarg3inarg4289c088a69b49680": [
       "cppuc.E",
@@ -2550,9 +2558,11 @@
     "cannotusearg0asafunc...vesotheresultisownedc2a66f1a67947cad": "cannot use '{0}' as a function value: its 'alias' result can be its by-value parameter '{1}', which only a direct call passes correctly. Call '{2}' directly, or declare the parameter 'move' so the result is owned.",
     "carg0cannotbinditsar...itepassaarg5variablec1ef2e7e007be222": "C++ '{0}' cannot bind its {1} operand: the '{2}' lvalue cannot bind the non-const reference parameter '{3}' of type '{4}&' (clang: a non-const lvalue reference binds only an lvalue of exactly its type; a converted temporary would lose the operator's write); pass a '{5}' variable.",
     "caselabelarg0doesnot...witchoperandtypearg173c0ac994b6f333f": "case label '{0}' does not fit the switch operand type '{1}'",
+    "cclassarg0argumentar...anrvaluepassanlvalueb353599b906227b7": "C++ class '{0}' argument {1} is a non-const lvalue reference and cannot bind an rvalue; pass an lvalue",
     "cclassarg0hasnodefau...ctorcflatcancallarg1c2e882f7cd471d85": "C++ class '{0}' has no default constructor cflat can call{1}",
     "cclassarg0hasnodefau...structorcflatcancall132fe1d487ee5686": "C++ class '{0}' has no default constructor cflat can call",
     "cclassarg0isdeclared...veoneanamednamespace47e8fb18e7330eb6": "C++ class '{0}' is declared in an anonymous namespace in both '{1}' and '{2}'; cflat cannot tell them apart - give one a named namespace",
+    "cclassarg0memberarg1...anrvaluepassanlvalue89409c7f7787d754": "C++ class '{0}' member '{1}' is a non-const lvalue reference and cannot bind an rvalue; pass an lvalue",
     "cdeclarationconflict...1inarg2butarg3inarg4289c088a69b49680": "C++ declaration conflicts with a declaration already in scope: '{0}' is {1} in '{2}' but {3} in '{4}'",
     "cheadergrouparg0wasp...atcppmaxheaderparses6e18d1ff4cf3c9e3": "C++ header group '{0}' was parsed {1} times in one compile; the budget is {2} (set CFLAT_CPP_MAX_HEADER_PARSES)",
     "cheaderimporttargeti...nshowsdkpathresolves750eacee18ce6665": "C header import targeting macOS requires an SDK: set $SDKROOT or install Xcode / Command Line Tools so 'xcrun --show-sdk-path' resolves",

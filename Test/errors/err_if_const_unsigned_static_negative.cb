@@ -1,0 +1,11 @@
+// An unsigned static member is compared with a negative literal in `if const`. C++ converts the
+// literal to unsigned (-1 becomes UINT_MAX), so `v > -1` is false for v == 0. The fold keeps only
+// shapes that compare the same under either conversion, so this condition is refused.
+import cpp "cpp_t37_member_types.hpp";
+extern int main()
+{
+    expect_error("'if const' condition must be a compile-time constant expression") {
+        if const (t37ifc.unsig_zero_t<int>.v > -1) { return 1; }
+    }
+    return 0;
+}

@@ -1,4 +1,5 @@
 import cpp "../library/cpp_interop_basic.h";
+import cpp "../library/cpp_interop_ref_member.h";
 
 extern int main()
 {
@@ -8,6 +9,10 @@ extern int main()
     expect_error("no constructor matching the provided arguments") {
         cppnewtriv.NA source = cppnewtriv.makeNA(1, 2);
         cppnewtriv.NA* invalid = new cppnewtriv.NA(source, source);
+    }
+    // NEWEMPTY: `new T{ }` on a C++ class with no default ctor is refused, not value-initialized.
+    expect_error("has no default constructor cflat can call") {
+        newempty.OnlyN* invalid = new newempty.OnlyN{ };
     }
     return 0;
 }

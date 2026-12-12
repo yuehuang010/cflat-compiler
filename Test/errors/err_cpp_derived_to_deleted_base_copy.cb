@@ -1,0 +1,18 @@
+// DERIVOP r2: a derived C++ value never reaches a CFlat by-value base parameter whose copy is deleted
+// (clang: call to deleted constructor); the call and the operator keep their no-candidate refusals.
+import cpp "cpp_spaceq.hpp";
+
+int TakeEdb(spaceqe.EDB b) { return b.v; }
+int operator-(spaceqe.EDB a, spaceqe.EDB b) { return 1; }
+
+extern int main()
+{
+    spaceqe.EDD d = spaceqe.EDD(5);
+    expect_error("no overload of 'TakeEdb' matches the given arguments") {
+        int r = TakeEdb(d);
+    }
+    expect_error("no operator '-' for type 'spaceqe.EDD'") {
+        int r = d - d;
+    }
+    return 0;
+}

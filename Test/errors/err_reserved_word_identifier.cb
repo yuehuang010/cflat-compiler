@@ -25,3 +25,7 @@ expect_error("'where' is a reserved keyword and cannot be used as a name here") 
 expect_error("missing ';' at 'string'");
 void missingSemiBeforeString() { int x = 1
     string s = "a"; }
+// A lone comma in an empty brace initializer is a parse error (C++: expected expression).
+expect_error("unexpected ','");
+struct LoneCommaNS { int a = default; };
+int loneCommaInit() { LoneCommaNS x = { , }; return x.a; }

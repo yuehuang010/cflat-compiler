@@ -124,3 +124,76 @@ struct KrsegLvCu { int v; KrsegLvCu(KrsegLvU x) : v(100 + (int)x) {} KrsegLvCu(K
 struct KrsegLvCs { int v; KrsegLvCs(KrsegLvS x) : v(100 + (int)x) {} KrsegLvCs(KrsegLvS& x) : v(200 + (int)x) {} };
 inline int KrsegLvRuntime(int x) { return x; }
 }
+namespace cpp_krseg {
+// LVPAREN: a const header global and a moved const local at paren / new / temporary ctor calls.
+inline const int KrsegLvGci = 3;
+struct KrsegLvB6 { int v; KrsegLvB6(int&) : v(1) {} KrsegLvB6(const int&) : v(2) {} KrsegLvB6(int&&) : v(6) {} };
+}
+// FWDTPL: by-value `T` and `const T&` constructor templates on paren/new/temp; the tag names the deduced T.
+namespace cpp_krseg {
+template <class U> int krsegTplTag() { using T = std::decay_t<U>; return std::is_same<T, int>::value ? 1 : std::is_enum<T>::value ? 2 : std::is_pointer<T>::value ? 3 : 4; }
+struct KrsegTv { int v; template <class T> KrsegTv(T t, std::initializer_list<int> il) : v(krsegTplTag<T>() * 10 + (int)il.size()) {} };
+struct KrsegTr { int v; template <class T> KrsegTr(const T& t, std::initializer_list<int> il) : v(krsegTplTag<T>() * 10 + (int)il.size()) {} };
+struct KrsegTvp { int v; template <class T> KrsegTvp(T t) : v(krsegTplTag<T>()) {} };
+struct KrsegTf { int v; template <class T> KrsegTf(T&& t, std::initializer_list<int> il) : v(krsegTplTag<T>() * 10 + (std::is_lvalue_reference<T>::value ? 100 : 0)) {} };
+struct KrsegAddr { const int* p; KrsegAddr(const int& x) : p(&x) {} };
+struct KrsegChar { int v; KrsegChar(char c) : v(c) {} };
+}
+// TPLPICK: a viable constructor template beside fitting non-templates is ranked by clang (exact template
+// beats a conversion; a tie keeps the non-template); an imported enum argument beats a promotion.
+namespace cpp_krseg {
+struct KrsegPkMixL { int v; KrsegPkMixL(long a, std::initializer_list<int> il) : v(100) {} template <class T> KrsegPkMixL(T t, std::initializer_list<int> il) : v(krsegTplTag<T>()) {} };
+struct KrsegPkMixI { int v; KrsegPkMixI(int a, std::initializer_list<int> il) : v(100) {} template <class T> KrsegPkMixI(T t, std::initializer_list<int> il) : v(krsegTplTag<T>()) {} };
+struct KrsegPkE { int v; KrsegPkE(int a, std::initializer_list<int> il) : v(1) {} KrsegPkE(long a, std::initializer_list<int> il) : v(2) {} KrsegPkE(KrsegEm a, std::initializer_list<int> il) : v(3) {} };
+}
+// DBMOVE: a borrowed raw pointer moved into a direct brace or a plain C++ call stays readable (clang).
+namespace cpp_krseg {
+struct KrsegDbP { int v; KrsegDbP(int* p) : v(*p) {} };
+struct KrsegDbCP { int v; KrsegDbCP(const int* p) : v(*p) {} };
+struct KrsegDbS { int v; KrsegDbS(int x) : v(x) {} };
+struct KrsegDbSP { int v; KrsegDbSP(KrsegDbS* p) : v(p->v) {} };
+inline int KrsegDbFpr(int*&& p) { int r = *p; p = nullptr; return r; }
+inline int KrsegDbFprS(KrsegDbS*&& p) { int r = p->v; p = nullptr; return r; }
+}
+namespace cpp_krseg {
+// LVPAR2: a CFlat const global and scoped enums at paren / new / temp ctor forms.
+enum class KrsegLpE { E1, E2 };
+struct KrsegLpD1 { int v; KrsegLpD1(KrsegLpE) : v(1) {} KrsegLpD1(KrsegLpE&) : v(2) {} };
+struct KrsegLpD2 { int v; KrsegLpD2(KrsegLpE) : v(1) {} KrsegLpD2(KrsegLpE&&) : v(3) {} };
+struct KrsegLpD3 { int v; KrsegLpD3(KrsegLpE) : v(1) {} KrsegLpD3(KrsegLpE&) : v(2) {} KrsegLpD3(KrsegLpE&&) : v(3) {} };
+struct KrsegLpWr { int v; KrsegLpWr(int& x) { x = 9; v = 1; } KrsegLpWr(const int& x) : v(2) {} };
+struct KrsegLpW { int v; KrsegLpW(int& x) : v(x) { x = 9; } };
+struct KrsegLpB { int v; KrsegLpB(int&& x) : v(1) {} KrsegLpB(const int& x) : v(2) {} };
+struct KrsegLpSv { int v; KrsegLpSv(KrsegLpE e) : v(e == KrsegLpE::E2 ? 7 : 6) {} };
+struct KrsegLpRo { int v; KrsegLpRo(int&& x) : v(1) { (void)x; } };
+}
+// BRREF: a C++ `void*` / `const void*` constructor parameter takes a CFlat struct pointer in a brace list.
+namespace cpp_krseg {
+struct KrsegVp { int v; KrsegVp(void* p, std::initializer_list<int>) : v(p != nullptr ? 1 : 0) {} };
+struct KrsegCvp { int v; KrsegCvp(const void* p, std::initializer_list<int>) : v(p != nullptr ? 2 : 0) {} };
+struct KrsegVpRef { int v; KrsegVpRef(void*& r, std::initializer_list<int>) : v(7) { r = nullptr; } };
+struct KrsegVpRr { int v; KrsegVpRr(void*&& r, std::initializer_list<int>) : v(11) {} };
+struct KrsegVpOv { int v; KrsegVpOv(void*&, std::initializer_list<int>) : v(1) {} KrsegVpOv(void*&&, std::initializer_list<int>) : v(2) {} };
+}
+namespace cpp_krseg {
+// CNARROW: a free function taking a class with an initializer_list ctor, and a forwarding ctor over an enum.
+struct CnarrowNI { int v; CnarrowNI(int x, std::initializer_list<int>) : v(x) {} };
+inline int CnarrowFree(CnarrowNI n) { return n.v; }
+enum CnarrowEnum { CnE0, CnE7 = 7 };
+struct CnarrowFwd { int v; template <class T> CnarrowFwd(T&& x, std::initializer_list<int>) : v(std::is_lvalue_reference<T>::value ? 1 : 2) { (void)x; } };
+}
+
+// BRACENAME: brace arguments into C++ function templates (diagnostic spelling of the brace type).
+namespace bracename {
+inline int global_value = 17;
+inline int* const const_pointer = &global_value;
+struct Owner { int value = 23; };
+inline Owner owner;
+template<class U> int by_lref(U&) { return 1; }
+template<class U> int by_const_lref(const U&) { return 2; }
+template<class U> int by_value(U) { return 3; }
+struct Holder {
+    template<class U> int by_rref(U&&) { return 4; }
+};
+inline Holder holder;
+}

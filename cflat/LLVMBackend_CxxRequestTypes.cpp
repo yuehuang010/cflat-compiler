@@ -102,6 +102,57 @@ static const llvm::Value* EnumArgumentSource(const LLVMBackend::NamedVariable& a
         return arg.Storage;
 }
 
+// The non-template constructor a paren brace call is shaped on (exact arity first), or null.
+static const cflat_cinterop::RawCxxMember* SelectCxxBraceMemberShape(
+        const std::vector<cflat_cinterop::RawCxxMember>& members, size_t argumentCount,
+        const std::vector<LLVMBackend::CxxBraceArgument>& braceArguments)
+{
+        const cflat_cinterop::RawCxxMember* selected = nullptr;
+        for (const auto& member : members)
+        {
+            const bool trailingPack = !member.paramTypes.empty()
+                && member.paramTypes.back().ends_with("...");
+            if (member.kind != cflat_cinterop::RawCxxMember::Constructor
+                || (member.paramTypes.size() < argumentCount + 1 && !trailingPack))
+                continue;
+            bool fits = true;
+            for (const auto& brace : braceArguments)
+                if (brace.parameterIndex + 1 >= member.paramTypes.size()) { fits = false; break; }
+            if (!fits) continue;
+            if (selected == nullptr || member.paramTypes.size() == argumentCount + 1)
+            {
+                selected = &member;
+                if (member.paramTypes.size() == argumentCount + 1) break;
+            }
+        }
+        return selected;
+}
+
+// A constructor template whose parameters take the call's arguments and braces (entry 0 is `this`).
+static bool CxxBraceTemplateFits(const cflat_cinterop::RawCxxCtorTemplate& ctor, size_t argumentCount,
+        const std::vector<LLVMBackend::CxxBraceArgument>& braceArguments)
+{
+        if (ctor.isDeleted) return false;
+        const bool trailingPack = !ctor.paramTypes.empty() && ctor.paramTypes.back().ends_with("...");
+        if (ctor.paramTypes.size() + 1 < argumentCount + 1 && !trailingPack) return false;
+        for (const auto& brace : braceArguments)
+            if (brace.parameterIndex + 1 >= ctor.paramTypes.size() + 1) return false;
+        return true;
+}
+
+// FWDTPL: a viable constructor template is ranked by clang beside fitting non-template constructors,
+// so the arguments are spelled from their own types and clang decides (exact template beats a promotion).
+bool LLVMBackend::CxxBraceCtorUsesTemplateShape(
+        const std::string& typeName, size_t argumentCount,
+        const std::vector<CxxBraceArgument>& braceArguments) const
+{
+        const auto record = cxxRecordEntries_.find(typeName);
+        if (record == cxxRecordEntries_.end() || braceArguments.empty()) return false;
+        return std::any_of(record->second.ctorTemplates.begin(), record->second.ctorTemplates.end(),
+            [&](const cflat_cinterop::RawCxxCtorTemplate& ctor)
+            { return CxxBraceTemplateFits(ctor, argumentCount, braceArguments); });
+}
+
 bool LLVMBackend::RequestCxxBraceConstructor(
         const std::string& typeName, std::vector<NamedVariable>& arguments,
         std::vector<CxxBraceArgument>& braceArguments, std::string& wrapperName,
@@ -113,47 +164,26 @@ bool LLVMBackend::RequestCxxBraceConstructor(
         auto record = cxxRecordEntries_.find(typeName);
         if (record == cxxRecordEntries_.end()) return false;
 
-        const cflat_cinterop::RawCxxMember* selected = nullptr;
-        for (const auto& member : record->second.members)
-        {
-            const bool trailingPack = !member.paramTypes.empty()
-                && member.paramTypes.back().ends_with("...");
-            if (member.kind != cflat_cinterop::RawCxxMember::Constructor
-                || (member.paramTypes.size() < arguments.size() + 1 && !trailingPack))
-                continue;
-            bool fits = true;
-            for (const auto& brace : braceArguments)
-                if (brace.parameterIndex + 1 >= member.paramTypes.size()) { fits = false; break; }
-            if (!fits) continue;
-            if (selected == nullptr || member.paramTypes.size() == arguments.size() + 1)
-            {
-                selected = &member;
-                if (member.paramTypes.size() == arguments.size() + 1) break;
-            }
-        }
-        // FWDBR: with no non-template constructor fitting, a forwarding `T&&` constructor template
-        // is the shape; scalar arguments keep their category (KMPAREN) and clang picks the template.
+        const cflat_cinterop::RawCxxMember* selected = SelectCxxBraceMemberShape(
+            record->second.members, arguments.size(), braceArguments);
+        // FWDBR: with no non-template constructor fitting, a constructor template (`T&&`, by-value `T`
+        // or `const T&`) is the shape; arguments keep their category (KMPAREN) and clang picks it.
+        // FWDTPL: a fitting template also counts when non-templates fit; `templateFits` spells the arguments.
         cflat_cinterop::RawCxxMember templateShape;
-        if (selected == nullptr && CxxRecordHasForwardingCtorTemplate(typeName))
-            for (const auto& ctor : record->second.ctorTemplates)
-            {
-                if (ctor.isDeleted) continue;
-                // Entry 0 is `this`, as in a member's parameter list.
-                templateShape = cflat_cinterop::RawCxxMember();
-                templateShape.kind = cflat_cinterop::RawCxxMember::Constructor;
-                templateShape.paramTypes.push_back(typeName);
-                templateShape.paramTypes.insert(templateShape.paramTypes.end(),
-                    ctor.paramTypes.begin(), ctor.paramTypes.end());
-                const bool trailingPack = !ctor.paramTypes.empty()
-                    && ctor.paramTypes.back().ends_with("...");
-                if (templateShape.paramTypes.size() < arguments.size() + 1 && !trailingPack) continue;
-                bool fits = true;
-                for (const auto& brace : braceArguments)
-                    if (brace.parameterIndex + 1 >= templateShape.paramTypes.size()) { fits = false; break; }
-                if (!fits) continue;
-                selected = &templateShape;
-                break;
-            }
+        bool templateFits = false;
+        for (const auto& ctor : record->second.ctorTemplates)
+        {
+            if (!CxxBraceTemplateFits(ctor, arguments.size(), braceArguments)) continue;
+            // Entry 0 is `this`, as in a member's parameter list.
+            templateShape = cflat_cinterop::RawCxxMember();
+            templateShape.kind = cflat_cinterop::RawCxxMember::Constructor;
+            templateShape.paramTypes.push_back(typeName);
+            templateShape.paramTypes.insert(templateShape.paramTypes.end(),
+                ctor.paramTypes.begin(), ctor.paramTypes.end());
+            templateFits = true;
+            if (selected == nullptr) selected = &templateShape;
+            break;
+        }
         if (selected == nullptr) return false;
 
         std::string ownerSpelling;
@@ -196,7 +226,14 @@ bool LLVMBackend::RequestCxxBraceConstructor(
         for (const auto& argument : arguments) argumentTypes.push_back(argument.TypeAndValue);
         const bool scalarReferenceSet = CxxCtorSetRankedByCflat(
             typeName, argumentTypes, &arguments);
-        const bool forwardingCtor = CxxRecordHasForwardingCtorTemplate(typeName);
+        // FWDTPL (b): an imported unscoped enum argument is spelled by its own type, so clang's exact
+        // enum overload beats the integral promotion the selected (first-fitting) overload would take.
+        bool importedEnumArgument = false;
+        for (const auto& argument : arguments)
+            importedEnumArgument = importedEnumArgument || (!argument.TypeAndValue.IsScopedEnum
+                && enumPromotedTypes_.count(argument.TypeAndValue.TypeName) != 0);
+        const bool forwardingCtor = CxxRecordHasForwardingCtorTemplate(typeName)
+            || templateFits || importedEnumArgument;
         std::string selectedWhy;
         const auto* rankedConstructor = scalarReferenceSet
             ? SelectCxxConstructor(typeName, argumentTypes, selectedWhy, true, &arguments)
@@ -1002,11 +1039,14 @@ bool LLVMBackend::RequestCxxBraceConstructor(
                     // FWDBR: an imported enum binds by its own type, not its promoted integer.
                     const std::string enumKey = ResolveEnumTypeName(argument.TypeAndValue.TypeName);
                     const bool importedEnum = !enumKey.empty() && !IsCflatOnlyUnscopedEnum(enumKey);
+                    // FWDTPL: an unscoped imported enum keeps its own name (T deduces the enum, not its integer).
+                    TypeAndValue enumIdentity;
+                    enumIdentity.TypeName = enumKey;
                     if (!argument.TypeAndValue.Pointer && valueType != nullptr
                         && (valueType->isIntegerTy() || valueType->isFloatingPointTy())
                         && !IsCxxRecord(argument.TypeAndValue.TypeName)
-                        && CxxSpellingForCflatType(importedEnum ? enumKey : CxxBraceElementIdentity(argument),
-                                                   ownType))
+                        && (importedEnum ? RankedCxxParameterBaseSpelling(enumIdentity, ownType)
+                                         : CxxSpellingForCflatType(CxxBraceElementIdentity(argument), ownType)))
                     {
                         const std::string argumentName = "p" + std::to_string(flatParameterIndex++);
                         // RVMOVE r2: `move x` over a mutable scalar object binds x itself as an xvalue.
@@ -1034,7 +1074,7 @@ bool LLVMBackend::RequestCxxBraceConstructor(
                 }
                 // FWDBR r4: a class argument at a forwarding ctor template binds its own class type
                 // (the template parameter T is not spellable in the wrapper).
-                if (selected == &templateShape && i < arguments.size()
+                if (templateFits && i < arguments.size()
                     && !arguments[i].TypeAndValue.Pointer
                     && IsCxxRecord(arguments[i].TypeAndValue.TypeName))
                 {
@@ -1058,7 +1098,7 @@ bool LLVMBackend::RequestCxxBraceConstructor(
                 }
                 // FWDBR r6: a pointer argument is spelled from its pointee (all levels, const kept);
                 // an unspellable pointee (a CFlat struct) refuses as the brace-list form does.
-                if (selected == &templateShape && i < arguments.size() && arguments[i].TypeAndValue.Pointer)
+                if (templateFits && i < arguments.size() && arguments[i].TypeAndValue.Pointer)
                 {
                     const NamedVariable& argument = arguments[i];
                     // FWDBR r7: a call-form argument keeps its source pointer type in OriginalArgumentType.
@@ -1074,7 +1114,7 @@ bool LLVMBackend::RequestCxxBraceConstructor(
                     if (!CxxBraceDeferredParameterSpelling(pointerType, pointerSpelling))
                     {
                         error = std::format("C++ brace-list element type '{}' has no C++ spelling",
-                                            pointerType.TypeName);
+                                            DisplayTypeNameForDiagnostic(pointerType.TypeName));
                         return false;
                     }
                     const bool xvalue = argument.IsExplicitMove || argument.IsRvalue;
@@ -1087,14 +1127,14 @@ bool LLVMBackend::RequestCxxBraceConstructor(
                     continue;
                 }
                 // FWDBR r5: a CFlat struct argument has no C++ spelling; refuse it as the brace-list form does.
-                if (selected == &templateShape && i < arguments.size()
+                if (templateFits && i < arguments.size()
                     && !arguments[i].TypeAndValue.Pointer && !arguments[i].TypeAndValue.TypeName.empty())
                 {
                     std::string unusedSpelling;
                     if (!CxxSpellingForCflatType(arguments[i].TypeAndValue.TypeName, unusedSpelling))
                     {
                         error = std::format("C++ brace-list element type '{}' has no C++ spelling",
-                                            arguments[i].TypeAndValue.TypeName);
+                                            DisplayTypeNameForDiagnostic(arguments[i].TypeAndValue.TypeName));
                         return false;
                     }
                 }
@@ -1965,13 +2005,39 @@ std::string LLVMBackend::CxxAggregateFlattenedFieldNameAt(const std::string& typ
         return record->second.fields[index].name;
 }
 
-/*
- * BRACEPRV: a class prvalue element `T(args)` deferred into a brace list is spelled as that
- * construction inside the wrapper, so clang builds it in place (no temporary moved in). Each
- * constructor argument it does not spell inline becomes a wrapper parameter (appended to
- * parameterTypes, its argument to `forwarded`) in flattened order. False when an argument kind
- * cannot cross; the caller then keeps the element on the eager temporary path.
- */
+// Spell every pointee-level const/volatile qualifier; top-level pointer cv stays with its reference.
+bool LLVMBackend::CxxPointerTypeSpelling(const TypeAndValue& type, std::string& spelling) const
+{
+        const int depth = type.ValuePointerDepth();
+        if (!type.Pointer || type.TypeName.empty() || depth < 1 || depth >= 32
+            || !CxxSpellingForCflatType(type.TypeName, spelling))
+            return false;
+        const uint32_t constMask = type.PointeeConstMask();
+        uint32_t volatileMask = type.CxxVolatileMask;
+        if (type.IsCxxPointeeVolatile) volatileMask |= uint32_t{ 1 } << (depth - 1);
+        const bool baseConst = (constMask & 1u) != 0;
+        const bool baseVolatile = (volatileMask & (uint32_t{ 1 } << (depth - 1))) != 0;
+        spelling = std::string(baseConst ? "const " : "")
+            + (baseVolatile ? "volatile " : "") + spelling;
+        for (int star = 1; star <= depth; ++star)
+        {
+            // Depth 1 keeps the brace-element spelling `T *` that clang echoes in diagnostics.
+            spelling += depth == 1 ? " *" : "*";
+            if (star == depth) continue;
+            const bool pointerConst = (constMask & (uint32_t{ 1 } << star)) != 0;
+            const bool pointerVolatile = (volatileMask
+                & (uint32_t{ 1 } << (depth - star - 1))) != 0;
+            if (pointerConst || pointerVolatile)
+            {
+                spelling += ' ';
+                if (pointerConst) spelling += "const";
+                if (pointerConst && pointerVolatile) spelling += ' ';
+                if (pointerVolatile) spelling += "volatile";
+            }
+        }
+        return true;
+}
+
 bool LLVMBackend::CxxBraceDeferredParameterSpelling(const TypeAndValue& type,
                                                      std::string& spelling) const
 {
@@ -1979,27 +2045,17 @@ bool LLVMBackend::CxxBraceDeferredParameterSpelling(const TypeAndValue& type,
             || type.IsUnique || type.IsFunctionPointer)
             return false;
         if (!type.Pointer && IsCxxRecord(type.TypeName)) return false;
-
-        std::string base;
-        if (!CxxSpellingForCflatType(type.TypeName, base)) return false;
-        if (type.Pointer)
-        {
-            // Every pointee level's const is spelled (`char * const *`), as the callable's
-            // function pointer spells it (CxxThinFunctionPointerSpelling).
-            const uint32_t mask = type.PointeeConstMask();
-            if ((type.PointeeConstBit() || (mask & 1u) != 0) && !base.starts_with("const "))
-                base = "const " + base;
-            const int depth = std::max(type.ValuePointerDepth(), 1);
-            for (int i = 1; i <= depth; ++i)
-            {
-                base += " *";
-                if (i < depth && (mask & TypeAndValue::ConstBitAt(i)) != 0) base += " const";
-            }
-        }
-        spelling = std::move(base);
-        return true;
+        if (type.Pointer) return CxxPointerTypeSpelling(type, spelling);
+        return CxxSpellingForCflatType(type.TypeName, spelling);
 }
 
+/*
+ * BRACEPRV: a class prvalue element `T(args)` deferred into a brace list is spelled as that
+ * construction inside the wrapper, so clang builds it in place (no temporary moved in). Each
+ * constructor argument it does not spell inline becomes a wrapper parameter (appended to
+ * parameterTypes, its argument to `forwarded`) in flattened order. False when an argument kind
+ * cannot cross; the caller then keeps the element on the eager temporary path.
+ */
 bool LLVMBackend::SpellCxxBraceDeferredConstruction(const NamedVariable& construction,
                                                      size_t& nextParameter,
                                                      std::vector<std::string>& parameterTypes,
@@ -2364,6 +2420,35 @@ bool LLVMBackend::IsBareNullptrBraceLiteral(const NamedVariable& element)
             && llvm::isa_and_nonnull<llvm::ConstantPointerNull>(element.Primary);
 }
 
+// REFFN2: the function every leaf of a `?:` / phi join over functions shares, or nullptr when they differ.
+static const llvm::Function* UniformConditionalLeaf(const llvm::Value* value)
+{
+        const llvm::Function* first = nullptr;
+        bool uniform = true;
+        std::function<void(const llvm::Value*, int)> walk = [&](const llvm::Value* current, int depth) {
+            current = current != nullptr ? current->stripPointerCasts() : nullptr;
+            if (current == nullptr || depth > 8 || !uniform) { uniform = false; return; }
+            if (const auto* fn = llvm::dyn_cast<llvm::Function>(current))
+            {
+                if (first == nullptr) first = fn;
+                else if (fn->getFunctionType() != first->getFunctionType()) uniform = false;
+            }
+            else if (const auto* select = llvm::dyn_cast<llvm::SelectInst>(current))
+            {
+                walk(select->getTrueValue(), depth + 1);
+                walk(select->getFalseValue(), depth + 1);
+            }
+            else if (const auto* phi = llvm::dyn_cast<llvm::PHINode>(current))
+            {
+                if (phi->getNumIncomingValues() == 0) { uniform = false; return; }
+                for (const llvm::Value* incoming : phi->incoming_values()) walk(incoming, depth + 1);
+            }
+            else uniform = false;
+        };
+        walk(value, 0);
+        return uniform ? first : nullptr;
+}
+
 bool LLVMBackend::CxxConditionalFunctionArms(const llvm::Value* value, std::string& text) const
 {
         // `c ? f : g` over named functions: every leaf of the select / phi join is a Function.
@@ -2479,6 +2564,8 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
         std::vector<std::string> elementParameters(elements.size());
         std::vector<size_t> elementParameterTypes(elements.size(), 0);
         std::vector<bool> elementIsFunctionReference(elements.size(), false);
+        // BRREF r2: a CFlat pointer converted to a `void *` parameter is passed as a prvalue.
+        std::vector<bool> elementVoidPrvalue(elements.size(), false);
         std::vector<TypeAndValue> elementTypes;
         elementTypes.reserve(elements.size());
         for (const auto& element : elements) elementTypes.push_back(element.TypeAndValue);
@@ -2501,6 +2588,13 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
         const auto* selectedConstructor =
             SelectCxxConstructor(typeName, elementTypes, selectedWhy, true, &elements);
         const auto* rankedConstructor = scalarReferenceSet ? selectedConstructor : nullptr;
+        // FNREFCTOR: with no caller target, the constructor's own `R (&)(A)` parameter types element i.
+        auto ctorFunctionRefSpelling = [&](size_t i) -> std::string {
+            if (selectedConstructor == nullptr || i + 1 >= selectedConstructor->paramSpellings.size()
+                || !CxxBraceFieldIsFunctionReference(selectedConstructor->paramSpellings[i + 1]))
+                return {};
+            return selectedConstructor->paramSpellings[i + 1];
+        };
         auto rankedParameterSpelling = [&](size_t index, std::string& spelling) {
             if (selectedConstructor == nullptr
                 || index + 1 >= selectedConstructor->params.size())
@@ -2663,6 +2757,8 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
         };
         std::string narrowingChecks;
         std::string init = initializerList;
+        // Folded named constants: a static constexpr lvalue keeps the const& tie and clang narrowing.
+        std::string constDecls;
         size_t nextParameter = 1;
         auto isBareNullptrLiteral = [](const NamedVariable& element) {
             const auto& type = element.TypeAndValue;
@@ -2686,13 +2782,18 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
         for (size_t i = 0; i < elements.size(); ++i)
         {
             std::string spelling;
+            // BRREF r2: a CFlat pointer converted to `void *` is a prvalue, never an lvalue `void *&`.
+            bool voidConverted = false;
             const auto& type = elements[i].TypeAndValue;
             const bool scalarElement = !type.ElemPointer && !type.Pointer
                 && !IsCxxRecord(type.TypeName) && !type.IsScopedEnum
                 && (type.IsInteger() != -1 || type.IsFloatingPoint() != -1);
-            const std::string targetType = !(scalarReferenceSet && (scalarElement || isEnumElement(type)))
+            std::string targetType = !(scalarReferenceSet && (scalarElement || isEnumElement(type)))
                 && elementTargetTypes != nullptr
                 && i < elementTargetTypes->size() ? (*elementTargetTypes)[i] : std::string();
+            const bool ctorFunctionRef = (targetType.empty() || !CxxBraceFieldIsReference(targetType))
+                && !ctorFunctionRefSpelling(i).empty();
+            if (ctorFunctionRef) targetType = ctorFunctionRefSpelling(i);
             if (scalarElement && elements[i].CxxBraceInvalidConstant)
             {
                 std::string narrowingTarget;
@@ -2749,7 +2850,7 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
                 if (type.TypeName.empty() || !CxxSpellingForCflatType(type.TypeName, spelling))
                 {
                     error = std::format("C++ brace-list element type '{}' has no C++ spelling",
-                                        type.TypeName);
+                                        DisplayTypeNameForDiagnostic(type.TypeName));
                     return false;
                 }
                 if (type.Pointer && spelling.find('*') == std::string::npos) spelling += " *";
@@ -2784,8 +2885,55 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
             if (targetIsReference)
             {
                 elementIsFunctionReference[i] = CxxBraceFieldIsFunctionReference(targetType);
-                if (elementIsFunctionReference[i]
-                    && !CxxThinFunctionPointerSpelling(type, spelling))
+                // A conditional over template-id arms has no CFlat signature: take it from one leaf's symbol.
+                TypeAndValue elementType = type;
+                if (elementIsFunctionReference[i] && elements[i].Storage == nullptr
+                    && !IsCxxFunctionDesignatorArgument(elements[i]))
+                {
+                    if (const llvm::Function* leaf = UniformConditionalLeaf(elements[i].Primary))
+                        if (const FunctionSymbol* symbol = FindSymbolForFunction(leaf))
+                            elementType = FuncPtrSigOfSymbol(*symbol);
+                }
+                // A stored or call-result C++ function reference (and a function-pointer value clang refuses)
+                // is passed as it is and judged by clang, as before FNREFARG; a conditional is not.
+                std::string existingArms;
+                // A stored CFlat function<> value is refused here; a stored C++ reference or a non-conditional value passes.
+                const bool existingFunctionReference = !IsCxxFunctionDesignatorArgument(elements[i])
+                    && (elements[i].Storage != nullptr
+                        ? (elements[i].TypeAndValue.IsCxxRef() || elements[i].TypeAndValue.IsAlias
+                           || !llvm::isa<llvm::AllocaInst>(elements[i].Storage->stripPointerCasts()))
+                        : (llvm::isa_and_nonnull<llvm::CallBase>(elements[i].Primary)
+                           && !CxxConditionalFunctionArms(elements[i].Primary, existingArms)));
+                if (ctorFunctionRef)
+                {
+                    // FNREFCTOR: the FNREFARG whitelist (named function, stored C++ function reference,
+                    // C++ call returning one); a reference to a function pointer is refused, as is a function<>.
+                    if (!IsCxxFunctionReferenceArgument(elements[i]))
+                    {
+                        error = "cannot bind a C++ function reference to a function pointer value; use a named function";
+                        return false;
+                    }
+                    if (IsCxxFunctionDesignatorArgument(elements[i]))
+                    {
+                        if (!CxxThinFunctionPointerSpelling(elementType, spelling))
+                        {
+                            error = "a function argument has no C++ spelling";
+                            return false;
+                        }
+                    }
+                    else
+                    {
+                        // The stored or returned code address crosses as the pointer the reference binds.
+                        const std::string refToken = targetType.find("(&&)") != std::string::npos
+                            ? "(&&)" : "(&)";
+                        spelling = targetType;
+                        if (size_t ref = spelling.find(refToken); ref != std::string::npos)
+                            spelling.replace(ref, refToken.size(), "(*)");
+                        spelling = "__typeof__(" + spelling + ")";
+                    }
+                }
+                else if (elementIsFunctionReference[i]
+                    && (existingFunctionReference || !CxxThinFunctionPointerSpelling(elementType, spelling)))
                 {
                     // A conditional over functions with no single signature has no reference type to bind.
                     std::string arms;
@@ -2830,21 +2978,35 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
             }
             // A function value (`{fn}`, a function<> slot) is its thin pointer, as a call argument.
             else if (type.IsThinFnPtr() && CxxThinFunctionPointerSpelling(type, spelling)) {}
+            // BRREF: a CFlat struct pointer has no C++ spelling; it spells as `void *` (const kept) and clang
+            // checks the binding against the constructor parameter (an `int *` parameter is still refused).
+            else if (type.Pointer && type.ValuePointerDepth() == 1 && !type.TypeName.empty()
+                && !type.IsCxxPointeeVolatile && !CxxSpellingForCflatType(type.TypeName, spelling))
+            {
+                spelling = type.PointeeConst() ? "const void *" : "void *";
+                voidConverted = true;
+                elementVoidPrvalue[i] = true;
+            }
             else if (type.TypeName.empty()
                 || (!(!type.Pointer && !type.ElemPointer
                         && CxxImportedEnumElementSpelling(type.TypeName, spelling))
                     && !CxxSpellingForCflatType(type.TypeName, spelling)))
             {
                 error = std::format("C++ brace-list element type '{}' has no C++ spelling",
-                                    type.TypeName);
+                                    DisplayTypeNameForDiagnostic(type.TypeName));
                 return false;
             }
-            // ENUMMV: a multi-level pointer (`int **`) spells every level, as the paren form does.
-            std::string pointerDepthSpelling;
-            if (!targetIsReference && type.Pointer && spelling.find('*') == std::string::npos)
+            if (!targetIsReference && type.Pointer && !type.IsFunctionPointer
+                && spelling.find('*') == std::string::npos)
             {
-                if (type.ValuePointerDepth() > 1 && CxxBraceDeferredParameterSpelling(type, pointerDepthSpelling))
-                    spelling = pointerDepthSpelling;
+                if (type.ValuePointerDepth() > 1)
+                {
+                    if (!CxxPointerTypeSpelling(type, spelling))
+                    {
+                        error = "a C++ brace-list pointer element has no full C++ spelling";
+                        return false;
+                    }
+                }
                 else
                     spelling += " *";
             }
@@ -2856,7 +3018,7 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
                 if (forwardedElementIndices != nullptr) forwardedElementIndices->push_back(i);
                 continue;
             }
-            const bool pointerValue = type.Pointer
+            const bool pointerValue = type.Pointer && !voidConverted
                 && (!type.IsAlias || type.IsCxxRefToPointer) && !type.IsFunctionPointer;
             const bool pointerXvalue = pointerValue && IsCxxRvalueReferenceArgument(elements[i]);
             if (pointerValue)
@@ -2878,6 +3040,14 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
                         && CxxPointerObjectIsConst(elements[i], movedObject)))
                     && spelling.find("const", pointerStar) == std::string::npos)
                     spelling.insert(pointerStar + 1, " const");
+                // VOLCV/VOLCV4: a const (or const volatile) pointer object keeps its const on the reference.
+                if (type.CxxTopLevelVolatile || type.CxxTopLevelConst)
+                {
+                    const bool constObject = type.CxxTopLevelConst && pointerStar != std::string::npos
+                        && spelling.find("const", pointerStar) == std::string::npos;
+                    if (constObject) spelling += " const";
+                    if (type.CxxTopLevelVolatile) spelling += " volatile";
+                }
                 spelling += pointerXvalue ? " &&" : " &";
             }
             // A class element binds by reference: clang copies an lvalue, moves an rvalue; a const
@@ -2930,9 +3100,65 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
                 && !IsCxxRecord(type.TypeName) && !type.IsScopedEnum
                 && (type.IsInteger() != -1 || type.IsFloatingPoint() != -1);
             const bool enumElement = isEnumElement(type);
-            const std::string targetType = !(scalarReferenceSet && (scalarElement || enumElement))
+            if (elementVoidPrvalue[i])
+            {
+                // A prvalue: the wrapper's named parameter would bind `void *&` as an lvalue.
+                const std::string replacement = "static_cast<" + parameterTypes[elementParameterTypes[i]]
+                    + ">(" + param + ")";
+                size_t at = 0;
+                while ((at = init.find(marker, at)) != std::string::npos)
+                {
+                    init.replace(at, marker.size(), replacement);
+                    at += replacement.size();
+                }
+                continue;
+            }
+            // A folded const scalar is spelled as a constant, so clang judges its narrowing.
+            // CLREF: a const lvalue the chosen `const T&` parameter binds keeps the caller's object.
+            bool bindsObject = false;
+            if (elements[i].CxxLvalueKind == 1 && selectedConstructor != nullptr
+                && i + 1 < selectedConstructor->params.size())
+            {
+                std::string parameterBase;
+                const TypeAndValue& parameter = selectedConstructor->params[i + 1];
+                bindsObject = parameter.CxxConstRef() && elementTypeMatches(i, parameter, parameterBase);
+            }
+            // CLREF r2: a forwarding `T&&` template binds a const lvalue of its own type as `const T&`.
+            if (forwardingCtor && elements[i].CxxLvalueKind == 1 && elements[i].Storage != nullptr
+                && !elements[i].IsRvalue && type.IsConstObject() && scalarElement && !enumElement)
+            {
+                std::string ownType;
+                if (CxxSpellingForCflatType(type.TypeName, ownType)
+                    && parameterTypes[elementParameterTypes[i]] == "const " + ownType + " &")
+                    bindsObject = true;
+            }
+            if (scalarElement && !enumElement && type.IsInteger() != -1 && elements[i].ConstFoldInt.has_value()
+                && !elements[i].IsExplicitMove && !bindsObject)
+            {
+                std::string constantType;
+                if (CxxSpellingForCflatType(type.TypeName, constantType))
+                {
+                    const std::string value = std::to_string(*elements[i].ConstFoldInt);
+                    std::string constant = "static_cast<" + constantType + ">(" + value + ")";
+                    if (elements[i].CxxLvalueKind == 1)
+                    {
+                        constant = "cflat_const" + std::to_string(i);
+                        constDecls += "static constexpr " + constantType + " " + constant + " = " + value + "; ";
+                    }
+                    size_t at = 0;
+                    while ((at = init.find(marker, at)) != std::string::npos)
+                    {
+                        init.replace(at, marker.size(), constant);
+                        at += constant.size();
+                    }
+                    continue;
+                }
+            }
+            std::string targetType = !(scalarReferenceSet && (scalarElement || enumElement))
                 && elementTargetTypes != nullptr
                 && i < elementTargetTypes->size() ? (*elementTargetTypes)[i] : std::string();
+            if ((targetType.empty() || !CxxBraceFieldIsReference(targetType)) && !ctorFunctionRefSpelling(i).empty())
+                targetType = ctorFunctionRefSpelling(i);
             if (const std::string* unnamedEnum = CxxUnnamedEnumExpression(elements[i].Storage);
                 unnamedEnum != nullptr)
             {
@@ -3037,10 +3263,20 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
             // BRACEGL r2: a scalar lvalue under a forwarding `T&&` template is spelled `T &` of its OWN
             // type, so clang ranks it (short& beats the int promotion; a tie keeps the non-template).
             std::string ownLvalueType;
+            // CNARROW: an imported unscoped enum is spelled by its C++ name; its TypeName is the promotion type.
+            const bool importedEnumLvalue = enumElement && !type.IsScopedEnum && type.TypeName.find('.') != std::string::npos
+                && !CxxEnumPromotedTypeName(type.TypeName).empty();
+            if (importedEnumLvalue)
+            {
+                std::string qualified = ResolveEnumTypeName(type.TypeName);
+                for (size_t pos = 0; (pos = qualified.find('.', pos)) != std::string::npos; pos += 2)
+                    qualified.replace(pos, 1, "::");
+                ownLvalueType = (type.IsConstObject() ? "const " : "") + qualified;
+            }
             const bool forwardingLvalue = (scalarElement || enumElement) && forwardingCtor && !elements[i].IsRvalue
                 && elements[i].CxxLvalueKind == 1 && elements[i].Storage != nullptr
                 && !elements[i].IsExplicitMove
-                && CxxBraceDeferredParameterSpelling(elements[i].TypeAndValue, ownLvalueType);
+                && (importedEnumLvalue || CxxBraceDeferredParameterSpelling(elements[i].TypeAndValue, ownLvalueType));
             if (forwardingLvalue) rankedType = ownLvalueType + " &";
             // A flattened list cannot tell {lc, {1, 2}} from {lc, 1, 2}: spell the one mutable T&
             // candidate first. The wrapper body re-resolves the real list, so by-value still copies.
@@ -3117,7 +3353,7 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
         const std::string copyCheck = copyListInit
             ? "(void)[&]() -> " + ownerSpelling + " { return " + init + "; }; " : std::string();
         const std::string key = typeName + "|direct-brace|"
-            + (copyListInit ? "copy|" : "direct|") + init + "|" + narrowingChecks
+            + (copyListInit ? "copy|" : "direct|") + init + "|" + constDecls + "|" + narrowingChecks
             + [&] { std::string k; for (const auto& p : parameterTypes) k += "|" + p; return k; }();
         wrapperName = std::format("__cflat_dbrace_{:016x}", HashWrapperKey(key));
         // push/pop: a group's live TU parses every later request after this one.
@@ -3132,7 +3368,7 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
             source += CxxNamedParameter(parameterTypes[i], "p" + std::to_string(i));
         }
         // `::new`: a class-scope operator new would hide the global placement form.
-        source += ") { " + narrowingChecks + copyCheck + "::new ((void*)p0) " + ownerSpelling + init
+        source += ") { " + constDecls + narrowingChecks + copyCheck + "::new ((void*)p0) " + ownerSpelling + init
             + "; }\n#pragma clang diagnostic pop\n";
         CxxRequestGroupScope groupScope(*this, &group);
         CSigEntry bound;
@@ -3572,6 +3808,8 @@ std::string LLVMBackend::CxxCtorConstScalarReferenceError(
                 argument.TypeAndValue.SetCxxConstRef(false);
                 argument.TypeAndValue.ConstMask &= ~1u;
                 argument.TypeAndValue.IsAlias = true;
+                // LVPAREN: selection drops a mutable `T&` for a folded const global; this copy must not.
+                argument.CxxFoldedConstGlobal = nullptr;
             }
         const CxxClassInfo::Structor* constructor = select(arguments);
         if (constructor == nullptr) constructor = select(mutableArguments);
@@ -3776,7 +4014,7 @@ std::string LLVMBackend::CxxCtorSelectedNarrowingError(const std::string& typeNa
                 : argVars[i].LiteralIdentity;
             return std::format("constructor that C++ selects for these arguments narrows argument {} "
                                "from '{}' to '{}' (no implicit narrowing at a call); cast it explicitly",
-                               i + 1, from, param.TypeName);
+                               i + 1, DisplayTypeNameForDiagnostic(from), param.TypeName);
         }
         return {};
 }
@@ -3908,6 +4146,14 @@ bool LLVMBackend::CxxConstructorNeedsClangResolution(
         if (argVars != nullptr
             && std::any_of(argVars->begin(), argVars->end(), [&](const NamedVariable& arg) {
                 return !CxxUnnamedEnumAliasForArgument(arg).empty();
+            }))
+            return true;
+        // LVPAR2: a scoped enum never converts to an integer, and the listed set ranks
+        // E / E& / E&& ties itself. Clang decides, so an ambiguous or refused pick is refused.
+        if (argVars != nullptr
+            && std::any_of(argVars->begin(), argVars->end(), [&](const NamedVariable& arg) {
+                return !arg.TypeAndValue.Pointer && (arg.TypeAndValue.IsScopedEnum
+                    || IsScopedEnumTypeName(arg.TypeAndValue.TypeName));
             }))
             return true;
         if (HasDefaultedCxxConstructorTie(typeName, argTypes, allowExplicit)) return true;
@@ -4293,6 +4539,10 @@ void LLVMBackend::ConvertCxxCtorThunkArguments(const std::string& wrapperName,
         {
             NamedVariable& arg = arguments[i];
             const TypeAndValue& param = params[i];
+            // FWDTPL: a moved scalar or non-owning pointer retires no name (as the paren form, RVMOVE r3).
+            if (IsCxxMovedScalarBraceObject(arg) || IsCxxMovedConstScalarObject(arg)
+                || IsCxxMovedBorrowedPointerObject(arg))
+                arg.CallerName.clear();
             if (arg.TypeAndValue.Pointer || arg.Primary == nullptr) continue;
             llvm::Type* have = arg.Primary->getType();
             if (!have->isIntegerTy() && !have->isFloatingPointTy()) continue;
@@ -4503,6 +4753,12 @@ bool LLVMBackend::RequestCxxVariadicConstructor(
             arguments.begin(), arguments.end(), [&](const NamedVariable& arg) {
                 return !CxxUnnamedEnumArgumentTypeSpelling(arg).empty();
             });
+        // LVPAR2: a scoped enum argument has no listed int fallback; clang's refusal stands.
+        const bool scopedEnumArgument = std::any_of(
+            arguments.begin(), arguments.end(), [&](const NamedVariable& arg) {
+                return !arg.TypeAndValue.Pointer && (arg.TypeAndValue.IsScopedEnum
+                    || IsScopedEnumTypeName(arg.TypeAndValue.TypeName));
+            });
         bool declaredWrapperCtor = hasVariadicCtor(typeName, seen)
             || unnamedEnumArgument;
         // A hidden deleted or private sibling tie is decided by clang: its refusal must surface.
@@ -4656,23 +4912,39 @@ bool LLVMBackend::RequestCxxVariadicConstructor(
             return CxxZeroLiteralSpelling(arg.IsCxxMacroGlobal ? arg.TypeAndValue.TypeName
                                                                : arg.LiteralIdentity);
         };
-        // The pointee const a named pointer argument was DECLARED with: its own TypeAndValue
-        // loses it on the identifier path, so a local or a global is read back from its owner.
-        const auto declaredPointeeConst = [&](const NamedVariable& arg) {
-            const auto spelledConst = [](const TypeAndValue& t) {
-                return t.PointeeConstBit() || (t.PointeeConstMask() & 1u) != 0;
+        const auto declaredPointerType = [&](const NamedVariable& arg) {
+            TypeAndValue type = arg.HasOriginalArgumentType
+                ? arg.OriginalArgumentType : arg.TypeAndValue;
+            auto restoreDeclaredCv = [&](const TypeAndValue& declared) {
+                if (!type.Pointer || !declared.Pointer
+                    || type.ValuePointerDepth() != declared.ValuePointerDepth())
+                    return;
+                if (!type.TypeName.empty() && !declared.TypeName.empty()
+                    && ResolveTypeAlias(type.TypeName) != ResolveTypeAlias(declared.TypeName))
+                    return;
+                const int depth = type.ValuePointerDepth();
+                const uint32_t pointeeMask = TypeAndValue::ConstBitsBelow(depth);
+                type.ConstMask = (type.ConstMask & ~pointeeMask)
+                    | (declared.ConstMask & pointeeMask);
+                type.CxxVolatileMask |= declared.CxxVolatileMask;
+                type.IsCxxPointeeVolatile = type.IsCxxPointeeVolatile
+                    || declared.IsCxxPointeeVolatile;
+                if (type.TypeName.empty()) type.TypeName = declared.TypeName;
             };
-            if (spelledConst(arg.TypeAndValue)) return true;
             if (!arg.CallerName.empty())
                 if (const NamedVariable* live = FindLiveNamedVariable(arg.CallerName))
-                    return spelledConst(live->TypeAndValue);
+                    restoreDeclaredCv(live->TypeAndValue);
             if (auto* global = llvm::dyn_cast_or_null<llvm::GlobalVariable>(arg.Storage))
                 for (const auto& [name, owner] : globalNamedVariable)
                     if (owner == global)
                         if (auto typed = globalVariableTypes.find(name);
                             typed != globalVariableTypes.end())
-                            return spelledConst(typed->second);
-            return false;
+                            restoreDeclaredCv(typed->second);
+            return type;
+        };
+        const auto declaredPointeeConst = [&](const NamedVariable& arg) {
+            const TypeAndValue type = declaredPointerType(arg);
+            return type.PointeeConstBit() || (type.PointeeConstMask() & 1u) != 0;
         };
         for (size_t i = 0; i < arguments.size(); ++i)
         {
@@ -4683,6 +4955,27 @@ bool LLVMBackend::RequestCxxVariadicConstructor(
             }();
             if (IsUnwrappedFatClosure(arg))
                 return giveUp("a capturing closure argument was not prepared for C++");
+            // A named function crosses as its pointer and is re-spelled as the function lvalue (REFFN2).
+            std::string armText;
+            const bool conditionalFunction = arg.Storage == nullptr && !IsCxxFunctionDesignatorArgument(arg)
+                && CxxConditionalFunctionArms(arg.Primary, armText);
+            if (IsCxxFunctionDesignatorArgument(arg) || conditionalFunction)
+            {
+                // A conditional over functions takes its signature from one leaf (all leaves share it).
+                TypeAndValue functionType = arg.TypeAndValue;
+                const llvm::Function* leaf = IsCxxFunctionDesignatorArgument(arg)
+                    ? llvm::dyn_cast<llvm::Function>(arg.Primary->stripPointerCasts())
+                    : UniformConditionalLeaf(arg.Primary);
+                if (leaf != nullptr)
+                    if (const FunctionSymbol* symbol = FindSymbolForFunction(leaf))
+                        functionType = FuncPtrSigOfSymbol(*symbol);
+                std::string fnSpelling;
+                if (!CxxThinFunctionPointerSpelling(functionType, fnSpelling))
+                    return giveUp("a function argument has no C++ spelling");
+                parameterSpellings.push_back(std::move(fnSpelling));
+                callArguments.push_back("(*p" + std::to_string(i + 1) + ")");
+                continue;
+            }
             std::string cflatType = cflatTypeOf(arg);
             if (cflatType.empty())
             {
@@ -4821,7 +5114,16 @@ bool LLVMBackend::RequestCxxVariadicConstructor(
                 {
                     // T416: no constructor binds this position by reference, so it travels by value.
                     const auto recordEntry = cxxRecordEntries_.find(typeName);
-                    if (recordEntry == cxxRecordEntries_.end()
+                    // REFFN2: an aggregate paren-init element that is a reference member binds the slot itself.
+                    bool aggregateReferenceElement = false;
+                    if (recordEntry != cxxRecordEntries_.end() && recordEntry->second.isAggregate)
+                    {
+                        const size_t bases = CxxAggregateBaseCount(typeName);
+                        if (i >= bases && i - bases < recordEntry->second.fields.size())
+                            aggregateReferenceElement = CxxBraceFieldIsReference(
+                                recordEntry->second.fields[i - bases].ctype);
+                    }
+                    if (recordEntry == cxxRecordEntries_.end() || aggregateReferenceElement
                         || CtorMayBindScalarByReference(recordEntry->second.members,
                             recordEntry->second.ctorTemplates, i, arguments.size()))
                         spelling += " &";
@@ -4844,15 +5146,22 @@ bool LLVMBackend::RequestCxxVariadicConstructor(
                 }
             }
             else if ((arg.TypeAndValue.Pointer
-                      && (!arg.TypeAndValue.IsAlias || arg.TypeAndValue.IsCxxRefToPointer)
+                      && (!arg.TypeAndValue.IsAlias || arg.TypeAndValue.IsCxxRefToPointer
+                          || arg.TypeAndValue.ValuePointerDepth() >= 2)
                       && !arg.TypeAndValue.IsFunctionPointer
                       && !IsCxxFixedArrayArgument(arg))
                      || stringLiteral)
             {
                 // Keep a pointer's caller slot or xvalue category across the ctor wrapper.
-                // A named argument's own TypeAndValue drops `const int *` (the identifier path
-                // keeps no pointee const), so its declared variable is the source of truth.
-                if (declaredPointeeConst(arg) && !spelling.starts_with("const "))
+                const int pointerDepth = arg.TypeAndValue.ValuePointerDepth();
+                if (pointerDepth >= 2)
+                {
+                    TypeAndValue pointerType = declaredPointerType(arg);
+                    if (pointerType.TypeName.empty()) pointerType.TypeName = arg.InferSourceTypeName;
+                    if (!CxxPointerTypeSpelling(pointerType, spelling))
+                        return giveUp("a multi-level pointer constructor argument has no full C++ spelling");
+                }
+                else if (declaredPointeeConst(arg) && !spelling.starts_with("const "))
                     spelling = "const " + spelling;
                 llvm::Value* movedPointerObject = arg.CxxMovedPointerObject != nullptr
                     ? arg.CxxMovedPointerObject
@@ -4864,10 +5173,20 @@ bool LLVMBackend::RequestCxxVariadicConstructor(
                         && CxxPointerObjectIsConst(arg, movedPointerObject)))
                     && spelling.find("const", pointerStar) == std::string::npos)
                     spelling.insert(pointerStar + 1, " const");
-                if (arg.TypeAndValue.IsCxxPointeeVolatile) PrependCv(spelling, "volatile ");
+                if (pointerDepth < 2 && arg.TypeAndValue.IsCxxPointeeVolatile)
+                    PrependCv(spelling, "volatile ");
                 const bool xvalue = stringLiteral || IsCxxRvalueReferenceArgument(arg);
                 if (arg.TypeAndValue.IsCxxRefToPointer && arg.TypeAndValue.CxxConstRef() && !xvalue)
                     spelling += " const";
+                // VOLCV3: preserve top-level const-only pointer objects as well as const volatile ones.
+                if (arg.TypeAndValue.CxxTopLevelConst || arg.TypeAndValue.CxxTopLevelVolatile)
+                {
+                    const bool constObject = (arg.TypeAndValue.CxxTopLevelConst
+                        || (arg.TypeAndValue.CxxTopLevelVolatile && arg.IsTopLevelConst))
+                        && spelling.find("const", spelling.rfind('*')) == std::string::npos;
+                    if (constObject) spelling += " const";
+                    if (arg.TypeAndValue.CxxTopLevelVolatile) spelling += " volatile";
+                }
                 if (xvalue)
                 {
                     callArgument = "static_cast<" + spelling + " &&>(" + callArgument + ")";
@@ -5231,6 +5550,20 @@ bool LLVMBackend::RequestCxxVariadicConstructor(
         if (!requested)
         {
             lastCxxVariadicCtorClangRefused_ = !lastCxxWrapperNoViableAtRequest_;
+            // LVPAR2: a listed pick for a scoped enum (ranked as int) is no fallback: clang's
+            // "no viable" stands. A listed refusal keeps its own diagnostic.
+            if (scopedEnumArgument && !declaredWrapperCtor && lastCxxWrapperNoViableAtRequest_)
+            {
+                std::vector<TypeAndValue> listedTypes;
+                for (const NamedVariable& argument : arguments) listedTypes.push_back(argument.TypeAndValue);
+                std::string listedWhy;
+                if (SelectCxxConstructor(typeName, listedTypes, listedWhy, /*allowNumericConversions*/ true,
+                                         &arguments) != nullptr)
+                {
+                    declaredWrapperCtor = true;
+                    lastCxxVariadicCtorClangRefused_ = true;
+                }
+            }
             if (noViableCandidate != nullptr)
                 *noViableCandidate = lastCxxWrapperNoViableAtRequest_;
             // Clang selected a constructor whose body failed to instantiate: its refusal stands.

@@ -3878,7 +3878,7 @@ std::string ForwardRefScanner::EncodePlainFunctionTypeScanner(
     }
 
 std::optional<int64_t> ForwardRefScanner::ScannerFoldIfConst(antlr4::tree::ParseTree* node) {
-        return FoldCompileTimeInt(compilerLLVM, node);
+        return FoldIfConstChecked(compilerLLVM, node);
     }
 
 std::optional<int64_t> ForwardRefScanner::ScannerFoldIfConstLeaf(antlr4::tree::ParseTree* node) {

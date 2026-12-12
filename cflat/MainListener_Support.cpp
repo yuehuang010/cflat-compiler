@@ -1225,6 +1225,86 @@ bool IsStructurallyGrouped(antlr4::tree::ParseTree* node) {
 bool IsGroupedFoldCandidate(antlr4::tree::ParseTree* node) {
     return IsStructurallyGrouped(node) && HasNoTypedCast(node);
 }
+// If-const fold mode (set only by FoldIfConstChecked). Outside it the scanner keeps its int32 limit.
+// In it a static or literal outside int32 folds, and every sign-sensitive operand (an unsigned static of
+// any value, or a wide value) is counted: such a fold is kept only if its shape is sign-agnostic.
+static thread_local bool gIfConstFoldMode = false;
+static thread_local int gIfConstSignHits = 0;
+
+static antlr4::tree::ParseTree* IfConstUnwrapSingle(antlr4::tree::ParseTree* node)
+{
+    while (auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node))
+    {
+        // A primary stops the walk: its single child may be a terminal literal. A postfix with one child
+        // is only a wrapper (a parenthesized group, say), so the walk goes on into it.
+        if (dynamic_cast<CFlatParser::PrimaryExpressionContext*>(node) != nullptr
+            || rule->children.size() != 1)
+            break;
+        node = rule->children[0];
+    }
+    return node;
+}
+
+// A bare leaf: a primary or postfix leaf, optionally under one `!`. Arithmetic, `~` and unary minus
+// are not leaves: over a sign-sensitive operand they wrap in C++ where the int64 fold does not.
+static std::optional<int64_t> IfConstBareLeaf(LLVMBackend* compiler, antlr4::tree::ParseTree* node)
+{
+    auto* n = IfConstUnwrapSingle(node);
+    // A parenthesized group is a primary: its inner expression must itself be a bare leaf.
+    auto* paren = dynamic_cast<CFlatParser::PrimaryExpressionContext*>(n);
+    if (paren != nullptr && paren->expression() != nullptr && paren->children.size() == 3)
+        return IfConstBareLeaf(compiler, paren->expression());
+    if (dynamic_cast<CFlatParser::PostfixExpressionContext*>(n) != nullptr || paren != nullptr)
+        return FoldCompileTimeIntLeaf(compiler, n);
+    auto* unary = dynamic_cast<CFlatParser::UnaryExpressionContext*>(n);
+    if (unary == nullptr || unary->children.size() != 2 || unary->unaryOperator() == nullptr
+        || unary->unaryOperator()->getText() != "!")
+        return std::nullopt;
+    auto inner = IfConstBareLeaf(compiler, unary->children[1]);
+    if (!inner) return std::nullopt;
+    return (*inner == 0) ? int64_t(1) : int64_t(0);
+}
+
+// Sign-agnostic shapes: one bare leaf, or one comparison of two non-negative bare leaves. A value
+// >= 0 converts the same way under signed and unsigned rules, so the int64 compare matches C++.
+static bool IfConstSignShapeOk(LLVMBackend* compiler, antlr4::tree::ParseTree* node)
+{
+    auto* top = IfConstUnwrapSingle(node);
+    auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(top);
+    const bool compare = rule != nullptr && rule->children.size() == 3
+        && (dynamic_cast<CFlatParser::RelationalExpressionContext*>(top) != nullptr
+            || dynamic_cast<CFlatParser::EqualityExpressionContext*>(top) != nullptr);
+    if (!compare) return IfConstBareLeaf(compiler, top).has_value();
+    for (size_t k : {size_t(0), size_t(2)})
+    {
+        auto v = IfConstBareLeaf(compiler, rule->children[k]);
+        if (!v || *v < 0) return false;
+    }
+    return true;
+}
+
+std::optional<int64_t> ScannerIntegerLiteralLeaf(const std::string& text)
+{
+    if (!gIfConstFoldMode) return ParseScannerIntegerLiteral(text);
+    auto v = ParseScannerIntegerLiteralCapped(text, INT64_MAX);
+    if (v && !InScannerInt32Range(*v)) ++gIfConstSignHits;
+    return v;
+}
+
+std::optional<int64_t> FoldIfConstChecked(LLVMBackend* compiler, antlr4::tree::ParseTree* node)
+{
+    const bool prevMode = gIfConstFoldMode;
+    const int prevHits = gIfConstSignHits;
+    gIfConstFoldMode = true;
+    gIfConstSignHits = 0;
+    auto folded = FoldCompileTimeInt(compiler, node);
+    bool ok = folded.has_value();
+    if (ok && gIfConstSignHits > 0) ok = IfConstSignShapeOk(compiler, node);
+    gIfConstFoldMode = prevMode;
+    gIfConstSignHits = prevHits;
+    return ok ? folded : std::nullopt;
+}
+
 std::optional<int64_t> FoldCompileTimeInt(LLVMBackend* compiler, antlr4::tree::ParseTree* node) {
         if (node == nullptr) return std::nullopt;
         if (auto* c = dynamic_cast<CFlatParser::ConditionalExpressionContext*>(node))
@@ -1426,6 +1506,7 @@ static StaticMemberFoldResult ResolveStaticPath(LLVMBackend* compiler, const std
     result.Found = true;
     result.Accessible = status != LLVMBackend::CxxStaticDataValueStatus::Inaccessible;
     result.IsIntegerConstant = status == LLVMBackend::CxxStaticDataValueStatus::IntegerConstant;
+    result.IsUnsigned = result.IsIntegerConstant && compiler->CxxStaticDataIsUnsigned(owner, segments.back().Name);
     result.Value = value;
     return result;
 }
@@ -1928,7 +2009,7 @@ std::optional<int64_t> FoldCompileTimeIntLeaf(LLVMBackend* compiler, antlr4::tre
                 return InScannerInt32Range(out) ? std::optional<int64_t>(out) : std::nullopt;
             }
             if (n->unaryExpression() != nullptr) return FoldCompileTimeIntLeaf(compiler, n->unaryExpression());
-            return ParseScannerIntegerLiteral(n->getText());
+            return ScannerIntegerLiteralLeaf(n->getText());
         }
         if (auto* n = dynamic_cast<CFlatParser::UnaryExpressionContext*>(node))
         {
@@ -1976,9 +2057,14 @@ std::optional<int64_t> FoldCompileTimeIntLeaf(LLVMBackend* compiler, antlr4::tre
             if (auto count = FoldScanTimeCountof(compiler, n)) return count;
             const auto staticMember = ResolveCxxStaticMemberPath(compiler, n);
             if (staticMember.Found)
-                return staticMember.Accessible && staticMember.IsIntegerConstant
-                    && InScannerInt32Range(staticMember.Value)
-                    ? std::optional<int64_t>(staticMember.Value) : std::nullopt;
+            {
+                if (!staticMember.Accessible || !staticMember.IsIntegerConstant) return std::nullopt;
+                if (!gIfConstFoldMode)
+                    return InScannerInt32Range(staticMember.Value)
+                        ? std::optional<int64_t>(staticMember.Value) : std::nullopt;
+                if (staticMember.IsUnsigned || !InScannerInt32Range(staticMember.Value)) ++gIfConstSignHits;
+                return staticMember.Value;
+            }
             if (compiler != nullptr && n->primaryExpression() != nullptr
                 && n->primaryExpression()->genericIdentifier() != nullptr
                 && n->primaryExpression()->genericIdentifier()->Identifier() != nullptr
@@ -2065,7 +2151,7 @@ std::optional<int64_t> FoldCompileTimeIntLeaf(LLVMBackend* compiler, antlr4::tre
             if (n->expression() != nullptr) return std::nullopt;  // nameof/typeof(expr)
             if (auto* gid = n->genericIdentifier())
                 return FoldCompileTimeIdentifier(compiler, gid);
-            return ParseScannerIntegerLiteral(n->getText());
+            return ScannerIntegerLiteralLeaf(n->getText());
         }
         // A bare `genericIdentifier` node, which is what the generic-argument funnels hand us for
         // `Buf<int, CAP>` - it never reaches this folder wrapped in a primaryExpression.
@@ -2457,7 +2543,7 @@ bool ScannerMulOverflow(int64_t a, int64_t b, int64_t* out) {
         if (a == -1 && b == INT64_MIN) return true;
         return *out / a != b;
     }
-std::optional<int64_t> ParseScannerIntegerLiteral(const std::string& textIn) {
+std::optional<int64_t> ParseScannerIntegerLiteralCapped(const std::string& textIn, int64_t cap) {
         if (textIn == "true") return (int64_t)1;
         if (textIn == "false") return (int64_t)0;
         std::string text = textIn;
@@ -2480,9 +2566,12 @@ std::optional<int64_t> ParseScannerIntegerLiteral(const std::string& textIn) {
         uint64_t v = 0;
         auto res = std::from_chars(text.data() + pos, text.data() + text.size(), v, base);
         if (res.ec != std::errc() || res.ptr != text.data() + text.size()) return std::nullopt;
-        if (v > (uint64_t)INT32_MAX) return std::nullopt;
+        if (v > (uint64_t)cap) return std::nullopt;
         int64_t out = neg ? -(int64_t)v : (int64_t)v;
-        return InScannerInt32Range(out) ? std::optional<int64_t>(out) : std::nullopt;
+        return (out >= -cap && out <= cap) ? std::optional<int64_t>(out) : std::nullopt;
+    }
+std::optional<int64_t> ParseScannerIntegerLiteral(const std::string& textIn) {
+        return ParseScannerIntegerLiteralCapped(textIn, INT32_MAX);
     }
 std::string getDirectDeclName(CFlatParser::DirectDeclaratorContext* d)
 {

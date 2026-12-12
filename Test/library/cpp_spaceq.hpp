@@ -1,4 +1,5 @@
 #include <compare>
+#include <cstddef>
 namespace spaceq {
 inline int se(int value) { return value; }
 
@@ -194,6 +195,14 @@ struct RN {
     explicit RN(int value) : v(value) {}
     operator int() const { return v; }
 };
+struct PlusExplicit {
+    int v;
+    explicit PlusExplicit(int value) : v(value) {}
+};
+struct PlusImplicit {
+    int v;
+    PlusImplicit(int value) : v(value) {}
+};
 // E: unscoped enum; an int reaches it through no implicit conversion in C++ or CFlat.
 enum E { EZero = 0, EOne = 1 };
 // RD: same shape as RN; the CFlat test defines operator-(RD, double) beside nothing else.
@@ -202,6 +211,140 @@ struct RD {
     explicit RD(int value) : v(value) {}
     operator int() const { return v; }
 };
+// BOTHCONV: operator const char* and operator int; clang's `c + 5` takes operator int (12).
+struct BothConv {
+    int v;
+    explicit BothConv(int value) : v(value) {}
+    operator const char*() const { return "abc"; }
+    operator int() const { return v; }
+};
+
+inline char ptrOnlyText[] = "abcdefgh";
+inline int ptrOnlyNumbers[] = { 10, 20, 30, 40, 50 };
+inline const char* ptrOnlyConstText = ptrOnlyText;
+
+struct PtrConstOnly { operator const char*() const { return ptrOnlyText + 2; } };
+struct PtrMutableOnly { operator char*() const { return ptrOnlyText + 2; } };
+struct PtrIntOnly { operator int*() const { return ptrOnlyNumbers + 1; } };
+inline int ptrTwoISelected = 0;
+struct PtrTwoI {
+    operator int() const { ptrTwoISelected = 1; return 1; }
+    operator long() const { ptrTwoISelected = 2; return 1; }
+};
+struct PtrOneL { operator long() const { return 2; } };
+// PTRIDX: unsigned and bool sole conversions must zero-extend at a built-in pointer step.
+inline unsigned char ptrBigBytes[300];
+struct UCharOnly { operator unsigned char() const { return 200; } };
+struct UShortOnly { operator unsigned short() const { return 40000; } };
+struct UIntOnly { operator unsigned int() const { return 0x80000000u; } };
+struct BoolOnly { operator bool() const { return true; } };
+// ARRIDX: a class index into a fixed array or built-in pointer step (clang: an exact ptrdiff_t
+// conversion wins; a floating conversion ties any other integral one, refused).
+inline int arrIdxArr[4] = { 10, 20, 30, 40 };
+struct ArrIdxHolder { int f[4]; };
+struct ArrIdxLong { operator long() const { return 3; } };
+struct ArrIdxIntLong { operator int() const { return 1; } operator std::ptrdiff_t() const { return 3; } };
+struct ArrIdxUInt { operator unsigned() const { return 3u; } };
+struct ArrIdxIntDouble { operator int() const { return 2; } operator double() const { return 2.0; } };
+struct ArrIdxLongDouble { operator std::ptrdiff_t() const { return 3; } operator double() const { return 2.0; } };
+struct ArrIdxIntLongDouble { operator int() const { return 2; } operator std::ptrdiff_t() const { return 2; } operator double() const { return 2.0; } };
+// F2 (ARRIDX r1): exact ptrdiff_t pick beats the floating one at p - t; the int pick ties with it.
+struct ArrIdxLongDoubleConstInt { operator long() const { return 1; } operator double() const { return 2.0; } operator const int*() const { return nullptr; } };
+struct ArrIdxIntDoubleConstInt { operator int() const { return 1; } operator double() const { return 2.0; } operator const int*() const { return nullptr; } };
+struct ArrIdxBoolDouble { operator bool() const { return true; } operator double() const { return 2.0; } };
+struct ArrIdxIntChar { operator int() const { return 2; } operator const char*() const { return "xyz"; } };
+// ICP: {int, const char*} class; the comparison and difference cells select by the conversion taken.
+inline int ptrIcpSelected = 0;
+struct PtrIcpIntChar {
+    operator int() const { ptrIcpSelected = 1; return 5; }
+    operator const char*() const { ptrIcpSelected = 2; return ptrOnlyText + 2; }
+};
+struct PtrDoubleChar {
+    operator double() const { ptrIcpSelected = 1; return 5.0; }
+    operator const char*() const { ptrIcpSelected = 2; return ptrOnlyText + 2; }
+};
+inline volatile int* ptrOnlyVolatileRows[] = { ptrOnlyNumbers, ptrOnlyNumbers + 1 };
+struct PtrVolatileRowsConv { operator volatile int**() const { return ptrOnlyVolatileRows; } };
+inline volatile int** PointerVolatileRows() { return ptrOnlyVolatileRows; }
+inline int* volatile ptrOnlyVolatilePointerRows[] = { ptrOnlyNumbers, ptrOnlyNumbers + 1 };
+struct PtrVolatilePointerRowsConv { operator int* volatile*() const { return ptrOnlyVolatilePointerRows; } };
+inline int* volatile* PointerVolatilePointerRows() { return ptrOnlyVolatilePointerRows; }
+struct PtrBothZero {
+    operator const char*() const { return ptrOnlyText + 2; }
+    operator int() const { return 0; }
+};
+struct PtrVoidOnlyConv { operator void*() const { return ptrOnlyText + 2; } };
+struct PtrConstMutableConv {
+    operator const char*() const { ptrIcpSelected = 2; return ptrOnlyText + 2; }
+    operator char*() const { ptrIcpSelected = 3; return ptrOnlyText + 2; }
+};
+// ICP3: cv-distinct pointer conversion pairs; a member operator> / free operator< beside a pointer conversion.
+struct PtrMutableVolatileConv {
+    operator char*() const { ptrIcpSelected = 3; return ptrOnlyText + 2; }
+    operator volatile char*() const { ptrIcpSelected = 4; return ptrOnlyText + 2; }
+};
+struct PtrConstVolatileConv {
+    operator const char*() const { ptrIcpSelected = 2; return ptrOnlyText + 2; }
+    operator volatile char*() const { ptrIcpSelected = 4; return ptrOnlyText + 2; }
+};
+inline volatile char* ptrOnlyVolatileText = ptrOnlyText + 2;
+inline const volatile char* ptrOnlyCvText = ptrOnlyText;
+struct PtrMemberGreater {
+    operator const char*() const { ptrIcpSelected = 2; return ptrOnlyText + 2; }
+    bool operator>(const char*) const { ptrIcpSelected = 9; return true; }
+};
+struct PtrFreeLess { operator const char*() const { ptrIcpSelected = 2; return ptrOnlyText + 2; } };
+inline bool operator<(const char*, const PtrFreeLess&) { ptrIcpSelected = 7; return true; }
+
+inline long PointerLong() { return 1; }
+inline char PointerChar() { return 1; }
+inline std::ptrdiff_t PointerDiff() { return 1; }
+inline const char* PointerLiteral() { return "xy"; }
+inline const char* PointerSameArray() { return ptrOnlyText + 6; }
+inline int PointerRead(const char* value) { return value[0]; }
+inline int PointerRead(char* value) { return value[0]; }
+inline int PointerRead(int* value) { return *value; }
+inline int* ptrOnlyRows[] = { ptrOnlyNumbers, ptrOnlyNumbers + 3 };
+inline int** PointerRows() { return ptrOnlyRows; }
+inline int** ptrOnlyPlanes[] = { ptrOnlyRows, ptrOnlyRows + 1 };
+struct PtrRowsConv { operator int**() const { return ptrOnlyRows; } };
+struct PtrRowsConstConv { operator int* const*() const { return ptrOnlyRows; } };
+struct PtrPlanesConv { operator int***() const { return ptrOnlyPlanes; } };
+inline void* ptrOnlyVoids[] = { ptrOnlyNumbers, ptrOnlyNumbers + 3 };
+struct PtrVoidsConv { operator void**() const { return ptrOnlyVoids; } };
+struct PtrRowsConstIntConv { operator const int**() const { return (const int**)ptrOnlyRows; } };
+}
+// ICP3: namespace operator- templates over any `T*` beside a class that reaches the built-in difference.
+namespace spaceqtpl {
+inline char tplText[] = "abcdefgh";
+struct TplRight { int v = 0; };
+template <class T> int operator-(T*, const TplRight&) { return 41; }
+template <class T> int operator-(const T*, const TplRight&) { return 40; }
+struct TplConstConv { operator const char*() const { return tplText + 2; } };
+}
+namespace spaceqrelun {
+struct RelunRN {
+    int v;
+    explicit RelunRN(int value) : v(value) {}
+    operator int() const { return v; }
+};
+struct RelunRI {
+    int v;
+    explicit RelunRI(int value) : v(value) {}
+    operator int() const { return v; }
+};
+// RELCONVE: C++ free (class, long) operators beside the built-in reached through operator int.
+struct RelunRC {
+    int v;
+    explicit RelunRC(int value) : v(value) {}
+    operator int() const { return v; }
+};
+inline bool operator<(RelunRC, long) { return false; }
+inline bool operator==(RelunRC, long) { return true; }
+inline bool operator<=(const RelunRC&, const long&) { return false; }
+// RELCONVE: no conversion; CFlat (int)+(long) / (int)+(char) operators rank a bool operand to int.
+struct RelunRB { int v; explicit RelunRB(int value) : v(value) {} };
+struct RelunRB2 { int v; explicit RelunRB2(int value) : v(value) {} };
 }
 // RDDERIV: RN with a derived class RD (RD : RN, ctor uses RN(int)); clang declares RN's implicit copy/move ctors.
 namespace spaceqd {
@@ -227,4 +370,103 @@ struct PC2 {
     PC2(const RN& r = RN(0)) : v(r.v) {}
     operator int() const { return v; }
 };
+inline int bvopCopies = 0;
+inline int bvopDtors = 0;
+inline int bvopMoves = 0;
+inline void bvopReset() { bvopCopies = 0; bvopDtors = 0; bvopMoves = 0; }
+inline int bvopCopyCount() { return bvopCopies; }
+inline int bvopDtorCount() { return bvopDtors; }
+inline int bvopMoveCount() { return bvopMoves; }
+struct PBTrivial { int v; PBTrivial(int value = 0) : v(value) {} };
+struct PB {
+    int v;
+    PB(int value = 0) : v(value) {}
+    PB(const PB& other) : v(other.v) { ++bvopCopies; }
+};
+struct PBDtor {
+    int v;
+    PBDtor(int value = 0) : v(value) {}
+    PBDtor(const PBDtor& other) : v(other.v) { ++bvopCopies; }
+    ~PBDtor() { ++bvopDtors; }
+};
+struct PBDeleted {
+    int v;
+    PBDeleted(int value = 0) : v(value) {}
+    PBDeleted(const PBDeleted&) = delete;
+    ~PBDeleted() { ++bvopDtors; }
+};
+struct PBMoveOnly {
+    int v;
+    PBMoveOnly(int value = 0) : v(value) {}
+    PBMoveOnly(const PBMoveOnly&) = delete;
+    PBMoveOnly(PBMoveOnly&& other) noexcept : v(other.v) { ++bvopMoves; }
+    ~PBMoveOnly() { ++bvopDtors; }
+};
+inline PBTrivial makePBTrivial(int value) { return PBTrivial(value); }
+inline PB makePB(int value) { return PB(value); }
+inline PBDtor makePBDtor(int value) { return PBDtor(value); }
+inline PBDeleted makePBDeleted(int value) { return PBDeleted(value); }
+inline PBMoveOnly makePBMoveOnly(int value) { return PBMoveOnly(value); }
+}
+// DERIVOP: derived operands at CFlat by-value base parameters (operators, calls, converting ctors).
+// EM puts EN second (nonzero base offset); EC counts copies so the slice runs the base copy ctor.
+namespace spaceqe {
+struct EN {
+    int v;
+    explicit EN(int value) : v(value) {}
+    operator int() const { return v; }
+};
+struct EP { int pad[3]; EP() : pad{1, 2, 3} {} };
+struct EM : EP, EN { int extra; explicit EM(int value) : EN(value), extra(99) {} };
+struct ED : EN { explicit ED(int value) : EN(value) {} };
+inline int ec_copies = 0;
+struct EC {
+    int v;
+    explicit EC(int value) : v(value) {}
+    EC(const EC& other) : v(other.v + 100) { ++ec_copies; }
+    ~EC() {}
+    operator int() const { return v; }
+};
+struct EE : EC { explicit EE(int value) : EC(value) {} };
+struct EB { int v; explicit EB(int value) : v(value) {} EB(EN n) : v(n.v + 10) {} };
+// DERIVOP r2: by-value base ctor params with the base at a non-zero offset (EM: EN after EP; EF: EC after EP).
+struct EH { int v; EH(EN n) : v(n.v) {} };
+struct EF : EP, EC { explicit EF(int value) : EC(value) {} };
+struct EHC { int v; EHC(EC c) : v(c.v) {} };
+// DERIVOP r2: a base whose copy is deleted never takes a derived value by value.
+struct EDB { int v; explicit EDB(int value) : v(value) {} EDB(const EDB&) = delete; };
+struct EDD : EDB { explicit EDD(int value) : EDB(value) {} };
+}
+namespace spaceqs {
+// SCALARLHS: a scalar lhs beside a class that converts to int (user operator outranks the built-in).
+struct SB { int v; explicit SB(int value) : v(value) {} operator int() const { return v; } };
+struct SD : SB { explicit SD(int value) : SB(value) {} };
+}
+namespace spaceqr {
+// SCALARLHS r3: two viable CFlat overloads with no dominating winner keep the built-in (clang ambiguous).
+struct RB { int v; explicit RB(int value) : v(value) {} operator int() const { return v; } };
+struct RD : RB { explicit RD(int value) : RB(value) {} };
+}
+
+// RDAMB: scalar-left ties that clang reports ambiguous.
+namespace rdamb {
+struct B {
+    int v;
+    explicit B(int value) : v(value) {}
+    operator int() const { return v; }
+};
+struct D : B {
+    explicit D(int value) : B(value) {}
+};
+struct C {
+    int v;
+    explicit C(int value) : v(value) {}
+    operator int() const { return v; }
+};
+}
+inline int operator-(int lhs, const rdamb::C& rhs) { return lhs + rhs.v; }
+// SLNAT: no conversion operator and no built-in rival; clang ties (double,NC) with (long,NC) for int.
+namespace slnat {
+struct NC { int v; explicit NC(int value) : v(value) {} };
+struct NI { int v; explicit NI(int value) : v(value) {} };
 }

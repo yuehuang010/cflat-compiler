@@ -2683,6 +2683,9 @@ void LLVMBackend::RegisterCGlobals(const std::vector<CGlobalEntry>& globals, con
         for (const CGlobalEntry& e : globals)
         {
             if (e.name.empty()) continue;
+            // FNREFARG: a C++ reference to a function POINTER is no function reference (NEW-1).
+            if (e.type.IsCxxRefToPointer && !e.linkageName.empty())
+                cxxRefToPointerGlobalSymbols_.insert(e.linkageName);
             if (!e.bindRefusal.empty())
             {
                 if (!globalNamedVariable.count(e.name))
@@ -4394,6 +4397,7 @@ void LLVMBackend::RegisterCRecords(std::vector<CRecordEntry>& records, const std
                             && !tv.IsFunctionPointer && !tv.IsCxxRef())
                             tv.PointerDepth = 1;
                         MarkCxxDeclaredConstField(tv, r.isCxx && f.isConst && !f.isMutable);
+                        tv.CxxTopLevelConst = r.isCxx && f.isConst && !f.isMutable && tv.Pointer;
                         // A C++ `int* volatile f` field: the object-level volatile `&` must shift into level 1.
                         tv.CxxTopLevelVolatile = r.isCxx && f.isTopLevelVolatile;
                         if (r.isCxx && !arrDims.empty())
@@ -4619,6 +4623,7 @@ void LLVMBackend::RegisterCRecords(std::vector<CRecordEntry>& records, const std
                         tv.TypeName = tag;   // keep Pointer / ElemPointer as the mapper set them
                 }
                 tv.CxxTopLevelVolatile = r.isCxx && f.isTopLevelVolatile;
+                tv.CxxTopLevelConst = r.isCxx && f.isConst && !f.isMutable && tv.Pointer;
                 if (r.isCxx && !arrDims.empty())
                     tv.CxxVolatileMask = CxxSpellingVolatileMask(f.ctype + "*");
                 DeclTypeAndValue d;
@@ -6454,7 +6459,7 @@ std::string LLVMBackend::DisplayCxxClassName(const std::string& typeName) const
 {
         TypeAndValue probe;
         probe.TypeName = typeName;
-        return SpellType(*this, probe);
+        return SpellDiagnosticType(*this, probe);
     }
 
 bool LLVMBackend::CxxMemberLookupAmbiguous(const std::string& typeName,
@@ -8837,6 +8842,18 @@ LLVMBackend::CxxStaticDataValueStatus LLVMBackend::LookupCxxStaticDataValue(
         value = variable->constantValue;
         return FoldableStaticValue(*variable, value)
             ? CxxStaticDataValueStatus::IntegerConstant : CxxStaticDataValueStatus::NotConstant;
+}
+
+bool LLVMBackend::CxxStaticDataIsUnsigned(const std::string& owner, const std::string& member)
+{
+        const std::string resolvedOwner = ResolveTypeAlias(owner);
+        auto record = cxxRecordEntries_.find(resolvedOwner);
+        if (record == cxxRecordEntries_.end()) return false;
+        auto variable = std::find_if(record->second.staticVars.begin(), record->second.staticVars.end(),
+                                     [&](const auto& candidate) { return candidate.name == member; });
+        if (variable == record->second.staticVars.end()) return false;
+        TypeAndValue tv;
+        return MapCTypeToTypeAndValue(variable->ctype, tv, /*cxxBoundary*/ true) && tv.IsUnsignedInteger() > 0;
 }
 
 /*

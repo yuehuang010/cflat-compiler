@@ -1,4 +1,5 @@
 #include "MainListener.h"
+#include "CxxSpelling.h"
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/Support/SaveAndRestore.h>
 #include <llvm/IR/Instructions.h>
@@ -8271,6 +8272,15 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             }
                         }
 
+                        // [over.built]: `p[t]` (or `arr[t]` on a fixed array) with a C++ class index steps
+                        // by ptrdiff_t, as `p + t` does.
+                        if (rvalue && rvalue->getType()->isStructTy()
+                            && (namedVar.TypeAndValue.Pointer || hasFixedArrayShape(namedVar)))
+                            if (auto step = SelectCxxPtrdiffIndex(expressCtx, idxNamed.TypeAndValue.TypeName, &idxNamed, "[]"))
+                                if (auto* converted = ExtendCxxPtrdiffIndex(expressCtx,
+                                        Compiler(expressCtx)->ConvertViaImplicitConversionOperator(
+                                            rvalue, *step, idxNamed.IsRvalue ? &idxNamed : nullptr), *step))
+                                    rvalue = converted;
                         if (!(rvalue && rvalue->getType()->isIntegerTy()))
                         {
                             LogErrorContext(expressCtx, "Expecting be an integer type.");
@@ -11527,8 +11537,10 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     : Compiler(ctx)->CreateLoad(namedVar.Storage);
                             else if (namedVar.Primary != nullptr)
                             {
+                                // FNREFARG: a call returning `R (&)(A)` already yields the code address.
                                 if (namedVar.TypeAndValue.IsAlias && !namedVar.TypeAndValue.Pointer
-                                    && namedVar.Primary->getType()->isPointerTy())
+                                    && namedVar.Primary->getType()->isPointerTy()
+                                    && !llvm::isa<llvm::CallBase>(namedVar.Primary))
                                     funcPtr = Compiler(ctx)->CreateLoad(
                                         Compiler(ctx)->GetType(namedVar.TypeAndValue), namedVar.Primary);
                                 else
@@ -11537,7 +11549,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             if (funcPtr != nullptr && funcPtrTV.IsThinFnPtr()
                                 && namedVar.TypeAndValue.Pointer
                                 && !namedVar.TypeAndValue.IsCxxRefToPointer
-                                && !namedVar.TypeAndValue.ElemPointer)
+                                && !namedVar.TypeAndValue.ElemPointer
+                                && !Compiler(ctx)->IsCxxFunctionCallResultArgument(namedVar))
                                 funcPtr = Compiler(ctx)->CreateLoad(
                                     Compiler(ctx)->BuildThinFnPtrType(funcPtrTV), funcPtr);
 
@@ -14186,11 +14199,15 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                         Compiler(ctx)->lastCxxRetTemp_;
                                                     LLVMBackend::NamedVariable elementVar = elementNV;
                                                     elementVar.Primary = elementValue;
+                                                    const bool topLevelCvPointer = elementNV.TypeAndValue.Pointer
+                                                        && (elementNV.TypeAndValue.CxxTopLevelConst
+                                                            || elementNV.TypeAndValue.CxxTopLevelVolatile);
                                                     const bool scalarLvalue = !cxxClassElement
                                                         && elementNV.Storage != nullptr
                                                         && !elementNV.IsRvalue
                                                         && !elementNV.IsExplicitMove
-                                                        && !elementNV.TypeAndValue.IsConstObject()
+                                                        && (!elementNV.TypeAndValue.IsConstObject()
+                                                            || topLevelCvPointer)
                                                         && !elementNV.IsCxxMacroGlobal
                                                         && !elementNV.IsCxxMacroJoin
                                                         && !Compiler(ctx)->IsNullPointerConstantArgument(
@@ -14198,7 +14215,12 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                         && !Compiler(ctx)->IsImportedEnumeratorStorage(
                                                             elementNV.Storage)
                                                         && (elementValue->getType()->isIntegerTy()
-                                                            || elementValue->getType()->isFloatingPointTy());
+                                                            || elementValue->getType()->isFloatingPointTy()
+                                                            || topLevelCvPointer
+                                                            || (elementNV.TypeAndValue.Pointer
+                                                                && !elementNV.TypeAndValue.IsFunctionPointer
+                                                                && !elementNV.TypeAndValue.IsArrayView));
+                                                    // VOLCV: a braced cv-qualified pointer lvalue still denotes its caller's object.
                                                     // Keep an lvalue's address for its C++ copy ctor. A
                                                     // class call result carries its sret temp and must use
                                                     // the move ctor before the ordinary temp destructor.
@@ -14241,6 +14263,13 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                         elementVar.CxxImportedLiteral =
                                                             Compiler(ctx)->CxxImportedConstantLiteral(elementNV);
                                                         Compiler(ctx)->RecordCxxConstantBraceElement(elementVar, elementValue);
+                                                        // CNARROW: a folded integer element (`cl + 1`) keeps its constant for the narrowing probe.
+                                                        if (elementVar.LiteralIdentity.empty() && elementVar.CxxImportedLiteral.empty()
+                                                            && !elementVar.ConstFoldInt.has_value() && !elementVar.IsExplicitMove
+                                                            && !elementVar.TypeAndValue.Pointer && elementVar.TypeAndValue.IsInteger() != -1
+                                                            && !llvm::isa_and_nonnull<llvm::GlobalVariable>(elementVar.Storage)
+                                                            && Compiler(ctx)->ResolveEnumTypeName(elementVar.TypeAndValue.TypeName).empty())
+                                                            elementVar.ConstFoldInt = FoldCompileTimeInt(Compiler(ctx), expression);
                                                     }
                                                     std::string backingError;
                                                     if (slotTernaryBuilt)
@@ -16390,6 +16419,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         argNV.TypeAndValue.CxxSpelledCvrQualifier;
                                     argVar.TypeAndValue.CxxTopLevelVolatile =
                                         argNV.TypeAndValue.CxxTopLevelVolatile;
+                                    argVar.TypeAndValue.CxxTopLevelConst = argNV.TypeAndValue.CxxTopLevelConst;
                                     // A C++ `volatile T*` result keeps its volatile pointee: [conv.qual] judges it.
                                     argVar.TypeAndValue.IsCxxPointeeVolatile = argNV.TypeAndValue.IsCxxPointeeVolatile;
                                     argVar.TypeAndValue.CxxVolatileMask = argNV.TypeAndValue.CxxVolatileMask;
@@ -17098,6 +17128,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                 for (size_t i = 0; i < arguments.size(); ++i)
                                                 {
                                                     const auto& argument = arguments[i];
+                                                    const auto& argumentTypeAndValue = argument.HasOriginalArgumentType
+                                                        ? argument.OriginalArgumentType : argument.TypeAndValue;
                                                     std::string argumentType = argument.TypeAndValue.TypeName;
                                                     if (argumentType.empty()) argumentType = argument.InferSourceTypeName;
                                                     if (argumentType.empty()) argumentType = argument.LiteralIdentity;
@@ -17130,7 +17162,15 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                             || !parameter.PointeeConstBit()
                                                             || argument.IsStringLiteral
                                                             || argument.TypeAndValue.PointeeConstBit()
-                                                            || compiler->CxxArgumentPointeeConst(argument));
+                                                            || compiler->CxxArgumentPointeeConst(argument))
+                                                        // A reference to the pointer object is exact only when its cv matches.
+                                                        && (!parameter.IsCxxRefToPointer
+                                                            || (argumentTypeAndValue.CxxTopLevelConst
+                                                                    == parameter.CxxConstRef()
+                                                                && argumentTypeAndValue.CxxTopLevelVolatile
+                                                                    == (parameter.CxxTopLevelVolatile
+                                                                        || CxxSpellingHasTopLevelObjectVolatile(
+                                                                            compiler->CxxReferenceParameterSpelling(symbol, i)))));
                                                     // A forwarding `T&&` binds an rvalue as an rvalue reference, which
                                                     // beats a non-template `const T&` ([over.ics.rank] 3.2.3): no tie.
                                                     exact = exact && !(hasForwardingReferenceTemplate
@@ -17930,7 +17970,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 wrapperArguments.push_back(self);
                                 wrapperArguments.insert(wrapperArguments.end(), arguments.begin(), arguments.end());
                                 for (auto& arg : wrapperArguments)
-                                    if (compiler->IsCxxMovedConstScalarObject(arg)) arg.CallerName.clear();
+                                    if (compiler->IsCxxMovedConstScalarObject(arg)
+                                        || compiler->IsCxxMovedBorrowedPointerObject(arg))
+                                        arg.CallerName.clear();
                                 // RVMOVE r2: a moved scalar object reaches the wrapper's `T &&` by address.
                                 for (auto& arg : wrapperArguments)
                                     if (compiler->IsCxxMovedScalarBraceObject(arg) && arg.Storage != nullptr)
@@ -18005,6 +18047,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             || !ctorTypes.back().TypeName.empty()))
                                         arg.TypeAndValue.TypeName = !arg.InferSourceTypeName.empty()
                                             ? arg.InferSourceTypeName : ctorTypes.back().TypeName;
+                                    // VOLREF: a depth-2 pointer keeps no TypeName; its refusal names it from here.
+                                    if (ctorTypes.back().TypeName.empty() && ctorTypes.back().Pointer)
+                                        ctorTypes.back().CxxSpellingHint = arg.InferSourceTypeName;
                                 }
                                 std::string why;
                                 if (const std::string cvError = compiler->CxxCtorConstScalarReferenceError(

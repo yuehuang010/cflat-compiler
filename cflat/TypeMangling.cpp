@@ -1110,9 +1110,17 @@ std::string SpellTypeForSymbolDump(const LLVMBackend& compiler,
         + std::string(static_cast<size_t>(depth - constLevel), '*');
 }
 
+std::string DisplayTypeNameForDiagnostic(std::string_view typeName)
+{
+    if (typeName == "__cflat_brace_arg") return "initializer list";
+    return std::string(typeName);
+}
+
 std::string SpellDiagnosticType(const LLVMBackend& compiler,
                                 const LLVMBackend::TypeAndValue& type)
 {
+    const std::string displayName = DisplayTypeNameForDiagnostic(type.TypeName);
+    if (displayName != type.TypeName) return displayName;
     return type.DiagnosticTypeName.empty() ? SpellType(compiler, type)
                                            : type.DiagnosticTypeName;
 }

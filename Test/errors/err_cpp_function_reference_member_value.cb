@@ -18,5 +18,48 @@ extern int main()
         bool pick = fnjoin.one_arg(0) == 1;
         fnjoin.FnRef f = { pick ? fnjoin.no_arg : fnjoin.one_arg, 5 };
     }
+    // FNREFARG r2: a CFlat function<> value and a lambda literal are no C++ function-reference argument.
+    expect_error("no overload") {
+        function<int(int)> fv = (int x) => { return x + 1; };
+        int viaValue = fnrefarg.take(fv, 3);
+    }
+    expect_error("no overload") {
+        int viaLambda = fnrefarg.take((int x) => { return x + 1; }, 3);
+    }
+    // FNREFARG r3: a reference to a function POINTER (global, or a function's return) is no function reference.
+    expect_error("no overload") {
+        int viaPointerRef = fnrefarg.take(fnrefarg.fnrefarg_fpr, 3);
+    }
+    expect_error("no overload") {
+        int viaPointerRefCall = fnrefarg.take(fnrefarg.getpr(), 3);
+    }
+    // FNREFCTOR: a constructor's function-reference parameter refuses a CFlat function<> value and a function pointer.
+    expect_error("cannot bind a C++ function reference to a function pointer value") {
+        function<int(int)> fv = (int x) => { return x + 1; };
+        fnrefctor.CA viaCtorValue = fnrefctor.CA(fv);
+    }
+    expect_error("cannot bind a C++ function reference to a function pointer value") {
+        fnrefctor.CA viaCtorPointer = fnrefctor.CA(fnrefctor.fp1);
+    }
+    expect_error("cannot bind a C++ function reference to a function pointer value") {
+        fnrefctor.CA viaCtorPointerRef = fnrefctor.CA(fnrefctor.fpr1);
+    }
+    // FNREFCTOR r2: an `int (&&)(int)` constructor parameter takes the same whitelist.
+    expect_error("cannot bind a C++ function reference to a function pointer value") {
+        fnrefctor.CD viaRrefPointer = fnrefctor.CD(fnrefctor.fp1);
+    }
+    expect_error("cannot bind a C++ function reference to a function pointer value") {
+        fnrefctor.CD viaRrefPointerRef = fnrefctor.CD(fnrefctor.fpr1);
+    }
+    expect_error("cannot bind a C++ function reference to a function pointer value") {
+        fnrefctor.CD viaRrefPointerCall = fnrefctor.CD(fnrefctor.getpr());
+    }
+    // FNREFCTOR r3: an `int (*&)(int)` member of a C++ global (any offset) is no function reference.
+    expect_error("cannot bind a C++ function reference to a function pointer value") {
+        fnrefctor.CA viaPointerRefMember = fnrefctor.CA(fnrefctor.ghr.pr);
+    }
+    expect_error("cannot bind a C++ function reference to a function pointer value") {
+        fnrefctor.CD viaPointerRefMemberOffset = fnrefctor.CD(fnrefctor.ghr2.pr);
+    }
     return 0;
 }

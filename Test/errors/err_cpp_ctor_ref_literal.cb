@@ -6,6 +6,7 @@ import cpp "cpp_t28_fwdref.hpp";
 import "cpp_t103_nullctor_c.h";
 import cpp "cpp_t103_nullctor.hpp";
 import cpp "cpp_t63_brace_decl.hpp";
+import cpp "cpp_interop_ref_member.h";
 
 void CrDeleteWrongParam(int x) { }
 int CrDeleteWrongReturn(move int* p) { delete p; return 1; }
@@ -272,6 +273,32 @@ extern int main()
     expect_error("no overload") {
         cppcr.T502ObjSui object = default;
         int value = object.method(cppcr.T502SColor.Green);
+    }
+    // REFDIAG: a literal into an aggregate's non-const `int&` member names the user's type and member
+    // (never the internal brace wrapper), on the brace, paren, and new forms.
+    expect_error("C++ class 'Reffn2IR' member 'r' is a non-const lvalue reference and cannot bind an rvalue") {
+        Reffn2IR bad = { 5, 2 };
+    }
+    expect_error("C++ class 'Reffn2IR' member 'r' is a non-const lvalue reference and cannot bind an rvalue") {
+        Reffn2IR* bad = new Reffn2IR{ 5, 2 };
+    }
+    expect_error("C++ class 'Reffn2IR' member 'r' is a non-const lvalue reference and cannot bind an rvalue") {
+        Reffn2IR* bad = new Reffn2IR(5, 2);
+    }
+    // Elided braces: element 3 is the int& member r; the plain int member z must never be named.
+    expect_error("C++ class 'RefdiagOE' argument 3 is a non-const lvalue reference and cannot bind an rvalue") {
+        RefdiagOE bad = { 1, 2, 5 };
+    }
+    // A class member before the reference drifts the leaf index: the message names the element, never 's' or 'q'.
+    int refdiagGx = 1;
+    expect_error("C++ class 'RefdiagOE6' argument 3 is a non-const lvalue reference and cannot bind an rvalue") {
+        RefdiagOE6 bad = { 1, 2, 5, refdiagGx };
+    }
+    expect_error("C++ class 'RefdiagOE6' argument 3 is a non-const lvalue reference and cannot bind an rvalue") {
+        RefdiagOE6 bad = { { 1, 2 }, 5, refdiagGx };
+    }
+    expect_error("C++ class 'RefdiagOE8' argument 5 is a non-const lvalue reference and cannot bind an rvalue") {
+        RefdiagOE8 bad = { 1, 2, 3, 4, 5, refdiagGx, refdiagGx };
     }
     return 0;
 }

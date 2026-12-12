@@ -10739,7 +10739,7 @@ std::optional<int64_t> MainListener::EvalIfConstConstant(antlr4::tree::ParseTree
         // Nested groups fold in the scanner folder before emission (their IR joins are not a
         // constant and would leave throwaway blocks in a live function).
         if (IsGroupedFoldCandidate(node))
-            if (auto folded = FoldCompileTimeInt(Compiler(), node)) return folded;
+            if (auto folded = FoldIfConstChecked(Compiler(), node)) return folded;
         // Other constant expressions still use codegen folding (sizeof, imported constants, etc.).
         bool sideEffect = false;
         if (auto folded = EmitAndFoldIfConstLeaf(node, forceScratch, suppress, &sideEffect))
@@ -10748,7 +10748,7 @@ std::optional<int64_t> MainListener::EvalIfConstConstant(antlr4::tree::ParseTree
         // it, unless the leaf wrote state (a postfix ++ the scanner would fold away) or holds a
         // typed cast (the int64 folder would lose its signedness).
         if (sideEffect || !HasNoTypedCast(node)) return std::nullopt;
-        return FoldCompileTimeInt(Compiler(), node);
+        return FoldIfConstChecked(Compiler(), node);
     }
 
 int MainListener::DecideIfConstCondition(CFlatParser::ExpressionContext* expr) {

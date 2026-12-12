@@ -1,0 +1,67 @@
+// A C++ class with operator double and operator const char* against a pointer: clang ties the
+// floating conversion with the pointer pair for `p - d`, so the difference is ambiguous and refused.
+import cpp "cpp_spaceq.hpp";
+extern int main()
+{
+    expect_error("use of overloaded operator '-' is ambiguous") {
+        spaceqo.PtrDoubleChar d = spaceqo.PtrDoubleChar();
+        const char* p = spaceqo.ptrOnlyText + 2;
+        int n = (int)(p - d);
+    }
+    // const char* with {int, const char*}: the int candidate ties the pointer pair (same cv), refused.
+    expect_error("use of overloaded operator '-' is ambiguous") {
+        spaceqo.PtrIcpIntChar i = spaceqo.PtrIcpIntChar();
+        const char* p = spaceqo.ptrOnlyText + 2;
+        int n = (int)(p - i);
+    }
+    // char* with {const char*, volatile char*}: adding const vs adding volatile ties (clang ambiguous), refused.
+    expect_error("cannot apply binary operator '-' to operands of type 'pointer' and 'spaceqo.PtrConstVolatileConv'") {
+        spaceqo.PtrConstVolatileConv cv = spaceqo.PtrConstVolatileConv();
+        char* m = spaceqo.ptrOnlyText + 2;
+        int n = (int)(m - cv);
+    }
+    expect_error("no overload of 'operator<' matches operands 'pointer' and 'spaceqo.PtrConstVolatileConv'") {
+        spaceqo.PtrConstVolatileConv cv = spaceqo.PtrConstVolatileConv();
+        char* m = spaceqo.ptrOnlyText + 2;
+        bool b = m < cv;
+    }
+    // {char*, const char*} into `const volatile char*`: two equal qualification steps (clang ambiguous).
+    expect_error("'operator const char *' and 'operator char *' each reach it through one standard") {
+        spaceqo.PtrConstMutableConv cc = spaceqo.PtrConstMutableConv();
+        spaceqo.ptrOnlyCvText = cc;
+    }
+    // ARRIDX: {int, double} (and {bool, double}) index with no exact ptrdiff_t: clang ties the pair, refused.
+    expect_error("use of overloaded operator '+' is ambiguous") {
+        spaceqo.ArrIdxIntDouble d = spaceqo.ArrIdxIntDouble();
+        int[4] arr = {10, 20, 30, 40};
+        int* p = arr;
+        int v = *(p + d);
+    }
+    expect_error("use of overloaded operator '[]' is ambiguous") {
+        spaceqo.ArrIdxIntDouble d = spaceqo.ArrIdxIntDouble();
+        int[4] arr = {10, 20, 30, 40};
+        int v = arr[d];
+    }
+    expect_error("use of overloaded operator '[]' is ambiguous") {
+        spaceqo.ArrIdxBoolDouble d = spaceqo.ArrIdxBoolDouble();
+        int* p = spaceqo.arrIdxArr;
+        int v = p[d];
+    }
+    expect_error("use of overloaded operator '+=' is ambiguous") {
+        spaceqo.ArrIdxIntDouble d = spaceqo.ArrIdxIntDouble();
+        int* p = spaceqo.arrIdxArr;
+        p += d;
+    }
+    expect_error("use of overloaded operator '-' is ambiguous") {
+        spaceqo.ArrIdxIntDouble d = spaceqo.ArrIdxIntDouble();
+        int* p = spaceqo.arrIdxArr + 3;
+        int v = *(p - d);
+    }
+    // ARRIDX F2: {int, double, const int*} at p - t: the int pick is not exact ptrdiff_t, so the tie stays refused.
+    expect_error("use of overloaded operator '-' is ambiguous") {
+        spaceqo.ArrIdxIntDoubleConstInt d = spaceqo.ArrIdxIntDoubleConstInt();
+        int* p = spaceqo.arrIdxArr + 3;
+        int v = *(p - d);
+    }
+    return 0;
+}

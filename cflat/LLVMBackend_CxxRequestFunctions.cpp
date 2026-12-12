@@ -2059,6 +2059,96 @@ bool LLVMBackend::IsCxxFunctionDesignatorArgument(const NamedVariable& arg) cons
             && llvm::isa<llvm::Function>(arg.Primary->stripPointerCasts());
 }
 
+// A value-producing call whose C++ result is a function reference: Primary is the code address.
+bool LLVMBackend::IsCxxFunctionCallResultArgument(const NamedVariable& arg) const
+{
+        if (arg.Storage != nullptr || !llvm::isa_and_nonnull<llvm::CallBase>(arg.Primary))
+            return false;
+        // The callee's declared return decides: a C++ `R (&)(A)` return (a pointer-typed function
+        // value marked as a reference), never a CFlat function<> or a `R (*)(A)` return.
+        const auto* callee = llvm::cast<llvm::CallBase>(arg.Primary)->getCalledFunction();
+        const FunctionSymbol* symbol = callee != nullptr ? FindSymbolForFunction(callee) : nullptr;
+        // A reference to a function POINTER (`R (*&)(A)`) is no function reference.
+        return symbol != nullptr && symbol->IsCxx && symbol->ReturnType.IsFunctionPointer
+            && !symbol->ReturnType.IsCxxRefToPointer
+            && (symbol->ReturnType.IsAlias || symbol->ReturnType.IsCxxRef());
+}
+
+// (a) a function name, (b) a stored C++ function reference (an alias or an imported global, never a
+// CFlat local slot), (c) a C++ call returning a function reference.
+bool LLVMBackend::IsCxxFunctionReferenceArgument(const NamedVariable& arg) const
+{
+        if (IsCxxFunctionDesignatorArgument(arg) || IsCxxFunctionCallResultArgument(arg))
+            return true;
+        if (arg.Storage == nullptr)
+            return false;
+        // A reference to a function POINTER is no function reference (FNREFCTOR).
+        if ((arg.TypeAndValue.IsAlias || arg.TypeAndValue.IsCxxRef()) && !arg.TypeAndValue.IsCxxRefToPointer)
+            return true;
+        return IsCxxFunctionReferenceGlobalLoad(arg, false);
+}
+
+// A C++ reference global binds a function: Storage is the load of a pointer global with a C++ (_Z) name
+// whose initializer, if any, is that function. A CFlat function<> global has no _Z name. wholeGlobal: the
+// global itself is the reference, so Storage IS the code address. Otherwise a member of a C++ class global
+// at a constant offset also counts when that member is declared `R (&)(A)` / `R (&&)(A)`.
+bool LLVMBackend::IsCxxFunctionReferenceGlobalLoad(const NamedVariable& arg, bool wholeGlobal) const
+{
+        if (arg.Storage == nullptr)
+            return false;
+        const auto* load = llvm::dyn_cast<llvm::LoadInst>(arg.Storage->stripPointerCasts());
+        if (load == nullptr || !load->getType()->isPointerTy())
+            return false;
+        const auto* global = llvm::dyn_cast<llvm::GlobalVariable>(load->getPointerOperand()->stripPointerCasts());
+        if (global != nullptr && global->getValueType()->isPointerTy())
+        {
+            if (!global->getName().starts_with("_Z")
+                || cxxRefToPointerGlobalSymbols_.count(global->getName().str()) != 0)
+                return false;
+            return !global->hasInitializer()
+                || llvm::isa<llvm::Function>(global->getInitializer()->stripPointerCasts());
+        }
+        if (wholeGlobal || module == nullptr)
+            return false;
+        // A member: only constant GEPs are folded into the offset; a variable index leaves a non-global base.
+        const llvm::DataLayout& layout = module->getDataLayout();
+        llvm::APInt offset(layout.getIndexTypeSizeInBits(load->getPointerOperand()->getType()), 0);
+        global = llvm::dyn_cast<llvm::GlobalVariable>(load->getPointerOperand()->stripAndAccumulateConstantOffsets(
+            layout, offset, true));
+        if (global == nullptr || !global->getName().starts_with("_Z") || offset.isNegative())
+            return false;
+        // Walk down to the leaf: peel arrays, then descend into the member subobject holding the offset. Only a field
+        // declared `R (&)(A)` / `R (&&)(A)` exactly at the remaining offset of its own record is a function reference.
+        uint64_t remaining = offset.getZExtValue();
+        llvm::Type* type = global->getValueType();
+        for (int depth = 0; depth < 32; ++depth)
+        {
+            if (auto* array = llvm::dyn_cast<llvm::ArrayType>(type))
+            {
+                const uint64_t elementSize = layout.getTypeAllocSize(array->getElementType()).getFixedValue();
+                if (elementSize == 0 || remaining >= elementSize * array->getNumElements()) return false;
+                remaining %= elementSize;
+                type = array->getElementType();
+                continue;
+            }
+            auto* structType = llvm::dyn_cast<llvm::StructType>(type);
+            if (structType == nullptr || structType->isOpaque() || !structType->hasName()) return false;
+            // Every level must be a known C++ record; a union's members overlap, so its layout names no member.
+            auto record = cxxRecordEntries_.find(ResolveTypeAlias(structType->getName().str()));
+            if (record == cxxRecordEntries_.end() || record->second.isUnion) return false;
+            for (const CRecordFieldEntry& field : record->second.fields)
+                if (!field.isBitfield && !field.isZeroSize && field.offsetBytes == remaining
+                    && CxxBraceFieldIsFunctionReference(field.ctype))
+                    return true;
+            const llvm::StructLayout* structLayout = layout.getStructLayout(structType);
+            if (remaining >= structLayout->getSizeInBytes()) return false;
+            const unsigned element = structLayout->getElementContainingOffset(remaining);
+            remaining -= structLayout->getElementOffset(element).getFixedValue();
+            type = structType->getElementType(element);
+        }
+        return false;
+}
+
 // A function-pointer reference and its cv forms: the referent `R (*)(A)` as clang canonicalizes it.
 
 // The C++ type inside a `__typeof__( ... )` spelling (CxxThinFunctionPointerSpelling's form).
@@ -2699,9 +2789,23 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
         };
         auto displayTypeOf = [&](const NamedVariable& arg) {
             if (!arg.CxxClosureDisplay.empty()) return arg.CxxClosureDisplay;
+            const std::string displayName = DisplayTypeNameForDiagnostic(arg.TypeAndValue.TypeName);
+            if (displayName != arg.TypeAndValue.TypeName) return displayName;
             if (arg.TypeAndValue.IsFunctionPointer && arg.TypeAndValue.IsThinFnPtr())
                 return "function<" + FuncPtrSpellingOf(arg.TypeAndValue) + ">";
             std::string type = cflatTypeOf(arg);
+            // VOLREF: spell the volatile of a pointee and of the pointer object itself.
+            const TypeAndValue& argType = arg.TypeAndValue;
+            if (argType.Pointer && (argType.IsCxxPointeeVolatile || argType.CxxVolatileMask != 0)
+                && !IsCxxFixedArrayArgument(arg))
+            {
+                TypeAndValue named = argType;
+                if (named.TypeName.empty()) named.TypeName = arg.InferSourceTypeName;
+                std::string volatileSpelling;
+                if (!named.TypeName.empty() && CxxPointerTypeSpelling(named, volatileSpelling))
+                    type = volatileSpelling;
+            }
+            if (argType.Pointer && argType.CxxTopLevelVolatile && !type.empty()) type += " volatile";
             return type.empty() ? std::string("<no C++ spelling>") : type;
         };
         auto braceForArgument = [&](size_t index) -> const CxxBraceArgument* {
@@ -2919,8 +3023,8 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
         std::vector<std::pair<size_t, TypeAndValue>> constructionFunctionPointerSlots;
         // (call argument index, C++ literal spelling) for the literal retry below.
         std::vector<std::pair<size_t, std::string>> literalCallArguments;
-        // A `const` CFlat's types cannot show was spelled into the wrapper: see uniqueForConst.
-        bool constSpelled = false;
+        // CFlat's argument type may omit top-level cv that the wrapper must preserve.
+        bool cvSpelled = false;
         if (selected->kind == cflat_cinterop::RawFunctionTemplate::InstanceMember)
         {
             const NamedVariable& receiver = arguments.front();
@@ -2928,7 +3032,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
             // `p->` keeps p's flags on the object: pointee const makes it const, while
             // CxxConstRef() on a pointer shape (`T *const &`) is the slot, not the object.
             const bool receiverIsConst = CxxConstReceiverKind(receiver) != 0;
-            constSpelled = receiverIsConst;
+            cvSpelled = receiverIsConst;
             const bool receiverIsRvalue = IsCxxObjectRvalue(receiver);
             const std::string receiverReference = receiverIsRvalue ? " &&" : " &";
             if (receiver.TypeAndValue.Pointer)
@@ -3627,7 +3731,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                         ? "static_cast<" + spelling + " &&>(" + referent + ")" : referent);
                 }
                 // A `const T*` callback parameter is invisible to CFlat's signature too.
-                constSpelled = constSpelled || spelling.find("const ") != std::string::npos;
+                cvSpelled = cvSpelled || spelling.find("const ") != std::string::npos;
                 continue;
             }
             else if (!unnamedEnumType.empty())
@@ -3641,19 +3745,19 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                 && arg.TypeAndValue.IsConstObject() && !spelling.starts_with("const "))
             {
                 spelling = "const " + spelling;
-                constSpelled = true;
+                cvSpelled = true;
             }
             else if (arg.TypeAndValue.CxxConstRef() && !arg.TypeAndValue.Pointer
                 && !arg.TypeAndValue.IsCxxRefToPointer)
             {
                 spelling = "const " + spelling;
-                constSpelled = true;
+                cvSpelled = true;
             }
             // Preserve top-level const on both class lvalues and by-value prvalues.
             else if ((classArgument || decayedArray) && CxxConstReceiverKind(arg) != 0)
             {
                 spelling = "const " + spelling;
-                constSpelled = true;
+                cvSpelled = true;
             }
             // A const scalar lvalue at a reference position keeps its const: a non-template `const T&` ties it.
             else if (!arg.TypeAndValue.Pointer && !classArgument && provenLvalue
@@ -3661,7 +3765,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                      && !spelling.starts_with("const "))
             {
                 spelling = "const " + spelling;
-                constSpelled = true;
+                cvSpelled = true;
             }
             // A const scalar xvalue (`move c`) keeps its const: `T&&` then deduces `const T` and ties a
             // non-template `const T&&`, where a bare `T&&` would bind the non-template's `int&&` instead.
@@ -3670,7 +3774,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                      && !spelling.starts_with("const "))
             {
                 spelling = "const " + spelling;
-                constSpelled = true;
+                cvSpelled = true;
             }
             else if ((arg.TypeAndValue.PointeeConstBit() && arg.TypeAndValue.Pointer
                       || cxxCharPointerJoinIsConst(arg))
@@ -3678,7 +3782,25 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                      && !spelling.starts_with("const "))
             {
                 spelling = "const " + spelling;
-                constSpelled = true;
+                cvSpelled = true;
+            }
+            // Inner const levels stay in the probe (`int* const*` is not `int**`); volatile keeps the
+            // call-site diagnostic (VOLTPL), so only a const level selects this spelling.
+            if (arg.TypeAndValue.Pointer && !arg.TypeAndValue.IsFunctionPointer
+                && arg.TypeAndValue.ValuePointerDepth() >= 2
+                && (arg.TypeAndValue.PointeeConstMask() & ~1u) != 0)
+            {
+                // Base from the CFlat type name, the same name the spelling above is built from.
+                std::string base = cflatType;
+                while (!base.empty() && (base.back() == '*' || base.back() == ' ')) base.pop_back();
+                TypeAndValue written = arg.TypeAndValue;
+                written.TypeName = base;
+                std::string writtenSpelling;
+                if (!base.empty() && CxxPointerTypeSpelling(written, writtenSpelling))
+                {
+                    spelling = writtenSpelling;
+                    cvSpelled = cvSpelled || spelling.find("const ") != std::string::npos;
+                }
             }
             // A C++ `volatile T*` result deduces `U = volatile T` at `U*`, as clang does from the source.
             if (arg.TypeAndValue.Pointer && arg.TypeAndValue.IsCxxPointeeVolatile
@@ -3689,20 +3811,34 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                 ? arg.CxxMovedPointerObject
                 : arg.Storage != nullptr && IsCxxMovedScalarObject(arg) ? arg.Storage
                 : arg.IsExplicitMove ? arg.MoveSourceStorage : nullptr;
-            // A lone template keeps the caller's pointer spelling: the const-drop diagnostic at the call
-            // site reports it, where a const wrapper would fail inside clang first.
-            const bool loneTemplateSpelling = fittingCount == 1 && !boundCxxSibling && !forwardingPosition;
-            if (arg.TypeAndValue.Pointer && !arg.TypeAndValue.IsFunctionPointer && !loneTemplateSpelling
-                && (arg.IsTopLevelConst || (provenLvalue && arg.Storage != nullptr
+            const bool pointerObjectConst = arg.TypeAndValue.CxxTopLevelConst || arg.IsTopLevelConst
+                || (provenLvalue && arg.Storage != nullptr
                     && CxxPointerObjectIsConst(arg, arg.Storage))
-                    || (movedPointerObject != nullptr
-                    && CxxPointerObjectIsConst(arg, movedPointerObject))))
+                || (movedPointerObject != nullptr
+                    && CxxPointerObjectIsConst(arg, movedPointerObject));
+            const bool pointerObjectVolatile = arg.TypeAndValue.CxxTopLevelVolatile;
+            const std::string* cvPattern = templateParameterAt(*selected, declaredIndex);
+            // A whole-object reference deduces top-level cv; overload sets also need the source cv.
+            const bool cvIsDeductedOnWholeObject = explicitArgs.empty() && cvPattern != nullptr
+                && cvPattern->find('&') != std::string::npos
+                && cvPattern->find('*') == std::string::npos;
+            const bool loneTemplateSpelling = fittingCount == 1
+                && !boundCxxSibling && !forwardingPosition;
+            const bool preservePointerObjectCv = !loneTemplateSpelling || cvIsDeductedOnWholeObject;
+            if (arg.TypeAndValue.Pointer && !arg.TypeAndValue.IsFunctionPointer
+                && preservePointerObjectCv
+                && (pointerObjectConst || pointerObjectVolatile))
             {
                 const size_t star = spelling.rfind('*');
                 if (star != std::string::npos)
                 {
-                    spelling.insert(star + 1, " const");
-                    constSpelled = true;
+                    std::string pointerObjectCv;
+                    if (pointerObjectConst && spelling.find("const", star) == std::string::npos)
+                        pointerObjectCv += " const";
+                    if (pointerObjectVolatile && spelling.find("volatile", star) == std::string::npos)
+                        pointerObjectCv += " volatile";
+                    if (!pointerObjectCv.empty()) spelling.insert(star + 1, pointerObjectCv);
+                    cvSpelled = true;
                 }
             }
             const bool classRvalue = classArgument && arg.IsRvalue;
@@ -4162,12 +4298,12 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
             && functionName.find(".operator") == std::string::npos;
         const bool uniqueForFunctionPointerSlot = !functionPointerCallerSlots.empty()
             || !constructionFunctionPointerSlots.empty();
-        // So does one with a spelled `const`: its CFlat signature equals the non-const sibling's.
-        const bool uniqueForConst = constSpelled && infixOperator.empty()
+        // A spelled top-level cv needs its own wrapper because CFlat signatures omit it.
+        const bool uniqueForCv = cvSpelled && infixOperator.empty()
             && !functionName.starts_with("operator")
             && functionName.find(".operator") == std::string::npos;
         const bool uniqueForBraceBacking = !scalarBackedParams.empty() || !classBackedParams.empty();
-        if (!explicitArgs.empty() || infixForm || uniqueForCategory || uniqueForConst
+        if (!explicitArgs.empty() || infixForm || uniqueForCategory || uniqueForCv
             || uniqueForFunctionPointerSlot || uniqueForBraceBacking || uniqueRegistration || closureArgument
             || literalArrayArgument || hasDirectConstructionArgument)
         {
@@ -5577,7 +5713,7 @@ bool LLVMBackend::SwitchCxxDirectByValueCall(const std::string& functionName,
                                 "copies before the later arguments run; this call cannot make that copy "
                                 "in place because {}, so copy it into a local first and pass that",
                                 first + 1 - argumentOffset, functionName,
-                                arguments[first].TypeAndValue.TypeName, reason);
+                                DisplayTypeNameForDiagnostic(arguments[first].TypeAndValue.TypeName), reason);
             clearMarkers();
             return false;
         };
@@ -7272,6 +7408,15 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
             }
             else
             {
+                // VOLCV3: preserve top-level const-only pointer objects as well as const volatile ones.
+                if (type.Pointer && (type.CxxTopLevelConst || type.CxxTopLevelVolatile))
+                {
+                    const bool constObject = type.CxxTopLevelConst
+                        && spelling.find("const", spelling.rfind('*')) == std::string::npos;
+                    if (constObject) spelling += " const";
+                    if (type.CxxTopLevelVolatile) spelling += " volatile";
+                    constSpelled = constSpelled || constObject;
+                }
                 // `stream >> v` writes v: a scalar lvalue operand of an infix `>>` stays one.
                 if (infix && infixOperator == ">>" && infixRhsName.empty() && i == infixRhsIndex
                     && !type.Pointer
@@ -7332,6 +7477,9 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
          * narrows, which a forwarded parameter cannot express. The parameter stays, unused.
          */
         std::map<size_t, std::string> braceLiteralElements;
+        // CNARROW: a constant-valued integer local keeps its caller object in the call, but its
+        // value goes in the narrowing probe (clang's list-init sees the constant expression).
+        std::map<size_t, std::string> braceProbeConstants;
         for (const auto& [first, count] : braceGroups)
             for (size_t i = first; i < first + count && i < arguments.size(); ++i)
             {
@@ -7339,7 +7487,26 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                 const std::string& identity = element.LiteralIdentity;
                 // An imported enumerator or integer macro is a constant too: its typed constant text
                 // goes in the list (clang applies the constant-expression rule to it).
-                if (identity.empty() && element.CxxImportedLiteral.empty()) continue;
+                if (identity.empty() && element.CxxImportedLiteral.empty())
+                {
+                    // A folded prvalue (`cl + 1`) carries its constant as the IR value instead.
+                    const auto* folded = llvm::dyn_cast_or_null<llvm::ConstantInt>(element.Primary);
+                    const std::optional<int64_t> foldedValue = element.ConstFoldInt.has_value()
+                        ? element.ConstFoldInt
+                        : (element.IsRvalue && folded != nullptr && folded->getBitWidth() <= 64)
+                            ? std::optional<int64_t>(folded->getSExtValue()) : std::nullopt;
+                    if (foldedValue.has_value() && !element.IsExplicitMove
+                        && !element.TypeAndValue.Pointer && element.TypeAndValue.IsInteger() != -1
+                        && ResolveEnumTypeName(element.TypeAndValue.TypeName).empty())
+                    {
+                        const int64_t value = *foldedValue;
+                        braceProbeConstants[i] = element.TypeAndValue.IsUnsignedInteger() != -1
+                            ? std::to_string(static_cast<uint64_t>(value)) + "ULL"
+                            : value == INT64_MIN ? std::string("(-9223372036854775807LL - 1)")
+                            : std::to_string(value) + "LL";
+                    }
+                    continue;
+                }
                 const std::string forwarded = callArguments[i];
                 // Recorded after the literal spelling below replaced the forwarded parameter.
                 struct RecordLiteral
@@ -7642,6 +7809,9 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                 for (const auto& [index, literalSpelling] : braceLiteralElements)
                     if (index < probeCalls.size())
                         probeCalls[index] = "(void(Z()), " + literalSpelling + ")";
+                for (const auto& [index, constantSpelling] : braceProbeConstants)
+                    if (index < probeCalls.size() && braceLiteralElements.count(index) == 0)
+                        probeCalls[index] = "(void(Z()), " + constantSpelling + ")";
                 const std::string probe = wrapper.name + "_list_narrowing";
                 std::string probeParameters = "Z";
                 std::string probeArguments = "0";

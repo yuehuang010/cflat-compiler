@@ -1,4 +1,5 @@
 import cpp "cpp_braceprv.hpp";
+import cpp "cpp_krseg.hpp";
 
 // BRACEPRV: a C++ class element built in place inside a brace list keeps the call-site narrowing
 // refusal of its constructor (ruling 2026-09-04), as `T(args)` outside a brace list does.
@@ -13,6 +14,11 @@ extern int main()
     // The same deferral into a by-value C++ call parameter (accepted silently before BRACEPRV).
     expect_error("narrows argument 1 from 'double' to 'int' (no implicit narrowing at a call)") {
         int taken = braceprv.take(braceprv.BS(2.5));
+    }
+    // CNARROW: a non-constant local stays refused as a brace argument to a free function (clang refuses too).
+    expect_error("a brace-list element narrows in list-initialization") {
+        long nc = 7;
+        int taken = cpp_krseg.CnarrowFree({nc, {1}});
     }
     return 0;
 }

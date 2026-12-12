@@ -214,6 +214,11 @@ import cpp "library/cpp_interop_unique_deleter.hpp";
 import cpp "library/cpp_interop_fnptr.h";
 import cpp "library/t373_generic_fnptr.hpp";
 import cpp "library/cpp_t37_member_types.hpp";
+// IFC64 r2: file-scope `if const` on an unsigned static over -1 (C++ gives 0, so the else arm).
+if const (t37ifc.unsig5.v / -1) { int ifcFilePick() { return 1; } } else { int ifcFilePick() { return 2; } }
+// IFC64 r3: a parenthesized group, and `!` over one, keep the same arm as C++.
+if const ((t37ifc.unsig5.v / -1)) { int ifcParenPick() { return 1; } } else { int ifcParenPick() { return 2; } }
+if const (!(t37ifc.unsig5.v / -1)) { int ifcNotPick() { return 1; } } else { int ifcNotPick() { return 2; } }
 import cpp "library/cpp_interop_by_value.h";
 import cpp "library/cpp_t76_ladder.hpp";
 import cpp "library/cpp_interop_proxy.h";
@@ -4718,6 +4723,18 @@ extern int main()
         int k1 = (t37.vec<int>.kind) + 1;
         if (k1 != 8 || (t37.vec<int>.kind) * 2 != 14 || (t37.vec<int>.kind) - 1 * 3 != 4) return 2966;
         if (((t37.vec<int>.kind) & 1) != 1 || (t37.vec<int>.value_type) -big != -300) return 2967;
+        // IFC64: `if const` folds a C++ static above the int32 range; a sign-sensitive shape stays
+        // a comparison of two non-negative operands (unsigned statics count as sign-sensitive).
+        int ifcTotal = 0;
+        if const (t37ifc.wide_u.v > 0) { ifcTotal += 1; }
+        if const (t37ifc.wide_u.v < 4000000000) { ifcTotal += 2; }
+        if const (t37ifc.wide_u32.v == 4000000000) { ifcTotal += 4; }
+        if const (t37ifc.wide_u32.v > 0) { ifcTotal += 8; }
+        if const (t37ifc.unsig_zero.v == 0) { ifcTotal += 32; }
+        if const (t37ifc.wide_u.v) { ifcTotal += 64; }
+        if (ifcTotal != 109) return 2994;
+        if (ifcFilePick() != 2) return 2995;
+        if (ifcParenPick() != 2 || ifcNotPick() != 1) return 2996;
         t37.track tk = t37.track(3);
         t37.track_reset();
         int fw = t37Forward(tk);

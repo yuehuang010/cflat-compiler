@@ -4228,8 +4228,11 @@ void LLVMBackend::ApplyMoveParamTransfer(const std::string& functionName,
                         if (!explicitFunctionMove)
                             MarkVariableFieldMoved(sourceName, movePath);
                     }
+                    // DBMOVE: a non-owning raw pointer moved into a `T*&&` stays readable (clang).
+                    // The method receiver (`this` pointer) is not such an argument: it still marks.
                     else if (!sourceName.empty() && !args[i].IsElementAccess
-                        && !explicitFunctionMove)
+                        && !explicitFunctionMove
+                        && !(IsCxxMovedBorrowedPointerObject(args[i]) && !(calleeIsMethod && i == 0)))
                         MarkVariableMoved(sourceName, isPointeeMove(args[i]));
                     markConditionalMoveSources(args[i]);
                 }
@@ -4447,7 +4450,7 @@ void LLVMBackend::ApplyMoveParamTransfer(const std::string& functionName,
                                     && effectiveArgAlignment == argTypeAlignment
                                     ? std::format("{}, the alignment of its type '{}'",
                                     argTypeAlignment,
-                                    args[i].TypeAndValue.TypeName)
+                                    DisplayTypeNameForDiagnostic(args[i].TypeAndValue.TypeName))
                                 : effectiveArgAlignment == 0
                                     ? std::string("ordinary alignment")
                                     : std::format("'alignas(0, {})'", effectiveArgAlignment);

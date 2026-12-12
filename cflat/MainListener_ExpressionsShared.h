@@ -340,6 +340,13 @@ inline std::string CxxLiteralOperandIdentity(antlr4::ParserRuleContext* operand)
         return std::string();
     return LLVMBackend::LiteralIdentityForOverload(operand->getText());
 }
+// A float literal operand keeps its spelling type (2.5f float, 2.5 double): CFlat stores both as float.
+inline void StampFloatLiteralIdentity(LLVMBackend::TypedValue& lv, antlr4::ParserRuleContext* operand)
+{
+    if (!lv.cxxArithIdentity.empty()) return;
+    const std::string identity = CxxLiteralOperandIdentity(operand);
+    if (identity == "float" || identity == "double") lv.cxxArithIdentity = identity;
+}
 inline bool IsCflatArithmeticName(const std::string& name)
 {
     static const std::set<std::string> names = {

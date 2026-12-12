@@ -19,5 +19,9 @@ extern int main()
     expect_error("volptr.ovP(int*, volatile int*), volptr.ovP(volatile int*, int*)") {
         int r = volptr.ovP(volptr.ovIp, volptr.ovIp);
     }
+    // VOLAMB2: nested-volatile overloads stay distinct in the ambiguity listing.
+    expect_error("volamb2.va2amb(int *volatile *, int**), volamb2.va2amb(int**, int *volatile *)") {
+        int r = volamb2.va2amb(volamb2.getVA2Base(), volamb2.getVA2Base());
+    }
     return 0;
 }

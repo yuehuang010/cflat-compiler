@@ -733,6 +733,9 @@ int TestNewNativeBraceArgs()
 
 // FWDBR: a forwarding `T&&` constructor template (alone, or beside an int constructor) is chosen by
 // paren, new, temporary and direct-brace forms as clang picks it (values from clang++ -std=c++20).
+// BRREF: a CFlat struct pointer into a C++ void* / const void* constructor parameter (clang accepts).
+struct BrrefHf { int f = 0; };
+
 int TestFwdbrForwardingCtorTemplate()
 {
     int passed = 0;
@@ -924,6 +927,36 @@ int TestFwdbrForwardingCtorTemplate()
         passed += Test("fwdbr FTM lx paren", a.v, 1);
     }
     {
+        BrrefHf hb; hb.f = 3;
+        BrrefHf* ph = &hb;
+        cpp_krseg.KrsegVp d{ph, {1, 2}};
+        passed += Test("brref VP ptr brace", d.v, 1);
+    }
+    {
+        BrrefHf hb; hb.f = 3;
+        BrrefHf* ph = &hb;
+        cpp_krseg.KrsegVp a = cpp_krseg.KrsegVp(ph, {1, 2});
+        passed += Test("brref VP ptr paren", a.v, 1);
+    }
+    {
+        BrrefHf hb; hb.f = 3;
+        const BrrefHf* cp = &hb;
+        cpp_krseg.KrsegCvp d{cp, {1, 2}};
+        passed += Test("brref CVP const ptr brace", d.v, 2);
+    }
+    {
+        BrrefHf hb; hb.f = 3;
+        BrrefHf* ph = &hb;
+        cpp_krseg.KrsegVpOv d{ph, {1, 2}};
+        passed += Test("brref VP ref overload picks rvalue", d.v, 2);
+    }
+    {
+        BrrefHf hb; hb.f = 3;
+        BrrefHf* ph = &hb;
+        cpp_krseg.KrsegVpRr d{ph, {1, 2}};
+        passed += Test("brref VP rref param accepts prvalue", d.v, 11);
+    }
+    {
         long lx = 7;
         int tv = cpp_krseg.KrsegFtMix(lx, {1, 2}).v;
         passed += Test("fwdbr FTM lx temp", tv, 1);
@@ -1111,6 +1144,107 @@ int TestFwdbrMovedWrite()
         int* px = &x;
         int tv = cpp_krseg.KrsegFw(move x, {1}).v;
         passed += Test("fwdbr moved write temp", *px, 9);
+    }
+    return passed;
+}
+
+const int kCrefGlobal = 5;
+const int kCrefNarrowGlobal = 3;
+
+int crefParam(const int p)
+{
+    cpp_krseg.KrsegAddr k{p};
+    return (k.p == &p) ? 1 : 0;
+}
+
+int TestConstScalarBraceAddress()
+{
+    // CLREF: a const lvalue bound by a `const T&` constructor parameter keeps the caller's object.
+    int passed = 0;
+    {
+        const int cl = 3;
+        cpp_krseg.KrsegAddr direct{cl};
+        passed += Test("const local direct brace stores its own address", (direct.p == &cl) ? 1 : 0, 1);
+    }
+    {
+        const int cl = 3;
+        cpp_krseg.KrsegAddr copy = {cl};
+        passed += Test("const local copy-list brace stores its own address", (copy.p == &cl) ? 1 : 0, 1);
+    }
+    {
+        const int cl = 3;
+        cpp_krseg.KrsegAddr* heap = new cpp_krseg.KrsegAddr{cl};
+        passed += Test("const local new brace stores its own address", (heap->p == &cl) ? 1 : 0, 1);
+        delete heap;
+    }
+    {
+        const int cl = 3;
+        cpp_krseg.KrsegAddr paren = cpp_krseg.KrsegAddr(cl);
+        passed += Test("const local paren ctor stores its own address", (paren.p == &cl) ? 1 : 0, 1);
+    }
+    {
+        cpp_krseg.KrsegAddr direct{kCrefGlobal};
+        passed += Test("const global direct brace stores its own address", (direct.p == &kCrefGlobal) ? 1 : 0, 1);
+    }
+    {
+        // CLREF r2: a folded const global narrows as its constant (clang 3), not as a runtime load.
+        cpp_krseg.KrsegChar direct{kCrefNarrowGlobal};
+        passed += Test("const global narrowing direct brace takes constant", direct.v, 3);
+    }
+    {
+        cpp_krseg.KrsegChar copy = {kCrefNarrowGlobal};
+        passed += Test("const global narrowing copy-list brace takes constant", copy.v, 3);
+    }
+    passed += Test("const parameter direct brace stores its own address", crefParam(3), 1);
+    return passed;
+}
+
+int TestConstScalarBraceNarrowing()
+{
+    // A const scalar with a fitting constant value is a constant expression to clang (CLNARROW).
+    int passed = 0;
+    {
+        const long cl = 7;
+        cpp_krseg.LvrefII direct{cl};
+        passed += Test("const long constant direct brace selects int ctor", direct.v, 32);
+    }
+    {
+        const long long cl = 7;
+        cpp_krseg.LvrefII copy = {cl};
+        passed += Test("const long long constant copy-list selects int ctor", copy.v, 32);
+    }
+    {
+        const unsigned cl = 7;
+        cpp_krseg.LvrefII* heap = new cpp_krseg.LvrefII{cl};
+        passed += Test("const unsigned constant new brace selects int ctor", heap->v, 32);
+        delete heap;
+    }
+    {
+        const int cl = 7;
+        cpp_krseg.LvrefII direct{cl};
+        passed += Test("const int constant direct brace selects int ctor", direct.v, 32);
+    }
+    {
+        const long cl = -3;
+        cpp_krseg.LvrefII direct{cl};
+        passed += Test("const long negative constant direct brace selects int ctor", direct.v, 32);
+    }
+    {
+        // CNARROW: a constant-valued local or folded expression as a brace argument to a free function.
+        const long cl = 7;
+        passed += Test("const long constant brace argument to free function", cpp_krseg.CnarrowFree({cl, {1}}), 7);
+        passed += Test("folded constant brace argument to free function", cpp_krseg.CnarrowFree({cl + 1, {1}}), 8);
+    }
+    {
+        // CNARROW: a forwarding template ctor takes an imported enum lvalue as T&, a prvalue as T.
+        cpp_krseg.CnarrowEnum ex = cpp_krseg.CnarrowEnum.CnE7;
+        cpp_krseg.CnarrowFwd lv{ex, {1}};
+        passed += Test("enum lvalue direct brace binds forwarding T& ctor", lv.v, 1);
+        const cpp_krseg.CnarrowEnum ce = cpp_krseg.CnarrowEnum.CnE7;
+        cpp_krseg.CnarrowFwd cv{ce, {1}};
+        passed += Test("const enum lvalue direct brace binds forwarding const T& ctor", cv.v, 1);
+        cpp_krseg.CnarrowFwd pv{cpp_krseg.CnarrowEnum.CnE7, {1}};
+        passed += Test("enum prvalue direct brace binds forwarding T ctor", pv.v, 2);
     }
     return passed;
 }
@@ -1391,6 +1525,215 @@ int TestLvclvConstSourceBrace()
     return passed;
 }
 
+// LVPAREN: paren / new / temporary ctor forms never bind a const source to a mutable T& / T&&.
+int TestLvparenConstSourceParen()
+{
+    int passed = 0;
+    cpp_krseg.KrsegLvBi a = cpp_krseg.KrsegLvBi(cpp_krseg.KrsegLvGci);
+    passed += Test("lvparen const global paren", a.v, 203);
+    cpp_krseg.KrsegLvBi* b = new cpp_krseg.KrsegLvBi(cpp_krseg.KrsegLvGci);
+    passed += Test("lvparen const global new", b->v, 203);
+    delete b;
+    passed += Test("lvparen const global temp", cpp_krseg.KrsegLvBi(cpp_krseg.KrsegLvGci).v, 203);
+    cpp_krseg.KrsegLvB6 c = cpp_krseg.KrsegLvB6(cpp_krseg.KrsegLvGci);
+    passed += Test("lvparen const global paren with int&&", c.v, 2);
+    const int x = 3;
+    cpp_krseg.KrsegLvB6 d = cpp_krseg.KrsegLvB6(move x);
+    passed += Test("lvparen moved const paren", d.v, 2);
+    cpp_krseg.KrsegLvB6* e = new cpp_krseg.KrsegLvB6(move x);
+    passed += Test("lvparen moved const new", e->v, 2);
+    delete e;
+    passed += Test("lvparen moved const temp", cpp_krseg.KrsegLvB6(move x).v, 2);
+    int m = 3;
+    cpp_krseg.KrsegLvB6 f = cpp_krseg.KrsegLvB6(move m);
+    passed += Test("lvparen moved mutable paren", f.v, 6);
+    int n = 3;
+    cpp_krseg.KrsegLvB6 g = cpp_krseg.KrsegLvB6(n);
+    passed += Test("lvparen mutable lvalue paren", g.v, 1);
+    return passed;
+}
+
+int TestTplpickOverloadRanking()
+{
+    int passed = 0;
+    {
+        int a = 5;
+        cpp_krseg.KrsegPkMixL k = cpp_krseg.KrsegPkMixL(a, {1, 2});
+        passed += Test("tplpick int paren: exact template beats long conversion", k.v, 1);
+        cpp_krseg.KrsegPkMixL* p = new cpp_krseg.KrsegPkMixL(a, {1, 2});
+        passed += Test("tplpick int new: exact template beats long conversion", p->v, 1);
+        delete p;
+        cpp_krseg.KrsegPkMixL kb{a, {1, 2}};
+        passed += Test("tplpick int direct brace: exact template", kb.v, 1);
+    }
+    {
+        long a = 5;
+        cpp_krseg.KrsegPkMixL k = cpp_krseg.KrsegPkMixL(a, {1, 2});
+        passed += Test("tplpick long paren: tie keeps the non-template", k.v, 100);
+    }
+    {
+        int a = 5;
+        cpp_krseg.KrsegPkMixI k = cpp_krseg.KrsegPkMixI(a, {1, 2});
+        passed += Test("tplpick int tie keeps the non-template", k.v, 100);
+    }
+    {
+        cpp_krseg.KrsegEm e = cpp_krseg.KrsegEm.EmA;
+        cpp_krseg.KrsegPkMixL k = cpp_krseg.KrsegPkMixL(e, {1});
+        passed += Test("tplpick enum at template beats long", k.v, 2);
+    }
+    {
+        cpp_krseg.KrsegEm e = cpp_krseg.KrsegEm.EmA;
+        cpp_krseg.KrsegPkE k = cpp_krseg.KrsegPkE(e, {1});
+        passed += Test("tplpick enum overload beats int promotion", k.v, 3);
+        cpp_krseg.KrsegPkE kb{e, {1}};
+        passed += Test("tplpick enum overload direct brace", kb.v, 3);
+    }
+    return passed;
+}
+
+// LVPAR2: a CFlat const global and scoped enums at paren / new / temporary ctor forms.
+const int lvpCfg = 3;
+int TestLvparenEnumConstGlobal()
+{
+    int passed = 0;
+    cpp_krseg.KrsegLpWr a = cpp_krseg.KrsegLpWr(lvpCfg);
+    passed += Test("lvparen2 cflat const global paren", a.v, 2);
+    cpp_krseg.KrsegLpWr* b = new cpp_krseg.KrsegLpWr(lvpCfg);
+    passed += Test("lvparen2 cflat const global new", b->v, 2);
+    delete b;
+    passed += Test("lvparen2 cflat const global temp", cpp_krseg.KrsegLpWr(lvpCfg).v, 2);
+    cpp_krseg.KrsegLpE e1 = cpp_krseg.KrsegLpE.E1;
+    cpp_krseg.KrsegLpD1 d1 = cpp_krseg.KrsegLpD1(cpp_krseg.KrsegLpE.E2);
+    passed += Test("lvparen2 scoped enumerator D1 paren", d1.v, 1);
+    cpp_krseg.KrsegLpD2 d2 = cpp_krseg.KrsegLpD2(e1);
+    passed += Test("lvparen2 scoped variable D2 paren", d2.v, 1);
+    cpp_krseg.KrsegLpD2* d2n = new cpp_krseg.KrsegLpD2(e1);
+    passed += Test("lvparen2 scoped variable D2 new", d2n->v, 1);
+    delete d2n;
+    passed += Test("lvparen2 scoped enumerator D1 temp", cpp_krseg.KrsegLpD1(cpp_krseg.KrsegLpE.E2).v, 1);
+    passed += Test("lvparen2 scoped enumerator by value", cpp_krseg.KrsegLpSv(cpp_krseg.KrsegLpE.E2).v, 7);
+    cpp_krseg.KrsegLpB lb = cpp_krseg.KrsegLpB(lvpCfg);
+    passed += Test("lvparen2 cflat const global int&& set", lb.v, 2);
+    passed += Test("lvparen2 cflat const global unchanged", lvpCfg, 3);
+    cpp_krseg.KrsegLpB bb{lvpCfg};
+    passed += Test("lvbrace cflat const global brace int&& set", bb.v, 2);
+    cpp_krseg.KrsegLpB bbq = {lvpCfg};
+    passed += Test("lvbrace cflat const global brace copy-list", bbq.v, 2);
+    cpp_krseg.KrsegLpB* bbn = new cpp_krseg.KrsegLpB{lvpCfg};
+    passed += Test("lvbrace cflat const global brace new", bbn->v, 2);
+    delete bbn;
+    const int lbc = 3;
+    cpp_krseg.KrsegLpB lbb{lbc};
+    passed += Test("lvbrace const local brace int&& set", lbb.v, 2);
+    cpp_krseg.KrsegLpWr wbr{lvpCfg};
+    passed += Test("lvbrace cflat const global brace int& set", wbr.v, 2);
+    passed += Test("lvbrace cflat const global brace unchanged", lvpCfg, 3);
+    return passed;
+}
+
+int TestFwdtplByValueConstRefTemplates()
+{
+    int passed = 0;
+    int o = 3;
+    {
+        int a = 5;
+        cpp_krseg.KrsegTv k = cpp_krseg.KrsegTv(a, {1, 2});
+        passed += Test("fwdtpl paren by-value template int lvalue", k.v, 12);
+    }
+    {
+        cpp_krseg.KrsegEm e = cpp_krseg.KrsegEm.EmA;
+        cpp_krseg.KrsegTr* p = new cpp_krseg.KrsegTr(e, {1, 2});
+        passed += Test("fwdtpl new const T& template deduces the enum", p->v, 22);
+        delete p;
+    }
+    passed += Test("fwdtpl temp by-value template enum prvalue", cpp_krseg.KrsegTv(cpp_krseg.KrsegEm.EmB, {1}).v, 21);
+    {
+        cpp_krseg.KrsegBox b = cpp_krseg.KrsegBox(3);
+        cpp_krseg.KrsegTr k = cpp_krseg.KrsegTr(b, {1, 2});
+        passed += Test("fwdtpl paren const T& template class lvalue", k.v * 10 + b.v, 423);
+    }
+    {
+        const int* cq = &o;
+        passed += Test("fwdtpl temp by-value template const pointer", cpp_krseg.KrsegTv(cq, {1}).v, 31);
+    }
+    {
+        int* q = &o;
+        cpp_krseg.KrsegTvp k = cpp_krseg.KrsegTvp(move q);
+        passed += Test("fwdtpl paren moved pointer stays readable", k.v * 10 + (q == &o ? 1 : 0), 31);
+    }
+    {
+        int a = 5;
+        cpp_krseg.KrsegTvp* p = new cpp_krseg.KrsegTvp(move a);
+        passed += Test("fwdtpl new moved int stays readable", p->v * 10 + a, 15);
+        delete p;
+    }
+    {
+        int* q = &o;
+        int v = cpp_krseg.KrsegTr(move q, {1}).v;
+        passed += Test("fwdtpl temp moved pointer stays readable", v * 10 + (q == &o ? 1 : 0), 311);
+    }
+    {
+        cpp_krseg.KrsegEm e = cpp_krseg.KrsegEm.EmA;
+        cpp_krseg.KrsegTf k = cpp_krseg.KrsegTf(e, {1});
+        passed += Test("fwdtpl paren forwarding template deduces E&", k.v, 120);
+    }
+    return passed;
+}
+
+int TestDbmoveBorrowedPointerSinks()
+{
+    int passed = 0;
+    int o = 4;
+    {
+        int* q = &o;
+        cpp_krseg.KrsegDbP k{move q};
+        passed += Test("dbmove direct brace moved borrowed pointer stays readable", k.v * 10 + (q == &o ? 1 : 0), 41);
+    }
+    {
+        const int* cq = &o;
+        cpp_krseg.KrsegDbCP k{move cq};
+        passed += Test("dbmove direct brace moved const borrowed pointer stays readable", k.v * 10 + (cq == &o ? 1 : 0), 41);
+    }
+    {
+        cpp_krseg.KrsegDbS st = cpp_krseg.KrsegDbS(4);
+        cpp_krseg.KrsegDbS* sq = &st;
+        cpp_krseg.KrsegDbSP k{move sq};
+        passed += Test("dbmove direct brace moved struct borrowed pointer stays readable", k.v * 10 + (sq == &st ? 1 : 0), 41);
+    }
+    {
+        int* q = &o;
+        int v = cpp_krseg.KrsegDbFpr(move q);
+        passed += Test("dbmove plain call T*&& callee nulls the borrowed pointer", v * 10 + (q == nullptr ? 1 : 0), 41);
+    }
+    {
+        cpp_krseg.KrsegDbS st = cpp_krseg.KrsegDbS(4);
+        cpp_krseg.KrsegDbS* sq = &st;
+        int v = cpp_krseg.KrsegDbFprS(move sq);
+        passed += Test("dbmove plain call struct T*&& callee nulls the borrowed pointer", v * 10 + (sq == nullptr ? 1 : 0), 41);
+    }
+    return passed;
+}
+
+// NEWEMPTY: empty braces `new T{ }` on a native CFlat struct value-initialize every field (zero).
+// The heap block is dirtied first so a skipped zero-fill cannot pass by accident.
+struct NeNative { int a; int b; };
+
+int TestNewEmptyBraceNative()
+{
+    int passed = 0;
+    NeNative* dirty = new NeNative{ a = 5, b = 6 };
+    delete dirty;
+    NeNative* p = new NeNative{ };
+    passed += Test("newempty native new empty-brace zero-fills fields", p.a * 10 + p.b, 0);
+    delete p;
+    NeNative* q = new NeNative{};
+    passed += Test("newempty native new empty-brace-pair zero-fills fields", q.a * 10 + q.b, 0);
+    delete q;
+    NeNative x{ };
+    passed += Test("newempty native local empty-brace zero-fills fields", x.a * 10 + x.b, 0);
+    return passed;
+}
+
 extern int main()
 {
     int passed = 0;
@@ -1411,6 +1754,10 @@ extern int main()
     passed += TestEmptyBraceLvalueWrites();
     total += 17;
     passed += TestNewNativeBraceArgs();
+    total += 10;
+    passed += TestConstScalarBraceNarrowing();
+    total += 8;
+    passed += TestConstScalarBraceAddress();
 
     // An interface field initialized by a concrete heap implementation must be boxed by the
     // synthesized default constructor, so dispatch sees a real vtable rather than null.
@@ -2482,7 +2829,7 @@ extern int main()
         cpp_krseg.KrsegNest emptyBrace{{}, {}};
         total++; passed += Test("emptybr nested brace-init", emptyBrace.v, 0);
     }
-    total += 69;
+    total += 74;
     passed += TestFwdbrForwardingCtorTemplate();
     total += 3;
     passed += TestFwdbrMovedWrite();
@@ -2502,6 +2849,18 @@ extern int main()
     passed += TestEnummvMovedEnumAndPointer();
     total += 12;
     passed += TestLvclvConstSourceBrace();
+    total += 9;
+    passed += TestLvparenConstSourceParen();
+    total += 9;
+    passed += TestLvparenEnumConstGlobal();
+    total += 16;
+    passed += TestFwdtplByValueConstRefTemplates();
+    total += 8;
+    passed += TestTplpickOverloadRanking();
+    total += 5;
+    passed += TestDbmoveBorrowedPointerSinks();
+    total += 3;
+    passed += TestNewEmptyBraceNative();
     if (passed == total)
     {
         printf("ALL %d initializer-list tests passed.\n", total);

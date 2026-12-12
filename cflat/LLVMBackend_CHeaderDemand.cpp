@@ -5119,6 +5119,11 @@ static bool CxxBraceElementNarrows(const LLVMBackend::NamedVariable& source, llv
         auto* constInt = source.CxxBraceInvalidConstant ? nullptr
             : source.CxxConstantValue != nullptr ? source.CxxConstantValue
                                                  : llvm::dyn_cast<llvm::ConstantInt>(value);
+        // A folded const local is a constant expression to clang: judge it by its value.
+        if (constInt == nullptr && !source.CxxBraceInvalidConstant && source.ConstFoldInt.has_value()
+            && have->isIntegerTy())
+            constInt = llvm::cast<llvm::ConstantInt>(
+                llvm::ConstantInt::getSigned(have, *source.ConstFoldInt));
         auto* constFp = source.CxxBraceInvalidConstant ? nullptr
                                                        : llvm::dyn_cast<llvm::ConstantFP>(value);
         bool narrows = false;

@@ -2,11 +2,26 @@ import cpp "cpp_interop_basic.h";
 import cpp "cpp_interop_strop.h";
 import cpp "cpp_interop_freeoptpl.h";
 import cpp "cpp_t460_operator_lookup.hpp";
+import cpp "cpp_spaceq.hpp";
 
 struct NativeNoPlus { int v; };
 
+int operator-(int l, spaceqr.RB r) { return 7; }
+int operator-(long l, spaceqr.RD r) { return 14; }
+int operator-(int l, spaceqs.SB r) { return 17; }
+int operator-(char l, rdamb.B r) { return 15; }
+int operator-(int l, rdamb.D r) { return 16; }
+int operator-(int l, rdamb.C r) { return 18; }
+// SLNAT: two CFlat conversion overloads and no built-in rival: clang ties them.
+int operator+(double l, slnat.NC r) { return 210; }
+int operator+(i64 l, slnat.NC r) { return 211; }
+
 extern int main()
 {
+    expect_error("use of overloaded operator '+' is ambiguous") {
+        slnat.NC n = slnat.NC(7);
+        int r = 5 + n;
+    }
     expect_error("no operator '+'") {
         cppi.Pair a = default;
         cppi.Pair b = default;
@@ -191,6 +206,37 @@ extern int main()
     expect_error("ambiguous call to 'operator*':") {
         OpfreeRoundGlobalAmbigMul a = default;
         long rejected = a * 1;
+    }
+    // The scalar-left candidate set crosses on the two operands, as in clang.
+    expect_error("use of overloaded operator '-' is ambiguous") {
+        spaceqr.RD rr = spaceqr.RD(3);
+        int rejected = 5 - rr;
+    }
+    expect_error("use of overloaded operator '-' is ambiguous") {
+        rdamb.D rr = rdamb.D(3);
+        char lhs = (char)5;
+        int rejected = lhs - rr;
+    }
+    // One non-exact scalar candidate ties the built-in through operator int.
+    expect_error("use of overloaded operator '-' is ambiguous") {
+        spaceqs.SB sb = spaceqs.SB(3);
+        long lhs = 5;
+        int rejected = lhs - sb;
+    }
+    expect_error("use of overloaded operator '-' is ambiguous") {
+        spaceqs.SB sb = spaceqs.SB(3);
+        uint lhs = (uint)5;
+        int rejected = lhs - sb;
+    }
+    expect_error("use of overloaded operator '-' is ambiguous") {
+        spaceqs.SB sb = spaceqs.SB(3);
+        double lhs = 5.0;
+        int rejected = (int)(lhs - sb);
+    }
+    // A by-value CFlat candidate ties the imported const-reference overload.
+    expect_error("use of overloaded operator '-' is ambiguous") {
+        rdamb.C c = rdamb.C(3);
+        int rejected = 5 - c;
     }
     return 0;
 }

@@ -46,6 +46,7 @@ bool CxxSpellingPointeeCvrMask(const std::string& spelling, int depth, uint32_t&
 bool CxxSpellingHasCvrQualifier(const std::string& spelling);
 bool CxxSpellingHasTopLevelConst(const std::string& spelling);
 bool CxxSpellingHasTopLevelObjectConst(const std::string& spelling);
+bool CxxSpellingHasTopLevelObjectVolatile(const std::string& spelling);
 std::string CxxMemberValueSpelling(const std::string& spelling);
 std::string CxxFieldIdentitySpelling(const std::string& spelling);
 std::string CxxDefaultWrapperName(const std::string& linkageName, size_t omittedArity);

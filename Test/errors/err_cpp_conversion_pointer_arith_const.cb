@@ -1,0 +1,23 @@
+// PTRONLY: built-in pointer arithmetic through a C++ conversion keeps the conversion's const levels.
+import cpp "cpp_spaceq.hpp";
+
+extern int main()
+{
+    // clang: read-only variable is not assignable (`operator int* const*`: the int* level is const)
+    expect_error("it is reached through a pointer to const") {
+        spaceqo.PtrRowsConstConv kpp = spaceqo.PtrRowsConstConv();
+        *(kpp + 1) = nullptr;
+    }
+    // clang: read-only variable is not assignable (`operator const char*`)
+    expect_error("cannot assign to '*(c+1)'") {
+        spaceqo.PtrConstOnly c = spaceqo.PtrConstOnly();
+        *(c + 1) = 'x';
+    }
+    // clang: 'int **' and 'const int **' are not pointers to compatible types
+    expect_error("pointer arithmetic is limited to pointer +/- integer, pointer - pointer") {
+        spaceqo.PtrRowsConstIntConv cipp = spaceqo.PtrRowsConstIntConv();
+        int** rows = spaceqo.PointerRows();
+        long long d = (rows + 1) - cipp;
+    }
+    return 0;
+}

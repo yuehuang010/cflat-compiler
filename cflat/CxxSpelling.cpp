@@ -525,6 +525,31 @@ bool CxxSpellingHasTopLevelObjectConst(const std::string& spelling)
         }
         return false;
 }
+// True when a pointer spelling names volatile on the pointer object itself, after its last star (`int* volatile&`).
+bool CxxSpellingHasTopLevelObjectVolatile(const std::string& spelling)
+{
+        size_t lastStar = std::string::npos;
+        int templateDepth = 0;
+        for (size_t i = 0; i < spelling.size(); ++i)
+        {
+            if (spelling[i] == '<') ++templateDepth;
+            else if (spelling[i] == '>' && templateDepth > 0) --templateDepth;
+            else if (templateDepth == 0 && spelling[i] == '*') lastStar = i;
+        }
+        if (lastStar == std::string::npos) return false;
+        const std::string suffix = spelling.substr(lastStar + 1);
+        for (size_t at = suffix.find("volatile"); at != std::string::npos;
+             at = suffix.find("volatile", at + 8))
+        {
+            const bool leftOk = at == 0 || !(std::isalnum((unsigned char)suffix[at - 1])
+                                             || suffix[at - 1] == '_');
+            const size_t end = at + 8;
+            const bool rightOk = end >= suffix.size()
+                || !(std::isalnum((unsigned char)suffix[end]) || suffix[end] == '_');
+            if (leftOk && rightOk) return true;
+        }
+        return false;
+}
 std::string CxxMemberValueSpelling(const std::string& spelling)
 {
         std::string out = spelling;

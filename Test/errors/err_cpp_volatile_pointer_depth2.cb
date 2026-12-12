@@ -31,5 +31,9 @@ extern int main()
         volptr.VW w;
         int h = w.mnd(1, volptr.getvv());
     }
+    // VOLPAR: a copy-initialized temporary drops volatile at the nested level like the paren form does.
+    expect_error("cannot initialize C++ class 'volpar.TempP1' from this expression") {
+        volpar.TempP1 tp1 = volpar.tempA3;
+    }
     return 0;
 }

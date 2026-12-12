@@ -147,8 +147,8 @@ argumentExpressionList
 
 argumentNamedExpression
     : (Identifier ':')? assignmentExpression
-    | Identifier ':' '{' initializerList? ','? '}'
-    | '{' initializerList? ','? '}'
+    | Identifier ':' '{' (initializerList ','?)? '}'
+    | '{' (initializerList ','?)? '}'
     | '...'
     ;
 
@@ -360,7 +360,7 @@ initDeclaratorList
 initDeclarator
     : declarator ':' constantExpression ('=' initializer)?   // bitfield: int flags : 3 = 0;  (width 0 closes the unit)
     | declarator ('=' initializer)?
-    | declarator '{' initializerList? ','? '}'
+    | declarator '{' (initializerList ','?)? '}'
     ;
 
 storageClassSpecifier
@@ -670,7 +670,7 @@ initializer
     // bare token - ANTLR breaks that tie by alternative order, so the initializer form must win.
     : Default
     | assignmentExpression
-    | '{' initializerList? ','? '}'
+    | '{' (initializerList ','?)? '}'
     ;
 
 initializerList
@@ -679,10 +679,10 @@ initializerList
 
 fieldInit
     : '.'? Identifier '=' assignmentExpression          // named struct field:    {.x = 1}
-    | '.'? Identifier '=' '{' initializerList? ','? '}'  // named nested/list brace field
+    | '.'? Identifier '=' '{' (initializerList ','?)? '}'  // named nested/list brace field
     | assignmentExpression ':' assignmentExpression      // dictionary key:value:   {k: v}
     | assignmentExpression                               // positional list/array:  {v0, v1}
-    | '{' initializerList? ','? '}'                       // nested fixed-array row
+    | '{' (initializerList ','?)? '}'                   // nested fixed-array row
     ;
 
 statement
@@ -1114,7 +1114,7 @@ destructorDefinition
 newExpression
     : New typeQualifier? typeSpecifier multiWordTypeSuffix? pointer? ('(' argumentExpressionList ')')?
     | New typeQualifier? typeSpecifier multiWordTypeSuffix? pointer? '[' assignmentExpression ']' alignmentSpecifier?
-    | New typeQualifier? typeSpecifier multiWordTypeSuffix? '{' initializerList ','? '}'
+    | New typeQualifier? typeSpecifier multiWordTypeSuffix? '{' (initializerList ','?)? '}'
     ;
 
 moveExpression

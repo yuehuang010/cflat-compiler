@@ -17,5 +17,60 @@ extern int main()
     expect_error("discard the volatile qualifier of its pointee") {
         int d = volptr.r2b(volptr.ovpp);
     }
+    // VOLOBJ: a reference to a pointer object cannot bind the volatile pointer object itself (clang refuses).
+    expect_error("discard the volatile qualifier of its pointee") {
+        int e = volptr.vobjT1(volptr.vobjP);
+    }
+    expect_error("discard the volatile qualifier of its pointee") {
+        int f = volptr.vobjT1(volptr.vobjCP);
+    }
+    expect_error("discard the volatile qualifier of its pointee") {
+        int g = volptr.vobjN1(volptr.vobjP);
+    }
+    // VOLOBJ r2: a call returning `int* volatile&` is the volatile pointer object (clang refuses).
+    expect_error("discard the volatile qualifier of its pointee") {
+        int h = volptr.vobjT1(volptr.vobjRpv());
+    }
+    // VOLXV: a const pointer object cannot bind a `U*&` / `int*&` (clang: drops const); an xvalue of a volatile
+    // pointer cannot bind a `int* const&`; a `int* volatile&` or `int*&` cannot bind a volatile pointee.
+    expect_error("binding drops 'const' qualifier") {
+        int i = volptr.vxC1(volptr.vxCo);
+    }
+    expect_error("discard the volatile qualifier of its pointee") {
+        int j = volptr.vxR2(volptr.vxRr());
+    }
+    expect_error("discard the volatile qualifier of its pointee") {
+        int k = volptr.vxT2(volptr.vxRr());
+    }
+    expect_error("discard the volatile qualifier of its pointee") {
+        int l = volptr.vobjN3(volptr.vxRcv());
+    }
+    expect_error("discard the volatile qualifier of its pointee") {
+        int m = volptr.vxPN4(volptr.vxPv);
+    }
+    expect_error("discard the volatile qualifier of its pointee") {
+        int n = volptr.vxPN1(volptr.vxPv);
+    }
+    // VOLXV r2: a const pointer object with a const pointee still cannot bind a non-const `const T*&`.
+    expect_error("binding drops 'const' qualifier") {
+        int a5 = volptr.vxA5(volptr.vxCCO);
+    }
+    // VOLREF: the refusal names the argument with its volatile (pointee, then pointer object, then temp form).
+    expect_error("accepts these argument types (volatile int *)") {
+        int v1 = volptr.vrC(volptr.ovVip);
+    }
+    expect_error("accepts these argument types (int* volatile)") {
+        int v2 = volptr.vrC(volptr.ovVpo);
+    }
+    expect_error("has no constructor whose parameter types match these arguments ('int* volatile*')") {
+        int v3 = volptr.VKI(volptr.ovpp).value;
+    }
+    // VOLREF r2: a volatile pointer object cannot bind `int* const&` / `int*&` by reference (clang refuses).
+    expect_error("brace constructor call 'volptr.VRD' does not match") {
+        volptr.VRD d{volptr.ovVpo};
+    }
+    expect_error("brace constructor call 'volptr.VRF' does not match") {
+        volptr.VRF f{volptr.ovVpo};
+    }
     return 0;
 }

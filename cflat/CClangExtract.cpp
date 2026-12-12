@@ -2814,6 +2814,12 @@ namespace cflat_cinterop
                         if (const auto* expansion = llvm::dyn_cast<PackExpansionType>(cur.getTypePtr()))
                             cur = expansion->getPattern().getCanonicalType();
                     // The levels are the referent's: strip a `T*&&` / `T*&` reference before the walk.
+                    // Bit 31 (k >= 1): the referent pointer object is itself volatile (`U* volatile&`).
+                    const bool referentVolatile = p->getType()->isReferenceType()
+                        && cur.getNonReferenceType().isVolatileQualified();
+                    // Bit 30 (k >= 1): the referent pointer object is const (`U* const&`), as bit 31 for volatile.
+                    const bool referentConst = p->getType()->isReferenceType()
+                        && cur.getNonReferenceType().isConstQualified();
                     cur = cur.getNonReferenceType();
                     while (cur->isPointerType())
                     {
@@ -2822,6 +2828,10 @@ namespace cflat_cinterop
                         cur = pointee;
                         ++k;
                     }
+                    if (referentVolatile && k >= 1 && k < 31) mask |= uint32_t{ 1 } << 31;
+                    if (referentConst && k >= 1 && k < 30) mask |= uint32_t{ 1 } << 30;
+                    // Bit 29 (k >= 1): the pattern is a by-value pointer; a wrapper may spell it as a reference.
+                    if (!p->getType()->isReferenceType() && k >= 1 && k < 29) mask |= uint32_t{ 1 } << 29;
                     one = std::to_string(k) + "/" + std::to_string(mask);
                 }
                 const unsigned count = p->isParameterPack() ? packLength : 1;

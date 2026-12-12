@@ -1,5 +1,13 @@
 import cpp "cpp_spaceq.hpp";
 
+bool operator<(spaceqrelun.RelunRN l, long r) { return true; }
+bool operator<=(spaceqrelun.RelunRN l, long r) { return true; }
+bool operator>(spaceqrelun.RelunRN l, long r) { return true; }
+bool operator>=(spaceqrelun.RelunRN l, long r) { return true; }
+bool operator==(spaceqrelun.RelunRN l, long r) { return true; }
+bool operator!=(spaceqrelun.RelunRN l, long r) { return true; }
+bool operator<(spaceqrelun.RelunRI l, int r) { return true; }
+
 extern int main()
 {
     expect_error("use of overloaded operator '==' is ambiguous") {
@@ -18,5 +26,107 @@ extern int main()
         spaceq.RSX x = spaceq.RSX(5);
         if (x == spaceq.se(5)) { int value = 1; }
     }
+    expect_error("use of overloaded operator '<' is ambiguous") {
+        spaceqrelun.RelunRN x = spaceqrelun.RelunRN(3);
+        int value = x < 5;
+    }
+    expect_error("use of overloaded operator '<' is ambiguous") {
+        spaceqrelun.RelunRN x = spaceqrelun.RelunRN(3);
+        int value = x < 2.5;
+    }
+    expect_error("use of overloaded operator '<=' is ambiguous") {
+        spaceqrelun.RelunRN x = spaceqrelun.RelunRN(3);
+        int value = x <= 5;
+    }
+    expect_error("use of overloaded operator '<=' is ambiguous") {
+        spaceqrelun.RelunRN x = spaceqrelun.RelunRN(3);
+        int value = x <= 2.5;
+    }
+    expect_error("use of overloaded operator '>' is ambiguous") {
+        spaceqrelun.RelunRN x = spaceqrelun.RelunRN(3);
+        int value = x > 5;
+    }
+    expect_error("use of overloaded operator '>' is ambiguous") {
+        spaceqrelun.RelunRN x = spaceqrelun.RelunRN(3);
+        int value = x > 2.5;
+    }
+    expect_error("use of overloaded operator '>=' is ambiguous") {
+        spaceqrelun.RelunRN x = spaceqrelun.RelunRN(3);
+        int value = x >= 5;
+    }
+    expect_error("use of overloaded operator '>=' is ambiguous") {
+        spaceqrelun.RelunRN x = spaceqrelun.RelunRN(3);
+        int value = x >= 2.5;
+    }
+    expect_error("use of overloaded operator '==' is ambiguous") {
+        spaceqrelun.RelunRN x = spaceqrelun.RelunRN(3);
+        int value = x == 5;
+    }
+    expect_error("use of overloaded operator '==' is ambiguous") {
+        spaceqrelun.RelunRN x = spaceqrelun.RelunRN(3);
+        int value = x == 2.5;
+    }
+    expect_error("use of overloaded operator '!=' is ambiguous") {
+        spaceqrelun.RelunRN x = spaceqrelun.RelunRN(3);
+        int value = x != 5;
+    }
+    expect_error("use of overloaded operator '!=' is ambiguous") {
+        spaceqrelun.RelunRN x = spaceqrelun.RelunRN(3);
+        int value = x != 2.5;
+    }
     return 0;
+    expect_error("use of overloaded operator '<' is ambiguous") {
+        spaceqrelun.RelunRN x = spaceqrelun.RelunRN(3);
+        uint u = 5;
+        int value = x < u;
+    }
+    expect_error("use of overloaded operator '<' is ambiguous") {
+        spaceqrelun.RelunRN x = spaceqrelun.RelunRN(3);
+        short s = 5;
+        int value = x < s;
+    }
+    expect_error("use of overloaded operator '<' is ambiguous") {
+        spaceqrelun.RelunRN x = spaceqrelun.RelunRN(3);
+        const int c5 = 5;
+        int value = x < c5;
+    }
+    expect_error("use of overloaded operator '<' is ambiguous") {
+        spaceqrelun.RelunRN x = spaceqrelun.RelunRN(3);
+        bool c = true;
+        int value = x < (c ? 5 : 6);
+    }
+    expect_error("use of overloaded operator '<' is ambiguous") {
+        spaceqrelun.RelunRI x = spaceqrelun.RelunRI(3);
+        int value = x < 5L;
+    }
+    expect_error("use of overloaded operator '<' is ambiguous") {
+        spaceqrelun.RelunRN x = spaceqrelun.RelunRN(3);
+        int value = x < 5u;
+    }
+    expect_error("use of overloaded operator '<' is ambiguous") {
+        spaceqrelun.RelunRN x = spaceqrelun.RelunRN(3);
+        int value = x < 'a';
+    }
+    expect_error("use of overloaded operator '<' is ambiguous") {
+        spaceqrelun.RelunRN x = spaceqrelun.RelunRN(3);
+        int value = x < 5.5f;
+    }
+    expect_error("use of overloaded operator '<' is ambiguous") {
+        spaceqrelun.RelunRN x = spaceqrelun.RelunRN(3);
+        int value = x < 5 + 0;
+    }
+    // RELCONVE: C++ free (RelunRC, long) operators: an int / bool operand ranks the built-in better.
+    expect_error("clang: use of overloaded operator '<' is ambiguous") {
+        spaceqrelun.RelunRC x = spaceqrelun.RelunRC(3);
+        int value = x < 5;
+    }
+    expect_error("clang: use of overloaded operator '==' is ambiguous") {
+        spaceqrelun.RelunRC x = spaceqrelun.RelunRC(3);
+        bool flag = true;
+        int value = x == flag;
+    }
+    expect_error("clang: use of overloaded operator '<=' is ambiguous") {
+        spaceqrelun.RelunRC x = spaceqrelun.RelunRC(3);
+        int value = x <= 5;
+    }
 }

@@ -19,7 +19,9 @@ static void MaterializeCxxFunctionPointerReference(
     llvm::Type* functionPointerType = compiler->BuildThinFnPtrType(type);
     if (functionPointerType == nullptr) return;
     const bool isConstRef = type.CxxConstRef();
-    value.Primary = compiler->CreateLoad(functionPointerType, slot);
+    // FNREFARG: a call returning `R (&)(A)` yields the function's address, not a slot to load from.
+    const bool callResultCodeAddress = value.Storage == nullptr && llvm::isa<llvm::CallBase>(slot);
+    value.Primary = callResultCodeAddress ? slot : compiler->CreateLoad(functionPointerType, slot);
     value.BaseType = functionPointerType;
     value.Storage = keepSlot ? slot : nullptr;
     type.DropCxxRef();
@@ -11249,6 +11251,31 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                         && !compoundOverloadExists && cxxClassRight)
                         overload = emitCxxCompound();
                     bool enumPointerBuiltin = false;
+                    // [over.built]: `p += t` / `p -= t` with a C++ class step, no written compound took it: ptrdiff_t.
+                    if (cxxClassRight && overload == nullptr && namedVar.TypeAndValue.Pointer
+                        && (operatorText == "+=" || operatorText == "-="))
+                        if (auto step = SelectCxxPtrdiffIndex(unaryCtx, rightNV.TypeAndValue.TypeName, &rightNV,
+                                operatorText.c_str()))
+                            if (auto* stepValue = ExtendCxxPtrdiffIndex(unaryCtx,
+                                    compiler->ConvertViaImplicitConversionOperator(
+                                        right, *step, rightNV.IsRvalue ? &rightNV : nullptr), *step))
+                            {
+                                if (namedVar.TypeAndValue.IsArrayView)
+                                    LogArrayViewArithmetic(unaryCtx);
+                                auto elemTV = namedVar.TypeAndValue;
+                                elemTV.ElemPointer ? (elemTV.ElemPointer = false) : (elemTV.Pointer = false, elemTV.IsInterfacePointer = false);
+                                auto* et = compiler->GetType(elemTV);
+                                auto* idx = compiler->Upconvert(stepValue, compiler->builder->getInt64Ty(), false);
+                                if (operatorText == "-=")
+                                    idx = compiler->builder->CreateNeg(idx, "neg");
+                                if (et != nullptr && et->isVoidTy())
+                                    LogVoidPointerArithmetic(unaryCtx);
+                                else if (IsOpaquePointee(unaryCtx, et))
+                                    LogOpaquePointeeArithmetic(unaryCtx);
+                                else
+                                    right = compiler->CreateGEP(et, left, idx, "ptrarith");
+                                enumPointerBuiltin = true;
+                            }
                     if (cxxImportedEnumLeft && right != nullptr && right->getType()->isPointerTy()
                         && overload == nullptr)
                         LogErrorContext(unaryCtx, std::format(
@@ -11293,7 +11320,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                             "its layout is not available at this point, so it has no value to assign", operatorText,
                             SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName =
                                 llvm::cast<llvm::StructType>(left->getType())->getName().str() })));
-                    else if (!binaryOp.empty() && left != nullptr
+                    else if (!binaryOp.empty() && left != nullptr && !enumPointerBuiltin
                              && (left->getType()->isStructTy() || cxxClassRight))
                     {
                         LogErrorContext(unaryCtx, std::format(

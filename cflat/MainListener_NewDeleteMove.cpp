@@ -271,7 +271,11 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
                     compiler->DisplayCxxClassName(typeName)));
                 return {};
             }
-            if (ctx->initializerList() != nullptr && !braceCxxArgs && !braceNestedCxxArgs)
+            // REFDIAG: a foreign aggregate takes its brace list through the aggregate path below.
+            const bool braceForeignAggregate = !braceFields.empty()
+                && compiler->IsForeignCxxAggregateClass(newCxxClassType);
+            if (ctx->initializerList() != nullptr && !braceCxxArgs && !braceNestedCxxArgs
+                && !braceForeignAggregate)
             {
                 LogErrorContext(ctx, std::format(
                     "cannot brace-initialize C++ class '{}'; use 'new {}(args)'",
@@ -312,6 +316,26 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
                 result.BaseType = newBlock->getType();
                 compiler->lastOwningResult = true;
                 compiler->RegisterOwnedNewTemp(newBlock, typeName, 0);
+                return result;
+            }
+            // `new A{...}` on a foreign C++ aggregate: the reference-aware aggregate wrapper a declaration uses.
+            if (ctx->initializerList() != nullptr && !braceFields.empty()
+                && compiler->IsForeignCxxAggregateClass(newCxxClassType))
+            {
+                if (!TryEmitForeignCxxAggregateBraceInitFields(newCxxClassType, braceFields, ctx,
+                        newBlock, /*copyListInit*/ false))
+                    return {};
+                newCallPostfix.Flush();
+                newBlockScope.Release();
+                LLVMBackend::NamedVariable result;
+                result.TypeAndValue = LLVMBackend::TypeAndValue{ .TypeName = typeName, .Pointer = true };
+                result.TypeAndValue.NewAllocAlignment =
+                    compiler->GetEffectiveAlignmentForType(typeName, elemType);
+                result.Primary = newBlock;
+                result.BaseType = newBlock->getType();
+                compiler->lastOwningResult = true;
+                compiler->RegisterOwnedNewTemp(newBlock, typeName, 0);
+                compiler->RegisterValueElementTypeName(newBlock, typeName);
                 return result;
             }
             std::vector<llvm::Value*> ctorArgs;
@@ -1672,7 +1696,21 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
                 // The element type IS 'typeName*' here; allocating one 'typeName' is the remedy.
                 LogPointerBraceInitReject(ctx, std::format("element of 'new {}'", spellNewType()),
                     typeName, spellNewType(), true);
-            if (freshBraceInit)
+            // `new A{...}` on a foreign C++ aggregate: the reference-aware wrapper a declaration uses.
+            if (!isArray && !cxxAllocator && braceArgs == nullptr
+                && compiler->IsForeignCxxAggregateClass(typeName))
+            {
+                LLVMBackend::UnwindPartialScope newBraceScope(*compiler);
+                compiler->NoteUnwindPartial(compiler->GetFunction(opNewName)
+                        ? LLVMBackend::UnwindPartialEntry::Kind::UserNewHeap
+                        : LLVMBackend::UnwindPartialEntry::Kind::CflatHeap,
+                    typedPtr, typeName, useAligned ? allocAlign : 0, sizeVal);
+                if (!TryEmitForeignCxxAggregateBraceInitFields(typeName, initList->fieldInit(), ctx,
+                        typedPtr, /*copyListInit*/ false))
+                    return {};
+                newBraceScope.Release();
+            }
+            else if (freshBraceInit)
             {
                 LLVMBackend::UnwindPartialScope newBraceScope(*compiler);
                 compiler->NoteUnwindPartial(compiler->GetFunction(opNewName)
@@ -3677,6 +3715,15 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
             argNV.IsExplicitMove = true;
             argNV.IsRvalue = true;
             if (IsDirectCallArgument(ctx)) return argNV;
+        }
+
+        // DBMOVE: a non-owning raw pointer moved as a C++ brace or call argument is a plain copy,
+        // as at the paren form (direct call args return above); the callee alone may write it.
+        if (inCxxCallArgument_ && compiler->IsCxxMovedBorrowedPointerObject(argNV))
+        {
+            argNV.Primary = ptrVal;
+            argNV.IsRvalue = true;
+            return argNV;
         }
 
         // A thin function pointer is a pointer-shaped VALUE, not a registered aggregate. Move it

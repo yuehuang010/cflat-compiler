@@ -42,12 +42,23 @@ static bool ScalarOperandProvablyUnviable(LLVMBackend* compiler, const LLVMBacke
             return false;
         return !compiler->HasNativeConvertingCtorFrom(name, classType);
     };
+    // A by-value C++ class cannot supply a free pointer parameter without an implicit conversion.
+    const bool cxxClassCannotTakePointer = classParam.Pointer && !classParam.IsAlias
+        && !classParam.IsCxxRef() && !classParam.IsFunctionPointer && !candidate.IsMethod
+        && LLVMBackend::IsPrimitiveTypeName(classParam.TypeName)
+        && compiler->IsCxxRecord(classType)
+        && !compiler->HasImplicitPointerConversionTo(classType,
+                                                      SpellTypeForSymbolDump(*compiler, classParam));
     const bool classBlocked = (compiler->IsCxxRecord(classParam.TypeName)
         && classParam.TypeName != classType && !compiler->IsCxxBaseOf(classParam.TypeName, classType))
         // A member's `this` is a pointer, but it still must be the object the class operand becomes.
-        || ((!classParam.Pointer || candidate.IsMethod) && cflatStructTakesNoClass(classParam.TypeName));
+        || ((!classParam.Pointer || candidate.IsMethod) && cflatStructTakesNoClass(classParam.TypeName))
+        || cxxClassCannotTakePointer;
     if (classBlocked || (!classParam.Pointer && isCxxEnumParam(classParam.TypeName))) return true;
-    if (scalarParam.Pointer)
+    // A C++ `const T&` scalar binds a converted temporary like a by-value T (only its shape is a pointer).
+    const bool constScalarReference = scalarParam.IsAlias && scalarParam.CxxConstRef()
+        && !scalarParam.IsRvalueRef && !scalarParam.IsCxxRefToPointer && !scalarParam.ElemPointer;
+    if (scalarParam.Pointer && !constScalarReference)
     {
         auto* zero = llvm::dyn_cast_or_null<llvm::ConstantInt>(scalarValue);
         return !(zero != nullptr && zero->isZero());
@@ -66,6 +77,26 @@ static bool ScalarOperandProvablyUnviable(LLVMBackend* compiler, const LLVMBacke
         return true;
     return compiler->IsCxxRecord(scalarParam.TypeName)
         && !compiler->HasCxxImplicitConvertingCtor(scalarParam.TypeName, true);
+}
+
+/*
+ * DERIVOP: a CFlat by-value base parameter takes a derived C++ class operand (derived-to-base) when the
+ * base is unambiguous and its copy is usable; otherwise the operand keeps its own-type lookup.
+ */
+static bool CflatBaseParamTakesDerived(LLVMBackend* compiler, const LLVMBackend::FunctionSymbol& candidate,
+                                       const std::string& derived)
+{
+    if (candidate.IsCxx || candidate.IsMethod || candidate.Parameters.empty()) return false;
+    const auto& param = candidate.Parameters[0];
+    if (param.Pointer || param.IsAlias || param.IsRvalueRef || param.ElemPointer
+        || !compiler->IsCxxDerivedToBaseValue(LLVMBackend::TypeAndValue{ .TypeName = derived }, param, nullptr)
+        || compiler->IsCxxAmbiguousBase(derived, param.TypeName))
+        return false;
+    if (compiler->IsCxxTriviallyCopyableRecord(param.TypeName))
+        return compiler->CxxTrivialCopyCtorRefusal(param.TypeName, false, false)
+            == LLVMBackend::CxxCopyCtorFault::None;
+    const auto* copy = compiler->FindCxxCopyCtor(param.TypeName);
+    return copy != nullptr && !copy->isDeleted;
 }
 
 static void MarkCxxBraceBinaryUnsignedness(llvm::Value* value, bool isUnsigned)
@@ -549,6 +580,16 @@ LLVMBackend::TypeAndValue MainListener::CxxCompareOperandType(const LLVMBackend:
         return joined;
     }
 
+// An operand's pointee volatile levels as a CxxVolatileMask (the innermost from IsCxxPointeeVolatile).
+static uint32_t OperandVolatileMask(const LLVMBackend::TypedValue& value)
+{
+    if (!value.hasSourceType) return 0;
+    uint32_t mask = value.sourceType.CxxVolatileMask;
+    const int depth = value.sourceType.ValuePointerDepth();
+    if (value.sourceType.IsCxxPointeeVolatile && depth >= 1) mask |= 1u << (depth - 1);
+    return mask;
+}
+
 LLVMBackend::TypedValue MainListener::ParseEqualityExpression(CFlatParser::EqualityExpressionContext* ctx, ResultUse use) {
         CallPostfixScope operatorPostfix(this);
         DeclExpectedTypeGate declExpectedGate(&declExpectedType, ctx->children.size() == 1);
@@ -581,6 +622,7 @@ LLVMBackend::TypedValue MainListener::ParseEqualityExpression(CFlatParser::Equal
             Compiler(ctx)->lastCallReturnsOwned = false;
             std::vector<DeferredMovedRead> lvMovedReads, rvMovedReads;
             auto lv = parseOperand(nextCtxs[0], lvMovedReads);
+            StampFloatLiteralIdentity(lv, nextCtxs[0]);
             NormalizeCxxReferenceOperand(ctx, lv);
             RegisterBorrowedStringOperandTemp(Compiler(ctx), lv.value);
             Compiler(ctx)->RegisterOwnedPtrTemp(lv.value);
@@ -753,7 +795,9 @@ LLVMBackend::TypedValue MainListener::ParseEqualityExpression(CFlatParser::Equal
                                                        rv.hasSourceType && rv.sourceType.IsCxxNullptrT,
                                                        false, lv.cxxPointeeConst,
                                                        lv.cxxObjectCv, rv.cxxObjectCv,
-                                                       false, false, nullptr, nullptr, rv.bitfieldStorage);
+                                                       false, false, nullptr, nullptr, rv.bitfieldStorage,
+                                                       nullptr, {}, nullptr, {},
+                                                       OperandVolatileMask(lv), OperandVolatileMask(rv));
             if (overload)
             {
                 LLVMBackend::NamedVariable resultNV;
@@ -1556,6 +1600,7 @@ LLVMBackend::TypedValue MainListener::ParseRelationalExpression(CFlatParser::Rel
             // Owning-POINTER operands are registered here too - see ParseEqualityExpression.
             Compiler(ctx)->lastCallReturnsOwned = false;
             auto lv = ParseSpaceshipExpression(nextCtxs[0], ResultUse::Value);
+            StampFloatLiteralIdentity(lv, nextCtxs[0]);
             NormalizeCxxReferenceOperand(ctx, lv);
             RegisterBorrowedStringOperandTemp(Compiler(ctx), lv.value);
             Compiler(ctx)->RegisterOwnedPtrTemp(lv.value);
@@ -1648,7 +1693,9 @@ LLVMBackend::TypedValue MainListener::ParseRelationalExpression(CFlatParser::Rel
                                                        rv.hasSourceType && rv.sourceType.IsCxxNullptrT,
                                                        false, lv.cxxPointeeConst,
                                                        lv.cxxObjectCv, rv.cxxObjectCv,
-                                                       false, false, nullptr, nullptr, rv.bitfieldStorage);
+                                                       false, false, nullptr, nullptr, rv.bitfieldStorage,
+                                                       nullptr, {}, nullptr, {},
+                                                       OperandVolatileMask(lv), OperandVolatileMask(rv));
             if (overload)
             {
                 LLVMBackend::NamedVariable resultNV;
@@ -3120,7 +3167,8 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
                 const size_t operatorIndex = i * 2 - 1;
                 bool isPointerDifference = false;
                 // Set again only by the built-in arithmetic arm below.
-                const std::string leftArith = lhsArithIdentity;
+                // A literal lhs keeps its own spelling identity (2.5f float, 2.5 double).
+                const std::string leftArith = !lhsArithIdentity.empty() ? lhsArithIdentity : leftLiteralIdentity;
                 const std::string leftIdentity = !lhsArithIdentity.empty() ? lhsArithIdentity
                     : !leftLiteralIdentity.empty() ? leftLiteralIdentity : lhsSourceTypeName;
                 const std::string leftNativeIdentity = !lhsNativeArithmeticTypeName.empty()
@@ -3341,7 +3389,10 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
                                                                lvalue == lv.value ? lv.cxxObjectCv : 0,
                                                                rv.cxxObjectCv,
                                                                lhsIsAlias, false, nullptr, nextCtxs[i],
-                                                               rv.bitfieldStorage);
+                                                               rv.bitfieldStorage, nullptr, {}, nullptr, {},
+                                                               lvalue == lv.value ? OperandVolatileMask(lv)
+                                                                   : pointerArithmeticSourceType.CxxVolatileMask,
+                                                               OperandVolatileMask(rv));
 
                     std::string enumPointerKey;
                     llvm::Value* enumPointerValue = nullptr;
@@ -4136,8 +4187,9 @@ llvm::Value* MainListener::TryUnaryOperatorOverload(
         bool receiverIsFreeParam = false;
         if (auto it = compiler->functionTable.find(opName); it != compiler->functionTable.end())
             for (const auto& candidate : it->second)
-                if (!candidate.Parameters.empty() && candidate.Parameters[0].TypeName == typeName
-                    && isMemberReceiver(candidate))
+                if (!candidate.Parameters.empty() && isMemberReceiver(candidate)
+                    && (candidate.Parameters[0].TypeName == typeName
+                        || CflatBaseParamTakesDerived(compiler, candidate, typeName)))
                 {
                     receiverFound = true;
                     receiverIsFreeParam = receiverIsFreeParam || !candidate.IsMethod;
@@ -5395,6 +5447,8 @@ llvm::Value* MainListener::TryPointerLhsOperatorOverload(
         // so name the failure here instead of emitting a malformed icmp.
         if (rvalue->getType()->isStructTy())
         {
+            // The reversed probe of `class op pointer` stays silent: the forward path names the failure.
+            if (reversedPointerProbeDepth_ > 0) return nullptr;
             std::string lhsName = pointee.empty() ? "pointer" : pointee + "*";
             auto* rst = llvm::cast<llvm::StructType>(rvalue->getType());
             std::string rhsName = (!rst->isLiteral() && rst->hasName()) ? rst->getName().str() : "struct";
@@ -5441,6 +5495,113 @@ bool MainListener::HasCxxFreeOperatorForLeftClass(const std::string& typeName,
         return false;
 }
 
+// Canonical C++ spelling of a CFlat scalar name; "" = not a scalar the relational rank decides.
+static std::string CxxScalarCanonicalName(const std::string& name)
+{
+    static const std::map<std::string, std::string> canon = {
+        { "bool", "bool" }, { "char", "char" }, { "i8", "schar" }, { "u8", "uchar" },
+        { "short", "short" }, { "i16", "short" }, { "u16", "ushort" }, { "int", "int" },
+        { "i32", "int" }, { "uint", "uint" }, { "u32", "uint" }, { "long", "long" },
+        { "ulong", "ulong" }, { "i64", "llong" }, { "u64", "ullong" }, { "float", "float" },
+        { "double", "double" }, { "longdouble", "ldouble" } };
+    auto it = canon.find(name);
+    return it == canon.end() ? std::string() : it->second;
+}
+// Integral / floating promotion target; "" = no promotion.
+static std::string CxxScalarPromotedName(const std::string& canonical)
+{
+    if (canonical == "bool" || canonical == "char" || canonical == "schar"
+        || canonical == "uchar" || canonical == "short" || canonical == "ushort")
+        return "int";
+    return canonical == "float" ? "double" : std::string();
+}
+// Clang rank of a scalar argument for a parameter: 0 exact, 1 promotion, 2 conversion.
+static int CxxScalarRank(const std::string& paramCanon, const std::string& argCanon)
+{
+    if (paramCanon == argCanon) return 0;
+    return CxxScalarPromotedName(argCanon) == paramCanon ? 1 : 2;
+}
+// Rank of the best built-in relational candidate (promoted arithmetic types); -1 = undecided.
+static int CxxScalarBuiltinRank(const std::string& argCanon)
+{
+    static const std::set<std::string> promoted = { "int", "uint", "long", "ulong", "llong",
+        "ullong", "float", "double", "ldouble" };
+    if (promoted.contains(argCanon)) return 0;
+    return CxxScalarPromotedName(argCanon).empty() ? -1 : 1;
+}
+
+std::optional<LLVMBackend::TypeAndValue> MainListener::SelectCxxPtrdiffIndex(
+    antlr4::ParserRuleContext* ctx, const std::string& className, const LLVMBackend::NamedVariable* source,
+    const char* tieOp)
+{
+    auto* compiler = Compiler(ctx);
+    compiler->EnsureCxxConversionOperatorsProjected(className);
+    const auto* info = compiler->GetCxxClassInfo(className);
+    if (info == nullptr) return std::nullopt;
+    std::vector<LLVMBackend::TypeAndValue> integerTargets;
+    std::vector<std::string> integerTargetNames;
+    bool floatingSeen = false;
+    for (const auto& method : info->directMethods)
+    {
+        if (!method.spellable || !method.raw.isConversion || method.raw.isExplicit
+            || method.raw.isDeleted || !method.raw.bindRefusal.empty()
+            || method.raw.retType.ends_with('&'))
+            continue;
+        auto target = method.ret;
+        if (!compiler->MapCTypeToTypeAndValue(method.raw.retType, target, true))
+            continue;
+        target.ConstMask |= CxxSpellingPointeeConstMask(method.raw.retType, target.ValuePointerDepth());
+        target.IsCxxPointeeVolatile = CxxSpellingHasVolatileTarget(method.raw.retType);
+        target.CxxVolatileMask = CxxSpellingVolatileMask(method.raw.retType);
+        if (target.ValuePointerDepth() > 0 || !target.IsPrimitive() || target.Pointer || target.ElemPointer)
+            continue;
+        auto* scalarType = compiler->GetType(target);
+        if (scalarType != nullptr && scalarType->isIntegerTy())
+        {
+            integerTargets.push_back(target);
+            integerTargetNames.push_back(method.raw.name);
+        }
+        else if (scalarType != nullptr && scalarType->isFloatingPointTy())
+            floatingSeen = true;
+    }
+    if (integerTargets.empty()) return std::nullopt;
+    LLVMBackend::TypeAndValue ptrdiffTarget;
+    ptrdiffTarget.TypeName = PtrdiffTypeName(compiler);
+    // clang: a floating conversion ties every integral one (both are Conversion rank) except
+    // an exact ptrdiff_t conversion, which wins outright. Any other mix is ambiguous.
+    if (floatingSeen)
+    {
+        bool exactPtrdiff = false;
+        for (const auto& target : integerTargets)
+            exactPtrdiff = exactPtrdiff || target.TypeName == ptrdiffTarget.TypeName;
+        if (!exactPtrdiff)
+        {
+            if (tieOp != nullptr)
+                LogErrorContext(ctx, std::format("use of overloaded operator '{}' is ambiguous", tieOp));
+            return std::nullopt;
+        }
+    }
+    if (integerTargets.size() <= 1)
+        return integerTargets.front();
+    bool ambiguous = false;
+    const std::string selected = compiler->CxxConversionOperatorTo(className, ptrdiffTarget, false, nullptr,
+        &ambiguous, nullptr, source, nullptr, false);
+    if (ambiguous || selected.empty()) return std::nullopt;
+    for (size_t n = 0; n < integerTargetNames.size(); ++n)
+        if (selected == integerTargetNames[n] || selected == className + "." + integerTargetNames[n])
+            return ptrdiffTarget;
+    return std::nullopt;
+}
+
+llvm::Value* MainListener::ExtendCxxPtrdiffIndex(
+    antlr4::ParserRuleContext* ctx, llvm::Value* converted, const LLVMBackend::TypeAndValue& target)
+{
+    if (converted == nullptr) return nullptr;
+    auto* compiler = Compiler(ctx);
+    return compiler->Upconvert(converted, compiler->builder->getInt64Ty(),
+        target.IsUnsignedInteger() != -1 || converted->getType()->isIntegerTy(1));
+}
+
 llvm::Value* MainListener::TryBinaryOperatorOverload(
         llvm::Value* lvalue, const std::string& op, llvm::Value* rvalue,
         antlr4::ParserRuleContext* ctx, llvm::Type* lhsElemType,
@@ -5464,7 +5625,8 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
         antlr4::ParserRuleContext* rhsOperandRule, llvm::Value* rhsBitfieldStorage,
         antlr4::ParserRuleContext* enumCompoundRefusalCtx,
         const std::string& enumCompoundOperator, bool* cxxFreeOperatorSelected,
-        const std::string& writtenOperatorForDiagnostic) {
+        const std::string& writtenOperatorForDiagnostic,
+        uint32_t lhsCxxVolatileMask, uint32_t rhsCxxVolatileMask) {
         auto* compiler = Compiler(ctx);
         if (cxxFreeOperatorSelected != nullptr) *cxxFreeOperatorSelected = false;
         if (!lvalue) return nullptr;
@@ -5473,6 +5635,185 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
         struct RefConversionScope { bool& flag; bool saved; ~RefConversionScope() { flag = saved; } }
             refConversionScope{ compiler->cxxOperatorClassRefConversion, compiler->cxxOperatorClassRefConversion };
         compiler->cxxOperatorClassRefConversion = true;
+        /*
+         * SCALARLHS: rank CFlat and C++ free candidates for a scalar lhs and C++ class rhs together.
+         * A unique exact/promoted winner is called directly; crossed viable conversions are ambiguous
+         * when the class also converts to a built-in scalar.
+         */
+        if (rvalue != nullptr && rvalue->getType()->isStructTy()
+            && (lvalue->getType()->isIntegerTy() || lvalue->getType()->isFloatingPointTy())
+            && rhsPointerDepth == 0 && lhsPointerDepth == 0 && cxxOperatorRewriteDepth_ == 0
+            && cxxAdlSuppressDepth_ == 0
+            && (compiler->IsCxxRecord(rhsTypeName) || compiler->IsDataStructure(rhsTypeName)))
+        {
+            std::string lhsScalar = CxxScalarOperandIdentity(compiler, lhsArithIdentity, lhsTypeName, lvalue);
+            // An untyped integer literal names its machine type: `5` is int; a 64-bit one is CFlat i64.
+            // (A literal's 8/16-bit storage width is not its type: an untyped int that fits 32 bits is int.)
+            if (lhsScalar.empty() && lhsTypeName.empty() && llvm::isa<llvm::ConstantInt>(lvalue))
+                lhsScalar = llvm::cast<llvm::ConstantInt>(lvalue)->getValue().isSignedIntN(32) ? "int" : "i64";
+            // Untyped float literal fallback (the spelling identity above names `2.5f` float).
+            if (lhsScalar.empty() && lhsTypeName.empty() && llvm::isa<llvm::ConstantFP>(lvalue))
+                lhsScalar = "double";
+            // long and i64 are one type on this target: compare resolved names of 64-bit integers.
+            auto canonScalar = [&](const std::string& name) {
+                const std::string resolved = compiler->ResolveTypeAlias(name);
+                if (resolved == "long" || resolved == "i64") return std::string("i64");
+                return resolved;
+            };
+            // A CFlat enum ranks by its fixed underlying type (clang [over.ics.rank]): an exact
+            // underlying-type candidate beats the promoted-int one, so small backings keep their name.
+            if (lhsScalar.empty() && !lhsTypeName.empty() && lvalue->getType()->isIntegerTy())
+            {
+                const std::string enumName = compiler->ResolveEnumTypeName(lhsTypeName);
+                const std::string backing = enumName.empty() ? std::string()
+                    : compiler->GetEnumBackingType(enumName);
+                if (backing == "uint" || backing == "u32") lhsScalar = "uint";
+                else if (backing == "int" || backing == "i32") lhsScalar = "int";
+                else if (LLVMBackend::IsPrimitiveTypeName(backing)) lhsScalar = backing;
+            }
+            const std::string lhsCanon = canonScalar(lhsScalar);
+            const std::string operatorName = "operator" + op;
+            auto table = compiler->functionTable.find(operatorName);
+            const std::string rhsBaseName = rhsTypeName.substr(0, rhsTypeName.find('$'));
+            const size_t rhsNamespaceDot = rhsBaseName.rfind('.');
+            const std::string rhsNamespace = rhsNamespaceDot == std::string::npos
+                ? std::string() : rhsBaseName.substr(0, rhsNamespaceDot);
+            const bool hasCFlatOperatorName = table != compiler->functionTable.end()
+                && std::any_of(table->second.begin(), table->second.end(), [&](const auto& candidate) {
+                    if (candidate.IsCxx || candidate.IsMethod || candidate.Variadic
+                        || candidate.Parameters.size() != 2)
+                        return false;
+                    const auto& rhsParam = candidate.Parameters[1];
+                    return !rhsParam.Pointer && !rhsParam.IsRvalueRef && !rhsParam.IsAlias
+                        && (rhsParam.TypeName == rhsTypeName
+                            || compiler->IsCxxBaseOf(rhsParam.TypeName, rhsTypeName));
+                });
+            if (hasCFlatOperatorName)
+            {
+                compiler->TryBindCxxFunction(operatorName);
+                if (!rhsNamespace.empty())
+                    compiler->TryBindCxxFunction(rhsNamespace + "." + operatorName);
+            }
+            std::vector<const LLVMBackend::FunctionSymbol*> operatorCandidates;
+            std::set<std::string> seenOperatorCandidates;
+            auto addCandidates = [&](const std::string& name) {
+                if (auto found = compiler->functionTable.find(name);
+                    found != compiler->functionTable.end())
+                    for (const auto& candidate : found->second)
+                        if (seenOperatorCandidates.insert(candidate.UniqueName).second)
+                            operatorCandidates.push_back(&candidate);
+            };
+            addCandidates(operatorName);
+            if (!rhsNamespace.empty()) addCandidates(rhsNamespace + "." + operatorName);
+            // Primitive scalar parameters use their conversion rank; C++ class references still
+            // participate so an equal candidate cannot be hidden by the by-value CFlat overload.
+            struct Viable { const LLVMBackend::FunctionSymbol* c; int r0; int r1; };
+            std::vector<Viable> viable;
+            bool hasScalarFreeCandidate = false;
+            for (const auto* candidatePtr : operatorCandidates)
+            {
+                const auto& candidate = *candidatePtr;
+                if (candidate.IsMethod || candidate.Variadic || candidate.Parameters.size() != 2) continue;
+                const auto& p0 = candidate.Parameters[0];
+                const auto& p1 = candidate.Parameters[1];
+                const bool cxxClassRef = candidate.IsCxx && p1.IsCxxRef()
+                    && !p1.IsCxxRefToPointer;
+                if ((!cxxClassRef && (p1.Pointer || p1.IsRvalueRef || p1.IsAlias))
+                    || (cxxClassRef && p1.IsRvalueRef && !rhsIsRvalue)
+                    || (cxxClassRef && p1.IsAlias && !p1.CxxConstRef()
+                        && (rhsIsRvalue || (rhsObjectCv & 1) != 0))
+                    || (p1.TypeName != rhsTypeName && !compiler->IsCxxBaseOf(p1.TypeName, rhsTypeName)))
+                    continue;
+                const std::string p0Canon = canonScalar(p0.TypeName);
+                // Integral promotion to int (C++ [conv.prom]) and float to double.
+                const bool promotes = (p0Canon == "int"
+                        && (lhsCanon == "char" || lhsCanon == "i8" || lhsCanon == "u8" || lhsCanon == "short"
+                            || lhsCanon == "i16" || lhsCanon == "u16" || lhsCanon == "ushort" || lhsCanon == "bool"))
+                    || (p0Canon == "double" && lhsCanon == "float");
+                const bool scalarParameter = !p0.Pointer && !p0.IsRvalueRef && !p0.IsAlias
+                    && LLVMBackend::IsPrimitiveTypeName(p0.TypeName);
+                int r0 = 3;
+                if (scalarParameter)
+                    r0 = p0Canon == lhsCanon ? 0 : promotes ? 1 : 2;
+                const bool scalarFree = !candidate.IsCxx && scalarParameter;
+                hasScalarFreeCandidate = hasScalarFreeCandidate || scalarFree;
+                viable.push_back({ &candidate, r0, p1.TypeName == rhsTypeName ? 0 : 1 });
+            }
+            // The winner must beat every other viable candidate on both operands (C++ overload rule) and its
+            // scalar must be exact or promoted, so it also beats the built-in's exact-lhs / user-conversion rank.
+            const Viable* dominant = nullptr;
+            for (const auto& v : viable)
+            {
+                if (v.r0 > 1) continue;
+                bool dominates = true;
+                for (const auto& o : viable)
+                    if (&o != &v && !(v.r0 <= o.r0 && v.r1 <= o.r1 && (v.r0 < o.r0 || v.r1 < o.r1)))
+                    { dominates = false; break; }
+                if (dominates) { dominant = &v; break; }
+            }
+            if (dominant != nullptr && !dominant->c->IsCxx)
+            {
+                const auto& p0 = dominant->c->Parameters[0];
+                LLVMBackend::NamedVariable la;
+                la.TypeAndValue.TypeName = p0.TypeName;
+                la.Primary = lvalue;
+                la.BaseType = lvalue->getType();
+                LLVMBackend::NamedVariable ra;
+                ra.TypeAndValue.TypeName = rhsTypeName;
+                ra.Primary = rvalue;
+                ra.BaseType = rvalue->getType();
+                ra.Storage = rhsStorage;
+                ra.IsRvalue = rhsIsRvalue;
+                return compiler->CreateOverloadedFunctionCall("operator" + op, { la, ra }, false,
+                    {}, {}, false, {}, false, nullptr, nullptr, {}, nullptr, false, nullptr, {}, {}, dominant->c);
+            }
+            if (dominant == nullptr && hasScalarFreeCandidate)
+            {
+                // Clang ties candidates that all convert the scalar (none exact or promoted).
+                const bool allConverting = std::all_of(viable.begin(), viable.end(),
+                    [](const Viable& v) { return v.r0 == 2; });
+                if (compiler->HasImplicitScalarConversionOperator(rhsTypeName)
+                    || (allConverting && viable.size() >= 2))
+                {
+                    LogErrorContext(ctx, std::format("use of overloaded operator '{}' is ambiguous", op));
+                    return nullptr;
+                }
+                // One CFlat integer-widening candidate and no built-in rival: a plain call accepts it.
+                llvm::Type* soleParamType = nullptr;
+                if (viable.size() == 1 && allConverting && !viable.front().c->IsCxx
+                    && lvalue->getType()->isIntegerTy())
+                {
+                    LLVMBackend::TypeAndValue paramType;
+                    paramType.TypeName = viable.front().c->Parameters[0].TypeName;
+                    soleParamType = compiler->GetType(paramType, nullptr, false);
+                }
+                if (soleParamType != nullptr && soleParamType->isIntegerTy()
+                    && soleParamType->getIntegerBitWidth() > lvalue->getType()->getIntegerBitWidth())
+                {
+                    LLVMBackend::NamedVariable la;
+                    la.TypeAndValue.TypeName = lhsTypeName.empty()
+                        ? ScalarTypeNameForValue(lvalue->getType()) : lhsTypeName;
+                    la.Primary = lvalue;
+                    la.BaseType = lvalue->getType();
+                    // A bool widens by zero-extension; the forced call takes the converted value.
+                    if (lvalue->getType()->isIntegerTy(1))
+                    {
+                        la.Primary = compiler->builder->CreateZExt(lvalue, soleParamType);
+                        la.BaseType = soleParamType;
+                        la.TypeAndValue.TypeName = viable.front().c->Parameters[0].TypeName;
+                    }
+                    LLVMBackend::NamedVariable ra;
+                    ra.TypeAndValue.TypeName = rhsTypeName;
+                    ra.Primary = rvalue;
+                    ra.BaseType = rvalue->getType();
+                    ra.Storage = rhsStorage;
+                    ra.IsRvalue = rhsIsRvalue;
+                    return compiler->CreateOverloadedFunctionCall("operator" + op, { la, ra }, false,
+                        {}, {}, false, {}, false, nullptr, nullptr, {}, nullptr, false, nullptr, {}, {},
+                        viable.front().c);
+                }
+            }
+        }
         if (op == "<=>" && lvalue->getType()->isStructTy()
             && rvalue != nullptr && rvalue->getType() == lvalue->getType())
         {
@@ -6009,7 +6350,8 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                                                         lhsMaterializedPrvalue, lhsCxxPointeeConst,
                                                         lhsObjectCv, rhsObjectCv,
                                                         false, false, nullptr, nullptr, nullptr, nullptr,
-                                                        std::string(), nullptr, "!=");
+                                                        std::string(), nullptr, "!=",
+                                                        lhsCxxVolatileMask, rhsCxxVolatileMask);
             if (eq == nullptr || !eq->getType()->isIntegerTy()) return nullptr;
             if (eq->getType()->isIntegerTy(1)) return compiler->builder->CreateNot(eq);
             return compiler->builder->CreateICmpEQ(eq,
@@ -6432,17 +6774,30 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                 const bool lhsPointerHasEnumPartner = lvalue->getType()->isPointerTy()
                     && rvalue != nullptr
                     && !CxxImportedEnumKey(compiler, rhsTypeName, rhsPointerDepth, rvalue).empty();
+                // ICP3: `p < c` / `p - c` keep p's const pointee, or the wrapper's `char*` refuses a `const char*` p.
+                const bool lhsPointerComparesClass = lvalue->getType()->isPointerTy()
+                    && (IsComparisonOperatorText(op) || op == "+" || op == "-") && isCxxRecordValue(rvalue);
                 templateArgs.push_back(templateArgument(lvalue, freeLhsStorage, lhsStorage,
                                                        leftInfo.first, leftInfo.second, lhsTypeName,
                                                        lhsPointerDepth, lhsElemPointer,
                                                        lhsCxxNullptrT,
-                                                       lhsCxxPointeeConst && lhsPointerHasEnumPartner,
+                                                       lhsCxxPointeeConst
+                                                           && (lhsPointerHasEnumPartner || lhsPointerComparesClass),
                                                        true));
                 templateArgs.push_back(templateArgument(rvalue, freeRhsStorage, rhsStorage,
                                                         rightInfo.first, rightInfo.second, rhsTypeName,
                                                         rhsPointerDepth, rhsElemPointer,
                                                         rhsCxxNullptrT,
                                                         rhsCxxPointeeConst));
+                // A pointer operand's volatile pointee levels reach clang as written (`volatile char*`).
+                auto keepVolatile = [](LLVMBackend::NamedVariable& argument, uint32_t mask) {
+                    const int depth = argument.TypeAndValue.ValuePointerDepth();
+                    if (!argument.TypeAndValue.Pointer || depth < 1) return;
+                    argument.TypeAndValue.CxxVolatileMask |= mask;
+                    if ((mask & (1u << (depth - 1))) != 0) argument.TypeAndValue.IsCxxPointeeVolatile = true;
+                };
+                keepVolatile(templateArgs[0], lhsCxxVolatileMask);
+                keepVolatile(templateArgs[1], rhsCxxVolatileMask);
                 if (rhsExplicitMove && templateArgs.size() == 2)
                     templateArgs[1].IsExplicitMove = true;
                 if (lhsExplicitMove && templateArgs.size() == 2)
@@ -7861,7 +8216,8 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                 lhsTypeName, rhsTypeName, lhsPointerDepth, lhsElemPointer,
                 {}, {}, false, {}, {}, false, {}, {}, rhsCxxPointeeConst, lhsArithIdentity, rhsArithIdentity, rhsExplicitMove, lhsExplicitMove,
                 lhsCxxNullptrT, rhsCxxNullptrT, lhsMaterializedPrvalue,
-                lhsCxxPointeeConst, lhsObjectCv, rhsObjectCv);
+                lhsCxxPointeeConst, lhsObjectCv, rhsObjectCv, false, false, nullptr, nullptr, nullptr,
+                nullptr, {}, nullptr, {}, lhsCxxVolatileMask, rhsCxxVolatileMask);
             if (ordering == nullptr) return nullptr;
             // The ordering came from `rvalue <=> lvalue`: the relation applies with 0 on the left.
             if (lastRewriteWasReversed_)
@@ -7934,6 +8290,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                     return nullptr;
             }
             RewriteDepthScope rewriteScope(cxxOperatorRewriteDepth_);
+            RewriteDepthScope reversedProbe(reversedPointerProbeDepth_);
             llvm::Value* reversed = TryBinaryOperatorOverload(
                 rvalue, op, lvalue, ctx, nullptr,
                 lhsPointerDepth, lhsElemPointer,
@@ -7944,7 +8301,8 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                 {}, {}, false, {}, {}, false, {}, {}, lhsCxxPointeeConst,
                 rhsArithIdentity, lhsArithIdentity, lhsExplicitMove, rhsExplicitMove,
                 rhsCxxNullptrT, lhsCxxNullptrT, false, rhsCxxPointeeConst,
-                rhsObjectCv, lhsObjectCv);
+                rhsObjectCv, lhsObjectCv, false, false, nullptr, nullptr, nullptr, nullptr, {}, nullptr,
+                {}, rhsCxxVolatileMask, lhsCxxVolatileMask);
             // Read by rewriteFromSpaceship: its ordering is `rvalue <=> lvalue`.
             if (reversed != nullptr) lastRewriteWasReversed_ = true;
             return reversed;
@@ -8310,7 +8668,9 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
             return nullptr;
         };
 
-        auto reportNoOperator = [&](const std::string& typeName) -> llvm::Value* {
+        // conversionOnly: try only the built-in operator reached through a C++ conversion.
+        auto reportNoOperator = [&](const std::string& typeName,
+                                    bool conversionOnly = false) -> llvm::Value* {
             if (ctx != nullptr && ctx == cxxAdlAmbiguousCtx_) return nullptr;
             // A C++ record with no viable member/free operator may still reach a built-in
             // operator through one implicit conversion function. Keep this after operator
@@ -8339,12 +8699,30 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                     if (const auto* info = compiler->GetCxxClassInfo(sourceName))
                     {
                         std::vector<std::string> conversions;
+                        std::vector<std::string> pointerConversions;
                         for (const auto& method : info->directMethods)
                             if (method.spellable && method.raw.isConversion && !method.raw.isExplicit
                                 && !method.raw.isDeleted && method.raw.bindRefusal.empty()
                                 && method.ret.IsPrimitive())
+                            {
                                 // Any arithmetic result competes for `%` and the bitwise operators too (clang).
-                                conversions.push_back(method.raw.name);
+                                const bool pointerResult = method.ret.Pointer
+                                    && !method.raw.retType.ends_with('&');
+                                (pointerResult ? pointerConversions : conversions)
+                                    .push_back(method.raw.name);
+                            }
+                        // clang: the built-in pointer candidate (`T* + ptrdiff_t`, `T* - ptrdiff_t`) ties
+                        // the arithmetic candidate only for an exact ptrdiff_t operand; any other scalar
+                        // outranks it, so pointer results drop out.
+                        const std::string ptrdiffName = PtrdiffTypeName(compiler);
+                        const bool pointerArithmetic = op == "+" || (op == "-" && convertLeft);
+                        const bool ptrdiffOther = other->getType()->isIntegerTy(64)
+                            && (targetName == ptrdiffName
+                                || (ptrdiffName == "i64" && targetName == "long long"));
+                        if (!conversions.empty() && !(pointerArithmetic && ptrdiffOther))
+                            pointerConversions.clear();
+                        conversions.insert(conversions.end(), pointerConversions.begin(),
+                                           pointerConversions.end());
                         std::sort(conversions.begin(), conversions.end());
                         conversions.erase(std::unique(conversions.begin(), conversions.end()),
                                           conversions.end());
@@ -8459,8 +8837,346 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                 if (llvm::Value* converted = trySide(lvalue, scalarRight, lhsTypeName,
                                                      scalarRightName, true, lhsIsRvalue))
                     return converted;
-                return trySide(rvalue, lvalue, rhsTypeName, lhsTypeName, false, rhsIsRvalue);
+                if (llvm::Value* converted = trySide(rvalue, lvalue, rhsTypeName,
+                                                     lhsTypeName, false, rhsIsRvalue))
+                    return converted;
+                auto tryPointerBuiltinConversion = [&]() -> llvm::Value* {
+                    const bool comparisonOp = IsComparisonOperatorText(op) && op != "<=>";
+                    if (op != "+" && op != "-" && !comparisonOp) return nullptr;
+                    const bool classOnLeft = !lhsTypeName.empty()
+                        && (compiler->IsCxxRecord(lhsTypeName)
+                            || compiler->generatedCxxRecords_.count(lhsTypeName) != 0);
+                    const bool classOnRight = !rhsTypeName.empty()
+                        && (compiler->IsCxxRecord(rhsTypeName)
+                            || compiler->generatedCxxRecords_.count(rhsTypeName) != 0);
+                    if (classOnLeft == classOnRight) return nullptr;
+                    llvm::Value* classValue = classOnLeft ? lvalue : rvalue;
+                    llvm::Value* other = classOnLeft ? rvalue : lvalue;
+                    const std::string& className = classOnLeft ? lhsTypeName : rhsTypeName;
+                    std::string otherName = classOnLeft ? rhsTypeName : lhsTypeName;
+                    int otherDepth = classOnLeft ? rhsPointerDepth : lhsPointerDepth;
+                    bool otherPointeeConst = classOnLeft ? rhsCxxPointeeConst : lhsCxxPointeeConst;
+                    // A raw string literal operand carries no type name: it is a `const char*`.
+                    if (auto* literal = llvm::dyn_cast_or_null<llvm::Constant>(classOnLeft ? rvalue : lvalue);
+                        otherName.empty() && literal != nullptr
+                        && compiler->stringLiteralLenByPtr.count(literal) != 0)
+                    {
+                        otherName = "char";
+                        otherDepth = 1;
+                        otherPointeeConst = true;
+                    }
+                    const bool classIsRvalue = classOnLeft ? lhsIsRvalue : rhsIsRvalue;
+                    if (classValue == nullptr || other == nullptr
+                        || (!other->getType()->isPointerTy() && !other->getType()->isIntegerTy()))
+                        return nullptr;
+
+                    compiler->EnsureCxxConversionOperatorsProjected(className);
+                    const auto* info = compiler->GetCxxClassInfo(className);
+                    if (info == nullptr) return nullptr;
+                    std::vector<LLVMBackend::TypeAndValue> pointerTargets;
+                    std::vector<LLVMBackend::TypeAndValue> integerTargets;
+                    std::vector<std::string> integerTargetNames;
+                    bool floatingTarget = false;
+                    for (const auto& method : info->directMethods)
+                    {
+                        if (!method.spellable || !method.raw.isConversion || method.raw.isExplicit
+                            || method.raw.isDeleted || !method.raw.bindRefusal.empty()
+                            || method.raw.retType.ends_with('&'))
+                            continue;
+                        auto target = method.ret;
+                        if (!compiler->MapCTypeToTypeAndValue(method.raw.retType, target, true))
+                            continue;
+                        // directMethods drop the pointee const the operator's overload entry carries.
+                        target.ConstMask |= CxxSpellingPointeeConstMask(method.raw.retType,
+                                                                        target.ValuePointerDepth());
+                        target.IsCxxPointeeVolatile = CxxSpellingHasVolatileTarget(method.raw.retType);
+                        target.CxxVolatileMask = CxxSpellingVolatileMask(method.raw.retType);
+                        // Any data-pointer depth: a multi-level `int**` result carries ElemPointer.
+                        if (target.ValuePointerDepth() > 0 && !target.IsArrayView
+                            && !target.IsFunctionPointer && !target.IsInterfacePointer)
+                            pointerTargets.push_back(target);
+                        else if (target.IsPrimitive() && !target.Pointer && !target.ElemPointer)
+                        {
+                            auto scalar = target;
+                            auto* scalarType = compiler->GetType(scalar);
+                            if (scalarType != nullptr && scalarType->isIntegerTy())
+                            {
+                                integerTargets.push_back(target);
+                                integerTargetNames.push_back(method.raw.name);
+                            }
+                            else if (scalarType != nullptr && scalarType->isFloatingPointTy())
+                                floatingTarget = true;
+                        }
+                    }
+
+                    LLVMBackend::NamedVariable source;
+                    source.IsRvalue = classIsRvalue;
+                    source.TypeAndValue.TypeName = className;
+                    source.BaseType = classValue->getType();
+                    source.Storage = compiler->StorageOfLoadedCxxObject(classValue);
+                    auto convert = [&](const LLVMBackend::TypeAndValue& target) -> llvm::Value* {
+                        return compiler->ConvertViaImplicitConversionOperator(
+                            classValue, target, classIsRvalue ? &source : nullptr);
+                    };
+                    auto setResultType = [&](const LLVMBackend::TypeAndValue& type) {
+                        compiler->lastCallReturnType = type;
+                        compiler->lastCallReturnsOwned = false;
+                        compiler->lastOwningResult = false;
+                    };
+                    /*
+                     * [expr.add]: `T** - U**` needs the same object type below the top pointee level
+                     * (`int**` - `int* const*` is fine, `int**` - `const int**` is not).
+                     */
+                    auto sameInnerQualification = [&](const LLVMBackend::TypeAndValue& pointerType) {
+                        const int depth = pointerType.ValuePointerDepth();
+                        if (depth < 2) return true;
+                        const uint32_t inner = LLVMBackend::TypeAndValue::ConstBitsBelow(depth) & ~1u;
+                        const uint32_t otherVolatileMask = classOnLeft
+                            ? rhsCxxVolatileMask : lhsCxxVolatileMask;
+                        if ((pointerType.CxxVolatileMask & inner) != (otherVolatileMask & inner))
+                            return false;
+                        std::string otherConstName;
+                        return (compiler->DeclaredPointeeConstLevels(pointerType) & inner)
+                            == (compiler->ValueConstLevels(other, otherConstName) & inner);
+                    };
+                    auto compatiblePointee = [&](const LLVMBackend::TypeAndValue& pointerType) {
+                        if (!other->getType()->isPointerTy() || otherName.empty()
+                            || pointerType.TypeName.empty()
+                            || (pointerType.ValuePointerDepth() == 1
+                                && CanonicalPrimitiveTypeName(
+                                    compiler->ResolveTypeAlias(pointerType.TypeName)) == "void"))
+                            return false;
+                        return CanonicalPrimitiveTypeName(
+                                   compiler->ResolveTypeAlias(pointerType.TypeName))
+                            == CanonicalPrimitiveTypeName(
+                                   compiler->ResolveTypeAlias(otherName))
+                            && pointerType.ValuePointerDepth() == std::max(1, otherDepth)
+                            && sameInnerQualification(pointerType);
+                    };
+                    /*
+                     * clang's pointer conversion choice for `T*` operators. 4: identical pointee cv;
+                     * 3: target drops qualifiers (arg identity, qualification on the class result); 2: the
+                     * operand gains qualifiers; 1: `void*` (any object pointer); 0: no. Pointee cv as a
+                     * set: bit 0 const, bit 1 volatile.
+                     */
+                    auto pointeeCv = [&](const LLVMBackend::TypeAndValue& pointerType) -> int {
+                        const bool pointeeVolatile = (pointerType.CxxVolatileMask & 1u) != 0
+                            || (pointerType.IsCxxPointeeVolatile && pointerType.ValuePointerDepth() == 1);
+                        return ((pointerType.ConstMask & LLVMBackend::TypeAndValue::ConstBitAt(0)) != 0 ? 1 : 0)
+                            | (pointeeVolatile ? 2 : 0);
+                    };
+                    // The operand's own pointee cv: const as recorded, volatile from its volatile mask.
+                    const int otherCv = (otherPointeeConst ? 1 : 0)
+                        | (((classOnLeft ? rhsCxxVolatileMask : lhsCxxVolatileMask) & 1u) != 0 ? 2 : 0);
+                    auto pointeeRank = [&](const LLVMBackend::TypeAndValue& pointerType) -> int {
+                        if (!other->getType()->isPointerTy() || otherName.empty()
+                            || pointerType.TypeName.empty()
+                            || pointerType.ValuePointerDepth() != std::max(1, otherDepth)
+                            || !sameInnerQualification(pointerType))
+                            return 0;
+                        const std::string targetName = CanonicalPrimitiveTypeName(
+                            compiler->ResolveTypeAlias(pointerType.TypeName));
+                        const std::string otherCanon = CanonicalPrimitiveTypeName(
+                            compiler->ResolveTypeAlias(otherName));
+                        if (targetName == "void" && otherCanon != "void" && pointerType.ValuePointerDepth() == 1)
+                            return 1;
+                        if (targetName != otherCanon) return 0;
+                        const int targetCv = pointeeCv(pointerType);
+                        if (targetCv == otherCv) return 4;
+                        return (targetCv & ~otherCv) == 0 ? 3 : 2;
+                    };
+                    /*
+                     * The built-in candidate `T*` for cv set C (C covers the operand and some target)
+                     * ranks by C: a proper cv subset is the better operand conversion, so the unique
+                     * minimal C wins and two incomparable ones (const vs volatile) are ambiguous. Within
+                     * C the target closest to C converts; two incomparable targets are ambiguous too.
+                     */
+                    auto bestPointerTarget = [&](int& bestRank) -> const LLVMBackend::TypeAndValue* {
+                        bestRank = 0;
+                        std::vector<const LLVMBackend::TypeAndValue*> sameBase;
+                        const LLVMBackend::TypeAndValue* voidTarget = nullptr;
+                        int voidCount = 0;
+                        for (const auto& target : pointerTargets)
+                        {
+                            const int rank = pointeeRank(target);
+                            if (rank >= 2) sameBase.push_back(&target);
+                            else if (rank == 1) { voidTarget = &target; ++voidCount; }
+                        }
+                        if (sameBase.empty())
+                        {
+                            if (voidCount != 1) return nullptr;
+                            bestRank = 1;
+                            return voidTarget;
+                        }
+                        auto viable = [&](int cv) {
+                            if ((cv & otherCv) != otherCv) return false;
+                            for (const auto* target : sameBase)
+                                if ((pointeeCv(*target) & ~cv) == 0) return true;
+                            return false;
+                        };
+                        int chosenCv = -1;
+                        int minimalCount = 0;
+                        for (int cv = 0; cv < 4; ++cv)
+                        {
+                            if (!viable(cv)) continue;
+                            bool minimal = true;
+                            for (int sub = 0; sub < 4; ++sub)
+                                if (sub != cv && (sub & ~cv) == 0 && viable(sub)) minimal = false;
+                            if (minimal) { chosenCv = cv; ++minimalCount; }
+                        }
+                        if (minimalCount != 1) return nullptr;
+                        const LLVMBackend::TypeAndValue* best = nullptr;
+                        int closest = 0;
+                        for (const auto* target : sameBase)
+                        {
+                            const int targetCv = pointeeCv(*target);
+                            if ((targetCv & ~chosenCv) != 0) continue;
+                            bool dominated = false;
+                            for (const auto* rival : sameBase)
+                            {
+                                const int rivalCv = pointeeCv(*rival);
+                                if (rivalCv != targetCv && (rivalCv & ~chosenCv) == 0
+                                    && (targetCv & ~rivalCv) == 0)
+                                    dominated = true;
+                            }
+                            if (!dominated) { best = target; ++closest; }
+                        }
+                        if (closest != 1) return nullptr;
+                        bestRank = pointeeRank(*best);
+                        return best;
+                    };
+                    auto pointerIndex = [&](llvm::Value* base,
+                                            const LLVMBackend::TypeAndValue& pointerType,
+                                            llvm::Value* index, bool subtract) -> llvm::Value* {
+                        if (base == nullptr || index == nullptr || !base->getType()->isPointerTy())
+                            return nullptr;
+                        // Only a `void*` steps over void; `void**` steps over pointers.
+                        if (pointerType.ValuePointerDepth() == 1
+                            && CanonicalPrimitiveTypeName(
+                                compiler->ResolveTypeAlias(pointerType.TypeName)) == "void")
+                            LogVoidPointerArithmetic(ctx);
+                        auto element = pointerType;
+                        element.TypeName = compiler->ResolveTypeAlias(element.TypeName);
+                        element.Pointer = false;
+                        element.PointerDepth = 0;
+                        element.ElemPointer = false;
+                        element.IsAlias = false;
+                        llvm::Type* elementType = pointerType.ValuePointerDepth() > 1
+                            ? compiler->builder->getPtrTy() : compiler->GetType(element);
+                        if (elementType == nullptr || elementType->isVoidTy())
+                            LogVoidPointerArithmetic(ctx);
+                        if (index->getType()->isIntegerTy(1))
+                            index = compiler->builder->CreateZExt(
+                                index, compiler->builder->getInt64Ty(), "bool_index");
+                        if (subtract) index = compiler->builder->CreateNeg(index, "neg");
+                        return compiler->CreateGEP(elementType, base, index, "ptrarith");
+                    };
+                    auto pointerDifference = [&](llvm::Value* left, llvm::Value* right,
+                                                 const LLVMBackend::TypeAndValue& pointerType)
+                        -> llvm::Value* {
+                        auto element = pointerType;
+                        element.TypeName = compiler->ResolveTypeAlias(element.TypeName);
+                        element.Pointer = false;
+                        element.PointerDepth = 0;
+                        element.ElemPointer = false;
+                        element.IsAlias = false;
+                        llvm::Type* elementType = pointerType.ValuePointerDepth() > 1
+                            ? compiler->builder->getPtrTy() : compiler->GetType(element);
+                        if (elementType == nullptr || elementType->isVoidTy())
+                            LogVoidPointerArithmetic(ctx);
+                        llvm::Type* i64 = compiler->builder->getInt64Ty();
+                        llvm::Value* bytes = compiler->builder->CreateSub(
+                            compiler->builder->CreatePtrToInt(left, i64),
+                            compiler->builder->CreatePtrToInt(right, i64), "ptrdiff");
+                        llvm::Value* stride = compiler->GetTypeSizeBytes(elementType);
+                        if (stride != nullptr)
+                            bytes = compiler->builder->CreateSDiv(bytes, stride, "ptrdiff_elem");
+                        setResultType(LLVMBackend::TypeAndValue{
+                            .TypeName = PtrdiffTypeName(compiler) });
+                        return bytes;
+                    };
+
+                    if (comparisonOp)
+                    {
+                        // clang: the `T*` comparison candidate takes the one pointer conversion whose
+                        // pointee matches; two matching conversions tie (ambiguous), so refuse.
+                        if (!other->getType()->isPointerTy()) return nullptr;
+                        int matchRank = 0;
+                        const LLVMBackend::TypeAndValue* match = bestPointerTarget(matchRank);
+                        if (match == nullptr) return nullptr;
+                        llvm::Value* pointer = convert(*match);
+                        if (pointer == nullptr) return nullptr;
+                        return classOnLeft ? compiler->CreateOperation(op, pointer, other)
+                                           : compiler->CreateOperation(op, other, pointer);
+                    }
+
+                    if (other->getType()->isPointerTy())
+                    {
+                        // clang ranks `T* - T*` against `T* - ptrdiff_t` by pointee cv: identical cv ties.
+                        int diffRank = 0;
+                        const LLVMBackend::TypeAndValue* diffTarget = op == "-"
+                            ? bestPointerTarget(diffRank) : nullptr;
+                        if (diffTarget != nullptr && diffRank == 1) diffTarget = nullptr;
+                        const bool integerArithmeticCandidate = op == "+" || (op == "-" && !classOnLeft);
+                        std::optional<LLVMBackend::TypeAndValue> integerSelected;
+                        // The "-" tie with a pointer conversion is logged by the floating check below.
+                        if (integerArithmeticCandidate && !integerTargets.empty())
+                            integerSelected = SelectCxxPtrdiffIndex(ctx, className, &source,
+                                diffTarget == nullptr ? op.c_str() : nullptr);
+                        const bool integerCandidate = integerSelected.has_value();
+                        const LLVMBackend::TypeAndValue integerTarget = integerSelected.value_or(LLVMBackend::TypeAndValue{});
+                        // clang: `ptrdiff_t` ties the pointer pair for a floating scalar too (right class only),
+                        // unless the integral pick is exactly ptrdiff_t, which outranks the floating conversion.
+                        const bool exactPtrdiffPick = integerCandidate
+                            && integerTarget.TypeName == PtrdiffTypeName(compiler);
+                        if (diffTarget != nullptr && ((integerCandidate && diffRank >= 3)
+                                                      || (floatingTarget && !classOnLeft && !exactPtrdiffPick)))
+                            LogErrorContext(ctx, std::format(
+                                "use of overloaded operator '{}' is ambiguous", op));
+                        if (diffTarget != nullptr && (!integerCandidate || diffRank >= 3))
+                        {
+                            llvm::Value* pointer = convert(*diffTarget);
+                            if (pointer == nullptr) return nullptr;
+                            llvm::Value* result = classOnLeft
+                                ? pointerDifference(pointer, other, *diffTarget)
+                                : pointerDifference(other, pointer, *diffTarget);
+                            return result;
+                        }
+                        if (!integerCandidate) return nullptr;
+                        llvm::Value* index = ExtendCxxPtrdiffIndex(ctx, convert(integerTarget), integerTarget);
+                        if (index == nullptr) return nullptr;
+                        LLVMBackend::TypeAndValue pointerType;
+                        pointerType.TypeName = otherName;
+                        pointerType.Pointer = true;
+                        pointerType.PointerDepth = std::max(1, otherDepth);
+                        if (otherPointeeConst && pointerType.PointerDepth == 1)
+                            pointerType.ConstMask |= LLVMBackend::TypeAndValue::ConstBitAt(0);
+                        llvm::Value* result = classOnLeft
+                            ? pointerIndex(other, pointerType, index, false)
+                            : pointerIndex(other, pointerType, index, op == "-");
+                        if (result != nullptr) setResultType(pointerType);
+                        return result;
+                    }
+
+                    const bool integerOther = other->getType()->isIntegerTy();
+                    const bool pointerArithmetic = integerOther
+                        && (op == "+" || (op == "-" && classOnLeft));
+                    if (!pointerArithmetic || pointerTargets.size() != 1
+                        || !integerTargets.empty())
+                        return nullptr;
+                    llvm::Value* pointer = convert(pointerTargets.front());
+                    if (pointer == nullptr) return nullptr;
+                    llvm::Value* result = pointerIndex(pointer, pointerTargets.front(), other,
+                                                       op == "-");
+                    if (result == nullptr) return nullptr;
+                    setResultType(pointerTargets.front());
+                    // The conversion's declared levels decide what the result reaches (`int* const*`).
+                    return compiler->MarkCastQualification(result, pointerTargets.front(),
+                                                           ctx != nullptr ? ctx->getText() : className);
+                };
+                return tryPointerBuiltinConversion();
             };
+            if (conversionOnly) return tryImplicitBuiltinConversion();
             /*
              * A class that may hide an unregistered friend / ADL operator asks clang FIRST: an
              * exact-match friend beats the builtin reached through a user-defined conversion,
@@ -8530,6 +9246,9 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                     if (llvm::Value* adl = tryFreeOperator(true)) return adl;
                 }
                 else if (llvm::Value* freeResult = tryFreeOperator()) return freeResult;
+                // `"xy" - c` has no string meaning: the pointer difference through a conversion.
+                if (op == "-")
+                    if (llvm::Value* converted = reportNoOperator(rhsTypeName, true)) return converted;
                 return TryBinaryOperatorOverload(
                     compiler->WrapStringLiteralAsString(lvalue), op, rvalue, ctx, lhsElemType,
                     rhsPointerDepth, rhsElemPointer, lhsStorage, rhsStorage, reportMissing,
@@ -8537,7 +9256,8 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                     lhsPointerDepth, lhsElemPointer,
                     {}, {}, false, {}, {}, false, {}, {}, rhsCxxPointeeConst, lhsArithIdentity, rhsArithIdentity, rhsExplicitMove, lhsExplicitMove,
                     lhsCxxNullptrT, rhsCxxNullptrT, lhsMaterializedPrvalue,
-                    lhsCxxPointeeConst, lhsObjectCv, rhsObjectCv);
+                    lhsCxxPointeeConst, lhsObjectCv, rhsObjectCv, false, false, nullptr, nullptr,
+                    nullptr, nullptr, {}, nullptr, {}, lhsCxxVolatileMask, rhsCxxVolatileMask);
             }
             bool triedCxxComparisonRewrites = false;
             if (isCxxRecordValue(rvalue))
@@ -8550,11 +9270,25 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                 if (IsComparisonOperatorText(op))
                 {
                     triedCxxComparisonRewrites = true;
-                    if (llvm::Value* rewritten = tryRewrites()) return rewritten;
+                    {
+                        // A failed rewrite stays silent: TryPointerLhsOperatorOverload below names it.
+                        RewriteDepthScope quietRewrites(reversedPointerProbeDepth_);
+                        if (llvm::Value* rewritten = tryRewrites()) return rewritten;
+                    }
+                    /*
+                     * ICP3: no user or rewritten candidate took `p < t`, so clang's built-in
+                     * `bool operator<(T*, T*)` decides, reached through the class's pointer conversion.
+                     */
+                    if (op == "<" || op == "<=" || op == ">" || op == ">=")
+                        if (llvm::Value* converted = reportNoOperator(rhsTypeName, true))
+                            return converted;
                 }
             }
             if (auto* bound = TryPointerLhsOperatorOverload(lvalue, op, rvalue, ctx, lhsElemType))
                 return bound;
+            // `p + c` / `p - c`: the class operand may reach pointer arithmetic through a conversion.
+            if ((op == "+" || op == "-") && isCxxRecordValue(rvalue))
+                if (llvm::Value* converted = reportNoOperator(rhsTypeName, true)) return converted;
             if (!triedCxxComparisonRewrites)
                 if (llvm::Value* rewritten = tryRewrites()) return rewritten;
             if (cxxOperatorRewriteDepth_ == 0 && IsComparisonOperatorText(op) && rvalue != nullptr
@@ -8731,6 +9465,64 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                 && !candidate.Parameters[index].IsRvalueRef
                 && !candidate.Parameters[index].IsCxxRefToPointer;
         };
+        /*
+         * `c OP s` for a C++ class c with an implicit scalar conversion and a C++ free (c, arithmetic)
+         * operator: the built-in `OP(int, ...)` through the conversion competes. When no free operator
+         * ranks with the built-in on the scalar, clang decides (ambiguous -> refused, never a fallback).
+         */
+        auto cxxFreeScalarRelationalNeedsClang = [&]() -> bool {
+            static const std::set<std::string> scalarRelationalOps = { "<", "<=", ">", ">=", "==", "!=" };
+            if (!scalarRelationalOps.contains(op) || cxxOperatorRewriteDepth_ > 0 || rvalue == nullptr
+                || rvalue->getType()->isStructTy() || rvalue->getType()->isPointerTy()
+                || !compiler->IsCxxRecord(typeName)
+                || !compiler->HasImplicitScalarConversionOperator(typeName))
+                return false;
+            std::string rhsIdentity = CxxScalarOperandIdentity(compiler, rhsArithIdentity, rhsTypeName, rvalue);
+            if (rhsIdentity.empty() && ctx->children.size() == 3
+                && dynamic_cast<antlr4::tree::TerminalNode*>(ctx->children[1]) != nullptr)
+                if (auto* rhsCtx = dynamic_cast<antlr4::ParserRuleContext*>(ctx->children[2]))
+                    rhsIdentity = CxxLiteralOperandIdentity(rhsCtx);
+            const std::string rhsCanon = CxxScalarCanonicalName(rhsIdentity);
+            const int builtinRank = CxxScalarBuiltinRank(rhsCanon);
+            if (builtinRank < 0) return false;
+            bool scalarCandidate = false;
+            for (const std::string& source : CxxFreeOperatorSources(typeName, opName))
+            {
+                if (compiler->cxxFunctionSignatures_.count(source) == 0) continue;
+                compiler->TryBindCxxFunction(source);
+                auto it = compiler->functionTable.find(source == opName ? "__cxx_free." + opName : source);
+                if (it == compiler->functionTable.end()) continue;
+                for (const auto& candidate : it->second)
+                {
+                    if (!candidate.IsCxx || candidate.IsMethod || candidate.Variadic
+                        || candidate.SourceName != source || candidate.Parameters.size() != 2
+                        || (candidate.Parameters[0].TypeName != typeName
+                            && !compiler->IsCxxBaseOf(candidate.Parameters[0].TypeName, typeName)))
+                        continue;
+                    const auto& right = candidate.Parameters[1];
+                    if (right.ElemPointer || right.IsRvalueRef
+                        || (right.Pointer && !(right.IsAlias && right.CxxConstRef())))
+                        continue;
+                    const auto referent = right.IsAlias
+                        ? LLVMBackend::ScalarArgumentReferent(right) : right;
+                    const std::string paramCanon = CxxScalarCanonicalName(
+                        compiler->ResolveTypeAlias(referent.TypeName));
+                    if (paramCanon.empty()) continue;
+                    if (CxxScalarRank(paramCanon, rhsCanon) <= builtinRank) return false;
+                    scalarCandidate = true;
+                }
+            }
+            return scalarCandidate;
+        };
+        auto cxxFreeScalarRelationalByClang = [&](bool& refused) -> llvm::Value* {
+            refused = false;
+            if (!cxxFreeScalarRelationalNeedsClang()) return nullptr;
+            adlClangRefusal.clear();
+            adlClangAmbiguous = false;
+            if (llvm::Value* decided = tryFreeOperator(true, true)) return decided;
+            refused = adlClangAmbiguous;
+            return nullptr;
+        };
         if (!compiler->GetFunction(opName))
         {
             if (cxxCompoundStrictLookup && isCxxRecordValue(lvalue)
@@ -8741,6 +9533,10 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                 if (llvm::Value* clangResult = tryFreeOperator(true, true)) return clangResult;
                 return relayCxxCompoundRefusal();
             }
+            bool scalarRelationalRefused = false;
+            if (llvm::Value* decided = cxxFreeScalarRelationalByClang(scalarRelationalRefused))
+                return decided;
+            if (scalarRelationalRefused) return nullptr;
             if (llvm::Value* adl = tryFreeOperator(true)) return adl;
             llvm::Value* freeResult = tryFreeOperator();
             if (freeResult != nullptr) return freeResult;
@@ -8748,6 +9544,9 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
             return reportNoOperator(typeName);
         }
 
+        auto takesDerivedReceiver = [&](const LLVMBackend::FunctionSymbol& candidate) {
+            return CflatBaseParamTakesDerived(compiler, candidate, typeName);
+        };
         bool receiverFound = false;
         bool binaryReceiverFound = false;
         bool receiverConsumes = false;
@@ -8755,7 +9554,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
         if (auto it = compiler->functionTable.find(opName); it != compiler->functionTable.end())
             for (const auto& candidate : it->second)
                 if (isReceiverCandidate(candidate) && !candidate.Parameters.empty()
-                    && candidate.Parameters[0].TypeName == typeName)
+                    && (candidate.Parameters[0].TypeName == typeName || takesDerivedReceiver(candidate)))
                 {
                     receiverFound = true;
                     if (candidate.Parameters.size() == 2) binaryReceiverFound = true;
@@ -8782,6 +9581,52 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                         && compiler->IsOwningValueType(param.TypeName))
                         receiverSinkConsumes = true;
                 }
+        // Clang's rule for `a OP s` with a CFlat user operator on the left: the user operator wins
+        // arg 1 (exact class) and must also rank no worse than the built-in on arg 2, else ambiguous.
+        // Decided from the resolved right operand type, not its spelling.
+        static const std::set<std::string> relationalOps = { "<", "<=", ">", ">=", "==", "!=" };
+        if (receiverFound && relationalOps.contains(op) && compiler->IsCxxRecord(typeName)
+            && compiler->HasImplicitScalarConversionOperator(typeName))
+        {
+            std::string rhsIdentity = CxxScalarOperandIdentity(compiler, rhsArithIdentity, rhsTypeName, rvalue);
+            // A literal operand carries its C++ type in its spelling (`5u`, `'a'`); the operator token
+            // is identified by its parse-node kind, not its text.
+            if (rhsIdentity.empty() && ctx->children.size() == 3
+                && dynamic_cast<antlr4::tree::TerminalNode*>(ctx->children[1]) != nullptr)
+                if (auto* rhsCtx = dynamic_cast<antlr4::ParserRuleContext*>(ctx->children[2]))
+                    rhsIdentity = CxxLiteralOperandIdentity(rhsCtx);
+            const std::string rhsCanon = CxxScalarCanonicalName(rhsIdentity);
+            const int builtinRank = CxxScalarBuiltinRank(rhsCanon);
+            bool hasIntegralCandidate = false;
+            bool userRanksWithBuiltin = false;
+            if (builtinRank >= 0)
+                if (auto table = compiler->functionTable.find(opName);
+                    table != compiler->functionTable.end())
+                    for (const auto& candidate : table->second)
+                    {
+                        if (!isReceiverCandidate(candidate) || candidate.IsCxx || candidate.Variadic
+                            || candidate.Parameters.size() != 2)
+                            continue;
+                        const auto& left = candidate.Parameters[0];
+                        const auto& right = candidate.Parameters[1];
+                        if (!(left.TypeName == typeName || takesDerivedReceiver(candidate))
+                            || left.Pointer || left.IsAlias || right.Pointer || right.IsAlias
+                            || right.IsRvalueRef)
+                            continue;
+                        const std::string paramCanon = CxxScalarCanonicalName(
+                            compiler->ResolveTypeAlias(right.TypeName));
+                        if (paramCanon.empty()) continue;
+                        hasIntegralCandidate |= paramCanon != "double" && paramCanon != "float"
+                            && paramCanon != "ldouble";
+                        userRanksWithBuiltin |= CxxScalarRank(paramCanon, rhsCanon) <= builtinRank;
+                    }
+            if (hasIntegralCandidate && !userRanksWithBuiltin)
+            {
+                LogErrorContext(ctx, std::format(
+                    "use of overloaded operator '{}' is ambiguous", op));
+                return nullptr;
+            }
+        }
         // Only a unary member of this name (MSVC valarray's `operator+()`): it does not hide the
         // namespace-scope binary templates. Nothing free binds -> the member path reports.
         if (receiverFound && !binaryReceiverFound && compiler->IsCxxRecord(typeName))
@@ -8839,7 +9684,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
             if (auto it = compiler->functionTable.find(opName); it != compiler->functionTable.end())
                 for (const auto& candidate : it->second)
                     if (isReceiverCandidate(candidate) && candidate.Parameters.size() >= 2
-                        && candidate.Parameters[0].TypeName == typeName)
+                        && (candidate.Parameters[0].TypeName == typeName || takesDerivedReceiver(candidate)))
                     {
                         const std::string& paramType = candidate.Parameters[1].TypeName;
                         if (paramType == rhsClassType
@@ -8866,6 +9711,10 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                 if (llvm::Value* clangResult = tryFreeOperator(true, true)) return clangResult;
                 return relayCxxCompoundRefusal();
             }
+            bool scalarRelationalRefused = false;
+            if (llvm::Value* decided = cxxFreeScalarRelationalByClang(scalarRelationalRefused))
+                return decided;
+            if (scalarRelationalRefused) return nullptr;
             if (mixedFriendOperands())
                 if (llvm::Value* adl = tryFreeOperator(true)) return adl;
             llvm::Value* freeResult = tryFreeOperator();
@@ -9650,6 +10499,9 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
             thisNV.Primary  = lvalue;
             thisNV.BaseType = structTy;
             thisNV.TernaryTempAlreadyRegistered = receiverTempAlreadyRegistered;
+            // CFlat structs holding a non-trivial C++ field get the same copy path as C++ records.
+            if (compiler->IsCxxRecord(typeName) || compiler->NeedsCxxLoweringType(typeName))
+                thisNV.Storage = lhsStorage;
             thisNV.CallerName = lhsCallerName;
             if (lhsExplicitMove)
             {
@@ -9736,7 +10588,7 @@ LLVMBackend::TypedValue MainListener::ParseMultiplicativeExpression(CFlatParser:
             for (size_t i = 1; i < nextCtxs.size(); i++)
             {
                 // Set again only by the built-in arithmetic arm below.
-                const std::string leftArith = lhsArithIdentity;
+                const std::string leftArith = !lhsArithIdentity.empty() ? lhsArithIdentity : leftLiteralIdentity;
                 const std::string leftIdentity = !lhsArithIdentity.empty() ? lhsArithIdentity
                     : !leftLiteralIdentity.empty() ? leftLiteralIdentity : lhsSourceTypeName;
                 const std::string leftNativeIdentity = !lhsNativeArithmeticTypeName.empty()

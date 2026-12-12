@@ -9984,15 +9984,21 @@ int SpaceqRelTemplateOverNonTemplateLegs()
     return 0;
 }
 
-// CFlat operator-(RN, RN) is not viable for `a - 5` (explicit RN(int)): built-in via operator int (clang -2);
-// `a - a` takes the CFlat operator. `5 < a` on RB: neither operator< takes a scalar first (clang 0).
+// `a +/- 5` uses `operator int()`; same-class operands use the CFlat operator.
+// `5 < a` on RB keeps the scalar-left relation check (clang 0).
+int operator+(spaceqo.RN l, spaceqo.RN r) { return 13; }
 int operator-(spaceqo.RN l, spaceqo.RN r) { return 7; }
+int operator+(spaceqo.PlusExplicit l, spaceqo.PlusExplicit r) { return 17; }
+int operator+(spaceqo.PlusImplicit l, spaceqo.PlusImplicit r) { return 19; }
 // RELOPS3: a C++ enum takes no int (clang -2 for `a - 5`); CFlat operator-(RD, double) takes no int either.
 int operator-(spaceqo.RN l, spaceqo.E r) { return 17; }
 int operator-(spaceqo.RD l, double r) { return 11; }
 int SpaceqRelNoViableCandidateLegs()
 {
     spaceqo.RN a = spaceqo.RN(3);
+    if (a + 5 != 8) return 300693;
+    if (5 + a != 8) return 300694;
+    if (a + a != 13) return 300695;
     if (a - 5 != -2) return 300653;
     if (a - a != 7) return 300654;
     if (5 - a != 2) return 300655;
@@ -10002,6 +10008,14 @@ int SpaceqRelNoViableCandidateLegs()
     spaceqo.RB b = spaceqo.RB(3);
     if (5 < b) return 300658;
     if (!(2 < b)) return 300659;
+    spaceqo.PlusImplicit implicitCtor = spaceqo.PlusImplicit(3);
+    if (implicitCtor + 5 != 19) return 300696;
+    if (implicitCtor + implicitCtor != 19) return 300697;
+    spaceqo.PlusExplicit explicitCtor = spaceqo.PlusExplicit(3);
+    if (explicitCtor + explicitCtor != 17) return 300698;
+    expect_error("no overload of 'operator+' matches") {
+        int invalid = explicitCtor + 5;
+    }
     return 0;
 }
 
@@ -10012,6 +10026,337 @@ int SpaceqRelScalarUnviableLegs()
     spaceqo.RD d = spaceqo.RD(3);
     if (d - 5 != -2) return 300660;
     if (5 - d != 2) return 300661;
+    return 0;
+}
+
+// CONVLHS (clang): operator const char* + operator int; int/float/char other takes operator int, the pointer
+// candidate loses. `c + 5L` is ambiguous in clang and stays refused (not a leg here).
+int SpaceqBothConvLegs()
+{
+    spaceqo.BothConv c = spaceqo.BothConv(7);
+    if (c + 5 != 12) return 300800;
+    if (5 + c != 12) return 300801;
+    if (c - 5 != 2) return 300802;
+    if (5 - c != -2) return 300803;
+    if ((int)(c + 2.5) != 9) return 300804;
+    if (c + 'a' != 104) return 300805;
+    if (!(c == 7)) return 300806;
+    return 0;
+}
+
+// PTRLHS: BothConv 64-bit operands other than exactly ptrdiff_t take operator int (clang: 12, 12, 12, 254, 35, 1);
+// `c + 5L` stays refused as ambiguous (not a leg: clang refuses it too).
+int SpaceqPtrLhsLegs()
+{
+    spaceqo.BothConv c = spaceqo.BothConv(7);
+    if (c + 5LL != 12) return 300815;
+    if (5LL + c != 12) return 300816;
+    if (c + (unsigned long)5 != 12) return 300817;
+    if (5L - c != -2) return 300818;
+    if (c * 5L != 35) return 300819;
+    if (!(c < 9L)) return 300820;
+    return 0;
+}
+
+// PTRONLY: match clang's built-in pointer arithmetic through the selected C++ conversion operator.
+// ICP: a class with {int, const char*} compares as the pointer it converts to (clang: the int candidate
+// cannot take a pointer operand), and a floating conversion ties pointer difference (see err_cpp_double_class_pointer_difference).
+int SpaceqIcpComparisonLegs()
+{
+    spaceqo.PtrIcpIntChar t = spaceqo.PtrIcpIntChar();
+    const char* p = spaceqo.ptrOnlyText + 2;
+    if ((p == t) != 1) return 301440;
+    if ((t == p) != 1) return 301441;
+    if (p != t) return 301442;
+    if ((t != p) != 0) return 301443;
+    if (t <= p != 1) return 301444;
+    if (t < p) return 301445;
+    if (t >= p != 1) return 301446;
+    if (t > p) return 301447;
+    if (spaceqo.ptrIcpSelected != 2) return 301448;
+    const char* q = spaceqo.ptrOnlyText + 5;
+    if (t == q) return 301449;
+    if (t - q != -3) return 301450;
+    const char* r = spaceqo.ptrOnlyText + 2;
+    const char* s5 = spaceqo.ptrOnlyText + 5;
+    // char* left: `(m + 2) - t` takes the integer conversion (clang: T* - ptrdiff_t), not pointer difference.
+    char* m = spaceqo.ptrOnlyText + 6;
+    spaceqo.ptrIcpSelected = 0;
+    if (*((m + 2) - t) != 'd') return 301466;
+    if (spaceqo.ptrIcpSelected != 1) return 301467;
+    // A void* conversion takes comparisons with any object pointer.
+    spaceqo.PtrVoidOnlyConv v = spaceqo.PtrVoidOnlyConv();
+    if ((r == v) != 1) return 301468;
+    if ((v != r) != 0) return 301469;
+    // Two pointer conversions: the const char* one wins for a const left, char* for a mutable left.
+    spaceqo.PtrConstMutableConv c = spaceqo.PtrConstMutableConv();
+    char* n = spaceqo.ptrOnlyText + 2;
+    spaceqo.ptrIcpSelected = 0;
+    if ((r == c) != 1) return 301470;
+    if (spaceqo.ptrIcpSelected != 2) return 301471;
+    spaceqo.ptrIcpSelected = 0;
+    if ((n == c) != 1) return 301472;
+    if (spaceqo.ptrIcpSelected != 3) return 301473;
+    spaceqo.ptrIcpSelected = 0;
+    if (s5 - c != 3) return 301474;
+    if (spaceqo.ptrIcpSelected != 2) return 301475;
+    // ICP3: pointer-left relational takes the built-in `T*` candidate through the conversion (clang).
+    spaceqo.ptrIcpSelected = 0;
+    if (p < t) return 301520;
+    if (spaceqo.ptrIcpSelected != 2) return 301521;
+    if ((p <= t) != 1 || (p >= t) != 1 || p > t) return 301522;
+    if ((s5 > t) != 1 || (s5 >= t) != 1 || s5 < t || s5 <= t) return 301523;
+    // char* left meets the const char* conversion; two conversions pick by pointee cv.
+    if ((n < c) || (n <= c) != 1) return 301524;
+    if (spaceqo.ptrIcpSelected != 3) return 301525;
+    spaceqo.ptrIcpSelected = 0;
+    if ((m > t) != 1) return 301526;
+    if (spaceqo.ptrIcpSelected != 2) return 301527;
+    // Volatile: {char*, volatile char*} takes char* (exact cv) for a mutable left, char* + const for a const left.
+    spaceqo.PtrMutableVolatileConv mv = spaceqo.PtrMutableVolatileConv();
+    spaceqo.ptrIcpSelected = 0;
+    if ((n == mv) != 1 || (n < mv) || (m - mv != 4)) return 301528;
+    if (spaceqo.ptrIcpSelected != 3) return 301529;
+    spaceqo.ptrIcpSelected = 0;
+    if ((r != mv) || (s5 <= mv) || (mv - r != 0)) return 301530;
+    if (spaceqo.ptrIcpSelected != 3) return 301531;
+    // A member operator> is no candidate for `p < g` (clang): the built-in decides.
+    spaceqo.PtrMemberGreater g = spaceqo.PtrMemberGreater();
+    spaceqo.ptrIcpSelected = 0;
+    if (r < g || (s5 > g) != 1) return 301532;
+    if (spaceqo.ptrIcpSelected != 2) return 301533;
+    // A free operator<(const char*, const C&) is exact and beats the built-in; `<=` has only the built-in.
+    spaceqo.PtrFreeLess f = spaceqo.PtrFreeLess();
+    spaceqo.ptrIcpSelected = 0;
+    if ((s5 < f) != 1) return 301534;
+    if (spaceqo.ptrIcpSelected != 7) return 301535;
+    if (s5 <= f) return 301536;
+    if (spaceqo.ptrIcpSelected != 2) return 301537;
+    // A volatile char* operand keeps its volatile: both volatile pairs take `volatile char*` (clang).
+    spaceqo.PtrConstVolatileConv cv2 = spaceqo.PtrConstVolatileConv();
+    spaceqo.ptrIcpSelected = 0;
+    if ((spaceqo.ptrOnlyVolatileText == cv2) != 1 || cv2 - spaceqo.ptrOnlyVolatileText != 0) return 301538;
+    if (spaceqo.ptrIcpSelected != 4) return 301539;
+    spaceqo.ptrIcpSelected = 0;
+    if ((spaceqo.ptrOnlyVolatileText == mv) != 1 || spaceqo.ptrOnlyVolatileText < mv) return 301560;
+    if (spaceqo.ptrIcpSelected != 4) return 301561;
+    spaceqo.ptrIcpSelected = 0;
+    if (mv - spaceqo.ptrOnlyVolatileText != 0) return 301562;
+    if (spaceqo.ptrIcpSelected != 4) return 301563;
+    // Into a `volatile char*` destination the exact `volatile char*` conversion beats `char*` + volatile.
+    spaceqo.ptrIcpSelected = 0;
+    spaceqo.ptrOnlyVolatileText = mv;
+    if (spaceqo.ptrIcpSelected != 4) return 301566;
+    if (spaceqo.ptrOnlyVolatileText != spaceqo.ptrOnlyText + 2) return 301567;
+    // A namespace operator- template keeps a const char* operand const (the `const T*` one, 40) and
+    // leaves the built-in difference to another class of that namespace (clang).
+    spaceqtpl.TplRight tr = spaceqtpl.TplRight();
+    const char* tp = spaceqtpl.tplText + 2;
+    char* tm = spaceqtpl.tplText + 2;
+    if (tp - tr != 40 || tm - tr != 41) return 301564;
+    spaceqtpl.TplConstConv tc = spaceqtpl.TplConstConv();
+    if ((tp + 4) - tc != 4 || tp - tc != 0) return 301565;
+    return 0;
+}
+
+int SpaceqPointerConversionLegs()
+{
+    spaceqo.PtrConstOnly c = spaceqo.PtrConstOnly();
+    if (spaceqo.PointerRead(c + 1) != 'd') return 300821;
+    if (spaceqo.PointerRead(1 + c) != 'd') return 300822;
+    if (spaceqo.PointerRead(c - 1) != 'b') return 300823;
+    if (spaceqo.PointerRead(c + spaceqo.PointerLong()) != 'd') return 300824;
+    if (spaceqo.PointerRead(spaceqo.PointerLong() + c) != 'd') return 300825;
+    if (spaceqo.PointerRead(c - spaceqo.PointerLong()) != 'b') return 300826;
+    if (spaceqo.PointerRead(c + spaceqo.PointerChar()) != 'd') return 300827;
+    if (spaceqo.PointerRead(spaceqo.PointerChar() + c) != 'd') return 300828;
+    if (spaceqo.PointerRead(c - spaceqo.PointerChar()) != 'b') return 300829;
+    if (spaceqo.PointerRead(c + spaceqo.PointerDiff()) != 'd') return 300830;
+    if (spaceqo.PointerRead(spaceqo.PointerDiff() + c) != 'd') return 300831;
+    if (spaceqo.PointerRead(c - spaceqo.PointerDiff()) != 'b') return 300832;
+    if (c - spaceqo.PointerSameArray() != -4) return 300833;
+    if (spaceqo.PointerSameArray() - c != 4) return 300834;
+    const char* assigned = c + 1;
+    if (assigned[0] != 'd') return 300835;
+    if ((c + 1)[0] != 'd') return 300836;
+
+    spaceqo.PtrMutableOnly m = spaceqo.PtrMutableOnly();
+    if (spaceqo.PointerRead(m + 1) != 'd') return 300840;
+    if (spaceqo.PointerRead(1 + m) != 'd') return 300841;
+    if (spaceqo.PointerRead(m - 1) != 'b') return 300842;
+    if (spaceqo.PointerRead(m + spaceqo.PointerLong()) != 'd') return 300843;
+    if (spaceqo.PointerRead(spaceqo.PointerLong() + m) != 'd') return 300844;
+    if (spaceqo.PointerRead(m - spaceqo.PointerLong()) != 'b') return 300845;
+    if (spaceqo.PointerRead(m + spaceqo.PointerChar()) != 'd') return 300846;
+    if (spaceqo.PointerRead(spaceqo.PointerChar() + m) != 'd') return 300847;
+    if (spaceqo.PointerRead(m - spaceqo.PointerChar()) != 'b') return 300848;
+    if (spaceqo.PointerRead(m + spaceqo.PointerDiff()) != 'd') return 300849;
+    if (spaceqo.PointerRead(spaceqo.PointerDiff() + m) != 'd') return 300850;
+    if (spaceqo.PointerRead(m - spaceqo.PointerDiff()) != 'b') return 300851;
+    if (m - spaceqo.PointerSameArray() != -4) return 300852;
+    if (spaceqo.PointerSameArray() - m != 4) return 300853;
+
+    spaceqo.PtrIntOnly p = spaceqo.PtrIntOnly();
+    if (spaceqo.PointerRead(p + 1) != 30) return 300860;
+    if (spaceqo.PointerRead(1 + p) != 30) return 300861;
+    if (spaceqo.PointerRead(p - 1) != 10) return 300862;
+    if (spaceqo.PointerRead(p + spaceqo.PointerLong()) != 30) return 300863;
+    if (spaceqo.PointerRead(spaceqo.PointerLong() + p) != 30) return 300864;
+    if (spaceqo.PointerRead(p - spaceqo.PointerLong()) != 10) return 300865;
+    if (spaceqo.PointerRead(p + spaceqo.PointerChar()) != 30) return 300866;
+    if (spaceqo.PointerRead(spaceqo.PointerChar() + p) != 30) return 300867;
+    if (spaceqo.PointerRead(p - spaceqo.PointerChar()) != 10) return 300868;
+    if (spaceqo.PointerRead(p + spaceqo.PointerDiff()) != 30) return 300869;
+    if (spaceqo.PointerRead(spaceqo.PointerDiff() + p) != 30) return 300870;
+    if (spaceqo.PointerRead(p - spaceqo.PointerDiff()) != 10) return 300871;
+
+    spaceqo.BothConv b = spaceqo.BothConv(7);
+    if (b + 1 != 8) return 300880;
+    if (1 + b != 8) return 300881;
+    if (b - 1 != 6) return 300882;
+    if (1 - b != -6) return 300883;
+    if (b + spaceqo.PointerChar() != 8) return 300884;
+    if (spaceqo.PointerChar() + b != 8) return 300885;
+    if (b - spaceqo.PointerChar() != 6) return 300886;
+    if (spaceqo.PointerChar() - b != -6) return 300887;
+    if (spaceqo.PointerLong() - b != -6) return 300888;
+    if (spaceqo.PointerDiff() - b != -6) return 300889;
+
+    spaceqo.PtrBothZero z = spaceqo.PtrBothZero();
+    if (spaceqo.PointerRead(z + spaceqo.PointerLiteral()) != 'x') return 300890;
+    if (spaceqo.PointerRead(spaceqo.PointerLiteral() + z) != 'x') return 300891;
+    if (z - spaceqo.PointerSameArray() != -4) return 300892;
+    // A raw literal operand is a `const char*`: clang takes int + pointer (Both's int is 0).
+    if (*(z + "xy") != 'x') return 300893;
+    spaceqo.BothConv one = spaceqo.BothConv(1);
+    int** rows = spaceqo.PointerRows();
+    if ((*(rows + one))[0] != 40) return 300894;
+    if ((*(one + rows))[0] != 40) return 300895;
+    if ((*(rows + 1 - one))[0] != 10) return 300896;
+    // Class-left multi-level conversions step by a pointer; `int* const*` keeps **p writable.
+    spaceqo.PtrRowsConv pp = spaceqo.PtrRowsConv();
+    if (**(pp + 1) != 40) return 300897;
+    if ((*(1 + pp))[1] != 50) return 300898;
+    spaceqo.PtrPlanesConv ppp = spaceqo.PtrPlanesConv();
+    if (***(ppp + 1) != 40) return 300899;
+    if (**(*(ppp + 1) - 1) != 10) return 300900;
+    spaceqo.PtrRowsConstConv kpp = spaceqo.PtrRowsConstConv();
+    if (**(kpp + 1) != 40) return 300901;
+    **(kpp + 1) = 41;
+    if (spaceqo.ptrOnlyNumbers[3] != 41) return 300902;
+    **(kpp + 1) = 40;
+    // `void**` steps over pointers: only a depth-1 `void*` refuses arithmetic.
+    spaceqo.PtrVoidsConv vpp = spaceqo.PtrVoidsConv();
+    if (*(int*)*(vpp + 1) != 40) return 300903;
+    void** voids = vpp;
+    if (*(int*)*(voids + spaceqo.BothConv(1)) != 40) return 300904;
+    // `int**` - `int* const*` differ only at the top pointee level: same object type.
+    if ((rows + 1) - kpp != 1) return 300905;
+
+    spaceqo.PtrTwoI twoi = spaceqo.PtrTwoI();
+    spaceqo.ptrTwoISelected = 0;
+    if (spaceqo.PointerRead(spaceqo.ptrOnlyConstText + twoi) != 'b'
+        || spaceqo.ptrTwoISelected != 2) return 301200;
+    spaceqo.ptrTwoISelected = 0;
+    if (spaceqo.PointerRead(twoi + spaceqo.ptrOnlyConstText) != 'b'
+        || spaceqo.ptrTwoISelected != 2) return 301201;
+    spaceqo.ptrTwoISelected = 0;
+    if (spaceqo.PointerRead((spaceqo.ptrOnlyConstText + 2) - twoi) != 'b'
+        || spaceqo.ptrTwoISelected != 2) return 301202;
+
+    spaceqo.PtrVolatileRowsConv volatileRows = spaceqo.PtrVolatileRowsConv();
+    if (**(volatileRows + 1) != 20) return 301203;
+    spaceqo.PtrVolatileRowsConv volatileRows2 = spaceqo.PtrVolatileRowsConv();
+    if (volatileRows - volatileRows2 != 0) return 301204;
+    if (volatileRows - spaceqo.PointerVolatileRows() != 0) return 301205;
+    if ((spaceqo.PointerVolatileRows() + 1) - volatileRows != 1) return 301206;
+
+    spaceqo.PtrVolatilePointerRowsConv volatilePointerRows = spaceqo.PtrVolatilePointerRowsConv();
+    if ((spaceqo.PointerVolatilePointerRows() + 1) - volatilePointerRows != 1) return 301207;
+    if (volatilePointerRows - spaceqo.PointerVolatilePointerRows() != 0) return 301208;
+
+    // PTRIDX: a class index steps a built-in pointer by ptrdiff_t, as `p + t` does (clang: 'b', 'c', 'e').
+    spaceqo.ptrTwoISelected = 0;
+    if (spaceqo.ptrOnlyConstText[twoi] != 'b' || spaceqo.ptrTwoISelected != 2) return 301360;
+    spaceqo.PtrOneL oneL = spaceqo.PtrOneL();
+    if (spaceqo.ptrOnlyConstText[oneL] != 'c') return 301361;
+    char* cq = spaceqo.ptrOnlyText + 3;
+    spaceqo.ptrTwoISelected = 0;
+    cq -= twoi;
+    if (*cq != 'c' || spaceqo.ptrTwoISelected != 2) return 301362;
+    cq += oneL;
+    if (*cq != 'e') return 301363;
+
+    // PTRIDX unsigned / bool sole conversions zero-extend (no deref past the buffer: address differences).
+    spaceqo.ptrBigBytes[200] = 7;
+    spaceqo.ptrBigBytes[60] = 9;
+    spaceqo.ptrBigBytes[1] = 4;
+    spaceqo.ptrBigBytes[0] = 3;
+    unsigned char* gb = spaceqo.ptrBigBytes;
+    spaceqo.UCharOnly uc = spaceqo.UCharOnly();
+    if (gb[uc] != 7) return 301364;
+    unsigned char* uq = gb;
+    uq += uc;
+    if (*uq != 7) return 301365;
+    uq = gb + 260;
+    uq -= uc;
+    if (*uq != 9) return 301366;
+    if (*(gb + uc) != 7) return 301367;
+    spaceqo.UShortOnly us = spaceqo.UShortOnly();
+    if ((long long)(gb + us) - (long long)gb != 40000) return 301368;
+    unsigned char* uq2 = gb;
+    uq2 += us;
+    if ((long long)uq2 - (long long)gb != 40000) return 301369;
+    spaceqo.UIntOnly ui = spaceqo.UIntOnly();
+    if ((long long)(gb + ui) - (long long)gb != 2147483648) return 301370;
+    unsigned char* uq3 = gb;
+    uq3 += ui;
+    if ((long long)uq3 - (long long)gb != 2147483648) return 301371;
+    unsigned char* uq4 = gb + 5;
+    uq4 -= ui;
+    if ((long long)uq4 - (long long)gb != -2147483643) return 301372;
+    spaceqo.BoolOnly bo = spaceqo.BoolOnly();
+    if (gb[bo] != 4) return 301373;
+    unsigned char* bq = gb;
+    bq += bo;
+    if (*bq != 4) return 301374;
+    bq -= bo;
+    if (*bq != 3) return 301375;
+    if (*(gb + bo) != 4) return 301376;
+    if ((long long)(gb + uc) - (long long)gb != 200) return 301377;
+    unsigned char* uq5 = gb + 260;
+    uq5 -= uc;
+    if ((long long)uq5 - (long long)gb != 60) return 301378;
+
+    // ARRIDX: a class index into a fixed array (local, global, field) steps by ptrdiff_t (clang: 40, 40, 40, 20, 40, 40, 30).
+    int[4] arrIdx = {10, 20, 30, 40};
+    spaceqo.ArrIdxLong arrL = spaceqo.ArrIdxLong();
+    if (arrIdx[arrL] != 40) return 301620;
+    spaceqo.ArrIdxIntLong arrIL = spaceqo.ArrIdxIntLong();
+    if (arrIdx[arrIL] != 40) return 301621;
+    spaceqo.ArrIdxUInt arrU = spaceqo.ArrIdxUInt();
+    if (arrIdx[arrU] != 40) return 301622;
+    spaceqo.BoolOnly arrB = spaceqo.BoolOnly();
+    if (arrIdx[arrB] != 20) return 301623;
+    if (spaceqo.arrIdxArr[arrL] != 40) return 301624;
+    spaceqo.ArrIdxHolder hold = spaceqo.ArrIdxHolder();
+    hold.f[arrL] = 7;
+    if (hold.f[3] != 7) return 301625;
+    spaceqo.ArrIdxLongDouble arrLD = spaceqo.ArrIdxLongDouble();
+    if (arrIdx[arrLD] != 40) return 301626;
+    spaceqo.ArrIdxIntLongDouble arrILD = spaceqo.ArrIdxIntLongDouble();
+    if (arrIdx[arrILD] != 30) return 301627;
+    int* arrP = arrIdx;
+    if (*(arrP + arrL) != 40) return 301628;
+    if (arrP[arrL] != 40) return 301629;
+    int* arrP3 = arrIdx + 3;
+    if (*(arrP3 - arrL) != 10) return 301630;
+    arrIdx[arrL] = 5;
+    if (arrIdx[3] != 5) return 301631;
+    // F2 (ARRIDX r1): exact ptrdiff_t pick at p - t beats the floating one; clang picks p - 1 (30).
+    int* arrP4 = arrIdx + 3;
+    spaceqo.ArrIdxLongDoubleConstInt cdi = spaceqo.ArrIdxLongDoubleConstInt();
+    if (*(arrP4 - cdi) != 30) return 301632;
     return 0;
 }
 
@@ -10059,6 +10404,68 @@ int SpaceqRelCFlatUnaryLegs()
     return 0;
 }
 
+bool operator<(spaceqrelun.RelunRN l, double r) { return true; }
+bool operator<=(spaceqrelun.RelunRN l, double r) { return true; }
+bool operator>(spaceqrelun.RelunRN l, double r) { return true; }
+bool operator>=(spaceqrelun.RelunRN l, double r) { return true; }
+bool operator==(spaceqrelun.RelunRN l, double r) { return true; }
+bool operator!=(spaceqrelun.RelunRN l, double r) { return true; }
+bool operator<(spaceqrelun.RelunRN l, long r) { return false; }
+bool operator<=(spaceqrelun.RelunRN l, long r) { return false; }
+bool operator>(spaceqrelun.RelunRN l, long r) { return true; }
+bool operator>=(spaceqrelun.RelunRN l, long r) { return true; }
+bool operator==(spaceqrelun.RelunRN l, long r) { return true; }
+bool operator!=(spaceqrelun.RelunRN l, long r) { return false; }
+// RELCONV: an int-only class operator takes `b < 5` (exact int) over the built-in (user returns false).
+bool operator<(spaceqrelun.RelunRI l, int r) { return false; }
+// RELCONVE: a bool lvalue promotes to the int parameter; the operator sees 1 (built-in 3 == 1 is false).
+bool operator==(spaceqrelun.RelunRI l, int r) { return r == 1; }
+// RELCONVE: bool -> int is the promotion, preferred over bool -> long / char (clang picks int).
+bool operator<(spaceqrelun.RelunRB l, int r) { return false; }
+bool operator<(spaceqrelun.RelunRB l, long r) { return true; }
+int operator+(spaceqrelun.RelunRB l, int r) { return 1; }
+int operator+(spaceqrelun.RelunRB l, long r) { return 2; }
+bool operator<(spaceqrelun.RelunRB2 l, int r) { return false; }
+bool operator<(spaceqrelun.RelunRB2 l, char r) { return true; }
+int operator+(spaceqrelun.RelunRB2 l, int r) { return 1; }
+int operator+(spaceqrelun.RelunRB2 l, char r) { return 2; }
+int SpaceqRelunAcceptedLegs()
+{
+    spaceqrelun.RelunRN a = spaceqrelun.RelunRN(3);
+    if (a < 5L) return 301170;
+    if (a != 5L) return 301171;
+    spaceqrelun.RelunRI b = spaceqrelun.RelunRI(3);
+    if (b < 5) return 301172;
+    bool bi = true;
+    if (!(b == bi)) return 301320;
+    // RELCONVE: C++ free (RelunRC, long) operators with an exact long operand beat the built-in.
+    spaceqrelun.RelunRC c = spaceqrelun.RelunRC(3);
+    if (c < 5L) return 301321;
+    long cl = 5;
+    if (!(c == cl)) return 301322;
+    if (c <= cl) return 301323;
+    spaceqrelun.RelunRB rb = spaceqrelun.RelunRB(3);
+    spaceqrelun.RelunRB2 rb2 = spaceqrelun.RelunRB2(3);
+    if (rb < bi) return 301324;
+    if (rb + bi != 1) return 301325;
+    if (rb2 < bi) return 301326;
+    if (rb2 + bi != 1) return 301327;
+    if (!(a < 2.5)) return 301150;
+    if (!(a <= 2.5)) return 301151;
+    if (!(a > 4.5)) return 301152;
+    if (!(a >= 4.5)) return 301153;
+    if (!(a == 2.5)) return 301154;
+    if (!(a != 3.0)) return 301155;
+    long rhs = 5;
+    if (a < rhs) return 301156;
+    if (a <= rhs) return 301157;
+    if (!(a > rhs)) return 301158;
+    if (!(a >= rhs)) return 301159;
+    if (!(a == rhs)) return 301160;
+    if (a != rhs) return 301161;
+    return 0;
+}
+
 // RDDERIV: a derived class in the header (RD : RN) must not flip `a - 5` (clang -2: built-in via operator int).
 // CFlat operator-(RN, RN) is not viable for the scalar (explicit RN(int)); `a - a` takes the CFlat operator (clang 7).
 int operator-(spaceqd.RN l, spaceqd.RN r) { return 7; }
@@ -10066,6 +10473,150 @@ int operator-(spaceqd.RN l, spaceqd.RN r) { return 7; }
 int operator-(spaceqd.PC l, spaceqd.PC r) { return 7; }
 // RDDERIV r3: PC2(const RN& = RN(0)) takes a class with every argument defaulted; still no scalar route.
 int operator-(spaceqd.PC2 l, spaceqd.PC2 r) { return 7; }
+// BVOP: by-value C++ operator operands match clang copy, elision, and destructor counts.
+int operator-(spaceqd.PBTrivial a, int b) { return a.v * 10 + b; }
+bool operator==(spaceqd.PBTrivial a, int b) { return a.v == b; }
+bool operator<(spaceqd.PBTrivial a, int b) { return a.v < b; }
+int operator-(spaceqd.PBTrivial a, spaceqd.PBTrivial b) { return a.v * 10 + b.v; }
+bool operator==(spaceqd.PBTrivial a, spaceqd.PBTrivial b) { return a.v == b.v; }
+bool operator<(spaceqd.PBTrivial a, spaceqd.PBTrivial b) { return a.v < b.v; }
+int operator-(spaceqd.PB a, int b) { return a.v * 10 + b; }
+bool operator==(spaceqd.PB a, int b) { return a.v == b; }
+bool operator<(spaceqd.PB a, int b) { return a.v < b; }
+int operator-(spaceqd.PB a, spaceqd.PB b) { return a.v * 10 + b.v; }
+bool operator==(spaceqd.PB a, spaceqd.PB b) { return a.v == b.v; }
+bool operator<(spaceqd.PB a, spaceqd.PB b) { return a.v < b.v; }
+int operator-(spaceqd.PBDtor a, int b) { return a.v * 10 + b; }
+bool operator==(spaceqd.PBDtor a, int b) { return a.v == b; }
+bool operator<(spaceqd.PBDtor a, int b) { return a.v < b; }
+int operator-(spaceqd.PBDtor a, spaceqd.PBDtor b) { return a.v * 10 + b.v; }
+bool operator==(spaceqd.PBDtor a, spaceqd.PBDtor b) { return a.v == b.v; }
+bool operator<(spaceqd.PBDtor a, spaceqd.PBDtor b) { return a.v < b.v; }
+int operator-(spaceqd.PBDeleted a, int b) { return a.v * 10 + b; }
+bool operator==(spaceqd.PBDeleted a, int b) { return a.v == b; }
+bool operator<(spaceqd.PBDeleted a, int b) { return a.v < b; }
+int operator-(spaceqd.PBDeleted a, spaceqd.PBDeleted b) { return a.v * 10 + b.v; }
+bool operator==(spaceqd.PBDeleted a, spaceqd.PBDeleted b) { return a.v == b.v; }
+bool operator<(spaceqd.PBDeleted a, spaceqd.PBDeleted b) { return a.v < b.v; }
+int operator-(spaceqd.PBMoveOnly a, int b) { return a.v * 10 + b; }
+bool operator==(spaceqd.PBMoveOnly a, int b) { return a.v == b; }
+bool operator<(spaceqd.PBMoveOnly a, int b) { return a.v < b; }
+int operator-(spaceqd.PBMoveOnly a, spaceqd.PBMoveOnly b) { return a.v * 10 + b.v; }
+bool operator==(spaceqd.PBMoveOnly a, spaceqd.PBMoveOnly b) { return a.v == b.v; }
+bool operator<(spaceqd.PBMoveOnly a, spaceqd.PBMoveOnly b) { return a.v < b.v; }
+// CHBV: CFlat structs holding a C++ field take the same by-value copy path as the field's C++ type.
+struct CHPB { spaceqd.PB f; };
+struct CHPBDtor { spaceqd.PBDtor f; };
+struct CHPBMove { spaceqd.PBMoveOnly f; };
+struct CHPBTriv { spaceqd.PBTrivial f; };
+struct CHPlain { int f; };
+CHPB mkCHPB(int v) { CHPB h = { f = spaceqd.PB(v) }; return h; }
+CHPBDtor mkCHPBDtor(int v) { CHPBDtor h = { f = spaceqd.PBDtor(v) }; return h; }
+CHPBMove mkCHPBMove(int v) { CHPBMove h = { f = spaceqd.PBMoveOnly(v) }; return h; }
+CHPBTriv mkCHPBTriv(int v) { CHPBTriv h = { f = spaceqd.PBTrivial(v) }; return h; }
+CHPlain mkCHPlain(int v) { CHPlain h = { f = v }; return h; }
+int operator-(CHPB a, int b) { return a.f.v * 10 + b; }
+int operator-(CHPB a, CHPB b) { return a.f.v * 10 + b.f.v; }
+int operator-(CHPBDtor a, int b) { return a.f.v * 10 + b; }
+int operator-(CHPBDtor a, CHPBDtor b) { return a.f.v * 10 + b.f.v; }
+int operator-(CHPBMove a, int b) { return a.f.v * 10 + b; }
+int operator-(CHPBMove a, CHPBMove b) { return a.f.v * 10 + b.f.v; }
+int operator-(CHPBTriv a, int b) { return a.f.v * 10 + b; }
+int operator-(CHPBTriv a, CHPBTriv b) { return a.f.v * 10 + b.f.v; }
+int operator-(CHPlain a, int b) { return a.f * 10 + b; }
+int operator-(CHPlain a, CHPlain b) { return a.f * 10 + b.f; }
+int SpaceqBvopCheck(int actual, int expected, int copies, int dtors, int moves)
+{
+    return actual == expected && spaceqd.bvopCopyCount() == copies
+        && spaceqd.bvopDtorCount() == dtors && spaceqd.bvopMoveCount() == moves;
+}
+int SpaceqBvopLegs()
+{
+    spaceqd.PBDeleted delA = spaceqd.PBDeleted(3);
+    expect_error("copy constructor is deleted") { int invalid = delA - 5; }
+    spaceqd.PBDeleted delB = spaceqd.PBDeleted(4);
+    expect_error("copy constructor is deleted") { int invalid = delA - delB; }
+    spaceqd.PBMoveOnly moveA = spaceqd.PBMoveOnly(3);
+    expect_error("copy constructor is deleted") { int invalid = moveA - 5; }
+    spaceqd.PBMoveOnly moveB = spaceqd.PBMoveOnly(4);
+    expect_error("copy constructor is deleted") { int invalid = moveA - moveB; }
+    int got;
+    spaceqd.PBTrivial ta = spaceqd.PBTrivial(3);
+    spaceqd.PBTrivial tb = spaceqd.PBTrivial(4);
+    spaceqd.bvopReset(); got = ta - 5; if (!SpaceqBvopCheck(got, 35, 0, 0, 0)) return 300900;
+    spaceqd.bvopReset(); got = ta == 5; if (!SpaceqBvopCheck(got, 0, 0, 0, 0)) return 300901;
+    spaceqd.bvopReset(); got = ta < 5; if (!SpaceqBvopCheck(got, 1, 0, 0, 0)) return 300902;
+    spaceqd.bvopReset(); got = ta - tb; if (!SpaceqBvopCheck(got, 34, 0, 0, 0)) return 300903;
+    spaceqd.bvopReset(); got = ta == tb; if (!SpaceqBvopCheck(got, 0, 0, 0, 0)) return 300904;
+    spaceqd.bvopReset(); got = ta < tb; if (!SpaceqBvopCheck(got, 1, 0, 0, 0)) return 300905;
+    spaceqd.bvopReset(); got = spaceqd.makePBTrivial(3) - 5; if (!SpaceqBvopCheck(got, 35, 0, 0, 0)) return 300906;
+    spaceqd.bvopReset(); got = spaceqd.makePBTrivial(3) == 5; if (!SpaceqBvopCheck(got, 0, 0, 0, 0)) return 300907;
+    spaceqd.bvopReset(); got = spaceqd.makePBTrivial(3) < 5; if (!SpaceqBvopCheck(got, 1, 0, 0, 0)) return 300908;
+    spaceqd.bvopReset(); got = spaceqd.makePBTrivial(3) - spaceqd.makePBTrivial(4); if (!SpaceqBvopCheck(got, 34, 0, 0, 0)) return 300909;
+    spaceqd.bvopReset(); got = spaceqd.makePBTrivial(3) == spaceqd.makePBTrivial(4); if (!SpaceqBvopCheck(got, 0, 0, 0, 0)) return 300910;
+    spaceqd.bvopReset(); got = spaceqd.makePBTrivial(3) < spaceqd.makePBTrivial(4); if (!SpaceqBvopCheck(got, 1, 0, 0, 0)) return 300911;
+    spaceqd.PB pa = spaceqd.PB(3); spaceqd.PB pb = spaceqd.PB(4);
+    spaceqd.bvopReset(); got = pa - 5; if (!SpaceqBvopCheck(got, 35, 1, 0, 0)) return 300912;
+    spaceqd.bvopReset(); got = pa == 5; if (!SpaceqBvopCheck(got, 0, 1, 0, 0)) return 300913;
+    spaceqd.bvopReset(); got = pa < 5; if (!SpaceqBvopCheck(got, 1, 1, 0, 0)) return 300914;
+    spaceqd.bvopReset(); got = pa - pb; if (!SpaceqBvopCheck(got, 34, 2, 0, 0)) return 300915;
+    spaceqd.bvopReset(); got = pa == pb; if (!SpaceqBvopCheck(got, 0, 2, 0, 0)) return 300916;
+    spaceqd.bvopReset(); got = pa < pb; if (!SpaceqBvopCheck(got, 1, 2, 0, 0)) return 300917;
+    spaceqd.bvopReset(); got = spaceqd.makePB(3) - 5; if (!SpaceqBvopCheck(got, 35, 0, 0, 0)) return 300918;
+    spaceqd.bvopReset(); got = spaceqd.makePB(3) == 5; if (!SpaceqBvopCheck(got, 0, 0, 0, 0)) return 300919;
+    spaceqd.bvopReset(); got = spaceqd.makePB(3) < 5; if (!SpaceqBvopCheck(got, 1, 0, 0, 0)) return 300920;
+    spaceqd.bvopReset(); got = spaceqd.makePB(3) - spaceqd.makePB(4); if (!SpaceqBvopCheck(got, 34, 0, 0, 0)) return 300921;
+    spaceqd.bvopReset(); got = spaceqd.makePB(3) == spaceqd.makePB(4); if (!SpaceqBvopCheck(got, 0, 0, 0, 0)) return 300922;
+    spaceqd.bvopReset(); got = spaceqd.makePB(3) < spaceqd.makePB(4); if (!SpaceqBvopCheck(got, 1, 0, 0, 0)) return 300923;
+    spaceqd.PBDtor da = spaceqd.PBDtor(3); spaceqd.PBDtor db = spaceqd.PBDtor(4);
+    spaceqd.bvopReset(); got = da - 5; if (!SpaceqBvopCheck(got, 35, 1, 1, 0)) return 300924;
+    spaceqd.bvopReset(); got = da == 5; if (!SpaceqBvopCheck(got, 0, 1, 1, 0)) return 300925;
+    spaceqd.bvopReset(); got = da < 5; if (!SpaceqBvopCheck(got, 1, 1, 1, 0)) return 300926;
+    spaceqd.bvopReset(); got = da - db; if (!SpaceqBvopCheck(got, 34, 2, 2, 0)) return 300927;
+    spaceqd.bvopReset(); got = da == db; if (!SpaceqBvopCheck(got, 0, 2, 2, 0)) return 300928;
+    spaceqd.bvopReset(); got = da < db; if (!SpaceqBvopCheck(got, 1, 2, 2, 0)) return 300929;
+    spaceqd.bvopReset(); got = spaceqd.makePBDtor(3) - 5; if (!SpaceqBvopCheck(got, 35, 0, 1, 0)) return 300930;
+    spaceqd.bvopReset(); got = spaceqd.makePBDtor(3) == 5; if (!SpaceqBvopCheck(got, 0, 0, 1, 0)) return 300931;
+    spaceqd.bvopReset(); got = spaceqd.makePBDtor(3) < 5; if (!SpaceqBvopCheck(got, 1, 0, 1, 0)) return 300932;
+    spaceqd.bvopReset(); got = spaceqd.makePBDtor(3) - spaceqd.makePBDtor(4); if (!SpaceqBvopCheck(got, 34, 0, 2, 0)) return 300933;
+    spaceqd.bvopReset(); got = spaceqd.makePBDtor(3) == spaceqd.makePBDtor(4); if (!SpaceqBvopCheck(got, 0, 0, 2, 0)) return 300934;
+    spaceqd.bvopReset(); got = spaceqd.makePBDtor(3) < spaceqd.makePBDtor(4); if (!SpaceqBvopCheck(got, 1, 0, 2, 0)) return 300935;
+    spaceqd.bvopReset(); got = spaceqd.makePBDeleted(3) - 5; if (!SpaceqBvopCheck(got, 35, 0, 1, 0)) return 300936;
+    spaceqd.bvopReset(); got = spaceqd.makePBDeleted(3) == 5; if (!SpaceqBvopCheck(got, 0, 0, 1, 0)) return 300937;
+    spaceqd.bvopReset(); got = spaceqd.makePBDeleted(3) < 5; if (!SpaceqBvopCheck(got, 1, 0, 1, 0)) return 300938;
+    spaceqd.bvopReset(); got = spaceqd.makePBDeleted(3) - spaceqd.makePBDeleted(4); if (!SpaceqBvopCheck(got, 34, 0, 2, 0)) return 300939;
+    spaceqd.bvopReset(); got = spaceqd.makePBDeleted(3) == spaceqd.makePBDeleted(4); if (!SpaceqBvopCheck(got, 0, 0, 2, 0)) return 300940;
+    spaceqd.bvopReset(); got = spaceqd.makePBDeleted(3) < spaceqd.makePBDeleted(4); if (!SpaceqBvopCheck(got, 1, 0, 2, 0)) return 300941;
+    spaceqd.bvopReset(); got = spaceqd.makePBMoveOnly(3) - 5; if (!SpaceqBvopCheck(got, 35, 0, 1, 0)) return 300942;
+    spaceqd.bvopReset(); got = spaceqd.makePBMoveOnly(3) == 5; if (!SpaceqBvopCheck(got, 0, 0, 1, 0)) return 300943;
+    spaceqd.bvopReset(); got = spaceqd.makePBMoveOnly(3) < 5; if (!SpaceqBvopCheck(got, 1, 0, 1, 0)) return 300944;
+    spaceqd.bvopReset(); got = spaceqd.makePBMoveOnly(3) - spaceqd.makePBMoveOnly(4); if (!SpaceqBvopCheck(got, 34, 0, 2, 0)) return 300945;
+    spaceqd.bvopReset(); got = spaceqd.makePBMoveOnly(3) == spaceqd.makePBMoveOnly(4); if (!SpaceqBvopCheck(got, 0, 0, 2, 0)) return 300946;
+    spaceqd.bvopReset(); got = spaceqd.makePBMoveOnly(3) < spaceqd.makePBMoveOnly(4); if (!SpaceqBvopCheck(got, 1, 0, 2, 0)) return 300947;
+    // CHBV: a CFlat struct holding the C++ field matches the field's own copy, dtor, and move counts.
+    CHPB chA = mkCHPB(3); CHPB chB = mkCHPB(4);
+    spaceqd.bvopReset(); got = chA - 5; if (!SpaceqBvopCheck(got, 35, 1, 0, 0)) return 300948;
+    spaceqd.bvopReset(); got = chA - chB; if (!SpaceqBvopCheck(got, 34, 2, 0, 0)) return 300949;
+    spaceqd.bvopReset(); got = mkCHPB(3) - 5; if (!SpaceqBvopCheck(got, 35, 0, 0, 0)) return 300950;
+    spaceqd.bvopReset(); got = mkCHPB(3) - mkCHPB(4); if (!SpaceqBvopCheck(got, 34, 0, 0, 0)) return 300951;
+    CHPBDtor chDa = mkCHPBDtor(3); CHPBDtor chDb = mkCHPBDtor(4);
+    spaceqd.bvopReset(); got = chDa - 5; if (!SpaceqBvopCheck(got, 35, 1, 1, 0)) return 300952;
+    spaceqd.bvopReset(); got = chDa - chDb; if (!SpaceqBvopCheck(got, 34, 2, 2, 0)) return 300953;
+    spaceqd.bvopReset(); got = mkCHPBDtor(3) - 5; if (!SpaceqBvopCheck(got, 35, 0, 1, 0)) return 300954;
+    spaceqd.bvopReset(); got = mkCHPBDtor(3) - mkCHPBDtor(4); if (!SpaceqBvopCheck(got, 34, 0, 2, 0)) return 300955;
+    spaceqd.bvopReset(); got = mkCHPBMove(3) - 5; if (!SpaceqBvopCheck(got, 35, 0, 1, 0)) return 300956;
+    spaceqd.bvopReset(); got = mkCHPBMove(3) - mkCHPBMove(4); if (!SpaceqBvopCheck(got, 34, 0, 2, 0)) return 300957;
+    CHPBMove chMa = mkCHPBMove(3); CHPBMove chMb = mkCHPBMove(4);
+    expect_error("its copy constructor is deleted") { int invalid = chMa - 5; }
+    expect_error("its copy constructor is deleted") { int invalid = chMa - chMb; }
+    CHPBTriv chTa = mkCHPBTriv(3); CHPBTriv chTb = mkCHPBTriv(4);
+    spaceqd.bvopReset(); got = chTa - 5; if (!SpaceqBvopCheck(got, 35, 0, 0, 0)) return 300958;
+    spaceqd.bvopReset(); got = chTa - chTb; if (!SpaceqBvopCheck(got, 34, 0, 0, 0)) return 300959;
+    CHPlain chPa = mkCHPlain(3); CHPlain chPb = mkCHPlain(4);
+    if (chPa - 5 != 35) return 300960;
+    if (chPa - chPb != 34) return 300961;
+    return 0;
+}
 int SpaceqDerivedRnLegs()
 {
     spaceqd.RN a = spaceqd.RN(3);
@@ -10081,6 +10632,103 @@ int SpaceqDerivedRnLegs()
     if (c2 - 5 != -3) return 300692;
     return 0;
 }
+
+// DERIVOP: a derived C++ value at a CFlat by-value base parameter is the standard derived-to-base
+// conversion (clang values in each leg); before, derived operands were refused or took the built-in.
+int operator-(spaceqe.EN l, spaceqe.EN r) { return l.v * 10 + r.v; }
+bool operator<(spaceqe.EN l, spaceqe.EN r) { return true; }
+bool operator==(spaceqe.EN l, spaceqe.EN r) { return false; }
+int operator-(spaceqe.EC l, spaceqe.EC r) { return l.v * 1000 + r.v; }
+int operator~(spaceqe.EN x) { return 40 + x.v; }
+bool operator!(spaceqe.EN x) { return true; }
+int SpaceqeTakeN(spaceqe.EN n) { return n.v; }
+int SpaceqeOverN(spaceqe.EN n) { return 1; }
+int SpaceqeOverN(int n) { return 2; }
+int SpaceqeTakeB(spaceqe.EB b) { return b.v; }
+int SpaceqeTakeEB(spaceqe.EC c) { return c.v; }
+// SCALARLHS: a CFlat operator with a scalar lhs and a C++ class rhs wins over the class's operator int (clang 7 7 0 0 8 0).
+int operator-(int l, spaceqs.SB r) { return 7; }
+bool operator<(int l, spaceqs.SB r) { return false; }
+bool operator==(int l, spaceqs.SB r) { return false; }
+int operator+(int l, spaceqs.SB r) { return 8; }
+// SCALARLHS r3: two viable CFlat overloads with no dominating winner: clang is ambiguous, master's built-in 2 is kept.
+int operator-(int l, spaceqr.RB r) { return 7; }
+int operator-(long l, spaceqr.RD r) { return 14; }
+// SLNAT: a no-conversion class has no built-in rival: exact (double) beats (i64); a unique int overload is taken.
+int operator+(double l, slnat.NC r) { return 210; }
+int operator+(long l, slnat.NC r) { return 211; }
+int operator-(int l, slnat.NC r) { return 212; }
+int operator-(char l, slnat.NI r) { return 201; }
+int operator-(int l, slnat.NI r) { return 200; }
+int SpaceqDerivedOperandLegs()
+{
+    spaceqe.EN a = spaceqe.EN(3);
+    spaceqe.ED d = spaceqe.ED(5);
+    spaceqe.EM m = spaceqe.EM(4);
+    if (a - d != 35) return 300800;
+    if (d - a != 53) return 300801;
+    if (d - d != 55) return 300802;
+    if (m - a != 43) return 300803;
+    if (a - m != 34) return 300804;
+    if (!(d < a)) return 300805;
+    if (d == d) return 300806;
+    if (spaceqe.ED(6) - a != 63) return 300807;
+    if (~d != 45) return 300817;
+    if (!(!d)) return 300818;
+    if (SpaceqeTakeN(m) != 4) return 300808;
+    // EN beats int: derived-to-base (standard) outranks operator int (user-defined).
+    if (SpaceqeOverN(d) != 1) return 300809;
+    spaceqe.EC c = spaceqe.EC(3);
+    spaceqe.EE e = spaceqe.EE(7);
+    int before = spaceqe.ec_copies;
+    if (e - c != 107103) return 300810;
+    if (spaceqe.ec_copies - before != 2) return 300811;
+    if (SpaceqeTakeEB(e) != 107) return 300812;
+    // EB(EN) by a derived argument: the slice, then the converting ctor (clang 15).
+    if (SpaceqeTakeB(d) != 15) return 300813;
+    // The RDDERIV fixture: operator-(RN, RN) above takes a derived RD on either side (clang 7).
+    spaceqd.RN ra = spaceqd.RN(3);
+    spaceqd.RD rd = spaceqd.RD(3);
+    if (ra - rd != 7) return 300814;
+    if (rd - ra != 7) return 300815;
+    if (rd - rd != 7) return 300816;
+    // r2: a C++ ctor taking the base by value reads the base subobject at its non-zero offset (clang 4 / 106).
+    spaceqe.EH hp = spaceqe.EH(m);
+    if (hp.v != 4) return 300819;
+    if (spaceqe.EH(m).v != 4) return 300820;
+    spaceqe.EH* hn = new spaceqe.EH(m);
+    int hnv = hn->v;
+    delete hn;
+    if (hnv != 4) return 300821;
+    spaceqe.EH hb{m};
+    if (hb.v != 4) return 300822;
+    spaceqe.EF f = spaceqe.EF(6);
+    spaceqe.EHC cp = spaceqe.EHC(f);
+    if (cp.v != 106) return 300823;
+    spaceqe.EHC* cn = new spaceqe.EHC(f);
+    int cnv = cn->v;
+    delete cn;
+    if (cnv != 106) return 300824;
+    if (spaceqe.EHC(f).v != 106) return 300825;
+    spaceqs.SB sb = spaceqs.SB(3);
+    spaceqs.SD sd = spaceqs.SD(3);
+    if (5 - sb != 7) return 300826;
+    if (5 - sd != 7) return 300827;
+    if (2 < sb) return 300828;
+    if (3 == sb) return 300829;
+    if (2 + sb != 8) return 300830;
+    if (2 < sd) return 300831;
+    slnat.NC nc = slnat.NC(7);
+    if (2.5 + nc != 210) return 301100;
+    if (5L + nc != 211) return 301101;
+    if (5 - nc != 212) return 301102;
+    slnat.NI ni = slnat.NI(7);
+    if (5 - ni != 200) return 301103;
+    return 0;
+}
+
+// FNREFARG: a CFlat-declared function is passed to a C++ function-reference parameter.
+int fnrefarg_cf1(int x) { return x + 1; }
 
 extern int main()
 {
@@ -14338,6 +14986,14 @@ extern int main()
         if (T513Mixres3ExprProbe(mixres3ExprAt / 2, mixres3ExprAt % 2 == 0) != mixres3ExprValues[mixres3ExprAt]
             || !T513MixresTrace(mixres3ExprTraces[mixres3ExprAt])) return 95456 + mixres3ExprAt;
     }
+    // ELIDE2: a member-call sole argument and a constructor template paren form keep clang's counts.
+    t513mix.t513M3Reset();
+    t513mix.Elide2H elideH = {1};
+    t513mix.W10 elideW = t513mix.W10(elideH.mk(9));
+    if (elideW.v != 20009 || !T513MixresTrace(57)) return 301270;
+    t513mix.t513M3Reset();
+    t513mix.Elide2WTT elideT = t513mix.Elide2WTT(t513mix.mkA(3));
+    if (elideT.v != 5003 || !T513MixresTrace(14)) return 301271;
     if (T513V12Probe(true, 11) != t513V12TrueExpected) return 95175;
     if (T513V12Probe(false, 11) != 200057) return 95176;
     // By-value B(A): MSVC destroys A inside B(A), so A dies before the callee's B (clang-cl 1647).
@@ -21359,6 +22015,76 @@ extern int main()
     cppref.FunctionRef reffnCppDirect { cppref.ref_member_cpp_fn, 5 };
     if (reffnCppDirect.call(4) != 1004 || reffnCppDirect.v != 5) return 47809;
 
+    // REFFN2: a function template specialization and a ternary over named functions bind the member.
+    bool reffn2Yes = reffnSelect == 0;
+    Reffn2FR reffn2TmplPos { reffn2q.tf<int>, 5 };
+    if (reffn2TmplPos.call(3) != 7003 || reffn2TmplPos.v != 5 || reffn2_is_tf(reffn2TmplPos) != 1) return 301250;
+    Reffn2FR reffn2TmplNamed = { f = reffn2q.tf<int>, v = 6 };
+    if (reffn2TmplNamed.call(3) != 7003 || reffn2TmplNamed.v != 6 || reffn2_is_tf(reffn2TmplNamed) != 1) return 301251;
+    Reffn2FR reffn2TernRun { reffn2Yes ? reffn2q.f1 : reffn2q.g1, 7 };
+    if (reffn2TernRun.call(3) != 103 || reffn2TernRun.v != 7 || reffn2_is_f1(reffn2TernRun) != 1) return 301252;
+    Reffn2FR reffn2TernNeg { !reffn2Yes ? reffn2q.f1 : reffn2q.g1, 8 };
+    if (reffn2TernNeg.call(3) != 203 || reffn2TernNeg.v != 8 || reffn2_is_g1(reffn2TernNeg) != 1) return 301253;
+    Reffn2FR reffn2TernConst { true ? reffn2q.f1 : reffn2q.g1, 9 };
+    if (reffn2TernConst.call(3) != 103 || reffn2TernConst.v != 9 || reffn2_is_f1(reffn2TernConst) != 1) return 301254;
+    Reffn2Nest reffn2NestTmpl { { reffn2q.tf<int>, 10 }, 11 };
+    if (reffn2NestTmpl.inner.call(3) != 7003 || reffn2NestTmpl.inner.v != 10 || reffn2NestTmpl.tail != 11
+        || reffn2_is_tf(reffn2NestTmpl.inner) != 1) return 301255;
+    Reffn2Nest reffn2NestTern { { reffn2Yes ? reffn2q.f1 : reffn2q.g1, 12 }, 13 };
+    if (reffn2NestTern.inner.call(3) != 103 || reffn2NestTern.inner.v != 12 || reffn2NestTern.tail != 13
+        || reffn2_is_f1(reffn2NestTern.inner) != 1) return 301256;
+    // REFFN2: a template-id ternary arm, paren and brace `new` forms bind the function-reference member.
+    Reffn2FR reffn2TernTmpl { reffn2Yes ? reffn2q.tf<int> : reffn2q.f1, 5 };
+    if (reffn2TernTmpl.call(3) != 7003 || reffn2TernTmpl.v != 5 || reffn2_is_tf(reffn2TernTmpl) != 1) return 301257;
+    Reffn2FR reffn2TernTmplNeg { !reffn2Yes ? reffn2q.tf<int> : reffn2q.f1, 6 };
+    if (reffn2TernTmplNeg.call(3) != 103 || reffn2TernTmplNeg.v != 6 || reffn2_is_f1(reffn2TernTmplNeg) != 1) return 301258;
+    Reffn2FR reffn2TernTmplBoth { reffn2Yes ? reffn2q.tf<int> : reffn2q.tf<int>, 7 };
+    if (reffn2TernTmplBoth.call(3) != 7003 || reffn2TernTmplBoth.v != 7 || reffn2_is_tf(reffn2TernTmplBoth) != 1) return 301259;
+    Reffn2FR* reffn2NewParenTmpl = new Reffn2FR(reffn2q.tf<int>, 1);
+    if (reffn2NewParenTmpl->call(3) != 7003 || reffn2NewParenTmpl->v != 1 || reffn2_is_tf(*reffn2NewParenTmpl) != 1) return 301260;
+    delete reffn2NewParenTmpl;
+    Reffn2FR* reffn2NewParenTern = new Reffn2FR(reffn2Yes ? reffn2q.f1 : reffn2q.g1, 2);
+    if (reffn2NewParenTern->call(3) != 103 || reffn2NewParenTern->v != 2 || reffn2_is_f1(*reffn2NewParenTern) != 1) return 301261;
+    delete reffn2NewParenTern;
+    Reffn2FR* reffn2NewBracePos = new Reffn2FR{ reffn2q.f1, 9 };
+    if (reffn2NewBracePos->call(3) != 103 || reffn2NewBracePos->v != 9 || reffn2_is_f1(*reffn2NewBracePos) != 1) return 301262;
+    delete reffn2NewBracePos;
+    Reffn2FR* reffn2NewBraceTmpl = new Reffn2FR{ reffn2q.tf<int>, 4 };
+    if (reffn2NewBraceTmpl->call(3) != 7003 || reffn2NewBraceTmpl->v != 4 || reffn2_is_tf(*reffn2NewBraceTmpl) != 1) return 301263;
+    delete reffn2NewBraceTmpl;
+    Reffn2FR* reffn2NewNamed = new Reffn2FR{ f = reffn2q.f1, v = 9 };
+    if (reffn2NewNamed->call(3) != 103 || reffn2NewNamed->v != 9 || reffn2_is_f1(*reffn2NewNamed) != 1) return 301264;
+    delete reffn2NewNamed;
+    Reffn2FR* reffn2NewNamedTern = new Reffn2FR{ f = reffn2Yes ? reffn2q.tf<int> : reffn2q.f1, v = 5 };
+    if (reffn2NewNamedTern->call(3) != 7003 || reffn2NewNamedTern->v != 5 || reffn2_is_tf(*reffn2NewNamedTern) != 1) return 301265;
+    delete reffn2NewNamedTern;
+    int reffn2RefTarget = 4;
+    Reffn2IR* reffn2NewIrNamed = new Reffn2IR{ r = reffn2RefTarget, v = 6 };
+    reffn2NewIrNamed->r = 8;
+    if (reffn2RefTarget != 8 || reffn2NewIrNamed->v != 6) return 301266;
+    delete reffn2NewIrNamed;
+    Reffn2IR* reffn2NewIrParen = new Reffn2IR(reffn2RefTarget, 7);
+    reffn2NewIrParen->r = 9;
+    if (reffn2RefTarget != 9 || reffn2NewIrParen->v != 7) return 301267;
+    delete reffn2NewIrParen;
+    Reffn2IR* reffn2NewIrPos = new Reffn2IR{ reffn2RefTarget, 2 };
+    reffn2NewIrPos->r = 10;
+    if (reffn2RefTarget != 10 || reffn2NewIrPos->v != 2) return 301268;
+    delete reffn2NewIrPos;
+    Reffn2Nest* reffn2NewNest = new Reffn2Nest{ { reffn2q.tf<int>, 10 }, 11 };
+    if (reffn2NewNest->inner.call(3) != 7003 || reffn2NewNest->inner.v != 10 || reffn2NewNest->tail != 11
+        || reffn2_is_tf(reffn2NewNest->inner) != 1) return 301269;
+    delete reffn2NewNest;
+
+    // REFDIAG: `new T{ prvalue, 2 }` on an aggregate with a class member builds the member in place
+    // (clang: one construction, no move, one destruction at delete).
+    refdiagq.tr_reset();
+    refdiagq.Ags* refdiagNewAgs = new refdiagq.Ags{ refdiagq.Tr(3), 2 };
+    if (refdiagNewAgs->k != 2 || refdiagNewAgs->t.v != 3 || refdiagq.tr_ctors() != 1
+        || refdiagq.tr_moves() != 0 || refdiagq.tr_dtors() != 0) return 301480;
+    delete refdiagNewAgs;
+    if (refdiagq.tr_ctors() != 1 || refdiagq.tr_moves() != 0 || refdiagq.tr_dtors() != 1) return 301481;
+
     // REFFN: bare nullptr is emitted in the C++ list so clang applies the target field type.
     cppref.TextPointerAgg reffnNullPlain = { "ab", nullptr, 65, 2 };
     if (cppref.read_text(reffnNullPlain) != 174
@@ -21393,6 +22119,71 @@ extern int main()
     if (reffnRefCall.call(6) != 1006 || reffnRefCall.v != 7) return 47821;
     cppref.FunctionRefDerived reffnRefBase = { { cppref.ref_member_fn_ref, 8 }, 9 };
     if (reffnRefBase.call(7) != 1007 || reffnRefBase.v != 8 || reffnRefBase.w != 9) return 47822;
+
+    // FNREFARG: named functions bind a C++ `int (&)(int)` parameter; values match clang.
+    if (fnrefarg.take(fnrefarg_cf1, 3) != 4) return 301380;
+    if (fnrefarg.take(fnrefarg.cpp_f, 3) != 103) return 301381;
+    if (fnrefarg.ns.take_ns(fnrefarg.ns.nf, 3) != 503) return 301382;
+    if (fnrefarg.take_ovl(fnrefarg.ovl, 3) != 1303) return 301383;
+    if (fnrefarg.take_ovl(fnrefarg_cf1, 3) != 1004) return 301384;
+    if (fnrefarg.take_noexc(fnrefarg.cpp_ne, 3) != 403) return 301385;
+    fnrefarg.Holder fnrefargHolder;
+    fnrefargHolder.base = 5;
+    if (fnrefargHolder.call(fnrefarg_cf1, 3) != 9) return 301386;
+    if (fnrefargHolder.call(fnrefarg.cpp_f, 3) != 108) return 301387;
+    // FNREFARG r2: a C++ call returning a function reference binds `&` and `&&`, and is called directly.
+    if (fnrefarg.take(fnrefarg.getr(), 3) != 103) return 301388;
+    if (fnrefarg.takerr(fnrefarg.getr(), 3) != 103) return 301389;
+    if (fnrefarg.getr()(3) != 103) return 301390;
+    // FNREFCTOR: a constructor's `int (&)(int)` parameter takes a named function, a stored reference or a call result.
+    fnrefctor.CA fcTemp = fnrefctor.CA(fnrefctor.f1);
+    if (fcTemp.v != 103) return 301540;
+    fnrefctor.CA fcBrace = { fnrefctor.f1 };
+    if (fcBrace.v != 103) return 301541;
+    fnrefctor.CB fcTwo = fnrefctor.CB(fnrefctor.f1, 3);
+    if (fcTwo.v != 103) return 301542;
+    fnrefctor.CA* fcNew = new fnrefctor.CA(fnrefctor.f1);
+    if (fcNew.v != 103) return 301543;
+    delete fcNew;
+    fnrefctor.CA* fcNewBrace = new fnrefctor.CA{fnrefctor.f1};
+    if (fcNewBrace.v != 103) return 301544;
+    delete fcNewBrace;
+    fnrefctor.CC fcMember = { fnrefctor.f1 };
+    if (fcMember.v != 104) return 301545;
+    fnrefctor.CD fcRref = fnrefctor.CD(fnrefctor.f1);
+    if (fcRref.v != 105) return 301546;
+    fnrefctor.CD fcRrefBrace = { fnrefctor.f1 };
+    if (fcRrefBrace.v != 105) return 301547;
+    fnrefctor.CA fcStored = fnrefctor.CA(fnrefctor.gref);
+    if (fcStored.v != 203) return 301548;
+    fnrefctor.CA fcStoredBrace = { fnrefctor.gref };
+    if (fcStoredBrace.v != 203) return 301549;
+    fnrefctor.CA fcCall = fnrefctor.CA(fnrefctor.getr());
+    if (fcCall.v != 103) return 301550;
+    fnrefctor.CA fcCallBrace = { fnrefctor.getr() };
+    if (fcCallBrace.v != 103) return 301551;
+    fnrefctor.CE fcOvl = fnrefctor.CE(fnrefctor.f1);
+    if (fcOvl.v != 106) return 301552;
+    fnrefctor.CE fcOvlInt = fnrefctor.CE(7);
+    if (fcOvlInt.v != 7) return 301553;
+    fnrefctor.AP fcApMember = { fnrefctor.ghr.pr, 1 };
+    if (fnrefctor.ap(fcApMember) != 1031) return 301554;
+    alias function<int(int)> fcPointerAlias = fnrefctor.getpr();
+    fnrefctor.AP fcApPointerAlias = { fcPointerAlias, 3 };
+    if (fnrefctor.ap(fcApPointerAlias) != 1033) return 301555;
+    alias function<int(int)> fcRefAlias = fnrefctor.getr();
+    fnrefctor.AP fcApRefAlias = { fcRefAlias, 4 };
+    if (fnrefctor.ap(fcApRefAlias) != 1034) return 301556;
+    fnrefctor.CD fcRrefCond = fnrefctor.CD(true ? fnrefctor.f1 : fnrefctor.g1);
+    if (fcRrefCond.v != 105) return 301557;
+    fnrefctor.CA fcOffsetMember = fnrefctor.CA(fnrefctor.gar2.f);
+    if (fcOffsetMember.v != 203) return 301558;
+    fnrefctor.CD fcOffsetMemberRref = fnrefctor.CD(fnrefctor.gar2.f);
+    if (fcOffsetMemberRref.v != 205) return 301559;
+    if (fnrefctor.CA(fnrefctor.gout.in.f).v != 203) return 301690;
+    if (fnrefctor.CD(fnrefctor.gout0.in.f).v != 205 || fnrefarg.take(fnrefctor.gout0.in.f, 3) != 203) return 301691;
+    if (fnrefctor.CA(fnrefctor.garr[1].f).v != 203 || fnrefctor.CA(fnrefctor.garr[0].f).v != 103) return 301692;
+    if (fnrefctor.CA(fnrefctor.gch.m.f).v != 203) return 301693;
 
     // T47: scalar references bind to the original lvalue in named and positional brace forms.
     int t47NamedRefValue = 7;
@@ -35931,6 +36722,16 @@ extern int main()
     if (boolAndCode != 0) return boolAndCode;
     int volptrDepth2Code = VolptrDepth2Legs();
     if (volptrDepth2Code != 0) return volptrDepth2Code;
+    int tdconstCode = TdconstTemplateAcceptLegs();
+    if (tdconstCode != 0) return tdconstCode;
+    int tdconst2Code = Tdconst2OverloadLegs();
+    if (tdconst2Code != 0) return tdconst2Code;
+    int volamb2AcceptCode = Volamb2CtorAcceptSet();
+    if (volamb2AcceptCode != 0) return volamb2AcceptCode;
+    int volparTempCode = VolparTempAcceptSet();
+    if (volparTempCode != 0) return volparTempCode;
+    int volamb2RankCode = Volamb2RankingLegs();
+    if (volamb2RankCode != 0) return volamb2RankCode;
     int volOuterCode = VolOuterAcceptLegs();
     if (volOuterCode != 0) return volOuterCode;
     int kmpCode = KmparenParenCategoryLegs();
@@ -35957,12 +36758,26 @@ extern int main()
     if (spaceqRelNoViableCode != 0) return spaceqRelNoViableCode;
     int spaceqRelScalarCode = SpaceqRelScalarUnviableLegs();
     if (spaceqRelScalarCode != 0) return spaceqRelScalarCode;
+    int spaceqBothConvCode = SpaceqBothConvLegs();
+    if (spaceqBothConvCode != 0) return spaceqBothConvCode;
+    int spaceqPtrLhsCode = SpaceqPtrLhsLegs();
+    if (spaceqPtrLhsCode != 0) return spaceqPtrLhsCode;
+    int spaceqPointerConvCode = SpaceqPointerConversionLegs();
+    if (spaceqPointerConvCode != 0) return spaceqPointerConvCode;
+    int spaceqIcpCode = SpaceqIcpComparisonLegs();
+    if (spaceqIcpCode != 0) return spaceqIcpCode;
     int spaceqRelCFlatRelCode = SpaceqRelCFlatRelationalLegs();
     if (spaceqRelCFlatRelCode != 0) return spaceqRelCFlatRelCode;
     int spaceqRelCFlatUnaryCode = SpaceqRelCFlatUnaryLegs();
     if (spaceqRelCFlatUnaryCode != 0) return spaceqRelCFlatUnaryCode;
+    int spaceqRelunAcceptedCode = SpaceqRelunAcceptedLegs();
+    if (spaceqRelunAcceptedCode != 0) return spaceqRelunAcceptedCode;
     int spaceqDerivedCode = SpaceqDerivedRnLegs();
     if (spaceqDerivedCode != 0) return spaceqDerivedCode;
+    int spaceqDerivedOperandCode = SpaceqDerivedOperandLegs();
+    if (spaceqDerivedOperandCode != 0) return spaceqDerivedOperandCode;
+    int spaceqBvopCode = SpaceqBvopLegs();
+    if (spaceqBvopCode != 0) return spaceqBvopCode;
     int gidAliasCode = GidAliasLegs();
     if (gidAliasCode != 0) return gidAliasCode;
     int nestcallCode = NestcallLegs();
@@ -35973,6 +36788,8 @@ extern int main()
     if (livecastCode != 0) return livecastCode;
     int livecast2Code = Livecast2VoidLegs();
     if (livecast2Code != 0) return livecast2Code;
+    int newEmptyCode = NewEmptyLegs();
+    if (newEmptyCode != 0) return newEmptyCode;
     return 0;
 }
 
@@ -46821,8 +47638,236 @@ int CppBoolAndAcceptLegs()
     return 0;
 }
 
+// VOLAMB2 accept-set: paren constructors keep their measured clang values across nested cv forms.
+int Volamb2CtorAcceptSet()
+{
+    volamb2.VA2C0 base2_0 = volamb2.VA2C0(volamb2.getVA2Base());
+    if (base2_0.value != 31) return 299700;
+    volamb2.VA2C0 qual2_0 = volamb2.VA2C0(volamb2.getVA2Q0());
+    if (qual2_0.value != 32) return 299701;
+    volamb2.VA2C1 base2_1 = volamb2.VA2C1(volamb2.getVA2Base());
+    if (base2_1.value != 31) return 299702;
+    volamb2.VA2C1 qual2_1 = volamb2.VA2C1(volamb2.getVA2Q1());
+    if (qual2_1.value != 32) return 299703;
+    volamb2.VA2C2 base2_2 = volamb2.VA2C2(volamb2.getVA2Base());
+    if (base2_2.value != 31) return 299704;
+    volamb2.VA2C2 qual2_2 = volamb2.VA2C2(volamb2.getVA2Q2());
+    if (qual2_2.value != 32) return 299705;
+    volamb2.VA2C3 base2_3 = volamb2.VA2C3(volamb2.getVA2Base());
+    if (base2_3.value != 31) return 299706;
+    volamb2.VA2C3 qual2_3 = volamb2.VA2C3(volamb2.getVA2Q3());
+    if (qual2_3.value != 32) return 299707;
+    volamb2.VA2C4 base2_4 = volamb2.VA2C4(volamb2.getVA2Base());
+    if (base2_4.value != 31) return 299708;
+    volamb2.VA2C4 qual2_4 = volamb2.VA2C4(volamb2.getVA2Q4());
+    if (qual2_4.value != 32) return 299709;
+    volamb2.VA2C5 base2_5 = volamb2.VA2C5(volamb2.getVA2Base());
+    if (base2_5.value != 31) return 299710;
+    volamb2.VA2C5 qual2_5 = volamb2.VA2C5(volamb2.getVA2Q5());
+    if (qual2_5.value != 32) return 299711;
+    volamb2.VA3C0 base3_0 = volamb2.VA3C0(volamb2.getVA3Base());
+    if (base3_0.value != 31) return 299712;
+    volamb2.VA3C0 qual3_0 = volamb2.VA3C0(volamb2.getVA3Q0());
+    if (qual3_0.value != 32) return 299713;
+    volamb2.VA3C1 base3_1 = volamb2.VA3C1(volamb2.getVA3Base());
+    if (base3_1.value != 31) return 299714;
+    volamb2.VA3C1 qual3_1 = volamb2.VA3C1(volamb2.getVA3Q1());
+    if (qual3_1.value != 32) return 299715;
+    volamb2.VA3C2 base3_2 = volamb2.VA3C2(volamb2.getVA3Base());
+    if (base3_2.value != 31) return 299716;
+    volamb2.VA3C2 qual3_2 = volamb2.VA3C2(volamb2.getVA3Q2());
+    if (qual3_2.value != 32) return 299717;
+    volamb2.VA3C3 base3_3 = volamb2.VA3C3(volamb2.getVA3Base());
+    if (base3_3.value != 31) return 299718;
+    volamb2.VA3C3 qual3_3 = volamb2.VA3C3(volamb2.getVA3Q3());
+    if (qual3_3.value != 32) return 299719;
+    volamb2.VA3C4 base3_4 = volamb2.VA3C4(volamb2.getVA3Base());
+    if (base3_4.value != 31) return 299720;
+    volamb2.VA3C4 qual3_4 = volamb2.VA3C4(volamb2.getVA3Q4());
+    if (qual3_4.value != 32) return 299721;
+    volamb2.VA3C5 base3_5 = volamb2.VA3C5(volamb2.getVA3Base());
+    if (base3_5.value != 31) return 299722;
+    volamb2.VA3C5 qual3_5 = volamb2.VA3C5(volamb2.getVA3Q5());
+    if (qual3_5.value != 32) return 299723;
+    volamb2.VA3C6 base3_6 = volamb2.VA3C6(volamb2.getVA3Base());
+    if (base3_6.value != 31) return 299724;
+    volamb2.VA3C6 qual3_6 = volamb2.VA3C6(volamb2.getVA3Q6());
+    if (qual3_6.value != 32) return 299725;
+    volamb2.VA3C7 base3_7 = volamb2.VA3C7(volamb2.getVA3Base());
+    if (base3_7.value != 31) return 299726;
+    volamb2.VA3C7 qual3_7 = volamb2.VA3C7(volamb2.getVA3Q7());
+    if (qual3_7.value != 32) return 299727;
+    volamb2.VA3C8 base3_8 = volamb2.VA3C8(volamb2.getVA3Base());
+    if (base3_8.value != 31) return 299728;
+    volamb2.VA3C8 qual3_8 = volamb2.VA3C8(volamb2.getVA3Q8());
+    if (qual3_8.value != 32) return 299729;
+    return 0;
+}
+// VOLPAR: copy-initialized temporaries take the same nested-cv ctor rule as paren and new forms.
+int VolparTempAcceptSet()
+{
+    volpar.TempP3 a3p3 = volpar.tempA3;
+    if (a3p3.value != 13) return 299800;
+    volpar.TempP3 a5p3 = volpar.tempA5;
+    if (a5p3.value != 13) return 299801;
+    volpar.TempP5 a5p5 = volpar.tempA5;
+    if (a5p5.value != 15) return 299802;
+    return 0;
+}
+
+// VOLAMB2: identity wins over nested qualification for free and member overloads; clang values are 31.
+int Volamb2RankingLegs()
+{
+    if (volamb2.va2f0(volamb2.getVA2Base()) != 31) return 299800;
+    volamb2.VA2M0 m2_0 = default;
+    if (m2_0.select(volamb2.getVA2Base()) != 31) return 299801;
+    if (volamb2.va2f3(volamb2.getVA2Base()) != 31) return 299802;
+    volamb2.VA2M3 m2_3 = default;
+    if (m2_3.select(volamb2.getVA2Base()) != 31) return 299803;
+    if (volamb2.va3f0(volamb2.getVA3Base()) != 31) return 299804;
+    volamb2.VA3M0 m3_0 = default;
+    if (m3_0.select(volamb2.getVA3Base()) != 31) return 299805;
+    if (volamb2.va3f1(volamb2.getVA3Base()) != 31) return 299806;
+    volamb2.VA3M1 m3_1 = default;
+    if (m3_1.select(volamb2.getVA3Base()) != 31) return 299807;
+    if (volamb2.va3f2(volamb2.getVA3Base()) != 31) return 299808;
+    volamb2.VA3M2 m3_2 = default;
+    if (m3_2.select(volamb2.getVA3Base()) != 31) return 299809;
+    // Direct-brace constructors preserve pointer depth and every nested cv spelling.
+    volamb2.VA2C0 base2b_0{ volamb2.getVA2Base() };
+    if (base2b_0.value != 31) return 299810;
+    volamb2.VA2C0 qual2b_0{ volamb2.getVA2Q0() };
+    if (qual2b_0.value != 32) return 299811;
+    volamb2.VA2C1 base2b_1{ volamb2.getVA2Base() };
+    if (base2b_1.value != 31) return 299812;
+    volamb2.VA2C1 qual2b_1{ volamb2.getVA2Q1() };
+    if (qual2b_1.value != 32) return 299813;
+    volamb2.VA2C2 base2b_2{ volamb2.getVA2Base() };
+    if (base2b_2.value != 31) return 299814;
+    volamb2.VA2C2 qual2b_2{ volamb2.getVA2Q2() };
+    if (qual2b_2.value != 32) return 299815;
+    volamb2.VA2C3 base2b_3{ volamb2.getVA2Base() };
+    if (base2b_3.value != 31) return 299816;
+    volamb2.VA2C3 qual2b_3{ volamb2.getVA2Q3() };
+    if (qual2b_3.value != 32) return 299817;
+    volamb2.VA2C4 base2b_4{ volamb2.getVA2Base() };
+    if (base2b_4.value != 31) return 299818;
+    volamb2.VA2C4 qual2b_4{ volamb2.getVA2Q4() };
+    if (qual2b_4.value != 32) return 299819;
+    volamb2.VA2C5 base2b_5{ volamb2.getVA2Base() };
+    if (base2b_5.value != 31) return 299820;
+    volamb2.VA2C5 qual2b_5{ volamb2.getVA2Q5() };
+    if (qual2b_5.value != 32) return 299821;
+    volamb2.VA3C0 base3b_0{ volamb2.getVA3Base() };
+    if (base3b_0.value != 31) return 299822;
+    volamb2.VA3C0 qual3b_0{ volamb2.getVA3Q0() };
+    if (qual3b_0.value != 32) return 299823;
+    volamb2.VA3C1 base3b_1{ volamb2.getVA3Base() };
+    if (base3b_1.value != 31) return 299824;
+    volamb2.VA3C1 qual3b_1{ volamb2.getVA3Q1() };
+    if (qual3b_1.value != 32) return 299825;
+    volamb2.VA3C2 base3b_2{ volamb2.getVA3Base() };
+    if (base3b_2.value != 31) return 299826;
+    volamb2.VA3C2 qual3b_2{ volamb2.getVA3Q2() };
+    if (qual3b_2.value != 32) return 299827;
+    volamb2.VA3C3 base3b_3{ volamb2.getVA3Base() };
+    if (base3b_3.value != 31) return 299828;
+    volamb2.VA3C3 qual3b_3{ volamb2.getVA3Q3() };
+    if (qual3b_3.value != 32) return 299829;
+    volamb2.VA3C4 base3b_4{ volamb2.getVA3Base() };
+    if (base3b_4.value != 31) return 299830;
+    volamb2.VA3C4 qual3b_4{ volamb2.getVA3Q4() };
+    if (qual3b_4.value != 32) return 299831;
+    volamb2.VA3C5 base3b_5{ volamb2.getVA3Base() };
+    if (base3b_5.value != 31) return 299832;
+    volamb2.VA3C5 qual3b_5{ volamb2.getVA3Q5() };
+    if (qual3b_5.value != 32) return 299833;
+    volamb2.VA3C6 base3b_6{ volamb2.getVA3Base() };
+    if (base3b_6.value != 31) return 299834;
+    volamb2.VA3C6 qual3b_6{ volamb2.getVA3Q6() };
+    if (qual3b_6.value != 32) return 299835;
+    volamb2.VA3C7 base3b_7{ volamb2.getVA3Base() };
+    if (base3b_7.value != 31) return 299836;
+    volamb2.VA3C7 qual3b_7{ volamb2.getVA3Q7() };
+    if (qual3b_7.value != 32) return 299837;
+    volamb2.VA3C8 base3b_8{ volamb2.getVA3Base() };
+    if (base3b_8.value != 31) return 299838;
+    volamb2.VA3C8 qual3b_8{ volamb2.getVA3Q8() };
+    if (qual3b_8.value != 32) return 299839;
+    return 0;
+}
 // VOLPTR depth 2: a `volatile int**` result overloads to the `const void*` arm (clang); a volatile array
 // keeps volatile at `volatile void*`.
+// TDCONST accept set: 20 clang-matched read values, frozen on master before the guard change.
+int TdconstTemplateAcceptLegs()
+{
+    if (tdconst.rd(tdconst.globalCp) != 9) return 301400;
+    if (tdconst.rd_const(tdconst.globalCp) != 9) return 301401;
+    if (tdconst.rd_forward(tdconst.globalCp) != 9) return 301402;
+    if (tdconst.rd_pointer(tdconst.globalCp) != 9) return 301403;
+    if (tdconst.reader.rd(tdconst.globalCp) != 9) return 301404;
+    if (tdconst.rd(tdconst.holder.cp) != 9) return 301405;
+    if (tdconst.rd(tdconst.globalCvCp) != 9) return 301406;
+    if (tdconst.rd(tdconst.holder.cvcp) != 9) return 301407;
+    tdconst.CtorType ctor = tdconst.CtorType(tdconst.globalCpRef());
+    if (ctor.value != 9) return 301408;
+    if (tdconst.rd(tdconst.globalCi) != 9) return 301409;
+    if (tdconst.rd_const(tdconst.globalCi) != 9) return 301410;
+    if (tdconst.rd_forward(tdconst.globalCi) != 9) return 301411;
+    if (tdconst.rd_pointer(&tdconst.globalCi) != 9) return 301412;
+    if (tdconst.rd(tdconst.holder.ci) != 9) return 301413;
+    const int localCi = 9;
+    if (tdconst.rd(localCi) != 9) return 301414;
+    if (tdconst.rd(tdconst.globalCs) != 9) return 301415;
+    if (tdconst.rd_const(tdconst.globalCs) != 9) return 301416;
+    if (tdconst.rd_forward(tdconst.globalCs) != 9) return 301417;
+    if (tdconst.rd_pointer(&tdconst.globalCs) != 9) return 301418;
+    const tdconst.S localCs = default;
+    if (tdconst.rd(localCs) != 9) return 301419;
+    return 0;
+}
+
+// TDCONST2 overload sets: the cv object selects the viable C++ reference candidate.
+int Tdconst2OverloadLegs()
+{
+    if (tdconst2.mixed(tdconst2.globalP) != 20) return 301500;
+    if (tdconst2.mixed(tdconst2.globalCp) != 10) return 301501;
+    if (tdconst2.mixed(tdconst2.globalVp) != 10) return 301502;
+    if (tdconst2.mixed(tdconst2.globalCvCp) != 10) return 301503;
+    if (tdconst2.mixed(tdconst2.holder.p) != 20) return 301504;
+    if (tdconst2.mixed(tdconst2.holder.cp) != 10) return 301505;
+    if (tdconst2.mixed(tdconst2.holder.vp) != 10) return 301506;
+    if (tdconst2.mixed(tdconst2.holder.cvcp) != 10) return 301507;
+    if (tdconst2.constRef(tdconst2.globalP) != 10) return 301508;
+    if (tdconst2.constRef(tdconst2.globalCp) != 20) return 301509;
+    if (tdconst2.constRef(tdconst2.globalVp) != 10) return 301510;
+    if (tdconst2.constRef(tdconst2.globalCvCp) != 10) return 301511;
+    if (tdconst2.mixedMember.mixed(tdconst2.globalP) != 20) return 301512;
+    if (tdconst2.mixedMember.mixed(tdconst2.globalCp) != 10) return 301513;
+    if (tdconst2.mixedMember.mixed(tdconst2.globalVp) != 10) return 301514;
+    if (tdconst2.mixedMember.mixed(tdconst2.globalCvCp) != 10) return 301515;
+    if (tdconst2.two(tdconst2.globalP) != 10) return 301516;
+    if (tdconst2.two(tdconst2.globalCp) != 20) return 301517;
+    if (tdconst2.mixedWrite(tdconst2.globalVp) != 10 || tdconst2.globalVp != nullptr) return 301518;
+    if (tdconst2.mixedWrite(tdconst2.globalP) != 20 || tdconst2.globalP != nullptr) return 301519;
+    // REFCV: the less cv-qualified reference-to-pointer binding wins; volatile object selects the volatile& candidate.
+    if (refcv.rvol(refcv.gp) != 10) return 301600;
+    if (refcv.rvol(refcv.cp) != 10) return 301601;
+    if (refcv.rvol(refcv.vp) != 20) return 301602;
+    if (refcv.rvol(refcv.cvp) != 10) return 301603;
+    if (refcv.nvol(refcv.gp) != 1) return 301604;
+    if (refcv.nvol(refcv.cp) != 3) return 301605;
+    if (refcv.nvol(refcv.vp) != 3) return 301606;
+    if (refcv.nvol(refcv.cvp) != 3) return 301607;
+    if (refcv.ccv(refcv.gp) != 1) return 301608;
+    if (refcv.ccv(refcv.cp) != 1) return 301609;
+    if (refcv.pv(refcv.gp) != 2) return 301610;
+    if (refcv.pv(refcv.cp) != 2) return 301611;
+    if (refcv.vq(refcv.gp) != 2) return 301612;
+    if (refcv.vq(refcv.cp) != 2) return 301613;
+    return 0;
+}
+
 int VolptrDepth2Legs()
 {
     if (volptr.d2vint(volptr.getvv()) != 3) return 299600;
@@ -46863,6 +47908,210 @@ int VolptrDepth2Legs()
     if (volptr.t_p(&volptr.hv.f) != 11) return 299628;
     // VOLTPL r2: a deduced `U*&&` absorbs the level under U (clang 8).
     if (volptr.r1(&volptr.v2ovp) != 8) return 299629;
+    // VOLOBJ: a reference to a pointer object binds a volatile pointer object only when it names volatile (clang).
+    if (volptr.vobjT3(volptr.vobjP) != 6) return 299630;
+    if (volptr.vobjT4(volptr.vobjCP) != 7) return 299631;
+    if (volptr.vobjT1(volptr.vobjNp) != 1) return 299632;
+    if (volptr.vobjN3(volptr.vobjP) != 12) return 299633;
+    // VOLOBJ r2: whole-type deduced references absorb the volatile pointer object (clang accepts).
+    if (volptr.vobjT6(volptr.vobjP) != 6) return 299634;
+    if (volptr.vobjT7(volptr.vobjP) != 7) return 299635;
+    if (volptr.vobjT8(volptr.vobjP) != 8) return 299636;
+    // VOLXV accept legs (clang accepts each): a const object binds a `int* const&` / `U* const&`.
+    if (volptr.vxC2(volptr.vxCo) != 42) return 299637;
+    if (volptr.vxT2(volptr.vxCo) != 43) return 299638;
+    if (volptr.vxC2(volptr.vxRc()) != 42) return 299639;
+    // TPLCV accept legs (clang accepts each, value 5): the inner const of `int* const*` survives the probe.
+    if (tplcv.t1(tplcv.cpp) != 5) return 299640;
+    if (tplcv.t4(tplcv.rcpp()) != 5) return 299641;
+    auto tcvLocal = tplcv.cpp;
+    if (tplcv.t1(tcvLocal) != 5) return 299642;
+    if (tplcv.t3(tplcv.cvpcp) != 5) return 299643;
+    if (tplcv.t5(tplcv.cpp) != 5) return 299644;
+    // VOLREF: a volatile pointer object binds by value into a brace / paren / temp constructor (clang: 1).
+    volptr.VBK vbkBrace{volptr.ovVpo};
+    if (vbkBrace.value != 1) return 299645;
+    volptr.VBK vbkTemp = volptr.VBK(volptr.ovVpo);
+    if (vbkTemp.value != 1) return 299646;
+    if (volptr.VBK(volptr.ovVpo).value != 1) return 299647;
+    // VOLREF r2: the brace element is the caller's object: `&r` aliases it, a write through `r` reaches it (clang).
+    volptr.VRH vhRef{volptr.ovVpw};
+    if (!vhRef.same) return 299648;
+    volptr.VRW vwRef{volptr.ovVpw};
+    if (volptr.ovVpw != nullptr) return 299649;
+    // VOLREF r2: `int* const volatile&` is the exact match for a volatile pointer object; `int*&` cannot bind it (clang 2).
+    volptr.VRB2 vbPick{volptr.ovVpo};
+    if (vbPick.value != 2) return 299650;
+    // VOLCV: const volatile pointer objects keep both qualifiers through brace constructor wrappers.
+    volptr.VCVKA vcvKa{volptr.ovCv};
+    if (vcvKa.value != 1) return 299651;
+    volptr.VCVKA vcvKaField{volptr.hcv.pv};
+    if (vcvKaField.value != 1) return 299652;
+    volptr.VCVKB vcvKb{volptr.ovCv};
+    if (vcvKb.value != 2 || !vcvKb.same) return 299653;
+    volptr.VCVKB vcvKbField{volptr.hcv.pv};
+    if (vcvKbField.value != 2 || !vcvKbField.same) return 299654;
+    volptr.VCVKG vcvKg{volptr.ovCv};
+    if (vcvKg.value != 7 || !vcvKg.same) return 299655;
+    volptr.VCVKG vcvKgField{volptr.hcv.pv};
+    if (vcvKgField.value != 7 || !vcvKgField.same) return 299656;
+    volptr.VCVKX vcvKx{volptr.ovCv};
+    if (vcvKx.same != 1) return 299657;
+    // VOLCV: paren, temporary and new constructor wrappers preserve volatile pointer object binding.
+    volptr.VRKB vrKb = volptr.VRKB(volptr.ovVpo);
+    if (vrKb.value != 2 || !vrKb.same) return 299658;
+    if (volptr.VRKB(volptr.ovVpo).value != 2 || !volptr.VRKB(volptr.ovVpo).same) return 299659;
+    volptr.VRKB* vrKbNew = new volptr.VRKB(volptr.ovVpo);
+    if (vrKbNew->value != 2 || !vrKbNew->same) return 299660;
+    delete vrKbNew;
+    volptr.VRKB vrKbField = volptr.VRKB(volptr.hv.f);
+    if (vrKbField.value != 2 || !vrKbField.same) return 299661;
+    if (volptr.VRKB(volptr.hv.f).value != 2 || !volptr.VRKB(volptr.hv.f).same) return 299662;
+    volptr.VRKB* vrKbFieldNew = new volptr.VRKB(volptr.hv.f);
+    if (vrKbFieldNew->value != 2 || !vrKbFieldNew->same) return 299663;
+    delete vrKbFieldNew;
+    volptr.VRKC vrKc = volptr.VRKC(volptr.ovVpo);
+    if (vrKc.value != 3 || !vrKc.same || volptr.ovVpo != nullptr) return 299664;
+    volptr.ovVpo = &volptr.ovNi;
+    if (volptr.VRKC(volptr.ovVpo).value != 3 || !volptr.VRKC(volptr.ovVpo).same
+        || volptr.ovVpo != nullptr) return 299665;
+    volptr.ovVpo = &volptr.ovNi;
+    volptr.VRKC* vrKcNew = new volptr.VRKC(volptr.ovVpo);
+    if (vrKcNew->value != 3 || !vrKcNew->same || volptr.ovVpo != nullptr) return 299666;
+    delete vrKcNew;
+    volptr.hv.f = &volptr.ovNi;
+    volptr.VRKC vrKcField = volptr.VRKC(volptr.hv.f);
+    if (vrKcField.value != 3 || !vrKcField.same || volptr.hv.f != nullptr) return 299667;
+    volptr.hv.f = &volptr.ovNi;
+    if (volptr.VRKC(volptr.hv.f).value != 3 || !volptr.VRKC(volptr.hv.f).same
+        || volptr.hv.f != nullptr) return 299668;
+    volptr.hv.f = &volptr.ovNi;
+    volptr.VRKC* vrKcFieldNew = new volptr.VRKC(volptr.hv.f);
+    if (vrKcFieldNew->value != 3 || !vrKcFieldNew->same || volptr.hv.f != nullptr) return 299669;
+    delete vrKcFieldNew;
+    volptr.ovVpo = &volptr.ovNi;
+    volptr.VRKE vrKe = volptr.VRKE(volptr.ovVpo);
+    if (vrKe.value != 5 || !vrKe.same || volptr.ovVpo != nullptr) return 299670;
+    volptr.ovVpo = &volptr.ovNi;
+    if (volptr.VRKE(volptr.ovVpo).value != 5 || !volptr.VRKE(volptr.ovVpo).same
+        || volptr.ovVpo != nullptr) return 299671;
+    volptr.ovVpo = &volptr.ovNi;
+    volptr.VRKE* vrKeNew = new volptr.VRKE(volptr.ovVpo);
+    if (vrKeNew->value != 5 || !vrKeNew->same || volptr.ovVpo != nullptr) return 299672;
+    delete vrKeNew;
+    volptr.hv.f = &volptr.ovNi;
+    volptr.VRKE vrKeField = volptr.VRKE(volptr.hv.f);
+    if (vrKeField.value != 5 || !vrKeField.same || volptr.hv.f != nullptr) return 299673;
+    volptr.hv.f = &volptr.ovNi;
+    if (volptr.VRKE(volptr.hv.f).value != 5 || !volptr.VRKE(volptr.hv.f).same
+        || volptr.hv.f != nullptr) return 299674;
+    volptr.hv.f = &volptr.ovNi;
+    volptr.VRKE* vrKeFieldNew = new volptr.VRKE(volptr.hv.f);
+    if (vrKeFieldNew->value != 5 || !vrKeFieldNew->same || volptr.hv.f != nullptr) return 299675;
+    delete vrKeFieldNew;
+    volptr.VRKG vrKg = volptr.VRKG(volptr.ovVpo);
+    if (vrKg.value != 7 || !vrKg.same) return 299676;
+    if (volptr.VRKG(volptr.ovVpo).value != 7 || !volptr.VRKG(volptr.ovVpo).same) return 299677;
+    volptr.VRKG* vrKgNew = new volptr.VRKG(volptr.ovVpo);
+    if (vrKgNew->value != 7 || !vrKgNew->same) return 299678;
+    delete vrKgNew;
+    volptr.VRKG vrKgField = volptr.VRKG(volptr.hv.f);
+    if (vrKgField.value != 7 || !vrKgField.same) return 299679;
+    if (volptr.VRKG(volptr.hv.f).value != 7 || !volptr.VRKG(volptr.hv.f).same) return 299680;
+    volptr.VRKG* vrKgFieldNew = new volptr.VRKG(volptr.hv.f);
+    if (vrKgFieldNew->value != 7 || !vrKgFieldNew->same) return 299681;
+    delete vrKgFieldNew;
+    // VOLCV: brace calls preserve volatile reference identity; writes reach the caller's object.
+    if (volptr.VRCallF({volptr.ovVpo}) != 11) return 299682;
+    if (volptr.VRCallF({volptr.hv.f}) != 11) return 299683;
+    volptr.ovVpo = &volptr.ovNi;
+    if (volptr.VRCallG({volptr.ovVpo}) != 12 || volptr.ovVpo != nullptr) return 299684;
+    volptr.hv.f = &volptr.ovNi;
+    if (volptr.VRCallG({volptr.hv.f}) != 12 || volptr.hv.f != nullptr) return 299685;
+    volptr.ovVpo = &volptr.ovNi;
+    if (volptr.VRCallK({volptr.ovVpo}) != 13) return 299686;
+    volptr.hv.f = &volptr.ovNi;
+    if (volptr.VRCallK({volptr.hv.f}) != 13) return 299687;
+    // VOLCV2: a const volatile pointer object at the paren, temporary, new and brace-call forms keeps its binding.
+    volptr.VCVKB vc2Paren = volptr.VCVKB(volptr.ovCv);
+    if (vc2Paren.value != 2 || !vc2Paren.same) return 301300;
+    if (volptr.VCVKB(volptr.hcv.pv).value != 2 || !volptr.VCVKB(volptr.hcv.pv).same) return 301301;
+    volptr.VCVKB* vc2New = new volptr.VCVKB(volptr.ovCv);
+    if (vc2New->value != 2 || !vc2New->same) return 301302;
+    delete vc2New;
+    volptr.VCVKG vc2G = volptr.VCVKG(volptr.hcv.pv);
+    if (vc2G.value != 7 || !vc2G.same) return 301303;
+    volptr.VCVKX vc2X = volptr.VCVKX(volptr.ovCv);
+    if (vc2X.same != 1) return 301304;
+    if (volptr.VRCallCK({volptr.ovCv}) != 13) return 301305;
+    if (volptr.VRCallCK({volptr.hcv.pv}) != 13) return 301306;
+    // VOLCV3: plain const pointer objects keep their selected overload and reference identity.
+    volptr.VCPKB vc3KbGlobal = volptr.VCPKB(volptr.ovPc);
+    if (vc3KbGlobal.value != 2 || !vc3KbGlobal.same
+        || volptr.VCPKB(volptr.ovPc).value != 2 || !volptr.VCPKB(volptr.ovPc).same) return 301340;
+    volptr.VCPKB* vc3KbGlobalNew = new volptr.VCPKB(volptr.ovPc);
+    if (vc3KbGlobalNew->value != 2 || !vc3KbGlobalNew->same) return 301341;
+    delete vc3KbGlobalNew;
+    volptr.VCPKB vc3KbField = volptr.VCPKB(volptr.hcp.pc);
+    if (vc3KbField.value != 2 || !vc3KbField.same
+        || volptr.VCPKB(volptr.hcp.pc).value != 2 || !volptr.VCPKB(volptr.hcp.pc).same) return 301342;
+    volptr.VCPKB* vc3KbFieldNew = new volptr.VCPKB(volptr.hcp.pc);
+    if (vc3KbFieldNew->value != 2 || !vc3KbFieldNew->same) return 301343;
+    delete vc3KbFieldNew;
+    volptr.VCPKD vc3KdGlobal = volptr.VCPKD(volptr.ovPc);
+    if (vc3KdGlobal.value != 4 || !vc3KdGlobal.same
+        || volptr.VCPKD(volptr.ovPc).value != 4 || !volptr.VCPKD(volptr.ovPc).same) return 301344;
+    volptr.VCPKD* vc3KdGlobalNew = new volptr.VCPKD(volptr.ovPc);
+    if (vc3KdGlobalNew->value != 4 || !vc3KdGlobalNew->same) return 301345;
+    delete vc3KdGlobalNew;
+    volptr.VCPKD vc3KdField = volptr.VCPKD(volptr.hcp.pc);
+    if (vc3KdField.value != 4 || !vc3KdField.same
+        || volptr.VCPKD(volptr.hcp.pc).value != 4 || !volptr.VCPKD(volptr.hcp.pc).same) return 301346;
+    volptr.VCPKD* vc3KdFieldNew = new volptr.VCPKD(volptr.hcp.pc);
+    if (vc3KdFieldNew->value != 4 || !vc3KdFieldNew->same) return 301347;
+    delete vc3KdFieldNew;
+    volptr.VCPKG vc3KgGlobal = volptr.VCPKG(volptr.ovPc);
+    if (vc3KgGlobal.value != 7 || !vc3KgGlobal.same
+        || volptr.VCPKG(volptr.ovPc).value != 7 || !volptr.VCPKG(volptr.ovPc).same) return 301348;
+    volptr.VCPKG* vc3KgGlobalNew = new volptr.VCPKG(volptr.ovPc);
+    if (vc3KgGlobalNew->value != 7 || !vc3KgGlobalNew->same) return 301349;
+    delete vc3KgGlobalNew;
+    volptr.VCPKG vc3KgField = volptr.VCPKG(volptr.hcp.pc);
+    if (vc3KgField.value != 7 || !vc3KgField.same
+        || volptr.VCPKG(volptr.hcp.pc).value != 7 || !volptr.VCPKG(volptr.hcp.pc).same) return 301350;
+    volptr.VCPKG* vc3KgFieldNew = new volptr.VCPKG(volptr.hcp.pc);
+    if (vc3KgFieldNew->value != 7 || !vc3KgFieldNew->same) return 301351;
+    delete vc3KgFieldNew;
+    if (volptr.VCPCallA({volptr.ovPc}) != 10 || volptr.VCPCallA({volptr.hcp.pc}) != 10) return 301352;
+    if (volptr.VCPCallD({volptr.ovPc}) != 41 || volptr.VCPCallD({volptr.hcp.pc}) != 41) return 301353;
+    if (volptr.VCPCallG({volptr.ovPc}) != 71 || volptr.VCPCallG({volptr.hcp.pc}) != 71) return 301354;
+    // VOLCV4: direct-brace constructors keep a const pointer object's const; the by-value ctor copies it.
+    volptr.VCPKB vc4B{volptr.ovPc};
+    if (vc4B.value != 2 || !vc4B.same) return 301420;
+    volptr.VCPKB vc4BF{volptr.hcp.pc};
+    if (vc4BF.value != 2 || !vc4BF.same) return 301421;
+    volptr.VCPKD vc4D{volptr.ovPc};
+    if (vc4D.value != 4 || !vc4D.same) return 301422;
+    volptr.VCPKD vc4DF{volptr.hcp.pc};
+    if (vc4DF.value != 4 || !vc4DF.same) return 301423;
+    volptr.VCPKG vc4G{volptr.ovPc};
+    if (vc4G.value != 7 || !vc4G.same) return 301424;
+    volptr.VCPKG vc4GF{volptr.hcp.pc};
+    if (vc4GF.value != 7 || !vc4GF.same) return 301425;
+    volptr.VDKA vc4A{volptr.ovPc};
+    if (vc4A.value != 10) return 301426;
+    volptr.VDKA vc4AF{volptr.hcp.pc};
+    if (vc4AF.value != 10) return 301427;
+    volptr.VCPKB* vc4BNew = new volptr.VCPKB{volptr.ovPc};
+    if (vc4BNew->value != 2 || !vc4BNew->same) return 301428;
+    delete vc4BNew;
+    // VOLCV4: a braced copy of a const pointer object is a non-const pointer lvalue (clang binds it by reference).
+    auto vc4Lp = volptr.ovPc;
+    if (volptr.VCPCallD({vc4Lp}) != 40) return 301429;
+    if (volptr.VCPCallG({vc4Lp}) != 70) return 301430;
+    if (volptr.VCPCallA({vc4Lp}) != 10) return 301431;
+    int* vc4Lq = volptr.hcp.pc;
+    if (volptr.VCPCallD({vc4Lq}) != 40) return 301432;
     return 0;
 }
 
@@ -47202,5 +48451,31 @@ int Livecast2VoidLegs()
     expect_error("the right-hand side must be a pointer") { void* ev = eo; }
     expect_error("no overload") { livecast.takeVoidOv(eo); }
     expect_error("the right-hand side must be a pointer") { void* bv = co; }
+    return 0;
+}
+
+// NEWEMPTY 301570-301579: empty braces `new T{ }` / `new T{}` on a C++ aggregate or class
+// value-initialize it (clang++ -std=c++20: members zero; a user ctor runs exactly once).
+int NewEmptyLegs()
+{
+    newempty.In* dirty = new newempty.In{ a = 5, b = 6 };
+    delete dirty;
+    newempty.In* ip = new newempty.In{ };
+    if (ip.a != 0 || ip.b != 0) return 301570;
+    delete ip;
+    newempty.In* ip2 = new newempty.In{};
+    if (ip2.a != 0 || ip2.b != 0) return 301571;
+    delete ip2;
+    newempty.ZeroD* zp = new newempty.ZeroD{ };
+    if (zp.a != 0 || zp.b != 0) return 301572;
+    delete zp;
+    int before = newempty.ctors();
+    newempty.CtorD* cp = new newempty.CtorD{ };
+    if (cp.a != 7 || cp.b != 8) return 301573;
+    if (newempty.ctors() - before != 1) return 301574;
+    delete cp;
+    newempty.CtorD cl{ };
+    if (cl.a != 7 || cl.b != 8) return 301575;
+    if (newempty.ctors() - before != 2) return 301576;
     return 0;
 }

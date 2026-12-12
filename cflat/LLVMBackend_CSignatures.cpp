@@ -1347,6 +1347,18 @@ bool LLVMBackend::MapRawSig(const cflat_cinterop::RawSig& r, CSigEntry& e)
         }
         if (r.isCxx && e.ret.Pointer && !e.ret.IsFunctionPointer)
             e.ret.ConstMask |= CxxSpellingPointeeConstMask(r.retType, e.ret.ValuePointerDepth());
+        // A call returning `int* volatile&` or `int* volatile&&` yields that volatile pointer object (an lvalue or xvalue).
+        if (r.isCxx && e.ret.Pointer && !e.ret.IsFunctionPointer && CxxSpellingHasTopLevelObjectVolatile(r.retType)
+            && r.retType.find_last_not_of(' ') != std::string::npos && r.retType[r.retType.find_last_not_of(' ')] == '&')
+            e.ret.CxxTopLevelVolatile = true;
+        // Likewise `int* const&` / `int* const volatile&` (any cv order): the lvalue result object is const (VOLXV).
+        if (r.isCxx && e.ret.Pointer && !e.ret.IsFunctionPointer && CxxSpellingHasTopLevelObjectConst(r.retType)
+            && r.retType.find_last_not_of(' ') != std::string::npos && r.retType[r.retType.find_last_not_of(' ')] == '&'
+            && !r.retType.ends_with("&&"))
+        {
+            e.ret.ConstMask |= LLVMBackend::TypeAndValue::ConstBitAt(e.ret.ValuePointerDepth());
+            e.ret.CxxTopLevelConst = true;
+        }
         // A C result keeps its exact spelled pointee levels like a C parameter (`const char *` -> 1,
         // `int *const *` -> the middle level only).
         if (!r.isCxx && e.ret.Pointer && !e.ret.IsFunctionPointer && !e.ret.IsArrayView)
@@ -2501,6 +2513,7 @@ bool LLVMBackend::MapRawGlobal(const cflat_cinterop::RawGlobalVar& r, CGlobalEnt
         // An array's object is its element: `int *const a[2]` leaves `*a[i]` writable (clang).
         if (r.isConst && !e.type.IsArrayView)
             e.type.ConstMask |= LLVMBackend::TypeAndValue::ConstBitAt(e.type.ValuePointerDepth());
+        if (cxxBoundary && r.isConst && e.type.Pointer && !e.type.IsArrayView) e.type.CxxTopLevelConst = true;
         e.type.RecordSpelledSinglePointerDepth();
         e.type.VariableName = r.name;
         if (auto it = cxxBindingRefusals_.find(e.name);

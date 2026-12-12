@@ -2525,8 +2525,9 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                     if (llvm::isa_and_nonnull<llvm::Function>(namedVar.Primary))
                     {
                         const auto& expected = expectedTypeBeforeUnary;
+                        // A C++ reference parameter (`R (&)(A)`) is no function-pointer destination (CVTIE r3).
                         if (expected.IsFunctionPointer && expected.IsThinFnPtr()
-                            && expected.Pointer)
+                            && expected.Pointer && !expected.IsAlias)
                         {
                             auto functionValueType = namedVar.TypeAndValue;
                             if (functionValueType.FuncPtrReturnTypeName.empty())

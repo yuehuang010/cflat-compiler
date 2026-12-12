@@ -1,4 +1,5 @@
 import cpp "cpp_krseg.hpp";
+struct Hf { int f = 0; };
 
 // A braced list is a temporary: it never binds a non-const lvalue reference parameter.
 extern int main()
@@ -6,6 +7,25 @@ extern int main()
     expect_error("cannot bind to an initializer list temporary") {
         int y = 5;
         int r = cpp_krseg.KrsegBaFreeLr({y, {1, 2}});
+    }
+    // BRREF r2: a CFlat pointer converted to void* is a prvalue; it never binds a `void *&` parameter.
+    expect_error("C++ brace constructor call 'cpp_krseg.KrsegVpRef' does not match") {
+        Hf hb;
+        Hf* ph = &hb;
+        cpp_krseg.KrsegVpRef d{ph, {1}};
+    }
+    expect_error("argument types (initializer list)") {
+        int r = bracename.by_lref({bracename.global_value});
+    }
+    expect_error("argument types (initializer list)") {
+        int r = bracename.by_const_lref({bracename.const_pointer});
+    }
+    expect_error("argument types (bracename.Holder, initializer list)") {
+        int y = 5;
+        int r = bracename.holder.by_rref({y});
+    }
+    expect_error("argument types (initializer list)") {
+        int r = bracename.by_value({bracename.owner.value});
     }
     return 0;
 }

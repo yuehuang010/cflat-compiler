@@ -100,3 +100,12 @@ inline int track_copy_count() { return track_copies; }
 inline int track_move_count() { return track_moves; }
 inline void track_reset() { track_copies = 0; track_moves = 0; }
 }
+
+// IFC64: statics above the int32 range for `if const` (see the t37 if-const legs).
+namespace t37ifc {
+struct wide_u { static constexpr unsigned long long v = 1ull << 62; };
+struct wide_u32 { static constexpr unsigned v = 4000000000u; };
+struct unsig_zero { static constexpr unsigned v = 0; };
+struct unsig5 { static constexpr unsigned v = 5; };
+template <class T> struct unsig_zero_t { static constexpr unsigned v = 0; };
+}

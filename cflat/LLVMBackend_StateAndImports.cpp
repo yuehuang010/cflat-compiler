@@ -2485,6 +2485,7 @@ nlohmann::json LLVMBackend::TvToJson(const TypeAndValue& tv)
         if (s.CxxRefLevel >= 0) j["cxr"] = static_cast<int>(s.CxxRefLevel);
         if (s.IsCxxPointeeVolatile) j["cpv"] = true;
         if (s.CxxTopLevelVolatile) j["ctv"] = true;
+        if (s.CxxTopLevelConst) j["ctc"] = true;
         if (s.CxxVolatileMask) j["cvm"] = static_cast<int64_t>(s.CxxVolatileMask);
         if (s.CxxSpelledCvrQualifier) j["cscq"] = true;
         if (s.ConstMask) j["cm"] = static_cast<int64_t>(s.ConstMask);
@@ -2577,6 +2578,7 @@ LLVMBackend::TypeAndValue LLVMBackend::TvFromJson(const SjVal& j)
         s.CxxRefLevel = static_cast<int8_t>(j.value("cxr", -1));
         s.IsCxxPointeeVolatile = j.value("cpv", false);
         s.CxxTopLevelVolatile = j.value("ctv", false);
+        s.CxxTopLevelConst = j.value("ctc", false);
         s.CxxVolatileMask = static_cast<uint32_t>(j.value("cvm", 0));
         s.CxxSpelledCvrQualifier = j.value("cscq", false);
         s.ConstMask = static_cast<uint32_t>(j.value("cm", 0));
