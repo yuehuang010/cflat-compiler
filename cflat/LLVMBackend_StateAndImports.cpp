@@ -3107,6 +3107,7 @@ nlohmann::json LLVMBackend::CxxMemberToJson(
         if (m.returnsThis)          j["rth"] = true;
         if (m.isCopyCtor)           j["cc"] = true;
         if (m.isMoveCtor)           j["mc"] = true;
+        if (m.firstParamIsClass)    j["fpc"] = true;
         if (m.isDefaultCtor)        j["dc"] = true;
         if (m.isCopyAssign)         j["ca"] = true;
         if (m.isMoveAssign)         j["ma"] = true;
@@ -3169,6 +3170,7 @@ cflat_cinterop::RawCxxMember LLVMBackend::CxxMemberFromJson(
         m.returnsThis          = j.value("rth", false);
         m.isCopyCtor           = j.value("cc", false);
         m.isMoveCtor           = j.value("mc", false);
+        m.firstParamIsClass    = j.value("fpc", false);
         m.isDefaultCtor        = j.value("dc", false);
         m.isCopyAssign         = j.value("ca", false);
         m.isMoveAssign         = j.value("ma", false);

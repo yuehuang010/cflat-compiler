@@ -1026,6 +1026,22 @@ inline int dttSlotOf(const void* p) { return p == &dttConstPtrTags[1] ? 1 : 0; }
 // DELPTR r4: volatile pointee parameters; a conversion template must not reach them (refused, not wrong).
 inline int dttTakeVolatile(volatile int* p) { return p != nullptr ? 1 : 0; }
 inline int dttTakeCVolatile(const volatile int* p) { return p != nullptr ? 2 : 0; }
+// DELPTR3: non-template live conversions retain their selected operator across pointer conversions.
+inline int dptr3DeepValue = 0;
+inline int* dptr3DeepSlot = &dptr3DeepValue;
+inline int dptr3VoidValue = 0;
+inline int dptr3Selection = 0;
+struct DPtr3Deep { operator int**() const { dptr3Selection = 1; return &dptr3DeepSlot; } };
+struct DPtr3Void { operator void*() const { dptr3Selection = 2; return &dptr3VoidValue; } };
+inline void dptr3Reset() { dptr3Selection = 0; }
+inline int dptr3DeepPP(int** p) { return (p == &dptr3DeepSlot ? 10 : 0) + dptr3Selection; }
+inline int dptr3DeepVoid(void* p) { return (p == static_cast<void*>(&dptr3DeepSlot) ? 10 : 0) + dptr3Selection; }
+inline int dptr3DeepCVoid(const void* p) { return (p == static_cast<const void*>(&dptr3DeepSlot) ? 10 : 0) + dptr3Selection; }
+inline int dptr3DeepP(int* p) { return (p == reinterpret_cast<int*>(&dptr3DeepSlot) ? 10 : 0) + dptr3Selection; }
+inline int dptr3VoidPP(int** p) { return (p == static_cast<int**>(static_cast<void*>(&dptr3VoidValue)) ? 10 : 0) + dptr3Selection; }
+inline int dptr3VoidVoid(void* p) { return (p == static_cast<void*>(&dptr3VoidValue) ? 10 : 0) + dptr3Selection; }
+inline int dptr3VoidCVoid(const void* p) { return (p == static_cast<const void*>(&dptr3VoidValue) ? 10 : 0) + dptr3Selection; }
+inline int dptr3VoidP(int* p) { return (p == static_cast<int*>(&dptr3VoidValue) ? 10 : 0) + dptr3Selection; }
 }
 namespace cxxconvcn {
 struct CN { explicit operator bool() { return false; } };

@@ -49,3 +49,12 @@ inline int chooseBoth(int** p) { return p == &ppSlot ? 411 : -1; }
 inline int chooseBoth(void* p) { return p == &valueVoid ? 412 : -1; }
 struct ExplicitPP { explicit operator int**() { return &ppSlot; } };
 }
+namespace livecast {
+inline const char* cstrSlot = "hi";
+struct PtrOp { operator int*() const { return &valuePP; } };
+struct CharOp { operator const char*() const { return cstrSlot; } };
+struct ExplOp { explicit operator int*() const { return &valuePP; } };
+inline int takeVoidOv(void* p) { return p == &valuePP ? 421 : -1; }
+inline int takeVoidOv(const void* p) { return p == &valuePP ? 422 : -1; }
+inline int takeConstVoidStr(const void* p) { return p == cstrSlot ? 423 : -1; }
+}

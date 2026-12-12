@@ -2813,6 +2813,8 @@ namespace cflat_cinterop
                     if (p->isParameterPack())
                         if (const auto* expansion = llvm::dyn_cast<PackExpansionType>(cur.getTypePtr()))
                             cur = expansion->getPattern().getCanonicalType();
+                    // The levels are the referent's: strip a `T*&&` / `T*&` reference before the walk.
+                    cur = cur.getNonReferenceType();
                     while (cur->isPointerType())
                     {
                         const QualType pointee = cur->getPointeeType();
@@ -5925,6 +5927,11 @@ namespace cflat_cinterop
                         m.isCopyCtor = ctor->isCopyConstructor();
                         m.isMoveCtor = ctor->isMoveConstructor();
                         if (!m.isMoveCtor) m.isMoveCtor = IsSameClassRvalueParameter(md);
+                        // All-defaulted too (PC(const RN& = RN(0))): callable with one class argument.
+                        m.firstParamIsClass = ctor->getMinRequiredArguments() <= 1
+                            && ctor->getNumParams() >= 1
+                            && ctor->getParamDecl(0)->getType().getNonReferenceType()
+                                   ->isRecordType();
                         m.isExplicit = ctor->isExplicit();
                     }
                     else if (dtor != nullptr)

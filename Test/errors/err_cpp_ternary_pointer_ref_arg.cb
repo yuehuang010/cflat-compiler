@@ -1,5 +1,6 @@
 // A pointer `?:` whose arms are not same-type lvalues is a prvalue: a C++ `int*&` operand refuses it (clang).
 import cpp "cpp_hrefptr.hpp";
+import cpp "cpp_t85_pointee.hpp";
 
 extern int main()
 {
@@ -29,5 +30,87 @@ extern int main()
     }
     expect_error("pointee const would need to be added") {
         c += (t ? pa : pb);
+    }
+
+    // ARRCAST: each free-operator pointer prvalue keeps HREFPTR's pointer-reference refusal.
+    expect_error("cannot bind a pointer rvalue") {
+        hrefptr.PF f;
+        int[3] arr = {7, 8, 9};
+        int value = 5;
+        int* p = &value;
+        bool chooseArray = true;
+        f += (chooseArray ? (int*)arr : p);
+    }
+    expect_error("cannot bind a pointer rvalue") {
+        hrefptr.PF f;
+        int[3] arr = {7, 8, 9};
+        int value = 5;
+        int* p = &value;
+        bool chooseArray = false;
+        f += (chooseArray ? p : (int*)arr);
+    }
+    expect_error("cannot bind a pointer rvalue") {
+        hrefptr.PF f;
+        int[3] first = {7, 8, 9};
+        int[3] second = {3, 4, 5};
+        bool chooseFirst = true;
+        f += (chooseFirst ? (int*)first : (int*)second);
+    }
+    expect_error("cannot bind a pointer rvalue") {
+        int[3] first = {7, 8, 9};
+        int[3] second = {3, 4, 5};
+        bool chooseFirst = true;
+        int* result = t85p.src(chooseFirst ? (int*)first : (int*)second);
+    }
+    expect_error("cannot bind a pointer rvalue") {
+        int[3] first = {7, 8, 9};
+        int[3] second = {3, 4, 5};
+        bool chooseFirst = true;
+        int result = hrefptr.takePointerRef(chooseFirst ? (int*)first : (int*)second);
+    }
+    expect_error("cannot bind a pointer rvalue") {
+        hrefptr.PFT f;
+        int[3] first = {7, 8, 9};
+        int[3] second = {3, 4, 5};
+        bool chooseFirst = true;
+        f += (chooseFirst ? (int*)first : (int*)second);
+    }
+    expect_error("cannot bind a pointer rvalue") {
+        hrefptr.PFT f;
+        int[3] arr = {7, 8, 9};
+        int value = 5;
+        int* p = &value;
+        bool chooseArray = true;
+        f += (chooseArray ? (int*)arr : p);
+    }
+    expect_error("cannot bind a pointer rvalue") {
+        hrefptr.PFT f;
+        int[3] arr = {7, 8, 9};
+        int value = 5;
+        int* p = &value;
+        bool chooseArray = false;
+        f += (chooseArray ? p : (int*)arr);
+    }
+    expect_error("cannot bind a pointer rvalue") {
+        hrefptr.PM f;
+        int[3] arr = {7, 8, 9};
+        int value = 5;
+        int* p = &value;
+        bool chooseArray = true;
+        f += (chooseArray ? (int*)arr : p);
+    }
+    expect_error("cannot bind a pointer rvalue") {
+        hrefptr.PM f;
+        int[3] arr = {7, 8, 9};
+        int value = 5;
+        int* p = &value;
+        bool chooseArray = false;
+        f += (chooseArray ? p : (int*)arr);
+    }
+    expect_error("of 'hrefptr.takePointerRef'") {
+        int[3] first = {7, 8, 9};
+        int[3] second = {3, 4, 5};
+        bool chooseFirst = true;
+        int result = hrefptr.takePointerRef(chooseFirst ? (int*)first : (int*)second);
     }
 }

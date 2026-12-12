@@ -122,4 +122,46 @@ struct HVA { int* volatile fa[2] = {nullptr, nullptr}; };
 struct HVAPlain { int* ga[2] = {nullptr, nullptr}; };
 inline HVA hva;
 inline HVAPlain hvplain;
+// VOL3: a volatile outer level (`int* volatile*`), a 2-D volatile array (row decays to volatile int*).
+inline int* volatile vpp_slot = nullptr;
+inline int* volatile* getvpp() { return &vpp_slot; }
+inline volatile int dv2[2][3] = {{1, 2, 3}, {4, 5, 6}};
+inline int takeIPP(int**) { return 7; }
+}
+
+// VOLAMB: `int*` and `volatile int*` overloads. The non-volatile pointer wins (clang picks it); a volatile
+// row or pointer takes the volatile overload. `const int*` vs `int*` keeps the const pair's own ranking.
+namespace volptr {
+inline int ov1(int*) { return 1; }
+inline int ov1(volatile int*) { return 2; }
+inline int ov2(int*) { return 1; }
+inline int ov2(const int*) { return 2; }
+inline int ovNv1[3] = {1, 2, 3};
+inline int ovNv2[2][3] = {{1, 2, 3}, {4, 5, 6}};
+inline int ovNi = 9;
+inline int* ovIp = &ovNi;
+inline const int* ovCp = &ovNi;
+inline volatile int ovVa1[3] = {1, 2, 3};
+inline volatile int ovVi = 1;
+inline volatile int* ovVip = &ovVi;
+}
+namespace volptr {
+// VOLAMB: a tie that differs only in the volatile of its second parameter (clang: ambiguous).
+inline int ovP(int*, volatile int*) { return 1; }
+inline int ovP(volatile int*, int*) { return 2; }
+}
+
+// VOLRES / VOLOUT residue: a deduced `U*` absorbs the volatile level under U (clang accepts `int* volatile*`);
+// a non-template `int* volatile*` beats a deduced `U*` on the exact tie (clang picks it).
+namespace volptr {
+template <class U> int t_cp(const U*) { return 3; }
+inline int vo(int* volatile*) { return 10; }
+template <class U> int vo(U*) { return 11; }
+}
+
+// VOLTPL r2: a deduced `U**&&` / `U**&` judges the levels of the referent; `U*&&` absorbs its level (clang).
+namespace volptr {
+template <class U> int r2(U**&&) { return 6; }
+template <class U> int r2b(U**&) { return 7; }
+template <class U> int r1(U*&&) { return 8; }
 }

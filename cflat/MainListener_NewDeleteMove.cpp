@@ -1349,11 +1349,71 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
                     : LLVMBackend::UnwindPartialEntry::Kind::CflatHeap,
                 typedPtr, typeName, useAligned ? allocAlign : 0, sizeVal);
             std::vector<LLVMBackend::NamedVariable> ctorArgs;
+            std::vector<std::pair<llvm::Value*, std::string>> retainedBraceArgumentUnwinds;
             auto argList = ctx->argumentExpressionList();
             if (argList != nullptr)
             {
-                for (auto* namedArg : argList->argumentNamedExpression())
+                const auto namedArgs = argList->argumentNamedExpression();
+                const auto ctorCandidates = compiler->functionTable.find(typeName);
+                const size_t sameArityConstructors = ctorCandidates == compiler->functionTable.end()
+                    ? 0
+                    : std::count_if(ctorCandidates->second.begin(), ctorCandidates->second.end(),
+                        [&](const LLVMBackend::FunctionSymbol& candidate) {
+                            return !candidate.IsCxx && !candidate.Variadic
+                                && candidate.Parameters.size() == namedArgs.size();
+                        });
+                const bool uniqueConstructor = sameArityConstructors == 1;
+                for (size_t argIndex = 0; argIndex < namedArgs.size(); ++argIndex)
                 {
+                    auto* namedArg = namedArgs[argIndex];
+                    if (namedArg->assignmentExpression() == nullptr)
+                    {
+                        const std::string namedParam = namedArg->Identifier() != nullptr
+                            ? namedArg->Identifier()->getText() : std::string();
+                        const std::string structType = ResolveInitializerArgType(
+                            namedArg, typeName, namedParam.empty() ? static_cast<int>(argIndex) : -1,
+                            namedParam);
+                        if (structType.empty()) break;
+                        if (compiler->IsCxxRecord(structType))
+                        {
+                            LogErrorContext(namedArg,
+                                "brace arguments to native constructors require a CFlat struct parameter");
+                            break;
+                        }
+                        LLVMBackend::DeclTypeAndValue paramType;
+                        paramType.TypeName = structType;
+                        auto* initList = namedArg->initializerList();
+                        llvm::Value* loaded = nullptr;
+                        if (initList != nullptr && CanFreshBraceInitializeAggregate(structType, initList))
+                        {
+                            CallArgumentScope braceArgumentScope(inCallArgument_,
+                                ternaryCallArgumentDepth_, callArgDestinationUnique_, uniqueConstructor);
+                            auto* slot = compiler->CreateAlloca(compiler->GetType(paramType));
+                            if (!EmitFreshBraceInitializeAggregate(slot, structType, initList)) break;
+                            loaded = compiler->CreateLoad(slot);
+                        }
+                        else
+                        {
+                            llvm::Value* defaultValue = GenerateDefaultValue(paramType);
+                            if (defaultValue == nullptr) break;
+                            auto* slot = compiler->CreateAlloca(defaultValue->getType());
+                            compiler->CreateAssignment(defaultValue, slot);
+                            CallArgumentScope braceArgumentScope(inCallArgument_,
+                                ternaryCallArgumentDepth_, callArgDestinationUnique_, uniqueConstructor);
+                            if (initList != nullptr)
+                                EmitConstructedFieldOverrides(slot, structType, initList, true,
+                                    &retainedBraceArgumentUnwinds);
+                            loaded = compiler->CreateLoad(slot);
+                        }
+                        LLVMBackend::NamedVariable argVar;
+                        argVar.Primary = loaded;
+                        argVar.BaseType = loaded->getType();
+                        argVar.TypeAndValue.TypeName = structType;
+                        argVar.TypeAndValue.VariableName = namedParam;
+                        argVar.IsCFlatBraceInitTemp = true;
+                        ctorArgs.push_back(std::move(argVar));
+                        continue;
+                    }
                     // Preserve legacy value loading while retaining metadata for core unique args.
                     size_t savedCastOcc = compiler->BeginCastOccurrence();
                     size_t thisCastOcc = compiler->CurrentCastOccurrence();
@@ -1461,7 +1521,8 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
                     argVar.Primary = argVal;
                     argVar.IsTupleLiteral = argNV.IsTupleLiteral;
                     argVar.TupleLiteralElements = argNV.TupleLiteralElements;
-                    argVar.TypeAndValue.VariableName.clear();
+                    argVar.TypeAndValue.VariableName = namedArg->Identifier() != nullptr
+                        ? namedArg->Identifier()->getText() : std::string();
                     argVar.CastOccurrenceId = thisCastOcc;
                     argVar.OwnedStructTempEnd = compiler->pendingOwnedStructTemps.size();
                     argVar.HasOwnedStructTempRange = true;
@@ -1479,6 +1540,7 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
             }
             llvm::Value* structVal = compiler->CreateOverloadedFunctionCall(
                 typeName, ctorArgs, forceRootType);
+            ReleaseRetainedBraceArgumentUnwinds(*compiler, retainedBraceArgumentUnwinds);
             const bool builtInPlace = armLoweredSret && compiler->pendingCxxSretDest_ == nullptr;
             if (armLoweredSret)
             {

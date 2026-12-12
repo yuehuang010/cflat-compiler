@@ -2803,12 +2803,15 @@ LLVMBackend::DeducedVolatileDrop LLVMBackend::CxxDeducedVolatileDrop(const Funct
 
 bool LLVMBackend::CxxVolatileDropExempt(const FunctionSymbol& candidate, size_t index) const
 {
-    if (!candidate.UniqueName.starts_with("__cflat_tpl_")) return false;
+    // A free-function template call is a `__cflat_free_` wrapper: it is judged like a template wrapper
+    // only when its record names deduced parameters (a plain free wrapper has none and keeps the rule).
+    const bool freeWrapper = candidate.UniqueName.starts_with("__cflat_free_");
+    if (!freeWrapper && !candidate.UniqueName.starts_with("__cflat_tpl_")) return false;
     const CSigEntry* sig = nullptr;
     if (auto sigs = cxxFunctionSignatures_.find(candidate.SourceName); sigs != cxxFunctionSignatures_.end())
         for (const auto& entry : sigs->second)
             if (entry.linkageName == candidate.UniqueName) sig = &entry;
-    if (sig == nullptr || sig->selectedCalleeDeducedParams.empty()) return true;
+    if (sig == nullptr || sig->selectedCalleeDeducedParams.empty()) return !freeWrapper;
     std::vector<std::string> bits;
     for (size_t at = 0, comma = 0; comma != std::string::npos; at = comma + 1)
     {
@@ -2816,20 +2819,36 @@ bool LLVMBackend::CxxVolatileDropExempt(const FunctionSymbol& candidate, size_t 
         bits.push_back(sig->selectedCalleeDeducedParams.substr(at, comma - at));
     }
     // The spelled parameters lead with the receiver for a member; the bits cover only the template's own.
-    if (sig->paramSpellings.size() < bits.size()) return true;
+    if (sig->paramSpellings.size() < bits.size()) return !freeWrapper;
     const size_t receivers = sig->paramSpellings.size() - bits.size();
     return index < receivers || bits[index - receivers] != "-";
 }
 
 // Top-relative volatile levels of a C++ pointer-shaped value (bit j = level j+1 from outside), with the
 // innermost pointee's flag folded in. An array decays to a pointer one level deeper than its element.
+// A C++ array value that decays to a pointer: a fixed array, or a row of a 2-D one (`m[1]`).
+static bool CxxDecayingArray(const LLVMBackend::TypeAndValue& source)
+{
+    return (source.ConstArraySize > 0 && !source.IsArrayView) || source.IsFixedArrayRow();
+}
+
 static uint32_t CxxSourceVolatileMask(const LLVMBackend::TypeAndValue& source)
 {
-    const int depth = source.ConstArraySize > 0 && !source.IsArrayView ? source.ValuePointerDepth() + 1
-                                                                     : source.ValuePointerDepth();
+    const int depth = CxxDecayingArray(source) ? source.ValuePointerDepth() + 1 : source.ValuePointerDepth();
     uint32_t mask = source.CxxVolatileMask;
     if (source.IsCxxPointeeVolatile && depth >= 1) mask |= 1u << (depth - 1);
     return mask;
+}
+
+// [over.ics.rank] 3.2.6 for a depth-1 pointer: the cv key gains bit 2 when the target adds volatile at
+// its pointee that the source lacks, so `int*` beats `volatile int*` (clang). Deeper pointers keep the const key.
+static uint32_t CxxAddedVolatileCv(const LLVMBackend::TypeAndValue& source,
+                                   const LLVMBackend::TypeAndValue& param, const std::string& spelling)
+{
+    const int ds = CxxDecayingArray(source) ? source.ValuePointerDepth() + 1 : source.ValuePointerDepth();
+    if (ds != 1 || param.ValuePointerDepth() != 1) return 0;
+    const uint32_t t = CxxSpellingVolatileMask(spelling) | (param.IsCxxPointeeVolatile ? 1u : 0u);
+    return (t & ~CxxSourceVolatileMask(source) & 1u) != 0 ? 2u : 0u;
 }
 
 // [conv.qual]: a C++ pointer argument drops volatile when a level it names is not kept at the same depth;
@@ -2840,9 +2859,11 @@ static bool CxxPointerDropsVolatile(const LLVMBackend::TypeAndValue& source,
                                     const LLVMBackend::TypeAndValue& param, const std::string& spelling,
                                     const LLVMBackend::DeducedVolatileDrop& deduced)
 {
-    const bool array = source.ConstArraySize > 0 && !source.IsArrayView;
+    const bool array = CxxDecayingArray(source);
     if (!(array || source.Pointer) || source.IsFunctionPointer || source.IsArrayView) return false;
-    if (!param.Pointer || param.IsFunctionPointer || param.IsAlias || param.IsRvalueRef) return false;
+    if (!param.Pointer || param.IsFunctionPointer) return false;
+    // A non-deduced alias or `T*&&` is not judged; a deduced one (its written levels known) is, like a `T*`.
+    if ((param.IsAlias || param.IsRvalueRef) && !deduced.known) return false;
     if (spelling.find('(') != std::string::npos) return false;
     const int ds = array ? source.ValuePointerDepth() + 1 : source.ValuePointerDepth();
     const int dt = param.ValuePointerDepth();
@@ -2861,12 +2882,32 @@ static bool CxxPointerDropsVolatile(const LLVMBackend::TypeAndValue& source,
         && (s & 1u) != 0 && (t & 1u) == 0;
 }
 
+// Spells a pointer of `depth` levels whose volatile bits follow CxxSpellingVolatileMask (bit depth-1 = the
+// innermost pointee): `volatile int*`, `int* volatile*`, `volatile int**`.
+static std::string CxxSpellVolatileLevels(const std::string& base, int depth, uint32_t mask)
+{
+    std::string out = base;
+    if (((mask >> (depth - 1)) & 1u) != 0)
+    {
+        // A const pointee spells 'const volatile T', as clang does: strip the '(const T)' wrap first.
+        std::string inner = base;
+        if (inner.starts_with("(const ") && inner.ends_with(')')) inner = "const " + inner.substr(7, inner.size() - 8);
+        out = inner.starts_with("const ") ? "const volatile " + inner.substr(6) : "volatile " + inner;
+    }
+    for (int k = 1; k <= depth; ++k)
+    {
+        out += '*';
+        if (k < depth && ((mask >> (depth - k - 1)) & 1u) != 0) out += " volatile";
+    }
+    return out;
+}
+
 // Assignment, declaration init and return: the same [conv.qual] volatile drop as CxxPointerDropsVolatile
 // for a C++ pointer value (outer levels included) into a CFlat pointer slot.
 bool LLVMBackend::ConversionDiscardsVolatile(const TypeAndValue& source, const TypeAndValue& target,
     std::string& sourceSpelled, std::string& targetSpelled) const
 {
-    const bool array = source.ConstArraySize > 0 && !source.IsArrayView;
+    const bool array = CxxDecayingArray(source);
     if (!(array || source.Pointer) || source.IsFunctionPointer || source.IsArrayView || source.IsInterface)
         return false;
     if (!target.Pointer || target.IsFunctionPointer || target.IsInterface || target.IsAlias
@@ -2882,7 +2923,10 @@ bool LLVMBackend::ConversionDiscardsVolatile(const TypeAndValue& source, const T
     TypeAndValue from = source, to = target;
     from.DiagnosticTypeName.clear();
     to.DiagnosticTypeName.clear();
-    sourceSpelled = SpellTypeForSymbolDump(*this, from);
+    // The source is spelled as its decayed pointer with every volatile level in place.
+    std::string base = SpellTypeForSymbolDump(*this, from);
+    while (!base.empty() && (base.back() == '*' || base.back() == ' ')) base.pop_back();
+    sourceSpelled = CxxSpellVolatileLevels(base, ds, s & ((1u << ds) - 1));
     targetSpelled = SpellTypeForSymbolDump(*this, to);
     return true;
 }
@@ -3467,7 +3511,7 @@ std::vector<LLVMBackend::CxxConversionRank> LLVMBackend::RankCxxConversionSequen
                             targetMask = CxxSpellingPointeeConstMask(
                                 spelling, param.ValuePointerDepth());
                         out.cvBase = param.TypeName;
-                        out.cv = (targetMask & ~sourceMask)
+                        out.cv = (targetMask & ~sourceMask) | CxxAddedVolatileCv(got, param, spelling)
                             | (param.IsCxxRefToPointer ? kCvPointerRef
                                 | (param.CxxConstRef() ? kCvReferentConst : 0) : 0);
                     }
@@ -3515,7 +3559,7 @@ std::vector<LLVMBackend::CxxConversionRank> LLVMBackend::RankCxxConversionSequen
                     // the cv tie-break, as the by-value single-level path ranks it.
                     out.rank = 0;
                     out.cvBase = param.TypeName;
-                    out.cv = (targetMask & ~sourceMask)
+                    out.cv = (targetMask & ~sourceMask) | CxxAddedVolatileCv(arg.TypeAndValue, param, spelling)
                         | (pointerReference ? kCvPointerRef
                                             | (param.CxxConstRef() ? kCvReferentConst : 0) : 0);
                     out.cxxViable = true;
@@ -3715,9 +3759,10 @@ std::vector<LLVMBackend::CxxConversionRank> LLVMBackend::RankCxxConversionSequen
                     // A class value reaches its own class pointer through its operator (T70), so
                     // it ranks against a void* sibling reached by the same operator.
                     const bool ownClassPointer = param.TypeName == arg.TypeAndValue.TypeName;
+                    int pointerRank = 0;
                     const std::string op = CxxConversionOperatorTo(arg.TypeAndValue.TypeName, param,
                         false, &needsStandard, &ambiguous, &ambiguousOperators, &arg, &derived,
-                        true, true, nullptr, nullptr, param.TypeName == "void" || ownClassPointer);
+                        true, true, &pointerRank, nullptr, param.TypeName == "void" || ownClassPointer);
                     if (op.empty())
                     {
                         out.rank = kCxxNonViableRank;
@@ -3727,7 +3772,9 @@ std::vector<LLVMBackend::CxxConversionRank> LLVMBackend::RankCxxConversionSequen
                     out.rank = 3;
                     out.cxxViable = true;
                     out.userFunction = op;
-                    out.second = needsStandard ? 2 : 0;
+                    // A void* target that adds const is one qualification step more than void*
+                    // ([over.ics.rank]): `void*` beats `const void*` on the same operator.
+                    out.second = needsStandard ? (param.TypeName == "void" && pointerRank == 3 ? 3 : 2) : 0;
                     // 4.4 between two tails of one operator: derived-to-base beats to-void*.
                     if (needsStandard && param.TypeName == "void") out.toClass = "void";
                     else if (needsStandard && derived) out.toClass = param.TypeName;
@@ -3903,7 +3950,8 @@ std::vector<LLVMBackend::CxxConversionRank> LLVMBackend::RankCxxConversionSequen
                     const bool dropsPointeeConst = candidate.IsCxx && sourcePointeeConst && !targetPointeeConst;
                     out.rank = dropsPointeeConst ? kCxxNonViableRank : 0;
                     out.cvBase = pointee;
-                    out.cv = targetPointeeConst && !sourcePointeeConst ? 1 : 0;
+                    out.cv = (targetPointeeConst && !sourcePointeeConst ? 1 : 0)
+                        | CxxAddedVolatileCv(arg.TypeAndValue, param, parameterSpelling);
                     out.cxxViable = pt.PointerDepth == 1 && !dropsPointeeConst;
                     out.from = pointee;
                     continue;
@@ -4038,12 +4086,9 @@ std::vector<LLVMBackend::CxxConversionRank> LLVMBackend::RankCxxConversionSequen
                 }
                 continue;
             }
-            // The same unscoped enum by value or by `const E&` is an identity sequence: exact.
-            const bool enumConstReference = reference && !param.IsRvalueRef
-                && (param.CxxConstRef()
-                    || spellingCv(CxxReferenceParameterSpelling(candidate, i)) == 1);
+            // The same unscoped enum by value is an identity sequence: exact.
             const TypeAndValue enumReferent = ScalarArgumentReferent(param);
-            if ((!reference || enumConstReference) && !enumReferent.Pointer && !param.IsScopedEnum
+            if (!reference && !enumReferent.Pointer && !param.IsScopedEnum
                 && !arg.TypeAndValue.Pointer && !arg.TypeAndValue.IsScopedEnum
                 && !IsScopedEnumTypeName(enumReferent.TypeName))
             {
@@ -4058,8 +4103,8 @@ std::vector<LLVMBackend::CxxConversionRank> LLVMBackend::RankCxxConversionSequen
             }
             if ((param.Pointer && !reference) || param.ElemPointer || param.IsArrayView || param.ConstArraySize > 0
                 || param.IsSimd || param.IsFunctionPointer || param.IsInterface
-                || param.IsCxxRefToPointer || param.IsScopedEnum
-                || enumBackingTypes.count(param.TypeName) != 0 || IsScopedEnumTypeName(param.TypeName))
+                || param.IsCxxRefToPointer || (!reference && (param.IsScopedEnum
+                    || enumBackingTypes.count(param.TypeName) != 0 || IsScopedEnumTypeName(param.TypeName))))
                 continue;
             const std::string referenceSpelling = CxxReferenceParameterSpelling(candidate, i);
             const bool referenceCvKnown = !reference
@@ -4071,6 +4116,52 @@ std::vector<LLVMBackend::CxxConversionRank> LLVMBackend::RankCxxConversionSequen
                 && (referenceCv & 1) != 0;
 
             const TypeAndValue& at = arg.TypeAndValue;
+            auto rankExactReference = [&](const std::string& from, const std::string& to,
+                                          bool scalarLvalueIdentity) {
+                if (!candidate.IsCxx || !referenceCvKnown || from.empty() || to.empty() || from != to
+                    || candidate.UniqueName.starts_with("__cflat_tpl_"))
+                    return false;
+                const bool lvalue = IsProvenCxxScalarLvalue(arg);
+                const bool rvalue = IsCxxRvalueReferenceArgument(arg);
+                if (!lvalue && !rvalue) return false;
+                int sourceCv = CxxReceiverCv(arg);
+                if (lvalue && !IsCxxConstScalarSource(arg)) sourceCv &= ~1;
+                const bool dropsCv = CxxReferenceDropsCv(sourceCv, referenceCv);
+                const bool viable = param.IsRvalueRef ? rvalue && !dropsCv
+                    : constReference ? !dropsCv : lvalue && !dropsCv;
+                out.rank = viable ? 0 : kCxxNonViableRank;
+                out.cxxViable = viable;
+                out.from = from;
+                out.cvBase = to;
+                out.cv = referenceCv;
+                out.refTarget = to;
+                out.refBind = param.IsRvalueRef ? 1 : constReference ? 2 : 0;
+                out.scalarLvalueIdentity = scalarLvalueIdentity && lvalue
+                    && !param.IsRvalueRef && !constReference;
+                return true;
+            };
+            const TypeAndValue referenceReferent = ScalarArgumentReferent(param);
+            std::string referenceSourceEnum = enumArgumentType(arg);
+            if (referenceSourceEnum.empty()
+                && (arg.TypeAndValue.IsScopedEnum || IsScopedEnumTypeName(arg.TypeAndValue.TypeName)))
+                referenceSourceEnum = arg.TypeAndValue.TypeName;
+            if (!referenceSourceEnum.empty()) referenceSourceEnum = ResolveTypeAlias(referenceSourceEnum);
+            std::string targetEnum = ResolveEnumTypeName(referenceReferent.TypeName);
+            if (targetEnum.empty()
+                && (referenceReferent.IsScopedEnum || IsScopedEnumTypeName(referenceReferent.TypeName)))
+                targetEnum = referenceReferent.TypeName;
+            const bool enumReference = reference && !referenceReferent.Pointer && !referenceReferent.ElemPointer
+                && (referenceReferent.IsScopedEnum || !targetEnum.empty()
+                    || enumBackingTypes.count(referenceReferent.TypeName) != 0
+                    || IsScopedEnumTypeName(referenceReferent.TypeName));
+            if (enumReference)
+            {
+                if (targetEnum.empty()) targetEnum = referenceReferent.TypeName;
+                if (!targetEnum.empty()) targetEnum = ResolveTypeAlias(targetEnum);
+                if (!referenceSourceEnum.empty() && referenceSourceEnum == targetEnum)
+                    rankExactReference(referenceSourceEnum, targetEnum, false);
+                continue;
+            }
             const size_t paramIndex = i;
             const size_t sourceTemplate = at.TypeName.find('$');
             const size_t targetTemplate = param.TypeName.find('$');
@@ -4374,6 +4465,9 @@ std::vector<LLVMBackend::CxxConversionRank> LLVMBackend::RankCxxConversionSequen
                  */
                 const std::string referentType = arithmeticName(scalarReferent.TypeName);
                 const std::string from = argumentIdentity(arg);
+                if (sourceEnum.empty() && !referentType.empty()
+                    && rankExactReference(from, referentType, true))
+                    continue;
                 // Only a declared reference: a deduction wrapper's `T&` was spelled for this very
                 // argument (a `U&&` deduced from a const lvalue is `const T&` in C++).
                 if (candidate.IsCxx && !candidate.UniqueName.starts_with("__cflat_tpl_") && referenceCvKnown
@@ -4743,6 +4837,8 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
             // In a C++ overload set containing the same T& and const T& parameter, an
             // lvalue binds to T&. Count only this exact sibling comparison.
             int mutableRefPreference = 0;
+            // Native exact scalar lvalues prefer a matching alias sibling over by-value.
+            int nativeAliasValuePenalties = 0;
             // Per argument: RankIntegerConversion cost, or -1 where no integer identity judged it.
             std::vector<int> integerCosts;
             // Per argument: standard conversion cost, including a literal zero to a pointer.
@@ -4795,6 +4891,65 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
             const bool preferred = param.IsAlias
                 ? !rvalue : rvalue;
             return preferred ? 1 : 2;
+        };
+        auto hasNativeScalarAliasSibling = [&](const FunctionSymbol& valueCandidate,
+                                               size_t parameterIndex, bool constArgument) {
+            if (valueCandidate.IsCxx || valueCandidate.Variadic
+                || parameterIndex >= valueCandidate.Parameters.size())
+                return false;
+            const TypeAndValue& valueParam = valueCandidate.Parameters[parameterIndex];
+            if (valueParam.Pointer || valueParam.ElemPointer || valueParam.IsAlias
+                || valueParam.IsRvalueRef || valueParam.IsFunctionPointer || valueParam.IsArrayView)
+                return false;
+            const TypeAndValue valueReferent = ScalarArgumentReferent(valueParam);
+            if (!valueReferent.IsPrimitive() || ResolveTypeAlias(valueReferent.TypeName) == "void")
+                return false;
+
+            for (const auto& sibling : candidates)
+            {
+                const FunctionSymbol& aliasCandidate = sibling.second;
+                if (aliasCandidate.IsCxx || aliasCandidate.Variadic
+                    || aliasCandidate.SourceName != valueCandidate.SourceName
+                    || aliasCandidate.IsMethod != valueCandidate.IsMethod
+                    || aliasCandidate.Parameters.size() != valueCandidate.Parameters.size())
+                    continue;
+                const TypeAndValue& aliasParam = aliasCandidate.Parameters[parameterIndex];
+                if (!aliasParam.IsAlias || aliasParam.Pointer || aliasParam.ElemPointer
+                    || aliasParam.IsRvalueRef || aliasParam.IsCxxRefToPointer
+                    || aliasParam.IsFunctionPointer || aliasParam.IsArrayView)
+                    continue;
+
+                const std::string valueType = CanonicalPrimitiveTypeName(
+                    ResolveTypeAlias(valueParam.TypeName));
+                const std::string aliasType = CanonicalPrimitiveTypeName(
+                    ResolveTypeAlias(aliasParam.TypeName));
+                // A const source gets this preference only for a const-alias sibling.
+                const bool matchingAliasConstness = constArgument
+                    ? !valueParam.IsConstObject() && aliasParam.IsConstObject()
+                        && valueParam.CxxConstRef() == aliasParam.CxxConstRef()
+                    : valueParam.IsConstObject() == aliasParam.IsConstObject()
+                        && valueParam.CxxConstRef() == aliasParam.CxxConstRef()
+                        && valueParam.PointeeConstBit() == aliasParam.PointeeConstBit();
+                if (valueType.empty() || valueType != aliasType
+                    || valueParam.IsMove != aliasParam.IsMove
+                    || !matchingAliasConstness)
+                    continue;
+                bool sameOtherParameters = true;
+                for (size_t i = 0; i < valueCandidate.Parameters.size(); ++i)
+                {
+                    if (i == parameterIndex) continue;
+                    const TypeAndValue& valueOther = valueCandidate.Parameters[i];
+                    const TypeAndValue& aliasOther = aliasCandidate.Parameters[i];
+                    if (valueOther.IsMove != aliasOther.IsMove
+                        || valueOther.ToUniqueString(*this) != aliasOther.ToUniqueString(*this))
+                    {
+                        sameOtherParameters = false;
+                        break;
+                    }
+                }
+                if (sameOtherParameters) return true;
+            }
+            return false;
         };
         auto receiverRefQualifierMatches = [&](const FunctionSymbol& candidate,
                                                 const std::vector<NamedVariable>& arguments) {
@@ -4925,6 +5080,7 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
             int boolCoercions = 0;
             int constRefMaterializations = 0;
             int mutableRefPreference = 0;
+            int nativeAliasValuePenalties = 0;
             std::vector<int> standardCosts;
             int nullPointerConversions = 0;
             // Arguments bound through the `iterator -> const_iterator` conversion.
@@ -5093,6 +5249,18 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                 const bool argIsCxxRvalue = candidate.IsCxx
                     && IsCxxRvalueReferenceArgument(arg);
                 const size_t paramIndex = std::distance(candidate.Parameters.begin(), candidateParamItr);
+                if (!candidate.IsCxx && !candidateParamItr->Pointer
+                    && !candidateParamItr->ElemPointer && !candidateParamItr->IsAlias
+                    && !candidateParamItr->IsRvalueRef && !candidateParamItr->IsArrayView
+                    && candidateParamItr->IsPrimitive()
+                    && !arg.TypeAndValue.Pointer && !arg.TypeAndValue.ElemPointer
+                    && !arg.TypeAndValue.IsArrayView
+                    && !arg.IsRvalue && !arg.IsExplicitMove
+                    && ClassifyScalarArgConversion(arg, ScalarArgumentReferent(*candidateParamItr))
+                        == ScalarArgConversion::Exact
+                    && hasNativeScalarAliasSibling(candidate, paramIndex,
+                        arg.TypeAndValue.IsConstObject()))
+                    ++nativeAliasValuePenalties;
                 const int userConversionsBeforeArgument = userConversions;
                 const int userConversionCostBeforeArgument = userConversionCost;
                 const size_t userConversionNamesBeforeArgument = userConversionNames.size();
@@ -6539,12 +6707,13 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                     && arg.TypeAndValue.TypeName == arg.LiteralIdentity
                     && SuffixedLiteralConversionHasRival(candidates, candidate, paramIndex, arg))
                     result = -1;
-                // An rvalue cannot bind a mutable native alias: it ranks below every by-value conversion,
-                // as clang's T& vs T does (GIDALIAS generic ranking uses the same test). Still viable alone.
-                // An alias parameter has no integer identity, so its cost is unjudged (-1) here.
+                // Rank aliases below by-value for rvalues and mutable aliases on const lvalues.
+                // Keep an alias viable alone so binding preserves its existing diagnostic.
                 if (!candidate.IsCxx && result >= 0 && candidateParamItr->IsAlias
                     && !candidateParamItr->Pointer && !candidateParamItr->IsRvalueRef
-                    && (arg.IsRvalue || arg.IsExplicitMove))
+                    && (arg.IsRvalue || arg.IsExplicitMove
+                        || (!candidateParamItr->IsConstObject() && !arg.IsRvalue
+                            && !arg.IsExplicitMove && arg.TypeAndValue.IsConstObject())))
                 {
                     if (result == 0) result = 1;
                     if (integerCost < kIntegerConversionCost + 1) integerCost = kIntegerConversionCost + 1;
@@ -6634,6 +6803,7 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                 ranked.boolCoercions = boolCoercions;
                 ranked.constRefMaterializations = constRefMaterializations;
                 ranked.mutableRefPreference = mutableRefPreference;
+                ranked.nativeAliasValuePenalties = nativeAliasValuePenalties;
                 ranked.omitted = omitted;
                 ranked.constAddedConversions = constAddedConversions;
                 ranked.refPtrConstMismatches = refPtrConstMismatches;
@@ -6985,9 +7155,18 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
             }
             // [over.match.best] 2.4: on equal conversion sequences a non-template beats a function
             // template specialization (a deduction wrapper or a demangled `name<...>`).
+            // A free call to a template is a `__cflat_free_` wrapper whose record names deduced parameters.
+            auto isDeducedFreeWrapper = [&](const FunctionSymbol& f) {
+                if (!f.UniqueName.starts_with("__cflat_free_")) return false;
+                auto sigs = cxxFunctionSignatures_.find(f.SourceName);
+                if (sigs == cxxFunctionSignatures_.end()) return false;
+                for (const auto& entry : sigs->second)
+                    if (entry.linkageName == f.UniqueName) return !entry.selectedCalleeDeducedParams.empty();
+                return false;
+            };
             auto isTemplateCandidate = [&](const FunctionSymbol& f) {
                 return f.IsCxxTemplateSpecialization || f.UniqueName.starts_with("__cflat_tpl_")
-                    || IsCxxTemplateSpecializationSymbol(f);
+                    || IsCxxTemplateSpecializationSymbol(f) || isDeducedFreeWrapper(f);
             };
             std::set<const Result*> dominated;
             auto hasKnownNonViableArgument = [&](const Ranked* r) {
@@ -7644,6 +7823,7 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
             keepLowest(best, [](const Ranked& r) { return r.cxxPointeeConstMismatches; });
             keepLowest(best, [](const Ranked& r) { return r.refPtrConstMismatches; });
             keepLowest(best, [](const Ranked& r) { return r.mutableRefPreference; });
+            keepLowest(best, [](const Ranked& r) { return r.nativeAliasValuePenalties; });
             keepLowest(best, [](const Ranked& r) { return -r.moveScore; });
             keepFewestConstRefTemporaries(best);
             preferCallbackConstSpelling(best);
@@ -7696,6 +7876,7 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
             // An overload over the argument's own specialization beats a const-added one.
             keepLowest(best, [](const Ranked& r) { return r.constAddedConversions; });
             keepLowest(best, [](const Ranked& r) { return r.mutableRefPreference; });
+            keepLowest(best, [](const Ranked& r) { return r.nativeAliasValuePenalties; });
             // `T*&` over `T*const&` for a modifiable lvalue pointer, and the reverse for a
             // pointer rvalue - the C++ ranking of the two reference bindings.
             keepLowest(best, [](const Ranked& r) { return r.refPtrConstMismatches; });
@@ -8849,6 +9030,39 @@ bool LLVMBackend::IsCxxMovedScalarObject(const NamedVariable& arg) const
             && arg.Primary != nullptr && global->getInitializer() == arg.Primary;
 }
 
+// RVMOVE r2: a move argument of the paren/temporary form may carry no TypeName; its LLVM value decides.
+bool LLVMBackend::IsCxxScalarTypeUnnamedOk(const NamedVariable& arg) const
+{
+        const TypeAndValue& type = arg.TypeAndValue;
+        if (!type.TypeName.empty())
+            // CSENUM: a registered enum (scoped or not) is a scalar object for the moved-scalar rules.
+            return type.IsInteger() != -1 || type.IsFloatingPoint() != -1 || !type.EnumBacking.empty();
+        llvm::Type* valueType = arg.Primary != nullptr ? arg.Primary->getType() : arg.BaseType;
+        return valueType != nullptr && (valueType->isIntegerTy() || valueType->isFloatingPointTy());
+}
+
+// FWDBR r4: a `move` of a const scalar object binds `const T&&`, moves nothing, and retires no name.
+bool LLVMBackend::IsCxxMovedConstScalarObject(const NamedVariable& arg) const
+{
+        const TypeAndValue& type = arg.TypeAndValue;
+        return arg.IsExplicitMove && !type.Pointer && !type.ElemPointer && !type.IsAlias
+            && !type.IsFunctionPointer && !type.IsSimd && !IsCxxRecord(type.TypeName)
+            && type.IsConstObject() && IsCxxScalarTypeUnnamedOk(arg);
+}
+
+// RVMOVE: a direct-brace element `move x` over a mutable arithmetic object binds x itself as an
+// xvalue (C++ `std::move(x)`), so a T&& constructor parameter writes through to x.
+bool LLVMBackend::IsCxxMovedScalarBraceObject(const NamedVariable& arg) const
+{
+        const TypeAndValue& type = arg.TypeAndValue;
+        if (!arg.IsExplicitMove || arg.Storage == nullptr || arg.IsCxxDirectConstruction
+            || type.Pointer || type.ElemPointer || type.IsAlias
+            || type.IsFunctionPointer || type.IsSimd || type.IsConstObject() || IsCxxRecord(type.TypeName)
+            || IsCxxScalarTypeUnnamedOk(arg) == false)
+            return false;
+        return !IsCxxConstScalarSource(arg) && !IsCxxFoldedConstObject(arg) && IsCxxMovedScalarObject(arg);
+}
+
 /*
  * CONSTREST: a folded C++ header const global keeps object provenance across argument capture;
  * it still names the const object even when a wrapper changes its value or storage carrier.
@@ -9392,7 +9606,9 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
         const std::vector<std::string>& lexicalAggregateScopes,
         const FunctionSymbol* additionalCandidate,
         bool reportNullPointerTemplateAmbiguity,
-        const std::vector<antlr4::ParserRuleContext*>* argumentContexts)
+        const std::vector<antlr4::ParserRuleContext*>* argumentContexts,
+        const std::string& writtenOperatorForDiagnostic,
+        const std::string& rewrittenCandidateOperatorForDiagnostic)
 {
         std::vector<NamedVariable> arguments(inputArguments);
         for (const NamedVariable& argument : inputArguments) NoteWholeArrayAliasRead(argument);
@@ -10726,8 +10942,17 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                          + "' to '" + SpellType(*this, candidate.ReturnType)
                          + "' uses deleted function)");
             if (name.starts_with("operator") && name.size() > 8)
-                LogError("clang: overload resolution selected deleted operator '"
+            {
+                const bool isRewrittenCandidate = !writtenOperatorForDiagnostic.empty()
+                    && !rewrittenCandidateOperatorForDiagnostic.empty()
+                    && name == "operator" + rewrittenCandidateOperatorForDiagnostic;
+                const std::string prefix = isRewrittenCandidate
+                    ? std::format("C++20 rewritten operator '{}' from '{}': ",
+                        writtenOperatorForDiagnostic, rewrittenCandidateOperatorForDiagnostic)
+                    : std::string();
+                LogError(prefix + "clang: overload resolution selected deleted operator '"
                          + name.substr(8) + "'");
+            }
             if (candidate.IsMethod && (candidate.IsCxxTemplateSpecialization
                                        || resolvedCandidate.size() > 1))
                 LogError("clang: call to deleted member function '"
@@ -10837,6 +11062,10 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                         + (p.IsRvalueRef ? " &&" : " &");
                 if (spelled.empty())
                     spelled = p.TypeName + PointerStars(p);
+                // A C++ pointee-volatile parameter shows its volatile: tied overloads may differ only in it.
+                if (c.IsCxx && p.IsCxxPointeeVolatile && p.ValuePointerDepth() == 1 && !p.IsAlias
+                    && !p.IsRvalueRef && !spelled.starts_with("volatile "))
+                    spelled = "volatile " + spelled;
                 // A C++ pointer-to-const parameter shows its const: it may be all that differs.
                 if (c.IsCxx && p.Pointer && !p.IsAlias && !p.IsRvalueRef && !spelled.starts_with("const ")
                     && CxxReferenceParameterSpelling(c, i).starts_with("const "))
@@ -11241,9 +11470,16 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                         LogErrorMessage("parameter '{}' of '{}' is a non-const reference and cannot bind "
                                         "a bitfield", { param.VariableName, shownFunctionName });
                     if (param.IsAlias && !param.IsRvalueRef && !param.CxxConstRef() && rvalue)
-                        LogErrorMessage(
-                            "parameter '{}' of '{}' is a non-const lvalue reference and cannot bind an rvalue; pass an lvalue",
-                            { param.VariableName, shownFunctionName });
+                    {
+                        if (param.IsCxxRefToPointer)
+                            LogError(std::format("the parameter '{}' is a non-const reference to a pointer and "
+                                "cannot bind a pointer rvalue (it is a non-const lvalue reference and cannot bind an rvalue); "
+                                "pass an lvalue", param.VariableName));
+                        else
+                            LogErrorMessage(
+                                "parameter '{}' of '{}' is a non-const lvalue reference and cannot bind an rvalue; pass an lvalue",
+                                { param.VariableName, shownFunctionName });
+                    }
                 }
             }
             // MatchFunction intentionally keeps a ref-qualified candidate visible so the
@@ -11780,7 +12016,14 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                                      DisplayCxxClassName(cxxMemberReceiver), refusal));
                 return nullptr;
             }
-            std::string msg = std::format("no overload of '{}' matches the given arguments.\n", shownFunctionName);
+            const bool noViableRewrittenCandidate = !writtenOperatorForDiagnostic.empty()
+                && !rewrittenCandidateOperatorForDiagnostic.empty()
+                && shownFunctionName == "operator" + rewrittenCandidateOperatorForDiagnostic;
+            std::string msg = noViableRewrittenCandidate
+                ? std::format("no overload of 'operator{}' matches the given arguments "
+                              "(C++20 rewritten '{}' candidate).\n",
+                    writtenOperatorForDiagnostic, rewrittenCandidateOperatorForDiagnostic)
+                : std::format("no overload of '{}' matches the given arguments.\n", shownFunctionName);
 
             // Recover a named-argument diagnostic only from candidates whose parameter names
             // actually bind. A losing candidate with different names must not blame the call for
@@ -13083,9 +13326,19 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                 llvm::Value* passed = ArgumentPointerValue(arg);
                 // A whole const object bound to a mutable `alias T` parameter (#16).
                 if (param.IsAlias && !param.Pointer && !param.IsConstObject() && arg.Storage != nullptr)
+                {
                     if (auto bound = FindConstObjectRoot(arg.Storage); bound.has_value())
                         LogError(std::format(
                             "cannot take a mutable pointer to '{}': it is declared const", bound->Name));
+                    if (arg.TypeAndValue.IsConstObject())
+                    {
+                        const std::string name = !arg.FieldName.empty() ? arg.FieldName
+                            : !arg.TypeAndValue.VariableName.empty() ? arg.TypeAndValue.VariableName
+                            : arg.CallerName;
+                        LogError(std::format(
+                            "cannot take a mutable pointer to '{}': the referenced object is const", name));
+                    }
+                }
                 const TypeAndValue& target = param;
                 std::string from, to;
                 // A function-type parameter: its pointee consts must match exactly (no conversion).
@@ -13116,6 +13369,12 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                             "discards const", candidate.IsMethod ? argIndex : argIndex + 1, from,
                             param.VariableName, to));
                 }
+                // [conv.qual] for a native (CFlat) pointer parameter: it names no volatile, so any drop refuses.
+                else if (!candidate.IsCxx && !IsTypeParameterSpelledParameter(candidate, param)
+                    && ConversionDiscardsVolatile(source, target, from, to))
+                    LogError(std::format("cannot pass argument {} ('{}') to parameter '{}' ('{}'): the conversion "
+                        "discards volatile qualifier of its pointee", candidate.IsMethod ? argIndex : argIndex + 1,
+                        from, param.VariableName, to));
             }
             // A C header function's mutable pointer parameter must not receive read-only C storage
             // (a `const` C global, or a pointer to a const pointee); clang only warns (T183).

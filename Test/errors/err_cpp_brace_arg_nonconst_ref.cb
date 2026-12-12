@@ -1,0 +1,11 @@
+import cpp "cpp_krseg.hpp";
+
+// A braced list is a temporary: it never binds a non-const lvalue reference parameter.
+extern int main()
+{
+    expect_error("cannot bind to an initializer list temporary") {
+        int y = 5;
+        int r = cpp_krseg.KrsegBaFreeLr({y, {1, 2}});
+    }
+    return 0;
+}

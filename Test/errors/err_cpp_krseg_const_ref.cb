@@ -35,5 +35,17 @@ extern int main()
     expect_error("C++ brace constructor call 'cpp_krseg.KrsegRLC' does not match") {
         cpp_krseg.KrsegRLC ec = cpp_krseg.KrsegRLC(cpp_krseg.KrsegEC8.KC7, {1, 2});
     }
+    expect_error("C++ brace constructor call 'cpp_krseg.KrsegRef' does not match") {
+        int lp = 7;
+        cpp_krseg.KrsegRef k{lp + 1, {1, 2}};
+    }
+    expect_error("C++ brace constructor call 'cpp_krseg.KrsegRef' does not match") {
+        int lm = 7;
+        cpp_krseg.KrsegRef k{move lm, {1, 2}};
+    }
+    expect_error("C++ brace constructor call 'cpp_krseg.KrsegEI' does not match") {
+        const cpp_krseg.KrsegEnum ce = cpp_krseg.KrsegEnum.KE7;
+        int tv = cpp_krseg.KrsegEI(ce, {1, 2}).v;
+    }
     return 0;
 }

@@ -1,0 +1,29 @@
+// FWDBR r5: a CFlat struct argument at a C++ forwarding ctor template has no C++ spelling.
+import cpp "../library/cpp_krseg.hpp";
+
+struct CsErrS { int n = 2; };
+
+extern int main()
+{
+    CsErrS o = CsErrS();
+    expect_error("has no C++ spelling") {
+        cpp_krseg.KrsegFb2 k = cpp_krseg.KrsegFb2(o, {1});
+    }
+    expect_error("has no C++ spelling") {
+        cpp_krseg.KrsegFb2* p = new cpp_krseg.KrsegFb2(o, {1});
+    }
+    expect_error("has no C++ spelling") {
+        int tv = cpp_krseg.KrsegFb2(o, {1}).v;
+    }
+    expect_error("has no C++ spelling") {
+        cpp_krseg.KrsegFb2 k = cpp_krseg.KrsegFb2(move o, {1});
+    }
+    expect_error("has no C++ spelling") {
+        int tv = cpp_krseg.KrsegFb2(move o, {1}).v;
+    }
+    // FWDBR r6: a pointer to a CFlat struct refuses the same way.
+    expect_error("has no C++ spelling") {
+        CsErrS* po = &o;
+        cpp_krseg.KrsegFb2 k = cpp_krseg.KrsegFb2(po, {1});
+    }
+}

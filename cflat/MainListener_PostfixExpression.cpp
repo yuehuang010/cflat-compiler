@@ -14214,6 +14214,15 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                     }
                                                     else if (scalarLvalue)
                                                         elementVar.Storage = elementNV.Storage;
+                                                    // RVMOVE: `move x` of a scalar keeps x's storage, as a direct brace does.
+                                                    else if (elementNV.IsExplicitMove && elementNV.Storage != nullptr
+                                                        && !elementNV.TypeAndValue.Pointer)
+                                                    {
+                                                        elementVar.Storage = elementNV.Storage;
+                                                        elementVar.IsExplicitMove = true;
+                                                        // Like the direct brace, the moved object retires no name.
+                                                        elementVar.CallerName.clear();
+                                                    }
                                                     else
                                                         elementVar.Storage = nullptr;
                                                     elementVar.BaseType = elementValue->getType();
@@ -14223,7 +14232,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                             expression->getText(),
                                                             &elementVar.LiteralIdentitySuffixed);
                                                     elementVar.TypeAndValue.VariableName.clear();
-                                                    if (!cxxClassElement && !scalarLvalue)
+                                                    if (!cxxClassElement && !scalarLvalue && !elementVar.IsExplicitMove)
                                                         elementVar.IsRvalue = true;
                                                     // An imported enumerator or integer macro keeps its typed constant
                                                     // spelling: clang reads it as a constant expression, not a variable.
@@ -17551,6 +17560,28 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         if (requested) resolvedName = registeredName;
                                     }
                                 }
+                                // A member (instance: receiver first; static: qualified name) taking a braced
+                                // class argument: clang picks the overload from the free-call wrapper.
+                                if (!requested && !isTemplate && !owner.empty()
+                                    && cxxExplicitTemplateArgs.empty() && !cxxBraceArguments.empty()
+                                    && templateError.empty())
+                                {
+                                    const bool instance = structVar.BaseType != nullptr;
+                                    std::string memberBraceError;
+                                    requested = compiler->RequestCxxFreeBraceCall(
+                                        instance ? memberName : functionName, cxxExplicitTemplateArgs,
+                                        arguments, cxxBraceArguments, registeredName, memberBraceError,
+                                        instance ? owner : std::string());
+                                    if (requested)
+                                    {
+                                        resolvedName = registeredName;
+                                        clangRejected = compiler->LastCxxRequestClangRejected();
+                                        clangNoViableAtRequest = compiler->LastCxxRequestNoViableAtRequest();
+                                    }
+                                    // Any other refusal keeps the member path's own diagnostic.
+                                    else if (compiler->LastCxxBraceLifetimeRefused())
+                                        templateError = memberBraceError;
+                                }
                                 if (!requested && isTemplate && cxxFreeFunction
                                     && cxxBraceArguments.empty())
                                 {
@@ -17796,7 +17827,10 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         cxxBraceArguments.front().elements;
                                 }
                                 // A brace element whose arguments cannot cross keeps the eager temp.
-                                if (deferred.IsCxxDirectConstruction
+                                // RVMOVE r2: a deferred spelling copies a `move x` scalar; keep it eager.
+                                const bool movedScalarArgument = std::any_of(arguments.begin(), arguments.end(),
+                                    [&](const auto& a) { return compiler->IsCxxMovedScalarBraceObject(a); });
+                                if (deferred.IsCxxDirectConstruction && !movedScalarArgument
                                     && (!cxxDirectConstructionBraceElement_
                                         || compiler->CanSpellCxxBraceDeferredConstruction(deferred)))
                                 {
@@ -17829,7 +17863,10 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     deferred.CxxDirectConstructionArguments = arguments;
                                 }
                                 // A brace element whose arguments cannot cross keeps the eager temp.
-                                if (deferred.IsCxxDirectConstruction
+                                // RVMOVE r2: a deferred spelling copies a `move x` scalar; keep it eager.
+                                const bool movedScalarArgument = std::any_of(arguments.begin(), arguments.end(),
+                                    [&](const auto& a) { return compiler->IsCxxMovedScalarBraceObject(a); });
+                                if (deferred.IsCxxDirectConstruction && !movedScalarArgument
                                     && (!cxxDirectConstructionBraceElement_
                                         || compiler->CanSpellCxxBraceDeferredConstruction(deferred)))
                                 {
@@ -17892,6 +17929,15 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 wrapperArguments.reserve(arguments.size() + 1);
                                 wrapperArguments.push_back(self);
                                 wrapperArguments.insert(wrapperArguments.end(), arguments.begin(), arguments.end());
+                                for (auto& arg : wrapperArguments)
+                                    if (compiler->IsCxxMovedConstScalarObject(arg)) arg.CallerName.clear();
+                                // RVMOVE r2: a moved scalar object reaches the wrapper's `T &&` by address.
+                                for (auto& arg : wrapperArguments)
+                                    if (compiler->IsCxxMovedScalarBraceObject(arg) && arg.Storage != nullptr)
+                                    {
+                                        arg.IsRvalue = false;
+                                        arg.CallerName.clear();
+                                    }
                                 compiler->SetCurrentDebugLocation(primaryCtx->getStart()->getLine());
                                 callArgumentPostfix.Flush();
                                 compiler->CreateOverloadedFunctionCall(wrapperName, wrapperArguments);

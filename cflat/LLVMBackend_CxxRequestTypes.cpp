@@ -131,6 +131,29 @@ bool LLVMBackend::RequestCxxBraceConstructor(
                 if (member.paramTypes.size() == arguments.size() + 1) break;
             }
         }
+        // FWDBR: with no non-template constructor fitting, a forwarding `T&&` constructor template
+        // is the shape; scalar arguments keep their category (KMPAREN) and clang picks the template.
+        cflat_cinterop::RawCxxMember templateShape;
+        if (selected == nullptr && CxxRecordHasForwardingCtorTemplate(typeName))
+            for (const auto& ctor : record->second.ctorTemplates)
+            {
+                if (ctor.isDeleted) continue;
+                // Entry 0 is `this`, as in a member's parameter list.
+                templateShape = cflat_cinterop::RawCxxMember();
+                templateShape.kind = cflat_cinterop::RawCxxMember::Constructor;
+                templateShape.paramTypes.push_back(typeName);
+                templateShape.paramTypes.insert(templateShape.paramTypes.end(),
+                    ctor.paramTypes.begin(), ctor.paramTypes.end());
+                const bool trailingPack = !ctor.paramTypes.empty()
+                    && ctor.paramTypes.back().ends_with("...");
+                if (templateShape.paramTypes.size() < arguments.size() + 1 && !trailingPack) continue;
+                bool fits = true;
+                for (const auto& brace : braceArguments)
+                    if (brace.parameterIndex + 1 >= templateShape.paramTypes.size()) { fits = false; break; }
+                if (!fits) continue;
+                selected = &templateShape;
+                break;
+            }
         if (selected == nullptr) return false;
 
         std::string ownerSpelling;
@@ -514,12 +537,59 @@ bool LLVMBackend::RequestCxxBraceConstructor(
                         }
                         return false;
                     };
-                    if (referencePack && lvalueArgument && !arg.TypeAndValue.Pointer && !enumLvalueCandidate())
+                    // FWDBR r4: a moved const scalar is a const xvalue (`const T &&`); a mutable one is not.
+                    if (referencePack && IsCxxMovedConstScalarObject(arg))
                     {
+                        std::string sourceSpelling;
+                        // CSENUM: an enum has no CFlat-to-C++ spelling of its own when unscoped; take the
+                        // candidate constructor's parameter spelling for the same enum (as enumerators do).
+                        const std::string enumKey = ResolveEnumTypeName(arg.TypeAndValue.TypeName);
+                        if (!enumKey.empty())
+                        {
+                            for (const auto& candidate : selectorCandidates)
+                            {
+                                if (i >= candidate.params.size()) break;
+                                std::string candidateBase = TrimCxxBraceType(StripCxxRefAndCv(candidate.params[i]));
+                                TypeAndValue candidateType;
+                                if (MapCTypeToTypeAndValue(candidateBase, candidateType, true)
+                                    && !candidateType.Pointer && ResolveEnumTypeName(candidateType.TypeName) == enumKey)
+                                {
+                                    one = "declval<const " + candidateBase + ">()";
+                                    break;
+                                }
+                            }
+                        }
+                        else if (CxxSpellingForCflatType(CxxBraceElementIdentity(arg), sourceSpelling))
+                            one = "declval<const " + sourceSpelling + ">()";
+                    }
+                    // ENUMMV: a moved mutable unscoped enum is an xvalue of its own enum (clang), not its backing.
+                    else if (referencePack && arg.IsExplicitMove && !arg.TypeAndValue.Pointer
+                             && !arg.TypeAndValue.IsConstObject() && !IsCxxRecord(arg.TypeAndValue.TypeName)
+                             && !ResolveEnumTypeName(arg.TypeAndValue.TypeName).empty())
+                    {
+                        const std::string enumKey = ResolveEnumTypeName(arg.TypeAndValue.TypeName);
+                        for (const auto& candidate : selectorCandidates)
+                        {
+                            if (i >= candidate.params.size()) break;
+                            std::string candidateBase = TrimCxxBraceType(StripCxxRefAndCv(candidate.params[i]));
+                            TypeAndValue candidateType;
+                            if (MapCTypeToTypeAndValue(candidateBase, candidateType, true)
+                                && !candidateType.Pointer && ResolveEnumTypeName(candidateType.TypeName) == enumKey)
+                            {
+                                one = "declval<" + candidateBase + " &&>()";
+                                break;
+                            }
+                        }
+                    }
+                    else if (referencePack && lvalueArgument && !arg.TypeAndValue.Pointer && !enumLvalueCandidate())
+                    {
+                        // A const scalar lvalue ties a `const T&` ctor, never a mutable `T&` (ENUMLV r2).
+                        const bool constScalar = arg.TypeAndValue.IsConstObject();
                         std::string sourceSpelling;
                         const std::string identity = CxxBraceElementIdentity(arg);
                         if (CxxSpellingForCflatType(identity, sourceSpelling))
-                            one = "declval<" + sourceSpelling + " &>()";
+                            one = "declval<" + std::string(constScalar ? "const " : "")
+                                + sourceSpelling + " &>()";
                     }
                     else if (referencePack && classArgument)
                     {
@@ -543,7 +613,27 @@ bool LLVMBackend::RequestCxxBraceConstructor(
                             if (MapCTypeToTypeAndValue(candidateBase, candidateType, true)
                                 && !candidateType.Pointer && ResolveEnumTypeName(candidateType.TypeName) == enumKey)
                             {
-                                one = "declval<" + candidateBase + " &>()";
+                                // A const enum lvalue ties a `const E&` ctor only (ENUMLV r3).
+                                one = "declval<" + std::string(arg.TypeAndValue.IsConstObject() ? "const " : "")
+                                    + candidateBase + " &>()";
+                                break;
+                            }
+                        }
+                    }
+                    // An enumerator is a prvalue: spell it as the candidate's own enum type, never `E&`.
+                    if (referencePack && !arg.TypeAndValue.Pointer
+                        && IsImportedEnumeratorStorage(EnumArgumentSource(arg)))
+                    {
+                        const std::string enumKey = ResolveEnumTypeName(arg.TypeAndValue.TypeName);
+                        for (const auto& candidate : selectorCandidates)
+                        {
+                            if (i >= candidate.params.size() || enumKey.empty()) break;
+                            std::string candidateBase = TrimCxxBraceType(StripCxxRefAndCv(candidate.params[i]));
+                            TypeAndValue candidateType;
+                            if (MapCTypeToTypeAndValue(candidateBase, candidateType, true)
+                                && !candidateType.Pointer && ResolveEnumTypeName(candidateType.TypeName) == enumKey)
+                            {
+                                one = "declval<" + candidateBase + ">()";
                                 break;
                             }
                         }
@@ -909,12 +999,23 @@ bool LLVMBackend::RequestCxxBraceConstructor(
                     llvm::Type* valueType = argument.Primary != nullptr ? argument.Primary->getType()
                                                                         : argument.BaseType;
                     std::string ownType;
-                    if (!argument.TypeAndValue.Pointer && !argument.IsExplicitMove && valueType != nullptr
+                    // FWDBR: an imported enum binds by its own type, not its promoted integer.
+                    const std::string enumKey = ResolveEnumTypeName(argument.TypeAndValue.TypeName);
+                    const bool importedEnum = !enumKey.empty() && !IsCflatOnlyUnscopedEnum(enumKey);
+                    if (!argument.TypeAndValue.Pointer && valueType != nullptr
                         && (valueType->isIntegerTy() || valueType->isFloatingPointTy())
                         && !IsCxxRecord(argument.TypeAndValue.TypeName)
-                        && CxxSpellingForCflatType(CxxBraceElementIdentity(argument), ownType))
+                        && CxxSpellingForCflatType(importedEnum ? enumKey : CxxBraceElementIdentity(argument),
+                                                   ownType))
                     {
                         const std::string argumentName = "p" + std::to_string(flatParameterIndex++);
+                        // RVMOVE r2: `move x` over a mutable scalar object binds x itself as an xvalue.
+                        if (IsCxxMovedScalarBraceObject(argument))
+                        {
+                            parameterSpellings.push_back(ownType + " &&");
+                            callArguments.push_back("static_cast<" + ownType + " &&>(" + argumentName + ")");
+                            continue;
+                        }
                         const bool constSource = IsCxxConstScalarSource(argument)
                             || argument.TypeAndValue.IsConstObject();
                         // A folded const object (CFlat `const` global) is still a const lvalue.
@@ -929,6 +1030,72 @@ bool LLVMBackend::RequestCxxBraceConstructor(
                             callArguments.push_back("static_cast<" + ownType + " &&>(" + argumentName + ")");
                         }
                         continue;
+                    }
+                }
+                // FWDBR r4: a class argument at a forwarding ctor template binds its own class type
+                // (the template parameter T is not spellable in the wrapper).
+                if (selected == &templateShape && i < arguments.size()
+                    && !arguments[i].TypeAndValue.Pointer
+                    && IsCxxRecord(arguments[i].TypeAndValue.TypeName))
+                {
+                    const NamedVariable& argument = arguments[i];
+                    std::string classSpelling;
+                    if (!CxxSpellingForCflatType(argument.TypeAndValue.TypeName, classSpelling))
+                    {
+                        error = "the C++ class argument has no C++ spelling";
+                        return false;
+                    }
+                    const bool xvalue = argument.IsExplicitMove || argument.IsRvalue;
+                    const bool isConst = argument.TypeAndValue.IsConstObject()
+                        || CxxConstReceiverKind(argument) != 0;
+                    const std::string spelling = (isConst ? "const " : "") + classSpelling
+                        + (xvalue ? " &&" : " &");
+                    const std::string argumentName = "p" + std::to_string(flatParameterIndex++);
+                    parameterSpellings.push_back(spelling);
+                    callArguments.push_back(xvalue
+                        ? "static_cast<" + spelling + ">(" + argumentName + ")" : argumentName);
+                    continue;
+                }
+                // FWDBR r6: a pointer argument is spelled from its pointee (all levels, const kept);
+                // an unspellable pointee (a CFlat struct) refuses as the brace-list form does.
+                if (selected == &templateShape && i < arguments.size() && arguments[i].TypeAndValue.Pointer)
+                {
+                    const NamedVariable& argument = arguments[i];
+                    // FWDBR r7: a call-form argument keeps its source pointer type in OriginalArgumentType.
+                    const TypeAndValue& pointerType = argument.TypeAndValue.TypeName.empty()
+                            && argument.HasOriginalArgumentType && argument.OriginalArgumentType.Pointer
+                        ? argument.OriginalArgumentType : argument.TypeAndValue;
+                    std::string pointerSpelling;
+                    if (pointerType.TypeName.empty())
+                    {
+                        error.clear();  // the caller reports "has no constructor accepting this brace list"
+                        return false;
+                    }
+                    if (!CxxBraceDeferredParameterSpelling(pointerType, pointerSpelling))
+                    {
+                        error = std::format("C++ brace-list element type '{}' has no C++ spelling",
+                                            pointerType.TypeName);
+                        return false;
+                    }
+                    const bool xvalue = argument.IsExplicitMove || argument.IsRvalue;
+                    const std::string spelling = pointerSpelling
+                        + (pointerType.IsConstObject() ? " const" : "") + (xvalue ? " &&" : " &");
+                    const std::string argumentName = "p" + std::to_string(flatParameterIndex++);
+                    parameterSpellings.push_back(spelling);
+                    callArguments.push_back(xvalue
+                        ? "static_cast<" + spelling + ">(" + argumentName + ")" : argumentName);
+                    continue;
+                }
+                // FWDBR r5: a CFlat struct argument has no C++ spelling; refuse it as the brace-list form does.
+                if (selected == &templateShape && i < arguments.size()
+                    && !arguments[i].TypeAndValue.Pointer && !arguments[i].TypeAndValue.TypeName.empty())
+                {
+                    std::string unusedSpelling;
+                    if (!CxxSpellingForCflatType(arguments[i].TypeAndValue.TypeName, unusedSpelling))
+                    {
+                        error = std::format("C++ brace-list element type '{}' has no C++ spelling",
+                                            arguments[i].TypeAndValue.TypeName);
+                        return false;
                     }
                 }
                 if (!backedList.empty())
@@ -947,6 +1114,18 @@ bool LLVMBackend::RequestCxxBraceConstructor(
                 {
                     error = "the C++ constructor has too few parameters for this call";
                     return false;
+                }
+                // FWDBR r4: `move cx` of a const scalar is a const xvalue: `const T &&` (clang: const T&).
+                if (i < arguments.size() && IsCxxMovedConstScalarObject(arguments[i]))
+                {
+                    std::string constType;
+                    if (CxxSpellingForCflatType(CxxBraceElementIdentity(arguments[i]), constType))
+                    {
+                        const std::string argumentName = "p" + std::to_string(flatParameterIndex++);
+                        parameterSpellings.push_back("const " + constType + " &&");
+                        callArguments.push_back("static_cast<const " + constType + " &&>(" + argumentName + ")");
+                        continue;
+                    }
                 }
                 if (scalarReferenceSet && i < arguments.size())
                 {
@@ -2303,6 +2482,11 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
         std::vector<TypeAndValue> elementTypes;
         elementTypes.reserve(elements.size());
         for (const auto& element : elements) elementTypes.push_back(element.TypeAndValue);
+        auto isEnumElement = [this](const TypeAndValue& type) {
+            return !type.ElemPointer && !type.Pointer && !IsCxxRecord(type.TypeName)
+                && (type.IsScopedEnum || enumBackingTypes.count(type.TypeName) != 0
+                    || !ResolveEnumTypeName(type.TypeName).empty());
+        };
         // BRACEGL: a forwarding `T&&` constructor template takes a scalar lvalue element as `T&`.
         const bool forwardingCtor = CxxRecordHasForwardingCtorTemplate(typeName);
         const bool templateLvalueElement = forwardingCtor
@@ -2396,6 +2580,87 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
             spelling = parameterBase + " &";
             return true;
         };
+        auto rankedExactReferenceSpelling = [&](size_t index, std::string& spelling) {
+            const auto* info = GetCxxClassInfoWithConstructors(typeName);
+            if (info == nullptr || info->hasCtorTemplate || index >= elements.size()) return false;
+            const size_t parameterIndex = elementParameterIndices != nullptr
+                && index < elementParameterIndices->size()
+                ? (*elementParameterIndices)[index] : index;
+            if (parameterIndex != 0) return false;
+            const size_t argumentCount = sourceArgumentCount != 0
+                ? sourceArgumentCount : elements.size();
+            const CxxClassInfo::Structor* best = nullptr;
+            std::vector<CxxConversionRank> bestRanks;
+            std::vector<std::string> commonOtherParameters;
+            bool hasOtherParameters = false;
+            bool ambiguous = false;
+            std::vector<NamedVariable> args(1);
+            args[0].TypeAndValue.TypeName = typeName;
+            args.push_back(elements[index]);
+            for (const auto& ctor : info->constructors)
+            {
+                if (ctor.isDeleted || ctor.access != cflat_cinterop::AccessPublic
+                    || ctor.isCopyCtor || ctor.isMoveCtor || ctor.params.size() <= 1)
+                    continue;
+                const size_t parameterCount = ctor.params.size() - 1;
+                if (argumentCount > parameterCount || parameterIndex + 1 >= ctor.params.size()) continue;
+                bool defaultsCover = true;
+                for (size_t missing = argumentCount; missing < parameterCount; ++missing)
+                    if (missing + 1 >= ctor.defaultArgs.size()
+                        || ctor.defaultArgs[missing + 1].kind.empty())
+                    {
+                        defaultsCover = false;
+                        break;
+                    }
+                if (!defaultsCover) continue;
+                const TypeAndValue& parameter = ctor.params[parameterIndex + 1];
+                std::string parameterBase;
+                if (!elementTypeMatches(index, parameter, parameterBase)) continue;
+                if (!parameter.IsCxxRef()) return false;
+                std::vector<std::string> otherParameters;
+                for (size_t slot = parameterIndex + 2; slot < ctor.paramSpellings.size(); ++slot)
+                    otherParameters.push_back(ctor.paramSpellings[slot]);
+                if (!hasOtherParameters)
+                {
+                    commonOtherParameters = std::move(otherParameters);
+                    hasOtherParameters = true;
+                }
+                else if (otherParameters != commonOtherParameters)
+                    return false;
+                FunctionSymbol candidate;
+                candidate.IsCxx = true;
+                candidate.IsMethod = true;
+                candidate.UniqueName = ctor.linkageName;
+                candidate.Parameters = ctor.params;
+                candidate.Parameters[0].TypeName = typeName;
+                candidate.Parameters[0].VariableName = "this";
+                std::vector<CxxConversionRank> ranks = RankCxxConversionSequences(args, candidate);
+                if (ranks.size() < 2 || ranks[1].rank == kCxxNonViableRank || ranks[1].rank < 0)
+                    continue;
+                ranks.erase(ranks.begin());
+                if (best == nullptr)
+                {
+                    best = &ctor;
+                    bestRanks = std::move(ranks);
+                    ambiguous = false;
+                    continue;
+                }
+                bool crossing = false;
+                const int order = CompareCxxConversionRanks(ranks, bestRanks, crossing);
+                if (order == -1)
+                {
+                    best = &ctor;
+                    bestRanks = std::move(ranks);
+                    ambiguous = false;
+                }
+                else if (order == 0 || order == 2 || crossing)
+                    ambiguous = true;
+            }
+            if (best == nullptr || ambiguous || parameterIndex + 1 >= best->paramSpellings.size())
+                return false;
+            spelling = best->paramSpellings[parameterIndex + 1];
+            return CxxBraceFieldIsReference(spelling);
+        };
         std::string narrowingChecks;
         std::string init = initializerList;
         size_t nextParameter = 1;
@@ -2425,7 +2690,7 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
             const bool scalarElement = !type.ElemPointer && !type.Pointer
                 && !IsCxxRecord(type.TypeName) && !type.IsScopedEnum
                 && (type.IsInteger() != -1 || type.IsFloatingPoint() != -1);
-            const std::string targetType = !(scalarReferenceSet && scalarElement)
+            const std::string targetType = !(scalarReferenceSet && (scalarElement || isEnumElement(type)))
                 && elementTargetTypes != nullptr
                 && i < elementTargetTypes->size() ? (*elementTargetTypes)[i] : std::string();
             if (scalarElement && elements[i].CxxBraceInvalidConstant)
@@ -2574,8 +2839,15 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
                                     type.TypeName);
                 return false;
             }
+            // ENUMMV: a multi-level pointer (`int **`) spells every level, as the paren form does.
+            std::string pointerDepthSpelling;
             if (!targetIsReference && type.Pointer && spelling.find('*') == std::string::npos)
-                spelling += " *";
+            {
+                if (type.ValuePointerDepth() > 1 && CxxBraceDeferredParameterSpelling(type, pointerDepthSpelling))
+                    spelling = pointerDepthSpelling;
+                else
+                    spelling += " *";
+            }
             if (targetIsReference)
             {
                 elementParameters[i] = "p" + std::to_string(nextParameter++);
@@ -2625,6 +2897,13 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
                          || (elements[i].IsRvalue && elements[i].Storage == nullptr
                              && !elements[i].CallerName.empty())))
                 spelling = "const " + spelling + " &";
+            // FWDBR r3: `move cx` of a const scalar is a const xvalue (int&& cannot bind it; clang: const T&).
+            else if (!type.Pointer && (type.IsInteger() != -1 || type.IsFloatingPoint() != -1)
+                     && elements[i].IsExplicitMove && type.IsConstObject())
+                spelling = "const " + spelling + " &&";
+            // RVMOVE: `move x` binds the caller's object as an xvalue (a T&& parameter writes x).
+            else if (IsCxxMovedScalarBraceObject(elements[i]))
+                spelling += " &&";
             elementParameters[i] = "p" + std::to_string(nextParameter++);
             elementParameterTypes[i] = parameterTypes.size();
             parameterTypes.push_back(std::move(spelling));
@@ -2650,7 +2929,8 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
             const bool scalarElement = !type.ElemPointer && !type.Pointer
                 && !IsCxxRecord(type.TypeName) && !type.IsScopedEnum
                 && (type.IsInteger() != -1 || type.IsFloatingPoint() != -1);
-            const std::string targetType = !(scalarReferenceSet && scalarElement)
+            const bool enumElement = isEnumElement(type);
+            const std::string targetType = !(scalarReferenceSet && (scalarElement || enumElement))
                 && elementTargetTypes != nullptr
                 && i < elementTargetTypes->size() ? (*elementTargetTypes)[i] : std::string();
             if (const std::string* unnamedEnum = CxxUnnamedEnumExpression(elements[i].Storage);
@@ -2710,6 +2990,22 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
                 }
                 continue;
             }
+            // FWDBR r7: a moved const scalar (r3 `const T &&`) stays a const xvalue; clang ranks it,
+            // never the CFlat pick (an enum's `E&` candidate cannot bind it).
+            if (!pointerValue && elements[i].IsExplicitMove && type.IsConstObject()
+                && parameterTypes[elementParameterTypes[i]].starts_with("const ")
+                && parameterTypes[elementParameterTypes[i]].ends_with(" &&"))
+            {
+                const std::string replacement = "static_cast<" + parameterTypes[elementParameterTypes[i]]
+                    + ">(" + param + ")";
+                size_t at = 0;
+                while ((at = init.find(marker, at)) != std::string::npos)
+                {
+                    init.replace(at, marker.size(), replacement);
+                    at += replacement.size();
+                }
+                continue;
+            }
             // A compile-time value element goes in as a typed constant so clang applies list
             // narrowing rules. Reference elements above must use the caller-owned parameter.
             std::string constant = elements[i].CxxImportedLiteral;
@@ -2741,25 +3037,27 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
             // BRACEGL r2: a scalar lvalue under a forwarding `T&&` template is spelled `T &` of its OWN
             // type, so clang ranks it (short& beats the int promotion; a tie keeps the non-template).
             std::string ownLvalueType;
-            const bool forwardingLvalue = scalarElement && forwardingCtor && !elements[i].IsRvalue
+            const bool forwardingLvalue = (scalarElement || enumElement) && forwardingCtor && !elements[i].IsRvalue
                 && elements[i].CxxLvalueKind == 1 && elements[i].Storage != nullptr
                 && !elements[i].IsExplicitMove
                 && CxxBraceDeferredParameterSpelling(elements[i].TypeAndValue, ownLvalueType);
             if (forwardingLvalue) rankedType = ownLvalueType + " &";
             // A flattened list cannot tell {lc, {1, 2}} from {lc, 1, 2}: spell the one mutable T&
             // candidate first. The wrapper body re-resolves the real list, so by-value still copies.
-            const bool mutableLvalueElement = elements[i].Storage != nullptr
-                && !elements[i].IsRvalue && !elements[i].IsExplicitMove;
+            const bool mutableLvalueElement = IsProvenCxxScalarLvalue(elements[i])
+                && !IsCxxConstScalarSource(elements[i]);
             // An enum lvalue (plain or scoped) spells its `E&` candidate the same way.
-            const bool enumLvalueElement = mutableLvalueElement && !type.ElemPointer && !type.Pointer
-                && !IsCxxRecord(type.TypeName)
-                && (type.IsScopedEnum || enumBackingTypes.count(type.TypeName) != 0
-                    || !ResolveEnumTypeName(type.TypeName).empty());
-            const bool hasRankedType = (scalarElement || enumLvalueElement) && unnamedEnumType.empty()
+            bool hasRankedType = (scalarElement || enumElement) && unnamedEnumType.empty()
                 && (forwardingLvalue
                     || (mutableLvalueElement && uniqueMutableScalarReferenceSpelling(i, rankedType))
-                    || rankedParameterSpelling(i, rankedType)
-                    || uniqueMutableScalarReferenceSpelling(i, rankedType));
+                    || (enumElement && rankedExactReferenceSpelling(i, rankedType))
+                    || rankedParameterSpelling(i, rankedType));
+            // LVCLV: a mutable `T&` pick cannot bind a const source; clang ranks the `const T&` parameter.
+            if (hasRankedType && !elements[i].IsExplicitMove && CxxBraceFieldIsReference(rankedType)
+                && !CxxBraceFieldIsRvalueReference(rankedType)
+                && !CxxSpellingHasTopLevelConst(RankedReferentSpelling(rankedType))
+                && (IsCxxConstScalarSource(elements[i]) || type.IsConstObject()))
+                hasRankedType = false;
             if (hasRankedType)
             {
                 // BRACEGL: a forwarding `T&&` constructor template takes an lvalue element as `T&`.
@@ -2775,14 +3073,33 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
                 if (lvalueReference && elements[i].Storage != nullptr
                     && !elements[i].IsRvalue && !elements[i].IsExplicitMove)
                     parameterTypes[elementParameterTypes[i]] = rankedType;
-                if (scalarReferenceSet)
+                if (scalarReferenceSet && scalarElement)
                 {
-                    // Ruling (MIX18 r3): a brace element narrows as list-init judges the ORIGINAL argument.
+                    // Ruling (MIX18 r3): list-init judges the ORIGINAL scalar argument for narrowing.
                     narrowingChecks += "(void)[&]() { " + RankedReferentSpelling(rankedType) + " narrowed"
                         + std::to_string(i) + "{ " + param + " }; }; ";
+                }
+                if (scalarReferenceSet || (enumElement && CxxBraceFieldIsReference(rankedType)))
+                {
                     replacement = "static_cast<" + rankedType + ">( " + param + " )";
                 }
             }
+            // RVBR: a prvalue scalar is an xvalue in the wrapper body, so `T&` cannot bind it (clang).
+            const std::string scalarSpelling = parameterTypes[elementParameterTypes[i]];
+            const bool scalarPlain = scalarElement && scalarSpelling.find('&') == std::string::npos;
+            const bool scalarPrvalue = scalarPlain && elements[i].IsRvalue && !elements[i].IsExplicitMove
+                && !(elements[i].Storage == nullptr && !elements[i].CallerName.empty()
+                     && type.IsConstObject());
+            // An explicit move travels by value (a copy); the body hands it over as an xvalue.
+            // LVCLV: an enumerator is a prvalue in C++, so a by-value enum parameter goes in as an xvalue.
+            const bool enumeratorPrvalue = enumElement && !elements[i].IsExplicitMove
+                && scalarSpelling.find('&') == std::string::npos && elements[i].Storage != nullptr
+                && IsCxxEnumeratorPrvalueStorage(elements[i].Storage);
+            if (scalarPrvalue || enumeratorPrvalue || (scalarPlain && elements[i].IsExplicitMove))
+                replacement = "static_cast<" + scalarSpelling + " &&>(" + param + ")";
+            else if ((scalarElement || type.IsScopedEnum) && IsCxxMovedScalarBraceObject(elements[i])
+                     && scalarSpelling.ends_with(" &&"))
+                replacement = "static_cast<" + scalarSpelling + ">(" + param + ")";
             if (pointerXvalue)
             {
                 std::string castType = parameterTypes[elementParameterTypes[i]];
@@ -3117,9 +3434,15 @@ bool LLVMBackend::CxxCtorHasConstScalarReference(
             for (const auto& member : raw->second.members)
                 if (member.kind == cflat_cinterop::RawCxxMember::Constructor && member.variadic) return false;
         }
+        auto enumIdentity = [&](const TypeAndValue& t) {
+            std::string name = ResolveEnumTypeName(t.TypeName);
+            if (name.empty() && (t.IsScopedEnum || enumBackingTypes.count(t.TypeName) != 0))
+                name = t.TypeName;
+            return name.empty() ? name : ResolveTypeAlias(name);
+        };
         auto scalar = [&](const TypeAndValue& t) {
-            return !t.ElemPointer && !IsCxxRecord(t.TypeName) && !t.IsScopedEnum
-                && (t.IsInteger() != -1 || t.IsFloatingPoint() != -1);
+            return !t.ElemPointer && !IsCxxRecord(t.TypeName)
+                && (!enumIdentity(t).empty() || (t.IsInteger() != -1 || t.IsFloatingPoint() != -1));
         };
         for (const auto& c : info->constructors)
         {
@@ -3130,7 +3453,13 @@ bool LLVMBackend::CxxCtorHasConstScalarReference(
                 const TypeAndValue& got = argTypes[i];
                 if (!got.Pointer && scalar(got) && want.Pointer && want.CxxConstRef()
                     && !want.IsCxxRefToPointer && scalar(want))
-                    return true;
+                {
+                    const std::string gotEnum = enumIdentity(got);
+                    const std::string wantEnum = enumIdentity(want);
+                    if (gotEnum.empty() == wantEnum.empty()
+                        && (gotEnum.empty() || gotEnum == wantEnum))
+                        return true;
+                }
             }
         }
         return false;

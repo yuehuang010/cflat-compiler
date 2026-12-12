@@ -539,6 +539,8 @@ namespace cflat_cinterop
         // bind `T y = x;`, `y = x;` and `T y = move x;` without re-deriving it from the params.
         bool isCopyCtor = false;
         bool isMoveCtor = false;
+        // Constructor whose one required argument is a class (or reference to one): never a scalar converter.
+        bool firstParamIsClass = false;
         bool isDefaultCtor = false;
         bool isCopyAssign = false;
         bool isMoveAssign = false;

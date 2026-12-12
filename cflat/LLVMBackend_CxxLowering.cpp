@@ -4726,7 +4726,7 @@ bool LLVMBackend::HasDeletedConvertingCtor(const std::string& targetType)
         return false;
 }
 
-bool LLVMBackend::HasCxxImplicitConvertingCtor(const std::string& targetType)
+bool LLVMBackend::HasCxxImplicitConvertingCtor(const std::string& targetType, bool fromScalar)
 {
         EnsureCxxRecordProjected(targetType, false);
         auto record = cxxRecordEntries_.find(targetType);
@@ -4737,7 +4737,8 @@ bool LLVMBackend::HasCxxImplicitConvertingCtor(const std::string& targetType)
         {
             // paramTypes[0] is the implicit object; [1] the one argument, the rest defaulted.
             if (member.kind != cflat_cinterop::RawCxxMember::Constructor || member.isExplicit
-                || member.isDeleted || member.paramTypes.size() < 2)
+                || member.isDeleted || (fromScalar && member.firstParamIsClass)
+                || member.paramTypes.size() < 2)
                 continue;
             bool oneArgument = true;
             for (size_t n = 2; oneArgument && n < member.paramTypes.size(); ++n)
@@ -6332,6 +6333,20 @@ bool LLVMBackend::HasNativeConvertingCtorCandidate(const std::string& typeName)
             });
 }
 
+bool LLVMBackend::HasNativeConvertingCtorFrom(const std::string& typeName, const std::string& classType)
+{
+        const std::string name = ResolveTypeAlias(typeName);
+        auto candidates = functionTable.find(name);
+        if (candidates == functionTable.end()) return false;
+        return std::any_of(candidates->second.begin(), candidates->second.end(),
+            [&](const FunctionSymbol& candidate) {
+                return !candidate.IsCxx && !candidate.IsMethod && candidate.Parameters.size() == 1
+                    && !candidate.Parameters[0].Pointer
+                    && (candidate.Parameters[0].TypeName == classType
+                        || IsCxxBaseOf(candidate.Parameters[0].TypeName, classType));
+            });
+}
+
 void LLVMBackend::StampLiteralIdentity(NamedVariable& source, std::string_view text)
 {
         if (text.empty() || !source.LiteralIdentity.empty()) return;
@@ -7866,7 +7881,9 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
                     (fromCv & TypeAndValue::ConstBitAt(fromDepth - 1)) != 0;
                 const bool targetPointeeConst = (toCv & TypeAndValue::ConstBitAt(0)) != 0;
                 if (sourcePointeeConst && !targetPointeeConst) return -1;
-                return 2;
+                // Adding const is a qualification conversion on top of the pointer conversion, so
+                // `int*` -> `void*` beats `int*` -> `const void*` (clang [over.ics.rank]).
+                return targetPointeeConst && !sourcePointeeConst ? 3 : 2;
             }
             if (fromDepth == 1 && toDepth == 1
                 && IsCxxRecord(from.TypeName) && IsCxxRecord(to.TypeName)
@@ -9148,8 +9165,10 @@ llvm::Value* LLVMBackend::ConvertViaImplicitConversionOperator(llvm::Value* valu
             nv.TypeAndValue.TypeName = st->getName().str();
         if (sourceShape == nullptr)
             nv.Storage = StorageOfLoadedCxxObject(value);
+        // C++ permits operator T*() then T* -> void* for an initializer or assignment too.
+        const bool voidPointerDest = dest.TypeName == "void" && dest.ValuePointerDepth() == 1;
         if (!ApplyCxxConversionOperator(nv, dest, /*allowExplicit*/ false, /*bindScalarReference*/ false,
-                                        /*provenOperator*/ {}, intermediate))
+                                        /*provenOperator*/ {}, intermediate, voidPointerDest))
             return nullptr;
         return nv.Primary;
 }

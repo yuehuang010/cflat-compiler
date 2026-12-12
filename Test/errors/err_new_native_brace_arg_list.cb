@@ -1,0 +1,6 @@
+import "list.cb";
+
+expect_error("positional initializers are not supported for struct type 'list<int>'") {
+    struct NewNativeListReject { int value; NewNativeListReject(int a, list<int> xs) { value = a + xs[0]; } };
+    extern int main() { NewNativeListReject* p = new NewNativeListReject(3, {1, 2}); delete p; return 0; }
+}

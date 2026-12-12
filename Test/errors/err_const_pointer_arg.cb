@@ -98,5 +98,11 @@ extern int main()
         const int** genleftW6PointerPointer = &genleftW6Pointer;
         c03aWriteGenericDouble(genleftW6PointerPointer);
     }
+
+    C03AVec constAliasHolder = default;
+    const C03AVec* ps = &constAliasHolder;
+    expect_error("cannot take a mutable pointer to 'v': the referenced object is const") { c03aBind(ps->v); }
+    const int* pc = raw;
+    expect_error("cannot take a mutable pointer to 'pc': the referenced object is const") { c03aBind(*pc); }
     return 0;
 }

@@ -1,5 +1,6 @@
 #pragma once
 #include <initializer_list>
+#include <type_traits>
 namespace cpp_krseg {
 struct KrsegRef { int v; KrsegRef(int& x, std::initializer_list<int> il) { x = 6; v = (int)il.size() + x; } };
 struct KrsegConst { int v; KrsegConst(const int& x, std::initializer_list<int> il) { v = x + (int)il.size(); } };
@@ -23,4 +24,103 @@ struct KrsegNest { int v; KrsegNest(std::initializer_list<int> a, std::initializ
 struct KrsegDtor { int* t; int v; KrsegDtor(int& x, std::initializer_list<int> il) : t(&x) { x = 6; v = (int)il.size() + x; } ~KrsegDtor() { *t += 100; } };
 struct KrsegRLC { int v; KrsegRLC(KrsegEC8& x, std::initializer_list<int>) : v(1) { x = KrsegEC8::KC0; } KrsegRLC(int, std::initializer_list<int>) : v(2) {} };
 struct KrsegReverse { int v; KrsegReverse(std::initializer_list<int> il, int& x) { x = 6; v = (int)il.size() + x; } };
+struct KrsegCR { int v; KrsegCR(const KrsegE1& x, std::initializer_list<int> il) : v(100 + (int)x + (int)il.size()) {} };
+struct KrsegCE { int v; KrsegCE(KrsegE1 x, std::initializer_list<int> il) : v(200 + (int)x + (int)il.size()) {} };
+struct KrsegCXI { int v; KrsegCXI(KrsegE1& x, std::initializer_list<int>) : v(300 + (int)x) { x = KA0; } KrsegCXI(int x, std::initializer_list<int>) : v(500 + x) {} };
+struct KrsegCRR { int v; KrsegCRR(KrsegE1&& x, std::initializer_list<int> il) : v(400 + (int)x + (int)il.size()) {} KrsegCRR(int x, std::initializer_list<int>) : v(500 + x) {} };
+struct KrsegCM { int v; KrsegCM(const KrsegE1& x, std::initializer_list<int> il) : v(600 + (int)x + (int)il.size()) {} KrsegCM(int x, std::initializer_list<int>) : v(700 + x) {} };
+struct KrsegCC { int v; KrsegCC(const KrsegE1& x, std::initializer_list<int> il) : v(800 + (int)x + (int)il.size()) {} KrsegCC(const KrsegE2& x, std::initializer_list<int>) : v(900 + (int)x) {} };
+struct KrsegCS { int v; KrsegCS(const KrsegScoped& x, std::initializer_list<int> il) : v(1000 + (int)x + (int)il.size()) {} };
+struct KrsegCRC { int v; KrsegCRC(KrsegE1& x, std::initializer_list<int>) : v(1) { x = KA0; } KrsegCRC(const KrsegE1&, std::initializer_list<int>) : v(2) {} };
+struct KrsegRR { int v; KrsegRR(int&& x, std::initializer_list<int> il) : v(10 * (int)il.size() + x) {} };
+// RVMOVE: a T&& parameter written through, and call-result value categories.
+struct KrsegRW { int v; KrsegRW(int&& x, std::initializer_list<int> il) { x = 9; v = 10 * (int)il.size() + x; } };
+inline int KrsegFour() { return 4; }
+struct KrsegCallO1 { int v; KrsegCallO1(int& x, std::initializer_list<int>) : v(1) { x = 6; } KrsegCallO1(int&& x, std::initializer_list<int>) : v(2) {} };
+struct KrsegCallO2 { int v; KrsegCallO2(const int& x, std::initializer_list<int>) : v(1) {} KrsegCallO2(int&& x, std::initializer_list<int>) : v(2) {} };
+struct KrsegCallO3 { int v; KrsegCallO3(int x, std::initializer_list<int>) : v(1) {} KrsegCallO3(int& x, std::initializer_list<int>) : v(2) {} };
+struct KrsegCallO5 { int v; KrsegCallO5(int&& x, std::initializer_list<int>) : v(x) {} };
+struct KrsegCallR1 { int v; KrsegCallR1(int& x, std::initializer_list<int>) : v(1) { x = 6; } };
+struct KrsegBaVal { int v; KrsegBaVal(int x, std::initializer_list<int> il) { v = x * 10 + (int)il.size(); } };
+struct KrsegBaRef { int v; KrsegBaRef(int& x, std::initializer_list<int> il) { x = 9; v = x * 10 + (int)il.size(); } };
+struct KrsegBaAgg { int a; int b; };
+struct KrsegBaMv { int v; KrsegBaMv(int&& x, std::initializer_list<int> il) : v(1) { x = 9; } KrsegBaMv(const int& x, std::initializer_list<int> il) : v(2) {} };
+inline int KrsegBaFreeMv(KrsegBaMv k) { return k.v; }
+enum class KrsegSe { A, B };
+struct KrsegBaSe { int v; KrsegBaSe(KrsegSe&& x, std::initializer_list<int> il) : v(1) { x = KrsegSe::B; } KrsegBaSe(KrsegSe& x, std::initializer_list<int> il) : v(2) {} };
+inline int KrsegBaFreeSe(KrsegBaSe k) { return k.v; }
+inline int KrsegBaFreeVal(KrsegBaVal k) { return k.v; }
+inline int KrsegBaFreeCr(const KrsegBaVal& k) { return k.v; }
+inline int KrsegBaFreeRr(KrsegBaVal&& k) { return k.v; }
+inline int KrsegBaFreeRef(KrsegBaRef k) { return k.v; }
+inline int KrsegBaFreeLr(KrsegBaVal& k) { return k.v; }
+inline int KrsegBaOv(KrsegBaVal k) { return k.v; }
+inline int KrsegBaOv(int i) { return i + 1000; }
+inline int KrsegBaAggVal(KrsegBaAgg k) { return k.a * 10 + k.b; }
+struct KrsegBaHost
+{
+    int z;
+    int memVal(KrsegBaVal k) { return k.v; }
+    int memCr(const KrsegBaVal& k) { return k.v; }
+    int memRr(KrsegBaVal&& k) { return k.v; }
+    static int staVal(KrsegBaVal k) { return k.v; }
+    int memMv(KrsegBaMv k) { return k.v; }
+    int memSe(KrsegBaSe k) { return k.v; }
+};
+}
+namespace cpp_krseg {
+struct KrsegEI { int v; KrsegEI(KrsegEnum& x, std::initializer_list<int>) : v(1) { x = KE0; } KrsegEI(int& x, std::initializer_list<int>) : v(2) { x = 0; } };
+struct KrsegII { int v; KrsegII(int& x, std::initializer_list<int>) : v(1) { x = 0; } KrsegII(long& x, std::initializer_list<int>) : v(2) { x = 0; } };
+struct KrsegLvCR { int v; KrsegLvCR(const int&, std::initializer_list<int>) : v(1) {} KrsegLvCR(const long&, std::initializer_list<int>) : v(2) {} };
+}
+namespace cpp_krseg {
+struct KrsegConstRef { int v; KrsegConstRef(int& x, std::initializer_list<int>) : v(1) { x = 0; } KrsegConstRef(const int& x, std::initializer_list<int>) : v(2) {} };
+struct KrsegConstLong { int v; KrsegConstLong(int& x, std::initializer_list<int>) : v(1) { x = 0; } KrsegConstLong(long, std::initializer_list<int>) : v(2) {} };
+}
+namespace cpp_krseg {
+struct KrsegConstEnumRef { int v; KrsegConstEnumRef(KrsegEnum& x, std::initializer_list<int>) : v(1) { x = KE0; } KrsegConstEnumRef(const KrsegEnum&, std::initializer_list<int>) : v(2) {} };
+// FWDBR: forwarding `T&&` constructor templates (KrsegFt2 adds a const T& template; KrsegFtMix an int one).
+struct KrsegFt { int v; template <class T> KrsegFt(T&& x, std::initializer_list<int>) : v(std::is_lvalue_reference<T>::value ? 1 : 2) {} };
+struct KrsegFt2 { int v; template <class T> KrsegFt2(T&& x, std::initializer_list<int>) : v(std::is_lvalue_reference<T>::value ? 1 : 2) {} template <class T> KrsegFt2(const T& x, std::initializer_list<int>) : v(3) {} };
+struct KrsegFtMix { int v; KrsegFtMix(int a, std::initializer_list<int>) : v(4) {} template <class T> KrsegFtMix(T&& x, std::initializer_list<int>) : v(std::is_lvalue_reference<T>::value ? 1 : 2) {} };
+// FWDBR r2: a forwarding template writes the caller object of `move x` (clang: x == 9).
+struct KrsegFw { int v; template <class T> KrsegFw(T&& x, std::initializer_list<int>) : v(0) { x = 9; } };
+// FWDBR r3: `move x` of a const int picks the const int& constructor (int&& cannot bind it).
+struct KrsegMvC { int v; KrsegMvC(int&& x, std::initializer_list<int>) : v(1) {} KrsegMvC(const int& x, std::initializer_list<int>) : v(2) {} };
+// FWDBR r4: a moved const int reaches a forwarding template as a const xvalue; the caller keeps its value.
+struct KrsegFc { int v; template <class T> KrsegFc(T&& x, std::initializer_list<int>) : v(7) {} };
+// FWDBR r4: a C++ class argument at a forwarding template (clang deduces T = KrsegBox).
+struct KrsegBox { int v; KrsegBox(int x) : v(x) {} };
+struct KrsegFb2 { int v; template <class T> KrsegFb2(T&& t, std::initializer_list<int>) : v(7) {} };
+// CSENUM: a const enum object moved into a brace ctor binds const E& (clang: 23), never E&& (writes x).
+enum class KrsegCsScoped { CA, CB };
+enum KrsegCsPlain { CPA, CPB };
+struct KrsegCsSc { int v; KrsegCsSc(KrsegCsScoped&& x, std::initializer_list<int>) : v(17) { x = KrsegCsScoped::CB; } KrsegCsSc(const KrsegCsScoped&, std::initializer_list<int>) : v(23) {} };
+struct KrsegCsPl { int v; KrsegCsPl(KrsegCsPlain&& x, std::initializer_list<int>) : v(17) { x = CPB; } KrsegCsPl(const KrsegCsPlain&, std::initializer_list<int>) : v(23) {} };
+// FWDBR r7: with an E& candidate too, a moved const enum still binds const E& (clang: 2).
+struct KrsegCsBe { int v; KrsegCsBe(KrsegCsPlain&, std::initializer_list<int>) : v(1) {} KrsegCsBe(const KrsegCsPlain&, std::initializer_list<int>) : v(2) {} KrsegCsBe(KrsegCsPlain&& x, std::initializer_list<int>) : v(3) { x = CPB; } };
+// FWDBR r7: a forwarding template that writes through its pointer argument (T = int*& binds the caller's q).
+struct KrsegFp { int v; template <class T> KrsegFp(T&& t, std::initializer_list<int>) : v(7) { t = nullptr; } };
+}
+namespace cpp_krseg {
+struct LvrefEI { int v; LvrefEI(int& x) : v(11) { x = 0; } LvrefEI(const int&&) : v(12) {} };
+struct LvrefEI2 { int v; LvrefEI2(int& x) : v(21) { x = 0; } LvrefEI2(long) : v(22) {} };
+struct LvrefII { int v; LvrefII(long& x) : v(31) { x = 0; } LvrefII(int) : v(32) {} };
+struct LvrefSR2 { int v; LvrefSR2(KrsegEC8& x, std::initializer_list<int>) : v(41) { x = KrsegEC8::KC0; } LvrefSR2(const KrsegEC8&, std::initializer_list<int>) : v(42) {} };
+}
+// ENUMMV: a moved mutable unscoped enum binds its own `E&&` candidate (clang: 3), not the backing integer.
+namespace cpp_krseg {
+enum KrsegEm { EmA = 1, EmB = 2 };
+struct KrsegEmBe { int v; KrsegEmBe(KrsegEm&, std::initializer_list<int>) : v(1) {} KrsegEmBe(const KrsegEm&, std::initializer_list<int>) : v(2) {} KrsegEmBe(KrsegEm&&, std::initializer_list<int>) : v(3) {} };
+}
+namespace cpp_krseg {
+// LVCLV: T& + const T& / T + T& constructor pairs at a brace call.
+enum KrsegLvU { KLU1 = 1, KLU2 = 2 };
+enum class KrsegLvS { KLS1 = 1, KLS2 = 2 };
+struct KrsegLvBi { int v; KrsegLvBi(int& x) : v(100 + x) {} KrsegLvBi(const int& x) : v(200 + x) {} };
+struct KrsegLvBu { int v; KrsegLvBu(KrsegLvU& x) : v(100 + (int)x) {} KrsegLvBu(const KrsegLvU& x) : v(200 + (int)x) {} };
+struct KrsegLvBs { int v; KrsegLvBs(KrsegLvS& x) : v(100 + (int)x) {} KrsegLvBs(const KrsegLvS& x) : v(200 + (int)x) {} };
+struct KrsegLvCu { int v; KrsegLvCu(KrsegLvU x) : v(100 + (int)x) {} KrsegLvCu(KrsegLvU& x) : v(200 + (int)x) {} };
+struct KrsegLvCs { int v; KrsegLvCs(KrsegLvS x) : v(100 + (int)x) {} KrsegLvCs(KrsegLvS& x) : v(200 + (int)x) {} };
+inline int KrsegLvRuntime(int x) { return x; }
 }

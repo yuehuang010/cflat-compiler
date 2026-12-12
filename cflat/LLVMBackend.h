@@ -5500,6 +5500,9 @@ private:
         size_t index, const NamedVariable& arg, std::string* fromOut = nullptr) const;
     // CONSTMV: an explicit `move` of a scalar loaded from its own storage (an xvalue of that object).
     bool IsCxxMovedScalarObject(const NamedVariable& arg) const;
+    bool IsCxxScalarTypeUnnamedOk(const NamedVariable& arg) const;
+    bool IsCxxMovedConstScalarObject(const NamedVariable& arg) const;
+    bool IsCxxMovedScalarBraceObject(const NamedVariable& arg) const;
     bool IsCxxFoldedConstObject(const NamedVariable& arg) const;
     std::string CxxFoldedConstLvalueText(const NamedVariable& arg, const std::string& spelling,
                                          std::string constant) const;
@@ -8945,7 +8948,8 @@ private:
                                  std::vector<NamedVariable>& arguments,
                                  const std::vector<CxxBraceArgument>& braceArguments,
                                  std::string& registeredName,
-                                 std::string& error);
+                                 std::string& error,
+                                 const std::string& memberOwnerType = {});
     /*
      * An operator wrapper whose arithmetic operand clang converted into a wrapper-frame temporary
      * for a `const S&` parameter (RawSig::paramTemporaryTypes) is re-spelled to take `const S&`,
@@ -13291,6 +13295,8 @@ public:
     bool nativeConvertingCtorArgs_ = false;
     // A native struct with a constructor taking one or more parameters (not its copy ctor).
     bool HasNativeConvertingCtorCandidate(const std::string& typeName);
+    // A native converting ctor of typeName whose one parameter is classType (or its C++ base).
+    bool HasNativeConvertingCtorFrom(const std::string& typeName, const std::string& classType);
     // A C++ record with a non-explicit conversion operator to a non-primitive type (libc++
     // `__val_expr::operator valarray<T>()`): copy-initializing a class from it is clang's call.
     // includeClassReferenceTargets: `operator T&()`, `operator const T&()`, `operator T&&()` count too.
@@ -13320,7 +13326,9 @@ public:
     // copy-initialization of a class source, since CFlat's ranking never sees a deleted candidate.
     bool HasDeletedConvertingCtor(const std::string& targetType);
     // A C++ record with a non-explicit constructor (or ctor template) callable with one argument.
-    bool HasCxxImplicitConvertingCtor(const std::string& targetType);
+    // fromScalar: a ctor whose one required argument is a class never takes a scalar (two user
+    // conversions), so it is skipped; a class argument may still use it (one user conversion).
+    bool HasCxxImplicitConvertingCtor(const std::string& targetType, bool fromScalar = false);
     // Asks clang about the actual conditional with each arm's exact cv and category (a prvalue
     // arm is a declared-only call, so no copy is modelled). Cached per arm pair.
     CxxTernaryVerdict ClassifyCxxTernary(const TypeAndValue& trueArm, CxxArmCategory trueCategory,
@@ -14745,7 +14753,9 @@ public:
                                               const std::vector<std::string>& lexicalAggregateScopes = {},
                                               const FunctionSymbol* additionalCandidate = nullptr,
                                               bool reportNullPointerTemplateAmbiguity = false,
-                                              const std::vector<antlr4::ParserRuleContext*>* argumentContexts = nullptr);
+                                              const std::vector<antlr4::ParserRuleContext*>* argumentContexts = nullptr,
+                                              const std::string& writtenOperatorForDiagnostic = {},
+                                              const std::string& rewrittenCandidateOperatorForDiagnostic = {});
 
     llvm::Function* GetFunction(const std::string& functionName);
 
@@ -16982,7 +16992,8 @@ public:
     // 383: class static members of anonymous-namespace classes reached by two import groups are refused.
     // 386: preserve top-level volatile on imported C++ pointer objects.
     // 387: C++ type-alias const masks retain multi-level pointee qualifiers (LIVECAST r2).
-    static constexpr int kCHeaderCacheVersion = 387;
+    // 388: CxxMember "fpc" (ctor whose first required argument is a class) is cached.
+    static constexpr int kCHeaderCacheVersion = 388;
     static std::string CompilerBuildStamp();
     static std::string EffectiveBuildStamp();
     // THE switch for "the compiler build is part of cache entry validity": header/request

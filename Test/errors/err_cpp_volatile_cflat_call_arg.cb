@@ -1,0 +1,23 @@
+// VOL3: a C++ `int* volatile*` (volatile at the outer pointee level) passed to a CFlat `int**` parameter.
+// clang refuses the qualification drop ([conv.qual]); the native call path must refuse it too.
+import cpp "cpp_volptr.hpp";
+
+int takeCflatPP(int** p)
+{
+    return 1;
+}
+
+extern int main()
+{
+    expect_error("discards volatile qualifier of its pointee") {
+        int r = takeCflatPP(volptr.getvpp());
+    }
+    expect_error("cannot pass argument 1 ('int* volatile*') to parameter 'p' ('int**')") {
+        int r = takeCflatPP(volptr.getvpp());
+    }
+    // VOLAMB: the tied candidates are listed with their volatile, so each names its own overload.
+    expect_error("volptr.ovP(int*, volatile int*), volptr.ovP(volatile int*, int*)") {
+        int r = volptr.ovP(volptr.ovIp, volptr.ovIp);
+    }
+    return 0;
+}

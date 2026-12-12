@@ -1,0 +1,42 @@
+// RELCONV: with two C++ record operands, user operators and the built-in through operator int rank
+// together (clang). Two equally good user operators, or a user operator better for one operand and
+// the built-in for the other, are ambiguous - never the first viable user operator.
+import cpp "cpp_spaceq.hpp";
+
+int bothDirections()
+{
+    spaceqk.RW2 x = spaceqk.RW2(1);
+    spaceqk.RW2 y = spaceqk.RW2(2);
+    int r = 0;
+    expect_error("use of overloaded operator '>' is ambiguous (with operand types 'spaceqk::RW2' and 'spaceqk::RW2')") {
+        if (x > y) { r = 1; }
+    }
+    return r;
+}
+
+int userVersusBuiltin()
+{
+    spaceqk.RWL x = spaceqk.RWL(1);
+    spaceqk.RWL y = spaceqk.RWL(2);
+    int r = 0;
+    expect_error("use of overloaded operator '>' is ambiguous (with operand types 'spaceqk::RWL' and 'spaceqk::RWL')") {
+        if (x > y) { r = 1; }
+    }
+    return r;
+}
+
+int twoClasses()
+{
+    spaceqw.RW x = spaceqw.RW(1);
+    spaceqw.RX y = spaceqw.RX(2);
+    int r = 0;
+    expect_error("use of overloaded operator '>' is ambiguous (with operand types 'spaceqw::RW' and 'spaceqw::RX')") {
+        if (x > y) { r = 1; }
+    }
+    return r;
+}
+
+extern int main()
+{
+    return bothDirections() + userVersusBuiltin() + twoClasses();
+}

@@ -2372,6 +2372,11 @@ void LLVMBackend::StageCxxOperatorScalarArguments(std::vector<NamedVariable>& ar
 }
 
 namespace {
+// `operator<<int>` lexes as `operator<<`: a name ending in '<' takes a space before its '<'.
+std::string TemplateNameJoin(const std::string& name, const std::string& suffix)
+{
+    return name + (name.ends_with('<') ? " " : "") + suffix;
+}
 // Restores the unnamed-enum macro suppression flag on every return path of a request.
 class MacroIdentityRestore
 {
@@ -3444,9 +3449,15 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                                 ? names.back() : std::string("argument");
                     // An assignment argument never gets here: DiagnoseAssignmentArguments refuses it
                     // at the call site for every callee (ruling 2026-09-27).
-                    error = std::format(
-                        "parameter '{}' of '{}' is a non-const lvalue reference and cannot bind an "
-                        "rvalue; pass an lvalue", parameterName, lookupName);
+                    if (arg.TypeAndValue.Pointer
+                        || (arg.BaseType != nullptr && arg.BaseType->isPointerTy()))
+                        error = std::format("the parameter '{}' of '{}' is a non-const reference to a pointer and "
+                            "cannot bind a pointer rvalue (it is a non-const lvalue reference and cannot bind an rvalue); "
+                            "pass an lvalue", parameterName, lookupName);
+                    else
+                        error = std::format(
+                            "parameter '{}' of '{}' is a non-const lvalue reference and cannot bind an "
+                            "rvalue; pass an lvalue", parameterName, lookupName);
                     return false;
                 }
             }
@@ -3863,8 +3874,8 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                 // An unqualified spelling (unnamed-namespace overloads) is parenthesised: no ADL.
                 targetCall = staticTarget.find("::") != std::string::npos
                         || selected->kind == cflat_cinterop::RawFunctionTemplate::StaticMember
-                    ? staticTarget + explicitSuffix + "("
-                    : "(" + staticTarget + explicitSuffix + ")(";
+                    ? TemplateNameJoin(staticTarget, explicitSuffix) + "("
+                    : "(" + TemplateNameJoin(staticTarget, explicitSuffix) + ")(";
             }
             if (!infixForm)
             {
@@ -5038,7 +5049,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateValue(const std::string& templateNam
             explicitSuffix += (explicitSuffix.empty() ? "<" : ", ") + spelling;
         }
         if (!explicitSuffix.empty()) explicitSuffix += ">";
-        const std::string target = targetSpelling + explicitSuffix;
+        const std::string target = TemplateNameJoin(targetSpelling, explicitSuffix);
         if (functionType.FuncPtrReturnTypeName.empty())
             return RequestCxxFunctionTemplateValueType(key, selected->name, target, dependencyGroups,
                                                        explicitArgs, sourceName, registeredName,
@@ -6758,6 +6769,30 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                 }
                 return true;
             }
+            // A nested `{a, {b, c}}` element of a brace group has no class of its own: the group's
+            // target class builds it, so it is spelled as a list over its children's parameters.
+            if (construction.CxxDirectConstructionType.empty() && construction.CxxDirectConstructionUsesBraces)
+            {
+                std::string list = "{";
+                for (size_t c = 0; c < construction.CxxDirectConstructionArguments.size(); ++c)
+                {
+                    NamedVariable& child = construction.CxxDirectConstructionArguments[c];
+                    const std::string separator = c == 0 ? "" : ", ";
+                    if (child.IsCxxDirectConstruction)
+                    {
+                        std::string nested;
+                        if (!self(child, self, nested)) return false;
+                        list += separator + nested;
+                        continue;
+                    }
+                    std::string spelling;
+                    if (!CxxSpellingForCflatType(argumentType(child).TypeName, spelling)) return false;
+                    list += separator + "p" + std::to_string(parameterSpellings.size());
+                    parameterSpellings.push_back(std::move(spelling));
+                }
+                expression = list + "}";
+                return true;
+            }
             if (const std::string refusal = CxxConstructorRvalueRefBindRefusal(
                     construction.CxxDirectConstructionType,
                     construction.CxxDirectConstructionArguments);
@@ -7054,6 +7089,21 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                     literalCallArguments.emplace_back(i, std::move(literal));
                 continue;
             }
+            // A nested braced list of a group is spelled in place (see appendDirectConstruction).
+            if (arg.IsCxxDirectConstruction && arg.CxxDirectConstructionUsesBraces
+                && arg.CxxDirectConstructionType.empty())
+            {
+                std::string listSpelling;
+                if (!appendDirectConstruction(arg, appendDirectConstruction, listSpelling))
+                {
+                    if (error.empty())
+                        error = std::format("C++ free function '{}' has a direct class construction "
+                                            "argument that cannot be forwarded", functionName);
+                    return false;
+                }
+                callArguments.push_back(std::move(listSpelling));
+                continue;
+            }
             const std::string cflatType = cflatTypeOf(arg);
             if (type.TypeName.empty())
             {
@@ -7232,6 +7282,28 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                  * does: a PROVEN lvalue as the CALLER's object (so `std::swap(x, y)` swaps x and y,
                  * not wrapper copies), anything else as an xvalue a non-const `T&` refuses.
                  */
+                // RVMOVE: a `move x` brace element is x itself as an xvalue: the wrapper takes `T&&` over x.
+                bool movedBraceElement = false;
+                for (const auto& [first, count] : braceGroups)
+                    movedBraceElement = movedBraceElement || (i >= first && i < first + count);
+                if (movedBraceElement && IsCxxMovedScalarBraceObject(arg))
+                {
+                    parameterSpellings.push_back(spelling + " &&");
+                    callArguments.push_back("static_cast<" + spelling + " &&>(p"
+                        + std::to_string(parameterIndex) + ")");
+                    continue;
+                }
+                // `move` of a const scalar is `const T&&`: it binds `const T&` and never writes.
+                if (movedBraceElement && arg.IsExplicitMove && arg.Storage != nullptr
+                    && !type.Pointer && type.IsConstObject() && !IsCxxRecord(type.TypeName)
+                    && (type.IsInteger() != -1 || type.IsFloatingPoint() != -1))
+                {
+                    const std::string constSpelling = "const " + spelling;
+                    parameterSpellings.push_back(constSpelling + " &&");
+                    callArguments.push_back("static_cast<" + constSpelling + " &&>(p"
+                        + std::to_string(parameterIndex) + ")");
+                    continue;
+                }
                 const bool cxxRvalue = !IsProvenCxxScalarLvalue(arg);
                 if (!cxxRvalue && !spelling.ends_with(" &")) spelling += " &";
                 const bool xvalue = cxxRvalue && !spelling.ends_with(" &");
@@ -7389,6 +7461,8 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
             if (infix || unaryOperator) {}
             else if (!cxxExplicitArgs.empty())
             {
+                // `operator<<int>` lexes as `operator<<`: a name ending in '<' needs a space.
+                if (!target.empty() && target.back() == '<') target += ' ';
                 target += "<";
                 for (size_t i = 0; i < cxxExplicitArgs.size(); ++i)
                 {
@@ -8506,7 +8580,8 @@ bool LLVMBackend::RequestCxxFreeBraceCall(const std::string& functionName,
                                           std::vector<NamedVariable>& arguments,
                                           const std::vector<CxxBraceArgument>& braceArguments,
                                           std::string& registeredName,
-                                          std::string& error)
+                                          std::string& error,
+                                          const std::string& memberOwnerType)
 {
         error.clear();
         registeredName.clear();
@@ -8531,7 +8606,7 @@ bool LLVMBackend::RequestCxxFreeBraceCall(const std::string& functionName,
         for (auto& brace : elementsOnly) brace.wrapperArguments.clear();
         ExpandCxxBraceArguments(expanded, elementsOnly);
         if (!RequestCxxFreeFunction(functionName, explicitArgs, expanded, registeredName, error,
-                                    {}, {}, {}, false, groups))
+                                    {}, {}, {}, false, groups, memberOwnerType))
             return false;
         arguments = std::move(expanded);
         return true;

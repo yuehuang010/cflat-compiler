@@ -1,0 +1,19 @@
+// A scalar call result is a prvalue: a direct-brace C++ constructor taking only `int&` refuses it
+// (clang: no matching constructor), for C++ and CFlat callees alike.
+import cpp "cpp_krseg.hpp";
+
+int ErrCallFour() { return 4; }
+
+extern int main()
+{
+    expect_error("C++ brace constructor call 'cpp_krseg.KrsegCallR1' does not match") {
+        cpp_krseg.KrsegCallR1 cppCall{cpp_krseg.KrsegFour(), {}};
+    }
+    expect_error("C++ brace constructor call 'cpp_krseg.KrsegCallR1' does not match") {
+        cpp_krseg.KrsegCallR1 cflatCall{ErrCallFour(), {}};
+    }
+    expect_error("C++ brace constructor call 'cpp_krseg.KrsegCallR1' does not match") {
+        cpp_krseg.KrsegCallR1* newCall = new cpp_krseg.KrsegCallR1{ErrCallFour(), {}};
+    }
+    return 0;
+}

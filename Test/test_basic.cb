@@ -10784,6 +10784,8 @@ extern int main()
     int total  = 0;
     total++; passed += testNovrvAliasRvalueRank() ? 1 : 0;
     total++; passed += testAliasWideRvalueRank() ? 1 : 0;
+    total++; passed += testAliasScalarDoubleRank() ? 1 : 0;
+    total++; passed += testAliasConstScalarRank() ? 1 : 0;
     total++; passed += testAliasWideCastTernaryRank() ? 1 : 0;
     total++; passed += testT118ConstFloatingDims() ? 1 : 0;
     total++; passed += testArrBoundAccept() ? 1 : 0;
@@ -16897,6 +16899,250 @@ bool testAliasWideRvalueRank()
     result &= Test("aliaswide_literal_widen", awPick(5), 2) != 0;
     result &= Test("aliaswide_method_expr_widen", awm.m(a + 1), 2) != 0;
     return result != 0;
+}
+
+int aliasDblMakeInt() { return 9; }
+double aliasDblMakeDouble() { return 9.0; }
+float aliasDblMakeFloat() { return 9.0f; }
+i64 aliasDblMakeI64() { return (i64)9; }
+u8 aliasDblMakeU8() { return (u8)9; }
+bool aliasDblMakeBool() { return true; }
+char aliasDblMakeChar() { return 'a'; }
+
+int aliasDblPickInt(alias int x) { return 1; } int aliasDblPickInt(int x) { return 2; }
+int aliasDblPickDouble(alias double x) { return 1; } int aliasDblPickDouble(double x) { return 2; }
+int aliasDblPickFloat(alias float x) { return 1; } int aliasDblPickFloat(float x) { return 2; }
+int aliasDblPickI64(alias i64 x) { return 1; } int aliasDblPickI64(i64 x) { return 2; }
+int aliasDblPickU8(alias u8 x) { return 1; } int aliasDblPickU8(u8 x) { return 2; }
+int aliasDblPickBool(alias bool x) { return 1; } int aliasDblPickBool(bool x) { return 2; }
+int aliasDblPickChar(alias char x) { return 1; } int aliasDblPickChar(char x) { return 2; }
+
+int aliasDblPickIntValueFirst(int x) { return 2; } int aliasDblPickIntValueFirst(alias int x) { return 1; }
+int aliasDblPickDoubleValueFirst(double x) { return 2; } int aliasDblPickDoubleValueFirst(alias double x) { return 1; }
+int aliasDblPickFloatValueFirst(float x) { return 2; } int aliasDblPickFloatValueFirst(alias float x) { return 1; }
+int aliasDblPickI64ValueFirst(i64 x) { return 2; } int aliasDblPickI64ValueFirst(alias i64 x) { return 1; }
+int aliasDblPickU8ValueFirst(u8 x) { return 2; } int aliasDblPickU8ValueFirst(alias u8 x) { return 1; }
+int aliasDblPickBoolValueFirst(bool x) { return 2; } int aliasDblPickBoolValueFirst(alias bool x) { return 1; }
+int aliasDblPickCharValueFirst(char x) { return 2; } int aliasDblPickCharValueFirst(alias char x) { return 1; }
+
+struct AliasDblMethodRank
+{
+    int pickInt(alias int x) { return 3; } int pickInt(int x) { return 4; }
+    int pickDouble(alias double x) { return 3; } int pickDouble(double x) { return 4; }
+    int pickFloat(alias float x) { return 3; } int pickFloat(float x) { return 4; }
+    int pickI64(alias i64 x) { return 3; } int pickI64(i64 x) { return 4; }
+    int pickU8(alias u8 x) { return 3; } int pickU8(u8 x) { return 4; }
+    int pickBool(alias bool x) { return 3; } int pickBool(bool x) { return 4; }
+    int pickChar(alias char x) { return 3; } int pickChar(char x) { return 4; }
+    int pickIntValueFirst(int x) { return 4; } int pickIntValueFirst(alias int x) { return 3; }
+    int pickDoubleValueFirst(double x) { return 4; } int pickDoubleValueFirst(alias double x) { return 3; }
+    int pickFloatValueFirst(float x) { return 4; } int pickFloatValueFirst(alias float x) { return 3; }
+    int pickI64ValueFirst(i64 x) { return 4; } int pickI64ValueFirst(alias i64 x) { return 3; }
+    int pickU8ValueFirst(u8 x) { return 4; } int pickU8ValueFirst(alias u8 x) { return 3; }
+    int pickBoolValueFirst(bool x) { return 4; } int pickBoolValueFirst(alias bool x) { return 3; }
+    int pickCharValueFirst(char x) { return 4; } int pickCharValueFirst(alias char x) { return 3; }
+};
+
+bool testAliasScalarDoubleRank()
+{
+    int i = 4;
+    double d = 4.0;
+    float f = 4.0f;
+    i64 l = (i64)4;
+    u8 u = 4;
+    bool b = true;
+    char c = 'a';
+    AliasDblMethodRank methods = AliasDblMethodRank();
+    bool result = true;
+
+    result &= Test("aliasdbl_int_lvalue", aliasDblPickInt(i), 1);
+    result &= Test("aliasdbl_int_rvalue", aliasDblPickInt(aliasDblMakeInt()), 2);
+    result &= Test("aliasdbl_double_lvalue", aliasDblPickDouble(d), 1);
+    result &= Test("aliasdbl_double_rvalue", aliasDblPickDouble(aliasDblMakeDouble()), 2);
+    result &= Test("aliasdbl_float_lvalue", aliasDblPickFloat(f), 1);
+    result &= Test("aliasdbl_float_rvalue", aliasDblPickFloat(aliasDblMakeFloat()), 2);
+    result &= Test("aliasdbl_i64_lvalue", aliasDblPickI64(l), 1);
+    result &= Test("aliasdbl_i64_rvalue", aliasDblPickI64(aliasDblMakeI64()), 2);
+    result &= Test("aliasdbl_u8_lvalue", aliasDblPickU8(u), 1);
+    result &= Test("aliasdbl_u8_rvalue", aliasDblPickU8(aliasDblMakeU8()), 2);
+    result &= Test("aliasdbl_bool_lvalue", aliasDblPickBool(b), 1);
+    result &= Test("aliasdbl_bool_rvalue", aliasDblPickBool(aliasDblMakeBool()), 2);
+    result &= Test("aliasdbl_char_lvalue", aliasDblPickChar(c), 1);
+    result &= Test("aliasdbl_char_rvalue", aliasDblPickChar(aliasDblMakeChar()), 2);
+
+    // Explicit move and const lvalues take by-value in both declaration orders (clang: no int& bind).
+    int moveInt = 4;
+    const int constInt = 4;
+    result &= Test("aliasdbl_int_move", aliasDblPickInt(move moveInt), 2);
+    result &= Test("aliasdbl_int_move_value_first", aliasDblPickIntValueFirst(move moveInt), 2);
+    result &= Test("aliasdbl_int_const", aliasDblPickInt(constInt), 2);
+    result &= Test("aliasdbl_int_const_value_first", aliasDblPickIntValueFirst(constInt), 2);
+    result &= Test("aliasdbl_method_int_move", methods.pickInt(move moveInt), 4);
+    result &= Test("aliasdbl_method_int_move_value_first", methods.pickIntValueFirst(move moveInt), 4);
+    result &= Test("aliasdbl_method_int_const", methods.pickInt(constInt), 4);
+    result &= Test("aliasdbl_method_int_const_value_first", methods.pickIntValueFirst(constInt), 4);
+
+    result &= Test("aliasdbl_int_value_first", aliasDblPickIntValueFirst(i), 1);
+    result &= Test("aliasdbl_double_value_first", aliasDblPickDoubleValueFirst(d), 1);
+    result &= Test("aliasdbl_float_value_first", aliasDblPickFloatValueFirst(f), 1);
+    result &= Test("aliasdbl_i64_value_first", aliasDblPickI64ValueFirst(l), 1);
+    result &= Test("aliasdbl_u8_value_first", aliasDblPickU8ValueFirst(u), 1);
+    result &= Test("aliasdbl_bool_value_first", aliasDblPickBoolValueFirst(b), 1);
+    result &= Test("aliasdbl_char_value_first", aliasDblPickCharValueFirst(c), 1);
+
+    result &= Test("aliasdbl_method_int_lvalue", methods.pickInt(i), 3);
+    result &= Test("aliasdbl_method_int_rvalue", methods.pickInt(aliasDblMakeInt()), 4);
+    result &= Test("aliasdbl_method_double_lvalue", methods.pickDouble(d), 3);
+    result &= Test("aliasdbl_method_double_rvalue", methods.pickDouble(aliasDblMakeDouble()), 4);
+    result &= Test("aliasdbl_method_float_lvalue", methods.pickFloat(f), 3);
+    result &= Test("aliasdbl_method_float_rvalue", methods.pickFloat(aliasDblMakeFloat()), 4);
+    result &= Test("aliasdbl_method_i64_lvalue", methods.pickI64(l), 3);
+    result &= Test("aliasdbl_method_i64_rvalue", methods.pickI64(aliasDblMakeI64()), 4);
+    result &= Test("aliasdbl_method_u8_lvalue", methods.pickU8(u), 3);
+    result &= Test("aliasdbl_method_u8_rvalue", methods.pickU8(aliasDblMakeU8()), 4);
+    result &= Test("aliasdbl_method_bool_lvalue", methods.pickBool(b), 3);
+    result &= Test("aliasdbl_method_bool_rvalue", methods.pickBool(aliasDblMakeBool()), 4);
+    result &= Test("aliasdbl_method_char_lvalue", methods.pickChar(c), 3);
+    result &= Test("aliasdbl_method_char_rvalue", methods.pickChar(aliasDblMakeChar()), 4);
+
+    result &= Test("aliasdbl_method_int_value_first", methods.pickIntValueFirst(i), 3);
+    result &= Test("aliasdbl_method_double_value_first", methods.pickDoubleValueFirst(d), 3);
+    result &= Test("aliasdbl_method_float_value_first", methods.pickFloatValueFirst(f), 3);
+    result &= Test("aliasdbl_method_i64_value_first", methods.pickI64ValueFirst(l), 3);
+    result &= Test("aliasdbl_method_u8_value_first", methods.pickU8ValueFirst(u), 3);
+    result &= Test("aliasdbl_method_bool_value_first", methods.pickBoolValueFirst(b), 3);
+    result &= Test("aliasdbl_method_char_value_first", methods.pickCharValueFirst(c), 3);
+    return result;
+}
+
+const int aliasConstGlobalInt = 4;
+const i64 aliasConstGlobalI64 = (i64)4;
+const u8 aliasConstGlobalU8 = 4;
+const bool aliasConstGlobalBool = true;
+const char aliasConstGlobalChar = 65;
+const double aliasConstGlobalDouble = 4.0;
+const float aliasConstGlobalFloat = 4.0f;
+
+struct AliasConstScalarMethods
+{
+    int afInt(alias int x) { return 3; } int afInt(int x) { return 4; }
+    int vfInt(int x) { return 4; } int vfInt(alias int x) { return 3; }
+    int afI64(alias i64 x) { return 3; } int afI64(i64 x) { return 4; }
+    int vfI64(i64 x) { return 4; } int vfI64(alias i64 x) { return 3; }
+    int afU8(alias u8 x) { return 3; } int afU8(u8 x) { return 4; }
+    int vfU8(u8 x) { return 4; } int vfU8(alias u8 x) { return 3; }
+    int afBool(alias bool x) { return 3; } int afBool(bool x) { return 4; }
+    int vfBool(bool x) { return 4; } int vfBool(alias bool x) { return 3; }
+    int afChar(alias char x) { return 3; } int afChar(char x) { return 4; }
+    int vfChar(char x) { return 4; } int vfChar(alias char x) { return 3; }
+    int afDouble(alias double x) { return 3; } int afDouble(double x) { return 4; }
+    int vfDouble(double x) { return 4; } int vfDouble(alias double x) { return 3; }
+    int afFloat(alias float x) { return 3; } int afFloat(float x) { return 4; }
+    int vfFloat(float x) { return 4; } int vfFloat(alias float x) { return 3; }
+};
+
+struct AliasConstScalarMutableFields
+{
+    int intValue = 4; i64 i64Value = (i64)4; u8 u8Value = 4;
+    bool boolValue = true; char charValue = 65;
+    double doubleValue = 4.0; float floatValue = 4.0f;
+};
+
+struct AliasConstScalarDeclaredFields
+{
+    const int intValue = 4; const i64 i64Value = (i64)4; const u8 u8Value = 4;
+    const bool boolValue = true; const char charValue = 65;
+    const double doubleValue = 4.0; const float floatValue = 4.0f;
+};
+
+int aliasConstAfInt(alias int x) { return 1; } int aliasConstAfInt(int x) { return 2; }
+int aliasConstVfInt(int x) { return 2; } int aliasConstVfInt(alias int x) { return 1; }
+int aliasConstAfI64(alias i64 x) { return 1; } int aliasConstAfI64(i64 x) { return 2; }
+int aliasConstVfI64(i64 x) { return 2; } int aliasConstVfI64(alias i64 x) { return 1; }
+int aliasConstAfU8(alias u8 x) { return 1; } int aliasConstAfU8(u8 x) { return 2; }
+int aliasConstVfU8(u8 x) { return 2; } int aliasConstVfU8(alias u8 x) { return 1; }
+int aliasConstAfBool(alias bool x) { return 1; } int aliasConstAfBool(bool x) { return 2; }
+int aliasConstVfBool(bool x) { return 2; } int aliasConstVfBool(alias bool x) { return 1; }
+int aliasConstAfChar(alias char x) { return 1; } int aliasConstAfChar(char x) { return 2; }
+int aliasConstVfChar(char x) { return 2; } int aliasConstVfChar(alias char x) { return 1; }
+int aliasConstAfDouble(alias double x) { return 1; } int aliasConstAfDouble(double x) { return 2; }
+int aliasConstVfDouble(double x) { return 2; } int aliasConstVfDouble(alias double x) { return 1; }
+int aliasConstAfFloat(alias float x) { return 1; } int aliasConstAfFloat(float x) { return 2; }
+int aliasConstVfFloat(float x) { return 2; } int aliasConstVfFloat(alias float x) { return 1; }
+int aliasConstCAfInt(const alias int x) { return 1; } int aliasConstCAfInt(int x) { return 2; }
+int aliasConstCVfInt(int x) { return 2; } int aliasConstCVfInt(const alias int x) { return 1; }
+int aliasConstCAfDouble(const alias double x) { return 1; } int aliasConstCAfDouble(double x) { return 2; }
+int aliasConstCVfDouble(double x) { return 2; } int aliasConstCVfDouble(const alias double x) { return 1; }
+
+int aliasConstParamInt(const int k) { AliasConstScalarMethods m = AliasConstScalarMethods(); return aliasConstAfInt(k) * 1000 + aliasConstVfInt(k) * 100 + m.afInt(k) * 10 + m.vfInt(k); }
+int aliasConstParamI64(const i64 k) { AliasConstScalarMethods m = AliasConstScalarMethods(); return aliasConstAfI64(k) * 1000 + aliasConstVfI64(k) * 100 + m.afI64(k) * 10 + m.vfI64(k); }
+int aliasConstParamU8(const u8 k) { AliasConstScalarMethods m = AliasConstScalarMethods(); return aliasConstAfU8(k) * 1000 + aliasConstVfU8(k) * 100 + m.afU8(k) * 10 + m.vfU8(k); }
+int aliasConstParamBool(const bool k) { AliasConstScalarMethods m = AliasConstScalarMethods(); return aliasConstAfBool(k) * 1000 + aliasConstVfBool(k) * 100 + m.afBool(k) * 10 + m.vfBool(k); }
+int aliasConstParamChar(const char k) { AliasConstScalarMethods m = AliasConstScalarMethods(); return aliasConstAfChar(k) * 1000 + aliasConstVfChar(k) * 100 + m.afChar(k) * 10 + m.vfChar(k); }
+int aliasConstParamDouble(const double k) { AliasConstScalarMethods m = AliasConstScalarMethods(); return aliasConstAfDouble(k) * 1000 + aliasConstVfDouble(k) * 100 + m.afDouble(k) * 10 + m.vfDouble(k); }
+int aliasConstParamFloat(const float k) { AliasConstScalarMethods m = AliasConstScalarMethods(); return aliasConstAfFloat(k) * 1000 + aliasConstVfFloat(k) * 100 + m.afFloat(k) * 10 + m.vfFloat(k); }
+
+bool testAliasConstScalarRank()
+{
+    const int li = 4; const i64 ll = (i64)4; const u8 lu = 4;
+    const bool lb = true; const char lc = 65; const double ld = 4.0; const float lf = 4.0f;
+    int i = 4; int moveAliasFirst = 4; int moveValueFirst = 4; double d = 4.0;
+    AliasConstScalarMethods m = AliasConstScalarMethods();
+    AliasConstScalarMutableFields mutableFields = AliasConstScalarMutableFields();
+    const AliasConstScalarMutableFields* parentConstFields = &mutableFields;
+    AliasConstScalarDeclaredFields declaredFields = AliasConstScalarDeclaredFields();
+    bool result = true;
+
+    result &= Test("aliasconst_int_local", aliasConstAfInt(li) * 1000 + aliasConstVfInt(li) * 100 + m.afInt(li) * 10 + m.vfInt(li), 2244);
+    result &= Test("aliasconst_i64_local", aliasConstAfI64(ll) * 1000 + aliasConstVfI64(ll) * 100 + m.afI64(ll) * 10 + m.vfI64(ll), 2244);
+    result &= Test("aliasconst_u8_local", aliasConstAfU8(lu) * 1000 + aliasConstVfU8(lu) * 100 + m.afU8(lu) * 10 + m.vfU8(lu), 2244);
+    result &= Test("aliasconst_bool_local", aliasConstAfBool(lb) * 1000 + aliasConstVfBool(lb) * 100 + m.afBool(lb) * 10 + m.vfBool(lb), 2244);
+    result &= Test("aliasconst_char_local", aliasConstAfChar(lc) * 1000 + aliasConstVfChar(lc) * 100 + m.afChar(lc) * 10 + m.vfChar(lc), 2244);
+    result &= Test("aliasconst_double_local", aliasConstAfDouble(ld) * 1000 + aliasConstVfDouble(ld) * 100 + m.afDouble(ld) * 10 + m.vfDouble(ld), 2244);
+    result &= Test("aliasconst_float_local", aliasConstAfFloat(lf) * 1000 + aliasConstVfFloat(lf) * 100 + m.afFloat(lf) * 10 + m.vfFloat(lf), 2244);
+    result &= Test("aliasconst_const_alias_int_alias_first", aliasConstCAfInt(li), 1);
+    result &= Test("aliasconst_const_alias_int_value_first", aliasConstCVfInt(li), 1);
+    result &= Test("aliasconst_const_alias_double_alias_first", aliasConstCAfDouble(ld), 1);
+    result &= Test("aliasconst_const_alias_double_value_first", aliasConstCVfDouble(ld), 1);
+    result &= Test("aliasconst_const_alias_int_expr_alias_first", aliasConstCAfInt(i + 1), 2);
+    result &= Test("aliasconst_const_alias_int_expr_value_first", aliasConstCVfInt(i + 1), 2);
+    result &= Test("aliasconst_const_alias_int_move_alias_first", aliasConstCAfInt(move moveAliasFirst), 2);
+    result &= Test("aliasconst_const_alias_int_move_value_first", aliasConstCVfInt(move moveValueFirst), 2);
+    result &= Test("aliasconst_const_alias_double_expr_alias_first", aliasConstCAfDouble(d + 1.0), 2);
+    result &= Test("aliasconst_const_alias_double_expr_value_first", aliasConstCVfDouble(d + 1.0), 2);
+
+    result &= Test("aliasconst_int_global", aliasConstAfInt(aliasConstGlobalInt) * 1000 + aliasConstVfInt(aliasConstGlobalInt) * 100 + m.afInt(aliasConstGlobalInt) * 10 + m.vfInt(aliasConstGlobalInt), 2244);
+    result &= Test("aliasconst_i64_global", aliasConstAfI64(aliasConstGlobalI64) * 1000 + aliasConstVfI64(aliasConstGlobalI64) * 100 + m.afI64(aliasConstGlobalI64) * 10 + m.vfI64(aliasConstGlobalI64), 2244);
+    result &= Test("aliasconst_u8_global", aliasConstAfU8(aliasConstGlobalU8) * 1000 + aliasConstVfU8(aliasConstGlobalU8) * 100 + m.afU8(aliasConstGlobalU8) * 10 + m.vfU8(aliasConstGlobalU8), 2244);
+    result &= Test("aliasconst_bool_global", aliasConstAfBool(aliasConstGlobalBool) * 1000 + aliasConstVfBool(aliasConstGlobalBool) * 100 + m.afBool(aliasConstGlobalBool) * 10 + m.vfBool(aliasConstGlobalBool), 2244);
+    result &= Test("aliasconst_char_global", aliasConstAfChar(aliasConstGlobalChar) * 1000 + aliasConstVfChar(aliasConstGlobalChar) * 100 + m.afChar(aliasConstGlobalChar) * 10 + m.vfChar(aliasConstGlobalChar), 2244);
+    result &= Test("aliasconst_double_global", aliasConstAfDouble(aliasConstGlobalDouble) * 1000 + aliasConstVfDouble(aliasConstGlobalDouble) * 100 + m.afDouble(aliasConstGlobalDouble) * 10 + m.vfDouble(aliasConstGlobalDouble), 2244);
+    result &= Test("aliasconst_float_global", aliasConstAfFloat(aliasConstGlobalFloat) * 1000 + aliasConstVfFloat(aliasConstGlobalFloat) * 100 + m.afFloat(aliasConstGlobalFloat) * 10 + m.vfFloat(aliasConstGlobalFloat), 2244);
+
+    result &= Test("aliasconst_int_field", aliasConstAfInt(declaredFields.intValue) * 1000 + aliasConstVfInt(declaredFields.intValue) * 100 + m.afInt(declaredFields.intValue) * 10 + m.vfInt(declaredFields.intValue), 2244);
+    result &= Test("aliasconst_i64_field", aliasConstAfI64(declaredFields.i64Value) * 1000 + aliasConstVfI64(declaredFields.i64Value) * 100 + m.afI64(declaredFields.i64Value) * 10 + m.vfI64(declaredFields.i64Value), 2244);
+    result &= Test("aliasconst_u8_field", aliasConstAfU8(declaredFields.u8Value) * 1000 + aliasConstVfU8(declaredFields.u8Value) * 100 + m.afU8(declaredFields.u8Value) * 10 + m.vfU8(declaredFields.u8Value), 2244);
+    result &= Test("aliasconst_bool_field", aliasConstAfBool(declaredFields.boolValue) * 1000 + aliasConstVfBool(declaredFields.boolValue) * 100 + m.afBool(declaredFields.boolValue) * 10 + m.vfBool(declaredFields.boolValue), 2244);
+    result &= Test("aliasconst_char_field", aliasConstAfChar(declaredFields.charValue) * 1000 + aliasConstVfChar(declaredFields.charValue) * 100 + m.afChar(declaredFields.charValue) * 10 + m.vfChar(declaredFields.charValue), 2244);
+    result &= Test("aliasconst_double_field", aliasConstAfDouble(declaredFields.doubleValue) * 1000 + aliasConstVfDouble(declaredFields.doubleValue) * 100 + m.afDouble(declaredFields.doubleValue) * 10 + m.vfDouble(declaredFields.doubleValue), 2244);
+    result &= Test("aliasconst_float_field", aliasConstAfFloat(declaredFields.floatValue) * 1000 + aliasConstVfFloat(declaredFields.floatValue) * 100 + m.afFloat(declaredFields.floatValue) * 10 + m.vfFloat(declaredFields.floatValue), 2244);
+
+    result &= Test("aliasconst_int_parentfield", aliasConstAfInt(parentConstFields->intValue) * 1000 + aliasConstVfInt(parentConstFields->intValue) * 100 + m.afInt(parentConstFields->intValue) * 10 + m.vfInt(parentConstFields->intValue), 2244);
+    result &= Test("aliasconst_i64_parentfield", aliasConstAfI64(parentConstFields->i64Value) * 1000 + aliasConstVfI64(parentConstFields->i64Value) * 100 + m.afI64(parentConstFields->i64Value) * 10 + m.vfI64(parentConstFields->i64Value), 2244);
+    result &= Test("aliasconst_u8_parentfield", aliasConstAfU8(parentConstFields->u8Value) * 1000 + aliasConstVfU8(parentConstFields->u8Value) * 100 + m.afU8(parentConstFields->u8Value) * 10 + m.vfU8(parentConstFields->u8Value), 2244);
+    result &= Test("aliasconst_bool_parentfield", aliasConstAfBool(parentConstFields->boolValue) * 1000 + aliasConstVfBool(parentConstFields->boolValue) * 100 + m.afBool(parentConstFields->boolValue) * 10 + m.vfBool(parentConstFields->boolValue), 2244);
+    result &= Test("aliasconst_char_parentfield", aliasConstAfChar(parentConstFields->charValue) * 1000 + aliasConstVfChar(parentConstFields->charValue) * 100 + m.afChar(parentConstFields->charValue) * 10 + m.vfChar(parentConstFields->charValue), 2244);
+    result &= Test("aliasconst_double_parentfield", aliasConstAfDouble(parentConstFields->doubleValue) * 1000 + aliasConstVfDouble(parentConstFields->doubleValue) * 100 + m.afDouble(parentConstFields->doubleValue) * 10 + m.vfDouble(parentConstFields->doubleValue), 2244);
+    result &= Test("aliasconst_float_parentfield", aliasConstAfFloat(parentConstFields->floatValue) * 1000 + aliasConstVfFloat(parentConstFields->floatValue) * 100 + m.afFloat(parentConstFields->floatValue) * 10 + m.vfFloat(parentConstFields->floatValue), 2244);
+
+    result &= Test("aliasconst_int_param", aliasConstParamInt(4), 2244);
+    result &= Test("aliasconst_i64_param", aliasConstParamI64((i64)4), 2244);
+    result &= Test("aliasconst_u8_param", aliasConstParamU8((u8)4), 2244);
+    result &= Test("aliasconst_bool_param", aliasConstParamBool(true), 2244);
+    result &= Test("aliasconst_char_param", aliasConstParamChar((char)65), 2244);
+    result &= Test("aliasconst_double_param", aliasConstParamDouble(4.0), 2244);
+    result &= Test("aliasconst_float_param", aliasConstParamFloat(4.0f), 2244);
+    return result;
 }
 
 // ALIASWIDE r2: a scalar cast and a `?:` with a prvalue arm are prvalues; two lvalue arms stay a slot.

@@ -907,6 +907,17 @@ LLVMBackend::NamedVariable MainListener::ParseCastExpressionImpl(CFlatParser::Ca
                     if (compiler->ApplyCxxConversionOperator(converted, destTypeName, true))
                         return converted;
                 }
+                // `(void*)v`: operator T*() then T* -> void* is an implicit sequence only; clang
+                // rejects an explicit `operator T*()` here ([over.match.conv] direct-init).
+                if (destTypeName.TypeName == "void" && destTypeName.ValuePointerDepth() == 1)
+                {
+                    auto converted = namedVar;
+                    converted.TypeAndValue.TypeName = sourceTypeName;
+                    if (cxxCastStorage != nullptr) converted.Storage = cxxCastStorage;
+                    if (compiler->ApplyCxxConversionOperator(converted, destTypeName, false, false, {},
+                            nullptr, true))
+                        return converted;
+                }
 
                 LLVMBackend::TypeAndValue sourceType;
                 sourceType.TypeName = sourceTypeName;

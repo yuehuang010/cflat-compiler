@@ -1,0 +1,21 @@
+// VOLRES: a deduced `U**` takes the written pattern, so the volatile of `int* volatile*` (the address of a
+// volatile pointer object) is not absorbed: clang refuses (`int**` cannot bind it). `U*` keeps it (accepted).
+import cpp "cpp_volptr.hpp";
+
+extern int main()
+{
+    expect_error("discard the volatile qualifier of its pointee") {
+        int a = volptr.t_pp(&volptr.v2ovp);
+    }
+    expect_error("discard the volatile qualifier of its pointee") {
+        int b = volptr.t_pp(&volptr.hv.f);
+    }
+    // VOLTPL r2: `U**&&` (prvalue address) and `U**&` (lvalue) judge the referent's levels; clang refuses both.
+    expect_error("discard the volatile qualifier of its pointee") {
+        int c = volptr.r2(&volptr.v2ovp);
+    }
+    expect_error("discard the volatile qualifier of its pointee") {
+        int d = volptr.r2b(volptr.ovpp);
+    }
+    return 0;
+}

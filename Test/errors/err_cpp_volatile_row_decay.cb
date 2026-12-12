@@ -1,0 +1,18 @@
+// VOL3: a row of a C++ `volatile int[2][3]` decays to `volatile int*`; a plain `int*` drops volatile
+// ([conv.qual]). Assignment/init must refuse it as clang does.
+import cpp "cpp_volptr.hpp";
+
+extern int main()
+{
+    expect_error("discards volatile qualifier of its pointee") {
+        int* t = volptr.dv2[0];
+    }
+    expect_error("cannot convert 'volatile int*' to 'int*'") {
+        int* t = volptr.dv2[0];
+    }
+    // VOL3 r3: a const volatile pointee spells 'const volatile int', as clang does.
+    expect_error("cannot convert 'const volatile int*' to 'const int*'") {
+        const int* t = volptr.getcv();
+    }
+    return 0;
+}

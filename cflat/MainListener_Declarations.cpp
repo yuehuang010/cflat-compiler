@@ -8660,10 +8660,12 @@ void MainListener::PrepareCxxBraceElement(LLVMBackend::NamedVariable& element,
     else if (element.TypeAndValue.Pointer && !targetIsReference)
         element.CxxImportedLiteral = compiler->CxxImportedConstantLiteral(element);
     // A non-const scalar lvalue keeps its address: the chosen constructor may take it as `T&`.
+    // RVMOVE: `move x` of a scalar object stays that object (an xvalue), as `std::move(x)` in C++.
     else if (!compiler->IsCxxRecord(element.TypeAndValue.TypeName) && !targetIsReference
         && !(element.Storage != nullptr && !element.IsRvalue && !element.IsExplicitMove
             && !compiler->IsCxxConstScalarSource(element)
-            && compiler->IsProvenCxxScalarLvalue(element)))
+            && compiler->IsProvenCxxScalarLvalue(element))
+        && !compiler->IsCxxMovedScalarBraceObject(element))
     {
         element.CxxImportedLiteral = compiler->CxxImportedConstantLiteral(element);
         // BRACEGL: a mutable scalar lvalue (name, field, `*p`) stays an lvalue, as on the paren path.
@@ -8687,6 +8689,9 @@ void MainListener::PrepareCxxBraceElement(LLVMBackend::NamedVariable& element,
         else if (element.Storage != nullptr)
             compiler->DeferAliasDeclStructTemp(element.Storage);
     }
+    // RVMOVE: the moved object binds by address; like the by-value copy it replaces, it retires no name.
+    if (compiler->IsCxxMovedScalarBraceObject(element) || compiler->IsCxxMovedConstScalarObject(element))
+        element.CallerName.clear();
     targetTypes.push_back(targetSpelling);
 }
 
@@ -12216,6 +12221,9 @@ bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
                 addressVar.Storage = cxxRetTemp;
                 addressVar.IsExplicitMove = true;
             }
+            // RVMOVE r3: a moved scalar object is bound by address and retires no name (as the brace path).
+            if (compiler->IsCxxMovedScalarBraceObject(addressVar) || compiler->IsCxxMovedConstScalarObject(addressVar))
+                addressVar.CallerName.clear();
             ctorArgumentAddresses.push_back(std::move(addressVar));
             LLVMBackend::NamedVariable argVar = nv;
             argVar.Primary = argValue;
@@ -12226,6 +12234,9 @@ bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
             // A positional argument keeps its source variable's name here; the wrapper call
             // would read it as a named argument (`T(l1, l2)` -> "named argument 'l1'").
             argVar.TypeAndValue.VariableName.clear();
+            if (compiler->IsCxxMovedScalarBraceObject(ctorArgumentAddresses.back())
+                || compiler->IsCxxMovedConstScalarObject(ctorArgumentAddresses.back()))
+                argVar.CallerName.clear();
             ctorArguments.push_back(std::move(argVar));
         }
         if (!braceArguments.empty())
@@ -12236,11 +12247,20 @@ bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
                 typeName, ctorArgumentAddresses, argValues);
             // KMPAREN: a forwarding ctor template binds a scalar lvalue's object, as the paren
             // expression path does (the wrapper takes it as `T &` / `const T &`).
+            // The brace selector ranks a scalar lvalue only with its storage (ENUMLV): keep the
+            // address for every brace-list ctor, as the forwarding-template path already does.
+            for (size_t ai = 0; ai < ctorArguments.size() && ai < ctorArgumentAddresses.size(); ++ai)
+                if (!ctorArguments[ai].TypeAndValue.Pointer
+                    && !compiler->IsCxxRecord(ctorArguments[ai].TypeAndValue.TypeName)
+                    && (compiler->IsProvenCxxScalarLvalue(ctorArgumentAddresses[ai])
+                        || compiler->IsCxxMovedScalarBraceObject(ctorArgumentAddresses[ai])))
+                    ctorArguments[ai].Storage = ctorArgumentAddresses[ai].Storage;
+            // FWDBR r7: a pointer lvalue at a forwarding template binds the caller's object (`T* &`).
             if (compiler->CxxRecordHasForwardingCtorTemplate(typeName))
                 for (size_t ai = 0; ai < ctorArguments.size() && ai < ctorArgumentAddresses.size(); ++ai)
-                    if (!ctorArguments[ai].TypeAndValue.Pointer
-                        && !compiler->IsCxxRecord(ctorArguments[ai].TypeAndValue.TypeName)
-                        && compiler->IsProvenCxxScalarLvalue(ctorArgumentAddresses[ai]))
+                    if (ctorArguments[ai].TypeAndValue.Pointer && !ctorArguments[ai].IsRvalue
+                        && !ctorArguments[ai].IsExplicitMove && ctorArguments[ai].CxxLvalueKind == 1
+                        && ctorArgumentAddresses[ai].Storage != nullptr)
                         ctorArguments[ai].Storage = ctorArgumentAddresses[ai].Storage;
             if (!compiler->RequestCxxBraceConstructor(
                     typeName, ctorArguments, braceArguments,
@@ -12297,6 +12317,23 @@ bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
                     const auto& address = ctorArgumentAddresses[j];
                     const auto& param = params[i + 1];
                     auto& arg = wrapperArguments[i + 1];
+                    // FWDBR r4: a class object binds by address to a reference parameter of a
+                    // forwarding-template class (the class-argument wrapper spells its own type).
+                    if (compiler->CxxRecordHasForwardingCtorTemplate(typeName)
+                        && (param.IsAlias || param.IsRvalueRef) && param.Pointer && !param.ElemPointer
+                        && compiler->IsCxxRecord(address.TypeAndValue.TypeName)
+                        && !address.TypeAndValue.Pointer && address.Storage != nullptr)
+                    {
+                        arg.Storage = address.Storage;
+                        continue;
+                    }
+                    // RVMOVE r2: a moved scalar object binds by address to the wrapper's `T &&`.
+                    if (param.IsRvalueRef && param.Pointer && !param.ElemPointer
+                        && compiler->IsCxxMovedScalarBraceObject(address))
+                    {
+                        arg.Storage = address.Storage;
+                        continue;
+                    }
                     if (!param.IsAlias || !param.Pointer || param.ElemPointer
                         || param.IsRvalueRef || param.CxxConstRef())
                         continue;
@@ -12317,7 +12354,15 @@ bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
                     // Only an exact referent type binds by address (clang: int& cannot bind short).
                     const std::string sourceType = compiler->ResolveTypeAlias(address.TypeAndValue.TypeName);
                     const std::string referentType = compiler->ResolveTypeAlias(param.TypeName);
-                    if (CanonicalPrimitiveTypeName(sourceType) != CanonicalPrimitiveTypeName(referentType))
+                    // FWDBR: a forwarding template binds an imported enum lvalue as `E &`, which the
+                    // wrapper reports by the enum's backing integer.
+                    const std::string enumKey = compiler->ResolveEnumTypeName(address.TypeAndValue.TypeName);
+                    const bool sameEnum = !enumKey.empty()
+                        && compiler->CxxRecordHasForwardingCtorTemplate(typeName)
+                        && compiler->enumBackingTypes.count(enumKey) != 0
+                        && compiler->enumBackingTypes.at(enumKey) == referentType;
+                    if (CanonicalPrimitiveTypeName(sourceType) != CanonicalPrimitiveTypeName(referentType)
+                        && !sameEnum)
                     {
                         LogErrorContext(direct, std::format(
                             "argument {} of C++ constructor '{}': cannot bind '{}' lvalue "

@@ -1,0 +1,4 @@
+expect_error("field initializer: cannot infer struct type for argument position 1") {
+    struct NewNativeViewReject { int value; NewNativeViewReject(int a, int[] xs) { value = a + xs[0]; } };
+    extern int main() { NewNativeViewReject* p = new NewNativeViewReject(3, {1, 2}); delete p; return 0; }
+}

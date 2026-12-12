@@ -9934,6 +9934,154 @@ int SpaceqRelationalTemplateLegs()
     return 0;
 }
 
+// Same-class relational with no operator>: both sides take operator int (clang built-in).
+int SpaceqSameClassRelLegs()
+{
+    spaceqa.RA x = spaceqa.RA(1);
+    spaceqa.RA y = spaceqa.RA(2);
+    if (!(y > x)) return 300640;
+    if (x > y) return 300641;
+    if (x > x) return 300642;
+    // A user operator taking the converted right operand as scalar beats the built-in (clang 1).
+    spaceqw.RW p = spaceqw.RW(1);
+    spaceqw.RW q = spaceqw.RW(2);
+    if (!(p > q)) return 300643;
+    // Left-side twin: the converted left operand reaches operator>(int, const RX&) (clang 1).
+    spaceqw.RX u = spaceqw.RX(1);
+    spaceqw.RX v = spaceqw.RX(2);
+    if (!(u > v)) return 300644;
+    return 0;
+}
+
+// Record-record ranking: each operand converts once; an exact user operator beats a double one; mixed signs.
+int SpaceqRecordRelRankLegs()
+{
+    spaceqk.RK a = spaceqk.RK(1);
+    spaceqk.RK b = spaceqk.RK(2);
+    int before = spaceqk.calls;
+    if (a > b) return 300645;
+    if (spaceqk.calls - before != 2) return 300646;
+    spaceqk.RW4 c = spaceqk.RW4(1);
+    spaceqk.RW4 d = spaceqk.RW4(2);
+    if (!(c > d)) return 300647;
+    // RU > RS: built-in (unsigned, int) converts -1 to unsigned (clang 0, a signed compare says 1).
+    spaceqk.RU u = spaceqk.RU(1);
+    spaceqk.RS s = spaceqk.RS(-1);
+    if (u > s) return 300648;
+    if (!(s > u)) return 300649;
+    return 0;
+}
+
+// A class template operator< beside a non-template for the same record: a scalar right operand takes the
+// template (clang 1); `a < a` takes the non-template (clang 0); template-only operator< takes the scalar (clang 1).
+int SpaceqRelTemplateOverNonTemplateLegs()
+{
+    spaceqo.RB a = spaceqo.RB(3);
+    if (!(a < 5)) return 300650;
+    if (a < a) return 300651;
+    spaceqo.TO t = spaceqo.TO(3);
+    if (!(t < 5)) return 300652;
+    return 0;
+}
+
+// CFlat operator-(RN, RN) is not viable for `a - 5` (explicit RN(int)): built-in via operator int (clang -2);
+// `a - a` takes the CFlat operator. `5 < a` on RB: neither operator< takes a scalar first (clang 0).
+int operator-(spaceqo.RN l, spaceqo.RN r) { return 7; }
+// RELOPS3: a C++ enum takes no int (clang -2 for `a - 5`); CFlat operator-(RD, double) takes no int either.
+int operator-(spaceqo.RN l, spaceqo.E r) { return 17; }
+int operator-(spaceqo.RD l, double r) { return 11; }
+int SpaceqRelNoViableCandidateLegs()
+{
+    spaceqo.RN a = spaceqo.RN(3);
+    if (a - 5 != -2) return 300653;
+    if (a - a != 7) return 300654;
+    if (5 - a != 2) return 300655;
+    if (spaceqo.RN(4) - 1 != 3) return 300656;
+    double d = a - 0.5;
+    if (d != 2.5) return 300657;
+    spaceqo.RB b = spaceqo.RB(3);
+    if (5 < b) return 300658;
+    if (!(2 < b)) return 300659;
+    return 0;
+}
+
+// RELOPS3: int -> double is not viable at a CFlat call (2026-10-29), so `d - 5` takes the built-in (clang -2);
+// `5 - d` takes the built-in too (clang 2).
+int SpaceqRelScalarUnviableLegs()
+{
+    spaceqo.RD d = spaceqo.RD(3);
+    if (d - 5 != -2) return 300660;
+    if (5 - d != 2) return 300661;
+    return 0;
+}
+
+// RELOPS4: CFlat relational overloads on RN are provably unviable for `a OP 5` (int -> double at a CFlat
+// call): built-in via operator int (clang: 3 < 5 true, 7 > 5 true). Each marker returns true, so a pick shows.
+bool operator<(spaceqo.RN l, double r) { return true; }
+bool operator<=(spaceqo.RN l, double r) { return true; }
+bool operator>(spaceqo.RN l, double r) { return true; }
+bool operator>=(spaceqo.RN l, double r) { return true; }
+bool operator==(spaceqo.RN l, double r) { return true; }
+bool operator!=(spaceqo.RN l, double r) { return true; }
+// RELOPS4: CFlat unary operators on a C++ class operand are found by lookup and win over the built-in
+// (clang: -a 9, +a 21, ~a 33, !a true).
+int operator-(spaceqo.RN a) { return 9; }
+int operator+(spaceqo.RN a) { return 21; }
+int operator~(spaceqo.RN a) { return 33; }
+bool operator!(spaceqo.RN a) { return true; }
+int SpaceqRelCFlatRelationalLegs()
+{
+    spaceqo.RN a = spaceqo.RN(3);
+    if (!(a < 5)) return 300670;
+    if (!(a <= 5)) return 300671;
+    if (a > 5) return 300672;
+    if (a >= 5) return 300673;
+    if (a == 5) return 300674;
+    if (!(a != 5)) return 300675;
+    spaceqo.RN b = spaceqo.RN(7);
+    if (b < 5) return 300676;
+    if (b <= 5) return 300677;
+    if (!(b > 5)) return 300678;
+    if (!(b >= 5)) return 300679;
+    if (b == 5) return 300680;
+    if (!(b != 5)) return 300681;
+    return 0;
+}
+
+int SpaceqRelCFlatUnaryLegs()
+{
+    spaceqo.RN a = spaceqo.RN(3);
+    if (-a != 9) return 300682;
+    if (+a != 21) return 300683;
+    if (~a != 33) return 300684;
+    bool negated = !a;
+    if (!negated) return 300685;
+    return 0;
+}
+
+// RDDERIV: a derived class in the header (RD : RN) must not flip `a - 5` (clang -2: built-in via operator int).
+// CFlat operator-(RN, RN) is not viable for the scalar (explicit RN(int)); `a - a` takes the CFlat operator (clang 7).
+int operator-(spaceqd.RN l, spaceqd.RN r) { return 7; }
+// RDDERIV r2: PC(const RN&) is a class-parameter converting ctor, not a scalar converter.
+int operator-(spaceqd.PC l, spaceqd.PC r) { return 7; }
+// RDDERIV r3: PC2(const RN& = RN(0)) takes a class with every argument defaulted; still no scalar route.
+int operator-(spaceqd.PC2 l, spaceqd.PC2 r) { return 7; }
+int SpaceqDerivedRnLegs()
+{
+    spaceqd.RN a = spaceqd.RN(3);
+    if (a - 5 != -2) return 300686;
+    if (a - a != 7) return 300687;
+    if (5 - a != 2) return 300688;
+    spaceqd.RD d = spaceqd.RD(3);
+    if (d - 5 != -2) return 300689;
+    spaceqd.PC c = spaceqd.PC(2);
+    if (c - 5 != -3) return 300690;
+    if (c - a != 7) return 300691;
+    spaceqd.PC2 c2 = spaceqd.PC2(2);
+    if (c2 - 5 != -3) return 300692;
+    return 0;
+}
+
 extern int main()
 {
     int cgrrefLegCode = CgrrefAcceptLegs();
@@ -34542,6 +34690,84 @@ extern int main()
         if (cxxconvlq.dttSlotOf(cvExplicit) != 1) return 64848;
         if (cxxconvlq.dttSlotOf(cvImplicit) != 1) return 64849;
     }
+    // DELPTR3: live int** and void* operators support each clang-accepted conversion form.
+    {
+        using Dptr3CVoid = const void;
+        cxxconvlq.DPtr3Deep deep = default;
+        cxxconvlq.DPtr3Void voidValue = default;
+        cxxconvlq.dptr3Reset();
+        int** deepPPCast = (int**)deep;
+        if (cxxconvlq.dptr3DeepPP(deepPPCast) != 11) return 64850;
+        cxxconvlq.dptr3Reset();
+        void* deepVoidCast = (void*)deep;
+        if (cxxconvlq.dptr3DeepVoid(deepVoidCast) != 11) return 64851;
+        cxxconvlq.dptr3Reset();
+        const void* deepCVoidCast = (const void*)deep;
+        if (cxxconvlq.dptr3DeepCVoid(deepCVoidCast) != 11) return 64852;
+        cxxconvlq.dptr3Reset();
+        int** deepPPInit = deep;
+        if (cxxconvlq.dptr3DeepPP(deepPPInit) != 11) return 64853;
+        cxxconvlq.dptr3Reset();
+        void* deepVoidInit = deep;
+        if (cxxconvlq.dptr3DeepVoid(deepVoidInit) != 11) return 64854;
+        cxxconvlq.dptr3Reset();
+        const void* deepCVoidInit = deep;
+        if (cxxconvlq.dptr3DeepCVoid(deepCVoidInit) != 11) return 64855;
+        int** deepPPAssign = default;
+        cxxconvlq.dptr3Reset();
+        deepPPAssign = deep;
+        if (cxxconvlq.dptr3DeepPP(deepPPAssign) != 11) return 64856;
+        void* deepVoidAssign = default;
+        cxxconvlq.dptr3Reset();
+        deepVoidAssign = deep;
+        if (cxxconvlq.dptr3DeepVoid(deepVoidAssign) != 11) return 64857;
+        Dptr3CVoid* deepCVoidAssign = default;
+        cxxconvlq.dptr3Reset();
+        deepCVoidAssign = deep;
+        if (cxxconvlq.dptr3DeepCVoid(deepCVoidAssign) != 11) return 64858;
+        cxxconvlq.dptr3Reset();
+        if (cxxconvlq.dptr3DeepPP(deep) != 11) return 64859;
+        cxxconvlq.dptr3Reset();
+        if (cxxconvlq.dptr3DeepVoid(deep) != 11) return 64860;
+        cxxconvlq.dptr3Reset();
+        if (cxxconvlq.dptr3DeepCVoid(deep) != 11) return 64861;
+        cxxconvlq.dptr3Reset();
+        void* voidCast = (void*)voidValue;
+        if (cxxconvlq.dptr3VoidVoid(voidCast) != 12) return 64862;
+        cxxconvlq.dptr3Reset();
+        const void* voidCVoidCast = (const void*)voidValue;
+        if (cxxconvlq.dptr3VoidCVoid(voidCVoidCast) != 12) return 64863;
+        cxxconvlq.dptr3Reset();
+        void* voidInit = voidValue;
+        if (cxxconvlq.dptr3VoidVoid(voidInit) != 12) return 64864;
+        cxxconvlq.dptr3Reset();
+        const void* voidCVoidInit = voidValue;
+        if (cxxconvlq.dptr3VoidCVoid(voidCVoidInit) != 12) return 64865;
+        void* voidAssign = default;
+        cxxconvlq.dptr3Reset();
+        voidAssign = voidValue;
+        if (cxxconvlq.dptr3VoidVoid(voidAssign) != 12) return 64866;
+        Dptr3CVoid* voidCVoidAssign = default;
+        cxxconvlq.dptr3Reset();
+        voidCVoidAssign = voidValue;
+        if (cxxconvlq.dptr3VoidCVoid(voidCVoidAssign) != 12) return 64867;
+        cxxconvlq.dptr3Reset();
+        if (cxxconvlq.dptr3VoidVoid(voidValue) != 12) return 64868;
+        cxxconvlq.dptr3Reset();
+        if (cxxconvlq.dptr3VoidCVoid(voidValue) != 12) return 64869;
+        expect_error("no 'operator int*' defined") { int* rejected = (int*)deep; }
+        expect_error("the right-hand side must be a pointer") { int* rejected = deep; }
+        expect_error("the right-hand side must be a pointer") { int* rejected = default; rejected = deep; }
+        expect_error("no overload") { cxxconvlq.dptr3DeepP(deep); }
+        expect_error("no 'operator int**' defined") { int** rejected = (int**)voidValue; }
+        expect_error("the right-hand side must be a pointer") { int** rejected = voidValue; }
+        expect_error("the right-hand side must be a pointer") { int** rejected = default; rejected = voidValue; }
+        expect_error("no overload") { cxxconvlq.dptr3VoidPP(voidValue); }
+        expect_error("no 'operator int*' defined") { int* rejected = (int*)voidValue; }
+        expect_error("the right-hand side must be a pointer") { int* rejected = voidValue; }
+        expect_error("the right-hand side must be a pointer") { int* rejected = default; rejected = voidValue; }
+        expect_error("no overload") { cxxconvlq.dptr3VoidP(voidValue); }
+    }
     // DELGEN accept-set: the live template wins over the deleted const& bool conversion (clang returns false).
     {
         cxxconvlq.DTTReverse dttReverse = default;
@@ -35721,6 +35947,22 @@ extern int main()
     if (spaceqExplicitRelCode != 0) return spaceqExplicitRelCode;
     int spaceqRelTemplateCode = SpaceqRelationalTemplateLegs();
     if (spaceqRelTemplateCode != 0) return spaceqRelTemplateCode;
+    int spaceqSameClassRelCode = SpaceqSameClassRelLegs();
+    if (spaceqSameClassRelCode != 0) return spaceqSameClassRelCode;
+    int spaceqRecordRelRankCode = SpaceqRecordRelRankLegs();
+    if (spaceqRecordRelRankCode != 0) return spaceqRecordRelRankCode;
+    int spaceqRelTplOverNonTplCode = SpaceqRelTemplateOverNonTemplateLegs();
+    if (spaceqRelTplOverNonTplCode != 0) return spaceqRelTplOverNonTplCode;
+    int spaceqRelNoViableCode = SpaceqRelNoViableCandidateLegs();
+    if (spaceqRelNoViableCode != 0) return spaceqRelNoViableCode;
+    int spaceqRelScalarCode = SpaceqRelScalarUnviableLegs();
+    if (spaceqRelScalarCode != 0) return spaceqRelScalarCode;
+    int spaceqRelCFlatRelCode = SpaceqRelCFlatRelationalLegs();
+    if (spaceqRelCFlatRelCode != 0) return spaceqRelCFlatRelCode;
+    int spaceqRelCFlatUnaryCode = SpaceqRelCFlatUnaryLegs();
+    if (spaceqRelCFlatUnaryCode != 0) return spaceqRelCFlatUnaryCode;
+    int spaceqDerivedCode = SpaceqDerivedRnLegs();
+    if (spaceqDerivedCode != 0) return spaceqDerivedCode;
     int gidAliasCode = GidAliasLegs();
     if (gidAliasCode != 0) return gidAliasCode;
     int nestcallCode = NestcallLegs();
@@ -35729,6 +35971,8 @@ extern int main()
     if (nestdataCode != 0) return nestdataCode;
     int livecastCode = LivecastPointerConversionLegs();
     if (livecastCode != 0) return livecastCode;
+    int livecast2Code = Livecast2VoidLegs();
+    if (livecast2Code != 0) return livecast2Code;
     return 0;
 }
 
@@ -46594,6 +46838,31 @@ int VolptrDepth2Legs()
     if (w.m1(volptr.dvarr) != 62) return 299607;
     if (volptr.nd2(1, volptr.getpp()) != 2) return 299608;
     if (volptr.d2ov(volptr.getvv()) != 2) return 299609;
+    // VOL3: a C-style cast drops the outer volatile (clang accepts); a volatile row takes a volatile int* parameter.
+    int** vq = (int**)volptr.getvpp();
+    if (volptr.takeIPP(vq) != 7) return 299610;
+    if (volptr.takeVInt(volptr.dv2[1]) != 2) return 299611;
+    // VOLAMB: f(int*) / f(volatile int*): a non-volatile row, array, or pointer takes int* (clang); volatile takes the other.
+    if (volptr.ov1(volptr.ovNv2[0]) != 1) return 299612;
+    if (volptr.ov1(volptr.ovNv2[1]) != 1) return 299613;
+    if (volptr.ov1(volptr.ovNv1) != 1) return 299614;
+    if (volptr.ov1(volptr.ovIp) != 1) return 299615;
+    if (volptr.ov1(volptr.dv2[1]) != 2) return 299616;
+    if (volptr.ov1(volptr.ovVa1) != 2) return 299617;
+    if (volptr.ov1(volptr.ovVip) != 2) return 299618;
+    if (volptr.ov2(volptr.ovNv2[0]) != 1) return 299619;
+    if (volptr.ov2(volptr.ovIp) != 1) return 299620;
+    if (volptr.ov2(volptr.ovCp) != 2) return 299621;
+    // VOLRES/VOLOUT residue (clang oracle): a deduced U* absorbs the level under U; `int* volatile*` beats `U*` on a tie.
+    if (volptr.t_p(&volptr.v2ovp) != 11) return 299622;
+    if (volptr.t_cp(&volptr.v2ovp) != 3) return 299623;
+    if (volptr.vo(&volptr.v2ovp) != 10) return 299624;
+    if (volptr.vo(&volptr.hv.f) != 10) return 299625;
+    if (volptr.vo(volptr.getov()) != 10) return 299626;
+    if (volptr.t_cp(&volptr.hv.f) != 3) return 299627;
+    if (volptr.t_p(&volptr.hv.f) != 11) return 299628;
+    // VOLTPL r2: a deduced `U*&&` absorbs the level under U (clang 8).
+    if (volptr.r1(&volptr.v2ovp) != 8) return 299629;
     return 0;
 }
 
@@ -46905,5 +47174,33 @@ int LivecastPointerConversionLegs()
     if (cppi.t70_conv_pick(std.move(ownLvalue)) != 31) return 300323;
     cppi.T70Der ownDerived = cppi.T70Der();
     if (cppi.t70_der_pick(std.move(ownDerived)) != 1) return 300324;
+    return 0;
+}
+
+// LIVECAST2 300325-300331: a C++ class's operator T*() reaches void* / const void* by implicit or
+// explicit cast; void* beats const void* on one operator (clang); explicit operators stay refused.
+int Livecast2VoidLegs()
+{
+    livecast.PtrOp po = default;
+    void* ov = po;
+    if (livecast.takeVoidOv(ov) != 421) return 300325;
+    void* ova = nullptr;
+    ova = po;
+    if (livecast.takeVoidOv(ova) != 421) return 300326;
+    void* ovc = (void*)po;
+    if (livecast.takeVoidOv(ovc) != 421) return 300327;
+    if (livecast.takeVoidOv(po) != 421) return 300328;
+
+    livecast.CharOp co = default;
+    const void* cvp = co;
+    if (livecast.takeConstVoidStr(cvp) != 423) return 300329;
+    if (livecast.takeConstVoidStr((const void*)co) != 423) return 300330;
+
+    livecast.ExplOp eo = default;
+    int* ep = (int*)eo;
+    if (livecast.takeIntP(ep) != 407) return 300331;
+    expect_error("the right-hand side must be a pointer") { void* ev = eo; }
+    expect_error("no overload") { livecast.takeVoidOv(eo); }
+    expect_error("the right-hand side must be a pointer") { void* bv = co; }
     return 0;
 }
