@@ -94,6 +94,8 @@ void LLVMBackend::createFunctionBlock(llvm::Function* fn, const std::string& fri
         // answer a lookup here (see interfaceBoxRecords_).
         interfaceBoxRecords_.clear();
         nullCoalesceJoins_.clear();
+        // Orphan slots are per-function allocas; a nested body only loses an adoption (a leak).
+        ownOrphanSlots_.clear();
         joinArmOccurrences_.clear();
         codeValues_.clear();
         dataValues_.clear();

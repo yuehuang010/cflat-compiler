@@ -1706,6 +1706,535 @@ bool testAllDefaultedConstructor()
 }
 
 /*
+ * Plan converting-constructors.md phase 2 (native positions): every native constructor callable
+ * with one argument converts, so `T t = u;`, `t = u;`, a field / element store, `return u;`, a
+ * brace element `{f = u}` and a field default `T f = u;` each behave exactly as the spelled
+ * `T(u)` - same overload, same argument passing, same owned result. Pre-fix every position but the
+ * brace element and the field default was refused ("cannot cast an aggregate value" / "cannot
+ * store a single scalar value" / "cannot return this value"); the brace element bit-copied the
+ * source into the field without running the constructor and the field default dropped the value.
+ * Discriminators: the cvn* counters and the ctor-only offsets (A3 sets w = 42, CvnI adds 100).
+ */
+int cvnBDtor = 0;
+int cvnADtor = 0;
+int cvnACtor = 0;
+struct CvnB { int v = 1; ~CvnB() { cvnBDtor++; } };
+struct CvnA { int v = 0; CvnA(CvnB b) { v = b.v; cvnACtor++; } ~CvnA() { cvnADtor++; } };
+struct CvnTwo { int k = 0; CvnTwo(CvnB b) { k = 10 + b.v; } CvnTwo(int x) { k = 20 + x; } };
+struct CvnI { int k = 0; CvnI(int x) { k = x + 100; } };
+struct CvnM { double v = 0; CvnM(double x) { v = x; } };
+struct CvnE { int k = 0; CvnE(int x) { k = 1; } CvnE(double x) { k = 2; } };
+struct CvnDflt { int v = 0; CvnDflt(int x, int y = 5) { v = x * 10 + y; } };
+struct CvnBox<T> { T v = default; CvnBox(T x) { v = x; } };
+struct CvnMoveIn { int v = 0; CvnMoveIn(move CvnB b) { v = b.v + 100; } };
+struct CvnAliasIn { int v = 0; CvnAliasIn(alias CvnB b) { v = b.v; b.v = 77; } };
+struct CvnHold { CvnA a = default; int k = 0; };
+struct CvnB3 { double d = 1.5; int v = 7; };
+struct CvnA3 { int v = 0; int w = 0; CvnA3(CvnB3 b) { v = b.v; w = 42; } };
+struct CvnHold3 { CvnA3 a = default; int k = 5; };
+struct CvnHoldM { CvnM m = default; int k = 0; };
+struct CvnSB { string s = ""; };
+struct CvnSA { string s = ""; CvnSA(CvnSB b) { s = b.s; } };
+struct CvnHoldS { CvnSA a = default; int k = 0; };
+struct CvnFieldDefault { CvnA a = cvnMakeB(12); CvnM m = 2.5; int k = 0; };
+CvnB cvnMakeB(int v) { CvnB b = default; b.v = v; return b; }
+CvnSB cvnMakeSB() { CvnSB b = default; string head = "ma"; b.s = head + "de"; return b; }
+CvnA cvnReturnNamed(CvnB x) { return x; }
+CvnA cvnReturnCall() { return cvnMakeB(9); }
+CvnA cvnReturnJoin(bool c) { CvnB b1 = default; CvnB b2 = default; b2.v = 9; return c ? b1 : b2; }
+CvnM cvnReturnScalar(double x) { return x * 2.0; }
+CvnSA cvnReturnString(CvnSB x) { return x; }
+// Round 2 sources: a string literal, an interface value and a named bool, each as `T(u)`.
+interface ICvnShape { int area(); };
+class CvnSq : ICvnShape { int s = 2; int area() { return s * s; } };
+struct CvnStr { int v = 0; CvnStr(string s) { v = (int)s.length(); } };
+struct CvnIfc { int v = 0; CvnIfc(ICvnShape s) { v = s.area(); } };
+struct CvnHoldStr { CvnStr s = default; int k = 0; };
+CvnStr cvnReturnLiteral() { return "wxyz"; }
+CvnI cvnReturnBool(bool t) { return t; }
+// A literal ranks as the spelled `T(3)` ranks it: int, not the narrower u8 overload.
+struct CvnLit { int v = 0; CvnLit() { v = 0; } CvnLit(int x) { v = 10; } CvnLit(u8 c) { v = 50; } };
+struct CvnHoldLit { CvnLit a = default; int k = 0; };
+struct CvnLitDefault { CvnLit a = 3; int k = 0; };
+CvnLit cvnReturnLit() { return 3; }
+int cvnCounts() { return cvnACtor * 100 + cvnADtor * 10 + cvnBDtor; }
+void cvnReset() { cvnACtor = 0; cvnADtor = 0; cvnBDtor = 0; }
+// Part B (CONVCTOR3): a native CALL ARGUMENT converts as the spelled `T(u)` - free functions,
+// methods, implicit-this, static, namespaced, generic (concrete param), another struct's ctor,
+// function values and lambdas, a parameter default. Pre-fix every call below was refused ("no
+// overload of ... matches"), a function value / capturing lambda / default bit-passed the scalar.
+double cvnWalk(CvnM m) { return m.v; }
+int cvnTakeI(CvnI i) { return i.k; }
+int cvnTakeA(CvnA a) { return a.v; }
+int cvnTakeStr(CvnStr s) { return s.v; }
+int cvnTakeIfc(CvnIfc s) { return s.v; }
+int cvnTakeLit(CvnLit l) { return l.v; }
+int cvnTakeBox(CvnBox<int> b) { return b.v; }
+int cvnTakeSA(CvnSA a) { return (int)a.s.length(); }
+int cvnTakeMoveA(move CvnA a) { return a.v + 50; }
+int cvnTakeThree(int k, CvnM m, CvnI i) { return k * 10000 + (int)m.v * 1000 + i.k; }
+int cvnTakeDflt(CvnM m, int k = 3) { return (int)m.v * 10 + k; }
+double cvnDefaultParam(CvnM m = 2.5) { return m.v; }
+// A default naming a variable converts too: an earlier formal, a global, a string formal.
+double cvnDfltG = 6.5;
+int cvnDfltFormal(int d, CvnI i = d) { return i.k; }
+double cvnDfltGlobal(CvnM m = cvnDfltG) { return m.v; }
+int cvnDfltStr(string t, CvnStr s = t) { return s.v; }
+// A name merely starting with "operator" is no operator: it converts like any free function.
+int operatorCvnPick(CvnM m) { return (int)m.v + 5; }
+int cvnGenTake<T>(T a, CvnI i) { return (int)a + i.k; }
+struct CvnWalker
+{
+    int base = 1;
+    int walk(CvnI i) { return i.k + base; }
+    int go() { return walk(5); }
+    static int twice(CvnI i) { return i.k * 2; }
+};
+struct CvnRoute { int d = 0; CvnRoute(CvnI i) { d = i.k; } };
+namespace CvnCallNs { int take(CvnI i) { return i.k + 1; } }
+// Ranking: a standard sequence (int -> i64, int -> bool, exact struct) beats the conversion.
+int cvnRankWide(CvnI i) { return 1; }
+int cvnRankWide(i64 d) { return 2; }
+int cvnRankBool(CvnI i) { return 1; }
+int cvnRankBool(bool b) { return 2; }
+int cvnRankExact(CvnA a) { return 1; }
+int cvnRankExact(CvnB b) { return 2; }
+// Fewer conversions win; the only viable candidate converts.
+int cvnRankFewer(CvnM m, double d) { return 1; }
+int cvnRankFewer(CvnM m, CvnM n) { return 2; }
+int cvnRankOnly(CvnI i) { return 1; }
+int cvnRankOnly(string s) { return 2; }
+int cvnVarCtor = 0;
+int cvnVarDtor = 0;
+struct CvnVarM { double v = 0; CvnVarM(double x) { v = x; cvnVarCtor++; } ~CvnVarM() { cvnVarDtor++; } };
+int cvnVarCounts() { return cvnVarCtor * 100 + cvnVarDtor; }
+void cvnVarReset() { cvnVarCtor = 0; cvnVarDtor = 0; }
+int cvnVar(CvnVarM m, ...) { return (int)m.v; }
+int cvnVarWalk(CvnVarM m) { return (int)m.v; }
+int cvnVarDouble(double d, ...) { return (int)d; }
+int cvnVarGenericPlain<T>(T v, ...) { return (int)v; }
+double cvnVarResultSource() { return 2.0; }
+int cvnVarTwo(CvnVarM m, int k, ...) { return (int)m.v * 10 + k; }
+int cvnVarWalkTwo(CvnVarM m, int k) { return (int)m.v * 10 + k; }
+int cvnVarPair(CvnVarM m, ...) { return 100 + (int)m.v; }
+int cvnVarPair(double d, int k) { return (int)d * 10 + k; }
+int cvnVarGeneric<T>(T v, ...) { return (int)v.v; }
+int cvnVarGenericWalk<T>(T v) { return (int)v.v; }
+int nvtailLvalue(int a, ...) { return 1111; }
+int nvtailLvalue(int a, i64 b) { return 2222; }
+int nvtailLiteral(int a, ...) { return 1111; }
+int nvtailLiteral(int a, i64 b) { return 2222; }
+int nvtailReverse(int a, i64 b) { return 2222; }
+int nvtailReverse(int a, ...) { return 1111; }
+int nvtailGeneric<T>(T a, ...) { return 1111; }
+int nvtailGeneric(int a, i64 b) { return 2222; }
+struct NvtailMeters { double value = 0; NvtailMeters(double d) { value = d; } };
+int nvtailCtor(int a, ...) { return 1111; }
+int nvtailCtor(int a, NvtailMeters b) { return 2222; }
+int nvtailBoolVsEllipsis(int a, ...) { return 1111; }
+int nvtailBoolVsEllipsis(bool a, i64 b) { return 2222; }
+struct NvtailIntMeters { int value = 0; NvtailIntMeters(int n) { value = n; } };
+int nvtailCtorVsExact(int a, ...) { return 1111; }
+int nvtailCtorVsExact(NvtailIntMeters a, NvtailIntMeters b) { return 2222; }
+int nvtailCtorPos0Only(int a, ...) { return 1111; }
+int nvtailCtorPos0Only(NvtailIntMeters a, i64 b) { return 2222; }
+int nvtailCtorTail(int a, ...) { return 1111; }
+int nvtailCtorTail(int a, NvtailIntMeters b) { return 2222; }
+int nvtailBoolTail(int a, ...) { return 1111; }
+int nvtailBoolTail(int a, bool b) { return 2222; }
+int nvtailCtorBoth(NvtailMeters a, ...) { return 1111; }
+int nvtailCtorBoth(NvtailMeters a, NvtailMeters b) { return 2222; }
+int nvtailNamedTail(int a, ...) { return 1111; }
+int nvtailNamedTail(int a, i64 b) { return 2222; }
+int nvtailNamedBool(int a, int b, ...) { return 1111; }
+int nvtailNamedBool(int m, int a, bool b) { return 2222; }
+int nvtailNamedCtor(int a, int b, ...) { return 1111; }
+int nvtailNamedCtor(int m, int a, NvtailIntMeters b) { return 2222; }
+struct NvtailMember
+{
+    int pick(int a, ...) { return 1111; }
+    int pick(int a, i64 b) { return 2222; }
+};
+struct CvnVarGauge
+{
+    int mv(CvnVarM m, ...) { return (int)m.v; }
+    int walk(CvnVarM m) { return (int)m.v; }
+};
+
+bool testNativeConvertingCtors()
+{
+    bool result = true;
+    // ACCEPT SET (passes pre-fix too): the explicit spellings the implicit ones must equal.
+    cvnReset();
+    {
+        CvnB b = default; b.v = 2;
+        CvnA a = CvnA(b);
+        result &= Test("cvn_explicit_init_in_scope", a.v * 1000 + cvnCounts(), 2100);
+    }
+    result &= Test("cvn_explicit_init_after_scope", cvnCounts(), 111);
+    {
+        CvnB b = default;
+        CvnTwo c = CvnTwo(b);
+        CvnTwo d = CvnTwo(5);
+        CvnA a = CvnA(b);
+        CvnA same = a;
+        result &= Test("cvn_explicit_two_ctors_same_type", c.k * 100000 + d.k * 1000 + same.v,
+            1125001);
+    }
+    // Implicit init: named, call result, `?:` of two B, array element (dtor counts as explicit).
+    cvnReset();
+    {
+        CvnB b = default; b.v = 2;
+        CvnA a = b;
+        result &= Test("cvn_init_named_in_scope", a.v * 1000 + cvnCounts(), 2100);
+    }
+    result &= Test("cvn_init_named_after_scope", cvnCounts(), 111);
+    cvnReset();
+    {
+        CvnA a = cvnMakeB(5);
+        result &= Test("cvn_init_call_in_scope", a.v * 1000 + cvnCounts(), 5101);
+    }
+    result &= Test("cvn_init_call_after_scope", cvnCounts(), 111);
+    cvnReset();
+    {
+        CvnB b1 = default; CvnB b2 = default; b2.v = 3;
+        bool pick = false;
+        CvnA a = pick ? b1 : b2;
+        CvnB[2] arr;
+        arr[1].v = 8;
+        CvnA e = arr[1];
+        result &= Test("cvn_init_join_and_element", a.v * 10 + e.v, 38);
+    }
+    result &= Test("cvn_init_join_and_element_counts", cvnCounts(), 224);
+    // Assignment, field store, element store: the old value is destroyed once, the source kept.
+    cvnReset();
+    {
+        CvnA a = CvnA(cvnMakeB(1));
+        CvnB b = default; b.v = 2;
+        a = b;
+        int named = a.v;
+        a = cvnMakeB(5);
+        CvnHold h = default;
+        h.a = b;
+        CvnA[2] arr;
+        arr[1] = cvnMakeB(6);
+        result &= Test("cvn_assign_field_element_values",
+            named * 1000 + a.v * 100 + h.a.v * 10 + arr[1].v, 2526);
+        result &= Test("cvn_assign_field_element_in_scope", cvnCounts(), 543);
+    }
+    result &= Test("cvn_assign_field_element_after_scope", cvnCounts(), 584);
+    // Return: a by-value parameter, a call result, a `?:` of two B, a scalar.
+    cvnReset();
+    {
+        CvnB b = default; b.v = 4;
+        CvnA r1 = cvnReturnNamed(b);
+        CvnA r2 = cvnReturnCall();
+        CvnA r3 = cvnReturnJoin(false);
+        result &= Test("cvn_return_values",
+            r1.v * 1000 + r2.v * 100 + r3.v * 10 + (int)cvnReturnScalar(1.0).v, 4992);
+    }
+    result &= Test("cvn_return_counts", cvnCounts(), 334);
+    // Scalar sources, picked by type like the explicit call; trailing default; generic struct.
+    {
+        CvnB b = default;
+        CvnTwo byStruct = b;
+        CvnTwo byInt = 5;
+        CvnI i = 5;
+        i = 7;
+        CvnM m = 3.0;
+        m = 4.0;
+        CvnE e1 = 1;
+        CvnE e2 = 1.5;
+        CvnDflt d = 3;
+        CvnBox<int> box = 3;
+        box = 4;
+        result &= Test("cvn_scalar_sources",
+            byStruct.k * 100 + byInt.k + i.k + (int)m.v, 1236);
+        result &= Test("cvn_overload_default_generic", e1.k * 1000 + e2.k * 100 + d.v + box.v, 1239);
+    }
+    // `move` source into a `move` parameter consumes the source; an `alias` parameter writes it.
+    cvnReset();
+    {
+        CvnB b = default; b.v = 2;
+        CvnMoveIn mv = move b;
+        CvnB c = default; c.v = 3;
+        CvnAliasIn al = c;
+        result &= Test("cvn_move_and_alias_params", mv.v * 10000 + al.v * 100 + c.v, 1020377);
+    }
+    result &= Test("cvn_move_and_alias_counts", cvnCounts(), 3);
+    // Brace element and field default: pre-fix the ctor never ran (bit copy / dropped value).
+    cvnReset();
+    {
+        CvnB b = default; b.v = 7;
+        CvnHold h = {a = b};
+        CvnHold hc = {a = cvnMakeB(8)};
+        CvnB3 b3 = default;
+        CvnHold3 h3 = {a = b3};
+        CvnHoldM hm = {m = 2.5};
+        result &= Test("cvn_brace_element_values",
+            h.a.v * 100000 + hc.a.v * 10000 + h3.a.v * 1000 + h3.a.w * 10 + h3.k + (int)(hm.m.v * 10),
+            787450);
+        result &= Test("cvn_brace_element_in_scope", cvnCounts(), 221);
+    }
+    result &= Test("cvn_brace_element_after_scope", cvnCounts(), 242);
+    cvnReset();
+    {
+        CvnFieldDefault fd = default;
+        result &= Test("cvn_field_default", fd.a.v * 100 + (int)(fd.m.v * 10) + cvnACtor, 1226);
+    }
+    // An owning string field through every position (leaks --atExit measured 0 on this file).
+    {
+        CvnSB sb = cvnMakeSB();
+        CvnSA a = sb;
+        CvnSA fromCall = cvnMakeSB();
+        CvnSB longer = default; longer.s = "abc"; longer.s = longer.s + "defg";
+        fromCall = longer;
+        CvnHoldS hs = {a = sb};
+        hs.a = cvnMakeSB();
+        CvnSA[2] arr;
+        arr[0] = sb;
+        CvnSA ret = cvnReturnString(sb);
+        result &= Test("cvn_string_positions",
+            a.s.length() * 10000 + fromCall.s.length() * 1000 + hs.a.s.length() * 100
+                + arr[0].s.length() * 10 + ret.s.length(), 47444);
+    }
+    // Pre-round-2 each was refused while the spelled T(u) was accepted.
+    {
+        CvnStr s = "hello";
+        CvnStr t = default;
+        t = "abc";
+        CvnHoldStr h = {s = "ab"};
+        h.s = "seven77";
+        CvnStr r = cvnReturnLiteral();
+        result &= Test("cvn_string_literal_source",
+            s.v * 10000 + t.v * 1000 + h.s.v * 100 + r.v * 10 + CvnStr("x").v, 53741);
+    }
+    {
+        CvnSq q = default;
+        ICvnShape i = q;
+        CvnIfc n = i;
+        CvnIfc m = default;
+        m = i;
+        result &= Test("cvn_interface_source", n.v * 10 + m.v, 44);
+    }
+    {
+        bool t = true;
+        CvnI a = t;
+        CvnI b = default;
+        b = t;
+        CvnI r = cvnReturnBool(false);
+        result &= Test("cvn_bool_source", a.k * 1000000 + b.k * 1000 + r.k, 101101100);
+    }
+    {
+        CvnLit a = 3;
+        CvnLit c = -1;
+        CvnLit w = default;
+        w = 3;
+        CvnHoldLit h = default;
+        h.a = 3;
+        CvnLit[2] arr;
+        arr[0] = 3;
+        CvnHoldLit g = {a = 3};
+        CvnLitDefault fd = default;
+        CvnLit r = cvnReturnLit();
+        CvnLit e = CvnLit(3);
+        result &= Test("cvn_literal_rank_positions",
+            (a.v == 10 ? 1 : 0) + (c.v == 10 ? 2 : 0) + (w.v == 10 ? 4 : 0) + (h.a.v == 10 ? 8 : 0)
+                + (arr[0].v == 10 ? 16 : 0) + (g.a.v == 10 ? 32 : 0) + (fd.a.v == 10 ? 64 : 0)
+                + (r.v == 10 ? 128 : 0) + (e.v == 10 ? 256 : 0), 511);
+    }
+    // Part B: call arguments, each the value / count its spelled `f(T(u))` gives.
+    {
+        double x = 2.5;
+        int n = 4;
+        bool t = true;
+        CvnWalker w = default;
+        CvnWalker* wp = &w;
+        result &= Test("cvn_call_free_sources",
+            (int)(cvnWalk(2.0) * 10) * 1000000 + (int)(cvnWalk(x) * 10) * 10000
+                + cvnTakeI(n) * 10 + cvnTakeI(t) - 1000, 20250141);
+        result &= Test("cvn_call_callee_kinds",
+            (w.walk(3) - 100) * 100000 + (wp->walk(4) - 100) * 10000
+                + (w.go() - 100) * 1000 + CvnWalker.twice(1), 456202);
+        result &= Test("cvn_call_ns_generic_ctor",
+            CvnCallNs.take(2) * 10000 + cvnGenTake(1.0, 2) * 10
+                + CvnRoute(7).d - 1000000, 31137);
+        CvnRoute* heap = new CvnRoute(8);
+        result &= Test("cvn_call_new_ctor_arg", heap->d, 108);
+        delete heap;
+        result &= Test("cvn_call_three_named_default",
+            cvnTakeThree(1, 2.0, 3) + cvnTakeThree(m: 4.0, k: 2, i: 5)
+                + cvnTakeDflt(6.0) + (int)(cvnDefaultParam() * 10), 36296);
+        result &= Test("cvn_call_named_defaults", cvnDfltFormal(4) * 1000
+            + (int)(cvnDfltGlobal() * 10) * 10 + cvnDfltStr("xyz"), 104653);
+        result &= Test("cvn_call_operator_prefix_name", operatorCvnPick(2.0), 7);
+    }
+    {
+        CvnSq q = default;
+        ICvnShape shape = q;
+        string s = "abcd";
+        result &= Test("cvn_call_string_iface_lit_generic",
+            cvnTakeStr("hello") * 100000 + cvnTakeStr(s) * 10000
+                + cvnTakeIfc(shape) * 100 + cvnTakeLit(3) + cvnTakeBox(9), 540419);
+    }
+    // Function value, non-capturing and capturing lambda: one signature, no ranking.
+    {
+        int off = 30;
+        function<int(CvnI)> fv = cvnTakeI;
+        function<int(CvnI)> fl = (CvnI i) => { return i.k + 1; };
+        Lambda<int(CvnI)> fc = (CvnI i) => { return i.k + off; };
+        result &= Test("cvn_call_function_values",
+            fv(1) * 1000000 + fl(2) * 1000 + fc(3), 101103133);
+    }
+    // Ranking: standard beats conversion; fewer conversions win; the only viable one converts.
+    {
+        int n = 2;
+        CvnB b = default;
+        result &= Test("cvn_call_ranking",
+            cvnRankWide(n) * 10000 + cvnRankBool(n) * 1000 + cvnRankExact(b) * 100
+                + cvnRankFewer(1.0, 2.0) * 10 + cvnRankOnly(3), 22211);
+    }
+    // Preserve already-materialized fixed arguments, generic inference, and the untouched tail.
+    cvnVarReset();
+    {
+        int walkValue = 0;
+        int varargValue = 0;
+        {
+            CvnVarM m = CvnVarM(2.0);
+            walkValue = cvnVarWalk(m);
+            varargValue = cvnVar(m, 1);
+        }
+        result &= Test("cvn_variadic_accept_lvalue",
+            walkValue * 10000 + varargValue * 1000 + cvnVarCounts(), 22101);
+    }
+    cvnVarReset();
+    int walkTempValue = 0;
+    { walkTempValue = cvnVarWalk(CvnVarM(2.0)); }
+    int walkTemp = walkTempValue * 10000 + cvnVarCounts();
+    cvnVarReset();
+    int varargTempValue = 0;
+    { varargTempValue = cvnVar(CvnVarM(2.0), 1); }
+    int varargTemp = varargTempValue * 10000 + cvnVarCounts();
+    result &= Test("cvn_variadic_accept_temp", varargTemp, walkTemp);
+    result &= Test("cvn_variadic_accept_inferred_generic", cvnVarGenericPlain(2.0, 1, 2), 2);
+    result &= Test("cvn_variadic_accept_fixed_scalar", cvnVarDouble(2.0, 1, 2), 2);
+    cvnVarReset();
+    int walkLiteral = 0;
+    { walkLiteral = cvnVarWalk(2.0); }
+    int walkLiteralEncoded = walkLiteral * 10000 + cvnVarCounts();
+    cvnVarReset();
+    int varargLiteral = 0;
+    { varargLiteral = cvnVar(2.0, 1, 2); }
+    result &= Test("cvn_variadic_ctor_literal",
+        varargLiteral * 10000 + cvnVarCounts(), walkLiteralEncoded);
+    cvnVarReset();
+    int walkLocal = 0;
+    { double d = 2.0; walkLocal = cvnVarWalk(d); }
+    int walkLocalEncoded = walkLocal * 10000 + cvnVarCounts();
+    cvnVarReset();
+    int varargLocal = 0;
+    { double d = 2.0; varargLocal = cvnVar(d, 1); }
+    result &= Test("cvn_variadic_ctor_local",
+        varargLocal * 10000 + cvnVarCounts(), walkLocalEncoded);
+    cvnVarReset();
+    int walkResult = 0;
+    { walkResult = cvnVarWalk(cvnVarResultSource()); }
+    int walkResultEncoded = walkResult * 10000 + cvnVarCounts();
+    cvnVarReset();
+    int varargResult = 0;
+    { varargResult = cvnVar(cvnVarResultSource(), 1); }
+    result &= Test("cvn_variadic_ctor_result",
+        varargResult * 10000 + cvnVarCounts(), walkResultEncoded);
+    cvnVarReset();
+    int walkTwo = 0;
+    { walkTwo = cvnVarWalkTwo(2.0, 3); }
+    int walkTwoEncoded = walkTwo * 10000 + cvnVarCounts();
+    cvnVarReset();
+    int varargTwo = 0;
+    { varargTwo = cvnVarTwo(2.0, 3, 9); }
+    result &= Test("cvn_variadic_ctor_two_named",
+        varargTwo * 10000 + cvnVarCounts(), walkTwoEncoded);
+    cvnVarReset();
+    int pair = cvnVarPair(2.0, 1);
+    result &= Test("cvn_variadic_ctor_nonvariadic_exact", pair * 100 + cvnVarCounts(), 2100);
+    cvnVarReset();
+    int walkGeneric = 0;
+    { walkGeneric = cvnVarGenericWalk<CvnVarM>(2.0); }
+    int walkGenericEncoded = walkGeneric * 10000 + cvnVarCounts();
+    cvnVarReset();
+    int varargGeneric = 0;
+    { varargGeneric = cvnVarGeneric<CvnVarM>(2.0, 1, 2); }
+    result &= Test("cvn_variadic_ctor_generic",
+        varargGeneric * 10000 + cvnVarCounts(), walkGenericEncoded);
+    CvnVarGauge varGauge;
+    cvnVarReset();
+    int walkMember = 0;
+    { walkMember = varGauge.walk(2.0); }
+    int walkMemberEncoded = walkMember * 10000 + cvnVarCounts();
+    cvnVarReset();
+    int varargMember = 0;
+    { varargMember = varGauge.mv(2.0, 1); }
+    result &= Test("cvn_variadic_ctor_member",
+        varargMember * 10000 + cvnVarCounts(), walkMemberEncoded);
+    cvnVarReset();
+    int walkZeroTail = 0;
+    { walkZeroTail = cvnVarWalk(2.0); }
+    int walkZeroTailEncoded = walkZeroTail * 10000 + cvnVarCounts();
+    cvnVarReset();
+    int varargZeroTail = 0;
+    { varargZeroTail = cvnVar(2.0); }
+    result &= Test("cvn_variadic_ctor_zero_tail",
+        varargZeroTail * 10000 + cvnVarCounts(), walkZeroTailEncoded);
+    int nvtailX = 5;
+    result &= Test("nvtail_int_lvalue", nvtailLvalue(1, nvtailX), 2222);
+    result &= Test("nvtail_int_literal", nvtailLiteral(1, 2), 2222);
+    result &= Test("nvtail_reverse_declaration", nvtailReverse(1, nvtailX), 2222);
+    NvtailMember nvtailMember = default;
+    result &= Test("nvtail_member", nvtailMember.pick(1, nvtailX), 2222);
+    result &= Test("nvtail_generic", nvtailGeneric(1, nvtailX), 2222);
+    result &= Test("nvtail_converting_ctor", nvtailCtor(1, 2.5), 2222);
+    result &= Test("nvtail_bool_vs_ellipsis", nvtailBoolVsEllipsis(nvtailX, nvtailX), 1111);
+    result &= Test("nvtail_ctor_vs_exact", nvtailCtorVsExact(1, 2), 1111);
+    result &= Test("nvtail_ctor_pos0_only", nvtailCtorPos0Only(1, nvtailX), 1111);
+    result &= Test("nvtail_ctor_tail", nvtailCtorTail(1, nvtailX), 2222);
+    result &= Test("nvtail_bool_tail", nvtailBoolTail(1, nvtailX), 2222);
+    int nvtailY = 6;
+    int nvtailZ = 7;
+    result &= Test("nvtail_named_tail", nvtailNamedTail(a: 1, nvtailX), 1111);
+    result &= Test("nvtail_named_bool_misaligned",
+        nvtailNamedBool(a: nvtailY, b: nvtailX, nvtailZ), 1111);
+    result &= Test("nvtail_named_ctor_misaligned",
+        nvtailNamedCtor(a: nvtailY, b: nvtailX, nvtailZ), 1111);
+    NvtailMeters nvtailBothMeters = default;
+    result &= Test("nvtail_ctor_both", nvtailCtorBoth(nvtailBothMeters, 2.5), 2222);
+    // The implicit temporary is the owned rvalue `T(u)` makes: built once, destroyed after the call.
+    cvnReset();
+    {
+        CvnB b = default;
+        b.v = 2;
+        int r = cvnTakeA(b) * 100 + cvnTakeA(cvnMakeB(9));
+        function<int(CvnA)> fa = cvnTakeA;
+        r = r * 10 + fa(b);
+        result &= Test("cvn_call_dtor_values", r, 2092);
+        result &= Test("cvn_call_dtor_in_scope", cvnCounts(), 331);
+    }
+    result &= Test("cvn_call_dtor_after_scope", cvnCounts(), 332);
+    cvnReset();
+    {
+        CvnB b = default;
+        b.v = 6;
+        int r = cvnTakeMoveA(b);
+        result &= Test("cvn_call_move_param", r * 1000 + cvnCounts(), 56110);
+    }
+    {
+        CvnSB sb = cvnMakeSB();
+        result &= Test("cvn_call_owning_string",
+            cvnTakeSA(sb) * 10 + cvnTakeSA(cvnMakeSB()), 44);
+    }
+    return result;
+}
+
+/*
  * Regression: a user-written no-arg constructor seeds its own fields in line instead of
  * delegating, and that in-line seeding used to honour only brace-list and '= expr' field
  * defaults. A struct-typed field with NO initializer, and a '= default' field, were left
@@ -6874,6 +7403,13 @@ bool testNewDepthPointerCarrier()
     const int**** constP4 = &constP3;
     result &= Test("nd_const_depth3_read", ***constP3, 19);
     result &= Test("nd_const_depth4_read", ****constP4, 19);
+    // PTRDEPTH: a leading const in `new` types the innermost pointee (`new const int*(&x)`).
+    int newConstValue = 23;
+    const int** newConstP = new const int*(&newConstValue);
+    result &= Test("nd_new_const_pointer_read", **newConstP, 23);
+    result &= Test("nd_new_const_pointer_addr", (*newConstP == &newConstValue) ? 1 : 0, 1);
+    const int* newConstScalar = new const int(29);
+    result &= Test("nd_new_const_scalar_read", *newConstScalar, 29);
     return result;
 }
 
@@ -10069,6 +10605,7 @@ extern int main()
     total++; passed += testDefaultParamNativeTemporaries() ? 1 : 0;
     total++; passed += testParameterizedConstructorPrelude() ? 1 : 0;
     total++; passed += testAllDefaultedConstructor()     ? 1 : 0;
+    total++; passed += testNativeConvertingCtors()       ? 1 : 0;
     total++; passed += testNoArgCtorFieldSeeding()       ? 1 : 0;
     total++; passed += testNoArgCtorFieldSeedingCasts()  ? 1 : 0;
     total++; passed += testGlobalDefaultSeeding()        ? 1 : 0;
@@ -10262,6 +10799,70 @@ int t36CharOrVoid(char* v) { return 2; }
 int t36CharOrVoid(void* v) { return 1; }
 int t36Depth(int* v) { return 1; }
 int t36Depth(int** v) { return 2; }
+int t36VoidFirstDepth2(void* v) { return 1; }
+int t36VoidFirstDepth2(int** v) { return 2; }
+int t36TypedFirstDepth2(int** v) { return 2; }
+int t36TypedFirstDepth2(void* v) { return 1; }
+int t36VoidFirstDepth3(void* v) { return 1; }
+int t36VoidFirstDepth3(int*** v) { return 2; }
+int t36TypedFirstDepth3(int*** v) { return 2; }
+int t36TypedFirstDepth3(void* v) { return 1; }
+int t36VoidFirstArray(void* v) { return 1; }
+int t36VoidFirstArray(int[] v) { return 2; }
+int t36TypedFirstArray(int[] v) { return 2; }
+int t36TypedFirstArray(void* v) { return 1; }
+int t36TwoArgVoidFirst(void* p, void* q) { return 1; }
+int t36TwoArgVoidFirst(int** p, void* q) { return 2; }
+int t36TwoArgTypedFirst(int** p, void* q) { return 2; }
+int t36TwoArgTypedFirst(void* p, void* q) { return 1; }
+int t36TwoArgDepth1VoidFirst(void* p, void* q) { return 1; }
+int t36TwoArgDepth1VoidFirst(int* p, void* q) { return 2; }
+int t36TwoArgDepth1TypedFirst(int* p, void* q) { return 2; }
+int t36TwoArgDepth1TypedFirst(void* p, void* q) { return 1; }
+int t36LongDepth2VoidFirst(void* p, long n) { return 1; }
+int t36LongDepth2VoidFirst(int** p, long n) { return 2; }
+int t36LongDepth2TypedFirst(int** p, long n) { return 2; }
+int t36LongDepth2TypedFirst(void* p, long n) { return 1; }
+int t36LongDepth1VoidFirst(void* p, long n) { return 1; }
+int t36LongDepth1VoidFirst(int* p, long n) { return 2; }
+int t36LongDepth1TypedFirst(int* p, long n) { return 2; }
+int t36LongDepth1TypedFirst(void* p, long n) { return 1; }
+int t36TwoArgArrayVoidFirst(void* p, void* q) { return 1; }
+int t36TwoArgArrayVoidFirst(int[] p, void* q) { return 2; }
+int t36TwoArgArrayTypedFirst(int[] p, void* q) { return 2; }
+int t36TwoArgArrayTypedFirst(void* p, void* q) { return 1; }
+int t36ThreeArgP1VoidFirst(void* a, int b, void* c) { return 1; }
+int t36ThreeArgP1VoidFirst(int** a, int b, void* c) { return 2; }
+int t36ThreeArgP1TypedFirst(int** a, int b, void* c) { return 2; }
+int t36ThreeArgP1TypedFirst(void* a, int b, void* c) { return 1; }
+int t36ThreeArgP2VoidFirst(void* a, void* b, int c) { return 1; }
+int t36ThreeArgP2VoidFirst(void* a, int** b, int c) { return 2; }
+int t36ThreeArgP2TypedFirst(void* a, int** b, int c) { return 2; }
+int t36ThreeArgP2TypedFirst(void* a, void* b, int c) { return 1; }
+int t36ThreeArgTwoPtrsVoidFirst(void* a, void* b, long c) { return 1; }
+int t36ThreeArgTwoPtrsVoidFirst(int** a, int** b, long c) { return 2; }
+int t36ThreeArgTwoPtrsTypedFirst(int** a, int** b, long c) { return 2; }
+int t36ThreeArgTwoPtrsTypedFirst(void* a, void* b, long c) { return 1; }
+struct T36RankMemberVoidFirst
+{
+    int pick(void* v) { return 1; }
+    int pick(int** v) { return 2; }
+};
+struct T36RankMemberTypedFirst
+{
+    int pick(int** v) { return 2; }
+    int pick(void* v) { return 1; }
+};
+struct T36RankTwoArgMemberVoidFirst
+{
+    int pick(void* p, void* q) { return 1; }
+    int pick(int** p, void* q) { return 2; }
+};
+struct T36RankTwoArgMemberTypedFirst
+{
+    int pick(int** p, void* q) { return 2; }
+    int pick(void* p, void* q) { return 1; }
+};
 int t36TwoFloat(double* v) { return 2; }
 int t36TwoFloat(float* v) { return 3; }
 int t36TwoFloat<T>(T* v) { return 9; }
@@ -10361,6 +10962,58 @@ bool testPointerArithmetic()
     int** t36Rp = &t36Rows[0];
     result &= Test("t36 left-integer chain keeps T**", t36Depth(1 + t36Rp + 1), 2);
     result &= Test("t36 right-pointer chain keeps T*", t36Depth(t36P + 1 - 1), 1);
+    int t36RankValue = 0;
+    int* t36RankInner = &t36RankValue;
+    int** t36Rank2 = &t36RankInner;
+    int*** t36Rank3 = &t36Rank2;
+    result &= Test("t36 void-first T** variable ranks typed", t36VoidFirstDepth2(t36Rank2), 2);
+    result &= Test("t36 void-first T** address ranks typed", t36VoidFirstDepth2(&t36RankInner), 2);
+    result &= Test("t36 typed-first T** ranks typed", t36TypedFirstDepth2(t36Rank2), 2);
+    result &= Test("t36 void-first T*** variable ranks typed", t36VoidFirstDepth3(t36Rank3), 2);
+    result &= Test("t36 void-first T*** address ranks typed", t36VoidFirstDepth3(&t36Rank2), 2);
+    result &= Test("t36 typed-first T*** ranks typed", t36TypedFirstDepth3(t36Rank3), 2);
+    int[2] t36RankArray = {7, 8};
+    int[] t36RankView = t36RankArray;
+    result &= Test("t36 void-first fixed array ranks view", t36VoidFirstArray(t36RankArray), 2);
+    result &= Test("t36 typed-first fixed array ranks view", t36TypedFirstArray(t36RankArray), 2);
+    result &= Test("t36 void-first array view ranks view", t36VoidFirstArray(t36RankView), 2);
+    result &= Test("t36 typed-first array view ranks view", t36TypedFirstArray(t36RankView), 2);
+    int t36One = 1;
+    result &= Test("t36 two-arg void pointer declaration twins",
+        t36TwoArgVoidFirst(t36Rank2, t36Rank2) * 10
+            + t36TwoArgTypedFirst(t36Rank2, t36Rank2), 22);
+    result &= Test("t36 two-arg depth-1 pointer declaration twins",
+        t36TwoArgDepth1VoidFirst(t36P, t36P) * 10
+            + t36TwoArgDepth1TypedFirst(t36P, t36P), 22);
+    result &= Test("t36 long depth-2 pointer declaration twins",
+        t36LongDepth2VoidFirst(t36Rank2, t36One) * 10
+            + t36LongDepth2TypedFirst(t36Rank2, t36One), 22);
+    result &= Test("t36 long depth-1 pointer declaration twins",
+        t36LongDepth1VoidFirst(t36P, t36One) * 10
+            + t36LongDepth1TypedFirst(t36P, t36One), 22);
+    result &= Test("t36 fixed-array two-arg declaration twins",
+        t36TwoArgArrayVoidFirst(t36RankArray, t36RankArray) * 10
+            + t36TwoArgArrayTypedFirst(t36RankArray, t36RankArray), 22);
+    result &= Test("t36 three-arg first pointer declaration twins",
+        t36ThreeArgP1VoidFirst(t36Rank2, t36One, t36Rank2) * 10
+            + t36ThreeArgP1TypedFirst(t36Rank2, t36One, t36Rank2), 22);
+    result &= Test("t36 three-arg second pointer declaration twins",
+        t36ThreeArgP2VoidFirst(t36Rank2, t36Rank2, t36One) * 10
+            + t36ThreeArgP2TypedFirst(t36Rank2, t36Rank2, t36One), 22);
+    result &= Test("t36 three-arg two-pointer declaration twins",
+        t36ThreeArgTwoPtrsVoidFirst(t36Rank2, t36Rank2, t36One) * 10
+            + t36ThreeArgTwoPtrsTypedFirst(t36Rank2, t36Rank2, t36One), 22);
+    T36RankMemberVoidFirst t36RankMemberVoid = default;
+    T36RankMemberTypedFirst t36RankMemberTyped = default;
+    result &= Test("t36 void-first member T** ranks typed", t36RankMemberVoid.pick(t36Rank2), 2);
+    result &= Test("t36 typed-first member T** ranks typed", t36RankMemberTyped.pick(t36Rank2), 2);
+    T36RankTwoArgMemberVoidFirst t36RankTwoArgMemberVoid = default;
+    T36RankTwoArgMemberTypedFirst t36RankTwoArgMemberTyped = default;
+    result &= Test("t36 two-arg member declaration twins",
+        t36RankTwoArgMemberVoid.pick(t36Rank2, t36Rank2) * 10
+            + t36RankTwoArgMemberTyped.pick(t36Rank2, t36Rank2), 22);
+    result &= Test("t36 imported void-first T** ranks typed", t36ImportedVoidFirst(t36Rank2), 2);
+    result &= Test("t36 imported typed-first T** ranks typed", t36ImportedTypedFirst(t36Rank2), 2);
     result &= Test("t36 T** chain difference", (1 + t36Rp + 4) - t36Rp, 5);
     result &= Test("t36 T** four-term difference", (2 + t36Rp + 1 + 1) - t36Rp, 4);
     result &= Test("t36 int chain difference", (1 + t27IntPointer + 1 + 1) - t27IntPointer, 3);

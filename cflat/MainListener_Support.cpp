@@ -2692,6 +2692,8 @@ std::string MainListener::NewExpressionElementTypeName(CFlatParser::NewExpressio
                 SubstitutedConstDepth(ctx->typeSpecifier(), ctx->multiWordTypeSuffix()));
         typeName = Compiler(ctx)->ResolveTypeAlias(typeName);
     }
+    // Leading `const` in `new const T*`: the innermost pointee, as `(const T)` spells it.
+    if (ctx->typeQualifier() != nullptr) mask |= 1u;
     if (aliasConstMask != nullptr) *aliasConstMask = mask;
     if (ctx->pointer() != nullptr)
         typeName.append(ctx->pointer()->Star().size(), '*');

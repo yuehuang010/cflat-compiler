@@ -1,0 +1,102 @@
+// Converting-constructor plan, phase 2 (CONVCTOR2): an implicit `T(u)` at a store position is
+// exactly the spelled one, so what the spelled call refuses stays refused. Discriminators: each
+// block compiles if the conversion skipped its viability check or chained two conversions.
+import cpp "cpp_convctor_value.h";
+
+struct CvrB { int v = 1; };
+struct CvrA { int v = 0; CvrA(CvrB b) { v = b.v; } };
+struct CvrW { int v = 0; CvrW(CvrA a) { v = a.v; } };
+struct CvrI { int k = 0; CvrI(int x) { k = x; } };
+struct CvrOwnedB { int v = 1; ~CvrOwnedB() { v = 0; } };
+struct CvrOwnedA { int v = 0; CvrOwnedA(CvrOwnedB b) { v = b.v; } };
+struct CvrHoldI { CvrI i = default; int k = 0; };
+// Part B (CONVCTOR3): call arguments.
+struct CvrJ { int k = 0; CvrJ(int x) { k = x; } };
+int cvrAmb(CvrI i) { return 1; }
+int cvrAmb(CvrJ j) { return 2; }
+int cvrTakeI(CvrI i) { return i.k; }
+int cvrTakeW(CvrW w) { return w.v; }
+int cvrSwap(CvrI i, int k) { return 1; }
+int cvrSwap(int k, CvrI i) { return 2; }
+
+// A struct default no constructor takes is refused as the spelled `CvrI(d)` is, never bit-passed.
+expect_error("cannot use a default of type 'double' for parameter 2 of type 'CvrI'") {
+    int cvrDfltNamed(double d, CvrI i = d) { return i.k; }
+}
+expect_error("cannot use a default of type 'double' for parameter 1 of type 'CvrI'") {
+    int cvrDfltLit(CvrI i = 2.5) { return i.k; }
+}
+// A pointer default never converts implicitly, even into a ctor that takes it.
+struct CvrP { int v = 0; CvrP(int* p) { v = *p; } };
+int cvrGi = 5;
+expect_error("type 'CvrP': no implicit conversion applies here - construct it as 'CvrP(...)'") {
+    int cvrDfltPtr(CvrP p = &cvrGi) { return p.v; }
+}
+
+extern int main()
+{
+    // No implicit narrowing through a converting ctor: `CvrI(3.5)` is no viable call.
+    expect_error("cannot store a single scalar value into struct storage") {
+        CvrI i = 3.5;
+    }
+    // One user-defined conversion only: B -> A -> W is refused.
+    expect_error("cannot initialize or assign 'CvrW' from unrelated struct type 'CvrB'") {
+        CvrB b = default;
+        CvrW w = b;
+    }
+    // `move b` of an owning value into a borrowing ctor parameter: refused as `CvrOwnedA(move b)`.
+    expect_error("parameter 'b' BORROWS its argument") {
+        CvrOwnedB b = default;
+        CvrOwnedA a = move b;
+    }
+    // Pointer is not a number: a pointer source never reaches an integer-taking ctor.
+    expect_error("cannot initialize value of type 'CvrI' with a pointer of type 'CvrB*'") {
+        CvrB b = default;
+        CvrI i = &b;
+    }
+    // A C++ explicit constructor is not offered at a field store or a brace element (clang refuses).
+    expect_error("C++ constructor 'cvval.Ex(int)' is declared explicit") {
+        cvval.Hold h = default;
+        h.e = 3;
+    }
+    expect_error("C++ constructor 'cvval.Ex(int)' is declared explicit") {
+        cvval.Hold h = { e = 3 };
+    }
+    // A literal 0 is a null pointer constant there as in clang: Amb(long) vs Amb(void*) ambiguous.
+    // Precondition: Amb2's C++ operator= is not projected before this arm (a projected operator=
+    // takes the C++ operator= argument path instead), so no other line in this file uses Amb2.
+    expect_error("conversion from 'int' to 'cvval::Amb2' is ambiguous") {
+        cvval.HoldAmb2 h = default;
+        h.a = 0;
+    }
+    expect_error("conversion from 'int' to 'cvval::Amb' is ambiguous") {
+        cvval.HoldAmb g = { a = 0 };
+    }
+    // A brace element no constructor takes is refused as at init, not silently zeroed.
+    expect_error("cannot store a single scalar value into") {
+        double d = 3.5;
+        CvrHoldI h = { i = d };
+    }
+    expect_error("cannot store a single scalar value into") {
+        CvrHoldI g = { i = 3.5 };
+    }
+    // Two converting paths of equal rank (CvrI(int), CvrJ(int)): ambiguous, both listed.
+    expect_error("cvrAmb(CvrI), cvrAmb(CvrJ)") {
+        int r = cvrAmb(3);
+    }
+    // Equal-rank conversions at different positions are ambiguous too.
+    expect_error("cvrSwap(CvrI, int), cvrSwap(int, CvrI)") {
+        int r = cvrSwap(3, 3);
+    }
+    // A function value converts as `T(u)`; a scalar no ctor takes is refused, not bit-passed.
+    expect_error("argument 1 of type 'double' to parameter 1 of type 'CvrI' through a function value") {
+        function<int(CvrI)> f = cvrTakeI;
+        int r = f(3.5);
+    }
+    // One user-defined conversion at a call too: B -> A -> W is refused.
+    expect_error("no overload of 'cvrTakeW' matches") {
+        CvrB b = default;
+        int r = cvrTakeW(b);
+    }
+    return 0;
+}

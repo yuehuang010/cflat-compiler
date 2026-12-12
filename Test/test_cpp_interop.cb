@@ -23714,8 +23714,9 @@ extern int main()
             got = got * 100 + s.v * 10 + t.v;
             mid = rpDtors;
         }
-        // The swap orphans s's first object (release withheld under tmp): it leaks, never adopted.
-        if (got != 1421 || mid != 1 || rpDtors != 5 || (int)HeapAudit.reportLeaks() != heapBase + 1)
+        // The swap's withheld release (under tmp) orphans s's first object; `t = tmp` hands over
+        // exactly that block through a local borrow that is only read, so t adopts it (NRAWOWN).
+        if (got != 1421 || mid != 1 || rpDtors != 6 || (int)HeapAudit.reportLeaks() != heapBase)
             return 3446;
         heapBase = (int)HeapAudit.reportLeaks();
         // A pointer stored into a struct field is shared: the reassignment releases nothing and
@@ -23787,6 +23788,25 @@ extern int main()
           p = new RpS(); mid = rpDtors; got = b.v; }
         if (mid != 1 || got != 5 || rpDtors != 2 || (int)HeapAudit.reportLeaks() != heapBase + 1)
             return 3465;
+        // NRAWOWN: a rotation through `tmp`, and a swap with a second read-only copy of s, adopt the
+        // orphaned block (master leaked it). A delete through a copy keeps the adoption off: no
+        // double free (passes on both binaries).
+        heapBase = (int)HeapAudit.reportLeaks();
+        rpDtors = 0;
+        { RpS* a = new RpS(); a.v = 1; RpS* b = new RpS(); b.v = 2; RpS* c = new RpS(); c.v = 3;
+          RpS* tmp = a; a = b; b = c; c = tmp; mid = rpDtors; got = a.v * 100 + b.v * 10 + c.v; }
+        if (mid != 0 || got != 231 || rpDtors != 3 || (int)HeapAudit.reportLeaks() != heapBase)
+            return 3466;
+        rpDtors = 0;
+        { RpS* s = new RpS(); s.v = 1; RpS* t = new RpS(); t.v = 2; RpS* keep = s; RpS* tmp = s;
+          s = t; t = tmp; mid = rpDtors; got = keep.v * 100 + s.v * 10 + t.v; }
+        if (mid != 0 || got != 121 || rpDtors != 2 || (int)HeapAudit.reportLeaks() != heapBase)
+            return 3467;
+        rpDtors = 0;
+        { RpS* s = new RpS(); s.v = 1; RpS* t = new RpS(); t.v = 2; RpS* keep = s; RpS* tmp = s;
+          s = t; delete keep; mid = rpDtors; t = tmp; got = s.v; }
+        if (mid != 1 || got != 2 || rpDtors != 2 || (int)HeapAudit.reportLeaks() != heapBase)
+            return 3468;
     }
     cpppoly.reset_unique_adjust_counts();
     int uaField = 0;
@@ -37853,8 +37873,8 @@ int deepPtrLegs()
     // volatile follows [conv.qual] like const: an invalid arm loses to void*, a valid one wins.
     if (dpt.volv(pp) != 1 || dpt.tvolv(pp) != 1) return 91030;
     if (dpt.CtorVol(pp).v != 1) return 91031;
-    // A valid volatile arm keeps master's pick: volatile levels are not modelled (open in the issue).
-    if (dpt.volok(pp) != 1) return 91032;
+    // A valid volatile arm wins at depth 2 (clang++ picks 2); now matches clang.
+    if (dpt.volok(pp) != 2) return 91032;
     dpt.CbDeep cbDeep = dpt.mkcbdeep();
     if (cbDeep.cb != nullptr || cbDeep.y != 3) return 91033;
     dpt.DeepUnion deepUnion = dpt.mkdeepunion();
@@ -37877,6 +37897,13 @@ int deepPtrLegs()
     if (dpt.dropv(volJoin) != 1) return 91044;
     // The direct result of a too-deep function-pointer return keeps master's pick.
     if (dpt.pkv(dpt.RbDeep().rb(1)) != 1) return 91045;
+    // PTRDEPTH: a valid volatile / restrict level ranks as exact; a too-deep one is refused (clang++ values).
+    if (dpt.pdvR1(pp) != 2 || dpt.pdvR2(pp) != 2 || dpt.pdvR3(pp) != 2) return 91200;
+    if (dpt.pdvR4(pp) != 2 || dpt.pdvR5(pp) != 2) return 91201;
+    if (dpt.pdvN6(pp) != 2 || dpt.pdvN7(pp) != 1 || dpt.pdvN9(ppp) != 1) return 91202;
+    if (dpt.pdvS5(ppp) != 4 || dpt.pdvS8(*pp) != 4) return 91203;
+    // Constructors rank the same way: a valid volatile level wins, an invalid one falls back to void*.
+    if (dpt.pdvC2(pp).v != 2 || dpt.pdvC3(ppp).v != 1) return 91204;
     // Volatile on the pointer object itself qualifies no pointee level.
     if (dpt.tvq3(dpt.volTop.f3) != 2) return 91046;
     // Depth 3 and 4 against clang++ -std=c++20: nullptr, references, class pointees, templates,

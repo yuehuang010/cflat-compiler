@@ -3,9 +3,20 @@
 // no-op. Before this diagnostic the source was eagerly consumed and the buffer leaked
 // with no error at all.
 void borrows(string s) { }
+struct WvMoveMeters { double v = 0; WvMoveMeters(double x) { v = x; } ~WvMoveMeters() { } };
+void walkWvMove(WvMoveMeters m) { }
+void wvMove(WvMoveMeters m, ...) { }
 
 extern int main()
 {
+    expect_error("BORROWS its argument") {
+        WvMoveMeters m = WvMoveMeters(2.0);
+        walkWvMove(move m);
+    }
+    expect_error("BORROWS its argument") {
+        WvMoveMeters m = WvMoveMeters(2.0);
+        wvMove(move m, 1);
+    }
     string a = "hel" + "lo";
     expect_error("BORROWS its argument");
     borrows(move a);

@@ -183,4 +183,32 @@ struct Base1 { int b = 4; };
 struct Der1 : Base1 { int d = 6; };
 inline Der1 gder1;
 inline Der1* mkder1() { return &gder1; }
+// PTRDEPTH: volatile / restrict at pointer depth >= 2 (clang++ -std=c++20 values in the legs).
+inline int pdvR1(void*) { return 1; }
+inline int pdvR1(int* volatile*) { return 2; }
+inline int pdvR2(void*) { return 1; }
+inline int pdvR2(volatile int* const*) { return 2; }
+inline int pdvR3(void*) { return 1; }
+inline int pdvR3(const volatile int* const*) { return 2; }
+inline int pdvR4(void*) { return 1; }
+inline int pdvR4(int* __restrict__*) { return 2; }
+inline int pdvR5(void*) { return 1; }
+inline int pdvR5(int* __restrict__ const*) { return 2; }
+inline int pdvN6(void*) { return 1; }
+inline int pdvN6(const int* const*) { return 2; }
+inline int pdvN7(void*) { return 1; }
+inline int pdvN7(const int**) { return 2; }
+inline int pdvN9(void*) { return 1; }
+inline int pdvN9(int* volatile**) { return 2; }
+inline int pdvS5(const int* const* const* p) { return p ? 4 : 5; }
+inline int pdvS8(volatile int* p) { return p ? 4 : 5; }
+inline int pdvS1(volatile int***p) { return p ? 4 : 5; }
+inline int pdvS2(int* volatile**p) { return p ? 4 : 5; }
+inline int pdvS3(int* __restrict__* __restrict__* p) { return p ? 4 : 5; }
+inline int pdvS7(volatile int** p) { return p ? 4 : 5; }
+inline int pdvS9(int* volatile* volatile* p) { return p ? 4 : 5; }
+// PTRDEPTH constructor arms: a valid volatile level ranks like a call; an invalid one is refused.
+struct pdvC2 { int v; pdvC2(int* volatile* p) : v(2) { (void)p; } pdvC2(void* p) : v(1) { (void)p; } };
+struct pdvC3 { int v; pdvC3(volatile int*** p) : v(3) { (void)p; } pdvC3(void* p) : v(1) { (void)p; } };
+struct pdvC4 { int v; pdvC4(volatile int*** p) : v(4) { (void)p; } };
 }

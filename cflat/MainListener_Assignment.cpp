@@ -595,7 +595,27 @@ static CFlatParser::TupleExpressionContext* BareTupleLiteralCast(CFlatParser::Ca
 void MainListener::PrepareTupleLiteralStringsForAdoption(
         LLVMBackend::NamedVariable& value, antlr4::ParserRuleContext* ctx) {
         auto* compiler = Compiler(ctx);
-        auto prepare = [&](auto&& self, LLVMBackend::NamedVariable& tuple) -> bool {
+        // Positively not a borrow: a temporary, a literal, an explicit or move-typed value.
+        auto elementIsOwnedTemp = [](const LLVMBackend::NamedVariable& element) {
+            return element.IsRvalue || element.IsStringLiteral || element.IsExplicitMove
+                || element.TypeAndValue.IsMove;
+        };
+        auto unwrapTuple = [&](auto&& self, antlr4::tree::ParseTree* node)
+                -> CFlatParser::TupleExpressionContext* {
+            if (auto* tuple = dynamic_cast<CFlatParser::TupleExpressionContext*>(node))
+                return tuple;
+            auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node);
+            if (rule == nullptr) return nullptr;
+            if (rule->children.size() == 1)
+                return self(self, rule->children.front());
+            if (auto* primary = dynamic_cast<CFlatParser::PrimaryExpressionContext*>(rule);
+                primary != nullptr && primary->expression() != nullptr
+                && primary->children.size() == 3)
+                return self(self, primary->expression());
+            return nullptr;
+        };
+        auto prepare = [&](auto&& self, LLVMBackend::NamedVariable& tuple,
+                           CFlatParser::TupleExpressionContext* tupleCtx) -> bool {
             if (!tuple.IsTupleLiteral || tuple.Storage == nullptr
                 || tuple.TypeAndValue.TypeName.empty())
                 return false;
@@ -606,6 +626,9 @@ void MainListener::PrepareTupleLiteralStringsForAdoption(
                 return false;
             auto* stringType = llvm::StructType::getTypeByName(*compiler->context, "string");
             bool changed = false;
+            // Every owning element must be copied, adopted, or not a borrow before consumers may adopt
+            // the stage (see ConsumeOwningBraceElementSource); any other element leaves it unprepared.
+            bool allSafe = true;
             for (size_t i = 0; i < data.StructFields.size(); ++i)
             {
                 auto& element = tuple.TupleLiteralElements[i];
@@ -615,13 +638,27 @@ void MainListener::PrepareTupleLiteralStringsForAdoption(
                 if (!field.Pointer && stringType != nullptr
                     && compiler->ResolveTypeAlias(field.TypeName) == "string")
                 {
+                    const bool ownedTemp = elementIsOwnedTemp(element)
+                        || compiler->IsPendingOwnedStringTemp(element.Primary);
                     if (compiler->IsPendingOwnedStringTemp(element.Primary))
                         compiler->UnregisterOwnedStringTemp(element.Primary);
-                    const bool sourceIsNamedBorrow = element.Storage != nullptr
-                        && !element.CallerName.empty() && !element.IsRvalue
-                        && !element.IsStringLiteral && !element.IsExplicitMove
-                        && !element.TypeAndValue.IsMove;
-                    if (sourceIsNamedBorrow)
+                    auto entries = tupleCtx != nullptr ? tupleCtx->tupleConstructEntry()
+                                                       : std::vector<CFlatParser::TupleConstructEntryContext*>{};
+                    const bool conditionalJoin = i < entries.size()
+                        && SoleTernaryExpression(entries[i]->assignmentExpression()) != nullptr;
+                    // A string ?: join already owns its selected value; other named borrows copy.
+                    // A place reached through a loaded pointer (this / pointer field) or a global is a borrow.
+                    llvm::Value* storageRoot = element.Storage;
+                    while (auto* chainGep = llvm::dyn_cast_or_null<llvm::GEPOperator>(storageRoot))
+                        storageRoot = chainGep->getPointerOperand();
+                    const bool throughPointer = storageRoot != nullptr
+                        && (llvm::isa<llvm::LoadInst>(storageRoot)
+                            || llvm::isa<llvm::GlobalVariable>(storageRoot));
+                    const bool namedBorrow = element.Storage != nullptr
+                        && (!element.CallerName.empty() || !element.FieldName.empty() || throughPointer);
+                    if (!ownedTemp && !namedBorrow && !conditionalJoin)
+                        allSafe = false;
+                    if (!ownedTemp && !conditionalJoin && namedBorrow)
                     {
                         auto* current = compiler->builder->CreateLoad(stringType, slot);
                         auto* copied = compiler->EmitOwnedStringDeepCopy(current);
@@ -630,20 +667,56 @@ void MainListener::PrepareTupleLiteralStringsForAdoption(
                             compiler->builder->CreateStore(copied, slot);
                             changed = true;
                         }
+                        else
+                            allSafe = false;
                     }
                 }
-                else if (element.IsTupleLiteral
-                    && self(self, element))
+                else if (element.IsTupleLiteral)
                 {
+                    auto entries = tupleCtx != nullptr ? tupleCtx->tupleConstructEntry()
+                                                       : std::vector<CFlatParser::TupleConstructEntryContext*>{};
+                    auto* nestedCtx = i < entries.size()
+                        ? unwrapTuple(unwrapTuple, entries[i]->assignmentExpression()) : nullptr;
+                    const bool nestedChanged = self(self, element, nestedCtx);
+                    if (!element.TupleStagePrepared)
+                        allSafe = false;
                     auto* nestedType = compiler->GetType(element.TypeAndValue);
-                    if (nestedType != nullptr && element.Storage != nullptr)
+                    if (nestedChanged && nestedType != nullptr && element.Storage != nullptr)
                     {
                         auto* nestedValue = compiler->builder->CreateLoad(nestedType, element.Storage);
                         compiler->builder->CreateStore(nestedValue, slot);
                         changed = true;
                     }
                 }
+                else
+                {
+                    const bool namedOwning = !elementIsOwnedTemp(element)
+                        && (compiler->IsOwningValueType(element.TypeAndValue.TypeName)
+                            || element.TypeAndValue.IsUnique);
+                    if (namedOwning)
+                    {
+                        auto* elementType = tupleType->getElementType(static_cast<unsigned>(i));
+                        if (elementType == nullptr || !elementType->isStructTy()
+                            || field.Pointer || field.IsArrayView
+                            || compiler->IsInterfaceType(field.TypeName))
+                        {
+                            allSafe = false;
+                            continue;
+                        }
+                        llvm::Value* stagedValue = compiler->builder->CreateLoad(elementType, slot);
+                        llvm::Value* originalValue = stagedValue;
+                        if (!ConsumeOwningBraceElementSource(element, stagedValue, slot,
+                                field, field.TypeName, "a tuple element", ctx))
+                            allSafe = false;
+                        if (stagedValue != originalValue)
+                        {
+                            compiler->builder->CreateStore(stagedValue, slot);
+                            changed = true;
+                        }
+                    }
+                }
             }
+            tuple.TupleStagePrepared = allSafe;
             if (changed)
             {
                 tuple.Primary = compiler->builder->CreateLoad(tupleType, tuple.Storage,
@@ -652,7 +725,7 @@ void MainListener::PrepareTupleLiteralStringsForAdoption(
             }
             return changed;
         };
-        prepare(prepare, value);
+        prepare(prepare, value, unwrapTuple(unwrapTuple, ctx));
 }
 
 bool MainListener::ConditionalTupleHasLiteralArms(antlr4::tree::ParseTree* node) {
@@ -5204,10 +5277,23 @@ bool MainListener::DropDiscardedMoveJoin(CFlatParser::ConditionalExpressionConte
         return true;
     }
 
+// The assignment is a whole expression statement at a block's top level (`{ ...; x = e; ... }`), so
+// its store runs before every later item of that block: not an operand, arm, or label body.
+static bool AssignmentIsBlockItemStatement(CFlatParser::AssignmentExpressionContext* ctx)
+{
+        auto* expression = dynamic_cast<CFlatParser::ExpressionContext*>(ctx->parent);
+        auto* statement = expression == nullptr ? nullptr
+            : dynamic_cast<CFlatParser::ExpressionStatementContext*>(expression->parent);
+        auto* item = statement == nullptr ? nullptr
+            : dynamic_cast<CFlatParser::StatementContext*>(statement->parent);
+        return item != nullptr && dynamic_cast<CFlatParser::BlockItemContext*>(item->parent) != nullptr;
+}
+
 llvm::Value* MainListener::ParseAssignmentExpression(
         CFlatParser::AssignmentExpressionContext* ctx,
         LLVMBackend::NamedVariable* assignmentResult) {
         auto* compiler = Compiler(ctx);
+        const size_t assignStartDepth = compiler->stackNamedVariable.size();
         // Block the assignment STATEMENT starts in: a borrow stored there is retired by an owning store
         // later in the same statement, however many blocks the RHS creates on the way.
         llvm::BasicBlock* assignStartBlock = compiler->builder->GetInsertBlock();
@@ -8107,6 +8193,27 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                     !namedVar.TypeAndValue.Pointer && compiler->IsCxxRecord(namedVar.TypeAndValue.TypeName));
                 return ParseAssignmentExpressionNamed(assignCtx);
             }();
+            // Plan converting-constructors.md phase 2: a native `t = u;` is `t = T(u);`. Point 2:
+            // a native `operator=(U)` wins; its dispatch does not exist yet, so the refusal stays.
+            const std::string assignedType = operatorText == "=" && !namedVar.TypeAndValue.Pointer
+                ? compiler->ResolveTypeAlias(namedVar.TypeAndValue.TypeName) : std::string();
+            if (!assignedType.empty()
+                && (compiler->IsDataStructure(assignedType) || compiler->IsCxxRecord(assignedType)))
+            {
+                const auto assignOperators = compiler->functionTable.find("operator=");
+                const bool nativeAssignOperator = !namedVar.TypeAndValue.Pointer
+                    && assignOperators != compiler->functionTable.end()
+                    && std::any_of(assignOperators->second.begin(), assignOperators->second.end(),
+                        [&](const auto& symbol) {
+                            return !symbol.IsCxx && symbol.Parameters.size() == 2
+                                && symbol.Parameters[0].Pointer
+                                && compiler->ResolveTypeAlias(symbol.Parameters[0].TypeName)
+                                    == assignedType;
+                        });
+                if (!nativeAssignOperator)
+                    compiler->ConvertThroughNativeConvertingCtor(rightNV, namedVar.TypeAndValue,
+                        /*cxxValueClass*/ true, assignCtx->getText());
+            }
             if (operatorText == "=" && rightNV.IsTupleLiteral)
             {
                 rightNV.TypeAndValue.IsMove = true;
@@ -13030,6 +13137,15 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                 && rightNV.Primary != nullptr && rightNV.Storage == nullptr
                 && compiler->ValueIsUniqueCallResult(rightNV.Primary) && !InGenericInstantiation())
                 compiler->LogOwningCallRawBindError(namedVar.CallerName);
+            // A runtime '??' fallback that is a bare `new` gets a hidden owner in the local's frame
+            // (see BindNullCoalesceFallbackAssignment); the local stays a borrow.
+            if (operatorText == "=" && namedVar.TypeAndValue.Pointer && !namedVar.TypeAndValue.ElemPointer
+                && !namedVar.TypeAndValue.IsUnique && !namedVar.TypeAndValue.IsAlias
+                && !namedVar.TypeAndValue.IsMove && !namedVar.TypeAndValue.IsArrayView
+                && namedVar.FieldName.empty() && right != nullptr)
+                if (auto* destSlot = llvm::dyn_cast_or_null<llvm::AllocaInst>(destination))
+                    compiler->BindNullCoalesceFallbackAssignment(right, destSlot,
+                                                                 namedVar.TypeAndValue);
             // A plain pointer local adopts an owned new/move/call result at assignment, just as
             // declaration-init does. Borrowed named-pointer stores never reach this gate.
             // `p = q` from an owning pointer local nulled q above, so p is now the owner.
@@ -13105,6 +13221,10 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                     || llvm::isa<llvm::GlobalVariable>(destination)))
             {
                 compiler->ArmSuppressedOwnFlag(namedVar.CallerName);
+                // At a block's top level the store dominates the rest of that block: own there.
+                if (assignStartDepth != 0 && assignStartDepth == compiler->stackNamedVariable.size()
+                    && llvm::isa<llvm::AllocaInst>(destination) && AssignmentIsBlockItemStatement(ctx))
+                    compiler->OwnRestOfBlockAfterCrossBlockStore(destination, assignStartDepth - 1);
                 compiler->ConsumeOwnedNewTemp(rightNV.Primary);
                 if (auto* adopter = compiler->FindStackVariableByStorage(destination))
                 {

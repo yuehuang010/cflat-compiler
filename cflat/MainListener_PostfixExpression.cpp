@@ -2951,9 +2951,11 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpression(CFlatParser::Pos
             DiagnoseAssignmentArguments(argumentList);
         const size_t arrowTempMark = arrowOwnedTemps_.size();
         const uint64_t indirectNullSetMark = Compiler(ctx)->IndirectNullSetSeq();
+        const auto callAnchor = Compiler(ctx)->InsertAnchor();
         auto namedVar = ParsePostfixExpressionInner(ctx, lValue, dropTrailingChildren, use);
         // A call after a consume earlier in the statement may re-initialize the consumed field.
-        if (!ctx->LeftParen().empty()) Compiler(ctx)->DropIndirectNullSetsBefore(indirectNullSetMark);
+        if (!ctx->LeftParen().empty())
+            Compiler(ctx)->DropIndirectNullSetsBefore(indirectNullSetMark, callAnchor);
         // Direct sret call argument: unowned until its callee adopts it, so register it for a
         // throwing later sibling (as the join does). `move <call>`: the move wrapper is the site.
         antlr4::ParserRuleContext* argumentSite = ctx;
@@ -19943,6 +19945,11 @@ static TupleLiteralTargetUse ClassifyTupleLiteralTargetUse(
             if (auto* jump = dynamic_cast<CFlatParser::JumpStatementContext*>(parent);
                 jump != nullptr && jump->Return() != nullptr)
                 return TupleLiteralTargetUse::Return;
+            // A brace element or field (`{ (1, s) }`, `{ p = (1, s) }`) is always stored into a
+            // brace aggregate, wherever that aggregate goes: the declaration rule applies.
+            if (dynamic_cast<CFlatParser::FieldInitContext*>(parent) != nullptr
+                || dynamic_cast<CFlatParser::InitializerListContext*>(parent) != nullptr)
+                return TupleLiteralTargetUse::Declaration;
             if (auto* entry = dynamic_cast<CFlatParser::TupleConstructEntryContext*>(parent);
                 entry != nullptr)
             {
@@ -20527,7 +20534,8 @@ LLVMBackend::NamedVariable MainListener::ParseTupleExpression(CFlatParser::Tuple
         result.IsTupleLiteral = true;
         result.TupleLiteralElements = std::move(tupleLiteralElements);
         if (tupleTargetUse == TupleLiteralTargetUse::Declaration
-            || tupleTargetUse == TupleLiteralTargetUse::Assignment)
+            || tupleTargetUse == TupleLiteralTargetUse::Assignment
+            || tupleTargetUse == TupleLiteralTargetUse::Return)
             PrepareTupleLiteralStringsForAdoption(result, ctx);
         return result;
     }

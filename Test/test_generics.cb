@@ -9612,6 +9612,17 @@ move string tupleLiteralStringCallResult() { return toString(123); }
 int tupleStringJoinDtorCount = 0;
 bool tupleStringJoinSelectedIntact = false;
 bool tupleStringJoinSourcesIntact = false;
+int tuple2OwnerCtorCount = 0;
+int tuple2OwnerDtorCount = 0;
+struct Tuple2Owner
+{
+    int v = 0;
+    string s = default;
+    Tuple2Owner() { tuple2OwnerCtorCount++; }
+    Tuple2Owner(int n) { v = n; tuple2OwnerCtorCount++; }
+    ~Tuple2Owner() { tuple2OwnerDtorCount++; }
+};
+struct Tuple2FieldHolder { (int, Tuple2Owner) p = default; };
 struct TupleStringJoinOwner
 {
     int v = 7;
@@ -9638,6 +9649,24 @@ int tupleStringJoinProbe(bool c)
     tupleStringJoinSourcesIntact = s1 == "s" && s2 == "q";
     return value;
 }
+
+(int, string) tupleLeftoverRetLocal() { string s = toString(5); return (1, s); }
+(int, string) tupleLeftoverRetMove() { string s = toString(6); return (1, move s); }
+(int, string) tupleLeftoverRetCall() { return (1, tupleLiteralStringCallResult()); }
+(int, string, string) tupleLeftoverRet3() { string a = toString(12); string b = toString(13); return (1, a, b); }
+(int, T) tupleLeftoverPair<T>(T v) { return (1, v); }
+struct TupleLeftoverImplicit
+{
+    string name = default;
+    TupleLiteralFieldHolder hf = default;
+    int brace_string() { (int, string)[1] a = { (2, name) }; return a[0].item_1 == "5" ? 0 : 1; }
+    int brace_struct() { (int, TupleLiteralFieldHolder)[1] a = { (4, hf) }; return a[0].item_1.p.item_1 == "8" ? 0 : 1; }
+    (int, string) ret_field() { return (2, name); }
+    int decl_field() { (int, string) r = (2, name); return r.item_0; }
+};
+TupleLiteralFieldHolder tupleLeftoverRetBrace() { string s = toString(8); return { p = (1, s) }; }
+int tupleLeftoverTakeH(TupleLiteralFieldHolder h) { return h.p.item_1 == "123" ? 1 : 0; }
+int tupleLeftoverTakeH2(TupleLiteralFieldHolder h) { return h.p.item_1 == "5" ? 1 : 0; }
 
 bool testTupleLiteralElementConversions()
 {
@@ -9976,6 +10005,274 @@ bool testTupleLiteralElementConversions()
     }
     result &= Test("tuple unique moved string owner dtor", tupleStringJoinDtorCount, 1);
     result &= Test("tuple unique moved string heap stable",
+        HeapAudit.reportLeaks(), tupleStringHeapBaseline);
+
+    // TUPLELEFT: return, brace field, array element and ternary unique arm of tuple-with-string.
+    tupleStringHeapBaseline = HeapAudit.reportLeaks();
+    {
+        (int, string) r = tupleLeftoverRetLocal();
+        result &= Test("tuple return local string value", r.item_1 == "5", true);
+    }
+    result &= Test("tuple return local string heap stable",
+        HeapAudit.reportLeaks(), tupleStringHeapBaseline);
+    {
+        (int, string) r = tupleLeftoverRetMove();
+        result &= Test("tuple return move string value", r.item_1 == "6", true);
+    }
+    result &= Test("tuple return move string heap stable",
+        HeapAudit.reportLeaks(), tupleStringHeapBaseline);
+    {
+        (int, string) r = tupleLeftoverRetCall();
+        result &= Test("tuple return call string value", r.item_1 == "123", true);
+    }
+    result &= Test("tuple return call string heap stable",
+        HeapAudit.reportLeaks(), tupleStringHeapBaseline);
+    {
+        (int, string, string) r = tupleLeftoverRet3();
+        result &= Test("tuple return two strings value", r.item_1 == "12" && r.item_2 == "13", true);
+    }
+    result &= Test("tuple return two strings heap stable",
+        HeapAudit.reportLeaks(), tupleStringHeapBaseline);
+    {
+        (int, string) g = tupleLeftoverPair<string>(toString(15));
+        result &= Test("tuple generic return string value", g.item_0 == 1 && g.item_1 == "15", true);
+    }
+    result &= Test("tuple generic return string heap stable",
+        HeapAudit.reportLeaks(), tupleStringHeapBaseline);
+    {
+        string fieldSrc = toString(7);
+        TupleLiteralFieldHolder h = { p = (1, fieldSrc) };
+        result &= Test("tuple brace field copy value", h.p.item_1 == "7" && fieldSrc == "7", true);
+    }
+    result &= Test("tuple brace field copy heap stable",
+        HeapAudit.reportLeaks(), tupleStringHeapBaseline);
+    {
+        string fieldMove = toString(8);
+        TupleLiteralFieldHolder h = { p = (1, move fieldMove) };
+        result &= Test("tuple brace field move value", h.p.item_1 == "8", true);
+    }
+    result &= Test("tuple brace field move heap stable",
+        HeapAudit.reportLeaks(), tupleStringHeapBaseline);
+    {
+        string arrSrc = toString(9);
+        (int, string)[2] arr = { (1, arrSrc), (2, arrSrc) };
+        result &= Test("tuple array lvalue elements value",
+            arr[0].item_1 == "9" && arr[1].item_1 == "9" && arrSrc == "9", true);
+    }
+    result &= Test("tuple array lvalue elements heap stable",
+        HeapAudit.reportLeaks(), tupleStringHeapBaseline);
+    {
+        string arrMove = toString(10);
+        (int, string)[2] arr = { (1, tupleLiteralStringCallResult()), (2, move arrMove) };
+        result &= Test("tuple array call and move elements value",
+            arr[0].item_1 == "123" && arr[1].item_1 == "10", true);
+    }
+    result &= Test("tuple array call and move elements heap stable",
+        HeapAudit.reportLeaks(), tupleStringHeapBaseline);
+
+    tupleStringJoinDtorCount = 0;
+    tupleStringHeapBaseline = HeapAudit.reportLeaks();
+    {
+        bool tupleArmTrue = true;
+        (unique TupleStringJoinOwner*, string) t =
+            tupleArmTrue ? (new TupleStringJoinOwner(), "a") : (nullptr, "b");
+        result &= Test("tuple ternary unique arm true value", t.item_1 == "a" && t.item_0 != nullptr, true);
+    }
+    {
+        bool tupleArmFalse = false;
+        (unique TupleStringJoinOwner*, string) t =
+            tupleArmFalse ? (new TupleStringJoinOwner(), "a") : (nullptr, "b");
+        result &= Test("tuple ternary unique arm false value", t.item_1 == "b" && t.item_0 == nullptr, true);
+    }
+    result &= Test("tuple ternary unique arm owner dtor", tupleStringJoinDtorCount, 1);
+    result &= Test("tuple ternary unique arm heap stable",
+        HeapAudit.reportLeaks(), tupleStringHeapBaseline);
+
+    // TUPLELEFT2: brace-form declarations, brace call arguments, and a ternary tuple passed as an argument.
+    tupleStringHeapBaseline = HeapAudit.reportLeaks();
+    {
+        string declSrc = toString(5);
+        (int, string)[2] declArr { (1, declSrc), (2, declSrc) };
+        result &= Test("tuple brace decl array named value",
+            declArr[0].item_1 == "5" && declArr[1].item_1 == "5" && declSrc == "5", true);
+    }
+    result &= Test("tuple brace decl array named heap stable",
+        HeapAudit.reportLeaks(), tupleStringHeapBaseline);
+    {
+        string declH = toString(6);
+        TupleLiteralFieldHolder declHolder { p = (1, declH) };
+        result &= Test("tuple brace decl field named value", declHolder.p.item_1 == "6" && declH == "6", true);
+    }
+    result &= Test("tuple brace decl field named heap stable",
+        HeapAudit.reportLeaks(), tupleStringHeapBaseline);
+    {
+        string newSrc = toString(7);
+        TupleLiteralFieldHolder* newHolder = new TupleLiteralFieldHolder { p = (1, newSrc) };
+        result &= Test("tuple new brace field named value", newHolder->p.item_1 == "7", true);
+        delete newHolder;
+    }
+    result &= Test("tuple new brace field named heap stable",
+        HeapAudit.reportLeaks(), tupleStringHeapBaseline);
+    {
+        TupleLiteralFieldHolder retH = tupleLeftoverRetBrace();
+        result &= Test("tuple brace return field value", retH.p.item_1 == "8", true);
+    }
+    result &= Test("tuple brace return field heap stable",
+        HeapAudit.reportLeaks(), tupleStringHeapBaseline);
+    {
+        string argSrc = toString(5);
+        result &= Test("tuple brace call argument move", tupleLeftoverTakeH({ p = (1, move argSrc) }) == 0, true);
+        result &= Test("tuple brace call argument literal", tupleLeftoverTakeH2({ p = (1, toString(5)) }) == 1, true);
+        result &= Test("tuple brace call argument call result", tupleLeftoverTakeH({ p = (1, tupleLiteralStringCallResult()) }) == 1, true);
+    }
+    result &= Test("tuple brace call argument heap stable",
+        HeapAudit.reportLeaks(), tupleStringHeapBaseline);
+    // TUPLELEFT3: a brace element holding a NAMED owning value is copied, never adopted.
+    tupleStringHeapBaseline = HeapAudit.reportLeaks();
+    {
+        TupleLiteralFieldHolder ownH = { p = (1, toString(8)) };
+        (int, TupleLiteralFieldHolder)[1] ownArr = { (1, ownH) };
+        ownH.p.item_1 = ownH.p.item_1 + "x";
+        result &= Test("tuple brace named owning struct element value",
+            ownArr[0].item_1.p.item_1 == "8" && ownH.p.item_1 == "8x", true);
+    }
+    result &= Test("tuple brace named owning struct element heap stable",
+        HeapAudit.reportLeaks(), tupleStringHeapBaseline);
+    {
+        (int, string) nestT = (1, toString(5));
+        ((int, string), int)[1] nestArr = { (nestT, 2) };
+        nestT.item_1 = nestT.item_1 + "x";
+        result &= Test("tuple brace named nested tuple element value",
+            nestArr[0].item_0.item_1 == "5" && nestT.item_1 == "5x", true);
+    }
+    result &= Test("tuple brace named nested tuple element heap stable",
+        HeapAudit.reportLeaks(), tupleStringHeapBaseline);
+    // TUPLELEFT4: implicit-this field and ?: elements inside brace lists and returns.
+    tupleStringHeapBaseline = HeapAudit.reportLeaks();
+    {
+        TupleLeftoverImplicit ti = { name = toString(5), hf = { p = (1, toString(8)) } };
+        result &= Test("tuple implicit-this brace string element", ti.brace_string() == 0 && ti.brace_string() == 0, true);
+        result &= Test("tuple implicit-this brace string element kept", ti.name == "5", true);
+        result &= Test("tuple implicit-this brace struct element", ti.brace_struct() == 0 && ti.brace_struct() == 0, true);
+        result &= Test("tuple implicit-this return field value", ti.ret_field().item_1 == "5", true);
+        result &= Test("tuple implicit-this decl field value", ti.decl_field() == 2, true);
+        result &= Test("tuple implicit-this field kept", ti.name == "5" && ti.hf.p.item_1 == "8", true);
+    }
+    result &= Test("tuple implicit-this heap stable",
+        HeapAudit.reportLeaks(), tupleStringHeapBaseline);
+    tupleStringHeapBaseline = HeapAudit.reportLeaks();
+    for (int ti2 = 0; ti2 < 2; ti2++)
+    {
+        bool tc = ti2 == 0;
+        TupleLiteralFieldHolder th1 = { p = (1, toString(123)) };
+        TupleLiteralFieldHolder th2 = { p = (2, toString(456)) };
+        (int, TupleLiteralFieldHolder)[1] ta = { (1, tc ? th1 : th2) };
+        th1.p.item_1 = th1.p.item_1 + "x";
+        result &= Test("tuple ternary named struct element value",
+            ta[0].item_1.p.item_1 == (tc ? "123" : "456"), true);
+    }
+    result &= Test("tuple ternary named struct element heap stable",
+        HeapAudit.reportLeaks(), tupleStringHeapBaseline);
+
+    // TUPLE2: named owning tuple elements follow ordinary declaration ownership.
+    tuple2OwnerCtorCount = 0;
+    tuple2OwnerDtorCount = 0;
+    tupleStringHeapBaseline = HeapAudit.reportLeaks();
+    {
+        Tuple2Owner source = Tuple2Owner(7);
+        source.s = toString(123);
+        (int, Tuple2Owner) value = (1, source);
+        result &= Test("tuple named owning element value",
+            value.item_0 == 1 && value.item_1.v == 7 && value.item_1.s == "123", true);
+        result &= Test("tuple named owning element source copied",
+            source.v == 7 && source.s == "123", true);
+        result &= Test("tuple named owning element constructors", tuple2OwnerCtorCount, 1);
+        result &= Test("tuple named owning element live destructors", tuple2OwnerDtorCount, 0);
+    }
+    result &= Test("tuple named owning element destructors", tuple2OwnerDtorCount, 2);
+    result &= Test("tuple named owning element heap stable",
+        HeapAudit.reportLeaks(), tupleStringHeapBaseline);
+
+    tuple2OwnerCtorCount = 0;
+    tuple2OwnerDtorCount = 0;
+    tupleStringHeapBaseline = HeapAudit.reportLeaks();
+    {
+        Tuple2Owner source = Tuple2Owner(8);
+        source.s = toString(456);
+        (int, Tuple2Owner) value = (2, source);
+        result &= Test("tuple last-use owning element value",
+            value.item_0 == 2 && value.item_1.v == 8 && value.item_1.s == "456", true);
+    }
+    result &= Test("tuple last-use owning element constructors", tuple2OwnerCtorCount, 1);
+    result &= Test("tuple last-use owning element destructors", tuple2OwnerDtorCount, 2);
+    result &= Test("tuple last-use owning element heap stable",
+        HeapAudit.reportLeaks(), tupleStringHeapBaseline);
+
+    tuple2OwnerCtorCount = 0;
+    tuple2OwnerDtorCount = 0;
+    tupleStringHeapBaseline = HeapAudit.reportLeaks();
+    {
+        Tuple2Owner source = Tuple2Owner(9);
+        source.s = toString(789);
+        Tuple2FieldHolder holder = { p = (3, source) };
+        result &= Test("tuple field named owning element value",
+            holder.p.item_0 == 3 && holder.p.item_1.v == 9 && holder.p.item_1.s == "789", true);
+        result &= Test("tuple field named owning element source copied",
+            source.v == 9 && source.s == "789", true);
+        result &= Test("tuple field named owning element mid constructors", tuple2OwnerCtorCount, 2);
+        result &= Test("tuple field named owning element mid destructors", tuple2OwnerDtorCount, 1);
+    }
+    result &= Test("tuple field named owning element constructors", tuple2OwnerCtorCount, 2);
+    result &= Test("tuple field named owning element destructors", tuple2OwnerDtorCount, 3);
+    result &= Test("tuple field named owning element heap stable",
+        HeapAudit.reportLeaks(), tupleStringHeapBaseline);
+
+    tupleStringHeapBaseline = HeapAudit.reportLeaks();
+    {
+        (int, string) source = (1, toString(321));
+        ((int, string), int) value = (source, 2);
+        result &= Test("tuple nested named owning element value",
+            value.item_0.item_0 == 1 && value.item_0.item_1 == "321" && value.item_1 == 2, true);
+        result &= Test("tuple nested named owning element source copied",
+            source.item_1 == "321", true);
+    }
+    result &= Test("tuple nested named owning element heap stable",
+        HeapAudit.reportLeaks(), tupleStringHeapBaseline);
+    tupleStringHeapBaseline = HeapAudit.reportLeaks();
+    {
+        (int, string) source = (1, toString(654));
+        ((int, string), int) value = (source, 3);
+        result &= Test("tuple nested last-use named element value",
+            value.item_0.item_0 == 1 && value.item_0.item_1 == "654" && value.item_1 == 3, true);
+    }
+    result &= Test("tuple nested last-use named element heap stable",
+        HeapAudit.reportLeaks(), tupleStringHeapBaseline);
+
+    tupleStringHeapBaseline = HeapAudit.reportLeaks();
+    for (int tuple2i = 0; tuple2i < 2; tuple2i++)
+    {
+        string left = toString(111);
+        string right = toString(222);
+        bool chooseLeft = tuple2i == 0;
+        (int, string)[1] value = { (1, chooseLeft ? left : right) };
+        result &= Test("tuple array conditional borrowed value",
+            value[0].item_0 == 1 && value[0].item_1 == (chooseLeft ? "111" : "222"), true);
+        result &= Test("tuple array conditional borrowed sources",
+            left == "111" && right == "222", true);
+    }
+    result &= Test("tuple array conditional borrowed heap stable",
+        HeapAudit.reportLeaks(), tupleStringHeapBaseline);
+
+    tupleStringHeapBaseline = HeapAudit.reportLeaks();
+    for (int tuple2j = 0; tuple2j < 2; tuple2j++)
+    {
+        bool chooseFirst = tuple2j == 0;
+        (int, string)[1] value = { (2, chooseFirst
+            ? tupleLiteralStringCallResult() : tupleLiteralStringCallResult()) };
+        result &= Test("tuple array conditional call value",
+            value[0].item_0 == 2 && value[0].item_1 == "123", true);
+    }
+    result &= Test("tuple array conditional call heap stable",
         HeapAudit.reportLeaks(), tupleStringHeapBaseline);
     return result;
 }

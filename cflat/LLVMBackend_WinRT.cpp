@@ -4063,7 +4063,7 @@ LLVM_ATTRIBUTE_NOINLINE void LLVMBackend::ApplyMoveParamTupleTransfer(
         else if (!value.DeferMovedMark && !sourceName.empty())
         {
             if (!movePath.empty())
-                MarkVariableFieldMoved(sourceName, movePath);
+                MarkVariableFieldMoved(sourceName, movePath, value.Storage);
             else if (!value.IsElementAccess)
                 MarkVariableMoved(sourceName, value.PointeeMove);
         }
@@ -4610,7 +4610,7 @@ void LLVMBackend::ApplyMoveParamTransfer(const std::string& functionName,
                         if (isFieldAccess)
                         {
                             if (!sourceName.empty())
-                                MarkVariableFieldMoved(fieldRootName, movePath);
+                                MarkVariableFieldMoved(fieldRootName, movePath, srcStorage);
                         }
                         else if (wholeBindingSource && !sourceName.empty())
                             MarkVariableMoved(sourceName, isPointeeMove(args[i]));

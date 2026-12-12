@@ -1242,6 +1242,31 @@ bool MainListener::EmitOneFieldInit(
                 SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName = typeName }), fieldName));
             return false;
         }
+        // Plan converting-constructors.md phase 2: a field element `{f = u}` is `{f = T(u)}`.
+        {
+            auto* expr = errCtx != nullptr
+                ? errCtx->getRuleContext<CFlatParser::AssignmentExpressionContext>(0) : nullptr;
+            const auto converted = compiler->ConvertThroughNativeConvertingCtor(rightNV, fieldType,
+                /*cxxValueClass*/ true, expr != nullptr ? expr->getText() : std::string());
+            // A scalar no constructor takes is refused as at `T t = u;`, never silently dropped.
+            llvm::Type* scalarType = rightNV.Primary != nullptr ? rightNV.Primary->getType()
+                : rightNV.Storage != nullptr && !rightNV.TypeAndValue.Pointer
+                    ? compiler->GetType(rightNV.TypeAndValue) : nullptr;
+            auto* constant = llvm::dyn_cast_or_null<llvm::Constant>(rightNV.Primary);
+            if (converted == LLVMBackend::CxxConvertingCtorResult::NotApplicable
+                && !fieldType.Pointer && fieldType.ConstArraySize == 0 && scalarType != nullptr
+                && (scalarType->isIntegerTy() || scalarType->isFloatingPointTy())
+                && (constant == nullptr || !constant->isNullValue())
+                && compiler->HasNativeConvertingCtorCandidate(fieldType.TypeName))
+            {
+                LogErrorContext(errCtx, std::format(
+                    "cannot store a single scalar value into {} - a fixed array or struct is not "
+                    "assignable from one value. Use '= default' to zero it, a brace list to fill it, "
+                    "or assign its elements or fields individually.",
+                    LLVMBackend::DescribeAggregateStorageShape(compiler->GetType(fieldType))));
+                return false;
+            }
+        }
         // A named field initializer copy-initializes the field: an lvalue needs a usable copy ctor.
         if (RejectUnusableFieldCopy(errCtx, rightNV, fieldType, fieldName)) return false;
         compiler->RejectImplicitPointeePointerStore(rightNV.TypeAndValue, fieldType);
@@ -1908,6 +1933,9 @@ llvm::Value* MainListener::ParseFieldDefaultInitializer(
             compiler->pendingInitAllocAlign = field.AllocAlignValue;
         DeclExpectedTypeScope fieldExpectedScope(&declExpectedType, field, true);
         auto nv = ParseAssignmentExpressionNamed(ae);
+        // Plan converting-constructors.md phase 2: a native field default `T f = u;` is `T(u)`.
+        compiler->ConvertThroughNativeConvertingCtor(nv, field, /*cxxValueClass*/ false,
+                                                     ae->getText());
         if (!structName.empty())
             if (auto* identifier = GenericFunctionValueIdentifier(ae);
                 identifier != nullptr && llvm::isa_and_nonnull<llvm::Function>(nv.Primary))
@@ -4678,7 +4706,8 @@ void MainListener::EmitPositionalFixedArrayIntoSlot(
             if (!multidim && fixedElemTV.Pointer && !fixedElemTV.IsArrayView
                 && compiler->StoredValueMayBorrowAddress(nv))
                 compiler->NoteBraceSlotBorrow(arrAlloc, "[" + std::to_string(i) + "]");
-            ConsumeOwningBraceElementSource(nv, val, elemPtr, fixedElemTV, tv.TypeName, fi);
+            ConsumeOwningBraceElementSource(nv, val, elemPtr, fixedElemTV, tv.TypeName,
+                "an array element", fi);
             // Update mode: the element is live (the aggregate's constructor built it), so destroy
             // it before the store, as the braced override does. val is already an owned value.
             if (updateExistingElements)
@@ -4771,16 +4800,17 @@ void MainListener::EmitPositionalFixedArrayIntoSlot(
  * `string` elements carry a runtime owned bit instead of a copy()/move classification, so they get
  * their own deep-copy leg, exactly as in the assignment arm.
  */
-void MainListener::ConsumeOwningBraceElementSource(
+bool MainListener::ConsumeOwningBraceElementSource(
         const LLVMBackend::NamedVariable& nv,
         llvm::Value*& val,
         llvm::Value* elemPtr,
         const LLVMBackend::TypeAndValue& elemTV,
         const std::string& elemTypeName,
+        const char* destKind,
         antlr4::ParserRuleContext* ctx) {
         auto* compiler = Compiler(ctx);
-        if (val == nullptr || !val->getType()->isStructTy()) return;
-        if (elemTV.Pointer || elemTV.ElemPointer || elemTV.IsArrayView) return;
+        if (val == nullptr || !val->getType()->isStructTy()) return false;
+        if (elemTV.Pointer || elemTV.ElemPointer || elemTV.IsArrayView) return false;
         if (elemTypeName == "string")
         {
             // The slot is CONSTRUCTED (the caller zero-filled the array), so no drop-old: deep-copy
@@ -4791,9 +4821,22 @@ void MainListener::ConsumeOwningBraceElementSource(
                 val = compiler->EmitOwnedStringDeepCopy(val);
             compiler->UnregisterOwnedStringTemp(val);
             TransferMoveStringOwnershipOnStore(nv, ctx);
-            return;
+            return true;
         }
-        if (compiler->IsInterfaceType(elemTypeName)) return;
+        if (compiler->IsInterfaceType(elemTypeName)) return false;
+
+        const bool sameResolvedType = compiler->ResolveTypeAlias(nv.TypeAndValue.TypeName)
+            == compiler->ResolveTypeAlias(elemTypeName);
+        const bool sourceIsOwningValue = compiler->IsOwningValueType(nv.TypeAndValue.TypeName);
+        if (!nv.TypeAndValue.IsMove
+            && !nv.TypeAndValue.Pointer && !nv.TypeAndValue.ElemPointer
+            && !nv.TypeAndValue.IsArrayView && !nv.TypeAndValue.IsInterfacePointer
+            && !nv.TypeAndValue.IsFunctionPointer
+            && elemPtr != nv.Storage
+            && sameResolvedType
+            && sourceIsOwningValue
+            && RejectAliasBorrowAdoption(nv, val, destKind, ctx))
+            return false;
 
         // A source with STORAGE is an lvalue: a named slot (alloca/global) or an INDIRECT one
         // (`*ap`, `w.b`, `arr[i]`) whose Storage is the GEP / loaded address, and has no name.
@@ -4804,31 +4847,35 @@ void MainListener::ConsumeOwningBraceElementSource(
         bool srcIsOwningAssignLvalue = nv.Storage != nullptr
             && !SourceIsDanglingAliasBorrow(compiler, nv)
             && (srcIsNamedSlot || nv.TypeAndValue.TypeName != "string");
-        if (!srcIsOwningAssignLvalue) return;
+        if (!srcIsOwningAssignLvalue) return false;
         // An explicit `move` source keeps its existing lowering (it already nulls the source), so
         // it is excluded here on the same predicate the assignment arm uses.
-        if (nv.TypeAndValue.IsMove && !nv.IsOwningStruct) return;
+        if (nv.TypeAndValue.IsMove && !nv.IsOwningStruct) return false;
         if (nv.TypeAndValue.Pointer || nv.TypeAndValue.IsArrayView
-            || nv.TypeAndValue.IsInterfacePointer || nv.TypeAndValue.IsFunctionPointer) return;
-        if (elemPtr == nv.Storage) return;
+            || nv.TypeAndValue.IsInterfacePointer || nv.TypeAndValue.IsFunctionPointer) return false;
+        if (elemPtr == nv.Storage) return false;
         // Same type on both sides (alias-resolved, per the `using` lesson): a mismatch must fall
         // through untouched to the existing cast diagnostic.
-        if (compiler->ResolveTypeAlias(nv.TypeAndValue.TypeName)
-            != compiler->ResolveTypeAlias(elemTypeName)) return;
-        if (!compiler->IsOwningValueType(nv.TypeAndValue.TypeName)) return;
+        if (!sameResolvedType) return false;
+        if (!sourceIsOwningValue) return false;
+        // A tuple literal's owned strings already belong to its stage (call results adopted,
+        // named sources copied by PrepareTupleLiteralStringsForAdoption): adopt the stage bits.
+        // Copying them here leaked the stage's owner (HeapAudit).
+        if (nv.IsTupleLiteral && nv.TupleStagePrepared) return true;
 
         AssignSourceKind kind;
         val = ClassifyOwningAssignSource(val, nv.TypeAndValue.TypeName,
                                          nv.TypeAndValue.IsMove, ctx, kind);
-        if (kind != AssignSourceKind::Move) return;
-        if (RejectConsumeOfBorrowedByValueParamField(compiler, nv, ctx)) return;
-        if (RejectImplicitConsumeOfOutlivingOwner(compiler, nv, nv.TypeAndValue.IsMove, ctx)) return;
+        if (kind != AssignSourceKind::Move) return true;
+        if (RejectConsumeOfBorrowedByValueParamField(compiler, nv, ctx)) return false;
+        if (RejectImplicitConsumeOfOutlivingOwner(compiler, nv, nv.TypeAndValue.IsMove, ctx)) return false;
         compiler->builder->CreateStore(
             llvm::ConstantAggregateZero::get(val->getType()), nv.Storage);
         // Only a named slot has a spelling to report a later use of; an indirect lvalue
         // (field/element/deref) is consumed silently, exactly as `move w.b` already is.
         if (srcIsNamedSlot)
             compiler->MarkVariableMoved(nv.CallerName);
+        return true;
     }
 
 std::string MainListener::DescribeInitializerPath(const std::string& callerName,

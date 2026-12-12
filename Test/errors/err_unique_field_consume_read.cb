@@ -756,3 +756,194 @@ expect_error("dereference of moved variable 'arr[0].p'") {
         return arr[0].p->v;
     }
 }
+
+// NUFIELD: a consume in a loop condition is live in the next iteration's body - the condition
+// block is control dependent on its own back edge - for every root, as the `&&`-guarded direct
+// form already was.
+expect_error("dereference of moved variable 'ps.p'") {
+    int doWhileConditionMoveThenRead()
+    {
+        S s = default; S* ps = &s; ps->p = new P();
+        S t = default;
+        int i = 0; int r = 0;
+        do { r += ps->p->v; i++; } while (i < 3 && (t.p = move ps->p) != nullptr);
+        return r;
+    }
+}
+
+expect_error("dereference of moved variable 's.p'") {
+    int doWhileBareConditionDirectMoveThenRead()
+    {
+        S s = default; s.p = new P();
+        S t = default;
+        int r = 0;
+        do { r += s.p->v; } while ((t.p = move s.p) != nullptr);
+        return r;
+    }
+}
+
+expect_error("dereference of moved variable 'ps.p'") {
+    int whileConditionMoveThenRead()
+    {
+        S s = default; S* ps = &s; ps->p = new P();
+        S t = default;
+        int i = 0; int r = 0;
+        while (i < 3 && (t.p = move ps->p) != nullptr) { r += ps->p->v; i++; }
+        return r;
+    }
+}
+
+expect_error("dereference of moved variable 'ps.p'") {
+    int doWhileConditionImplicitMoveThenRead()
+    {
+        S s = default; S* ps = &s; ps->p = new P();
+        S t = default;
+        int i = 0; int r = 0;
+        do { r += ps->p->v; i++; } while (i < 3 && (t.p = ps->p) != nullptr);
+        return r;
+    }
+}
+
+// A move-sink mark is re-initialized only by a write through a pointer that may reach the root:
+// a call with no such argument, or one handed only a fresh local, keeps it.
+void nufieldTouch() { }
+expect_error("use of moved variable 'ps.p'") {
+    int sinkThenUnrelatedCallThenRead()
+    {
+        S s = default; S* ps = &s; ps->p = new P();
+        mvP(ps->p);
+        nufieldTouch();
+        return ps->p->v;
+    }
+}
+
+expect_error("use of moved variable 'ps.p'") {
+    int sinkThenFreshLocalStoreThenRead()
+    {
+        S s = default; S* ps = &s; ps->p = new P();
+        mvP(ps->p);
+        S t = default;
+        t.p = new P();
+        return ps->p->v;
+    }
+}
+
+// Only a write that covers the moved slot re-initializes it: a sibling field or element written
+// off the same base, directly or through an alias pointer, keeps the mark.
+struct NufieldPair { unique P* p = nullptr; unique P* q = nullptr; };
+expect_error("use of moved variable 'ps.p'") {
+    int sinkThenSiblingFieldWriteThenRead()
+    {
+        NufieldPair s = default; NufieldPair* ps = &s; ps->p = new P();
+        mvP(ps->p);
+        ps->q = new P();
+        return ps->p->v;
+    }
+}
+
+expect_error("use of moved variable 'a[1].p'") {
+    int sinkThenElementZeroWriteThenRead()
+    {
+        S[2] a = default; a[1].p = new P();
+        mvP(a[1].p);
+        a[0].p = new P();
+        return a[1].p->v;
+    }
+}
+
+expect_error("use of moved variable 'a[0].p'") {
+    int sinkThenSiblingElementAliasWriteThenRead()
+    {
+        S[2] a = default; a[0].p = new P();
+        S* q = &a[1];
+        mvP(a[0].p);
+        q->p = new P();
+        return a[0].p->v;
+    }
+}
+
+expect_error("use of moved variable 'po.b.p'") {
+    int sinkThenNestedSiblingWriteThenRead()
+    {
+        O o = default; O* po = &o; po->b.p = new P();
+        mvP(po->b.p);
+        S* pc = &po->c;
+        pc->p = new P();
+        return po->b.p->v;
+    }
+}
+
+// A later call in the consuming statement revives the mark only when it may write the slot.
+int nufieldCount() { return 1; }
+int mvPCount(move P* p) { delete p; return 1; }
+expect_error("use of moved variable 'ps.p'") {
+    int sinkThenSameStatementUnrelatedCallThenRead()
+    {
+        S s = default; S* ps = &s; ps->p = new P();
+        int k = mvPCount(ps->p) + nufieldCount();
+        return ps->p->v + k;
+    }
+}
+
+// A write through a pointer that provably targets a different local never revives the mark.
+void nufieldReinit(S* s) { s->p = new P(); }
+expect_error("use of moved variable 'ps.p'") {
+    int sinkThenOtherLocalStoreThenRead()
+    {
+        S s = default; S* ps = &s; S* q = ps; ps->p = new P();
+        S s2 = default; S* p2 = &s2;
+        mvP(ps->p);
+        p2->p = new P();
+        return ps->p->v + p2->p->v;
+    }
+}
+
+expect_error("use of moved variable 'ps.p'") {
+    int sinkThenOtherLocalCallThenRead()
+    {
+        S s = default; S* ps = &s; S* q = ps; ps->p = new P();
+        S s2 = default; S* p2 = &s2;
+        mvP(ps->p);
+        nufieldReinit(p2);
+        return ps->p->v;
+    }
+}
+
+expect_error("use of moved variable 'ps.p'") {
+    int sinkThenOtherLocalWholeAssignThenRead()
+    {
+        S s = default; S* ps = &s; S* q = ps; ps->p = new P();
+        S s2 = default; S* p2 = &s2;
+        S t = default; t.p = new P();
+        mvP(ps->p);
+        *p2 = move t;
+        return ps->p->v;
+    }
+}
+
+// Distinct identified objects never alias: another array's dynamic element, or a global.
+expect_error("use of moved variable 'a[0].p'") {
+    int sinkThenOtherArrayDynamicElementWriteThenRead()
+    {
+        S[2] a = default; S[2] b = default; int i = 0;
+        a[0].p = new P();
+        mvP(a[0].p);
+        S* q = &b[i];
+        q->p = new P();
+        return a[0].p->v;
+    }
+}
+
+S nufieldGlobalS;
+expect_error("use of moved variable 'ps.p'") {
+    int sinkThenGlobalWriteThenRead()
+    {
+        S s = default; S* ps = &s; S* q = ps; ps->p = new P();
+        S* pg = &nufieldGlobalS;
+        mvP(ps->p);
+        pg->p = new P();
+        int k = ps->p->v;
+        nufieldGlobalS.p = nullptr;
+        return k;
+    }
+}

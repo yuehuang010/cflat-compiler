@@ -22,6 +22,7 @@ extern int main()
     const int* fixedView = raw;
     (const int)* view = raw;
     const int L = 3;
+    expect_error("cannot convert '(const int)*' to 'int*': the conversion discards const. Use an explicit cast if the object is really writable") { int* nc = new const int(3); }
     expect_error("cannot convert '(const int)*' to 'int*': the conversion discards const. Use an explicit cast if the object is really writable") { int* bad = view; }
     expect_error("cannot convert '(const int)*' to 'int*'") { int* bad = fixedView; }
     expect_error("cannot convert '(const int)*' to 'int*'") { int* bad = &L; }

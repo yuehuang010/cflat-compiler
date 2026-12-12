@@ -2300,6 +2300,23 @@ static bool CxxDeepPointerBothNameCvr(const LLVMBackend::TypeAndValue& got,
         && (param.IsCxxPointeeVolatile || param.CxxSpelledCvrQualifier || CxxSpellingHasCvrQualifier(spelling));
 }
 
+// The target names volatile or restrict at depth >= 2 and the source names none: IsCxxDeepQualificationConversion
+// judges the added qualifiers per level.
+bool LLVMBackend::CxxDeepTargetAddsCvrOnly(const TypeAndValue& got, const TypeAndValue& param,
+                                           const std::string& spelling)
+{
+    return param.ValuePointerDepth() >= 2 && got.Pointer && got.ValuePointerDepth() == param.ValuePointerDepth()
+        && !got.IsCxxPointeeVolatile && !got.CxxSpelledCvrQualifier
+        && CxxDeepPointerNamesCvrQualifier(got, param, spelling);
+}
+
+bool LLVMBackend::CxxDeepCvrAddRefused(const TypeAndValue& got, uint32_t sourceMask,
+                                       const TypeAndValue& param, const std::string& spelling)
+{
+    return CxxDeepTargetAddsCvrOnly(got, param, spelling)
+        && !IsCxxDeepQualificationConversion(got, sourceMask, param, spelling);
+}
+
 // A by-value pointer conversion valid under [conv.qual]. False when it drops a const or changes shape.
 bool LLVMBackend::IsCxxDeepQualificationConversion(const TypeAndValue& got, uint32_t sourceMask,
                                                    const TypeAndValue& param, const std::string& spelling)
@@ -2311,13 +2328,21 @@ bool LLVMBackend::IsCxxDeepQualificationConversion(const TypeAndValue& got, uint
     const uint32_t targetMask = spelling.empty() ? param.PointeeConstMask()
                                                  : CxxSpellingPointeeConstMask(spelling, depth);
     if ((sourceMask & targetMask) != sourceMask) return false;
+    // Volatile / restrict the target adds at a level are judged like added const: the same [conv.qual]
+    // rule, every level above must be const in the target. A source naming cvr keeps the exact-pair test.
+    uint32_t targetCvr = 0;
     if (CxxDeepPointerNamesCvrQualifier(got, param, spelling))
-        return CxxDeepPointerBothNameCvr(got, param, spelling);
+    {
+        if (got.IsCxxPointeeVolatile || got.CxxSpelledCvrQualifier)
+            return CxxDeepPointerBothNameCvr(got, param, spelling);
+        if (spelling.empty() || !CxxSpellingPointeeCvrMask(spelling, depth, targetCvr)) return false;
+    }
+    const uint32_t targetAll = targetMask | targetCvr;
     for (int level = 0; level < depth - 1; ++level)
     {
         const uint32_t higher = LLVMBackend::TypeAndValue::ConstBitsBelow(depth)
             & ~LLVMBackend::TypeAndValue::ConstBitsThrough(level);
-        if (((targetMask & ~sourceMask) & LLVMBackend::TypeAndValue::ConstBitAt(level)) != 0
+        if (((targetAll ^ sourceMask) & LLVMBackend::TypeAndValue::ConstBitAt(level)) != 0
             && (targetMask & higher) != higher)
             return false;
     }
@@ -2856,7 +2881,8 @@ std::vector<LLVMBackend::CxxConversionRank> LLVMBackend::RankCxxConversionSequen
                         && ((targetMask == sourceMask && (!namesCvr || bothNameCvr))
                             || IsCxxDeepQualificationConversion(arg.TypeAndValue, sourceMask, param, spelling));
                     // Depth >= 3: an arm naming cvr only on one side loses to the arm matching the source.
-                    if (param.ValuePointerDepth() >= 3 && targetMask == sourceMask && namesCvr && !bothNameCvr)
+                    if (param.ValuePointerDepth() >= 3 && targetMask == sourceMask && namesCvr && !bothNameCvr
+                        && !out.deepPointerExact)
                         out.rank = 1;
                 }
                 else
@@ -3873,6 +3899,13 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
             std::vector<int> integerCosts;
             // Per argument: standard conversion cost, including a literal zero to a pointer.
             std::vector<int> standardCosts;
+            // Per argument: native pointer conversion cost, or -1 when pointer rank is unjudged.
+            std::vector<int> pointerCosts;
+            // Native arguments past the declared list receive ellipsis conversion sequences.
+            std::vector<bool> ellipsisArguments;
+            // Declared arguments converted through a user conversion or bool coercion.
+            std::vector<bool> userConversionArguments;
+            std::vector<bool> boolCoercionArguments;
             int nullPointerConversions = 0;
         };
         std::vector<Ranked> perfect;
@@ -3968,6 +4001,7 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
             return TupleLiteralElementCost(argument, parameter, cxx);
         };
 
+        bool hasNamedArguments = false;
         for (const auto& pair : candidates)
         {
             const auto& [arguments, candidate] = pair;
@@ -3981,19 +4015,8 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
 
             if (candidate.Variadic)
             {
-                /*
-                 * A variadic candidate is taken without per-argument scoring, so the code-value
-                 * gate below never runs for it and `lam(Rec*, ...)` absorbed a function pointer
-                 * exactly as the non-variadic sibling used to. Only the DECLARED parameters are
-                 * judged: an argument in the `...` tail has no parameter to disagree with, and C
-                 * passes function pointers through `...` routinely (`printf("%p", fn)`).
-                 *
-                 * Wider than the non-variadic sites: those judge only pointer/string parameters,
-                 * and a DECLARED scalar here (`lam(int n, ...)`) absorbed the code address into an
-                 * i32 slot and reached the LLVM verifier as a fatal "Call parameter type does not
-                 * match function signature!". The non-variadic twin `lam(int n)` already rejects
-                 * cleanly, so only this arm needs the wider question.
-                 */
+                // Code values in an ellipsis tail have no declared parameter to reject them.
+                // Declared parameters use normal scoring; only the untyped tail skips it.
                 bool declaredParamRefuses = false;
                 bool variadicDropsPointeeConst = false;
                 auto varParamItr = candidate.Parameters.begin();
@@ -4026,7 +4049,7 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                 // conversion. With none, the candidate ranks on its declared parameters below.
                 const bool ellipsisUnused = candidate.IsCxx
                     && arguments.size() <= candidate.Parameters.size();
-                if (!ellipsisUnused)
+                if (candidate.IsCxx && !ellipsisUnused)
                 {
                     if (variadicDropsPointeeConst)
                     {
@@ -4034,11 +4057,9 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                         continue;
                     }
                     // Variadic is a fallback: prefer any exact non-variadic match over it. For a
-                    // native set it replaces the promotion tier seen so far; a later non-variadic
-                    // candidate overrides it. A C++ ellipsis loses to every viable sibling.
+                    // C++ set, an ellipsis candidate loses to every viable sibling.
                     variadicFallback = &pair;
-                    if (!candidate.IsCxx) possible.clear();
-                    else cxxEllipsisCandidates.push_back(&pair);
+                    cxxEllipsisCandidates.push_back(&pair);
                     continue;
                 }
             }
@@ -4073,13 +4094,25 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
             int userConversionCost = 0;
             std::string userConversionNames;
             std::vector<int> integerCosts;
+            std::vector<int> pointerCosts;
+            std::vector<bool> userConversionArguments(arguments.size(), false);
+            std::vector<bool> boolCoercionArguments(arguments.size(), false);
             bool enumToIntegerConversion = false;
             integerCosts.reserve(arguments.size());
+            pointerCosts.reserve(arguments.size());
             std::optional<std::vector<CxxConversionRank>> enumArrayRanks;
 
             auto candidateParamItr = candidate.Parameters.begin();
             for (const auto& arg : arguments)
             {
+                // MatchFunction retains explicit labels; positional local reads leave this empty.
+                hasNamedArguments |= !arg.TypeAndValue.VariableName.empty();
+                if (candidateParamItr == candidate.Parameters.end())
+                {
+                    if (candidate.Variadic) break;
+                    perfectMatch = promotionMatch = implicitMatch = false;
+                    break;
+                }
                 int result = -1;
                 int tupleCost = -1;
                 bool tuplePair = false;
@@ -4113,12 +4146,15 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                         && CxxPointerReferenceBindingInvalid(candidate, paramIndex, arg,
                                                              *candidateParamItr, relation);
                     // Also not viable: a dropped pointee const or an inner-const change at **.
+                    const std::string paramSpelling = CxxReferenceParameterSpelling(candidate, paramIndex);
+                    const uint32_t argSourceMask = arg.TypeAndValue.PointeeConstMask()
+                        | (CxxArgumentPointeeConst(arg) ? 1u : 0u);
                     if (relation == CxxPointeeConstRelation::Drops
                         || (relation == CxxPointeeConstRelation::Adds
                             && arg.TypeAndValue.ElemPointer
-                            && !IsCxxDeepQualificationConversion(arg.TypeAndValue,
-                                arg.TypeAndValue.PointeeConstMask() | (CxxArgumentPointeeConst(arg) ? 1u : 0u),
-                                *candidateParamItr, CxxReferenceParameterSpelling(candidate, paramIndex)))
+                            && !IsCxxDeepQualificationConversion(arg.TypeAndValue, argSourceMask,
+                                *candidateParamItr, paramSpelling))
+                        || CxxDeepCvrAddRefused(arg.TypeAndValue, argSourceMask, *candidateParamItr, paramSpelling)
                         || invalidPointerRefBinding
                         || CxxDeepClassPointerArgInvalid(candidate, paramIndex, arg, *candidateParamItr))
                         cxxPointeeConstNotViable = true;
@@ -4203,6 +4239,8 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                 const bool argIsCxxRvalue = candidate.IsCxx
                     && IsCxxRvalueReferenceArgument(arg);
                 const size_t paramIndex = std::distance(candidate.Parameters.begin(), candidateParamItr);
+                const int userConversionsBeforeArgument = userConversions;
+                const int boolCoercionsBeforeArgument = boolCoercions;
                 const bool cxxPointerValueParam = candidate.IsCxx
                     && !candidateParamItr->IsAlias && !candidateParamItr->IsRvalueRef
                     && !candidateParamItr->IsCxxRefToPointer && !candidateParamItr->IsArrayView
@@ -4460,7 +4498,9 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                         && (CanImplicitlyConstructCxxClass(arg, *candidateParamItr,
                                 cxxByValueParam || cxxIndirectValueParam, candidates.size() > 1)
                             || (!candidate.IsCxx
-                                && CflatClassParamCopyInitsByCtorTemplate(arg, *candidateParamItr)));
+                                && CflatClassParamCopyInitsByCtorTemplate(arg, *candidateParamItr))
+                            || (nativeConvertingCtorArgs_ && !candidate.IsCxx
+                                && NativeConvertingCtorArgument(arg, *candidateParamItr)));
                     if (cxxUserCtorConversion)
                     {
                         result = 1;
@@ -4474,7 +4514,9 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                             // A CFlat callee's converting ctor is a user conversion too: two through
                             // different classes tie (ambiguous), a standard sequence beats it.
                             ++userConversions;
-                            userConversionNames += "ctor:" + candidateParamItr->TypeName + "|";
+                            userConversionNames += std::format("ctor@{}:{}|",
+                                std::distance(candidate.Parameters.begin(), candidateParamItr),
+                                candidateParamItr->TypeName);
                         }
                     }
                     // Mirror of the line above in the conversion-OPERATOR direction: a class
@@ -4839,7 +4881,9 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                         && (CanImplicitlyConstructCxxClass(arg, *candidateParamItr,
                                 cxxByValueParam || cxxIndirectValueParam, candidates.size() > 1)
                             || (!candidate.IsCxx
-                                && CflatClassParamCopyInitsByCtorTemplate(arg, *candidateParamItr))))
+                                && CflatClassParamCopyInitsByCtorTemplate(arg, *candidateParamItr))
+                            || (nativeConvertingCtorArgs_ && !candidate.IsCxx
+                                && NativeConvertingCtorArgument(arg, *candidateParamItr))))
                     {
                         result = 1;
                         if (candidate.IsCxx)
@@ -4852,7 +4896,9 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                             // A CFlat callee's converting ctor is a user conversion too: two through
                             // different classes tie (ambiguous), a standard sequence beats it.
                             ++userConversions;
-                            userConversionNames += "ctor:" + candidateParamItr->TypeName + "|";
+                            userConversionNames += std::format("ctor@{}:{}|",
+                                std::distance(candidate.Parameters.begin(), candidateParamItr),
+                                candidateParamItr->TypeName);
                         }
                     }
                     // Opaque pointers scored the class REFERENCE a match above; with a `bool`
@@ -5309,6 +5355,7 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                 // Integer identity ranking (ruling 2026-09-10): only an identity-exact integer is a
                 // perfect match. Never widens the viable set - it re-ranks what already binds.
                 int integerCost = -1;
+                int pointerCost = -1;
                 if (tuplePair && tupleCost >= 0)
                     integerCost = tupleCost;
                 if (result >= 0)
@@ -5348,16 +5395,48 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                                 result = 1;
                         }
                     }
-                    // Native overloads: a typed pointer binding `void*`, or a `void*` binding a typed
-                    // pointer, is a conversion, never exact - the pointee-spelling overload wins.
-                    if (!candidate.IsCxx && result == 0 && candidates.size() > 1
-                        && pointerArg.Pointer && !pointerArg.ElemPointer && pointerArg.PointerDepth <= 1
-                        && !pointerArg.IsFunctionPointer && !pointerArg.IsCxxNullptrT
-                        && pointerParam.Pointer && !pointerParam.ElemPointer
-                        && pointerParam.PointerDepth <= 1 && !pointerParam.IsFunctionPointer
-                        && !pointerArgName.empty() && !pointerParam.TypeName.empty()
-                        && (pointerArgName == "void") != (pointerParam.TypeName == "void"))
-                        result = 1;
+                    if (!candidate.IsCxx && candidates.size() > 1)
+                    {
+                        const int sourceDepth = pointerArg.ValuePointerDepth();
+                        const std::string resolvedArgName = pointerArgName.empty()
+                            ? std::string{} : ResolveTypeAlias(pointerArgName);
+                        const std::string resolvedParamName = pointerParam.TypeName.empty()
+                            ? std::string{} : ResolveTypeAlias(pointerParam.TypeName);
+                        const bool objectPointer = (pointerArg.Pointer || pointerArg.ElemPointer)
+                            && sourceDepth > 0 && !pointerArg.IsFunctionPointer
+                            && !pointerArg.IsCxxNullptrT && !pointerArg.IsArrayView
+                            && pointerArg.ConstArraySize == 0 && !IsNullPointerConstantArgument(arg)
+                            && !resolvedArgName.empty()
+                            && (resolvedArgName != "void" || sourceDepth != 1);
+                        const bool arraySource = !pointerArg.IsSimd
+                            && (pointerArg.IsArrayView || pointerArg.ConstArraySize > 0);
+                        const bool originalArraySource = arg.HasOriginalArgumentType
+                            && !arg.OriginalArgumentType.IsSimd
+                            && (arg.OriginalArgumentType.IsArrayView
+                                || arg.OriginalArgumentType.ConstArraySize > 0);
+                        const bool pointerSource = objectPointer || arraySource || originalArraySource;
+                        const bool voidCarrierTarget = pointerParam.Pointer && !pointerParam.ElemPointer
+                            && pointerParam.ValuePointerDepth() == 1 && resolvedParamName == "void"
+                            && !pointerParam.IsAlias && !pointerParam.IsRvalueRef
+                            && !pointerParam.IsCxxRefToPointer && !pointerParam.IsFunctionPointer;
+                        if (pointerSource && voidCarrierTarget && result >= 0)
+                        {
+                            pointerCost = 1;
+                            if (result == 0) result = 1;
+                        }
+                        else if (pointerSource && result == 0 && !pointerParam.IsAlias
+                            && !pointerParam.IsRvalueRef && !pointerParam.IsCxxRefToPointer
+                            && !pointerParam.IsFunctionPointer
+                            && (pointerParam.Pointer || pointerParam.IsArrayView)
+                            && !resolvedArgName.empty() && resolvedArgName == resolvedParamName
+                            && pointerArg.ElemPointer == pointerParam.ElemPointer
+                            && (pointerArg.Pointer
+                                ? pointerArg.ValuePointerDepth() == pointerParam.ValuePointerDepth()
+                                : arraySource || originalArraySource))
+                        {
+                            pointerCost = 0;
+                        }
+                    }
                     // C++ candidates: char <-> i8/u8 pointees are refused (clang: char, signed char and
                     // unsigned char are distinct). Other C++ integer pointee mismatches are unchanged.
                     if (candidate.IsCxx && result >= 0 && pointerArg.Pointer && !pointerArg.ElemPointer
@@ -5530,6 +5609,12 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                 }
                 integerCosts.push_back(integerCost);
                 standardCosts.push_back(integerCost);
+                pointerCosts.push_back(pointerCost);
+                if (paramIndex < userConversionArguments.size())
+                {
+                    userConversionArguments[paramIndex] = userConversions > userConversionsBeforeArgument;
+                    boolCoercionArguments[paramIndex] = boolCoercions > boolCoercionsBeforeArgument;
+                }
                 if (standardCosts.back() < 0
                     && IsNullPointerConstantArgument(arg, candidate.IsCxx)
                     && candidateParamItr->Pointer && !candidateParamItr->IsArrayView
@@ -5555,6 +5640,17 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                             ? (*enumArrayRanks)[paramIndex].rank : -1;
                     }
                 }
+                // Keep native variadic string-to-char* calls viable for their established diagnostic.
+                const bool variadicStringToCharPointer = candidate.Variadic && !candidate.IsCxx
+                    && !arg.TypeAndValue.Pointer
+                    && (arg.TypeAndValue.TypeName == "string"
+                        || (arg.Primary != nullptr
+                            && arg.Primary->getType()
+                                == llvm::StructType::getTypeByName(*context, "string")))
+                    && candidateParamItr->Pointer
+                    && (candidateParamItr->TypeName == "char" || candidateParamItr->TypeName == "i8");
+                if (variadicStringToCharPointer && result < 0)
+                    result = 1;
                 if (result != 0)
                 {
                     perfectMatch = false;
@@ -5585,7 +5681,8 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                 // candidate (even at the enum's fixed underlying type), never an exact match.
                 const bool exactForRanking = perfectMatch && !constDiscardNotViable
                     && !((rankEnumToIntegerAsConversion || candidate.IsCxx) && enumToIntegerConversion)
-                    && !(candidate.Variadic && arguments.size() > candidate.Parameters.size());
+                    && !(candidate.Variadic
+                        && (!candidate.IsCxx || arguments.size() > candidate.Parameters.size()));
                 ranked.perfectMatch = exactForRanking;
                 ranked.enumToIntegerConversion = enumToIntegerConversion;
                 ranked.shapeMismatches = shapeMismatches;
@@ -5610,6 +5707,13 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                 ranked.moveScore = ScoreMoveAgreement(arguments, candidate);
                 ranked.integerCosts = std::move(integerCosts);
                 ranked.standardCosts = std::move(standardCosts);
+                ranked.pointerCosts = std::move(pointerCosts);
+                ranked.userConversionArguments = std::move(userConversionArguments);
+                ranked.boolCoercionArguments = std::move(boolCoercionArguments);
+                ranked.ellipsisArguments.resize(arguments.size(), false);
+                if (!candidate.IsCxx && candidate.Variadic)
+                    for (size_t i = candidate.Parameters.size(); i < arguments.size(); ++i)
+                        ranked.ellipsisArguments[i] = true;
                 ranked.nullPointerConversions = nullPointerConversions;
                 (exactForRanking ? perfect : possible).push_back(std::move(ranked));
             }
@@ -5667,21 +5771,90 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
             std::erase_if(set, [&](const Ranked* r) { return key(*r) != best; });
         };
 
-        // C++'s per-argument comparison: `a` is no worse at every position both sides judged by
-        // integer identity, and strictly better at one.
-        auto dominates = [](const Ranked& a, const Ranked& b) {
+        // A candidate must be no worse at every judged pointer and integer position, then better at one.
+        auto dominates = [hasNamedArguments](const Ranked& a, const Ranked& b) {
             bool strictlyBetter = false;
-            const size_t count = std::min(a.integerCosts.size(), b.integerCosts.size());
+            auto isEllipsis = [](const Ranked& r, size_t i) {
+                return i < r.ellipsisArguments.size() && r.ellipsisArguments[i];
+            };
+            const bool comparesEllipsis = !hasNamedArguments
+                && (std::any_of(a.ellipsisArguments.begin(), a.ellipsisArguments.end(),
+                [](bool ellipsis) { return ellipsis; })
+                || std::any_of(b.ellipsisArguments.begin(), b.ellipsisArguments.end(),
+                    [](bool ellipsis) { return ellipsis; }));
+            const size_t argumentCount = std::max(a.ellipsisArguments.size(),
+                                                  b.ellipsisArguments.size());
+            for (size_t i = 0; i < argumentCount; ++i)
+            {
+                const bool aEllipsis = isEllipsis(a, i);
+                const bool bEllipsis = isEllipsis(b, i);
+                if (comparesEllipsis)
+                {
+                    if (aEllipsis && !bEllipsis)
+                        return false;
+                    if (bEllipsis && !aEllipsis)
+                        strictlyBetter = true;
+                    if (!aEllipsis && !bEllipsis)
+                    {
+                        const bool aUserConversion = i < a.userConversionArguments.size()
+                            && a.userConversionArguments[i];
+                        const bool aBoolCoercion = i < a.boolCoercionArguments.size()
+                            && a.boolCoercionArguments[i];
+                        if (aUserConversion || aBoolCoercion)
+                        {
+                            const bool bStandardKnown = i < b.standardCosts.size()
+                                && b.standardCosts[i] >= 0;
+                            const bool bIntegerKnown = i < b.integerCosts.size()
+                                && b.integerCosts[i] >= 0;
+                            const bool bPointerKnown = i < b.pointerCosts.size()
+                                && b.pointerCosts[i] >= 0;
+                            const bool betterThanBool = (bStandardKnown
+                                    && b.standardCosts[i] < kIntegerConversionCost)
+                                || (bIntegerKnown && b.integerCosts[i] < kIntegerConversionCost)
+                                || (bPointerKnown && b.pointerCosts[i] == 0);
+                            if ((aUserConversion && (bStandardKnown || bIntegerKnown || bPointerKnown))
+                                || (aBoolCoercion && betterThanBool))
+                                return false;
+                        }
+                    }
+                }
+            }
+            auto compareCosts = [&](const std::vector<int>& aCosts, const std::vector<int>& bCosts) {
+                const size_t count = std::min(aCosts.size(), bCosts.size());
+                for (size_t i = 0; i < count; ++i)
+                {
+                    if (isEllipsis(a, i) || isEllipsis(b, i))
+                        continue;
+                    if (aCosts[i] < 0 || bCosts[i] < 0)
+                        continue;
+                    if (aCosts[i] > bCosts[i])
+                        return false;
+                    if (aCosts[i] < bCosts[i])
+                        strictlyBetter = true;
+                }
+                return true;
+            };
+            if (!a.pair->second.IsCxx && !b.pair->second.IsCxx
+                && !compareCosts(a.pointerCosts, b.pointerCosts))
+                return false;
+            if (!compareCosts(a.integerCosts, b.integerCosts))
+                return false;
+            return strictlyBetter;
+        };
+        auto pointerCostsCross = [](const Ranked& a, const Ranked& b) {
+            if (a.pair->second.IsCxx || b.pair->second.IsCxx)
+                return false;
+            bool aBetter = false;
+            bool bBetter = false;
+            const size_t count = std::min(a.pointerCosts.size(), b.pointerCosts.size());
             for (size_t i = 0; i < count; ++i)
             {
-                if (a.integerCosts[i] < 0 || b.integerCosts[i] < 0)
+                if (a.pointerCosts[i] < 0 || b.pointerCosts[i] < 0)
                     continue;
-                if (a.integerCosts[i] > b.integerCosts[i])
-                    return false;
-                if (a.integerCosts[i] < b.integerCosts[i])
-                    strictlyBetter = true;
+                aBetter |= a.pointerCosts[i] < b.pointerCosts[i];
+                bBetter |= b.pointerCosts[i] < a.pointerCosts[i];
             }
-            return strictlyBetter;
+            return aBetter && bBetter;
         };
 
         enum class TieKind { IdenticalParameters, RankedStandardOnly, InheritedBaseAmbiguity, Other };
@@ -6380,6 +6553,23 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
             best.reserve(best.size() + possible.size());
             for (const Ranked& r : possible)
                 best.push_back(&r);
+            auto hasEllipsis = [](const Ranked* r) {
+                return std::any_of(r->ellipsisArguments.begin(), r->ellipsisArguments.end(),
+                                   [](bool ellipsis) { return ellipsis; });
+            };
+            if (!hasNamedArguments && !cxxRanking
+                && std::any_of(best.begin(), best.end(), hasEllipsis))
+            {
+                std::vector<const Ranked*> ellipsisUndominated;
+                for (const Ranked* r : best)
+                    if (std::none_of(best.begin(), best.end(), [&](const Ranked* other) {
+                            return other != r && (hasEllipsis(r) || hasEllipsis(other))
+                                && dominates(*other, *r);
+                        }))
+                        ellipsisUndominated.push_back(r);
+                if (!ellipsisUndominated.empty())
+                    best = std::move(ellipsisUndominated);
+            }
             keepLowest(best, [](const Ranked& r) { return r.cxxPointeeConstMismatches; });
             // Non-C++ sets keep the conversion-operator score; C++ sets use the per-argument
             // [over.match.best] sequences above, including converting constructors.
@@ -6436,7 +6626,10 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                 return Result{};
             }
             preferCallbackConstSpelling(best);
-            return finish(settle(best, /*legacyLastWins=*/true));
+            // A crossed native pointer tie keeps master's first-declaration legacy choice.
+            const bool crossedPointerTie = best.size() == 2
+                && pointerCostsCross(*best[0], *best[1]);
+            return finish(settle(best, /*legacyLastWins=*/!crossedPointerTie));
         }
 
         // A C++ ellipsis winner still loses to a candidate C++ prefers but CFlat refuses.
@@ -8462,9 +8655,7 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                 if (matched.size() > 0)
                 {
                     resolvedCandidate.emplace_back(std::move(matched), candidate);
-                    // A C++ variadic is one candidate of its overload set: its non-variadic
-                    // siblings still score (ComputeOverloadFunction ranks the variadic last).
-                    if (!candidate.IsCxx && additionalCandidate == nullptr) break;
+                    // Keep collecting overload siblings so fixed-parameter ranking can compare them.
                 }
                 else if (candidateArguments.empty() && candidate.Parameters.empty() && candidate.IsCxx)
                 {
@@ -8531,6 +8722,43 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                                                             &cxxPreferred, nullptr,
                                                             reportNullPointerTemplateAmbiguity,
                                                             additionalCandidate != nullptr);
+        const bool sharedExternalCTie = !tiedCandidates.empty()
+            && tiedCandidates.front().Function != nullptr
+            && std::all_of(tiedCandidates.begin(), tiedCandidates.end(), [&](const auto& tied) {
+                return tied.External && !tied.IsCxx && tied.Function != nullptr
+                    && tied.Function == tiedCandidates.front().Function;
+            });
+        if (candidate.Function == nullptr && sharedExternalCTie)
+        {
+            auto sameTypeAndValue = [](const TypeAndValue& left, const TypeAndValue& right) {
+                return left.TypeName == right.TypeName && left.Pointer == right.Pointer
+                    && left.ElemPointer == right.ElemPointer && left.PointerDepth == right.PointerDepth
+                    && left.IsFunctionPointer == right.IsFunctionPointer && left.IsAlias == right.IsAlias
+                    && left.IsMove == right.IsMove && left.IsRvalueRef == right.IsRvalueRef;
+            };
+            auto sameDeclaration = [&](const FunctionSymbol& left, const FunctionSymbol& right) {
+                if (left.Function != right.Function || left.UniqueName != right.UniqueName
+                    || left.SourceName != right.SourceName || left.Variadic != right.Variadic
+                    || left.IsMethod != right.IsMethod
+                    || !sameTypeAndValue(left.ReturnType, right.ReturnType)
+                    || left.Parameters.size() != right.Parameters.size())
+                    return false;
+                for (size_t i = 0; i < left.Parameters.size(); ++i)
+                    if (!sameTypeAndValue(left.Parameters[i], right.Parameters[i])) return false;
+                return true;
+            };
+            auto firstTied = std::find_if(resolvedCandidate.begin(), resolvedCandidate.end(),
+                [&](const auto& resolved) {
+                    return std::any_of(tiedCandidates.begin(), tiedCandidates.end(),
+                        [&](const auto& tied) { return sameDeclaration(resolved.second, tied); });
+                });
+            if (firstTied != resolvedCandidate.end())
+            {
+                matched = firstTied->first;
+                candidate = firstTied->second;
+                tiedCandidates.clear();
+            }
+        }
         if (candidate.Function == nullptr && tiedCandidates.empty() && !cxxPreferred.set
             && std::any_of(arguments.begin(), arguments.end(), [](const NamedVariable& arg) {
                 return arg.IsCxxAddressOfPointerValue && arg.Storage == nullptr
@@ -8615,6 +8843,62 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                     candidate = std::move(slotCandidate);
                     tiedCandidates.clear();
                     cxxPreferred = {};
+                }
+            }
+        }
+        // Re-rank a native set with one-arg ctor conversions when nothing matched or a variadic won.
+        // Each converted argument is built as the spelled `T(u)`.
+        std::vector<FunctionSymbol> nativeConversionTies;
+        const std::string_view bareCallee = std::string_view(functionName).substr(
+            functionName.rfind('.') == std::string::npos ? 0 : functionName.rfind('.') + 1);
+        const bool operatorCallee = bareCallee.starts_with("operator")
+            && (bareCallee.size() == 8
+                || !(std::isalnum(static_cast<unsigned char>(bareCallee[8])) || bareCallee[8] == '_'));
+        const bool selectedNativeVariadicTail = candidate.Function != nullptr && candidate.Variadic
+            && !candidate.IsCInteropDeclaration && matched.size() > candidate.Parameters.size()
+            && std::none_of(candidates.begin(), candidates.end(),
+                            [](const FunctionSymbol& c) { return c.IsCInteropDeclaration; });
+        if ((candidate.Function == nullptr || selectedNativeVariadicTail)
+            && tiedCandidates.empty() && !cxxPreferred.set
+            && additionalCandidate == nullptr && !resolvedCandidate.empty() && !operatorCallee
+            && std::none_of(candidates.begin(), candidates.end(),
+                            [](const FunctionSymbol& c) { return c.IsCxx; })
+            && std::any_of(resolvedCandidate.begin(), resolvedCandidate.end(),
+                [&](const auto& pair) {
+                    return std::any_of(pair.second.Parameters.begin(), pair.second.Parameters.end(),
+                        [&](const TypeAndValue& p) {
+                            return !p.Pointer && !p.IsAlias && HasNativeConvertingCtorCandidate(p.TypeName);
+                        });
+                }))
+        {
+            std::vector<FunctionSymbol> converting;
+            CxxPreferredOverload unusedPreferred;
+            std::pair<std::vector<NamedVariable>, FunctionSymbol> conversionPick;
+            {
+                struct Restore { bool& flag; bool saved; ~Restore() { flag = saved; } }
+                    restore{ nativeConvertingCtorArgs_, std::exchange(nativeConvertingCtorArgs_, true) };
+                conversionPick = ComputeOverloadFunction(resolvedCandidate, &converting,
+                                                         &unusedPreferred, nullptr,
+                                                         reportNullPointerTemplateAmbiguity, false);
+            }
+            if (!converting.empty())
+                nativeConversionTies = std::move(converting);
+            else if (conversionPick.second.Function != nullptr)
+            {
+                std::vector<size_t> positions;
+                const FunctionSymbol& picked = conversionPick.second;
+                for (size_t i = 0; i < conversionPick.first.size() && i < picked.Parameters.size(); ++i)
+                    if (!(picked.IsMethod && i == 0)
+                        && NativeConvertingCtorArgument(conversionPick.first[i], picked.Parameters[i]))
+                        positions.push_back(i);
+                if (!positions.empty())
+                {
+                    matched = std::move(conversionPick.first);
+                    candidate = picked;
+                    for (size_t i : positions)
+                        if (ConvertThroughNativeConvertingCtor(matched[i], candidate.Parameters[i])
+                            != CxxConvertingCtorResult::Converted)
+                            return nullptr;
                 }
             }
         }
@@ -8782,6 +9066,18 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
             return std::format("{}({})", name, paramList);
         };
 
+        // Point 5: two converting paths of equal rank; the spelled conversion picks one.
+        if (!nativeConversionTies.empty())
+        {
+            std::string candidateList;
+            for (const auto& c : nativeConversionTies)
+                candidateList += (candidateList.empty() ? "" : ", ") + spellCandidate(c);
+            LogErrorMessage("ambiguous call to '{}': the arguments reach more than one candidate "
+                            "through converting constructors of equal rank: {}. Spell the "
+                            "conversion out, e.g. 'T(<argument>)' for the parameter type you mean.",
+                            { shownFunctionName, candidateList });
+            return nullptr;
+        }
         // C++ would call a candidate CFlat's call rules refuse: name it and the refused conversion.
         if (cxxPreferred.set)
         {
@@ -10211,6 +10507,17 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                                     scalar.IsDefaultParamForward = true;
                                     parsed = std::move(scalar);
                                 }
+                                // A struct default of another type is the spelled `T(expr)` (part B).
+                                if (NativeConvertingCtorArgument(parsed, candidate.Parameters[i]))
+                                {
+                                    if (ConvertThroughNativeConvertingCtor(parsed, candidate.Parameters[i])
+                                        != CxxConvertingCtorResult::Converted)
+                                        return nullptr;
+                                    parsed.IsDefaultParamForward = true;
+                                }
+                                else if (RefuseUnconvertibleNativeStructDefault(
+                                             parsed, candidate.Parameters[i], i))
+                                    return nullptr;
                                 value = std::move(parsed);
                                 evaluatedInline = true;
                             }
@@ -10828,6 +11135,17 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                         || arg.Storage == nullptr;
                     LogError(CxxConstPointerArgumentError(argIndex + 1, sourceName,
                         param.VariableName, cxxConstSource));
+                }
+                else if (candidate.IsCxx && CxxDeepCvrAddRefused(arg.TypeAndValue,
+                        arg.TypeAndValue.PointeeConstMask() | (CxxArgumentPointeeConst(arg) ? 1u : 0u),
+                        param, CxxReferenceParameterSpelling(candidate, argIndex)))
+                {
+                    const std::string spelled = CxxReferenceParameterSpelling(candidate, argIndex);
+                    LogError(std::format(
+                        "cannot pass argument {} ('{}') to parameter '{}' ('{}'): volatile or restrict is "
+                        "added at a pointer level not under const [conv.qual]",
+                        argIndex + 1, arg.CallerName.empty() ? std::string("<argument>") : arg.CallerName,
+                        param.VariableName, spelled.empty() ? SpellType(*this, param) : spelled));
                 }
                 else if (CxxDeepClassPointerArgInvalid(candidate, argIndex, arg, param))
                 {
@@ -15885,22 +16203,46 @@ std::string LLVMBackend::FieldMoveKey(const NamedVariable& nv)
         return nv.FieldName;
     }
 
-void LLVMBackend::MarkVariableFieldMoved(const std::string& name, const std::string& field)
+void LLVMBackend::MarkVariableFieldMoved(const std::string& name, const std::string& field,
+                                         const llvm::Value* fieldAddress)
 {
         if (name.empty() || field.empty()) return;
         RecordMoveKillField(name, field);
+        // The kill just logged: a path another name may reach (pointer, parameter, `this`,
+        // static, alias, element) is clobberable like nulldf's indirect SetNull; a struct value
+        // local only once its address is captured.
+        auto track = [&](const NamedVariable& binding, bool parameter) {
+            if (!builder || !builder->GetInsertBlock()) return;
+            llvm::Function* F = builder->GetInsertBlock()->getParent();
+            auto log = moveEventLog_.find(F);
+            if (log == moveEventLog_.end() || log->second.empty()) return;
+            movedf::Event& kill = log->second.back();
+            if (kill.kind != movedf::EventKind::KillField || kill.name != name || kill.field != field) return;
+            const bool indirect = parameter || binding.TypeAndValue.Pointer || binding.IsStaticLocal
+                || binding.IsAliasBorrow || binding.TypeAndValue.IsAlias || field.front() == '[';
+            // An unspilled parameter (`this`) has no storage: nothing can rebind it.
+            if (!indirect && !llvm::isa_and_nonnull<llvm::AllocaInst>(binding.Storage)) return;
+            if (fieldAddress == nullptr || !fieldAddress->getType()->isPointerTy()) return;
+            kill.clobberable = true;
+            kill.direct = !indirect;
+            kill.movedAddress = const_cast<llvm::Value*>(fieldAddress);
+            kill.root = binding.Storage;
+            fieldMoveSites_.push_back({ F, log->second.size() - 1, indirectNullSetSeq_++, true });
+        };
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
         {
             if (auto it = frame.namedVariable.find(name); it != frame.namedVariable.end())
             {
                 movedf::MarkFieldPathMoved(it->second.MovedFields, field);
                 MarkNonLocalViewFieldMoved(it->second.Storage, field);
+                track(it->second, false);
                 return;
             }
             if (auto it = frame.functionArgument.find(name); it != frame.functionArgument.end())
             {
                 movedf::MarkFieldPathMoved(it->second.MovedFields, field);
                 MarkNonLocalViewFieldMoved(it->second.Storage, field);
+                track(it->second, true);
                 return;
             }
         }
@@ -15925,11 +16267,40 @@ void LLVMBackend::MarkVariableFieldUnmoved(const std::string& name, const std::s
         }
     }
 
+bool LLVMBackend::FieldMoveClobbered(const std::string& name, const std::string& field) const
+{
+        if (fieldMoveSites_.empty() || !builder || !builder->GetInsertBlock()) return false;
+        llvm::BasicBlock* at = builder->GetInsertBlock();
+        llvm::Function* F = at->getParent();
+        auto log = moveEventLog_.find(F);
+        if (log == moveEventLog_.end()) return false;
+        // Every kill of the path in this function must be a tracked site: an untracked one stays live.
+        std::unordered_map<size_t, const FieldMoveSite*> sites;
+        for (const auto& site : fieldMoveSites_)
+            if (site.function == F) sites.emplace(site.eventIndex, &site);
+        bool any = false;
+        for (size_t index = 0; index < log->second.size(); ++index)
+        {
+            const movedf::Event& kill = log->second[index];
+            if (kill.kind != movedf::EventKind::KillField || kill.name != name || kill.field != field) continue;
+            auto found = sites.find(index);
+            if (found == sites.end()) return false;
+            if (found->second->pending || !kill.clobberable || !kill.anchored) return false;
+            // The function is still being emitted: provenance is judged on the IR so far.
+            movedf::ReachQuery query(kill.root, kill.direct, kill.movedAddress);
+            auto clobbers = [&](const llvm::Instruction& inst) { return query.Clobbers(inst); };
+            if (!movedf::ClobberedOnEveryPath(kill, at, builder->GetInsertPoint(), clobbers)) return false;
+            any = true;
+        }
+        return any;
+}
+
 std::string LLVMBackend::MovedUseSubject(const NamedVariable& nv) const
 {
         if (nv.IsMoved) return nv.CallerName;
         const std::string movePath = FieldMoveKey(nv);
-        if (!movePath.empty() && movedf::IsFieldPathMoved(nv.MovedFields, movePath))
+        if (!movePath.empty() && movedf::IsFieldPathMoved(nv.MovedFields, movePath)
+            && !FieldMoveClobbered(nv.CallerName, movePath))
             return movedf::DisplayPath(nv.CallerName, movePath);
         if (!nv.CallerName.empty())
         {
@@ -15943,7 +16314,8 @@ std::string LLVMBackend::MovedUseSubject(const NamedVariable& nv) const
                     binding = &it->second;
                 if (binding == nullptr) continue;
                 if (binding->IsMoved) return nv.CallerName;
-                if (!movePath.empty() && movedf::IsFieldPathMoved(binding->MovedFields, movePath))
+                if (!movePath.empty() && movedf::IsFieldPathMoved(binding->MovedFields, movePath)
+                    && !FieldMoveClobbered(nv.CallerName, movePath))
                     return movedf::DisplayPath(nv.CallerName, movePath);
                 break;
             }

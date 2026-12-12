@@ -54,3 +54,8 @@ int Test(const char* name, string actual, string expected)
     printf("%s FAILED (expected '%s' got '%s').\n", name, expected.data(), actual.data());
     return 0;
 }
+
+int t36ImportedVoidFirst(void* v) { return 1; }
+int t36ImportedVoidFirst(int** v) { return 2; }
+int t36ImportedTypedFirst(int** v) { return 2; }
+int t36ImportedTypedFirst(void* v) { return 1; }

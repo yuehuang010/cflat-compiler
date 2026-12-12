@@ -1740,9 +1740,7 @@ const LLVMBackend::CxxClassInfo::Structor* LLVMBackend::SelectCxxConstructorList
                     FunctionSymbol spelledCtor;
                     spelledCtor.IsCxx = true;
                     spelledCtor.UniqueName = c.linkageName;
-                    if (!got.IsCxxPointeeVolatile && !got.CxxSpelledCvrQualifier && !want.IsCxxPointeeVolatile
-                        && !want.CxxSpelledCvrQualifier
-                        && !CxxSpellingHasCvrQualifier(CxxReferenceParameterSpelling(spelledCtor, i + 1)))
+                    if (!got.IsCxxPointeeVolatile && !got.CxxSpelledCvrQualifier)
                         got.TypeName = (*argVars)[i].InferSourceTypeName;
                 }
                 if (argVars != nullptr && i < argVars->size())
@@ -1873,6 +1871,23 @@ const LLVMBackend::CxxClassInfo::Structor* LLVMBackend::SelectCxxConstructorList
                             typeName, referenceParameterName(want, i));
                     ok = false;
                     break;
+                }
+                // Volatile / restrict added at a level not under const: the call rule (clang [conv.qual]).
+                if (got.Pointer && want.ValuePointerDepth() >= 2)
+                {
+                    FunctionSymbol ctorSym;
+                    ctorSym.IsCxx = true;
+                    ctorSym.IsMethod = true;
+                    ctorSym.UniqueName = c.linkageName;
+                    ctorSym.Parameters = c.params;
+                    const bool argConst = argVars != nullptr && i < argVars->size()
+                        && CxxArgumentPointeeConst((*argVars)[i]);
+                    if (CxxDeepCvrAddRefused(got, got.PointeeConstMask() | (argConst ? 1u : 0u), want,
+                            CxxReferenceParameterSpelling(ctorSym, i + 1)))
+                    {
+                        ok = false;
+                        break;
+                    }
                 }
                 // A const record pointer never binds a mutable pointer parameter (clang rule).
                 if (CxxRecordPointeeConstRelation(got, want) == CxxPointeeConstRelation::Drops)
@@ -5211,6 +5226,247 @@ LLVMBackend::CxxConvertingCtorResult LLVMBackend::ConvertThroughCxxConvertingCto
             return CxxConvertingCtorResult::Refused;
         }
         return CxxConvertingCtorResult::NotApplicable;
+}
+
+/*
+ * Phase 2 of the shared converting-constructor resolver (internal/plan/converting-constructors.md):
+ * a NATIVE struct target. Every native constructor callable with one argument converts, so the
+ * position behaves exactly as the spelled `T(source)`: the same overload call, the same argument
+ * passing, the same owned result. Proven before anything is emitted: a native struct target, a
+ * non-pointer source of another type, and at least one one-argument constructor that the call
+ * rules accept for it - every other shape keeps the caller's own path and diagnostic.
+ */
+LLVMBackend::CxxConvertingCtorResult LLVMBackend::ConvertThroughNativeConvertingCtor(
+        NamedVariable& source, const TypeAndValue& target, bool cxxValueClass,
+        std::string_view sourceText, bool probeOnly)
+{
+        using Result = CxxConvertingCtorResult;
+        if (target.Pointer || target.ElemPointer || target.IsAlias || target.IsArrayView
+            || target.IsInterface || target.IsFunctionPointer || target.IsSimd
+            || target.ConstArraySize != 0)
+            return Result::NotApplicable;
+        const std::string targetName = ResolveTypeAlias(target.TypeName);
+        // Phase 3 leftover: a trivially copyable C++ class takes this native value path at a
+        // field store and a brace element; its conversion is the C++ resolver's `T(u)` temp.
+        if (!targetName.empty() && IsCxxRecord(targetName))
+        {
+            const TypeAndValue& from = source.TypeAndValue;
+            if (probeOnly || !cxxValueClass || !IsCxxTriviallyCopyableRecord(targetName)
+                || from.Pointer || from.ElemPointer
+                || from.IsArrayView || from.IsFunctionPointer || from.IsInterface
+                || source.IsStringLiteral || source.IsTupleLiteral
+                || ResolveTypeAlias(from.TypeName) == targetName
+                || IsCxxDerivedToBaseValue(from, TypeAndValue{ .TypeName = targetName }, &source))
+                return Result::NotApplicable;
+            // `0` reaches the resolver as the literal `T(0)` would (a null pointer constant).
+            NamedVariable literalSource = source;
+            StampLiteralIdentity(literalSource, sourceText);
+            std::string refusal;
+            const Result verdict = ConvertThroughCxxConvertingCtor(literalSource, targetName,
+                nullptr, refusal, /*directInit*/ false, /*allowScalarNarrowing*/ true);
+            if (verdict == Result::Refused)
+                LogError(std::format("cannot initialize C++ class '{}' from this expression; {}",
+                                     DisplayCxxClassName(targetName), refusal));
+            if (verdict == Result::Converted) source = std::move(literalSource);
+            return verdict;
+        }
+        if (targetName.empty() || !IsDataStructure(targetName) || IsCxxRecord(targetName)
+            || IsCppStructName(targetName) || programTable.contains(targetName)
+            || IsCoreUniqueType(targetName) || IsInterfaceType(targetName))
+            return Result::NotApplicable;
+        const TypeAndValue& from = source.TypeAndValue;
+        // A string literal may arrive as a pointer value; `S s = "x";` is `S("x")`.
+        auto* literal = llvm::dyn_cast_or_null<llvm::Constant>(source.Primary);
+        const bool literalText = source.IsStringLiteral
+            || (literal != nullptr && IsStringLiteralConstant(literal));
+        if (literalText && targetName == "string") return Result::NotApplicable;
+        if (((from.Pointer || from.ElemPointer) && !literalText) || from.IsArrayView
+            || from.IsFunctionPointer || source.IsTupleLiteral || source.GenericFunctionValue)
+            return Result::NotApplicable;
+        llvm::Type* valueType = source.Primary != nullptr ? source.Primary->getType()
+            : source.Storage != nullptr ? GetType(from) : nullptr;
+        if (valueType == nullptr) return Result::NotApplicable;
+        // Typed and loaded the way a call argument is, before the candidates score it.
+        NamedVariable argument = source;
+        if (argument.BaseType == nullptr) argument.BaseType = valueType;
+        // A positional argument: the source's own name must not bind as `name = value`.
+        argument.TypeAndValue.VariableName.clear();
+        // The literal identity the spelled argument carries ranks `3` as int, as `T(3)` does.
+        StampLiteralIdentity(argument, sourceText);
+        if (auto* record = llvm::dyn_cast<llvm::StructType>(valueType))
+        {
+            // Point 6: a same-type source is the copy / move path, never a conversion.
+            const std::string fromName = ResolveTypeAlias(from.TypeName);
+            if (fromName.empty() || fromName == targetName || IsCxxRecord(fromName)
+                || record == GetType(TypeAndValue{ .TypeName = targetName }))
+                return Result::NotApplicable;
+            // A source that also has `operator T(U)` is two user conversions (C++: ambiguous);
+            // unruled for native types, so it keeps the refusal.
+            if (auto conversions = functionTable.find(
+                    "operator " + SpellType(*this, TypeAndValue{ .TypeName = targetName }));
+                conversions != functionTable.end()
+                && std::any_of(conversions->second.begin(), conversions->second.end(),
+                    [&](const FunctionSymbol& conversion) {
+                        return conversion.Parameters.size() == 1
+                            && !conversion.Parameters.front().Pointer
+                            && ResolveTypeAlias(conversion.Parameters.front().TypeName) == fromName;
+                    }))
+                return Result::NotApplicable;
+        }
+        else if (valueType->isIntegerTy() || valueType->isFloatingPointTy())
+        {
+            // A constant zero keeps its zero-initialization meaning (`T t = 0;`).
+            if (auto* constant = llvm::dyn_cast_or_null<llvm::Constant>(source.Primary);
+                constant != nullptr && constant->isNullValue())
+                return Result::NotApplicable;
+            // The call-argument shape of a primitive: untyped, its source type kept for
+            // inference and ranking only (a scoped enum keeps its identity), as `T(u)` builds it.
+            // A call argument may already have that shape (keep its recorded source type).
+            if (!from.IsScopedEnum && !IsScopedEnumTypeName(from.TypeName))
+            {
+                if (!source.HasOriginalArgumentType)
+                {
+                    argument.OriginalArgumentType = from;
+                    argument.HasOriginalArgumentType = true;
+                    if (!from.TypeName.empty()) argument.InferSourceTypeName = from.TypeName;
+                }
+                argument.TypeAndValue.TypeName.clear();
+            }
+        }
+        else if (!literalText)
+            return Result::NotApplicable;
+        auto candidates = functionTable.find(targetName);
+        if (candidates == functionTable.end()) return Result::NotApplicable;
+        bool viable = false;
+        for (const FunctionSymbol& candidate : candidates->second)
+        {
+            if (candidate.IsCxx || candidate.IsMethod || candidate.Parameters.empty()) continue;
+            const TypeAndValue& parameter = candidate.Parameters.front();
+            if (!parameter.Pointer && ResolveTypeAlias(parameter.TypeName) == targetName) continue;
+            // A probe types a storage-only source (a named default) without loading it.
+            if (argument.Primary == nullptr)
+                argument.Primary = probeOnly ? llvm::UndefValue::get(valueType)
+                                             : LoadArgStorage(argument);
+            auto matched = MatchFunction({ argument }, candidate.Parameters, candidate.Variadic,
+                                         /*probe*/ true, &candidate.DefaultArguments);
+            if (matched.size() != 1) continue;
+            const std::vector<std::pair<std::vector<NamedVariable>, FunctionSymbol>> one = {
+                { std::move(matched), candidate } };
+            if (!ComputeOverloadFunction(one).second.Parameters.empty())
+            {
+                viable = true;
+                break;
+            }
+        }
+        if (!viable) return Result::NotApplicable;
+        if (probeOnly) return Result::Converted;
+        llvm::Value* built = CreateOverloadedFunctionCall(targetName, { argument });
+        if (built == nullptr) return Result::Refused;
+        NamedVariable converted;
+        converted.TypeAndValue = TypeAndValue{ .TypeName = target.TypeName };
+        converted.Primary = built;
+        converted.BaseType = built->getType();
+        converted.IsRvalue = true;
+        source = std::move(converted);
+        return Result::Converted;
+}
+
+bool LLVMBackend::NativeConvertingCtorArgument(const NamedVariable& arg, const TypeAndValue& param)
+{
+        if (param.Pointer || param.ElemPointer || param.IsAlias || param.IsRvalueRef
+            || param.IsArrayView || param.IsFunctionPointer || param.IsInterface || param.IsSimd
+            || param.ConstArraySize != 0 || !HasNativeConvertingCtorCandidate(param.TypeName))
+            return false;
+        // The probe's own overload ranking is the spelled `T(u)`: it never converts again.
+        struct Restore { bool& flag; bool saved; ~Restore() { flag = saved; } }
+            restore{ nativeConvertingCtorArgs_, std::exchange(nativeConvertingCtorArgs_, false) };
+        NamedVariable probe = arg;
+        return ConvertThroughNativeConvertingCtor(probe, param, /*cxxValueClass*/ false, {},
+                                                  /*probeOnly*/ true)
+            == CxxConvertingCtorResult::Converted;
+}
+
+// Converting-ctor plan part B: the CFlat spelling of a scalar (or non-struct pointer) source that
+// would bind a by-value native struct parameter only by bit-passing, else "" (not refused here).
+std::string LLVMBackend::UnconvertibleNativeStructSource(const NamedVariable& source,
+                                                         llvm::Value* value,
+                                                         const TypeAndValue& param,
+                                                         bool* pointerSource)
+{
+        const std::string target = ResolveTypeAlias(param.TypeName);
+        // A storage-only source (a named default) is typed by its loaded type.
+        llvm::Type* sourceType = value != nullptr ? value->getType() : source.BaseType;
+        if (sourceType == nullptr || param.Pointer || param.ElemPointer || param.IsAlias
+            || param.IsRvalueRef || param.IsArrayView || param.IsFunctionPointer
+            || param.IsInterface || param.IsSimd || param.ConstArraySize != 0
+            || !IsDataStructure(target) || IsCxxRecord(target) || IsCoreUniqueType(target)
+            || GetType(param) == nullptr || !GetType(param)->isStructTy())
+            return {};
+        const TypeAndValue& typed = source.HasOriginalArgumentType
+            ? source.OriginalArgumentType : source.TypeAndValue;
+        const bool scalar = sourceType->isIntegerTy() || sourceType->isFloatingPointTy();
+        const bool rawPointer = sourceType->isPointerTy() && typed.Pointer > 0
+            && !typed.IsFunctionPointer && !IsDataStructure(ResolveTypeAlias(typed.TypeName))
+            && HasNativeConvertingCtorCandidate(target);
+        if (!scalar && !rawPointer) return {};
+        if (pointerSource != nullptr) *pointerSource = rawPointer;
+        // The CFlat spelling of the source, as the direct call's diagnostic names it.
+        std::string spelled = SpellType(*this, source.TypeAndValue);
+        if (spelled.empty() && source.HasOriginalArgumentType)
+            spelled = SpellType(*this, source.OriginalArgumentType);
+        if (spelled.empty()) spelled = source.InferSourceTypeName;
+        // An untyped literal spells as its C type: '3.5' is a double, '3' an int.
+        if (spelled.empty() && llvm::isa<llvm::ConstantFP>(value)) spelled = "double";
+        if (spelled.empty())
+            spelled = sourceType->isIntegerTy(1) ? "bool"
+                : sourceType->isIntegerTy() ? "int"
+                : sourceType->isDoubleTy() ? "double"
+                : sourceType->isFloatTy() ? "float" : LlvmTypeToTypeName(sourceType);
+        return spelled;
+}
+
+bool LLVMBackend::RefuseUnconvertibleNativeStructDefault(const NamedVariable& source,
+                                                         const TypeAndValue& param, size_t index)
+{
+        bool pointerSource = false;
+        const std::string spelled
+            = UnconvertibleNativeStructSource(source, source.Primary, param, &pointerSource);
+        if (spelled.empty()) return false;
+        const std::string target = SpellType(*this, param);
+        // A pointer never converts implicitly, even when a ctor takes it (part A wording).
+        if (pointerSource)
+            LogErrorMessage("cannot use a default of type '{}' for parameter {} of type '{}': no "
+                            "implicit conversion applies here - construct it as '{}(...)'",
+                            { spelled, std::to_string(index + 1), target, target });
+        else
+            LogErrorMessage("cannot use a default of type '{}' for parameter {} of type '{}': no "
+                            "constructor of '{}' takes it under the call rules",
+                            { spelled, std::to_string(index + 1), target, target });
+        return true;
+}
+
+bool LLVMBackend::HasNativeConvertingCtorCandidate(const std::string& typeName)
+{
+        const std::string name = ResolveTypeAlias(typeName);
+        auto candidates = functionTable.find(name);
+        if (candidates == functionTable.end() || IsCxxRecord(name)) return false;
+        return std::any_of(candidates->second.begin(), candidates->second.end(),
+            [&](const FunctionSymbol& candidate) {
+                return !candidate.IsCxx && !candidate.IsMethod && !candidate.Parameters.empty()
+                    && (candidate.Parameters.front().Pointer
+                        || ResolveTypeAlias(candidate.Parameters.front().TypeName) != name);
+            });
+}
+
+void LLVMBackend::StampLiteralIdentity(NamedVariable& source, std::string_view text)
+{
+        if (text.empty() || !source.LiteralIdentity.empty()) return;
+        bool suffixed = false;
+        const std::string identity = LiteralIdentityForOverload(text, &suffixed);
+        if (identity.empty()) return;
+        source.LiteralIdentity = identity;
+        source.LiteralIdentitySuffixed = suffixed;
+        source.LiteralSigned = LiteralTextHasSign(text);
 }
 
 bool LLVMBackend::EmitLoweredMemberwiseMove(const std::string& typeName, llvm::Type* valueType,

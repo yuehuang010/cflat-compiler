@@ -137,8 +137,10 @@ void LLVMBackend::RecordMoveEvent(movedf::EventKind kind, const std::string& nam
         if (!builder) return;
         llvm::BasicBlock* bb = builder->GetInsertBlock();
         if (!bb || !bb->getParent()) return;
-        moveEventLog_[bb->getParent()].push_back(
-            movedf::Event{ bb, kind, name, field, line, col });
+        movedf::Event event{ bb, kind, name, field, line, col };
+        auto ip = builder->GetInsertPoint();
+        if (ip != bb->begin()) event.anchor = &*std::prev(ip);
+        moveEventLog_[bb->getParent()].push_back(std::move(event));
     }
 
 void LLVMBackend::RecordMoveKill(const std::string& name)
@@ -191,11 +193,23 @@ void LLVMBackend::RecordNullEvent(nulldf::EventKind kind, const std::string& nam
 
 void LLVMBackend::FlushIndirectNullSets()
 {
-        if (pendingIndirectNullSets_.empty() || !builder) return;
+        if ((pendingIndirectNullSets_.empty() && fieldMoveSites_.empty()) || !builder) return;
         llvm::BasicBlock* bb = builder->GetInsertBlock();
         if (!bb || !bb->getParent()) return;
         auto ip = builder->GetInsertPoint();
         const llvm::Instruction* anchor = ip != bb->begin() ? &*std::prev(ip) : nullptr;
+        // A move-sink field mark starts its clobber window here too, past its own sink call.
+        for (auto& site : fieldMoveSites_)
+        {
+            if (!site.pending || site.function != bb->getParent()) continue;
+            site.pending = false;
+            auto log = moveEventLog_.find(site.function);
+            if (log == moveEventLog_.end() || site.eventIndex >= log->second.size()) continue;
+            movedf::Event& kill = log->second[site.eventIndex];
+            kill.block = bb;
+            kill.anchor = anchor;
+            kill.anchored = true;
+        }
         std::erase_if(pendingIndirectNullSets_, [&](auto& pending) {
             if (pending.first != bb->getParent()) return false;
             pending.second.block = bb;
@@ -231,10 +245,49 @@ void LLVMBackend::NoteIndirectConsumeDestination(const NamedVariable& dest)
         });
     }
 
-void LLVMBackend::DropIndirectNullSetsBefore(uint64_t seq)
+std::pair<llvm::BasicBlock*, const llvm::Instruction*> LLVMBackend::InsertAnchor() const
 {
-        if (pendingIndirectNullSets_.empty() || !builder || !builder->GetInsertBlock()) return;
-        const llvm::Function* F = builder->GetInsertBlock()->getParent();
+        if (!builder || !builder->GetInsertBlock()) return {};
+        llvm::BasicBlock* bb = builder->GetInsertBlock();
+        auto ip = builder->GetInsertPoint();
+        return { bb, ip != bb->begin() ? &*std::prev(ip) : nullptr };
+}
+
+void LLVMBackend::DropIndirectNullSetsBefore(uint64_t seq,
+                                             std::pair<llvm::BasicBlock*, const llvm::Instruction*> from)
+{
+        if ((pendingIndirectNullSets_.empty() && fieldMoveSites_.empty()) || !builder
+            || !builder->GetInsertBlock())
+            return;
+        llvm::Function* F = builder->GetInsertBlock()->getParent();
+        // The same later call re-initializes a pending indirect move-sink mark: the field is live.
+        movedf::Event window;
+        window.block = from.first;
+        window.anchor = from.second;
+        std::erase_if(fieldMoveSites_, [&](const FieldMoveSite& site) {
+            if (!site.pending || site.function != F || site.seq >= seq || from.first == nullptr) return false;
+            auto log = moveEventLog_.find(F);
+            if (log == moveEventLog_.end() || site.eventIndex >= log->second.size()) return false;
+            movedf::Event& kill = log->second[site.eventIndex];
+            if (kill.kind != movedf::EventKind::KillField || !kill.clobberable || kill.direct) return false;
+            movedf::ReachQuery query(kill.root, kill.direct, kill.movedAddress);
+            auto clobbers = [&](const llvm::Instruction& inst) { return query.Clobbers(inst); };
+            if (!movedf::ClobberedOnEveryPath(window, builder->GetInsertBlock(), builder->GetInsertPoint(), clobbers))
+                return false;
+            kill.kind = movedf::EventKind::GenReviveField;
+            for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
+            {
+                auto it = frame.namedVariable.find(kill.name);
+                NamedVariable* binding = it != frame.namedVariable.end() ? &it->second : nullptr;
+                if (binding == nullptr)
+                    if (auto arg = frame.functionArgument.find(kill.name); arg != frame.functionArgument.end())
+                        binding = &arg->second;
+                if (binding == nullptr) continue;
+                binding->MovedFields.erase(kill.field);
+                break;
+            }
+            return true;
+        });
         std::erase_if(pendingIndirectNullSets_, [&](const auto& pending) {
             return pending.first == F && pending.seq < seq;
         });
@@ -243,6 +296,7 @@ void LLVMBackend::DropIndirectNullSetsBefore(uint64_t seq)
 void LLVMBackend::DropIndirectNullSets(const llvm::Function* F)
 {
         std::erase_if(pendingIndirectNullSets_, [&](const auto& pending) { return pending.first == F; });
+        std::erase_if(fieldMoveSites_, [&](const FieldMoveSite& site) { return site.function == F; });
     }
 
 void LLVMBackend::RecordNullSet(const std::string& name, bool pointeeMove, bool joinConsumed)
@@ -1249,6 +1303,7 @@ void LLVMBackend::RunMoveDataflow()
                 if (!F.isDeclaration() && !F.empty()) RunNullDerefDataflow(&F);
         nullEventLog_.clear();
         pendingIndirectNullSets_.clear();
+        fieldMoveSites_.clear();
 
         // Leftover pending return-dangle checks belong to a function this pass never saw
         // consumed at end-of-body - by module end interfaceBoxRecords_ no longer describes

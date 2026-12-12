@@ -3375,6 +3375,14 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranches(
         bool collapseLvalueSink) {
         // Each arm's owning-call state is snapshotted inside the body, before the other arm runs.
         int ownedCallArms = 0;
+        // Tuple-literal arms take the declared tuple as their element destination, as a plain
+        // literal does: `(unique O*, string) t = c ? (new O(), "a") : (nullptr, "b");`.
+        std::optional<DeclExpectedTypeScope> tupleArmScope;
+        if (!inCallArgument_ && !outerExpected.Pointer && !outerExpected.IsArrayView
+            && !outerExpected.TypeName.empty()
+            && MangledBase(Compiler(ctx)->ResolveTypeAlias(outerExpected.TypeName)) == "tuple"
+            && ConditionalTupleHasLiteralArms(ctx))
+            tupleArmScope.emplace(&declExpectedType, outerExpected);
         auto joined = ParseTernaryBranchesBody(ctx, condTv, expressionTrueCtx, expressionFalseCtx,
             use, outerExpected, cxxTernaryDeclDest, cxxTernaryDeclType, collapseLvalueArms,
             collapseLvalueSink, ownedCallArms);

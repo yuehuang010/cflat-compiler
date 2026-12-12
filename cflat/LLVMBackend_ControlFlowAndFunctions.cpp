@@ -203,7 +203,10 @@ void LLVMBackend::AbortFunctionBlocks(size_t targetDepth, llvm::Function* onlyFu
             for (auto& fn : *module)
                 abortBlocks(fn);
         while (stackNamedVariable.size() > targetDepth)
+        {
+            RestoreScopedOwnedRebinds(stackNamedVariable.back());
             stackNamedVariable.pop_back();
+        }
     }
 
 LLVMBackend::BuilderState LLVMBackend::SaveBuilderState()
@@ -681,6 +684,42 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
         lastCxxRetValue_ = nullptr;
         lastLoweredRetTemp_ = nullptr;
         lastLoweredRetValue_ = nullptr;
+        // Converting-constructor plan part B: a by-value native struct parameter of the function
+        // type takes another type's argument as the spelled `T(u)` (one signature, no ranking).
+        std::vector<NamedVariable> convertedArgNVs;
+        if (argNVs != nullptr)
+            for (size_t i = 0; i < argNVs->size() && i < args.size()
+                 && i < funcPtrType.FuncPtrParams.size(); ++i)
+            {
+                const TypeAndValue param = FuncPtrParamAsTypeAndValue(funcPtrType.FuncPtrParams[i], i);
+                // A named argument may arrive by storage; the probe reads the loaded value passed here.
+                NamedVariable source = (*argNVs)[i];
+                if (source.Primary == nullptr) source.Primary = args[i];
+                if (!NativeConvertingCtorArgument(source, param))
+                {
+                    // A scalar no constructor takes never binds a native struct slot; a pointer keeps
+                    // the by-value slot diagnostic below.
+                    bool pointerSource = false;
+                    const std::string spelled
+                        = UnconvertibleNativeStructSource(source, args[i], param, &pointerSource);
+                    if (!spelled.empty() && !pointerSource)
+                    {
+                        LogErrorMessage(
+                            "cannot pass argument {} of type '{}' to parameter {} of type '{}' "
+                            "through a function value: no constructor of '{}' takes it under the "
+                            "call rules", { std::to_string(i + 1), spelled, std::to_string(i + 1),
+                            SpellType(*this, param), SpellType(*this, param) });
+                    }
+                    continue;
+                }
+                if (convertedArgNVs.empty()) convertedArgNVs = *argNVs;
+                convertedArgNVs[i] = std::move(source);
+                if (ConvertThroughNativeConvertingCtor(convertedArgNVs[i], param)
+                    != CxxConvertingCtorResult::Converted)
+                    return nullptr;
+                args[i] = convertedArgNVs[i].Primary;
+            }
+        if (!convertedArgNVs.empty()) argNVs = &convertedArgNVs;
         // The callee is any bindable function, so its count requirement is the union over them.
         if (argNVs != nullptr)
             RequireKnownFuncPtrViewArguments(funcPtrType, *argNVs);
@@ -1512,6 +1551,7 @@ llvm::UncondBrInst* LLVMBackend::CreateBlockBreak(llvm::BasicBlock* resumeBlock,
                 FailCompilation("expected error did not occur");
             }
             EmitDestructorsForScope(stackNamedVariable.back());
+            RestoreScopedOwnedRebinds(stackNamedVariable.back());
             stackNamedVariable.pop_back();
         }
 

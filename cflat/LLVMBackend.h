@@ -2362,6 +2362,8 @@ public:
         bool IsStringLiteral = false;
         // True only for values produced directly by ParseTupleExpression; used to gate call conversions.
         bool IsTupleLiteral = false;
+        // Set once PrepareTupleLiteralStringsForAdoption has made the stage own its string elements.
+        bool TupleStagePrepared = false;
         bool IsNullptrLiteral = false;
         std::vector<NamedVariable> TupleLiteralElements;
         // compile-time: this POINTER binding was declared or assigned from an ADDRESS-OF value, so
@@ -2920,6 +2922,14 @@ public:
             llvm::Value*    MutexPtr = nullptr; // pointer to the mutex struct
         };
         std::vector<LockCleanup> lockCleanups;
+        // A local's pre-store borrow state, saved by an owning store that stands at this block's top
+        // level behind another block's borrow: the store owns it for the rest of this block only.
+        struct ScopedOwnedRebind
+        {
+            llvm::Value* Storage = nullptr;
+            NamedVariable Saved;
+        };
+        std::vector<ScopedOwnedRebind> scopedOwnedRebinds;
 
         void ClearBlock()
         {
@@ -3436,8 +3446,14 @@ public:
     // True when a copy of the block `root` holds may leave the frame or be stored elsewhere.
     // An explicit delete through this slot consumes the block: its fallback owner never releases.
     void NoteFallbackRootConsumed(const llvm::Value* storage);
+    // `q = <join>;` into a pointer local: a hidden owner in q's own frame, nulled where q is
+    // declared (so on every entry to that frame), freeing the previous fallback at each store.
+    void BindNullCoalesceFallbackAssignment(llvm::Value* joined, llvm::AllocaInst* destSlot,
+                                            const TypeAndValue& destType);
+    // `flagGatedCleanups`: the slot's own flag-gated release loads, which never free a borrow.
     bool FallbackSlotMayEscape(const llvm::AllocaInst* root,
-                               const std::unordered_set<const llvm::Value*>& releaseLoads);
+                               const std::unordered_set<const llvm::Value*>& releaseLoads,
+                               const std::unordered_set<const llvm::Value*>* flagGatedCleanups = nullptr);
 
     const NullCoalesceJoin* FindNullCoalesceJoin(const llvm::Value* value) const;
 
@@ -4363,10 +4379,31 @@ private:
         llvm::WeakVH Site;
     };
     std::vector<OwnAdoptGate> ownAdoptGates_;
+    /*
+     * Per owning slot: the block its last withheld release abandoned (owned, kept alive for an
+     * alias, held by no owner since). A store of exactly that block through a local borrow of the
+     * slot (`tmp = s; s = t; t = tmp;`) adopts it, behind an entry-block i1 that stays false unless
+     * the post-walk scan proves every copy of the slot is a plain local that is only read.
+     */
+    std::unordered_map<const llvm::AllocaInst*, llvm::AllocaInst*> ownOrphanSlots_;
+    struct OwnOrphanAdoptGate
+    {
+        llvm::WeakVH Owner;    // the slot that abandoned the block
+        llvm::WeakVH Dest;     // the adopter
+        llvm::WeakVH Init;
+        llvm::WeakVH Site;     // the adopting load of the borrow slot
+        std::unordered_set<const llvm::Value*> OuterSlots;  // locals that outlive the adopter
+    };
+    std::vector<OwnOrphanAdoptGate> ownOrphanAdoptGates_;
+    bool CollectOrphanCopySlots(const llvm::AllocaInst* owner, const llvm::LoadInst* site,
+                                const std::unordered_set<const llvm::Value*>& leavingLoads,
+                                std::unordered_set<const llvm::AllocaInst*>& copies);
     // Loads of an owning slot whose value LEAVES the slot (release, delete, move, transfer):
     // they free or null the old block, so they never leave an alias behind. Weak handles, so an
     // erased load's reused address is never mistaken for one.
     std::vector<llvm::WeakVH> ownSlotLeavingLoads_;
+    // Subset: the loads EmitOwningPtrCleanup frees through behind the slot's runtime own flag.
+    std::vector<llvm::WeakVH> ownFlagGatedCleanupLoads_;
 
     // Depth counter, not a bool: '?:' arms can nest (a ? (b ? c : d) : e), so a plain flag would
     // clear early on the inner ternary's exit. Non-zero while lowering either arm of a '?:' in the
@@ -4612,6 +4649,17 @@ private:
     };
     std::vector<PendingIndirectNullSet> pendingIndirectNullSets_;
     uint64_t indirectNullSetSeq_ = 0;
+    // A move-sink field mark (MovedFields) and its KillField in moveEventLog_: anchored at the end
+    // of the consuming statement, then cleared by the IR clobber rule (FieldMoveClobbered).
+    // Dropped with the function's pending null sets; cleared by ResetForReanalysis.
+    struct FieldMoveSite
+    {
+        llvm::Function* function = nullptr;
+        size_t eventIndex = 0;
+        uint64_t seq = 0;
+        bool pending = true;
+    };
+    std::vector<FieldMoveSite> fieldMoveSites_;
     // Functions proven to never return, so a `if (cond) { die(); }` guard suppresses like an
     // inline exit() would. Populated as each body completes; cleared by ResetForReanalysis.
     nulldf::NoReturnSet provenNoReturn_;
@@ -6463,8 +6511,11 @@ private:
     {
         llvm::WeakVH Root;
         llvm::WeakVH Init;
+        // Assignment-bound: a `delete q` anywhere (even lexically before the store) keeps it off.
+        bool AnyDeleteConsumes = false;
     };
     std::vector<FallbackOwnerGate> fallbackOwnerGates_;
+    std::unordered_set<const llvm::Value*> fallbackDeletedRoots_;   // slots any `delete` freed through
     // The uses of `slot` after which a copy of the block it holds may live on elsewhere.
     std::vector<const llvm::Instruction*> OwnedSlotAliasPoints(
         const llvm::AllocaInst* slot, const std::unordered_set<const llvm::Value*>& leavingLoads);
@@ -6494,6 +6545,10 @@ private:
     void ReleaseParamAdoptionForCapture(const std::string& name);
     // Arms the runtime flag of a borrow-suppressed owner by name (no compile-time owner bit).
     void ArmSuppressedOwnFlag(const std::string& name);
+    // `raw = q;` in an outer block, `raw = new T();` at this block's top level: the binding owns
+    // until this block closes (the store dominates the rest of it), then its borrow state returns.
+    bool OwnRestOfBlockAfterCrossBlockStore(llvm::Value* storage, size_t frameIndex);
+    void RestoreScopedOwnedRebinds(StackState& frame);
     // Re-owns a move parameter at an owning store (SetVariableOwning reads locals only): the owner
     // bit when a borrow cleared it, and the runtime flag when one is active.
     void RearmParamOwner(const std::string& name);
@@ -11694,6 +11749,7 @@ public:
         {
             std::string linkageName;
             std::vector<TypeAndValue> params;   // includes 'this' as params[0]
+            std::vector<std::string> paramSpellings; // C++ spelling per params[i] (this at 0), for CxxReferenceParameterSpelling
             // Mapped RESULT type of the emitted declaration. On Itanium/Darwin a structor hands
             // 'this' back, and an assignment operator returns 'T&', so this is a pointer there
             // and void only on a target whose structors return nothing.
@@ -12445,6 +12501,29 @@ public:
                                                             std::string& refusal,
                                                             bool directInit = false,
                                                             bool allowScalarNarrowing = false);
+    // Phase 2: the same `T(source)` for a NATIVE struct target (every one-argument ctor converts).
+    // `cxxValueClass`: also a trivially copyable C++ class (the native value path's field store).
+    // `sourceText`: the source expression's spelling, for the literal identity `T(u)` would carry.
+    // `probeOnly`: decide viability only - nothing is emitted and `source` is left untouched.
+    CxxConvertingCtorResult ConvertThroughNativeConvertingCtor(NamedVariable& source,
+                                                               const TypeAndValue& target,
+                                                               bool cxxValueClass = false,
+                                                               std::string_view sourceText = {},
+                                                               bool probeOnly = false);
+    // Part B (call arguments): `arg` reaches the by-value native struct parameter `param` only
+    // through one of its converting constructors. Probe only; never emits.
+    bool NativeConvertingCtorArgument(const NamedVariable& arg, const TypeAndValue& param);
+    std::string UnconvertibleNativeStructSource(const NamedVariable& source, llvm::Value* value,
+                                                const TypeAndValue& param,
+                                                bool* pointerSource = nullptr);
+    // Logs the refusal of a default no ctor takes (or any pointer default); true = refused.
+    bool RefuseUnconvertibleNativeStructDefault(const NamedVariable& source,
+                                                const TypeAndValue& param, size_t index);
+    // Set only while CreateOverloadedFunctionCall re-ranks a set no candidate matched without a
+    // conversion: ComputeOverloadFunction then scores a native converting ctor as a user conversion.
+    bool nativeConvertingCtorArgs_ = false;
+    // A native struct with a constructor taking one or more parameters (not its copy ctor).
+    bool HasNativeConvertingCtorCandidate(const std::string& typeName);
     // A C++ record with a non-explicit conversion operator to a non-primitive type (libc++
     // `__val_expr::operator valarray<T>()`): copy-initializing a class from it is clang's call.
     bool HasImplicitClassConversionOperator(const std::string& sourceType,
@@ -13620,6 +13699,8 @@ public:
     bool IsNullPointerConstantArgument(const NamedVariable& arg, bool cxx = false) const;
     static bool LiteralTextHasSign(std::string_view text);
     static std::string LiteralIdentityForOverload(std::string_view text, bool* suffixedInteger = nullptr);
+    // Attaches the literal identity a call argument spelled `text` carries (no-op when set).
+    static void StampLiteralIdentity(NamedVariable& source, std::string_view text);
     // [lex.icon] ladder: the single table for an integer literal's type, read by value lowering
     // (ParseNumberConstant) and overload identity (LiteralIdentityForOverload). None = no row holds it.
     enum class IntegerLiteralRung { None, Int, UInt, Long, ULong, I64, U64 };
@@ -14144,7 +14225,9 @@ public:
     // Key of a field mark: the path below the root binding ('inner.p' for o.inner.p), so a nested
     // path never aliases a one-level field of the same leaf name. Falls back to the leaf name.
     static std::string FieldMoveKey(const NamedVariable& nv);
-    void MarkVariableFieldMoved(const std::string& name, const std::string& field);
+    // `fieldAddress` (the moved slot) makes a mark on a reachable root clobberable by writes.
+    void MarkVariableFieldMoved(const std::string& name, const std::string& field,
+                                const llvm::Value* fieldAddress = nullptr);
 
     // Reassigning a field (`node->left = ...`) makes it live again.
     void MarkVariableFieldUnmoved(const std::string& name, const std::string& field);
@@ -14155,6 +14238,9 @@ public:
     // base variable's scope lookup, so it inherits both IsMoved and MovedFields: a fully-moved
     // base poisons all field reads, while a single moved field poisons only that field.
     std::string MovedUseSubject(const NamedVariable& nv) const;
+    // True when every move of `name`.`field` recorded in this function may since have been
+    // re-initialized through another name on each path to the insert point (nulldf's rule).
+    bool FieldMoveClobbered(const std::string& name, const std::string& field) const;
 
     // --- Move-dataflow event recording (Stage 1: engine, verify-only). ---
     // Each helper tags the event with the block currently being emitted into; when no block
@@ -14184,8 +14270,12 @@ public:
     void DropIndirectNullSets(const llvm::Function* F);
     // A user call ending after a consume in the same statement may re-initialize it through another
     // name: drop the current function's pending sets recorded before `seq` (IndirectNullSetSeq()).
+    // A pending move-sink field mark drops only when the IR emitted since `from` (InsertAnchor()
+    // before the call) re-initializes it on every path.
     uint64_t IndirectNullSetSeq() const { return indirectNullSetSeq_; }
-    void DropIndirectNullSetsBefore(uint64_t seq);
+    std::pair<llvm::BasicBlock*, const llvm::Instruction*> InsertAnchor() const;
+    void DropIndirectNullSetsBefore(uint64_t seq,
+                                    std::pair<llvm::BasicBlock*, const llvm::Instruction*> from = {});
     // A field store in the consuming statement: a destination that may alias the source drops it.
     void NoteIndirectConsumeDestination(const NamedVariable& dest);
     void RecordNullEscape(const std::string& name);
@@ -14626,6 +14716,12 @@ public:
     // `T**` -> `const T**` is not). `spelling` is the C++ parameter spelling, or empty.
     static bool IsCxxDeepQualificationConversion(const TypeAndValue& got, uint32_t sourceMask,
                                                  const TypeAndValue& param, const std::string& spelling);
+    // The target adds volatile / restrict at depth >= 2 and the source names none (the per-level rule judges it).
+    static bool CxxDeepTargetAddsCvrOnly(const TypeAndValue& got, const TypeAndValue& param,
+                                         const std::string& spelling);
+    // Calls and constructors share this: an added volatile / restrict that [conv.qual] refuses.
+    static bool CxxDeepCvrAddRefused(const TypeAndValue& got, uint32_t sourceMask,
+                                     const TypeAndValue& param, const std::string& spelling);
     // [over.ics.rank] same-class tie: both candidates bind the argument by a derived-to-base
     // conversion to the same base `paramClass` from the same argument type (no user-defined step).
     static bool CxxSameBaseBindRank(const CxxConversionRank& rx, const CxxConversionRank& ry,

@@ -14579,6 +14579,13 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                     rightNV.BaseType = immovableTernarySlot->getType();
                                     rightNV.IsRvalue = true;
                                 }
+                                // Plan converting-constructors.md phase 2: a native `T t = u;`
+                                // is `T t = T(u);` - the ctor result is the initializer now.
+                                if (!global_scope && !immovableCallBuiltInPlace
+                                    && !immovableTernaryBuiltInPlace)
+                                    compiler->ConvertThroughNativeConvertingCtor(rightNV,
+                                        typeAndValue, /*cxxValueClass*/ false,
+                                        assignmentExpression->getText());
                                 captureThisFieldSource(rightNV);
                                 const bool explicitMoveClosureInit =
                                     assignmentExpression->unaryExpression() != nullptr

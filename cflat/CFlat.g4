@@ -1112,9 +1112,9 @@ destructorDefinition
     ;
 
 newExpression
-    : New typeSpecifier multiWordTypeSuffix? pointer? ('(' argumentExpressionList ')')?
-    | New typeSpecifier multiWordTypeSuffix? pointer? '[' assignmentExpression ']' alignmentSpecifier?
-    | New typeSpecifier multiWordTypeSuffix? '{' initializerList ','? '}'
+    : New typeQualifier? typeSpecifier multiWordTypeSuffix? pointer? ('(' argumentExpressionList ')')?
+    | New typeQualifier? typeSpecifier multiWordTypeSuffix? pointer? '[' assignmentExpression ']' alignmentSpecifier?
+    | New typeQualifier? typeSpecifier multiWordTypeSuffix? '{' initializerList ','? '}'
     ;
 
 moveExpression

@@ -1373,7 +1373,7 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
         result.TypeAndValue.PointerDepth = isArray ? typeStars : typeStars + 1;
         result.Primary = typedPtr;
         // `new T[n]` / `new T` with T bound to a pointee-const argument (`(const char)*`).
-        if (elementConstMask != 0 && typeStars > 0)
+        if (elementConstMask != 0)
         {
             result.TypeAndValue.ConstMask = elementConstMask;
             result.Primary = compiler->MarkCastQualification(typedPtr, result.TypeAndValue,
@@ -2817,7 +2817,7 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
             if (argNV.IsOwning || argNV.TypeAndValue.IsUnique || argNV.IsOwningString
                 || compiler->IsCoreUniqueType(argNV.TypeAndValue.TypeName)
                 || compiler->IsOwningValueType(argNV.TypeAndValue.TypeName))
-                compiler->MarkVariableFieldMoved(fieldRootName, movePath);
+                compiler->MarkVariableFieldMoved(fieldRootName, movePath, argNV.Storage);
         };
         const bool movedPointee = argNV.FieldPathHasPointerDereference
             && argNV.FieldName.empty() && argNV.OwningStructName.empty()

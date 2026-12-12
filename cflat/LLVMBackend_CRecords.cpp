@@ -7098,6 +7098,7 @@ void LLVMBackend::RegisterCxxClassMembers(const CRecordEntry& r, const std::stri
                 CxxClassInfo::Structor st;
                 st.linkageName = m.linkageName;
                 st.params = params;
+                st.paramSpellings = m.paramTypes;
                 // On Itanium/Darwin a structor hands 'this' back and an assignment operator
                 // returns 'T&'. Declare the callee with the result clang actually emits: the
                 // exported retType is "void" for a structor, which would mis-type the callee.

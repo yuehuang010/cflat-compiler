@@ -11,6 +11,14 @@ extern int main()
         int** pp = &p;
         dpt.load3(pp);
     }
+    // A constructor's volatile level under no const is refused like a call's (no ctor matches).
+    expect_error("C++ class 'dpt.pdvC4' has no constructor whose parameter types match these arguments") {
+        int v = 7;
+        int* p = &v;
+        int** pp = &p;
+        int*** ppp = &pp;
+        dpt.pdvC4(ppp);
+    }
     expect_error("no overload of 'dpt.load3' matches the given arguments") {
         int v = 7;
         int* p = &v;
@@ -126,6 +134,41 @@ extern int main()
         int** pp = &p;
         int* target = nullptr;
         target = pp;
+    }
+    // PTRDEPTH: volatile / restrict added at a level not under const is refused (clang++: no matching function).
+    expect_error("volatile or restrict is added at a pointer level not under const") {
+        int v = 7;
+        int* p = &v;
+        int** pp = &p;
+        int*** ppp = &pp;
+        dpt.pdvS1(ppp);
+    }
+    expect_error("volatile or restrict is added at a pointer level not under const") {
+        int v = 7;
+        int* p = &v;
+        int** pp = &p;
+        int*** ppp = &pp;
+        dpt.pdvS2(ppp);
+    }
+    expect_error("volatile or restrict is added at a pointer level not under const") {
+        int v = 7;
+        int* p = &v;
+        int** pp = &p;
+        int*** ppp = &pp;
+        dpt.pdvS3(ppp);
+    }
+    expect_error("volatile or restrict is added at a pointer level not under const") {
+        int v = 7;
+        int* p = &v;
+        int** pp = &p;
+        dpt.pdvS7(pp);
+    }
+    expect_error("volatile or restrict is added at a pointer level not under const") {
+        int v = 7;
+        int* p = &v;
+        int** pp = &p;
+        int*** ppp = &pp;
+        dpt.pdvS9(ppp);
     }
     expect_error("pointee types differ") {
         int** pp = nullptr;

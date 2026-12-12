@@ -5761,6 +5761,7 @@ void LLVMBackend::ReleaseCxxIncrementalGroups()
 void LLVMBackend::ResetForReanalysis()
 {
     movedStateMergeStack_.reset();
+    nativeConvertingCtorArgs_ = false;
     cflatDefaultArgumentContexts.clear();
     activeCFlatDefaultArgumentEvaluations.clear();
     scanTimeGlobalVariableTypes_.clear();
@@ -5820,6 +5821,7 @@ void LLVMBackend::ResetForReanalysis()
     expectErrorStack_.clear();
     activeExpectScope_ = 0;
     fallbackOwnerGates_.clear();
+    fallbackDeletedRoots_.clear();
     cxxThisEscapeGates_.clear();
     deferredCallReleaseGates_.clear();
     uniqueAdoptionForwardEdges_.clear();
@@ -5830,7 +5832,10 @@ void LLVMBackend::ResetForReanalysis()
     deferredReturnKeepGates_.clear();
     returnOperandFunction_ = nullptr;
     ownAdoptGates_.clear();
+    ownOrphanAdoptGates_.clear();
+    ownOrphanSlots_.clear();
     ownSlotLeavingLoads_.clear();
+    ownFlagGatedCleanupLoads_.clear();
     analyzeDebugInfo_ = false;
     isolatedPolicy_.reset();
     // Core hashes are per-analysis so LSP notices edits; batch mode keeps one process-wide hash.
@@ -6363,6 +6368,7 @@ void LLVMBackend::ResetForReanalysis()
     nullEventLog_.clear();
     indirectNullRoots_.clear();
     pendingIndirectNullSets_.clear();
+    fieldMoveSites_.clear();
     // Same hazard as nullEventLog_: a pending check from an aborted compile keys off a slot
     // in the module being discarded and must not survive into the next file's analysis.
     pendingReturnDangleChecks_.clear();

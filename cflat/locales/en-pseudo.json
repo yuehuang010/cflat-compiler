@@ -33,6 +33,10 @@
       "tieLit",
       "tieLit(u8), tieLit(u16)"
     ],
+    "ambiguouscalltoarg0t...parametertypeyoumean12cca8a5955ed96f": [
+      "cvrAmb",
+      "cvrAmb(CvrI), cvrAmb(CvrJ)"
+    ],
     "ambiguousoverloadofa...chesfunctiontypearg11fa395df3076d85e": [
       "n65Ambiguous",
       "void(void*)"
@@ -664,6 +668,13 @@
       ".data()",
       "printf(\"%s\", s.data())"
     ],
+    "cannotpassargumentar...situnderthecallrules58aab05109bfb6a4": [
+      "1",
+      "double",
+      "1",
+      "CvrI",
+      "CvrI"
+    ],
     "cannotpassargumentof...letypescannotbemixed7e1f0efd871eb670": [
       "tuple<int, int>",
       "int"
@@ -756,6 +767,18 @@
     "cannotstorenewarg0ni...heelementtypesdiffer50877848c28b7c8c": [
       "double",
       "array<int>"
+    ],
+    "cannotuseadefaultoft...ereconstructitasarg3f975aa470331f4c1": [
+      "int*",
+      "1",
+      "CvrP",
+      "CvrP"
+    ],
+    "cannotuseadefaultoft...situnderthecallrules456166ed0bcf2044": [
+      "double",
+      "2",
+      "CvrI",
+      "CvrI"
     ],
     "cannotusearg0asafunc...vesotheresultisownedc2a66f1a67947cad": [
       "abvPass",
@@ -2235,6 +2258,7 @@
     "ambiguouscalltoarg0a...parametertypeyoumean5f78cd7f67640af3": "ambiguous call to '{0}.{1}': no candidate ranks better than the others: {2}. Cast the argument to the parameter type you mean.",
     "ambiguouscalltoarg0n...achelperthatpicksone1dc49999f19f6b0a": "ambiguous call to '{0}': no candidate ranks better than the others: {1}. They differ only in const, which a CFlat argument does not carry; call it through a C++ helper that picks one.",
     "ambiguouscalltoarg0n...parametertypeyoumean6524b093d1fa9da7": "ambiguous call to '{0}': no candidate ranks better than the others: {1}. Cast the argument to the parameter type you mean.",
+    "ambiguouscalltoarg0t...parametertypeyoumean12cca8a5955ed96f": "ambiguous call to '{0}': the arguments reach more than one candidate through converting constructors of equal rank: {1}. Spell the conversion out, e.g. 'T(<argument>)' for the parameter type you mean.",
     "ambiguousoverloadofa...chesfunctiontypearg11fa395df3076d85e": "ambiguous overload of '{0}' matches function type '{1}'",
     "arg0": "{0}",
     "arg0arg1mustbearg2or...obeexecutedinprocess28e30d1abeb98a2b": "{0}: '{1}' must be '{2}' or '{3}' to be executed in-process.",
@@ -2395,6 +2419,7 @@
     "cannotpassarg0tothea...binditfirstarg9arg1069e931e3bcfc1bb6": "cannot pass '{0}' to the '{1}' parameter '{2}' of '{3}': a '{4}' is a {5} value, not a '{6}' - the callee would read the pair itself. Pass the buffer explicitly with '{7}'. An interpolated string literal is a '{8}': bind it first ({9}; {10}).",
     "cannotpassarg0tothea...erexplicitlywitharg685f9bb80ecf24438": "cannot pass '{0}' to the '{1}' parameter {2} through a function value: a '{3}' is a {4} value, not a '{5}'. Pass the buffer explicitly with '{6}'.",
     "cannotpassarg0tothev...icitlywitharg6egarg797ac9bd8fa8f5479": "cannot pass '{0}' to the variadic '{1}' of '{2}': a variadic slot is untyped and a '{3}' is a {4} value, not a '{5}' - the length field would be read as the next argument. Pass the buffer explicitly with '{6}' (e.g. {7}).",
+    "cannotpassargumentar...situnderthecallrules58aab05109bfb6a4": "cannot pass argument {0} of type '{1}' to parameter {2} of type '{3}' through a function value: no constructor of '{4}' takes it under the call rules",
     "cannotpassargumentof...letypescannotbemixed7e1f0efd871eb670": "cannot pass argument of type '{0}' to parameter of type '{1}' through a function value: tuple and non-tuple types cannot be mixed",
     "cannotpassatuplevalu...iresanexacttupletype9c6c9b3aa6368426": "cannot pass a tuple value of type '{0}' to parameter {1} of a call through a function value with tuple type '{2}'; a tuple value that is not a literal requires an exact tuple type",
     "cannotpassbondedvalu...toftheirsourcesscope560cc5e8605342a2": "cannot pass bonded value to interface method '{0}.{1}' parameter '{2}' - bonded values cannot be transferred out of their source's scope",
@@ -2417,6 +2442,8 @@
     "cannotstoreanaliasva...independentownedcopy84aef4fa68ee66af": "cannot store an 'alias' value '{0}' into an owning parameter; it borrows storage it does not own and would dangle. Use '.copy()' for an independent owned copy.",
     "cannotstoreathatjoin...ndependentownedvalue71d560cf28a01507": "cannot store a '?:' that joins two borrowed '{0}' arms into {1}; the destination's destructor would free a value its existing owner still frees. Assign each arm in its own branch, 'move' each arm into a fresh owned value, declare the function 'alias' to hand the borrow through, or write a 'copy()' method for '{2}' and copy the arm into an independent owned value.",
     "cannotstorenewarg0ni...heelementtypesdiffer50877848c28b7c8c": "cannot store 'new {0}[n]' into '{1}': the element types differ",
+    "cannotuseadefaultoft...ereconstructitasarg3f975aa470331f4c1": "cannot use a default of type '{0}' for parameter {1} of type '{2}': no implicit conversion applies here - construct it as '{3}(...)'",
+    "cannotuseadefaultoft...situnderthecallrules456166ed0bcf2044": "cannot use a default of type '{0}' for parameter {1} of type '{2}': no constructor of '{3}' takes it under the call rules",
     "cannotusearg0asafunc...vesotheresultisownedc2a66f1a67947cad": "cannot use '{0}' as a function value: its 'alias' result can be its by-value parameter '{1}', which only a direct call passes correctly. Call '{2}' directly, or declare the parameter 'move' so the result is owned.",
     "caselabelarg0doesnot...witchoperandtypearg173c0ac994b6f333f": "case label '{0}' does not fit the switch operand type '{1}'",
     "cclassarg0hasnodefau...ctorcflatcancallarg1c2e882f7cd471d85": "C++ class '{0}' has no default constructor cflat can call{1}",

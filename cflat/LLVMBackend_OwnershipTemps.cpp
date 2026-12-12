@@ -292,14 +292,86 @@ void LLVMBackend::BindNullCoalesceFallbackOwner(llvm::Value* joined, llvm::Alloc
         fallbackOwnerGates_.push_back({ declSlot, init });
     }
 
+void LLVMBackend::BindNullCoalesceFallbackAssignment(llvm::Value* joined, llvm::AllocaInst* destSlot,
+                                                     const TypeAndValue& destType)
+{
+        if (joined == nullptr || destSlot == nullptr || builder == nullptr || !IsInsertBlockLive()) return;
+        const NullCoalesceJoin* join = FindNullCoalesceJoin(joined);
+        if (join == nullptr || join->Fallback.Slot == nullptr) return;
+        const NullCoalesceFallback& fallback = join->Fallback;
+        llvm::Function* fn = builder->GetInsertBlock()->getParent();
+        if (fallback.Slot->getFunction() != fn || destSlot->getFunction() != fn
+            || fallback.TypeName != destType.TypeName) return;
+        // q must be a plain local of this function (not a parameter), declared in a known block.
+        size_t frameIndex = SIZE_MAX;
+        const NamedVariable* dest = nullptr;
+        for (size_t i = stackNamedVariable.size(); i-- > 0 && dest == nullptr;)
+            for (const auto& [n, nv] : stackNamedVariable[i].namedVariable)
+                if (nv.Storage == destSlot) { dest = &nv; frameIndex = i; break; }
+        if (dest == nullptr || !dest->OwnFlagActive || dest->OwnFlag == nullptr
+            || dest->OwnFlag->getFunction() != fn || dest->DeclarationBlock == nullptr
+            || dest->DeclarationBlock->getParent() != fn
+            || dest->DeclarationBlock == builder->GetInsertBlock()) return;
+        // The declaration's own store runs on every entry to q's frame, before any store here.
+        llvm::StoreInst* declStore = nullptr;
+        for (auto& inst : *dest->DeclarationBlock)
+            if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&inst); st != nullptr && st->getPointerOperand() == destSlot)
+            {
+                declStore = st;
+                break;
+            }
+        if (declStore == nullptr) return;
+        llvm::AllocaInst* destFlag = dest->OwnFlag;   // `dest` dangles once the owner is inserted
+        auto* ptrTy = llvm::cast<llvm::PointerType>(fallback.Slot->getAllocatedType());
+        auto* nullPtr = llvm::ConstantPointerNull::get(ptrTy);
+        auto* ownerSlot = AllocaAtEntry(ptrTy, nullptr, "coalesce.assign.owner");
+        {
+            llvm::IRBuilderBase::InsertPointGuard guard(*builder);
+            builder->SetInsertPoint(declStore);
+            builder->CreateStore(nullPtr, ownerSlot);
+        }
+        const std::string name = "$coalesce.assign" + std::to_string(nextDeclSequence++);
+        NamedVariable owner;
+        owner.Storage = ownerSlot;
+        owner.BaseType = ptrTy;
+        owner.TypeAndValue = destType;
+        owner.TypeAndValue.VariableName = name;
+        owner.IsOwning = true;
+        owner.IsNewAllocated = true;
+        owner.AllocAlignment = fallback.AllocAlign;
+        owner.DeclarationBlock = dest->DeclarationBlock;
+        owner.DeclarationScopeDepth = frameIndex + 1;
+        owner.DeclSequence = nextDeclSequence++;
+        // Stored false at entry (no release) until ResolveOwnedReleaseGates proves no copy escapes.
+        auto* gateSlot = AllocaAtEntry(builder->getInt1Ty(), nullptr, name + ".owns");
+        llvm::StoreInst* init = nullptr;
+        {
+            llvm::IRBuilderBase::InsertPointGuard guard(*builder);
+            builder->SetInsertPoint(gateSlot->getParent(), std::next(gateSlot->getIterator()));
+            init = builder->CreateStore(builder->getInt1(false), gateSlot);
+        }
+        owner.OwnFlag = gateSlot;
+        owner.OwnFlagActive = true;
+        // A previous fallback this store replaces is no longer reachable through q: free it now.
+        auto* current = builder->CreateLoad(ptrTy, fallback.Slot, "coalesce.assign.cur");
+        EmitOwningPtrCleanup(owner, current, nullptr);
+        builder->CreateStore(current, ownerSlot);
+        stackNamedVariable[frameIndex].namedVariable[name] = std::move(owner);
+        fallbackOwnerGates_.push_back({ destSlot, init, true });
+        // q holds the join, which it never owns: its own flag-gated releases must skip it.
+        builder->CreateStore(builder->getInt1(false), destFlag);
+    }
+
 void LLVMBackend::NoteFallbackRootConsumed(const llvm::Value* storage)
 {
         // An explicit `delete` of the declared pointer frees the block itself: the owner stays off.
+        fallbackDeletedRoots_.insert(storage);
         std::erase_if(fallbackOwnerGates_, [&](const FallbackOwnerGate& gate) { return gate.Root == storage; });
     }
 
 bool LLVMBackend::FallbackSlotMayEscape(const llvm::AllocaInst* root,
-                                        const std::unordered_set<const llvm::Value*>& releaseLoads)
+                                        const std::unordered_set<const llvm::Value*>& releaseLoads,
+                                        const std::unordered_set<const llvm::Value*>* flagGatedCleanups)
 {
         // Escape = a copy of the block that outlives the slot's scope or is stored or retained:
         // a return, a store of the value, an unmodelled user, or a callee that may retain it.
@@ -314,6 +386,7 @@ bool LLVMBackend::FallbackSlotMayEscape(const llvm::AllocaInst* root,
             {
                 const auto* ld = llvm::dyn_cast<llvm::LoadInst>(u);
                 if (ld == nullptr || ld->getPointerOperand() != root) return true;
+                if (flagGatedCleanups != nullptr && flagGatedCleanups->contains(ld)) continue;
                 // The declared pointer is a borrow: its only leaving loads are `move q`, which
                 // hand the block on, so every load is followed (T220 review: move-out escapes).
                 (void)releaseLoads;
@@ -2896,6 +2969,60 @@ void LLVMBackend::ArmSuppressedOwnFlag(const std::string& name)
         builder->CreateStore(builder->getInt1(true), nv->OwnFlag);
     }
 
+bool LLVMBackend::OwnRestOfBlockAfterCrossBlockStore(llvm::Value* storage, size_t frameIndex)
+{
+        if (storage == nullptr || frameIndex >= stackNamedVariable.size()) return false;
+        NamedVariable* nv = nullptr;
+        for (size_t i = frameIndex + 1; i-- > 0 && nv == nullptr;)
+            for (auto& [name, local] : stackNamedVariable[i].namedVariable)
+                if (local.Storage == storage) { nv = &local; break; }
+        if (nv == nullptr || !llvm::isa<llvm::AllocaInst>(storage)) return false;
+        stackNamedVariable[frameIndex].scopedOwnedRebinds.push_back({ storage, *nv });
+        nv->IsBorrowed = false;
+        nv->BorrowedOrigin.clear();
+        nv->BorrowedUniqueField.clear();
+        nv->BorrowedUniqueFieldViaCall = false;
+        nv->BorrowedThroughField = false;
+        nv->BorrowsOwningLocal = false;
+        nv->OwningLocalOrigin.clear();
+        nv->OwningLocalStorage = nullptr;
+        nv->OwningLocalBorrowAfterRebind = false;
+        nv->AssignBorrowBlock = nullptr;
+        nv->IsOwning = true;
+        nv->BorrowSuppressedOwner = false;
+        return true;
+    }
+
+void LLVMBackend::RestoreScopedOwnedRebinds(StackState& frame)
+{
+        // Newest first, so the first store's snapshot (the state on entry to the block) wins.
+        for (auto it = frame.scopedOwnedRebinds.rbegin(); it != frame.scopedOwnedRebinds.rend(); ++it)
+        {
+            NamedVariable* nv = nullptr;
+            for (auto& f : std::ranges::reverse_view(stackNamedVariable))
+            {
+                for (auto& [name, local] : f.namedVariable)
+                    if (local.Storage == it->Storage) { nv = &local; break; }
+                if (nv != nullptr) break;
+            }
+            if (nv == nullptr) continue;
+            const NamedVariable& saved = it->Saved;
+            nv->IsBorrowed = saved.IsBorrowed;
+            nv->BorrowedOrigin = saved.BorrowedOrigin;
+            nv->BorrowedUniqueField = saved.BorrowedUniqueField;
+            nv->BorrowedUniqueFieldViaCall = saved.BorrowedUniqueFieldViaCall;
+            nv->BorrowedThroughField = saved.BorrowedThroughField;
+            nv->BorrowsOwningLocal = saved.BorrowsOwningLocal;
+            nv->OwningLocalOrigin = saved.OwningLocalOrigin;
+            nv->OwningLocalStorage = saved.OwningLocalStorage;
+            nv->OwningLocalBorrowAfterRebind = saved.OwningLocalBorrowAfterRebind;
+            nv->AssignBorrowBlock = saved.AssignBorrowBlock;
+            nv->IsOwning = saved.IsOwning;
+            nv->BorrowSuppressedOwner = saved.BorrowSuppressedOwner;
+        }
+        frame.scopedOwnedRebinds.clear();
+    }
+
 void LLVMBackend::EmitOwnedPtrRelease(const NamedVariable& namedVar, llvm::Value* replacement,
                                       llvm::Value* rhsOwnerSlot, bool rhsBorrowedParam)
 {
@@ -2960,7 +3087,83 @@ void LLVMBackend::EmitOwnedPtrRelease(const NamedVariable& namedVar, llvm::Value
                 held = builder->getInt1(false);
             next = builder->CreateSelect(held, builder->getInt1(false), next);
         }
-        builder->CreateStore(builder->CreateSelect(same, owned, next), namedVar.OwnFlag);
+        llvm::Value* finalFlag = builder->CreateSelect(same, owned, next);
+        auto* fn = builder->GetInsertBlock()->getParent();
+        auto frameOf = [&](const llvm::Value* storage) -> size_t {
+            for (size_t i = stackNamedVariable.size(); i-- > 0;)
+            {
+                for (const auto& [n, nv] : stackNamedVariable[i].namedVariable)
+                    if (nv.Storage == storage) return i;
+                for (const auto& [n, nv] : stackNamedVariable[i].functionArgument)
+                    if (nv.Storage == storage) return i;
+            }
+            return SIZE_MAX;
+        };
+        auto* nullPtr = llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(old->getType()));
+        // Adopt the block a withheld release of the borrow's owner abandoned, when this store
+        // hands over exactly that block (the owner holds something else now, so nobody owns it).
+        auto* ownerSlot = rhsNotHeap ? nullptr : llvm::dyn_cast_or_null<llvm::AllocaInst>(rhsOwnerSlot);
+        auto* borrowLoad = llvm::dyn_cast<llvm::LoadInst>(replacement->stripPointerCasts());
+        auto orphanIt = ownerSlot == nullptr ? ownOrphanSlots_.end() : ownOrphanSlots_.find(ownerSlot);
+        const size_t destFrame = frameOf(slot);
+        const size_t ownerFrame = ownerSlot == nullptr ? SIZE_MAX : frameOf(ownerSlot);
+        if (orphanIt != ownOrphanSlots_.end() && orphanIt->second->getFunction() == fn
+            && borrowLoad != nullptr && llvm::isa<llvm::AllocaInst>(borrowLoad->getPointerOperand())
+            && borrowLoad->getPointerOperand() != ownerSlot && borrowLoad->getPointerOperand() != slot
+            && destFrame != SIZE_MAX && ownerFrame != SIZE_MAX && destFrame <= ownerFrame)
+        {
+            auto* orphanSlot = orphanIt->second;
+            auto* adoptGate = AllocaAtEntry(builder->getInt1Ty(), nullptr,
+                                            namedVar.TypeAndValue.VariableName + ".orphan.adopt");
+            llvm::StoreInst* init = nullptr;
+            {
+                llvm::IRBuilderBase::InsertPointGuard guard(*builder);
+                builder->SetInsertPoint(adoptGate->getParent(), std::next(adoptGate->getIterator()));
+                init = builder->CreateStore(builder->getInt1(false), adoptGate);
+            }
+            OwnOrphanAdoptGate record{ ownerSlot, slot, init, borrowLoad, {} };
+            for (size_t i = 0; i < destFrame; ++i)
+            {
+                for (const auto& [n, nv] : stackNamedVariable[i].namedVariable)
+                    if (nv.Storage != nullptr) record.OuterSlots.insert(nv.Storage);
+                for (const auto& [n, nv] : stackNamedVariable[i].functionArgument)
+                    if (nv.Storage != nullptr) record.OuterSlots.insert(nv.Storage);
+            }
+            ownOrphanAdoptGates_.push_back(std::move(record));
+            auto* orphan = builder->CreateLoad(old->getType(), orphanSlot, "own.orphan");
+            auto* adopt = builder->CreateAnd(
+                builder->CreateLoad(builder->getInt1Ty(), adoptGate, "own.orphan.gate"),
+                builder->CreateAnd(builder->CreateICmpEQ(replacement, orphan),
+                                   builder->CreateICmpNE(orphan, nullPtr)), "own.orphan.take");
+            builder->CreateStore(builder->CreateSelect(adopt, nullPtr, orphan), orphanSlot);
+            finalFlag = builder->CreateSelect(adopt, builder->getInt1(true), finalFlag);
+        }
+        builder->CreateStore(finalFlag, namedVar.OwnFlag);
+        // Record what this store abandons when a withheld release keeps an owned block alive for
+        // a local borrow of this slot, so a later store of that block through the borrow adopts it.
+        const bool borrowedLocally = std::ranges::any_of(stackNamedVariable, [&](const auto& frame) {
+            return std::ranges::any_of(frame.namedVariable, [&](const auto& entry) {
+                return entry.second.BorrowsOwningLocal && entry.second.OwningLocalStorage == slot; }); });
+        if (borrowedLocally && releaseGateInit != nullptr)
+        {
+            auto& orphanSlot = ownOrphanSlots_[slot];
+            if (orphanSlot == nullptr || orphanSlot->getFunction() != fn)
+            {
+                orphanSlot = AllocaAtEntry(old->getType(), nullptr,
+                                           namedVar.TypeAndValue.VariableName + ".orphan");
+                llvm::IRBuilderBase::InsertPointGuard guard(*builder);
+                builder->SetInsertPoint(orphanSlot->getParent(), std::next(orphanSlot->getIterator()));
+                builder->CreateStore(nullPtr, orphanSlot);
+            }
+            auto* abandon = builder->CreateAnd(builder->CreateAnd(owned, builder->CreateNot(gate)),
+                builder->CreateAnd(builder->CreateNot(same), builder->CreateICmpNE(old, nullPtr)),
+                "own.abandon");
+            // A fresh load, noted as leaving, so recording the block is no alias of the slot.
+            auto* abandoned = builder->CreateLoad(old->getType(), slot, "own.abandoned");
+            NoteOwnSlotLeavingLoad(abandoned);
+            auto* current = builder->CreateLoad(old->getType(), orphanSlot, "own.orphan.cur");
+            builder->CreateStore(builder->CreateSelect(abandon, abandoned, current), orphanSlot);
+        }
         if (namedVar.RefCountStorage != nullptr)
         {
             auto* count = builder->CreateLoad(builder->getInt32Ty(), namedVar.RefCountStorage);
@@ -3103,6 +3306,80 @@ bool LLVMBackend::OwnedSlotLoadEscapes(const llvm::LoadInst* root, const llvm::A
         return false;
     }
 
+/*
+ * Every local slot a copy of `owner`'s blocks was stored into, transitively. True only when each
+ * copy is a plain local that is read, compared, or copied on to another local: never freed, moved,
+ * passed to a call, stored elsewhere or written back into the owner. The adopting load is exempt.
+ */
+bool LLVMBackend::CollectOrphanCopySlots(const llvm::AllocaInst* owner, const llvm::LoadInst* site,
+                                         const std::unordered_set<const llvm::Value*>& leavingLoads,
+                                         std::unordered_set<const llvm::AllocaInst*>& copies)
+{
+        std::vector<const llvm::AllocaInst*> work;
+        auto staysLocal = [&](const llvm::LoadInst* root) {
+            llvm::SmallVector<const llvm::Value*, 8> stack{ root };
+            llvm::SmallPtrSet<const llvm::Value*, 8> visited{ root };
+            while (!stack.empty())
+            {
+                const llvm::Value* v = stack.pop_back_val();
+                for (const llvm::User* u : v->users())
+                {
+                    const auto* inst = llvm::dyn_cast<llvm::Instruction>(u);
+                    if (inst == nullptr) return false;
+                    if (llvm::isa<llvm::ICmpInst>(inst) || llvm::isa<llvm::LoadInst>(inst)) continue;
+                    if (const auto* st = llvm::dyn_cast<llvm::StoreInst>(inst))
+                    {
+                        if (st->getPointerOperand() == v && st->getValueOperand() != v) continue;
+                        auto* dst = llvm::dyn_cast<llvm::AllocaInst>(st->getPointerOperand());
+                        if (v != root || dst == nullptr || dst == owner) return false;
+                        if (copies.insert(dst).second) work.push_back(dst);
+                        continue;
+                    }
+                    if (const auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(inst);
+                        gep != nullptr && gep->getPointerOperand() == v)
+                    {
+                        if (visited.insert(gep).second) stack.push_back(gep);
+                        continue;
+                    }
+                    return false;
+                }
+            }
+            return true;
+        };
+        for (const llvm::User* u : owner->users())
+        {
+            const auto* inst = llvm::dyn_cast<llvm::Instruction>(u);
+            if (inst == nullptr) return false;
+            if (const auto* st = llvm::dyn_cast<llvm::StoreInst>(inst))
+            {
+                if (st->getPointerOperand() != owner || st->getValueOperand() == owner) return false;
+                continue;
+            }
+            const auto* ld = llvm::dyn_cast<llvm::LoadInst>(inst);
+            if (ld == nullptr) return false;
+            if (!leavingLoads.contains(ld) && !staysLocal(ld)) return false;
+        }
+        while (!work.empty())
+        {
+            const auto* copy = work.back();
+            work.pop_back();
+            for (const llvm::User* u : copy->users())
+            {
+                const auto* inst = llvm::dyn_cast<llvm::Instruction>(u);
+                if (inst == nullptr) return false;
+                if (const auto* st = llvm::dyn_cast<llvm::StoreInst>(inst))
+                {
+                    if (st->getPointerOperand() != copy || st->getValueOperand() == copy) return false;
+                    continue;
+                }
+                const auto* ld = llvm::dyn_cast<llvm::LoadInst>(inst);
+                if (ld == nullptr || leavingLoads.contains(ld)) return false;
+                if (ld != site && !staysLocal(ld)) return false;
+            }
+        }
+        return true;
+    }
+
 void LLVMBackend::ResolveOwnedReleaseGates()
 {
         // '??' fallback owners first: a bound owner is released only when no copy of its declared
@@ -3112,11 +3389,18 @@ void LLVMBackend::ResolveOwnedReleaseGates()
         std::unordered_set<const llvm::Value*> releaseLoads;
         for (const auto& load : ownSlotLeavingLoads_)
             if (load) releaseLoads.insert(load);
+        std::unordered_set<const llvm::Value*> flagGatedCleanups;
+        for (const auto& load : ownFlagGatedCleanupLoads_)
+            if (load) flagGatedCleanups.insert(load);
+        ownFlagGatedCleanupLoads_.clear();
         for (const auto& gate : fallbacks)
         {
             auto* root = llvm::dyn_cast_or_null<llvm::AllocaInst>(gate.Root);
             auto* init = llvm::dyn_cast_or_null<llvm::StoreInst>(gate.Init);
-            if (root != nullptr && init != nullptr && !FallbackSlotMayEscape(root, releaseLoads))
+            const bool consumed = gate.AnyDeleteConsumes && fallbackDeletedRoots_.contains(root);
+            if (root != nullptr && init != nullptr && !consumed
+                && !FallbackSlotMayEscape(root, releaseLoads,
+                                          gate.AnyDeleteConsumes ? &flagGatedCleanups : nullptr))
                 init->setOperand(0, llvm::ConstantInt::getTrue(init->getContext()));
         }
         std::vector<OwnReleaseGate> pending;
@@ -3167,13 +3451,62 @@ void LLVMBackend::ResolveOwnedReleaseGates()
                     return true;
             return false;
         };
+        // Orphan adoptions first: an adopter's later releases also answer to every local copy of
+        // the block it took over (those copies may still be read after the release).
+        std::vector<OwnOrphanAdoptGate> orphanGates;
+        orphanGates.swap(ownOrphanAdoptGates_);
+        std::unordered_set<const llvm::Value*> orphanDests;
+        for (const auto& gate : orphanGates)
+            if (gate.Dest) orphanDests.insert(gate.Dest);
+        std::unordered_map<const llvm::AllocaInst*, std::unordered_set<const llvm::AllocaInst*>> orphanCopies;
+        for (const auto& gate : orphanGates)
+        {
+            auto* owner = llvm::dyn_cast_or_null<llvm::AllocaInst>(gate.Owner);
+            auto* dest = llvm::dyn_cast_or_null<llvm::AllocaInst>(gate.Dest);
+            auto* init = llvm::dyn_cast_or_null<llvm::StoreInst>(gate.Init);
+            auto* site = llvm::dyn_cast_or_null<llvm::LoadInst>(gate.Site);
+            // An adopter's own abandoned block is never adopted again (one level only).
+            if (owner == nullptr || dest == nullptr || init == nullptr || site == nullptr
+                || orphanDests.contains(owner)) continue;
+            std::unordered_set<const llvm::AllocaInst*> copies;
+            if (!CollectOrphanCopySlots(owner, site, leavingLoads, copies)) continue;
+            const auto* borrow = llvm::dyn_cast<llvm::AllocaInst>(site->getPointerOperand());
+            if (borrow == nullptr || !copies.contains(borrow) || copies.contains(dest)
+                || std::ranges::any_of(copies, [&](const auto* c) { return gate.OuterSlots.contains(c); }))
+                continue;
+            init->setOperand(0, llvm::ConstantInt::getTrue(init->getContext()));
+            orphanCopies[dest].insert(copies.begin(), copies.end());
+        }
+        // Is `slot` read anywhere control can reach from `site` (later in its block, or any block
+        // reachable from it, which covers a loop back to the site's own block)?
+        auto readFrom = [&](const llvm::AllocaInst* slot, const llvm::Instruction* site)
+        {
+            std::unordered_set<const llvm::BasicBlock*> reach;
+            std::vector<const llvm::BasicBlock*> work{ site->getParent() };
+            while (!work.empty())
+            {
+                const auto* bb = work.back();
+                work.pop_back();
+                for (const auto* succ : llvm::successors(bb))
+                    if (reach.insert(succ).second) work.push_back(succ);
+            }
+            for (const llvm::User* u : slot->users())
+                if (const auto* ld = llvm::dyn_cast<llvm::LoadInst>(u))
+                    if (reach.contains(ld->getParent())
+                        || (ld->getParent() == site->getParent() && site->comesBefore(ld)))
+                        return true;
+            return false;
+        };
         for (auto& gate : pending)
         {
             auto* slot = llvm::dyn_cast_or_null<llvm::AllocaInst>(gate.Slot);
             auto* init = llvm::dyn_cast_or_null<llvm::StoreInst>(gate.Init);
             auto* site = llvm::dyn_cast_or_null<llvm::Instruction>(gate.Site);
             if (slot == nullptr || init == nullptr || site == nullptr) continue;
-            if (!aliasedAt(slot, site))
+            bool aliased = aliasedAt(slot, site);
+            if (auto it = orphanCopies.find(slot); !aliased && it != orphanCopies.end())
+                aliased = std::ranges::any_of(it->second, [&](const auto* c) { return readFrom(c, site); });
+            if (!aliased)
                 init->setOperand(0, llvm::ConstantInt::getTrue(init->getContext()));
         }
         // An adopted block may also be reached through an alias of any slot it passed through.
@@ -3184,6 +3517,8 @@ void LLVMBackend::ResolveOwnedReleaseGates()
             auto* dest = llvm::dyn_cast_or_null<llvm::AllocaInst>(gate.Dest);
             if (src != nullptr && dest != nullptr) adoptedFrom[dest].push_back(src);
         }
+        for (const auto& [dest, copies] : orphanCopies)
+            adoptedFrom[dest].insert(adoptedFrom[dest].end(), copies.begin(), copies.end());
         for (auto& gate : adopts)
         {
             auto* src = llvm::dyn_cast_or_null<llvm::AllocaInst>(gate.Source);
@@ -3593,6 +3928,9 @@ void LLVMBackend::EmitOwningPtrCleanup(const NamedVariable& namedVar, llvm::Valu
         // Load the current pointer value from the alloca
         auto* ptrVal = builder->CreateLoad(namedVar.BaseType, namedVar.Storage);
         NoteOwnSlotLeavingLoad(ptrVal);
+        if (namedVar.OwnFlagActive && namedVar.OwnFlag != nullptr
+            && namedVar.OwnFlag->getFunction() == builder->GetInsertBlock()->getParent())
+            ownFlagGatedCleanupLoads_.emplace_back(ptrVal);
 
         // Skip if null (pointer may have been moved out)
         llvm::Value* skipCleanup = builder->CreateICmpEQ(

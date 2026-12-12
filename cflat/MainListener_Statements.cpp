@@ -2332,6 +2332,11 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             // A generic instantiation returned as a function value (`return dbl<int>;`) is bound to its
             // instance here, the way a named function value is, before the return slot is checked.
             ResolveGenericFunctionValueOperand(returnNV, assignExpr);
+            // Plan converting-constructors.md phase 2: a native `return u;` is `return T(u);`.
+            if (braceInitializer == nullptr && !defaultValue)
+                compiler->ConvertThroughNativeConvertingCtor(returnNV,
+                    compiler->currentFunctionReturnTV, /*cxxValueClass*/ false,
+                    assignExpr->getText());
             if (braceInitializer == nullptr && !defaultValue
                 && !compiler->currentFunctionReturnTV.Pointer
                 && !compiler->currentFunctionReturnTV.ElemPointer
@@ -5227,6 +5232,10 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
         {
             // Dispatch may reach this label directly, skipping earlier cases: merge the pre-switch state.
             compiler->MergeMovedStateInto(switchStack.back().preSwitchMoved);
+            // An owning store above this label no longer dominates what follows it (any frame,
+            // since a label may sit in a nested block).
+            for (auto& frame : compiler->stackNamedVariable)
+                compiler->RestoreScopedOwnedRebinds(frame);
             auto fallthroughOwnFlagState = compiler->SaveOwnFlagJoinState();
             auto labelOwnFlagState = compiler->MergeOwnFlagJoinStates(
                 fallthroughOwnFlagState, switchStack.back().preSwitchOwnFlag,
@@ -7377,7 +7386,10 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                     ForgetIfConstGuardedImpls(compilerLLVM, cs);
                     // Pop any extra nested frames without destructors (error path).
                     while (compilerLLVM->stackNamedVariable.size() > savedDepth)
+                    {
+                        compilerLLVM->RestoreScopedOwnedRebinds(compilerLLVM->stackNamedVariable.back());
                         compilerLLVM->stackNamedVariable.pop_back();
+                    }
                     // The swallowed diagnostic already answered everything this block queued;
                     // leaving it queued makes the end-of-module sweep report it a second time.
                     compilerLLVM->RewindPendingAnalyses(markedFn, pendingMark);
@@ -8394,6 +8406,16 @@ void MainListener::GenerateDefaultParamOverloads(
                                     if (!formalBinding) defaultParamReadsContext[i] = true;
                                 };
                         defNV = ParseAssignmentExpressionNamed(ae);
+                        // Converting-ctor plan part B: a native struct default of another type is
+                        // the spelled `T(expr)`, as at the call argument it fills.
+                        if (compiler->NativeConvertingCtorArgument(defNV, params[i]))
+                        {
+                            if (compiler->ConvertThroughNativeConvertingCtor(defNV, params[i])
+                                != LLVMBackend::CxxConvertingCtorResult::Converted)
+                                return;
+                        }
+                        else if (compiler->RefuseUnconvertibleNativeStructDefault(defNV, params[i], i))
+                            return;
                     }
                     if (defaultTernarySlot != nullptr && compiler->pendingCxxTernaryDeclConsumed_
                         && !compiler->pendingCxxTernaryDeclFailed_)

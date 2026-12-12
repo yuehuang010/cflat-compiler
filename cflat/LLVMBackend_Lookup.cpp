@@ -905,6 +905,12 @@ std::string LLVMBackend::CxxReferenceParameterSpelling(const FunctionSymbol& can
                         return method.paramTypes[index];
                     }
                 }
+            for (const auto& [className, info] : cxxClasses_)
+                for (const auto& ctor : info.constructors)
+                {
+                    if (ctor.linkageName == *linkage && index < ctor.paramSpellings.size())
+                        return ctor.paramSpellings[index];
+                }
             if (declared == candidate.UniqueName) break;
         }
         return {};

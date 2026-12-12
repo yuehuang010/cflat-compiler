@@ -1195,6 +1195,32 @@ int _t220MoveLocal(NewTempProbe* g) { NewTempProbe* q = g ?? new NewTempProbe(61
 NewTempProbe* _t220MoveReturn(NewTempProbe* g) { NewTempProbe* q = g ?? new NewTempProbe(62); return move q; }
 NewTempProbe* _t220MovedGlobal = nullptr;
 void _t220MoveGlobal(NewTempProbe* g) { NewTempProbe* q = g ?? new NewTempProbe(63); _t220MovedGlobal = move q; }
+// NRAWOWN: `q = g ?? new T(x);` into an existing local. The hidden owner lives in q's frame, is nulled
+// where q is declared, frees the fallback a store replaces, and the last one at q's scope exit.
+int _nrawAssign(NewTempProbe* g) { NewTempProbe* q = nullptr; q = g ?? new NewTempProbe(71); return q->v; }
+int _nrawAssignCond(NewTempProbe* g, bool c) { NewTempProbe* q = g; if (c) q = g ?? new NewTempProbe(72); return q == nullptr ? 0 : q->v; }
+int _nrawAssignLoop(int n, NewTempProbe* live)
+{
+    NewTempProbe* q = nullptr;
+    int sum = 0;
+    for (int i = 0; i < n; i++)
+    {
+        NewTempProbe* g = live;
+        if (i % 2 == 0) g = nullptr;
+        q = g ?? new NewTempProbe(73);
+        sum = sum + q->v;
+    }
+    return sum;
+}
+int _nrawAssignBodyLocal(int n, NewTempProbe* g)
+{
+    int sum = 0;
+    for (int i = 0; i < n; i++) { NewTempProbe* q = nullptr; if (i > 0) q = g ?? new NewTempProbe(74); if (q != nullptr) sum = sum + q->v; }
+    return sum;
+}
+NewTempProbe* _nrawAssignStored = nullptr;
+void _nrawAssignStore(NewTempProbe* g) { NewTempProbe* q = nullptr; q = g ?? new NewTempProbe(75); _nrawAssignStored = q; }
+void _nrawAssignDeleteLoop(NewTempProbe* g, int n) { NewTempProbe* q = nullptr; for (int i = 0; i < n; i++) { delete q; q = g ?? new NewTempProbe(76); } delete q; }
 
 // T222: `?.` chains on owned temporaries. ChainProbe has a next link and a self()/pv()/keep() surface;
 // _chainMake returns an owning temp, _chainNil an owning null, _chainMakeLinked an owning temp with next set.
@@ -7385,6 +7411,40 @@ extern int main()
         total++; passed += Test("T220 move-to-global alive", _t220MovedGlobal->v + _newTempProbeDtors, 63);
         delete _t220MovedGlobal;
         _t220MovedGlobal = nullptr;
+
+        // NRAWOWN: the assignment form frees each fallback once (master leaked every one); a
+        // LHS-taken borrow, an escaping copy and an explicit delete (even one before the store in a
+        // loop) never free it twice.
+        _newTempProbeNews = 0; _newTempProbeDtors = 0;
+        int nrawAssignNil = _nrawAssign(nullptr);
+        total++; passed += Test("NRAWOWN assign fallback value", nrawAssignNil, 71);
+        total++; passed += Test("NRAWOWN assign fallback released", _newTempProbeNews * 10 + _newTempProbeDtors, 11);
+        NewTempProbe* nrawLive = new NewTempProbe(52);
+        _newTempProbeNews = 0; _newTempProbeDtors = 0;
+        int nrawAssignTaken = _nrawAssign(nrawLive);
+        total++; passed += Test("NRAWOWN assign borrow value", nrawAssignTaken, 52);
+        total++; passed += Test("NRAWOWN assign borrow frees nothing", _newTempProbeNews * 10 + _newTempProbeDtors, 0);
+        _newTempProbeNews = 0; _newTempProbeDtors = 0;
+        int nrawCond = _nrawAssignCond(nullptr, true) * 10 + _nrawAssignCond(nullptr, false);
+        total++; passed += Test("NRAWOWN conditional assign value", nrawCond, 720);
+        total++; passed += Test("NRAWOWN conditional assign released", _newTempProbeNews * 10 + _newTempProbeDtors, 11);
+        _newTempProbeNews = 0; _newTempProbeDtors = 0;
+        int nrawLoop = _nrawAssignLoop(10, nrawLive);
+        total++; passed += Test("NRAWOWN loop assign sum", nrawLoop, 5 * 73 + 5 * 52);
+        total++; passed += Test("NRAWOWN loop assign released", _newTempProbeNews * 10 + _newTempProbeDtors, 55);
+        _newTempProbeNews = 0; _newTempProbeDtors = 0;
+        int nrawBody = _nrawAssignBodyLocal(4, nullptr);
+        total++; passed += Test("NRAWOWN body-local assign sum", nrawBody, 3 * 74);
+        total++; passed += Test("NRAWOWN body-local assign released", _newTempProbeNews * 10 + _newTempProbeDtors, 33);
+        delete nrawLive;
+        _newTempProbeNews = 0; _newTempProbeDtors = 0;
+        _nrawAssignStore(nullptr);
+        total++; passed += Test("NRAWOWN stored assign fallback kept", _nrawAssignStored->v + _newTempProbeDtors, 75);
+        delete _nrawAssignStored;
+        _nrawAssignStored = nullptr;
+        _newTempProbeNews = 0; _newTempProbeDtors = 0;
+        _nrawAssignDeleteLoop(nullptr, 3);
+        total++; passed += Test("NRAWOWN delete loop frees once each", _newTempProbeNews * 10 + _newTempProbeDtors, 33);
 
         // T222: `?.` chains on owned temps. The count legs fail on the pre-T222 build (the receiver leaked);
         // a pointer result into the receiver stays a leak like `->`, so those legs pin the value only.

@@ -10,6 +10,8 @@
 // Also exercises the newly added stdout/stdin convenience functions so they stay linked
 // and callable: puts, putchar, putn, fputs, fprintf, sscanf.
 import "test_helper.cb";
+import "stdio.h";
+import "string.h";
 
 extern win_usize strlen(const char* s);
 
@@ -17,6 +19,39 @@ extern int main()
 {
     int passed = 0;
     int total = 0;
+
+    // Header and core declarations of one C function stay one overload candidate.
+    char[16] headerBuf;
+    int headerSize = 32;
+    int headerWritten = snprintf(&headerBuf[0], headerSize, "a%d", 1);
+    total++; passed += Test("stdio.h snprintf value with int size local",
+        headerWritten == 2 && headerBuf[0] == 'a' && headerBuf[1] == '1' && headerBuf[2] == '\0', true);
+
+    // string.h's declaration of memset shares the core C symbol.
+    char[8] memsetBuf = "abcdefg";
+    memset(&memsetBuf[0], 'Z', 3);
+    total++; passed += Test("string.h memset writes requested bytes",
+        memsetBuf[0] == 'Z' && memsetBuf[1] == 'Z' && memsetBuf[2] == 'Z' && memsetBuf[3] == 'd', true);
+
+    // Header void* declarations of fread/fwrite accept typed buffers.
+    void* freadFile = tmpfile();
+    char[4] zeroBytes;
+    zeroBytes[0] = 0; zeroBytes[1] = 0; zeroBytes[2] = 0; zeroBytes[3] = 0;
+    fwrite(&zeroBytes[0], 1, 4, freadFile);
+    fseek(freadFile, 0, 0);
+    int[1] intRead = default;
+    intRead[0] = 7;
+    u64 freadCount = fread(&intRead[0], 4, 1, freadFile);
+    fclose(freadFile);
+    total++; passed += Test("stdio.h fread accepts an int buffer",
+        freadCount == 1 && intRead[0] == 0, true);
+
+    void* fwriteFile = tmpfile();
+    int[1] intWrite = default;
+    intWrite[0] = 12345;
+    u64 fwriteCount = fwrite(&intWrite[0], 4, 1, fwriteFile);
+    fclose(fwriteFile);
+    total++; passed += Test("stdio.h fwrite accepts an int buffer", fwriteCount, 1);
 
     // --- snprintf C99 return semantics (the 4096 silent-drop regression) ---
     int N = 5000;

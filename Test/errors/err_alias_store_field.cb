@@ -6,6 +6,15 @@
 import "string.cb";
 import "list.cb";
 
+struct AliasDfH
+{
+    int* p = default;
+    AliasDfH(int value) { p = new int(value); }
+    ~AliasDfH() { if (p != nullptr) { delete p; } }
+};
+struct AliasDfHW { (int, AliasDfH) p = default; };
+struct AliasDfW { AliasDfH e = default; };
+
 struct Token  { string text = default; };
 struct Holder { Token tok = default; };
 
@@ -70,6 +79,84 @@ struct T9This
         }
     }
 };
+
+void aliasDfArrayBrace()
+{
+    expect_error("cannot store an 'alias' value 'r' into an array element") {
+        AliasDfH h = AliasDfH(7);
+        alias AliasDfH r = h;
+        AliasDfH[1] a = { r };
+    }
+}
+
+void aliasDfTupleLiteral()
+{
+    expect_error("cannot store an 'alias' value 'r' into a tuple element") {
+        AliasDfH h = AliasDfH(7);
+        alias AliasDfH r = h;
+        (int, AliasDfH) t = (1, r);
+    }
+}
+
+void aliasDfTupleFieldBrace()
+{
+    expect_error("cannot store an 'alias' value 'r' into a tuple element") {
+        AliasDfH h = AliasDfH(7);
+        alias AliasDfH r = h;
+        AliasDfHW w = { p = (1, r) };
+    }
+}
+
+void aliasDfTupleAssignment()
+{
+    expect_error("cannot store an 'alias' value 'r' into a tuple element") {
+        AliasDfH h = AliasDfH(7);
+        alias AliasDfH r = h;
+        (int, AliasDfH) t = (0, AliasDfH(4));
+        t = (1, r);
+    }
+}
+
+(int, AliasDfH) aliasDfTupleReturn(alias AliasDfH r)
+{
+    expect_error("cannot store an 'alias' value 'r' into a tuple element");
+    return (1, r);
+}
+
+void aliasDfArrayTwoElements()
+{
+    expect_error("cannot store an 'alias' value 'r' into an array element") {
+        AliasDfH h = AliasDfH(7);
+        alias AliasDfH r = h;
+        AliasDfH[2] a = { r, AliasDfH(2) };
+    }
+}
+
+void aliasDfNestedArrayFieldBrace()
+{
+    expect_error("cannot store an 'alias' value 'r' into a field") {
+        AliasDfH h = AliasDfH(7);
+        alias AliasDfH r = h;
+        AliasDfW[1] ws = { { e = r } };
+    }
+}
+
+void aliasDfAliasParamArray(alias AliasDfH q)
+{
+    expect_error("cannot store an 'alias' value 'q' into an array element") {
+        AliasDfH[1] a = { q };
+    }
+}
+
+alias AliasDfH aliasDfGet(alias AliasDfH x) { return x; }
+
+void aliasDfAliasReturnArray()
+{
+    expect_error("into an array element") {
+        AliasDfH h = AliasDfH(7);
+        AliasDfH[1] a = { aliasDfGet(h) };
+    }
+}
 
 extern int main()
 {

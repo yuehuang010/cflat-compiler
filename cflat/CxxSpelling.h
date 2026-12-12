@@ -37,6 +37,9 @@ bool CxxParamIsConstRefToPointer(const std::string& spelling);
 uint32_t CSpellingPointeeConstMask(const std::string& spelling, int depth);
 bool CxxSpellingHasConstPointee(const std::string& spelling);
 uint32_t CxxSpellingPointeeConstMask(const std::string& spelling, int depth);
+// Volatile or restrict levels of a plain `depth`-star spelling, bit k = pointee level k (as the const mask).
+// False when the spelling is not plain (templates, declarators, references): the caller keeps master's path.
+bool CxxSpellingPointeeCvrMask(const std::string& spelling, int depth, uint32_t& mask);
 // True when the spelling names volatile or restrict at any declarator level (not in template arguments).
 bool CxxSpellingHasCvrQualifier(const std::string& spelling);
 bool CxxSpellingHasTopLevelConst(const std::string& spelling);

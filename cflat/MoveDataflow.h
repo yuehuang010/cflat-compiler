@@ -26,9 +26,12 @@
 #include <llvm/IR/InstrTypes.h>   // llvm::CallBase
 #include <llvm/IR/Instructions.h>  // llvm::ReturnInst
 #include <llvm/IR/IntrinsicInst.h>
+#include <llvm/Analysis/AliasAnalysis.h>  // llvm::isIdentifiedObject
 #include <llvm/Analysis/CaptureTracking.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/Dominators.h>
+#include <llvm/IR/ValueHandle.h>
+#include <optional>
 #include <deque>
 #include <climits>
 
@@ -46,6 +49,7 @@ namespace movedf
         GenReviveField,   // erase "name.field"
         GenBind,          // erase "name" AND all "name.*" (fresh binding)
         Use,              // check-only, no state change
+        Clobber,          // analysis-only: a call or store that may re-initialize a tracked field path
     };
 
     struct Event
@@ -56,7 +60,363 @@ namespace movedf
         std::string field;
         int line = 0;
         int col = 0;
+        // Instruction before the insert point when recorded (null = block start); only compared.
+        const llvm::Instruction* anchor = nullptr;
+        // KillField whose path another name may re-initialize (see FieldMoveClobbered): `root` is
+        // the binding's storage; a `direct` struct value local counts only once its address is captured.
+        bool clobberable = false;
+        bool direct = false;
+        bool anchored = false;
+        const llvm::Value* root = nullptr;
+        // Address of the moved field slot: writes at a known offset off the same base re-initialize
+        // only when they cover it. Weak: the slot may be erased before the query.
+        llvm::WeakVH movedAddress;
+        // Clobber only: the tracked field keys (FieldKey) this instruction may re-initialize.
+        std::vector<std::string> clobberKeys;
     };
+
+    /*
+     * Whether `inst` may re-initialize a field path through some other name: every call except
+     * intrinsics and read-only callees, a memcpy / memmove, an atomic, and a store of a non-null
+     * pointer or aggregate. `dest` is the written address (null = may write anywhere). Shared by
+     * the move-sink check below and nulldf::InterleaveIndirectClobbers.
+     */
+    inline bool MayReinitialize(const llvm::Instruction& inst, const llvm::Value*& dest)
+    {
+        dest = nullptr;
+        if (auto* call = llvm::dyn_cast<llvm::CallBase>(&inst))
+        {
+            if (auto* transfer = llvm::dyn_cast<llvm::MemTransferInst>(call))
+            {
+                dest = transfer->getRawDest();
+                return true;
+            }
+            if (llvm::isa<llvm::IntrinsicInst>(call)) return false;
+            return !call->onlyReadsMemory();
+        }
+        if (auto* store = llvm::dyn_cast<llvm::StoreInst>(&inst))
+        {
+            const llvm::Value* v = store->getValueOperand();
+            if (!v->getType()->isPointerTy() && !v->getType()->isAggregateType()) return false;
+            if (auto* c = llvm::dyn_cast<llvm::Constant>(v); c != nullptr && c->isNullValue())
+                return false;
+            dest = store->getPointerOperand();
+            return true;
+        }
+        return llvm::isa<llvm::AtomicRMWInst>(inst) || llvm::isa<llvm::AtomicCmpXchgInst>(inst);
+    }
+
+    /*
+     * Move-sink clobber rule: MayReinitialize narrowed by pointer provenance. An instruction
+     * re-initializes a tracked path only by writing through a pointer that may reach its root -
+     * a store / memcpy destination or a call's pointer (or aggregate) argument. Never such a
+     * pointer: a fresh call result, a constant, and a local whose address is never stored; so a
+     * call with none of the others (`touch()`, `new P()`) keeps the mark. A `direct` root is a
+     * struct value local: another local reaches it only once its own address was stored.
+     * When the write and the moved slot resolve to one base at constant offsets, the write must
+     * cover the slot (a store's bytes, a call argument's pointee), so a sibling field or element
+     * never revives it.
+     */
+    class ReachQuery
+    {
+    public:
+        ReachQuery(const llvm::Value* root, bool direct, const llvm::Value* moved)
+            : root_(root), direct_(direct), movedValue_(moved) {}
+
+        bool Clobbers(const llvm::Instruction& inst)
+        {
+            const llvm::Value* dest = nullptr;
+            if (!MayReinitialize(inst, dest)) return false;
+            const llvm::DataLayout& dl = inst.getModule()->getDataLayout();
+            if (!movedResolved_)
+            {
+                movedResolved_ = true;
+                if (movedValue_ != nullptr) moved_ = Resolve(dl, movedValue_, 0);
+            }
+            if (auto* call = llvm::dyn_cast<llvm::CallBase>(&inst); call != nullptr
+                && !llvm::isa<llvm::MemTransferInst>(call))
+            {
+                for (const llvm::Use& arg : call->args())
+                {
+                    llvm::Type* type = arg->getType();
+                    if (type->isAggregateType()) return true;
+                    if (!type->isPointerTy()) continue;
+                    // A direct root's own field address is an explicit `s.x` use: only `&s` counts.
+                    if (direct_ && Strip(arg.get()) == root_)
+                    {
+                        if (arg.get() == root_) return true;  // not stripped: `&s.a.b` may fold to s
+                        continue;
+                    }
+                    if (ExplicitPath(dl, arg.get())) continue;   // `a[k]` / `s.x`: a named use
+                    if (std::optional<bool> covers = Covers(dl, arg.get(), Extent(dl, arg.get())))
+                    {
+                        if (*covers) return true;
+                        continue;
+                    }
+                    if (MayReach(arg.get(), 0)) return true;
+                }
+                return false;
+            }
+            if (dest == nullptr) return true;
+            if (direct_ && Strip(dest) == root_) return false;  // `s.x = ...`
+            if (ExplicitPath(dl, dest)) return false;          // `a[k].x = ...`
+            uint64_t size = UINT64_MAX;
+            if (auto* store = llvm::dyn_cast<llvm::StoreInst>(&inst))
+                size = dl.getTypeStoreSize(store->getValueOperand()->getType()).getFixedValue();
+            else if (auto* transfer = llvm::dyn_cast<llvm::MemTransferInst>(&inst))
+                if (auto* length = llvm::dyn_cast<llvm::ConstantInt>(transfer->getLength()))
+                    size = length->getZExtValue();
+            if (std::optional<bool> covers = Covers(dl, dest, size)) return *covers;
+            return MayReach(dest, 0);
+        }
+
+    private:
+        static const llvm::Value* Strip(const llvm::Value* v) { return llvm::getUnderlyingObject(v); }
+
+        // A pointer as a base plus a constant byte offset. A load from an unaliased local slot
+        // whose non-null stores all resolve alike is looked through; else the load is the base.
+        struct Location { const llvm::Value* base = nullptr; int64_t offset = 0; };
+
+        std::optional<Location> Resolve(const llvm::DataLayout& dl, const llvm::Value* v, int depth)
+        {
+            if (depth > 4 || v == nullptr || !v->getType()->isPointerTy()) return std::nullopt;
+            llvm::APInt offset(dl.getIndexTypeSizeInBits(v->getType()), 0);
+            const llvm::Value* base = v->stripAndAccumulateConstantOffsets(dl, offset, true);
+            Location location{ base, offset.getSExtValue() };
+            auto* load = llvm::dyn_cast<llvm::LoadInst>(base);
+            auto* slot = load != nullptr
+                ? llvm::dyn_cast<llvm::AllocaInst>(load->getPointerOperand()->stripPointerCasts()) : nullptr;
+            std::vector<const llvm::Value*> values;
+            if (slot == nullptr || AddressStored(slot) || !StoredValues(slot, values)) return location;
+            std::optional<Location> common;
+            for (const llvm::Value* value : values)
+            {
+                if (llvm::isa<llvm::ConstantPointerNull>(value)) continue;
+                std::optional<Location> stored = Resolve(dl, value, depth + 1);
+                if (!stored || (common && !SameLocation(*common, *stored))) return location;
+                common = stored;
+            }
+            if (!common) return location;
+            return Location{ common->base, common->offset + location.offset };
+        }
+
+        // Equal bases; two loads of one slot count as one base (a rebind is a root write itself).
+        static bool SameBase(const llvm::Value* a, const llvm::Value* b)
+        {
+            if (a == b) return true;
+            auto* la = llvm::dyn_cast<llvm::LoadInst>(a);
+            auto* lb = llvm::dyn_cast<llvm::LoadInst>(b);
+            return la != nullptr && lb != nullptr
+                && la->getPointerOperand()->stripPointerCasts() == lb->getPointerOperand()->stripPointerCasts();
+        }
+        static bool SameLocation(const Location& a, const Location& b)
+        {
+            return SameBase(a.base, b.base) && a.offset == b.offset;
+        }
+
+        // A constant path off the root binding itself (`a[k].x`, not `a`): a named use the inline
+        // checker revives or refuses by its own path key.
+        bool ExplicitPath(const llvm::DataLayout& dl, const llvm::Value* v) const
+        {
+            if (v == root_ || !v->getType()->isPointerTy()) return false;
+            llvm::APInt offset(dl.getIndexTypeSizeInBits(v->getType()), 0);
+            return v->stripAndAccumulateConstantOffsets(dl, offset, true) == root_;
+        }
+
+        // Bytes a call may write through `arg`: its GEP element or alloca, else unbounded.
+        static uint64_t Extent(const llvm::DataLayout& dl, const llvm::Value* arg)
+        {
+            const llvm::Value* v = arg;   // not stripPointerCasts: it folds `&a[0].p` to `a`
+            llvm::Type* type = nullptr;
+            if (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(v)) type = gep->getResultElementType();
+            else if (auto* slot = llvm::dyn_cast<llvm::AllocaInst>(v); slot != nullptr && !slot->isArrayAllocation())
+                type = slot->getAllocatedType();
+            return type != nullptr && type->isSized() ? dl.getTypeAllocSize(type).getFixedValue() : UINT64_MAX;
+        }
+
+        // Whether a write of `size` bytes at `p` covers the moved slot; false when the two resolve
+        // to different objects (`p2 = &s2`), nullopt when undecided (provenance decides).
+        std::optional<bool> Covers(const llvm::DataLayout& dl, const llvm::Value* p, uint64_t size)
+        {
+            if (!moved_) return std::nullopt;
+            std::optional<Location> at = Resolve(dl, p, 0);
+            if (!at) return std::nullopt;
+            if (!SameBase(at->base, moved_->base))
+            {
+                // Two distinct identified objects (local, global, `b[i]` of another array) never alias;
+                // a write into the root binding's own slot (rebind `ps = &s2`) is never "other".
+                const llvm::Value* object = llvm::getUnderlyingObject(at->base);
+                const llvm::Value* movedObject = llvm::getUnderlyingObject(moved_->base);
+                if (object != movedObject && llvm::isIdentifiedObject(object)
+                    && llvm::isIdentifiedObject(movedObject) && Strip(p) != root_)
+                    return false;
+                return std::nullopt;
+            }
+            if (at->offset > moved_->offset) return false;
+            const uint64_t gap = uint64_t(moved_->offset - at->offset);
+            return size == UINT64_MAX || gap < size;
+        }
+
+        // Whether `slot`'s address (or a pointer into it) is ever written to memory or leaves
+        // through anything but a load, a store destination, a comparison or a call argument.
+        bool AddressStored(const llvm::AllocaInst* slot)
+        {
+            auto [memo, fresh] = stored_.try_emplace(slot, false);
+            if (!fresh) return memo->second;
+            std::vector<const llvm::Value*> work{ slot };
+            std::unordered_set<const llvm::Value*> seen{ slot };
+            bool result = false;
+            while (!work.empty() && !result)
+            {
+                const llvm::Value* cur = work.back();
+                work.pop_back();
+                for (const llvm::User* user : cur->users())
+                {
+                    if (llvm::isa<llvm::LoadInst>(user) || llvm::isa<llvm::ICmpInst>(user)
+                        || llvm::isa<llvm::CallBase>(user))
+                        continue;
+                    if (auto* store = llvm::dyn_cast<llvm::StoreInst>(user))
+                    {
+                        if (store->getValueOperand() == cur) { result = true; break; }
+                        continue;
+                    }
+                    if (llvm::isa<llvm::GetElementPtrInst>(user) || llvm::isa<llvm::BitCastInst>(user))
+                    {
+                        if (seen.insert(user).second) work.push_back(user);
+                        continue;
+                    }
+                    result = true;
+                    break;
+                }
+            }
+            return stored_[slot] = result;
+        }
+
+        // The values stored into an unaliased local slot; false when another writer may exist.
+        bool StoredValues(const llvm::AllocaInst* slot, std::vector<const llvm::Value*>& out)
+        {
+            std::vector<const llvm::Value*> work{ slot };
+            std::unordered_set<const llvm::Value*> seen{ slot };
+            while (!work.empty())
+            {
+                const llvm::Value* cur = work.back();
+                work.pop_back();
+                for (const llvm::User* user : cur->users())
+                {
+                    if (llvm::isa<llvm::LoadInst>(user) || llvm::isa<llvm::ICmpInst>(user)) continue;
+                    if (auto* store = llvm::dyn_cast<llvm::StoreInst>(user))
+                    {
+                        if (store->getPointerOperand() == cur) out.push_back(store->getValueOperand());
+                        continue;
+                    }
+                    if (llvm::isa<llvm::GetElementPtrInst>(user) || llvm::isa<llvm::BitCastInst>(user))
+                    {
+                        if (seen.insert(user).second) work.push_back(user);
+                        continue;
+                    }
+                    if (auto* intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(user);
+                        intrinsic != nullptr && !llvm::isa<llvm::MemTransferInst>(intrinsic))
+                        continue;   // lifetime markers, memset
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        bool MayReach(const llvm::Value* v, int depth)
+        {
+            if (depth > 4) return true;
+            const llvm::Value* obj = Strip(v);
+            if (obj == root_ || llvm::isa<llvm::GlobalValue>(obj)) return true;
+            if (llvm::isa<llvm::Constant>(obj) || llvm::isa<llvm::CallBase>(obj)) return false;
+            if (auto* slot = llvm::dyn_cast<llvm::AllocaInst>(obj))
+            {
+                if (!direct_) return AddressStored(slot);
+                auto* rootSlot = llvm::dyn_cast_or_null<llvm::AllocaInst>(root_);
+                return rootSlot == nullptr || AddressStored(rootSlot);
+            }
+            if (auto* load = llvm::dyn_cast<llvm::LoadInst>(obj))
+            {
+                const llvm::Value* from = Strip(load->getPointerOperand());
+                if (from == root_) return true;
+                auto* slot = llvm::dyn_cast<llvm::AllocaInst>(from);
+                if (slot == nullptr || AddressStored(slot)) return true;
+                std::vector<const llvm::Value*> values;
+                if (!StoredValues(slot, values)) return true;
+                for (const llvm::Value* value : values)
+                    if (MayReach(value, depth + 1)) return true;
+                return false;
+            }
+            return true;
+        }
+
+        const llvm::Value* root_;
+        bool direct_;
+        const llvm::Value* movedValue_;
+        bool movedResolved_ = false;
+        std::optional<Location> moved_;
+        std::unordered_map<const llvm::AllocaInst*, bool> stored_;
+    };
+
+    /*
+     * Inline (codegen-time) half of the move-sink clobber rule: true when every path from the
+     * kill's anchor to the insert point `at` (in `at`'s block) passes an instruction `clobbers`
+     * accepts. Forward edges only, like the inline checker; a kill whose block is not reached
+     * backwards from `at`, or an anchor that is no longer in its block, stays live.
+     */
+    template <typename Clobbers>
+    inline bool ClobberedOnEveryPath(const Event& kill, llvm::BasicBlock* atBlock,
+                                     llvm::BasicBlock::iterator at, Clobbers&& clobbers)
+    {
+        if (kill.block == nullptr || atBlock == nullptr) return false;
+        // Clobber in [from, to) of bb; from = after `anchor` (null = block start).
+        auto anchorIt = [&](llvm::BasicBlock* bb, const llvm::Instruction* anchor, bool& found) {
+            found = anchor == nullptr;
+            if (anchor == nullptr) return bb->begin();
+            for (auto it = bb->begin(); it != bb->end(); ++it)
+                if (&*it == anchor) { found = true; return std::next(it); }
+            return bb->end();
+        };
+        auto anyIn = [&](llvm::BasicBlock::iterator from, llvm::BasicBlock::iterator to) {
+            for (auto it = from; it != to; ++it)
+                if (clobbers(*it)) return true;
+            return false;
+        };
+        bool found = false;
+        auto from = anchorIt(kill.block, kill.anchor, found);
+        if (!found) return false;
+        if (kill.block == atBlock)
+        {
+            for (auto it = from; it != at; ++it)
+            {
+                if (it == atBlock->end()) return false;  // anchor after the insert point
+                if (clobbers(*it)) return true;
+            }
+            return false;
+        }
+        if (anyIn(atBlock->begin(), at)) return true;
+        // Backwards from `at`: a clobber-free path from the kill keeps it live; so does a kill
+        // block that is not reached at all (the mark came from somewhere this walk cannot see).
+        auto walk = [&](bool blockAtClobbers) {
+            std::unordered_set<llvm::BasicBlock*> visited{ atBlock };
+            std::vector<llvm::BasicBlock*> work(llvm::pred_begin(atBlock), llvm::pred_end(atBlock));
+            while (!work.empty())
+            {
+                llvm::BasicBlock* bb = work.back();
+                work.pop_back();
+                if (!visited.insert(bb).second) continue;
+                if (bb == kill.block)
+                {
+                    if (!blockAtClobbers || !anyIn(from, bb->end())) return true;
+                    continue;
+                }
+                if (blockAtClobbers && anyIn(bb->begin(), bb->end())) continue;
+                for (llvm::BasicBlock* pred : llvm::predecessors(bb)) work.push_back(pred);
+            }
+            return false;
+        };
+        return !walk(true) && walk(false);
+    }
 
     struct Divergence
     {
@@ -287,6 +647,7 @@ namespace movedf
             break;
         }
         case EventKind::Use:
+        case EventKind::Clobber:
             break;
         }
     }
@@ -334,6 +695,85 @@ namespace movedf
             if (e.block && e.block->getParent() == F)
                 byBlock[e.block].push_back(&e);
 
+        /*
+         * Move-sink clobber rule (MayReinitialize): a field key whose every kill is tracked
+         * (Event::clobberable) is erased by a later call or store that may reach its root.
+         * Clobbers are placed among each block's events by anchor, as nulldf places them; a key
+         * with an untracked kill, an erased anchor, or kills disagreeing on the root keeps the
+         * plain gen/kill meaning.
+         */
+        struct TrackedKey { const llvm::Value* root; bool direct; const llvm::Value* moved; bool ok; };
+        std::unordered_map<std::string, TrackedKey> tracked;
+        for (const auto& [bb, list] : byBlock)
+            for (const Event* e : list)
+                if (e->kind == EventKind::KillField && !e->field.empty())
+                {
+                    const bool ok = e->clobberable && e->anchored;
+                    auto [it, fresh] = tracked.try_emplace(FieldKey(e->name, e->field),
+                                                           TrackedKey{ e->root, e->direct, e->movedAddress, ok });
+                    if (!fresh && (!ok || it->second.root != e->root || it->second.direct != e->direct
+                                || it->second.moved != e->movedAddress))
+                        it->second.ok = false;
+                }
+        std::erase_if(tracked, [](const auto& entry) { return !entry.second.ok; });
+        std::unordered_map<std::string, ReachQuery> queries;
+        for (const auto& [key, t] : tracked) queries.emplace(key, ReachQuery(t.root, t.direct, t.moved));
+        std::deque<Event> clobbers;
+        if (!tracked.empty())
+            for (llvm::BasicBlock& BB : *F)
+            {
+                std::unordered_map<const llvm::Instruction*, int> index;
+                int n = 0;
+                for (const llvm::Instruction& inst : BB) index[&inst] = n++;
+                std::vector<std::pair<int, const Event*>> placed;
+                if (auto listIt = byBlock.find(&BB); listIt != byBlock.end())
+                {
+                    // Position = index of the anchor; an event runs before every instruction after it.
+                    int running = -1;
+                    for (const Event* e : listIt->second)
+                    {
+                        int pos = -1;
+                        if (e->anchor != nullptr)
+                        {
+                            auto it = index.find(e->anchor);
+                            pos = it == index.end() ? INT_MIN : it->second;
+                        }
+                        if (pos == INT_MIN)
+                        {
+                            if (e->kind == EventKind::KillField) tracked.erase(FieldKey(e->name, e->field));
+                            pos = running;
+                        }
+                        running = std::max(running, pos);
+                        placed.push_back({ running, e });
+                    }
+                }
+                std::vector<const Event*> merged;
+                size_t next = 0;
+                n = 0;
+                for (const llvm::Instruction& inst : BB)
+                {
+                    while (next < placed.size() && placed[next].first < n) merged.push_back(placed[next++].second);
+                    Event c;
+                    for (auto& [key, query] : queries)
+                        if (tracked.count(key) && query.Clobbers(inst)) c.clobberKeys.push_back(key);
+                    if (!c.clobberKeys.empty())
+                    {
+                        c.block = &BB;
+                        c.kind = EventKind::Clobber;
+                        clobbers.push_back(std::move(c));
+                        merged.push_back(&clobbers.back());
+                    }
+                    n++;
+                }
+                while (next < placed.size()) merged.push_back(placed[next++].second);
+                if (!merged.empty()) byBlock[&BB] = std::move(merged);
+            }
+        auto apply = [&](FlowSet& s, const Event& e) {
+            if (e.kind != EventKind::Clobber) { ApplyEvent(s, e); return; }
+            for (const std::string& key : e.clobberKeys)
+                if (tracked.count(key)) s.erase(key);
+        };
+
         // Analyze ONLY entry-reachable blocks. Unreachable blocks left by an aborted
         // scoped-block expect_error carry stale moved-state that must not leak into a use.
         std::unordered_map<llvm::BasicBlock*, int> rpo = ComputeRpoIndex(F);
@@ -359,7 +799,7 @@ namespace movedf
         auto transfer = [&](int i, FlowSet& s) {
             if (blockEvents[i])
                 for (const Event* e : *blockEvents[i])
-                    ApplyEvent(s, *e);
+                    apply(s, *e);
         };
 
         // Least fixpoint of a monotone gen/kill union problem, so visit order cannot change the
@@ -444,8 +884,8 @@ namespace movedf
                 }
                 else
                 {
-                    ApplyEvent(running, *e);
-                    ApplyEvent(acyclicRunning, *e);
+                    apply(running, *e);
+                    apply(acyclicRunning, *e);
                 }
             }
         }
@@ -710,9 +1150,12 @@ namespace nulldf
                     for (llvm::BasicBlock* x : sit->second)
                         if (bit == pd.end() || !bit->second.count(x))
                             direct_[x].push_back({ bb, s });
+                    // bb post-dominates s: s leads back to bb, so bb reruns only along this edge.
+                    if (sit->second.count(bb)) self_[bb].push_back({ bb, s });
                 }
             }
             for (auto& [x, set] : direct_) SortUnique(set);
+            for (auto& [x, set] : self_) SortUnique(set);
         }
 
         const CdSet& Direct(llvm::BasicBlock* x) const
@@ -746,9 +1189,27 @@ namespace nulldf
             return closure_[x] = std::move(out);
         }
 
+        /*
+         * A move's control dependence: Closure(x) plus x's own back edges. Direct() excludes the
+         * branch block itself, so a move in a loop's condition / latch block (a do-while condition
+         * consume) would otherwise look guarded from the next iteration's body.
+         */
+        const CdSet& WitnessClosure(llvm::BasicBlock* x)
+        {
+            auto sit = self_.find(x);
+            if (sit == self_.end()) return Closure(x);
+            if (auto it = witness_.find(x); it != witness_.end()) return it->second;
+            CdSet out = Closure(x);
+            out.insert(out.end(), sit->second.begin(), sit->second.end());
+            SortUnique(out);
+            return witness_[x] = std::move(out);
+        }
+
     private:
         std::unordered_map<llvm::BasicBlock*, CdSet> direct_;
+        std::unordered_map<llvm::BasicBlock*, CdSet> self_;
         std::unordered_map<llvm::BasicBlock*, CdSet> closure_;
+        std::unordered_map<llvm::BasicBlock*, CdSet> witness_;
         static inline const CdSet empty_{};
     };
 
@@ -828,27 +1289,11 @@ namespace nulldf
         // Returns false when `inst` cannot re-initialize an indirect path; else sets `target`
         // (null = may write anywhere).
         auto isClobber = [&](const llvm::Instruction& inst, const llvm::Value*& target) -> bool {
+            const llvm::Value* dest = nullptr;
             target = nullptr;
-            if (auto* call = llvm::dyn_cast<llvm::CallBase>(&inst))
-            {
-                if (auto* transfer = llvm::dyn_cast<llvm::MemTransferInst>(call))
-                {
-                    target = storeTarget(inst, transfer->getRawDest());
-                    return true;
-                }
-                if (llvm::isa<llvm::IntrinsicInst>(call)) return false;
-                return !call->onlyReadsMemory();
-            }
-            if (auto* store = llvm::dyn_cast<llvm::StoreInst>(&inst))
-            {
-                const llvm::Value* v = store->getValueOperand();
-                if (!v->getType()->isPointerTy() && !v->getType()->isAggregateType()) return false;
-                if (auto* c = llvm::dyn_cast<llvm::Constant>(v); c != nullptr && c->isNullValue())
-                    return false;
-                target = storeTarget(inst, store->getPointerOperand());
-                return true;
-            }
-            return llvm::isa<llvm::AtomicRMWInst>(inst) || llvm::isa<llvm::AtomicCmpXchgInst>(inst);
+            if (!movedf::MayReinitialize(inst, dest)) return false;
+            if (dest != nullptr) target = storeTarget(inst, dest);
+            return true;
         };
         for (llvm::BasicBlock& BB : *F)
         {
@@ -1060,7 +1505,7 @@ namespace nulldf
                 const CdSet& derefCd = cd.Closure(bb);
                 auto inspectWitnesses = [&](const auto& witnesses, bool isPointeeMove) {
                     for (llvm::BasicBlock* m : witnesses)
-                        if (IsSubset(derefCd, cd.Closure(m)))
+                        if (IsSubset(derefCd, cd.WitnessClosure(m)))
                         {
                             foundUnguardedWitness = true;
                             allUnguardedWitnessesArePointeeMoves &= isPointeeMove;

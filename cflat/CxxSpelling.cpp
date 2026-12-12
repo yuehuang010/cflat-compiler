@@ -348,6 +348,39 @@ uint32_t CSpellingPointeeConstMask(const std::string& spelling, int depth)
             if (k < 32 && hasConst(segments[k])) mask |= uint32_t{ 1 } << k;
         return mask;
 }
+/*
+ * Volatile / restrict levels of a plain C++ pointer spelling, bit k = pointee level k like the const
+ * mask. Only `depth` plain stars qualify; anything else reports false so the caller refuses to judge.
+ */
+bool CxxSpellingPointeeCvrMask(const std::string& spelling, int depth, uint32_t& mask)
+{
+        mask = 0;
+        if (spelling.find_first_of("()<[&") != std::string::npos || depth <= 0 || depth >= 32) return false;
+        std::vector<std::string> segments(1);
+        for (char c : spelling)
+        {
+            if (c == '*') segments.emplace_back();
+            else segments.back() += c;
+        }
+        if ((int)segments.size() - 1 != depth) return false;
+        auto hasCvr = [](const std::string& seg) {
+            for (const char* word : { "volatile", "restrict", "__restrict", "__restrict__" })
+            {
+                const std::string w = word;
+                for (size_t at = seg.find(w); at != std::string::npos; at = seg.find(w, at + 1))
+                {
+                    const bool leftOk = at == 0 || !(std::isalnum((unsigned char)seg[at - 1]) || seg[at - 1] == '_');
+                    const size_t end = at + w.size();
+                    const bool rightOk = end >= seg.size() || !(std::isalnum((unsigned char)seg[end]) || seg[end] == '_');
+                    if (leftOk && rightOk) return true;
+                }
+            }
+            return false;
+        };
+        for (int k = 0; k < depth; ++k)
+            if (hasCvr(segments[k])) mask |= uint32_t{ 1 } << k;
+        return true;
+}
 bool CxxSpellingHasConstPointee(const std::string& spelling)
 {
         if (spelling.find('(') != std::string::npos) return false;

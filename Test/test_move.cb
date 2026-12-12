@@ -21065,6 +21065,53 @@ int testFldcopy2AcceptSet(int one)
     return passed;
 }
 
+int aliasDfDtorCount = 0;
+i64 aliasDfCopyLeakDelta = 0;
+
+struct AliasDfOwned
+{
+    int* p = default;
+    AliasDfOwned(int value) { p = new int(value); }
+    AliasDfOwned copy() { return AliasDfOwned(*p); }
+    ~AliasDfOwned() { if (p != nullptr) { aliasDfDtorCount = aliasDfDtorCount + 1; delete p; } }
+};
+
+struct AliasDfPod { int value = default; };
+
+int aliasDfCopyElementValue()
+{
+    HeapAudit.enable();
+    i64 before = (i64)HeapAudit.reportLeaks();
+    aliasDfDtorCount = 0;
+    int value = 0;
+    {
+        AliasDfOwned h = AliasDfOwned(17);
+        alias AliasDfOwned r = h;
+        AliasDfOwned[1] a = { r.copy() };
+        value = *a[0].p;
+    }
+    aliasDfCopyLeakDelta = (i64)HeapAudit.reportLeaks() - before;
+    return value;
+}
+
+int aliasDfPodElementValue()
+{
+    AliasDfPod p = { value = 9 };
+    alias AliasDfPod r = p;
+    AliasDfPod[1] a = { r };
+    return a[0].value;
+}
+
+int testAliasDfAcceptSet()
+{
+    int passed = 0;
+    passed += Test("aliasdf_copy_element_value", aliasDfCopyElementValue(), 17);
+    passed += Test("aliasdf_copy_element_dtors", aliasDfDtorCount, 2);
+    passed += Test("aliasdf_copy_element_heap_delta", aliasDfCopyLeakDelta, (i64)0);
+    passed += Test("aliasdf_pod_element_value", aliasDfPodElementValue(), 9);
+    return passed;
+}
+
 extern int main()
 {
     int passed = 0;
@@ -22017,6 +22064,8 @@ extern int main()
     total += 32;
     passed += testT207RawLaunder();
     total += 19;
+    passed += testNrawownInBlockSink();
+    total += 9;
     passed += testT216RebindLocalNotTaken();
     total += 3;
     passed += testT216RebindLocalTaken();
@@ -22459,8 +22508,10 @@ extern int main()
     total += 22;
     total += 18; // parameter adoption legs
 
-    total += 24;
+    total += 82;
     passed += testMoveSinkIndirect();
+    total += 4;
+    passed += testAliasDfAcceptSet();
     printf("\n%d / %d tests passed.\n", passed, total);
     return passed == total ? 0 : 1;
 }
@@ -24397,6 +24448,14 @@ void t207ParamBorrowedIf(move T207Res* m, T207Res* q, bool c) { if (c) m = q; }
 void t207ParamBorrowThenNew(move T207Res* m, T207Res* q) { m = q; m = new T207Res(); }
 T207Res* t207ReturnSameBlockNew(T207Res* q) { T207Res* raw = new T207Res(); raw = q; raw = new T207Res(); return raw; }
 move T207Res* t207MoveParamReown(move T207Res* m, T207Res* q) { m = q; m = new T207Res(); return m; }
+// NRAWOWN: an owning store at an inner block's top level, behind a borrow stored in an outer block,
+// owns the local for the rest of that block, so `owner = raw` there transfers it (master refused).
+int t207InBlockSink(T207Res* q, bool c) { unique T207Res* owner = nullptr; T207Res* raw = new T207Res(); raw = q; if (c) { raw = new T207Res(); raw->v = 7; owner = raw; return owner->v; } return 0; }
+void t207InBlockSinkFromNull(T207Res* q, bool c) { unique T207Res* owner = nullptr; T207Res* raw = nullptr; raw = q; if (c) { raw = new T207Res(); owner = raw; } }
+void t207InBlockSinkLoop(T207Res* q, int n) { unique T207Res* owner = nullptr; T207Res* raw = new T207Res(); raw = q; for (int i = 0; i < n; i++) { raw = new T207Res(); owner = raw; } }
+void t207InBlockSinkInnerIf(T207Res* q, bool c, bool d) { unique T207Res* owner = nullptr; T207Res* raw = new T207Res(); raw = q; if (c) { raw = new T207Res(); if (d) { owner = raw; } } }
+int t207InBlockSinkEarlyReturn(T207Res* q, bool c, bool d) { unique T207Res* owner = nullptr; T207Res* raw = new T207Res(); raw = q; if (c) { raw = new T207Res(); if (d) return 1; owner = raw; } return 0; }
+void t207InBlockSinkElse(T207Res* q, bool c) { unique T207Res* owner = nullptr; T207Res* raw = new T207Res(); raw = q; if (c) { raw = q; } else { raw = new T207Res(); owner = raw; } }
 
 // T256: `alias int x = mk()->v;` (and the deref, nested, alias-argument and by-value-argument forms)
 // extends the owning call-result temp to the alias's scope end: one destructor per iteration, the
@@ -24843,6 +24902,44 @@ int testT207RawLaunder()
     passed += Test("t207_move_param_reown_return_dtors", gT207Dtors, 1);
     delete t207Reown;
     passed += Test("t207_move_param_reown_return_freed_once", gT207Dtors, 2);
+    gT207Dtors = 0;
+    return passed;
+}
+
+int testNrawownInBlockSink()
+{
+    int passed = 0;
+    T207Res outer = default;
+    gT207Dtors = 0;
+    int v = t207InBlockSink(&outer, true);
+    passed += Test("nrawown_in_block_sink_value", v, 7);
+    passed += Test("nrawown_in_block_sink_dtors", gT207Dtors, 2);
+    gT207Dtors = 0;
+    t207InBlockSink(&outer, false);
+    passed += Test("nrawown_in_block_sink_skipped_dtors", gT207Dtors, 1);
+    gT207Dtors = 0;
+    t207InBlockSinkFromNull(&outer, true);
+    t207InBlockSinkFromNull(&outer, false);
+    passed += Test("nrawown_in_block_sink_from_null_dtors", gT207Dtors, 1);
+    gT207Dtors = 0;
+    t207InBlockSinkLoop(&outer, 3);
+    passed += Test("nrawown_in_block_sink_loop_dtors", gT207Dtors, 4);
+    gT207Dtors = 0;
+    t207InBlockSinkLoop(&outer, 0);
+    passed += Test("nrawown_in_block_sink_loop_zero_dtors", gT207Dtors, 1);
+    gT207Dtors = 0;
+    t207InBlockSinkInnerIf(&outer, true, true);
+    t207InBlockSinkInnerIf(&outer, true, false);
+    t207InBlockSinkInnerIf(&outer, false, true);
+    passed += Test("nrawown_in_block_sink_inner_if_dtors", gT207Dtors, 5);
+    gT207Dtors = 0;
+    t207InBlockSinkEarlyReturn(&outer, true, true);
+    t207InBlockSinkEarlyReturn(&outer, true, false);
+    passed += Test("nrawown_in_block_sink_early_return_dtors", gT207Dtors, 4);
+    gT207Dtors = 0;
+    t207InBlockSinkElse(&outer, true);
+    t207InBlockSinkElse(&outer, false);
+    passed += Test("nrawown_in_block_sink_else_dtors", gT207Dtors, 3);
     gT207Dtors = 0;
     return passed;
 }
@@ -31951,6 +32048,211 @@ int msSameStatementCall()
     int r = ((t.item = move ps->item) == nullptr ? 1 : 0) + msRefillCount(ps);
     return ps->item->id + r;
 }
+// NUFIELD accept-set: a loop-condition consume with no later dereference, or a re-init, call, alias
+// store or guard before the dereference on the next iteration, stays accepted.
+int msDwCondOnly()
+{
+    UniqueBox s = default; UniqueBox* ps = &s; ps->item = new Resource();
+    UniqueBox t = default; int i = 0;
+    do { i++; } while (i < 3 && (t.item = move ps->item) != nullptr);
+    return i;
+}
+int msDwReinitFirst()
+{
+    UniqueBox s = default; UniqueBox* ps = &s; ps->item = new Resource();
+    UniqueBox t = default; int i = 0; int r = 0;
+    do { ps->item = new Resource(); ps->item->id = 2; r += ps->item->id; i++; }
+    while (i < 3 && (t.item = move ps->item) != nullptr);
+    return r;
+}
+int msDwGuard()
+{
+    UniqueBox s = default; UniqueBox* ps = &s; ps->item = new Resource(); ps->item->id = 1;
+    UniqueBox t = default; int i = 0; int r = 0;
+    do { if (ps->item != nullptr) r += ps->item->id; i++; } while (i < 3 && (t.item = move ps->item) != nullptr);
+    return r * 10 + i;
+}
+int msDwCallReinit()
+{
+    UniqueBox s = default; UniqueBox* ps = &s; ps->item = new Resource();
+    UniqueBox t = default; int i = 0; int r = 0;
+    do { msRefill(ps); r += ps->item->id; i++; } while (i < 3 && (t.item = move ps->item) != nullptr);
+    return r;
+}
+int msDwAliasReinit()
+{
+    UniqueBox s = default; UniqueBox* ps = &s; UniqueBox* q = ps; ps->item = new Resource();
+    UniqueBox t = default; int i = 0; int r = 0;
+    do { q->item = new Resource(); q->item->id = 3; r += ps->item->id; i++; }
+    while (i < 3 && (t.item = move ps->item) != nullptr);
+    return r;
+}
+int msDwDirectReinit()
+{
+    UniqueBox s = default; s.item = new Resource();
+    UniqueBox t = default; int i = 0; int r = 0;
+    do { s.item = new Resource(); s.item->id = 4; r += s.item->id; i++; } while (i < 3 && (t.item = move s.item) != nullptr);
+    return r;
+}
+int msDwFirstIterOnly()
+{
+    UniqueBox s = default; UniqueBox* ps = &s; ps->item = new Resource(); ps->item->id = 5;
+    UniqueBox t = default; int i = 0; int r = 0;
+    do { if (i == 0) r += ps->item->id; i++; } while (i < 3 && (t.item = move ps->item) != nullptr);
+    return r * 10 + i;
+}
+int msDwCondReinitAfter()
+{
+    UniqueBox s = default; UniqueBox* ps = &s; ps->item = new Resource(); ps->item->id = 7;
+    UniqueBox t = default; int i = 0; int r = 0;
+    do { r += ps->item->id; i++; } while (i < 3 && (t.item = move ps->item) != nullptr && msRefillCount(ps) > 0);
+    return r;
+}
+int msDwElementReinit()
+{
+    UniqueBox[2] a; a[0].item = new Resource();
+    UniqueBox t = default; int i = 0; int r = 0;
+    do { a[0].item = new Resource(); a[0].item->id = 6; r += a[0].item->id; i++; } while (i < 3 && (t.item = move a[0].item) != nullptr);
+    return r;
+}
+int msWhileCondReinit()
+{
+    UniqueBox s = default; UniqueBox* ps = &s; ps->item = new Resource();
+    UniqueBox t = default; int i = 0; int r = 0;
+    while (i < 3 && (t.item = move ps->item) != nullptr) { msRefill(ps); r += ps->item->id; i++; }
+    return r;
+}
+int msWhileCondGuard()
+{
+    UniqueBox s = default; UniqueBox* ps = &s; ps->item = new Resource(); ps->item->id = 8;
+    UniqueBox t = default; int i = 0; int r = 0;
+    while (i < 3 && (t.item = move ps->item) != nullptr) { if (ps->item != nullptr) r += ps->item->id; i++; }
+    return r * 10 + i;
+}
+// NUFIELD: a move-sink consume through a root another name may reach (`msSink(ps->item)`) is
+// re-initialized by a later store or call whose pointer may reach that root - alias pointer,
+// the root itself, `&s`, a method, a rebind, an element store - like the MOVESINK legs above.
+bool msSinkB(move Resource* r) { delete r; return true; }
+int msSinkI(move Resource* r) { delete r; return 1; }
+struct MsSinkHolder
+{
+    unique Resource* item = nullptr;
+    void refill() { item = new Resource(); item->id = 5; }
+    int sinkThenRefill() { msSink(move this->item); refill(); return this->item->id; }
+};
+int msSkAlias()
+{
+    UniqueBox s = default; UniqueBox* ps = &s; UniqueBox* q = ps; ps->item = new Resource();
+    msSink(ps->item);
+    q->item = new Resource(); q->item->id = 1;
+    return ps->item->id;
+}
+int msSkRoot()
+{
+    UniqueBox s = default; UniqueBox* ps = &s; ps->item = new Resource();
+    msSink(ps->item);
+    s.item = new Resource(); s.item->id = 2;
+    return ps->item->id;
+}
+int msSkCall()
+{
+    UniqueBox s = default; UniqueBox* ps = &s; ps->item = new Resource();
+    msSink(ps->item);
+    msRefill(ps);
+    return ps->item->id;
+}
+int msSkCallAddress()
+{
+    UniqueBox s = default; UniqueBox* ps = &s; ps->item = new Resource();
+    msSink(ps->item);
+    msRefill(&s);
+    return ps->item->id + 1;
+}
+int msSkMethod()
+{
+    MsSinkHolder h = default; MsSinkHolder* ph = &h; ph->item = new Resource();
+    msSink(ph->item);
+    ph->refill();
+    return ph->item->id;
+}
+int msSkRebind()
+{
+    UniqueBox s = default; UniqueBox s2 = default; s2.item = new Resource(); s2.item->id = 3;
+    UniqueBox* ps = &s; ps->item = new Resource();
+    msSink(ps->item);
+    ps = &s2;
+    return ps->item->id;
+}
+int msSkDirectCallAddress()
+{
+    UniqueBox s = default; s.item = new Resource();
+    msSink(s.item);
+    msRefill(&s);
+    return s.item->id + 2;
+}
+int msSkElementDynamic(int i)
+{
+    UniqueBox[2] a; a[0].item = new Resource();
+    msSink(a[0].item);
+    a[i].item = new Resource(); a[i].item->id = 4;
+    return a[0].item->id;
+}
+int msSkElementMoveDynamic(int i)
+{
+    UniqueBox[2] a; a[0].item = new Resource();
+    UniqueBox t = default;
+    t.item = move a[0].item;
+    a[i].item = new Resource(); a[i].item->id = 6;
+    return a[0].item->id;
+}
+int msSkElementPointer()
+{
+    UniqueBox[2] a; a[0].item = new Resource();
+    msSink(a[0].item);
+    UniqueBox* q = &a[0]; q->item = new Resource(); q->item->id = 8;
+    return a[0].item->id;
+}
+int msSkParam(UniqueBox* ps)
+{
+    msSink(ps->item);
+    msRefill(ps);
+    return ps->item->id + 3;
+}
+int msSkLoop()
+{
+    UniqueBox s = default; UniqueBox* ps = &s; ps->item = new Resource(); ps->item->id = 1;
+    int r = 0;
+    for (int i = 0; i < 3; i++) { r += ps->item->id; msSink(ps->item); msRefill(ps); }
+    return r;
+}
+int msSkLoopDirect()
+{
+    UniqueBox s = default; s.item = new Resource(); s.item->id = 2;
+    int r = 0;
+    for (int i = 0; i < 3; i++) { r += s.item->id; msSink(s.item); msRefill(&s); }
+    return r;
+}
+int msSkBothArms(bool c)
+{
+    UniqueBox s = default; UniqueBox* ps = &s; UniqueBox* q = ps; ps->item = new Resource();
+    msSink(ps->item);
+    if (c) msRefill(ps);
+    else { q->item = new Resource(); q->item->id = 2; }
+    return ps->item->id;
+}
+int msSkDoWhileCondition()
+{
+    UniqueBox s = default; UniqueBox* ps = &s; ps->item = new Resource();
+    int i = 0; int r = 0;
+    do { msRefill(ps); r += ps->item->id; i++; } while (i < 3 && msSinkB(ps->item));
+    return r;
+}
+int msSkSameStatementCall()
+{
+    UniqueBox s = default; UniqueBox* ps = &s; ps->item = new Resource();
+    int k = msSinkI(ps->item) + msRefillCount(ps);
+    return ps->item->id + k;
+}
 int testMoveSinkIndirect()
 {
     int passed = 0;
@@ -31986,5 +32288,96 @@ int testMoveSinkIndirect()
     passed += Test("ms_sink_ternary_reinit", msSinkTernaryReinit(true), 3);
     passed += Test("ms_for_update_break", msForUpdateBreak(), 5);
     passed += Test("ms_same_statement_call", msSameStatementCall(), 6);
+    dtorCount = 0;
+    passed += Test("ms_dw_cond_only", msDwCondOnly(), 2);
+    passed += Test("ms_dw_cond_only_freed", dtorCount, 1);
+    dtorCount = 0;
+    passed += Test("ms_dw_reinit_first", msDwReinitFirst(), 6);
+    passed += Test("ms_dw_reinit_first_freed", dtorCount, 4);
+    dtorCount = 0;
+    passed += Test("ms_dw_guard", msDwGuard(), 12);
+    passed += Test("ms_dw_guard_freed", dtorCount, 1);
+    dtorCount = 0;
+    passed += Test("ms_dw_call_reinit", msDwCallReinit(), 21);
+    passed += Test("ms_dw_call_reinit_freed", dtorCount, 4);
+    dtorCount = 0;
+    passed += Test("ms_dw_alias_reinit", msDwAliasReinit(), 9);
+    passed += Test("ms_dw_alias_reinit_freed", dtorCount, 4);
+    dtorCount = 0;
+    passed += Test("ms_dw_direct_reinit", msDwDirectReinit(), 12);
+    passed += Test("ms_dw_direct_reinit_freed", dtorCount, 4);
+    dtorCount = 0;
+    passed += Test("ms_dw_first_iter_only", msDwFirstIterOnly(), 52);
+    passed += Test("ms_dw_first_iter_only_freed", dtorCount, 1);
+    dtorCount = 0;
+    passed += Test("ms_dw_cond_reinit_after", msDwCondReinitAfter(), 17);
+    passed += Test("ms_dw_cond_reinit_after_freed", dtorCount, 3);
+    dtorCount = 0;
+    passed += Test("ms_dw_element_reinit", msDwElementReinit(), 18);
+    passed += Test("ms_dw_element_reinit_freed", dtorCount, 4);
+    dtorCount = 0;
+    passed += Test("ms_while_cond_reinit", msWhileCondReinit(), 21);
+    passed += Test("ms_while_cond_reinit_freed", dtorCount, 4);
+    dtorCount = 0;
+    passed += Test("ms_while_cond_guard", msWhileCondGuard(), 1);
+    passed += Test("ms_while_cond_guard_freed", dtorCount, 1);
+    UniqueBox sinkParamBox = default;
+    sinkParamBox.item = new Resource();
+    MsSinkHolder sinkHolder = default;
+    sinkHolder.item = new Resource();
+    dtorCount = 0;
+    passed += Test("ms_sink_alias_reinit", msSkAlias(), 1);
+    passed += Test("ms_sink_alias_reinit_freed", dtorCount, 2);
+    dtorCount = 0;
+    passed += Test("ms_sink_root_reinit", msSkRoot(), 2);
+    passed += Test("ms_sink_root_reinit_freed", dtorCount, 2);
+    dtorCount = 0;
+    passed += Test("ms_sink_call_reinit", msSkCall(), 7);
+    passed += Test("ms_sink_call_reinit_freed", dtorCount, 2);
+    dtorCount = 0;
+    passed += Test("ms_sink_call_address_reinit", msSkCallAddress(), 8);
+    passed += Test("ms_sink_call_address_reinit_freed", dtorCount, 2);
+    dtorCount = 0;
+    passed += Test("ms_sink_method_reinit", msSkMethod(), 5);
+    passed += Test("ms_sink_method_reinit_freed", dtorCount, 2);
+    dtorCount = 0;
+    passed += Test("ms_sink_rebind", msSkRebind(), 3);
+    passed += Test("ms_sink_rebind_freed", dtorCount, 2);
+    dtorCount = 0;
+    passed += Test("ms_sink_direct_call_address", msSkDirectCallAddress(), 9);
+    passed += Test("ms_sink_direct_call_address_freed", dtorCount, 2);
+    dtorCount = 0;
+    passed += Test("ms_sink_element_dynamic", msSkElementDynamic(0), 4);
+    passed += Test("ms_sink_element_dynamic_freed", dtorCount, 2);
+    dtorCount = 0;
+    passed += Test("ms_move_element_dynamic", msSkElementMoveDynamic(0), 6);
+    passed += Test("ms_move_element_dynamic_freed", dtorCount, 2);
+    dtorCount = 0;
+    passed += Test("ms_sink_element_pointer", msSkElementPointer(), 8);
+    passed += Test("ms_sink_element_pointer_freed", dtorCount, 2);
+    dtorCount = 0;
+    passed += Test("ms_sink_param_call", msSkParam(&sinkParamBox), 10);
+    passed += Test("ms_sink_param_call_freed", dtorCount, 1);
+    dtorCount = 0;
+    passed += Test("ms_sink_this_method", sinkHolder.sinkThenRefill(), 5);
+    passed += Test("ms_sink_this_method_freed", dtorCount, 1);
+    dtorCount = 0;
+    passed += Test("ms_sink_loop_call", msSkLoop(), 15);
+    passed += Test("ms_sink_loop_call_freed", dtorCount, 4);
+    dtorCount = 0;
+    passed += Test("ms_sink_loop_direct", msSkLoopDirect(), 16);
+    passed += Test("ms_sink_loop_direct_freed", dtorCount, 4);
+    dtorCount = 0;
+    passed += Test("ms_sink_both_arms_call", msSkBothArms(true), 7);
+    passed += Test("ms_sink_both_arms_call_freed", dtorCount, 2);
+    dtorCount = 0;
+    passed += Test("ms_sink_both_arms_alias", msSkBothArms(false), 2);
+    passed += Test("ms_sink_both_arms_alias_freed", dtorCount, 2);
+    dtorCount = 0;
+    passed += Test("ms_sink_do_while_condition", msSkDoWhileCondition(), 21);
+    passed += Test("ms_sink_do_while_condition_freed", dtorCount, 4);
+    dtorCount = 0;
+    passed += Test("ms_sink_same_statement_call", msSkSameStatementCall(), 7);
+    passed += Test("ms_sink_same_statement_call_freed", dtorCount, 2);
     return passed;
 }

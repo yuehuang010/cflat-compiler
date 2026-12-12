@@ -318,6 +318,7 @@ import cpp "library/cpp_cachekey_leaf_dbl.hpp";
 import cpp "library/cpp_cachekey_macro_bind.hpp" define "CKEYM_LIMIT=41";
 import cpp "library/cpp_cachekey_macro_refuse.hpp";
 import cpp "library/cpp_rangefor_ptr.h";
+import cpp "library/cpp_convctor_value.h";
 import "library/cpp_interop_gfield_a.cb";
 import "library/cpp_interop_gfield_b.cb";
 import "test_helper.cb";
@@ -9635,6 +9636,25 @@ extern int main(int argc, char** argv)
     {
         ckeym.Probe ckeyProbe = { 1 };
         if (CKEYM_LIMIT + ckeyProbe.a != 42) return 44751;
+    }
+    // CONVCTOR2: a trivially copyable C++ class takes the native value path; a field store and a
+    // brace element now run its converting ctor (clang: 106 / 107 / 111). Pre-fix the store was
+    // refused ("cannot store a single scalar value") and the brace element bit-copied 7.
+    {
+        cvval.Hold cvStore = default;
+        cvStore.p = 6;
+        cvval.Hold cvBrace = { p = 7 };
+        int cvEleven = 11;
+        cvval.Hold cvNamed = default;
+        cvNamed.p = cvEleven;
+        bridge_check("CONVCTOR2 trivially copyable C++ class field store and brace element",
+            cvStore.p.v * 1000000 + cvBrace.p.v * 1000 + cvNamed.p.v, 106107111);
+        // A constant zero is P1(0) there too, as clang and the local `cvval.P1 p = 0;` (100).
+        cvval.Hold cvZero = default;
+        cvZero.p = 0;
+        cvval.Hold cvZeroBrace = { p = 0 };
+        bridge_check("CONVCTOR2 trivially copyable C++ class constant zero at store and brace",
+            cvZero.p.v * 1000 + cvZeroBrace.p.v, 100100);
     }
     return 0;
 }
