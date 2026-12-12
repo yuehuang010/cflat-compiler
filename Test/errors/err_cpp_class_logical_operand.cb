@@ -4,8 +4,10 @@
 // yielded no value); the accept set (classes WITH operator bool) is Test/test_cpp_interop.cb
 // 7466-7478.
 import cpp "cpp_interop_assign.h";
+import cpp "cpp_interop_cxxconv.hpp";
 
 int noneSink(int x) { return x; }
+[cpp] struct MvDerived : cxxconvlq.LQ {};
 
 extern int main()
 {
@@ -42,6 +44,115 @@ extern int main()
     }
     expect_error("cannot convert value of type") {
         bool flag = (a = 9);
+    }
+    // CxxNoBoolXv has no operator bool; each condition position must refuse its xvalue.
+    expect_error("condition must be a scalar (bool, integer, pointer or floating point), not 'cxxconv.CxxNoBool'") {
+        if (cxxconv.CxxNoBoolRef()) {}
+    }
+    expect_error("condition must be a scalar (bool, integer, pointer or floating point), not 'cxxconv.CxxNoBool'") {
+        if (cxxconv.CxxNoBoolXv()) {}
+    }
+    expect_error("condition must be a scalar (bool, integer, pointer or floating point), not 'cxxconv.CxxNoBool'") {
+        while (cxxconv.CxxNoBoolXv()) { break; }
+    }
+    expect_error("condition must be a scalar (bool, integer, pointer or floating point), not 'cxxconv.CxxNoBool'") {
+        for (; cxxconv.CxxNoBoolXv(); ) { break; }
+    }
+    expect_error("condition must be a scalar (bool, integer, pointer or floating point), not 'cxxconv.CxxNoBool'") {
+        int count = 0;
+        do { if (count == 0) count = 1; else break; } while (cxxconv.CxxNoBoolXv());
+    }
+    expect_error("condition must be a scalar (bool, integer, pointer or floating point), not 'cxxconv.CxxNoBool'") {
+        if (cxxconv.CxxNoBoolXv() && true) {}
+    }
+    expect_error("condition must be a scalar (bool, integer, pointer or floating point), not 'cxxconv.CxxNoBool'") {
+        if (cxxconv.CxxNoBoolXv() || false) {}
+    }
+    expect_error("condition must be a scalar (bool, integer, pointer or floating point), not 'cxxconv.CxxNoBool'") {
+        if (cxxconv.CxxNoBoolXv() ? true : false) {}
+    }
+    expect_error("operator '!' needs a bool, number or pointer operand") {
+        bool value = !cxxconv.CxxNoBoolXv();
+    }
+    // LQ's only operator bool is `&`-qualified: an xvalue cannot call it, so each condition position refuses.
+    expect_error("C++ member 'operator bool' is &-qualified and cannot be called on an rvalue receiver") {
+        if (cxxconvlq.LQX()) {}
+    }
+    expect_error("C++ member 'operator bool' is &-qualified and cannot be called on an rvalue receiver") {
+        while (cxxconvlq.LQX()) { break; }
+    }
+    expect_error("C++ member 'operator bool' is &-qualified and cannot be called on an rvalue receiver") {
+        if (cxxconvlq.LQX() && true) {}
+    }
+    // Unary `!` binds the xvalue the same way: refused at the operand, as in a condition.
+    expect_error("C++ member 'operator bool' is &-qualified and cannot be called on an rvalue receiver") {
+        bool notLq = !cxxconvlq.LQX();
+    }
+    expect_error("C++ member 'operator bool' is &-qualified and cannot be called on an rvalue receiver") {
+        bool notDerived = !cxxconvlq.LQDX();
+    }
+    expect_error("C++ member 'operator bool' is &-qualified and cannot be called on an rvalue receiver") {
+        bool notNotLq = !!cxxconvlq.LQX();
+    }
+    // `move` of a named local is an xvalue too: the same refusal in every condition position.
+    expect_error("C++ member 'operator bool' is &-qualified and cannot be called on an rvalue receiver") {
+        cxxconvlq.LQ mvIf = cxxconvlq.LQL();
+        if (move mvIf) {}
+    }
+    expect_error("C++ member 'operator bool' is &-qualified and cannot be called on an rvalue receiver") {
+        cxxconvlq.LQ mvWhile = cxxconvlq.LQL();
+        while (move mvWhile) { break; }
+    }
+    expect_error("C++ member 'operator bool' is &-qualified and cannot be called on an rvalue receiver") {
+        cxxconvlq.LQ mvAnd = cxxconvlq.LQL();
+        if (move mvAnd && true) {}
+    }
+    expect_error("C++ member 'operator bool' is &-qualified and cannot be called on an rvalue receiver") {
+        cxxconvlq.LQ mvTern = cxxconvlq.LQL();
+        int mvPick = move mvTern ? 1 : 2;
+    }
+    expect_error("C++ member 'operator bool' is &-qualified and cannot be called on an rvalue receiver") {
+        cxxconvlq.LQ mvNot = cxxconvlq.LQL();
+        bool notMoved = !move mvNot;
+    }
+    expect_error("C++ member 'operator bool' is &-qualified and cannot be called on an rvalue receiver") {
+        MvDerived mvDer = default;
+        if (move mvDer) {}
+    }
+    // A class whose only conversion is `&`-qualified `operator int` refuses an xvalue too (clang: no viable conversion).
+    expect_error("condition must be a scalar (bool, integer, pointer or floating point), not 'cxxconvlq.OI'") {
+        bool notOi = !cxxconvlq.OILX();
+    }
+    expect_error("condition must be a scalar (bool, integer, pointer or floating point), not 'cxxconvlq.OI'") {
+        cxxconvlq.OI mvOi = default;
+        bool notMovedOi = !move mvOi;
+    }
+    // `&` plus a deleted `&&` operator bool: the moved local picks the deleted one (clang: deleted function).
+    expect_error("is deleted") {
+        cxxconvlq.DLQ dlq = default;
+        if (move dlq) {}
+    }
+    // A const volatile & operator bool binds no xvalue (clang: no viable conversion).
+    expect_error("'operator bool' is &-qualified and cannot be called on an rvalue receiver") {
+        cxxconvlq.CVQ cvq = default;
+        if (move cvq) {}
+    }
+    // CN's operator bool is unqualified and non-const: a const xvalue cannot call it (not an & error).
+    expect_error("no overload of 'operator bool' matches the given arguments.") {
+        if (cxxconvcn.CNX()) {}
+    }
+    // DELQ: an lvalue picks the deleted & operator bool; an xvalue of a `&`-only deleted one is the &-qualified refusal.
+    expect_error("is deleted") {
+        cxxconvlq.DLCQ dlcLvalue = default;
+        if (dlcLvalue) {}
+    }
+    expect_error("is deleted") {
+        cxxconvlq.DLCQ dlcLvalueNot = default;
+        if (!dlcLvalueNot) {}
+    }
+    expect_error("is &-qualified and cannot be called on an rvalue receiver") {
+        cxxconvlq.DLOQ dloqMove = default;
+        if (move dloqMove) {}
     }
     return 0;
 }

@@ -564,6 +564,7 @@ bool LLVMBackend::ExtractCHeaderClang(const std::vector<std::string>& headerPath
             {
                 CFunctionMacroEntry e;
                 e.name = rf.name; e.params = rf.params; e.body = rf.body;
+                e.variadic = rf.variadic;
                 e.file = rf.file; e.line = rf.line ? rf.line : 1; e.col = rf.col < 0 ? 0 : rf.col;
                 outFuncMacros.push_back(std::move(e));
             }
@@ -639,6 +640,23 @@ std::string LLVMBackend::CxxEnumeratorArgumentSpelling(const std::string& enumSp
             && CxxSpellingForCflatType(enumKey, enumSpelling))
             return "(" + enumSpelling + ")" + literal;
         return literal;
+}
+
+// The C++ arithmetic identity of an integer argument for native overload ranking, or empty when its
+// signedness disagrees with the native spelling (sizeof / alignof carry an unsigned C++ type over i64).
+std::string LLVMBackend::NativeArithIdentityForArgument(const NamedVariable& arg) const
+{
+        if (arg.BaseType == nullptr || !arg.BaseType->isIntegerTy() || arg.BaseType->isIntegerTy(1))
+            return std::string();
+        std::string arith = CxxArithIdentityForArgument(arg,
+            arg.Primary != nullptr ? arg.Primary->getType() : arg.BaseType);
+        TypeAndValue nativeProbe;
+        nativeProbe.TypeName = IntegerArgumentIdentity(arg, false);
+        TypeAndValue arithProbe;
+        arithProbe.TypeName = arith;
+        if (nativeProbe.TypeName.empty() || arithProbe.IsUnsignedInteger() != nativeProbe.IsUnsignedInteger())
+            return std::string();
+        return arith;
 }
 
 // CFlat type argument -> C++ spelling. Primitives by width, a previously requested foreign type by
@@ -4959,10 +4977,11 @@ static bool CxxBraceElementNarrows(const LLVMBackend::NamedVariable& source, llv
         // target represents exactly is exempt, floating -> integer never is.
         const bool srcUnsigned = have->isIntegerTy(1)
             || source.TypeAndValue.IsUnsignedInteger() != -1;
-        auto* constInt = source.CxxBraceSignedOverflow ? nullptr
+        auto* constInt = source.CxxBraceInvalidConstant ? nullptr
             : source.CxxConstantValue != nullptr ? source.CxxConstantValue
                                                  : llvm::dyn_cast<llvm::ConstantInt>(value);
-        auto* constFp = llvm::dyn_cast<llvm::ConstantFP>(value);
+        auto* constFp = source.CxxBraceInvalidConstant ? nullptr
+                                                       : llvm::dyn_cast<llvm::ConstantFP>(value);
         bool narrows = false;
         // `int` and `unsigned` share one LLVM type: same type is exempt only with equal sign.
         if (have == elementTy && (!have->isIntegerTy() || srcUnsigned == dstUnsigned))
@@ -5007,6 +5026,38 @@ static bool CxxBraceElementNarrows(const LLVMBackend::NamedVariable& source, llv
         return narrows;
 }
 
+bool LLVMBackend::CxxClassHasInitializerListConstructor(const std::string& typeName) const
+{
+        if (const auto* info = GetCxxClassInfoWithConstructors(typeName); info != nullptr)
+            for (const auto& ctor : info->constructors)
+                for (size_t parameter = 1; parameter < ctor.params.size(); ++parameter)
+                {
+                    std::string spelling = ctor.params[parameter].TypeName;
+                    if (spelling.empty() || CxxBraceContainerKindOf(spelling)
+                            != CxxBraceContainerKind::InitializerList)
+                    {
+                        if (!CxxSpellingForCflatType(ctor.params[parameter].TypeName, spelling)
+                            || CxxBraceContainerKindOf(spelling) != CxxBraceContainerKind::InitializerList)
+                            continue;
+                    }
+                    return true;
+                }
+        // Deleted or inaccessible constructors count too: the list path refuses them as clang does.
+        const auto raw = cxxRecordEntries_.find(typeName);
+        if (raw == cxxRecordEntries_.end()) return false;
+        for (const auto& m : raw->second.members)
+            if (m.kind == cflat_cinterop::RawCxxMember::Constructor)
+                for (size_t parameter = 1; parameter < m.paramTypes.size(); ++parameter)
+                    if (CxxBraceContainerKindOf(m.paramTypes[parameter]) == CxxBraceContainerKind::InitializerList)
+                        return true;
+        // A constructor template whose first parameter is an initializer_list<T>.
+        for (const auto& ct : raw->second.ctorTemplates)
+            if (!ct.paramTypes.empty()
+                && CxxBraceContainerKindOf(ct.paramTypes.front()) == CxxBraceContainerKind::InitializerList)
+                return true;
+        return false;
+}
+
 bool LLVMBackend::CheckCxxBraceNarrowing(const CxxBraceArgument& brace, const std::string& element,
                                          const std::string& owner, const char* role,
                                          std::string& error, bool boolElement)
@@ -5035,7 +5086,7 @@ bool LLVMBackend::CheckCxxBraceNarrowing(const CxxBraceArgument& brace, const st
             {
                 error = std::format("brace-list element {} of '{}' narrows to the C++ "
                                     "{}'s '{}'; a C++ initializer list forbids that",
-                                    i + 1, owner, role, elementType.TypeName);
+                                    i + brace.firstElementNumber, owner, role, elementType.TypeName);
                 return false;
             }
         }

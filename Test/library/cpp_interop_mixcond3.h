@@ -67,5 +67,9 @@ struct Host
     int take(BV value) noexcept { return value.v; }
     int takeR(const BV& value) noexcept { return value.v; }
 };
+// MIXRES3: a by-value class parameter reached through one more user-defined conversion.
+struct C10 { int v; C10(A a) noexcept : v(a.v + 10000) {} C10(BV b) noexcept : v(b.v + 20000) {} C10(const C10& o) noexcept : v(o.v) {} ~C10() noexcept {} };
+struct W10 { int v; W10(C10 c) noexcept : v(c.v) {} };
+inline int takeW10(W10 w) noexcept { return w.v; }
 
 }

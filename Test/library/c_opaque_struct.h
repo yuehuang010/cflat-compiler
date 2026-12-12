@@ -16,3 +16,6 @@ static inline OpqSame* opq_same_make(void)
 
 struct OpqOther;
 typedef struct OpqOther OpqOther;
+
+struct OC;
+struct OC* oc_ptr(void);

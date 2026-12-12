@@ -237,7 +237,7 @@ inline LLVMBackend::TypedValue NamedArithOperand(const LLVMBackend::NamedVariabl
         out.sourceTypeName = named.TypeAndValue.TypeName;
         out.hasSourceType = !named.TypeAndValue.TypeName.empty();
         out.arithNarrowWidth = named.ArithNarrowWidth;
-        out.cxxBraceSignedOverflow = named.CxxBraceSignedOverflow;
+        out.cxxBraceInvalidConstant = named.CxxBraceInvalidConstant;
         return out;
 }
 // A floating scalar operator result keeps its name: long double and double share one LLVM type.

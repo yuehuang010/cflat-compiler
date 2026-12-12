@@ -7,6 +7,15 @@ import "c_interop_deepptr.h";
 
 extern int main()
 {
+    expect_error("C++ class 'CxxIncRefField' has no assignment operator cflat can call") {
+        CxxIncRefFieldHolder* p = cxxinc_ref_field_make();
+        CxxIncRefFieldHolder* q = cxxinc_ref_field_make2();
+        p->r = q->r;
+    }
+    expect_error("sizeof/alignof: type 'CxxIncRefField' is incomplete") {
+        CxxIncRefFieldHolder* p = cxxinc_ref_field_make();
+        int n = sizeof(p->r);
+    }
     // An exact-depth parameter refuses a depth-2 argument: int** into int*** is a refusal, not a
     // silent accept (master accepted it and read through the wrong depth).
     expect_error("no overload of 'dpt.load3' matches the given arguments") {
@@ -331,8 +340,34 @@ expect_error("sizeof/alignof: type 'OpqNeverDefined' is incomplete") {
 expect_error("cannot index 'OpqNeverDefined*'") {
     int opqErrIndex() { OpqNeverDefined* p = opq_never_make(); auto v = p[0]; return 0; }
 }
-expect_error("Unknown identifier 'v'") {
+expect_error("member access into incomplete type 'OpqNeverDefined'") {
     int opqErrMember() { OpqNeverDefined* p = opq_never_make(); return p->v; }
+}
+
+// INCMEMB: missing members on never-completed imported records report the incomplete owner.
+expect_error("member access into incomplete type 'IS'") {
+    int incmembArrow() { IS* p = is_ptr(); return p->v; }
+}
+expect_error("member access into incomplete type 'IS'") {
+    int incmembDeref() { return (*is_ptr()).v; }
+}
+expect_error("member access into incomplete type 'IS'") {
+    int incmembCallResult() { return is_ptr()->v; }
+}
+expect_error("member access into incomplete type 'NDX<int>'") {
+    int incmembGeneric() { NDX<int>* p = nd_ptr(); return p->v; }
+}
+expect_error("member access into incomplete type 'IS'") {
+    int incmembMethod() { IS* p = is_ptr(); p->m(); return 0; }
+}
+expect_error("member access into incomplete type 'IS'") {
+    int incmembDot() { IS* p = is_ptr(); return p.v; }
+}
+expect_error("member access into incomplete type 'IS'") {
+    int incmembNullSafe() { IS* p = is_ptr(); return p?.v; }
+}
+expect_error("member access into incomplete type 'OC'") {
+    int incmembCRecord() { OC* q = oc_ptr(); return q->v; }
 }
 
 // C opaque records have no element size or destructor when no import completes them.
@@ -375,6 +410,46 @@ expect_error("sizeof/alignof: type 'std.wostream' is incomplete") {
 expect_error("type 'std.wostream' is incomplete here (its layout is not available at this point)") {
     int iosfwdErrCopy(std.wostream* p) { std.wostream v = *p; return 0; }
 }
-expect_error("Unknown identifier 'good'") {
+expect_error("member access into incomplete type 'std.wostream'") {
     int iosfwdErrMember(std.wostream* p) { return p->good() ? 1 : 0; }
+}
+
+// A shift on an incomplete class with no operator is refused (clang: invalid operands), as a
+// discarded statement, as a value, and with the class on the right; it never shifts the poison read.
+expect_error("no operator '<<' for incomplete type 'OpqNeverDefined'") {
+    int opqErrShlStmt() { OpqNeverDefined* p = opq_never_make(); *p << 1; return 0; }
+}
+expect_error("no operator '>>' for incomplete type 'OpqNeverDefined'") {
+    int opqErrShrValue() { OpqNeverDefined* p = opq_never_make(); int v = *p >> 1; return v; }
+}
+expect_error("no operator '<<' for incomplete type 'OpqNeverDefined'") {
+    int opqErrShlRhs() { OpqNeverDefined* p = opq_never_make(); return 1 << *p; }
+}
+
+// A compound assignment on an incomplete class is refused before any overload lookup: its value has no layout.
+expect_error("no overload for compound assignment '<<=' on incomplete type 'OpqNeverDefined'") {
+    int opqErrShlAssign() { OpqNeverDefined* p = opq_never_make(); *p <<= 1; return 0; }
+}
+
+// UTSHADOW: no import here defines UtsAb / UtsSp (cpp_interop_opaque_fwd.hpp only declares them),
+// so a value use stays refused, as clang refuses it.
+expect_error("type 'UtsAb<int>' is incomplete here (its layout is not available at this point)") {
+    int utsErrValue() { UtsAbI v; return 0; }
+}
+expect_error("type 'UtsSp<int>' is incomplete here (its layout is not available at this point)") {
+    int utsErrCopy(UtsSp<int>* p) { UtsSp<int> v = *p; return 0; }
+}
+
+// INCSHIFT: preserve the source spelling of a declared-only C++ template in sizeof diagnostics.
+expect_error("sizeof/alignof: type 'ND<int>' is incomplete") {
+    int ndErrSizeof() { return (int)sizeof(ND<int>); }
+}
+expect_error("type 'ND<int>' is incomplete here (its layout is not available at this point)") {
+    int ndErrValue() { ND<int> value; return 0; }
+}
+expect_error("C++ class 'CxxIncShift' has no assignment operator cflat can call") {
+    int incshiftErrAssignment(CxxIncShift* p, CxxIncShift* q) { *q = (*p <<= 1); return 0; }
+}
+expect_error("an assignment cannot be used as a call argument; assign first, then pass") {
+    int incshiftErrByValue(CxxIncShift* p) { return cxxinc_shift_byval((*p <<= 1)); }
 }

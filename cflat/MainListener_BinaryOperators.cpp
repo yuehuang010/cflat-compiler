@@ -22,7 +22,7 @@ static bool CxxBraceSignedOperationOverflow(std::string_view op,
                                             bool resultUnsigned,
                                             const llvm::Value* result)
 {
-    if (left.cxxBraceSignedOverflow || right.cxxBraceSignedOverflow) return true;
+    if (left.cxxBraceInvalidConstant || right.cxxBraceInvalidConstant) return true;
     if (resultUnsigned || result == nullptr || !result->getType()->isIntegerTy()) return false;
     auto* lhs = llvm::dyn_cast_or_null<llvm::ConstantInt>(left.value);
     auto* rhs = llvm::dyn_cast_or_null<llvm::ConstantInt>(right.value);
@@ -743,7 +743,7 @@ LLVMBackend::TypedValue MainListener::TypedValueOfNamedOperand(LLVMBackend::Name
         }
         LLVMBackend::TypedValue result{ LoadNamedVariable(namedVar), isUnsigned };
         result.arithNarrowWidth = namedVar.ArithNarrowWidth;
-        result.cxxBraceSignedOverflow = namedVar.CxxBraceSignedOverflow;
+        result.cxxBraceInvalidConstant = namedVar.CxxBraceInvalidConstant;
         result.isAlias = namedVar.TypeAndValue.IsAlias || namedVar.IsAliasBorrow;
         result.stackCharBufferBorrow = namedVar.StackCharBufferBorrow;
         result.stackCharBufferSource = namedVar.StackCharBufferSource;
@@ -2540,6 +2540,21 @@ MainListener::ShiftPairResult MainListener::ParseShiftPair(
             };
             const std::string lhsClass = className(lhsType, lv.value);
             const std::string rhsClass = className(rhsType, rv.value);
+            // No operator matched: an incomplete C++ class operand has no layout to shift (clang:
+            // invalid operands). Logs and returns true; the poison value is never shifted.
+            auto refuseIncompleteShift = [&]() {
+                for (llvm::Value* operand : {lv.value, rv.value})
+                {
+                    if (operand == nullptr || !compiler->IsNeverCompletedImportedRecord(operand->getType()))
+                        continue;
+                    std::string shown = SpellType(*compiler, LLVMBackend::TypeAndValue{
+                        .TypeName = llvm::cast<llvm::StructType>(operand->getType())->getName().str() });
+                    LogErrorContext(ctx, std::format("no operator '{}' for incomplete type '{}': its layout "
+                        "is not available at this point, so it has no value to shift", op, shown));
+                    return true;
+                }
+                return false;
+            };
             if (!lhs.cxxName.empty() || !rhs.cxxName.empty()
                 || (!lhsClass.empty() && compiler->IsCxxRecord(lhsClass))
                 || (!rhsClass.empty() && compiler->IsCxxRecord(rhsClass)))
@@ -2572,7 +2587,11 @@ MainListener::ShiftPairResult MainListener::ParseShiftPair(
                     if (!defaultMemberShift)
                         overload = TryCxxInfixShift(ctx, op, lhs, lhsClass, lhsStorage,
                                                     rhs, rhsClass, rhsStorage);
-                if (namedOperand && overload == nullptr) return {};
+                if (namedOperand && overload == nullptr)
+                {
+                    refuseIncompleteShift();
+                    return {};
+                }
                 if (overload == nullptr)
                     overload = TryBinaryOperatorOverload(
                         lv.value, op, rv.value, ctx, lv.elemType, rv.pointerDepth,
@@ -2650,6 +2669,7 @@ MainListener::ShiftPairResult MainListener::ParseShiftPair(
                 result.named = resultNV;
                 return result;
             }
+            if (refuseIncompleteShift()) return {};
             // A native struct lhs with no operator of this name: refuse here, not in the verifier.
             if (!nativeLhsType.empty() && compiler->IsDataStructure(nativeLhsType)
                 && !compiler->IsCxxRecord(nativeLhsType) && lv.value != nullptr
@@ -2884,7 +2904,7 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
             NormalizeCxxReferenceOperand(ctx, lv);
             llvm::Value* lvalue = lv.value;
             LLVMBackend::TypedValue arithRunning = lv;
-            bool lhsCxxBraceSignedOverflow = lv.cxxBraceSignedOverflow;
+            bool lhsCxxBraceInvalidConstant = lv.cxxBraceInvalidConstant;
             llvm::Value* lhsStorage = lv.receiverStorage;
             bool lhsIsRvalue = lv.isRvalue;
             bool lhsIsAlias = lv.isAlias;
@@ -3342,8 +3362,8 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
                     bool pointerOperatorResult = false;
                     if (overload != nullptr)
                     {
-                        lhsCxxBraceSignedOverflow = lhsCxxBraceSignedOverflow
-                            || rv.cxxBraceSignedOverflow;
+                        lhsCxxBraceInvalidConstant = lhsCxxBraceInvalidConstant
+                            || rv.cxxBraceInvalidConstant;
                         lhsNativeArithmeticTypeName.clear();
                         CarryCxxOperatorResult(ctx, overload, i + 1 < nextCtxs.size(), lvalue,
                                                lhsStorage, lhsIsRvalue, lhsRefType,
@@ -3392,17 +3412,17 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
                     {
                         LLVMBackend::TypedValue arithLhs = ArithRunningOperand(arithRunning, lvalue);
                         arithLhs.isUnsigned = lu;
-                        arithLhs.cxxBraceSignedOverflow = lhsCxxBraceSignedOverflow;
+                        arithLhs.cxxBraceInvalidConstant = lhsCxxBraceInvalidConstant;
                         const bool operationUnsigned = BinaryJoinIsUnsigned(lu, leftBits, ru, rightBits);
                         lvalue = Compiler(ctx)->CreateOperation(op, lvalue, rvalue, lu, ru);
                         const bool operationOverflow = CxxBraceSignedOperationOverflow(
                             op, arithLhs, rv, operationUnsigned, lvalue);
                         MarkCxxBraceBinaryUnsignedness(lvalue, operationUnsigned);
-                        lhsCxxBraceSignedOverflow = lhsCxxBraceSignedOverflow
-                            || rv.cxxBraceSignedOverflow || operationOverflow;
+                        lhsCxxBraceInvalidConstant = lhsCxxBraceInvalidConstant
+                            || rv.cxxBraceInvalidConstant || operationOverflow;
                         arithRunning = ArithComputedOperand(lvalue,
                             LLVMBackend::ArithResultNarrowWidth(arithLhs, rv));
-                        arithRunning.cxxBraceSignedOverflow = lhsCxxBraceSignedOverflow;
+                        arithRunning.cxxBraceInvalidConstant = lhsCxxBraceInvalidConstant;
                         lhsStorage = nullptr;
                         lhsIsRvalue = true;
                         lhsIsAlias = false;
@@ -3514,7 +3534,7 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
                 result.hasSourceType = true;
             }
             result.cxxArithIdentity = lhsArithIdentity;
-            result.cxxBraceSignedOverflow = lhsCxxBraceSignedOverflow;
+            result.cxxBraceInvalidConstant = lhsCxxBraceInvalidConstant;
             if (!lhsNativeArithmeticTypeName.empty())
             {
                 result.sourceType.TypeName = lhsNativeArithmeticTypeName;
@@ -3921,8 +3941,11 @@ llvm::Value* MainListener::TryUnaryOperatorOverload(
                 && valuePhi->getNumIncomingValues() == storagePhi->getNumIncomingValues();
             for (unsigned i = 0; parallelStorageJoin && i < valuePhi->getNumIncomingValues(); ++i)
                 parallelStorageJoin = valuePhi->getIncomingBlock(i) == storagePhi->getIncomingBlock(i);
+            // An incomplete class has no loaded value to copy: its storage is the only operand.
+            const bool opaqueOperand = llvm::isa<llvm::PoisonValue>(operand)
+                && compiler->IsNeverCompletedImportedRecord(ty);
             if ((load == nullptr || load->getPointerOperand() != operandStorage)
-                && !parallelStorageJoin)
+                && !parallelStorageJoin && !opaqueOperand)
                 operandStorage = nullptr;
         }
         // Read-only objects (const C++ global, const& result) keep the copy: a non-const operator would write them.
@@ -8638,7 +8661,7 @@ LLVMBackend::TypedValue MainListener::ParseMultiplicativeExpression(CFlatParser:
             bool lhsIsRvalue = firstNV.IsRvalue;
             llvm::Value* lvalue = LoadNamedVariable(firstNV);
             LLVMBackend::TypedValue arithRunning = NamedArithOperand(firstNV, lvalue);
-            bool lhsCxxBraceSignedOverflow = firstNV.CxxBraceSignedOverflow;
+            bool lhsCxxBraceInvalidConstant = firstNV.CxxBraceInvalidConstant;
             llvm::Value* lhsStorage = firstNV.Storage;
             llvm::Type* lhsRefType = nullptr;
             std::string lhsSourceTypeName = firstNV.TypeAndValue.TypeName;
@@ -8707,8 +8730,8 @@ LLVMBackend::TypedValue MainListener::ParseMultiplicativeExpression(CFlatParser:
                 }
                 if (overload != nullptr)
                 {
-                    lhsCxxBraceSignedOverflow = lhsCxxBraceSignedOverflow
-                        || rightNV.CxxBraceSignedOverflow;
+                    lhsCxxBraceInvalidConstant = lhsCxxBraceInvalidConstant
+                        || rightNV.CxxBraceInvalidConstant;
                     lhsNativeArithmeticTypeName.clear();
                     CarryCxxOperatorResult(ctx, overload, i + 1 < nextCtxs.size(), lvalue,
                                            lhsStorage, lhsIsRvalue, lhsRefType,
@@ -8721,19 +8744,23 @@ LLVMBackend::TypedValue MainListener::ParseMultiplicativeExpression(CFlatParser:
                 {
                     LLVMBackend::TypedValue arithLhs = ArithRunningOperand(arithRunning, lvalue);
                     arithLhs.isUnsigned = lu;
-                    arithLhs.cxxBraceSignedOverflow = lhsCxxBraceSignedOverflow;
+                    arithLhs.cxxBraceInvalidConstant = lhsCxxBraceInvalidConstant;
                     auto rightArith = NamedArithOperand(rightNV, rvalue);
                     rightArith.isUnsigned = ru;
                     const bool operationUnsigned = BinaryJoinIsUnsigned(lu, leftBits, ru, rightBits);
                     lvalue = Compiler(ctx)->CreateOperation(op, lvalue, rvalue, lu, ru);
                     const bool operationOverflow = CxxBraceSignedOperationOverflow(
                         op, arithLhs, rightArith, operationUnsigned, lvalue);
+                    const auto* divisor = llvm::dyn_cast<llvm::ConstantFP>(rvalue);
+                    const bool floatingDivisionByZero = op == "/"
+                        && rvalue->getType()->isFloatingPointTy()
+                        && divisor != nullptr && divisor->getValueAPF().isZero();
                     MarkCxxBraceBinaryUnsignedness(lvalue, operationUnsigned);
-                    lhsCxxBraceSignedOverflow = lhsCxxBraceSignedOverflow
-                        || rightArith.cxxBraceSignedOverflow || operationOverflow;
+                    lhsCxxBraceInvalidConstant = lhsCxxBraceInvalidConstant
+                        || rightArith.cxxBraceInvalidConstant || operationOverflow || floatingDivisionByZero;
                     arithRunning = ArithComputedOperand(lvalue, LLVMBackend::ArithResultNarrowWidth(
                         arithLhs, NamedArithOperand(rightNV, rvalue)));
-                    arithRunning.cxxBraceSignedOverflow = lhsCxxBraceSignedOverflow;
+                    arithRunning.cxxBraceInvalidConstant = lhsCxxBraceInvalidConstant;
                     lhsStorage = nullptr;
                     lhsIsRvalue = true;
                     lhsRefType = nullptr;
@@ -8768,7 +8795,7 @@ LLVMBackend::TypedValue MainListener::ParseMultiplicativeExpression(CFlatParser:
             result.storage = result.isAlias ? lhsStorage : nullptr;
             result.sourceTypeName = lhsSourceTypeName;
             result.cxxArithIdentity = lhsArithIdentity;
-            result.cxxBraceSignedOverflow = lhsCxxBraceSignedOverflow;
+            result.cxxBraceInvalidConstant = lhsCxxBraceInvalidConstant;
             if (!lhsNativeArithmeticTypeName.empty())
             {
                 result.sourceType.TypeName = lhsNativeArithmeticTypeName;

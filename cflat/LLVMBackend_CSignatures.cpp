@@ -516,6 +516,462 @@ std::string LLVMBackend::GetCxxBindingRefusal(const std::string& name) const
         return {};
 }
 
+bool LLVMBackend::CxxArgumentsSpellMatch(const std::vector<NamedVariable>& arguments,
+                                         const std::vector<std::string>& paramSpellings,
+                                         size_t firstParam) const
+{
+        for (size_t i = 0; i < arguments.size(); ++i)
+        {
+                if (firstParam + i >= paramSpellings.size()) return false;
+                const TypeAndValue& argument = arguments[i].TypeAndValue;
+                std::string spelling;
+                // A primitive argument carries no TypeName; its source spelling is the type.
+                std::string argumentType = argument.TypeName.empty()
+                    ? arguments[i].InferSourceTypeName : argument.TypeName;
+                // A suffix-less literal is narrowed by lowering; its C++ identity (`1` is int) is the type.
+                if (argumentType.empty()) argumentType = arguments[i].LiteralIdentity;
+                if (argument.Pointer || argument.ElemPointer
+                    || !CxxSpellingForCflatType(argumentType, spelling))
+                        return false;
+                const std::string argumentSpelling = SqueezeCxxSpelling(spelling);
+                const std::string parameterSpelling = SqueezeCxxSpelling(paramSpellings[firstParam + i]);
+                const bool sameType = parameterSpelling == argumentSpelling
+                    || parameterSpelling == "const" + argumentSpelling
+                    || parameterSpelling == "volatile" + argumentSpelling
+                    || parameterSpelling == "constvolatile" + argumentSpelling
+                    || parameterSpelling == "volatileconst" + argumentSpelling;
+                if (!sameType) return false;
+        }
+        return true;
+}
+
+std::string LLVMBackend::RefusedOverloadRefusal(const std::string& name,
+                                                const std::vector<NamedVariable>& arguments) const
+{
+        auto raw = cxxFunctionSignatures_.find(name);
+        if (raw == cxxFunctionSignatures_.end()) return {};
+        for (const CSigEntry& entry : raw->second)
+            if (!entry.bindRefusal.empty() && !entry.variadic
+                && entry.paramSpellings.size() == arguments.size()
+                && CxxArgumentsSpellMatch(arguments, entry.paramSpellings, 0))
+                return entry.bindRefusal;
+        return {};
+}
+
+std::string LLVMBackend::RefusedMethodOverloadRefusal(const std::string& typeName, const std::string& name,
+                                                      const std::vector<NamedVariable>& arguments) const
+{
+        auto record = cxxRecordEntries_.find(typeName);
+        if (record == cxxRecordEntries_.end()) return {};
+        // arguments[0] is the receiver; the refused member's paramTypes[0] is this.
+        if (arguments.empty()) return {};
+        const std::vector<NamedVariable> callArguments(arguments.begin() + 1, arguments.end());
+        for (const auto& member : record->second.members)
+            if (member.name == name && !member.bindRefusal.empty()
+                && (member.kind == cflat_cinterop::RawCxxMember::Instance
+                    || member.kind == cflat_cinterop::RawCxxMember::StaticMethod)
+                && member.paramTypes.size() == callArguments.size() + 1
+                && CxxArgumentsSpellMatch(callArguments, member.paramTypes, 1))
+                return member.bindRefusal;
+        return {};
+}
+
+namespace
+{
+    // A C++ parameter spelling split into class/scalar base, reference kind and top-level const.
+    struct CxxParamShape
+    {
+        std::string base;
+        int ref = 0;            // 0 by value, 1 lvalue reference, 2 rvalue reference
+        bool isConst = false;
+        bool pointer = false;
+    };
+
+    CxxParamShape CxxParamShapeOf(const std::string& spelling, std::string squeezed)
+    {
+        CxxParamShape shape;
+        if (squeezed.ends_with("&&")) { shape.ref = 2; squeezed.resize(squeezed.size() - 2); }
+        else if (squeezed.ends_with("&")) { shape.ref = 1; squeezed.pop_back(); }
+        shape.pointer = squeezed.find_first_of("*[") != std::string::npos;
+        // The qualifier is a token: squeezed "constant_t" must not read as "const".
+        shape.isConst = !shape.pointer && spelling.starts_with("const ");
+        if (shape.isConst) squeezed.erase(0, 5);
+        shape.base = std::move(squeezed);
+        return shape;
+    }
+
+    // Same parameter type means the same conversion; a by-value top-level const does not matter.
+    bool CxxSameConversion(const CxxParamShape& a, const CxxParamShape& b)
+    {
+        return a.base == b.base && a.ref == b.ref && a.pointer == b.pointer && (a.ref == 0 || a.isConst == b.isConst);
+    }
+
+    bool CxxScalarSpelling(const std::string& squeezed)
+    {
+        static const std::unordered_set<std::string> scalars = { "int", "long", "short", "char", "signedchar",
+            "unsignedint", "unsignedlong", "unsignedshort", "unsignedchar", "bool", "float", "double",
+            "longlong", "unsignedlonglong", "longdouble" };
+        return scalars.count(squeezed) != 0;
+    }
+
+    // Standard conversion rank of a scalar argument to a scalar parameter: exact 0, promotion 1, conversion 2.
+    int CxxScalarRank(const std::string& parameter, const std::string& argument)
+    {
+        if (parameter == argument) return 0;
+        static const std::unordered_set<std::string> promotesToInt = { "bool", "char", "signedchar",
+            "unsignedchar", "short", "unsignedshort" };
+        if ((parameter == "int" && promotesToInt.count(argument) != 0) || (parameter == "double" && argument == "float"))
+            return 1;
+        return 2;
+    }
+}
+
+bool LLVMBackend::CxxParameterSpelling(const TypeAndValue& param, std::string& out) const
+{
+        // A reference parameter also carries Pointer (its referent), so pointer-ness is by-value only.
+        const bool reference = param.IsAlias || param.IsRvalueRef;
+        if ((param.Pointer && !reference) || param.ElemPointer) return false;
+        std::string base;
+        if (!CxxSpellingForCflatType(param.TypeName, base)) return false;
+        out = (reference && param.CxxConstRef() ? "const " : "") + base
+            + (param.IsRvalueRef ? "&&" : reference ? "&" : "");
+        return true;
+}
+
+std::optional<int> LLVMBackend::CxxByValueOverloadRank(const std::vector<std::string>& refused,
+                                                        const std::vector<std::string>& other,
+                                                        const std::vector<NamedVariable>& arguments) const
+{
+        if (refused.size() < arguments.size() || other.size() < arguments.size()) return std::nullopt;
+        const auto classOf = [&](const NamedVariable& arg) {
+            std::string spelling;
+            if (arg.TypeAndValue.Pointer || arg.TypeAndValue.ElemPointer
+                || !CxxSpellingForCflatType(arg.TypeAndValue.TypeName, spelling))
+                return std::string();
+            return SqueezeCxxSpelling(spelling);
+        };
+        const auto scalarOf = [&](const NamedVariable& arg) {
+            const TypeAndValue& tv = arg.TypeAndValue;
+            if (tv.Pointer || tv.ElemPointer) return std::string();
+            if (!tv.TypeName.empty())
+            {
+                const std::string spelling = classOf(arg);
+                return CxxScalarSpelling(spelling) ? spelling : std::string();
+            }
+            llvm::Type* type = arg.Primary != nullptr ? arg.Primary->getType() : nullptr;
+            if (type == nullptr) return std::string();
+            if (type->isIntegerTy(1)) return std::string("bool");
+            if (type->isIntegerTy(8)) return std::string("char");
+            if (type->isIntegerTy(16)) return std::string("short");
+            if (type->isIntegerTy(32)) return std::string("int");
+            if (type->isIntegerTy(64)) return std::string("longlong");
+            if (type->isFloatTy()) return std::string("float");
+            if (type->isDoubleTy()) return std::string("double");
+            return std::string();
+        };
+        const auto binds = [&](const CxxParamShape& reference, const NamedVariable& arg) {
+            const bool rvalue = IsCxxRvalueReferenceArgument(arg);
+            return reference.ref == 2 ? rvalue : (reference.isConst || !rvalue);
+        };
+        bool byValueAgainstReference = false;
+        bool refusedBetter = false;
+        bool otherBetter = false;
+        for (size_t i = 0; i < arguments.size(); ++i)
+        {
+            const CxxParamShape r = CxxParamShapeOf(refused[i], SqueezeCxxSpelling(refused[i]));
+            const CxxParamShape o = CxxParamShapeOf(other[i], SqueezeCxxSpelling(other[i]));
+            if (CxxSameConversion(r, o)) continue;
+            const NamedVariable& argument = arguments[i];
+            const std::string cls = classOf(argument);
+            std::optional<int> rank;
+            if (!r.pointer && !o.pointer && !cls.empty() && r.base == cls && o.base == cls)
+            {
+                if (r.ref == 0 || o.ref == 0)
+                {
+                    const CxxParamShape& reference = r.ref == 0 ? o : r;
+                    if (reference.ref == 0 || !binds(reference, argument)) return std::nullopt;
+                    byValueAgainstReference = true;
+                    rank = 0;
+                }
+                else
+                {
+                    if (!binds(r, argument) || !binds(o, argument)) return std::nullopt;
+                    const bool rvalue = IsCxxRvalueReferenceArgument(argument);
+                    const auto referenceRank = [&](const CxxParamShape& shape) {
+                        return rvalue ? (shape.ref == 2 ? 0 : 1) : (shape.isConst ? 1 : 0);
+                    };
+                    rank = referenceRank(o) - referenceRank(r);
+                }
+            }
+            else if (r.ref == 0 && o.ref == 0 && CxxScalarSpelling(r.base) && CxxScalarSpelling(o.base))
+            {
+                const std::string scalar = scalarOf(argument);
+                if (scalar.empty()) return std::nullopt;
+                const int refusedRank = CxxScalarRank(r.base, scalar);
+                const int otherRank = CxxScalarRank(o.base, scalar);
+                rank = refusedRank < otherRank ? 1 : refusedRank > otherRank ? -1 : 0;
+            }
+            if (!rank.has_value()) return std::nullopt;
+            refusedBetter = refusedBetter || *rank > 0;
+            otherBetter = otherBetter || *rank < 0;
+        }
+        if (!byValueAgainstReference || (refusedBetter && otherBetter)) return std::nullopt;
+        return refusedBetter ? 1 : otherBetter ? -1 : 0;
+}
+
+bool LLVMBackend::CxxByValueOverloadTies(const std::vector<std::string>& refused,
+                                         const std::vector<std::string>& other,
+                                         const std::vector<NamedVariable>& arguments) const
+{
+        const std::optional<int> rank = CxxByValueOverloadRank(refused, other, arguments);
+        return rank.has_value() && *rank == 0;
+}
+
+void LLVMBackend::LogCxxByValueTie(const std::string& name, const std::vector<std::string>& refusedSpellings)
+{
+        std::string shape;
+        for (size_t i = 0; i < refusedSpellings.size(); ++i)
+            shape += (i > 0 ? ", " : "") + refusedSpellings[i];
+        LogErrorMessage("call to '{}' is ambiguous: C++ overload '{}({})' takes an incomplete class by value and ties the one selected for these arguments",
+                        { name, name, shape });
+}
+
+std::string LLVMBackend::RefusedStaticMemberOverloadRefusal(const std::string& qualifiedName,
+                                                             const std::vector<NamedVariable>& arguments,
+                                                             const FunctionSymbol* selected,
+                                                             std::vector<std::string>& tieShape,
+                                                             std::string& displayName) const
+{
+        const size_t dot = qualifiedName.rfind('.');
+        if (dot == std::string::npos || arguments.empty()) return {};
+        const std::string typeName = qualifiedName.substr(0, dot);
+        const std::string name = qualifiedName.substr(dot + 1);
+        auto record = cxxRecordEntries_.find(typeName);
+        if (record == cxxRecordEntries_.end()) return {};
+        const auto& members = record->second.members;
+        // An instance member's first paramType is the receiver; the declared parameters follow it.
+        const auto declared = [](const cflat_cinterop::RawCxxMember& m) {
+            const size_t skip = std::min<size_t>(m.kind == cflat_cinterop::RawCxxMember::Instance ? 1 : 0,
+                                                 m.paramTypes.size());
+            return std::vector<std::string>(m.paramTypes.begin() + skip, m.paramTypes.end());
+        };
+        // Parameters past the arguments must all carry a default (C++ still ranks the overload).
+        const auto callable = [&](const cflat_cinterop::RawCxxMember& m) {
+            const size_t skip = m.kind == cflat_cinterop::RawCxxMember::Instance ? 1 : 0;
+            if (m.paramTypes.size() < arguments.size() + skip || m.defaultArgs.size() != m.paramTypes.size())
+                return false;
+            for (size_t i = arguments.size() + skip; i < m.defaultArgs.size(); ++i)
+                if (m.defaultArgs[i].kind.empty() || m.defaultArgs[i].kind == "unsupported") return false;
+            return true;
+        };
+        const auto classOf = [&](const NamedVariable& arg) {
+            std::string spelling;
+            if (arg.TypeAndValue.Pointer || arg.TypeAndValue.ElemPointer
+                || !CxxSpellingForCflatType(arg.TypeAndValue.TypeName, spelling))
+                return std::string();
+            return SqueezeCxxSpelling(spelling);
+        };
+        // Scalar spelling of an argument; a suffix-less literal has no TypeName, so its IR type decides.
+        const auto scalarOf = [&](const NamedVariable& arg) {
+            const TypeAndValue& tv = arg.TypeAndValue;
+            if (tv.Pointer || tv.ElemPointer) return std::string();
+            if (!tv.TypeName.empty())
+            {
+                std::string spelling = classOf(arg);
+                return CxxScalarSpelling(spelling) ? spelling : std::string();
+            }
+            llvm::Type* type = arg.Primary != nullptr ? arg.Primary->getType() : nullptr;
+            if (type == nullptr) return std::string();
+            if (type->isIntegerTy(1)) return std::string("bool");
+            if (type->isIntegerTy(8)) return std::string("char");
+            if (type->isIntegerTy(16)) return std::string("short");
+            if (type->isIntegerTy(32)) return std::string("int");
+            if (type->isIntegerTy(64)) return std::string("longlong");
+            if (type->isFloatTy()) return std::string("float");
+            if (type->isDoubleTy()) return std::string("double");
+            return std::string();
+        };
+        const auto binds = [&](const CxxParamShape& reference, const NamedVariable& arg) {
+            const bool rvalue = IsCxxRvalueReferenceArgument(arg);
+            return reference.ref == 2 ? rvalue : (reference.isConst || !rvalue);
+        };
+        const auto viable = [&](const std::vector<std::string>& params) {
+            for (size_t i = 0; i < arguments.size(); ++i)
+            {
+                const CxxParamShape shape = CxxParamShapeOf(params[i], SqueezeCxxSpelling(params[i]));
+                if (!shape.pointer && shape.base == classOf(arguments[i]))
+                {
+                    if (shape.ref != 0 && !binds(shape, arguments[i])) return false;
+                }
+                else if (shape.ref == 0 && CxxScalarSpelling(shape.base))
+                {
+                    if (scalarOf(arguments[i]).empty()) return false;
+                }
+                else if (shape.pointer && arguments[i].IsStringLiteral
+                    && (shape.base == "constchar*" || shape.base == "char*"))
+                    continue;
+                else if (!CxxArgumentsSpellMatch({ arguments[i] }, { params[i] }, 0))
+                    return false;
+            }
+            return true;
+        };
+        // Per position: 1 when a's conversion ranks better than b's, -1 worse, 0 alike, nullopt unknown.
+        const auto compare = [&](const std::string& a, const std::string& b, const NamedVariable& arg)
+            -> std::optional<int> {
+            const CxxParamShape sa = CxxParamShapeOf(a, SqueezeCxxSpelling(a));
+            const CxxParamShape sb = CxxParamShapeOf(b, SqueezeCxxSpelling(b));
+            if (CxxSameConversion(sa, sb)) return 0;
+            const std::string cls = classOf(arg);
+            if (!sa.pointer && !sb.pointer && !cls.empty() && sa.base == cls && sb.base == cls)
+            {
+                if (sa.ref == 0 || sb.ref == 0) return 0;
+                // Rvalue: && binds better than const &. Lvalue: the less cv-qualified reference binds better.
+                const bool rvalue = IsCxxRvalueReferenceArgument(arg);
+                const auto rank = [&](const CxxParamShape& s) { return rvalue ? (s.ref == 2 ? 0 : 1) : (s.isConst ? 1 : 0); };
+                return rank(sb) - rank(sa);
+            }
+            if (sa.ref == 0 && sb.ref == 0 && CxxScalarSpelling(sa.base) && CxxScalarSpelling(sb.base))
+            {
+                const std::string scalar = scalarOf(arg);
+                if (scalar.empty()) return std::nullopt;
+                const int ra = CxxScalarRank(sa.base, scalar);
+                const int rb = CxxScalarRank(sb.base, scalar);
+                return ra < rb ? 1 : ra > rb ? -1 : 0;
+            }
+            return std::nullopt;
+        };
+        const auto beats = [&](const std::vector<std::string>& a, const std::vector<std::string>& b) {
+            bool better = false;
+            for (size_t i = 0; i < arguments.size(); ++i)
+            {
+                const std::optional<int> c = compare(a[i], b[i], arguments[i]);
+                if (!c.has_value() || *c < 0) return false;
+                better = better || *c > 0;
+            }
+            return better;
+        };
+        std::vector<std::string> selectedSpellings;
+        if (selected != nullptr)
+        {
+            if (selected->IsMethod || selected->Parameters.size() != arguments.size()) return {};
+            auto selectedRaw = std::find_if(members.begin(), members.end(), [&](const auto& member) {
+                return member.name == name && member.kind == cflat_cinterop::RawCxxMember::StaticMethod
+                    && member.linkageName == selected->UniqueName;
+            });
+            if (selectedRaw != members.end())
+                selectedSpellings = declared(*selectedRaw);
+            else
+                for (const TypeAndValue& param : selected->Parameters)
+                    if (!CxxParameterSpelling(param, selectedSpellings.emplace_back())) return {};
+        }
+        for (const auto& refused : members)
+        {
+            if (refused.name != name || refused.kind != cflat_cinterop::RawCxxMember::StaticMethod
+                || !refused.bindRefusal.starts_with("takes '") || !callable(refused))
+                continue;
+            const std::vector<std::string> refusedParams = declared(refused);
+            if (!viable(refusedParams)) continue;
+            // Found set: the refused member ties only the overload cflat selected (as for free calls).
+            if (selected != nullptr)
+            {
+                const std::optional<int> rank = CxxByValueOverloadRank(refusedParams, selectedSpellings, arguments);
+                if (!rank.has_value() || *rank < 0) continue;
+                tieShape = refusedParams;
+                displayName = DisplayCxxClassName(typeName) + "." + name;
+                if (*rank == 0) return {};
+                tieShape.clear();
+                return std::format("member '{}' of C++ class '{}' {}", name,
+                                   DisplayCxxClassName(typeName), refused.bindRefusal);
+            }
+            // No registered set: rank the raw siblings. A tie stands unless one sibling beats both.
+            std::vector<std::vector<std::string>> siblings;
+            for (const auto& sibling : members)
+                if (&sibling != &refused && sibling.name == name && callable(sibling)
+                    && (sibling.kind == cflat_cinterop::RawCxxMember::StaticMethod
+                        || sibling.kind == cflat_cinterop::RawCxxMember::Instance))
+                    if (std::vector<std::string> params = declared(sibling); viable(params))
+                        siblings.push_back(std::move(params));
+            std::vector<const std::vector<std::string>*> ties;
+            for (const auto& sibling : siblings)
+                if (CxxByValueOverloadTies(refusedParams, sibling, arguments)) ties.push_back(&sibling);
+            const bool beaten = std::any_of(siblings.begin(), siblings.end(), [&](const auto& sibling) {
+                return beats(sibling, refusedParams)
+                    && std::all_of(ties.begin(), ties.end(), [&](const auto* tie) { return beats(sibling, *tie); });
+            });
+            if (beaten) continue;
+            displayName = DisplayCxxClassName(typeName) + "." + name;
+            if (!ties.empty())
+            {
+                tieShape = refusedParams;
+                return {};
+            }
+            return std::format("member '{}' of C++ class '{}' {}", name, DisplayCxxClassName(typeName),
+                               refused.bindRefusal);
+        }
+        return {};
+}
+
+std::string LLVMBackend::RefusedInstanceMemberOverloadRefusal(const std::string& typeName,
+                                                               const std::string& name,
+                                                               const std::vector<NamedVariable>& arguments,
+                                                               const FunctionSymbol* selected,
+                                                               std::vector<std::string>& tieShape,
+                                                               std::string& displayName) const
+{
+        if (selected == nullptr || !selected->IsMethod || arguments.empty()) return {};
+        auto record = cxxRecordEntries_.find(typeName);
+        if (record == cxxRecordEntries_.end()) return {};
+        const std::vector<NamedVariable> callArguments(arguments.begin() + 1, arguments.end());
+        const auto declared = [](const cflat_cinterop::RawCxxMember& member) {
+            const size_t skip = std::min<size_t>(1, member.paramTypes.size());
+            return std::vector<std::string>(member.paramTypes.begin() + skip, member.paramTypes.end());
+        };
+        const auto& members = record->second.members;
+        const bool anyRefused = std::any_of(members.begin(), members.end(), [&](const auto& member) {
+            return member.name == name && member.kind == cflat_cinterop::RawCxxMember::Instance
+                && member.bindRefusal.starts_with("takes '");
+        });
+        if (!anyRefused) return {};
+        const auto selectedRaw = std::find_if(members.begin(), members.end(), [&](const auto& member) {
+            return member.name == name && member.kind == cflat_cinterop::RawCxxMember::Instance
+                && member.linkageName == selected->UniqueName;
+        });
+        // No raw record for the selected member: its receiver qualifiers are unknown, so accept as today.
+        if (selectedRaw == members.end()) return {};
+        const std::vector<std::string> selectedSpellings = declared(*selectedRaw);
+
+        for (const auto& refused : members)
+        {
+            if (refused.name != name || refused.kind != cflat_cinterop::RawCxxMember::Instance
+                || !refused.bindRefusal.starts_with("takes '")
+                || refused.paramTypes.size() < callArguments.size() + 1
+                || refused.defaultArgs.size() != refused.paramTypes.size())
+                continue;
+            // Equal receiver qualifiers make the implicit object parameter tie; otherwise accept as today.
+            if (refused.isConst != selectedRaw->isConst || refused.isVolatile != selectedRaw->isVolatile
+                || refused.refQualifier != selectedRaw->refQualifier)
+                continue;
+            bool defaultsAvailable = true;
+            for (size_t i = callArguments.size() + 1; i < refused.defaultArgs.size(); ++i)
+                defaultsAvailable = defaultsAvailable && !refused.defaultArgs[i].kind.empty()
+                    && refused.defaultArgs[i].kind != "unsupported";
+            if (!defaultsAvailable) continue;
+            const std::vector<std::string> refusedParams = declared(refused);
+            const std::optional<int> rank = CxxByValueOverloadRank(refusedParams, selectedSpellings,
+                                                                    callArguments);
+            if (!rank.has_value() || *rank < 0) continue;
+            displayName = DisplayCxxClassName(typeName) + "." + name;
+            if (*rank == 0)
+            {
+                tieShape = refusedParams;
+                return {};
+            }
+            return std::format("member '{}' of C++ class '{}' {}", name,
+                               DisplayCxxClassName(typeName), refused.bindRefusal);
+        }
+        return {};
+}
+
 /*
  * The triple every C/C++ extraction parse uses. It is derived from the target this compile has
  * already CHOSEN, which is also the triple the companion module must agree with - the main
@@ -1922,6 +2378,9 @@ bool LLVMBackend::MapRawGlobal(const cflat_cinterop::RawGlobalVar& r, CGlobalEnt
             e.type.IsFlexibleArrayMember = incompleteArray;
             e.type.IsIncompleteArrayGlobal = incompleteArray;
         }
+        // A C++ reference global (`int &g`, static member `int &S::r`) is a slot holding the referent's
+        // address: an lvalue of the referent, marked like a reference field (not a plain pointer).
+        if (cxxBoundary && !isArray) MarkCxxReferenceField(r.ctype, e.type, true);
         // A C global carries its exact spelled levels (an array's mask is its element's); a mask
         // no CFlat spelling covers (`int *const *`) stays exact and shallow, like a C++ one (R11).
         if (!cxxBoundary && !e.type.IsFunctionPointer && !e.type.IsArrayView)

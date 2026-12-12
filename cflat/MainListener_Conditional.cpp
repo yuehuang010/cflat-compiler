@@ -164,6 +164,13 @@ LLVM_ATTRIBUTE_NOINLINE LLVMBackend::TypedValue MainListener::ParseTernaryMoveAr
         return value;
 }
 
+// The poison read of an incomplete (unsized) C++ class: its only address is the arm's storage.
+static bool IsIncompleteRecordPoison(const llvm::Value* value)
+{
+        return value != nullptr && llvm::isa<llvm::PoisonValue>(value)
+            && value->getType()->isStructTy() && !value->getType()->isSized();
+}
+
 // A ternary arm parsed for its VALUE. Same lowering as ParseExpression (which forwards a
 // non-assignment expression straight to ParseConditionalExpression), but it keeps the arm's
 // signedness so the join can zero-extend an unsigned arm instead of sign-extending it.
@@ -614,8 +621,9 @@ bool MainListener::ResolveCxxDeferredCallArm(antlr4::tree::ParseTree* node,
             return false;
         auto* primary = postfix->primaryExpression();
         auto* generic = primary != nullptr ? primary->genericIdentifier() : nullptr;
+        // A qualified callee (`ns.f()`, `T.make()`) is no CFlat function designator.
         if (generic == nullptr || generic->genericTypeParameters() != nullptr
-            || generic->Identifier() == nullptr)
+            || generic->Identifier() == nullptr || !postfix->memberNameToken().empty())
             return false;
         auto resolved = ParseIdentifier(generic->Identifier());
         auto* function = resolved.Primary != nullptr
@@ -634,6 +642,341 @@ bool MainListener::ResolveCxxDeferredCallArm(antlr4::tree::ParseTree* node,
         callable.IsRvalue = true;
         returnType = symbol->ReturnType;
         return true;
+}
+
+// TERNELIDE: the prefix `*` expression that is the whole arm (single-child layers only), else null.
+static CFlatParser::UnaryExpressionContext* SoleCxxBraceArmDeref(antlr4::tree::ParseTree* node)
+{
+        for (auto* step = node; step != nullptr;)
+        {
+            if (auto* unary = dynamic_cast<CFlatParser::UnaryExpressionContext*>(step))
+                return unary->children.size() == 2 && unary->unaryOperator() != nullptr
+                    && unary->unaryOperator()->Star() != nullptr && unary->castExpression() != nullptr
+                    ? unary : nullptr;
+            auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(step);
+            step = rule != nullptr && rule->children.size() == 1 ? rule->children[0] : nullptr;
+        }
+        return nullptr;
+}
+
+MainListener::CxxBraceTernaryArm MainListener::ClassifyCxxBraceTernaryArm(
+        antlr4::tree::ParseTree* node, const std::string& targetType)
+{
+        auto* compiler = Compiler();
+        const std::string target = compiler->ResolveTypeAlias(targetType);
+        if (target.empty() || !compiler->IsForeignNontrivialCxxClass(target))
+            return CxxBraceTernaryArm::None;
+        {
+            LLVMBackend::NamedVariable callable;
+            LLVMBackend::TypeAndValue result;
+            if (ResolveCxxDeferredCallArm(node, callable, result))
+                return compiler->ResolveTypeAlias(result.TypeName) == target
+                    || (cxxBraceTernaryOwnClassArms_
+                        && compiler->IsForeignNontrivialCxxClass(compiler->ResolveTypeAlias(result.TypeName)))
+                    ? CxxBraceTernaryArm::Designator : CxxBraceTernaryArm::None;
+        }
+        auto byValueTarget = [&](const auto& type) {
+            return !type.Pointer && type.PointerDepth == 0 && !type.ElemPointer && !type.IsAlias
+                && !type.IsRvalueRef && !type.IsArrayView && type.ConstArraySize == 0
+                && compiler->ResolveTypeAlias(type.TypeName) == target;
+        };
+        // `*p` of a live `T*` local: the wrapper copies the pointee.
+        if (auto* deref = SoleCxxBraceArmDeref(node))
+        {
+            auto* identifier = BareIdentifierInExpression(deref->castExpression());
+            const auto* local = identifier != nullptr
+                ? compiler->FindLiveNamedVariable(identifier->getText()) : nullptr;
+            if (local == nullptr || local->Storage == nullptr) return CxxBraceTernaryArm::None;
+            const auto& type = local->TypeAndValue;
+            return type.Pointer && type.PointerDepth == 1 && !type.ElemPointer && !type.IsAlias
+                && !type.IsArrayView && type.ConstArraySize == 0 && !type.IsFunctionPointer
+                && compiler->ResolveTypeAlias(type.TypeName) == target
+                ? CxxBraceTernaryArm::Place : CxxBraceTernaryArm::None;
+        }
+        // `o.f` of a by-value local whose field has the target class.
+        {
+            LLVMBackend::NamedVariable container;
+            LLVMBackend::DeclTypeAndValue field;
+            if (ResolveCxxDeferredLocalField(compiler, node, container, field))
+                return byValueTarget(field) ? CxxBraceTernaryArm::Place : CxxBraceTernaryArm::None;
+        }
+        // A live local of the target class (not a reference or pointer): the wrapper copies it.
+        if (auto* identifier = BareIdentifierInExpression(node))
+        {
+            const auto* local = compiler->FindLiveNamedVariable(identifier->getText());
+            if (local == nullptr)
+            {
+                // An implicit-`this` field of the target class.
+                const LLVMBackend::StructData* owner = nullptr;
+                int index = -1;
+                const LLVMBackend::BitfieldInfo* bitfield = nullptr;
+                if (compiler->FindImplicitThisField(identifier->getText(), &owner, &index, &bitfield)
+                    == nullptr || owner == nullptr || bitfield != nullptr || index < 0
+                    || static_cast<size_t>(index) >= owner->StructFields.size())
+                    return CxxBraceTernaryArm::None;
+                return byValueTarget(owner->StructFields[index])
+                    ? CxxBraceTernaryArm::Place : CxxBraceTernaryArm::None;
+            }
+            if (local->Storage == nullptr) return CxxBraceTernaryArm::None;
+            const auto& type = local->TypeAndValue;
+            return !type.Pointer && type.PointerDepth == 0 && !type.IsAlias && !type.IsRvalueRef
+                && !type.IsArrayView && type.ConstArraySize == 0
+                && compiler->ResolveTypeAlias(type.TypeName) == target
+                ? CxxBraceTernaryArm::Place : CxxBraceTernaryArm::None;
+        }
+        if (IsCxxBraceDeferrableConstruction(node))
+        {
+            auto* construction = SolePostfixExpressionShape(node);
+            if (construction == nullptr || construction->argumentExpressionList().size() != 1
+                || CxxBraceDeferrableConstructionClass(node) != target || HasCxxClassPrvalueArgument(node))
+                return CxxBraceTernaryArm::None;
+            // Literals, scalar locals and non-class calls only: no class argument to copy or move.
+            for (auto* argument : construction->argumentExpressionList().front()->argumentNamedExpression())
+            {
+                auto* value = argument->assignmentExpression();
+                if (argument->Identifier() != nullptr || value == nullptr
+                    || TopLevelMoveExpression(value) != nullptr)
+                    return CxxBraceTernaryArm::None;
+                if (auto* name = BareIdentifierInExpression(value))
+                {
+                    const auto* local = compiler->FindLiveNamedVariable(name->getText());
+                    if (local == nullptr || local->TypeAndValue.IsAlias
+                        || (!local->TypeAndValue.Pointer
+                            && compiler->IsCxxRecord(compiler->ResolveTypeAlias(local->TypeAndValue.TypeName))))
+                        return CxxBraceTernaryArm::None;
+                }
+            }
+            return CxxBraceTernaryArm::Construction;
+        }
+        auto* postfix = SolePostfixExpressionShape(node);
+        if (postfix == nullptr || !PostfixExpressionEndsInCall(postfix)
+            || postfix->primaryExpression() == nullptr || postfix->LeftParen().size() != 1
+            || postfix->argumentExpressionList().size() != 1 || !postfix->Arrow().empty()
+            || !postfix->QuestionDot().empty() || !postfix->LeftBracket().empty()
+            || postfix->Dot().size() != postfix->memberNameToken().size())
+            return CxxBraceTernaryArm::None;
+        auto* generic = postfix->primaryExpression()->genericIdentifier();
+        if (generic == nullptr || generic->Identifier() == nullptr
+            || generic->genericTypeParameters() != nullptr)
+            return CxxBraceTernaryArm::None;
+        const auto arguments = postfix->argumentExpressionList().front()->argumentNamedExpression();
+        for (auto* argument : arguments)
+            if (argument->Identifier() != nullptr || argument->assignmentExpression() == nullptr)
+                return CxxBraceTernaryArm::None;
+        const std::string rootName = generic->Identifier()->getText();
+        std::vector<LLVMBackend::FunctionSymbol> receiverCandidates;
+        const std::vector<LLVMBackend::FunctionSymbol>* overloads = nullptr;
+        size_t self = 0;
+        if (compiler->IsCFlatVariableBinding(rootName))
+        {
+            // TERNELIDE: `o.m(..)` on a by-value C++ class local: its projected C++ methods.
+            const auto* receiver = compiler->FindLiveNamedVariable(rootName);
+            if (receiver == nullptr || receiver->Storage == nullptr || postfix->memberNameToken().size() != 1)
+                return CxxBraceTernaryArm::None;
+            const auto& type = receiver->TypeAndValue;
+            const std::string owner = compiler->ResolveTypeAlias(type.TypeName);
+            const std::string method = postfix->memberNameToken(0)->getText();
+            if (type.Pointer || type.PointerDepth != 0 || type.IsAlias || type.IsRvalueRef
+                || type.IsArrayView || type.ConstArraySize != 0 || !compiler->IsCxxRecord(owner)
+                || !compiler->EnsureCxxMemberProjected(owner, method))
+                return CxxBraceTernaryArm::None;
+            auto it = compiler->functionTable.find(method);
+            if (it == compiler->functionTable.end()) return CxxBraceTernaryArm::None;
+            for (const auto& symbol : it->second)
+            {
+                if (!symbol.IsMethod || symbol.Parameters.empty()
+                    || compiler->ResolveTypeAlias(symbol.Parameters.front().TypeName) != owner)
+                    continue;
+                // A CFlat extension method on the C++ class: not this shape.
+                if (!symbol.IsCxx) return CxxBraceTernaryArm::None;
+                receiverCandidates.push_back(symbol);
+            }
+            overloads = &receiverCandidates;
+            self = 1;
+        }
+        else
+        {
+            std::string calleeName = rootName;
+            for (auto* member : postfix->memberNameToken())
+                calleeName += "." + member->getText();
+            overloads = compiler->FindCFlatCallCandidates(calleeName);
+            if ((overloads == nullptr || overloads->empty()) && !postfix->memberNameToken().empty())
+            {
+                // TERNELIDE: a C++ static member `T.make(..)`, projected on first use.
+                std::string owner = rootName;
+                for (size_t m = 0; m + 1 < postfix->memberNameToken().size(); ++m)
+                    owner += "." + postfix->memberNameToken(m)->getText();
+                owner = compiler->ResolveTypeAlias(compiler->ResolveQualifiedName(owner));
+                if (compiler->IsCxxRecord(owner))
+                    compiler->EnsureCxxMemberProjected(owner, postfix->memberNameToken().back()->getText());
+            }
+            if (overloads == nullptr || overloads->empty())
+            {
+                compiler->TryBindCxxFunction(calleeName);
+                overloads = compiler->FindCFlatCallCandidates(calleeName);
+            }
+        }
+        if (overloads == nullptr || overloads->empty()) return CxxBraceTernaryArm::None;
+        const std::string ownClass = cxxBraceTernaryOwnClassArms_
+            ? CxxSoleCallResultClass(node, std::string()) : std::string();
+        // Every candidate captures (scalar, pointer or function-pointer parameters only).
+        if (std::all_of(overloads->begin(), overloads->end(), [&](const auto& symbol) {
+                LLVMBackend::TypeAndValue signature;
+                return compiler->CxxBraceCallCaptureSignature(symbol, arguments.size() + self,
+                                                              ownClass.empty() ? target : ownClass,
+                                                              signature);
+            }))
+            return CxxBraceTernaryArm::Call;
+        // A C++ call returning an lvalue reference to the target class: the wrapper copies the referent.
+        if (std::all_of(overloads->begin(), overloads->end(), [&](const auto& symbol) {
+                const auto& result = symbol.ReturnType;
+                return symbol.IsCxx && !symbol.Variadic && symbol.Parameters.size() == arguments.size() + self
+                    && !result.IsRvalueRef && (result.IsAlias || result.IsCxxRef())
+                    && LLVMBackend::CxxBraceReferencePointerType(result).ValuePointerDepth() == 1
+                    && compiler->ResolveTypeAlias(result.TypeName) == target;
+            }))
+            return CxxBraceTernaryArm::Place;
+        return CxxBraceTernaryArm::None;
+}
+
+LLVMBackend::NamedVariable MainListener::MakeDeferredCxxBraceCall(LLVMBackend::DeferredCxxBraceCall call,
+                                                                  const std::string& resultType)
+{
+        auto* compiler = Compiler();
+        LLVMBackend::NamedVariable deferred;
+        auto* objectType = compiler->GetType(LLVMBackend::TypeAndValue{ .TypeName = resultType });
+        deferred.Primary = llvm::UndefValue::get(objectType);
+        deferred.BaseType = objectType;
+        deferred.TypeAndValue.TypeName = resultType;
+        deferred.IsRvalue = true;
+        deferred.IsCxxDirectConstruction = true;
+        deferred.CxxDirectConstructionType = resultType;
+        deferred.CxxDeferredTernaryShape = "@F1";
+        LLVMBackend::NamedVariable selector;
+        selector.Primary = compiler->builder->getInt32(0);
+        selector.BaseType = selector.Primary->getType();
+        selector.TypeAndValue.TypeName = "int";
+        selector.IsRvalue = true;
+        deferred.CxxDirectConstructionArguments.push_back(std::move(selector));
+        deferred.CxxDirectConstructionArguments.push_back(std::move(call.Callable));
+        for (auto& argument : call.Arguments)
+            deferred.CxxDirectConstructionArguments.push_back(std::move(argument));
+        return deferred;
+}
+
+std::string MainListener::EmitCxxBraceTernaryArm(antlr4::tree::ParseTree* node,
+        const std::string& targetType, std::vector<LLVMBackend::NamedVariable>& children,
+        std::vector<std::pair<llvm::Value*, llvm::AllocaInst*>>& spills, llvm::BasicBlock* tempHoist)
+{
+        auto* compiler = Compiler();
+        const std::string target = compiler->ResolveTypeAlias(targetType);
+        // The arm's values are read after the join: each crosses through a zeroed entry slot.
+        auto spill = [&](auto&& self, LLVMBackend::NamedVariable& value) -> void {
+            auto* instruction = llvm::dyn_cast_or_null<llvm::Instruction>(value.Primary);
+            if (instruction != nullptr && !llvm::isa<llvm::AllocaInst>(instruction))
+            {
+                auto* slot = llvm::cast<llvm::AllocaInst>(compiler->AllocaAtEntry(
+                    instruction->getType(), nullptr, "cxx.ternary.arm"));
+                llvm::IRBuilder<> entry(slot->getNextNode());
+                entry.CreateStore(llvm::Constant::getNullValue(instruction->getType()), slot);
+                compiler->builder->CreateStore(instruction, slot);
+                spills.emplace_back(instruction, slot);
+            }
+            for (auto& child : value.CxxDirectConstructionArguments) self(self, child);
+        };
+        const auto arm = ClassifyCxxBraceTernaryArm(node, target);
+        if (arm == CxxBraceTernaryArm::Designator)
+        {
+            LLVMBackend::NamedVariable callable;
+            LLVMBackend::TypeAndValue result;
+            if (!ResolveCxxDeferredCallArm(node, callable, result)) return {};
+            children.push_back(std::move(callable));
+            return "@F" + std::to_string(children.size() - 1);
+        }
+        auto* postfix = SolePostfixExpressionShape(node);
+        auto* deref = arm == CxxBraceTernaryArm::Place ? SoleCxxBraceArmDeref(node) : nullptr;
+        if (arm == CxxBraceTernaryArm::None || (postfix == nullptr && deref == nullptr)) return {};
+        const auto tempMark = compiler->MarkOwnedTemps();
+        LLVMBackend::NamedVariable leaf;
+        if (deref != nullptr)
+        {
+            // `*p`: the loaded pointer is the place's address.
+            auto pointer = ParseIdentifier(BareIdentifierInExpression(deref->castExpression()));
+            llvm::Value* address = pointer.Storage != nullptr ? LoadNamedVariable(pointer) : nullptr;
+            if (address == nullptr || !address->getType()->isPointerTy()) return {};
+            leaf.TypeAndValue = LLVMBackend::TypeAndValue{ .TypeName = target, .Pointer = true,
+                                                           .PointerDepth = 1 };
+            if (pointer.TypeAndValue.PointeeConstBit()) leaf.TypeAndValue.SetPointeeConstBit(true);
+            leaf.Primary = address;
+            leaf.BaseType = address->getType();
+            leaf.IsRvalue = true;
+        }
+        else if (arm == CxxBraceTernaryArm::Call)
+        {
+            std::string callClass = cxxBraceTernaryOwnClassArms_
+                ? CxxSoleCallResultClass(node, std::string()) : std::string();
+            if (callClass.empty()) callClass = target;
+            const size_t captureMark = compiler->cxxBraceCallCaptures_.size();
+            const void* callSite = postfix->LeftParen().back();
+            {
+                CallArgumentScope callArgumentScope(inCallArgument_, ternaryCallArgumentDepth_,
+                    callArgDestinationUnique_, false);
+                CxxCallArgumentScope cxxBraceElementScope(inCxxCallArgument_, true);
+                CxxCallArgumentParseStateScope argumentState(compiler);
+                llvm::SaveAndRestore<const void*> pendingSite(
+                    compiler->pendingCxxBraceCallCaptureSite_, callSite);
+                llvm::SaveAndRestore<std::string> pendingType(
+                    compiler->pendingCxxBraceCallCaptureType_, callClass);
+                ParsePostfixExpression(postfix);
+            }
+            if (compiler->cxxBraceCallCaptures_.size() != captureMark + 1
+                || compiler->cxxBraceCallCaptures_.back().CallSite != callSite
+                || compiler->ResolveTypeAlias(compiler->cxxBraceCallCaptures_.back().ReturnType.TypeName)
+                    != callClass)
+                return {};
+            auto captured = std::move(compiler->cxxBraceCallCaptures_.back());
+            compiler->cxxBraceCallCaptures_.resize(captureMark);
+            leaf = MakeDeferredCxxBraceCall(std::move(captured), callClass);
+        }
+        else if (arm == CxxBraceTernaryArm::Construction)
+        {
+            auto* objectType = compiler->GetType(LLVMBackend::TypeAndValue{ .TypeName = target });
+            leaf.Primary = llvm::UndefValue::get(objectType);
+            leaf.BaseType = objectType;
+            leaf.TypeAndValue.TypeName = target;
+            leaf.IsRvalue = true;
+            leaf.IsCxxDirectConstruction = true;
+            leaf.CxxDirectConstructionType = target;
+            for (auto* argument : postfix->argumentExpressionList().front()->argumentNamedExpression())
+            {
+                CallArgumentScope callArgumentScope(inCallArgument_, ternaryCallArgumentDepth_,
+                    callArgDestinationUnique_, false);
+                CxxCallArgumentScope cxxBraceElementScope(inCxxCallArgument_, true);
+                CxxCallArgumentParseStateScope argumentState(compiler);
+                auto parsed = ParseAssignmentExpressionNamed(argument->assignmentExpression());
+                if (parsed.Primary == nullptr) return {};
+                leaf.CxxDirectConstructionArguments.push_back(std::move(parsed));
+            }
+            RefuseDeferredCxxConstructionNarrowing(leaf, dynamic_cast<antlr4::ParserRuleContext*>(node));
+        }
+        else
+        {
+            // Place: the wrapper reads the object through its address, only in its selected arm.
+            auto place = ParsePostfixExpression(postfix, true);
+            if (place.Storage == nullptr || !place.Storage->getType()->isPointerTy()) return {};
+            leaf.TypeAndValue = LLVMBackend::TypeAndValue{ .TypeName = target, .Pointer = true,
+                                                           .PointerDepth = 1 };
+            if (compiler->CxxConstReceiverKind(place) != 0) leaf.TypeAndValue.SetPointeeConstBit(true);
+            leaf.Primary = place.Storage;
+            leaf.BaseType = place.Storage->getType();
+            leaf.IsRvalue = true;
+        }
+        // The wrapper runs the arm after the join: its temps live to the end of the full expression.
+        compiler->FlushOwnedTempsSince(tempMark, nullptr, tempHoist);
+        spill(spill, leaf);
+        const bool placeLeaf = arm == CxxBraceTernaryArm::Place;
+        children.push_back(std::move(leaf));
+        return (placeLeaf ? "@P" : "@") + std::to_string(children.size() - 1);
 }
 
 bool MainListener::IsCxxDeferrableDefaultTernary(antlr4::ParserRuleContext* ctx, std::string& placeType,
@@ -1241,6 +1584,7 @@ bool MainListener::BuildCxxDeferredDefaultTernary(antlr4::ParserRuleContext* ctx
         bool sawCall = false;
         bool onlyCalls = true;
         std::unordered_map<antlr4::tree::ParseTree*, LLVMBackend::NamedVariable> deferredFieldPlaces;
+        std::vector<std::pair<llvm::Value*, llvm::AllocaInst*>> armSpills;
         bool hasDefaultLeaf = false;
         bool hasPlaceLeaf = false;
         bool hasCallLeaf = false;
@@ -1249,6 +1593,14 @@ bool MainListener::BuildCxxDeferredDefaultTernary(antlr4::ParserRuleContext* ctx
             if (auto* conditional = DeferrableTernaryNode(node))
                 return self(self, conditional->expression())
                     && self(self, conditional->conditionalExpression());
+            // TERNELIDE: a brace element's arms (callOnly) are classified as a whole.
+            if (callOnly)
+            {
+                const auto arm = ClassifyCxxBraceTernaryArm(node, defaultType);
+                if (arm == CxxBraceTernaryArm::None) return false;
+                sawCall = sawCall || arm != CxxBraceTernaryArm::Place;
+                return true;
+            }
             auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node);
             if (rule != nullptr && IsDefaultOnlyExpression(rule))
             {
@@ -1332,6 +1684,7 @@ bool MainListener::BuildCxxDeferredDefaultTernary(antlr4::ParserRuleContext* ctx
             return true;
         };
         // Leaves are numbered left to right; a subtree covers a contiguous range, so `sel < m` picks its true side.
+        llvm::BasicBlock* armTempHoist = nullptr;
         auto emit = [&](auto&& self, antlr4::ParserRuleContext* node) -> std::string {
             if (!ok) return {};
             if (auto* conditional = DeferrableTernaryNode(node))
@@ -1348,6 +1701,8 @@ bool MainListener::BuildCxxDeferredDefaultTernary(antlr4::ParserRuleContext* ctx
                 auto* trueBlock = compiler->CreateBasicBlock("cxx_ternary_sel_true");
                 auto* falseBlock = compiler->CreateBasicBlock("cxx_ternary_sel_false");
                 auto* resumeBlock = compiler->CreateBasicBlock("cxx_ternary_sel_resume");
+                // The outermost branch block dominates every arm and the join.
+                if (armTempHoist == nullptr) armTempHoist = compiler->builder->GetInsertBlock();
                 compiler->CreateConditionJump(condition, trueBlock, falseBlock);
                 std::string trueShape = self(self, conditional->expression());
                 const int split = leafCount;
@@ -1359,6 +1714,13 @@ bool MainListener::BuildCxxDeferredDefaultTernary(antlr4::ParserRuleContext* ctx
                 return std::format("(@S < {} ? {} : {})", split, trueShape, falseShape);
             }
             compiler->builder->CreateStore(compiler->builder->getInt32(leafCount++), selector);
+            if (callOnly)
+            {
+                std::string leaf = EmitCxxBraceTernaryArm(node, defaultType, children, armSpills,
+                                                          armTempHoist);
+                if (leaf.empty()) ok = false;
+                return leaf;
+            }
             if (IsDefaultOnlyExpression(node))
             {
                 if (materializeMixedPlace && !constructDefaultValue())
@@ -1404,9 +1766,20 @@ bool MainListener::BuildCxxDeferredDefaultTernary(antlr4::ParserRuleContext* ctx
         const std::string shape = emit(emit, root);
         if (!ok || shape.empty()) return false;
         // A leaf was read inside its arm block; the call after the join reads the slot again.
-        for (size_t i = 1; i < children.size(); ++i)
-            if (!compiler->IsCxxFunctionDesignatorArgument(children[i]))
-                children[i].Primary = compiler->CreateLoad(children[i].BaseType, children[i].Storage);
+        if (!callOnly)
+            for (size_t i = 1; i < children.size(); ++i)
+                if (!compiler->IsCxxFunctionDesignatorArgument(children[i]))
+                    children[i].Primary = compiler->CreateLoad(children[i].BaseType, children[i].Storage);
+        auto reload = [&](auto&& self, LLVMBackend::NamedVariable& value) -> void {
+            for (const auto& [armValue, slot] : armSpills)
+                if (value.Primary == armValue)
+                {
+                    value.Primary = compiler->CreateLoad(slot->getAllocatedType(), slot);
+                    break;
+                }
+            for (auto& child : value.CxxDirectConstructionArguments) self(self, child);
+        };
+        for (size_t i = 1; i < children.size(); ++i) reload(reload, children[i]);
         LLVMBackend::NamedVariable& sel = children.front();
         sel.Primary = compiler->CreateLoad(int32, selector);
         sel.BaseType = int32;
@@ -2036,7 +2409,8 @@ bool MainListener::UnifyTernaryArmTypes(CFlatParser::ConditionalExpressionContex
                               size_t trueOccurrence, size_t falseOccurrence,
                               bool trueIsUnsigned, bool falseIsUnsigned,
                               const std::string& interfaceDestination, bool destinationPointer,
-                              const LLVMBackend::TypeAndValue* storeDestination) {
+                              const LLVMBackend::TypeAndValue* storeDestination,
+                              llvm::BasicBlock* armTempHoist) {
         auto* compiler = Compiler(ctx);
         if (!trueValue || !falseValue) return true;
 
@@ -2392,6 +2766,13 @@ bool MainListener::UnifyTernaryArmTypes(CFlatParser::ConditionalExpressionContex
                     return true;
                 }
                 if (!value->getType()->isIntegerTy()) return false;
+                if (shape.hasSourceType && shape.sourceType.IsScopedEnum)
+                {
+                    LLVMBackend::TypeAndValue scopedEnum = shape.sourceType;
+                    if (compiler->GetType(scopedEnum) != value->getType()) return false;
+                    type = std::move(scopedEnum);
+                    return true;
+                }
                 // C integer promotion: an untyped integer narrower than int joins as int.
                 // The LLVM width alone never names an i8, i16 or i32 (untyped literals reach here narrowed).
                 const unsigned width = value->getType()->getIntegerBitWidth();
@@ -2541,7 +2922,119 @@ bool MainListener::UnifyTernaryArmTypes(CFlatParser::ConditionalExpressionContex
                     value = compiler->CreateCast(value, targetType, true, isUnsigned);
                 shape.value = value;
             };
-            if (trueClassArm && falseScalarArm && !falseClassArm)
+            auto joinClassWithScopedEnum = [&](bool classIsTrue) {
+                auto& classShape = classIsTrue ? trueShape : falseShape;
+                auto& enumShape = classIsTrue ? falseShape : trueShape;
+                llvm::Value*& classValue = classIsTrue ? trueValue : falseValue;
+                llvm::Value*& enumValue = classIsTrue ? falseValue : trueValue;
+                llvm::Value*& classStorage = classIsTrue ? trueStorage : falseStorage;
+                llvm::Value*& enumStorage = classIsTrue ? falseStorage : trueStorage;
+                const auto& classType = classIsTrue ? trueClassType : falseClassType;
+                const auto& enumType = classIsTrue ? falseScalarType : trueScalarType;
+
+                LLVMBackend::NamedVariable enumSource;
+                enumSource.Primary = enumValue;
+                enumSource.BaseType = enumValue->getType();
+                enumSource.TypeAndValue = enumShape.hasSourceType ? enumShape.sourceType : enumType;
+                enumSource.Storage = enumShape.storage != nullptr ? enumShape.storage : enumStorage;
+                enumSource.IsRvalue = enumShape.isRvalue;
+                enumSource.IsExplicitMove = enumShape.isExplicitMove;
+                enumSource.IsCxxPrvalueConditional = enumShape.isCxxPrvalueConditional;
+
+                LLVMBackend::NamedVariable classSource;
+                classSource.Primary = classValue;
+                classSource.BaseType = classValue->getType();
+                classSource.TypeAndValue = classType;
+                classSource.Storage = classShape.storage != nullptr
+                    ? classShape.storage : classStorage;
+                classSource.IsRvalue = classShape.isRvalue;
+                classSource.IsExplicitMove = classShape.isExplicitMove;
+                if (classSource.Storage == nullptr && !classSource.IsRvalue
+                    && !classSource.IsExplicitMove)
+                    classSource.Storage = compiler->StorageOfLoadedCxxObject(classSource.Primary);
+                classSource.IsCxxPrvalueTemp = classShape.isRvalue
+                    && !classShape.isExplicitMove && classSource.Storage == nullptr;
+                classSource.IsCxxPrvalueConditional = classShape.isCxxPrvalueConditional;
+
+                const std::string conversion = compiler->CxxConversionOperatorTo(
+                    classType.TypeName, enumType, /*allowExplicit*/ false, nullptr,
+                    nullptr, nullptr, &classSource);
+                const bool classToEnum = !conversion.empty();
+                const bool enumToClass = compiler->CanImplicitlyConstructCxxClass(
+                    enumSource, classType, /*cxxByValueParam*/ true);
+                if (classToEnum && enumToClass)
+                    LogErrorContext(ctx, std::format(
+                        "conditional expression is ambiguous; '{}' can be converted to '{}' and vice versa",
+                        compiler->DisplayCxxClassName(classType.TypeName),
+                        SpellType(*compiler, enumType)));
+
+                if (classToEnum)
+                {
+                    (classIsTrue ? atTrue : atFalse)();
+                    auto& classValueShape = classShape;
+                    if (!applyScalarConversion(classSource, enumType)) return false;
+
+                    classValue = classSource.Primary;
+                    classValueShape.value = classValue;
+                    classValueShape.sourceType = enumType;
+                    classValueShape.sourceTypeName = enumType.TypeName;
+                    classValueShape.hasSourceType = true;
+                    classValueShape.storage = nullptr;
+                    classValueShape.receiverStorage = nullptr;
+                    classValueShape.isAlias = false;
+                    classValueShape.isRvalue = true;
+                    classValueShape.isExplicitMove = false;
+                    classValueShape.isCxxPrvalueConditional = false;
+                    if (classIsTrue)
+                        coerceScalarArm(enumValue, enumShape, falseIsUnsigned,
+                                        classValue->getType(), atFalse);
+                    else
+                        coerceScalarArm(enumValue, enumShape, trueIsUnsigned,
+                                        classValue->getType(), atTrue);
+                    return true;
+                }
+                if (enumToClass)
+                {
+                    (classIsTrue ? atFalse : atTrue)();
+                    std::string refusal;
+                    // The converted temp outlives this arm only when the result is used: hoist it
+                    // to the branch block (zeroed there), as a class arm's temps are.
+                    const auto convertMark = compiler->MarkOwnedTemps();
+                    if (compiler->ConvertThroughCxxConvertingCtor(
+                            enumSource, classType.TypeName, nullptr, refusal)
+                        != LLVMBackend::CxxConvertingCtorResult::Converted)
+                        return false;
+                    if (armTempHoist != nullptr)
+                        compiler->FlushOwnedTempsSince(convertMark, nullptr, armTempHoist);
+
+                    enumValue = enumSource.Primary;
+                    enumStorage = enumSource.Storage;
+                    enumShape.value = enumValue;
+                    enumShape.storage = enumSource.Storage;
+                    enumShape.receiverStorage = enumSource.Storage;
+                    enumShape.sourceType = classType;
+                    enumShape.sourceTypeName = classType.TypeName;
+                    enumShape.hasSourceType = true;
+                    enumShape.isAlias = false;
+                    enumShape.isRvalue = true;
+                    enumShape.isExplicitMove = false;
+                    enumShape.isCxxPrvalueConditional = false;
+                    enumShape.cxxObjectCv = CxxTernaryArmConst(classType) ? 1 : 0;
+                    return true;
+                }
+                return false;
+            };
+            if (trueClassArm && falseScalarArm && !falseClassArm
+                && falseScalarType.IsScopedEnum)
+            {
+                if (joinClassWithScopedEnum(true)) return true;
+            }
+            else if (falseClassArm && trueScalarArm && !trueClassArm
+                && trueScalarType.IsScopedEnum)
+            {
+                if (joinClassWithScopedEnum(false)) return true;
+            }
+            else if (trueClassArm && falseScalarArm && !falseClassArm)
             {
                 atTrue();
                 LLVMBackend::NamedVariable source;
@@ -3899,6 +4392,63 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranches(
         Compiler(ctx)->lastTernaryJoinArms = ownedCallArms;
         Compiler(ctx)->lastTernaryJoinShape = joined;
         return joined;
+}
+
+/*
+ * MVMIX: a same-class C++ `?:` whose join is a prvalue (mixed lvalue / xvalue arms, or a prvalue arm)
+ * builds its holder temporary in `slot` ([expr.cond] copy / move), then yields that temporary as a
+ * prvalue the consumer converts. The enclosing declaration claim stays unconsumed.
+ */
+LLVMBackend::TypedValue MainListener::ParseHolderJoinTemp(
+        CFlatParser::ConditionalExpressionContext* ctx,
+        const LLVMBackend::TypedValue& condTv,
+        CFlatParser::ExpressionContext* expressionTrueCtx,
+        CFlatParser::ConditionalExpressionContext* expressionFalseCtx, ResultUse use,
+        const LLVMBackend::TypeAndValue& outerExpected, llvm::Value* slot,
+        const std::string& holderClass, bool collapseLvalueArms, bool collapseLvalueSink) {
+        auto* compiler = Compiler(ctx);
+        const bool savedConsumed = compiler->pendingCxxTernaryDeclConsumed_;
+        const bool savedFailed = compiler->pendingCxxTernaryDeclFailed_;
+        compiler->pendingCxxTernaryDeclConsumed_ = false;
+        compiler->pendingCxxTernaryDeclFailed_ = false;
+        auto joined = ParseTernaryBranches(ctx, condTv, expressionTrueCtx, expressionFalseCtx,
+            use, outerExpected, slot, holderClass, collapseLvalueArms, collapseLvalueSink);
+        const bool built = compiler->pendingCxxTernaryDeclConsumed_ && !compiler->pendingCxxTernaryDeclFailed_;
+        compiler->pendingCxxTernaryDeclConsumed_ = savedConsumed;
+        compiler->pendingCxxTernaryDeclFailed_ = savedFailed || !built;
+        // A failed holder build leaves the consumer's own refusal to report it.
+        if (!built) return {};
+        if (joined.value != nullptr && joined.storage == slot && joined.isRvalue)
+            return joined;
+        auto* type = compiler->GetType(LLVMBackend::TypeAndValue{ .TypeName = holderClass });
+        auto* value = compiler->CreateLoad(type, slot);
+        compiler->RegisterOwnedStructTemp(slot, holderClass);
+        compiler->lastCxxRetTemp_ = slot;
+        compiler->lastCxxRetValue_ = value;
+        LLVMBackend::TypedValue result{ value, false };
+        result.isRvalue = true;
+        result.storage = slot;
+        result.sourceType.TypeName = holderClass;
+        result.hasSourceType = true;
+        return result;
+}
+
+// MVMIX: every bare `move x` leaf of a holder join may have been moved from (either arm can run).
+void MainListener::MarkHolderJoinMoveLeaves(antlr4::tree::ParseTree* node)
+{
+        if (auto* nested = ArmTernaryThroughParens(node))
+        {
+            if (nested->expression() != nullptr) MarkHolderJoinMoveLeaves(nested->expression());
+            if (nested->conditionalExpression() != nullptr)
+                MarkHolderJoinMoveLeaves(nested->conditionalExpression());
+            return;
+        }
+        auto* move = TopLevelMoveExpression(node);
+        if (move == nullptr || move->unaryExpression() == nullptr) return;
+        auto* compiler = Compiler(move);
+        auto* bare = BareIdentifierInExpression(move->unaryExpression());
+        if (bare != nullptr && compiler->FindLiveNamedVariable(bare->getText()) != nullptr)
+            compiler->MarkVariableMoved(bare->getText());
 }
 
 LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
@@ -5271,6 +5821,120 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                 armNV.TypeAndValue.IsInterfacePointer = false;
             }
         };
+        /*
+         * [expr.cond]/4: a scoped-enum arm beside a C++ class arm it converts to (and not back) is
+         * that class's prvalue `C(e)`. Build it in the enum's own arm, before the arm is classified,
+         * so the join, the declaration slot and the call argument see a class prvalue arm.
+         */
+        struct EnumArmLeafMemoScope
+        {
+            MainListener* listener;
+            std::optional<std::map<std::pair<antlr4::tree::ParseTree*, llvm::Function*>, std::string>> owned;
+            explicit EnumArmLeafMemoScope(MainListener* l) : listener(l) {
+                if (listener->enumArmLeafClassMemo_ != nullptr) return;
+                owned.emplace();
+                listener->enumArmLeafClassMemo_ = &*owned;
+            }
+            ~EnumArmLeafMemoScope() { if (owned) listener->enumArmLeafClassMemo_ = nullptr; }
+        } enumArmLeafMemoScope(this);
+        auto convertScopedEnumArmToClass = [&](LLVMBackend::TypedValue& arm, bool otherParsed,
+                                               const LLVMBackend::TypedValue& otherShape,
+                                               antlr4::ParserRuleContext* otherCtx) {
+            if (use == ResultUse::Discard || arm.value == nullptr
+                || !arm.value->getType()->isIntegerTy() || !arm.hasSourceType
+                || !arm.sourceType.IsScopedEnum || arm.sourceType.Pointer || otherCtx == nullptr
+                || IsDefaultOnlyExpression(otherCtx))
+                return;
+            LLVMBackend::TypeAndValue otherType;
+            if (otherParsed)
+            {
+                if (otherShape.value == nullptr || !otherShape.value->getType()->isStructTy()) return;
+                otherType = otherShape.hasSourceType ? otherShape.sourceType
+                    : InferTernaryArmType(otherShape);
+                auto* record = llvm::cast<llvm::StructType>(otherShape.value->getType());
+                if (otherType.TypeName.empty() && record->hasName())
+                    otherType.TypeName = record->getName().str();
+            }
+            else
+            {
+                // An unevaluated pass needs only the type, which the join gives (no nested pre-pass).
+                if (unevaluatedOperandDepth_ > 0) return;
+                // Type the unparsed arm from its leaves (through nested `?:`), each leaf once per chain.
+                std::function<std::string(antlr4::tree::ParseTree*, bool&)> leafClass =
+                    [&](antlr4::tree::ParseTree* node, bool& conflict) -> std::string {
+                    if (auto* nested = ArmTernaryThroughParens(node))
+                    {
+                        if (nested->expression() == nullptr || nested->conditionalExpression() == nullptr)
+                            return std::string();
+                        const std::string first = leafClass(nested->expression(), conflict);
+                        const std::string second = leafClass(nested->conditionalExpression(), conflict);
+                        if (!first.empty() && !second.empty() && first != second) conflict = true;
+                        return first.empty() ? second : first;
+                    }
+                    if (IsDefaultOnlyExpression(dynamic_cast<antlr4::ParserRuleContext*>(node))) return std::string();
+                    const auto key = std::make_pair(node, compiler->currentFunction);
+                    if (auto found = enumArmLeafClassMemo_->find(key); found != enumArmLeafClassMemo_->end())
+                        return found->second;
+                    UnevaluatedOperandType operand;
+                    if (auto* expression = dynamic_cast<CFlatParser::ExpressionContext*>(node);
+                        expression != nullptr && expression->assignmentExpression() != nullptr)
+                        operand = EvaluateOperandTypeOnly([&]() {
+                            return ParseAssignmentExpressionNamed(expression->assignmentExpression());
+                        });
+                    else if (auto* conditional =
+                                 dynamic_cast<CFlatParser::ConditionalExpressionContext*>(node))
+                        operand = EvaluateOperandTypeOnly([&]() {
+                            auto value = ParseConditionalExpression(conditional, ResultUse::Value);
+                            LLVMBackend::NamedVariable named;
+                            named.Primary = value.value;
+                            named.Storage = value.storage;
+                            named.TypeAndValue = value.hasSourceType ? value.sourceType
+                                : InferTernaryArmType(value.value);
+                            return named;
+                        });
+                    std::string name;
+                    const auto& type = operand.Type;
+                    const bool reference = type.IsCxxRef()
+                        || (type.Pointer && (type.IsAlias || type.IsRvalueRef));
+                    if (operand.HasValue && operand.ValueType != nullptr
+                        && operand.ValueType->isStructTy() && (!type.Pointer || reference)
+                        && compiler->IsCxxRecord(compiler->ResolveTypeAlias(type.TypeName)))
+                        name = compiler->ResolveTypeAlias(type.TypeName);
+                    enumArmLeafClassMemo_->emplace(key, name);
+                    return name;
+                };
+                bool conflict = false;
+                otherType.TypeName = leafClass(otherCtx, conflict);
+                if (otherType.TypeName.empty() || conflict) return;
+            }
+            const bool otherIsReference = otherType.IsCxxRef()
+                || (otherType.Pointer && (otherType.IsAlias || otherType.IsRvalueRef));
+            if (otherType.Pointer && !otherIsReference) return;
+            const std::string className = compiler->ResolveTypeAlias(otherType.TypeName);
+            if (!compiler->IsCxxRecord(className)) return;
+            const LLVMBackend::TypeAndValue classType{ .TypeName = className };
+            // A class -> enum conversion (alone, or both ways: ambiguous) stays with the join.
+            if (!compiler->CxxConversionOperatorTo(className, arm.sourceType, false).empty()) return;
+            LLVMBackend::NamedVariable source;
+            source.Primary = arm.value;
+            source.BaseType = arm.value->getType();
+            source.TypeAndValue = arm.sourceType;
+            source.Storage = arm.storage;
+            source.IsRvalue = arm.isRvalue;
+            if (!compiler->CanImplicitlyConstructCxxClass(source, classType, /*cxxByValueParam*/ true))
+                return;
+            std::string refusal;
+            if (compiler->ConvertThroughCxxConvertingCtor(source, className, nullptr, refusal)
+                != LLVMBackend::CxxConvertingCtorResult::Converted)
+                return;
+            LLVMBackend::TypedValue built{ source.Primary, false };
+            built.storage = source.Storage;
+            built.isRvalue = true;
+            built.sourceType = classType;
+            built.sourceTypeName = className;
+            built.hasSourceType = true;
+            arm = std::move(built);
+        };
         auto parseTrueArm = [&]() {
             compiler->SwitchToBlock(trueBlock);
             OwnershipControlScope armControlScope(compiler);
@@ -5346,12 +6010,15 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                     return ParseTernaryArmExpression(expressionTrueCtx);
                 });
                 auto trueTv = parsedTrue.first;
+                convertScopedEnumArmToClass(trueTv, falseFirst, falseShape, expressionFalseCtx);
                 trueValue = trueTv.value;
                 trueShape = trueTv;
                 trueStorage = trueTv.storage;
                 // A NESTED `?:` arm publishes its own storage join on receiverStorage: a PHI
                 // beside the value PHI names the selected object, so seed this arm from it.
-                if (trueStorage == nullptr && llvm::isa_and_nonnull<llvm::PHINode>(trueValue))
+                // An incomplete class read (`*p`) also names its object only there.
+                if (trueStorage == nullptr && (llvm::isa_and_nonnull<llvm::PHINode>(trueValue)
+                        || IsIncompleteRecordPoison(trueValue)))
                     trueStorage = trueTv.receiverStorage;
                 trueAlias = trueTv.isAlias;
                 trueUnsigned = TernaryArmIsUnsigned(compiler, trueTv);
@@ -5572,13 +6239,16 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                 return parseFunctionDestinationConditionalArm(expressionFalseCtx, outerExpected);
             });
             auto falseTv = parsedFalse.first;
+            convertScopedEnumArmToClass(falseTv, !falseFirst, trueShape, expressionTrueCtx);
             falseValue = falseTv.value;
             falseShape = falseTv;
             falseUnsigned = TernaryArmIsUnsigned(compiler, falseTv);
             falseStorage = falseTv.storage;
             // A NESTED `?:` arm publishes its own storage join on receiverStorage: a PHI
             // beside the value PHI names the selected object, so seed this arm from it.
-            if (falseStorage == nullptr && llvm::isa_and_nonnull<llvm::PHINode>(falseValue))
+            // An incomplete class read (`*q`) also names its object only there.
+            if (falseStorage == nullptr && (llvm::isa_and_nonnull<llvm::PHINode>(falseValue)
+                    || IsIncompleteRecordPoison(falseValue)))
                 falseStorage = falseTv.receiverStorage;
             falseAlias = falseTv.isAlias;
             // Owning-call snapshot of the FALSE arm, right after it is emitted.
@@ -7151,7 +7821,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                         trueOcc, falseOcc, trueUnsigned, falseUnsigned,
                         TernaryInterfaceDestination(*compiler, outerExpected),
                         !inCallArgument_ && (outerExpected.Pointer || outerExpected.PointerDepth > 0),
-                        &outerExpected);
+                        &outerExpected, use == ResultUse::Discard ? nullptr : branchBlock);
                     saveActiveArmEnd();
                     if (!validTypes)
                     {
@@ -7599,7 +8269,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                 trueStorage, falseStorage, atTrue, atFalse, trueOcc, falseOcc,
                 trueUnsigned, falseUnsigned, TernaryInterfaceDestination(*compiler, outerExpected),
                 !inCallArgument_ && (outerExpected.Pointer || outerExpected.PointerDepth > 0),
-                        &outerExpected))
+                        &outerExpected, use == ResultUse::Discard ? nullptr : branchBlock))
         {
             atTrue(); compiler->CreateJump(resumeBlock);
             atFalse(); compiler->CreateJump(resumeBlock);
@@ -7797,7 +8467,12 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             && compiler->IsFieldOfOwnedStructTemp(trueStorage, trueValue);
         const bool falsePrvalueSubobject = falseShape.isRvalue && falseStorage != nullptr
             && compiler->IsFieldOfOwnedStructTemp(falseStorage, falseValue);
-        const bool loweredJoinArms = !cxxTernaryDecl && use != ResultUse::Discard
+        // An incomplete (never-completed) C++ class has no first-class value: a PHI or alloca of it fails the
+        // verifier. Its join is the poison value; the selected object is named by the storage join.
+        const bool opaqueRecordJoin = trueValue != nullptr && falseValue != nullptr
+            && trueValue->getType() == falseValue->getType()
+            && compiler->IsNeverCompletedImportedRecord(trueValue->getType());
+        const bool loweredJoinArms = !cxxTernaryDecl && use != ResultUse::Discard && !opaqueRecordJoin
             && !closureJoinOwnsArms && !trueAlias && !falseAlias
             && (trueExplicitMove || falseExplicitMove || trueJoinSlot != nullptr
                 || falseJoinSlot != nullptr || trueLoweredRetTemp != nullptr
@@ -7901,9 +8576,16 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
         atFalse();
         falseBr = compiler->CreateJump(resumeBlock);
         compiler->SwitchToBlock(resumeBlock);
-        auto* phi = compiler->builder->CreatePHI(trueValue->getType(), 2, "ternary");
-        phi->addIncoming(trueValue,  trueEnd);
-        phi->addIncoming(falseValue, falseEnd);
+        llvm::Value* phi = nullptr;
+        if (opaqueRecordJoin)
+            phi = llvm::PoisonValue::get(trueValue->getType());
+        else
+        {
+            auto* valuePhi = compiler->builder->CreatePHI(trueValue->getType(), 2, "ternary");
+            valuePhi->addIncoming(trueValue,  trueEnd);
+            valuePhi->addIncoming(falseValue, falseEnd);
+            phi = valuePhi;
+        }
         compiler->RegisterJoinArmCastOccurrence(phi, 0, trueOcc);
         compiler->RegisterJoinArmCastOccurrence(phi, 1, falseOcc);
         compiler->PropagateProducedTempValue(trueValue, phi);
@@ -7912,7 +8594,8 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
         // a non-const `T*&` argument refuses it, as clang does (LowerAliasByPointerArg reads this mark).
         if (trueValue != nullptr && falseValue != nullptr && trueValue->getType()->isPointerTy()
             && falseValue->getType()->isPointerTy() && (trueStorage == nullptr || falseStorage == nullptr))
-            phi->setMetadata("cflat.ptr.prvalue.join", llvm::MDNode::get(compiler->builder->getContext(), {}));
+            llvm::cast<llvm::PHINode>(phi)->setMetadata("cflat.ptr.prvalue.join",
+                llvm::MDNode::get(compiler->builder->getContext(), {}));
         llvm::Value* storageJoin = nullptr;
         // Both arms are addressable values: join their STORAGE as well, so the result names the
         // SELECTED object instead of becoming a detached copy of the joined value.
@@ -7990,12 +8673,10 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             && !trueSlotRewritten && !falseSlotRewritten
             && truePointerArmType.TypeName == falsePointerArmType.TypeName
             && truePointerArmType.PointerDepth == falsePointerArmType.PointerDepth;
-        // A moved arm of a CFlat-declared class leaves a live moved-from source; a consumer
-        // constructing from the storage join restores the selected source's bytes first.
+        // A moved arm of a record (CFlat or C++) zeroes its source here; a consumer reading the
+        // storage join (construct, or a conversion operator) restores the selected source first.
         const bool zeroedMoveArms = cxxRecordJoin && !cxxTernaryDecl && loweredJoinTemp == nullptr
-            && (trueExplicitMove || falseExplicitMove) && trueBr != nullptr && falseBr != nullptr
-            && compiler->IsDataStructure(
-                llvm::cast<llvm::StructType>(trueValue->getType())->getName().str());
+            && (trueExplicitMove || falseExplicitMove) && trueBr != nullptr && falseBr != nullptr;
         if (zeroedMoveArms)
         {
             const auto savedIP = compiler->builder->saveIP();
@@ -8801,9 +9482,28 @@ bool MainListener::MemberOfRvalueReferenceJoin(antlr4::tree::ParseTree* node)
         return false;
 }
 
+// HOLDJOIN: a `?:` leaf typed without a target (a bare move, a name or call chain): only these are
+// parsed before the consumer's target is known; `default`, literals and lambdas are not.
+bool MainListener::HolderJoinLeafTyped(antlr4::tree::ParseTree* node)
+{
+    if (auto* nested = ArmTernaryThroughParens(node))
+        return nested->expression() != nullptr && nested->conditionalExpression() != nullptr
+            && HolderJoinLeafTyped(nested->expression()) && HolderJoinLeafTyped(nested->conditionalExpression());
+    if (TopLevelMoveExpression(node) != nullptr) return true;
+    auto* rule = dynamic_cast<antlr4::RuleContext*>(node);
+    auto* postfix = rule != nullptr ? tryGetPostfixExpression(rule) : nullptr;
+    auto* primary = postfix != nullptr ? postfix->primaryExpression() : nullptr;
+    if (primary == nullptr) return false;
+    if (primary->genericIdentifier() != nullptr) return true;
+    return primary->expression() != nullptr && primary->children.size() == 3
+        && postfix->children.size() == 1 && HolderJoinLeafTyped(primary->expression());
+}
+
 // The C++ class of a mixed-class `?:` (nested joins included) typed from its leaves unevaluated,
 // when every level joins to that one class prvalue; empty otherwise (same class, pointer, ill).
-std::string MainListener::UnevaluatedMixedCxxJoinClass(CFlatParser::ConditionalExpressionContext* ctx)
+// With sameClassCategory: the class of a join whose leaves are all that one class, any category.
+std::string MainListener::UnevaluatedMixedCxxJoinClass(CFlatParser::ConditionalExpressionContext* ctx,
+        LLVMBackend::CxxArmCategory* sameClassCategory)
 {
         auto* compiler = Compiler(ctx);
         using Category = LLVMBackend::CxxArmCategory;
@@ -8866,6 +9566,13 @@ std::string MainListener::UnevaluatedMixedCxxJoinClass(CFlatParser::ConditionalE
             return arm;
         };
         const auto joined = joinOf(ctx);
+        if (sameClassCategory != nullptr)
+        {
+            if (!joined || mixed || !compiler->IsCxxRecord(joined->type.TypeName))
+                return std::string();
+            *sameClassCategory = joined->category;
+            return joined->type.TypeName;
+        }
         if (!joined || !mixed || joined->category != Category::Prvalue
             || !compiler->IsForeignNontrivialCxxClass(joined->type.TypeName))
             return std::string();
@@ -10061,7 +10768,42 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
             ? UnevaluatedMixedCxxJoinClass(ctx) : std::string();
         const std::string& cxxCallClaimType = nestedJoinClass.empty()
             ? outerExpected.TypeName : nestedJoinClass;
-        const bool cxxCallDefaultTernary = constRefNestedCallTernary
+        // MVMIX: a `?:` whose leaves are all one C++ class H joins to an H object first ([expr.cond]);
+        // a slot of another class T is left to the consumer, which converts the H join to T.
+        std::string holderJoinClass;
+        auto holderJoinCategory = LLVMBackend::CxxArmCategory::Lvalue;
+        auto holderJoinLeaf = [&](antlr4::tree::ParseTree* node) { return HolderJoinLeafTyped(node); };
+        auto holderJoinForOtherClass = [&](const std::string& target) {
+            if (!claimsCxxTernaryDecl || target.empty() || !compiler->IsCxxRecord(target)
+                || !holderJoinLeaf(ctx))
+                return false;
+            const std::string holder = UnevaluatedMixedCxxJoinClass(ctx, &holderJoinCategory);
+            const std::string resolvedTarget = compiler->ResolveTypeAlias(target);
+            if (holder.empty() || holder == resolvedTarget || compiler->IsCxxBaseOf(resolvedTarget, holder))
+                return false;
+            holderJoinClass = holder;
+            return true;
+        };
+        // HOLDJOIN: a call to another class first joins same-class C++ holder arms, then converts.
+        // Direct C++ references use the same join; normal conversion and binding rules still apply.
+        const bool directCxxRefArgument = (outerExpected.IsCxxRef() || outerExpected.IsRvalueRef)
+            && outerExpected.CxxReferentLevel() == 0 && !outerExpected.IsCxxRefToPointer;
+        if (claimsCxxTernaryDecl && inCallArgument_
+            && ((!outerExpected.Pointer && !outerExpected.IsAlias && !outerExpected.IsRvalueRef)
+                || directCxxRefArgument))
+            holderJoinForOtherClass(cxxCallClaimType);
+        // A compound operator parses its RHS before overload resolution supplies the parameter type.
+        // Keep a converting holder's mixed-category C++ join as a prvalue for that later binding.
+        if (holderJoinClass.empty() && claimsCxxTernaryDecl && inCxxCallArgument_
+            && !inCallArgument_ && outerExpected.TypeName.empty() && !outerExpected.Pointer
+            && holderJoinLeaf(ctx))
+        {
+            const std::string holder = UnevaluatedMixedCxxJoinClass(ctx, &holderJoinCategory);
+            if (!holder.empty() && holderJoinCategory == LLVMBackend::CxxArmCategory::Prvalue
+                && compiler->HasImplicitClassConversionOperator(holder))
+                holderJoinClass = holder;
+        }
+        const bool cxxCallDefaultTernary = (constRefNestedCallTernary
             || (claimsCxxTernaryDecl && inCallArgument_
             && !outerExpected.Pointer && !outerExpected.IsAlias
             && !outerExpected.IsRvalueRef
@@ -10071,7 +10813,8 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
                 || HasDefaultOnlyTernaryArm(ctx->expression())
                 || HasDefaultOnlyTernaryArm(ctx->conditionalExpression())
                 || nestedCallTernaryArm || xvalueClassArm)
-            && (!nestedJoinClass.empty() || IsWholeCxxCallArgumentShape(ctx, outerExpected)));
+            && (!nestedJoinClass.empty() || IsWholeCxxCallArgumentShape(ctx, outerExpected))))
+            && !holderJoinForOtherClass(cxxCallClaimType);
         auto* cxxCallTernaryType = cxxCallDefaultTernary
             ? compiler->GetType(LLVMBackend::TypeAndValue{ .TypeName = cxxCallClaimType })
             : nullptr;
@@ -10110,10 +10853,22 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
         // A non-class pointer leaf (a string literal) of a nested claim joins as a scalar.
         llvm::SaveAndRestore<bool> nestedCallClaimScope(cxxNestedCallTernaryClaim_,
             cxxNestedCallTernaryClaim_ || (cxxCallTernarySlot != nullptr && nestedCallTernaryArm));
-        llvm::Value* cxxTernaryDeclDest = claimsCxxTernaryDecl
-            ? compiler->pendingCxxTernaryDeclDest_ : nullptr;
-        const std::string cxxTernaryDeclType = claimsCxxTernaryDecl
-            ? compiler->pendingCxxTernaryDeclTypeName_ : std::string();
+        const bool holderJoinDeclined = claimsCxxTernaryDecl && cxxCallTernarySlot == nullptr
+            && compiler->pendingCxxTernaryDeclDest_ != nullptr
+            && holderJoinForOtherClass(compiler->pendingCxxTernaryDeclTypeName_);
+        // A prvalue holder join (mixed categories, or a prvalue arm) builds an H temporary in place.
+        // A trivially copyable H joins as a plain value: its copy / move has nothing to run.
+        llvm::Value* holderJoinSlot = !holderJoinClass.empty()
+                && holderJoinCategory == LLVMBackend::CxxArmCategory::Prvalue
+                && compiler->IsForeignNontrivialCxxClass(holderJoinClass)
+            ? compiler->AllocaAtEntry(compiler->GetType(LLVMBackend::TypeAndValue{ .TypeName = holderJoinClass }),
+                nullptr, "cxx.ternary.holder")
+            : nullptr;
+        llvm::Value* cxxTernaryDeclDest = holderJoinSlot != nullptr ? holderJoinSlot
+            : claimsCxxTernaryDecl && !holderJoinDeclined ? compiler->pendingCxxTernaryDeclDest_ : nullptr;
+        const std::string cxxTernaryDeclType = holderJoinSlot != nullptr ? holderJoinClass
+            : claimsCxxTernaryDecl && !holderJoinDeclined ? compiler->pendingCxxTernaryDeclTypeName_
+            : std::string();
         const bool cxxTernaryDecl = cxxTernaryDeclDest != nullptr
             && !cxxTernaryDeclType.empty();
         if (claimsCxxTernaryDecl)
@@ -10160,6 +10915,37 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
                     && insertBB->getParent() == compiler->currentFunction)
                 {
                     autoDeclTernaryActive_ = autoDeclTernary;
+                    if (holderJoinSlot != nullptr)
+                    {
+                        auto joined = ParseHolderJoinTemp(ctx, condTv, expressionTrueCtx, expressionFalseCtx,
+                            use, outerExpected, holderJoinSlot, holderJoinClass,
+                            collapseLvalueArms, collapseLvalueSink);
+                        MarkHolderJoinMoveLeaves(ctx);
+                        return joined;
+                    }
+                    if (!holderJoinClass.empty())
+                    {
+                        auto joined = ParseTernaryBranches(ctx, condTv, expressionTrueCtx, expressionFalseCtx,
+                            use, outerExpected, nullptr, std::string(), collapseLvalueArms, collapseLvalueSink);
+                        MarkHolderJoinMoveLeaves(ctx);
+                        // A trivial H prvalue join is a fresh copy, so `&&`-qualified conversions bind to it.
+                        if (holderJoinCategory == LLVMBackend::CxxArmCategory::Prvalue && joined.value != nullptr
+                            && !joined.value->getType()->isPointerTy())
+                        {
+                            auto* temp = compiler->AllocaAtEntry(joined.value->getType(), nullptr,
+                                "cxx.ternary.holder");
+                            compiler->builder->CreateStore(joined.value, temp);
+                            compiler->lastCxxRetTemp_ = temp;
+                            compiler->lastCxxRetValue_ = joined.value;
+                            LLVMBackend::TypedValue result{ joined.value, false };
+                            result.isRvalue = true;
+                            result.storage = temp;
+                            result.sourceType.TypeName = holderJoinClass;
+                            result.hasSourceType = true;
+                            return result;
+                        }
+                        return joined;
+                    }
                     return ParseTernaryBranches(ctx, condTv, expressionTrueCtx, expressionFalseCtx,
                         use, outerExpected, cxxTernaryDeclDest, cxxTernaryDeclType,
                         collapseLvalueArms, collapseLvalueSink);

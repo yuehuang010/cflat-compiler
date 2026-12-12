@@ -2,6 +2,7 @@
 #pragma warning(disable: 4244 4267)
 #include <bit>
 #include <cctype>
+#include <cstring>
 #include <thread>
 #include <fstream>
 #include <iterator>
@@ -496,6 +497,17 @@ bool LLVMBackend::TryRequestCxxType(const std::string& baseName,
         }
         if (IsCxxForeignTypeRegistered(cflatName) && !cxxTentativeTypes_.count(cflatName))
         {
+            /*
+             * A forward-only specialization shell (an import that merely declares the template)
+             * is requested once more per import-group set, so a group that defines it wins.
+             */
+            if (!typeArgs.empty() && activeCxxRequestGroup_ == nullptr
+                && CxxOpaqueShellAwaitsDefinition(cflatName, baseName))
+            {
+                cxxOpaqueShellCompletionTries_[cflatName] = cxxImportGroups_.size();
+                completingCxxOpaqueShell_ = true;
+                return RequestCxxType(baseName, typeArgs, cflatName, error, deferIncompleteCodegen);
+            }
             // A spelling recorded without any struct behind it (a member signature published the
             // spelling, but no request ever materialized the class under THIS identity) is not a
             // registration a declaration can use: request it now under its recorded spelling.
@@ -613,6 +625,30 @@ bool LLVMBackend::TryRequestCxxType(const std::string& baseName,
                 return skipped("every segment names an imported C++ namespace");
         }
         return RequestCxxType(baseName, typeArgs, cflatName, error, deferIncompleteCodegen);
+}
+
+bool LLVMBackend::CxxOpaqueShellAwaitsDefinition(const std::string& cflatName,
+                                                  const std::string& baseName)
+{
+        auto entry = cxxRecordEntries_.find(cflatName);
+        if (entry == cxxRecordEntries_.end() || !entry->second.isOpaqueForward) return false;
+        const StructData shell = GetDataStructure(cflatName);
+        if (shell.StructType == nullptr || !shell.StructType->isOpaque()) return false;
+        if (auto tried = cxxOpaqueShellCompletionTries_.find(cflatName);
+            tried != cxxOpaqueShellCompletionTries_.end() && tried->second == cxxImportGroups_.size())
+            return false;
+        std::string cxxBase = baseName;
+        size_t pos = 0;
+        while ((pos = cxxBase.find('.', pos)) != std::string::npos)
+        { cxxBase.replace(pos, 1, "::"); pos += 2; }
+        // Only when another group published the template; probing every group would run
+        // requests in unrelated live translation units.
+        const auto owner = cxxTypeOwnerGroup_.find(cflatName);
+        for (size_t group = 0; group < cxxImportGroups_.size(); ++group)
+            if ((owner == cxxTypeOwnerGroup_.end() || group != owner->second)
+                && cxxImportGroups_[group].publishedNames.count(cxxBase) != 0)
+                return true;
+        return false;
 }
 
 bool LLVMBackend::TryRequestCxxMemberTemplateType(const std::string& owner, const std::string& member,
@@ -1015,6 +1051,9 @@ bool LLVMBackend::TryBindCxxSystemMacro(const std::string& name)
                 }
                 else
                 {
+                    auto macro = std::find_if(hitFunctionMacros.begin(), hitFunctionMacros.end(),
+                        [&](const CFunctionMacroEntry& entry) { return entry.name == name; });
+                    if (macro != hitFunctionMacros.end()) cMacroDefs_.insert_or_assign(name, *macro);
                     cxxFunctionMacros_.insert(name);
                     if (hitEntry.value == 1) cxxArgumentFreeMacros_.insert(name);
                 }
@@ -1075,6 +1114,7 @@ bool LLVMBackend::TryBindCxxSystemMacro(const std::string& name)
                 CFunctionMacroEntry imported;
                 imported.name = name;
                 imported.params = found.params;
+                imported.variadic = found.variadic;
                 imported.body = found.body;
                 imported.file = found.file;
                 imported.line = found.line;
@@ -1124,7 +1164,23 @@ bool LLVMBackend::TryBindCxxSystemMacro(const std::string& name)
                 marker.aliasTarget = kCxxFunctionMacroMarker;
                 marker.file = found.file;
                 marker.value = usesParameter ? 0 : 1;
-                remember(std::move(marker));
+                CFileSigCacheEntry stored;
+                stored.macros.push_back(std::move(marker));
+                // Its arguments are evaluated at the call, so the call checks them against the body.
+                if (usesParameter && !found.variadic)
+                {
+                    CFunctionMacroEntry def;
+                    def.name = name;
+                    def.params = found.params;
+                    def.body = found.body;
+                    def.file = found.file;
+                    def.line = found.line;
+                    def.col = found.col;
+                    cMacroDefs_.insert_or_assign(name, def);
+                    stored.funcMacros.push_back(std::move(def));
+                }
+                StoreCxxTypeRequestCache(c.group, c.key, /*emitDefinitions*/ false,
+                                         std::move(stored), /*allowDisk*/ true, nullptr);
                 cxxFunctionMacros_.insert(name);
                 cxxFunctionOwnerGroup_[name] = c.primary;
                 if (!usesParameter) cxxArgumentFreeMacros_.insert(name);
@@ -1543,7 +1599,9 @@ bool LLVMBackend::RequestCxxType(const std::string& baseName, const std::vector<
                                  const std::string& cflatName, std::string& error,
                                  bool deferIncompleteCodegen)
 {
-        if (IsCxxForeignTypeRegistered(cflatName) && !cxxTentativeTypes_.count(cflatName))
+        const bool completingShell = std::exchange(completingCxxOpaqueShell_, false);
+        if (IsCxxForeignTypeRegistered(cflatName) && !cxxTentativeTypes_.count(cflatName)
+            && !completingShell)
             return true;
         std::string spelling = baseName;
         size_t pos = 0;
@@ -2613,6 +2671,9 @@ void LLVMBackend::RegisterCGlobals(const std::vector<CGlobalEntry>& globals, con
                 global->setDLLStorageClass(llvm::GlobalValue::DLLImportStorageClass);
             if (global != nullptr && !e.fromCxxHeader) cGlobalSymbols_.insert(global->getName().str());
             if (global != nullptr && e.fromCxxHeader) cxxHeaderGlobalSymbols_.insert(global->getName().str());
+            if (global != nullptr && e.isCxxConstexpr && e.isCompileTimeConstant && e.isFloatConstant)
+                global->setMetadata("cflat.cxx.constexpr.float",
+                    llvm::MDNode::get(*context, llvm::MDString::get(*context, "true")));
             if (isConstant)
             {
                 SetConstGlobalInt(e.name, e.constantValue);
@@ -3187,7 +3248,33 @@ void LLVMBackend::EnsureCxxRecordLayoutsForMemberSignatures(const CRecordEntry& 
             }
             const bool stdFunctionIdentity = IsTopLevelStdFunctionSpelling(stdFunctionIdentitySpelling);
             const bool canRequest = allowPointerRequest || !pointerSpelling;
-            if (canRequest && (!mapped
+            bool deferredPointerReturn = false;
+            if (allowPointerRequest && pointerToTemplateSpecialization && mappedAsOpaquePointer
+                && !memberFilter.empty() && !stdFunctionIdentity)
+            {
+                const std::string identity = CanonicalCxxForeignIdentity(valueSpelling);
+                auto owner = cxxTypeOwnerGroup_.find(record.name);
+                if (!identity.empty() && owner != cxxTypeOwnerGroup_.end())
+                {
+                    CxxRequestGroup group = MakeCxxClassRequestGroup(owner->second, record.name);
+                    if (!group.headers.empty())
+                    {
+                        if (dataStructures.find(identity) == dataStructures.end())
+                            CreateStructType(identity, {});
+                        for (size_t pos = 0; (pos = identity.find('.', pos)) != std::string::npos; ++pos)
+                            RegisterNamespace(identity.substr(0, pos));
+                        NoteCxxForeignNamespace(identity);
+                        deferredCxxPointerPointees_.try_emplace(identity,
+                            DeferredCxxPointerPointee{ owner->second, valueSpelling });
+                        cxxForeignTypeSpellings_.try_emplace(SqueezeCxxSpelling(valueSpelling), identity);
+                        cxxCflatToCxxSpelling_.try_emplace(identity, valueSpelling);
+                        cxxTypeOwnerGroup_.try_emplace(identity, owner->second);
+                        cxxRecords_.insert(identity);
+                        deferredPointerReturn = true;
+                    }
+                }
+            }
+            if (!deferredPointerReturn && canRequest && (!mapped
                                || ((pointerToTemplateSpecialization || byValueTemplate)
                                    && mappedAsOpaquePointer))
                 && !memberFilter.empty() && !stdFunctionIdentity
@@ -3325,9 +3412,34 @@ bool LLVMBackend::EnsureCxxMemberProjected(const std::string& typeName,
 {
         const std::string stableTypeName = typeName;
         const std::string stableMemberName = memberName;
+        if (!RequestDeferredCxxPointerPointee(stableTypeName)) return false;
         const bool projected = EnsureCxxMemberProjectedImpl(stableTypeName, stableMemberName);
         if (projected) RetryLazyNestedCxxMemberRefusal(stableTypeName, stableMemberName);
         return projected;
+}
+
+bool LLVMBackend::RequestDeferredCxxPointerPointee(const std::string& typeName)
+{
+        auto deferred = deferredCxxPointerPointees_.find(typeName);
+        if (deferred == deferredCxxPointerPointees_.end()) return true;
+        const DeferredCxxPointerPointee request = deferred->second;
+        deferredCxxPointerPointees_.erase(deferred);
+        CxxRequestGroup group = MakeCxxClassRequestGroup(request.ownerGroup, typeName);
+        if (group.headers.empty())
+        {
+            LogError(std::format("Could not request deferred C++ pointee '{}'.", typeName));
+            return false;
+        }
+        CxxRequestGroupScope groupScope(*this, &group);
+        std::string error;
+        if (!RequestCxxForeignType(typeName, request.spelling, error,
+                                   /*needDefinitions*/ true,
+                                   /*explicitInstantiation*/ true))
+        {
+            if (!error.empty()) LogError(error);
+            return false;
+        }
+        return true;
 }
 
 /*
@@ -7385,6 +7497,12 @@ void LLVMBackend::RegisterCxxClassMembers(const CRecordEntry& r, const std::stri
             // A structor's parameters and an assignment operator's result keep the pointer shape
             // the construct-into-slot and assignment paths already expect.
             const bool aliasRefs = !isStructor && !m.isCopyAssign && !m.isMoveAssign;
+            // A record whose struct type is still opaque (incomplete in this TU) cannot be a by-value LLVM argument.
+            auto IsOpaqueReferentRecord = [&](const std::string& name) {
+                auto rec = dataStructures.find(name);
+                return rec != dataStructures.end() && rec->second.StructType != nullptr
+                    && rec->second.StructType->isOpaque();
+            };
             auto asAliasIfRef = [&](const std::string& spelling, TypeAndValue& tv,
                                     bool isReturn = false) {
                 if (tv.Pointer && tv.TypeName == "void")
@@ -7427,6 +7545,8 @@ void LLVMBackend::RegisterCxxClassMembers(const CRecordEntry& r, const std::stri
                 // free-function shape), never a `void` alias no LLVM parameter can carry.
                 else if (tv.TypeName == "void" && CxxSpellingIsBareNullptrT(bare))
                     tv.IsCxxNullptrT = true;
+                // An opaque (incomplete) referent has no by-value LLVM shape: keep the pointer.
+                else if (!isReturn && IsOpaqueReferentRecord(tv.TypeName)) {}
                 else
                     tv.Pointer = false;
                 tv.IsAlias = true;
@@ -7826,6 +7946,9 @@ void LLVMBackend::RegisterCxxClassMembers(const CRecordEntry& r, const std::stri
                     : "clang: " + sv.initializerFailure;
             TypeAndValue tv;
             if (!mapType(sv.ctype, tv)) continue;
+            // A C++ reference static (`static int &r;`) is a slot holding the referent's address:
+            // an lvalue of the referent, marked like a reference field.
+            MarkCxxReferenceField(sv.ctype, tv, true);
             tv.RecordSpelledSinglePointerDepth();
             tv.ConstMask |= CxxSpellingPointeeConstMask(sv.ctype, tv.ValuePointerDepth());
             MarkCxxDeclaredConstField(tv, CxxSpellingHasTopLevelObjectConst(sv.ctype));
@@ -7852,6 +7975,10 @@ void LLVMBackend::RegisterCxxClassMembers(const CRecordEntry& r, const std::stri
                                  /*externalDecl*/ !sv.isCompileTimeConstant,
                                  /*srcIsUnsigned*/ false, sv.linkageName);
             MarkCxxConstGlobal(staticGlobal);
+            // An in-class floating initializer is constexpr in C++, so it folds in C++ braces like a constexpr global.
+            if (sv.isCompileTimeConstant && sv.isFloatConstant)
+                staticGlobal->setMetadata("cflat.cxx.constexpr.float",
+                    llvm::MDNode::get(*context, llvm::MDString::get(*context, "true")));
             if (!sv.isCompileTimeConstant)
                 cxxStaticMemberSymbols_.insert(staticGlobal->getName().str());
             if (sv.isCompileTimeConstant)
@@ -10140,6 +10267,316 @@ bool LLVMBackend::TranslateMacroBody(const CFunctionMacroEntry& m, std::string& 
         return true;
     }
 
+// __VA_ARGS__ becomes `extras` synthetic parameters (cflat_va0, ...). As clang: __VA_OPT__(x)
+// keeps x only with arguments, and `, ## __VA_ARGS__` drops the comma when there are none.
+std::string LLVMBackend::ExpandVaText(const std::string& text, size_t extras, bool& ok)
+{
+        auto isIdentStart = [](char c) { return std::isalpha((unsigned char)c) || c == '_'; };
+        auto isIdentChar = [](char c) { return std::isalnum((unsigned char)c) || c == '_'; };
+        std::string out;
+        for (size_t i = 0; i < text.size();)
+        {
+            const char c = text[i];
+            if (c == '#')
+            {
+                // Only `, ## __VA_ARGS__` pastes; any other '#' is refused.
+                size_t j = i + 1;
+                if (j >= text.size() || text[j] != '#') { ok = false; return {}; }
+                ++j;
+                while (j < text.size() && std::isspace((unsigned char)text[j])) ++j;
+                if (text.substr(j, 11) != "__VA_ARGS__") { ok = false; return {}; }
+                if (extras == 0)
+                {
+                    while (!out.empty() && std::isspace((unsigned char)out.back())) out.pop_back();
+                    if (out.empty() || out.back() != ',') { ok = false; return {}; }
+                    out.pop_back();
+                }
+                i = j;
+                continue;
+            }
+            if (isIdentStart(c))
+            {
+                size_t end = i;
+                while (end < text.size() && isIdentChar(text[end])) ++end;
+                const std::string ident = text.substr(i, end - i);
+                if (ident == "__VA_OPT__")
+                {
+                    size_t open = end;
+                    while (open < text.size() && std::isspace((unsigned char)text[open])) ++open;
+                    if (open >= text.size() || text[open] != '(') { ok = false; return {}; }
+                    int depth = 0;
+                    size_t close = open;
+                    for (; close < text.size(); ++close)
+                    {
+                        if (text[close] == '(') ++depth;
+                        else if (text[close] == ')' && --depth == 0) break;
+                    }
+                    if (close >= text.size()) { ok = false; return {}; }
+                    if (extras != 0)
+                    {
+                        out += ExpandVaText(text.substr(open + 1, close - open - 1), extras, ok);
+                        if (!ok) return {};
+                    }
+                    i = close + 1;
+                    continue;
+                }
+                if (ident == "__VA_ARGS__")
+                {
+                    for (size_t k = 0; k < extras; ++k)
+                    {
+                        if (k) out += ", ";
+                        out += "cflat_va" + std::to_string(k);
+                    }
+                }
+                else
+                    out += ident;
+                i = end;
+                continue;
+            }
+            out += c;
+            ++i;
+        }
+        return out;
+}
+
+bool LLVMBackend::ExpandVariadicMacroBody(const CFunctionMacroEntry& m, size_t extras, CFunctionMacroEntry& out)
+{
+        if (!m.variadic || m.params.empty() || m.params.back() != "__VA_ARGS__") return false;
+        out = m;
+        out.variadic = false;
+        out.params.pop_back();
+        for (size_t k = 0; k < extras; ++k) out.params.push_back("cflat_va" + std::to_string(k));
+        bool ok = true;
+        out.body = ExpandVaText(m.body, extras, ok);
+        return ok && !out.params.empty()
+            && std::all_of(out.params.begin(), out.params.end(), IsPlainCFlatIdentifier);
+}
+
+void LLVMBackend::EnsureVariadicMacroArity(const std::string& name, size_t totalArgs)
+{
+        auto found = cxxVariadicMacros_.find(name);
+        if (found == cxxVariadicMacros_.end()) return;
+        const CFunctionMacroEntry source = found->second;
+        const size_t named = source.params.size() - 1;
+        if (totalArgs < named) return;
+        const size_t extras = totalArgs - named;
+        if (!cxxVariadicArityEmitted_.insert(name + "/" + std::to_string(extras)).second) return;
+        if (functionTable.count(name) || globalNamedVariable.count(name)) return;
+
+        CFunctionMacroEntry expanded;
+        std::string translatedBody;
+        if (!ExpandVariadicMacroBody(source, extras, expanded)
+            || !TranslateMacroBody(expanded, translatedBody) || HasAdjacentIdentifiers(translatedBody))
+        {
+            if (verbose) std::cout << std::format("[verbose]   reject macro {} at {} arguments\n", name, totalArgs);
+            return;
+        }
+        std::string generated = "auto " + name + "<";
+        for (size_t i = 0; i < expanded.params.size(); ++i)
+        {
+            if (i) generated += ", ";
+            generated += "T" + std::to_string(i);
+        }
+        generated += ">(";
+        for (size_t i = 0; i < expanded.params.size(); ++i)
+        {
+            if (i) generated += ", ";
+            generated += "T" + std::to_string(i) + " " + expanded.params[i];
+        }
+        generated += ") { return (" + translatedBody + "); }\n";
+        pendingMacroSources_.push_back({ source.file + "@cmacros", std::move(generated) });
+        ProcessPendingMacroSources();
+}
+
+/*
+ * A C macro evaluates each argument only where, and as often as, its body uses it; the lowered
+ * call evaluates every argument once. So a side-effecting argument is refused unless its
+ * parameter is used exactly once in an unconditional position of the body.
+ */
+std::string LLVMBackend::CMacroArgumentError(const std::string& name, size_t argc,
+                                             const std::vector<bool>& sideEffects)
+{
+        // An argument-free C++ macro is called with no argument evaluated (IsCxxArgumentFreeMacro).
+        if (cxxArgumentFreeMacros_.count(name) != 0 && gts.genericFunctionTemplates.count(name) == 0)
+            return {};
+        CFunctionMacroEntry def;
+        bool variadic = false;
+        auto variadicDef = cxxVariadicMacros_.find(name);
+        if (variadicDef != cxxVariadicMacros_.end())
+        {
+            variadic = true;
+            const size_t named = variadicDef->second.params.size() - 1;
+            if (argc < named || !ExpandVariadicMacroBody(variadicDef->second, argc - named, def)) return {};
+        }
+        else
+        {
+            auto fixed = cMacroDefs_.find(name);
+            if (fixed == cMacroDefs_.end() || fixed->second.params.size() != argc) return {};
+            def = fixed->second;
+        }
+        // Tokens in order: identifiers, "#", "##", "(", ")", ",", ":", "?", "&&", "||", "->", "[", "]", ".",
+        // and "op" for any other punctuator. Literals are skipped.
+        struct Tok { std::string text; bool ident; };
+        std::vector<Tok> toks;
+        const std::string& s = def.body;
+        for (size_t i = 0; i < s.size();)
+        {
+            const unsigned char c = static_cast<unsigned char>(s[i]);
+            if (std::isalpha(c) || c == '_')
+            {
+                size_t j = i;
+                while (j < s.size() && (std::isalnum(static_cast<unsigned char>(s[j])) || s[j] == '_')) ++j;
+                toks.push_back({ s.substr(i, j - i), true });
+                i = j;
+            }
+            else if (std::isdigit(c))
+            {
+                while (i < s.size() && (std::isalnum(static_cast<unsigned char>(s[i])) || s[i] == '_')) ++i;
+            }
+            else if (c == '"' || c == '\'')
+            {
+                const char quote = s[i++];
+                while (i < s.size() && s[i] != quote) i += s[i] == '\\' ? 2 : 1;
+                ++i;
+            }
+            else if (c == '#')
+            {
+                const bool pasted = i + 1 < s.size() && s[i + 1] == '#';
+                toks.push_back({ pasted ? "##" : "#", false });
+                i += pasted ? 2 : 1;
+            }
+            else if ((c == '&' || c == '|') && i + 1 < s.size() && s[i + 1] == c)
+            {
+                toks.push_back({ s.substr(i, 2), false });
+                i += 2;
+            }
+            else if (c == '-' && i + 1 < s.size() && s[i + 1] == '>')
+            {
+                toks.push_back({ "->", false });
+                i += 2;
+            }
+            else if (std::strchr("(),:?[].", c) != nullptr)
+            {
+                toks.push_back({ std::string(1, static_cast<char>(c)), false });
+                ++i;
+            }
+            else
+            {
+                // Any other punctuator ends a sizeof name chain (or is a unary operator of its operand).
+                if (!std::isspace(c)) toks.push_back({ "op", false });
+                ++i;
+            }
+        }
+        // Regions: a sizeof/typeof operand (parenthesized, or a name with its postfix chain) is
+        // unevaluated; a ?: arm, or the right side of && / ||, is conditional. A region ends at the
+        // closing paren enclosing it; an operator region also ends at ',', '?', or ':' at its depth;
+        // a name chain ends at the first token that cannot continue a postfix operand.
+        enum class Kind { SizeofParen, SizeofChain, Ternary, Logical };
+        struct Region { int depth; Kind kind; bool ternaryThen; };
+        std::vector<Region> open;
+        std::vector<size_t> uncond(def.params.size(), 0), cond(def.params.size(), 0), unev(def.params.size(), 0);
+        int depth = 0;
+        bool pendingUnevaluated = false;
+        auto dropLogical = [&] {
+            while (!open.empty() && open.back().kind == Kind::Logical && open.back().depth == depth) open.pop_back();
+        };
+        for (size_t i = 0; i < toks.size(); ++i)
+        {
+            const Tok& t = toks[i];
+            const bool wasPending = pendingUnevaluated;
+            pendingUnevaluated = false;
+            const bool chainToken = t.ident || t.text == "." || t.text == "->" || t.text == "[" || t.text == "]"
+                || t.text == "(" || t.text == ")";
+            if (!chainToken)
+                while (!open.empty() && open.back().kind == Kind::SizeofChain) open.pop_back();
+            // `sizeof -x` / `sizeof *p`: a unary operator keeps the operand unevaluated.
+            if (!t.ident && t.text == "op")
+            {
+                pendingUnevaluated = wasPending;
+                continue;
+            }
+            if (t.ident)
+            {
+                if (t.text == "sizeof" || t.text == "alignof" || t.text == "_Alignof"
+                    || t.text == "typeof" || t.text == "__typeof__" || t.text == "__typeof")
+                {
+                    pendingUnevaluated = true;
+                    continue;
+                }
+                // sizeof NAME: the operand is the name and its postfix chain.
+                if (wasPending) open.push_back({ depth, Kind::SizeofChain, false });
+                const auto param = std::find(def.params.begin(), def.params.end(), t.text);
+                if (param == def.params.end()) continue;
+                // Stringized or pasted tokens are not evaluations.
+                const bool prevSpecial = i > 0 && !toks[i - 1].ident
+                    && (toks[i - 1].text == "#" || toks[i - 1].text == "##");
+                const bool nextPaste = i + 1 < toks.size() && toks[i + 1].text == "##";
+                if (prevSpecial || nextPaste) continue;
+                const size_t index = static_cast<size_t>(param - def.params.begin());
+                const bool unevaluated = std::any_of(open.begin(), open.end(), [](const Region& r) {
+                    return r.kind == Kind::SizeofParen || r.kind == Kind::SizeofChain;
+                });
+                if (unevaluated) unev[index]++;
+                else (open.empty() ? uncond : cond)[index]++;
+                continue;
+            }
+            if (t.text == "(")
+            {
+                ++depth;
+                if (wasPending || (!open.empty() && open.back().kind == Kind::SizeofChain))
+                    open.push_back({ depth, Kind::SizeofParen, false });
+            }
+            else if (t.text == ")")
+            {
+                --depth;
+                while (!open.empty() && open.back().depth > depth) open.pop_back();
+            }
+            else if (t.text == ",")
+            {
+                dropLogical();
+                while (!open.empty() && open.back().kind == Kind::Ternary && open.back().depth == depth)
+                    open.pop_back();
+            }
+            else if (t.text == "?")
+            {
+                dropLogical();
+                open.push_back({ depth, Kind::Ternary, true });
+            }
+            else if (t.text == ":")
+            {
+                dropLogical();
+                if (!open.empty() && open.back().kind == Kind::Ternary && open.back().ternaryThen
+                    && open.back().depth == depth)
+                    open.back().ternaryThen = false;
+            }
+            else if (t.text == "&&" || t.text == "||")
+                open.push_back({ depth, Kind::Logical, false });
+        }
+        const bool anyUse = std::any_of(def.params.begin(), def.params.end(), [&](const std::string& p) {
+            return std::find_if(toks.begin(), toks.end(), [&](const Tok& t) { return t.ident && t.text == p; }) != toks.end();
+        });
+        // A variadic macro whose body names no parameter never evaluates its arguments (matches clang).
+        if (variadic && !anyUse) return {};
+        for (size_t a = 0; a < def.params.size() && a < argc && a < sideEffects.size(); ++a)
+        {
+            if (!sideEffects[a]) continue;
+            if (uncond[a] == 1 && cond[a] == 0) continue;
+            // cflat_vaN is the expanded spelling of the variadic tail.
+            const std::string& param = def.params[a];
+            const std::string shown = param.rfind("cflat_va", 0) == 0 ? std::string("__VA_ARGS__") : param;
+            const size_t uses = uncond[a] + cond[a];
+            if (uses == 0 && unev[a] == 0)
+                return LocalizeMessage("macro '{}' drops argument '{}'; an argument with side effects would be evaluated where C does not evaluate it",
+                                       { name, shown });
+            if (uses <= 1)
+                return LocalizeMessage("macro '{}' uses argument '{}' only in a conditional or unevaluated position; an argument with side effects would be evaluated a different number of times than in C",
+                                       { name, shown });
+            return LocalizeMessage("macro '{}' uses argument '{}' {} times; an argument with side effects would be evaluated a different number of times than in C",
+                                   { name, shown, std::to_string(uses) });
+        }
+        return {};
+}
+
 void LLVMBackend::RegisterCFunctionMacros(const std::vector<CFunctionMacroEntry>& funcMacros,
                                  const std::string& fileForLsp,
                                  std::vector<CFunctionMacroEntry>* retryMacros)
@@ -10168,6 +10605,14 @@ void LLVMBackend::RegisterCFunctionMacros(const std::vector<CFunctionMacroEntry>
                 cxxFunctionOwnerGroup_.try_emplace(m.name, activeCxxRequestGroup_->primary);
             }
 
+            // A variadic macro has no template until a call fixes its arity (EnsureVariadicMacroArity).
+            if (m.variadic && !m.params.empty() && m.params.back() == "__VA_ARGS__")
+            {
+                cxxVariadicMacros_[m.name] = m;
+                ++accepted;
+                continue;
+            }
+
             // Only generic templates are bound, and `auto F<>()` is no CFlat syntax.
             if (m.params.empty())
             {
@@ -10187,11 +10632,14 @@ void LLVMBackend::RegisterCFunctionMacros(const std::vector<CFunctionMacroEntry>
             if (!TranslateMacroBody(m, translatedBody) || HasAdjacentIdentifiers(translatedBody))
             {
                 ++rejected;
+                // A rejected macro may still be called through a C++ free function that evaluates the arguments.
+                if (!m.variadic) cMacroDefs_.insert_or_assign(m.name, m);
                 if (retryMacros != nullptr)
                     retryMacros->push_back(m);
                 if (verbose) std::cout << std::format("[verbose]   reject macro {}: body uses unsupported tokens\n", m.name);
                 continue;
             }
+            cMacroDefs_.insert_or_assign(m.name, m);
             generated += "auto " + m.name + "<";
             for (size_t i = 0; i < m.params.size(); ++i)
             {

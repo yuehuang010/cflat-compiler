@@ -1,5 +1,7 @@
 import cpp "cpp_interop_cxxconv.hpp";
 
+const double fnarrow2Global = 2.5;
+
 extern int main()
 {
     i64 signedValue = 3;
@@ -223,6 +225,64 @@ extern int main()
     }
     expect_error("narrows to the C++ parameter's 'short'") {
         cxxconv.CxxOvfShortCtor a { 2147483647 + 2147483647 + 2 };
+    }
+    bool runtimeBool = signedValue > 0;
+    expect_error("narrows to the C++ field's 'float'") {
+        cxxconv.FnFltAgg a = { .f = runtimeBool };
+    }
+    expect_error("narrows to the C++ field's 'double'") {
+        cxxconv.DoubleAgg a = { .scalar = runtimeBool };
+    }
+    double runtimeLow = 1.25;
+    double runtimeHigh = 2.5;
+    expect_error("narrows to the C++ field's 'float'") {
+        cxxconv.FnFltAgg a = { .f = signedValue > 0 ? runtimeLow : runtimeHigh };
+    }
+    expect_error("narrows to the C++ field's 'float'") {
+        cxxconv.FnFltAgg a = { .f = fnarrow2Global };
+    }
+    expect_error("narrows to the C++ field's 'float'") {
+        cxxconv.FnFltAgg a = { .f = cxxconv.FnKD / 0.0 };
+    }
+    expect_error("narrows to the C++ field's 'float'") {
+        cxxconv.FnFltAgg a = { .f = cxxconv.FnKD / cxxconv.FnKZ };
+    }
+    expect_error("brace-list element 1 of 'cxxconv.CxxOvfShortCtor' narrows to the C++ parameter's 'short'") {
+        cxxconv.CxxOvfShortCtor* p = new cxxconv.CxxOvfShortCtor{ 2147483647 + 2147483647 + 2 };
+    }
+    expect_error("brace-list element 1 of 'cxxconv.ShortSrc' narrows to the C++ parameter's 'short'") {
+        cxxconv.ShortSrc* p = new cxxconv.ShortSrc{ 70000 };
+    }
+    expect_error("brace-list element 1 of 'cxxconv.LRef' narrows to the C++ parameter's 'int'") {
+        cxxconv.LRef* p = new cxxconv.LRef{ CXXCONV_OVF_LMAX + CXXCONV_OVF_LMAX + 2 };
+    }
+    expect_error("brace-list element 2 of 'cxxconv.CxxOvfPairCtor' narrows to the C++ parameter's 'short'") {
+        cxxconv.CxxOvfPairCtor* p = new cxxconv.CxxOvfPairCtor{ 1, 2147483647 + 1 };
+    }
+    expect_error("brace-list element 2 of 'cxxconv.NvPtrShort' narrows to the C++ parameter's 'short'") {
+        cxxconv.NvPtrShort* p = new cxxconv.NvPtrShort{ nullptr, 2147483647 + 1 };
+    }
+    expect_error("brace-list element 1 of 'cxxconv.NvFloatCtor' narrows to the C++ parameter's 'float'") {
+        cxxconv.NvFloatCtor* p = new cxxconv.NvFloatCtor{ 16777217 };
+    }
+    expect_error("brace-list element 1 of 'cxxconv.NvBoolCtor' narrows to the C++ parameter's 'bool'") {
+        cxxconv.NvBoolCtor* p = new cxxconv.NvBoolCtor{ 2 };
+    }
+    expect_error("brace-list element 1 of 'cxxconv.NvUcharCtor' narrows to the C++ parameter's 'u8'") {
+        cxxconv.NvUcharCtor* p = new cxxconv.NvUcharCtor{ -1 };
+    }
+    expect_error("brace-list element 1 of 'cxxconv.NvEnumShort' narrows to the C++ parameter's 'short'") {
+        cxxconv.NvEnumShort* p = new cxxconv.NvEnumShort{ cxxconv.NvEnumBigV };
+    }
+    expect_error("brace-list element 1 of 'cxxconv.NvUintCtor' narrows to the C++ parameter's") {
+        cxxconv.NvUintCtor* p = new cxxconv.NvUintCtor{ -1 };
+    }
+    expect_error("has no constructor whose parameter types match these arguments") {
+        cxxconv.NvShortOrPtr* p = new cxxconv.NvShortOrPtr{ 70000 };
+    }
+    expect_error("has no constructor whose parameter types match these arguments") {
+        int x = 5;
+        cxxconv.NvShortOrPtr* p = new cxxconv.NvShortOrPtr{ x };
     }
     return 0;
 }

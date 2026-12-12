@@ -1,0 +1,10 @@
+import cpp "cpp_interop_cxxconv.hpp";
+
+expect_error("no overload of 'cxxconv6.takeTRef' matches the given arguments") {
+    int holderTernaryNonConstRef(int k) {
+        cxxconv6.TrivRefQHolder h = cxxconv6.TrivRefQHolder(5);
+        return cxxconv6.takeTRef(k ? h : cxxconv6.mkTrivRefQHolder(7));
+    }
+}
+
+extern int main() { return 0; }

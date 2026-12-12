@@ -752,6 +752,14 @@ LLVMBackend::TypeAndValue VisibleVariableType(LLVMBackend* compiler, const std::
         return compiler->GetGlobalVariableNV(nsQualified).TypeAndValue;
     return compiler->GetGlobalVariableNV(name).TypeAndValue;
 }
+// sizeof/alignof operand type for a bare name: a C++ reference global measures its referent (type only, no loads).
+LLVMBackend::TypeAndValue SizeOfBareNameType(LLVMBackend* compiler, const std::string& name)
+{
+    auto typeValue = VisibleVariableType(compiler, name);
+    if (compiler->FindVariableScopeDepth(name) != SIZE_MAX || compiler->HasMemberVariable(name))
+        return typeValue;
+    return compiler->CxxReferenceReferentType(typeValue);
+}
 antlr4::tree::TerminalNode* BareTypeNameIdentifier(CFlatParser::TypeNameContext* typeName)
 {
     if (typeName == nullptr || typeName->abstractDeclarator() != nullptr) return nullptr;

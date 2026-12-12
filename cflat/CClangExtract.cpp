@@ -3065,6 +3065,7 @@ namespace cflat_cinterop
                 {
                     RawFuncMacro fm;
                     fm.name = name;
+                    fm.variadic = mi->isVariadic();
                     for (const IdentifierInfo* p : mi->params())
                         fm.params.push_back(p->getName().str());
                     for (const Token& tok : mi->tokens())
@@ -7712,8 +7713,7 @@ namespace cflat_cinterop
             return s;
         }
 
-        // A by-value parameter or return whose record was only NAMED (an uninstantiated
-        // specialization) has no layout; clang CodeGen cannot arrange such a prototype.
+        // Any incomplete by-value record lacks the layout clang CodeGen needs to arrange it.
         static bool ProtoHasIncompleteRecord(const FunctionProtoType* fpt)
         {
             auto incomplete = [](QualType t) {
@@ -8509,8 +8509,36 @@ namespace cflat_cinterop
                 if (ProtoHasIncompleteRecord(fpt.getTypePtr()))
                 {
                     if (st.out.sigs[idx].bindRefusal.empty())
-                        st.out.sigs[idx].bindRefusal =
-                            "uses a C++ class template specialization that the header never instantiates";
+                    {
+                        auto plainIncompleteClass = [&](QualType type) -> std::string {
+                            type = type.getCanonicalType();
+                            const auto* record = type->getAsCXXRecordDecl();
+                            if (record == nullptr || !type->isIncompleteType()
+                                || llvm::isa<ClassTemplateSpecializationDecl>(record))
+                                return {};
+                            return CanonicalSpelling(ctx, type);
+                        };
+                        const std::string functionName = st.out.sigs[idx].name.empty()
+                            ? fd->getNameAsString() : st.out.sigs[idx].name;
+                        std::string refusal;
+                        if (std::string bad = plainIncompleteClass(fpt->getReturnType());
+                            !bad.empty())
+                            refusal = std::format("return type of '{}' has incomplete C++ class type '{}' "
+                                                  "(declared but never defined in the header)",
+                                                  functionName, bad);
+                        for (unsigned param = 0;
+                             refusal.empty() && param < fpt->getNumParams(); ++param)
+                            if (std::string bad = plainIncompleteClass(fpt->getParamType(param));
+                                !bad.empty())
+                                refusal = std::format(
+                                    "argument {} of '{}' has incomplete C++ class type '{}' "
+                                    "(declared but never defined in the header); "
+                                    "pass it by pointer or reference",
+                                    param + 1, functionName, bad);
+                        if (refusal.empty())
+                            refusal = "uses a C++ class template specialization that the header never instantiates";
+                        st.out.sigs[idx].bindRefusal = std::move(refusal);
+                    }
                     continue;
                 }
                 if (ProtoHasInvalidRecord(fpt.getTypePtr()))

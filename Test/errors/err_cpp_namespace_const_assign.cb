@@ -138,4 +138,105 @@ extern int main()
     expect_error("cannot assign to 'gpc': it is a const C++ object") {
         gpc += 1;
     }
+    // A const C++ reference static member is a read-only referent: no write through it.
+    expect_error("cannot assign to 'SrfHolder.cr': it is a const C++ object") {
+        SrfHolder.cr = 1;
+    }
+    expect_error("it is reached through a pointer to const ('srf_bcgr')") {
+        srf_bcgr = 1;
+    }
+    expect_error("cannot modify 'srf_bcgr': it is reached through a pointer to const ('srf_bcgr')") {
+        srf_bcgr += 1;
+    }
+    expect_error("cannot increment 'srf_bcgr': it is reached through a pointer to const ('srf_bcgr')") {
+        srf_bcgr++;
+    }
+    expect_error("cannot initialize variable 'p' of type 'int*' from a value of type 'int'") {
+        int* p = srf_bgr;
+    }
+    expect_error("indirection requires pointer operand ('int' invalid)") {
+        *srf_bgr = 3;
+    }
+    expect_error("parameter 'x' of 'srf_takerr' is an rvalue reference; pass 'move") {
+        int t = srf_takerr(srf_bgr);
+    }
+    expect_error("parameter 'x' of 'srf_takerr' is an rvalue reference; pass 'move") {
+        int t = srf_takerr(srf_rf.f);
+    }
+    // A named C++ T&& static member is an lvalue: binding it to T&& needs an explicit move.
+    expect_error("parameter 'x' of 'srf_takerr' is an rvalue reference; pass 'move") {
+        int t = srf_takerr(SrfHolder.rr);
+    }
+    // CONSTMV: `move` of a const scalar is a const xvalue; a non-const `int&&` never binds it.
+    expect_error("the moved const 'int' value cannot bind the non-const rvalue reference parameter 'x'") {
+        int t = srf_takerr(move srf_bcgr);
+    }
+    expect_error("the moved const 'int' value cannot bind the non-const rvalue reference parameter 'x'") {
+        int t = srf_takerr(move SrfHolder.cr);
+    }
+    expect_error("the moved const 'int' value cannot bind the non-const rvalue reference parameter 'x'") {
+        int t = srf_takerr(move SrfNS.cgr);
+    }
+    expect_error("the moved const 'int' value cannot bind the non-const rvalue reference parameter 'x'") {
+        const int c = 5;
+        int t = srf_takerr(move c);
+    }
+    expect_error("the moved const 'double' value cannot bind the non-const rvalue reference parameter 'x'") {
+        const double d = 1.5;
+        double t = srf_takedrr(move d);
+    }
+    expect_error("argument 1 of C++ constructor 'SrfRrCtor': binding drops 'const' qualifier for reference type 'int&&'") {
+        const int c = 5;
+        SrfRrCtor k = SrfRrCtor(move c);
+    }
+    // CONSTREST: a namespace-scope const with a constant initializer folds, yet names a const object.
+    expect_error("the moved const 'int' value cannot bind the non-const rvalue reference parameter 'x'") {
+        int t = srf_takerr(move srf_kcg);
+    }
+    expect_error("the moved const 'int' value cannot bind the non-const rvalue reference parameter 'x'") {
+        int t = srf_takerr(move SRF_KCE);
+    }
+    expect_error("the moved const 'int' value cannot bind the non-const rvalue reference parameter 'x'") {
+        int t = srf_takerr(move (srf_kcg));
+    }
+    expect_error("the const 'int' value cannot bind the non-const reference parameter 'x' of type 'int&'") {
+        int t = srf_takelr(srf_kcg);
+    }
+    expect_error("argument 1 of C++ constructor 'SrfRrCtor': binding drops 'const' qualifier for reference type 'int&&'") {
+        SrfRrCtor k = SrfRrCtor(move srf_kcg);
+    }
+    // A `T*&&` never takes a pointee const it lacks, nor a moved const pointer object.
+    expect_error("cannot pass const pointer argument 1 ('cp') to mutable C++ pointer parameter 'p'") {
+        const int* cp = &srf_g;
+        int t = srf_takepr(move cp);
+    }
+    expect_error("const pointer argument 1 ('<argument>') to mutable C++ pointer parameter 'p'") {
+        int t = srf_takepr(move srf_gcp);
+    }
+    expect_error("the moved const 'int*' value cannot bind the non-const rvalue reference parameter 'p'") {
+        int t = srf_takepr(move srf_gpc);
+    }
+    expect_error("the moved const 'const int*' value cannot bind the non-const rvalue reference parameter 'p'") {
+        const int* cp = &srf_g;
+        int t = srf_takecpr(move cp);
+    }
+    expect_error("const pointer argument 1 ('ck') to mutable C++ pointer parameter 'p'") {
+        SrfPk k = SrfPk();
+        const SrfPk* ck = &k;
+        int t = srf_takekr(move ck);
+    }
+    // The moved const pointer object at a constructor (paren, brace) and a template parameter.
+    expect_error("argument 1 of C++ constructor 'SrfPrCtor': binding drops 'const' qualifier for reference type 'int*&&'") {
+        SrfPrCtor k = SrfPrCtor(move srf_gpc);
+    }
+    expect_error("argument 1 of C++ constructor 'SrfPrCtor': binding drops 'const' qualifier for reference type 'int*&&'") {
+        SrfPrCtor k = {move srf_gpc};
+    }
+    expect_error("argument 1 of C++ constructor 'SrfCprCtor': binding drops 'const' qualifier for reference type 'const int*&&'") {
+        const int* cp = &srf_g;
+        SrfCprCtor k = {move cp};
+    }
+    expect_error("the moved const 'int*' value cannot bind the non-const rvalue reference parameter") {
+        int t = srf_tq(move srf_gpc, 1);
+    }
 }

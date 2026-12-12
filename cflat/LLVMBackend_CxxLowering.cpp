@@ -2584,6 +2584,70 @@ const LLVMBackend::CxxClassInfo::Structor* LLVMBackend::SelectCxxConstructorList
             }
             if (!ambiguous) legacyPick(pool);
         }
+        // A refused constructor stays in the raw record but is absent from the overload list: match it
+        // when every argument spells its by-value parameter exactly (C++ still ranks it).
+        auto refusedByValueCtor = [&]() -> const cflat_cinterop::RawCxxMember* {
+            if (argVars != nullptr)
+                if (auto record = cxxRecordEntries_.find(typeName);
+                    record != cxxRecordEntries_.end())
+                    for (const auto& member : record->second.members)
+                    {
+                        if (member.kind != cflat_cinterop::RawCxxMember::Constructor
+                            || !member.bindRefusal.starts_with("takes '")
+                            || member.paramTypes.size() < argVars->size() + 1
+                            || member.defaultArgs.size() != member.paramTypes.size())
+                            continue;
+                        bool defaultsAvailable = true;
+                        for (size_t i = argVars->size() + 1; i < member.defaultArgs.size(); ++i)
+                            defaultsAvailable = defaultsAvailable
+                                && !member.defaultArgs[i].kind.empty()
+                                && member.defaultArgs[i].kind != "unsupported";
+                        if (!defaultsAvailable) continue;
+                        const bool sameArguments = CxxArgumentsSpellMatch(
+                            *argVars, member.paramTypes, 1);
+                        if (sameArguments) return &member;
+                    }
+            return nullptr;
+        };
+        // clang ranks the refused by-value overload equal to a reference overload that binds the same
+        // arguments (an lvalue vs const T&/T&, an xvalue vs T&&): the call is ambiguous.
+        const cflat_cinterop::RawCxxMember* refusedTie = nullptr;
+        if (!ambiguous && found != nullptr && argVars != nullptr
+            && found->params.size() == argVars->size() + 1)
+            if (const auto* refused = refusedByValueCtor(); refused != nullptr)
+            {
+                bool tie = true;
+                bool anyReference = false;
+                for (size_t k = 1; k < found->params.size() && tie; ++k)
+                {
+                    const size_t i = k - 1;
+                    const TypeAndValue& param = found->params[k];
+                    // A suffix-less literal has no TypeName: its C++ identity is the refused spelling.
+                    const TypeAndValue& argument = (*argVars)[i].TypeAndValue;
+                    if (!argument.TypeName.empty())
+                    {
+                        if (param.TypeName != argument.TypeName) { tie = false; break; }
+                    }
+                    else if (std::string selectedSpelling;
+                             !CxxSpellingForCflatType(param.TypeName, selectedSpelling)
+                             || SqueezeCxxSpelling(selectedSpelling)
+                                != SqueezeCxxSpelling(refused->paramTypes[k]))
+                    { tie = false; break; }
+                    const bool isReference = param.IsAlias || param.IsRvalueRef;
+                    if (!isReference) { tie = !param.Pointer; continue; }
+                    anyReference = true;
+                    if (param.IsRvalueRef)
+                        tie = argumentIsRvalue(i);
+                    else
+                        tie = param.CxxConstRef() || !argumentIsRvalue(i);
+                }
+                if (tie && anyReference) refusedTie = refused;
+            }
+        if (refusedTie != nullptr && !ambiguous)
+        {
+            ambiguous = true;
+            tied.assign(1, found);
+        }
         if (ambiguous)
         {
             why = "matches more than one constructor overload";
@@ -2610,6 +2674,13 @@ const LLVMBackend::CxxClassInfo::Structor* LLVMBackend::SelectCxxConstructorList
                     if (candidate->params[i].Pointer)
                         shape += candidate->params[i].IsAlias ? "&" : "*";
                 }
+                listed += (listed.empty() ? "" : ", ") + shape + ")";
+            }
+            if (refusedTie != nullptr)
+            {
+                std::string shape = DisplayCxxClassName(typeName) + "(";
+                for (size_t i = 1; i < refusedTie->paramTypes.size(); ++i)
+                    shape += (i > 1 ? ", " : "") + refusedTie->paramTypes[i];
                 listed += (listed.empty() ? "" : ", ") + shape + ")";
             }
             if (!listed.empty()) why += " (" + listed + ")";
@@ -2690,8 +2761,18 @@ const LLVMBackend::CxxClassInfo::Structor* LLVMBackend::SelectCxxConstructorList
                 if (!causeLine.empty()) why += std::format(" (clang: {})", causeLine);
                 return nullptr;
             }
+        // A refused constructor stays in the raw record but is absent from the overload list: name its
+        // incomplete by-value parameter when the arguments match it exactly (whatever else is viable by arity).
+        auto incompleteCtorRefusal = [&]() -> std::string {
+            if (const auto* member = refusedByValueCtor(); member != nullptr)
+                return std::format("has an incomplete by-value constructor parameter: {}",
+                                   member->bindRefusal);
+            return {};
+        };
         if (candidates == 0)
         {
+            if (std::string refusal = incompleteCtorRefusal(); !refusal.empty())
+            { why = std::move(refusal); return nullptr; }
             why = std::format("has no constructor taking {} argument(s)", (uint64_t)argTypes.size());
             return nullptr;
         }
@@ -2727,7 +2808,10 @@ const LLVMBackend::CxxClassInfo::Structor* LLVMBackend::SelectCxxConstructorList
                 why = blockedWhy;
             return nullptr;
         }
-        why = CxxCtorNoMatchReason(argTypes);
+        if (std::string refusal = incompleteCtorRefusal(); !refusal.empty())
+            why = std::move(refusal);
+        else
+            why = CxxCtorNoMatchReason(argTypes);
         return nullptr;
     }
 
@@ -2769,6 +2853,7 @@ static bool ZeroLiteralAsNullptrArgument(const LLVMBackend::NamedVariable& arg, 
         out.LiteralIdentity.clear();
         out.IsCxxMacroGlobal = false;
         out.IsCxxNullIntegerMacro = false;
+        out.CxxFoldedConstGlobal = nullptr;
         out.TypeAndValue = {};
         out.TypeAndValue.IsCxxNullptrT = true;
         return true;
@@ -3081,9 +3166,10 @@ LLVMBackend::CxxArgConversion LLVMBackend::ClassifyCxxImplicitArgument(
             return answer(CxxArgConversion::Convertible);
         if (!ExplicitCxxConstructorBlocking(param.TypeName, { argType }).empty())
             return answer(CxxArgConversion::ExplicitCtor);
-        // A class source whose only route is its `operator X()` into a `const X&` / `X&&`:
-        // clang copy-initializes the temporary (an ambiguous or explicit route refuses there).
-        if ((param.IsRvalueRef || param.CxxConstRef()) && !argType.Pointer
+        // A class source whose only route is its `operator X()` into a by-value / reference param:
+        // clang copy-initializes the result (an ambiguous or explicit route refuses there).
+        const bool byValueClassParam = cxxByValueParam && !param.Pointer && !param.IsCxxRef();
+        if ((byValueClassParam || param.IsRvalueRef || param.CxxConstRef()) && !argType.Pointer
             && IsCxxRecord(argType.TypeName) && HasImplicitClassConversionOperator(argType.TypeName))
         {
             NamedVariable probe = arg;
@@ -3958,9 +4044,11 @@ bool LLVMBackend::MaterializeImplicitCxxClassArgument(NamedVariable& arg,
             && info != nullptr && info->hasCtorTemplate
             && (bothTemplateSpecializations || plainClassPair)
             && IsCxxRecord(argType.TypeName);
-        // Only an `operator X()` converts a class source into a reference parameter (above).
+        const bool byValueClassParam = !param.Pointer && !param.IsCxxRef();
+        // A source `operator X()` can be the only route into a by-value or reference parameter.
         const bool operatorOnly = ctor == nullptr && !slicesToBase && !argType.Pointer
-            && (param.IsRvalueRef || param.CxxConstRef()) && IsCxxRecord(argType.TypeName)
+            && (byValueClassParam || param.IsRvalueRef || param.CxxConstRef())
+            && IsCxxRecord(argType.TypeName)
             && HasImplicitClassConversionOperator(argType.TypeName);
         const bool unnamedEnumTemplateSelection = CxxUnnamedEnumTemplateArgument(param.TypeName, arg);
         const bool defaultedCtorTie = HasDefaultedCxxConstructorTie(
@@ -4190,6 +4278,34 @@ bool LLVMBackend::HasImplicitClassConversionOperator(const std::string& sourceTy
         return hasOperator(hasOperator, sourceType);
 }
 
+bool LLVMBackend::HasImplicitClassConversionTo(const std::string& sourceType, const std::string& targetType)
+{
+        std::set<std::string> visited;
+        auto hasOperator = [&](auto&& self, const std::string& type) -> bool {
+            if (!visited.insert(type).second) return false;
+            EnsureCxxRecordProjected(type, false);
+            auto record = cxxRecordEntries_.find(type);
+            if (record == cxxRecordEntries_.end()) return false;
+            for (const auto& member : record->second.members)
+            {
+                if (!member.isConversion || member.isExplicit || member.isDeleted) continue;
+                TypeAndValue returnType;
+                if (!MapCTypeToTypeAndValue(member.retType, returnType, /*cxxBoundary*/ true)) continue;
+                // A reference return converts by value too; a derived result converts to its base.
+                const std::string result = ResolveTypeAlias(returnType.TypeName);
+                // A C++ reference maps to Pointer with no '*' in its spelling; a pointer has one.
+                if (member.retType.find('*') == std::string::npos && !returnType.ElemPointer
+                    && (result == ResolveTypeAlias(targetType) || IsCxxBaseOf(targetType, result)))
+                    return true;
+            }
+            for (const auto& base : record->second.bases)
+                if (base.access == cflat_cinterop::AccessPublic && self(self, base.name))
+                    return true;
+            return false;
+        };
+        return hasOperator(hasOperator, sourceType);
+}
+
 std::string LLVMBackend::CxxSourceOperatorResultClass(const std::string& sourceType,
                                                       const std::string& targetType)
 {
@@ -4219,6 +4335,74 @@ std::string LLVMBackend::CxxSourceOperatorResultClass(const std::string& sourceT
         };
         collect(collect, sourceType);
         return !unknown && results.size() == 1 ? *results.begin() : std::string();
+}
+
+/*
+ * Does `sourceType` reach `targetType` through an implicit by-value `operator targetType()`, with no
+ * reference-returning operator to it and no conversion template? Only then is the converted object a
+ * fresh prvalue the caller can own (a `T&` referent keeps the wrapper path).
+ */
+bool LLVMBackend::CxxByValueOperatorReachesClass(const std::string& sourceType,
+                                                 const std::string& targetType)
+{
+        const std::string target = ResolveTypeAlias(targetType);
+        std::set<std::string> visited;
+        bool byValue = false;
+        bool other = false;
+        auto collect = [&](auto&& self, const std::string& type) -> void {
+            if (!visited.insert(type).second) return;
+            EnsureCxxRecordProjected(type, false);
+            auto record = cxxRecordEntries_.find(type);
+            if (record == cxxRecordEntries_.end()) return;
+            if (record->second.hasConversionTemplate) other = true;
+            for (const auto& member : record->second.members)
+            {
+                if (!member.isConversion || member.isExplicit || member.isDeleted) continue;
+                TypeAndValue returnType;
+                if (!MapCTypeToTypeAndValue(member.retType, returnType, /*cxxBoundary*/ true)
+                    || returnType.TypeName.empty()
+                    || ResolveTypeAlias(returnType.TypeName) != target)
+                    continue;
+                if (member.retType.find_first_of("&*") != std::string::npos) other = true;
+                else byValue = true;
+            }
+            for (const auto& base : record->second.bases)
+                if (base.access == cflat_cinterop::AccessPublic) self(self, base.name);
+        };
+        collect(collect, sourceType);
+        return byValue && !other;
+}
+
+/*
+ * ADLCONV: build each by-value class argument a selected implicit-conversion wrapper would have
+ * converted inside its own body, as `T t = arg;` in caller-owned storage destroyed at the end of
+ * the caller's full-expression. Emits nothing unless every slot's copy-init wrapper binds.
+ */
+bool LLVMBackend::MaterializeCxxUdcByValueArguments(const std::string& wrapperName,
+                                                    std::vector<NamedVariable>& arguments)
+{
+        auto slots = cxxUdcByValueClassArgs_.find(wrapperName);
+        if (slots == cxxUdcByValueClassArgs_.end()) return false;
+        struct Plan { size_t index; NamedVariable source; std::string target; std::string ctor; };
+        std::vector<Plan> plans;
+        for (const auto& [index, target] : slots->second)
+        {
+            if (index >= arguments.size()) return false;
+            llvm::Type* objectType = GetType(TypeAndValue{ .TypeName = target });
+            if (objectType == nullptr || !objectType->isSized()) return false;
+            NamedVariable source = arguments[index];
+            source.TypeAndValue = InferImplicitCxxArgumentType(arguments[index], *this);
+            source.TypeAndValue.VariableName.clear();
+            std::string ctor;
+            std::string error;
+            if (!RequestCxxVariadicConstructor(target, { source }, ctor, error, /*copyInit*/ true))
+                return false;
+            plans.push_back({ index, std::move(source), target, std::move(ctor) });
+        }
+        for (const Plan& plan : plans)
+            ConstructThroughCxxCtorWrapper(arguments[plan.index], plan.source, plan.target, plan.ctor,
+                                           nullptr);
+        return true;
 }
 
 bool LLVMBackend::HasDeletedConvertingCtor(const std::string& targetType)
@@ -7207,6 +7391,15 @@ bool IsCxxScalarReferenceDest(const LLVMBackend::TypeAndValue& dest, bool enumRe
 }
 }
 
+void LLVMBackend::CxxClassScalarSlotDest(const TypeAndValue& slot, TypeAndValue& dest) const
+{
+        dest = slot;
+        const std::string enumKey = ResolveEnumTypeName(slot.TypeName);
+        if (enumKey.empty()) return;
+        if (dest.EnumBacking.empty())
+                dest.EnumBacking = GetEnumBackingType(enumKey);
+}
+
 std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeName,
                                                  const TypeAndValue& dest,
                                                  bool allowExplicit,
@@ -7330,11 +7523,37 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
         auto* self = const_cast<LLVMBackend*>(this);
         self->EnsureCxxConversionOperatorsProjected(sourceTypeName);
         const CxxClassInfo* info = GetCxxClassInfo(sourceTypeName);
+        // A deleted conversion errors only when overload resolution chooses it for the receiver:
+        // a viable non-deleted member that ranks better ([over.match.funcs]) wins instead.
+        auto deletedConversionChosen = [&](const std::vector<cflat_cinterop::RawCxxMember>& members,
+                                           const cflat_cinterop::RawCxxMember& deleted) {
+            if (receiver == nullptr) return true;
+            const bool rvalueReceiver = IsCxxObjectRvalue(*receiver);
+            const bool constReceiver = receiver->TypeAndValue.IsConstObject() || receiver->TypeAndValue.CxxConstRef();
+            // Rank 0 is best; -1 means the member is not viable for this receiver.
+            auto rank = [&](const cflat_cinterop::RawCxxMember& m) {
+                if (constReceiver && !m.isConst) return -1;
+                if (!rvalueReceiver && m.refQualifier == cflat_cinterop::CxxRefQualifierRValue) return -1;
+                if (rvalueReceiver && m.refQualifier == cflat_cinterop::CxxRefQualifierLValue) return -1;
+                if (!rvalueReceiver) return m.isConst ? 1 : 0;
+                return (m.refQualifier == cflat_cinterop::CxxRefQualifierRValue ? 0 : 1) + (m.isConst ? 2 : 0);
+            };
+            const int deletedRank = rank(deleted);
+            if (deletedRank < 0) return false;
+            for (const auto& m : members)
+                if (!m.isDeleted && m.isConversion && m.name == deleted.name)
+                {
+                    const int r = rank(m);
+                    if (r >= 0 && r < deletedRank) return false;
+                }
+            return true;
+        };
         if (allowExplicit)
             if (auto record = cxxRecordEntries_.find(sourceTypeName);
                 record != cxxRecordEntries_.end())
                 for (const auto& member : record->second.members)
-                    if (member.isDeleted && member.name == "operator " + dest.TypeName)
+                    if (member.isDeleted && member.name == "operator " + dest.TypeName
+                        && deletedConversionChosen(record->second.members, member))
                     {
                         std::string sourceSpelling;
                         if (!CxxSpellingForCflatType(sourceTypeName, sourceSpelling))
@@ -7590,13 +7809,21 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
                 const auto more = candidateNames(spelling);
                 names.insert(names.end(), more.begin(), more.end());
             }
+            // In a cast the explicit twin of an implicit operator competes too (spelled as in the exact-match loop).
+            if (allowExplicit && dest.IsPrimitive() && !dest.Pointer && !classReferenceTarget)
+            {
+                const std::string spelled = CanonicalPrimitiveTypeName(ResolveTypeAlias(dest.TypeName));
+                names.push_back("__cflat_explicit_operator " + spelled);
+                names.push_back(sourceTypeName + ".__cflat_explicit_operator " + spelled);
+            }
             for (const std::string& name : names)
             {
                 // An explicit `&&` conversion is no implicit competitor (same filter as usable()).
                 const size_t qualifier = name.find(".operator ");
-                const bool explicitConversion = info != nullptr
-                    && info->explicitConversions.count(qualifier == std::string::npos
-                            ? name : name.substr(qualifier + 1)) != 0;
+                const bool explicitConversion = name.find("__cflat_explicit_operator ") != std::string::npos
+                    || (info != nullptr
+                        && info->explicitConversions.count(qualifier == std::string::npos
+                            ? name : name.substr(qualifier + 1)) != 0);
                 if (explicitConversion && !allowExplicit) continue;
                 auto found = functionTable.find(name);
                 if (found == functionTable.end()) continue;
@@ -7686,7 +7913,17 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
         std::vector<std::pair<std::string, std::string>> derivedCandidates;
         std::vector<int> derivedReceiverRanks;
         bool exactAddsConst = false;
-        for (const std::string& name : candidateNames(dest.TypeName))
+        // A cast is direct-initialization ([expr.cast] 4): an explicit conversion competes beside its
+        // implicit twin. Registration spells the explicit one "__cflat_explicit_<name>" (CRecords), so
+        // list it last; a tie keeps the implicit name.
+        std::vector<std::string> exactNames = candidateNames(dest.TypeName);
+        if (allowExplicit && dest.IsPrimitive() && !dest.Pointer && !classReferenceTarget)
+        {
+            const std::string spelled = CanonicalPrimitiveTypeName(ResolveTypeAlias(dest.TypeName));
+            exactNames.push_back("__cflat_explicit_operator " + spelled);
+            exactNames.push_back(sourceTypeName + ".__cflat_explicit_operator " + spelled);
+        }
+        for (const std::string& name : exactNames)
         {
             bool addsConst = false;
             int receiverRankOfName = 0;
@@ -7696,7 +7933,8 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
                     return name;
                 if (canonical(returnTypeName) == resolvedDestType)
                 {
-                    if (exactName.empty())
+                    // The implicit object ranks first: the lowest receiver rank wins, a tie keeps the first.
+                    if (exactName.empty() || receiverRankOfName < exactReceiverRank)
                     {
                         exactName = name;
                         exactAddsConst = addsConst;

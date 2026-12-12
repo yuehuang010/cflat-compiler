@@ -758,6 +758,7 @@ namespace cflat_cinterop
     {
         std::string name;
         std::vector<std::string> params;
+        bool variadic = false;
         std::string body;
         std::string file;
         int line = 1;

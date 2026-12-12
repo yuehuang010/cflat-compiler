@@ -1018,6 +1018,7 @@ bool LLVMBackend::EmitCxxImplicitArgumentConversions(
         };
 
         bool newlyBound = false;
+        std::map<std::string, std::vector<const CxxImplicitArgumentCandidate*>> wrapperTargets;
         for (const CxxImplicitArgumentCandidate& candidate : candidates)
         {
             std::vector<ActualArgument> candidateActuals;
@@ -1071,6 +1072,7 @@ bool LLVMBackend::EmitCxxImplicitArgumentConversions(
             for (const auto& actual : candidateActuals) hashKey += actual.spelling;
             const uint64_t hash = HashWrapperKey(hashKey);
             const std::string wrapperName = std::format("__cflat_udc_{:016x}", hash);
+            wrapperTargets[wrapperName].push_back(&candidate);
             bool alreadyBound = false;
             if (auto fit = functionTable.find(candidate.lookupName); fit != functionTable.end())
                 for (const auto& symbol : fit->second)
@@ -1170,6 +1172,31 @@ bool LLVMBackend::EmitCxxImplicitArgumentConversions(
             if (!registered && !wrapperRefusal.empty())
                 cxxImplicitConversionRefusal_ = std::move(wrapperRefusal);
             newlyBound = newlyBound || registered;
+        }
+        // ADLCONV: clang initializes a by-value class parameter from `operator T()` in the caller's
+        // full-expression. Record those slots of a wrapper whose call has one C++ target.
+        for (const auto& [wrapperName, targets] : wrapperTargets)
+        {
+            cxxUdcByValueClassArgs_.erase(wrapperName);
+            if (targets.size() != 1) continue;
+            const CxxImplicitArgumentCandidate& candidate = *targets.front();
+            std::vector<std::pair<size_t, std::string>> slots;
+            for (size_t i = candidate.instanceMember ? 1u : 0u; i < arguments.size(); ++i)
+            {
+                const std::string& raw = candidate.parameterTypes[i];
+                if (raw.find_first_of("&*") != std::string::npos) continue;
+                TypeAndValue target;
+                if (!MapCTypeToTypeAndValue(raw, target, /*cxxBoundary*/ true) || target.Pointer
+                    || target.ElemPointer || !IsCxxRecord(target.TypeName))
+                    continue;
+                const TypeAndValue source = argumentType(arguments[i]);
+                if (source.Pointer || source.IsInterface || !IsCxxRecord(source.TypeName)
+                    || ResolveTypeAlias(source.TypeName) == ResolveTypeAlias(target.TypeName)
+                    || !CxxByValueOperatorReachesClass(source.TypeName, target.TypeName))
+                    continue;
+                slots.emplace_back(i, target.TypeName);
+            }
+            if (!slots.empty()) cxxUdcByValueClassArgs_[wrapperName] = std::move(slots);
         }
         return newlyBound;
 }
@@ -3270,6 +3297,12 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
             expression += close;
             return true;
         };
+        // A bound non-template overload of the name may take a const object the template refuses.
+        bool boundCxxSibling = false;
+        if (auto bound = functionTable.find(functionName); bound != functionTable.end())
+            for (const auto& symbol : bound->second)
+                boundCxxSibling = boundCxxSibling
+                    || (symbol.IsCxx && !symbol.UniqueName.starts_with("__cflat_tpl_"));
         for (size_t i = selected->kind == cflat_cinterop::RawFunctionTemplate::InstanceMember ? 1u : 0u;
              i < arguments.size(); ++i)
         {
@@ -3278,7 +3311,9 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                 == cflat_cinterop::RawFunctionTemplate::InstanceMember ? 1u : 0u);
             bool anyLvalueReference = false, allLvalueReference = true, anyReference = false;
             bool anyPointerConstRef = false, allPointerConstRef = true;
+            size_t fittingCount = 0;
             fittingTemplates([&](const cflat_cinterop::RawFunctionTemplate& c) {
+                ++fittingCount;
                 const std::string* type = templateParameterAt(c, declaredIndex);
                 const bool lvalueReference = type != nullptr && nonConstLvalueReference(*type);
                 anyLvalueReference = anyLvalueReference || lvalueReference;
@@ -3339,6 +3374,10 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                 && !braceForArgument(i) && !stringLiteralArgument
                 && (anyReference || forwardingPosition || uniqueRegistration))
             {
+                // The moved object, for a `T*&&` const-drop check: only where this template alone binds it.
+                if (arg.TypeAndValue.Pointer && !forwardingPosition && fittingCount == 1 && !boundCxxSibling
+                    && IsCxxMovedScalarObject(arg))
+                    arguments[i].CxxMovedPointerObject = arg.Storage;
                 arguments[i].IsRvalue = true;
                 arguments[i].Storage = nullptr;
                 arguments[i].CallerName.clear();

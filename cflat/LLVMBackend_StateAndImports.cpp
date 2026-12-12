@@ -3565,7 +3565,7 @@ LLVMBackend::CMacroEntry LLVMBackend::MacroFromJson(const SjVal& j, const CCache
 
 nlohmann::json LLVMBackend::FuncMacroToJson(const CFunctionMacroEntry& m, CCachePathTable* files)
 {
-        nlohmann::json j = {{"n", m.name}, {"ps", m.params}, {"b", m.body},
+        nlohmann::json j = {{"n", m.name}, {"ps", m.params}, {"v", m.variadic}, {"b", m.body},
                             {"ln", m.line}, {"co", m.col}};
         PathToJson(j, m.file, files);
         return j;
@@ -3580,6 +3580,7 @@ LLVMBackend::CFunctionMacroEntry LLVMBackend::FuncMacroFromJson(const SjVal& j, 
         m.line = j.value("ln", 1);
         m.col  = j.value("co", 0);
         if (j.contains("ps")) m.params = j["ps"].to_string_vector();
+        m.variadic = j.value("v", std::find(m.params.begin(), m.params.end(), "__VA_ARGS__") != m.params.end());
         return m;
     }
 

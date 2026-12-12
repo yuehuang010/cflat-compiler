@@ -6562,6 +6562,24 @@ llvm::Value* LLVMBackend::CallInterfaceMethod(llvm::Value* ifacePtr, const std::
                     ReportAmbiguousCxxConversion(nv.TypeAndValue.TypeName, param,
                                                  ambiguousCandidates);
             }
+            // A C++ class into a scalar (or unscoped enum) parameter converts through its conversion operator, as a direct call does.
+            if (!nv.TypeAndValue.Pointer && !param.Pointer && !param.IsAlias && !param.IsRvalueRef
+                && (IsPrimitiveTypeName(ResolveTypeAlias(param.TypeName)) || !ResolveEnumTypeName(param.TypeName).empty())
+                && IsCxxRecord(nv.TypeAndValue.TypeName))
+            {
+                TypeAndValue convertTo;
+                CxxClassScalarSlotDest(param, convertTo);
+                bool ambiguous = false;
+                std::vector<std::string> ambiguousCandidates;
+                const std::string conversion = convertTo.TypeName.empty() ? std::string()
+                    : CxxConversionOperatorTo(nv.TypeAndValue.TypeName, convertTo, false, nullptr,
+                        &ambiguous, &ambiguousCandidates, &nv);
+                if (ambiguous)
+                    ReportAmbiguousCxxConversion(nv.TypeAndValue.TypeName, convertTo, ambiguousCandidates);
+                if (conversion.empty() || !ApplyCxxConversionOperator(nv, convertTo, false))
+                    LogError(std::format("cannot pass C++ class '{}' to interface method '{}.{}': it does not convert to parameter {}",
+                        DisplayCxxClassName(nv.TypeAndValue.TypeName), ifaceName, methodName, i + 1));
+            }
             const std::string argumentType = SpellType(*this, nv.TypeAndValue);
             const bool referenceConversionOperator = (param.IsAlias || param.IsRvalueRef)
                 && !param.IsCxxRefToPointer && !param.ElemPointer && IsCxxRecord(param.TypeName)

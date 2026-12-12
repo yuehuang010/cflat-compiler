@@ -4490,3 +4490,78 @@ enum CuaBig { CUA_BG1 = 1, CUA_BGBIG = 0x80000000u };
 enum CuaU : unsigned int { CUA_EU1 = 1, CUA_EU2 = 2 };
 inline long long cuaPassLL(long long v) { return v; }
 inline unsigned long long cuaPassULL(unsigned long long v) { return v; }
+
+// STATREF: C++ static data members of reference type are lvalues of their referent.
+inline int srf_g = 7;
+inline int srf_h = 20;
+struct SrfHolder { static int& r; static const int& cr; static int&& rr; };
+inline int& SrfHolder::r = srf_g;
+inline const int& SrfHolder::cr = srf_g;
+inline int&& SrfHolder::rr = static_cast<int&&>(srf_h);
+inline int& srf_bgr = srf_g;
+inline const int& srf_bcgr = srf_g;
+inline int* srf_gp = &srf_h;
+struct SrfRRefHolder { int&& f; };
+inline SrfRRefHolder srf_rf{static_cast<int&&>(srf_h)};
+struct SrfIntRefHolder { int& f; };
+inline SrfIntRefHolder srf_rfi{srf_g};
+namespace SrfNS { inline int& gr = srf_g; }
+struct SrfPt { int x; int y; };
+inline SrfPt srf_pt = {3, 4};
+struct SrfPtHolder { static SrfPt& pr; };
+inline SrfPt& SrfPtHolder::pr = srf_pt;
+inline int srf_tg = 11;
+template<class T> struct SrfTmpl { static T& r; };
+template<class T> T& SrfTmpl<T>::r = srf_tg;
+inline void srf_bump(int& x) { x += 1; }
+inline int srf_twice(int x) { return x * 2; }
+inline int srf_takerr(int&& x) { x += 100; return x; }
+inline int srf_ref_choice(int&) { return 1; }
+inline int srf_ref_choice(int&&) { return 2; }
+// CONSTMV: an xvalue of a const scalar never binds a non-const `T&&` (it drops const).
+inline int srf_takecrr(const int&& x) { return x + 1; }
+inline int srf_crr_choice(int&&) { return 1; }
+inline int srf_crr_choice(const int&) { return 2; }
+inline int srf_crr_pick(int&&) { return 1; }
+inline int srf_crr_pick(const int&&) { return 3; }
+inline double srf_takedrr(double&& x) { return x * 2; }
+namespace SrfNS { inline const int& cgr = srf_g; }
+struct SrfRrCtor { int v; SrfRrCtor(int&& x) : v(x) {} };
+
+// MOVEKG: global C++ class values and references are movable like qualified globals.
+struct Kgm { int v; };
+inline Kgm kgm_root_value{5};
+inline Kgm kgm_root_ref_target{5};
+inline Kgm& kgm_root_ref = kgm_root_ref_target;
+inline Kgm kgm_ret_value{5};
+inline Kgm kgm_ret_target{5};
+inline Kgm& kgm_ret_ref = kgm_ret_target;
+namespace KgmNS {
+inline Kgm nkgv{5};
+inline Kgm nkr_target{5};
+inline Kgm& nkr = nkr_target;
+inline Kgm nkret{5};
+}
+struct KgmStaticHolder { static Kgm value; static Kgm& ref; };
+inline Kgm KgmStaticHolder::value{5};
+inline Kgm kgm_static_target{5};
+inline Kgm& KgmStaticHolder::ref = kgm_static_target;
+inline int kgm_pick(Kgm&& x) { return x.v == 5 ? 105 : 115; }
+inline int kgm_pick(Kgm& x) { return x.v == 5 ? 205 : 215; }
+// CONSTREST: a folded namespace-scope const still names a const object; a `T*&&` never takes a
+// pointee const it lacks, nor a moved const pointer object.
+inline const int srf_kcg = 2;
+constexpr int SRF_KCE = 3;
+inline int srf_takelr(int& x) { return x; }
+inline int srf_takepr(int*&& p) { return *p; }
+inline int srf_takecpr(const int*&& p) { return *p + 1; }
+inline int srf_pchoice(int*&&) { return 1; }
+inline int srf_pchoice(const int* const&) { return 2; }
+inline int* const srf_gpc = &srf_h;
+inline const int* srf_gcp = &srf_g;
+struct SrfPk { int v = 12; };
+inline int srf_takekr(SrfPk*&& p) { return p->v; }
+// The same `T*&&` binding at a constructor (paren and brace) and a template's non-deduced parameter.
+struct SrfPrCtor { int v; SrfPrCtor(int*&& p) : v(*p) {} };
+struct SrfCprCtor { int v; SrfCprCtor(const int*&& p) : v(*p + 1) {} };
+template <class T> int srf_tq(int*&& p, T k) { return *p + k; }

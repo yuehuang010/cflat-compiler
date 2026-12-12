@@ -4322,7 +4322,10 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             const bool moveNamesImplicitField = explicitMove && IsBareIdentifierText(moveName)
                 && compiler->GetScopedLocalOrArgument(moveName).Storage == nullptr
                 && compiler->HasMemberVariable(moveName);
-            if (explicitMove && IsBareIdentifierText(moveName) && !moveNamesImplicitField)
+            // A bare name with no local behind it (a global) takes the parsed path too, like `move global::g`.
+            const bool moveNamesLocal = explicitMove && IsBareIdentifierText(moveName)
+                && compiler->GetScopedLocalOrArgument(moveName).Storage != nullptr;
+            if (moveNamesLocal && !moveNamesImplicitField)
             {
                 source = compiler->GetScopedLocalOrArgument(moveName);
                 sourceName = moveName;

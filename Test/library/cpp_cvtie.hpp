@@ -216,3 +216,24 @@ inline int cvw_b(void (*)(long), CVS_IL) { return 2; } inline int cvw_b(bool, CV
 inline void cvw_k(void (* const)(int)) { }
 inline int cvw_c(void (*)(void (*)(int)), CVS_IL) { return 2; } inline int cvw_c(bool, CVS_IL) { return 1; }
 inline int cvw_d(void (*)(int), CVS_IL) { return 2; } inline int cvw_d(bool, CVS_IL) { return 1; }
+
+// ADLCONV: an `operator T()` result feeding a by-value C++ parameter lives to the end of the caller's
+// full-expression, built without a copy or move (observe() reads `live` inside that full-expression).
+namespace adlc {
+inline int live = 0; inline int copies = 0; inline int moves = 0;
+struct T {
+    int value;
+    explicit T(int v) : value(v) { ++live; }
+    T(const T& o) : value(o.value) { ++live; ++copies; }
+    T(T&& o) noexcept : value(o.value) { ++live; ++moves; }
+    ~T() { --live; }
+};
+struct U { int value; explicit U(int v) : value(v) { } operator T() const { return T(value * 100 + 5000); } };
+struct URef { T slot{7}; operator T&() { return slot; } };
+struct W { int k; };
+inline int cv(T t) { return t.value; }
+inline int observe(int v) { return v * 10 + live; }
+inline int two(T a, T b) { return a.value + b.value * 2; }
+inline int operator+(W w, T t) { return w.k + t.value; }
+struct H { int m(int v) { return v * 10 + live; } int mv(T t) { return t.value; } static int sv(T t) { return t.value; } };
+}

@@ -5961,6 +5961,7 @@ void LLVMBackend::ResetForReanalysis()
     cxxFunctionOwnerGroup_.clear();
     cxxBoundSignatureKeys_.clear();
     cxxTypeOwnerGroup_.clear();
+    deferredCxxPointerPointees_.clear();
     cxxTypeOwnerDependencyGroups_.clear();
     cxxSpecialMemberOwner_.clear();
     cxxEarlyClosureDeps_.clear();
@@ -5993,6 +5994,9 @@ void LLVMBackend::ResetForReanalysis()
     cxxSystemMacroLookups_.clear();
     cxxLvalueMacros_.clear();
     cxxFunctionMacros_.clear();
+    cxxVariadicMacros_.clear();
+    cMacroDefs_.clear();
+    cxxVariadicArityEmitted_.clear();
     importedCxxFunctionMacros_.clear();
     cxxMacroExpansionZeroCache_.clear();
     cxxMacroTemplateContexts_.clear();
@@ -6008,6 +6012,8 @@ void LLVMBackend::ResetForReanalysis()
     cxxForeignDefinitions_.clear();
     cxxAssumedBodyOwners_.clear();
     cxxTentativeTypes_.clear();
+    cxxOpaqueShellCompletionTries_.clear();
+    completingCxxOpaqueShell_ = false;
     // Per-analysis emitted IR: the next analysis re-adopts whatever its own imports produce (from
     // the extractor or the header cache). No Clang pointer is retained, only bitcode bytes.
     cxxCompanionBitcode_.clear();
@@ -6137,6 +6143,8 @@ void LLVMBackend::ResetForReanalysis()
     cxxByValueRefusedNames_.clear();
     cxxGroupStatics_.clear();
     cxxImplicitConversionRefusal_.clear();
+    cxxUdcByValueClassArgs_.clear();
+    cxxUdcByValueRedirect_ = false;
     cxxXvaluePointerConversions_.clear();
     cxxTernaryVerdicts_.clear();
     cxxAssignRefusals_.clear();
@@ -6189,6 +6197,7 @@ void LLVMBackend::ResetForReanalysis()
     pendingCxxTernaryDeclArmCat_ = 0;
     pendingCxxBraceCallCaptureSite_ = nullptr;
     pendingCxxBraceCallCaptureType_.clear();
+    pendingCxxBraceCallCaptureConverts_ = false;
     pendingCxxBraceCallCaptureCxxClassSite_ = nullptr;
     pendingCxxBraceCallCaptureLaterQuiet_.clear();
     cxxBraceCallCaptures_.clear();

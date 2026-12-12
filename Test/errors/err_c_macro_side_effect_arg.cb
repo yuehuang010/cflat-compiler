@@ -1,0 +1,33 @@
+import "c_macro_drop.h";
+import "stdio.h";
+
+int c_drop_hits = 0;
+int c_drop_side() { c_drop_hits++; return 7; }
+
+extern int main()
+{
+    expect_error("macro 'C_DROP_FIRST' drops argument 'b'") {
+        int v = C_DROP_FIRST(1, c_drop_side());
+    }
+    expect_error("macro 'C_DROP_TWICE' uses argument 'x' 2 times") {
+        int v = C_DROP_TWICE(c_drop_side());
+    }
+    expect_error("macro 'C_DROP_PICK' uses argument 'a' only in a conditional") {
+        int v = C_DROP_PICK(1, c_drop_side(), 2);
+    }
+    expect_error("macro 'C_DROP_SZ' uses argument 'x' only in a conditional") {
+        int v = (int)C_DROP_SZ(c_drop_side());
+    }
+    expect_error("macro 'C_DROP_TWICEV' uses argument '__VA_ARGS__' 2 times") {
+        int v = C_DROP_TWICEV(1, c_drop_side());
+    }
+    expect_error("cannot pass an owning value to the variadic '...' slot of 'printf'") {
+        int[2] arr;
+        int* s = arr;
+        printf("%p", C_DROP_PTR(s, new int(5)));
+    }
+    expect_error("macro 'C_DROP_SZX' uses argument 'x' only in a conditional or unevaluated position") {
+        int v = C_DROP_SZX(c_drop_side());
+    }
+    return 0;
+}

@@ -436,6 +436,7 @@ LLVMBackend::NamedVariable MainListener::ParseCastExpressionImpl(CFlatParser::Ca
             // A cast result is a new value: `(long)ZERO` is not the macro's literal (clang refuses it).
             namedVar.IsCxxMacroGlobal = false;
             namedVar.IsCxxNullIntegerMacro = false;
+            namedVar.CxxFoldedConstGlobal = nullptr;
             // A cast names the C++ type itself: `(long)(ul + 1)` is no longer `unsigned long`.
             namedVar.CxxArithIdentity.clear();
             const std::string castSourceType =
@@ -1328,7 +1329,7 @@ LLVMBackend::NamedVariable MainListener::SizeOrAlignOfType(const LLVMBackend::Ty
         {
             if (!compiler->RejectUnsizedCxxLayout(llvmType))
                 compiler->LogError(std::format("sizeof/alignof: type '{}' is incomplete",
-                    typeValue.TypeName.empty() ? "<unknown>" : typeValue.TypeName));
+                    typeValue.TypeName.empty() ? "<unknown>" : SpellType(*compiler, typeValue)));
             return {};
         }
         uint64_t effAlign = typeValue.Pointer
@@ -1617,7 +1618,7 @@ LLVMBackend::NamedVariable MainListener::TrySizeofPostfixAsType(CFlatParser::Una
                 && postfixText.find('<') == std::string::npos
                 && NamesVisibleVariable(compiler, postfixText))
             {
-                typeValue = VisibleVariableType(compiler, postfixText);
+                typeValue = SizeOfBareNameType(compiler, postfixText);
                 visibleVariableType = true;
                 // A C global of unknown extent (`extern int a[]`) has no size (clang).
                 if (std::string error = FlexibleArrayMemberLengthError(typeValue);
@@ -1667,7 +1668,7 @@ LLVMBackend::NamedVariable MainListener::TrySizeofPostfixAsType(CFlatParser::Una
             {
                 if (!compiler->RejectUnsizedCxxLayout(llvmType))
                     compiler->LogError(std::format("sizeof/alignof: type '{}' is incomplete",
-                        typeValue.TypeName.empty() ? "<unknown>" : typeValue.TypeName));
+                        typeValue.TypeName.empty() ? "<unknown>" : SpellType(*compiler, typeValue)));
             }
         }
         return {};
@@ -2158,6 +2159,7 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
             // An operator result is a new value, never the macro itself (only parens pass through).
             value.IsCxxMacroGlobal = false;
             value.IsCxxNullIntegerMacro = false;
+            value.CxxFoldedConstGlobal = nullptr;
         };
 
         if (ctx->offsetofFieldPath() != nullptr
@@ -2453,6 +2455,8 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                 namedVar.TypeAndValue.IsRvalueRef = false;
                 namedVar.IsRvalue = true;
             }
+            // A unary operator's result is a new value, never the folded C++ const object (CONSTREST).
+            namedVar.CxxFoldedConstGlobal = nullptr;
 
             if (opText == "&")
             {
@@ -2813,7 +2817,11 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                         if (sourceAddress != nullptr && sourceAddress->getType()->isPointerTy()
                             && objectType != nullptr)
                         {
-                            operand = compiler->CreateLoad(objectType, sourceAddress);
+                            // An incomplete class has no bytes to load: the read is poison and only the
+                            // storage binds (the opaque-class convention TryUnaryOperatorOverload keeps).
+                            operand = objectType->isSized()
+                                ? compiler->CreateLoad(objectType, sourceAddress)
+                                : static_cast<llvm::Value*>(llvm::PoisonValue::get(objectType));
                             operandStorage = sourceAddress;
                             operatorSource.Primary = operand;
                             operatorSource.Storage = sourceAddress;
@@ -3030,6 +3038,9 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                 namedVar.TypeAndValue.ElemPointer = pointeeDepth >= 2;
                 if (!namedVar.TypeAndValue.Pointer)
                     namedVar.TypeAndValue.IsInterfacePointer = false;
+                // A by-value pointee load needs its layout: complete a deferred C++ pointee first.
+                if (!namedVar.TypeAndValue.Pointer)
+                    compiler->RequestDeferredCxxPointerPointee(namedVar.TypeAndValue.TypeName);
                 auto* pointeeType = compiler->GetType(namedVar.TypeAndValue);
                 // A TYPELESS pointee (a 'void*') cannot be loaded: LLVM's own alignment query
                 // traps on it instead of reporting anything. An unsized NAMED type (an
@@ -3110,8 +3121,26 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                     operand.value = newValue;
                     operand.sourceType = namedVar.TypeAndValue;
                     operand.hasSourceType = true;
+                    operand.isRvalue = namedVar.IsRvalue;
+                    operand.isExplicitMove = namedVar.IsExplicitMove;
                     const bool classOperand = newValue != nullptr && !namedVar.TypeAndValue.Pointer
                         && compiler->IsCxxRecord(namedVar.TypeAndValue.TypeName);
+                    // An rvalue class object is handed over by address, as the condition path sees it: its
+                    // `&`-qualified operator bool is refused there, and the loaded copy would bind it.
+                    if (classOperand && namedVar.IsRvalue && namedVar.Primary == nullptr
+                        && namedVar.Storage != nullptr && newValue->getType()->isStructTy())
+                    {
+                        operand.value = namedVar.Storage;
+                        operand.sourceType.IsRvalueRef = true;
+                        operand.sourceType.Pointer = true;
+                        // The refusal reports at the operand, not at the enclosing statement.
+                        if (ctx->castExpression() != nullptr)
+                        {
+                            compiler->currentLine = static_cast<int>(ctx->castExpression()->getStart()->getLine());
+                            compiler->currentColumn = static_cast<int>(
+                                ctx->castExpression()->getStart()->getCharPositionInLine());
+                        }
+                    }
                     newValue = ConvertConditionToBool(operand);
                     if (classOperand && newValue != nullptr && !newValue->getType()->isStructTy())
                     {
@@ -3182,7 +3211,7 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                     }
                     if (knownOperand && operandValue.getBitWidth() >= 32
                         && operandValue.isMinSignedValue())
-                        namedVar.CxxBraceSignedOverflow = true;
+                        namedVar.CxxBraceInvalidConstant = true;
                 }
                 // r3: a runtime narrow operand marks the negation (C: the int result of a narrow operand).
                 const unsigned unaryMark = newValue == nullptr || llvm::isa<llvm::Constant>(newValue) ? 0u
@@ -3634,7 +3663,7 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                 // names a type: in C an ordinary identifier in scope hides a type name (so typeof).
                 auto* bareName = BareTypeNameIdentifier(typeNameCtx);
                 auto typeValue = bareName != nullptr && NamesVisibleVariable(compiler, bareName->getText())
-                    ? VisibleVariableType(compiler, bareName->getText())
+                    ? SizeOfBareNameType(compiler, bareName->getText())
                     : ParseTypeName(typeNameCtx, true, ctx);
                 if (bareName != nullptr && typeValue.TypeName == "auto")
                     return SizeOrAlignOfAutoVariable(bareName->getText(), isSizeof);
@@ -3734,7 +3763,7 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                             varNV = compiler->GetGlobalVariableNV(typeNameCtx->getText());
                         if (varNV.Storage != nullptr || varNV.Primary != nullptr)
                         {
-                            typeValue = varNV.TypeAndValue;
+                            typeValue = compiler->CxxReferenceReferentType(varNV.TypeAndValue);
                             elementTV = typeValue;
                         }
                     }
@@ -3768,7 +3797,7 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                 {
                     if (!compiler->RejectUnsizedCxxLayout(llvmType))
                         LogErrorContext(ctx, std::format("sizeof/alignof: type '{}' is incomplete",
-                            typeValue.TypeName.empty() ? "<unknown>" : typeValue.TypeName));
+                            typeValue.TypeName.empty() ? "<unknown>" : SpellType(*compiler, typeValue)));
                     return {};
                 }
 

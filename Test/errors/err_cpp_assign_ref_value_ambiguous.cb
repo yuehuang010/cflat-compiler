@@ -14,5 +14,11 @@ extern int main()
         cxxconv6.RefAndRvalue h = cxxconv6.RefAndRvalue(5);
         c = h;
     }
+    // The same pair through `move h`: the xvalue viability does not change clang's ambiguity.
+    expect_error("from 'cxxconv6.RefAndValue' is ambiguous between") {
+        cxxconv6.T c = cxxconv6.T(1);
+        cxxconv6.RefAndValue h = cxxconv6.RefAndValue(5);
+        c = move h;
+    }
     return 0;
 }

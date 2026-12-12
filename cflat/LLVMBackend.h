@@ -2257,6 +2257,12 @@ public:
         bool IsCxxNullIntegerMacro = false;
         // A `?:` whose two arms are both imported macro constants: a C++ prvalue. Transient.
         bool IsCxxMacroJoin = false;
+        // Transient: the C++ header const global whose read folded to its initializer (Storage is
+        // nulled); the value still designates that named const object (CONSTREST).
+        llvm::GlobalVariable* CxxFoldedConstGlobal = nullptr;
+        // Transient: the object a `move p` pointer argument names, kept when a template request
+        // marks the argument an rvalue and drops Storage (CONSTREST).
+        llvm::Value* CxxMovedPointerObject = nullptr;
         // Transient: a data-pointer-typed null cast `(void*)0`, `(int*)nullptr`. Refused at function slots.
         bool IsDataNullCast = false;
         // Transient: TypedValue::joinClassPointee of a conditional join, so a nested arm keeps it.
@@ -2723,8 +2729,8 @@ public:
         bool TernaryTempAlreadyRegistered = false;
         // True only for a parenthesized produced rvalue whose recovery spill is not an lvalue.
         bool IsParenthesizedProducedTemp = false;
-        // A signed constant subexpression overflowed before its value was LLVM-folded. Transient.
-        bool CxxBraceSignedOverflow = false;
+        // The expression is not a C++ constant expression despite an LLVM-folded value.
+        bool CxxBraceInvalidConstant = false;
 
         // True when this lvalue or `&` expression names a const pointer object slot.
         bool IsCxxConstPointerSlot() const
@@ -2765,6 +2771,8 @@ public:
         std::string preconstructedClassElementType;
         llvm::Value* preconstructedClassData = nullptr;
         std::vector<NamedVariable> elements;
+        // 1-based source-list number of elements[0] (a one-element check keeps the list's number).
+        size_t firstElementNumber = 1;
         // Replacements for a class list: the contiguous data pointer and element count passed to
         // the generated wrapper. Scalar lists continue to expand to their original elements.
         std::vector<NamedVariable> wrapperArguments;
@@ -2845,8 +2853,8 @@ public:
         std::vector<std::pair<llvm::Value*, std::string>> cxxClosureLenders;
         // Full pointee ConstMask from the arms of a C++ pointer join; transient across parsing.
         uint32_t cxxPointeeConstMask = 0;
-        // Signed constant overflow that LLVM's constant folder would otherwise erase.
-        bool cxxBraceSignedOverflow = false;
+        // Invalid C++ constant-expression arithmetic that LLVM may have folded away.
+        bool cxxBraceInvalidConstant = false;
 
         TypedValue() = default;
         TypedValue(llvm::Value* v, bool u = false) : value(v), isUnsigned(u) {}
@@ -3150,6 +3158,8 @@ public:
     };
     const void* pendingCxxBraceCallCaptureSite_ = nullptr;
     std::string pendingCxxBraceCallCaptureType_;
+    // A brace element capture also takes a call whose result converts into the pending type.
+    bool pendingCxxBraceCallCaptureConverts_ = false;
     // Equal to the pending site when a C++ callee's class arguments may be captured too (an
     // immovable result into a by-value parameter; the site alone keys it, nested sites do not).
     const void* pendingCxxBraceCallCaptureCxxClassSite_ = nullptr;
@@ -5337,6 +5347,12 @@ private:
     std::unordered_set<std::string> cxxBoundSignatureKeys_;
     // CFlat foreign type name -> the import group index whose request registered it.
     std::unordered_map<std::string, size_t> cxxTypeOwnerGroup_;
+    struct DeferredCxxPointerPointee
+    {
+        size_t ownerGroup = 0;
+        std::string spelling;
+    };
+    std::unordered_map<std::string, DeferredCxxPointerPointee> deferredCxxPointerPointees_;
     // The dependency groups of that registering request: a request derived from the type needs them too.
     std::unordered_map<std::string, std::vector<size_t>> cxxTypeOwnerDependencyGroups_;
     /*
@@ -5422,6 +5438,14 @@ private:
     bool IsCxxConstScalarSource(const NamedVariable& arg) const;
     LLVM_ATTRIBUTE_NOINLINE bool CxxScalarReferenceDropsConst(
         const FunctionSymbol& candidate, size_t index, const NamedVariable& arg) const;
+    // CONSTMV: an explicit `move` of a scalar loaded from its own storage (an xvalue of that object).
+    bool IsCxxMovedScalarObject(const NamedVariable& arg) const;
+    bool IsCxxFoldedConstObject(const NamedVariable& arg) const;
+    // CONSTREST: 0 = binds, 1 = drops a pointee const, 2 = a moved const pointer object drops const.
+    LLVM_ATTRIBUTE_NOINLINE int CxxPointerRvalueReferenceDropsConst(
+        const FunctionSymbol& candidate, size_t index, const NamedVariable& arg) const;
+    // The non-const pointer referent of that `T*&&` parameter as the diagnostics spell it.
+    std::string CxxPointerRvalueReferentSpelling(const FunctionSymbol& candidate, size_t index) const;
     LLVM_ATTRIBUTE_NOINLINE llvm::Value* CxxFunctionValueClassReferenceArg(
         const TypeAndValue& param, const NamedVariable& arg, llvm::Value* value) const;
     // cv bits (const = 1, volatile = 2) of a C++ candidate's by-value return (0 for a pointer or
@@ -5509,6 +5533,10 @@ private:
     std::unordered_set<std::string> cxxTentativeTypes_;
     // Owner-group search first pass: a declaration-only (opaque) type result is refused.
     bool rejectOpaqueCxxTypeResults_ = false;
+    // A forward-only specialization shell re-requested so a defining group completes it: the
+    // import-group count at the last attempt, and the flag letting RequestCxxType past the shell.
+    std::unordered_map<std::string, size_t> cxxOpaqueShellCompletionTries_;
+    bool completingCxxOpaqueShell_ = false;
     bool retryingTentativeCxxType_ = false;
     /*
      * M5 companion modules: one LLVM bitcode blob per C++ import group, holding the definitions
@@ -6051,6 +6079,7 @@ private:
     {
         std::string name;
         std::vector<std::string> params;
+        bool variadic = false;
         std::string body;
         std::string file;
         int line = 1;
@@ -8992,6 +9021,7 @@ private:
     bool CxxSignatureTypesRegistered(const CSigEntry& entry);
     bool IsCxxDeclarationRegistered(const std::string& regName, const CSigEntry& sig) const;
     void SeedCxxNamespacesOfDottedName(const std::string& dottedName);
+    bool CxxOpaqueShellAwaitsDefinition(const std::string& cflatName, const std::string& baseName);
     bool RequestCxxTypeInOwningGroup(const std::string& cxxBase, const std::string& cflatName,
                                      const std::string& spelling,
                                      const std::vector<size_t>& deps, std::string& error,
@@ -9112,6 +9142,9 @@ private:
         const std::vector<CxxImplicitArgumentCandidate>& candidates);
     bool TryBindCxxImplicitArgumentConversions(const std::string& functionName,
                                                const std::vector<NamedVariable>& arguments);
+    bool CxxByValueOperatorReachesClass(const std::string& sourceType, const std::string& targetType);
+    bool MaterializeCxxUdcByValueArguments(const std::string& wrapperName,
+                                           std::vector<NamedVariable>& arguments);
     std::string CxxBraceElementSpelling(const CxxBraceArgument& brace,
                                         const std::string& targetParameter) const;
     std::string CxxBraceContainerElementSpelling(const std::string& parameter);
@@ -9130,6 +9163,9 @@ private:
     bool CheckCxxBraceNarrowing(const CxxBraceArgument& brace, const std::string& element,
                                 const std::string& owner, const char* role, std::string& error,
                                 bool boolElement = false);
+    // True when a constructor of the C++ class takes an std::initializer_list parameter, which
+    // list-initialization `T{...}` prefers over the other constructors ([over.match.list]).
+    bool CxxClassHasInitializerListConstructor(const std::string& typeName) const;
     bool EmitCxxBraceBacking(const CxxBraceArgument& brace, const TypeAndValue& elementType,
                              llvm::Type* elementTy, const TypeAndValue& dataParameter,
                              const std::string& owner, const char* role, NamedVariable& data,
@@ -9172,6 +9208,9 @@ private:
     // its C++ identity (i8 is `char` or `i8`, i32 is `int` or `wchar`, i64 is `long` or `i64`).
     // NamedVariable::CxxArithIdentity when it lowers to exactly the value's type, else empty.
     std::string CxxArithIdentityForArgument(const NamedVariable& arg, llvm::Type* valueType) const;
+    // Native overload/deduction identity of an integer arithmetic result: its C++ identity when it
+    // lowers to the value and agrees in signedness with the native spelling (sizeof stays i64).
+    std::string NativeArithIdentityForArgument(const NamedVariable& arg) const;
     std::string CxxUnscopedEnumPromotedIdentity(const NamedVariable& arg) const;
     // CFlat-declared unscoped enum: true for its key, false for an imported or scoped enum.
     bool IsCflatOnlyUnscopedEnum(const std::string& enumKey) const;
@@ -9222,8 +9261,28 @@ private:
     // Function-like system macros (`assert`) bound per call by RequestCxxFreeFunction.
     std::unordered_set<std::string> cxxFunctionMacros_;
     bool IsCxxFunctionMacro(const std::string& name) const { return cxxFunctionMacros_.count(name) != 0; }
+    bool IsCHeaderFunctionMacro(const std::string& name) const
+    {
+        for (const auto& group : cHeaderMacroGroups_)
+            if (group.macroNamesScanned && group.macroNames.count(name) != 0) return true;
+        return false;
+    }
     bool IsImportedCxxFunctionMacro(const std::string& name) const { return importedCxxFunctionMacros_.count(name) != 0; }
     bool IsCxxMacroFunctionTemplate(const std::string& name) const;
+    // Variadic function-like macros: no template at registration; EnsureVariadicMacroArity emits
+    // one overload per call arity ("name/extras"), __VA_ARGS__ replaced by that many arguments.
+    std::unordered_map<std::string, CFunctionMacroEntry> cxxVariadicMacros_;
+    std::unordered_set<std::string> cxxVariadicArityEmitted_;
+    void EnsureVariadicMacroArity(const std::string& name, size_t totalArgs);
+    // Accepted non-variadic function-like macros: the definition CMacroArgumentError reads.
+    std::unordered_map<std::string, CFunctionMacroEntry> cMacroDefs_;
+    // Empty when the call may evaluate its arguments as the macro body does; else the refusal text.
+    std::string CMacroArgumentError(const std::string& name, size_t argc, const std::vector<bool>& sideEffects);
+    bool IsCFunctionMacroDef(const std::string& name) const
+    {
+        return cMacroDefs_.count(name) != 0 || cxxVariadicMacros_.count(name) != 0;
+    }
+    bool ExpandVariadicMacroBody(const CFunctionMacroEntry& m, size_t extras, CFunctionMacroEntry& out);
     bool TryGetCxxMacroExpansionNullZero(const std::string& name,
                                          const std::string& invocation,
                                          CMacroEntry& out);
@@ -9442,6 +9501,39 @@ private:
     std::string CInteropLongDoubleRefusal() const;
     static bool IsLongDoubleSpelling(const std::string& spelling);
     std::string GetCxxBindingRefusal(const std::string& name) const;
+    // True when each argument's CFlat type spells the parameter at firstParam + i exactly (C++ spelling).
+    bool CxxArgumentsSpellMatch(const std::vector<NamedVariable>& arguments,
+                                const std::vector<std::string>& paramSpellings, size_t firstParam) const;
+    // Refusal of a refused (unbound) free-function overload of `name` that matches the call, or empty.
+    std::string RefusedOverloadRefusal(const std::string& name,
+                                       const std::vector<NamedVariable>& arguments) const;
+    // Refusal of a refused (unbound) method overload of `name` on typeName that matches the call, or empty.
+    std::string RefusedMethodOverloadRefusal(const std::string& typeName, const std::string& name,
+                                             const std::vector<NamedVariable>& arguments) const;
+    std::optional<int> CxxByValueOverloadRank(const std::vector<std::string>& refused,
+                                               const std::vector<std::string>& other,
+                                               const std::vector<NamedVariable>& arguments) const;
+    // clang ties a refused by-value C++ overload with `other` (parameter spellings) for these arguments: each
+    // position has the same parameter type, or the by-value class against a reference that binds the argument.
+    bool CxxByValueOverloadTies(const std::vector<std::string>& refused, const std::vector<std::string>& other,
+                                const std::vector<NamedVariable>& arguments) const;
+    // C++ spelling of a selected overload's parameter (const and reference included); false for a pointer.
+    bool CxxParameterSpelling(const TypeAndValue& param, std::string& out) const;
+    // "call to 'name' is ambiguous" for a refused by-value overload that ties the selected one.
+    void LogCxxByValueTie(const std::string& name, const std::vector<std::string>& refusedSpellings);
+    // Static member 'Type.name' refused by an incomplete by-value parameter that matches the call. selected is
+    // the overload cflat picked (or null when the set has none). A tie sets tieShape and returns empty;
+    // otherwise returns the refusal, or empty when a sibling ranks strictly better (clang picks it).
+    std::string RefusedStaticMemberOverloadRefusal(const std::string& qualifiedName,
+                                                   const std::vector<NamedVariable>& arguments,
+                                                   const FunctionSymbol* selected,
+                                                   std::vector<std::string>& tieShape,
+                                                   std::string& displayName) const;
+    std::string RefusedInstanceMemberOverloadRefusal(const std::string& typeName, const std::string& name,
+                                                     const std::vector<NamedVariable>& arguments,
+                                                     const FunctionSymbol* selected,
+                                                     std::vector<std::string>& tieShape,
+                                                     std::string& displayName) const;
     // CXXCALL2: an overload of `name` was refused by the by-value gate, so the registered set is
     // partial and only clang can rank the whole C++ overload set.
     bool HasCxxByValueRefusedOverload(const std::string& name) const
@@ -9671,6 +9763,7 @@ private:
                                const std::string& fileForLsp);
 
     bool TranslateMacroBody(const CFunctionMacroEntry& m, std::string& out);
+    std::string ExpandVaText(const std::string& text, size_t extras, bool& ok);
 
     void RegisterCFunctionMacros(const std::vector<CFunctionMacroEntry>& funcMacros,
                                  const std::string& fileForLsp,
@@ -9779,6 +9872,9 @@ public:
     bool IsCFlatVariableBinding(const std::string& name);
     // Overload candidates CFlat holds under this (resolved) name, or null when there are none.
     const std::vector<FunctionSymbol>* FindCFlatCallCandidates(const std::string& name) const;
+    // TERNELIDE: targetType's one one-argument (non-copy/move) constructor is non-explicit and takes
+    // resultType by value or `&&`: a call returning resultType builds that parameter in place.
+    bool CxxBraceCallResultConverts(const std::string& resultType, const std::string& targetType) const;
     // `arguments` (the matched call arguments, capture site only) admits a CFlat callee's by-value
     // C++ class parameter fed an owned prvalue temp: it crosses as the temp's address.
     bool CxxBraceCallCaptureSignature(const FunctionSymbol& candidate, size_t argumentCount,
@@ -11891,6 +11987,10 @@ public:
     llvm::Value* CoerceToBoolCondition(llvm::Value* cond, bool allowOperatorBool = true);
     bool HasOperatorBoolForType(llvm::Type* type) const;
     std::string OperatorBoolFunctionNameForType(llvm::Type* type) const;
+    // True when the class of `type` has an operator bool member qualified with a bare `&`.
+    bool HasLValueQualifiedOperatorBool(llvm::StructType* type) const;
+    // True when the class has at least one conversion member and every one is `&`-qualified.
+    bool HasOnlyLValueQualifiedConversions(llvm::StructType* type) const;
 
     /*
      * Integer conversion at a call-argument slot. Widening upconverts, integer -> bool routes
@@ -12129,6 +12229,11 @@ public:
     // Registration refusal of the LAST implicit-conversion wrapper attempted by the current
     // TryBindCxxImplicitArgumentConversions call; cleared on entry, taken by the caller.
     std::string cxxImplicitConversionRefusal_;
+    // Implicit-conversion wrappers with one C++ target whose by-value class parameter is reached
+    // through the source's by-value `operator T()`: wrapper name -> (argument index, T).
+    std::unordered_map<std::string, std::vector<std::pair<size_t, std::string>>> cxxUdcByValueClassArgs_;
+    // Set while a call re-resolves onto the direct C++ target after those arguments were built.
+    bool cxxUdcByValueRedirect_ = false;
     // HasImplicitClassPointerConversion answers, keyed "source|pointee|const".
     std::unordered_map<std::string, bool> cxxXvaluePointerConversions_;
     // clang's verdict on `c ? A : B` for two C++ class arms (see ClassifyCxxTernary).
@@ -12926,6 +13031,13 @@ public:
     // by-value parameter. The call resolver uses this predicate; the lowering side materializes
     // the temporary with the selected imported constructor.
     /*
+     * Destination a C++ class argument converts to at a scalar or enum slot. Every enum (CFlat, C,
+     * C++, scoped) keeps its identity with the backing as EnumBacking - the shape its parameter has
+     * in a direct call, so an integer operator reaches an unscoped enum and an enum operator only its own.
+     */
+    void CxxClassScalarSlotDest(const TypeAndValue& slot, TypeAndValue& dest) const;
+
+    /*
      * Conversion-OPERATOR direction of a user-defined conversion (`operator bool` on a proxy
      * class). Distinct from CanImplicitlyConstructCxxClass below, which is the CONSTRUCTOR
      * direction; do not merge them.
@@ -13070,6 +13182,9 @@ public:
     bool HasImplicitClassConversionOperator(const std::string& sourceType,
                                             bool includePointerTargets = false,
                                             bool includeClassReferenceTargets = false);
+    // True when `sourceType` (public bases included) has a non-explicit, non-template conversion
+    // operator whose result is the class `targetType` by value.
+    bool HasImplicitClassConversionTo(const std::string& sourceType, const std::string& targetType);
     // The class result of the ONE implicit conversion operator of `sourceType` (public bases included)
     // that yields `targetType` or a class derived from it; empty when none, several, or a template.
     std::string CxxSourceOperatorResultClass(const std::string& sourceType,
@@ -13515,6 +13630,7 @@ public:
     // Projects operator=; the non-incremental fallback also requests a refused body on use.
     void EnsureCxxAssignmentProjected(const std::string& typeName);
     bool EnsureCxxMemberProjectedImpl(const std::string& typeName, const std::string& memberName);
+    bool RequestDeferredCxxPointerPointee(const std::string& typeName);
     /*
      * A member refused because a by-value member class of a class template specialization was
      * still incomplete (clang instantiates it lazily: MSVC bitset<N>::reference) is retried once
@@ -15204,6 +15320,11 @@ public:
     llvm::GlobalVariable* GetGlobalVariable(const std::string& name);
 
     NamedVariable GetGlobalVariableNV(const std::string& name) const;
+    // A C++ reference global (`int &gr`, static `int &S::r`): its slot holds the referent's address.
+    // Re-bases nv on the referent (an lvalue, like a [PFX-2c-ref] reference field). No-op otherwise.
+    void RebaseCxxReferenceGlobal(NamedVariable& nv);
+    // Type-only referent of a C++ reference slot (the TypeAndValue RebaseCxxReferenceGlobal yields). No-op otherwise.
+    TypeAndValue CxxReferenceReferentType(const TypeAndValue& slot) const;
 
     // Lazily create the live flag for a directly-bound nontrivial C++ class global. The flag is
     // absent for globals that are never explicitly released, preserving their original IR.
@@ -16695,7 +16816,8 @@ public:
     // 366: template picks carry per-parameter deduced bits ("scdp").
     // 367: a pack element's deduced bit names its pack and element ("P<k>/<j>").
     // 368: C forward records carry the opaque-forward marker into the header cache.
-    static constexpr int kCHeaderCacheVersion = 369;
+    // 370: function-like macro entries record variadic tails ("v").
+    static constexpr int kCHeaderCacheVersion = 370;
     static std::string CompilerBuildStamp();
     static std::string EffectiveBuildStamp();
     // THE switch for "the compiler build is part of cache entry validity": header/request

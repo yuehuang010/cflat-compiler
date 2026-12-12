@@ -2,6 +2,7 @@
 // an explicit cast but not in an implicit conversion. An IMPLICIT C++ `operator bool` (the
 // std::vector<bool> element proxy) does convert here - Test/test_cpp_interop_template.cb covers it.
 import cpp "cpp_interop_basic.h";
+import cpp "cpp_interop_cxxconv.hpp";
 
 extern int main()
 {
@@ -10,4 +11,11 @@ extern int main()
         bool b = p;
     }
     return 0;
+}
+
+expect_error("cannot convert 'cxxconv.CxxNotExplOnlyExplicit' to 'bool'") {
+    extern int cxxNotExplOnlyExplicitCopyInit() {
+        bool b = cxxconv.CxxNotExplOnlyExplicit();
+        return (int)b;
+    }
 }

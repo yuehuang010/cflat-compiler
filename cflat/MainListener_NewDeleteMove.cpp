@@ -212,6 +212,22 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
             && (compiler->IsForeignNontrivialCxxClass(typeName)
                 || compiler->IsForeignCxxClassWithUserDeclaredConstructor(typeName))
             && !compiler->IsForeignCxxAggregateClass(typeName);
+        // NESTNEW: a nested brace item `new K{{1, 2}}` is one element, as `K k{{1, 2}}` is.
+        const bool braceNestedCxxArgs = ctx->initializerList() != nullptr && !isArray && !typeIsPtr
+            && !braceFields.empty()
+            && std::any_of(braceFields.begin(), braceFields.end(),
+                           [](CFlatParser::FieldInitContext* field) { return field->LeftBrace() != nullptr; })
+            && std::all_of(braceFields.begin(), braceFields.end(),
+                           [](CFlatParser::FieldInitContext* field) {
+                               return field->Identifier() == nullptr && field->Assign() == nullptr
+                                   && field->Colon() == nullptr
+                                   && (field->LeftBrace() != nullptr
+                                       ? field->assignmentExpression().empty()
+                                       : field->assignmentExpression().size() == 1);
+                           })
+            && (compiler->IsForeignNontrivialCxxClass(typeName)
+                || compiler->IsForeignCxxClassWithUserDeclaredConstructor(typeName))
+            && !compiler->IsForeignCxxAggregateClass(typeName);
         const bool hasNewCxxArgs = braceCxxArgs || (ctx->argumentExpressionList() != nullptr
             && !ctx->argumentExpressionList()->argumentNamedExpression().empty());
         const std::string resolvedNewCxxType = hasNewCxxArgs
@@ -255,7 +271,7 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
                     compiler->DisplayCxxClassName(typeName)));
                 return {};
             }
-            if (ctx->initializerList() != nullptr && !braceCxxArgs)
+            if (ctx->initializerList() != nullptr && !braceCxxArgs && !braceNestedCxxArgs)
             {
                 LogErrorContext(ctx, std::format(
                     "cannot brace-initialize C++ class '{}'; use 'new {}(args)'",
@@ -294,8 +310,114 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
                     ctorArgNodes.push_back(named);
                     ctorArgExprs.push_back(named->assignmentExpression());
                 }
+            // MIXRES3: `new T(f(args))` converting f's class result: the wrapper runs the call.
+            if (ctorArgExprs.size() == 1 && (braceCxxArgs
+                    || ctx->argumentExpressionList()->argumentNamedExpression().front()->Identifier() == nullptr))
+                if (int built = TryEmitCxxCtorConvertedSoleCall(typeName, ctorArgExprs.front(),
+                        newBlock, ctx, [&] { newCallPostfix.Flush(); }, braceCxxArgs);
+                    built != 0 || (built = TryEmitCxxCtorMixedTernary(typeName, ctorArgExprs.front(),
+                        newBlock, ctx, [&] { newCallPostfix.Flush(); }, braceCxxArgs, false, true)) != 0)
+                {
+                    if (built < 0) return {};
+                    newBlockScope.Release();
+                    LLVMBackend::NamedVariable result;
+                    result.TypeAndValue = LLVMBackend::TypeAndValue{ .TypeName = typeName, .Pointer = true };
+                    result.TypeAndValue.NewAllocAlignment =
+                        compiler->GetEffectiveAlignmentForType(typeName, elemType);
+                    result.Primary = newBlock;
+                    result.BaseType = newBlock->getType();
+                    compiler->lastOwningResult = true;
+                    compiler->RegisterOwnedNewTemp(newBlock, typeName, 0);
+                    return result;
+                }
+            // `new K{f()}` with f returning K (or a derived class) is not a list: selfElided below
+            // builds the element in place (C++17 elision), as for a plain K element.
+            bool soleSameClassCall = false;
+            // An initializer_list<E> constructor taking the class is list-initialization ([over.match.list]).
+            const bool listTakesSameClass = braceCxxArgs
+                && compiler->CxxClassHasInitializerListConstructor(newCxxClassType)
+                && CxxInitListCtorTakesClass(newCxxClassType, newCxxClassType);
+            if (braceCxxArgs && ctorArgExprs.size() == 1 && !listTakesSameClass)
+                if (const std::string callResult = CxxSoleCallResultClass(ctorArgExprs.front(), std::string());
+                    !callResult.empty())
+                {
+                    uint64_t callOffset = 0;
+                    bool callInaccessible = false;
+                    soleSameClassCall = compiler->ResolveTypeAlias(callResult) == newCxxClassType
+                        || compiler->FindCxxBaseOffset(callResult, newCxxClassType, callOffset, callInaccessible);
+                }
+            // A ternary or receiver call CxxSoleCallResultClass cannot see: probe the element's type
+            // unevaluated; a by-value K (or derived) prvalue elides as above.
+            if (braceCxxArgs && !soleSameClassCall && !listTakesSameClass && ctorArgExprs.size() == 1
+                && compiler->CxxClassHasInitializerListConstructor(newCxxClassType))
+            {
+                const std::string probed = CxxSoleClassPrvalueResult(ctorArgExprs.front());
+                uint64_t probeOffset = 0;
+                bool probeInaccessible = false;
+                soleSameClassCall = !probed.empty()
+                    && (probed == newCxxClassType
+                        || compiler->FindCxxBaseOffset(probed, newCxxClassType,
+                            probeOffset, probeInaccessible));
+            }
+            // `new K{...}` of a class with an initializer_list constructor is list-initialization,
+            // as `K k{...}` is: the same path picks the constructor ([over.match.list]).
+            // NESTNEW: a nested brace item always takes this list-init path, with or without a list ctor.
+            if (braceNestedCxxArgs || (braceCxxArgs && !soleSameClassCall
+                    && compiler->CxxClassHasInitializerListConstructor(newCxxClassType)))
+            {
+                if (!TryEmitForeignCxxAggregateBraceInitFields(newCxxClassType, braceFields, ctx,
+                        newBlock, /*copyListInit*/ false))
+                    return {};
+                newCallPostfix.Flush();
+                newBlockScope.Release();
+                LLVMBackend::NamedVariable result;
+                result.TypeAndValue = LLVMBackend::TypeAndValue{ .TypeName = typeName, .Pointer = true };
+                result.TypeAndValue.NewAllocAlignment =
+                    compiler->GetEffectiveAlignmentForType(typeName, elemType);
+                result.Primary = newBlock;
+                result.BaseType = newBlock->getType();
+                compiler->lastOwningResult = true;
+                compiler->RegisterOwnedNewTemp(newBlock, typeName, 0);
+                compiler->RegisterValueElementTypeName(newBlock, typeName);
+                return result;
+            }
             // C++17 guaranteed elision: a sole same-class argument that a call returns by value is
             // built straight into the new block (clang calls no constructor).
+            bool derivedPrvalueSeen = false;
+            // A sole ternary whose arms are a derived class's prvalues: the shared declaration route
+            // (clang selects the constructor per arm). Mixed or unsupported arms return 0 and fall through.
+            if (hasForeignCxxRecordArgs && ctorArgExprs.size() == 1
+                && SoleTernaryExpression(UnwrapInitializerParens(ctorArgExprs.front())) != nullptr
+                && compiler->IsForeignNontrivialCxxClass(resolvedNewCxxType))
+            {
+                const std::string produced = CxxSoleClassPrvalueResult(ctorArgExprs.front());
+                uint64_t routeOffset = 0;
+                bool routeInaccessible = false;
+                if (!produced.empty() && produced != resolvedNewCxxType
+                    && compiler->FindCxxBaseOffset(produced, resolvedNewCxxType,
+                        routeOffset, routeInaccessible))
+                {
+                    const int routed = TryEmitCxxCtorPrvalueTernary(resolvedNewCxxType,
+                        ctorArgExprs.front(), newBlock, ctx, [&] { newCallPostfix.Flush(); },
+                        /*copyListInit*/ false);
+                    if (routed < 0) return {};
+                    if (routed > 0)
+                    {
+                        newCallPostfix.Flush();
+                        newBlockScope.Release();
+                        compiler->ForgetOwnedReturnTemp(newBlock);
+                        LLVMBackend::NamedVariable result;
+                        result.TypeAndValue = LLVMBackend::TypeAndValue{
+                            .TypeName = typeName, .Pointer = true };
+                        result.Primary = newBlock;
+                        result.BaseType = newBlock->getType();
+                        compiler->lastOwningResult = true;
+                        compiler->RegisterOwnedNewTemp(newBlock, typeName, 0);
+                        compiler->RegisterValueElementTypeName(newBlock, typeName);
+                        return result;
+                    }
+                }
+            }
             bool selfElided = false;
             for (size_t argIndex = 0; argIndex < ctorArgNodes.size(); ++argIndex)
                 {
@@ -361,7 +483,21 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
                                 return true;
                         return false;
                     };
+                    // A derived-class prvalue (`new K{mkD()}`, D : K) is NOT elided: K's
+                    // constructor takes it by rvalue reference (clang moves), so it is not a prvalue of K.
+                    const bool derivedPrvalueArg = hasForeignCxxRecordArgs && ctorArgNodes.size() == 1
+                        && SoleTernaryExpression(armAssign) == nullptr
+                        && [&] {
+                            const std::string produced = CxxSoleClassPrvalueResult(argAssign);
+                            uint64_t derivedOffset = 0;
+                            bool derivedInaccessible = false;
+                            return !produced.empty() && produced != resolvedNewCxxType
+                                && compiler->FindCxxBaseOffset(produced, resolvedNewCxxType,
+                                    derivedOffset, derivedInaccessible);
+                        }();
+                    if (derivedPrvalueArg) derivedPrvalueSeen = true;
                     const bool selfElisionArm = hasForeignCxxRecordArgs && ctorArgNodes.size() == 1
+                        && !derivedPrvalueArg
                         && SoleTernaryExpression(armAssign) == nullptr
                         && TopLevelMoveExpression(armAssign) == nullptr
                         && PostfixExpressionEndsInCall(argPostfix)
@@ -370,6 +506,7 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
                         && !SpelledCallShadowedByFunction(compiler, argPostfix, resolvedNewCxxType);
                     // `new T(c ? mk() : mk())`: each '?:' arm builds into the block (decl mechanism).
                     const bool ternaryElisionArm = hasForeignCxxRecordArgs && ctorArgNodes.size() == 1
+                        && !derivedPrvalueArg
                         && SoleTernaryExpression(armAssign) != nullptr
                         && TopLevelMoveExpression(armAssign) == nullptr
                         && !ctorRefTernary
@@ -598,7 +735,8 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
                 compiler->RegisterValueElementTypeName(newBlock, typeName);
                 return result;
             }
-            bool trivialCopyNeedsClangResolution = false;
+            // A derived-class prvalue argument: clang resolves the constructor (K(K&&) over K(const K&)).
+            bool trivialCopyNeedsClangResolution = derivedPrvalueSeen;
             const auto* newCxxInfo = hasForeignCxxRecordArgs
                 ? compiler->GetCxxClassInfo(resolvedNewCxxType) : nullptr;
             const bool trivialCopyableNewCxx = hasForeignCxxRecordArgs
@@ -776,7 +914,7 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
                     compiler->CxxConstructorCopySinkError(ctor, ctorArgVars);
                 !sink.empty())
                 LogErrorContext(ctx, sink);
-            const bool narrowingRefused
+            bool narrowingRefused
                 = compiler->CxxCtorSetRequiresNarrowing(typeName, &ctorArgVars);
             const bool floatToIntegerSet = (!clangResolves || narrowingRefused)
                 && compiler->CxxCtorSetRequiresFloatToInteger(typeName, ctorArgTypes);
@@ -794,10 +932,79 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
             }
             // The scalar table applies whether or not clang resolves the call: a template or
             // clang-selected constructor cannot take a narrowing argument silently (ruling 2026-10-09).
+            // `new K{...}` is list-initialization: each element is checked against the parameter it
+            // binds (the selected constructor's, else the unique one), as `K k{...}` checks it.
+            // A passing brace check replaces the call-level scalar judgment (an enumerator or 8-bit value
+            // that fits is not narrowing); a failing one refuses with the brace wording.
+            bool braceJudged = braceCxxArgs;
+            if (braceCxxArgs)
+            {
+                for (size_t i = 0; i < ctorArgVars.size(); ++i)
+                {
+                    LLVMBackend::TypeAndValue parameter;
+                    // No single parameter to judge against: the call-level narrowing check decides.
+                    if (ctor != nullptr)
+                    {
+                        if (i + 1 >= ctor->params.size())
+                        {
+                            braceJudged = false;
+                            continue;
+                        }
+                        parameter = ctor->params[i + 1];
+                    }
+                    else if (!compiler->GetUniqueCxxConstructorParameter(typeName, i, ctorArgVars.size(),
+                                 parameter))
+                    {
+                        braceJudged = false;
+                        continue;
+                    }
+                    if (parameter.Pointer || parameter.ElemPointer || parameter.IsArrayView
+                        || (parameter.IsInteger() == -1 && parameter.IsFloatingPoint() == -1
+                            && parameter.TypeName != "bool"))
+                        continue;
+                    // An imported enumerator is a constant: it narrows only when its value does not fit.
+                    // CFlat integer names (u8, uint, u16, u64, ...) differ from C's spelling: judge by width
+                    // and signedness under the C name.
+                    std::string elementName = parameter.TypeName;
+                    if (const int bits = parameter.IsInteger(); bits != -1 && parameter.TypeName != "char"
+                        && parameter.TypeName != "bool"
+                        && (bits == 8 || !compiler->IsCxxScalarBraceElement(parameter.TypeName)))
+                    {
+                        const bool isUnsigned = parameter.IsUnsignedInteger() == bits;
+                        switch (bits)
+                        {
+                        case 8: elementName = isUnsigned ? "unsigned char" : "signed char"; break;
+                        case 16: elementName = isUnsigned ? "unsigned short" : "short"; break;
+                        case 32: elementName = isUnsigned ? "unsigned int" : "int"; break;
+                        case 64: elementName = isUnsigned ? "unsigned long long" : "long long"; break;
+                        default: break;
+                        }
+                    }
+                    if (elementName != "bool" && !compiler->IsCxxScalarBraceElement(elementName))
+                    {
+                        braceJudged = false;
+                        continue;
+                    }
+                    LLVMBackend::NamedVariable element = ctorArgVars[i];
+                    compiler->RecordCxxConstantBraceElement(element, element.Primary);
+                    LLVMBackend::CxxBraceArgument braceElement;
+                    braceElement.elements.push_back(std::move(element));
+                    braceElement.firstElementNumber = i + 1;
+                    std::string braceError;
+                    if (!compiler->CheckCxxBraceNarrowing(braceElement, elementName,
+                            compiler->DisplayCxxClassName(typeName), "parameter", braceError,
+                            /*boolElement*/ true))
+                    {
+                        LogErrorContext(ctx, braceError);
+                        return {};
+                    }
+                }
+                if (braceJudged) narrowingRefused = false;
+            }
             const bool preserveNumericNarrowing
                 = (!clangResolves && floatToIntegerSet) || narrowingRefused;
             // The set keeps a non-narrowing candidate: the one C++ selects must not narrow either.
-            if (!preserveNumericNarrowing
+            if (!preserveNumericNarrowing && !braceJudged
                 && ((ctor == nullptr && !hardReferenceRejection) || clangResolves))
                 if (const std::string narrowing
                         = compiler->CxxCtorSelectedNarrowingError(typeName, ctorArgVars);
@@ -4537,7 +4744,10 @@ void MainListener::CarryCxxOperatorResult(
             if (valueType != nullptr && valueType->isStructTy())
             {
                 accStorage = returnType.IsAlias ? result : compiler->lastCxxRetTemp_;
-                accValue = compiler->CreateLoad(valueType, accStorage);
+                // An incomplete class has no loadable value; its storage is the operand.
+                accValue = compiler->IsNeverCompletedImportedRecord(valueType)
+                    ? static_cast<llvm::Value*>(llvm::PoisonValue::get(valueType))
+                    : compiler->CreateLoad(valueType, accStorage);
                 accIsRvalue = false;
                 return;
             }
@@ -4566,7 +4776,8 @@ void MainListener::CarryCxxOperatorResult(
             accRefType = valueType;
             return;
         }
-        accValue = compiler->CreateLoad(valueType, result);
+        accValue = compiler->IsNeverCompletedImportedRecord(valueType)
+            ? static_cast<llvm::Value*>(llvm::PoisonValue::get(valueType)) : compiler->CreateLoad(valueType, result);
         accStorage = result;
         accIsRvalue = false;
         if (importedEnumReturn) accRefType = valueType;
@@ -4599,6 +4810,9 @@ void MainListener::NormalizeCxxReferenceNamed(
         }
         if (operand.CxxRefValueType == nullptr || operand.Primary == nullptr
             || !operand.Primary->getType()->isPointerTy())
+            return;
+        // A reference to an incomplete class stays a pointer: it has no loadable value.
+        if (Compiler(ctx)->IsNeverCompletedImportedRecord(operand.CxxRefValueType))
             return;
         operand.Storage = operand.Primary;
         operand.BaseType = operand.CxxRefValueType;

@@ -1798,6 +1798,39 @@ LLVMBackend::NamedVariable LLVMBackend::GetGlobalVariableNV(const std::string& n
         return nv;
     }
 
+LLVMBackend::TypeAndValue LLVMBackend::CxxReferenceReferentType(const TypeAndValue& slot) const
+{
+        if (!slot.IsAlias || !slot.Pointer) return slot;
+        // The referent of a reference slot: one pointer level fewer, no alias / reference shape.
+        TypeAndValue referent = slot;
+        referent.Pointer = slot.PointerDepth >= 1;
+        referent.ElemPointer = slot.PointerDepth >= 2;
+        referent.IsAlias = false;
+        referent.IsCxxRefToPointer = false;
+        referent.DropCxxRef();
+        referent.IsRvalueRef = false; // a named T&& is an lvalue
+        referent.SetCxxConstRef(slot.CxxConstRef() && !referent.Pointer);
+        return referent;
+}
+
+void LLVMBackend::RebaseCxxReferenceGlobal(NamedVariable& nv)
+{
+        const TypeAndValue slot = nv.TypeAndValue;
+        if (!slot.IsAlias || !slot.Pointer || nv.Storage == nullptr) return;
+        // The slot's value is the referent's address: load it, then the referent when it has a value.
+        TypeAndValue referent = slot;
+        referent.Pointer = slot.PointerDepth >= 1;
+        referent.ElemPointer = slot.PointerDepth >= 2;
+        referent.IsAlias = false;
+        referent.IsCxxRefToPointer = false;
+        llvm::Type* referentLLVM = GetType(referent);
+        nv.Storage = CreateLoad(builder->getPtrTy(), nv.Storage);
+        nv.Primary = referentLLVM->isStructTy() && !referentLLVM->isSized()
+            ? nullptr : CreateLoad(referentLLVM, nv.Storage);
+        nv.BaseType = referentLLVM;
+        nv.TypeAndValue = CxxReferenceReferentType(slot);
+}
+
 llvm::Constant* LLVMBackend::GetPlatformConstant()
 {
         return llvm::ConstantInt::get(llvm::Type::getInt32Ty(*context), platformValue);

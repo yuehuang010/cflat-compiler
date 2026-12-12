@@ -56,3 +56,9 @@ extern "C" inline int cvt_vararg_c_ptr(int n, ...) { va_list a; va_start(a, n); 
 // CXXDIAG macro: function-like C macros expanded into CFlat calls; diagnostics report the use site.
 #define VMAC_NAMED(fmt, ...) printf(fmt, __VA_ARGS__)
 #define VMAC_OUTER(x) VMAC_NAMED("%d", x)
+// LOGVAR: variadic-only and named-prefix macro shapes for CFlat macro templates.
+#define LOG(...) printf(__VA_ARGS__)
+#define LOG2(fmt, ...) printf(fmt, __VA_ARGS__)
+#define LOGZ(fmt, ...) printf(fmt __VA_OPT__(,) __VA_ARGS__)
+// LOGVAR: wraps a C variadic with no v* twin; the call arity decides the argument list.
+#define VWRAP(...) cvt_vararg_c_int(__VA_ARGS__)

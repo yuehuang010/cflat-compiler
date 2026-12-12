@@ -61,6 +61,7 @@ llvm::GlobalVariable* LLVMBackend::CreateGlobalVariable(TypeAndValue typeValue, 
         // A file-scope global never passes through CreateLocalVariable.
         if (!typeValue.Pointer)
             RecordInterfaceMaterialization(typeValue.TypeName, "the type of a global variable");
+        if (!typeValue.Pointer) RequestDeferredCxxPointerPointee(typeValue.TypeName);  // layout consumer
         llvm::Type* destinationType = GetType(typeValue);
         // An incomplete C array declaration (`extern char *tzname[]`) has no extent: [0 x T], like clang.
         if (auto* array = llvm::dyn_cast_or_null<llvm::ArrayType>(destinationType);
@@ -516,6 +517,7 @@ llvm::Value* LLVMBackend::CreateLocalVariable(const TypeAndValue& typeValue, llv
         if (!typeValue.Pointer)
             RecordInterfaceMaterialization(typeValue.TypeName, "the type of a local variable");
 
+        if (!typeValue.Pointer) RequestDeferredCxxPointerPointee(typeValue.TypeName);  // layout consumer
         auto type = GetType(typeValue, autoType);
         // An unsized opaque shell has no by-value layout. The shell may come from C interop,
         // a forward declaration, or a declaration whose body was abandoned after an expected
@@ -2162,6 +2164,7 @@ llvm::StructType* LLVMBackend::CreateStructType(const std::string& name,
                 if (!typeValue.Pointer && !typeValue.IsAlias && !typeValue.IsInterface
                     && !typeValue.IsArrayView && !IsCxxRecord(name))
                     RejectAbstractCxxClass(typeValue.TypeName, "declare a field of");
+                if (!typeValue.Pointer) RequestDeferredCxxPointerPointee(typeValue.TypeName);  // layout consumer
                 auto* fieldType = GetType(typeValue);
                 std::string genericBase = std::string(MangledBase(typeValue.TypeName));
                 bool genericShell = genericBase != "unique"

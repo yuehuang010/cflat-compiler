@@ -6,6 +6,37 @@
 #include <functional>
 #include <limits>
 
+// True when the expression subtree calls, assigns, increments, decrements, allocates, deletes
+// or moves. Decided from the parse-tree shape only.
+static bool ArgumentHasSideEffect(antlr4::tree::ParseTree* tree)
+{
+    if (tree == nullptr) return false;
+    if (auto* assign = dynamic_cast<CFlatParser::AssignmentExpressionContext*>(tree);
+        assign != nullptr && assign->assignmentOperator() != nullptr)
+        return true;
+    if (dynamic_cast<CFlatParser::NewExpressionContext*>(tree) != nullptr
+        || dynamic_cast<CFlatParser::DeleteExpressionContext*>(tree) != nullptr
+        || dynamic_cast<CFlatParser::MoveExpressionContext*>(tree) != nullptr)
+        return true;
+    auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(tree);
+    if (rule == nullptr) return false;
+    if (dynamic_cast<CFlatParser::PostfixExpressionContext*>(tree) != nullptr)
+    {
+        // Suffixes sit after the primary: a '(' suffix is a call, '++' and '--' update.
+        for (size_t i = 1; i < rule->children.size(); ++i)
+        {
+            auto* term = dynamic_cast<antlr4::tree::TerminalNode*>(rule->children[i]);
+            if (term == nullptr) continue;
+            if (term->getSymbol()->getType() == CFlatParser::LeftParen) return true;
+            const std::string op = term->getText();
+            if (op == "++" || op == "--") return true;
+        }
+    }
+    for (auto* child : rule->children)
+        if (ArgumentHasSideEffect(child)) return true;
+    return false;
+}
+
 static std::vector<uint64_t> CxxArrayReferenceReturnDimensions(const std::string& spelling)
 {
     size_t marker = spelling.find("(&)[");
@@ -5639,13 +5670,18 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                     static_cast<uint64_t>(constValue), false, true));
                                             // A native const keeps its storage: '&G' and the write refusal need it.
                                             if (!Compiler(ctx)->IsNativeConstGlobal(globalNV))
+                                            {
+                                                namedVar.CxxFoldedConstGlobal =
+                                                    llvm::dyn_cast<llvm::GlobalVariable>(globalNV.Storage);
                                                 namedVar.Storage = nullptr;
+                                            }
                                         }
                                         else
                                             namedVar = globalNV;
                                     }
                                     else
                                         namedVar = globalNV;
+                                    Compiler(ctx)->RebaseCxxReferenceGlobal(namedVar);
                                     // Reaching into a namespace does not bypass its guard group.
                                     CheckGlobalGuard(ctx, primaryIdentifier, globalNV);
                                 }
@@ -6501,9 +6537,15 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         referent.IsCxxRefToPointer = false;
                                         auto* referentLLVM = Compiler(ctx)->GetType(referent);
                                         namedVar.Storage = namedVar.Primary;
-                                        namedVar.Primary = Compiler(ctx)->CreateLoad(referentLLVM, namedVar.Storage);
+                                        // An incomplete referent has no loadable value: an lvalue at
+                                        // Storage with no Primary, the `*p` shape (never a pointer value).
+                                        if (referentLLVM->isStructTy() && !referentLLVM->isSized())
+                                            namedVar.Primary = nullptr;
+                                        else
+                                            namedVar.Primary = Compiler(ctx)->CreateLoad(referentLLVM, namedVar.Storage);
                                         namedVar.BaseType = referentLLVM;
                                         namedVar.TypeAndValue.DropCxxRef();
+                                        namedVar.TypeAndValue.IsRvalueRef = false;
                                         namedVar.TypeAndValue.Pointer = referent.Pointer;
                                         namedVar.TypeAndValue.ElemPointer = referent.ElemPointer;
                                         namedVar.TypeAndValue.PointerDepth = referent.PointerDepth;
@@ -6586,7 +6628,14 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             else if (!Compiler(ctx)->ReportCxxMemberThroughNonPublicBase(
                                          structVar.TypeAndValue.TypeName, primaryIdentifier))
                             {
-                                LogErrorContext(primaryCtx, std::format("Unknown identifier '{}'.", primaryIdentifier));
+                                if (structVar.BaseType != nullptr
+                                    && IsOpaquePointee(ctx, structVar.BaseType))
+                                    LogErrorContext(terminal, std::format(
+                                        "member access into incomplete type '{}'",
+                                        SpellType(*Compiler(ctx), structVar.TypeAndValue)));
+                                else
+                                    LogErrorContext(primaryCtx, std::format(
+                                        "Unknown identifier '{}'.", primaryIdentifier));
                             }
                         }
                         else if (prevToken == CFlatParser::Dot && [&]() -> bool {
@@ -6757,6 +6806,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     compiler->ValidateCxxStaticMemberDemandAtUseSite(
                                         global->getName().str());
                                 namedVar = globalNV;
+                                compiler->RebaseCxxReferenceGlobal(namedVar);
                             }
                             else if (compiler->GetFunction(rootName))
                             {
@@ -7692,7 +7742,12 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             lastParenExprNamed = {};
                             // Identity parentheses keep the null-cast provenance (`k ? f : ((void*)0)`).
                             if (prevPrimary->expression() != nullptr && childLimit == 1)
+                            {
                                 namedVar.IsDataNullCast = parenInnerNamed.IsDataNullCast;
+                                // `(g)` still names the folded C++ const object g (CONSTREST).
+                                if (namedVar.Storage == nullptr && namedVar.Primary == parenInnerNamed.Primary)
+                                    namedVar.CxxFoldedConstGlobal = parenInnerNamed.CxxFoldedConstGlobal;
+                            }
                             // Identity parentheses keep a tuple literal's provenance; a suffix drops it.
                             if (prevPrimary->expression() != nullptr && childLimit == 1 && parenInnerNamed.IsTupleLiteral)
                             {
@@ -7712,7 +7767,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 namedVar.IsCxxMacroJoin = true;
                             // Parentheses preserve signed overflow provenance for later narrowing.
                             if (prevPrimary->expression() != nullptr && childLimit == 1)
-                                namedVar.CxxBraceSignedOverflow = parenInnerNamed.CxxBraceSignedOverflow;
+                                namedVar.CxxBraceInvalidConstant = parenInnerNamed.CxxBraceInvalidConstant;
                             // r3: parentheses are transparent to an arithmetic mark: `(s + 1)` is still narrow.
                             if (prevPrimary->expression() != nullptr)
                                 namedVar.ArithNarrowWidth = parenInnerNamed.ArithNarrowWidth;
@@ -8617,6 +8672,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 primaryIdentifier = mangled;
                                 clearNamespaceContext();
                                 namedVar = globalNV;
+                                Compiler(ctx)->RebaseCxxReferenceGlobal(namedVar);
                                 structVar = {};
                                 interfaceVar = {};
                                 break;
@@ -9130,6 +9186,39 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             return {};
 
                         auto argumentList = ctx->argumentExpressionList();
+                        // A variadic C macro gets its overload for this call's argument count.
+                        if (directBareCall && bareIdentifier != nullptr && structVar.BaseType == nullptr
+                            && namedVar.Primary == nullptr && namedVar.Storage == nullptr
+                            && functionArgCounter >= 0 && functionArgCounter < static_cast<int>(argumentList.size()))
+                            Compiler(ctx)->EnsureVariadicMacroArity(functionName,
+                                argumentList[functionArgCounter]->argumentNamedExpression().size());
+
+                        // A C macro call evaluates each argument as its body does; a call evaluates
+                        // them all. A side-effecting argument must be used exactly once, or refused.
+                        if (directBareCall && bareIdentifier != nullptr && structVar.BaseType == nullptr
+                            && namedVar.Primary == nullptr && namedVar.Storage == nullptr
+                            && functionArgCounter >= 0 && functionArgCounter < static_cast<int>(argumentList.size())
+                            && Compiler(ctx)->IsCFunctionMacroDef(functionName)
+                            && ![&] {
+                                // A bare call naming a method of the enclosing struct is a member call.
+                                const std::string owner = Compiler(ctx)->GetThisPointer().TypeAndValue.TypeName;
+                                return !owner.empty() && (HasCFlatMemberMethod(owner, functionName)
+                                    || !GenericMethodTemplateKey(owner, functionName).empty());
+                            }())
+                        {
+                            auto macroArguments = argumentList[functionArgCounter]->argumentNamedExpression();
+                            std::vector<bool> sideEffects;
+                            for (auto* argument : macroArguments)
+                                sideEffects.push_back(argument->assignmentExpression() == nullptr
+                                    || ArgumentHasSideEffect(argument->assignmentExpression()));
+                            const std::string macroError = Compiler(ctx)->CMacroArgumentError(
+                                functionName, macroArguments.size(), sideEffects);
+                            if (!macroError.empty())
+                            {
+                                LogErrorContext(primaryCtx, macroError);
+                                return {};
+                            }
+                        }
 
                         // `offsetof` is an ordinary identifier. Only an unshadowed bare call
                         // uses the intrinsic path; declarations and C++ macros keep normal lookup.
@@ -11660,29 +11749,115 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                 && argNV.Storage != sourceStorage && argNV.CxxEarlyCopySlot == nullptr)
                                                 argNV.CxxEarlyCopySlot = llvm::dyn_cast<llvm::AllocaInst>(argNV.Storage);
                                         }
-                                        // A C++ class into a scalar slot converts through its conversion operator,
-                                        // as the direct call does (same ambiguity error); else it reaches verify.
+                                        // The direct call's conversion table, applied to a function value's argument:
+                                        // a C++ class converts to the slot through its converting ctor or conversion
+                                        // operator (none found: refused); a scalar takes the one scalar table; a native
+                                        // struct takes its ctors. Anything else is refused at the argument.
                                         if (argParamIndex < funcPtrTV.FuncPtrParams.size()
-                                            && !argExpectedDest.Pointer && !argExpectedDest.IsAlias
-                                            && !argNV.TypeAndValue.Pointer
-                                            && backend->IsCxxRecord(argNV.TypeAndValue.TypeName)
-                                            && backend->IsPrimitiveTypeName(backend->ResolveTypeAlias(argExpectedDest.TypeName)))
+                                            && !argExpectedDest.IsAlias && !argExpectedDest.IsRvalueRef
+                                            && !argExpectedDest.IsCxxRef() && !argExpectedDest.IsArrayView
+                                            && !argExpectedDest.IsFunctionPointer && !argExpectedDest.IsInterface
+                                            && !argExpectedDest.IsSimd && argExpectedDest.ConstArraySize == 0
+                                            && argNV.TypeAndValue.TypeName != argExpectedDest.TypeName
+                                            && !argNV.TypeAndValue.IsCxxRef() && !argNV.TypeAndValue.Pointer
+                                            && !argNV.TypeAndValue.IsArrayView && !argNV.TypeAndValue.IsFunctionPointer
+                                            && !argNV.TypeAndValue.IsInterface && argNV.TypeAndValue.ConstArraySize == 0
+                                            && !argNV.IsTupleLiteral && !argNV.IsStringLiteral
+                                            && backend->IsCxxRecord(argNV.TypeAndValue.TypeName))
                                         {
-                                            bool ambiguous = false;
-                                            std::vector<std::string> ambiguousCandidates;
-                                            const std::string conversion = backend->CxxConversionOperatorTo(
-                                                argNV.TypeAndValue.TypeName, argExpectedDest, false, nullptr,
-                                                &ambiguous, &ambiguousCandidates, &argNV);
-                                            if (ambiguous)
-                                                backend->ReportAmbiguousCxxConversion(
-                                                    argNV.TypeAndValue.TypeName, argExpectedDest, ambiguousCandidates);
-                                            if (!conversion.empty()
-                                                && !backend->ApplyCxxConversionOperator(argNV, argExpectedDest, false))
-                                                LogErrorContext(namedArgument, std::format(
-                                                    "cannot pass C++ class '{}' through a function value: "
-                                                    "it does not convert to parameter {}",
-                                                    backend->DisplayCxxClassName(argNV.TypeAndValue.TypeName),
-                                                    argParamIndex + 1));
+                                            const std::string paramTypeName = argExpectedDest.TypeName;
+                                            auto refuseArgument = [&](const std::string& why) {
+                                                LogErrorContext(namedArgument, backend->LocalizeMessage(
+                                                    "no overload matches the call through a function value.\n"
+                                                    "  cannot pass argument of type '{}' to parameter of type '{}': {}",
+                                                    { SpellType(*backend, argNV.TypeAndValue),
+                                                      SpellType(*backend, argExpectedDest), why }));
+                                            };
+                                            if (backend->IsCxxRecord(paramTypeName))
+                                            {
+                                                if (!backend->IsCxxBaseOf(paramTypeName, argNV.TypeAndValue.TypeName))
+                                                {
+                                                    std::string refusal;
+                                                    if (backend->ConvertThroughCxxConvertingCtor(argNV, paramTypeName,
+                                                            nullptr, refusal)
+                                                        != LLVMBackend::CxxConvertingCtorResult::Converted)
+                                                        refuseArgument(refusal.empty() ? std::string("no constructor of the parameter takes it")
+                                                            : refusal);
+                                                }
+                                            }
+                                            else
+                                            {
+                                                LLVMBackend::TypeAndValue convertTo;
+                                                backend->CxxClassScalarSlotDest(argExpectedDest, convertTo);
+                                                bool ambiguous = false;
+                                                std::vector<std::string> ambiguousCandidates;
+                                                const std::string conversion = convertTo.TypeName.empty() ? std::string()
+                                                    : backend->CxxConversionOperatorTo(argNV.TypeAndValue.TypeName, convertTo, false, nullptr,
+                                                        &ambiguous, &ambiguousCandidates, &argNV);
+                                                if (ambiguous)
+                                                    backend->ReportAmbiguousCxxConversion(argNV.TypeAndValue.TypeName, convertTo, ambiguousCandidates);
+                                                if (conversion.empty() || !backend->ApplyCxxConversionOperator(argNV, convertTo, false))
+                                                    refuseArgument(argExpectedDest.IsScopedEnum || backend->IsScopedEnumTypeName(argExpectedDest.TypeName)
+                                                        ? "it does not convert to a scoped enum parameter" : "it does not convert to the parameter");
+                                            }
+                                        }
+                                        else if (argParamIndex < funcPtrTV.FuncPtrParams.size()
+                                            && !argExpectedDest.Pointer && !argExpectedDest.IsAlias
+                                            && !argExpectedDest.IsRvalueRef && !argExpectedDest.IsCxxRef()
+                                            && !argExpectedDest.ElemPointer && !argExpectedDest.IsArrayView
+                                            && !argExpectedDest.IsFunctionPointer && !argExpectedDest.IsInterface
+                                            && !argExpectedDest.IsSimd && argExpectedDest.ConstArraySize == 0
+                                            && !argNV.TypeAndValue.Pointer && !argNV.TypeAndValue.ElemPointer
+                                            && !argNV.TypeAndValue.IsArrayView && !argNV.TypeAndValue.IsFunctionPointer
+                                            && !argNV.TypeAndValue.IsInterface && !argNV.TypeAndValue.IsCxxRef()
+                                            && argNV.TypeAndValue.ConstArraySize == 0 && !argNV.IsTupleLiteral
+                                            && !argNV.IsStringLiteral && argNV.TypeAndValue.TypeName != argExpectedDest.TypeName)
+                                        {
+                                            const std::string paramResolved = backend->ResolveTypeAlias(argExpectedDest.TypeName);
+                                            const std::string argResolved = backend->ResolveTypeAlias(argNV.TypeAndValue.TypeName);
+                                            auto refuseArgument = [&](const std::string& why) {
+                                                LogErrorContext(namedArgument, backend->LocalizeMessage(
+                                                    "no overload matches the call through a function value.\n"
+                                                    "  cannot pass argument of type '{}' to parameter of type '{}': {}",
+                                                    { SpellType(*backend, argNV.TypeAndValue),
+                                                      SpellType(*backend, argExpectedDest), why }));
+                                            };
+                                            if (LLVMBackend::IsPrimitiveTypeName(paramResolved)
+                                                || !backend->ResolveEnumTypeName(argExpectedDest.TypeName).empty())
+                                            {
+                                                // An untyped argument (a literal) is left to the existing checks.
+                                                if (!argResolved.empty() && !LLVMBackend::IsPrimitiveTypeName(argResolved)
+                                                    && backend->ResolveEnumTypeName(argNV.TypeAndValue.TypeName).empty())
+                                                    refuseArgument("it does not convert to a scalar parameter");
+                                                else
+                                                {
+                                                    // Integer narrowing keeps its located diagnostic at the argument coercion.
+                                                    const auto conv = backend->ClassifyScalarArgConversion(argNV,
+                                                        argExpectedDest);
+                                                    const bool floatToInteger = argResolved == "float"
+                                                        || argResolved == "double" || argResolved == "longdouble";
+                                                    if (conv == LLVMBackend::ScalarArgConversion::EnumMismatch
+                                                        || (conv == LLVMBackend::ScalarArgConversion::Narrow && floatToInteger))
+                                                        refuseArgument("it does not convert at a call argument");
+                                                }
+                                            }
+                                            // A scalar into a C++ class takes its converting ctor; into a native struct
+                                            // the existing located refusal applies.
+                                            else if (!argResolved.empty() && LLVMBackend::IsPrimitiveTypeName(argResolved))
+                                            {
+                                                if (backend->IsCxxRecord(paramResolved))
+                                                {
+                                                    std::string refusal;
+                                                    if (backend->ConvertThroughCxxConvertingCtor(argNV, argExpectedDest.TypeName,
+                                                            nullptr, refusal)
+                                                        != LLVMBackend::CxxConvertingCtorResult::Converted)
+                                                        refuseArgument(refusal.empty() ? std::string("no constructor of the parameter takes it")
+                                                            : refusal);
+                                                }
+                                            }
+                                            else if (!argResolved.empty()
+                                                     && !backend->NativeConvertingCtorArgument(argNV, argExpectedDest))
+                                                refuseArgument("no constructor of the parameter takes it");
                                         }
                                         auto argValue = argNV.Primary ? argNV.Primary : LoadNamedVariable(argNV);
                                         argValue = backend->CxxFunctionValueClassReferenceArg(
@@ -12549,6 +12724,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     argVar.IsCxxMacroGlobal = argNV.IsCxxMacroGlobal;
                                     argVar.IsCxxNullIntegerMacro = argNV.IsCxxNullIntegerMacro;
                                     argVar.IsCxxMacroJoin = argNV.IsCxxMacroJoin;
+                                    argVar.CxxFoldedConstGlobal = argNV.CxxFoldedConstGlobal;
                                     argVar.IsDataNullCast = argNV.IsDataNullCast;
                                     argVar.TernaryTempAlreadyRegistered = argNV.TernaryTempAlreadyRegistered;
                                     argVar.ConditionalMoveSources = argNV.ConditionalMoveSources;
@@ -16053,6 +16229,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     argVar.IsCxxMacroGlobal = argNV.IsCxxMacroGlobal;
                                     argVar.IsCxxNullIntegerMacro = argNV.IsCxxNullIntegerMacro;
                                     argVar.IsCxxMacroJoin = argNV.IsCxxMacroJoin;
+                                    argVar.CxxFoldedConstGlobal = argNV.CxxFoldedConstGlobal;
                                     argVar.IsDataNullCast = argNV.IsDataNullCast;
                                     argVar.TernaryTempAlreadyRegistered = argNV.TernaryTempAlreadyRegistered;
                                     argVar.ConditionalMoveSources = argNV.ConditionalMoveSources;
@@ -16437,6 +16614,68 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 newCxxFunctionalElisionCandidate_ = nullptr;
                                 newCxxFunctionalElisionCandidateNested_ = false;
                             }
+                            // MIXRES3: `T(f(args))` / `T(c ? f() : g())` converting f's class result: the
+                            // constructor wrapper runs the call, so the parameter is built in place.
+                            if (functionArgCounter == 0 && !newFunctionalElisionHere
+                                && structVar.BaseType == nullptr && namedVar.Primary == nullptr
+                                && namedVar.Storage == nullptr && argumentList.size() == 1
+                                && argumentList.front()->argumentNamedExpression().size() == 1
+                                && argumentList.front()->argumentNamedExpression().front()->Identifier() == nullptr
+                                && argumentList.front()->argumentNamedExpression().front()->assignmentExpression() != nullptr
+                                && Compiler(ctx)->IsForeignCxxClassWithConstructors(functionName)
+                                && (SoleTernaryExpression(UnwrapInitializerParens(argumentList.front()
+                                        ->argumentNamedExpression().front()->assignmentExpression())) != nullptr
+                                    || !CxxSoleCallResultClass(UnwrapInitializerParens(argumentList.front()
+                                        ->argumentNamedExpression().front()->assignmentExpression()), functionName).empty()))
+                            {
+                                auto* compiler = Compiler(ctx);
+                                auto* sole = argumentList.front()->argumentNamedExpression().front()->assignmentExpression();
+                                auto* objectType = compiler->GetType(LLVMBackend::TypeAndValue{ .TypeName = functionName });
+                                const bool directSret = (compiler->pendingCxxSretForFixedArray_
+                                        || compiler->pendingCxxSretReturn_)
+                                    && compiler->pendingCxxSretDest_ != nullptr
+                                    && PendingCxxSretCallSiteMatches(*compiler, callParen)
+                                    && compiler->pendingCxxSretTypeName_ == functionName;
+                                auto* slot = directSret ? compiler->pendingCxxSretDest_ : compiler->CreateAlloca(objectType);
+                                auto beforeCall = [&] {
+                                    compiler->SetCurrentDebugLocation(primaryCtx->getStart()->getLine());
+                                    callArgumentPostfix.Flush();
+                                };
+                                int built = TryEmitCxxCtorConvertedSoleCall(functionName, sole, slot, primaryCtx, beforeCall);
+                                if (built == 0)
+                                    built = TryEmitCxxCtorMixedTernary(functionName, sole, slot, primaryCtx, beforeCall,
+                                                                       false, false, true);
+                                if (built != 0)
+                                {
+                                    namedVar = {};
+                                    structVar = {};
+                                    interfaceVar = {};
+                                    clearNamespaceContext();
+                                    functionArgCounter++;
+                                    if (built < 0) break;
+                                    if (directSret)
+                                    {
+                                        ClearConsumedCxxSretCallSite(*compiler);
+                                        compiler->pendingCxxSretDest_ = nullptr;
+                                        compiler->pendingCxxSretTypeName_.clear();
+                                        compiler->pendingCxxSretForFixedArray_ = false;
+                                        compiler->pendingCxxSretReturn_ = false;
+                                    }
+                                    else if (compiler->IsForeignNontrivialCxxClass(functionName))
+                                        compiler->RegisterOwnedStructTemp(slot, functionName);
+                                    namedVar.Primary = compiler->CreateLoad(slot);
+                                    namedVar.Storage = slot;
+                                    namedVar.BaseType = objectType;
+                                    namedVar.TypeAndValue.TypeName = functionName;
+                                    namedVar.IsRvalue = true;
+                                    namedVar.IsCxxPrvalueTemp = !directSret
+                                        && (compiler->IsForeignNontrivialCxxClass(functionName)
+                                            || (compiler->IsCxxTriviallyCopyableRecord(functionName)
+                                                && compiler->CxxMovePickNeedsClang(functionName)));
+                                    compiler->lastOwningResult = true;
+                                    break;
+                                }
+                            }
                             bool deferHresultChainArguments = hresultChainPending && winrtSlot != nullptr;
                             if (!deferHresultChainArguments)
                                 evaluateCallArguments();
@@ -16546,6 +16785,19 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     receiverType = implicitCallReceiver.TypeAndValue.TypeName;
                                 if (receiverType.empty() && !arguments.empty())
                                     receiverType = arguments.front().TypeAndValue.TypeName;
+                                const bool cxxMacroCanBind =
+                                    compiler->IsCxxFunctionMacro(functionName) && [&] {
+                                        if (!compiler->GetFunction(functionName)) return true;
+                                        if (!compiler->IsCHeaderFunctionMacro(functionName)) return false;
+                                        const auto* candidates =
+                                            compiler->FindCFlatCallCandidates(functionName);
+                                        return candidates != nullptr && !candidates->empty()
+                                            && std::all_of(candidates->begin(), candidates->end(),
+                                                [&](const auto& candidate) {
+                                                    return compiler->cxxFreeWrapperGroups_.contains(
+                                                        candidate.UniqueName);
+                                                });
+                                    }();
                                 const size_t freeFunctionDot = functionName.rfind('.');
                                 const bool cxxFreeFunction = (freeFunctionDot != std::string::npos
                                     && compiler->IsCxxNamespace(
@@ -16555,8 +16807,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     && (functionName.starts_with("std.")
                                         || !compiler->HasCxxFunctionTemplate(functionName)
                                         || addressPointerValue))
-                                    || (compiler->IsCxxFunctionMacro(functionName)
-                                        && !compiler->GetFunction(functionName));
+                                    || cxxMacroCanBind;
                                 bool isTemplate = false;
                                 bool templateBesideNonTemplate = false;
                                 bool deduceBesideSpecializations = false;
@@ -23101,6 +23352,7 @@ LLVMBackend::NamedVariable MainListener::ParseIdentifier(antlr4::tree::TerminalN
                 if (auto* global = llvm::dyn_cast<llvm::GlobalVariable>(nsGlobalNV.Storage))
                     compiler->ValidateCxxStaticMemberDemandAtUseSite(global->getName().str());
                 CheckGlobalGuard(node, name, nsGlobalNV);
+                compiler->RebaseCxxReferenceGlobal(nsGlobalNV);
                 nsGlobalNV.IdentifierLine = (int)node->getSymbol()->getLine();
                 nsGlobalNV.IdentifierColumn = (int)node->getSymbol()->getCharPositionInLine();
                 return nsGlobalNV;
@@ -23194,10 +23446,14 @@ LLVMBackend::NamedVariable MainListener::ParseIdentifier(antlr4::tree::TerminalN
                                         false, true));
                         // A native const keeps its storage: '&G' and the write refusal need it.
                         if (!compiler->IsNativeConstGlobal(globalNV))
+                        {
+                            globalNV.CxxFoldedConstGlobal = llvm::dyn_cast<llvm::GlobalVariable>(globalNV.Storage);
                             globalNV.Storage = nullptr;
+                        }
                     }
                 }
                 CheckGlobalGuard(node, name, globalNV);
+                compiler->RebaseCxxReferenceGlobal(globalNV);
                 globalNV.IdentifierLine = (int)node->getSymbol()->getLine();
                 globalNV.IdentifierColumn = (int)node->getSymbol()->getCharPositionInLine();
                 return globalNV;
@@ -23695,7 +23951,26 @@ llvm::Value* MainListener::ConvertConditionToBool(const LLVMBackend::TypedValue&
         const bool cxxClassValue = cxxClassOperand && left->getType()->isStructTy();
         const bool cxxClassRef = cxxClassOperand && left->getType()->isPointerTy()
             && operand.TypeAndValue.IsCxxRef();
-        if (cxxClassValue || cxxClassRef)
+        // A reference to a C++ class pointer carries one extra pointer level for the reference.
+        const bool cxxClassPointerRvalueRef = left != nullptr && operand.TypeAndValue.Pointer
+            && operand.TypeAndValue.ElemPointer && operand.TypeAndValue.IsRvalueRef
+            && !operand.TypeAndValue.IsCxxRefToPointer
+            && Compiler()->IsCxxRecord(operand.TypeAndValue.TypeName) && left->getType()->isPointerTy();
+        if (cxxClassPointerRvalueRef)
+        {
+            auto pointerValueType = operand.TypeAndValue;
+            pointerValueType.ElemPointer = false;
+            pointerValueType.PointerDepth = 0;
+            pointerValueType.IsRvalueRef = false;
+            auto* pointerType = Compiler()->GetType(pointerValueType);
+            if (pointerType != nullptr && pointerType->isPointerTy())
+                return Compiler()->builder->CreateLoad(pointerType, left);
+        }
+        // A `T&&` call result (xvalue) is a pointer to the object too; its category is in tv.isRvalue.
+        const bool cxxClassRvalueRef = left != nullptr && operand.TypeAndValue.IsRvalueRef
+            && !operand.TypeAndValue.ElemPointer
+            && Compiler()->IsCxxRecord(operand.TypeAndValue.TypeName) && left->getType()->isPointerTy();
+        if (cxxClassValue || cxxClassRef || cxxClassRvalueRef)
         {
             LLVMBackend::TypeAndValue boolDest;
             boolDest.TypeName = "bool";
@@ -23703,10 +23978,46 @@ llvm::Value* MainListener::ConvertConditionToBool(const LLVMBackend::TypedValue&
             // The operator runs on the object: a value's address is recovered from its load (as the
             // value-level entry does), so a self-pointing operator bool sees the original object.
             converted.BaseType = left->getType();
-            if (cxxClassRef) { converted.Primary = nullptr; converted.Storage = left; }
+            if (cxxClassRvalueRef)
+            {
+                // The referent is the class object itself: clear the reference's pointer shape.
+                converted.TypeAndValue.Pointer = false;
+                converted.TypeAndValue.PointerDepth = 0;
+                converted.TypeAndValue.IsRvalueRef = false;
+                converted.TypeAndValue.IsAlias = false;
+            }
+            if (cxxClassRef || cxxClassRvalueRef) { converted.Primary = nullptr; converted.Storage = left; }
             else converted.Storage = Compiler()->StorageOfLoadedCxxObject(left);
+            // An xvalue (`move x`, a `T&&` result) binds no `&`-qualified conversion. When every
+            // conversion is `&`-qualified clang refuses the condition, whatever the target type.
+            auto* objectType = cxxClassValue ? left->getType() : Compiler()->GetType(converted.TypeAndValue);
+            const bool xvalueReceiver = cxxClassRvalueRef || (cxxClassValue && operand.IsExplicitMove);
+            if (xvalueReceiver && Compiler()->HasOnlyLValueQualifiedConversions(
+                    llvm::dyn_cast_or_null<llvm::StructType>(objectType)))
+            {
+                if (Compiler()->HasLValueQualifiedOperatorBool(
+                        llvm::dyn_cast_or_null<llvm::StructType>(objectType)))
+                    Compiler()->LogErrorMessage(
+                        "C++ member 'operator bool' is &-qualified and cannot be called on an rvalue receiver");
+                else
+                    Compiler()->LogErrorMessage(
+                        "condition must be a scalar (bool, integer, pointer or floating point), not '{}'"
+                        " - compare it explicitly",
+                        { Compiler()->DescribeConditionType(objectType) });
+                return Compiler()->builder->getFalse();
+            }
             if (Compiler()->ApplyCxxConversionOperator(converted, boolDest, true))
                 return converted.Primary;
+            if (cxxClassRvalueRef)
+            {
+                // A `&`-qualified operator bool cannot bind the xvalue: refuse here, since the aggregate's
+                // later call would not see the rvalue receiver. Other non-viable overloads fall through.
+                if (Compiler()->HasLValueQualifiedOperatorBool(
+                        llvm::dyn_cast_or_null<llvm::StructType>(objectType)))
+                    Compiler()->LogErrorMessage(
+                        "C++ member 'operator bool' is &-qualified and cannot be called on an rvalue receiver");
+                return Compiler()->builder->CreateLoad(objectType, left);
+            }
         }
         EnsureOperatorBoolForValue(left);
         return left;

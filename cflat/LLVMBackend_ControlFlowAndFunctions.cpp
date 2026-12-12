@@ -1477,6 +1477,45 @@ std::string LLVMBackend::OperatorBoolFunctionNameForType(llvm::Type* type) const
         return matches(memberName, true) ? memberName : std::string{};
 }
 
+bool LLVMBackend::HasLValueQualifiedOperatorBool(llvm::StructType* type) const
+{
+        if (type == nullptr || type->isLiteral() || !type->hasName()) return false;
+        const std::string name = OperatorBoolFunctionNameForType(type);
+        if (name.empty()) return false;
+        const auto it = functionTable.find(name);
+        if (it == functionTable.end()) return false;
+        for (const auto& candidate : it->second)
+            if (candidate.IsMethod && !candidate.Parameters.empty()
+                && candidate.Parameters[0].TypeName == type->getName().str()
+                && candidate.CxxRefQualifier == cflat_cinterop::CxxRefQualifierLValue)
+                return true;
+        return false;
+}
+
+bool LLVMBackend::HasOnlyLValueQualifiedConversions(llvm::StructType* type) const
+{
+        if (type == nullptr || type->isLiteral() || !type->hasName()) return false;
+        // Own conversions and every base's: the class's C++ record entry lists them with ref-qualifiers.
+        bool any = false;
+        std::vector<std::string> pending{ type->getName().str() };
+        for (size_t i = 0; i < pending.size(); ++i)
+        {
+            const auto record = cxxRecordEntries_.find(pending[i]);
+            if (record == cxxRecordEntries_.end()) continue;
+            for (const auto& member : record->second.members)
+            {
+                if (!member.isConversion) continue;
+                // A const (non-volatile) & conversion binds an xvalue. A deleted & one counts too:
+                // an xvalue never reaches it, so the &-qualified refusal is the error.
+                if (member.refQualifier != cflat_cinterop::CxxRefQualifierLValue
+                    || (member.isConst && !member.isVolatile)) return false;
+                any = true;
+            }
+            for (const auto& base : record->second.bases) pending.push_back(base.name);
+        }
+        return any;
+}
+
 /*
  * A C++ class value that was loaded from an object's storage: returns that storage, else null.
  * A conversion (`operator bool`, `operator int`) must run on the object itself - a self-pointer

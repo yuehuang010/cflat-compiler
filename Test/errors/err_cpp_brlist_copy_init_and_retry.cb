@@ -26,3 +26,35 @@ expect_error("clang: static assertion failed due to requirement 'sizeof(int) == 
         return instance.w<int>({1, 2}, 0);
     }
 }
+
+int BrlistNewNarrowLegs(int x) {
+    expect_error("cannot be narrowed to type 'short'") {
+        brlist.NilShort* p = new brlist.NilShort{ 70000 };
+    }
+    expect_error("cannot be narrowed from type 'int' to 'short'") {
+        brlist.NilShort* p = new brlist.NilShort{ x };
+    }
+    return 0;
+}
+
+// ILNEW r3: `new K{...}` refuses a deleted or private init-list ctor, as the declaration does.
+int BrlistNewDeletedInitListLegs() {
+    expect_error("does not match (clang: call to deleted constructor of") {
+        brlist.NilDelT* p = new brlist.NilDelT{ 5 };
+    }
+    expect_error("does not match (clang: call to deleted constructor of") {
+        brlist.NilDelN* p = new brlist.NilDelN{ 5 };
+    }
+    expect_error("does not match (clang: calling a private constructor of") {
+        brlist.NilPriv* p = new brlist.NilPriv{ 5 };
+    }
+    return 0;
+}
+
+expect_error("cannot be narrowed to type 'short'") {
+    int NestNewNarrowNested() {
+        brlist.NilShort* n = new brlist.NilShort{{70000}};
+        delete n;
+        return 0;
+    }
+}

@@ -4129,6 +4129,16 @@ extern int main()
         if (cvt.wide_holder.fn(1, wide, 7) != 131)                          return 5417;
     }
 
+    // LOGVAR: macro variadic tails accept any valid printf argument count.
+    if (LOG("x\n") != 2)                                                 return 5500;
+    if (LOG("%d\n", 1) != 2)                                           return 5501;
+    if (LOG("%d %s\n", 1, "a") != 4)                                  return 5502;
+    if (LOG2("%d\n", 1) != 2)                                          return 5503;
+    if (LOG2("%d %s %s\n", 1, "a", "b") != 6)                         return 5504;
+    if (VMAC_NAMED("%d %d\n", 1, 2) != 4)                              return 5505;
+    if (VWRAP(5, 7) != 12)                                              return 5506;
+    if (VWRAP(1, 2, 3) != 3)                                            return 5507;
+
     // ---- global-scope C++ class templates (section 2640-2659) ---------------------------------
     {
         GlobalBox<int> globalInt = default;

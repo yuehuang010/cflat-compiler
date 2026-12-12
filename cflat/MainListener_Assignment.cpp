@@ -985,7 +985,7 @@ LLVMBackend::NamedVariable MainListener::ParseAssignmentExpressionNamedBody(CFla
                     result.CxxArithIdentity = tv.cxxArithIdentity;
                 result.Storage = tv.storage;
                 result.ArithNarrowWidth = tv.arithNarrowWidth;
-                result.CxxBraceSignedOverflow = tv.cxxBraceSignedOverflow;
+                result.CxxBraceInvalidConstant = tv.cxxBraceInvalidConstant;
                 result.CxxRefValueType = tv.cxxRefValueType;
                 result.ConditionalMoveSources = tv.conditionalMoveSources;
                 result.PointeeMove = tv.sourceIsPointeeMove;
@@ -6263,7 +6263,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                     if (const auto* signature = compiler->StdFunctionClosureSignature(tn))
                         lambdaExpectedType = *signature;
                     auto* mv = TopLevelMoveExpression(assignCtx);
-                    const bool useMove = mv != nullptr;
+                    bool useMove = mv != nullptr;
                     auto* srcCtx = useMove ? (antlr4::ParserRuleContext*)mv->unaryExpression()
                                            : (antlr4::ParserRuleContext*)assignCtx;
                     const std::string srcName = srcCtx != nullptr ? srcCtx->getText() : std::string();
@@ -6375,6 +6375,22 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                                 return static_cast<LLVMBackend::NamedVariable*>(nullptr);
                             return compiler->FindLiveNamedVariable(name);
                         };
+                        // The target's own C++ operator=(Holder) / (Holder&&) or operator= template takes
+                        // the join directly; only without one does the holder convert like `c = move h`.
+                        auto targetAssignTakesClass = [&](const std::string& holder) {
+                            compiler->EnsureCxxAssignmentProjected(tn);
+                            if (compiler->HasCxxMemberOperatorTemplateAnyAccess(tn, "operator="))
+                                return true;
+                            const auto ops = compiler->functionTable.find("operator=");
+                            const std::string target = compiler->ResolveTypeAlias(tn);
+                            const std::string source = compiler->ResolveTypeAlias(holder);
+                            return ops != compiler->functionTable.end()
+                                && std::any_of(ops->second.begin(), ops->second.end(), [&](const auto& symbol) {
+                                    return symbol.Parameters.size() == 2
+                                        && compiler->ResolveTypeAlias(symbol.Parameters[0].TypeName) == target
+                                        && compiler->ResolveTypeAlias(symbol.Parameters[1].TypeName) == source;
+                                });
+                        };
                         // Any explicit move leaf counts (field, deref, index); only the class pair
                         // below needs a bare-name lookup.
                         std::function<bool(antlr4::tree::ParseTree*)> allArmsMoved =
@@ -6469,8 +6485,20 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                                         || SoleTernaryExpression(assignTernary->conditionalExpression()) != nullptr)
                                     && (anyNonBareLeaf(assignTernary->expression()->assignmentExpression())
                                         || anyNonBareLeaf(assignTernary->conditionalExpression()))));
+                        // HOLDJOIN: a prvalue join of another class H claims the slot like a move join.
+                        auto holderPrvalueJoin = [&](CFlatParser::ConditionalExpressionContext* ternary) {
+                            LLVMBackend::CxxArmCategory category = LLVMBackend::CxxArmCategory::Lvalue;
+                            const std::string holder = UnevaluatedMixedCxxJoinClass(ternary, &category);
+                            const std::string target = compiler->ResolveTypeAlias(tn);
+                            return category == LLVMBackend::CxxArmCategory::Prvalue && !holder.empty()
+                                && holder != target && !compiler->IsCxxBaseOf(target, holder);
+                        };
+                        const bool holderPrvalueAssignJoin = cxxClassAssign && assignTernary != nullptr
+                            && assignTernary->expression() != nullptr && assignTernary->conditionalExpression() != nullptr
+                            && HolderJoinLeafTyped(assignTernary) && holderPrvalueJoin(assignTernary);
                         const bool ternaryAssignTemp = !armReturnTemp
-                            && (cxxClassAssign ? recursiveClassMoveJoin : oldMixedMoveJoin);
+                            && (cxxClassAssign ? (recursiveClassMoveJoin || holderPrvalueAssignJoin)
+                                               : oldMixedMoveJoin);
                         if (armReturnTemp || ternaryAssignTemp)
                         {
                             forcedTemp = compiler->AllocaAtEntry(
@@ -6505,6 +6533,17 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                             cxxBaseAssignMoveTarget_ = std::move(savedBaseMoveTarget);
                             return parsed;
                         }();
+                        // A moved ternary join zeroed its selected source: restore it before a conversion reads it.
+                        compiler->RestoreZeroedMoveStorageJoin(rhsNV.Storage, rhsNV.Primary);
+                        // Both arms moved (`k ? move h : move h2`): the joined holder is an xvalue source, as `move h`.
+                        if (!useMove && assignTernary != nullptr && assignTernary->expression() != nullptr
+                            && assignTernary->conditionalExpression() != nullptr
+                            && allArmsMoved(assignTernary->expression()->assignmentExpression())
+                            && allArmsMoved(assignTernary->conditionalExpression())
+                            && llvm::isa_and_nonnull<llvm::PHINode>(rhsNV.Storage)
+                            && rhsNV.TypeAndValue.TypeName != tn
+                            && !targetAssignTakesClass(rhsNV.TypeAndValue.TypeName))
+                            useMove = true;
                         compiler->LowerNonCapturingClosureForCxx(
                             rhsNV, compiler->StdFunctionClosureSignature(tn));
                         if (std::string refusal = compiler->CxxClosureArgumentRefusal(
@@ -6528,6 +6567,8 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                             forcedTemp = nullptr;
                     }
                     if (useMove) moveSourceNV = rhsNV;
+                    // The holder is consumed by the move unless a converted lvalue referent is the source.
+                    bool moveHolderConsumed = useMove;
                     auto markMoveSource = [&]() {
                         if (moveSourceNV.Storage == nullptr) return;
                         const bool fieldPath = !moveSourceNV.FieldName.empty()
@@ -6583,13 +6624,17 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                         LLVMBackend::TypeAndValue referentDest{ .TypeName = tn, .Pointer = true,
                                                                 .IsAlias = true };
                         referentDest.SetCxxConstRef(constReferent);
-                        if (useMove || !compiler->ApplyCxxConversionOperator(referentNV, referentDest, false)
+                        if (!compiler->ApplyCxxConversionOperator(referentNV, referentDest, false)
                             || referentNV.Storage == nullptr)
                             return false;
                         referentNV.TypeAndValue = LLVMBackend::TypeAndValue{ .TypeName = tn };
                         referentNV.BaseType = compiler->GetType(tempType);
                         referentNV.IsRvalue = false;
+                        referentNV.IsExplicitMove = false;
                         rhsNV = std::move(referentNV);
+                        // Clang copy-assigns the lvalue referent of `move h`; `h` is not consumed.
+                        useMove = false;
+                        moveHolderConsumed = false;
                         return true;
                     };
                     // `operator T&&()` alone: the xvalue referent is the source (clang move-assigns it, or
@@ -6598,10 +6643,12 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                         LLVMBackend::NamedVariable xvalueNV = rhsNV;
                         const LLVMBackend::TypeAndValue xvalueDest{ .TypeName = tn, .Pointer = true,
                                                                     .IsRvalueRef = true };
-                        if (useMove || !compiler->ApplyCxxConversionOperator(xvalueNV, xvalueDest, false)
+                        if (!compiler->ApplyCxxConversionOperator(xvalueNV, xvalueDest, false)
                             || xvalueNV.Primary == nullptr || xvalueNV.Storage != nullptr)
                             return false;
                         rhsNV = std::move(xvalueNV);
+                        // The referent is an xvalue: the move-assign takes it, and the holder is consumed.
+                        useMove = false;
                         return true;
                     };
                     const auto sourceRecord = compiler->cxxRecordEntries_.find(rhsNV.TypeAndValue.TypeName);
@@ -6627,7 +6674,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                                        });
                     // Clang's implicit object parameter decides viability: a non-const member needs a non-const
                     // source, a `&&` member an rvalue source, and an `&` member an lvalue source unless const.
-                    const bool referentLvalueSource = rhsNV.Storage != nullptr && !rhsNV.IsRvalue;
+                    const bool referentLvalueSource = rhsNV.Storage != nullptr && !rhsNV.IsRvalue && !useMove;
                     const bool constReferentSource = compiler->CxxConstReceiverKind(rhsNV) != 0;
                     const auto viableOnSource = [&](const auto& member) {
                         return (!constReferentSource || member.isConst)
@@ -6710,6 +6757,8 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                             rhsNV.BaseType = compiler->GetType(tempType);
                             rhsNV.TypeAndValue.TypeName = tn;
                             rhsNV.IsRvalue = true;
+                            // The converted prvalue is the source: an ordinary (non-move) assignment from it.
+                            useMove = false;
                         }
                         else
                             forcedTemp = nullptr;
@@ -7636,7 +7685,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                         compiler->builder->CreateStore(compiler->builder->getInt1(true),
                                                        destinationGlobalLiveFlag);
 
-                    if (useMove && !adoptedRaw && !copyOnlyMove) markMoveSource();
+                    if (moveHolderConsumed && !adoptedRaw && !copyOnlyMove) markMoveSource();
                     if (rhsTemp != nullptr)
                         compiler->FlushOwnedTempsSince(ownedTempMark, nullptr, nullptr);
                     if (namedVar.FieldName.empty() && !namedVar.CallerName.empty())
@@ -8196,7 +8245,15 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                     compiler->SetStoredPointerJoinOwner(namedVar, owner, ownerSlots,
                                                         emittedStore->getParent());
                 }
-                if (assignmentResult != nullptr && coalesceResume == nullptr
+                // An incomplete class has no loadable value: its result stays the address (an RS&
+                // carried as a pointer), so the next operator reads storage, never a load.
+                const bool incompleteResult = assignmentResult != nullptr && coalesceResume == nullptr
+                    && !namedVar.BitfieldStorage && !namedVar.TypeAndValue.Pointer && isDerefStorage()
+                    && namedVar.BaseType != nullptr && namedVar.BaseType->isStructTy()
+                    && !namedVar.BaseType->isSized();
+                if (incompleteResult)
+                    resultValue = destination;
+                else if (assignmentResult != nullptr && coalesceResume == nullptr
                     && !namedVar.BitfieldStorage && !namedVar.TypeAndValue.Pointer)
                     resultValue = derefLoad();
                 if (assignmentResult != nullptr)
@@ -10761,6 +10818,15 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                 return finishStore(right);
             }
 
+            // An incomplete class has no loadable value (a load is a verifier error): its storage is
+            // the only operand, so read it as poison. Refused located only when no overload matches.
+            const bool incompleteDeref = !namedVar.BitfieldStorage && !namedVar.UnionFieldType
+                && isDerefStorage() && compiler->IsNeverCompletedImportedRecord(namedVar.BaseType);
+            auto derefOrPoison = [&]() -> llvm::Value* {
+                return incompleteDeref
+                    ? static_cast<llvm::Value*>(llvm::PoisonValue::get(namedVar.BaseType))
+                    : derefLoad();
+            };
             bool rhsUnsigned = rightNV.TypeAndValue.IsUnsignedInteger() != -1;
             bool usedCompoundOverload = false;
             // A C++ compound operator mutates the receiver in place; expression uses keep its
@@ -10771,7 +10837,8 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                 // `w += k` READS w; derefLoad bypasses LoadNamedVariable, so log the move use it
                 // would have (a compound on a moved owner otherwise runs on a nulled value).
                 CheckMovedReceiver(namedVar);
-                auto left = derefLoad();
+                // The C++ overload lookup below runs on an incomplete class's storage (see derefOrPoison).
+                llvm::Value* left = derefOrPoison();
                 bool lhsUnsigned = namedVar.TypeAndValue.IsUnsignedInteger() != -1;
 
                 // Pointer compound arithmetic: use element-typed GEP (C semantics).
@@ -11061,6 +11128,11 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                     {
                         return nullptr;
                     }
+                    else if (left != nullptr && compiler->IsNeverCompletedImportedRecord(left->getType()))
+                        LogErrorContext(unaryCtx, std::format("no overload for compound assignment '{}' on incomplete type '{}': "
+                            "its layout is not available at this point, so it has no value to assign", operatorText,
+                            SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName =
+                                llvm::cast<llvm::StructType>(left->getType())->getName().str() })));
                     else if (!binaryOp.empty() && left != nullptr
                              && (left->getType()->isStructTy() || cxxClassRight))
                     {
@@ -11081,7 +11153,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
             if (cxxCompoundInPlace && usedCompoundOverload)
             {
                 auto* opTemp = compiler->lastCxxRetTemp_;
-                auto* stored = finishStore(derefLoad());
+                auto* stored = finishStore(derefOrPoison());
                 if (assignmentResult == nullptr || coalesceResume != nullptr
                     || destination == nullptr)
                     return stored;
@@ -11097,11 +11169,16 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                     auto* llvmValueType = compiler->GetType(valueType);
                     if (llvmValueType != nullptr && !llvmValueType->isVoidTy())
                     {
-                        auto* resultValue = compiler->CreateLoad(llvmValueType, right);
+                        // An unsized class has no loadable value: the result is its address.
+                        const bool unsizedResult = llvmValueType->isStructTy() && !llvmValueType->isSized();
+                        llvm::Value* resultValue = unsizedResult
+                            ? static_cast<llvm::Value*>(llvm::PoisonValue::get(llvmValueType))
+                            : compiler->CreateLoad(llvmValueType, right);
                         *assignmentResult = {};
                         assignmentResult->TypeAndValue = opResultType;
                         assignmentResult->TypeAndValue.VariableName.clear();
                         assignmentResult->Primary = right;
+                        if (unsizedResult) assignmentResult->Storage = right;
                         assignmentResult->BaseType = llvmValueType;
                         PrepareAliasCallResult(unaryCtx, *assignmentResult, false);
                         return resultValue;

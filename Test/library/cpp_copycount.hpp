@@ -94,6 +94,26 @@ inline NC mkncNT(int x, int t) { if (t) throw 1; St::note(7); return NC(x); }
 struct CH2 { CHolder a; CHolder b; };
 inline C ntc(int x) { St::note(x); return C(x); }
 inline C nttc(int x, int t) { if (t) throw 1; St::note(x); return C(x); }
+// TERNELIDE: brace `?:` arms and sole factory calls built in the member (clang counts).
+inline C mk7() { return C(7); }
+inline C mk2(int x, int y) { return C(x * 10 + y); }
+inline C& refc(C& c) { return c; }
+inline const C& crefc(const C& c) { return c; }
+struct Pair { C a; C b; };
+struct Fac { static C make(int x) { return C(x); } C inst(int x) { return C(x + 1); } };
+struct GC {
+    int v;
+    GC(C c) : v(c.v) { ++St::ctor; }
+    GC(const GC& o) : v(o.v + 100) { ++St::copy; }
+    GC(GC&& o) : v(o.v + 10) { ++St::move; }
+};
+struct HolGC { GC g; };
+inline C mko(int x) { return C(x); }
+inline Holder mko(long x) { return Holder{ C((int)x + 1) }; }
+// TERNELIDE r2: an arm call reading a CFlat temporary's buffer; a static reference factory.
+inline char tbuf[4] = {'A', 0, 0, 0};
+inline C mkcs(const char* s) { return C(s[0]); }
+struct FacR { static C make(int x) { return C(x); } static C& cr(C& c) { return c; } };
 }
 
 namespace copycount2 {

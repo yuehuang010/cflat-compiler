@@ -269,6 +269,8 @@ bool NamesVisibleVariable(LLVMBackend* compiler, const std::string& name);
 // The declared type of the variable NamesVisibleVariable finds, looked up in the same order.
 // Call only after NamesVisibleVariable returned true.
 LLVMBackend::TypeAndValue VisibleVariableType(LLVMBackend* compiler, const std::string& name);
+// VisibleVariableType for a sizeof/alignof operand: a C++ reference global yields its referent's type.
+LLVMBackend::TypeAndValue SizeOfBareNameType(LLVMBackend* compiler, const std::string& name);
 
 // The identifier a typeName spells when it is exactly one unqualified, non-generic name with no
 // declarator (`(c16)`, `sizeof(Foo)`); null for any other shape.
@@ -4021,6 +4023,8 @@ private:
     antlr4::ParserRuleContext* moveOperand_ = nullptr;
     LLVMBackend::NonLocalViewOwnsRead movedFieldOwnsRead_;
     bool inCxxCallArgument_ = false;
+    // MIXRES3: a mixed-class `?:` built whole in a constructor wrapper: each call arm keeps its own class.
+    bool cxxBraceTernaryOwnClassArms_ = false;
     // An argument of a C++ free function call that binds through its clang wrapper (no bound symbol).
     bool inCxxUnboundFreeCallArgument_ = false;
     // A call argument `?:` with a nested `?:` arm builds its slot in place (MIXRES).
@@ -6633,7 +6637,8 @@ public:
                               bool trueIsUnsigned = false, bool falseIsUnsigned = false,
                               const std::string& interfaceDestination = {},
                               bool destinationPointer = false,
-                              const LLVMBackend::TypeAndValue* storeDestination = nullptr);
+                              const LLVMBackend::TypeAndValue* storeDestination = nullptr,
+                              llvm::BasicBlock* armTempHoist = nullptr);
     bool TernaryPointerJoinIsRejected(LLVMBackend* compiler,
         const LLVMBackend::TypeAndValue& trueType, const LLVMBackend::TypeAndValue& falseType,
         bool trueSimd, bool falseSimd, bool trueArrayView, bool falseArrayView,
@@ -6752,6 +6757,14 @@ public:
         const std::string& cxxTernaryDeclType,
         bool collapseLvalueArms,
         bool collapseLvalueSink);
+    LLVMBackend::TypedValue ParseHolderJoinTemp(
+        CFlatParser::ConditionalExpressionContext* ctx,
+        const LLVMBackend::TypedValue& condTv,
+        CFlatParser::ExpressionContext* expressionTrueCtx,
+        CFlatParser::ConditionalExpressionContext* expressionFalseCtx, ResultUse use,
+        const LLVMBackend::TypeAndValue& outerExpected, llvm::Value* slot,
+        const std::string& holderClass, bool collapseLvalueArms, bool collapseLvalueSink);
+    void MarkHolderJoinMoveLeaves(antlr4::tree::ParseTree* node);
     // Body of ParseTernaryBranches; ownedCallArms receives the per-arm owning-call bits.
     LLVMBackend::TypedValue ParseTernaryBranchesBody(
         CFlatParser::ConditionalExpressionContext* ctx,
@@ -8279,6 +8292,9 @@ public:
     // > 0 while EvaluateOperandTypeOnly lowers an unevaluated operand: nothing there runs, so
     // the same-variable rule is off (a call inside `sizeof(...)` is not checked).
     int unevaluatedOperandDepth_ = 0;
+    // SCTCLS: C++ class (empty: none) of each `?:` leaf typed for a scoped-enum arm, keyed by leaf
+    // and function; owned by the outermost conditional so a nested chain types every leaf once.
+    std::map<std::pair<antlr4::tree::ParseTree*, llvm::Function*>, std::string>* enumArmLeafClassMemo_ = nullptr;
 
     // Runs DiagnoseSameVariableModified on every brace list under ctx, not entering a nested
     // statement, compound statement or lambda body (those check their own). Called at codegen of
@@ -8422,6 +8438,63 @@ public:
                                        bool allowCallArm = false);
     bool ResolveCxxDeferredCallArm(antlr4::tree::ParseTree* node, LLVMBackend::NamedVariable& callable,
                                    LLVMBackend::TypeAndValue& returnType);
+    /*
+     * TERNELIDE: a brace element `?:` arm the wrapper evaluates in its selected arm (built in the
+     * member, as clang does): a zero-argument CFlat callee (Designator), a call captured with its
+     * scalar arguments (Call), `T(args)` of scalar arguments (Construction), or an lvalue of the
+     * target class the wrapper copies (Place).
+     */
+    enum class CxxBraceTernaryArm { None, Designator, Call, Construction, Place };
+    CxxBraceTernaryArm ClassifyCxxBraceTernaryArm(antlr4::tree::ParseTree* node,
+                                                  const std::string& targetType);
+    // A captured call as the deferred value the brace wrapper spells (`@F1`: selector, callable, args).
+    LLVMBackend::NamedVariable MakeDeferredCxxBraceCall(LLVMBackend::DeferredCxxBraceCall call,
+                                                        const std::string& resultType);
+    /*
+     * MIXRES3: the one class R every overload of the sole call `f(args)` in node returns by value,
+     * R neither typeName nor a base or derived class of it (empty typeName: any R); empty otherwise.
+     */
+    std::string CxxSoleCallResultClass(antlr4::tree::ParseTree* node, const std::string& typeName);
+    // The static class type of a sole call or ternary that is a by-value prvalue.
+    std::string CxxSoleClassPrvalueResult(CFlatParser::AssignmentExpressionContext* expression);
+    // True when an initializer_list<E> constructor of `typeName` takes a `resultClass` prvalue as E:
+    // E is that class, or the class converts to E (clang: [over.match.list] wins over elision).
+    bool CxxInitListCtorTakesClass(const std::string& typeName, const std::string& resultClass);
+    int EmitCxxCtorDeferredBraceElement(const std::string& typeName,
+                                        LLVMBackend::NamedVariable element,
+                                        llvm::Value* destination, antlr4::ParserRuleContext* errorContext,
+                                        const std::function<void()>& beforeCall, bool braces,
+                                        bool copyListInit);
+    int TryEmitCxxCtorPrvalueTernary(const std::string& typeName,
+                                     CFlatParser::AssignmentExpressionContext* argument,
+                                     llvm::Value* destination, antlr4::ParserRuleContext* errorContext,
+                                     const std::function<void()>& beforeCall, bool copyListInit);
+    /*
+     * MIXRES3: `T(f(args))` / `new T(f(args))` (`new T{f(args)}` with braces, no initializer_list
+     * constructor) where no constructor of T takes f's result class R
+     * itself: the call is spelled inside the constructor wrapper, so clang converts the prvalue
+     * with no moved temporary. 0 = not this shape (nothing emitted), 1 = built, -1 = refused.
+     */
+    int TryEmitCxxCtorConvertedSoleCall(const std::string& typeName,
+                                        CFlatParser::AssignmentExpressionContext* argument,
+                                        llvm::Value* destination, antlr4::ParserRuleContext* errorContext,
+                                        const std::function<void()>& beforeCall, bool braces = false);
+    /*
+     * MIXRES3: `T{c ? f(..) : g(..)}` / `T(..)` / `new T(..)` over a mixed-class `?:` that joins to
+     * one class prvalue J (each leaf a call of its own class): the whole `?:` is spelled in the
+     * constructor wrapper, so clang converts the selected arm in place. `requireConversion`: only
+     * when no constructor of T takes J itself. Returns as TryEmitCxxCtorConvertedSoleCall.
+     */
+    int TryEmitCxxCtorMixedTernary(const std::string& typeName,
+                                   CFlatParser::AssignmentExpressionContext* argument,
+                                   llvm::Value* destination, antlr4::ParserRuleContext* errorContext,
+                                   const std::function<void()>& beforeCall, bool braces,
+                                   bool copyListInit, bool requireConversion);
+    // Builds one classified arm leaf in its arm block; returns its shape token or empty.
+    std::string EmitCxxBraceTernaryArm(antlr4::tree::ParseTree* node, const std::string& targetType,
+                                       std::vector<LLVMBackend::NamedVariable>& children,
+                                       std::vector<std::pair<llvm::Value*, llvm::AllocaInst*>>& spills,
+                                       llvm::BasicBlock* tempHoist);
     bool IsCxxInertCallArgument(antlr4::ParserRuleContext* ctx, bool condition = false);
     bool IsCxxSideEffectFreeScalarExpression(antlr4::tree::ParseTree* node);
     // T518: whether `ctx` names a local or parameter whose storage is one of `storage`'s roots.
@@ -8453,7 +8526,9 @@ public:
     void MaterializeDefaultArgument(antlr4::ParserRuleContext* ctx, LLVMBackend::NamedVariable& argNV,
         const LLVMBackend::TypeAndValue& dest, bool directLoweredSret = false);
     LLVMBackend::TypeAndValue InferTernaryArmType(llvm::Value* value);
-    std::string UnevaluatedMixedCxxJoinClass(CFlatParser::ConditionalExpressionContext* ctx);
+    bool HolderJoinLeafTyped(antlr4::tree::ParseTree* node);
+    std::string UnevaluatedMixedCxxJoinClass(CFlatParser::ConditionalExpressionContext* ctx,
+        LLVMBackend::CxxArmCategory* sameClassCategory = nullptr);
     bool CallLeafJoinIsPrvalue(CFlatParser::ConditionalExpressionContext* join);
     bool JoinLeavesArePrvalueOrLvalue(CFlatParser::ConditionalExpressionContext* join, std::string& joinClass,
         bool& sawPrvalue, int* leafKinds = nullptr);

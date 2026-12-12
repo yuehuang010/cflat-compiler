@@ -1241,6 +1241,13 @@ std::string MainListener::TryInferAndInstantiateFromArgsCandidate(const std::str
                     argType = literalIdentity;
                     fromLiteral = true;
                 }
+                // Integer arithmetic binds a bare T to its C++ identity (`id(l + 1)` is long), as clang does.
+                if (argType.empty() && paramStars == 0 && !paramView && !nestedTypeBinding
+                    && argument.BaseType != nullptr && argument.BaseType->isIntegerTy())
+                {
+                    argType = compilerLLVM->NativeArithIdentityForArgument(argument);
+                    declared = !argType.empty();
+                }
                 // Preserve the string-literal pointer type across ?: / ?? joins instead of
                 // rebuilding it from LLVM's opaque i8 pointer carrier.
                 if (argType.empty() && paramStars == 0 && !paramView

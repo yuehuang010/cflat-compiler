@@ -324,6 +324,34 @@ inline int cxxRefqHi(int v) { return 30000 + v; }
 inline int cxxRefqHl(long v) { return 40000 + (int)v; }
 struct CxxRefqR9 { operator int() const& { return 91; } operator double() const { return 92.5; } operator void*() && { return nullptr; } };
 struct CxxRefqR11 { operator int() const& { return 111; } operator double() const { return 112.5; } explicit operator long() && { return 113; } };
+struct CxxRefqR16 { operator int() const& { return 161; } operator double() const { return 162.5; } explicit operator int() && { return 163; } };
+struct CxxNotExpl { operator bool() const& { return true; } explicit operator bool() && { return false; } };
+struct CxxNotExplOnlyExplicit { explicit operator bool() const { return true; } };
+struct CxxNotExplOnlyImplicit { operator bool() const& { return true; } };
+inline CxxNotExpl& CxxNotExplRef() { static CxxNotExpl e; return e; }
+inline CxxNotExpl&& CxxNotExplXv() { return static_cast<CxxNotExpl&&>(CxxNotExplRef()); }
+struct CxxNoBool { int x = 0; };
+inline CxxNoBool& CxxNoBoolRef() { static CxxNoBool n; return n; }
+inline CxxNoBool&& CxxNoBoolXv() { return static_cast<CxxNoBool&&>(CxxNoBoolRef()); }
+struct CxxCondPtrTarget { int x = 0; };
+inline CxxCondPtrTarget*&& CxxCondPtrXNull() {
+    static CxxCondPtrTarget* p = nullptr; return static_cast<CxxCondPtrTarget*&&>(p);
+}
+inline CxxCondPtrTarget*&& CxxCondPtrXNonNull() {
+    static CxxCondPtrTarget x; static CxxCondPtrTarget* p = &x;
+    return static_cast<CxxCondPtrTarget*&&>(p);
+}
+inline CxxCondPtrTarget*& CxxCondPtrLNull() { static CxxCondPtrTarget* p = nullptr; return p; }
+inline CxxCondPtrTarget*& CxxCondPtrLNonNull() {
+    static CxxCondPtrTarget x; static CxxCondPtrTarget* p = &x; return p;
+}
+inline int*&& CxxIntPtrXNull() { static int* p = nullptr; return static_cast<int*&&>(p); }
+inline int*&& CxxIntPtrXNonNull() {
+    static int x; static int* p = &x; return static_cast<int*&&>(p);
+}
+inline int*& CxxIntPtrLNull() { static int* p = nullptr; return p; }
+inline int*& CxxIntPtrLNonNull() { static int x; static int* p = &x; return p; }
+struct CxxRefqE4 { operator int() const& { return 41; } explicit operator int() const&& { return 42; } };
 }
 // CXXCONV6: assignment from classes whose conversion operators are ref-qualified or rvalue-only.
 namespace cxxconv6 {
@@ -396,6 +424,77 @@ struct RefAndRvalue {
     operator T&() { hits += 1; return t; }
     operator T&&() { hits += 10; return static_cast<T&&>(t); }
 };
+// `move h` only: an unqualified `operator T&()` referent is copy-assigned (no temporary, no move).
+struct RefOnlyT {
+    T t;
+    explicit RefOnlyT(int v) : t(v) {}
+    operator T&() { hits += 1; return t; }
+};
+// Target with its own operator= taking the holder: a moved `?:` join binds operator=(RefOnlyT&&).
+struct AsgFromHolder {
+    int x;
+    explicit AsgFromHolder(int v) : x(v) {}
+    AsgFromHolder& operator=(const RefOnlyT& o) { x = o.t.x; ++casg; return *this; }
+    AsgFromHolder& operator=(RefOnlyT&& o) { x = o.t.x; ++masg; return *this; }
+};
+// `move h` into a copy-only target: `operator T2&()` and `operator T2() const` pick the referent.
+struct BothRefVal2 {
+    T2 t;
+    explicit BothRefVal2(int v) : t(v) {}
+    operator T2&() { hits += 1; return t; }
+    operator T2() const { hits += 10; return T2(t.x); }
+};
+// Trivially copyable holder (MVMIX r2): a `?:` of two holders joins as a plain value, then converts.
+struct TrivHolder {
+    int x;
+    explicit TrivHolder(int v) : x(v) {}
+    operator T() const { hits += 10; return T(x); }
+};
+// Trivially copyable, ref-qualified (MVMIX r3): a prvalue join binds `operator T() &&`, not `&`.
+inline T trivRefQRef(42);
+struct TrivRefQHolder {
+    int x;
+    explicit TrivRefQHolder(int v) : x(v) {}
+    operator T&() & { hits += 1; return trivRefQRef; }
+    operator T() && { hits += 100; return T(x); }
+};
+inline TrivRefQHolder mkTrivRefQHolder(int v) { return TrivRefQHolder(v); }
+struct CompoundValueBase { int b; explicit CompoundValueBase(int v) : b(v) {} };
+struct CompoundValueT : CompoundValueBase {
+    int x;
+    explicit CompoundValueT(int v) : CompoundValueBase(v * 10), x(v) {}
+    CompoundValueT(const CompoundValueT& o) : CompoundValueBase(o.b), x(o.x) { ++copies; }
+    CompoundValueT(CompoundValueT&& o) : CompoundValueBase(o.b), x(o.x) { ++moves; }
+    ~CompoundValueT() { ++dtors; }
+    CompoundValueT& operator=(const CompoundValueT& o) { x = o.x; return *this; }
+};
+inline CompoundValueT compoundValueRef(42);
+struct CompoundValueHolder {
+    int x;
+    explicit CompoundValueHolder(int v) : x(v) {}
+    operator CompoundValueT&() & { ++hits; return compoundValueRef; }
+    operator CompoundValueT() && { hits += 100; return CompoundValueT(x); }
+};
+inline CompoundValueHolder mkCompoundValueHolder(int v) { return CompoundValueHolder(v); }
+struct CompoundValueAcc {
+    int x;
+    explicit CompoundValueAcc(int v) : x(v) {}
+    CompoundValueAcc& operator*=(CompoundValueT v) { x *= v.x; return *this; }
+};
+inline int takeTConstRef(const T& value) { return value.x; }
+inline int takeTRRef(T&& value) { return value.x; }
+inline int takeTRef(T& value) { return value.x; }
+struct TrivRefQAdd {
+    int x;
+    explicit TrivRefQAdd(int v) : x(v) {}
+    TrivRefQAdd& operator+=(const T& value) { x += value.x; return *this; }
+};
+// `operator T2() const&` only: a value conversion of `move h` is a prvalue, copy-assigned.
+struct ValConstRef2 {
+    T2 t;
+    explicit ValConstRef2(int v) : t(v) {}
+    operator T2() const& { hits += 10; return T2(t.x); }
+};
 }
 #define CXXCONV_WIDE_MACRO 6L
 #define CXXCONV_WIDE_BIG 5000000000L
@@ -414,6 +513,9 @@ struct FnBoolSrc { int value; explicit FnBoolSrc(int v) : value(v) {} operator b
 struct FnDblSrc { double value; explicit FnDblSrc(double v) : value(v) {} operator double() const { return value; } };
 // FIELDNARROW round 2: floating constants that are not literals (constexpr objects and a macro).
 constexpr double FnKD = 2.5;
+struct FnKS { static constexpr double SD = 2.5; };
+constexpr double FnKZ = 0.0;
+constexpr double FnKBig = 1e300;
 constexpr double FnKB = 0.1;
 constexpr double FnKBIG = 1e300;
 #define FN_FD 2.5
@@ -482,6 +584,19 @@ constexpr long long CxxOvfI64Min = (-9223372036854775807LL - 1LL);
 struct CxxOvfLongLongAgg { long long value; };
 struct CxxOvfShortCtor { short value; CxxOvfShortCtor(short v) : value(v) {} };
 struct CxxOvfLongCtor { long long value; CxxOvfLongCtor(long long v) : value(v) {} };
+struct CxxOvfPairCtor { int a; short b; CxxOvfPairCtor(int x, short y) : a(x), b(y) {} };
+// NEWOVF r2: new-brace element checks against a pointer+scalar, float, bool, unsigned char, unscoped enum.
+struct NvPtrShort { int k; NvPtrShort(int* p, short s) : k(s) {} };
+struct NvFloatCtor { float v; NvFloatCtor(float x) : v(x) {} };
+struct NvBoolCtor { bool v; NvBoolCtor(bool x) : v(x) {} };
+struct NvUcharCtor { unsigned char v; NvUcharCtor(unsigned char x) : v(x) {} };
+enum NvEnum { NvEnumOne = 1 };
+enum NvEnumBig { NvEnumBigV = 70000 };
+struct NvEnumShort { short v; NvEnumShort(short x) : v(x) {} };
+// NEWOVF r3: an overloaded ctor set with no unique parameter; unsigned widths above 8 bits.
+struct NvShortOrPtr { int k; NvShortOrPtr(short) : k(1) {} NvShortOrPtr(int*) : k(2) {} };
+struct NvUintCtor { unsigned v; NvUintCtor(unsigned x) : v(x) {} };
+struct NvUshortCtor { unsigned short v; NvUshortCtor(unsigned short x) : v(x) {} };
 inline int covfPick(int value) { return value == 1 ? 1 : 2; }
 inline int covfPick(unsigned value) { return value == 1U ? 3 : 4; }
 inline int covfPick(unsigned long long value) { return value == 1ULL ? 5 : 6; }
@@ -493,3 +608,99 @@ inline int covfPick(unsigned long long value) { return value == 1ULL ? 5 : 6; }
 #define CXXCONV_OVF_LMAX 9223372036854775807L
 #define CXXCONV_OVF_U32_MAX 4294967295U
 #define CXXCONV_OVF_U64_MAX 18446744073709551615ULL
+
+// SCTCLS: mixed class/scoped-enum conditional conversions follow [expr.cond].
+namespace cxxconv {
+enum class SctclsSE : int { A = 1, B = 2 };
+struct SctclsHasOp {
+    int value;
+    explicit SctclsHasOp(int v) : value(v) {}
+    operator SctclsSE() const { return static_cast<SctclsSE>(value); }
+};
+struct SctclsFromSE {
+    int value;
+    SctclsFromSE(SctclsSE v) : value(static_cast<int>(v) + 10) {}
+};
+struct SctclsBoth {
+    int value;
+    SctclsBoth(SctclsSE v) : value(static_cast<int>(v)) {}
+    operator SctclsSE() const { return static_cast<SctclsSE>(value); }
+};
+struct SctclsIntOnly {
+    int value;
+    operator int() const { return value; }
+};
+inline SctclsSE sctclsMakeA() { return SctclsSE::A; }
+inline SctclsHasOp sctclsMakeHasB() { return SctclsHasOp(2); }
+inline SctclsFromSE sctclsMakeFromB() { return SctclsFromSE(SctclsSE::B); }
+inline SctclsBoth sctclsMakeBoth() { return SctclsBoth(SctclsSE::A); }
+inline SctclsIntOnly sctclsMakeIntOnly() { return SctclsIntOnly{1}; }
+inline int sctclsReadSE(SctclsSE v) { return static_cast<int>(v); }
+inline int sctclsReadFromSE(SctclsFromSE v) { return v.value; }
+inline int sctclsPick(SctclsSE v) { return 100 + sctclsReadSE(v); }
+inline int sctclsPick(SctclsHasOp v) { return 300 + v.value; }
+inline int sctclsPick(SctclsFromSE v) { return 200 + sctclsReadFromSE(v); }
+// Ref-qualified conversion: an lvalue arm binds operator&, a temporary arm operator&&.
+struct SctclsRefQ {
+    int value;
+    operator SctclsSE() & { return SctclsSE::A; }
+    operator SctclsSE() && { return SctclsSE::B; }
+};
+inline SctclsRefQ sctclsMakeRefQ() { return SctclsRefQ{0}; }
+// Counted class (non-trivial copy/move/dtor): counts = ctor*1000 + copy*100 + move*10 + dtor.
+inline int sctclsCntCounts[4] = { 0, 0, 0, 0 };
+struct SctclsCnt {
+    int value;
+    SctclsCnt(SctclsSE v) : value(static_cast<int>(v) + 10) { ++sctclsCntCounts[0]; }
+    SctclsCnt(const SctclsCnt& o) : value(o.value) { ++sctclsCntCounts[1]; }
+    SctclsCnt(SctclsCnt&& o) : value(o.value) { ++sctclsCntCounts[2]; }
+    ~SctclsCnt() { ++sctclsCntCounts[3]; }
+};
+inline SctclsCnt sctclsMakeCnt() { return SctclsCnt(SctclsSE::B); }
+inline int sctclsCntCode() {
+    return sctclsCntCounts[0] * 1000 + sctclsCntCounts[1] * 100
+        + sctclsCntCounts[2] * 10 + sctclsCntCounts[3];
+}
+inline void sctclsCntReset() { for (int& c : sctclsCntCounts) c = 0; }
+inline int sctclsRdC(const SctclsCnt& c) { return c.value; }
+inline int sctclsRdCv(SctclsCnt c) { return c.value; }
+// Converts from a scoped enum only through a constructor template.
+struct SctclsTmpl {
+    int value;
+    template <class T> SctclsTmpl(T t) : value(static_cast<int>(t) + 50) {}
+};
+inline SctclsTmpl sctclsMakeTmpl() { return SctclsTmpl(2); }
+inline int sctclsRdT(SctclsTmpl t) { return t.value; }
+}
+namespace cxxconvlq {
+struct LQ { explicit operator bool() & { return false; } };
+inline LQ& LQL() { static LQ n; return n; }
+inline LQ&& LQX() { return static_cast<LQ&&>(LQL()); }
+struct LQD : LQ { };
+inline LQD& LQDL() { static LQD n; return n; }
+inline LQD&& LQDX() { return static_cast<LQD&&>(LQDL()); }
+struct UQ { explicit operator bool() { return false; } };
+inline UQ&& UQX() { static UQ u; return static_cast<UQ&&>(u); }
+struct BQ { explicit operator bool() & { return false; } explicit operator bool() && { return true; } };
+inline BQ&& BQX() { static BQ b; return static_cast<BQ&&>(b); }
+struct OI { operator int() & { return 1; } };
+inline OI&& OILX() { static OI o; return static_cast<OI&&>(o); }
+// MVCOND: a const & conversion binds an xvalue; `&&` deleted next to `&` stays the deleted-function error.
+struct CBQ { explicit operator bool() const & { return true; } };
+inline CBQ&& CBQX() { static CBQ c; return static_cast<CBQ&&>(c); }
+struct CIQ { operator int() const & { return 3; } };
+struct DLQ { explicit operator bool() & { return true; } explicit operator bool() && = delete; };
+struct CVQ { operator bool() const volatile & { return true; } };
+// DELQ: a deleted & conversion next to a const & one. An lvalue picks the deleted one; an xvalue or a const
+// receiver binds only the const & one (clang++ -std=c++20).
+struct DLCQ { explicit operator bool() & = delete; explicit operator bool() const & { return true; } };
+inline DLCQ DLCQV() { return DLCQ{}; }
+inline DLCQ&& DLCQX() { static DLCQ c; return static_cast<DLCQ&&>(c); }
+struct DLOQ { explicit operator bool() & = delete; };
+inline DLOQ DLOQV() { return DLOQ{}; }
+}
+namespace cxxconvcn {
+struct CN { explicit operator bool() { return false; } };
+inline const CN& CNL() { static CN n; return n; }
+inline const CN&& CNX() { return static_cast<const CN&&>(CNL()); }
+}

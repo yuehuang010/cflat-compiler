@@ -55,5 +55,17 @@ extern int main()
         bool k = true;
         TernSeField h = {v = k ? cxxconv.TernSE.A : 3};
     }
+    expect_error("conditional expression is ambiguous") {
+        bool k = true;
+        cxxconv.SctclsSE se = cxxconv.sctclsMakeA();
+        cxxconv.SctclsBoth both = cxxconv.sctclsMakeBoth();
+        int value = k ? se : both;
+    }
+    expect_error("ternary branches have incompatible types") {
+        bool k = true;
+        cxxconv.SctclsSE se = cxxconv.sctclsMakeA();
+        cxxconv.SctclsIntOnly intOnly = cxxconv.sctclsMakeIntOnly();
+        int value = k ? se : intOnly;
+    }
     return 0;
 }

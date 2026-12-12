@@ -46,6 +46,21 @@
 #include <set>
 #include <charconv>
 
+// A load of a C scalar from a C macro wrapper's returned reference (`__cflat_free_` callee).
+static bool IsCFlatWrapperScalarRefLoad(const llvm::Value* value,
+                                        const llvm::CallInst** wrapperCall = nullptr)
+{
+    auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(value);
+    if (load == nullptr) return false;
+    const llvm::Type* type = load->getType();
+    if (!type->isIntegerTy() && !type->isFloatingPointTy() && !type->isPointerTy()) return false;
+    auto* call = llvm::dyn_cast_or_null<llvm::CallInst>(load->getPointerOperand());
+    const bool isWrapperRef = call != nullptr && call->getCalledFunction() != nullptr
+        && call->getCalledFunction()->getName().starts_with("__cflat_free_");
+    if (isWrapperRef && wrapperCall != nullptr) *wrapperCall = call;
+    return isWrapperRef;
+}
+
 // A function-value array's element star: a view records it in ElemPointer, a fixed array in Pointer.
 LLVM_ATTRIBUTE_NOINLINE static bool FunctionPointerViewElementPointerMismatch(
     const LLVMBackend::TypeAndValue& argument, const LLVMBackend::TypeAndValue& parameter)
@@ -6091,7 +6106,10 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                                  && argPointee.IsFloatingPoint() == paramPointee.IsFloatingPoint()))
                             unrelatedPrimitivePointee = true;
                     }
-                    const std::string argIdentity = IntegerArgumentIdentity(arg, candidate.IsCxx);
+                    // An arithmetic result ranks as its C++ type for native candidates too (`l + 1` is long).
+                    const std::string nativeArith = candidate.IsCxx ? std::string() : NativeArithIdentityForArgument(arg);
+                    std::string argIdentity = !nativeArith.empty() ? nativeArith
+                        : IntegerArgumentIdentity(arg, candidate.IsCxx);
                     // A reference parameter has no identity of its own; the arms above supply the
                     // referent's, so `const int&` outranks `const long long&` for an int literal.
                     std::string paramIdentity = constRefReferentIdentity.empty()
@@ -6104,6 +6122,12 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                     if (constRefReferentArm && constRefReferentIdentity.empty()
                         && FloatingBitsOfName(ScalarArgumentReferent(*candidateParamItr).TypeName) != -1)
                         paramIdentity = ScalarArgumentReferent(*candidateParamItr).TypeName;
+                    // A `u64` parameter is the native spelling of unsigned long on the target (`ulong`):
+                    // a ranked-below-exact match, so an exact `ulong` overload still wins. `i64` is not mapped.
+                    const bool ulongAlias = !nativeArith.empty() && paramIdentity == "u64"
+                        && CanonicalPointeeTypeName(nativeArith) == paramIdentity;
+                    if (ulongAlias)
+                        argIdentity = paramIdentity;
                     if (!argIdentity.empty() && !paramIdentity.empty())
                     {
                         // An int built from narrow operands (`s + 1`) converts to a narrow parameter at the
@@ -6113,6 +6137,7 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                         integerCost = promotedNarrowArg
                             ? RankIntegerConversion("int", "long", candidate.IsCxx)
                             : RankIntegerConversion(argIdentity, paramIdentity, candidate.IsCxx);
+                        if (ulongAlias && integerCost == 0) integerCost = 1;
                         result = integerCost == 0 ? 0 : 1;
                     }
                     if (unrelatedPrimitivePointee)
@@ -8213,6 +8238,7 @@ LLVM_ATTRIBUTE_NOINLINE bool LLVMBackend::CxxLvalueReferenceDropsObjectCv(
         if (!candidate.IsCxx || index >= candidate.Parameters.size()) return false;
         const TypeAndValue& param = candidate.Parameters[index];
         if (CxxScalarReferenceDropsConst(candidate, index, arg)) return true;
+        if (CxxPointerRvalueReferenceDropsConst(candidate, index, arg) != 0) return true;
         if (!param.IsAlias || param.IsRvalueRef || param.IsCxxRefToPointer || param.ElemPointer
             || !IsCxxRecord(param.TypeName))
             return false;
@@ -8236,7 +8262,9 @@ LLVM_ATTRIBUTE_NOINLINE bool LLVMBackend::CxxLvalueReferenceDropsObjectCv(
 /*
  * CXXCALL7: [dcl.init.ref] 5.3 - a const T lvalue (a const local, a field of a const C++ object, a
  * `const T&` result) never binds a non-const arithmetic `T&`; clang: "drops 'const' qualifier".
- * Only a declared reference: a deduction wrapper's `T&` may be `const T&` in C++.
+ * CONSTMV: nor does its `move` (a const T xvalue) bind a non-const `T&&`; a different arithmetic
+ * type binds a converted temporary instead. Only a declared reference: a deduction wrapper's
+ * `T&` may be `const T&` in C++.
  */
 LLVM_ATTRIBUTE_NOINLINE bool LLVMBackend::CxxScalarReferenceDropsConst(
     const FunctionSymbol& candidate, size_t index, const NamedVariable& arg) const
@@ -8245,7 +8273,10 @@ LLVM_ATTRIBUTE_NOINLINE bool LLVMBackend::CxxScalarReferenceDropsConst(
             || candidate.UniqueName.starts_with("__cflat_tpl_"))
             return false;
         const TypeAndValue& param = candidate.Parameters[index];
-        if (!param.IsAlias || param.IsRvalueRef || param.IsCxxRefToPointer || param.ElemPointer
+        // A `T&&` binds the lvalue an explicit `move` designates: that lvalue's const is judged.
+        const bool rvalueReference = param.IsRvalueRef;
+        if ((!param.IsAlias && !rvalueReference) || rvalueReference != arg.IsExplicitMove
+            || param.IsCxxRefToPointer || param.ElemPointer
             || param.CxxConstRef() || param.PointeeConstBit() || IsCxxRecord(param.TypeName))
             return false;
         // A method's `T&` parameter can be a non-pointer alias: its referent is the same type.
@@ -8263,7 +8294,9 @@ LLVM_ATTRIBUTE_NOINLINE bool LLVMBackend::CxxScalarReferenceDropsConst(
             return false;
         const TypeAndValue& at = arg.TypeAndValue;
         if (at.Pointer || at.ElemPointer || at.IsArrayView || at.ConstArraySize > 0 || at.IsFunctionPointer
-            || at.IsSimd || arg.BaseType == nullptr || !IsProvenCxxScalarLvalue(arg))
+            || at.IsSimd || arg.BaseType == nullptr
+            || !(rvalueReference ? IsCxxMovedScalarObject(arg)
+                    : IsProvenCxxScalarLvalue(arg) || IsCxxFoldedConstObject(arg)))
             return false;
         if (!referentEnum.empty())
         {
@@ -8290,8 +8323,112 @@ LLVM_ATTRIBUTE_NOINLINE bool LLVMBackend::CxxScalarReferenceDropsConst(
         return IsCxxConstScalarSource(arg);
 }
 
+/*
+ * CONSTREST: [dcl.init.ref] for a `T*&&` (`T *const &&`) parameter and a data pointer argument of the
+ * same pointee type. A pointee const the referent lacks never converts (clang: "would lose const
+ * qualifier"); a moved `T *const` object is reference-related, so a non-const referent drops const.
+ */
+LLVM_ATTRIBUTE_NOINLINE int LLVMBackend::CxxPointerRvalueReferenceDropsConst(
+    const FunctionSymbol& candidate, size_t index, const NamedVariable& arg) const
+{
+        // Brace / constructor wrappers spell CFlat's constructor pick (CxxCtorConstScalarReferenceError
+        // judges those); template and default-argument wrappers keep the declared parameters.
+        if (!candidate.IsCxx || index >= candidate.Parameters.size()
+            || candidate.UniqueName.starts_with("__cflat_dbrace_")
+            || candidate.UniqueName.starts_with("__cflat_ctor_"))
+            return 0;
+        const TypeAndValue& param = candidate.Parameters[index];
+        if (!param.IsRvalueRef || !param.Pointer || param.IsCxxRefToPointer || param.IsFunctionPointer
+            || param.IsArrayView || param.IsInterface)
+            return 0;
+        const int level = param.CxxReferentLevel();
+        const TypeAndValue& at = arg.TypeAndValue;
+        if (level < 1 || level >= 31 || !at.Pointer || at.IsFunctionPointer || at.IsArrayView
+            || at.IsInterface || at.IsSimd || at.ValuePointerDepth() != level || arg.IsCxxMacroGlobal
+            || IsNullPointerConstantArgument(arg, true))
+            return 0;
+        const std::string from = !at.TypeName.empty() ? at.TypeName : arg.InferSourceTypeName;
+        // The same pointee type only: a class pointer to a base converts to a temporary instead.
+        if (from.empty() || param.TypeName.empty()
+            || (IsCxxRecord(param.TypeName) || IsCxxRecord(from)
+                    ? ResolveTypeAlias(from) != ResolveTypeAlias(param.TypeName)
+                    : CanonicalPrimitiveTypeName(ResolveTypeAlias(from))
+                        != CanonicalPrimitiveTypeName(ResolveTypeAlias(param.TypeName))))
+            return 0;
+        const std::string spelling = CxxReferenceParameterSpelling(candidate, index);
+        std::string referent = spelling;
+        while (!referent.empty() && (referent.back() == ' ' || referent.back() == '&')) referent.pop_back();
+        const size_t star = referent.rfind('*');
+        if (spelling.find("&&") == std::string::npos || star == std::string::npos
+            || referent.find_first_of("()[") != std::string::npos)
+            return 0;
+        const uint32_t below = TypeAndValue::ConstBitsThrough(level - 1);
+        const uint32_t targetPointees = (param.ConstMask & below) | CxxSpellingPointeeConstMask(spelling, level);
+        const uint32_t sourcePointees = at.PointeeConstMask() | (CxxArgumentPointeeConst(arg) ? 1u : 0u);
+        if ((sourcePointees & ~targetPointees) != 0) return 1;
+        const bool referentConst = ((param.ConstMask >> level) & 1u) != 0
+            || referent.find("const", star) != std::string::npos;
+        // A template wrapper spells a forwarding `T&&` from the argument: only the request's own
+        // non-forwarding record counts there. A detached `move p` (brace element) keeps its slot.
+        llvm::Value* object = candidate.UniqueName.starts_with("__cflat_tpl_") ? arg.CxxMovedPointerObject
+            : arg.Storage != nullptr ? (IsCxxMovedScalarObject(arg) ? arg.Storage : nullptr)
+            : arg.IsExplicitMove ? arg.MoveSourceStorage : nullptr;
+        if (referentConst || object == nullptr) return 0;
+        auto* global = llvm::dyn_cast_or_null<llvm::GlobalVariable>(object);
+        const bool constObject = at.IsConstObject() || IsConstHeaderGlobal(global)
+            || FindConstWriteCause(object).Kind != ConstWriteCause::CauseKind::None;
+        return constObject ? 2 : 0;
+}
+
+std::string LLVMBackend::CxxPointerRvalueReferentSpelling(const FunctionSymbol& candidate, size_t index) const
+{
+        TypeAndValue referentType = candidate.Parameters[index];
+        referentType.DropCxxRef();
+        referentType.IsRvalueRef = false;
+        const int level = candidate.Parameters[index].CxxReferentLevel();
+        referentType.ConstMask = (referentType.ConstMask & TypeAndValue::ConstBitsThrough(level - 1))
+            | CxxSpellingPointeeConstMask(CxxReferenceParameterSpelling(candidate, index), level);
+        if (referentType.PointerDepth > 0) --referentType.PointerDepth;
+        else referentType.PointerDepth = std::max(1, candidate.Parameters[index].ValuePointerDepth() - 1);
+        referentType.ElemPointer = referentType.PointerDepth >= 2;
+        // SpellType prints no qualifiers: the innermost pointee const is spelled here.
+        return ((referentType.ConstMask & 1u) != 0 ? "const " : "") + SpellType(*this, referentType);
+}
+
+/*
+ * CONSTMV: `move x` is an xvalue of the object x names: proven, as IsProvenCxxScalarLvalue proves
+ * an lvalue, by the moved value being loaded from its own storage in this very expression.
+ */
+bool LLVMBackend::IsCxxMovedScalarObject(const NamedVariable& arg) const
+{
+        if (arg.IsExplicitMove && IsCxxFoldedConstObject(arg)) return true;
+        if (!arg.IsExplicitMove || arg.Storage == nullptr || arg.IsCxxMacroGlobal || arg.IsCxxMacroJoin
+            || IsCxxEnumeratorPrvalueStorage(arg.Storage))
+            return false;
+        if (auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(arg.Primary))
+            return load->getPointerOperand() == arg.Storage;
+        // A read of a constant global folds to its initializer; the object is still that global.
+        auto* global = llvm::dyn_cast<llvm::GlobalVariable>(arg.Storage);
+        return global != nullptr && global->isConstant() && global->hasInitializer()
+            && arg.Primary != nullptr && global->getInitializer() == arg.Primary;
+}
+
+/*
+ * CONSTREST: a read of a C++ header const global (`inline const int g = 2;`, `constexpr`) folds to
+ * its initializer and drops Storage, yet still names that const object, as clang sees it.
+ */
+bool LLVMBackend::IsCxxFoldedConstObject(const NamedVariable& arg) const
+{
+        return arg.CxxFoldedConstGlobal != nullptr && arg.Storage == nullptr && !arg.IsCxxMacroGlobal
+            && !arg.IsCxxMacroJoin && llvm::isa_and_nonnull<llvm::ConstantInt>(arg.Primary)
+            && !IsCxxEnumeratorPrvalueStorage(arg.CxxFoldedConstGlobal)
+            && cxxHeaderGlobalSymbols_.count(arg.CxxFoldedConstGlobal->getName().str()) != 0
+            && IsConstHeaderGlobal(arg.CxxFoldedConstGlobal);
+}
+
 bool LLVMBackend::IsCxxConstScalarSource(const NamedVariable& arg) const
 {
+        if (IsCxxFoldedConstObject(arg)) return true;
         // A `mutable` member and its subobjects stay writable through a const object.
         if (arg.Storage != nullptr && IsCxxMutableFieldAccess(arg.Storage)) return false;
         return arg.TypeAndValue.CxxConstRef() || CxxConstReceiverKind(arg) != 0;
@@ -8604,6 +8741,34 @@ bool LLVMBackend::SpellCxxCapturedCallShape(const std::string& shape,
             expression += std::string(c == 2 ? "" : ", ") + (dereferenced[c] ? "*" : "") + names[c];
         expression += ")";
         return true;
+}
+
+bool LLVMBackend::CxxBraceCallResultConverts(const std::string& resultType,
+                                             const std::string& targetType) const
+{
+        if (resultType.empty() || targetType.empty() || resultType == targetType
+            || !IsForeignNontrivialCxxClass(resultType) || !IsForeignNontrivialCxxClass(targetType)
+            || !ReturnsViaInPlaceSret(resultType))
+            return false;
+        const auto* info = GetCxxClassInfoWithConstructors(targetType);
+        if (info == nullptr || info->hasCtorTemplate) return false;
+        size_t converting = 0;
+        bool fromResult = false;
+        for (const auto& ctor : info->constructors)
+        {
+            if (ctor.isCopyCtor || ctor.isMoveCtor || ctor.params.size() < 2) continue;
+            bool oneArgument = true;
+            for (size_t extra = 2; oneArgument && extra < ctor.params.size(); ++extra)
+                oneArgument = extra < ctor.defaultArgs.size() && !ctor.defaultArgs[extra].kind.empty();
+            if (!oneArgument) continue;
+            ++converting;
+            const TypeAndValue& parameter = ctor.params[1];
+            fromResult = !ctor.isExplicit && !ctor.isDeleted && !parameter.Pointer
+                && !parameter.IsArrayView && (parameter.IsRvalueRef
+                    || (!parameter.IsAlias && !parameter.IsCxxRef()))
+                && ResolveTypeAlias(parameter.TypeName) == resultType;
+        }
+        return converting == 1 && fromResult;
 }
 
 bool LLVMBackend::CxxBraceCallCaptureSignature(const FunctionSymbol& candidate,
@@ -9063,6 +9228,17 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                                                     allowOperatorAliasReturnStringTemp,
                                                     operatorReceiverStorage,
                                                     implicitReceiver, lexicalAggregateScopes);
+            // A static member refused by an incomplete by-value parameter has no registered set: name the refusal.
+            std::vector<std::string> staticTieShape;
+            std::string staticDisplay;
+            if (std::string refusal = RefusedStaticMemberOverloadRefusal(functionName, arguments, nullptr,
+                                                                         staticTieShape, staticDisplay);
+                !refusal.empty() || !staticTieShape.empty())
+            {
+                if (staticTieShape.empty()) LogError(refusal);
+                else LogCxxByValueTie(staticDisplay, staticTieShape);
+                return nullptr;
+            }
             if (std::string refusal = GetCxxBindingRefusal(functionName); !refusal.empty())
                 LogErrorMessage(refusal);
             else if (displayName.empty())
@@ -9750,6 +9926,82 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                 tiedCandidates.clear();
             }
         }
+        // A refused by-value overload is absent from the candidates but ties the selected reference
+        // overload when every argument binds it alike (clang: ambiguous). Refuse, naming both.
+        if (candidate.Function != nullptr && candidate.IsCxx && !candidate.IsMethod
+            && candidate.Parameters.size() == arguments.size())
+            if (auto raw = cxxFunctionSignatures_.find(functionName); raw != cxxFunctionSignatures_.end())
+                for (const CSigEntry& refused : raw->second)
+                {
+                    if (!refused.isCxx || !refused.bindRefusal.starts_with("argument ")
+                        || refused.paramSpellings.size() < arguments.size())
+                        continue;
+                    // Trailing refused parameters must all have a default (C++ still ranks the overload).
+                    bool defaultsAvailable = true;
+                    for (size_t i = arguments.size(); i < refused.paramSpellings.size(); ++i)
+                        defaultsAvailable = defaultsAvailable && i < refused.defaultArgs.size()
+                            && !refused.defaultArgs[i].kind.empty()
+                            && refused.defaultArgs[i].kind != "unsupported";
+                    if (!defaultsAvailable) continue;
+                    std::vector<std::string> selectedSpellings;
+                    auto selectedRaw = std::find_if(raw->second.begin(), raw->second.end(), [&](const auto& sig) {
+                        return sig.isCxx && sig.linkageName == candidate.UniqueName;
+                    });
+                    const std::vector<std::string>* selectedParams = nullptr;
+                    if (selectedRaw != raw->second.end())
+                        selectedParams = &selectedRaw->paramSpellings;
+                    else
+                    {
+                        bool spelled = true;
+                        for (const TypeAndValue& param : candidate.Parameters)
+                            spelled = spelled && CxxParameterSpelling(param, selectedSpellings.emplace_back());
+                        if (!spelled) continue;
+                        selectedParams = &selectedSpellings;
+                    }
+                    const std::optional<int> rank = CxxByValueOverloadRank(refused.paramSpellings,
+                                                                           *selectedParams, arguments);
+                    if (!rank.has_value() || *rank < 0) continue;
+                    if (*rank == 0) LogCxxByValueTie(functionName, refused.paramSpellings);
+                    else LogError(refused.bindRefusal);
+                    return nullptr;
+                }
+        // A static overload set that kept its reference sibling still ties a refused by-value member (clang: ambiguous).
+        if (candidate.Function != nullptr && candidate.IsCxx && functionName.find('.') != std::string::npos)
+        {
+            std::vector<std::string> tieShape;
+            std::string tieDisplay;
+            const std::string refusal = RefusedStaticMemberOverloadRefusal(
+                functionName, arguments, &candidate, tieShape, tieDisplay);
+            if (!tieShape.empty())
+            {
+                LogCxxByValueTie(tieDisplay, tieShape);
+                return nullptr;
+            }
+            if (!refusal.empty())
+            {
+                LogError(refusal);
+                return nullptr;
+            }
+        }
+        if (candidate.Function != nullptr && candidate.IsCxx && candidate.IsMethod)
+        {
+            std::vector<std::string> tieShape;
+            std::string tieDisplay;
+            const std::string methodOwner = !cxxMemberReceiver.empty() ? cxxMemberReceiver
+                : candidate.Parameters.empty() ? std::string() : candidate.Parameters.front().TypeName;
+            const std::string refusal = RefusedInstanceMemberOverloadRefusal(
+                methodOwner, bareMemberName, arguments, &candidate, tieShape, tieDisplay);
+            if (!tieShape.empty())
+            {
+                LogCxxByValueTie(tieDisplay, tieShape);
+                return nullptr;
+            }
+            if (!refusal.empty())
+            {
+                LogError(refusal);
+                return nullptr;
+            }
+        }
         if (candidate.Function == nullptr && tiedCandidates.empty() && !cxxPreferred.set
             && std::any_of(arguments.begin(), arguments.end(), [](const NamedVariable& arg) {
                 return arg.IsCxxAddressOfPointerValue && arg.Storage == nullptr
@@ -9893,6 +10145,24 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                 }
             }
         }
+        // ADLCONV: the wrapper's `operator T()` temporary would die inside its body; build it in the
+        // caller's full-expression instead and call the C++ target on it directly.
+        if (candidate.UniqueName.starts_with("__cflat_udc_") && !cxxUdcByValueRedirect_
+            && inputArguments.size() == candidate.Parameters.size())
+        {
+            std::vector<NamedVariable> converted(inputArguments);
+            if (MaterializeCxxUdcByValueArguments(candidate.UniqueName, converted))
+            {
+                struct Restore { bool& flag; bool saved; ~Restore() { flag = saved; } }
+                    restore{ cxxUdcByValueRedirect_, std::exchange(cxxUdcByValueRedirect_, true) };
+                return CreateOverloadedFunctionCall(StripCxxConstTwin(functionName), converted,
+                                                    forceRoot, displayName, cxxMemberReceiver,
+                                                    postfixMemberCall, enclosingFunctionName,
+                                                    allowOperatorAliasReturnStringTemp,
+                                                    operatorReceiverStorage,
+                                                    implicitReceiver, lexicalAggregateScopes);
+            }
+        }
         for (const NamedVariable& arg : matched)
             if (arg.TypeAndValue.Pointer && !arg.TypeAndValue.IsArrayView
                 && !arg.TypeAndValue.IsFunctionPointer && arg.Storage != nullptr)
@@ -9990,6 +10260,17 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                     || parameter.TypeName != argument.TypeAndValue.TypeName
                     || parameter.Pointer || parameter.IsAlias || parameter.IsRvalueRef)
                     continue;
+                if (IsNeverCompletedImportedRecord(argument.CxxRefValueType))
+                {
+                    const std::string error = std::format("type '{}' is incomplete here, so it cannot be "
+                        "passed by value. Define its body before this call, or pass a pointer or reference.",
+                        SpellType(*this, TypeAndValue{ .TypeName = parameter.TypeName }));
+                    if (argument.SourceExpressionContext != nullptr && contextualErrorReporter)
+                        contextualErrorReporter(argument.SourceExpressionContext, error);
+                    else
+                        LogError(error);
+                    return nullptr;
+                }
                 argument.Storage = argument.Primary;
                 argument.BaseType = argument.CxxRefValueType;
                 argument.Primary = CreateLoad(argument.CxxRefValueType, argument.Storage);
@@ -10315,19 +10596,57 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                             "binding reference of type '{}' to value of type 'const {}' discards qualifiers",
                             type, source));
                     }
+                    else if (const int pointerDrop = candidates.size() == 1
+                                 ? CxxPointerRvalueReferenceDropsConst(c, i, arguments[i]) : 0;
+                             pointerDrop != 0)
+                    {
+                        const NamedVariable& arg = arguments[i];
+                        const size_t shown = c.IsMethod || c.UniqueName.starts_with("__cflat_ctor_") ? i : i + 1;
+                        const std::string position = std::to_string(shown);
+                        if (pointerDrop == 1)
+                        {
+                            const std::string sourceName = !arg.CallerName.empty() ? arg.CallerName
+                                : arg.TypeAndValue.VariableName.empty() ? "<argument>"
+                                : arg.TypeAndValue.VariableName;
+                            std::string cxxGlobalName;
+                            const bool cxxConstSource = arg.TypeAndValue.CxxSpelledCvrQualifier
+                                || IsCxxRecord(ResolveTypeAlias(arg.TypeAndValue.TypeName))
+                                || (IsCConstObjectArgument(arg, &cxxGlobalName) && !cxxGlobalName.empty())
+                                || arg.Storage == nullptr;
+                            LogError(CxxConstPointerArgumentError(shown, sourceName,
+                                c.Parameters[i].VariableName, cxxConstSource));
+                        }
+                        else
+                        {
+                            const std::string referent = CxxPointerRvalueReferentSpelling(c, i);
+                            LogErrorMessage("argument {} of '{}': the moved const '{}' value cannot bind the "
+                                            "non-const rvalue reference parameter '{}' of type '{}&&' (clang: "
+                                            "binding drops 'const' qualifier); pass a mutable '{}' or a copy.",
+                                            { position, shownFunctionName, referent,
+                                              c.Parameters[i].VariableName, referent, referent });
+                        }
+                        return nullptr;
+                    }
                     else if (candidates.size() == 1 && CxxScalarReferenceDropsConst(c, i, arguments[i]))
                     {
                         TypeAndValue referentType = ScalarArgumentReferent(c.Parameters[i]);
                         referentType.DropCxxRef();
                         referentType.IsAlias = false;
                         const std::string referent = SpellType(*this, referentType);
-                        LogErrorMessage("argument {} of '{}': the const '{}' value cannot bind the non-const "
-                                        "reference parameter '{}' of type '{}&' (clang: binding drops 'const' "
-                                        "qualifier); pass a mutable '{}' or a copy.",
-                                        { std::to_string(c.IsMethod || c.UniqueName.starts_with("__cflat_ctor_")
-                                                         ? i : i + 1),
-                                          shownFunctionName, referent,
-                                          c.Parameters[i].VariableName, referent, referent });
+                        const std::string position = std::to_string(
+                            c.IsMethod || c.UniqueName.starts_with("__cflat_ctor_") ? i : i + 1);
+                        if (c.Parameters[i].IsRvalueRef)
+                            LogErrorMessage("argument {} of '{}': the moved const '{}' value cannot bind the "
+                                            "non-const rvalue reference parameter '{}' of type '{}&&' (clang: "
+                                            "binding drops 'const' qualifier); pass a mutable '{}' or a copy.",
+                                            { position, shownFunctionName, referent,
+                                              c.Parameters[i].VariableName, referent, referent });
+                        else
+                            LogErrorMessage("argument {} of '{}': the const '{}' value cannot bind the non-const "
+                                            "reference parameter '{}' of type '{}&' (clang: binding drops 'const' "
+                                            "qualifier); pass a mutable '{}' or a copy.",
+                                            { position, shownFunctionName, referent,
+                                              c.Parameters[i].VariableName, referent, referent });
                         return nullptr;
                     }
                     else if (CxxLvalueReferenceDropsObjectCv(c, i, arguments[i]))
@@ -10902,6 +11221,20 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                                       param.VariableName, SpellType(*this, param), SpellType(*this, param) });
                     return nullptr;
                 }
+            }
+            // A refused overload that matches the call names its own reason, not the generic miss.
+            if (std::string refusal = RefusedOverloadRefusal(functionName, arguments); !refusal.empty())
+            {
+                LogErrorMessage(refusal);
+                return nullptr;
+            }
+            if (std::string refusal = cxxMemberReceiver.empty() ? std::string()
+                    : RefusedMethodOverloadRefusal(cxxMemberReceiver, bareMemberName, arguments);
+                !refusal.empty())
+            {
+                LogError(std::format("member '{}' of C++ class '{}' {}", bareMemberName,
+                                     DisplayCxxClassName(cxxMemberReceiver), refusal));
+                return nullptr;
             }
             std::string msg = std::format("no overload of '{}' matches the given arguments.\n", shownFunctionName);
 
@@ -12364,7 +12697,18 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                 continue;
             }
 
-            if (inVariadicRange
+            // A C macro wrapper returns a reference to a scalar; the caller loads it, so it is a value.
+            const llvm::CallInst* wrapperRefCall = nullptr;
+            const bool isWrapperRef = IsCFlatWrapperScalarRefLoad(arg.Primary, &wrapperRefCall);
+            const bool isBorrowedMacroPointer = wrapperRefCall != nullptr
+                && wrapperRefCall->getMetadata("cflat.cmacro.pointer.borrowed") != nullptr;
+            const bool isOwningMacroPointer = wrapperRefCall != nullptr
+                && wrapperRefCall->getMetadata("cflat.cmacro.pointer.owning") != nullptr;
+            const bool argIsScalarWrapperRef = isWrapperRef && !isOwningMacroPointer
+                && (!arg.TypeAndValue.Pointer || isBorrowedMacroPointer
+                    || (!arg.IsExplicitMove && !arg.IsOwning))
+                && !IsOwningPtrTempValue(arg.Primary);
+            if (inVariadicRange && !argIsScalarWrapperRef
                 && (arg.IsExplicitMove || IsOwningPtrTempValue(arg.Primary)
                     || argIsOwningValueRValue))
             {
@@ -13739,11 +14083,16 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
             transferParams = &transferParamsStorage;
         }
         TypeAndValue deferredBraceCallSignature;
+        std::string braceCallCaptureType = pendingCxxBraceCallCaptureType_;
+        if (pendingCxxBraceCallCaptureConverts_ && receiverCallSite == pendingCxxBraceCallCaptureSite_
+            && CxxBraceCallResultConverts(ResolveTypeAlias(candidate.ReturnType.TypeName),
+                                          ResolveTypeAlias(braceCallCaptureType)))
+            braceCallCaptureType = candidate.ReturnType.TypeName;
         if (pendingCxxBraceCallCaptureSite_ != nullptr
             && receiverCallSite == pendingCxxBraceCallCaptureSite_
-            && !pendingCxxBraceCallCaptureType_.empty()
+            && !braceCallCaptureType.empty()
             && CxxBraceCallCaptureSignature(candidate, argList.size(),
-                pendingCxxBraceCallCaptureType_, deferredBraceCallSignature, &matched))
+                braceCallCaptureType, deferredBraceCallSignature, &matched))
         {
             TypeAndValue signature = std::move(deferredBraceCallSignature);
             const bool cflatMethodThis = candidate.IsMethod && !candidate.IsCxx
@@ -14607,6 +14956,25 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
         // name is destroyed at the end of the full expression (runtime-compared with several).
         // A named source keeps today's non-owning alias; a mixed call frees its temps as before.
         bool resultIsAlias = candidate.ReturnsAlias && !aliasStringTempMayOwn;
+        if (candidate.IsCxx && IsCHeaderFunctionMacro(functionName) && candidate.ReturnsAlias
+            && candidate.ReturnType.Pointer)
+        {
+            // The result is borrowed unless a pointer argument owns: CM(s, s + 1) borrows.
+            bool anyPointerArgument = false;
+            bool anyPointerArgumentOwns = false;
+            for (const auto& argument : matched)
+                if (argument.TypeAndValue.Pointer)
+                {
+                    anyPointerArgument = true;
+                    anyPointerArgumentOwns |= argument.IsExplicitMove || argument.IsOwning
+                        || IsOwningPtrTempValue(argument.Primary);
+                }
+            if (anyPointerArgument)
+                if (auto* call = llvm::dyn_cast_or_null<llvm::CallInst>(result))
+                    call->setMetadata(anyPointerArgumentOwns ? "cflat.cmacro.pointer.owning"
+                                                             : "cflat.cmacro.pointer.borrowed",
+                                       llvm::MDNode::get(*context, {}));
+        }
         if (!aliasSlots.empty() && result != nullptr && result->getType()->isPointerTy())
         {
             const bool allTemps = std::all_of(aliasSlots.begin(), aliasSlots.end(),

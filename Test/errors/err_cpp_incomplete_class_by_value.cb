@@ -1,0 +1,173 @@
+import cpp "cpp_interop_incomplete_by_value.hpp";
+
+extern int main()
+{
+    expect_error("argument 1 of 'is_byval' has incomplete C++ class type 'IS'") {
+        IS* p = is_ptr();
+        is_byval(*p);
+    }
+    expect_error("member 'take' of C++ class 'ISMethod' takes 'IS' by value") {
+        IS* p = is_ptr();
+        ISMethod m = default;
+        m.take(*p);
+    }
+    expect_error("has an incomplete by-value constructor parameter") {
+        IS* p = is_ptr();
+        ISCtor c = ISCtor(*p);
+    }
+    expect_error("has an incomplete by-value constructor parameter") {
+        IS* p = is_ptr();
+        ISCtor2 c2 = ISCtor2(*p);
+    }
+    expect_error("matches more than one constructor overload") {
+        IS* p = is_ptr();
+        TieCtor c = TieCtor(*p);
+    }
+    expect_error("matches more than one constructor overload") {
+        IS* p = is_ptr();
+        TieCtor* c = new TieCtor(*p);
+    }
+    expect_error("call to 'tie_const' is ambiguous") {
+        IS* p = is_ptr();
+        tie_const(*p);
+    }
+    expect_error("call to 'tie_ref' is ambiguous") {
+        IS* p = is_ptr();
+        tie_ref(*p);
+    }
+    expect_error("call to 'tie_rref' is ambiguous") {
+        IS* p = is_ptr();
+        tie_rref(move *p);
+    }
+    expect_error("call to 'tie_two' is ambiguous") {
+        IS* p = is_ptr();
+        int x = 1;
+        tie_two(*p, x);
+    }
+    expect_error("call to 'tie_wide' is ambiguous") {
+        IS* p = is_ptr();
+        tie_wide(*p, *p);
+    }
+    expect_error("call to 'tie_default' is ambiguous") {
+        IS* p = is_ptr();
+        tie_default(*p);
+    }
+    expect_error("matches more than one constructor overload") {
+        IS* p = is_ptr();
+        TieLitCtor c = TieLitCtor(*p, 1);
+    }
+    expect_error("call to 'tie_named' is ambiguous") {
+        IS* p = is_ptr();
+        constant_t t = default;
+        tie_named(*p, t);
+    }
+    expect_error("return type of 'make_is' has incomplete C++ class type 'IS'") {
+        make_is();
+    }
+    expect_error("type 'IS' is incomplete here") {
+        IS* p = is_ptr();
+        IS value = *p;
+    }
+    expect_error("uses a C++ class template specialization that the header never instantiates") {
+        IsTemplate<int>* p = nullptr;
+        template_byval(*p);
+    }
+    expect_error("argument 1 of 'ovl' has incomplete C++ class type 'IS'") {
+        IS* p = is_ptr();
+        ovl(*p);
+    }
+    expect_error("argument 2 of 'ovl2' has incomplete C++ class type 'IS'") {
+        IS* p = is_ptr();
+        int a = 1;
+        ovl2(a, *p);
+    }
+    expect_error("argument 2 of 'ovl2' has incomplete C++ class type 'IS'") {
+        IS* p = is_ptr();
+        ovl2(1, *p);
+    }
+    expect_error("member 'take' of C++ class 'ISOverloadMethod' takes 'IS' by value") {
+        IS* p = is_ptr();
+        ISOverloadMethod m = default;
+        m.take(*p);
+    }
+    expect_error("argument 1 of 'ovl_ns.ov' has incomplete C++ class type 'IS'") {
+        IS* p = is_ptr();
+        ovl_ns.ov(*p);
+    }
+    expect_error("call to 'TieStatic.sg' is ambiguous") {
+        IS* p = is_ptr();
+        TieStatic.sg(*p);
+    }
+    expect_error("call to 'TieStaticRref.sz' is ambiguous") {
+        IS* p = is_ptr();
+        TieStaticRref.sz(move *p);
+    }
+    expect_error("call to 'TieStaticT<int>.sg' is ambiguous") {
+        IS* p = is_ptr();
+        TieStaticT<int>.sg(*p);
+    }
+    expect_error("call to 'TieLong.f' is ambiguous") {
+        IS* p = is_ptr();
+        TieLong.f(*p, 1);
+    }
+    expect_error("call to 'TieShort.f' is ambiguous") {
+        IS* p = is_ptr();
+        short sh = 2;
+        TieShort.f(*p, sh);
+    }
+    expect_error("call to 'TieDefault.f' is ambiguous") {
+        IS* p = is_ptr();
+        TieDefault.f(*p);
+    }
+    expect_error("call to 'TieMixed.f' is ambiguous") {
+        IS* p = is_ptr();
+        TieMixed.f(*p);
+    }
+    expect_error("call to 'TieConst.f' is ambiguous") {
+        IS* p = is_ptr();
+        TieConst.f(*p);
+    }
+    expect_error("call to 'TieTwo.f' is ambiguous") {
+        IS* p = is_ptr();
+        TieTwo.f(*p, *p);
+    }
+    expect_error("call to 'tie_cv' is ambiguous") {
+        IS* p = is_ptr();
+        tie_cv(*p);
+    }
+    expect_error("member 'sh' of C++ class 'ISStatic' takes 'IS' by value") {
+        IS* p = is_ptr();
+        ISStatic.sh(*p);
+    }
+    expect_error("incomplete C++ class type 'IS'") {
+        IS* p = is_ptr();
+        fftie_free_better(*p, 1);
+    }
+    expect_error("call to 'fftie_free_ptr' is ambiguous") {
+        IS* p = is_ptr();
+        fftie_free_ptr(*p, "x");
+    }
+    expect_error("member 'better' of C++ class 'FftieStatic' takes 'IS' by value") {
+        IS* p = is_ptr();
+        FftieStatic.better(*p, 1);
+    }
+    expect_error("call to 'FftieStatic.ptr' is ambiguous") {
+        IS* p = is_ptr();
+        FftieStatic.ptr(*p, "x");
+    }
+    expect_error("member 'better' of C++ class 'FftieMethod' takes 'IS' by value") {
+        IS* p = is_ptr();
+        FftieMethod m = default;
+        m.better(*p, 1);
+    }
+    expect_error("call to 'FftieMethod.ptr' is ambiguous") {
+        IS* p = is_ptr();
+        FftieMethod m = default;
+        m.ptr(*p, "x");
+    }
+    expect_error("no overload of 'ovl' matches the given arguments") {
+        ovl("s");
+    }
+    ovl(3);
+    return 0;
+}

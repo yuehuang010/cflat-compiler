@@ -256,7 +256,13 @@ void LLVMBackend::TouchWaitingLayout(llvm::Type* type) const
         while (type != nullptr && type->isArrayTy())
             type = llvm::cast<llvm::ArrayType>(type)->getElementType();
         if (auto* st = type != nullptr ? llvm::dyn_cast<llvm::StructType>(type) : nullptr; st != nullptr && st->hasName())
+        {
+            // A deferred C++ pointee shell is completed at the first layout consumer (sizeof, GEP,
+            // by-value local); comparisons and pointer-only uses never reach this query.
+            if (!deferredCxxPointerPointees_.empty() && st->isOpaque())
+                const_cast<LLVMBackend*>(this)->RequestDeferredCxxPointerPointee(st->getName().str());
             TouchWaitingInstance(st->getName().str());
+        }
 }
 
 llvm::Type* LLVMBackend::GetType(const LLVMBackend::TypeAndValue& typeAndValue, llvm::Type* autoType, bool allowPointer) const

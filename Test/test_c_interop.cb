@@ -68,6 +68,11 @@ import "library/c_variadic_fnptr.h";
 import "library/c_fnabi2_long.h";
 import package "cinterop/mathlib.h" lib "cinterop/mathlib.lib" define "ML_EXTRA";
 import "library/c_macro_helpers.h";
+import "library/c_macro_drop.h";
+int c_drop_hits = 0;
+int c_drop_pure = 5;
+int c_drop_side() { c_drop_hits++; return 7; }
+struct CDropMeth { int C_DROP_METH(int x) { return x + 100; } int run() { return C_DROP_METH(c_drop_side()); } };
 import "library/c_inline_demand_a.h";
 import "library/c_inline_demand_b.h";
 import "library/c_inline_demand_transitive.h";
@@ -1028,6 +1033,67 @@ extern int main()
         if (hdrOnly(1) != 2) return 229;
     }
     if (ADD5(1) != 6) return 224;
+    // A side-effecting argument runs where and as often as C runs it; a dropped pure one is harmless.
+    c_drop_hits = 0;
+    if (C_DROP_FIRST(c_drop_side(), 2) != 7 || c_drop_hits != 1) return 34911;
+    if (C_DROP_TWICE(3) != 6 || c_drop_hits != 1) return 34912;
+    if (C_DROP_PICK(c_drop_side(), 1, 2) != 1 || c_drop_hits != 2) return 34913;
+    if (C_DROP_SUMV(1, c_drop_side()) != 8 || c_drop_hits != 3) return 34914;
+    if (C_DROP_FIRST(1, c_drop_pure) != 1) return 34915;
+    // Non-evaluating uses (sizeof operand, ?: operand after the arm, #x, void body) are not refused.
+    if (C_DROP_ALLOCN(c_drop_side()) != 28 || c_drop_hits != 4) return 34916;
+    if (C_DROP_TERN_THEN(1, c_drop_side()) != 8 || c_drop_hits != 5) return 34917;
+    C_DROP_VOIDV("x", c_drop_side());
+    if (c_drop_hits != 5) return 34918;
+    // A method named like a macro, called on implicit this, is a member call (not the macro).
+    CDropMeth cdropMeth;
+    if (cdropMeth.run() != 107 || c_drop_hits != 6) return 34919;
+    // sizeof operands are unevaluated: the one evaluated use of x runs the side effect once.
+    if (C_DROP_NT(c_drop_side()) != 11 || c_drop_hits != 7) return 34920;
+    // A paren-free `sizeof x` operand ends at the next operator: the `(x)` after it is evaluated once.
+    if (C_DROP_SXP(c_drop_side()) != 11 || c_drop_hits != 8) return 34921;
+    // A C comma-operator macro passed through a C '...' slot: snprintf shows the value, hits the evaluation.
+    char[32] cdropBuf;
+    c_drop_hits = 0;
+    snprintf(cdropBuf, 32, "%d", C_DROP_COMMA(c_drop_side(), 7));
+    if (cdropBuf[0] != '7' || cdropBuf[1] != 0 || c_drop_hits != 1) return 34922;
+    snprintf(cdropBuf, 32, "%d", C_DROP_COMMA3(c_drop_side(), 2, 9));
+    if (cdropBuf[0] != '9' || cdropBuf[1] != 0 || c_drop_hits != 2) return 34923;
+    int lastX = 4;
+    snprintf(cdropBuf, 32, "%d", C_DROP_LAST(0, lastX + 7));
+    if (cdropBuf[0] != '1' || cdropBuf[1] != '1' || cdropBuf[2] != 0) return 34924;
+    // The comma sequences its operands: the left x++ runs before the right x reads it.
+    int seqX = 3;
+    snprintf(cdropBuf, 32, "%d", C_DROP_SEQ(seqX++, seqX));
+    if (cdropBuf[0] != '4' || cdropBuf[1] != 0 || seqX != 4) return 34925;
+    snprintf(cdropBuf, 32, "%.1f", C_DROP_COMMAD(1, 2.5));
+    if (cdropBuf[0] != '2' || cdropBuf[1] != '.' || cdropBuf[2] != '5') return 34926;
+    snprintf(cdropBuf, 32, "%s", C_DROP_COMMAS(1, "str"));
+    if (cdropBuf[0] != 's' || cdropBuf[2] != 'r') return 34927;
+    // One macro name gets both its double and string wrapper instances in the same file.
+    snprintf(cdropBuf, 32, "%.1f %s", C_DROP_MIX(1, 2.5), C_DROP_MIX(1, "str"));
+    if (cdropBuf[0] != '2' || cdropBuf[1] != '.' || cdropBuf[2] != '5'
+        || cdropBuf[3] != ' ' || cdropBuf[4] != 's' || cdropBuf[5] != 't'
+        || cdropBuf[6] != 'r' || cdropBuf[7] != 0) return 34928;
+    // Reusing the same macro after its first wrapper must preserve comma sequencing.
+    int cdropReuseFirst = C_DROP_REUSE(1, 7);
+    int cdropReuseX = 3;
+    snprintf(cdropBuf, 32, "%d", C_DROP_REUSE(cdropReuseX++, cdropReuseX));
+    if (cdropBuf[0] != '4' || cdropBuf[1] != 0 || cdropReuseFirst != 7
+        || cdropReuseX != 4) return 34929;
+    // Pointer arithmetic on this borrowed local pointer remains a value at a C vararg slot.
+    int[4] cdropPtrArray;
+    int* cdropPtr = cdropPtrArray;
+    int* cdropPtrBase = C_DROP_PTR(1, cdropPtr);
+    int* cdropPtrNext = C_DROP_PTR(1, cdropPtr + 1);
+    if (snprintf(cdropBuf, 32, "%p", C_DROP_PTR(1, cdropPtr + 1)) <= 0
+        || cdropPtrBase != cdropPtr || cdropPtrNext != cdropPtr + 1) return 34930;
+    // Every pointer argument borrowed: the macro result is a borrowed pointer at a C vararg slot.
+    int* cmBorrowS = cdropPtrArray;
+    if (snprintf(cdropBuf, 32, "%p", C_DROP_PTR(cmBorrowS, cmBorrowS + 1)) <= 0
+        || C_DROP_PTR(cmBorrowS, cmBorrowS + 1) != cmBorrowS + 1) return 34931;
+    int* cmBorrowNext = C_DROP_PTR(cmBorrowS, cmBorrowS + 1);
+    if (cmBorrowNext != cmBorrowS + 1 || cmBorrowS != cdropPtrArray) return 34932;
     if ((u32)CB_CAST_HRESULT_FROM_WIN32(5) != 0x80070005) return 219;
     if ((i64)CB_CAST_MAKEINTRESOURCEA(65) != 65) return 220;
 

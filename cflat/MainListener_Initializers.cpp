@@ -1799,13 +1799,10 @@ bool MainListener::EmitOneFieldInit(
                 return false;
             }
         }
-        // Numeric field brace-init: convert the source to the field's own type with the `=` path's
-        // conversion (widen, then cast), so a float source into a double slot is extended and a
-        // wider source into a narrower slot is truncated. A raw store of a mismatched width leaves
-        // the rest of a wider field stale, or writes past a narrower one. A bool field is excluded:
-        // it is a truth test, handled just below.
-        bool rightIsUnsigned = rightNV.TypeAndValue.IsUnsignedInteger() != -1;
-        if (val != nullptr && !val->getType()->isIntegerTy(1)
+        // Numeric field brace-init: convert to the field type; C++ bool fields keep truth-test handling.
+        bool rightIsUnsigned = (val != nullptr && val->getType()->isIntegerTy(1))
+            || rightNV.TypeAndValue.IsUnsignedInteger() != -1;
+        if (val != nullptr && (!val->getType()->isIntegerTy(1) || compiler->IsCxxRecord(typeName))
             && (val->getType()->isIntegerTy() || val->getType()->isFloatingPointTy())
             && !fieldType.Pointer && fieldType.ConstArraySize == 0)
         {
@@ -1829,7 +1826,7 @@ bool MainListener::EmitOneFieldInit(
                     auto constantKind = val->getType()->isFloatingPointTy()
                         ? compiler->EvaluateCxxBraceFloatConstant(val, rightNV.TypeAndValue, foldedFloat)
                         : compiler->EvaluateCxxBraceConstant(val, rightNV.TypeAndValue, constantValue);
-                    if (rightNV.CxxBraceSignedOverflow)
+                    if (rightNV.CxxBraceInvalidConstant)
                         constantKind = LLVMBackend::CxxBraceConstantKind::NonConstant;
                     // A floating source into an integer field narrows whatever its value (clang): never skipped.
                     if (val->getType()->isFloatingPointTy() && fieldLLVMType->isIntegerTy()

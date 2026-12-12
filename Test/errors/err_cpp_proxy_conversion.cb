@@ -28,6 +28,18 @@ bool proxy_explicit_return(ExplicitBool e)
     return false;
 }
 
+// FVARGCHK: no conversion from a function value's argument into the parameter is refused at the argument.
+struct FvargS { long v = default; };
+int fvargchkTakeS(FvargS s) { return (int)s.v; }
+int fvargchkTakeLong(long v) { return (int)v; }
+int fvargchkTakeInt(int v) { return v; }
+int fvargchkTakePtr(long* p) { return 1; }
+enum FvargE : int { FA, FB };
+int fvargchkTakeE(FvargE e) { return (int)e; }
+int fvargchkTakeDst(LamDst d) { return (int)d.v; }
+int fvargchkTakeSE(LamSE e) { return (int)e; }
+int fvargchkTakeUE(LamUE e) { return (int)e; }
+
 extern int main()
 {
     // REFQOP: `operator double() &&` and `operator int()` tie for a prvalue argument (clang: ambiguous).
@@ -42,6 +54,87 @@ extern int main()
     // Round 4: with the explicit `&&` member out, int() const& and double() const tie again (clang: ambiguous).
     expect_error("ambiguous call to 'proxy_r9_pick'") {
         int r11 = proxy_r9_pick(cxxconv.CxxRefqR11());
+    }
+
+    // A class with no conversion, or only an explicit one, into a function value's scalar slot is refused.
+    expect_error("no overload matches the call through a function value") {
+        LamNoConv n = default;
+        function<int(long)> f = fvargchkTakeLong;
+        int r = f(n);
+    }
+    expect_error("no overload matches the call through a function value") {
+        LamExo e = default;
+        function<int(long)> f = fvargchkTakeLong;
+        int r = f(e);
+    }
+    // A class with no conversion into an enum slot, and a class with no `long*` conversion into a pointer slot, are refused.
+    expect_error("no overload matches the call through a function value") {
+        LamNoConv n = default;
+        function<int(FvargE)> f = fvargchkTakeE;
+        int r = f(n);
+    }
+    expect_error("no overload matches the call through a function value") {
+        LamIl il = default;
+        function<int(long*)> f = fvargchkTakePtr;
+        int r = f(il);
+    }
+    expect_error("no overload matches the call through a function value") {
+        LamIl il = default;
+        function<int(FvargS)> sFn = fvargchkTakeS;
+        int r = sFn(il);
+    }
+    expect_error("no overload matches the call through a function value") {
+        FvargS s = default;
+        function<int(long)> lFn = fvargchkTakeLong;
+        int r = lFn(s);
+    }
+    expect_error("no overload matches the call through a function value") {
+        FvargS s = default;
+        function<int(LamDst)> dFn = fvargchkTakeDst;
+        int r = dFn(s);
+    }
+    expect_error("no overload matches the call through a function value") {
+        LamDst d = default;
+        function<int(FvargS)> sFn = fvargchkTakeS;
+        int r = sFn(d);
+    }
+    expect_error("no overload matches the call through a function value") {
+        int a = 5;
+        function cal = fvargchkTakeDst;
+        int r = cal(a);
+    }
+    expect_error("no overload matches the call through a function value") {
+        double a = 5.0;
+        Lambda<int(long)> lamFn = (long v) => { return (int)v; };
+        int r = lamFn(a);
+    }
+    expect_error("no overload matches the call through a function value") {
+        LamDst d = default;
+        function<int(int)> iFn = fvargchkTakeInt;
+        int r = iFn(d);
+    }
+    // A class with only `operator int` does not convert to a scoped enum slot (clang and the direct call refuse).
+    expect_error("it does not convert to a scoped enum parameter") {
+        LamIntLike c = default;
+        function<int(LamSE)> seFn = fvargchkTakeSE;
+        int r = seFn(c);
+    }
+    expect_error("it does not convert to a scoped enum parameter") {
+        LamIntLike c = default;
+        Lambda<int(LamSE)> seLam = (LamSE e) => { return (int)e; };
+        int r = seLam(c);
+    }
+    // Nor to a plain C++ enum slot: only a CFlat enum takes its backing integer (direct-call rule).
+    expect_error("no overload matches the call through a function value") {
+        LamIntLike c = default;
+        function<int(LamUE)> ueFn = fvargchkTakeUE;
+        int r = ueFn(c);
+    }
+    // A C++ enum operator does not reach a CFlat enum slot either (the direct call refuses it too).
+    expect_error("no overload matches the call through a function value") {
+        LamToUE c = default;
+        function<int(FvargE)> ceFn = fvargchkTakeE;
+        int r = ceFn(c);
     }
 
     expect_error("cannot convert 'ExplicitBool' to 'bool'") {

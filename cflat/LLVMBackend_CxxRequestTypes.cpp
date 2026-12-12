@@ -1093,8 +1093,8 @@ void LLVMBackend::RecordCxxConstantBraceElement(NamedVariable& element, llvm::Va
 }
 
 /*
- * A floating brace source folded to its constant: a literal, an imported double macro or constexpr object
- * (the integer path's global criteria), and +-*\/ or an int-to-float or fpext cast over those. A CFlat local
+ * A floating brace source folded to its constant: a literal, imported macro or constexpr global, and
+ * supported arithmetic or casts over those. A CFlat local
  * or a call is a runtime value; anything else is not provably either (Unfoldable).
  */
 LLVMBackend::CxxBraceConstantKind LLVMBackend::EvaluateCxxBraceFloatConstant(llvm::Value* value,
@@ -1116,24 +1116,14 @@ LLVMBackend::CxxBraceConstantKind LLVMBackend::EvaluateCxxBraceFloatConstant(llv
             auto* init = global->hasInitializer() ? llvm::dyn_cast<llvm::ConstantFP>(global->getInitializer())
                                                   : nullptr;
             if (init == nullptr) return Kind::NonConstant;
-            if (cxxMacroGlobalNames_.count(global->getName().str()) != 0 || IsImportedEnumeratorStorage(global))
+            if (cxxMacroGlobalNames_.count(global->getName().str()) != 0
+                || global->getMetadata("cflat.cxx.constexpr.float") != nullptr
+                || IsImportedEnumeratorStorage(global))
             {
                 folded = init;
                 return Kind::Known;
             }
-            // A file-scope const object with a constant initializer; any other global is a mutable read.
-            for (const auto& [name, storage] : globalNamedVariable)
-            {
-                if (storage != global) continue;
-                auto type = globalVariableTypes.find(name);
-                if (type != globalVariableTypes.end() && !type->second.Pointer && type->second.ConstArraySize == 0
-                    && type->second.IsConstObject())
-                {
-                    folded = init;
-                    return Kind::Known;
-                }
-                break;
-            }
+            // CFlat file-scope const floating objects are not C++ constant expressions.
             return Kind::NonConstant;
         }
         // A call result or a parameter is a runtime value.
@@ -1148,14 +1138,19 @@ LLVMBackend::CxxBraceConstantKind LLVMBackend::EvaluateCxxBraceFloatConstant(llv
             if (lhsKind != Kind::Known || rhsKind != Kind::Known) return Kind::Unfoldable;
             llvm::APFloat result = lhs->getValueAPF();
             const llvm::APFloat& other = rhs->getValueAPF();
+            llvm::APFloat::opStatus status = llvm::APFloat::opOK;
             switch (binary->getOpcode())
             {
-            case llvm::Instruction::FAdd: result.add(other, llvm::APFloat::rmNearestTiesToEven); break;
-            case llvm::Instruction::FSub: result.subtract(other, llvm::APFloat::rmNearestTiesToEven); break;
-            case llvm::Instruction::FMul: result.multiply(other, llvm::APFloat::rmNearestTiesToEven); break;
-            case llvm::Instruction::FDiv: result.divide(other, llvm::APFloat::rmNearestTiesToEven); break;
+            case llvm::Instruction::FAdd: status = result.add(other, llvm::APFloat::rmNearestTiesToEven); break;
+            case llvm::Instruction::FSub: status = result.subtract(other, llvm::APFloat::rmNearestTiesToEven); break;
+            case llvm::Instruction::FMul: status = result.multiply(other, llvm::APFloat::rmNearestTiesToEven); break;
+            case llvm::Instruction::FDiv: status = result.divide(other, llvm::APFloat::rmNearestTiesToEven); break;
             default: return Kind::Unfoldable;
             }
+            // Division by zero and a NaN-producing operation are not C++ constant expressions (clang);
+            // an overflow to infinity still is.
+            if ((status & (llvm::APFloat::opDivByZero | llvm::APFloat::opInvalidOp)) != 0)
+                return Kind::NonConstant;
             folded = llvm::ConstantFP::get(binary->getContext(), result);
             return Kind::Known;
         }
@@ -1169,6 +1164,62 @@ LLVMBackend::CxxBraceConstantKind LLVMBackend::EvaluateCxxBraceFloatConstant(llv
             negated.changeSign();
             folded = llvm::ConstantFP::get(unary->getContext(), negated);
             return Kind::Known;
+        }
+        if (auto* select = llvm::dyn_cast<llvm::SelectInst>(value))
+        {
+            llvm::APInt condition;
+            const Kind conditionKind = EvaluateCxxBraceConstant(select->getCondition(), root, condition);
+            if (conditionKind == Kind::NonConstant) return Kind::NonConstant;
+            if (conditionKind == Kind::Known)
+                return EvaluateCxxBraceFloatConstant(!condition.isZero() ? select->getTrueValue()
+                                                                         : select->getFalseValue(),
+                                                    root, folded);
+            const Kind trueKind = EvaluateCxxBraceFloatConstant(select->getTrueValue(), root, folded);
+            const Kind falseKind = EvaluateCxxBraceFloatConstant(select->getFalseValue(), root, folded);
+            return trueKind == Kind::NonConstant || falseKind == Kind::NonConstant
+                ? Kind::NonConstant : Kind::Unfoldable;
+        }
+        if (auto* phi = llvm::dyn_cast<llvm::PHINode>(value))
+        {
+            auto incomingKind = [&]() {
+                for (llvm::Value* incoming : phi->incoming_values())
+                    if (EvaluateCxxBraceFloatConstant(incoming, root, folded) == Kind::NonConstant)
+                        return Kind::NonConstant;
+                return Kind::Unfoldable;
+            };
+            if (phi->getNumIncomingValues() != 2) return incomingKind();
+            auto armSide = [](const llvm::BasicBlock* arm, const llvm::CondBrInst*& branch) {
+                const llvm::BasicBlock* current = arm;
+                for (unsigned steps = 0; steps < 8; ++steps)
+                {
+                    const llvm::BasicBlock* predecessor = current->getSinglePredecessor();
+                    if (predecessor == nullptr) return -1;
+                    if (auto* conditional = llvm::dyn_cast_or_null<llvm::CondBrInst>(
+                            predecessor->getTerminator()))
+                    {
+                        branch = conditional;
+                        if (conditional->getSuccessor(0) == current
+                            && conditional->getSuccessor(1) != current) return 1;
+                        if (conditional->getSuccessor(1) == current
+                            && conditional->getSuccessor(0) != current) return 0;
+                        return -1;
+                    }
+                    current = predecessor;
+                }
+                return -1;
+            };
+            const llvm::CondBrInst* branchA = nullptr;
+            const llvm::CondBrInst* branchB = nullptr;
+            const int sideA = armSide(phi->getIncomingBlock(0), branchA);
+            const int sideB = armSide(phi->getIncomingBlock(1), branchB);
+            if (sideA < 0 || sideB < 0 || branchA != branchB || sideA == sideB)
+                return incomingKind();
+            llvm::APInt condition;
+            const Kind conditionKind = EvaluateCxxBraceConstant(branchA->getCondition(), root, condition);
+            if (conditionKind == Kind::NonConstant) return Kind::NonConstant;
+            if (conditionKind == Kind::Unfoldable) return incomingKind();
+            const unsigned chosen = (!condition.isZero() ? 1 : 0) == sideA ? 0 : 1;
+            return EvaluateCxxBraceFloatConstant(phi->getIncomingValue(chosen), root, folded);
         }
         if (auto* cast = llvm::dyn_cast<llvm::CastInst>(value))
         {
@@ -1700,11 +1751,22 @@ bool LLVMBackend::SpellCxxBraceDeferredConstruction(const NamedVariable& constru
             if (construction.CxxDirectConstructionArguments.size() < 2)
                 return false;
             const auto& children = construction.CxxDirectConstructionArguments;
+            const bool capturedCall = construction.CxxDeferredTernaryShape.starts_with("@F1");
             std::vector<std::string> names;
             names.reserve(children.size());
             for (size_t i = 0; i < children.size(); ++i)
             {
                 const NamedVariable& child = children[i];
+                // TERNELIDE: a `?:` arm's captured call is the arm itself, a prvalue clang elides.
+                if (!capturedCall && i >= 1 && child.IsCxxDirectConstruction)
+                {
+                    std::string nested;
+                    if (!SpellCxxBraceDeferredConstruction(child, nextParameter, parameterTypes,
+                            forwarded, nested, error))
+                        return false;
+                    names.push_back("(" + nested + ")");
+                    continue;
+                }
                 if (i >= 2 && child.IsCxxDirectConstruction)
                 {
                     // A class argument built here lives to the end of the full expression, like the
@@ -1722,7 +1784,7 @@ bool LLVMBackend::SpellCxxBraceDeferredConstruction(const NamedVariable& constru
                 std::string spelling;
                 if (i == 0)
                     spelling = "int";
-                else if (i == 1 || child.TypeAndValue.IsFunctionPointer
+                else if ((capturedCall && i == 1) || child.TypeAndValue.IsFunctionPointer
                     || IsCxxFunctionDesignatorArgument(child))
                 {
                     if (!CxxThinFunctionPointerSpelling(child.TypeAndValue, spelling, false, i == 1))
@@ -1771,6 +1833,9 @@ bool LLVMBackend::SpellCxxBraceDeferredConstruction(const NamedVariable& constru
                 if (at < shape.size() && shape[at] == 'G') { ++at; continue; }
                 const bool call = at < shape.size() && shape[at] == 'F';
                 if (call) ++at;
+                // TERNELIDE: a place arm crosses as its object's address; the wrapper reads it.
+                const bool place = !call && at < shape.size() && shape[at] == 'P';
+                if (place) { ++at; expression += "*"; }
                 const size_t begin = at;
                 while (at < shape.size() && std::isdigit(static_cast<unsigned char>(shape[at]))) ++at;
                 if (begin == at) return false;
@@ -2241,7 +2306,7 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
             const std::string targetType = !(scalarReferenceSet && scalarElement)
                 && elementTargetTypes != nullptr
                 && i < elementTargetTypes->size() ? (*elementTargetTypes)[i] : std::string();
-            if (scalarElement && elements[i].CxxBraceSignedOverflow)
+            if (scalarElement && elements[i].CxxBraceInvalidConstant)
             {
                 std::string narrowingTarget;
                 const char* narrowingRole = "field";
@@ -2591,7 +2656,9 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
                                         bound, wrapperError, /*persistOnSuccess*/ true,
                                         allowIncremental))
         {
-            error = std::format("C++ brace constructor call '{}' does not match (clang: {})",
+            // A paren initializer (`T(f(args))`) is no brace call.
+            error = std::format("C++ {}constructor call '{}' does not match (clang: {})",
+                                initializerList.starts_with("(") ? "" : "brace ",
                                 DisplayCxxClassName(typeName), FirstCxxErrorLine(wrapperError));
             return false;
         }
@@ -2925,10 +2992,55 @@ std::string LLVMBackend::CxxCtorConstScalarReferenceError(
                             && member.variadic;
                     })))
             return {};
+        /*
+         * CONSTREST: a moved const pointer object binds no non-const `T*&&`. The listed selection
+         * takes no pointer rvalue reference, so judge it when one constructor alone takes a pointer there.
+         */
+        for (size_t i = 0; i < arguments.size(); ++i)
+        {
+            if (!arguments[i].IsExplicitMove || !arguments[i].TypeAndValue.Pointer) continue;
+            const CxxClassInfo::Structor* taker = nullptr;
+            size_t takers = 0;
+            for (const auto& ctor : info->constructors)
+            {
+                if (ctor.isDeleted || ctor.access != cflat_cinterop::AccessPublic
+                    || (ctor.isExplicit && !allowExplicit) || ctor.params.size() < arguments.size() + 1)
+                    continue;
+                bool defaultsCoverRest = true;
+                for (size_t j = arguments.size() + 1; j < ctor.params.size(); ++j)
+                    if (j >= ctor.defaultArgs.size() || ctor.defaultArgs[j].kind.empty())
+                        defaultsCoverRest = false;
+                // Only a plain non-bool scalar provably refuses a pointer; bool and a class (converting ctor) may take it.
+                const TypeAndValue& want = ctor.params[i + 1];
+                if (!defaultsCoverRest || (!want.Pointer && !IsCxxRecord(ResolveTypeAlias(want.TypeName))
+                        && want.TypeName != "bool"))
+                    continue;
+                ++takers;
+                taker = &ctor;
+            }
+            if (takers != 1) continue;
+            FunctionSymbol candidate;
+            candidate.IsCxx = true;
+            candidate.IsMethod = true;
+            candidate.UniqueName = taker->linkageName;
+            candidate.Parameters = taker->params;
+            candidate.Parameters[0].TypeName = typeName;
+            candidate.Parameters[0].VariableName = "this";
+            if (CxxPointerRvalueReferenceDropsConst(candidate, i + 1, arguments[i]) == 2)
+                return std::format("argument {} of C++ constructor '{}': binding drops 'const' qualifier "
+                                   "for reference type '{}&&'", i + 1, DisplayCxxClassName(typeName),
+                                   CxxPointerRvalueReferentSpelling(candidate, i + 1));
+        }
+        // A const scalar lvalue, or its `move` (CONSTMV: a const xvalue drops const at a `T&&`).
+        auto constScalarObject = [&](const NamedVariable& argument) {
+            return IsCxxConstScalarSource(argument) && !argument.TypeAndValue.Pointer
+                && !argument.TypeAndValue.ElemPointer
+                && (IsProvenCxxScalarLvalue(argument) || IsCxxMovedScalarObject(argument)
+                    || IsCxxFoldedConstObject(argument));
+        };
         bool hasConstScalarLvalue = false;
         for (const NamedVariable& argument : arguments)
-            if (IsCxxConstScalarSource(argument) && !argument.TypeAndValue.Pointer
-                && !argument.TypeAndValue.ElemPointer && IsProvenCxxScalarLvalue(argument))
+            if (constScalarObject(argument))
                 hasConstScalarLvalue = true;
         if (!hasConstScalarLvalue) return {};
 
@@ -2942,8 +3054,7 @@ std::string LLVMBackend::CxxCtorConstScalarReferenceError(
         };
         std::vector<NamedVariable> mutableArguments = arguments;
         for (NamedVariable& argument : mutableArguments)
-            if (IsCxxConstScalarSource(argument) && !argument.TypeAndValue.Pointer
-                && !argument.TypeAndValue.ElemPointer && IsProvenCxxScalarLvalue(argument))
+            if (constScalarObject(argument))
             {
                 argument.Primary = nullptr;
                 argument.Storage = nullptr;
@@ -2996,12 +3107,14 @@ std::string LLVMBackend::CxxCtorConstScalarReferenceError(
             for (size_t i = 0; i < arguments.size() && keepsConst; ++i)
             {
                 const NamedVariable& argument = arguments[i];
-                if (!IsCxxConstScalarSource(argument) || argument.TypeAndValue.Pointer
-                    || argument.TypeAndValue.ElemPointer || !IsProvenCxxScalarLvalue(argument))
+                if (!constScalarObject(argument))
                     continue;
                 const TypeAndValue& want = other.params[i + 1];
+                // A `const T&&` keeps the const of a moved object (its spelling says so).
+                const bool constRvalueReference = want.IsRvalueRef && i + 1 < other.paramSpellings.size()
+                    && (CxxSpellingCv(other.paramSpellings[i + 1]) & 1) != 0;
                 keepsConst = !IsCxxRecord(want.TypeName) && !want.ElemPointer
-                    && (!want.Pointer || want.CxxConstRef())
+                    && (!want.Pointer || want.CxxConstRef() || constRvalueReference)
                     && !CxxScalarReferenceDropsConst(alternative, i + 1, argument)
                     && implicitlyConverts(argument.TypeAndValue, want);
             }
@@ -3022,9 +3135,10 @@ std::string LLVMBackend::CxxCtorConstScalarReferenceError(
                 referent.IsAlias = false;
                 const std::string type = SpellType(*this, referent);
                 return std::format("argument {} of C++ constructor '{}': binding drops 'const' qualifier "
-                                   "for reference type '{}&'",
+                                   "for reference type '{}{}'",
                                    i + 1, DisplayCxxClassName(typeName),
-                                   type.empty() ? referent.TypeName : type);
+                                   type.empty() ? referent.TypeName : type,
+                                   candidate.Parameters[i + 1].IsRvalueRef ? "&&" : "&");
             }
         return {};
 }
@@ -6153,6 +6267,26 @@ bool LLVMBackend::RequestCxxForeignType(const std::string& cflatName, const std:
             if (known != cxxForeignTypeSpellings_.end() && known->second != cflatName
                 && !isUnparameterizedTemplateHit(known->second, canonical))
             {
+                /*
+                 * The identity is a forward-only shell an import that merely declares the class
+                 * left (UT<int> under a typedef); this defining result completes it in place.
+                 */
+                if (auto shell = cxxRecordEntries_.find(known->second);
+                    !incompleteTentative && !registeredTarget->isOpaqueForward
+                    && shell != cxxRecordEntries_.end() && shell->second.isOpaqueForward)
+                {
+                    std::vector<CRecordEntry> completing = records;
+                    CRecordEntry& target = completing[registeredTarget - records.data()];
+                    target.name = known->second;
+                    target.qualifiedName = shell->second.qualifiedName;
+                    RequestCxxMemberTypes(completing, effectivePrefixSource, incompletePrefix);
+                    if (!requestBitcode.empty() && symbolSink_ == nullptr)
+                        AdoptCxxCompanionBitcode(requestBitcode);
+                    RegisterCRecords(completing, fileForCxxRequest);
+                    cxxCflatToCxxSpelling_[known->second] = cxxSpelling;
+                    cxxTentativeTypes_.erase(known->second);
+                    if (needDefinitions) cxxForeignDefinitions_.insert(known->second);
+                }
                 RegisterTypeAlias(cflatName, known->second);
                 cxxCflatToCxxSpelling_[cflatName] = cxxSpelling;
                 cxxForeignRequests_[cflatName] = "";
