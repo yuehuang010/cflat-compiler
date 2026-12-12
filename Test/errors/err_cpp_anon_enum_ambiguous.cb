@@ -15,6 +15,17 @@ extern int main()
     expect_error("'AnonClashNs.B' is ambiguous: C++ enum 'AnonClashNs' is declared in an anonymous namespace in") {
         int y = (int)AnonClashNs.B;
     }
+    // Whole-name refusal: a member only the namespace has is refused too (clang: reference to 'AnonClashNs' is ambiguous).
+    expect_error("'AnonClashNs.C' is ambiguous: C++ enum 'AnonClashNs' is declared in an anonymous namespace in") {
+        int w = (int)AnonClashNs.C;
+    }
+    // The name as a bare type, no member named (clang: reference to 'AnonClashNs' is ambiguous).
+    expect_error("'AnonClashNs' is ambiguous: C++ enum 'AnonClashNs' is declared in an anonymous namespace in") {
+        AnonClashNs* p = nullptr;
+    }
+    expect_error("'AnonClashE' is ambiguous: C++ enum 'AnonClashE' is declared in an anonymous namespace in") {
+        AnonClashE v;
+    }
     expect_error("C++ enum 'AnonClashTwin' is declared in an anonymous namespace in both") {
         int z = (int)AnonClashTwin.T;
     }

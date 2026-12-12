@@ -2,6 +2,17 @@
 #include <llvm/Support/SaveAndRestore.h>
 
 namespace {
+// Names the template's own file (and the instantiation) when that body lives in another file.
+void SetTemplateBodyOrigin(LLVMBackend* backend, const antlr4::ParserRuleContext* tmpl,
+    const std::string& templateName, const std::vector<std::string>& typeArgs,
+    GenericTemplateState::ActiveInstantiationOrigin& origin)
+{
+    origin.bodyFile = LLVMBackend::TemplateBodyFileName(tmpl);
+    if (!origin.valid || origin.bodyFile == origin.file) { origin.bodyFile.clear(); return; }
+    origin.note = backend->TemplateInstantiationNote(templateName, typeArgs,
+        origin.file, origin.line, origin.column);
+}
+
 // The drain body has early 'continue's, so the previous origin is restored by a scope guard.
 struct ActiveOriginScope
 {
@@ -99,6 +110,10 @@ bool MainListener::ValidateGenericArgumentKinds(const std::string& templateName,
     const std::vector<std::string>& typeParams, const std::vector<std::string>& valueParams,
     const std::vector<std::string>& typeArgs)
 {
+    // A refused value argument is reported at the use that instantiated the template, not its declaration.
+    const auto& origin = compilerLLVM->gts.activeInstantiationOrigin;
+    std::optional<LLVMBackend::ReportingFileScope> atUse;
+    if (origin.valid) atUse.emplace(compilerLLVM, origin.file, origin.line, origin.column);
     bool valid = true;
     for (size_t i = 0; i < typeParams.size() && i < typeArgs.size(); i++)
     {
@@ -122,16 +137,27 @@ bool MainListener::ValidateGenericArgumentKinds(const std::string& templateName,
             ? llvmType->getIntegerBitWidth() : 0;
         bool unsignedType = LLVMBackend::TypeAndValue{ .TypeName = valueType }.IsUnsignedInteger() != -1;
         bool inRange = bits != 0;
+        // A written minus is a negative value; a positive spelling that reads negative is a u64 above INT64_MAX.
+        const bool negativeSpelling = !typeArgs[i].empty() && typeArgs[i][0] == '-';
+        bool beyondSigned = false;
         if (inRange && valueType == "bool") inRange = value == 0 || value == 1;
         else if (inRange && unsignedType)
-            inRange = value >= 0 && (bits >= 64 || static_cast<uint64_t>(value) < (uint64_t{1} << bits));
+            inRange = !negativeSpelling && (bits >= 64 || static_cast<uint64_t>(value) < (uint64_t{1} << bits));
         else if (inRange && bits < 64)
         {
             int64_t minValue = -(int64_t{1} << (bits - 1));
             int64_t maxValue = (int64_t{1} << (bits - 1)) - 1;
             inRange = value >= minValue && value <= maxValue;
         }
-        if (!inRange)
+        else if (inRange && value < 0 && !negativeSpelling) { beyondSigned = true; inRange = false; }  // no i64 room above INT64_MAX
+        if (!inRange && beyondSigned)
+        {
+            Compiler()->LogError(std::format(
+                "value argument '{}' does not fold to an integer of type '{}' for parameter '{}' in template '{}'",
+                typeArgs[i], valueType, typeParams[i], templateName));
+            valid = false;
+        }
+        else if (!inRange)
         {
             Compiler()->LogError(std::format(
                 "value argument '{}' is outside the range of '{}' for parameter '{}' in template '{}'",
@@ -534,8 +560,11 @@ std::string MainListener::InstantiateGenericFunction(const std::string& baseName
             fnOrigin.macroExpansion = macroCall;
             for (const auto& arg : typeArgs)
                 if (arg.size() > 2 && arg.ends_with("[]")) fnOrigin.viewArgs.push_back(arg);
+            SetTemplateBodyOrigin(compilerLLVM, tmplCtx, baseName, typeArgs, fnOrigin);
         }
+        const std::string fnBodyFile = fnOrigin.bodyFile;
         ActiveOriginScope fnOriginScope(&compilerLLVM->gts.activeInstantiationOrigin, std::move(fnOrigin));
+        LLVMBackend::TemplateBodyFileScope fnBodyFileScope(compilerLLVM, fnBodyFile);
 
         // The body is re-walked long after the declaring namespace's scope closed, so install it:
         // without this a sibling name inside the body resolves globally (or not at all).
@@ -1215,6 +1244,184 @@ bool MainListener::DeduceStructuralBindings(const std::string& funcName,
         return true;
 }
 
+// A narrow string literal's deduced type (`(const char)*`), or empty for any other value.
+static std::string StringLiteralDeductionType(const LLVMBackend& compiler, const llvm::Value* primary)
+{
+        if (!compiler.IsStringLiteralGlobal(primary)) return {};
+        auto* global = llvm::dyn_cast<llvm::GlobalVariable>(primary->stripPointerCasts());
+        if (global == nullptr || !global->getValueType()->isArrayTy()
+            || !global->getValueType()->getArrayElementType()->isIntegerTy(8))
+            return {};
+        return JoinConstTypeArgument("char*", 1);
+}
+
+// One argument's binding for a parameter `T`, `T*` or `T[]` (paramStars / paramView are the
+// parameter's own decoration). Generic calls, constructor guides and designated braces share it.
+MainListener::ArgumentTypeDeduction MainListener::DeduceArgumentTypeSpelling(
+        const LLVMBackend::NamedVariable& argument, const std::string& literalIdentity,
+        int paramStars, bool paramView, bool implicitArgument)
+{
+        ArgumentTypeDeduction result;
+        std::string& argType = result.type;
+        bool& declared = result.declared;
+        bool& fromLiteral = result.fromLiteral;
+        const auto& tv = argument.TypeAndValue;
+        const auto& sourceTV = argument.HasOriginalArgumentType
+            ? argument.OriginalArgumentType : tv;
+        // The call site drops TypeName for primitives, so the declared name arrives on
+        // the side channel; the reference-kind flags are propagated either way.
+        const std::string base = tv.TypeName.empty() ? argument.InferSourceTypeName : tv.TypeName;
+        // Const levels behind the argument's value; a type-only argument (constructor guide or
+        // designated brace) has no value, so its declared const spelling stands in.
+        auto storedConstLevels = [&]() -> uint32_t {
+            std::string constName;
+            if (auto* value = compilerLLVM->ArgumentPointerValue(argument))
+                return compilerLLVM->StoredConstLevels(value, constName);
+            return compilerLLVM->DeclaredPointeeConstLevels(tv);
+        };
+        if (paramStars == 0 && !paramView && !sourceTV.Pointer
+            && sourceTV.IsSimd)
+        {
+            argType = std::format("simd<{},{}>", sourceTV.TypeName, sourceTV.SimdLanes);
+            declared = true;
+        }
+        // A function value's carrier is __closure_fat_ptr / __c_fn_ptr; T binds its declared
+        // function type, re-encoded with the key explicit Lambda<> / function<> arguments use.
+        else if (paramStars == 0 && !paramView && !sourceTV.Pointer
+            && sourceTV.IsFunctionPointer && !sourceTV.FuncPtrReturnTypeName.empty())
+        {
+            argType = EncodeClosureFromSig(compilerLLVM, sourceTV);
+            declared = true;
+        }
+        else if (paramStars == 0 && !paramView && !sourceTV.Pointer
+            && !sourceTV.IsFunctionPointer)
+        {
+            if (compilerLLVM->GetEncodedClosureType(sourceTV.TypeName) != nullptr)
+            {
+                argType = sourceTV.TypeName;
+                declared = true;
+            }
+        }
+        // A fixed array binds no bare T: C++ decays it to `int*`, CFlat `auto` makes a view; unruled.
+        if (argType.empty() && paramStars == 0 && !paramView && !tv.Pointer && !tv.IsArrayView
+            && tv.ConstArraySize > 0 && !argument.IsStringLiteral
+            && !compilerLLVM->IsStringLiteralGlobal(argument.Primary))
+            return {};
+        // Literal-valued expressions can carry a narrowed LLVM type. Bind their C++
+        // default type before the generic LLVM-type fallback below treats it as declared.
+        if (argType.empty() && !literalIdentity.empty()
+            && !paramView && paramStars == 0)
+        {
+            argType = literalIdentity;
+            fromLiteral = true;
+        }
+        // Integer arithmetic binds a bare T to its C++ identity (`id(l + 1)` is long), as clang does.
+        if (argType.empty() && paramStars == 0 && !paramView
+            && argument.BaseType != nullptr && argument.BaseType->isIntegerTy())
+        {
+            argType = compilerLLVM->NativeArithIdentityForArgument(argument);
+            declared = !argType.empty();
+        }
+        // Preserve the string-literal pointer type across ?: / ?? joins instead of
+        // rebuilding it from LLVM's opaque i8 pointer carrier.
+        if (argType.empty() && paramStars == 0 && !paramView
+            && compilerLLVM->JoinIsAllStringLiterals(argument.Primary)
+            && compilerLLVM->JoinIsCharPointer(argument.Primary, true))
+        {
+            argType = JoinConstTypeArgument("char*", 1);
+            declared = true;
+        }
+        if (argType.empty() && !base.empty())
+        {
+            // Rebuild the argument's written spelling from its flags: a view carries its
+            // ELEMENT's stars ('int*[]'), a plain pointer its own depth.
+            int argStars = tv.IsArrayView
+                ? (tv.ElemPointer ? std::max(tv.PointerDepth, 1) : 0)
+                : tv.ValuePointerDepth();
+            if (implicitArgument && argStars == 0 && paramStars > 0)
+                argStars = 1;
+            bool argView = tv.IsArrayView;
+            if (paramView)
+            {
+                // A view parameter binds from a view argument or from a FIXED array,
+                // which decays to one at the call (`First(plain)` with `int[3] plain`).
+                if (!argView && tv.ConstArraySize == 0)
+                {
+                    // A C++ contiguous record can bind to T[] at the call site. Ask the
+                    // same structural gate used by overload scoring for its exact data()
+                    // element spelling, then let instantiation run through that path.
+                    LLVMBackend::TypeAndValue viewParam;
+                    viewParam.IsArrayView = true;
+                    std::string elementType;
+                    if (!compilerLLVM->IsCxxContiguousViewSource(argument, viewParam,
+                                                                nullptr, &elementType))
+                        return {};
+                    argType = elementType;
+                    declared = true;
+                }
+                else
+                {
+                    argView = false;
+                }
+            }
+            else if (!paramView && argView && paramStars > 0)
+            {
+                // 'T*' over a view argument decays to the ELEMENT pointer (q09 ruling).
+                argView = false;
+                argStars += 1;
+            }
+            else if (!paramView && !argView && tv.ConstArraySize > 0 && paramStars > 0)
+            {
+                // A fixed array passed to 'T*' decays to a pointer to its element, just
+                // like a view does; include that decay level before stripping T*.
+                argStars += 1;
+            }
+            if (argType.empty())
+            {
+                if (argStars < paramStars) return {};
+                argStars -= paramStars;
+                argType = base + std::string(argStars, '*') + (argView ? "[]" : "");
+                declared = true;
+                // `T v` keeps the argument's pointee const and drops its own (C++):
+                // `(const int)* p` and `const int* p` both deduce T = `(const int)*`.
+                if (paramStars == 0 && !argView && argStars == 1)
+                {
+                    const uint32_t levels = storedConstLevels();
+                    if ((levels & 1u) != 0) argType = JoinConstTypeArgument(argType, 1);
+                }
+                // A view of const elements deduces T = `(const int)[]` (ruling 2026-10-19).
+                else if (paramStars == 0 && !paramView && argView && argStars == 0)
+                {
+                    const uint32_t levels = storedConstLevels();
+                    if ((levels & 1u) != 0) argType = JoinConstTypeArgument(argType, 1);
+                }
+                // `T*` drops one pointer level, but T can itself be a const base type.
+                else if (paramStars > 0 && paramStars <= 31 && argStars == 0)
+                {
+                    const uint32_t levels = storedConstLevels();
+                    const uint32_t baseConstBit = uint32_t{ 1 } << (paramStars - 1);
+                    if ((levels & baseConstBit) != 0)
+                        argType = "(const " + argType + ")";
+                }
+            }
+        }
+        // A narrow string literal is a `(const char)*` (R2), as `auto s = "x"` deduces.
+        if (argType.empty() && paramStars == 0 && !paramView)
+            if (auto literalType = StringLiteralDeductionType(*compilerLLVM, argument.Primary);
+                !literalType.empty())
+            {
+                argType = literalType;
+                declared = true;
+            }
+        // Free-function calls drop TypeName for signed-int args. Fall back to the LLVM
+        // BaseType so literals infer; NOT for a view, whose opaque pointer recovers as
+        // a bogus 'i8' ELEMENT name that then fails the element-match gate.
+        if (argType.empty() && argument.BaseType != nullptr
+            && !argument.TypeAndValue.IsArrayView)
+            argType = Compiler()->LlvmTypeToTypeName(argument.BaseType);
+        return result;
+}
+
 std::string MainListener::TryInferAndInstantiateFromArgsCandidate(const std::string& funcName,
                                                size_t candidateIndex,
                                                const std::vector<LLVMBackend::NamedVariable>& args,
@@ -1397,8 +1604,6 @@ std::string MainListener::TryInferAndInstantiateFromArgsCandidate(const std::str
                 if (paramTypeName != tp && !nestedTypeBinding)
                     continue;
                 const auto& tv = argument.TypeAndValue;
-                const auto& sourceTV = argument.HasOriginalArgumentType
-                    ? argument.OriginalArgumentType : tv;
                 // The call site drops TypeName for primitives, so the declared name arrives on
                 // the side channel; the reference-kind flags are propagated either way.
                 std::string base = tv.TypeName.empty() ? argument.InferSourceTypeName : tv.TypeName;
@@ -1413,9 +1618,7 @@ std::string MainListener::TryInferAndInstantiateFromArgsCandidate(const std::str
                             argument.HasOriginalArgumentType
                                 ? argument.OriginalArgumentType.TypeName
                                 : argument.TypeAndValue.TypeName);
-                // A function value's ABI carrier is __closure_fat_ptr / __c_fn_ptr, but C++-style
-                // T deduction binds its declared function type. Re-encode the original signature
-                // with the same key explicit Lambda<> / function<> arguments use.
+                // A `Box<T>` parameter binds T from the argument instance's own type argument.
                 if (nestedTypeBinding)
                 {
                     TypeSpelling argumentSpelling;
@@ -1438,148 +1641,14 @@ std::string MainListener::TryInferAndInstantiateFromArgsCandidate(const std::str
                         *compilerLLVM, argumentSpelling.args.front());
                     declared = true;
                 }
-                else if (paramStars == 0 && !paramView && !sourceTV.Pointer
-                    && sourceTV.IsSimd)
+                else
                 {
-                    argType = std::format("simd<{},{}>", sourceTV.TypeName, sourceTV.SimdLanes);
-                    declared = true;
+                    auto deduced = DeduceArgumentTypeSpelling(argument, literalIdentity, paramStars,
+                        paramView, argumentIndex < implicitArgumentPrefix);
+                    argType = std::move(deduced.type);
+                    declared = deduced.declared;
+                    fromLiteral = deduced.fromLiteral;
                 }
-                else if (paramStars == 0 && !paramView && !sourceTV.Pointer
-                    && sourceTV.IsFunctionPointer && !sourceTV.FuncPtrReturnTypeName.empty())
-                {
-                    argType = EncodeClosureFromSig(compilerLLVM, sourceTV);
-                    declared = true;
-                }
-                else if (paramStars == 0 && !paramView && !sourceTV.Pointer
-                    && !sourceTV.IsFunctionPointer)
-                {
-                    if (compilerLLVM->GetEncodedClosureType(sourceTV.TypeName) != nullptr)
-                    {
-                        argType = sourceTV.TypeName;
-                        declared = true;
-                    }
-                }
-                // Literal-valued expressions can carry a narrowed LLVM type. Bind their C++
-                // default type before the generic LLVM-type fallback below treats it as declared.
-                if (!nestedTypeBinding && argType.empty() && !literalIdentity.empty()
-                    && !paramView && paramStars == 0)
-                {
-                    argType = literalIdentity;
-                    fromLiteral = true;
-                }
-                // Integer arithmetic binds a bare T to its C++ identity (`id(l + 1)` is long), as clang does.
-                if (argType.empty() && paramStars == 0 && !paramView && !nestedTypeBinding
-                    && argument.BaseType != nullptr && argument.BaseType->isIntegerTy())
-                {
-                    argType = compilerLLVM->NativeArithIdentityForArgument(argument);
-                    declared = !argType.empty();
-                }
-                // Preserve the string-literal pointer type across ?: / ?? joins instead of
-                // rebuilding it from LLVM's opaque i8 pointer carrier.
-                if (argType.empty() && paramStars == 0 && !paramView
-                    && compilerLLVM->JoinIsAllStringLiterals(argument.Primary)
-                    && compilerLLVM->JoinIsCharPointer(argument.Primary, true))
-                {
-                    argType = JoinConstTypeArgument("char*", 1);
-                    declared = true;
-                }
-                if (argType.empty() && !base.empty())
-                {
-                    // Rebuild the argument's written spelling from its flags: a view carries its
-                    // ELEMENT's stars ('int*[]'), a plain pointer its own depth.
-                    int argStars = tv.IsArrayView
-                        ? (tv.ElemPointer ? std::max(tv.PointerDepth, 1) : 0)
-                        : tv.ValuePointerDepth();
-                    if (argumentIndex < implicitArgumentPrefix && argStars == 0 && paramStars > 0)
-                        argStars = 1;
-                    bool argView = tv.IsArrayView;
-                    if (paramView)
-                    {
-                        // A view parameter binds from a view argument or from a FIXED array,
-                        // which decays to one at the call (`First(plain)` with `int[3] plain`).
-                        if (!argView && tv.ConstArraySize == 0)
-                        {
-                            // A C++ contiguous record can bind to T[] at the call site. Ask the
-                            // same structural gate used by overload scoring for its exact data()
-                            // element spelling, then let instantiation run through that path.
-                            LLVMBackend::TypeAndValue viewParam;
-                            viewParam.IsArrayView = true;
-                            std::string elementType;
-                            if (!compilerLLVM->IsCxxContiguousViewSource(argument, viewParam,
-                                                                        nullptr, &elementType))
-                                break;
-                            argType = elementType;
-                            declared = true;
-                        }
-                        else
-                        {
-                            argView = false;
-                        }
-                    }
-                    else if (!paramView && argView && paramStars > 0)
-                    {
-                        // 'T*' over a view argument decays to the ELEMENT pointer (q09 ruling).
-                        argView = false;
-                        argStars += 1;
-                    }
-                    else if (!paramView && !argView && tv.ConstArraySize > 0 && paramStars > 0)
-                    {
-                        // A fixed array passed to 'T*' decays to a pointer to its element, just
-                        // like a view does; include that decay level before stripping T*.
-                        argStars += 1;
-                    }
-                    if (argType.empty())
-                    {
-                        if (argStars < paramStars) break;
-                        argStars -= paramStars;
-                        argType = base + std::string(argStars, '*') + (argView ? "[]" : "");
-                        declared = true;
-                        // `T v` keeps the argument's pointee const and drops its own (C++):
-                        // `(const int)* p` and `const int* p` both deduce T = `(const int)*`.
-                        if (paramStars == 0 && !argView && argStars == 1)
-                        {
-                            std::string constName;
-                            const uint32_t levels = compilerLLVM->StoredConstLevels(
-                                compilerLLVM->ArgumentPointerValue(argument), constName);
-                            if ((levels & 1u) != 0) argType = JoinConstTypeArgument(argType, 1);
-                        }
-                        // A view of const elements deduces T = `(const int)[]` (ruling 2026-10-19).
-                        else if (paramStars == 0 && !paramView && argView && argStars == 0)
-                        {
-                            std::string constName;
-                            const uint32_t levels = compilerLLVM->StoredConstLevels(
-                                compilerLLVM->ArgumentPointerValue(argument), constName);
-                            if ((levels & 1u) != 0) argType = JoinConstTypeArgument(argType, 1);
-                        }
-                        // `T*` drops one pointer level, but T can itself be a const base type.
-                        else if (paramStars > 0 && paramStars <= 31 && argStars == 0)
-                        {
-                            std::string constName;
-                            const uint32_t levels = compilerLLVM->StoredConstLevels(
-                                compilerLLVM->ArgumentPointerValue(argument), constName);
-                            const uint32_t baseConstBit = uint32_t{ 1 } << (paramStars - 1);
-                            if ((levels & baseConstBit) != 0)
-                                argType = "(const " + argType + ")";
-                        }
-                    }
-                }
-                // A narrow string literal is a `(const char)*` (R2), as `auto s = "x"` deduces.
-                if (argType.empty() && paramStars == 0 && !paramView
-                    && compilerLLVM->IsStringLiteralGlobal(argument.Primary))
-                    if (auto* global = llvm::dyn_cast<llvm::GlobalVariable>(
-                            argument.Primary->stripPointerCasts());
-                        global != nullptr && global->getValueType()->isArrayTy()
-                        && global->getValueType()->getArrayElementType()->isIntegerTy(8))
-                    {
-                        argType = JoinConstTypeArgument("char*", 1);
-                        declared = true;
-                    }
-                // Free-function calls drop TypeName for signed-int args. Fall back to the LLVM
-                // BaseType so literals infer; NOT for a view, whose opaque pointer recovers as
-                // a bogus 'i8' ELEMENT name that then fails the element-match gate.
-                if (argType.empty() && argument.BaseType != nullptr
-                    && !argument.TypeAndValue.IsArrayView)
-                    argType = Compiler()->LlvmTypeToTypeName(argument.BaseType);
                 if (argType.empty()) break;
                 auto prev = inferred.find(tp);
                 if (prev == inferred.end())
@@ -2220,24 +2289,7 @@ std::string MainListener::DeduceNativeConstructorTemplate(const std::string& bas
                     "argument; write them explicitly, for example {}", base, example));
                 return {};
             }
-            LLVMBackend::NamedVariable arg;
-            const auto operand = EvaluateOperandTypeOnly([&]() {
-                auto value = ParseAssignmentExpressionNamed(named->assignmentExpression());
-                // A constant (literal, null, string global) outlives the erased region.
-                if (llvm::isa_and_nonnull<llvm::Constant>(value.Primary))
-                    arg.Primary = value.Primary;
-                arg.IsStringLiteral = value.IsStringLiteral;
-                arg.IsRvalue = value.IsRvalue;
-                arg.IsTopLevelConst = value.IsTopLevelConst;
-                return value;
-            });
-            arg.TypeAndValue = operand.Type;
-            arg.OriginalArgumentType = operand.Type;
-            arg.HasOriginalArgumentType = true;
-            arg.InferSourceTypeName = operand.Type.TypeName.empty()
-                ? operand.SourceTypeName : operand.Type.TypeName;
-            arg.BaseType = operand.ValueType != nullptr ? operand.ValueType : operand.BaseType;
-            arg.IsStringLiteral = arg.IsStringLiteral || operand.IsStringLiteral;
+            auto arg = TypeOnlyDeductionArgument(named->assignmentExpression());
             // VariableName is the named-argument label at a call, never the argument's own name.
             arg.TypeAndValue.VariableName = named->Identifier() != nullptr
                 ? named->Identifier()->getText() : std::string();
@@ -2350,6 +2402,189 @@ std::string MainListener::DeduceNativeConstructorTemplate(const std::string& bas
             LLVMBackend::BuilderStateGuard savedState(compiler);
             ProcessPendingInstantiations();
         }
+        return mangled;
+}
+
+LLVMBackend::NamedVariable MainListener::TypeOnlyDeductionArgument(
+        CFlatParser::AssignmentExpressionContext* expr)
+{
+        LLVMBackend::NamedVariable arg;
+        const auto operand = EvaluateOperandTypeOnly([&]() {
+            auto value = ParseAssignmentExpressionNamed(expr);
+            // A constant (literal, null, string global) outlives the erased region.
+            if (llvm::isa_and_nonnull<llvm::Constant>(value.Primary))
+                arg.Primary = value.Primary;
+            arg.IsStringLiteral = value.IsStringLiteral;
+            arg.IsRvalue = value.IsRvalue;
+            arg.IsTopLevelConst = value.IsTopLevelConst;
+            return value;
+        });
+        arg.TypeAndValue = operand.Type;
+        arg.OriginalArgumentType = operand.Type;
+        arg.HasOriginalArgumentType = true;
+        arg.InferSourceTypeName = operand.Type.TypeName.empty()
+            ? operand.SourceTypeName : operand.Type.TypeName;
+        arg.BaseType = operand.ValueType != nullptr ? operand.ValueType : operand.BaseType;
+        arg.IsStringLiteral = arg.IsStringLiteral || operand.IsStringLiteral;
+        return arg;
+}
+
+bool MainListener::NativeTemplateDeclaresConstructor(const std::string& base)
+{
+        auto* compiler = compilerLLVM;
+        std::vector<CFlatParser::AggregateMemberContext*> members;
+        if (genericStructTemplates.count(base) != 0)
+        {
+            if (auto* definition = compiler->MaterializeGenericStruct(base))
+                members = definition->aggregateMember();
+        }
+        else if (auto* definition = compiler->MaterializeGenericClass(base))
+            members = definition->aggregateMember();
+        const size_t dot = base.rfind('.');
+        const std::string simpleName = dot == std::string::npos ? base : base.substr(dot + 1);
+        // A constructor in an `if const` arm counts too: any arm may declare it.
+        std::function<bool(CFlatParser::IfConstMemberContext*)> ifConstDeclares;
+        std::function<bool(const std::vector<CFlatParser::AggregateMemberContext*>&)> listDeclares;
+        listDeclares = [&](const std::vector<CFlatParser::AggregateMemberContext*>& list) {
+            for (auto* member : list)
+            {
+                if (auto* ifConst = member->ifConstMember())
+                {
+                    if (ifConstDeclares(ifConst)) return true;
+                }
+                else if (auto* function = member->functionDefinition();
+                    function != nullptr && function->declarationSpecifiers() == nullptr
+                    && function->genericTypeParameters() == nullptr
+                    && getFunctionName(function) == simpleName)
+                    return true;
+            }
+            return false;
+        };
+        ifConstDeclares = [&](CFlatParser::IfConstMemberContext* ifConst) {
+            for (auto* block : ifConst->ifConstMemberBlock())
+                if (listDeclares(block->aggregateMember())) return true;
+            return ifConst->ifConstMember() != nullptr && ifConstDeclares(ifConst->ifConstMember());
+        };
+        return listDeclares(members);
+}
+
+std::string MainListener::DeduceDesignatedAggregateTemplate(const std::string& base,
+        CFlatParser::InitializerListContext* list, antlr4::ParserRuleContext* site)
+{
+        auto* compiler = compilerLLVM;
+        auto typeParamsIt = genericStructTypeParams.find(base);
+        if (list == nullptr || typeParamsIt == genericStructTypeParams.end()
+            || typeParamsIt->second.empty())
+            return {};
+        const std::vector<std::string> typeParams = typeParamsIt->second;
+        std::string example;
+        for (size_t i = 0; i < typeParams.size(); ++i)
+            example += (i == 0 ? "" : ", ") + std::string("int");
+        example = base + "<" + example + ">";
+
+        std::vector<CFlatParser::AggregateMemberContext*> members;
+        if (genericStructTemplates.count(base) != 0)
+        {
+            if (auto* definition = compiler->MaterializeGenericStruct(base))
+                members = definition->aggregateMember();
+        }
+        else if (auto* definition = compiler->MaterializeGenericClass(base))
+            members = definition->aggregateMember();
+
+        // A field declared as exactly a type parameter (`T value;`, no pointer, array or '?') binds it.
+        std::unordered_map<std::string, std::string> fieldParam;
+        for (auto* member : members)
+        {
+            auto* decl = member->declaration();
+            if (decl == nullptr || decl->initDeclaratorList() == nullptr || decl->declarationSpecifiers() == nullptr)
+                continue;
+            std::string paramName;
+            for (auto* spec : decl->declarationSpecifiers()->declarationSpecifier())
+            {
+                auto* ts = spec->typeSpecifier();
+                if (ts == nullptr) continue;
+                auto* gid = ts->genericIdentifier();
+                if (gid != nullptr && gid->Identifier() != nullptr && gid->genericTypeParameters() == nullptr
+                    && spec->pointer() == nullptr && spec->arrayTypeSuffix() == nullptr && spec->Question() == nullptr)
+                {
+                    const std::string name = gid->Identifier()->getText();
+                    if (std::find(typeParams.begin(), typeParams.end(), name) != typeParams.end())
+                        paramName = name;
+                }
+                break;
+            }
+            if (paramName.empty()) continue;
+            for (auto* init : decl->initDeclaratorList()->initDeclarator())
+            {
+                auto* declarator = init->declarator();
+                if (declarator == nullptr || declarator->directDeclarator() == nullptr
+                    || declarator->directDeclarator()->LeftBracket() != nullptr)
+                    continue;
+                fieldParam[getDirectDeclName(declarator->directDeclarator())] = paramName;
+            }
+        }
+
+        // Each named field binds its parameter: a declared type conflicts with another declared
+        // type; a literal's default type adapts to a declared one, and two literals widen.
+        struct Binding
+        {
+            std::string type;
+            bool declared = false;
+        };
+        std::unordered_map<std::string, Binding> bound;
+        for (auto* field : list->fieldInit())
+        {
+            if (field->Identifier() == nullptr || field->assignmentExpression().size() != 1
+                || field->LeftBrace() != nullptr)
+                continue;
+            auto param = fieldParam.find(field->Identifier()->getText());
+            if (param == fieldParam.end()) continue;
+            auto* expr = field->assignmentExpression(0);
+            auto arg = TypeOnlyDeductionArgument(expr);
+            std::string literal = arg.LiteralIdentity;
+            if (literal.empty())
+                literal = GenericLiteralExpressionIdentity(expr, arg.HasOriginalArgumentType
+                    ? arg.OriginalArgumentType.TypeName : arg.TypeAndValue.TypeName);
+            // The field binds exactly as a constructor parameter `T v` would bind the argument.
+            const auto deduced = DeduceArgumentTypeSpelling(arg, literal, 0, false, false);
+            const std::string& type = deduced.type;
+            const bool declared = !deduced.fromLiteral;
+            if (type.empty()) continue;
+            auto prev = bound.find(param->second);
+            if (prev == bound.end())
+            {
+                bound[param->second] = { type, declared };
+                continue;
+            }
+            Binding& current = prev->second;
+            if (current.declared && declared && current.type != type)
+            {
+                LogErrorContext(site, std::format("cannot deduce the type arguments of generic type '{}' "
+                    "from these fields: no field deduces every type parameter from them; write them "
+                    "explicitly, for example {}", base, example));
+                return {};
+            }
+            if (!current.declared && declared) current = { type, true };
+            else if (!current.declared && !declared && current.type != type
+                && LiteralDefaultBits(current.type) < LiteralDefaultBits(type))
+                current.type = type;
+        }
+
+        std::vector<std::string> typeArgs;
+        for (const auto& name : typeParams)
+        {
+            auto found = bound.find(name);
+            if (found == bound.end())
+            {
+                RejectMissingNativeTemplateTypeArgs(site, base, typeParams);
+                return {};
+            }
+            typeArgs.push_back(found->second.type);
+        }
+        std::string mangled = MangleGenericInstance(*compiler, base, typeArgs);
+        QueueGenericInstantiation(base, typeArgs, mangled, site);
+        LLVMBackend::BuilderStateGuard savedState(compiler);
+        ProcessPendingInstantiations();
         return mangled;
 }
 
@@ -3070,7 +3305,17 @@ void MainListener::ProcessPendingInstantiations() {
             origin.column = pending.originColumn;
             for (const auto& arg : pending.typeArgs)
                 if (arg.size() > 2 && arg.ends_with("[]")) origin.viewArgs.push_back(arg);
+            {
+                const antlr4::ParserRuleContext* tmplCtx = nullptr;
+                if (auto s = genericStructTemplates.find(pending.templateName); s != genericStructTemplates.end())
+                    tmplCtx = s->second;
+                else if (auto c = genericClassTemplates.find(pending.templateName); c != genericClassTemplates.end())
+                    tmplCtx = c->second;
+                SetTemplateBodyOrigin(compilerLLVM, tmplCtx, pending.templateName, pending.typeArgs, origin);
+            }
+            const std::string bodyFile = origin.bodyFile;
             ActiveOriginScope originScope(&compilerLLVM->gts.activeInstantiationOrigin, std::move(origin));
+            LLVMBackend::TemplateBodyFileScope bodyFileScope(compilerLLVM, bodyFile);
             ActiveEnumSpecializationScope enumSpecializationScope(
                 &compilerLLVM->activeGenericEnumSpecialization_,
                 compilerLLVM->gts.instantiatedGenerics.count(pending.mangledName) != 0

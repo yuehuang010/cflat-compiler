@@ -19,7 +19,7 @@ extern int main()
     expect_error("cannot bind a pointer rvalue") {
         m += (t ? pa : pb + 1);
     }
-    expect_error("cannot bind an rvalue") {
+    expect_error("cannot bind a pointer rvalue") {
         m += (t ? pa : (int*)pb);
     }
     expect_error("cannot bind an rvalue") {

@@ -348,7 +348,7 @@ set DEFINES_LOG=%OUT%\results\%DEFINES_NAME%.log
 set DEFINES_OFF_LOG=%OUT%\results\%DEFINES_NAME%.off.log
 set DEFINES_IR=%OUT%\results\%DEFINES_NAME%.ll
 set DEFINES_RESULT=%OUT%\results\%DEFINES_NAME%.result
-"%COMPILER%" "%SRC%\cli_defines_fixture.cb" -i "%LIB%" -DCLI_DEF_ON=0 -DCLI_DEF_ON -D CLI_DEF_LEVEL=6 -DCLI_DEF_LEVEL=7 -DCLI_DEF_TAG=nightly -DCLI_SIMD_LANES=8 -DCAP=4 --run --nologo %CFLAT_PLATFORM_FLAG% >"%DEFINES_LOG%" 2>&1
+"%COMPILER%" "%SRC%\cli_defines_fixture.cb" -i "%LIB%" -DCLI_DEF_ON=0 -DCLI_DEF_ON -D CLI_DEF_LEVEL=6 -DCLI_DEF_LEVEL=7 -DCLI_DEF_TAG=nightly -DCLI_SIMD_LANES=8 -DCAP=4 -DCLI_DEF_BIG=3000000000 -DCLI_DEF_U=7u -DCLI_DEF_HEX=0x80000000 -DCLI_DEF_NEGU=-5u -DCLI_DEF_U64MAX=18446744073709551615 --run --nologo %CFLAT_PLATFORM_FLAG% >"%DEFINES_LOG%" 2>&1
 if errorlevel 1 (
     echo FAILED: -D fixture did not compile or run >"%DEFINES_RESULT%"
     goto DefinesDone
@@ -356,6 +356,21 @@ if errorlevel 1 (
 findstr /c:"mode=on level=7 tag=nightly" "%DEFINES_LOG%" >nul
 if errorlevel 1 (
     echo FAILED: -D value or later-wins ordering is wrong >"%DEFINES_RESULT%"
+    goto DefinesDone
+)
+findstr /c:"wide big=3000000000 u=7 umin8=4294967295 hex=2147483648 ifc=1" "%DEFINES_LOG%" >nul
+if errorlevel 1 (
+    echo FAILED: a wide -D integer is not typed as its literal >"%DEFINES_RESULT%"
+    goto DefinesDone
+)
+findstr /c:"neg u=4294967291" "%DEFINES_LOG%" >nul
+if errorlevel 1 (
+    echo FAILED: a negative unsigned -D is not typed as its literal >"%DEFINES_RESULT%"
+    goto DefinesDone
+)
+findstr /c:"u64 max=18446744073709551615" "%DEFINES_LOG%" >nul
+if errorlevel 1 (
+    echo FAILED: a u64 -D is folded as a signed value argument >"%DEFINES_RESULT%"
     goto DefinesDone
 )
 findstr /c:"value sum=21 scaled=14" "%DEFINES_LOG%" >nul
@@ -385,7 +400,7 @@ if errorlevel 1 (
 )
 REM Decision #6: the FOLDED VALUE is mangled, so Buf<int,8> and Buf<int,CAP*2> must be ONE
 REM instantiation. Counted in the IR because nothing observable at runtime distinguishes them.
-"%COMPILER%" "%SRC%\cli_defines_fixture.cb" -i "%LIB%" -DCLI_DEF_ON=1 -DCLI_DEF_LEVEL=7 -DCLI_DEF_TAG=nightly -DCLI_SIMD_LANES=8 -DCAP=4 --out-lli "%DEFINES_IR%" --nologo %CFLAT_PLATFORM_FLAG% >>"%DEFINES_LOG%" 2>&1
+"%COMPILER%" "%SRC%\cli_defines_fixture.cb" -i "%LIB%" -DCLI_DEF_ON=1 -DCLI_DEF_LEVEL=7 -DCLI_DEF_TAG=nightly -DCLI_SIMD_LANES=8 -DCAP=4 -DCLI_DEF_BIG=3000000000 -DCLI_DEF_U=7u -DCLI_DEF_HEX=0x80000000 -DCLI_DEF_NEGU=-5u -DCLI_DEF_U64MAX=18446744073709551615 --out-lli "%DEFINES_IR%" --nologo %CFLAT_PLATFORM_FLAG% >>"%DEFINES_LOG%" 2>&1
 if errorlevel 1 (
     echo FAILED: value-parameter IR probe did not compile >"%DEFINES_RESULT%"
     goto DefinesDone
@@ -398,7 +413,7 @@ if not "%DEFINES_IR_COUNT%"=="1" (
     echo FAILED: equivalent folded values did not share one generic instantiation >"%DEFINES_RESULT%"
     goto DefinesDone
 )
-"%COMPILER%" "%SRC%\cli_defines_fixture.cb" -i "%LIB%" -DCLI_DEF_ON=0 -DCLI_DEF_LEVEL=7 -DCLI_DEF_TAG=nightly -DCLI_SIMD_LANES=8 -DCAP=4 --run --nologo %CFLAT_PLATFORM_FLAG% >"%DEFINES_OFF_LOG%" 2>&1
+"%COMPILER%" "%SRC%\cli_defines_fixture.cb" -i "%LIB%" -DCLI_DEF_ON=0 -DCLI_DEF_LEVEL=7 -DCLI_DEF_TAG=nightly -DCLI_SIMD_LANES=8 -DCAP=4 -DCLI_DEF_BIG=3000000000 -DCLI_DEF_U=7u -DCLI_DEF_HEX=0x80000000 -DCLI_DEF_NEGU=-5u -DCLI_DEF_U64MAX=18446744073709551615 --run --nologo %CFLAT_PLATFORM_FLAG% >"%DEFINES_OFF_LOG%" 2>&1
 if errorlevel 1 (
     echo FAILED: -D fixture did not run with the off define set >"%DEFINES_RESULT%"
     goto DefinesDone

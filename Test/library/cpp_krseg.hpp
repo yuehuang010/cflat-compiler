@@ -1,6 +1,7 @@
 #pragma once
 #include <initializer_list>
 #include <type_traits>
+#include <utility>
 namespace cpp_krseg {
 struct KrsegRef { int v; KrsegRef(int& x, std::initializer_list<int> il) { x = 6; v = (int)il.size() + x; } };
 struct KrsegConst { int v; KrsegConst(const int& x, std::initializer_list<int> il) { v = x + (int)il.size(); } };
@@ -177,6 +178,20 @@ struct KrsegVpOv { int v; KrsegVpOv(void*&, std::initializer_list<int>) : v(1) {
 struct KrsegKtpar { int v; template<class T> KrsegKtpar(T* p, std::initializer_list<int>) : v(p ? 4 : 0) {} };
 struct KrsegKtparVp { int v; KrsegKtparVp(void* p, std::initializer_list<int>) : v(p ? 1 : 0) {} };
 struct KrsegKtparOv1 { int v; KrsegKtparOv1(void* p, std::initializer_list<int>) : v(p ? 1 : 0) {} KrsegKtparOv1(int* p, std::initializer_list<int>) : v(p ? 2 : 0) {} };
+struct KrsegKtparVpMix { int v; KrsegKtparVpMix(void* p, std::initializer_list<int>) : v(p ? 1 : 0) {} template<class T> KrsegKtparVpMix(T* p, std::initializer_list<int>) : v(p ? 2 : 0) {} };
+struct KrsegKtparOvT { int v; KrsegKtparOvT(void* p, std::initializer_list<int>) : v(p ? 1 : 0) {} template<class T> KrsegKtparOvT(T* p, std::initializer_list<int>) : v(p ? 2 : 0) {} };
+struct KrsegKtparIsVoid { int v; template<class T> KrsegKtparIsVoid(T* p, std::initializer_list<int>) : v(std::is_void_v<T> ? 1 : 2) {} };
+struct KrsegKtparBoolVp { int v; KrsegKtparBoolVp(bool, std::initializer_list<int>) : v(3) {} KrsegKtparBoolVp(void* p, std::initializer_list<int>) : v(p ? 2 : 0) {} };
+struct KrsegKtbraceDeductionConflict { int v; KrsegKtbraceDeductionConflict(void*, int) : v(1) {} template<class T> KrsegKtbraceDeductionConflict(T*, T) : v(2) {} };
+struct KrsegKtbraceRequires { int v; KrsegKtbraceRequires(void*, std::initializer_list<int>) : v(1) {} template<class T> requires std::is_integral_v<T> KrsegKtbraceRequires(T*, std::initializer_list<int>) : v(2) {} };
+struct KrsegKtbraceEnableIf { int v; KrsegKtbraceEnableIf(void*, std::initializer_list<int>) : v(1) {} template<class T, class = std::enable_if_t<std::is_integral_v<T>>> KrsegKtbraceEnableIf(T*, std::initializer_list<int>) : v(2) {} };
+struct KrsegKtbraceTwinPtr { int v; template<class T> KrsegKtbraceTwinPtr(T*, T*) : v(std::is_void_v<T> ? 1 : 2) {} };
+struct KrsegKtbraceTwinPtrMixed { int v; KrsegKtbraceTwinPtrMixed(void*, void*) : v(1) {} template<class T> KrsegKtbraceTwinPtrMixed(T*, T*) : v(2) {} };
+struct KrsegKtbracePlainDefault { int v; template<class T, class U = int> KrsegKtbracePlainDefault(T*, std::initializer_list<int>) : v(std::is_void_v<T> ? 1 : 2) {} };
+struct KrsegKtbraceTrailingRequires { int v; KrsegKtbraceTrailingRequires(void*, std::initializer_list<int>) : v(1) {} template<class T> KrsegKtbraceTrailingRequires(T*, std::initializer_list<int>) requires std::is_integral_v<T> : v(2) {} };
+struct KrsegKtbraceVoidT { int v; KrsegKtbraceVoidT(void*, std::initializer_list<int>) : v(1) {} template<class T, class = std::void_t<decltype(T::nomember)>> KrsegKtbraceVoidT(T*, std::initializer_list<int>) : v(2) {} };
+struct KrsegKtbraceDecltype { int v; KrsegKtbraceDecltype(void*, std::initializer_list<int>) : v(1) {} template<class T, class = decltype(std::declval<T&>().nomember)> KrsegKtbraceDecltype(T*, std::initializer_list<int>) : v(2) {} };
+struct KrsegKtbraceNestedType { int v; KrsegKtbraceNestedType(void*, std::initializer_list<int>) : v(1) {} template<class T, class = typename T::type> KrsegKtbraceNestedType(T*, std::initializer_list<int>) : v(2) {} };
 inline int KrsegKtparVpTake(KrsegKtparVp value) { return value.v; }
 }
 namespace cpp_krseg {

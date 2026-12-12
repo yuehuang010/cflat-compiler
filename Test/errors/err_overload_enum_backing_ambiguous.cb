@@ -1,0 +1,13 @@
+enum Col : u8 { R = 1 };
+enum Col2 : u8 { X = 1 };
+int f(Col value) { return 1; }
+int f(Col2 value) { return 2; }
+
+extern int main()
+{
+    expect_error("ambiguous call to 'f'") {
+        u8 value = 1;
+        int result = f(value);
+    }
+    return 0;
+}

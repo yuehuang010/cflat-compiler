@@ -1,6 +1,6 @@
-// M4b ruling 3: after 'move x' a nontrivial C++ local is COMPILE-TIME consumed (its destructor
-// still runs at scope exit, but reading it is an error). Same diagnostic text as every other
-// use-after-move site - C++ has no null state to read instead.
+// B15: an IMPLICIT consume of a nontrivial C++ local (sink into a CFlat `move` parameter) is
+// compile-time consumed: reading it is an error. An EXPLICIT `move x` leaves a readable moved-from
+// object (value legs in test_cpp_interop.cb, CppExplicitMoveLegs).
 import cpp "cpp_interop_basic.h";
 // T293: with a cpp import present, a sibling re-init does not revive a nested moved CFlat unique
 // field (the C++ call invokes used to hide the dereference from the null dataflow).
@@ -58,6 +58,9 @@ struct PlainMove
     ~PlainMove() { }
 };
 void passPlainMove(move PlainMove b) { }
+// CPPMOVED (B15): the IMPLICIT sink into a CFlat `move` parameter still consumes an imported C++
+// class value (only an explicit `move x` keeps it readable).
+void passTrackedImplicit(move cppi.Tracked t) { }
 
 extern int main()
 {
@@ -76,6 +79,11 @@ extern int main()
         passPlainMove(pm);
         int leak = pm.id;
     }
+    expect_error("use of moved variable 'src'") {
+        cppi.Tracked src = cppi.Tracked(6);
+        passTrackedImplicit(src);
+        int leak = src.value();
+    }
     LoweredMove copied = default;
     copyLoweredMove(copied);
     int stillReadable = copied.id;
@@ -83,105 +91,5 @@ extern int main()
     passLoweredMove(move again);
     again = default;
     int revived = again.id;
-    expect_error("use of moved variable 'src'") {
-        cppi.Tracked src = cppi.Tracked(1);
-        cppi.Tracked dst = move src;
-        int leak = src.value();
-    }
-    // T233 round 2: a static move from a moved-from local is refused like the local form.
-    expect_error("use of moved variable 'src'") {
-        cppi.Tracked src = cppi.Tracked(1);
-        static cppi.Tracked first = move src;
-        static cppi.Tracked second = move src;
-    }
-    // A same-type cast creates the C++ argument temporary while preserving the deferred
-    // explicit-move identity of the named source for the call's moved-from check.
-    expect_error("use of moved variable 'src'") {
-        cppi.Tracked src = cppi.Tracked(2);
-        cppi.take_tracked((cppi.Tracked)(move src));
-        int leak = src.value();
-    }
-    expect_error("use of moved variable 'src'") {
-        cppi.Tracked src = cppi.Tracked(3);
-        cppi.take_tracked((cppi.Tracked)(move src));
-        cppi.take_tracked((cppi.Tracked)(move src));
-    }
-    expect_error("use of moved variable 'src'") {
-        cppi.Tracked src = cppi.Tracked(4);
-        cppi.take_tracked((cppi.Tracked)(move src));
-        cppi.take_tracked(move src);
-    }
-    expect_error("use of moved variable 'src'") {
-        cppi.Tracked src = cppi.Tracked(5);
-        bool chooseMove = true;
-        cppi.take_tracked(chooseMove
-            ? (cppi.Tracked)(move src) : cppi.make_tracked(6));
-        int leak = src.value();
-    }
     return 0;
-}
-
-// REFPARAM: a `move s` moved into a by-value constructor parameter at its position still
-// consumes s (paren declaration, second move, `new T{..}`, `new T(..)`).
-expect_error("use of moved variable 's'") {
-    int earlyMoveParenRead()
-    {
-        dirord.C s = dirord.C(1);
-        dirord.T3 t = dirord.T3(move s, dirord.bump(s), dirord.C(2));
-        return s.v;
-    }
-}
-expect_error("use of moved variable 's'") {
-    int earlyMoveParenTwice()
-    {
-        dirord.C s = dirord.C(1);
-        dirord.T3 t = dirord.T3(move s, dirord.bump(s), dirord.C(2));
-        dirord.T3 u = dirord.T3(move s, 1, dirord.C(2));
-        return t.sum + u.sum;
-    }
-}
-expect_error("use of moved variable 's'") {
-    int earlyMoveNewBraceRead()
-    {
-        dirord.C s = dirord.C(1);
-        dirord.T3* t = new dirord.T3 { move s, dirord.bump(s), dirord.C(2) };
-        delete t;
-        return s.v;
-    }
-}
-expect_error("use of moved variable 's'") {
-    int earlyMoveNewParenRead()
-    {
-        dirord.C s = dirord.C(1);
-        dirord.T3* t = new dirord.T3(move s, dirord.bump(s), dirord.C(2));
-        delete t;
-        return s.v;
-    }
-}
-// REFCALL: a `move u` moved into a by-value C++ call parameter at its position still retires u
-// after the call: a later read and a second move are refused.
-expect_error("use of moved variable 'u'") {
-    int earlyMoveCallRead()
-    {
-        refcall.C u = refcall.C(4);
-        int r = refcall.take(move u, refcall.bump(u), refcall.C(2));
-        return r + u.v;
-    }
-}
-expect_error("use of moved variable 'u'") {
-    int earlyMoveCallTwice()
-    {
-        refcall.C u = refcall.C(4);
-        int r = refcall.take(move u, refcall.bump(u), refcall.C(2));
-        return r + refcall.take(move u, 0, refcall.C(3));
-    }
-}
-expect_error("use of moved variable 'u'") {
-    int earlyMoveMemberCallRead()
-    {
-        refcall.C u = refcall.C(4);
-        refcall.M m = default;
-        int r = m.take(move u, refcall.bump(u), refcall.C(2));
-        return r + u.v;
-    }
 }

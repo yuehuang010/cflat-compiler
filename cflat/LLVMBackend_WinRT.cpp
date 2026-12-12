@@ -4131,7 +4131,7 @@ void LLVMBackend::ApplyMoveParamTransfer(const std::string& functionName,
                     || source.CallerName.empty()) continue;
                 if (!source.MovePathKey.empty())
                     MarkVariableFieldMoved(source.CallerName, source.MovePathKey);
-                else if (!source.IsElementAccess)
+                else if (!source.IsElementAccess && !IsExplicitMoveExemptCxxVariable(source.CallerName))
                     MarkVariableMoved(source.CallerName, source.PointeeMove);
             }
         };
@@ -4179,13 +4179,17 @@ void LLVMBackend::ApplyMoveParamTransfer(const std::string& functionName,
                     // struct sink (diagnostic only: storage not zeroed); a copy param keeps it readable.
                     const bool loweredStructMoveSink = !IsForeignNontrivialCxxClass(params[i].TypeName)
                         && params[i].IsMove && !args[i].DeferMovedMark;
+                    // RULING (B15): an explicit `move` of an imported C++ class leaves it live
+                    // (readable, assignable, destroyed at scope exit); only implicit consumes mark.
+                    const bool explicitCxxMove = args[i].IsExplicitMove
+                        && IsExplicitMoveExemptCxxClass(params[i].TypeName);
                     if ((IsForeignNontrivialCxxClass(params[i].TypeName) || loweredStructMoveSink)
                         && !movedName.empty())
                     {
                         if (!movePath.empty()) MarkVariableFieldMoved(movedName, movePath);
                         else if (!args[i].IsElementAccess && cxxUniqueOwner)
                             MarkVariableExplicitlyMovedNull(movedName);
-                        else if (!args[i].IsElementAccess)
+                        else if (!args[i].IsElementAccess && !explicitCxxMove)
                             MarkVariableMoved(movedName, isPointeeMove(args[i]));
                     }
                 }
@@ -4217,6 +4221,10 @@ void LLVMBackend::ApplyMoveParamTransfer(const std::string& functionName,
                 && params[i].Pointer && !params[i].IsAlias && args[i].IsExplicitMove
                 ? FindVariableByStorage(args[i].Primary) : nullptr;
             const bool cxxReceiverBind = receiverObject != nullptr && !receiverObject->TypeAndValue.Pointer;
+            // An explicit `move` of an imported C++ class value (not the receiver) leaves it live.
+            const bool explicitCxxClassSource = !(calleeIsMethod && i == 0)
+                && !args[i].IsElementAccess && !argumentType(args[i]).Pointer
+                && IsExplicitMoveExemptCxxClass(argumentType(args[i]).TypeName);
             if ((params[i].IsRvalueRef || cxxReceiverBind) && args[i].IsExplicitMove)
             {
                 // C++ move construction consumes the source only at compile time. The moved-from
@@ -4230,8 +4238,9 @@ void LLVMBackend::ApplyMoveParamTransfer(const std::string& functionName,
                     }
                     // DBMOVE: a non-owning raw pointer moved into a `T*&&` stays readable (clang).
                     // The method receiver (`this` pointer) is not such an argument: it still marks.
+                    // RULING (B15): an explicit `move` of an imported C++ class value is not marked.
                     else if (!sourceName.empty() && !args[i].IsElementAccess
-                        && !explicitFunctionMove
+                        && !explicitFunctionMove && !explicitCxxClassSource
                         && !(IsCxxMovedBorrowedPointerObject(args[i]) && !(calleeIsMethod && i == 0)))
                         MarkVariableMoved(sourceName, isPointeeMove(args[i]));
                     markConditionalMoveSources(args[i]);
@@ -5388,7 +5397,8 @@ llvm::Value* LLVMBackend::LowerByValueArg(llvm::Value* value, const TypeAndValue
                 ? std::string("a by-value parameter")
                 : std::format("parameter '{}'", param.VariableName);
             value = ConvertIntegerCallArgument(value, GetType(param), argIsUnsigned,
-                SpellType(*this, param), what, arg.ArithNarrowWidth);
+                SpellType(*this, param), what, arg.ArithNarrowWidth,
+                IntegerLiteralFitsParameter(arg, ScalarArgumentReferent(param)));
         }
 
         // A string not statically known to own its buffer, passed to a move parameter.
@@ -6838,6 +6848,12 @@ llvm::Value* LLVMBackend::CallInterfaceMethod(llvm::Value* ifacePtr, const std::
                     auto tempAlloca = AllocaAtEntry(structTy, nullptr);
                     builder->CreateStore(nv.Primary, tempAlloca);
                     argDataPtr = tempAlloca;
+                    // Same rule as the direct call: a borrowed boxed temp dies with the statement.
+                    if (!param.IsMove && !param.IsAdopt && !param.IsOwningSink
+                        && !OwningSinkConsumesConcrete(param)
+                        && !InterfaceCallMayRetainBondedArg(ifaceName, methodInfo->Name,
+                               methodInfo->Parameters.size(), static_cast<unsigned>(i)))
+                        RegisterBorrowedOwningStructTempAt(nv, tempAlloca);
                 }
                 callArgs.push_back(BuildInterfaceFatValue(vtable, argDataPtr));
             }
@@ -6845,6 +6861,9 @@ llvm::Value* LLVMBackend::CallInterfaceMethod(llvm::Value* ifacePtr, const std::
             {
                 // Interface -> interface: pass the fat struct by value, re-boxing on an upcast.
                 llvm::Value* val = nv.Primary ? nv.Primary : CreateLoad(nv.Storage);
+                if (!InterfaceCallMayRetainBondedArg(ifaceName, methodInfo->Name,
+                        methodInfo->Parameters.size(), static_cast<unsigned>(i)))
+                    RegisterBorrowedInterfaceArgTemp(nv, transferParams[i]);
                 callArgs.push_back(ReboxInterfaceIfNeeded(val, nv.TypeAndValue.TypeName, param.TypeName));
             }
             else if (ParameterIsAliasByPointer(param))
@@ -7020,6 +7039,12 @@ llvm::Value* LLVMBackend::CallInterfaceMethod(llvm::Value* ifacePtr, const std::
         unwindCallConsumedTemps_ = std::move(moveTransferConsumedTemps_);
         moveTransferConsumedTemps_.clear();
         auto* callResult = CreateCallOrInvoke(fnTy, fnPtr, callArgs, /*mayUnwind=*/true);
+        // Name the dispatched slot so an escape walk can judge the receiver against every implementor.
+        if (!cxxSretReturn)
+            if (auto* dispatchCall = llvm::dyn_cast<llvm::CallBase>(callResult))
+                dispatchCall->setMetadata("cflat.iface-dispatch", llvm::MDNode::get(*context, {
+                    llvm::MDString::get(*context, ifaceName), llvm::MDString::get(*context, methodInfo->Name),
+                    llvm::MDString::get(*context, std::to_string(methodInfo->Parameters.size())) }));
         if (methodInfo->ReturnType.Pointer && !methodInfo->ReturnType.IsMove)
             callResult->setMetadata("cflat.borrowed-pointer-return", llvm::MDNode::get(*context, {}));
         unwindCallConsumedTemps_.clear();
@@ -7241,16 +7266,8 @@ bool LLVMBackend::TypeImplementsInterface(const std::string& typeName, const std
         // An interface trivially satisfies a constraint to itself (e.g. arena_channel<IMessage>
         // uses IMessage as its payload type when constrained to IMessage).
         if (typeName == ifaceName && HasInterface(typeName)) return true;
-
-        auto it = dataStructures.find(typeName);
-        if (it == dataStructures.end()) return false;
-        auto has = [&](const std::vector<std::string>& list)
-        {
-            return std::find(list.begin(), list.end(), ifaceName) != list.end();
-        };
-        // Static ([Capability]) conformance satisfies a `where T : I` constraint too; only the
-        // fat-pointer CONVERSION sites are restricted to the nominal Interfaces list.
-        return has(it->second.Interfaces) || has(it->second.StaticInterfaces);
+        // Constraints share inherited-interface reachability; conversions still use nominal interfaces.
+        return TypeHasCapability(typeName, ifaceName);
     }
 
 void LLVMBackend::VerifyInterfaceImplementation(const std::string& structName, const std::string& interfaceName)

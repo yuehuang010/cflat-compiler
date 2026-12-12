@@ -505,33 +505,69 @@ struct btree<K, V>
     // Insert or overwrite the value for key. A value type V is COPIED; a bare pointer /
     // interface value is BORROWED; a `unique` value is TAKEN. On overwrite the old value is
     // released first (a `unique` value is freed, a value type destructed, a borrow dropped).
-    void set(K key, V value)
+    // Split by `if const` at method level, not inside one body: a second `value` use in a
+    // discarded branch would cost a C++ class its last-use move.
+    if const (is_pointer(V) || is_primitive(V) || is_cpp_class(V) || !is_movable(V))
     {
-        if const (is_assignable(V) && is_assignable(K))
+        void set(K key, V value)
         {
-            if const (!is_copyable(V)) compile_error("this btree value type is not copyable; write 'move' at the call site (t.add(k, move x) / t.set(k, move x) / t.insert(k, move x)) to transfer ownership instead, or give the type a 'copy()' method");
-            else
+            if const (is_assignable(V) && is_assignable(K))
             {
-                btree_node<K, V>* n = _descendSplitting(key);
-                int s = _leafFind(n, key);
-                // Insert path first and return, so `value.copy()` below is value's last use.
-                if (s < 0)
+                if const (!is_copyable(V)) compile_error("this btree value type is not copyable; write 'move' at the call site (t.add(k, move x) / t.set(k, move x) / t.insert(k, move x)) to transfer ownership instead, or give the type a 'copy()' method");
+                else
                 {
-                    _leafInsertNew(n, key, value);
-                    _count++;
-                    return;
+                    btree_node<K, V>* n = _descendSplitting(key);
+                    int s = _leafFind(n, key);
+                    // Insert path first and return, so `value.copy()` below is value's last use.
+                    if (s < 0)
+                    {
+                        _leafInsertNew(n, key, value);
+                        _count++;
+                        return;
+                    }
+                    // Release the old value, then store the new one (same arms as _leafInsertNew -
+                    // see there for why a value type needs an explicit `.copy()` here).
+                    _ = move n->values[s];
+                    if const (is_unique(V))         n->values[s] = move value;
+                    else if const (is_pointer(V))   n->values[s] = value;
+                    else if const (is_primitive(V)) n->values[s] = value;
+                    else                             n->values[s] = value.copy();
                 }
-                // Release the old value, then store the new one (same arms as _leafInsertNew -
-                // see there for why a value type needs an explicit `.copy()` here).
-                _ = move n->values[s];
-                if const (is_unique(V))         n->values[s] = move value;
-                else if const (is_pointer(V))   n->values[s] = value;
-                else if const (is_primitive(V)) n->values[s] = value;
-                else                             n->values[s] = value.copy();
             }
+            else if const (!is_assignable(K)) compile_error("btree<K, V>.set(): key type K has a const field and cannot be assigned");
+            else compile_error("btree<K, V>.set(): value type V has a const field and cannot be assigned");
         }
-        else if const (!is_assignable(K)) compile_error("btree<K, V>.set(): key type K has a const field and cannot be assigned");
-        else compile_error("btree<K, V>.set(): value type V has a const field and cannot be assigned");
+    }
+    if const (!is_pointer(V) && !is_primitive(V) && !is_cpp_class(V) && is_movable(V))
+    {
+        void set(K key, V value)
+        {
+            if const (is_assignable(V) && is_assignable(K))
+            {
+                if const (!is_copyable(V)) compile_error("this btree value type is not copyable; write 'move' at the call site (t.add(k, move x) / t.set(k, move x) / t.insert(k, move x)) to transfer ownership instead, or give the type a 'copy()' method");
+                else
+                {
+                    btree_node<K, V>* n = _descendSplitting(key);
+                    int s = _leafFind(n, key);
+                    // Insert path first and return, so `value.copy()` below is value's last use.
+                    if (s < 0)
+                    {
+                        _leafInsertNew(n, key, value);
+                        _count++;
+                        return;
+                    }
+                    // `value` may be a shallow borrow of this very slot (t.set(k, t.get(k))): deep-copy
+                    // it into raw stack storage (a construct_at store copies), release, then relocate.
+                    u8[sizeof(V) + alignof(V)] raw;
+                    V* tmp = (V*)(((u64)&raw[0] + (u64)alignof(V) - 1u) & ~((u64)alignof(V) - 1u));
+                    construct_at(&tmp[0], value);
+                    _ = move n->values[s];
+                    n->values[s] = move tmp[0];
+                }
+            }
+            else if const (!is_assignable(K)) compile_error("btree<K, V>.set(): key type K has a const field and cannot be assigned");
+            else compile_error("btree<K, V>.set(): value type V has a const field and cannot be assigned");
+        }
     }
 
     // Transfer overloads - the caller writes `move` to give up ownership instead of paying for

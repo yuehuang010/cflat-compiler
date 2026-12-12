@@ -29,6 +29,9 @@ int hboolsecond(double x, int y) { return 1; }
 int hboolsecond(long x, int y) { return 2; }
 int hshortsecond(double x, int y) { return 1; }
 int hshortsecond(long x, int y) { return 2; }
+enum BE : int { be0, be1 = 1 };
+int hbe(double x) { return 1; }
+int hbe(BE x) { return 2; }
 
 extern int main()
 {
@@ -36,6 +39,9 @@ extern int main()
     expect_error("hld(double), hld(long)") { int r = hld(true); }
     expect_error("hld(double), hld(long)") { int r = hld(b); }
     expect_error("hld(double), hld(long)") { int r = hld(3 < 4); }
+    // B12: bool -> enum is no implicit conversion at a call, so h(BE) is not viable and the
+    // floating-only set refuses bool (clang picks h(double) for `true`).
+    expect_error("no overload") { int r = hbe(true); }
     expect_error("hfl(float), hfl(long)") { int r = hfl(true); }
     expect_error("hfl(float), hfl(long)") { int r = hfl(b); }
     expect_error("hfl(float), hfl(long)") { int r = hfl(3 < 4); }

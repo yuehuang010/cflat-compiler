@@ -31,6 +31,8 @@ expect_error("bind the value to an owner first") {
 move string makeVaText() { return "owned"; }
 
 int takesCharPtr(char* p) { return 1; }
+int takesConstCharPtr((const char)* p) { return 1; }
+int takesC8Ptr((const c8)* p) { return 1; }
 
 expect_error("cannot pass 'string' to the variadic '...'") {
     void rejectVaStringRValue() { printf("%s\n", makeVaText()); }
@@ -43,6 +45,19 @@ extern int main()
     expect_error("cannot pass 'string' to the 'char*' parameter") {
         i32 n = 7;
         printf("n={n}\n");
+    }
+
+    expect_error("Call arguments (1):\n    [0] string") {
+        i32 n = 7;
+        takesConstCharPtr(u8"n={n}");
+    }
+    expect_error("Call arguments (1):\n    [0] string") {
+        i32 n = 7;
+        takesC8Ptr(u8"n={n}");
+    }
+    expect_error("cannot pass 'string' to the variadic '...'") {
+        i32 n = 7;
+        printf("%s\n", u8"n={n}");
     }
 
     string s = "hello";

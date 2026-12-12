@@ -526,6 +526,10 @@ std::optional<int64_t> FoldIfConstChecked(LLVMBackend* compiler, antlr4::tree::P
 // FoldCompileTimeInt with C++ integer typing: 64-bit and unsigned literals, consts and casts fold with
 // the usual arithmetic conversions; a signed overflow or a value beyond int64 is not a constant.
 std::optional<int64_t> FoldCompileTimeIntWide(LLVMBackend* compiler, antlr4::tree::ParseTree* node);
+// The spelling of a value argument: FoldCompileTimeIntWide in its own C type (a u64 above INT64_MAX unsigned).
+std::optional<std::string> FoldCompileTimeValueArgSpelling(LLVMBackend* compiler, antlr4::tree::ParseTree* node);
+// Type-argument name folds: a bare name as a value (macro, enum const), and a qualified enum member.
+std::optional<int64_t> FoldQualifiedEnumMemberTypeArg(LLVMBackend* compiler, CFlatParser::QualifiedGenericIdentifierContext* qgid);
 std::optional<int64_t> ParseScannerIntegerLiteralCapped(const std::string& textIn, int64_t cap);
 bool HasUnfoldableCountofCall(LLVMBackend* compiler, antlr4::tree::ParseTree* node);
 void SeedScanTimeLocalVariableTypes(LLVMBackend* compiler,
@@ -1616,6 +1620,7 @@ ValueStructReturnKind ClassifyValueStructReturns(
 // True when every own 'return' is `move p;` of a by-value parameter p of the return type: the
 // callee moves its argument out, so a caller's armed result slot can take the sret directly.
 bool ReturnsOnlyMovedByValueParam(
+    const LLVMBackend* compiler,
     CFlatParser::FunctionDefinitionContext* func,
     const LLVMBackend::DeclTypeAndValue& returnType,
     const std::vector<LLVMBackend::TypeAndValue>& allParams);
@@ -3874,6 +3879,13 @@ private:
         bool isTypeSwitch = false;                // true if this switch contains type cases
         bool isArmStyle = false;                  // true if any case uses => syntax
         llvm::Value* condValue = nullptr;         // switch condition value (needed for bound var extraction)
+        // Guard slot of an owned `move IFace` scrutinee: its hidden owner frees the box only while
+        // the slot still names it. An arm whose binding may escape or be consumed nulls it.
+        llvm::Value* scrutineeBindSlot = nullptr;
+        std::vector<std::pair<llvm::Value*, llvm::Instruction*>> scrutineeArmBinds;   // data, bind store
+        // Storage of a named owning `IFace` local scrutinee (`switch (v)`): an arm whose binding is
+        // consumed nulls its data field right before the consuming instruction.
+        llvm::Value* scrutineeNamedSlot = nullptr;
         LLVMBackend::TypeAndValue condType;
         bool hasCondType = false;
         // Moved state before the body, and the exit states that reach resume (breaks, arm ends).
@@ -4133,6 +4145,8 @@ private:
     CFlatParser::MoveExpressionContext* trivialCxxMoveSite_ = nullptr;
     // The `move` of a `_ = move x;` release: nothing downstream runs a pick, so it must zero.
     CFlatParser::MoveExpressionContext* discardMoveSite_ = nullptr;
+    // The `*p` target of `*p = v` over a moved pointee: a store re-initialises it, no moved-deref check.
+    CFlatParser::UnaryExpressionContext* pointeeReinitTarget_ = nullptr;
     // The `move d` of `b = move d` into an imported C++ class: a [cpp] struct d deriving it keeps
     // its storage (the move assignment binds d's base subobject, d stays alive as in C++).
     CFlatParser::MoveExpressionContext* cxxBaseAssignMoveSite_ = nullptr;
@@ -4748,6 +4762,21 @@ public:
     std::string genericMethodOwner_;
     std::string NativeConstructorDeductionTemplate(antlr4::tree::TerminalNode* node);
     std::string NativeConstructorDeductionBase(const std::string& base);
+    // GENBRACE: `Agg a{value = 3}` deduces each type parameter from the named field declared as it.
+    std::string DeduceDesignatedAggregateTemplate(const std::string& base,
+                                                  CFlatParser::InitializerListContext* list,
+                                                  antlr4::ParserRuleContext* site);
+    bool NativeTemplateDeclaresConstructor(const std::string& base);
+    LLVMBackend::NamedVariable TypeOnlyDeductionArgument(CFlatParser::AssignmentExpressionContext* expr);
+    // One argument's binding for a parameter `T` / `T*` / `T[]`, shared by call and brace deduction.
+    struct ArgumentTypeDeduction
+    {
+        std::string type;   // empty: the argument binds nothing
+        bool declared = false;
+        bool fromLiteral = false;
+    };
+    ArgumentTypeDeduction DeduceArgumentTypeSpelling(const LLVMBackend::NamedVariable& argument,
+        const std::string& literalIdentity, int paramStars, bool paramView, bool implicitArgument);
     std::string InjectedClassInstance(const std::string& base, antlr4::tree::ParseTree* site);
     std::string TryInferAndInstantiateFromArgsCandidate(const std::string& funcName,
         size_t candidateIndex, const std::vector<LLVMBackend::NamedVariable>& args,
@@ -7661,6 +7690,23 @@ public:
         const LLVMBackend::NamedVariable& source,
         llvm::Value* val,
         antlr4::ParserRuleContext* errCtx);
+    bool EmitBitfieldScalarInit(
+        const LLVMBackend::StructData& data,
+        llvm::Value* object,
+        const LLVMBackend::BitfieldInfo& bitfield,
+        const LLVMBackend::NamedVariable& source,
+        llvm::Value* value,
+        antlr4::ParserRuleContext* errCtx);
+    bool EmitBraceElidedScalar(
+        const LLVMBackend::DeclTypeAndValue& aggregateType,
+        llvm::Value* slot,
+        const LLVMBackend::NamedVariable& source,
+        llvm::Value* val,
+        bool sourceUnsigned,
+        const std::string& owner,
+        const LLVMBackend::OwnedTempMark& ownedTempMark,
+        antlr4::ParserRuleContext* errCtx,
+        bool destinationIsFresh);
     bool EmitOneFieldInit(
         llvm::Value* structPtr,
         const LLVMBackend::StructData& sd,
@@ -7680,7 +7726,8 @@ public:
                                             const LLVMBackend::NamedVariable& rhsNV,
                                             std::string& refusal,
                                             bool probeOnly = false,
-                                            LLVMBackend::TypeAndValue* selectedReturn = nullptr);
+                                            LLVMBackend::TypeAndValue* selectedReturn = nullptr,
+                                            bool zeroAsNullptr = false);
 
     enum class CxxAssignReturnKind { Void, ByValue, Reference, Unsupported };
     CxxAssignReturnKind GetCxxAssignReturnKind(
@@ -8080,6 +8127,16 @@ public:
                                  const std::vector<uint64_t>& srcInnerDims);
 
     /*
+     * `char[N] b = "text";` - fill a fixed array of 8-bit elements from a string literal's bytes,
+     * zero-filling the rest. Shared by the local declaration and the struct field store. Refuses
+     * a non-byte element type and a literal with more visible characters than N.
+     */
+    void EmitFixedArrayLiteralStore(antlr4::ParserRuleContext* ctx,
+                                    const LLVMBackend::TypeAndValue& typeAndValue,
+                                    llvm::Value* alloc, llvm::ArrayType* destArrTy,
+                                    llvm::Constant* rightConst);
+
+    /*
      * Default-initialize a fixed array of structs declared with no initializer (`T arr[N];`),
      * giving every element what the scalar path gives `T one;` - the synthesized default
      * constructor's value, field initializers included. Primitive elements are deliberately not
@@ -8145,6 +8202,7 @@ public:
                                 const std::unordered_set<std::string>* extraGlobals = nullptr);
     void AdmitConstFloatingGlobal(LLVMBackend* compiler, const std::string& sourceName,
                                   llvm::GlobalVariable* global);
+    bool FoldCxxConstFloatingGlobal(LLVMBackend* compiler, LLVMBackend::NamedVariable& global);
 
     // Resolve a GLOBAL array dimension to a compile-time constant. The size IR is built inside
     // a throwaway function so its loads/arithmetic never leak into the program-init block, then
@@ -8335,7 +8393,8 @@ public:
     bool RefuseUnassignableCxxSource(LLVMBackend* compiler, antlr4::ParserRuleContext* ctx,
                                      const std::string& operatorText,
                                      const LLVMBackend::NamedVariable& leftNV,
-                                     const LLVMBackend::NamedVariable& rightNV, int rvalue = -2);
+                                     const LLVMBackend::NamedVariable& rightNV, int rvalue = -2,
+                                     bool prvalueReceiver = false);
 
     LLVMBackend::NamedVariable ParseOperatorStringExpression(CFlatParser::OperatorStringExpressionContext* ctx);
 
@@ -8565,7 +8624,7 @@ public:
 
     LLVMBackend::NamedVariable ParseIdentifier(antlr4::tree::TerminalNode* node);
 
-    uint32_t ParseCharLiteral(const std::string& text);
+    uint32_t ParseCharLiteral(const std::string& text, antlr4::tree::ParseTree* node);
 
     // foldBraces folds doubled braces outside Verbatim regions; raw strings keep their braces.
     // Pass false for accumulated literal text inside ParseFormatString.

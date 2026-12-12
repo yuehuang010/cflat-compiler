@@ -34,6 +34,8 @@ struct hashset<T>
         int h = 0;
         if const (is_primitive(T))
             h = Hash(value) % _capacity;
+        else if const (is_enum(T))
+            h = Hash((i64)value) % _capacity;
         else if const (is_interface(T))
             compile_error("hashset<T> does not support an interface key type; an interface value is a fat pointer with no stable identity to hash");
         else if const (is_pointer(T))
@@ -191,7 +193,7 @@ struct hashset<T>
             compile_error("hashset<T>: element type is [immovable] - the container relocates elements; use hashset<T*>");
         else
         {
-            if const (is_primitive(T))      _keys[index] = value;
+            if const (is_primitive(T) || is_enum(T)) _keys[index] = value;
             else if const (is_pointer(T))   _keys[index] = value;
             // An owning element is policy-rejected on the hash path; keep its .copy() out of the
             // instantiation so that tailored diagnostic is the one reported.

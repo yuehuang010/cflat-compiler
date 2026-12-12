@@ -15,11 +15,36 @@ struct array<T>
     T*  _ptr = nullptr;
     int _len = 0;
 
+    void _releaseBuffer()
+    {
+        if const (!is_movable(T))
+            compile_error("array<T>: element type is [immovable] - the container relocates elements; use array<T*>");
+        else
+        {
+            if (_ptr != nullptr)
+            {
+                if const (is_unique(T))
+                {
+                    int i = 0;
+                    while (i < _len)
+                    {
+                        _ = move _ptr[i];
+                        i++;
+                    }
+                }
+                delete[_len] _ptr;
+                _ptr = nullptr;
+                _len = 0;
+            }
+        }
+    }
+
     // Allocate the backing buffer of `size` elements. Every element reads as `default`:
     // struct elements are constructed, pointer / interface slots are null, and primitive
     // slots are zeroed here (`new T[]` leaves primitives uninitialized).
     void init(int size)
     {
+        _releaseBuffer();
         _ptr = new T[size];
         _len = size;
         if const (is_primitive(T))
@@ -34,6 +59,7 @@ struct array<T>
     // and deterministic instead of carrying a recycled block's bytes. Release pays nothing.
     void init_capacity(int size)
     {
+        _releaseBuffer();
         _ptr = new T[size];
         _len = size;
         if const (__SANITIZE_OWNERSHIP__)
@@ -101,26 +127,7 @@ struct array<T>
     // Bare pointers and bare interface values are left to their real owner.
     ~array()
     {
-        if const (!is_movable(T))
-            compile_error("array<T>: element type is [immovable] - the container relocates elements; use array<T*>");
-        else
-        {
-            if (_ptr != nullptr)
-            {
-                if const (is_unique(T))
-                {
-                    int i = 0;
-                    while (i < _len)
-                    {
-                        _ = move _ptr[i];
-                        i++;
-                    }
-                }
-                delete[_len] _ptr;
-                _ptr = nullptr;
-                _len = 0;
-            }
-        }
+        _releaseBuffer();
     }
 
     // Number of elements in the array.
@@ -135,17 +142,44 @@ struct array<T>
 
     // Overwrite the element at index with a COPY (value types) or a borrow (pointer /
     // interface types). The old element is released first.
-    void set(int index, T value)
+    // Split by `if const` at method level, not inside one body: a second `value` use in a
+    // discarded branch would cost a C++ class its last-use move into the slot.
+    if const (is_pointer(T) || is_primitive(T) || is_cpp_class(T) || !is_movable(T))
     {
-        if const (!is_movable(T))
-            compile_error("array<T>: element type is [immovable] - the container relocates elements; use array<T*>");
-        else
+        void set(int index, T value)
         {
-            if const (!is_copyable(T)) compile_error("this array element type is not copyable; write 'move' at the call site (a.set(i, move x)) to transfer ownership instead, or give the type a 'copy()' method");
+            if const (!is_movable(T))
+                compile_error("array<T>: element type is [immovable] - the container relocates elements; use array<T*>");
             else
             {
-                _releaseAt(index);
-                _placeAt(index, value);
+                if const (!is_copyable(T)) compile_error("this array element type is not copyable; write 'move' at the call site (a.set(i, move x)) to transfer ownership instead, or give the type a 'copy()' method");
+                else
+                {
+                    _releaseAt(index);
+                    _placeAt(index, value);
+                }
+            }
+        }
+    }
+    if const (!is_pointer(T) && !is_primitive(T) && !is_cpp_class(T) && is_movable(T))
+    {
+        void set(int index, T value)
+        {
+            if const (!is_movable(T))
+                compile_error("array<T>: element type is [immovable] - the container relocates elements; use array<T*>");
+            else
+            {
+                if const (!is_copyable(T)) compile_error("this array element type is not copyable; write 'move' at the call site (a.set(i, move x)) to transfer ownership instead, or give the type a 'copy()' method");
+                else
+                {
+                    // `value` may be a shallow borrow of the very slot being released (a.set(i, a[i])):
+                    // build the new element in raw stack storage first, release, then relocate it in.
+                    u8[sizeof(T) + alignof(T)] raw;
+                    T* tmp = (T*)(((u64)&raw[0] + (u64)alignof(T) - 1u) & ~((u64)alignof(T) - 1u));
+                    construct_at(&tmp[0], value);
+                    _releaseAt(index);
+                    construct_at(&_ptr[index], move tmp[0]);
+                }
             }
         }
     }

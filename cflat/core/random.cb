@@ -14,9 +14,6 @@ import "math.cb";
 //   int x = rng.nextInt(1, 100);
 //   double d = rng.nextDouble();
 
-// Read the current high-resolution performance counter value (used as a seed source).
-extern int QueryPerformanceCounter(i64* count);
-
 // splitmix64 pseudo-random generator with seeding, ranged draws, and substream support.
 struct Random
 {
@@ -24,12 +21,10 @@ struct Random
     double _spare = default;
     bool _hasSpare = false;
 
-    // Seed from the current high-resolution performance counter.
+    // Seed from the platform's monotonic clock.
     void seedFromTime()
     {
-        i64 count = 0;
-        QueryPerformanceCounter(&count);
-        seed(count);
+        seed(os.monotonic_nanos());
     }
 
     // Seed with an explicit value.
@@ -64,8 +59,9 @@ struct Random
     // Pseudo-random integer in [min, max] inclusive.
     int nextInt(int min, int max)
     {
-        i64 range = (i64)(max - min + 1);
-        return min + (int)(next() % range);
+        i64 range = (i64)max - (i64)min + 1;
+        i64 value = (i64)min + next() % range;
+        return (int)value;
     }
 
     // Pseudo-random double in [0.0, 1.0).
@@ -79,7 +75,11 @@ struct Random
     // Pseudo-random double in [lo, hi).
     double nextDouble(double lo, double hi)
     {
-        return lo + (hi - lo) * nextDouble();
+        double span = hi - lo;
+        double u = nextDouble();
+        if (span > 0.0 && span * 0.5 == span)
+            return lo * (1.0 - u) + hi * u;
+        return lo + span * u;
     }
 
     float nextFloat() { return (float)nextDouble(); }

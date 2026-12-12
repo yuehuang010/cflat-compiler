@@ -28,6 +28,7 @@
 #include <llvm/IR/DiagnosticHandler.h>
 #pragma warning(pop)
 #include <antlr4-runtime.h>
+#include <unordered_set>
 
 #include "platform/GeneratedParser.h"
 #include "LLVMBackend.h"
@@ -2731,12 +2732,21 @@ llvm::Value* LLVMBackend::WrapBareValueAsFatStruct(llvm::Function* original)
 
 bool LLVMBackend::InterfaceInheritsFrom(const std::string& child, const std::string& parent) const
 {
-        auto it = interfaceParents.find(child);
-        if (it == interfaceParents.end()) return false;
-        for (const auto& p : it->second)
+        std::vector<std::string> pending{ child };
+        std::unordered_set<std::string> visited;
+        while (!pending.empty())
         {
-            if (p == parent) return true;
-            if (InterfaceInheritsFrom(p, parent)) return true;
+            const std::string current = std::move(pending.back());
+            pending.pop_back();
+            if (!visited.insert(current).second) continue;
+
+            auto it = interfaceParents.find(current);
+            if (it == interfaceParents.end()) continue;
+            for (const auto& p : it->second)
+            {
+                if (p == parent) return true;
+                pending.push_back(p);
+            }
         }
         return false;
     }

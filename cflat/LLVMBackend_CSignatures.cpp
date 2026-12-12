@@ -70,6 +70,14 @@
 
 #include "LLVMBackend_CInteropShared.h"
 
+// Refusal text for a call to a C function taking or returning, by value, a C tag a CFlat struct shadows.
+static std::string CShadowedByValueRefusal(const std::string& fn, const std::string& spelled,
+                                           const std::string& tag, bool isReturn = false)
+{
+        return std::format("cannot call '{}': its {} '{}' is the C layout, which the CFlat struct '{}' shadows",
+                           fn, isReturn ? "return type" : "parameter", spelled, tag);
+}
+
 void LLVMBackend::RegisterCSignatures(const std::vector<CSigEntry>& sigs, const std::string& fileForLsp,
                              const std::string& programAlias)
 {
@@ -81,6 +89,20 @@ void LLVMBackend::RegisterCSignatures(const std::vector<CSigEntry>& sigs, const 
         {
             rebound = sigs;
             RebindCxxCachedSignatures(rebound);
+            signatures = &rebound;
+        }
+        // A cached C pointer return names the record a CFlat struct shadows, which is not
+        // registered yet: it stays an untyped pointer, as an uncached shadowing compile maps it.
+        auto shadowedPointerReturn = [this](const CSigEntry& e) {
+            return !e.isCxx && e.ret.Pointer && !e.ret.IsFunctionPointer
+                && cTagsShadowedByCFlat_.count(e.ret.TypeName) != 0;
+        };
+        if (!cTagsShadowedByCFlat_.empty()
+            && std::any_of(signatures->begin(), signatures->end(), shadowedPointerReturn))
+        {
+            if (signatures != &rebound) rebound = sigs;
+            for (CSigEntry& e : rebound)
+                if (shadowedPointerReturn(e)) e.ret.TypeName = "void";
             signatures = &rebound;
         }
         std::unordered_map<std::string, std::string> stdFunctionClasses;
@@ -124,6 +146,24 @@ void LLVMBackend::RegisterCSignatures(const std::vector<CSigEntry>& sigs, const 
                     if (e.defaultArgs[n].kind != "unsupported"
                         && HasNonConstDefaultSuffix(e.defaultArgs, n))
                         RememberCxxDefaultWrapper(e.name, e.linkageName, n, false);
+            // A by-value C parameter or return of a tag a CFlat struct shadows has no C layout: declare
+            // nothing, refuse a call (pointers keep their behaviour). Decided here, never in the cache.
+            if (!e.isCxx)
+            {
+                std::string refusal;
+                if (IsShadowedCTagByValue(e.ret))
+                    refusal = CShadowedByValueRefusal(e.name, e.retSpelling, e.ret.TypeName, true);
+                for (size_t i = 0; refusal.empty() && i < e.params.size(); ++i)
+                    if (IsShadowedCTagByValue(e.params[i]))
+                        refusal = CShadowedByValueRefusal(e.name,
+                            i < e.paramSpellings.size() ? e.paramSpellings[i] : e.params[i].TypeName,
+                            e.params[i].TypeName);
+                if (!refusal.empty())
+                {
+                    cxxBindingRefusals_[e.name] = std::move(refusal);
+                    continue;
+                }
+            }
             if (!e.bindRefusal.empty())
             {
                 cxxBindingRefusals_[e.name] = e.bindRefusal;
@@ -1250,6 +1290,9 @@ bool LLVMBackend::MapRawSig(const cflat_cinterop::RawSig& r, CSigEntry& e)
         const std::string retMapSpelling = r.isCxx && (r.retType.find("(&)[") != std::string::npos
                                                        || r.retType.find("(&&)[") != std::string::npos)
             ? StripFixedArrayDims(r.retType, retArrayDims) : r.retType;
+        // A cached signature holds the plain C facts: a tag a CFlat struct shadows maps as the C
+        // record it names, and RegisterCSignatures refuses the by-value use after the cache.
+        const ShadowedCTagMappingScope shadowedTags(*this);
         bool retMapped = MapCTypeToTypeAndValue(retMapSpelling, e.ret, r.isCxx);
         // A std::function return is a placeholder here for the same reason a std::function
         // PARAMETER is below: RegisterCSignatures retypes it once the specialization exists.
@@ -1279,8 +1322,10 @@ bool LLVMBackend::MapRawSig(const cflat_cinterop::RawSig& r, CSigEntry& e)
                 int ptrLevels = 0;
                 std::string tag = AggregatePointeeTag(spelling, ptrLevels);
                 if (ptrLevels == 1)
-                    if (auto record = dataStructures.find(tag); record != dataStructures.end()
+                    // A shadowed or clash-refused C record counts as complete: the cache keeps the C pointee.
+                    if (auto record = dataStructures.find(tag); (record != dataStructures.end()
                         && record->second.StructType != nullptr && !record->second.StructType->isOpaque())
+                        || cTagsShadowedByCFlat_.count(tag) != 0 || cRecordClashRefusals_.count(tag) != 0)
                         return tag;
 
                 std::string base = spelling;
@@ -2465,6 +2510,7 @@ bool LLVMBackend::MapRawGlobal(const cflat_cinterop::RawGlobalVar& r, CGlobalEnt
                     r.ctype, e.name);
             return true;
         }
+        const ShadowedCTagMappingScope shadowedTags(*this);   // plain C facts for the cache
         if (!MapCTypeToTypeAndValue(mappedType, e.type, cxxBoundary))
         {
             if (isArray)
@@ -2655,7 +2701,8 @@ void LLVMBackend::CollectRecordTypedefAliases(const cflat_cinterop::ExtractResul
                 tag = w;
             }
             if (ambiguous || tag.empty() || tag == t.name) continue;
-            if (dataStructures.find(tag) == dataStructures.end()) continue;  // not a registered record
+            // A C definition a CFlat struct shadows still names a record: the alias reads as that struct.
+            if (dataStructures.find(tag) == dataStructures.end() && cTagsShadowedByCFlat_.count(tag) == 0) continue;
             out.emplace_back(t.name, tag + std::string(ptr, '*'));
         }
     }
@@ -3160,6 +3207,8 @@ void LLVMBackend::MapRawRecords(const cflat_cinterop::ExtractResult& raw, std::v
             rec.name = r.name; rec.isUnion = r.isUnion;
             rec.isCxx = r.isCxx; rec.isPacked = r.isPacked;
             rec.fallbackToBlobOnLayoutMismatch = r.fallbackToBlobOnLayoutMismatch;
+            rec.anonymousTypedef = r.anonymousTypedef;
+            rec.forwardDeclared = r.forwardDeclared;
             rec.declHeader = r.declHeader;
             rec.isOpaqueForward = r.isOpaqueForward;
             rec.specialMembersPending = r.specialMembersPending;

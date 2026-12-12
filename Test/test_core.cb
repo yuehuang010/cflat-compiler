@@ -17,6 +17,12 @@ import "staticview_import_store.cb";
 enum NstrEU8 : u8 { R = 1, G = 2 };
 enum NstrEI16 : i16 { N = -5, P = 2 };
 enum NstrEInt : int { V = 7 };
+enum NstrEChar : char { NA = 65, NB = 66 };
+enum EnumHashDir : u8 { EnumHashNorth = 0, EnumHashEast = 1, EnumHashSouth = 2, EnumHashWest = 3 };
+enum EnumHashSparse : i32 { EnumHashNegative = -7, EnumHashSparseValue = 19, EnumHashWide = 301 };
+enum EnumHashU16 : u16 { EnumHashU16Far = 513 };
+enum EnumHashI32 : i32 { EnumHashI32Far = 65536 };
+namespace EnumHashScope { enum Light : u8 { Red = 3, Green = 7 }; }
 
 struct NstrFields
 {
@@ -46,6 +52,11 @@ int NstrPickInt(const char* text) { return -1; }
 int NstrPickInt(int value) { return 1000 + value; }
 int NstrPickLong(const char* text) { return -1; }
 int NstrPickLong(long value) { return 2000 + (int)value; }
+int NstrFmtExactPick(char value) { return 11; }
+int NstrFmtExactPick(i32 value) { return 12; }
+int NstrFmtExactPick(i8 value) { return 13; }
+int NstrFmtPromotePick(char value) { return 21; }
+int NstrFmtPromotePick(i32 value) { return 22; }
 int NstrPickDouble(const char* text) { return -1; }
 int NstrPickDouble(double value) { return 3000 + (int)value; }
 int NstrPointerInt(const char* text) { return 11; }
@@ -630,6 +641,29 @@ int testHashset()
     passed += Test("hashset big contains 49", big.contains(49), true);
     passed += Test("hashset big contains 50", big.contains(50), false);
 
+    hashset<EnumHashDir> enumDirs = default;
+    passed += Test("hashset enum add south", enumDirs.add(EnumHashDir.EnumHashSouth), true);
+    passed += Test("hashset enum add north", enumDirs.add(EnumHashDir.EnumHashNorth), true);
+    passed += Test("hashset enum add east", enumDirs.add(EnumHashDir.EnumHashEast), true);
+    passed += Test("hashset enum duplicate", enumDirs.add(EnumHashDir.EnumHashSouth), false);
+    passed += Test("hashset enum contains south", enumDirs.contains(EnumHashDir.EnumHashSouth), true);
+    passed += Test("hashset enum remove north", enumDirs.remove(EnumHashDir.EnumHashNorth), true);
+    passed += Test("hashset enum contains removed", enumDirs.contains(EnumHashDir.EnumHashNorth), false);
+    list<EnumHashDir> enumItems = enumDirs.items();
+    int enumSum = 0;
+    for (int j = 0; j < enumItems.count(); j++) enumSum += (int)enumItems.get(j);
+    passed += Test("hashset enum iteration count", enumItems.count(), 2);
+    passed += Test("hashset enum iteration sum", enumSum, 3);
+
+    hashset<EnumHashSparse> sparseEnums = default;
+    sparseEnums.add(EnumHashSparse.EnumHashNegative);
+    sparseEnums.add(EnumHashSparse.EnumHashWide);
+    passed += Test("hashset enum negative member", sparseEnums.contains(EnumHashSparse.EnumHashNegative), true);
+    passed += Test("hashset enum sparse member", sparseEnums.contains(EnumHashSparse.EnumHashWide), true);
+    hashset<EnumHashI32> wideEnums = default;
+    wideEnums.add(EnumHashI32.EnumHashI32Far);
+    passed += Test("hashset enum i32 over 255", wideEnums.contains(EnumHashI32.EnumHashI32Far), true);
+
     return passed;
 }
 
@@ -763,6 +797,33 @@ int testDictionary()
     passed += Test ("dict big get 49",    big.get(49),     490);
     passed += Test("dict big contains 0",  big.contains(0),  true);
     passed += Test("dict big contains 50", big.contains(50), false);
+
+    dictionary<EnumHashDir, int> enumDict = default;
+    enumDict.add(EnumHashDir.EnumHashSouth, 32);
+    enumDict.add(EnumHashDir.EnumHashEast, 11);
+    passed += Test("dict enum add second", enumDict.add(EnumHashDir.EnumHashWest, 13), true);
+    passed += Test("dict enum scoped get", enumDict.get(EnumHashDir.EnumHashSouth), 32);
+    passed += Test("dict enum contains", enumDict.contains(EnumHashDir.EnumHashEast), true);
+    passed += Test("dict enum remove", enumDict.remove(EnumHashDir.EnumHashEast), true);
+    passed += Test("dict enum removed", enumDict.contains(EnumHashDir.EnumHashEast), false);
+    list<EnumHashDir> enumKeys = enumDict.keys();
+    int keySum = 0;
+    for (int j = 0; j < enumKeys.count(); j++) keySum += (int)enumKeys.get(j);
+    passed += Test("dict enum key iteration count", enumKeys.count(), 2);
+    passed += Test("dict enum key iteration sum", keySum, 5);
+
+    dictionary<EnumHashSparse, int> sparseDict = default;
+    sparseDict.add(EnumHashSparse.EnumHashNegative, 41);
+    sparseDict.add(EnumHashSparse.EnumHashWide, 63);
+    passed += Test("dict enum negative value", sparseDict.get(EnumHashSparse.EnumHashNegative), 41);
+    passed += Test("dict enum sparse value", sparseDict.get(EnumHashSparse.EnumHashWide), 63);
+
+    dictionary<EnumHashU16, int> u16Dict = default;
+    u16Dict.add(EnumHashU16.EnumHashU16Far, 513);
+    passed += Test("dict enum u16 over 255", u16Dict.get(EnumHashU16.EnumHashU16Far), 513);
+    dictionary<EnumHashScope.Light, int> scopedDict = default;
+    scopedDict.add(EnumHashScope.Light.Green, 7);
+    passed += Test("dict namespaced enum key", scopedDict.get(EnumHashScope.Light.Green), 7);
 
     return passed;
 }
@@ -1030,6 +1091,18 @@ int testListPtrOwnership()
 
 // ── for ──────────────────────────────────────────────────────────────────
 
+class T19AliasBag<T> { list<T> items; int count() { return items.count(); } alias T get(int i) { return items[i]; } };
+class T19ValueBag<T> { list<T> items; int count() { return items.count(); } T get(int i) { return items[i]; } };
+struct T19WriteP { int v = 0; };
+int t19RangeSumGeneric<T>(T coll) { int s = 0; for (int v in coll) s += v; return s; }
+T19AliasBag<int> t19MakeRangeBag() { T19AliasBag<int> b = default; b.items.add(13); b.items.add(17); return b; }
+int t19RangeReturnedBag() { int s = 0; for (int v in t19MakeRangeBag()) s += v; return s; }
+int t19RangeAliasWrite() { T19AliasBag<int> b = default; b.items.add(3); b.items.add(4); for (alias int v in b) v += 10; return b.get(0) * 100 + b.get(1); }
+int t19RangeAliasFieldWrite() { T19AliasBag<T19WriteP> b = default; T19WriteP p = default; p.v = 6; b.items.add(p); for (T19WriteP x in b) x.v = 99; return b.get(0).v; }
+int t19RangeListFieldWrite() { list<T19WriteP> l = default; T19WriteP p = default; p.v = 6; l.add(p); for (T19WriteP x in l) x.v = 99; return l[0].v; }
+int t19RangeStringLength() { T19AliasBag<string> b = default; b.items.add("ab"); b.items.add("cde"); int s = 0; for (string v in b) s += v.length(); return s; }
+int t19RangeBreakContinue() { T19AliasBag<int> b = default; b.items.add(1); b.items.add(2); b.items.add(3); int s = 0; for (int v in b) { if (v == 1) continue; if (v == 3) break; s += v; } return s; }
+
 int testFor()
 {
     int passed = 0;
@@ -1073,6 +1146,22 @@ int testFor()
         skipSum += x;
     }
     passed += Test("for continue sum", skipSum, 40);
+
+    T19AliasBag<int> aliasBag = default;
+    aliasBag.items.add(7); aliasBag.items.add(8);
+    int aliasBagSum = 0;
+    for (int v in aliasBag) aliasBagSum += v;
+    passed += Test("for alias get value", aliasBagSum, 15);
+
+    T19ValueBag<int> valueBag = default;
+    valueBag.items.add(7); valueBag.items.add(8);
+    passed += Test("for generic alias and value get", t19RangeSumGeneric(aliasBag) * 100 + t19RangeSumGeneric(valueBag), 1515);
+    passed += Test("for returned alias get bag", t19RangeReturnedBag(), 30);
+    passed += Test("for alias get field write through", t19RangeAliasFieldWrite(), 99);
+    passed += Test("for list field write through", t19RangeListFieldWrite(), 99);
+    passed += Test("for alias get string values", t19RangeStringLength(), 5);
+    passed += Test("for alias get variable writes through", t19RangeAliasWrite(), 1314);
+    passed += Test("for alias get break and continue", t19RangeBreakContinue(), 2);
 
     // Empty list iterates zero times
     list<int> empty;
@@ -1892,6 +1981,13 @@ string operator string(InterpcatStringValue value)
     return value.value == 3 ? "three" : "wrong";
 }
 
+int nstrUserFmtI8Calls = 0;
+move string operator string(i8 value)
+{
+    nstrUserFmtI8Calls++;
+    return toString(value);
+}
+
 int testStringInterpolation()
 {
     int passed = 0;
@@ -2321,6 +2417,29 @@ int testStringBuilder()
     sb.clear();
     sb.append((i64)(-9223372036854775807 - 1));
     passed += Test("sb_append_i64_min", sb.toString(), "-9223372036854775808");
+
+    sb.clear();
+    u64 sbU64Max = 18446744073709551615;
+    sb.append(sbU64Max); sb.append("|"); sb.append((i128)-5); sb.append("|"); sb.append((u128)7);
+    passed += Test("sb_append_wide_repro", sb.toString(), "18446744073709551615|-5|7");
+
+    sb.clear();
+    sb.append(sbU64Max); sb.append("|"); sb.append((u64)0); sb.append("|");
+    sb.append((u8)255); sb.append("|"); sb.append((u16)65535); sb.append("|");
+    sb.append((u32)4294967295); sb.append("|"); sb.append((i8)-128); sb.append("|"); sb.append((i16)-32768);
+    passed += Test("sb_append_u64_and_narrow_widths", sb.toString(), "18446744073709551615|0|255|65535|4294967295|-128|-32768");
+
+    sb.clear();
+    i128 one128 = 1;
+    i128 max128 = (one128 << 126) - 1 + (one128 << 126);
+    sb.append(-max128 - 1);
+    passed += Test("sb_append_i128_min", sb.toString(), "-170141183460469231731687303715884105728");
+
+    sb.clear();
+    u128 maxU128 = 0;
+    maxU128 = maxU128 - 1;
+    sb.append(maxU128);
+    passed += Test("sb_append_u128_max", sb.toString(), "340282366920938463463374607431768211455");
 
     sb.clear();
     sb.append(true);
@@ -3226,6 +3345,20 @@ int testStringAPI()
     passed += Test("default string data", defaultText.data(), "");
     passed += Test("default string toInt", defaultText.toInt(), 0);
     passed += Test("default string toLong", defaultText.toLong(), (i64)0);
+    passed += Test("parseI128 '+5'", "+5".parseI128(), (i128)5);
+    passed += Test("parseI128 '-5'", "-5".parseI128(), (i128)-5);
+    passed += Test("parseI128 ' 7'", " 7".parseI128(), (i128)7);
+    passed += Test("parseI128 '\\t-8'", "\t-8".parseI128(), (i128)-8);
+    passed += Test("parseI128 '12x'", "12x".parseI128(), (i128)12);
+    passed += Test("parseI128 ''", "".parseI128(), (i128)0);
+    passed += Test("parseI128 'x'", "x".parseI128(), (i128)0);
+    passed += Test("parseI128 '0'", "0".parseI128(), (i128)0);
+    passed += Test("parseU128 +5", "+5".parseU128(), (u128)5);
+    passed += Test("parseU128 12x", "12x".parseU128(), (u128)12);
+    passed += Test("parseU128 space 7", " 7".parseU128(), (u128)7);
+    passed += Test("parseI128 max", "170141183460469231731687303715884105727".parseI128(), (i128)170141183460469231731687303715884105727);
+    passed += Test("parseI128 min", "-170141183460469231731687303715884105728".parseI128(), (i128)-170141183460469231731687303715884105727 - (i128)1);
+    passed += Test("parseU128 max", "340282366920938463463374607431768211455".parseU128(), (u128)0 - (u128)1);
     passed += Test("default string toDouble", defaultText.toDouble() == 0.0, true);
     passed += Test("default string toIntBase", defaultText.toIntBase(10), (i64)0);
     passed += Test("default string equality", defaultText == defaultPeer, true);
@@ -7220,6 +7353,34 @@ int testNarrowstrAcceptSet()
     passed += Test("nstr_accept_interp_u8_var", "{nstrU8}", "200");
     passed += Test("nstr_accept_interp_cast_i8_literal", "{(i8)65}", "65");
     passed += Test("nstr_accept_interp_cast_i8_var", "{(i8)nstrCastN}", "68");
+    passed += Test("nstr ordinary exact i8 overload", NstrFmtExactPick((i8)nstrCastN), 13);
+    passed += Test("nstr ordinary i32 promotion beats char", NstrFmtPromotePick((i8)nstrCastN), 22);
+    nstrUserFmtI8Calls = 0;
+    string nstrUserFmtI8Text = "{(i8)nstrCastN}";
+    passed += Test("nstr interpolation user i8 overload value", nstrUserFmtI8Text, "68");
+    passed += Test("nstr interpolation user i8 overload selected", nstrUserFmtI8Calls, 1);
+    string nstrExplicitI8Cast = operator string((i8)nstrCastN);
+    passed += Test("nstr explicit i8 cast pin", nstrExplicitI8Cast, "68");
+    string nstrExplicitI8Var = operator string(nstrI8Pos);
+    passed += Test("nstr explicit i8 var pin", nstrExplicitI8Var, "122");
+    u8 nstrU8Small = 68;
+    string nstrExplicitU8Var = operator string(nstrU8Small);
+    passed += Test("nstr explicit u8 var pin", nstrExplicitU8Var, "68");
+    string nstrExplicitCharVar = operator string(nstrChar);
+    passed += Test("nstr explicit char var pin", nstrExplicitCharVar, "81");
+    string nstrExplicitCharCast = operator string((char)nstrCastN);
+    passed += Test("nstr explicit char cast pin", nstrExplicitCharCast, "68");
+    u8 nstrU8Big = 200;
+    u16 nstrU16Big = 60000;
+    passed += Test("nstr explicit u8 var 200", operator string(nstrU8Big), "200");
+    passed += Test("nstr explicit u8 cast 200", operator string((u8)200), "200");
+    passed += Test("nstr explicit u8 field 200", operator string(nstrFields.u8Value), "200");
+    passed += Test("nstr explicit u16 var 60000", operator string(nstrU16Big), "60000");
+    const char* nstrCp = "cp text";
+    passed += Test("nstr_accept_interp_const_char_ptr", "{nstrCp}", "cp text");
+    NstrEChar nstrEnumChar = NstrEChar.NA;
+    passed += Test("nstr_accept_interp_enum_char_backed", "{nstrEnumChar}", "A");
+    passed += Test("nstr_accept_interp_enum_char_const", "[{NstrEChar.NB}]", "[B]");
     passed += Test("nstr_accept_interp_cast_i8_neg", "{(i8)-5}", "-5");
     passed += Test("nstr_accept_interp_cast_i8_expr", "{(i8)(nstrCastN + 1)}", "69");
     passed += Test("nstr_accept_interp_cast_u8", "{(u8)200}", "200");
@@ -7449,14 +7610,14 @@ extern int main()
     r = testMemberDtor();       passed += r; total += 8;
     r = testList();             passed += r; total += 15;
     r = testListCopy();         passed += r; total += 19;
-    r = testHashset();          passed += r; total += 19;
+    r = testHashset();          passed += r; total += 31;
     r = testHashsetNegative();  passed += r; total += 12;
     r = testHashsetTombstone(); passed += r; total += 7;
     r = testHashsetI64();       passed += r; total += 12;
     r = testHashsetChar();      passed += r; total += 11;
     r = testHashsetRehash();    passed += r; total += 9;
     r = testHashsetChurn();     passed += r; total += 6;
-    r = testDictionary();       passed += r; total += 34;
+    r = testDictionary();       passed += r; total += 45;
     r = testDictionaryMissingReset(); passed += r; total += 10;
     r = testDictNegative();     passed += r; total += 11;
     r = testDictTombstone();    passed += r; total += 7;
@@ -7470,18 +7631,18 @@ extern int main()
     r = testStackQueueOwning(); passed += r; total += 7;
     r = testQueueStackTrackedRelease(); passed += r; total += 8;
     r = testListPtrOwnership(); passed += r; total += 4;
-    r = testFor();              passed += r; total += 10;
+    r = testFor();              passed += r; total += 18;
     r = testString();           passed += r; total += 61;
     r = testStringConcat();     passed += r; total += 14;
     r = testStringIString();    passed += r; total += 4;
     r = testStringInterpolation(); passed += r; total += 21;
     r = testStringSwitch();     passed += r; total += 27;
     r = testStringSwitchByteExact(); passed += r; total += 7;
-    r = testStringBuilder();    passed += r; total += 24;
+    r = testStringBuilder();    passed += r; total += 28;
     r = testNumericRoundTripFormatting(); passed += r; total += 159;
     r = testStringView();       passed += r; total += 73;
-    r = testStringAPI();        passed += r; total += 197;
-    r = testNarrowstrAcceptSet(); passed += r; total += 198;
+    r = testStringAPI();        passed += r; total += 211;
+    r = testNarrowstrAcceptSet(); passed += r; total += 214;
     r = testDiscard();          passed += r; total += 6;
     r = testDirectReturnOwnership(); passed += r; total += 6;
     r = testCLongWidth();       passed += r; total += 15;

@@ -1,0 +1,26 @@
+// Escape values past the code unit of their literal are refused, as clang does:
+// "hex escape sequence out of range" for \x, "octal escape sequence out of range" for \NNN.
+// Covers char literals (plain and L / u / U prefixed), wide strings and narrow octal strings.
+// Refused with LogError at the literal. Each leg is scoped.
+
+extern int main()
+{
+    expect_error("hex escape sequence out of range") {
+        char a = '\x100';
+    }
+    expect_error("hex escape sequence out of range") {
+        (const wchar)* l = L"\x123456789";
+    }
+    expect_error("hex escape sequence out of range") {
+        (const c16)* l = u"\x12345";
+    }
+    expect_error("hex escape sequence out of range") {
+        c32 c = U'\x123456789';
+    }
+    expect_error("octal escape sequence out of range") {
+        string s = "\777";
+    }
+    expect_error("octal escape sequence out of range") {
+        char a = '\777';
+    }
+}

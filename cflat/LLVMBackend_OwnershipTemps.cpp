@@ -1673,6 +1673,26 @@ bool LLVMBackend::ReportArrayViewInstantiationFailure(const std::string& formedT
         return true;
     }
 
+std::string LLVMBackend::TemplateBodyFileName(const antlr4::ParserRuleContext* tmpl)
+{
+        if (tmpl == nullptr || tmpl->getStart() == nullptr || tmpl->getStart()->getInputStream() == nullptr)
+            return {};
+        const std::string& path = tmpl->getStart()->getInputStream()->getSourceName();
+        // Main-file and unnamed streams carry no path ("<empty>" or blank).
+        if (path.empty() || path.front() == '<') return {};
+        return std::filesystem::path(path).filename().string();
+}
+
+std::string LLVMBackend::TemplateInstantiationNote(const std::string& templateName,
+    const std::vector<std::string>& typeArgs, const std::string& file, size_t line, size_t column) const
+{
+        std::string spelled = templateName + "<";
+        for (size_t i = 0; i < typeArgs.size(); ++i)
+            spelled += (i == 0 ? "" : ", ") + SpellType(*this, TypeAndValue{ .TypeName = typeArgs[i] });
+        spelled += ">";
+        return std::format(" (in '{}' instantiated at {}({},{}))", spelled, file, line, column);
+}
+
 void LLVMBackend::EmitError(std::string message, const std::string& sourceMessage, bool positioned) const
 {
         ++emitErrorCount_;
@@ -1680,6 +1700,18 @@ void LLVMBackend::EmitError(std::string message, const std::string& sourceMessag
         // is re-evaluated for real later, where the diagnostic (if any) fires normally.
         if (suppressErrors_)
             throw SpeculativeEvalAbort{};
+        // A diagnostic located in a template body from another file names the instantiation on its
+        // headline. Re-attributed diagnostics point at the user's file and get no note.
+        std::string instantiationNote;
+        const auto& activeOrigin = gts.activeInstantiationOrigin;
+        if (positioned && activeOrigin.valid && !activeOrigin.bodyFile.empty()
+            && sourceFileName == activeOrigin.bodyFile)
+            instantiationNote = activeOrigin.note;
+        if (!instantiationNote.empty())
+        {
+            const size_t headlineEnd = message.find('\n');
+            message.insert(headlineEnd == std::string::npos ? message.size() : headlineEnd, instantiationNote);
+        }
         // A fragment-lowered diagnostic reports at its original argument. EmitError always throws
         // or exits, so the location it leaves in currentLine/currentColumn is never read again.
         if (fragmentDiagnosticAnchor_.active && fragmentDiagnosticAnchor_.file == sourceFileName)
@@ -1700,7 +1732,16 @@ void LLVMBackend::EmitError(std::string message, const std::string& sourceMessag
         }
         // An expect_error match is not a real diagnostic - test it before the sink dispatch so it
         // never reaches the editor as a live error, nor aborts LSP analysis of the rest of the file.
-        const std::string& matchMessage = sourceMessage.empty() ? message : sourceMessage;
+        std::string matchWithNote;
+        if (!sourceMessage.empty() && !instantiationNote.empty())
+        {
+            matchWithNote = sourceMessage;
+            const size_t headlineEnd = matchWithNote.find('\n');
+            matchWithNote.insert(headlineEnd == std::string::npos ? matchWithNote.size() : headlineEnd,
+                instantiationNote);
+        }
+        const std::string& matchMessage = !matchWithNote.empty() ? matchWithNote
+            : sourceMessage.empty() ? message : sourceMessage;
         bool isExpectedMatch = !expectedError.empty()
             && matchMessage.find(expectedError) != std::string::npos;
         if (isExpectedMatch && !suppressFileScopeExpectationMatch_)
@@ -2874,6 +2915,16 @@ void LLVMBackend::GateOwnFlagAdoption(const NamedVariable& nv, llvm::Value* stor
                              nv.OwnFlag);
     }
 
+const LLVMBackend::NamedVariable* LLVMBackend::FindMovedIfaceOwner(const llvm::Value* fatValue,
+                                                                    std::string* nameOut) const
+{
+        // A move expression's copy has no slot: its fat value is the load of the moved local's slot.
+        const auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(fatValue);
+        if (load == nullptr) return nullptr;
+        if (nameOut != nullptr) *nameOut = FindVariableNameByStorage(load->getPointerOperand());
+        return FindVariableByStorage(load->getPointerOperand());
+    }
+
 LLVMBackend::NamedVariable* LLVMBackend::FindStackVariableByStorage(const llvm::Value* storage)
 {
         if (storage == nullptr) return nullptr;
@@ -3683,6 +3734,18 @@ void LLVMBackend::ClearOwnFlag(const std::string& varName)
         }
     }
 
+void LLVMBackend::SetVariableOwnsProducedInterfaceBox(const std::string& varName, bool value)
+{
+        if (varName.empty()) return;
+        for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
+        {
+            if (auto it = frame.namedVariable.find(varName); it != frame.namedVariable.end())
+                { it->second.OwnsProducedInterfaceBox = value; return; }
+            if (auto it = frame.functionArgument.find(varName); it != frame.functionArgument.end())
+                { it->second.OwnsProducedInterfaceBox = value; return; }
+        }
+    }
+
 void LLVMBackend::SetVariableOwnsInterfaceBox(const std::string& varName, bool value)
 {
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
@@ -4156,14 +4219,14 @@ void LLVMBackend::EmitOwningPtrCleanup(const NamedVariable& namedVar, llvm::Valu
 
 void LLVMBackend::EmitCountedArrayDestruction(llvm::Value* ptrVal,
                                                const std::string& typeName,
-                                               llvm::Value* count)
+                                               llvm::Value* count, bool countIsUnsigned)
 {
         auto* dtor = GetFullDestructorForDelete(typeName);
         auto* ptrTy = llvm::dyn_cast_or_null<llvm::PointerType>(ptrVal ? ptrVal->getType() : nullptr);
         if (dtor == nullptr || ptrTy == nullptr || count == nullptr) return;
 
         auto* i64Ty = builder->getInt64Ty();
-        count = Upconvert(count, i64Ty);
+        count = Upconvert(count, i64Ty, countIsUnsigned);
         auto* fn = builder->GetInsertBlock()->getParent();
         auto* condBB = llvm::BasicBlock::Create(*context, "array_dtor_cond", fn);
         auto* bodyBB = llvm::BasicBlock::Create(*context, "array_dtor_body", fn);
@@ -4200,8 +4263,39 @@ bool LLVMBackend::IsOwningInterfaceValue(const NamedVariable& namedVar) const
 void LLVMBackend::EmitOwningInterfaceCleanup(const NamedVariable& namedVar)
 {
         auto* fatVal = builder->CreateLoad(GetFatPtrType(), namedVar.Storage);
+        if (namedVar.InterfaceReleaseGuardSlot != nullptr)
+        {
+            // Free only while the guard slot still names this box: a nulled slot was consumed.
+            auto* bound = builder->CreateLoad(builder->getPtrTy(), namedVar.InterfaceReleaseGuardSlot);
+            auto* data = builder->CreateExtractValue(fatVal, { 1u }, "iface_guard_data");
+            auto* freeBB = CreateBasicBlock("iface_guard_free");
+            auto* doneBB = CreateBasicBlock("iface_guard_done");
+            builder->CreateCondBr(builder->CreateICmpEQ(bound, data), freeBB, doneBB);
+            builder->SetInsertPoint(freeBB);
+            DeleteInterfaceValue(fatVal, namedVar.TypeAndValue.TypeName, namedVar.Storage);
+            builder->CreateBr(doneBB);
+            builder->SetInsertPoint(doneBB);
+            return;
+        }
         DeleteInterfaceValue(fatVal, namedVar.TypeAndValue.TypeName, namedVar.Storage);
     }
+
+llvm::Value* LLVMBackend::BoxProducedClassTempOnHeap(llvm::Value* structVal, const std::string& structName,
+                                                     const std::string& ifaceName)
+{
+        if (structVal == nullptr || !structVal->getType()->isStructTy() || IsCxxRecord(structName)
+            || CxxClassUsesCxxAllocator(structName) || HasCflatClassAllocFunction(structName, "operator new")
+            || GetFunction("operator new") == nullptr)
+            return nullptr;
+        auto* sizeVal = llvm::ConstantInt::get(llvm::Type::getInt64Ty(*context),
+            module->getDataLayout().getTypeAllocSize(structVal->getType()).getFixedValue());
+        NamedVariable szArg;
+        szArg.Primary = sizeVal;
+        szArg.BaseType = sizeVal->getType();
+        auto* heapPtr = CreateOverloadedFunctionCall("operator new", { szArg });
+        builder->CreateStore(structVal, heapPtr);
+        return BuildInterfaceFatValue(GetOrCreateVTable(structName, ifaceName), heapPtr);
+}
 
 bool LLVMBackend::IsOwningUniqueArray(const NamedVariable& namedVar) const
 {
@@ -4474,6 +4568,8 @@ void LLVMBackend::RegisterOwnedReturnTemp(llvm::Value* value, const std::string&
         if (value == nullptr) return;
         bool isOwningPtr = retType.Pointer && value->getType()->isPointerTy()
             && !retType.IsInterface && !retType.ElemPointer && retType.ConstArraySize == 0;
+        bool isOwningInterface = retType.IsFatInterfaceValue() && !retType.IsAlias
+            && value->getType() == GetFatPtrType();
         if (checkDiscard)
         {
             for (auto& e : ownedReturnTemps_)
@@ -4488,10 +4584,11 @@ void LLVMBackend::RegisterOwnedReturnTemp(llvm::Value* value, const std::string&
                 e.TypeName = retType.TypeName;
                 e.AllocAlign = retType.AllocAlignValue;
                 e.IsOwningPtr = isOwningPtr;
+                e.IsOwningInterface = isOwningInterface;
                 return;
             }
         ownedReturnReleaseTemps_.push_back({ value, retType.TypeName,
-                                             retType.AllocAlignValue, isOwningPtr });
+                                             retType.AllocAlignValue, isOwningPtr, isOwningInterface });
 }
 
 void LLVMBackend::PropagateOwnedReturnTemp(llvm::Value* from, llvm::Value* to)
@@ -4714,7 +4811,8 @@ void LLVMBackend::RegisterOwnedPtrTemp(llvm::Value* value, llvm::Value* releaseG
         std::string typeName;
         llvm::Value* rawArrayCount = RawArrayCountOf(value);
         uint64_t allocAlign = 0;
-        if (const OwnedReturnReleaseTemp* e = FindOwnedReturnEntry(value); e != nullptr && e->IsOwningPtr)
+        if (const OwnedReturnReleaseTemp* e = FindOwnedReturnEntry(value);
+            e != nullptr && (e->IsOwningPtr || e->IsOwningInterface))
         {
             typeName = e->TypeName;
             allocAlign = e->AllocAlign;
@@ -4745,6 +4843,12 @@ bool LLVMBackend::IsOwningPtrTempValue(llvm::Value* value) const
         if (e != nullptr && e->IsOwningPtr) return true;
         const OwnedNewTemp* n = FindOwnedNewTemp(value);
         return n != nullptr && !n->TypeName.empty();
+    }
+
+bool LLVMBackend::IsOwningInterfaceTempValue(llvm::Value* value) const
+{
+        const OwnedReturnReleaseTemp* e = FindOwnedReturnEntry(value);
+        return e != nullptr && e->IsOwningInterface;
     }
 
 // `&(new T)->v` and casts of it name the temp through their pointer operand (operand 0).
@@ -5128,9 +5232,7 @@ void LLVMBackend::RegisterDirectOwningPtrArgsBeforeCall(const llvm::Function* ca
             && currentFunction == returnOperandFunction_
             && TypeHoldsPointer(returnOperandFunction_->getReturnType());
         const bool gateSite = !inReturnOperand || callee->getReturnType()->isVoidTy();
-        const bool cflatLaterBody = callee->isDeclaration() && calleeSymbol != nullptr
-            && gateSite && !calleeSymbol->IsCxx && !calleeSymbol->IsCInteropDeclaration
-            && (!calleeSymbol->External || calleeSymbol->HasCFlatBody);
+        const bool cflatLaterBody = gateSite && CFlatBodyArrivesLater(callee);
         if (callee->isDeclaration())
         {
             if (!callee->hasName()) return;
@@ -5185,11 +5287,20 @@ void LLVMBackend::RegisterDirectOwningPtrArgsBeforeCall(const llvm::Function* ca
         }
     }
 
+bool LLVMBackend::CFlatBodyArrivesLater(const llvm::Function* callee) const
+{
+        if (callee == nullptr || !callee->isDeclaration()) return false;
+        const FunctionSymbol* symbol = FindSymbolForFunction(callee);
+        return symbol != nullptr && !symbol->IsCxx && !symbol->IsCInteropDeclaration
+            && (!symbol->External || symbol->HasCFlatBody);
+    }
+
 void LLVMBackend::RegisterDeferredCallReleaseGate(llvm::Value* value,
                                                    const llvm::Function& callee,
                                                    unsigned argIndex)
     {
-        if (!IsOwningPtrTempValue(value) || !callee.hasName()) return;
+        if ((!IsOwningPtrTempValue(value) && !IsOwningInterfaceTempValue(value)) || !callee.hasName())
+            return;
         auto pending = std::find_if(pendingOwnedPtrTemps.begin(), pendingOwnedPtrTemps.end(),
             [&](const PendingOwnedPtrTemp& temp) { return temp.Value == value; });
         if (pending != pendingOwnedPtrTemps.end() && pending->ReleaseGate != nullptr)
@@ -5806,6 +5917,28 @@ bool LLVMBackend::ClosureParameterMayEscape(const llvm::Function* fn, unsigned a
         return false;
 }
 
+bool LLVMBackend::InterfaceDispatchMayRetainReceiver(const llvm::CallBase* call, int depth)
+{
+        auto* md = call->getMetadata("cflat.iface-dispatch");
+        if (md == nullptr || md->getNumOperands() != 3 || depth > kMaxRetainDepth) return true;
+        auto text = [&](unsigned i) {
+            auto* s = llvm::dyn_cast<llvm::MDString>(md->getOperand(i));
+            return s != nullptr ? s->getString().str() : std::string{};
+        };
+        const std::string ifaceName = text(0);
+        const InterfaceMethod* method = FindInterfaceMethod(ifaceName, text(1),
+                                                            std::strtoul(text(2).c_str(), nullptr, 10));
+        std::vector<std::string> impls;
+        if (method == nullptr || !EnumerateInterfaceImplementors(ifaceName, impls)) return true;
+        for (const std::string& impl : impls)
+        {
+            llvm::Function* fn = LookupInterfaceMethodImpl(impl, *method);
+            if (fn == nullptr || !FunctionBodyIsComplete(fn) || ParameterRetainsArgument(fn, 0, depth))
+                return true;
+        }
+        return false;
+    }
+
 bool LLVMBackend::ParameterRetainsArgument(const llvm::Function* fn, unsigned argIndex, int depth)
 {
         // A va_arg slot is a C boundary: it cannot retain caller ownership and has no body to walk.
@@ -5887,6 +6020,65 @@ bool LLVMBackend::CallIsOverwrittenFieldDestructor(const llvm::CallBase* call,
         return false;
     }
 
+/*
+ * A named owning interface local switched on: the arm binding is a copy of the owner's box.
+ * Null the owner's data field right before each instruction that consumes the box (operator
+ * delete, a retaining or move-sink callee). Plain stores and returns are borrows: the owner
+ * keeps the box and its scope exit frees it once.
+ */
+void LLVMBackend::NullOwnerAtConsumption(llvm::Value* dataPtr, llvm::StoreInst* bindStore,
+                                         llvm::Value* ownerSlot)
+{
+        if (dataPtr == nullptr || bindStore == nullptr || ownerSlot == nullptr) return;
+        llvm::Value* bindingSlot = bindStore->getPointerOperand();
+        llvm::SmallPtrSet<const llvm::Value*, 16> seen;
+        llvm::SmallVector<llvm::Value*, 16> work;
+        llvm::SmallVector<llvm::Instruction*, 8> consumers;
+        seen.insert(bindingSlot);
+        seen.insert(dataPtr);
+        work.push_back(bindingSlot);
+        work.push_back(dataPtr);
+        while (!work.empty())
+        {
+            llvm::Value* x = work.pop_back_val();
+            for (llvm::User* u : x->users())
+            {
+                auto* inst = llvm::dyn_cast<llvm::Instruction>(u);
+                if (inst == nullptr) continue;
+                // The binding slot yields the box through its loads; the box itself is carried by GEPs and casts.
+                if (x == bindingSlot)
+                {
+                    if (llvm::isa<llvm::LoadInst>(inst) && seen.insert(inst).second) work.push_back(inst);
+                    continue;
+                }
+                if (llvm::isa<llvm::LoadInst>(inst) || llvm::isa<llvm::ICmpInst>(inst)) continue;
+                // A plain store or return of the raw binding is a borrow (raw lifetimes are untracked).
+                if (llvm::isa<llvm::StoreInst>(inst) || llvm::isa<llvm::ReturnInst>(inst)) continue;
+                if (llvm::isa<llvm::GetElementPtrInst>(inst) || llvm::isa<llvm::CastInst>(inst))
+                {
+                    if (seen.insert(inst).second) work.push_back(inst);
+                    continue;
+                }
+                if (auto* call = llvm::dyn_cast<llvm::CallBase>(inst))
+                {
+                    const llvm::Function* callee = call->getCalledFunction();
+                    bool consumes = callee == nullptr || callee->getName().contains("operator delete");
+                    for (unsigned i = 0; i < call->arg_size() && !consumes; ++i)
+                        if (call->getArgOperand(i) == x && ParameterRetainsArgument(callee, i))
+                            consumes = true;
+                    if (consumes) consumers.push_back(call);
+                }
+            }
+        }
+        // Each consumer runs on its own path, so the null store sits on exactly the consuming paths.
+        for (llvm::Instruction* consumer : consumers)
+        {
+            llvm::IRBuilder<> at(consumer);
+            at.CreateStore(llvm::ConstantPointerNull::get(at.getPtrTy()),
+                           at.CreateStructGEP(GetFatPtrType(), ownerSlot, 1));
+        }
+}
+
 bool LLVMBackend::OwningPtrEscapes(const llvm::Value* root, int depth, bool returnIsEscape)
 {
         llvm::SmallPtrSet<const llvm::Value*, 16> visited;
@@ -5935,7 +6127,17 @@ bool LLVMBackend::OwningPtrEscapes(const llvm::Value* root, int depth, bool retu
                 if (const auto* call = llvm::dyn_cast<llvm::CallBase>(inst))
                 {
                     const llvm::Function* callee = call->getCalledFunction();
-                    if (callee == nullptr) return true;             // indirect / virtual dispatch
+                    if (callee == nullptr)
+                    {
+                        // An interface dispatch: calling the loaded slot keeps nothing, and the
+                        // receiver is judged against every implementor. Other indirect calls escape.
+                        if (call->getMetadata("cflat.iface-dispatch") == nullptr) return true;
+                        for (unsigned i = 0; i < call->arg_size(); ++i)
+                            if (call->getArgOperand(i) == v
+                                && (i != 0 || InterfaceDispatchMayRetainReceiver(call, depth + 1)))
+                                return true;
+                        continue;
+                    }
                     if (CallIsPointerOpaqueIntrinsic(callee))
                     {
                         // llvm.mem* with the tracked pointer as SOURCE (operand 1) copies the
@@ -10596,8 +10798,12 @@ void LLVMBackend::EmitOwnedPtrTempFree(llvm::Value* ptrVal, const std::string& t
                                        uint64_t allocAlign, llvm::Value* rawArrayCount,
                                        llvm::Value* releaseGate)
 {
-        auto* ptrTy = llvm::dyn_cast<llvm::PointerType>(ptrVal->getType());
-        if (ptrTy == nullptr) return;
+        // A `move IFace` fat temp: the vtable dtor slot + operator delete, null-data safe.
+        if (ptrVal->getType() == GetFatPtrType() && releaseGate == nullptr)
+        {
+            DeleteInterfaceValue(ptrVal, typeName, nullptr);
+            return;
+        }
         if (releaseGate != nullptr)
         {
             // Skipped unless the post-link proof stored true into the gate slot.
@@ -10612,6 +10818,8 @@ void LLVMBackend::EmitOwnedPtrTempFree(llvm::Value* ptrVal, const std::string& t
             builder->SetInsertPoint(doneBB);
             return;
         }
+        auto* ptrTy = llvm::dyn_cast<llvm::PointerType>(ptrVal->getType());
+        if (ptrTy == nullptr) return;
         // A C++-allocated pointee is released exactly as an owning slot at scope exit is (virtual
         // deleting dtor, or dtor + the paired class / global operator delete), so spill and reuse it.
         if (CxxClassUsesCxxAllocator(typeName))
@@ -10695,6 +10903,19 @@ void LLVMBackend::RegisterBorrowedOwningStructTemp(const NamedVariable& arg, boo
         auto* tempAlloca = AllocaAtEntry(arg.BaseType, nullptr, "argtemp");
         builder->CreateStore(arg.Primary, tempAlloca);
         RegisterOwnedStructTemp(tempAlloca, arg.TypeAndValue.TypeName);
+    }
+
+bool LLVMBackend::RegisterBorrowedInterfaceArgTemp(const NamedVariable& arg, const TypeAndValue& param,
+                                                   const llvm::Function* lateCallee, unsigned argIndex)
+{
+        // An unadopted `move IFace` result into a plain BORROW interface slot: nothing else frees it.
+        if (!param.IsFatInterfaceValue() || param.IsMove || param.IsAdopt || param.IsUnique
+            || param.IsOwningSink || OwningSinkConsumesConcrete(param)
+            || InterfaceParamConsumesOwnership(param) || !IsOwningInterfaceTempValue(arg.Primary))
+            return false;
+        if (lateCallee != nullptr) RegisterDeferredCallReleaseGate(arg.Primary, *lateCallee, argIndex);
+        else RegisterOwnedPtrTemp(arg.Primary);
+        return true;
     }
 
 void LLVMBackend::RegisterBorrowedByValueArgTemp(const NamedVariable& arg, const TypeAndValue& param)

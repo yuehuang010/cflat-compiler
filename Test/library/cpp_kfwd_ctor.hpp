@@ -8,6 +8,9 @@ struct KE { int v; KE(int&&) : v(63) {} KE(const int&) : v(61) {} };
 template <class T> struct KT { int v; KT(T&&) : v(80) {} KT(const T&) : v(81) {} };
 struct KN { int v; KN(char) : v(70) {} };
 struct KP { int v; template <class T> KP(T&& t) : v(&t == &pgci ? 90 : 91) {} };
+// BVALUE B8: a const double header global forwarded by reference is the header object as well.
+inline const double pgcd = 7.0;
+struct KDB { int v; template <class T> KDB(T&& t) : v(&t == &pgcd ? 90 : 91) {} };
 }
 // BRACEGL: a mutable scalar lvalue brace element binds as the lvalue it names (clang twin in the leg).
 namespace bgl {

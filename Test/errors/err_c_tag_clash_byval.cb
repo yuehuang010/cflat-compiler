@@ -1,0 +1,65 @@
+// A C function taking a clashing tag BY VALUE is declared, and a call to it is refused.
+// A file takes its own expect_error, so this is its own file.
+import "c_tag_clash_byval.h";
+struct NF { int a; int b; };
+
+extern int main()
+{
+    NF n = {a = 1, b = 2};
+    expect_error("cannot call 'nf_byval': its parameter 'struct NF' is the C layout, which the CFlat struct 'NF' shadows") {
+        int r = nf_byval(n);
+    }
+    return 0;
+}
+
+// A C function returning the shadowed tag by value keeps its declaration; a call is refused.
+extern int nf_ret_probe()
+{
+    expect_error("cannot call 'nf_ret': its return type 'struct NF' is the C layout, which the CFlat struct 'NF' shadows") {
+        NF r = nf_ret();
+    }
+    return 0;
+}
+
+// A C record embedding the shadowed tag by value: any use of it is refused with the clash text.
+extern int out_probe()
+{
+    expect_error("cannot use 'OUT': it embeds 'struct NF' by value, the C layout that the CFlat struct 'NF' shadows") {
+        OUT o = default;
+    }
+    return 0;
+}
+
+// A const-qualified by-value return of the shadowed tag is refused like the plain one.
+extern int cnf_ret_probe()
+{
+    expect_error("cannot call 'cnf_ret': its return type 'const struct NF' is the C layout, which the CFlat struct 'NF' shadows") {
+        NF r = cnf_ret();
+    }
+    return 0;
+}
+
+// sizeof, an array field and a record nesting OUT name the clash too.
+extern int out_size_probe()
+{
+    expect_error("cannot use 'OUT': it embeds 'struct NF' by value") {
+        int s = sizeof(OUT);
+    }
+    return 0;
+}
+
+extern int outa_probe()
+{
+    expect_error("cannot use 'OUTA': it embeds 'struct NF[2]' by value, the C layout that the CFlat struct 'NF' shadows") {
+        OUTA a = default;
+    }
+    return 0;
+}
+
+extern int out2_probe()
+{
+    expect_error("cannot use 'OUT2': it embeds 'struct OUT' by value; cannot use 'OUT': it embeds 'struct NF'") {
+        OUT2 w = default;
+    }
+    return 0;
+}

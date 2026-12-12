@@ -996,6 +996,7 @@ struct LeakLabeler { Lambda<string(int)> label = default; };
 // shared pointee would double-free), and bitwise-copies enum elements. LeakName needs hash()
 // and == to be a hashset element.
 enum LeakColor : int { LC_Red, LC_Green, LC_Blue };
+enum LeakEnumDir : u8 { LeakEnumNorth = 0, LeakEnumSouth = 2 };
 struct LeakName { string n = default; int hash() { return (int)n.length(); } };
 bool operator==(LeakName a, LeakName b) { return a.n == b.n; }
 
@@ -2094,12 +2095,108 @@ int t209Run(int cell)
     return acc;
 }
 
+// TEMPLEAK: a by-value range-for collection and a switch scrutinee struct temp die once on every
+// exit of the statement (C++ [stmt.ranged] / [stmt.switch]); tlLive counts live TlC objects.
+int tlLive = 0;
+struct TlC { int v = 0; TlC(int x) { v = x; tlLive++; } TlC copy() { return TlC(v); } ~TlC() { if (v != 0) tlLive--; } };
+struct TlN { int v = 0; string name = default; TlN(int x) { v = x; name = x == 1 ? "n1" : (x == 2 ? "n2" : "nx"); tlLive++; } ~TlN() { if (v != 0) tlLive--; } };
+struct TlHolder { list<TlC> items = default; list<TlC> cp() { return items.copy(); } };
+int t19TrackCopies = 0;
+int t19TrackDtors = 0;
+int t19TrackLive = 0;
+int t19TrackCopyDtors = 0;
+int t19AliasTrackCopies = 0;
+int t19AliasTrackCopyDtors = 0;
+int t19InterfaceTrackCopies = 0;
+int t19InterfaceTrackCopyDtors = 0;
+int t19HeapNew = 0;
+int t19HeapFreed = 0;
+struct T19Track { int v = 0; int copyTag = 0; T19Track(int n) { v = n; t19TrackLive++; } T19Track(int n, int tag) { v = n; copyTag = tag; t19TrackLive++; } T19Track copy() { t19TrackCopies++; return T19Track(v, 1); } ~T19Track() { t19TrackDtors++; if (copyTag != 0) t19TrackCopyDtors++; if (v != 0) t19TrackLive--; } };
+class T19AliasTrackBag<T> : IEnumerable<T> { list<T> items = default; int count() { return items.count(); } alias T get(int i) { return items[i]; } };
+class T19ValueTrackBag { list<T19Track> items = default; int count() { return items.count(); } T19Track get(int i) { return items[i].copy(); } };
+int t19RunAliasTrackBag() { T19AliasTrackBag<T19Track> b = default; b.items.add(T19Track(7)); b.items.add(T19Track(8)); int c = t19TrackCopies; int d = t19TrackCopyDtors; int s = 0; for (T19Track x in b) s += x.v; t19AliasTrackCopies = t19TrackCopies - c; t19AliasTrackCopyDtors = t19TrackCopyDtors - d; return s; }
+int t19RunAliasTrackInterface() { T19AliasTrackBag<T19Track> b = default; b.items.add(T19Track(7)); b.items.add(T19Track(8)); IEnumerable<T19Track> e = b; int c = t19TrackCopies; int d = t19TrackCopyDtors; int s = 0; for (T19Track x in e) s += x.v; t19InterfaceTrackCopies = t19TrackCopies - c; t19InterfaceTrackCopyDtors = t19TrackCopyDtors - d; return s; }
+int t19RunValueTrackBag() { T19ValueTrackBag b = default; b.items.add(T19Track(7)); b.items.add(T19Track(8)); int s = 0; for (T19Track x in b) s += x.v; return s; }
+struct T19Heap { int* p = nullptr; T19Heap(int n) { p = new int(); *p = n; t19HeapNew++; } T19Heap copy() { return T19Heap(*p); } ~T19Heap() { if (p != nullptr) { t19HeapFreed++; delete p; } } };
+class T19HeapBag { list<T19Heap> items = default; int count() { return items.count(); } alias T19Heap get(int i) { return items[i]; } };
+int t19RunHeapAliasBag() { T19HeapBag b = default; b.items.add(T19Heap(7)); b.items.add(T19Heap(8)); int s = 0; for (T19Heap x in b) s += *x.p; return s; }
+// ALIASASG: a whole-element store to an alias-get range variable drops the old element and moves a
+// prvalue in, like direct list iteration. t19AsgRun = value * 1000 + allocations * 10 + leaked blocks.
+class T19HeapOBag { list<T19Heap> items = default; int count() { return items.count(); } alias T19Heap get(int i) { return items[i]; } T19Heap get(string k) { return T19Heap(k.length()); } };
+int t19AsgBagTemp() { T19HeapBag b = default; b.items.add(T19Heap(1)); b.items.add(T19Heap(2)); for (T19Heap x in b) x = T19Heap(*x.p + 4); return *b.items[0].p * 10 + *b.items[1].p; }
+int t19AsgBagNamed() { T19Heap o = T19Heap(5); T19HeapBag b = default; b.items.add(T19Heap(1)); for (T19Heap x in b) x = o; *o.p = 6; return *b.items[0].p * 10 + *o.p; }
+int t19AsgBagMove() { T19Heap o = T19Heap(5); T19HeapBag b = default; b.items.add(T19Heap(1)); for (T19Heap x in b) { x = move o; break; } return *b.items[0].p; }
+int t19AsgBagAlias() { T19HeapBag b = default; b.items.add(T19Heap(1)); for (alias T19Heap x in b) x = T19Heap(9); return *b.items[0].p; }
+int t19AsgIface() { T19AliasTrackBag<T19Heap> b = default; b.items.add(T19Heap(1)); b.items.add(T19Heap(2)); IEnumerable<T19Heap> e = b; for (T19Heap x in e) x = T19Heap(*x.p + 4); return *b.items[0].p * 10 + *b.items[1].p; }
+int t19AsgOverloaded() { T19HeapOBag b = default; b.items.add(T19Heap(1)); b.items.add(T19Heap(2)); for (T19Heap x in b) x = T19Heap(*x.p + 4); return *b.items[0].p * 10 + *b.items[1].p; }
+int t19AsgBagBreak() { T19HeapBag b = default; b.items.add(T19Heap(1)); b.items.add(T19Heap(2)); for (T19Heap x in b) { x = T19Heap(9); break; } return *b.items[0].p * 10 + *b.items[1].p; }
+int t19AsgBagNested() { T19HeapBag b = default; b.items.add(T19Heap(1)); b.items.add(T19Heap(2)); T19HeapBag c = default; c.items.add(T19Heap(3)); for (T19Heap x in b) for (T19Heap y in c) { y = T19Heap(*x.p + 4); x = T19Heap(*y.p + 1); } return *b.items[0].p * 100 + *b.items[1].p * 10 + *c.items[0].p; }
+int t19AsgBagString() { T19AliasTrackBag<string> b = default; b.items.add("ab"); b.items.add("cde"); for (string x in b) x = x + "z"; return b.items[0].length() * 10 + b.items[1].length(); }
+int t19AsgBagInt() { T19AliasTrackBag<int> b = default; b.items.add(1); b.items.add(2); for (int x in b) x = x + 40; return b.items[0] * 100 + b.items[1]; }
+int t19AsgCell(int k) {
+    switch (k) {
+        case 0: return t19AsgBagTemp(); case 1: return t19AsgBagNamed(); case 2: return t19AsgBagMove(); case 3: return t19AsgBagAlias();
+        case 4: return t19AsgIface(); case 5: return t19AsgOverloaded(); case 6: return t19AsgBagBreak(); case 7: return t19AsgBagNested();
+    }
+    return -1;
+}
+int t19AsgRun(int k) { int n0 = t19HeapNew; int f0 = t19HeapFreed; int v = t19AsgCell(k); int n = t19HeapNew - n0; return v * 1000 + n * 10 + (n - (t19HeapFreed - f0)); }
+list<TlC> tlList() { list<TlC> l = default; l.add(TlC(1)); l.add(TlC(2)); return l; }
+TlC tlMk(int k) { return TlC(k); }
+TlN tlMkN(int k) { return TlN(k); }
+int tlRangeSum() { int s = 0; for (TlC x in tlList()) s += x.v; return s; }
+int tlRangeBreak() { int s = 0; for (TlC x in tlList()) { if (x.v == 2) break; s += x.v; } return s; }
+int tlRangeContinue() { int s = 0; for (TlC x in tlList()) { if (x.v == 1) continue; s += x.v; } return s; }
+int tlRangeReturn() { for (TlC x in tlList()) { if (x.v == 2) return 20; } return 0; }
+int tlRangeNested() { int s = 0; for (TlC x in tlList()) { for (TlC y in tlList()) s += x.v * y.v; } return s; }
+int tlRangeNamed() { list<TlC> l = tlList(); int s = 0; for (TlC x in l) s += x.v; return s * 10 + l.count(); }
+int tlRangeCopy() { TlHolder h = default; h.items.add(TlC(5)); int s = 0; for (TlC x in h.cp()) s += x.v; return s; }
+int tlSw(int k) { int r = 0; switch (tlMk(k).v) { case 1: r = 1; break; case 2: r = 2; case 3: r += 3; break; default: r = 9; } return r; }
+int tlSwArrow(int k) { int r = 0; switch (tlMk(k).v) { case 1 => r = 1; default => r = 3; } return r; }
+int tlSwReturn(int k) { switch (tlMk(k).v) { case 1: return 11; case 2: { return 22; } default: return 99; } return 0; }
+int tlSwNoDefault(int k) { int r = 0; switch (tlMk(k).v) { case 1: r = 1; break; } return r; }
+int tlSwInside(int k) { int r = -1; switch (tlMk(k).v) { case 1: r = tlLive; break; default: r = tlLive; } return r; }
+int tlSwNested(int k) { int r = 0; switch (tlMk(k).v) { case 1: switch (tlMk(k + 1).v) { case 2: r = 12; break; default: r = 10; } break; default: r = 7; } return r; }
+int tlSwLoop() { int r = 0; for (int i = 1; i < 5; i++) { switch (tlMk(i).v) { case 1: continue; case 2: r += 2; break; default: r += 100; } } return r; }
+int tlSwString(int k) { int r = 0; switch (tlMkN(k).name) { case "n1": r = 1; break; case "n2": return 2; default: r = 9; } return r; }
+
+// collset: copy-counting native element for the self-element set() legs.
+int collsetCopies = 0;
+int collsetDtors = 0;
+struct CollsetCounted
+{
+    int* data = new int[2];
+    int field = 0;
+    ~CollsetCounted() { if (data != nullptr) { delete[] data; collsetDtors++; } }
+    CollsetCounted copy()
+    {
+        CollsetCounted result = default;
+        result.field = field;
+        result.data[0] = data[0]; result.data[1] = data[1];
+        collsetCopies++;
+        return move result;
+    }
+};
+
 extern int main()
 {
     HeapAudit.enable();
 
     int passed = 0;
     int total = 0;
+
+    {
+        u64 before = HeapAudit.reportLeaks();
+        bool value = false;
+        {
+            dictionary<LeakEnumDir, string> d = default;
+            string text = "enum dictionary value destructor".copy();
+            d.add(LeakEnumDir.LeakEnumSouth, move text);
+            value = d.get(LeakEnumDir.LeakEnumSouth) == "enum dictionary value destructor";
+        }
+        bool clean = HeapAudit.reportLeaks() == before;
+        total++; passed += Test("enum dictionary string value frees once", value && clean, true);
+    }
 
     {
         u64 before = HeapAudit.reportLeaks();
@@ -4696,6 +4793,24 @@ extern int main()
             total++; passed += Test("array<noncopy> move set ks", ah.get(0).k * 10 + ah.get(1).k, 12);
         }
         total++; passed += Test("array<noncopy> teardown frees both slots", g_shapeDtor, 2);
+    }
+
+    {
+        u64 beforeArrayInit = HeapAudit.reportLeaks();
+        g_shapeDtor = 0;
+        {
+            array<int> once; once.init(4);
+            array<int> twice; twice.init(4); twice.init(2);
+            array<int> capacity; capacity.init_capacity(4); capacity.init_capacity(2);
+            array<string> text; text.init(2);
+            text.set(0, "array init old string buffer long enough to allocate");
+            text.init(1);
+            array<unique PtrLeak*> owned; owned.init(2);
+            owned.set(0, new PtrLeak());
+            owned.init(1);
+        }
+        bool cleanArrayInit = HeapAudit.reportLeaks() == beforeArrayInit && g_shapeDtor == 1;
+        total++; passed += Test("array repeated init releases buffers and owned values", cleanArrayInit, true);
     }
 
     // === queue<T> / stack<T> borrow-by-default migration (mirrors list<T>/array<T>) ===
@@ -7632,6 +7747,89 @@ extern int main()
         total++; passed += Test("T202 dictionary closure alias frees once", (i64)(after - before), (i64)0);
     }
 
+    // TEMPLEAK: each cell checks its value and that tlLive is back where it started.
+    {
+        int live = tlLive;
+        total++; passed += Test("templeak range temp value", tlRangeSum(), 3);
+        total++; passed += Test("templeak range temp destroyed", tlLive - live, 0);
+        live = tlLive; total++; passed += Test("templeak range break value", tlRangeBreak(), 1);
+        total++; passed += Test("templeak range break destroyed", tlLive - live, 0);
+        live = tlLive; total++; passed += Test("templeak range continue value", tlRangeContinue(), 2);
+        total++; passed += Test("templeak range continue destroyed", tlLive - live, 0);
+        live = tlLive; total++; passed += Test("templeak range return value", tlRangeReturn(), 20);
+        total++; passed += Test("templeak range return destroyed", tlLive - live, 0);
+        live = tlLive; total++; passed += Test("templeak range nested value", tlRangeNested(), 9);
+        total++; passed += Test("templeak range nested destroyed", tlLive - live, 0);
+        live = tlLive; total++; passed += Test("templeak range named value", tlRangeNamed(), 32);
+        total++; passed += Test("templeak range named destroyed once", tlLive - live, 0);
+        live = tlLive; total++; passed += Test("templeak range copy() value", tlRangeCopy(), 5);
+        total++; passed += Test("templeak range copy() destroyed", tlLive - live, 0);
+        int aliasTrackSum = t19RunAliasTrackBag();
+        int aliasTrackCopies = t19AliasTrackCopies; int aliasTrackCopyDtors = t19AliasTrackCopyDtors;
+        int interfaceTrackSum = t19RunAliasTrackInterface();
+        int interfaceTrackCopies = t19InterfaceTrackCopies; int interfaceTrackCopyDtors = t19InterfaceTrackCopyDtors;
+        int valueTrackSum = t19RunValueTrackBag();
+        total++; passed += Test("range alias dtor element values", aliasTrackSum * 100 + interfaceTrackSum * 10 + valueTrackSum, 1665);
+        total++; passed += Test("range alias dtor element copies zero", aliasTrackCopies, 0);
+        total++; passed += Test("range alias tagged copies destroyed", aliasTrackCopyDtors == aliasTrackCopies, true);
+        total++; passed += Test("range interface alias element copies zero", interfaceTrackCopies, 0);
+        total++; passed += Test("range interface tagged copies destroyed", interfaceTrackCopyDtors == interfaceTrackCopies, true);
+        int heapNewBefore = t19HeapNew; int heapFreedBefore = t19HeapFreed;
+        int heapAliasSum = t19RunHeapAliasBag();
+        int heapNewDelta = t19HeapNew - heapNewBefore; int heapFreedDelta = t19HeapFreed - heapFreedBefore;
+        total++; passed += Test("range alias heap element values", heapAliasSum, 15);
+        total++; passed += Test("range alias heap allocations freed", heapNewDelta, heapFreedDelta);
+        // ALIASASG cells: value * 1000 + allocations * 10 + leaked blocks, equal to the list twin.
+        total++; passed += Test("aliasasg bag x = prvalue", t19AsgRun(0), 56040);
+        total++; passed += Test("aliasasg bag x = named copies once", t19AsgRun(1), 56030);
+        total++; passed += Test("aliasasg bag x = move named", t19AsgRun(2), 5020);
+        total++; passed += Test("aliasasg explicit alias loop var", t19AsgRun(3), 9020);
+        total++; passed += Test("aliasasg interface get", t19AsgRun(4), 56040);
+        total++; passed += Test("aliasasg overloaded get", t19AsgRun(5), 56040);
+        total++; passed += Test("aliasasg break after store", t19AsgRun(6), 92030);
+        total++; passed += Test("aliasasg nested loops", t19AsgRun(7), 676070);
+        u64 asgBefore = HeapAudit.reportLeaks();
+        total++; passed += Test("aliasasg string element", t19AsgBagString(), 34);
+        total++; passed += Test("aliasasg string element frees", (i64)(HeapAudit.reportLeaks() - asgBefore), (i64)0);
+        total++; passed += Test("aliasasg int element", t19AsgBagInt(), 4142);
+        u64 before = HeapAudit.reportLeaks();
+        int seen = 0;
+        {
+            dictionary<string, int> d = default;
+            d.add("a", 1); d.add("b", 2); d.add("c", 3);
+            for (string k in d.keys()) { if (k == "b") d.remove(k); seen++; }
+            total++; passed += Test("templeak keys() while removing count", d.count(), 2);
+        }
+        total++; passed += Test("templeak keys() visits every key", seen, 3);
+        total++; passed += Test("templeak keys() list freed", (i64)(HeapAudit.reportLeaks() - before), (i64)0);
+    }
+    {
+        int live = tlLive;
+        int got = tlSw(1) * 1000 + tlSw(2) * 100 + tlSw(3) * 10 + tlSw(4);
+        total++; passed += Test("templeak switch case/fallthrough/default value", got, 1000 + 500 + 30 + 9);
+        total++; passed += Test("templeak switch every case destroyed", tlLive - live, 0);
+        live = tlLive; total++; passed += Test("templeak switch arrow value", tlSwArrow(1) * 10 + tlSwArrow(2), 13);
+        total++; passed += Test("templeak switch arrow destroyed", tlLive - live, 0);
+        live = tlLive;
+        total++; passed += Test("templeak switch return value", tlSwReturn(1) + tlSwReturn(2) + tlSwReturn(3), 132);
+        total++; passed += Test("templeak switch return destroyed", tlLive - live, 0);
+        live = tlLive; total++; passed += Test("templeak switch no-match value", tlSwNoDefault(1) * 10 + tlSwNoDefault(5), 10);
+        total++; passed += Test("templeak switch no-match destroyed", tlLive - live, 0);
+        live = tlLive;
+        total++; passed += Test("templeak switch temp dead in case", tlSwInside(1) - live, 0);
+        total++; passed += Test("templeak switch temp dead in default", tlSwInside(2) - live, 0);
+        live = tlLive; total++; passed += Test("templeak switch nested value", tlSwNested(1) * 10 + tlSwNested(2), 127);
+        total++; passed += Test("templeak switch nested destroyed", tlLive - live, 0);
+        live = tlLive; total++; passed += Test("templeak switch loop continue value", tlSwLoop(), 202);
+        total++; passed += Test("templeak switch loop continue destroyed", tlLive - live, 0);
+        live = tlLive;
+        u64 before = HeapAudit.reportLeaks();
+        got = tlSwString(1) * 100 + tlSwString(2) * 10 + tlSwString(3);
+        total++; passed += Test("templeak switch string field value", got, 100 + 20 + 9);
+        total++; passed += Test("templeak switch string field destroyed", tlLive - live, 0);
+        total++; passed += Test("templeak switch string field freed", (i64)(HeapAudit.reportLeaks() - before), (i64)0);
+    }
+
     // === Bug 10: globals are destructed on main's normal return (see _gLeakGate above) ===
     // Populated after the oracle above so it still sees zero; _gLeakGate's destructor re-audits
     // once these have been torn down and fails the process if a buffer survived.
@@ -7640,6 +7838,95 @@ extern int main()
     _gMap.set("k", "v");
     total++; passed += Test("global list live", _gNums.count(), 2);
     total++; passed += Test("global dict live", _gMap.get("k"), "v");
+
+    // collset: set() whose borrowed value IS the slot it releases (l.set(i, l[i])).
+    {
+        u64 before = HeapAudit.reportLeaks();
+        bool ok = false;
+        {
+            list<string> l;
+            l.add("first-element-long-enough-for-heap");
+            l.add("second-element-long-enough-for-heap");
+            l.set(1, l[1]);
+            l.set(0, l[1]);
+            list<list<int>> ll;
+            list<int> a;
+            a.add(7); a.add(8);
+            ll.add(a);
+            ll.set(0, ll[0]);
+            dictionary<int, string> d;
+            d.add(1, "dictionary-value-long-enough-heap");
+            d.add(2, "other-dictionary-value-long-enough");
+            d.set(1, d.get(1));
+            d.set(2, d.get(1));
+            btree<int, string> bt;
+            bt.set(1, "btree-value-one-long-enough-for-heap");
+            bt.set(2, "btree-value-two-long-enough-for-heap");
+            bt.set(1, bt.get(1));
+            bt.set(2, bt.get(1));
+            ok = l.count() == 2 && l[1] == "second-element-long-enough-for-heap" && l[0] == "second-element-long-enough-for-heap"
+                && ll[0].count() == 2 && ll[0][1] == 8 && d.get(1) == "dictionary-value-long-enough-heap"
+                && d.get(2) == "dictionary-value-long-enough-heap"
+                && bt.get(1) == "btree-value-one-long-enough-for-heap" && bt.get(2) == "btree-value-one-long-enough-for-heap";
+        }
+        total++; passed += Test("collset_set_self_element", ok && HeapAudit.reportLeaks() == before, true);
+    }
+    {
+        u64 before = HeapAudit.reportLeaks();
+        bool ok = false;
+        {
+            array<string> arr;
+            arr.init(2);
+            arr.set(0, "first-element-long-enough-for-heap-buffer");
+            arr.set(1, "second-element-long-enough-for-heap-buffer");
+            arr.set(1, arr[1]);
+            ok = arr[0] == "first-element-long-enough-for-heap-buffer" && arr[1] == "second-element-long-enough-for-heap-buffer";
+        }
+        total++; passed += Test("collset_array_set_self_element", ok && HeapAudit.reportLeaks() == before, true);
+    }
+    {
+        // Self set of a native owner: exactly one copy() and one destructor per set, value intact.
+        u64 before = HeapAudit.reportLeaks();
+        bool ok = false;
+        {
+            list<CollsetCounted> l;
+            CollsetCounted x = default;
+            x.field = 9; x.data[1] = 42;
+            l.add(x);
+            dictionary<int, CollsetCounted> d;
+            d.add(1, x);
+            array<CollsetCounted> arr;
+            arr.init(1);
+            arr.set(0, x);
+            btree<int, CollsetCounted> bt;
+            bt.set(1, x);
+            collsetCopies = 0; collsetDtors = 0;
+            l.set(0, l[0]);
+            d.set(1, d.get(1));
+            arr.set(0, arr[0]);
+            bt.set(1, bt.get(1));
+            ok = collsetCopies == 4 && collsetDtors == 4 && l[0].field == 9 && l[0].data[1] == 42
+                && d.get(1).data[1] == 42 && arr[0].data[1] == 42 && bt.get(1).data[1] == 42;
+        }
+        total++; passed += Test("collset_set_self_native_counts", ok && HeapAudit.reportLeaks() == before, true);
+    }
+    {
+        // Guard leg (passes pre-fix too): 1 alloc is the call-site move, 1 free the old element; no copy.
+        u64 before = HeapAudit.reportLeaks();
+        bool ok = false;
+        {
+            list<string> m;
+            m.add("first-element-long-enough-for-heap");
+            m.add("second-element-long-enough-for-heap");
+            string t = "moved-in-element-long-enough-for-heap";
+            t392AuditAllocations = 0; t392AuditFrees = 0;
+            __alloc_audit_hook = t392CountAlloc; __free_audit_hook = t392CountFree;
+            m.set(0, move t);
+            __alloc_audit_hook = cflat_heap_audit_alloc; __free_audit_hook = cflat_heap_audit_free;
+            ok = t392AuditAllocations == 1u && t392AuditFrees == 1u && m[0] == "moved-in-element-long-enough-for-heap";
+        }
+        total++; passed += Test("collset_set_move_no_copy", ok && HeapAudit.reportLeaks() == before, true);
+    }
 
     if (passed == total)
     {

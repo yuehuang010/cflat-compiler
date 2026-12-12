@@ -7671,7 +7671,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                         compiler->MarkVariableFieldMoved(source.CallerName, source.MovePathKey);
                     else if (!source.FieldName.empty())
                         compiler->MarkVariableFieldMoved(source.CallerName, source.FieldName);
-                    else
+                    else if (!compiler->IsExplicitMoveExemptCxxVariable(source.CallerName))
                         compiler->MarkVariableMoved(source.CallerName, source.PointeeMove);
                 }
             consumeNewCxxTernaryElision(cxxCallArgumentValue);

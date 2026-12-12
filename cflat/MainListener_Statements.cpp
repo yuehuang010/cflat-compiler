@@ -5069,10 +5069,22 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             LogErrorContext(errCtx, compiler->DescribeCodeValueIntoData(
                 CodeValueDestSpelling(retTV), "return", CodeValueCastAdvice(retTV)));
         }
+        const bool coreUniqueMoveParamInterfaceReturn = compiler->currentFunctionReturnTV.IsMove
+            && compiler->currentFunctionReturnTV.IsFatInterfaceValue()
+            && compiler->IsCoreUniqueType(returnNV.TypeAndValue.TypeName)
+            && compiler->IsMoveOrCoreUniqueValue(returnNV.TypeAndValue)
+            && compiler->IsFunctionParameterStorage(returnNV.Storage)
+            && !returnNV.IsExplicitMove;
+        if (coreUniqueMoveParamInterfaceReturn)
+        {
+            CheckMovedValueRead(returnNV, nullptr);
+            returnNV.IsExplicitMove = true;
+        }
         // A desugared unique<T> local returned through an owning interface return releases its
         // raw pointee for the existing interface boxing path. The wrapper slot is nulled first,
         // so its normal scope-exit destructor remains harmless.
-        if (compiler->currentFunctionReturnTV.IsInterface
+        if (!coreUniqueMoveParamInterfaceReturn
+            && compiler->currentFunctionReturnTV.IsInterface
             && !returnNV.TypeAndValue.Pointer
             && compiler->IsCoreUniqueType(returnNV.TypeAndValue.TypeName)
             && returnNV.Storage != nullptr)
@@ -5414,6 +5426,16 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
         }
         bool coreUniqueRawReturn = !aliasRefReturn && cxxRefReturnAddr == nullptr
             && compiler->IsCoreUniqueToRawPointer(returnNV, compiler->currentFunctionReturnTV);
+        const bool coreUniqueMoveParamReturn = compiler->currentFunctionReturnTV.IsMove
+            && compiler->IsCoreUniqueType(returnNV.TypeAndValue.TypeName)
+            && compiler->IsMoveOrCoreUniqueValue(returnNV.TypeAndValue)
+            && compiler->IsFunctionParameterStorage(returnNV.Storage)
+            && !returnNV.IsExplicitMove;
+        if (coreUniqueMoveParamReturn)
+        {
+            CheckMovedValueRead(returnNV, nullptr);
+            returnNV.IsExplicitMove = true;
+        }
         auto right = coreUniqueRawReturn
             ? compiler->CreateCoreUniqueRawPointerCall(returnNV, compiler->currentFunctionReturnTV)
             : cxxRefReturnAddr != nullptr ? cxxRefReturnAddr
@@ -6562,6 +6584,15 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                             compiler->currentFunctionReturnTypeName);
                     }
         }
+        // A heap box made from a produced class temp has no caller to free it: a non-'move'
+        // return of such an owning local is refused, as its stack box was.
+        if (right != nullptr && right->getType() == compiler->GetFatPtrType()
+            && compiler->currentFunction != nullptr && !compiler->currentFunctionReturnsOwned
+            && returnNV.Storage != nullptr)
+            if (const auto* owner = compiler->FindVariableByStorage(returnNV.Storage);
+                owner != nullptr && owner->OwnsProducedInterfaceBox)
+                LogInterfaceReturnDangle(errCtx, BoxedStructNameOfFatValue(right, compiler),
+                                         compiler->currentFunctionReturnTypeName);
         // T522: an interface produced by a non-'move' call borrows that call's pointer arguments.
         if (right != nullptr && returnedFatFrameSlot == nullptr && llvm::isa<llvm::CallBase>(right)
             && compiler->currentFunction != nullptr
@@ -6999,8 +7030,11 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                 {
                     // Extract the data pointer (field 1) from the interface fat ptr and bind it.
                     auto* dataPtr = compiler->builder->CreateExtractValue(ctx.condValue, { 1u }, "typecase_data");
-                    auto* alloca = compiler->AllocaAtEntry(dataPtr->getType(), nullptr, it->second.boundVarName);
-                    compiler->builder->CreateStore(dataPtr, alloca);
+                    llvm::Value* alloca = compiler->AllocaAtEntry(dataPtr->getType(), nullptr, it->second.boundVarName);
+                    auto* bindStore = compiler->builder->CreateStore(dataPtr, alloca);
+                    // Judged at switch end: an escaping binding retires the owned scrutinee's guard.
+                    if (ctx.scrutineeBindSlot != nullptr || ctx.scrutineeNamedSlot != nullptr)
+                        ctx.scrutineeArmBinds.push_back({ dataPtr, bindStore });
 
                     LLVMBackend::NamedVariable nv;
                     nv.Storage  = alloca;
@@ -7479,14 +7513,55 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                     auto* collectionRetValue = compiler->lastCxxRetValue_;
 
                     // Spill into alloca if the collection was returned by value (no storage)
+                    bool collectionBound = false;
                     if (collNV.Storage == nullptr && collNV.Primary != nullptr)
                     {
                         llvm::Type* ty = collNV.BaseType;
                         if (!ty) ty = compiler->GetType(collNV.TypeAndValue);
-                        auto spill = compiler->CreateAlloca(ty);
-                        compiler->CreateAssignment(collNV.Primary, spill);
+                        /*
+                         * An owning by-value result (`for (x in mk())`, `.copy()`, `keys()`) is the
+                         * object __range names ([stmt.ranged]): bind it as a hidden loop-scope local so
+                         * the loop scope destroys it once on every exit (end, break, return).
+                         */
+                        const auto& collTv = collNV.TypeAndValue;
+                        const bool ownsCollectionTemp = compiler->IsProducedTempValue(collNV.Primary)
+                            && !collTv.Pointer && !collTv.IsAlias && !collTv.IsArrayView
+                            && !collTv.IsInterface && !collNV.IsAliasBorrow && !collNV.FromOwningTempField
+                            && !collTv.TypeName.empty() && collTv.TypeName != "string"
+                            && !compiler->IsCxxRecord(collTv.TypeName)
+                            && compiler->IsOwningValueType(collTv.TypeName);
+                        llvm::Value* spill = nullptr;
+                        // A classified struct is destroyed in its own sret slot (no bitwise relocation).
+                        if (ownsCollectionTemp && compiler->IsLoweredCFlatOnlyStruct(collTv.TypeName))
+                        {
+                            llvm::Value* slot = nullptr;
+                            if (collNV.Primary == compiler->lastLoweredRetValue_)
+                                slot = compiler->lastLoweredRetTemp_;
+                            else if (auto* load = llvm::dyn_cast<llvm::LoadInst>(collNV.Primary))
+                                slot = load->getPointerOperand();
+                            if (llvm::isa_and_nonnull<llvm::AllocaInst>(slot))
+                                spill = slot;
+                        }
+                        if (spill == nullptr)
+                        {
+                            spill = compiler->CreateAlloca(ty);
+                            compiler->CreateAssignment(collNV.Primary, spill);
+                        }
                         collNV.Storage = spill;
                         collNV.Primary = nullptr;
+                        if (ownsCollectionTemp)
+                        {
+                            auto collectionType = collTv;
+                            collectionType.VariableName = "__cflat_range_collection";
+                            auto& collectionVariable =
+                                compiler->GetOrCreateStackVariable(collectionType.VariableName);
+                            collectionVariable.Storage = spill;
+                            collectionVariable.Primary = nullptr;
+                            collectionVariable.BaseType = ty;
+                            collectionVariable.TypeAndValue = collectionType;
+                            compiler->RecordMoveGenBind(collectionType.VariableName);
+                            collectionBound = true;
+                        }
                     }
 
                     // Parsed once for every leg below (WinRT, fixed array, interface, container)
@@ -8503,7 +8578,11 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                     auto indexAlloca = compiler->CreateAlloca(i32Ty);
                     compiler->builder->CreateStore(compiler->builder->getInt32(0), indexAlloca);
 
-                    // Pre-allocate the element variable in the init block (one alloca for all iterations)
+                    // `break` frees frames down to the first resume frame: this one keeps the bound
+                    // collection out of that walk, so only the loop exit (or a return) destroys it.
+                    if (collectionBound)
+                        compiler->InitializeBlock(nullptr, true, blockIncrement, blockResume, blockResume);
+                    // Keep the element binding in the range scope, which the collection temp adds.
                     auto elemAlloca = compiler->CreateLocalVariable(elemType);
                     compiler->GetOrCreateStackVariable(varName).IsRangeForBorrow = true;
 
@@ -8528,6 +8607,23 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                     llvm::Value* elemStorage = nullptr;
                     llvm::Value* rangeCollectionValue = nullptr;
                     llvm::Value* rangeHeaderStorage = nullptr;
+                    auto bindRangeAliasResult = [&]() {
+                        if (!compiler->lastCallReturnType.IsAlias
+                            || compiler->lastCallReturnType.Pointer || elemVal == nullptr)
+                            return;
+                        // Same 1-index element GEP as the list slot, so stores take the element arm.
+                        elemStorage = compiler->builder->CreateGEP(compiler->GetType(elemType), elemVal,
+                            compiler->builder->getInt64(0), "rangealiasslot");
+                        if (elemType.IsAlias)
+                        {
+                            elemVal = nullptr;
+                            return;
+                        }
+                        elemVal = compiler->builder->CreateLoad(
+                            compiler->GetType(elemType), elemStorage, "rangealiasvalue");
+                        elemVal = compiler->ClearStringOwnedBit(elemVal);
+                        elemVal = compiler->ClearStructOwnedBits(elemVal, elemType.TypeName);
+                    };
                     // A 2-D row loop variable (`int[] r in m`) is a view of the row: its own slot
                     // takes the row's first element and the row's extent as its count.
                     const bool rowViewLoop = isFixedArray && elemType.IsArrayView
@@ -8611,20 +8707,14 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                     {
                         elemVal = compiler->CallInterfaceMethod(ifacePtr, collNV.TypeAndValue.TypeName, "get", { indexNV },
                             nullptr, &collNV);
-                        if (compiler->lastCallReturnType.IsAlias
-                            && !compiler->lastCallReturnType.Pointer && elemVal != nullptr)
-                        {
-                            elemVal = compiler->builder->CreateLoad(
-                                compiler->GetType(elemType), elemVal, "rangealiasvalue");
-                            elemVal = compiler->ClearStringOwnedBit(elemVal);
-                            elemVal = compiler->ClearStructOwnedBits(elemVal, elemType.TypeName);
-                        }
+                        bindRangeAliasResult();
                     }
                     else
                     {
                         LLVMBackend::NamedVariable selfArg = collNV;
                         selfArg.TypeAndValue.VariableName = "";
                         elemVal = compiler->CreateOverloadedFunctionCall("get", { selfArg, indexNV });
+                        bindRangeAliasResult();
                     }
 
                     auto& rangeVariable = compiler->GetOrCreateStackVariable(varName);
@@ -8635,6 +8725,11 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                         rangeVariable.Storage = elemStorage;
                         rangeVariable.Primary = nullptr;
                         rangeVariable.BaseType = compiler->GetType(elemType);
+                        if (elemType.IsAlias)
+                        {
+                            rangeVariable.IsAliasBorrow = true;
+                            rangeVariable.IsOwning = false;
+                        }
                     }
                     else if (elemVal)
                     {
@@ -8692,6 +8787,7 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
 
                     // Resume
                     compiler->InitializeBlock(blockResume, false);
+                    if (collectionBound) compiler->CreateBlockBreak(nullptr, true);
                     compiler->CreateBlockBreak(nullptr, true);
 
                     return;
@@ -8932,6 +9028,7 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                 // (A `return` inside a case leaks on that path - the same documented across-branch
                 // temp limitation that applies elsewhere.)
                 size_t pendingBefore = compiler->pendingOwnedStringTemps.size();
+                const auto scrutineeTempMark = compiler->MarkOwnedTemps();
                 // Same evaluation ParseExpression performs, but keeping the operand's signedness:
                 // case labels are converted into the operand's type and that needs its signedness.
                 llvm::Value* condVal = nullptr;
@@ -8977,6 +9074,53 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                     && std::find(scrutineeTemps.begin(), scrutineeTemps.end(), condVal) == scrutineeTemps.end())
                     scrutineeTemps.push_back(condVal);
                 compiler->lastCallReturnsOwned = false;
+                /*
+                 * An unadopted `move IFace` type-switch scrutinee is bound as a hidden local of a scope
+                 * around the switch, so every exit (end, break, no match, return, continue) frees it once.
+                 */
+                bool ifaceScrutineeScope = false;
+                if (switchCtx.isTypeSwitch && compiler->IsOwningInterfaceTempValue(condVal))
+                {
+                    LLVMBackend::TypeAndValue scrutineeType;
+                    scrutineeType.TypeName = compiler->FindOwnedReturnEntry(condVal)->TypeName;
+                    scrutineeType.IsInterface = true;
+                    scrutineeType.VariableName = "__cflat_switch_scrutinee";
+                    compiler->SuppressCallerRelease(condVal);
+                    compiler->InitializeBlock(nullptr, true);
+                    auto* slot = compiler->CreateAlloca(compiler->GetFatPtrType());
+                    compiler->builder->CreateStore(condVal, slot);
+                    auto& scrutineeVariable = compiler->GetOrCreateStackVariable(scrutineeType.VariableName);
+                    scrutineeVariable.Storage = slot;
+                    scrutineeVariable.Primary = nullptr;
+                    scrutineeVariable.BaseType = compiler->GetFatPtrType();
+                    scrutineeVariable.TypeAndValue = scrutineeType;
+                    scrutineeVariable.IsOwning = true;
+                    scrutineeVariable.OwnsInterfaceBox = true;
+                    compiler->RecordMoveGenBind(scrutineeType.VariableName);
+                    auto* bindSlot = compiler->CreateAlloca(compiler->builder->getPtrTy());
+                    compiler->builder->CreateStore(
+                        compiler->builder->CreateExtractValue(condVal, { 1u }, "scrutinee_data"), bindSlot);
+                    scrutineeVariable.InterfaceReleaseGuardSlot = bindSlot;
+                    switchCtx.scrutineeBindSlot = bindSlot;
+                    ifaceScrutineeScope = true;
+                }
+                // A named owning local scrutinee is a load of its storage; its scope exit frees
+                // that box, so an escaping arm must null the storage's data field.
+                if (switchCtx.isTypeSwitch && !ifaceScrutineeScope)
+                    if (auto* scrutLoad = llvm::dyn_cast<llvm::LoadInst>(condVal))
+                        if (const auto* owner = compiler->FindVariableByStorage(scrutLoad->getPointerOperand());
+                            owner != nullptr && compiler->IsOwningInterfaceValue(*owner))
+                            switchCtx.scrutineeNamedSlot = scrutLoad->getPointerOperand();
+
+                // The scrutinee is a full-expression ([stmt.switch]): its other temps (`switch
+                // (mk().tag)`) die before dispatch. A string compare chain reads it, so it flushes later.
+                const auto afterScrutinee = compiler->MarkOwnedTemps();
+                const bool scrutineeHasOtherTemps = afterScrutinee.Closures != scrutineeTempMark.Closures
+                    || afterScrutinee.Structs != scrutineeTempMark.Structs
+                    || afterScrutinee.Ptrs != scrutineeTempMark.Ptrs
+                    || afterScrutinee.NewPtrs != scrutineeTempMark.NewPtrs;
+                if (scrutineeHasOtherTemps && !switchCtx.isTypeSwitch && !switchCtx.isStringSwitch)
+                    compiler->FlushOwnedTempsSince(scrutineeTempMark, nullptr);
 
                 switchCtx.dispatchBlock = compiler->builder->GetInsertBlock();
 
@@ -9149,6 +9293,13 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                         return raw.substr(0, bytes).str();
                     };
                     std::set<std::string> seenStringLabels;
+                    /*
+                     * Scrutinee temps outlive the compare chain: every match (and the no-match edge)
+                     * joins one block that flushes them once, then dispatches on the matched index.
+                     */
+                    llvm::BasicBlock* matchedBlock = scrutineeHasOtherTemps
+                        ? compiler->CreateBasicBlock("switchStrMatched") : nullptr;
+                    std::vector<std::pair<llvm::BasicBlock*, llvm::BasicBlock*>> matchedEdges;
 
                     for (auto* labeledCtx : orderedCaseLabels)
                     {
@@ -9173,10 +9324,33 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                             isEqual = compiler->builder->CreateICmpEQ(cmpResult, i32Zero);
                         }
                         if (isEqual == nullptr) isEqual = compiler->builder->getFalse();
-                        compiler->builder->CreateCondBr(isEqual, entry.block, nextBlock);
+                        if (matchedBlock != nullptr)
+                        {
+                            matchedEdges.emplace_back(compiler->builder->GetInsertBlock(), entry.block);
+                            compiler->builder->CreateCondBr(isEqual, matchedBlock, nextBlock);
+                        }
+                        else
+                            compiler->builder->CreateCondBr(isEqual, entry.block, nextBlock);
                         compiler->SwitchToBlock(nextBlock);
                     }
-                    compiler->CreateJump(switchDefault);
+                    if (matchedBlock != nullptr)
+                    {
+                        matchedEdges.emplace_back(compiler->builder->GetInsertBlock(), switchDefault);
+                        compiler->CreateJump(matchedBlock);
+                        compiler->SwitchToBlock(matchedBlock);
+                        auto* i32Ty = compiler->builder->getInt32Ty();
+                        auto* matchedIndex = compiler->builder->CreatePHI(
+                            i32Ty, (unsigned)matchedEdges.size(), "switchStrIndex");
+                        for (size_t e = 0; e < matchedEdges.size(); ++e)
+                            matchedIndex->addIncoming(llvm::ConstantInt::get(i32Ty, e), matchedEdges[e].first);
+                        compiler->FlushOwnedTempsSince(scrutineeTempMark, nullptr);
+                        auto* indexSwitch = compiler->builder->CreateSwitch(
+                            matchedIndex, switchDefault, (unsigned)matchedEdges.size());
+                        for (size_t e = 0; e + 1 < matchedEdges.size(); ++e)
+                            indexSwitch->addCase(llvm::ConstantInt::get(i32Ty, e), matchedEdges[e].second);
+                    }
+                    else
+                        compiler->CreateJump(switchDefault);
                 }
                 else
                 {
@@ -9241,6 +9415,7 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                 // without a default, from the dispatch itself (pre-switch state).
                 auto exitMoved = std::move(switchStack.back().exitMoved);
                 auto exitOwnFlag = std::move(switchStack.back().exitOwnFlag);
+                auto scrutineeArmBinds = std::move(switchStack.back().scrutineeArmBinds);
                 switchStack.pop_back();
                 for (const auto& snap : exitMoved)
                     compiler->MergeMovedStateInto(snap);
@@ -9270,6 +9445,23 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                 // in the switch-entry block, which dominates resumeBlock.
                 for (auto* t : scrutineeTemps)
                     compiler->RegisterOwnedStringTemp(t);
+                // An arm whose binding is anything but a plain borrow (copied, captured, consumed,
+                // returned, stored) hands the box to the user: null its owner (leak, not free).
+                for (const auto& [data, bindStore] : scrutineeArmBinds)
+                    if (compiler->TypeCaseBindingMayEscape(data))
+                    {
+                        if (switchCtx.scrutineeNamedSlot != nullptr)
+                            // Named owner: null it right before the consuming instruction, not on entry.
+                            compiler->NullOwnerAtConsumption(data, llvm::cast<llvm::StoreInst>(bindStore),
+                                switchCtx.scrutineeNamedSlot);
+                        else
+                        {
+                            llvm::IRBuilder<> at(bindStore->getParent(), std::next(bindStore->getIterator()));
+                            at.CreateStore(llvm::ConstantPointerNull::get(at.getPtrTy()), switchCtx.scrutineeBindSlot);
+                        }
+                    }
+                if (ifaceScrutineeScope)
+                    compiler->CreateBlockBreak(nullptr, true);
                 return;
             }
         }
@@ -10494,10 +10686,92 @@ void MainListener::GenerateDefaultParamOverloads(
                         "initializer form is not supported; use '= default' or an explicit expression",
                         params[i].VariableName, SpellType(*compiler, params[i])));
 
+                if (initCtx->assignmentExpression() != nullptr && defaultVal != nullptr
+                    && !params[i].Pointer && !params[i].ElemPointer)
+                {
+                    LLVMBackend::NamedVariable conversionArg = defaultArg;
+                    conversionArg.Primary = defaultVal;
+                    conversionArg.BaseType = defaultVal->getType();
+                    if (defaultVal->getType()->isIntegerTy()
+                        && conversionArg.TypeAndValue.TypeName != "bool")
+                    {
+                        const unsigned valueBits = defaultVal->getType()->getIntegerBitWidth();
+                        if (conversionArg.TypeAndValue.IsInteger() != (int)valueBits
+                            || (defaultIsUnsigned
+                                != (conversionArg.TypeAndValue.IsUnsignedInteger() != -1)))
+                        {
+                            if (valueBits == 8) conversionArg.TypeAndValue.TypeName = defaultIsUnsigned ? "u8" : "i8";
+                            else if (valueBits == 16) conversionArg.TypeAndValue.TypeName = defaultIsUnsigned ? "u16" : "i16";
+                            else if (valueBits == 32) conversionArg.TypeAndValue.TypeName = defaultIsUnsigned ? "u32" : "i32";
+                            else if (valueBits == 64) conversionArg.TypeAndValue.TypeName = defaultIsUnsigned ? "u64" : "i64";
+                            else if (valueBits == 128) conversionArg.TypeAndValue.TypeName = defaultIsUnsigned ? "u128" : "i128";
+                        }
+                    }
+                    const auto conversion = compiler->ClassifyScalarArgConversion(
+                        conversionArg, params[i]);
+                    if (conversion == LLVMBackend::ScalarArgConversion::EnumMismatch)
+                        LogErrorContext(initCtx->assignmentExpression(), std::format(
+                            "default argument for parameter '{}' has an incompatible enum type at a call",
+                            params[i].VariableName));
+                    else if (defaultVal->getType()->isIntegerTy()
+                        && params[i].IsInteger() > 0 && params[i].TypeName != "bool")
+                    {
+                        // A constant default is judged by value, whether it is a literal or a
+                        // loaded enumerator / macro; a nonconstant one converts like an initializer.
+                        std::optional<llvm::APInt> constant;
+                        if (auto* literal = llvm::dyn_cast<llvm::ConstantInt>(defaultVal))
+                            constant = literal->getValue();
+                        else
+                        {
+                            compiler->SetFoldingArrayDim(true);
+                            auto folded = FoldCompileTimeIntWide(compiler, initCtx->assignmentExpression());
+                            compiler->SetFoldingArrayDim(false);
+                            // The fold sign-extends; an unsigned default (u8 enum 200) re-widens from its own width.
+                            const unsigned defaultBits = defaultVal->getType()->getIntegerBitWidth();
+                            if (folded)
+                                constant = defaultIsUnsigned && defaultBits < 64
+                                    ? llvm::APInt(64, (uint64_t)*folded, true).trunc(defaultBits).zext(64)
+                                    : llvm::APInt(64, (uint64_t)*folded, /*isSigned*/ true);
+                        }
+                        if (constant)
+                        {
+                            const unsigned targetBits = (unsigned)params[i].IsInteger();
+                            const bool targetUnsigned = params[i].IsUnsignedInteger() != -1;
+                            bool fits = false;
+                            // Same literal fit as an explicit argument: u8 takes -128..255 (f(-1) -> 255).
+                            if (targetUnsigned)
+                                fits = defaultIsUnsigned ? constant->getActiveBits() <= targetBits
+                                    : (constant->isSignedIntN(targetBits)
+                                        || (!constant->isNegative() && constant->getActiveBits() <= targetBits));
+                            else if (defaultIsUnsigned)
+                                fits = constant->getActiveBits() < targetBits;
+                            else
+                                fits = constant->isSignedIntN(targetBits);
+                            if (!fits)
+                                LogErrorContext(initCtx->assignmentExpression(), std::format(
+                                    "default argument for parameter '{}' narrows to '{}' (no implicit "
+                                    "narrowing at a call); cast it explicitly",
+                                    params[i].VariableName, SpellType(*compiler, params[i])));
+                        }
+                    }
+                }
+
                 // A default value is a declaration initializer, so convert it into the
                 // parameter's own slot exactly as an initializer does - the forwarding call
                 // below claims the parameter's type, and an unconverted value (an i8 '2' for a
                 // 'bool', an i16 '300' for a 'u8') reached the module verifier instead.
+                // A floating default converts to the slot like a declaration initializer: float <->
+                // double by rounding, to an integer slot refused exactly as an initializer is.
+                if (defaultVal != nullptr && !params[i].Pointer && defaultVal->getType()->isFloatingPointTy())
+                {
+                    auto* slotType = compiler->GetType(params[i]);
+                    if (slotType != nullptr && slotType->isIntegerTy(1))
+                        defaultVal = compiler->CoerceToBoolCondition(defaultVal);
+                    else if (slotType != nullptr && slotType->isIntegerTy())
+                        compiler->RefuseImplicitFloatToInt(defaultVal, slotType, params[i].IsUnsignedInteger() != -1);
+                    else if (slotType != nullptr && slotType->isFloatingPointTy() && slotType != defaultVal->getType())
+                        defaultVal = compiler->builder->CreateFPCast(defaultVal, slotType);
+                }
                 if (defaultVal != nullptr && !params[i].Pointer && defaultVal->getType()->isIntegerTy())
                 {
                     auto* slotType = compiler->GetType(params[i]);

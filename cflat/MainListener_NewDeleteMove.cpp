@@ -115,8 +115,15 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
                 return {};
             }
             compiler->pendingInitAllocAlign = 0;
-            llvm::Value* countVal = ParseAssignmentExpression(ctx->assignmentExpression());
+            auto countNV = ParseAssignmentExpressionNamed(ctx->assignmentExpression());
+            llvm::Value* countVal = LoadNamedVariable(countNV);
             if (countVal == nullptr) return {};
+            if (countVal->getType()->isIntegerTy() && countVal->getType()->getIntegerBitWidth() > 64)
+            {
+                LogErrorContext(ctx, std::format("array count of type '{}' must fit in 64 bits; "
+                    "cast it to i64 or u64", countNV.TypeAndValue.TypeName));
+                return {};
+            }
             llvm::Value* ctorVal = compiler->CreateOverloadedFunctionCall(arrayNewDesugarTarget.TypeName, {});
             if (ctorVal == nullptr) return {};
             auto* arrTy = ctorVal->getType();
@@ -128,7 +135,8 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
             selfArg.Primary = ctorVal;
             selfArg.BaseType = arrTy;
             LLVMBackend::NamedVariable countArg;
-            countArg.Primary = compiler->Upconvert(countVal, compiler->builder->getInt32Ty());
+            countArg.Primary = compiler->Upconvert(countVal, compiler->builder->getInt32Ty(),
+                countNV.TypeAndValue.IsUnsignedInteger() != -1);
             countArg.BaseType = countArg.Primary->getType();
             countArg.TypeAndValue.TypeName = "int";
             compiler->CreateOverloadedFunctionCall("init", { selfArg, countArg });
@@ -154,7 +162,7 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
         {
             // A C++ class left as an opaque shell on purpose (virtual inheritance) names its own
             // refusal, the same one a by-value local gets, instead of a generic size failure.
-            if (!compiler->RejectUnsupportedCxxLayout(typeName))
+            if (!compiler->RejectUnsupportedCxxLayout(typeName) && !compiler->RejectClashedCRecord(typeName))
                 LogErrorContext(ctx, std::format("'new': cannot compute size of unsized or unresolved type '{}'",
                     SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName = typeName })));
             return {};
@@ -1205,8 +1213,16 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
         llvm::Value* count = nullptr;
         if (isArray)
         {
-            count = ParseAssignmentExpression(ctx->assignmentExpression());
-            count = compiler->Upconvert(count, compiler->builder->getInt64Ty());
+            auto countNV = ParseAssignmentExpressionNamed(ctx->assignmentExpression());
+            count = LoadNamedVariable(countNV);
+            if (count != nullptr && count->getType()->isIntegerTy() && count->getType()->getIntegerBitWidth() > 64)
+            {
+                LogErrorContext(ctx, std::format("array count of type '{}' must fit in 64 bits; "
+                    "cast it to i64 or u64", countNV.TypeAndValue.TypeName));
+                return {};
+            }
+            count = compiler->Upconvert(count, compiler->builder->getInt64Ty(),
+                countNV.TypeAndValue.IsUnsignedInteger() != -1);
             sizeVal = compiler->builder->CreateMul(sizeVal, count, "arraysz");
         }
 
@@ -2523,18 +2539,36 @@ LLVMBackend::NamedVariable MainListener::ParseDeleteExpression(CFlatParser::Dele
         // elemIsPtr suppresses destructor calls for pointer-element arrays (e.g. list<T*> buffer).
         llvm::Value* freeBase = ptrVal;
         llvm::Value* sizeExprCount = nullptr;
+        // The count keeps its own signedness: a u8 / u16 count must not sign-extend (ParseExpression, but
+        // the Named parse also reports it).
+        bool sizeExprUnsigned = false;
+        auto parseSizeExpr = [&]() -> llvm::Value* {
+            auto countExpr = ctx->deleteArraySize()->expression();
+            auto countNV = ParseAssignmentExpressionNamed(countExpr->assignmentExpression());
+            sizeExprUnsigned = countNV.TypeAndValue.IsUnsignedInteger() != -1;
+            llvm::Value* value = LoadNamedVariable(countNV);
+            if (value->getType()->isIntegerTy() && value->getType()->getIntegerBitWidth() > 64)
+            {
+                LogErrorContext(ctx, std::format("array count of type '{}' must fit in 64 bits; "
+                    "cast it to i64 or u64", countNV.TypeAndValue.TypeName));
+                return nullptr;
+            }
+            ProcessPlusPlus();
+            EnsureOperatorBoolForValue(value);
+            return value;
+        };
         if (hasSizeExpr && !isRawFree && compiler->IsDataStructure(typeName) && !elemIsPtr)
         {
             llvm::Function* elemDtor = compiler->GetFullDestructorForDelete(typeName);
             if (elemDtor)
             {
-                llvm::Value* arrCount = ParseExpression(ctx->deleteArraySize()->expression());
+                llvm::Value* arrCount = parseSizeExpr();
                 sizeExprCount = arrCount;
-                compiler->EmitCountedArrayDestruction(ptrVal, typeName, arrCount);
+                compiler->EmitCountedArrayDestruction(ptrVal, typeName, arrCount, sizeExprUnsigned);
             }
         }
         if (cxxAllocator && hasSizeExpr && !isRawFree && sizeExprCount == nullptr)
-            sizeExprCount = ParseExpression(ctx->deleteArraySize()->expression());
+            sizeExprCount = parseSizeExpr();
 
         // 2. Convert free base to void*
         auto* voidPtrTy = cflat_llvm::PointerTo(compiler->builder->getInt8Ty());
@@ -4102,7 +4136,8 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
                         || argNV.TypeAndValue.TypeName == "__c_fn_ptr";
                     if (!argNV.IsElementAccess && argNV.FieldName.empty()
                         && !argNV.IsBorrowed && !callableValue
-                        && !compiler->IsCoreUniqueType(argNV.TypeAndValue.TypeName))
+                        && !compiler->IsCoreUniqueType(argNV.TypeAndValue.TypeName)
+                        && !compiler->IsExplicitMoveExemptCxxClass(argNV.TypeAndValue.TypeName))
                         compiler->MarkVariableMoved(argNV.CallerName, movedPointee);
                     markMovedPath();
                     if (std::string key = compiler->UniqueFieldNullKey(argNV); !key.empty())
@@ -4136,7 +4171,8 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
                     || compiler->GetEncodedClosureType(argNV.TypeAndValue.TypeName) != nullptr
                     || argNV.TypeAndValue.TypeName == "__c_fn_ptr";
                 if (!argNV.IsElementAccess && argNV.FieldName.empty() && !argNV.IsBorrowed
-                    && !callableValue && !compiler->IsCoreUniqueType(argNV.TypeAndValue.TypeName))
+                    && !callableValue && !compiler->IsCoreUniqueType(argNV.TypeAndValue.TypeName)
+                    && !compiler->IsExplicitMoveExemptCxxClass(argNV.TypeAndValue.TypeName))
                     compiler->MarkVariableMoved(argNV.CallerName, movedPointee);
                 markMovedPath();
                 // A field move of a `unique` wrapper nulls the FIELD path, like a moved local.
@@ -4444,11 +4480,26 @@ LLVMBackend::NamedVariable MainListener::ParseOperatorStringExpression(CFlatPars
         {
             for (auto* argExpr : argList->argumentNamedExpression())
             {
-                llvm::Value* argVal = ParseAssignmentExpression(argExpr->assignmentExpression());
+                // Same operand parse as an ordinary call argument, so the narrow name survives.
+                LLVMBackend::NamedVariable parsed = ParseAssignmentExpressionNamed(argExpr->assignmentExpression());
+                // A variable operand arrives as storage only; load it as the ordinary call path does.
+                llvm::Value* argVal = parsed.Primary != nullptr ? parsed.Primary : compiler->LoadArgStorage(parsed);
                 if (!argVal) break;
                 LLVMBackend::NamedVariable argVar;
                 argVar.Primary = argVal;
                 argVar.BaseType = argVal->getType();
+                // A narrow operand ranks by its own name (u8 stays unsigned). char and char-backed enums
+                // rank as i8 so the explicit form never picks the char overload; unnamed ones take the width.
+                if (auto* narrow = llvm::dyn_cast<llvm::IntegerType>(argVal->getType());
+                    narrow != nullptr && narrow->getBitWidth() > 1 && narrow->getBitWidth() < 32)
+                {
+                    std::string name = parsed.TypeAndValue.TypeName;
+                    if (auto backing = compiler->enumBackingTypes.find(name); backing != compiler->enumBackingTypes.end())
+                        name = backing->second;
+                    if (name.empty() || name == "char")
+                        name = narrow->getBitWidth() == 8 ? "i8" : "i16";
+                    argVar.TypeAndValue.TypeName = name;
+                }
                 arguments.push_back(argVar);
             }
         }

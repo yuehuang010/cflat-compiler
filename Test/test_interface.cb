@@ -766,6 +766,23 @@ void freeMovedInterface(move ICounted x)
     delete x;
 }
 
+move ICounted returnUniqueInterface(unique ICounted x) { return x; }
+
+bool testReturnInterfaceParams()
+{
+    bool result = true;
+    gDelIfaceDtorCount = 0;
+    {
+        unique ICounted x = makeCounted();
+        unique ICounted y = returnUniqueInterface(x);
+        result &= Test("uniq_iface_return_param_value", y.value(), 7);
+        result &= Test("uniq_iface_return_param_no_early_dtor", gDelIfaceDtorCount, 0);
+    }
+    result &= Test("uniq_iface_return_param_dtor", gDelIfaceDtorCount, 1);
+
+    return result;
+}
+
 // ── Test 16: move interface parameter takes ownership ────────────────────────
 // 'move <Interface> x' must transfer ownership into the callee so 'delete x' in
 // the body is allowed and frees the concrete object EXACTLY once - mirroring the
@@ -2742,6 +2759,52 @@ class OvlPointer : IOvlPointer
     int f(int* a) { return 11; }
     int f(char* a) { return 12; }
 };
+int ovlPointerFree(int* a) { return 21; }
+int ovlPointerFree(char* a) { return 22; }
+int ovlPointerFreeSingle(int* a) { return a == nullptr ? 17 : 18; }
+interface IOvlGenericPointer<T> { int f(T* a); int f(char* a); };
+class OvlGenericPointer : IOvlGenericPointer<int>
+{
+    int f(int* a) { return 11; }
+    int f(char* a) { return 12; }
+};
+int callOvlGenericPointerCast<T>(IOvlGenericPointer<T> value) { return value.f((T*)nullptr); }
+int callOvlGenericPointerCharCast<T>(IOvlGenericPointer<T> value) { return value.f((char*)nullptr); }
+interface IOvlPointerSingle<T> { int f(T* a); };
+class OvlPointerSingle : IOvlPointerSingle<int>
+{
+    int f(int* a) { return a == nullptr ? 15 : 16; }
+};
+int callOvlPointerSingle<T>(IOvlPointerSingle<T> value) { return value.f(nullptr); }
+
+enum OvlEnumCol : u8 { R = 1, G = 2 };
+int ovlEnumSingle(OvlEnumCol a) { return 7; }
+int ovlEnumRank(OvlEnumCol a, int b) { return 1; }
+int ovlEnumRank(u8 a, long b) { return 2; }
+class OvlEnumForward { int f(u8 a) { return 1; } int f(OvlEnumCol a) { return 2; } };
+class OvlEnumReverse { int f(OvlEnumCol a) { return 2; } int f(u8 a) { return 1; } };
+interface IOvlEnumForward { int f(u8 a); int f(OvlEnumCol a); };
+class OvlEnumIfaceForward : IOvlEnumForward
+{
+    int f(u8 a) { return 1; }
+    int f(OvlEnumCol a) { return 2; }
+};
+interface IOvlEnumReverse { int f(OvlEnumCol a); int f(u8 a); };
+class OvlEnumIfaceReverse : IOvlEnumReverse
+{
+    int f(OvlEnumCol a) { return 2; }
+    int f(u8 a) { return 1; }
+};
+interface IOvlEnumGeneric<T> { int f(T a); int f(u8 a); };
+class OvlEnumGeneric : IOvlEnumGeneric<OvlEnumCol>
+{
+    int f(OvlEnumCol a) { return 2; }
+    int f(u8 a) { return 1; }
+};
+int callOvlEnumGeneric<T>(IOvlEnumGeneric<T> value, T enumValue, u8 intValue)
+{
+    return value.f(enumValue) * 10 + value.f(intValue);
+}
 
 interface IOvlRound1ConstOnly { int f(int a) const; };
 class OvlRound1ConstOnly : IOvlRound1ConstOnly { int f(int a) const { return 2; } };
@@ -2897,8 +2960,39 @@ bool testInterfaceOverloadDispatch()
     result &= Test("iface_ov_pointer_int", pointerIface.f(&intPointee), 11);
     result &= Test("iface_ov_pointer_concrete_char", pointers.f(&charPointee), 12);
     result &= Test("iface_ov_pointer_char", pointerIface.f(&charPointee), 12);
-    result &= Test("iface_ov_pointer_concrete_null", pointers.f(nullptr), 11);
-    result &= Test("iface_ov_pointer_null", pointerIface.f(nullptr), 11);
+    result &= Test("iface_ov_pointer_concrete_null", pointers.f((int*)nullptr), 11);
+    result &= Test("iface_ov_pointer_null", pointerIface.f((int*)nullptr), 11);
+    result &= Test("iface_ov_pointer_concrete_char_cast", pointers.f((char*)nullptr), 12);
+    result &= Test("iface_ov_pointer_char_cast", pointerIface.f((char*)nullptr), 12);
+    result &= Test("iface_ov_pointer_free_cast", ovlPointerFree((int*)nullptr), 21);
+    result &= Test("iface_ov_pointer_free_char_cast", ovlPointerFree((char*)nullptr), 22);
+    result &= Test("iface_ov_pointer_free_single_null", ovlPointerFreeSingle(nullptr), 17);
+    OvlGenericPointer genericPointers;
+    IOvlGenericPointer<int> genericPointerIface = genericPointers;
+    result &= Test("iface_ov_pointer_generic_cast", callOvlGenericPointerCast(genericPointerIface), 11);
+    result &= Test("iface_ov_pointer_generic_char_cast", callOvlGenericPointerCharCast(genericPointerIface), 12);
+    OvlPointerSingle singlePointer;
+    IOvlPointerSingle<int> singlePointerIface = singlePointer;
+    result &= Test("iface_ov_pointer_single_direct_null", singlePointer.f(nullptr), 15);
+    result &= Test("iface_ov_pointer_single_iface_null", singlePointerIface.f(nullptr), 15);
+    result &= Test("iface_ov_pointer_single_generic_null", callOvlPointerSingle(singlePointerIface), 15);
+    OvlEnumForward enumForward;
+    OvlEnumReverse enumReverse;
+    OvlEnumCol enumValue = OvlEnumCol.G;
+    u8 enumBackingValue = 1;
+    result &= Test("iface_ov_enum_single_u8", ovlEnumSingle(enumBackingValue), 7);
+    result &= Test("iface_ov_enum_rank_same_shape", ovlEnumRank(enumValue, 1), 1);
+    result &= Test("iface_ov_enum_direct_col_forward", enumForward.f(enumValue), 2);
+    result &= Test("iface_ov_enum_direct_u8_reverse", enumReverse.f(enumBackingValue), 1);
+    OvlEnumIfaceForward enumIfaceForwardImpl;
+    IOvlEnumForward enumIfaceForward = enumIfaceForwardImpl;
+    OvlEnumIfaceReverse enumIfaceReverseImpl;
+    IOvlEnumReverse enumIfaceReverse = enumIfaceReverseImpl;
+    result &= Test("iface_ov_enum_iface_col_forward", enumIfaceForward.f(enumValue), 2);
+    result &= Test("iface_ov_enum_iface_u8_reverse", enumIfaceReverse.f(enumBackingValue), 1);
+    OvlEnumGeneric enumGenericImpl;
+    IOvlEnumGeneric<OvlEnumCol> enumGeneric = enumGenericImpl;
+    result &= Test("iface_ov_enum_generic_both", callOvlEnumGeneric(enumGeneric, enumValue, enumBackingValue), 21);
 
     // Freeze the IFACEOVL round-1 accept-set before changing const viability or pointer fallback.
     OvlRound1ConstOnly constOnlyImpl;
@@ -6733,6 +6827,385 @@ bool testInterfaceObjectPointerCompare()
     return result;
 }
 
+// A `move IFace` call result consumed by a non-owning position (discard, borrow argument, `is`,
+// null compare, type switch) is a statement temporary: destroyed once at the end of the full
+// expression, like the `move T*` twins. A callee that KEEPS it (global, list) must not lose it.
+int gMvTmpMade = 0;
+int gMvTmpDead = 0;
+interface IMvTmp { int val(); };
+class MvTmpA : IMvTmp { int val() { return 3; } ~MvTmpA() { gMvTmpDead++; } };
+class MvTmpB : IMvTmp { int val() { return 4; } ~MvTmpB() { gMvTmpDead++; } };
+move IMvTmp mvTmpMake() { gMvTmpMade++; return new MvTmpA(); }
+move IMvTmp mvTmpMakeB() { gMvTmpMade++; return new MvTmpB(); }
+int mvTmpRead(IMvTmp v) { return v.val(); }
+IMvTmp gMvTmpKept;
+void mvTmpKeep(IMvTmp v) { gMvTmpKept = v; }
+void mvTmpSink(move IMvTmp v) { delete v; }
+struct MvTmpReader { int k = 0; int read(IMvTmp v) { return v.val() + k; } };
+interface IMvTmpUser { int take(IMvTmp v); };
+class MvTmpUser : IMvTmpUser { int take(IMvTmp v) { return v.val() + 10; } };
+
+// A type-switch scrutinee dies once on every exit of the switch, including return and continue.
+int mvTmpSwitchReturn(int mode)
+{
+    switch (mvTmpMake()) { case MvTmpA: if (mode == 1) return 5; break; default: break; }
+    return 0;
+}
+int mvTmpSwitchContinue()
+{
+    int s = 0;
+    for (int i = 0; i < 3; i++)
+    {
+        switch (mvTmpMake()) { case MvTmpA: if (i == 1) continue; s += 1; break; default: break; }
+        s += 10;
+    }
+    return s;
+}
+
+// An arm binding that consumes the owned scrutinee (delete / move) is its only release.
+void mvTmpSinkA(move MvTmpA* p) { delete p; }
+int mvTmpSwitchDelete()
+{
+    int s = 0;
+    switch (mvTmpMake()) { case MvTmpA* a => { s = a.val(); delete a; } default => { s = 9; } }
+    return s;
+}
+int mvTmpSwitchMoveSink()
+{
+    int s = 0;
+    switch (mvTmpMake()) { case MvTmpA* a => { s = a.val(); mvTmpSinkA(move a); } default => { s = 9; } }
+    return s;
+}
+int mvTmpSwitchCondDelete(int k)
+{
+    int s = 0;
+    switch (mvTmpMake()) { case MvTmpA* a => { s = a.val(); if (k == 1) delete a; } default => { s = 9; } }
+    return s;
+}
+// A copy of the binding consumed in its place releases the scrutinee just the same.
+int mvTmpSwitchAliasConsume(int k)
+{
+    int s = 0;
+    switch (mvTmpMake())
+    {
+        case MvTmpA* a => { MvTmpA* c = a; s = c.val(); if (k == 1) delete c; else mvTmpSinkA(move c); }
+        default => { s = 9; }
+    }
+    return s;
+}
+// An implicit move of a copy, or a consume inside a lambda, hands the box over too.
+int mvTmpSwitchHiddenConsume(int k)
+{
+    int s = 0;
+    switch (mvTmpMake())
+    {
+        case MvTmpA* a =>
+        {
+            s = a.val();
+            if (k == 1) { MvTmpA* c = a; mvTmpSinkA(c); }
+            else { Lambda<void()> h = () => { delete a; }; h(); }
+        }
+        default => { s = 9; }
+    }
+    return s;
+}
+
+// Callees whose bodies come after the call sites: released only once each body is proven to borrow.
+int mvTmpLateRead(IMvTmp v);
+int mvTmpLateRead2(IMvTmp a, IMvTmp b);
+int mvTmpLateKeep(IMvTmp v);
+int mvTmpLateKeepSecond(IMvTmp a, IMvTmp b);
+int mvTmpLateFwdRead(IMvTmp v);
+int mvTmpLateFwdKeep(IMvTmp v);
+int mvTmpLateOver(IMvTmp v);
+int mvTmpLateOver(int x);
+
+// Live boxes since the last call; resets the counters.
+int mvTmpLiveSince()
+{
+    int live = gMvTmpMade - gMvTmpDead;
+    gMvTmpMade = 0;
+    gMvTmpDead = 0;
+    return live;
+}
+
+bool testMoveInterfaceTempsReleased()
+{
+    bool result = true;
+    bool c = gMvTmpMade == 0;
+    int v = 0;
+    MvTmpReader rd = MvTmpReader();
+    rd.k = 1;
+    MvTmpUser mu = MvTmpUser();
+    IMvTmpUser iu = mu;
+    mvTmpLiveSince();
+
+    // Discard; a bound local and a `move` sink beside it each destroy their box exactly once.
+    { _ = mvTmpMake(); IMvTmp b = mvTmpMake(); mvTmpSink(mvTmpMake()); }
+    result &= Test("mvtmp_discard_live", mvTmpLiveSince(), 0);
+    { v = mvTmpRead(mvTmpMake()); }
+    result &= Test("mvtmp_borrow_fn_value", v, 3);
+    result &= Test("mvtmp_borrow_fn_live", mvTmpLiveSince(), 0);
+    { v = rd.read(mvTmpMake()); }
+    result &= Test("mvtmp_borrow_method_value", v, 4);
+    result &= Test("mvtmp_borrow_method_live", mvTmpLiveSince(), 0);
+    { v = iu.take(mvTmpMake()); }
+    result &= Test("mvtmp_borrow_dispatch_value", v, 13);
+    result &= Test("mvtmp_borrow_dispatch_live", mvTmpLiveSince(), 0);
+    // A keeping callee is no borrow: the box must stay alive in the global, then die once.
+    { mvTmpKeep(mvTmpMake()); v = gMvTmpKept.val(); delete gMvTmpKept; v += mvTmpRead(mvTmpMake()); }
+    result &= Test("mvtmp_keep_vs_borrow_value", v, 6);
+    result &= Test("mvtmp_keep_vs_borrow_live", mvTmpLiveSince(), 0);
+    { list<IMvTmp> l; l.add(mvTmpMake()); v = l[0].val(); IMvTmp e = l[0]; delete e; v += mvTmpRead(mvTmpMake()); }
+    result &= Test("mvtmp_list_keep_vs_borrow_value", v, 6);
+    result &= Test("mvtmp_list_keep_vs_borrow_live", mvTmpLiveSince(), 0);
+    { if (mvTmpMake() is MvTmpA) v = 1; else v = 0; }
+    result &= Test("mvtmp_is_if_value", v, 1);
+    result &= Test("mvtmp_is_if_live", mvTmpLiveSince(), 0);
+    { int n = 0; while (mvTmpMake() is MvTmpA) { n++; if (n == 2) break; } v = n; }
+    result &= Test("mvtmp_is_while_value", v, 2);
+    result &= Test("mvtmp_is_while_live", mvTmpLiveSince(), 0);
+    { bool ne = mvTmpMake() != nullptr; bool eq = mvTmpMake() == nullptr; v = (ne && !eq) ? 1 : 0; }
+    result &= Test("mvtmp_null_compare_value", v, 1);
+    result &= Test("mvtmp_null_compare_live", mvTmpLiveSince(), 0);
+    { v = 0; switch (mvTmpMakeB()) { case MvTmpA: v = 1; break; case MvTmpB: v = 2; break; } }
+    result &= Test("mvtmp_type_switch_value", v, 2);
+    result &= Test("mvtmp_type_switch_live", mvTmpLiveSince(), 0);
+    { v = mvTmpSwitchReturn(1) + mvTmpSwitchReturn(0); }
+    result &= Test("mvtmp_switch_return_value", v, 5);
+    result &= Test("mvtmp_switch_return_live", mvTmpLiveSince(), 0);
+    { v = mvTmpSwitchContinue(); }
+    result &= Test("mvtmp_switch_continue_value", v, 22);
+    result &= Test("mvtmp_switch_continue_live", mvTmpLiveSince(), 0);
+    { v = mvTmpSwitchDelete() + mvTmpSwitchMoveSink(); }
+    result &= Test("mvtmp_switch_bind_consumed_value", v, 6);
+    result &= Test("mvtmp_switch_bind_consumed_live", mvTmpLiveSince(), 0);
+    { v = mvTmpSwitchCondDelete(1) + mvTmpSwitchCondDelete(0); }
+    result &= Test("mvtmp_switch_bind_cond_delete_value", v, 6);
+    // The arm that may delete retires the owner, so the k == 0 run leaks (as on master).
+    result &= Test("mvtmp_switch_bind_cond_delete_live", mvTmpLiveSince(), 1);
+    { v = mvTmpSwitchAliasConsume(1) + mvTmpSwitchAliasConsume(0); }
+    result &= Test("mvtmp_switch_bind_alias_value", v, 6);
+    result &= Test("mvtmp_switch_bind_alias_live", mvTmpLiveSince(), 0);
+    { v = mvTmpSwitchHiddenConsume(1) + mvTmpSwitchHiddenConsume(0); }
+    result &= Test("mvtmp_switch_bind_hidden_consume_value", v, 6);
+    result &= Test("mvtmp_switch_bind_hidden_consume_live", mvTmpLiveSince(), 0);
+    { _ = c ? mvTmpMake() : mvTmpMakeB(); v = mvTmpRead(c ? mvTmpMakeB() : mvTmpMake()); }
+    result &= Test("mvtmp_ternary_value", v, 4);
+    result &= Test("mvtmp_ternary_live", mvTmpLiveSince(), 0);
+    { v = mvTmpLateRead(mvTmpMake()); }
+    result &= Test("mvtmp_late_borrow_value", v, 3);
+    result &= Test("mvtmp_late_borrow_live", mvTmpLiveSince(), 0);
+    { v = mvTmpLateRead2(mvTmpMake(), mvTmpMakeB()); }
+    result &= Test("mvtmp_late_two_args_value", v, 7);
+    result &= Test("mvtmp_late_two_args_live", mvTmpLiveSince(), 0);
+    { v = mvTmpLateOver(mvTmpMakeB()) + mvTmpLateOver(5); }
+    result &= Test("mvtmp_late_overload_value", v, 9);
+    result &= Test("mvtmp_late_overload_live", mvTmpLiveSince(), 0);
+    // A late callee that keeps the box (directly, or through another late callee) must not lose it.
+    { v = mvTmpLateKeep(mvTmpMake()); v += gMvTmpKept.val(); delete gMvTmpKept; v += mvTmpLateRead(mvTmpMake()); }
+    result &= Test("mvtmp_late_keep_vs_borrow_value", v, 7);
+    result &= Test("mvtmp_late_keep_vs_borrow_live", mvTmpLiveSince(), 0);
+    { v = mvTmpLateKeepSecond(mvTmpMake(), mvTmpMakeB()); v += gMvTmpKept.val(); delete gMvTmpKept; }
+    result &= Test("mvtmp_late_keep_second_value", v, 7);
+    result &= Test("mvtmp_late_keep_second_live", mvTmpLiveSince(), 0);
+    { v = mvTmpLateFwdKeep(mvTmpMake()); v += gMvTmpKept.val(); delete gMvTmpKept; v += mvTmpLateFwdRead(mvTmpMake()); }
+    result &= Test("mvtmp_late_forward_value", v, 7);
+    result &= Test("mvtmp_late_forward_live", mvTmpLiveSince(), 0);
+    return result;
+}
+
+int mvTmpLateRead(IMvTmp v) { return v.val(); }
+int mvTmpLateRead2(IMvTmp a, IMvTmp b) { return a.val() + b.val(); }
+int mvTmpLateKeep(IMvTmp v) { gMvTmpKept = v; return 1; }
+int mvTmpLateKeepSecond(IMvTmp a, IMvTmp b) { gMvTmpKept = b; return a.val(); }
+int mvTmpLateFwdRead(IMvTmp v) { return mvTmpLateRead(v); }
+int mvTmpLateFwdKeep(IMvTmp v) { return mvTmpLateKeep(v); }
+int mvTmpLateOver(IMvTmp v) { return v.val(); }
+int mvTmpLateOver(int x) { return x; }
+
+// A by-value class temporary boxed into a borrowing interface (an IString interpolation segment,
+// `string + T`, an interface parameter) or bound to an interface local is destroyed exactly once.
+int gIstrTmpDead = 0;
+class IstrTmpT : IString
+{
+    int v = 0;
+    IstrTmpT(int x) { v = x; }
+    ~IstrTmpT() { gIstrTmpDead++; v = -1; }
+    string ToString() { return "I{v}"; }
+};
+interface IIstrTmpVal { int val(); };
+class IstrTmpU : IIstrTmpVal
+{
+    int v = 0;
+    IstrTmpU(int x) { v = x; }
+    ~IstrTmpU() { gIstrTmpDead++; v = -1; }
+    int val() { return v; }
+};
+IstrTmpT istrTmpMake(int x) { IstrTmpT t = IstrTmpT(x); return t; }
+// Value-type counterpart: no destructor, so only the reassigned value is observable.
+class IstrTmpP : IString { int v = 0; IstrTmpP(int x) { v = x; } string ToString() { return "P{v}"; } };
+IstrTmpP istrTmpP(int x) { IstrTmpP p = IstrTmpP(x); return p; }
+void istrTmpSink(move IString x) { int q = 1; }
+// A non-move return of a local that owns its produced box is refused (master refused the stack box).
+expect_error("cannot return a local value as interface 'IString'") {
+    IString istrTmpRetLocal() { IString s = IstrTmpT(3); return s; }
+}
+IstrTmpU istrTmpMakeU(int x) { IstrTmpU u = IstrTmpU(x); return u; }
+int istrTmpUseI(IString s) { return 1; }
+interface IIstrTmpTake { int take(IString s); };
+class IstrTmpTaker : IIstrTmpTake { int take(IString s) { return 2; } int m(IString s) { return 3; } };
+int istrTmpUseV(IIstrTmpVal s) { return s.val(); }
+IIstrTmpVal gIstrTmpKept = default;
+int istrTmpKeep(IIstrTmpVal s) { gIstrTmpKept = s; return 1; }
+int istrTmpEarly()
+{
+    for (int i = 0; i < 3; i++) { if (istrTmpUseI(istrTmpMake(i)) == 1) return i + 10; }
+    return 0;
+}
+int istrTmpBreak()
+{
+    int n = 0;
+    while (true) { n += istrTmpUseV(istrTmpMakeU(2)); if (n > 3) break; }
+    return n;
+}
+int istrTmpDeadSince()
+{
+    int d = gIstrTmpDead;
+    gIstrTmpDead = 0;
+    return d;
+}
+
+// Value-reading fixture: val() reads a field, so a read through a nulled or freed box changes the result.
+interface INsBox { int val(); };
+class NsBox : INsBox { int k = 0; NsBox(int x) { k = x; } int val() { return k; } ~NsBox() { gMvTmpDead++; } };
+move INsBox nsBoxMake(int x) { gMvTmpMade++; return new NsBox(x); }
+NsBox* gNamedSwitchKeep = nullptr;
+// Conditional delete with a return: the read after the switch must see the box when the delete
+// did not run, and the scope exit must free it exactly once.
+int namedSwitchRetOrRead(int c)
+{
+    INsBox v = nsBoxMake(3);
+    switch (v) { case NsBox* a => { if (c == 1) { delete a; return -1; } } default => {} }
+    return v.val();
+}
+
+// A named owning interface local switched on: an arm that deletes its binding must leave the
+// local released, so scope exit does not free the box a second time (ifaceres).
+bool testNamedIfaceLocalSwitchDelete()
+{
+    bool result = true;
+    int c = 1;
+    mvTmpLiveSince();
+    int got = 0;
+    // A plain store of the binding is a borrow: v keeps the box, reads stay valid, scope exit frees it once.
+    { INsBox v = nsBoxMake(5); switch (v) { case NsBox* a => { gNamedSwitchKeep = a; got = v.val(); } default => {} } }
+    result &= Test("named_switch_escape_read_in_arm", got, 5);
+    gNamedSwitchKeep = nullptr;
+    result &= Test("named_switch_escape_read_in_arm_live", mvTmpLiveSince(), 0);
+    { INsBox v = nsBoxMake(4); switch (v) { case NsBox* a => { gNamedSwitchKeep = a; } default => {} } got = v.val(); }
+    result &= Test("named_switch_escape_read_after", got, 4);
+    gNamedSwitchKeep = nullptr;
+    result &= Test("named_switch_escape_read_after_live", mvTmpLiveSince(), 0);
+    { INsBox v = nsBoxMake(6); int c3 = 1; switch (v) { case NsBox* a => { if (c3 == 1) { { gNamedSwitchKeep = a; } } } default => {} } got = v.val(); }
+    result &= Test("named_switch_escape_nested_read_after", got, 6);
+    gNamedSwitchKeep = nullptr;
+    result &= Test("named_switch_escape_nested_live", mvTmpLiveSince(), 0);
+    { INsBox v = nsBoxMake(1); switch (v) { case NsBox* a => delete a; default => {} } v = nsBoxMake(2); got = v.val(); }
+    result &= Test("named_switch_delete_reassign_value", got, 2);
+    result &= Test("named_switch_delete_reassign_value_live", mvTmpLiveSince(), 0);
+    int rd0 = namedSwitchRetOrRead(0);
+    result &= Test("named_switch_cond_read_after_c0", rd0, 3);
+    result &= Test("named_switch_cond_read_after_c0_live", mvTmpLiveSince(), 0);
+    int rd1 = namedSwitchRetOrRead(1);
+    result &= Test("named_switch_cond_delete_ret_c1", rd1, -1);
+    result &= Test("named_switch_cond_delete_ret_c1_live", mvTmpLiveSince(), 0);
+    { IMvTmp v = mvTmpMake(); switch (v) { case MvTmpA* a => delete a; default => {} } }
+    result &= Test("named_switch_delete_default_live", mvTmpLiveSince(), 0);
+    { IMvTmp v = mvTmpMake(); switch (v) { case MvTmpA* a => { int q = a.val(); } default => {} } }
+    result &= Test("named_switch_nodelete_live", mvTmpLiveSince(), 0);
+    { IMvTmp v = mvTmpMakeB(); switch (v) { case MvTmpA* a => delete a; case MvTmpB* b => delete b; default => {} } }
+    result &= Test("named_switch_two_arms_delete_live", mvTmpLiveSince(), 0);
+    { IMvTmp v = mvTmpMake(); switch (v) { case MvTmpA* a => { if (c == 1) delete a; } default => {} } }
+    result &= Test("named_switch_cond_delete_live", mvTmpLiveSince(), 0);
+    { IMvTmp v = mvTmpMake(); switch (v) { case MvTmpA* a => delete a; default => {} } v = mvTmpMake(); }
+    result &= Test("named_switch_delete_reassign_live", mvTmpLiveSince(), 0);
+    return result;
+}
+
+bool testClassTempAsInterfaceDestroyed()
+{
+    bool result = true;
+    int v = 0;
+    int inner = 0;
+    istrTmpDeadSince();
+    { string a = "{istrTmpMake(1)}"; v = a == "I1" ? 1 : 0; }
+    result &= Test("istrtmp_interp_value", v, 1);
+    result &= Test("istrtmp_interp_dead", istrTmpDeadSince(), 1);
+    { string b = "x" + istrTmpMake(2); v = b == "xI2" ? 1 : 0; }
+    result &= Test("istrtmp_plus_value", v, 1);
+    result &= Test("istrtmp_plus_dead", istrTmpDeadSince(), 1);
+    { v = istrTmpUseI(istrTmpMake(3)) + istrTmpUseI(IstrTmpT(3)); }
+    result &= Test("istrtmp_param_value", v, 2);
+    result &= Test("istrtmp_param_dead", istrTmpDeadSince(), 2);
+    { IstrTmpTaker tk = IstrTmpTaker(); IIstrTmpTake it = tk; v = tk.m(istrTmpMake(8)) + it.take(istrTmpMake(9)); }
+    result &= Test("istrtmp_method_dispatch_value", v, 5);
+    result &= Test("istrtmp_method_dispatch_dead", istrTmpDeadSince(), 2);
+    { v = istrTmpUseV(istrTmpMakeU(4)); }
+    result &= Test("istrtmp_user_iface_value", v, 4);
+    result &= Test("istrtmp_user_iface_dead", istrTmpDeadSince(), 1);
+    { string a = "a{istrTmpMake(1)}b{istrTmpMake(2)}"; v = a == "aI1bI2" ? 1 : 0; }
+    result &= Test("istrtmp_chain_value", v, 1);
+    result &= Test("istrtmp_chain_dead", istrTmpDeadSince(), 2);
+    for (int i = 0; i < 3; i++) { string a = "{istrTmpMake(i)}"; }
+    result &= Test("istrtmp_loop_dead", istrTmpDeadSince(), 3);
+    { v = istrTmpEarly() + istrTmpBreak(); }
+    result &= Test("istrtmp_early_break_value", v, 14);
+    result &= Test("istrtmp_early_break_dead", istrTmpDeadSince(), 3);
+    // An interface local keeps its temp alive to the end of its scope, then destroys it once.
+    { IString s = istrTmpMake(5); inner = istrTmpDeadSince(); v = s.ToString() == "I5" ? 1 : 0; }
+    result &= Test("istrtmp_local_value", v, 1);
+    result &= Test("istrtmp_local_inner_dead", inner, 0);
+    result &= Test("istrtmp_local_dead", istrTmpDeadSince(), 1);
+    for (int i = 0; i < 3; i++) { IString s = IstrTmpT(i); }
+    result &= Test("istrtmp_local_loop_dead", istrTmpDeadSince(), 3);
+    // A named local is destroyed by its own scope only; a keeping callee keeps the temp alive.
+    { IstrTmpT t = IstrTmpT(6); { string a = "{t}" + t; v = istrTmpUseI(t); } inner = istrTmpDeadSince(); }
+    result &= Test("istrtmp_named_inner_dead", inner, 0);
+    result &= Test("istrtmp_named_dead", istrTmpDeadSince(), 1);
+    { v = istrTmpKeep(istrTmpMakeU(7)); v = gIstrTmpKept.val(); }
+    result &= Test("istrtmp_keep_value", v, 7);
+    // Reassigning an interface local from a produced class temp: each object is destroyed once.
+    { IString r = IstrTmpT(20); r = istrTmpMake(21); }
+    result &= Test("istrtmp_reassign_dead", istrTmpDeadSince(), 2);
+    { IString r = IstrTmpT(22); r = istrTmpMake(23); r = istrTmpMake(24); }
+    result &= Test("istrtmp_reassign_twice_dead", istrTmpDeadSince(), 3);
+    { IString r = IstrTmpT(25); IstrTmpT n = IstrTmpT(26); r = n; }
+    result &= Test("istrtmp_reassign_named_dead", istrTmpDeadSince(), 2);
+    { IString r = IstrTmpP(1); r = istrTmpP(2); v = r.ToString() == "P2" ? 1 : 0; }
+    result &= Test("istrtmp_reassign_value_type", v, 1);
+    // A move hands an owned produced box to its receiver, which destroys it exactly once.
+    { IString m = IstrTmpT(60); IString t = move m; }
+    result &= Test("istrtmp_move_decl_dead", istrTmpDeadSince(), 1);
+    { IString m = IstrTmpT(61); istrTmpSink(move m); }
+    result &= Test("istrtmp_move_sink_dead", istrTmpDeadSince(), 1);
+    { IString m = IstrTmpT(62); IString t = IstrTmpT(63); t = move m; }
+    result &= Test("istrtmp_move_assign_dead", istrTmpDeadSince(), 2);
+    // A conditional move keeps the local's ownership on the path that does not take it.
+    { int istrCz = 0; IString s = IstrTmpT(70); if (istrCz == 1) istrTmpSink(move s); }
+    result &= Test("istrtmp_cond_sink_dead", istrTmpDeadSince(), 1);
+    { int istrCz = 0; IString s = IstrTmpT(71); if (istrCz == 1) { IString t = move s; } }
+    result &= Test("istrtmp_cond_decl_dead", istrTmpDeadSince(), 1);
+    { int istrCz = 0; IString s = IstrTmpT(72); if (istrCz == 1) istrTmpSink(move s); else s = istrTmpMake(2); }
+    result &= Test("istrtmp_cond_else_dead", istrTmpDeadSince(), 2);
+    { IString r = IstrTmpT(80); IString u = IstrTmpT(99);
+      for (int i = 0; i < 6; i++) { IString s = IstrTmpT(i); if (i % 2 == 0) istrTmpSink(move s); else r = move s; } }
+    result &= Test("istrtmp_cond_loop_dead", istrTmpDeadSince(), 8);
+    { IString r = IstrTmpT(27); for (int i = 0; i < 3; i++) r = istrTmpMake(i); }
+    result &= Test("istrtmp_reassign_loop_dead", istrTmpDeadSince(), 4);
+    return result;
+}
+
 extern int main()
 {
     int passed = 0;
@@ -6758,6 +7231,7 @@ extern int main()
     total++; passed += testFixedArrayInterfaceElementCall() ? 1 : 0;
     total++; passed += testDeleteThroughInterface() ? 1 : 0;
     total++; passed += testMoveInterfaceParam()     ? 1 : 0;
+    total++; passed += testReturnInterfaceParams()  ? 1 : 0;
     total++; passed += testMoveUniqueInterfaceLocal() ? 1 : 0;
     total++; passed += testMoveReturnClosureInterface() ? 1 : 0;
     total++; passed += testStringInheritedInterfaceChain() ? 1 : 0;
@@ -6854,6 +7328,9 @@ extern int main()
     total++; passed += testInterfaceValuePointerArguments()              ? 1 : 0;
     total++; passed += testInterfaceByValueTempDestroyedOnce()           ? 1 : 0;
     total++; passed += testInterfaceObjectPointerCompare()               ? 1 : 0;
+    total++; passed += testMoveInterfaceTempsReleased()                  ? 1 : 0;
+    total++; passed += testNamedIfaceLocalSwitchDelete()                 ? 1 : 0;
+    total++; passed += testClassTempAsInterfaceDestroyed()               ? 1 : 0;
 
     printf("Interface/is/as tests: %d/%d passed.\n", passed, total);
     return passed == total ? 0 : 1;

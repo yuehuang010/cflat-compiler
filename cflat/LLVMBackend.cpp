@@ -6390,6 +6390,8 @@ void LLVMBackend::ResetForReanalysis()
     cRecordLayoutDefs_.clear();
     cEnumDefs_.clear();
     cOpaqueForwardRecordNames_.clear();
+    cTagsShadowedByCFlat_.clear();
+    cRecordClashRefusals_.clear();
     cxxAnonLayoutRefusals_.clear();
     cxxBindingRefusals_.clear();
     cxxByValueRefusedNames_.clear();
@@ -6524,6 +6526,7 @@ void LLVMBackend::ResetForReanalysis()
     scopedCppEnumeratorHints_.clear();
     importedEnumeratorGlobals_.clear();
     cxxAnonEnumeratorFiles_.clear();
+    cxxAnonEnumHeaders_.clear();
     cxxClashedAnonEnums_.clear();
     cxxUnnamedEnumExpressions_.clear();
     cxxUnnamedEnumAliases_.clear();
@@ -9872,6 +9875,8 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
     functionTable.clear();
     cAbiFunctionThunkCache_.clear();
     dataStructures.clear();
+    cTagsShadowedByCFlat_.clear();
+    cRecordClashRefusals_.clear();
     DropModuleEscapeMemo();   // every llvm::Function* just died with the old module
     interfaceTable.clear();
     interfaceFields.clear();
@@ -9918,6 +9923,7 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
     scopedCppEnumeratorHints_.clear();
     importedEnumeratorGlobals_.clear();
     cxxAnonEnumeratorFiles_.clear();
+    cxxAnonEnumHeaders_.clear();
     cxxClashedAnonEnums_.clear();
     cxxUnnamedEnumExpressions_.clear();
     cxxUnnamedEnumAliases_.clear();

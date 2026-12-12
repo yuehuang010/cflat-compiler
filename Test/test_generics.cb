@@ -3,6 +3,7 @@ import "list.cb";
 import "dictionary.cb";
 import "tuple.cb";
 import "library/t60_generic_enum.cb";
+import "library/c_generic_value_macro.h";
 import "unique.cb";
 import "string.cb";
 import "diagnostic/heap_audit.cb";
@@ -1580,6 +1581,16 @@ bool testSortEdgeCases()
     ok &= same.get(0) == 7;
     ok &= same.get(3) == 7;
 
+    list<int> two;
+    two.add(2); two.add(1);
+    two.sort((int a, int b) => { return a < b; });
+    ok &= two.get(0) == 1 && two.get(1) == 2;
+
+    list<int> three;
+    three.add(3); three.add(1); three.add(2);
+    three.sort((int a, int b) => { return a < b; });
+    ok &= three.get(0) == 1 && three.get(1) == 2 && three.get(2) == 3;
+
     list<int> sorted;
     sorted.add(1); sorted.add(2); sorted.add(3); sorted.add(4);
     sorted.sort((int a, int b) => { return a < b; });
@@ -1593,6 +1604,172 @@ bool testSortEdgeCases()
     ok &= rev.get(3) == 4;
 
     if (!ok) printf("FAIL: testSortEdgeCases\n");
+    return ok;
+}
+
+int sortCopyProbeCount = 0;
+struct SortCopyProbe
+{
+    int key = 0;
+    SortCopyProbe(int value) { key = value; }
+    SortCopyProbe copy() { sortCopyProbeCount++; return SortCopyProbe(key); }
+};
+
+bool sortDuplicateStrings()
+{
+    list<string> values;
+    int i = 0;
+    while (i < 12000)
+    {
+        if (i % 3 == 0) values.add("c");
+        else if (i % 3 == 1) values.add("a");
+        else values.add("b");
+        i++;
+    }
+    values.sort((string a, string b) => { return a < b; });
+    i = 1;
+    while (i < values.count())
+    {
+        string expected = i < 4000 ? "a" : i < 8000 ? "b" : "c";
+        if (values.get(i - 1) > values.get(i) || values.get(i) != expected) return false;
+        i++;
+    }
+    return values.get(0) == "a" && values.get(values.count() - 1) == "c";
+}
+
+bool sortDuplicateCopyProbes()
+{
+    list<SortCopyProbe> values;
+    int i = 0;
+    while (i < 12000) { values.add(SortCopyProbe(i % 3)); i++; }
+    int before = sortCopyProbeCount;
+    values.sort((SortCopyProbe a, SortCopyProbe b) => { return a.key < b.key; });
+    bool ok = sortCopyProbeCount == before;
+    i = 1;
+    while (i < values.count())
+    {
+        int expected = i < 4000 ? 0 : i < 8000 ? 1 : 2;
+        if (values.get(i - 1).key > values.get(i).key || values.get(i).key != expected) ok = false;
+        i++;
+    }
+    return ok;
+}
+
+int sortCompareCount = 0;
+
+// Sorted, reversed, rotated and sorted-plus-one 100k input must stay near n log n compares.
+bool sortCompareBound()
+{
+    bool ok = true;
+    list<int> sorted;
+    int i = 0;
+    while (i < 100000) { sorted.add(i); i++; }
+    sortCompareCount = 0;
+    sorted.sort((int a, int b) => { sortCompareCount++; return a < b; });
+    ok &= sortCompareCount < 4000000;
+
+    list<int> reversed;
+    i = 0;
+    while (i < 100000) { reversed.add(100000 - i); i++; }
+    sortCompareCount = 0;
+    reversed.sort((int a, int b) => { sortCompareCount++; return a < b; });
+    ok &= sortCompareCount < 4000000;
+    list<int> rotated;
+    i = 0;
+    while (i < 100000) { rotated.add((i + 33333) % 100000); i++; }
+    sortCompareCount = 0;
+    rotated.sort((int a, int b) => { sortCompareCount++; return a < b; });
+    ok &= sortCompareCount < 4000000;
+
+    list<int> plusOne;
+    i = 1;
+    while (i < 100000) { plusOne.add(i); i++; }
+    plusOne.add(0);
+    sortCompareCount = 0;
+    plusOne.sort((int a, int b) => { sortCompareCount++; return a < b; });
+    ok &= sortCompareCount < 4000000;
+    return ok;
+}
+
+bool testSortPathological()
+{
+    // The 1M equal-key case times out on master; remaining cells cover neighboring paths.
+    bool ok = true;
+    list<int> equal;
+    int i = 0;
+    while (i < 1000000) { equal.add(7); i++; }
+    equal.sort((int a, int b) => { return a < b; });
+    ok &= equal.count() == 1000000;
+    i = 0;
+    while (i < equal.count()) { if (equal.get(i) != 7) ok = false; i++; }
+
+    list<int> few;
+    i = 0;
+    while (i < 200000) { few.add(i % 3); i++; }
+    few.sort((int a, int b) => { return a < b; });
+    i = 0;
+    while (i < few.count())
+    {
+        int expected = i < 66667 ? 0 : i < 133334 ? 1 : 2;
+        if (few.get(i) != expected) ok = false;
+        i++;
+    }
+
+    list<int> descending;
+    i = 0;
+    while (i < 200000) { descending.add(i % 3); i++; }
+    descending.sort((int a, int b) => { return a > b; });
+    i = 0;
+    while (i < descending.count())
+    {
+        int expected = i < 66666 ? 2 : i < 133333 ? 1 : 0;
+        if (descending.get(i) != expected) ok = false;
+        i++;
+    }
+
+    list<int> organPipe;
+    i = 0;
+    while (i < 200000) { organPipe.add(i < 100000 ? i : 200000 - i); i++; }
+    organPipe.sort((int a, int b) => { return a < b; });
+    i = 0;
+    while (i < organPipe.count())
+    {
+        int expected = i == 199999 ? 100000 : (i + 1) / 2;
+        if (organPipe.get(i) != expected) ok = false;
+        i++;
+    }
+
+    list<int> sorted;
+    i = 0;
+    while (i < 200000) { sorted.add(i); i++; }
+    sorted.sort((int a, int b) => { return a < b; });
+    i = 0;
+    while (i < sorted.count()) { if (sorted.get(i) != i) ok = false; i++; }
+
+    list<int> reversed;
+    i = 0;
+    while (i < 200000) { reversed.add(200000 - i); i++; }
+    reversed.sort((int a, int b) => { return a < b; });
+    i = 0;
+    while (i < reversed.count()) { if (reversed.get(i) != i + 1) ok = false; i++; }
+
+    list<int> shuffled;
+    i = 0;
+    while (i < 200000) { shuffled.add((i * 7919) % 200000); i++; }
+    shuffled.sort((int a, int b) => { return a < b; });
+    i = 0;
+    while (i < shuffled.count()) { if (shuffled.get(i) != i) ok = false; i++; }
+    ok &= sortCompareBound();
+
+    HeapAudit.enable();
+    u64 beforeLeaks = HeapAudit.reportLeaks();
+    bool stringsSorted = sortDuplicateStrings();
+    u64 afterStrings = HeapAudit.reportLeaks();
+    bool copiesSorted = sortDuplicateCopyProbes();
+    u64 afterCopies = HeapAudit.reportLeaks();
+    ok &= stringsSorted && afterStrings == beforeLeaks && copiesSorted && afterCopies == beforeLeaks;
+
+    if (!ok) printf("FAIL: testSortPathological\n");
     return ok;
 }
 
@@ -2407,6 +2584,43 @@ T mixedMax<T, int N>(T a, T b) where T : ICmp<T>, N > 0
     return a.cmp(b) >= 0 ? a : b;
 }
 
+interface CfiIA { int a(); };
+interface CfiIC : CfiIA { int c(); };
+interface CfiID : CfiIC { int d(); };
+interface CfiIB : CfiIA { int b(); };
+interface CfiIE : CfiIA { int e(); };
+class CfiOne : CfiIC { int a() { return 31; } int c() { return 1; } };
+class CfiTwo : CfiID { int a() { return 42; } int c() { return 2; } int d() { return 3; } };
+class CfiDiamond : CfiIB, CfiIE
+{
+    int a() { return 53; }
+    int b() { return 4; }
+    int e() { return 5; }
+};
+int CfiUseA<T>(T value) where T : CfiIA { return value.a(); }
+struct CfiHolder<T> where T : CfiIA
+{
+    T value = default;
+    int get() { return value.a(); }
+};
+interface CfiGenericIA<T> { int a(); };
+interface CfiGenericIC<T> : CfiGenericIA<T> { int c(); };
+class CfiGenericImpl : CfiGenericIC<int>
+{
+    int a() { return 64; }
+    int c() { return 6; }
+};
+int CfiUseGenericA<T>(T value) where T : CfiGenericIA<int> { return value.a(); }
+class CfiDispatchImpl : CfiIC { int a() { return 76; } int c() { return 7; } };
+interface CfiStringIA { string text(); };
+interface CfiStringIC : CfiStringIA { int c(); };
+class CfiStringImpl : CfiStringIC
+{
+    string text() { return "inherited-interface"; }
+    int c() { return 8; }
+};
+string operator string(CfiStringIA value) { return value.text(); }
+
 bool testBasicStructConstraint()
 {
     bool result = true;
@@ -2506,6 +2720,28 @@ bool testGenericInterfaceConstraint()
     CmpHolder<Num> holder = default;
     holder.value.value = 9;
     result &= Test("generic_constraint_struct", holder.compare(b), 6);
+    return result;
+}
+
+bool testInheritedInterfaceConstraints()
+{
+    bool result = true;
+    CfiOne one;
+    result &= Test("constraint_inherited_iface_direct", CfiUseA(one), 31);
+    CfiTwo two;
+    result &= Test("constraint_inherited_iface_two_level", CfiUseA(two), 42);
+    CfiDiamond diamond;
+    result &= Test("constraint_inherited_iface_diamond", CfiUseA(diamond), 53);
+    CfiGenericImpl generic;
+    result &= Test("constraint_inherited_iface_generic", CfiUseGenericA(generic), 64);
+    CfiHolder<CfiOne> holder;
+    holder.value = one;
+    result &= Test("constraint_inherited_iface_struct", holder.get(), 31);
+    CfiDispatchImpl dispatch;
+    result &= Test("constraint_inherited_iface_dispatch", CfiUseA(dispatch), 76);
+    CfiStringImpl stringValue;
+    string converted = string(stringValue);
+    result &= Test("constraint_inherited_iface_string_caller", converted == "inherited-interface", true);
     return result;
 }
 
@@ -7389,6 +7625,12 @@ struct WidefoldU128<u128 K> { i64 v() { return (i64)K; } };
 struct WidefoldOuter<i64 K> { WidefoldSig<K> inner = default; i64 v() { return inner.v(); } };
 struct WidefoldDefault<i64 K = 5000000000> { i64 v() { return K; } };
 i64 widefoldFn<i64 K>() { return K; }
+// GVALKIND: C macro, enum const and enum member value arguments fold like literals.
+enum GvaCol : int { GvaR, GvaG };
+const GvaCol GvaK = GvaCol.GvaG;
+struct GvaInt<int K> { int v() { return K; } };
+struct GvaLong<i64 K> { i64 v() { return K; } };
+struct GvaU<u64 K> { u64 v() { return K; } };
 u64 widefoldFnU<u64 K>() { return K; }
 const i64 WidefoldC = 5000000000;
 const i64 WidefoldSmall = 5;
@@ -7508,6 +7750,36 @@ int testGenericValueWide()
     result &= Test("widefold static member", WidefoldSig<6000000000>.twice(), (i64)12000000000);
     result &= Test("widefold generic function", widefoldFn<5000000000>(), (i64)5000000000);
     result &= Test("widefold generic function u64", (i64)widefoldFnU<7000000000>(), (i64)7000000000);
+    // Value args with a suffix, a leading-zero octal, or a u64 above INT64_MAX fold as codegen types them.
+    WidefoldSig<5u> suffixU = default;
+    WidefoldSig<0u - 1> wrapU = default;
+    WidefoldSig<017> octal = default;
+    WidefoldSig<5000000000L> longSuffix = default;
+    WidefoldSig<-1L> negLong = default;
+    WidefoldU64<18446744073709551615> u64Max = default;
+    WidefoldU64<9223372036854775808> u64High = default;
+    result &= Test("widefold u32 suffix arg", suffixU.v(), (i64)5);
+    result &= Test("widefold u32 wrap arg", wrapU.v(), (i64)4294967295);
+    result &= Test("widefold octal arg", octal.v(), (i64)15);
+    result &= Test("widefold long suffix arg", longSuffix.v(), (i64)5000000000);
+    result &= Test("widefold negative long suffix arg", negLong.v(), (i64)-1);
+    result &= Test("widefold u64 max arg", (i64)u64Max.v(), (i64)-1);
+    result &= Test("widefold u64 high arg", (i64)u64High.v(), (i64)-9223372036854775807 - 1);
+    // GVALKIND: a macro, an enum const and an enum member fold as value args; a call or string macro stays refused.
+    GvaInt<GVM_SM> macroArg = default;
+    GvaLong<GVM_LM> macroLong = default;
+    GvaInt<GvaK> constArg = default;
+    GvaInt<GvaCol.GvaG> memberArg = default;
+    result &= Test("gvalkind macro int arg", macroArg.v(), 7);
+    result &= Test("gvalkind macro long arg", macroLong.v(), (i64)9);
+    result &= Test("gvalkind macro same instantiation", typeof(macroArg), "GvaInt<7>");
+    result &= Test("gvalkind enum const arg", constArg.v(), 1);
+    result &= Test("gvalkind enum member arg", memberArg.v(), 1);
+    GvaU<GVM_UB> bigMacro = default;
+    result &= Test("gvalkind u64 macro above int64 keeps bits", (i64)bigMacro.v(), (i64)-1);
+    expect_error("does not fold to an integer of type 'i64'") { GvaLong<GVM_UB> bigSigned = default; }
+    expect_error("has the wrong kind") { GvaInt<GVM_FN> callArg = default; }
+    expect_error("has the wrong kind") { GvaInt<GVM_STR> strArg = default; }
     // Consts fold with their declared types: u32 wraps like C++, an i64 const widens the product.
     WidefoldSig<WidefoldC> fromConst = default;
     WidefoldSig<WidefoldC / 2> fromConstHalf = default;
@@ -9106,6 +9378,11 @@ struct GctSpan<T> { T last = default; T first = default; GctSpan(T[] a) { last =
 struct GctWrap<T> { T inner = default; GctWrap(GctBox<T> b) { inner = b.value; } };
 struct GctNamed<T> { T value = default; int k = 0; GctNamed(T v, int scale = 1) { value = v; k = scale; } };
 struct GctTwo<T> { T value = default; GctTwo(T a, T b) { value = a + b; } };
+// GENBRACE: designated braces deduce from the named fields (C++20 aggregate guides).
+struct GctAgg<T> { T value = default; };
+struct GctBrPair<A, B> { A first = default; B second = default; };
+struct GctSame<T> { T a = default; T b = default; };
+struct GctPS { int v = 5; };
 struct GctPo<T> { int tag = 0; GctPo(T v) { tag = 1; } GctPo(T* p) { tag = 2; } };
 class GctCls<T> { T value = default; GctCls(T v) { value = v + 1; } };
 interface IGctScore { int Score(); };
@@ -9242,6 +9519,47 @@ bool testGenericConstructorDeduction()
     auto widened = GctTwo(5000000000, 2);
     result &= Test("gct_literals_widen", widened.value, (i64)5000000002);
     result &= Test("gct_literal_adapts", (int)sizeof(GctTwo(wide, 3).value) * 10 + (int)sizeof(GctTwo(4, wide).value), 88);
+    GctAgg gbInt{value = 3};
+    result &= Test("gct_brace_int", gbInt.value * 10 + (int)sizeof(gbInt.value), 34);
+    GctAgg gbLong{value = 5000000000};
+    result &= Test("gct_brace_long", gbLong.value, (i64)5000000000);
+    result &= Test("gct_brace_long_size", (int)sizeof(gbLong.value), 8);
+    GctAgg gbDouble = {value = 3.5};
+    result &= Test("gct_brace_double", (int)(gbDouble.value * 2) * 10 + (int)sizeof(gbDouble.value), 78);
+    int braceVar = 7;
+    GctAgg gbVar{value = braceVar};
+    result &= Test("gct_brace_variable", gbVar.value * 10 + (int)sizeof(gbVar.value), 74);
+    GctBrPair pr{second = 2.5, first = 4};
+    result &= Test("gct_brace_pair", pr.first * 10 + (int)(pr.second * 2) + (int)sizeof(pr.second) * 1000, 8045);
+    GctSame gsWiden{a = 1, b = 5000000000};
+    result &= Test("gct_brace_widen", (int)sizeof(gsWiden.a) * 10 + (int)sizeof(gsWiden.b), 88);
+    GctSame gsAdapt{a = 1, b = wide};
+    result &= Test("gct_brace_adapts", (int)sizeof(gsAdapt.a) * 10 + (int)sizeof(gsAdapt.b), 88);
+    GctAgg gbString{value = "hi"};
+    result &= Test("gct_brace_string", gbString.value, "hi");
+    GctBrPair gbStrPair{first = 1, second = "s"};
+    result &= Test("gct_brace_string_pair", gbStrPair.first * 10 + (int)gbStrPair.second[0], 1 * 10 + (int)'s');
+    // A pointer argument keeps its pointer (C++ deduces T = PS*), so writes reach the pointee.
+    GctPS gbPs;
+    GctPS* gbPsPtr = &gbPs;
+    GctAgg gbStructPtr{value = gbPsPtr};
+    gbStructPtr.value->v = 9;
+    result &= Test("gct_brace_struct_ptr", gbPs.v, 9);
+    char gbChar = 'q';
+    char* gbCharPtr = &gbChar;
+    GctAgg gbCharP{value = gbCharPtr};
+    *gbCharP.value = 'z';
+    result &= Test("gct_brace_char_ptr", (int)gbChar, (int)'z');
+    // A const pointee stays const (C++ T = const PS*): reads go through, both forms deduce it.
+    const GctPS* gbConstPtr = &gbPs;
+    GctAgg gbConst{value = gbConstPtr};
+    auto gpConst = GctBox(gbConstPtr);
+    gbPs.v = 6;
+    result &= Test("gct_brace_const_ptr", gbConst.value->v * 10 + gpConst.value->v, 66);
+    // A function value binds its declared function type, as `GctBox(fn)` does.
+    function<int(int)> gbFnValue = gctDouble;
+    GctAgg gbFn{value = gbFnValue};
+    result &= Test("gct_brace_function", gbFn.value(4), 8);
     // Lifetime: the deduced form runs the same constructors and destructors as the spelled one.
     gctCtors = 0;
     gctDtors = 0;
@@ -9334,6 +9652,7 @@ extern int main()
     total++; passed += testConstrainedClass()            ? 1 : 0;
     total++; passed += testConstrainedFunction()         ? 1 : 0;
     total++; passed += testGenericInterfaceConstraint()  ? 1 : 0;
+    total++; passed += testInheritedInterfaceConstraints() ? 1 : 0;
     total++; passed += testValuePredicates()              ? 1 : 0;
     total++; passed += testVariadicStruct()              ? 1 : 0;
     total++; passed += testVariadicSizeof()              ? 1 : 0;
@@ -9379,6 +9698,7 @@ extern int main()
     total++; passed += testSortInterface()               ? 1 : 0;
     total++; passed += testSortCapturedKey()             ? 1 : 0;
     total++; passed += testSortEdgeCases()               ? 1 : 0;
+    total++; passed += testSortPathological()            ? 1 : 0;
     total++; passed += testIfConstMemberScope()          ? 1 : 0;
     total++; passed += testIfConstInterfaceScope()       ? 1 : 0;
     total++; passed += testConformanceOverloadOrder()    ? 1 : 0;

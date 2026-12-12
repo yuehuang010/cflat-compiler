@@ -8,6 +8,13 @@
 import "test_helper.cb";
 import "regex.cb";
 
+// True if compile() accepts the pattern.
+bool compiles(string pattern)
+{
+    Regex re;
+    return re.compile(pattern);
+}
+
 extern int main()
 {
     int passed = 0;
@@ -309,6 +316,33 @@ extern int main()
         Regex.isMatch("(a+)+b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac"), false);
     total++; passed += Test("nfa_pos",
         Regex.isMatch("(a+)+b", "aaaab"), true);
+
+    // -- unsupported quantifier / group syntax: compile() must refuse it -------
+    total++; passed += Test("unsup_lazy_quest",   compiles("a??b"),          false);
+    total++; passed += Test("unsup_lazy_star",    compiles("a*?"),           false);
+    total++; passed += Test("unsup_lazy_plus",    compiles("a+?"),           false);
+    total++; passed += Test("unsup_double_star",  compiles("a**"),           false);
+    total++; passed += Test("unsup_brace_quest",  compiles("a{{1,2}}?"),     false);
+    total++; passed += Test("unsup_brace_star",   compiles("a{{2}}*"),       false);
+    total++; passed += Test("unsup_lead_star",    compiles("*a"),            false);
+    total++; passed += Test("unsup_lead_plus",    compiles("+a"),            false);
+    total++; passed += Test("unsup_lead_quest",   compiles("?a"),            false);
+    total++; passed += Test("unsup_alt_star",     compiles("a|*b"),          false);
+    total++; passed += Test("unsup_group_star",   compiles("(*a)"),          false);
+    total++; passed += Test("unsup_lead_brace",   compiles("{{1}}a"),        false);
+    total++; passed += Test("unsup_noncap_group", compiles("(?:a)"),         false);
+    total++; passed += Test("unsup_inline_flag",  compiles("(?i)a"),         false);
+    total++; passed += Test("unsup_brace_rev",    compiles("a{{3,2}}"),      false);
+    // -- literal braces and valid quantifiers keep compiling -----------------
+    total++; passed += Test("brace_open_refused", compiles("a{{"),           false);
+    total++; passed += Test("brace_lit_word",     compiles("{{x}}"),         true);
+    total++; passed += Test("valid_star_b",       compiles("a*b"),           true);
+    total++; passed += Test("valid_group_plus",   compiles("(a|b)+"),        true);
+    total++; passed += Test("valid_bounded",      compiles("a{{2,3}}"),      true);
+    total++; passed += Test("valid_esc_star",     compiles("\\*"),           true);
+    total++; passed += Test("valid_class_ops",    compiles("[*+?]"),         true);
+    total++; passed += Test("valid_quest_mid",    compiles("x?y"),           true);
+    total++; passed += Test("valid_escq_match",   Regex.isMatch("\\?", "a?"), true);
 
     printf("\n%d / %d tests passed.\n", passed, total);
     return passed == total ? 0 : 1;

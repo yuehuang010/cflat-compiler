@@ -431,7 +431,12 @@ namespace cflat_cinterop
         std::string head;                  // "template <class T, unsigned long N>"
         std::vector<std::string> paramTypes;
         std::vector<uint8_t> defaulted;    // aligned with paramTypes
+        std::vector<std::string> templateTypeParamNames; // AST order
+        std::vector<uint8_t> templateTypeParamDefaulted; // aligned with templateTypeParamNames
+        std::vector<std::vector<uint8_t>> paramTemplateTypeUses; // ctor parameter x type parameter
+        bool hasConstraint = false;          // requires, concept constraint, or SFINAE default
         bool hasParameterPack = false;
+        bool hasRequiredOtherTemplateParameter = false; // required non-type/template-template param or type pack
         bool variadic = false;
         bool isDeleted = false;
         bool isExplicit = false;
@@ -622,6 +627,10 @@ namespace cflat_cinterop
         bool isPacked = false;
         // Anonymous C typedefs exposed by named bit-fields can fall back to the old blob layout.
         bool fallbackToBlobOnLayoutMismatch = false;
+        // Named by a typedef of an anonymous record (`typedef struct {...} TD;`), not by a tag.
+        bool anonymousTypedef = false;
+        // The tag was declared (a forward, `struct T;`) before this definition in the same header.
+        bool forwardDeclared = false;
         uint64_t sizeBytes = 0;
         uint64_t alignBytes = 0;
         bool isTrivial = false;

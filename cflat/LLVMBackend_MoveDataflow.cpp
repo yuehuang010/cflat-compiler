@@ -43,6 +43,7 @@
 #include <optional>
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <functional>
 #include <map>
 #include <set>
@@ -2249,9 +2250,12 @@ void LLVMBackend::SetPlatformMacros()
         // can be shadowed here.
         for (const auto& def : userDefines_)
         {
-            if (def.isInt)
+            if (!def.integerTag.empty())
             {
-                SetCompileTimeMacro(def.name, llvm::ConstantInt::get(i32, def.intValue), "int");
+                // int is an i32 macro; the other tags hold their 64-bit value (a u64 as its bit pattern).
+                auto* type = def.integerTag == "int" ? llvm::Type::getInt32Ty(*context)
+                                                      : llvm::Type::getInt64Ty(*context);
+                SetCompileTimeMacro(def.name, llvm::ConstantInt::get(type, (uint64_t)def.intValue, true), def.integerTag);
                 continue;
             }
             // String define: a private constant global, same shape as __FILE__. The symbol is
@@ -2278,6 +2282,54 @@ bool LLVMBackend::IsReservedMacroName(const std::string& name)
         };
         return reserved.count(name) != 0;
     }
+
+// A -D value that spells an integer literal: an optional sign, decimal, 0x hex or leading-0 octal digits,
+// and a suffix from the [lex.icon] set (u, l, ll, ul, lu, ull, llu; any case). Returns the macro type
+// tag and the value (a u64 as its bit pattern). The rung is LLVMBackend::IntegerLiteralLadderPick's,
+// the table a literal in source is typed by. False: not an integer literal, so a string macro.
+static bool ParseIntegerDefineValue(const std::string& value, std::string& tag, int64_t& out)
+{
+        std::string_view body = value;
+        const bool negative = !body.empty() && body[0] == '-';
+        if (negative || (!body.empty() && body[0] == '+')) body.remove_prefix(1);
+        size_t digitsEnd = body.size();
+        while (digitsEnd > 0 && std::string_view("uUlL").find(body[digitsEnd - 1]) != std::string_view::npos)
+            --digitsEnd;
+        std::string suffix = std::string(body.substr(digitsEnd));
+        for (char& c : suffix) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        static const std::unordered_set<std::string> suffixes = { "", "u", "l", "ll", "ul", "lu", "ull", "llu" };
+        if (!suffixes.count(suffix)) return false;
+        std::string_view digits = body.substr(0, digitsEnd);
+        int base = 10;
+        if (digits.size() > 2 && digits[0] == '0' && (digits[1] == 'x' || digits[1] == 'X'))
+        {
+            base = 16;
+            digits.remove_prefix(2);
+        }
+        else if (digits.size() > 1 && digits[0] == '0') base = 8;
+        uint64_t magnitude = 0;
+        const char* last = digits.data() + digits.size();
+        auto res = std::from_chars(digits.data(), last, magnitude, base);
+        if (digits.empty() || res.ec != std::errc() || res.ptr != last) return false;
+        const bool unsignedSuffix = suffix.find('u') != std::string::npos;
+        const int longSuffix = static_cast<int>(std::count(suffix.begin(), suffix.end(), 'l'));
+        // A negative define is unary minus on its magnitude literal, as in source: the magnitude's
+        // ladder type, so -5u is u32 and -0x80000000 is unsigned int. Only an int magnitude stays "int".
+        using Rung = LLVMBackend::IntegerLiteralRung;
+        const Rung rung = LLVMBackend::IntegerLiteralLadderPick(magnitude, base != 10, unsignedSuffix, longSuffix);
+        if (negative)
+        {
+            if (magnitude > static_cast<uint64_t>(INT64_MAX) + 1) return false;
+            out = static_cast<int64_t>(0 - magnitude);
+            tag = rung == Rung::Int ? "int" : "define:-" + std::string(body);
+            return true;
+        }
+        out = static_cast<int64_t>(magnitude);
+        // Any wider literal is re-read by the literal path (ParseNumberConstant, the scanner leaf), so its
+        // codegen value and type are the literal's own (a leading '+' is dropped from the spelling).
+        tag = rung == Rung::Int ? "int" : "define:" + std::string(body);
+        return true;
+}
 
 bool LLVMBackend::SetUserDefines(const std::vector<std::string>& defines)
 {
@@ -2308,22 +2360,10 @@ bool LLVMBackend::SetUserDefines(const std::vector<std::string>& defines)
 
             UserDefine def;
             def.name = name;
-            // A fully-consumed integer literal (base 0, so 0x/0 prefixes work) in int range
-            // becomes an int macro; anything else is kept as a string macro.
-            const char* begin = value.c_str();
-            char* end = nullptr;
-            errno = 0;
-            long long parsed = std::strtoll(begin, &end, 0);
-            if (!value.empty() && end != nullptr && *end == '\0' && errno == 0
-                && parsed >= INT32_MIN && parsed <= INT32_MAX)
-            {
-                def.isInt = true;
-                def.intValue = (int64_t)parsed;
-            }
-            else
-            {
+            // An integer literal becomes an integer macro typed as that literal is in source; anything else
+            // (including an integer literal too large for its own type) stays a string macro.
+            if (!ParseIntegerDefineValue(value, def.integerTag, def.intValue))
                 def.stringValue = value;
-            }
             // Later duplicates win: drop any earlier definition of the same name.
             std::erase_if(userDefines_, [&](const UserDefine& d) { return d.name == def.name; });
             userDefines_.push_back(std::move(def));

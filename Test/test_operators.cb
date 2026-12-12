@@ -324,6 +324,50 @@ import "list.cb";
 import "string.cb";
 import "tuple.cb";
 
+u8 litargTakeU8(u8 value) { return value; }
+u16 litargTakeU16(u16 value) { return value; }
+u32 litargTakeU32(u32 value) { return value; }
+int litargRank8(u8 value) { return 1; }
+int litargRank8(int value) { return 2; }
+T litargGeneric<T>(T value) { return value; }
+enum LitargByte : u8 { LitargByteHigh = 200 };
+struct LitargQ
+{
+    u8 value = default;
+    LitargQ(u8 input) { value = input; }
+    int get() { return (int)value; }
+};
+
+int litargCallLegs()
+{
+    int passed = 0;
+    passed += Test("literal call u8 127", (int)litargTakeU8(127), 127);
+    passed += Test("literal call u8 128", (int)litargTakeU8(128), 128);
+    passed += Test("literal call u8 255", (int)litargTakeU8(255), 255);
+    passed += Test("literal call u16 32767", (int)litargTakeU16(32767), 32767);
+    passed += Test("literal call u16 32768", (int)litargTakeU16(32768), 32768);
+    passed += Test("literal call u16 65535", (int)litargTakeU16(65535), 65535);
+    passed += Test("literal call u32 2147483648",
+        litargTakeU32(2147483648) == 2147483648, true);
+    passed += Test("literal call u32 4294967295",
+        litargTakeU32(4294967295) == 4294967295, true);
+    passed += Test("literal call u8 hex FF", (int)litargTakeU8(0xFF), 255);
+    passed += Test("literal call u32 hex FFFFFFFF",
+        litargTakeU32(0xFFFFFFFF) == 4294967295, true);
+    list<u8> bytes = default;
+    bytes.add(200);
+    passed += Test("list u8 add literal 200", (int)bytes.get(0), 200);
+    LitargQ q = LitargQ(250);
+    passed += Test("u8 constructor literal 250", q.get(), 250);
+    passed += Test("u8 enum constant remains accepted",
+        (int)litargTakeU8(LitargByte.LitargByteHigh), 200);
+    passed += Test("literal overload keeps int promotion", litargRank8(200), 2);
+    auto genericValue = litargGeneric(200);
+    passed += Test("generic literal still deduces int",
+        typeof(genericValue) == "int" && genericValue == 200, true);
+    return passed == 15 ? 0 : 301600;
+}
+
 int defEqObservedCalls = 0;
 struct DefEqObserved
 {
@@ -1387,8 +1431,26 @@ int OpnsLegs()
     return 0;
 }
 
+struct OpconvB11Left { int value = 0; };
+struct OpconvB11Right
+{
+    int value = 0;
+    OpconvB11Right(int input) { value = input; }
+};
+int operator-(OpconvB11Left lhs, OpconvB11Right rhs) { return 31 + rhs.value; }
+int OpconvB11Legs()
+{
+    OpconvB11Left lhs = default;
+    if (lhs - 5 != 36) return 301552;
+    return 0;
+}
+
 extern int main()
 {
+    int litargCode = litargCallLegs();
+    if (litargCode != 0) return litargCode;
+    int opconvB11Code = OpconvB11Legs();
+    if (opconvB11Code != 0) return opconvB11Code;
     int opnsCode = OpnsLegs();
     if (opnsCode != 0) return opnsCode;
     int opnsCode2 = OpnsLegs2();
@@ -2117,7 +2179,9 @@ extern int main()
 
 
     int promoPassed = promotionAndLiteralLegs();
+    int defaultFitPassed = defaultArgumentFitLegs();
     int arithResultPassed = arithmeticResultTypeLegs();
+    int unsignedPtrPassed = unsignedPtrOffsetLegs();
     int callArgNarrowPassed = callArgNarrowLegs();
     int signednessPassed = primitiveBinarySignednessLegs();
     int autoNarrowPassed = autoNarrowMixedSignednessLegs();
@@ -2162,12 +2226,54 @@ extern int main()
         && signednessPassed == 38 && autoNarrowPassed == 4 && joinAcceptPassed == 5
         && narrowPromoPassed == 46 && i128Passed == 29
         && reversedPassed == 3 && sizeofUnevalPassed == 67
-        && boolFpPassed == 20 && arithResultPassed == 18 && callArgNarrowPassed == 12 && srctypePassed == 13 && userLibcAtollWins()) ? 0 : 1;
+        && boolFpPassed == 20 && arithResultPassed == 18 && callArgNarrowPassed == 12 && srctypePassed == 13 && userLibcAtollWins() && unsignedPtrPassed == 22 && defaultFitPassed == 14) ? 0 : 1;
 }
 
 // C integer promotion for equal-width sub-int operands, plus the two literal-unsignedness
 // sites (ternary arm, default parameter) that used to sign-extend a u-suffixed literal.
 i64 unsignedDefaultParam(i64 v = 4294967295u) { return v; }
+
+u8 defaultFitU8(u8 x = 200) { return x; }
+u8 defaultFitNegativeU8(u8 x = -1) { return x; }
+i8 defaultFitI8(i8 x = -128) { return x; }
+bool defaultFitBool(bool x = 1) { return x; }
+double defaultFitDouble(double x = 1) { return x; }
+float defaultFitFloat(float x = 0.5) { return x; }
+float defaultFitFloatLiteral(float x = 3.7) { return x; }
+enum DefnarrowFitEnum : int { SMALL = 7 };
+u8 defaultFitEnumMember(u8 x = DefnarrowFitEnum.SMALL) { return x; }
+enum DefnarrowFitU8Enum : u8 { HIGH = 200 };
+u8 defaultFitU8EnumHigh(u8 x = DefnarrowFitU8Enum.HIGH) { return x; }
+enum DefnarrowFitU32Enum : u32 { TOP = 2147483648 };
+u32 defaultFitU32EnumTop(u32 x = DefnarrowFitU32Enum.TOP) { return x; }
+float defaultFitFloatOverflow(float x = 1e300) { return x; }
+u8 defaultFitExpression(u8 x = 100 + 100) { return x; }
+T defaultFitGeneric<T>(T x = 300) { return x; }
+
+int defaultArgumentFitLegs()
+{
+    int passed = 0;
+    passed += Test("default argument fitting u8 literal", (int)defaultFitU8(), 200);
+    passed += Test("default -1 fits u8 like an explicit f(-1)", (int)defaultFitNegativeU8(), 255);
+    passed += Test("default argument fitting i8 boundary", (int)defaultFitI8(), -128);
+    passed += Test("default argument fitting bool", defaultFitBool(), true);
+    passed += Test("default argument fitting double", defaultFitDouble() == 1.0, true);
+    passed += Test("default argument fitting float", defaultFitFloat(), 0.5f);
+    passed += Test("default enum member fits u8", (int)defaultFitEnumMember(), 7);
+    passed += Test("default u8 enum 200 fits u8", (int)defaultFitU8EnumHigh(), 200);
+    passed += Test("default u32 enum top bit fits u32", defaultFitU32EnumTop() == (u32)2147483648, true);
+    passed += Test("default float literal rounds to float", defaultFitFloatLiteral() == 3.7f, true);
+    passed += Test("default float 1e300 rounds to infinity", defaultFitFloatOverflow() > 3.0e38f, true);
+    passed += Test("default argument fitting constant expression",
+        (int)defaultFitExpression(), 200);
+    passed += Test("generic int default argument stays wide", defaultFitGeneric<int>(), 300);
+    passed += Test("nonconstant default narrows like declaration",
+        (int)defaultRuntimeNarrow(6) == 0 && (int)defaultNarrowDeclaration(6) == 0, true);
+    return passed;
+}
+
+u8 defaultRuntimeNarrow(u8 n, u8 g = n + 250) { return g; }
+u8 defaultNarrowDeclaration(u8 n) { u8 d = n + 250; return d; }
 
 // bool -> floating point is unsigned: true is 1.0, never the -1.0 a signed i1 conversion gives.
 double g_boolFpScalar = true;
@@ -2229,8 +2335,8 @@ int promotionAndLiteralLegs()
     // pure-signed case, the logical shift of an unsigned operand, or the 32-bit rule.
     u8 bigByte = 200;
     u8 halfByte = 100;
-    passed += Test("u8 addition still wraps in 8 bits", (int)(bigByte + halfByte), 300);
-    passed += Test("u8 multiply still wraps in 8 bits", (int)(bigByte * 2), 400);
+    passed += Test("u8 addition promotes to int", (int)(bigByte + halfByte), 300);
+    passed += Test("u8 multiply promotes to int", (int)(bigByte * 2), 400);
     i8 negByte = -8;
     i8 twoByte = 2;
     passed += Test("i8 divided by i8 stays signed", (int)(negByte / twoByte), -4);
@@ -2448,6 +2554,69 @@ int arithPick(uint x) { return 6; }
 int arithPick(long x) { return 7; }
 int arithPick(bool x) { return 8; }
 int arithKindSize<T>(T x) { return (int)sizeof(T); }
+
+// UNSEXT: an unsigned u8/u16/u32 pointer offset zero-extends on ptr + u, u + ptr and ptr - u;
+// signed offsets keep their sign. Expected values match clang -std=c17.
+int unsignedPtrOffsetLegs()
+{
+    int passed = 0;
+    char* base = (char*)malloc(70000);
+    char* mid = base + 1000;
+    u8 u8hi = 128; u8 u8max = 255;
+    u16 u16hi = 32768; u16 u16max = 65535;
+    u32 u32hi = 2147483648; u32 u32max = 4294967295;
+    i64 d = 0;
+    d = (base + u8hi) - base;
+    passed += Test("ptr + u8 top bit offset", d == 128, true);
+    d = (base + u8max) - base;
+    passed += Test("ptr + u8 max offset", d == 255, true);
+    d = (u8max + base) - base;
+    passed += Test("u8 + ptr max offset", d == 255, true);
+    d = (base + u16hi) - base;
+    passed += Test("ptr + u16 top bit offset", d == 32768, true);
+    d = (u16max + base) - base;
+    passed += Test("u16 + ptr max offset", d == 65535, true);
+    d = (base + u32hi) - base;
+    passed += Test("ptr + u32 top bit offset", d == 2147483648, true);
+    d = (u32max + base) - base;
+    passed += Test("u32 + ptr max offset", d == 4294967295, true);
+    d = (base + u32max) - base;
+    passed += Test("ptr + u32 max offset", d == 4294967295, true);
+    d = (mid - u8hi) - base;
+    passed += Test("ptr - u8 top bit offset", d == 872, true);
+    d = (mid - u8max) - base;
+    passed += Test("ptr - u8 max offset", d == 745, true);
+    d = (mid - u16max) - base;
+    passed += Test("ptr - u16 max offset", d == -64535, true);
+    d = (mid - u32hi) - base;
+    passed += Test("ptr - u32 top bit offset", d == -2147482648, true);
+    char* e = base + 8;
+    u8 k = 130;
+    d = (e - k) - base;
+    passed += Test("ptr - u8 130 negates at 64 bits", d == -122, true);
+    int* ip = (int*)malloc(4096);
+    int* iq = ip + 5;
+    d = (ip + u8max) - ip;
+    passed += Test("int ptr + u8 max scales by element", d == 255, true);
+    d = (u16hi + ip) - ip;
+    passed += Test("u16 + int ptr scales by element", d == 32768, true);
+    d = (iq - u8hi) - ip;
+    passed += Test("int ptr - u8 top bit scales by element", d == -123, true);
+    d = (ip + u32max) - ip;
+    passed += Test("int ptr + u32 max scales by element", d == 4294967295, true);
+    i8 m8 = -1; i16 m16 = -1; i32 m32 = -1; i8 p8 = 127;
+    d = (e + m8) - base;
+    passed += Test("ptr + i8 -1 stays -1", d == 7, true);
+    d = (e + m16) - base;
+    passed += Test("ptr + i16 -1 stays -1", d == 7, true);
+    d = (e - m32) - base;
+    passed += Test("ptr - i32 -1 stays +1", d == 9, true);
+    d = (e + p8) - base;
+    passed += Test("ptr + i8 127 unchanged", d == 135, true);
+    d = (m8 + e) - base;
+    passed += Test("i8 -1 + ptr stays -1", d == 7, true);
+    return passed;
+}
 
 int arithmeticResultTypeLegs()
 {

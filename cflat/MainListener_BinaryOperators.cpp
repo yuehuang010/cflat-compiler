@@ -1260,6 +1260,9 @@ LLVMBackend::TypedValue MainListener::ParseTypeCheckExpression(CFlatParser::Type
                 }
                 if (op == "is")
                 {
+                    // `is` only reads the vtable: an unadopted `move IFace` temp ends with the statement.
+                    if (i == 0 && cxxCompiler->IsOwningInterfaceTempValue(result))
+                        cxxCompiler->RegisterOwnedPtrTemp(result);
                     result = GenerateIsCheck(result, targetTypeName, ctx, srcElemType, srcTypeName, srcBinding);
                 }
                 else if (op == "as")
@@ -3718,9 +3721,8 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
                         LogOpaquePointeeArithmetic(ctx);
                         continue;
                     }
-                    if (rvalue->getType()->isIntegerTy(1))
-                        rvalue = Compiler(ctx)->builder->CreateZExt(
-                            rvalue, Compiler(ctx)->builder->getInt64Ty(), "bool_index");
+                    // Widen by the operand's own signedness before any negation: `p - u8` negates at 64 bits.
+                    rvalue = Compiler(ctx)->Upconvert(rvalue, Compiler(ctx)->builder->getInt64Ty(), ru);
                     if (op == "-")
                         rvalue = Compiler(ctx)->builder->CreateNeg(rvalue, "neg");
                     pointerToArrayArithmetic = IsPointerToRow(lv);
@@ -3773,9 +3775,7 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
                         elemType = nullptr;
                         continue;
                     }
-                    if (lvalue->getType()->isIntegerTy(1))
-                        lvalue = Compiler(ctx)->builder->CreateZExt(
-                            lvalue, Compiler(ctx)->builder->getInt64Ty(), "bool_index");
+                    lvalue = Compiler(ctx)->Upconvert(lvalue, Compiler(ctx)->builder->getInt64Ty(), lu);
                     auto* stepType = IsPointerToRow(rv) ? PointerRowType(rv) : rv.elemType;
                     lvalue = Compiler(ctx)->CreateGEP(stepType, rvalue, lvalue, "ptrarith");
                     lhsStorage = nullptr;

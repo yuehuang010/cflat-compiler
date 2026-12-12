@@ -1,0 +1,53 @@
+const double PoisonKOutOfRangeConstDouble = 1e10;
+
+expect_error("constant floating-point conversion to 'int' is undefined") {
+    int PoisonKGlobalInt = (int)1e10;
+}
+
+expect_error("constant floating-point conversion to 'int' is undefined") {
+    i64 PoisonKGlobalI64 = (int)1e10;
+}
+
+expect_error("constant floating-point conversion to 'u8' is undefined") {
+    double PoisonKGlobalDouble = (u8)300.0;
+}
+
+int poisonkOutOfRangeCastErrors()
+{
+    expect_error("constant floating-point conversion to 'int' is undefined") {
+        int PoisonKLocalInt = (int)1e10;
+    }
+    expect_error("constant floating-point conversion to 'u8' is undefined") {
+        u8 PoisonKLocalU8 = (u8)300.0;
+    }
+    expect_error("constant floating-point conversion to 'u32' is undefined") {
+        u32 PoisonKLocalU32 = (u32)-1.0;
+    }
+    expect_error("constant floating-point conversion to 'int' is undefined") {
+        int PoisonKNan = (int)(0.0 / 0.0);
+    }
+    expect_error("constant floating-point conversion to 'i64' is undefined") {
+        i64 PoisonKI64 = (i64)1e30;
+    }
+    expect_error("constant floating-point conversion to 'int' is undefined") {
+        int PoisonKPositiveInfinity = (int)(1.0 / 0.0);
+    }
+    expect_error("constant floating-point conversion to 'int' is undefined") {
+        int PoisonKNegativeInfinity = (int)(-1.0 / 0.0);
+    }
+    expect_error("constant floating-point conversion to 'int' is undefined") {
+        int PoisonKConstGlobal = (int)PoisonKOutOfRangeConstDouble;
+    }
+    expect_error("constant floating-point conversion to 'int' is undefined") {
+        const double PoisonKLocalConstDouble = 1e10;
+        int PoisonKConstLocal = (int)PoisonKLocalConstDouble;
+    }
+    return 0;
+}
+
+const int PoisonKZero = 0;
+expect_error("constant integer operation '/' is undefined for folded values 5 and 0: division by zero") {
+    const int PoisonKDivision = 5 / PoisonKZero;
+}
+
+extern int main() { return 0; }

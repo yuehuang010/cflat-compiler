@@ -1,4 +1,5 @@
 #include "MainListener.h"
+#include <llvm/ADT/APSInt.h>
 #include <llvm/Support/SaveAndRestore.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/Intrinsics.h>
@@ -1035,6 +1036,46 @@ LLVMBackend::NamedVariable MainListener::ParseCastExpressionImpl(CFlatParser::Ca
                 || compiler->IsLiteralZeroIntegerToPointer(namedVar.Primary, namedVar);
             const bool dataNullCast = dataNullSource && destTypeName.Pointer
                 && !destTypeName.IsFunctionPointer && !destTypeName.IsArrayView;
+            llvm::Value* constantFloatSource = namedVar.Primary;
+            if (auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(constantFloatSource))
+            {
+                if (auto* global = llvm::dyn_cast<llvm::GlobalVariable>(load->getPointerOperand());
+                    global != nullptr && global->isConstant() && global->hasInitializer()
+                        && global->getValueType() == load->getType())
+                    constantFloatSource = global->getInitializer();
+                else if (namedVar.TypeAndValue.IsConstObject() && !namedVar.TypeAndValue.IsAlias
+                    && !namedVar.TypeAndValue.IsCxxRef())
+                    if (auto* local = llvm::dyn_cast<llvm::AllocaInst>(load->getPointerOperand()))
+                    {
+                        llvm::ConstantFP* initializer = nullptr;
+                        bool hasOnlyConstantStore = true;
+                        for (auto& block : *local->getFunction())
+                            for (auto& instruction : block)
+                                if (auto* store = llvm::dyn_cast<llvm::StoreInst>(&instruction);
+                                    store != nullptr && store->getPointerOperand() == local)
+                                {
+                                    auto* constant = llvm::dyn_cast<llvm::ConstantFP>(store->getValueOperand());
+                                    if (initializer != nullptr || constant == nullptr)
+                                        hasOnlyConstantStore = false;
+                                    initializer = constant;
+                                }
+                        if (hasOnlyConstantStore) constantFloatSource = initializer;
+                    }
+            }
+            if (auto* constant = llvm::dyn_cast_or_null<llvm::ConstantFP>(constantFloatSource);
+                constant != nullptr && type != nullptr && type->isIntegerTy() && !type->isIntegerTy(1))
+            {
+                const unsigned bits = type->getIntegerBitWidth();
+                const bool isUnsigned = destTypeName.IsUnsignedInteger() != -1;
+                llvm::APSInt converted(bits, isUnsigned);
+                bool isExact = false;
+                const auto status = constant->getValueAPF().convertToInteger(
+                    converted, llvm::APFloat::rmTowardZero, &isExact);
+                if (status & llvm::APFloat::opInvalidOp)
+                    LogErrorContext(ctx, std::format(
+                        "constant floating-point conversion to '{}' is undefined: value is NaN or outside the destination range",
+                        destTypeName.TypeName));
+            }
             namedVar.Primary = compiler->CreateCast(namedVar.Primary, type, srcIsSigned,
                 destTypeName.IsUnsignedInteger() != -1);
             // Between related C++ classes the cast is static_cast: the address moves to the subobject.
@@ -3119,10 +3160,14 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                 llvm::Value* baseStorage = namedVar.Storage;
                 // A `*p` dereference of an explicitly-moved-null thin pointer local is statically
                 // null - reject it, same as the '->'/'.' guard.
-                compiler->RecordNullDerefFor(namedVar, ctx->getStart()->getLine(),
-                    ctx->getStart()->getCharPositionInLine());
-                if (compiler->IsMovedDerefHere(namedVar))
-                    LogErrorContext(ctx, compiler->MovedDerefDiagnostic(namedVar));
+                // The `*p` store target over a moved pointee is a re-initialisation, not a read.
+                if (ctx != pointeeReinitTarget_)
+                {
+                    compiler->RecordNullDerefFor(namedVar, ctx->getStart()->getLine(),
+                        ctx->getStart()->getCharPositionInLine());
+                    if (compiler->IsMovedDerefHere(namedVar))
+                        LogErrorContext(ctx, compiler->MovedDerefDiagnostic(namedVar));
+                }
                 const bool unionScalarPointerArm = namedVar.UnionFieldType != nullptr
                     && namedVar.UnionFieldType->isPointerTy()
                     && derefOperandType.Pointer

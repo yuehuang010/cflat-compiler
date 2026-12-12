@@ -150,8 +150,17 @@ class File
         stringbuilder sb;
         while (c != -1 && c != '\n')
         {
-            if (c != '\r') sb.appendChar((i8)c);
-            c = fgetc(_handle);
+            if (c == '\r')
+            {
+                c = fgetc(_handle);
+                if (c == '\n' || c == -1) break;
+                sb.appendChar((i8)'\r');
+            }
+            else
+            {
+                sb.appendChar((i8)c);
+                c = fgetc(_handle);
+            }
         }
         return sb.toString();
     }
@@ -646,7 +655,7 @@ class Directory
     }
 
     // Return true if the bound directory exists.
-    bool exists()  { return _fs_exists(_pathPtr); }
+    bool exists()  { return _fs_isDir(_pathPtr); }
     // Create the bound directory (parent must already exist).
     bool create()  { return _fs_mkdir(_pathPtr) == 0; }
     // Remove the bound directory (must be empty).
@@ -672,7 +681,7 @@ class Directory
     // Return true if a directory exists at path.
     static bool exists(string path)
     {
-        return _fs_exists(path.data());
+        return _fs_isDir(path.data());
     }
 
     // Create the directory at path (parent must already exist).

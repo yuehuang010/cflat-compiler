@@ -1739,6 +1739,9 @@ bool LLVMBackend::RequestCxxTypeInOwningGroup(const std::string& cxxBase,
                                               bool retryable,
                                               bool deferIncompleteCodegen)
 {
+        // B4: a clashed unnamed-namespace enum name is ambiguous as a type too, whichever group owns it.
+        if (error = CxxClashedAnonEnumRefusal(cflatName); !error.empty())
+            return false;
         const std::vector<size_t> order = CandidateCxxGroupsFor(cxxBase);
         if (order.empty())
             return false;
@@ -2516,43 +2519,56 @@ bool LLVMBackend::RefuseCxxAnonEnumeratorClash(const std::string& name, const st
         if (auto rit = cxxBindingRefusals_.find(name);
             rit != cxxBindingRefusals_.end() && rit->second.starts_with(std::format("'{}' is ambiguous:", name)))
             return true;
-        const auto owner = cxxAnonEnumeratorFiles_.find(name);
-        if (anonFile.empty() && owner == cxxAnonEnumeratorFiles_.end()) return false;
         auto base = [](const std::string& f) { return std::filesystem::path(f).filename().string(); };
         const std::string enumName = name.substr(0, name.rfind('.'));
+        const std::string prefix = enumName + ".";
+        // B4: the enum name itself is ambiguous, so every use of it (members too) is refused.
         std::string reason;
+        const auto headerIt = cxxAnonEnumHeaders_.find(enumName);
         if (auto clashed = cxxClashedAnonEnums_.find(enumName); clashed != cxxClashedAnonEnums_.end())
-            reason = clashed->second;   // a sibling enumerator already clashed: the enum is ambiguous
-        else if (!anonFile.empty() && owner == cxxAnonEnumeratorFiles_.end())
+            reason = clashed->second;
+        else if (anonFile.empty())
         {
-            if (!globalNamedVariable.count(name))
+            if (headerIt == cxxAnonEnumHeaders_.end()) return false;
+            reason = std::format("C++ enum '{}' is declared in an anonymous namespace in '{}', and '{}' "
+                                 "declares '{}' too; CFlat cannot tell which one is meant - give the enum "
+                                 "a named namespace", enumName, base(headerIt->second), base(otherFile), name);
+        }
+        else if (headerIt != cxxAnonEnumHeaders_.end())
+        {
+            std::error_code ec;
+            if (headerIt->second == anonFile
+                || (std::filesystem::equivalent(headerIt->second, anonFile, ec) && !ec))
             {
+                if (cxxAnonEnumeratorFiles_.count(name)) return true;   // one header, already bound
                 cxxAnonEnumeratorFiles_.emplace(name, anonFile);
                 return false;
             }
-            const auto prev = cxxNamespaceEntities_.find("V:" + name);
+            reason = std::format("C++ enum '{}' is declared in an anonymous namespace in both '{}' and '{}'; "
+                                 "cflat cannot tell them apart - give one a named namespace",
+                                 enumName, base(headerIt->second), base(anonFile));
+        }
+        else
+        {
+            // First anonymous enumerator of this name: a namespace member bound earlier clashes with it.
+            std::string other;
+            for (const auto& [key, var] : globalNamedVariable)
+                if (key.starts_with(prefix) && !cxxAnonEnumeratorFiles_.count(key)) { other = key; break; }
+            if (other.empty())
+            {
+                cxxAnonEnumHeaders_.emplace(enumName, anonFile);
+                cxxAnonEnumeratorFiles_.emplace(name, anonFile);
+                return false;
+            }
+            const auto prev = cxxNamespaceEntities_.find("V:" + other);
             const bool known = prev != cxxNamespaceEntities_.end() && prev->second.file != nullptr;
             reason = std::format("C++ enum '{}' is declared in an anonymous namespace in '{}', and {} "
                                  "declares '{}' too; CFlat cannot tell which one is meant - give the enum "
                                  "a named namespace", enumName, base(anonFile),
                                  known ? "'" + base(*prev->second.file) + "'" : std::string("another import"),
-                                 name);
+                                 other);
         }
-        else if (anonFile.empty())
-            reason = std::format("C++ enum '{}' is declared in an anonymous namespace in '{}', and '{}' "
-                                 "declares '{}' too; CFlat cannot tell which one is meant - give the enum "
-                                 "a named namespace", enumName, base(owner->second), base(otherFile), name);
-        else
-        {
-            std::error_code ec;
-            if (owner->second == anonFile
-                || (std::filesystem::equivalent(owner->second, anonFile, ec) && !ec))
-                return true;   // one header, already bound
-            reason = std::format("C++ enum '{}' is declared in an anonymous namespace in both '{}' and '{}'; "
-                                 "cflat cannot tell them apart - give one a named namespace",
-                                 enumName, base(owner->second), base(anonFile));
-        }
-        // C++ finds the enum name itself ambiguous, so every enumerator of it is withdrawn.
+        // C++ finds the enum name itself ambiguous, so every bound member of it is withdrawn.
         cxxClashedAnonEnums_.try_emplace(enumName, reason);
         auto withdraw = [&](const std::string& member) {
             cxxBindingRefusals_[member] = std::format("'{}' is ambiguous: {}", member, reason);
@@ -2561,10 +2577,12 @@ bool LLVMBackend::RefuseCxxAnonEnumeratorClash(const std::string& name, const st
             constGlobalIntTypes_.erase(member);
         };
         withdraw(name);
+        std::vector<std::string> bound;
+        for (const auto& [member, var] : globalNamedVariable)
+            if (member.starts_with(prefix)) bound.push_back(member);
         for (const auto& [member, file] : cxxAnonEnumeratorFiles_)
-            if (member.size() > enumName.size() + 1 && member.starts_with(enumName + ".")
-                && member.find('.', enumName.size() + 1) == std::string::npos)
-                withdraw(member);
+            if (member.starts_with(prefix)) bound.push_back(member);
+        for (const auto& member : bound) withdraw(member);
         return true;
 }
 
@@ -2699,6 +2717,15 @@ void LLVMBackend::RegisterCGlobals(const std::vector<CGlobalEntry>& globals, con
             {
                 if (!globalNamedVariable.count(e.name))
                     cxxBindingRefusals_[e.name] = e.bindRefusal;
+                continue;
+            }
+            // A by-value C global of a tag a CFlat struct shadows has no C layout: refuse its uses.
+            if (!e.fromCxxHeader && IsShadowedCTagByValue(e.type))
+            {
+                if (!globalNamedVariable.count(e.name))
+                    cxxBindingRefusals_[e.name] = std::format(
+                        "cannot use '{}': its type is the C layout of '{}', which the CFlat struct '{}' shadows",
+                        e.name, e.type.TypeName, e.type.TypeName);
                 continue;
             }
             if (!globalNamedVariable.count(e.name) && e.type.ConstArraySize > 0 && !e.type.Pointer
@@ -3049,6 +3076,14 @@ bool LLVMBackend::TryInsertCBitfieldLayoutPadding(const CRecordEntry& r,
 {
         if (r.isUnion || fields.empty()) return false;
         const llvm::DataLayout& dl = module->getDataLayout();
+        if (!r.isCxx && !r.isPacked && !targetWindows_)
+        {
+            uint64_t naturalAlign = 1;
+            for (const auto& field : fields)
+                if (llvm::Type* type = GetType(field); type != nullptr && type->isSized())
+                    naturalAlign = std::max<uint64_t>(naturalAlign, GetFieldSlotAlignment(field, type));
+            if (r.alignBytes > naturalAlign) return false;
+        }
         std::vector<uint64_t> desired(fields.size());
         std::vector<uint64_t> storageStart(fields.size(), std::numeric_limits<uint64_t>::max());
         std::vector<bool> matchedBitfields(r.fields.size(), false);
@@ -3095,7 +3130,7 @@ bool LLVMBackend::TryInsertCBitfieldLayoutPadding(const CRecordEntry& r,
             }
             if (usedBits != 0)
             {
-                if (r.isCxx && !r.isPacked)
+                if (!r.isPacked && !targetWindows_)
                 {
                     fields[i].TypeName = "u8";
                     fields[i].ConstArraySize = (usedBits + 7) / 8;
@@ -4279,10 +4314,45 @@ void LLVMBackend::RegisterCRecords(std::vector<CRecordEntry>& records, const std
                 ours.push_back(&r);
                 continue;
             }
+            // A CFlat struct owns its tag: a tagged C definition with no forward creates no record.
+            // A typedef name of an anonymous record is not a tag and keeps its C layout.
+            if (!r.isCxx && !r.isOpaqueForward && !r.anonymousTypedef && !r.forwardDeclared
+                && IsCFlatStructName(r.name))
+            {
+                cTagsShadowedByCFlat_.insert(r.name);
+                continue;
+            }
             // Create the opaque shell so later fields/records in the same batch can refer to it.
             CreateStructType(r.name, /*typeAndValues*/{});
             if (!r.isOpaqueForward) cRecordLayoutDefs_.emplace(r.name, CRecordLayoutDefOf(r, defFile));
             ours.push_back(&r);
+        }
+
+        // A C record embedding a shadowed tag by value (directly, in an array, or through another
+        // such record) has no usable layout: refuse its uses by name.
+        for (bool grew = true; grew; )
+        {
+            grew = false;
+            for (CRecordEntry* rp : ours)
+            {
+                if (rp->isCxx || cRecordClashRefusals_.count(rp->name) != 0) continue;
+                for (const auto& f : rp->fields)
+                {
+                    const std::string key = ValueFieldRecordKey(f.ctype);
+                    std::string refusal;
+                    if (cTagsShadowedByCFlat_.count(key) != 0)
+                        refusal = std::format(
+                            "cannot use '{}': it embeds '{}' by value, the C layout that the CFlat struct '{}' shadows",
+                            rp->name, f.ctype, key);
+                    else if (auto inner = cRecordClashRefusals_.find(key); inner != cRecordClashRefusals_.end())
+                        refusal = std::format("cannot use '{}': it embeds '{}' by value; {}",
+                                              rp->name, f.ctype, inner->second);
+                    if (refusal.empty()) continue;
+                    cRecordClashRefusals_.emplace(rp->name, std::move(refusal));
+                    grew = true;
+                    break;
+                }
+            }
         }
 
         /*
@@ -4818,7 +4888,8 @@ void LLVMBackend::RegisterCRecords(std::vector<CRecordEntry>& records, const std
             if (anyBitfields)
             {
                 prePackFields = fields;
-                fields = PackBitfields(fields, packedBitfields, !targetWindows_, r.isUnion);
+                fields = PackBitfields(fields, packedBitfields, !targetWindows_, r.isUnion,
+                                       !r.isCxx && !targetWindows_, r.isPacked);
             }
             bool cBitfieldOffsetLayout = false;
             // C records and Itanium C++ records use Clang's byte-granular bitfield
@@ -5183,6 +5254,14 @@ bool LLVMBackend::RejectUnsupportedCxxLayout(const std::string& typeName)
         return true;
     }
 
+bool LLVMBackend::RejectClashedCRecord(const std::string& typeName)
+{
+        auto refusal = cRecordClashRefusals_.find(ResolveTypeAlias(typeName));
+        if (refusal == cRecordClashRefusals_.end()) return false;
+        LogError(refusal->second);
+        return true;
+    }
+
 bool LLVMBackend::RejectUnsizedCxxLayout(llvm::Type* type)
 {
         while (auto* arrayTy = llvm::dyn_cast_or_null<llvm::ArrayType>(type))
@@ -5202,6 +5281,11 @@ bool LLVMBackend::RejectUnsizedCxxLayout(llvm::Type* type)
             if (origin.valid) atOrigin.emplace(this, origin.file, origin.line, origin.column);
             return RejectUnsupportedCxxLayout(name);
         }
+        // A C record embedding a tag a CFlat struct shadows names that clash.
+        for (const auto& [name, refusal] : cRecordClashRefusals_)
+            if (auto data = dataStructures.find(name);
+                data != dataStructures.end() && data->second.StructType == structTy)
+                return RejectClashedCRecord(name);
         return false;
     }
 

@@ -269,6 +269,20 @@ expect_error("cannot assign a borrowed value to unique interface 'chainA'") {
     }
 }
 
+// UIFASG: a borrowed interface value into a unique interface FIELD names the field, not the
+// internal wrapper / fat-pointer types.
+struct UifasgIfaceHold { unique IUniqueThing iv = default; };
+expect_error("cannot assign a borrowed value to unique interface field 'UifasgIfaceHold.iv'") {
+    int uifasgBorrowedIntoUniqueIfaceField()
+    {
+        UniqueIfaceThing thing;
+        IUniqueThing borrowed = thing;
+        UifasgIfaceHold h;
+        h.iv = borrowed;
+        return 0;
+    }
+}
+
 // Same mixed join, spelled as an ASSIGNMENT to an already-declared unique interface local rather
 // than a decl-initializer. The assign-form reject has its own wording (LValue assignment path).
 expect_error("cannot assign a borrowed value to unique interface 'mixedIfaceAssign'") {

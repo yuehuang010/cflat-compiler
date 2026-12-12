@@ -301,3 +301,49 @@ struct SubDLI : SubLI {};
 
 // T434: a global-namespace function template, named as a value from CFlat.
 template <class T> T proxy_twice_tpl(T x) { return x * 2; }
+
+// --- Prvalue destinations: clang copy-assigns a temporary (implicit or user operator=) and binds
+// `&&`-qualified operator=; an `&`-qualified operator= on a prvalue is refused.
+namespace cpppv {
+struct Triv { int v = 1; };
+inline Triv mkTriv() { return Triv(); }
+struct RQ2 {
+    int v = 0;
+    RQ2& operator=(const RQ2& o) && { v = o.v + 100; return *this; }
+};
+inline RQ2 mkRQ2() { return RQ2(); }
+struct RQA {
+    int v = 0;
+    RQA& operator=(const RQA& o) & { v = o.v + 100; return *this; }
+};
+inline RQA mkRQA() { return RQA(); }
+}
+namespace cpppv {
+// A `&&` copy operator= with a deleted `&&` move operator=: clang selects the deleted one for a prvalue.
+struct RD {
+    int v = 0;
+    RD() = default;
+    RD(const RD&) = default;
+    RD& operator=(const RD& o) && { v = o.v + 100; return *this; }
+    RD& operator=(RD&&) && = delete;
+};
+inline RD mkRD() { return RD(); }
+// Mixed qualifiers: a `&&` copy operator= viable for a prvalue beside a `&` move operator=.
+struct MX {
+    int v = 0;
+    MX& operator=(const MX& o) && { v = o.v + 100; return *this; }
+    MX& operator=(MX&& o) & { v = o.v + 200; return *this; }
+};
+inline MX mkMX() { return MX(); }
+}
+namespace cpppv {
+// A `&`-qualified copy operator= beside an unqualified move operator=.
+struct MQ {
+    int v = 0;
+    MQ() = default;
+    MQ(const MQ&) = default;
+    MQ& operator=(const MQ& o) & { v = o.v + 100; return *this; }
+    MQ& operator=(MQ&& o) { v = o.v + 200; return *this; }
+};
+inline MQ mkMQ() { return MQ(); }
+}

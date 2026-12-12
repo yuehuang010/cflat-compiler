@@ -1245,6 +1245,8 @@ struct ScannerFoldType
     bool Unsigned = false;
 };
 static thread_local bool gWideFoldMode = false;
+// Set around a value-argument fold: C macros, imported enumerators and enum-typed const globals fold there.
+static thread_local bool gValueArgFoldMode = false;
 static thread_local ScannerFoldType gFoldType;
 static thread_local bool gQuietUndefinedConstantIntegerDiagnostics = false;
 
@@ -1265,12 +1267,12 @@ static std::optional<int64_t> FoldTyped(std::optional<int64_t> value, ScannerFol
     return value;
 }
 
-// `value` converted to `type`: a u32 wraps; a u64 above INT64_MAX and a signed value outside its
-// type are not representable here, so the fold answers undecidable.
+// `value` converted to `type`: a u32 wraps. A u64 is held as its bit pattern, so a value above INT64_MAX
+// is negative here. A signed value outside its type is not representable: the fold answers undecidable.
 static std::optional<int64_t> WideConvert(int64_t value, ScannerFoldType type)
 {
     if (type.Unsigned && type.Bits == 32) return (int64_t)((uint64_t)value & 0xFFFFFFFFull);
-    if (type.Unsigned) return value < 0 ? std::nullopt : std::optional<int64_t>(value);
+    if (type.Unsigned) return value;
     if (type.Bits == 32 && !InScannerInt32Range(value)) return std::nullopt;
     return value;
 }
@@ -1313,7 +1315,7 @@ static std::optional<int64_t> WideFoldBinary(const std::string& op, int64_t l, S
         {
             if (r >= 64) return lt.Unsigned ? std::optional<int64_t>(0)
                                             : std::optional<int64_t>(l < 0 ? -1 : 0);
-            return l >> r;
+            return lt.Unsigned ? int64_t((uint64_t)l >> r) : l >> r;
         }
         if (lt.Unsigned)
         {
@@ -1331,12 +1333,16 @@ static std::optional<int64_t> WideFoldBinary(const std::string& op, int64_t l, S
     auto a = WideConvert(l, common), b = WideConvert(r, common);
     if (!a || !b) return std::nullopt;
     type = ScannerFoldType{};
-    if (op == "==") return (int64_t)(*a == *b);
-    if (op == "!=") return (int64_t)(*a != *b);
-    if (op == "<")  return (int64_t)(*a < *b);
-    if (op == ">")  return (int64_t)(*a > *b);
-    if (op == "<=") return (int64_t)(*a <= *b);
-    if (op == ">=") return (int64_t)(*a >= *b);
+    // A u64 compares as its bit pattern read unsigned; narrower unsigned values are already in range.
+    const int ord = common.Unsigned && common.Bits == 64
+        ? ((uint64_t)*a < (uint64_t)*b ? -1 : (uint64_t)*a > (uint64_t)*b)
+        : (*a < *b ? -1 : (*a > *b));
+    if (op == "==") return (int64_t)(ord == 0);
+    if (op == "!=") return (int64_t)(ord != 0);
+    if (op == "<")  return (int64_t)(ord < 0);
+    if (op == ">")  return (int64_t)(ord > 0);
+    if (op == "<=") return (int64_t)(ord <= 0);
+    if (op == ">=") return (int64_t)(ord >= 0);
     type = common;
     if (op == "&") return *a & *b;
     if (op == "|") return *a | *b;
@@ -1418,6 +1424,48 @@ static bool IfConstSignShapeOk(LLVMBackend* compiler, antlr4::tree::ParseTree* n
     return true;
 }
 
+// Wide mode, for a literal the int64 parse rejects (a suffix, a leading-zero octal, a value above INT64_MAX):
+// the [lex.icon] ladder the runtime literal uses picks the type, so the fold types it as codegen does.
+static std::optional<int64_t> ScannerLadderIntegerLiteral(const std::string& text)
+{
+    size_t end = text.size();
+    bool unsignedSuffix = false;
+    int longSuffix = 0;
+    for (; end > 1 && std::string_view("uUlL").find(text[end - 1]) != std::string_view::npos; --end)
+    {
+        if (text[end - 1] == 'u' || text[end - 1] == 'U') unsignedSuffix = true;
+        else ++longSuffix;
+    }
+    const std::string digits = text.substr(0, end);
+    if (digits.empty() || !std::isdigit(static_cast<unsigned char>(digits[0]))) return std::nullopt;
+    const bool nonDecimal = digits.size() > 1 && digits[0] == '0';
+    const bool hexOrBin = nonDecimal && digits.size() > 2 && std::string_view("xXbB").find(digits[1]) != std::string_view::npos;
+    const int base = hexOrBin ? (digits[1] == 'x' || digits[1] == 'X' ? 16 : 2) : (nonDecimal ? 8 : 10);
+    const size_t pos = hexOrBin ? 2 : 0;
+    uint64_t magnitude = 0;
+    auto res = std::from_chars(digits.data() + pos, digits.data() + digits.size(), magnitude, base);
+    if (res.ec != std::errc() || res.ptr != digits.data() + digits.size() || pos >= digits.size())
+        return std::nullopt;
+    using Rung = LLVMBackend::IntegerLiteralRung;
+    const bool longIs64 = LLVMBackend::longBits_ == 64;
+    switch (LLVMBackend::IntegerLiteralLadderPick(magnitude, nonDecimal, unsignedSuffix, longSuffix))
+    {
+    case Rung::Int:   return FoldTyped(int64_t(int32_t(uint32_t(magnitude))), ScannerFoldType{ 32, false });
+    case Rung::UInt:  return FoldTyped(int64_t(uint32_t(magnitude)), ScannerFoldType{ 32, true });
+    case Rung::Long:
+        return FoldTyped(longIs64 ? int64_t(magnitude) : int64_t(int32_t(uint32_t(magnitude))),
+                         ScannerFoldType{ longIs64 ? 64u : 32u, false });
+    case Rung::ULong:
+        return FoldTyped(longIs64 ? int64_t(magnitude) : int64_t(uint32_t(magnitude)),
+                         ScannerFoldType{ longIs64 ? 64u : 32u, true });
+    case Rung::I64:   return FoldTyped(int64_t(magnitude), ScannerFoldType{ 64, false });
+    case Rung::U64:
+    case Rung::None:  break;
+    }
+    // Unsigned 64-bit: the bit pattern of a value above INT64_MAX (clang types it unsigned long).
+    return FoldTyped(int64_t(magnitude), ScannerFoldType{ 64, true });
+}
+
 std::optional<int64_t> ScannerIntegerLiteralLeaf(const std::string& text)
 {
     gFoldType = {};
@@ -1425,7 +1473,8 @@ std::optional<int64_t> ScannerIntegerLiteralLeaf(const std::string& text)
     if (gWideFoldMode)
     {
         auto v = ParseScannerIntegerLiteralCapped(text, INT64_MAX);
-        if (!v || InScannerInt32Range(*v)) return v;
+        if (!v) return ScannerLadderIntegerLiteral(text);
+        if (InScannerInt32Range(*v)) return v;
         // C literal typing: a decimal outside int is long long; a hex / binary one up to UINT32_MAX
         // is unsigned int.
         const size_t digits = !text.empty() && text[0] == '-' ? 1 : 0;
@@ -1468,6 +1517,42 @@ std::optional<int64_t> FoldCompileTimeIntWide(LLVMBackend* compiler, antlr4::tre
     gWideFoldMode = prevWide;
     gFoldType = prevType;
     return folded;
+}
+
+// `Col.G` in a type-argument position: an enum member of a qualified name with one member.
+std::optional<int64_t> FoldQualifiedEnumMemberTypeArg(LLVMBackend* compiler,
+    CFlatParser::QualifiedGenericIdentifierContext* qgid)
+{
+    if (compiler == nullptr || qgid == nullptr || qgid->genericTypeParameters() != nullptr
+        || qgid->memberNameToken().size() != 1 || qgid->Identifier() == nullptr)
+        return std::nullopt;
+    int64_t value = 0;
+    if (!compiler->TryGetEnumMemberInt(qgid->Identifier()->getText(),
+                                       qgid->memberNameToken(0)->getText(), value))
+        return std::nullopt;
+    return value;
+}
+
+// A value argument's spelling: the wide fold in its own C type. A u64 above INT64_MAX is held as its bit
+// pattern, so it is spelled unsigned; ParseValueArg reads it back and the range check sees it unsigned.
+std::optional<std::string> FoldCompileTimeValueArgSpelling(LLVMBackend* compiler, antlr4::tree::ParseTree* node)
+{
+    const bool prevMode = gIfConstFoldMode;
+    const bool prevWide = gWideFoldMode;
+    const bool prevValueArg = gValueArgFoldMode;
+    const ScannerFoldType prevType = gFoldType;
+    gIfConstFoldMode = false;
+    gWideFoldMode = true;
+    gValueArgFoldMode = true;
+    auto folded = FoldCompileTimeInt(compiler, node);
+    const ScannerFoldType type = gFoldType;
+    gIfConstFoldMode = prevMode;
+    gWideFoldMode = prevWide;
+    gValueArgFoldMode = prevValueArg;
+    gFoldType = prevType;
+    if (!folded) return std::nullopt;
+    if (type.Unsigned && type.Bits == 64 && *folded < 0) return std::to_string((uint64_t)*folded);
+    return std::to_string(*folded);
 }
 
 std::optional<int64_t> FoldCompileTimeInt(LLVMBackend* compiler, antlr4::tree::ParseTree* node) {
@@ -2014,7 +2099,7 @@ void SeedScanTimeLocalVariableTypes(
             std::vector<uint64_t> extents;
             for (auto* dimension : dimensions)
             {
-                auto folded = FoldCompileTimeInt(compiler, dimension);
+                auto folded = FoldCompileTimeIntWide(compiler, dimension);
                 if (!folded || *folded <= 0) return;
                 extents.push_back(static_cast<uint64_t>(*folded));
             }
@@ -2324,7 +2409,16 @@ std::optional<int64_t> FoldCompileTimeIntLeaf(LLVMBackend* compiler, antlr4::tre
                     int64_t ev = 0;
                     if (compiler->TryGetEnumMemberInt(gid->Identifier()->getText(),
                                                       member->getText(), ev))
+                    {
+                        // Wide mode folds at the enum's backing type; the legacy int32 fold keeps
+                        // a u32 member above INT32_MAX wrapped, as before zero-extension.
+                        if (gWideFoldMode)
+                            if (auto type = ScannerFoldTypeOf(compiler, gid->Identifier()->getText()))
+                                return FoldTyped(WideConvert(ev, *type), *type);
+                        if (!InScannerInt32Range(ev) && ev > 0 && ev <= (int64_t)UINT32_MAX)
+                            ev = (int64_t)(int32_t)(uint32_t)ev;
                         return FoldTyped(InScannerInt32Range(ev) ? std::optional<int64_t>(ev) : std::nullopt);
+                    }
                 }
                 // `A.K`: a namespace-qualified const folds like its unqualified spelling, unless
                 // `A` names a value (member access on it is not a qualified lookup).
@@ -2696,6 +2790,20 @@ std::optional<int64_t> FoldCompileTimeIdentifier(LLVMBackend* compiler,
         int64_t mv = (int64_t)ci->getSExtValue();
         return InScannerInt32Range(mv) ? std::optional<int64_t>(mv) : std::nullopt;
     }
+    // A wide integer -D define folds as the literal its text spells (a negative one as unary minus on it).
+    if (auto* ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(macro.value);
+        ci != nullptr && macro.type.starts_with("define:"))
+    {
+        const std::string text = macro.type.substr(7);
+        if (text.empty() || text[0] != '-') return ScannerIntegerLiteralLeaf(text);
+        // A negative define: unary minus on the magnitude's fold, wrapped at the magnitude's type.
+        auto magnitude = ScannerIntegerLiteralLeaf(text.substr(1));
+        if (!magnitude) return std::nullopt;
+        const ScannerFoldType type = gFoldType;
+        uint64_t negated = 0 - static_cast<uint64_t>(*magnitude);
+        if (type.Unsigned && type.Bits == 32) negated &= 0xFFFFFFFFull;
+        return FoldTyped(static_cast<int64_t>(negated), type);
+    }
     // A generic value argument outside int32 is bound as an "i64" macro (GenericValueMacroScope::Bind).
     if (auto* ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(macro.value);
         ci != nullptr && macro.type == "i64" && ci->getBitWidth() == 64)
@@ -2719,7 +2827,7 @@ std::optional<int64_t> FoldCompileTimeIdentifier(LLVMBackend* compiler,
         // Inside an array dimension only, a C macro or an unscoped imported enumerator (`enum { HE = 2 }`)
         // folds like a constant, so `(DIMQ > 2) && (HE == 2) ? 2 : 1` is a constant size. Elsewhere it
         // stays undecided, which keeps C++ null-pointer-constant classification unchanged.
-        if (!compiler->IsFoldingArrayDim()) return std::nullopt;
+        if (!compiler->IsFoldingArrayDim() && !gValueArgFoldMode) return std::nullopt;
         // A CFlat global this name resolves to from the current or an enclosing namespace (`N.Q` in
         // `namespace N`) is the binding the macro would shadow; the emission path folds a const one.
         if (compiler->ResolveQualifiedName(name) != name) return std::nullopt;
@@ -2730,13 +2838,19 @@ std::optional<int64_t> FoldCompileTimeIdentifier(LLVMBackend* compiler,
         if (ci == nullptr || ci->getBitWidth() > 64)
             return std::nullopt;
         const std::string gvName(gv->getName());
-        if (!compiler->IsCMacroGlobal(gvName) && compiler->ImportedEnumeratorGlobals().count(gvName) == 0)
+        // A value argument also takes an enum-typed const global (`const Col K = Col.G;`).
+        const bool enumConst = gValueArgFoldMode && global.TypeAndValue.IsConstObject()
+            && !global.TypeAndValue.EnumBacking.empty();
+        if (!compiler->IsCMacroGlobal(gvName) && compiler->ImportedEnumeratorGlobals().count(gvName) == 0
+            && !enumConst)
             return std::nullopt;
         // An unsigned macro keeps its zero-extended value (0xFFFFFFFFu is 4294967295, not -1).
         // Returned unclamped so TryFoldArrayDim reports an oversized value as "exceeds the maximum".
         if (global.TypeAndValue.IsUnsignedInteger() != -1)
         {
             const uint64_t z = ci->getZExtValue();
+            // A value argument takes the raw u64 bits (typed u64, spelled unsigned); the clamp is array-size only.
+            if (gValueArgFoldMode && z > (uint64_t)INT64_MAX) return FoldTyped((int64_t)z, ScannerFoldType{ 64u, true });
             return z > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)z;
         }
         return ci->getSExtValue();
@@ -2959,7 +3073,8 @@ int64_t ParseValueArg(const std::string& text)
     if (res.ec != std::errc() || res.ptr != text.data() + text.size()) return 0;
     // Negated in uint64 so INT64_MIN's magnitude, which int64 cannot hold, still round-trips.
     if (start == 1) return out <= (uint64_t)INT64_MAX + 1 ? (int64_t)(0 - out) : 0;
-    return out <= (uint64_t)INT64_MAX ? (int64_t)out : 0;
+    // A positive value above INT64_MAX is a u64 bit pattern (FoldCompileTimeValueArgSpelling).
+    return (int64_t)out;
 }
 CFlatParser::NewExpressionContext* RawNewArrayValueOf(antlr4::tree::ParseTree* node)
 {
@@ -5338,7 +5453,7 @@ ValueStructReturnKind ClassifyValueStructReturns(
         {
             if (p.VariableName != text) continue;
             if (p.TypeName != returnType.TypeName) continue;
-            if (p.Pointer || p.ElemPointer || p.IsMove || p.IsAlias) continue;
+            if (p.Pointer || p.ElemPointer || compiler->IsMoveOrCoreUniqueValue(p) || p.IsAlias) continue;
             // A param the body also consumes (`w += k; return w;`) is owned by the callee, so its
             // return hands out that value; only a return-only sink is still a borrow here.
             if (p.IsOwningSink && (!p.IsReturnInferredSink || p.IsWriteInferredSink)) continue;
@@ -5352,6 +5467,7 @@ ValueStructReturnKind ClassifyValueStructReturns(
     return other == 0 ? ValueStructReturnKind::AllBorrowedParam : ValueStructReturnKind::Mixed;
 }
 bool ReturnsOnlyMovedByValueParam(
+    const LLVMBackend* compiler,
     CFlatParser::FunctionDefinitionContext* func,
     const LLVMBackend::DeclTypeAndValue& returnType,
     const std::vector<LLVMBackend::TypeAndValue>& allParams)
@@ -5377,7 +5493,7 @@ bool ReturnsOnlyMovedByValueParam(
         for (const auto& p : allParams)
         {
             if (p.VariableName != name || p.TypeName != returnType.TypeName) continue;
-            if (p.Pointer || p.ElemPointer || p.IsMove || p.IsAlias) continue;
+            if (p.Pointer || p.ElemPointer || compiler->IsMoveOrCoreUniqueValue(p) || p.IsAlias) continue;
             movedParam = true;
             break;
         }

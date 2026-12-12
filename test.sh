@@ -1859,6 +1859,7 @@ defines_ir="$RES/$defines_name.ll"
 defines_t0=$(now_ms)
 if ! $TIMEOUT "$CFLAT" "$SRC/cli_defines_fixture.cb" -i "$LIB" --locale-dir "$LOCALE_DIR" \
     -DCLI_DEF_ON=0 -DCLI_DEF_ON -D CLI_DEF_LEVEL=6 -DCLI_DEF_LEVEL=7 -DCLI_DEF_TAG=nightly -DCLI_SIMD_LANES=8 -DCAP=4 \
+    -DCLI_DEF_BIG=3000000000 -DCLI_DEF_U=7u -DCLI_DEF_HEX=0x80000000 -DCLI_DEF_NEGU=-5u -DCLI_DEF_U64MAX=18446744073709551615 \
     --run --nologo >"$defines_log" 2>&1; then
   write_result "$defines_name" "FAIL: -D fixture did not compile or run" "$defines_t0"
 elif ! grep -Fq "mode=on level=7 tag=nightly" "$defines_log"; then
@@ -1873,8 +1874,15 @@ elif ! grep -Fq "value bare=4 constarg=16" "$defines_log"; then
   write_result "$defines_name" "FAIL: a bare -D define or const global did not fold as a value argument" "$defines_t0"
 elif ! grep -Fq "simd define=3 const=4" "$defines_log"; then
   write_result "$defines_name" "FAIL: -D or const global did not reach simd lane count" "$defines_t0"
+elif ! grep -Fq "wide big=3000000000 u=7 umin8=4294967295 hex=2147483648 ifc=1" "$defines_log"; then
+  write_result "$defines_name" "FAIL: a wide -D integer is not typed as its literal" "$defines_t0"
+elif ! grep -Fq "neg u=4294967291" "$defines_log"; then
+  write_result "$defines_name" "FAIL: a negative unsigned -D is not typed as its literal" "$defines_t0"
+elif ! grep -Fq "u64 max=18446744073709551615" "$defines_log"; then
+  write_result "$defines_name" "FAIL: a u64 -D is folded as a signed value argument" "$defines_t0"
 elif ! $TIMEOUT "$CFLAT" "$SRC/cli_defines_fixture.cb" -i "$LIB" --locale-dir "$LOCALE_DIR" \
     -DCLI_DEF_ON=0 -DCLI_DEF_LEVEL=7 -DCLI_DEF_TAG=nightly -DCLI_SIMD_LANES=8 -DCAP=4 --run --nologo \
+    -DCLI_DEF_BIG=3000000000 -DCLI_DEF_U=7u -DCLI_DEF_HEX=0x80000000 -DCLI_DEF_NEGU=-5u -DCLI_DEF_U64MAX=18446744073709551615 \
     >"$defines_off_log" 2>&1; then
   write_result "$defines_name" "FAIL: -D fixture did not run with the off define set" "$defines_t0"
 elif ! grep -Fq "mode=off level=7 tag=nightly" "$defines_off_log" \
@@ -1882,6 +1890,7 @@ elif ! grep -Fq "mode=off level=7 tag=nightly" "$defines_off_log" \
   write_result "$defines_name" "FAIL: flipping a -D did not reselect the if const arm" "$defines_t0"
 elif ! $TIMEOUT "$CFLAT" "$SRC/cli_defines_fixture.cb" -i "$LIB" --locale-dir "$LOCALE_DIR" \
     -DCLI_DEF_ON=1 -DCLI_DEF_LEVEL=7 -DCLI_DEF_TAG=nightly -DCLI_SIMD_LANES=8 -DCAP=4 \
+    -DCLI_DEF_BIG=3000000000 -DCLI_DEF_U=7u -DCLI_DEF_HEX=0x80000000 -DCLI_DEF_NEGU=-5u -DCLI_DEF_U64MAX=18446744073709551615 \
     --out-lli "$defines_ir" --nologo >>"$defines_log" 2>&1; then
   write_result "$defines_name" "FAIL: value-parameter IR probe did not compile" "$defines_t0"
 elif [ "$(grep -c 'Buf\$int\$.8" = type' "$defines_ir")" -ne 1 ]; then

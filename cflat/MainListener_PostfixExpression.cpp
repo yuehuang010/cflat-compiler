@@ -2339,8 +2339,31 @@ static unsigned HexDigitValue(char c)
         c >= 'A' && c <= 'F' ? c - 'A' + 10 : 16;
 }
 
+// C17 6.4.4.4: a hex escape takes the maximal run of hex digits. The value saturates above
+// 0xFFFFFFFF so a long run cannot overflow; the caller refuses an out-of-range value.
+static size_t ReadHexEscapeDigits(std::string::const_iterator& itr, const std::string::const_iterator& end,
+                                  uint64_t& value)
+{
+    size_t count = 0;
+    value = 0;
+    for (; itr != end && HexDigitValue(*itr) < 16; ++itr, ++count)
+        if (value <= 0xFFFFFFFFull) value = value * 16 + HexDigitValue(*itr);
+    return count;
+}
+
+// Largest code unit of a literal with this encoding prefix (none or u8 is char, L wchar).
+static uint32_t LiteralCodeUnitMax(const std::string& prefix)
+{
+    if (prefix.empty() || prefix == "u8") return 0xFF;
+    if (prefix == "L") return LLVMBackend::wcharBits_ >= 32 ? UINT32_MAX : 0xFFFFu;
+    return prefix == "u" ? 0xFFFFu : UINT32_MAX;
+}
+
+// Decodes one code point or escape. A \x or octal escape above codeUnitMax sets escapeError
+// (clang's text) and the returned value is then meaningless. Every literal path shares this.
 static uint32_t DecodeLiteralScalar(std::string::const_iterator& it,
-                                    const std::string::const_iterator& end)
+                                    const std::string::const_iterator& end,
+                                    uint32_t codeUnitMax, std::string& escapeError)
 {
     if (it == end) return 0;
     if (*it == '\\')
@@ -2348,11 +2371,11 @@ static uint32_t DecodeLiteralScalar(std::string::const_iterator& it,
         ++it;
         if (it == end) return '\\';
         char esc = *it++;
-        if (esc == 'u' || esc == 'U' || esc == 'x')
+        if (esc == 'u' || esc == 'U')
         {
-            int digits = esc == 'u' ? 4 : (esc == 'U' ? 8 : 0);
+            int digits = esc == 'u' ? 4 : 8;
             uint32_t value = 0;
-            while (it != end && (digits == 0 || digits-- > 0))
+            while (it != end && digits-- > 0)
             {
                 unsigned d = HexDigitValue(*it);
                 if (d == 16) break;
@@ -2361,11 +2384,19 @@ static uint32_t DecodeLiteralScalar(std::string::const_iterator& it,
             }
             return value;
         }
+        if (esc == 'x')
+        {
+            uint64_t value = 0;
+            ReadHexEscapeDigits(it, end, value);
+            if (value > codeUnitMax) escapeError = "hex escape sequence out of range";
+            return static_cast<uint32_t>(value);
+        }
         if (esc >= '0' && esc <= '7')
         {
             uint32_t value = esc - '0';
             for (int n = 0; n < 2 && it != end && *it >= '0' && *it <= '7'; ++n)
                 value = value * 8 + (*it++ - '0');
+            if (value > codeUnitMax) escapeError = "octal escape sequence out of range";
             return value;
         }
         switch (esc)
@@ -5869,6 +5900,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     }
                                     else
                                         namedVar = globalNV;
+                                    FoldCxxConstFloatingGlobal(Compiler(ctx), namedVar);
                                     Compiler(ctx)->RebaseCxxReferenceGlobal(namedVar);
                                     // Reaching into a namespace does not bypass its guard group.
                                     CheckGlobalGuard(ctx, primaryIdentifier, globalNV);
@@ -6965,7 +6997,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             // A static member of a private/protected base named through an
                             // instance: the helper names the base (clang's text).
                             else if (!Compiler(ctx)->ReportCxxMemberThroughNonPublicBase(
-                                         structVar.TypeAndValue.TypeName, primaryIdentifier))
+                                         structVar.TypeAndValue.TypeName, primaryIdentifier)
+                                     && !Compiler(ctx)->RejectClashedCRecord(structVar.TypeAndValue.TypeName))
                             {
                                 if (structVar.BaseType != nullptr
                                     && IsOpaquePointee(ctx, structVar.BaseType))
@@ -7744,8 +7777,10 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             const bool anonymousNamespaceClassQualifier = followedByDot
                                 && !nameIsVariable && !localTypeMember
                                 && Compiler(ctx)->IsCxxAnonymousNamespaceClassName(idName);
+                            // B4: a clashed enum name leaves `E.m` to the member refusal ("'E.m' is ambiguous").
                             if (anonymousNamespaceClassQualifier
-                                && !Compiler(ctx)->IsDataStructure(qualifiedName))
+                                && !Compiler(ctx)->IsDataStructure(qualifiedName)
+                                && Compiler(ctx)->CxxClashedAnonEnumRefusal(idName).empty())
                             {
                                 std::string cxxError;
                                 if (Compiler(ctx)->TryRequestCxxType(idName, {}, idName, cxxError))
@@ -7952,21 +7987,29 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             if (!prevPrimary->StringLiteral().empty())
                             {
                                 namedVar.IsRvalue = true;
-                                for (auto* literal : prevPrimary->StringLiteral())
+                                auto stringData = Compiler(ctx)->GetDataStructure("string");
+                                const bool isManagedString = namedVar.Primary != nullptr
+                                    && stringData.StructType != nullptr
+                                    && namedVar.Primary->getType() == stringData.StructType;
+                                // ParseFormatString returns the managed string type even for u8 tokens.
+                                if (!isManagedString)
                                 {
-                                    const std::string literalText = literal->getText();
-                                    const size_t quote = literalText.find('"');
-                                    if (quote == std::string::npos || quote == 0) continue;
-                                    std::string prefix = literalText.substr(0, quote);
-                                    if (prefix == "L") namedVar.TypeAndValue.TypeName = "wchar";
-                                    else if (prefix == "u8") namedVar.TypeAndValue.TypeName = "c8";
-                                    else if (prefix == "u") namedVar.TypeAndValue.TypeName = "c16";
-                                    else if (prefix == "U") namedVar.TypeAndValue.TypeName = "c32";
-                                }
-                                if (!namedVar.TypeAndValue.TypeName.empty())
-                                {
-                                    namedVar.TypeAndValue.Pointer = true;
-                                    namedVar.TypeAndValue.ConstMask = 1;
+                                    for (auto* literal : prevPrimary->StringLiteral())
+                                    {
+                                        const std::string literalText = literal->getText();
+                                        const size_t quote = literalText.find('"');
+                                        if (quote == std::string::npos || quote == 0) continue;
+                                        std::string prefix = literalText.substr(0, quote);
+                                        if (prefix == "L") namedVar.TypeAndValue.TypeName = "wchar";
+                                        else if (prefix == "u8") namedVar.TypeAndValue.TypeName = "c8";
+                                        else if (prefix == "u") namedVar.TypeAndValue.TypeName = "c16";
+                                        else if (prefix == "U") namedVar.TypeAndValue.TypeName = "c32";
+                                    }
+                                    if (!namedVar.TypeAndValue.TypeName.empty())
+                                    {
+                                        namedVar.TypeAndValue.Pointer = true;
+                                        namedVar.TypeAndValue.ConstMask = 1;
+                                    }
                                 }
                                 // `"abc"[i]` indexes the literal's characters, a `(const char)*`.
                                 auto* next = childLimit > 1
@@ -9939,6 +9982,13 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
 
                             auto slotNV = ParseAssignmentExpressionNamed(
                                 callArgs[0]->assignmentExpression());
+                            // A bare pointer slot whose pointee was moved (`move *p`) is revived by the store.
+                            antlr4::tree::TerminalNode* pointeeReinitSlot =
+                                BareIdentifierInExpression(callArgs[0]->assignmentExpression());
+                            if (pointeeReinitSlot != nullptr)
+                                if (const auto* binding = compiler->FindLiveNamedVariable(pointeeReinitSlot->getText());
+                                    binding == nullptr || !compiler->IsPointeeReinitTarget(*binding))
+                                    pointeeReinitSlot = nullptr;
                             auto slotValue = slotNV.Primary ? slotNV.Primary : LoadNamedVariable(slotNV);
                             const int slotPointerDepth = slotNV.TypeAndValue.ValuePointerDepth();
                             if (slotValue == nullptr || !slotValue->getType()->isPointerTy()
@@ -10049,6 +10099,12 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             }
 
                             auto reviveDirectSlot = [&]() {
+                                // `construct_at(p, v)` re-initialises p's moved pointee, like `*p = v`.
+                                if (pointeeReinitSlot != nullptr)
+                                {
+                                    compiler->RevivePointeeAfterStore(pointeeReinitSlot->getText());
+                                    return;
+                                }
                                 // Only `&local` identifies the binding; pointer variables may point anywhere.
                                 if (slotNV.Primary == nullptr || slotNV.Storage != nullptr
                                     || slotNV.IsElementAccess || slotNV.CallerName.empty())
@@ -10103,8 +10159,10 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 {
                                     compiler->builder->CreateStore(
                                         llvm::ConstantAggregateZero::get(toStore->getType()), sourceNV.Storage);
+                                    // `move *p` already recorded its pointee move; p itself stays live.
                                     if (!sourceNV.CallerName.empty()
-                                        && !sourceNV.IsElementAccess)
+                                        && !sourceNV.IsElementAccess
+                                        && !(sourceNV.IsExplicitMove && sourceNV.PointeeMove))
                                         compiler->MarkVariableMoved(sourceNV.CallerName);
                                 }
                                 TransferMoveStringOwnershipOnStore(sourceNV, ctx);
@@ -10918,7 +10976,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         auto* ty = compiler->GetType(tv);
                                         if (!ty->isIntegerTy()) return 1;
                                         unsigned bits = std::min(ty->getIntegerBitWidth(), 64u);
-                                        return (IsUnsignedReflectInt(tv.TypeName, bits) ? 0x200 : 0x100) | (int)bits;
+                                        const bool isUnsigned = IsUnsignedReflectInt(tv.TypeName, bits) || tv.TypeName == "ulong";
+                                        return (isUnsigned ? 0x200 : 0x100) | (int)bits;
                                     };
                                     const bool isIntField = typeName == "int" || typeName == "i8" || typeName == "i16" || typeName == "i32"
                                         || typeName == "i64" || typeName == "i128" || typeName == "u8" || typeName == "u16"
@@ -11075,9 +11134,15 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         elemTV.TypeName = elemTypeName;
                                         // Scalar elements follow the scalar field rule: one that is not of the element's
                                         // kind (integral and in range for integers) is skipped, the rest still fill.
+                                        // Enum elements read their backing integer.
+                                        const bool enumElem = !compiler->GetEnumBackingType(elemTypeName).empty();
+                                        LLVMBackend::TypeAndValue intTV;
+                                        intTV.TypeName = enumElem ? compiler->GetEnumBackingType(elemTypeName) : elemTypeName;
+                                        llvm::Type* intTy = elemTypeName == "bool" ? nullptr : compiler->GetType(intTV);
+                                        if (intTy != nullptr && !intTy->isIntegerTy()) intTy = nullptr;
                                         const bool scalarElem = elemTypeName == "bool" || elemTypeName == "string"
                                             || elemTypeName == "float" || elemTypeName == "double" || elemTypeName == "longdouble"
-                                            || compiler->GetType(elemTV)->isIntegerTy();
+                                            || intTy != nullptr;
                                         llvm::BasicBlock* elemNextBB = nullptr;
                                         if (scalarElem)
                                         {
@@ -11095,17 +11160,13 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             compiler->builder->CreateCondBr(okVal, setBB, elemNextBB);
                                             compiler->builder->SetInsertPoint(setBB);
                                         }
-                                        if (elemTypeName == "int" || elemTypeName == "i8" || elemTypeName == "i16" || elemTypeName == "i32"
-                                            || elemTypeName == "i64" || elemTypeName == "i128" || elemTypeName == "u8" || elemTypeName == "u16"
-                                            || elemTypeName == "u32" || elemTypeName == "u64" || elemTypeName == "u128" || elemTypeName == "c8"
-                                            || elemTypeName == "c16" || elemTypeName == "c32" || elemTypeName == "wchar")
+                                        if (intTy != nullptr)
                                         {
-                                            // Every integer width the writer emits reads back; wider than 32 bits via getInt64.
-                                            auto* elemTy = compiler->GetType(elemTV);
+                                            // Integers, char, long / ulong and enum backing types: wider than 32 bits via getInt64.
                                             auto* v = compiler->CallInterfaceMethod(arrAlloca, "IJSONArray",
-                                                elemTy->getIntegerBitWidth() <= 32 ? "getInt" : "getInt64", {idxNV});
+                                                intTy->getIntegerBitWidth() <= 32 ? "getInt" : "getInt64", {idxNV});
                                             LLVMBackend::NamedVariable elemNV;
-                                            elemNV.Primary = compiler->builder->CreateIntCast(v, elemTy, true);
+                                            elemNV.Primary = compiler->builder->CreateIntCast(v, intTy, true);
                                             elemNV.TypeAndValue.TypeName = elemTypeName;
                                             compiler->CreateOverloadedFunctionCall("add", {listNV, elemNV});
                                         }
@@ -11723,6 +11784,31 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             }
                             namedVar.Primary = llvm::ConstantInt::get(
                                 llvm::Type::getInt1Ty(*Compiler(ctx)->context), isPrim ? 1 : 0);
+                            namedVar.TypeAndValue.TypeName = "int";
+                            break;
+                        }
+
+                        // Compile-time intrinsic: is_enum(T) - returns 1 when T resolves to an enum.
+                        if (!postfixMemberCallPending && functionName == "is_enum")
+                        {
+                            bool isEnum = false;
+                            if (argumentList.size() > 0)
+                            {
+                                auto namedArgCtx = argumentList[functionArgCounter]->argumentNamedExpression();
+                                if (!namedArgCtx.empty())
+                                {
+                                    std::string argText = namedArgCtx[0]->assignmentExpression()->getText();
+                                    auto substIt = activeTypeSubstitutions.find(argText);
+                                    if (substIt != activeTypeSubstitutions.end())
+                                    {
+                                        std::string base = substIt->second;
+                                        StripOwnershipQualifiers(base);
+                                        isEnum = !Compiler(ctx)->ResolveEnumTypeName(base).empty();
+                                    }
+                                }
+                            }
+                            namedVar.Primary = llvm::ConstantInt::get(
+                                llvm::Type::getInt1Ty(*Compiler(ctx)->context), isEnum ? 1 : 0);
                             namedVar.TypeAndValue.TypeName = "int";
                             break;
                         }
@@ -16937,8 +17023,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         && (argNV.TypeAndValue.ValuePointerDepth() == 1
                                             || argNV.TypeAndValue.ValuePointerDepth() == 2)
                                         && Compiler(ctx)->IsCxxRecord(argNV.TypeAndValue.TypeName);
-                                    argVar.AllowCxxClassPointerBoolCtorConversion = cxxCallArgument
-                                        && argVar.AllowCxxClassPointerCtorConversion
+                                    argVar.AllowCxxClassPointerBoolCtorConversion =
+                                        argVar.AllowCxxClassPointerCtorConversion
                                         && argNV.TypeAndValue.ValuePointerDepth() == 1;
                                     // Same for a FIXED `T[N]`: argValue is already the decayed element-0
                                     // address (LoadNamedVariable), so ConstArraySize is the only surviving
@@ -20109,6 +20195,29 @@ struct FormatPart
     size_t end;
 };
 
+// Index of the closing quote of a char literal opened at rawText[open]: one character or one
+// escape (plus alphanumeric escape body, e.g. \x41) then "'". npos for an apostrophe in text.
+static size_t CharLiteralEnd(const std::string& rawText, size_t open, size_t end)
+{
+    auto alnum = [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    };
+    size_t k = open + 1;
+    if (k >= end || rawText[k] == '\'') return std::string::npos;
+    if (rawText[k] == '\\')
+    {
+        k += 2; // the escape letter or punctuation
+        for (int run = 0; run < 10 && k < end && alnum(rawText[k]); run++) k++;
+    }
+    else
+    {
+        k++;
+        // Continuation bytes of a multi-byte UTF-8 character.
+        while (k < end && (static_cast<unsigned char>(rawText[k]) & 0xC0) == 0x80) k++;
+    }
+    return (k < end && rawText[k] == '\'') ? k : std::string::npos;
+}
+
 /*
  * The single definition of what a '{' at rawText[i] means (i < end, end = index of the closing
  * quote); ParseFormatString and both interpolation checks use it so they cannot disagree.
@@ -20125,10 +20234,18 @@ BraceKind ClassifyBrace(const std::string& rawText, size_t i, size_t end, size_t
     if (i + 1 < end && rawText[i + 1] == '{')
         return BraceKind::Escaped;
 
+    // JSON-ish content is copied verbatim, so its quotes are not literals to skip.
+    const bool jsonish = i + 1 < end && (rawText[i + 1] == '\\' || rawText[i + 1] == '"');
     int depth = 1;
     size_t j = i + 1;
     while (j < end && depth > 0)
     {
+        // A char literal's braces are data ('}' '{'); an apostrophe in text is not a literal.
+        if (!jsonish && rawText[j] == '\'')
+        {
+            const size_t close = CharLiteralEnd(rawText, j, end);
+            if (close != std::string::npos) { j = close + 1; continue; }
+        }
         if (rawText[j] == '{') depth++;
         else if (rawText[j] == '}') depth--;
         if (depth > 0) j++;
@@ -20212,6 +20329,17 @@ std::vector<FormatPart> WalkFormatStringLiteral(const std::string& rawText, size
     return parts;
 }
 
+// Counts lexer errors in a segment; the caller reports them as the targeted segment hint.
+struct SegmentLexErrorCounter : antlr4::BaseErrorListener
+{
+    int count = 0;
+    void syntaxError(antlr4::Recognizer*, antlr4::Token*, size_t, size_t,
+                     const std::string&, std::exception_ptr) override
+    {
+        count++;
+    }
+};
+
 // One {expr} interpolation segment re-parsed as an assignmentExpression. ParseFormatString and
 // ForEachInterpolationSegmentTree build it the same way, so codegen and the capture scans agree.
 struct InterpolationSegmentParse
@@ -20221,11 +20349,13 @@ struct InterpolationSegmentParse
     antlr4::CommonTokenStream tokens;
     CFlatParser parser;
     CFlatParser::AssignmentExpressionContext* expr = nullptr;
+    SegmentLexErrorCounter lexErrors;
 
-    InterpolationSegmentParse(const std::string& text, const LLVMBackend* compiler, bool quietLexer)
+    InterpolationSegmentParse(const std::string& text, const LLVMBackend* compiler)
         : input(text), lexer(&input), tokens(&lexer), parser(&tokens)
     {
-        if (quietLexer) lexer.removeErrorListeners();
+        lexer.removeErrorListeners(); // no raw ANTLR text; a lexer error fails Complete()
+        lexer.addErrorListener(&lexErrors);
         parser.removeErrorListeners(); // callers emit their own targeted diagnostic
         auto localize = compiler != nullptr ? compiler->MakeDiagnosticLocalizer()
             : std::function<std::string(std::string, std::vector<std::string>)>(
@@ -20238,7 +20368,7 @@ struct InterpolationSegmentParse
     // The braces enclose exactly one complete expression.
     bool Complete()
     {
-        return parser.getNumberOfSyntaxErrors() == 0
+        return parser.getNumberOfSyntaxErrors() == 0 && lexErrors.count == 0
             && parser.getCurrentToken()->getType() == cflat::kTokenEOF;
     }
 };
@@ -20306,7 +20436,7 @@ void ForEachInterpolationSegmentTree(CFlatParser::PrimaryExpressionContext* prim
         {
             if (part.kind != FormatPartKind::Segment) continue;
             InterpolationSegmentParse segment(
-                rawText.substr(part.begin + 1, part.end - part.begin - 2), compiler, true);
+                rawText.substr(part.begin + 1, part.end - part.begin - 2), compiler);
             if (segment.Complete()) visit(segment.expr);
         }
     }
@@ -20388,7 +20518,7 @@ llvm::Value* MainListener::ParseFormatString(CFlatParser::PrimaryExpressionConte
                 const std::string exprText = rawText.substr(part.begin + 1, part.end - part.begin - 2);
                 flushLiteral();
 
-                InterpolationSegmentParse segment(exprText, compilerLLVM, false);
+                InterpolationSegmentParse segment(exprText, compilerLLVM);
                 auto* exprCtx = segment.expr;
 
                 // The braces must enclose exactly one complete expression. Leftover tokens
@@ -20407,16 +20537,38 @@ llvm::Value* MainListener::ParseFormatString(CFlatParser::PrimaryExpressionConte
                 }
 
                 auto nv = ParseAssignmentExpressionNamed(exprCtx);
+                // An untyped string-literal global (`{nameof(x)}`) is a `(const char)*`.
+                if (nv.TypeAndValue.TypeName.empty() && nv.Primary != nullptr
+                    && compilerLLVM->IsStringLiteralGlobal(nv.Primary))
+                {
+                    nv.TypeAndValue.TypeName = "char";
+                    nv.TypeAndValue.Pointer = true;
+                    nv.TypeAndValue.ConstMask = 1;
+                }
 
                 llvm::Value* ptr = nullptr;
                 llvm::Value* len = nullptr;
 
                 bool isString = nv.TypeAndValue.TypeName == "string";
 
+                // Only string and string* format; a string** would be read one level too shallow.
+                if (isString && nv.TypeAndValue.PointerDepth >= 2)
+                {
+                    LogErrorContext(ctx, "no overload of 'operator string' matches the given arguments.");
+                    return nullptr;
+                }
+
                 if (isString)
                 {
                     // Already a string struct - extract _ptr (field 0) and _len (field 1)
-                    llvm::Value* strVal = nv.Primary ? nv.Primary : compiler->CreateLoad(nv.Storage);
+                    llvm::Value* strVal = nv.Primary ? nv.Primary : LoadNamedVariable(nv);
+                    // A string* or alias segment yields the pointer; read the string it points at.
+                    if (nv.TypeAndValue.Pointer && strVal->getType()->isPointerTy())
+                    {
+                        LLVMBackend::TypeAndValue stringShape;
+                        stringShape.TypeName = "string";
+                        strVal = compiler->CreateLoad(compiler->GetType(stringShape), strVal);
+                    }
                     ptr = compiler->builder->CreateExtractValue(strVal, { 0u });
                     // Mask off _len's high OWNED bit - this length feeds __strconcat's segment lens.
                     len = compiler->builder->CreateAnd(
@@ -20441,22 +20593,20 @@ llvm::Value* MainListener::ParseFormatString(CFlatParser::PrimaryExpressionConte
                         && arg.BaseType->isIntegerTy() && !arg.BaseType->isIntegerTy(1)
                         && arg.BaseType->getIntegerBitWidth() < 32)
                         arg.LiteralIdentity = "int";
+                    // A fixed non-char array has no operator string; refuse it as an ordinary call would.
+                    const bool fixedArray = (arg.Primary && arg.Primary->getType()->isArrayTy())
+                        || (arg.BaseType && arg.BaseType->isArrayTy());
+                    if (fixedArray && arg.TypeAndValue.TypeName != "char")
+                    {
+                        LogErrorContext(ctx, "no overload of 'operator string' matches the given arguments.");
+                        return nullptr;
+                    }
                     llvm::Value* strVal = nullptr;
                     {
                         const auto* literalStart = ctx->getStart();
                         LLVMBackend::ReportingFileScope formatSite(
                             compiler, {}, literalStart->getLine(), literalStart->getCharPositionInLine());
-                        // char and the 8/16-bit integers take one-overload core hooks: a shared
-                        // overload set ties on their identity-less prvalues and picks the first one.
-                        const std::string& argTypeName = arg.TypeAndValue.TypeName;
-                        const char* narrowHook = argTypeName == "char" ? "_fmtChar"
-                            : argTypeName == "i8" ? "_fmtI8"
-                            : argTypeName == "u8" ? "_fmtU8"
-                            : (argTypeName == "i16" || argTypeName == "short") ? "_fmtI16"
-                            : (argTypeName == "u16" || argTypeName == "ushort") ? "_fmtU16"
-                            : nullptr;
-                        strVal = compiler->CreateOverloadedFunctionCall(
-                            narrowHook != nullptr ? narrowHook : "operator string", { arg });
+                        strVal = compiler->CreateOverloadedFunctionCall("operator string", { arg });
                         if (!strVal)
                         {
                             compiler->LogError("no operator string for expression in format string: " + exprText);
@@ -20474,6 +20624,8 @@ llvm::Value* MainListener::ParseFormatString(CFlatParser::PrimaryExpressionConte
                     compiler->RegisterOwnedStringTemp(strVal);
                 }
 
+                // Preserve source order: this segment's postfix must be visible to the next one.
+                FlushCallPostfix();
                 segments.push_back({ ptr, len });
             }
             flushLiteral();
@@ -20490,8 +20642,9 @@ llvm::Value* MainListener::ParseFormatString(CFlatParser::PrimaryExpressionConte
         auto* i32ArrTy = llvm::ArrayType::get(i32Ty, count);
         auto* ptrArrTy = llvm::ArrayType::get(cflat_llvm::PointerTo(i8Ty), count);
 
-        auto* ptrArr = compiler->builder->CreateAlloca(ptrArrTy, nullptr, "fmtptrs");
-        auto* lenArr = compiler->builder->CreateAlloca(i32ArrTy, nullptr, "fmtlens");
+        // Entry-block slots: a loop body must not grow the stack per iteration.
+        auto* ptrArr = compiler->AllocaAtEntry(ptrArrTy, nullptr, "fmtptrs");
+        auto* lenArr = compiler->AllocaAtEntry(i32ArrTy, nullptr, "fmtlens");
 
         for (int k = 0; k < count; k++)
         {
@@ -20835,6 +20988,24 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
                     }
                     else
                         p.TypeName = encodedName;
+                }
+                else if (!activeTypeSubstitutions.empty()
+                    && ((namedType != nullptr && namedType->genericTypeParameters() != nullptr)
+                        || activeTypeSubstitutions.count(CanonicalTypeSpecifierText(
+                               param->typeSpecifier(), param->multiWordTypeSuffix())) != 0))
+                {
+                    // A generic parameter (`T`) or a generic spelling over one (`list<T>`) resolves
+                    // through the enclosing instantiation's substitutions, as a signature does.
+                    bool pointer = param->pointer() != nullptr;
+                    int stars = PointerDepthOf(param->pointer());
+                    uint32_t constMask = 0;
+                    p.TypeName = ResolveSigComponentConstCodegen(
+                        param->typeSpecifier(), pointer, stars, constMask,
+                        param->multiWordTypeSuffix());
+                    p.Pointer = pointer;
+                    p.PointerDepth = ReconcilePointerDepth(pointer, stars);
+                    p.ElemPointer = p.PointerDepth >= 2;
+                    p.ConstMask = constMask;
                 }
                 else if (functionTypeAlias != nullptr)
                 {
@@ -23366,6 +23537,8 @@ llvm::Value* MainListener::ParsePrimaryExpression(CFlatParser::PrimaryExpression
                 const unsigned width = wideEncoding == "U" ? 32 : wideEncoding == "u" ? 16
                     : static_cast<unsigned>(compiler->wcharBits_);
                 std::vector<uint32_t> values;
+                std::string escapeError;
+                const uint32_t unitMax = LiteralCodeUnitMax(wideEncoding);
                 for (const auto& text : literalTexts)
                 {
                     std::string content;
@@ -23394,8 +23567,15 @@ llvm::Value* MainListener::ParsePrimaryExpression(CFlatParser::PrimaryExpression
                             it += 2;
                             AppendEncodedScalar(values, brace, width);
                         }
-                        else AppendEncodedScalar(values, DecodeLiteralScalar(it, end), width);
+                        else AppendEncodedScalar(values, DecodeLiteralScalar(it, end, unitMax, escapeError), width);
+                        if (!escapeError.empty()) break;
                     }
+                    if (!escapeError.empty()) break;
+                }
+                if (!escapeError.empty())
+                {
+                    ReportEscapeError(ctx, escapeError);
+                    return nullptr;
                 }
                 values.push_back(0);
                 return compiler->CreateGlobalEncodedString(".wide.str", values, width);
@@ -23421,9 +23601,11 @@ llvm::Value* MainListener::ParsePrimaryExpression(CFlatParser::PrimaryExpression
             const unsigned width = encoding == "U" ? 32 : encoding == "u" ? 16
                 : static_cast<unsigned>(compiler->wcharBits_);
             std::vector<uint32_t> values;
+            std::string escapeError;
+            const uint32_t unitMax = LiteralCodeUnitMax(encoding);
             auto it = rawText.cbegin() + quote + 1;
             auto end = rawText.cend() - 1;
-            while (it != end)
+            while (it != end && escapeError.empty())
             {
                 if ((*it == '{' || *it == '}') && it + 1 != end && *(it + 1) == *it)
                 {
@@ -23431,7 +23613,12 @@ llvm::Value* MainListener::ParsePrimaryExpression(CFlatParser::PrimaryExpression
                     it += 2;
                     AppendEncodedScalar(values, brace, width);
                 }
-                else AppendEncodedScalar(values, DecodeLiteralScalar(it, end), width);
+                else AppendEncodedScalar(values, DecodeLiteralScalar(it, end, unitMax, escapeError), width);
+            }
+            if (!escapeError.empty())
+            {
+                ReportEscapeError(ctx, escapeError);
+                return nullptr;
             }
             values.push_back(0);
             return compiler->CreateGlobalEncodedString(".wide.str", values, width);
@@ -23456,7 +23643,7 @@ llvm::Value* MainListener::ParsePrimaryExpression(CFlatParser::PrimaryExpression
                     (constantText[0] == 'L' || constantText[0] == 'u' || constantText[0] == 'U') &&
                     constantText[1] == '\''))
             {
-                uint32_t c = ParseCharLiteral(constantText);
+                uint32_t c = ParseCharLiteral(constantText, constant);
                 auto literalType = ParseLiteralTypeAndValue(constantText);
                 if (!literalType.TypeName.empty())
                     return compiler->CreateConstant(literalType.TypeName,
@@ -23777,6 +23964,21 @@ LLVMBackend::NamedVariable MainListener::ParseIdentifier(antlr4::tree::TerminalN
         {
             namedVar.Primary = macro.value;
             namedVar.BaseType = macro.value->getType();
+            // A wide integer define is the literal its text spells: its codegen value and type come from
+            // the literal path, so arithmetic and conversions on it match the literal.
+            if (macro.type.starts_with("define:"))
+            {
+                std::string text = macro.type.substr(7);
+                const bool negated = !text.empty() && text[0] == '-';
+                if (negated) text.erase(0, 1);
+                llvm::Value* value = compiler->CreateConstant(ParseNumberConstant(text));
+                // A negative define is unary minus on the magnitude, applied at the magnitude's type.
+                if (negated)
+                    if (auto* constant = llvm::dyn_cast<llvm::Constant>(value)) value = llvm::ConstantExpr::getNeg(constant);
+                namedVar.Primary = value;
+                namedVar.BaseType = value->getType();
+                namedVar.TypeAndValue = ParseLiteralTypeAndValue(text);
+            }
             return namedVar;
         }
 
@@ -24351,6 +24553,7 @@ LLVMBackend::NamedVariable MainListener::ParseIdentifier(antlr4::tree::TerminalN
                         }
                     }
                 }
+                FoldCxxConstFloatingGlobal(compiler, globalNV);
                 CheckGlobalGuard(node, name, globalNV);
                 compiler->RebaseCxxReferenceGlobal(globalNV);
                 globalNV.IdentifierLine = (int)node->getSymbol()->getLine();
@@ -24539,7 +24742,7 @@ LLVMBackend::NamedVariable MainListener::ParseIdentifier(antlr4::tree::TerminalN
 
         // Compiler intrinsics handled at the call site - not in the function table.
         static const std::unordered_set<std::string> kIntrinsics = {
-            "va_start", "va_end", "is_pointer", "is_unique", "is_const", "is_interface", "is_copyable", "is_movable", "is_assignable", "is_cpp_class", "is_primitive", "is_string", "annotationof", "countof",
+            "va_start", "va_end", "is_pointer", "is_unique", "is_const", "is_interface", "is_copyable", "is_movable", "is_assignable", "is_cpp_class", "is_primitive", "is_enum", "is_string", "annotationof", "countof",
             "compile_error", "construct_at", "embed",
             "reflect", "reflect_set", "json_const", "xml_const", "__rdtscp", "__readcyclecounter", "__lfence", "__pause",
             "__popcount", "__ctz", "__clz", "__prefetch", "__fma", "__likely", "__unlikely",
@@ -24652,34 +24855,12 @@ LLVMBackend::NamedVariable MainListener::ParseIdentifier(antlr4::tree::TerminalN
         return {};
     }
 
-// C17 6.4.4.4: a hex escape takes the maximal run of hex digits. The value saturates above
-// 0xFF so a long run cannot overflow; the caller refuses an out-of-range value.
-static size_t ReadHexEscapeDigits(std::string::const_iterator& itr, const std::string::const_iterator& end,
-                                  uint32_t& value)
-{
-    size_t count = 0;
-    value = 0;
-    for (; itr != end && HexDigitValue(*itr) < 16; ++itr, ++count)
-        if (value <= 0xFF) value = value * 16 + HexDigitValue(*itr);
-    return count;
-}
-
+// Octal escapes never reach here: DecodeStringLiteralToken decodes them via DecodeLiteralScalar.
 static char ProcessEscapeChar(std::string::const_iterator& itr, const std::string::const_iterator& end) {
         if (itr == end)
             return '\\';
 
         char esc = *itr++;
-        // Octal escape: 1-3 octal digits (\0, \033, \177, etc.).
-        if (esc >= '0' && esc <= '7')
-        {
-            int val = esc - '0';
-            for (int i = 0; i < 2 && itr != end && *itr >= '0' && *itr <= '7'; i++)
-            {
-                val = val * 8 + (*itr - '0');
-                ++itr;
-            }
-            return static_cast<char>(val);
-        }
         switch (esc)
         {
         case 'n':  return '\n';
@@ -24698,10 +24879,15 @@ static char ProcessEscapeChar(std::string::const_iterator& itr, const std::strin
         }
     }
 
-uint32_t MainListener::ParseCharLiteral(const std::string& text) {
-        auto begin = text.begin() + text.find('\'') + 1;
+uint32_t MainListener::ParseCharLiteral(const std::string& text, antlr4::tree::ParseTree* node) {
+        const size_t quote = text.find('\'');
+        auto begin = text.begin() + quote + 1;
         auto end = text.end() - 1;
-        return DecodeLiteralScalar(begin, end);
+        std::string escapeError;
+        const uint32_t code = DecodeLiteralScalar(begin, end,
+            LiteralCodeUnitMax(text.substr(0, quote)), escapeError);
+        ReportEscapeError(node, escapeError);
+        return code;
     }
 
 // Plain char is 8-bit signed, as codegen truncates it; a code point above 0xff is refused.
@@ -24712,9 +24898,14 @@ std::optional<int64_t> ScannerCharLiteralLeaf(const std::string& text)
         const bool prefixed = text.size() > 1 && text[1] == '\''
             && (text[0] == 'L' || text[0] == 'u' || text[0] == 'U');
         if (!plain && !prefixed) return std::nullopt;
-        auto begin = text.begin() + text.find('\'') + 1;
+        const size_t quote = text.find('\'');
+        auto begin = text.begin() + quote + 1;
         auto end = text.end() - 1;
-        const uint32_t code = DecodeLiteralScalar(begin, end);
+        std::string escapeError;
+        const uint32_t code = DecodeLiteralScalar(begin, end,
+            LiteralCodeUnitMax(text.substr(0, quote)), escapeError);
+        // An out-of-range escape is left to codegen, which refuses it with LogErrorContext.
+        if (!escapeError.empty()) return std::nullopt;
         if (plain)
         {
             if (code > 0xff) return std::nullopt;
@@ -24730,9 +24921,9 @@ std::string DecodeStringLiteralToken(const std::string& rawText, bool foldBraces
 
         const size_t quote = rawText.find('"');
         if (quote == std::string::npos || rawText.empty()) return {};
-        // Narrow (no prefix or u8) hex escapes must fit one byte; wide keep their prior value.
+        // A \x or octal escape above the literal's code unit is refused (same check as DecodeLiteralScalar).
         const std::string prefix = rawText.substr(0, quote);
-        const bool narrow = prefix.empty() || prefix == "u8";
+        const uint32_t unitMax = LiteralCodeUnitMax(prefix);
         const size_t end = rawText.size() - 1;
         const auto endIter = rawText.cbegin() + end;
         std::string output;
@@ -24787,24 +24978,33 @@ std::string DecodeStringLiteralToken(const std::string& rawText, bool foldBraces
                 if (itr != endIter && (*itr == 'u' || *itr == 'U'))
                 {
                     auto escape = itr - 1;
-                    AppendUtf8Scalar(output, DecodeLiteralScalar(escape, endIter));
+                    const uint32_t scalar = DecodeLiteralScalar(escape, endIter, UINT32_MAX, escapeError);
+                    AppendUtf8Scalar(output, scalar);
                     itr = escape;
                 }
                 else if (itr != endIter && *itr == 'x')
                 {
                     ++itr;
-                    uint32_t value = 0;
+                    uint64_t value = 0;
                     if (ReadHexEscapeDigits(itr, endIter, value) == 0)
                     {
                         escapeError = "\\x used with no following hex digits";
                         return output;
                     }
-                    if (narrow && value > 0xFF)
+                    if (value > unitMax)
                     {
                         escapeError = "hex escape sequence out of range";
                         return output;
                     }
                     output += static_cast<char>(value);
+                }
+                else if (itr != endIter && *itr >= '0' && *itr <= '7')
+                {
+                    auto escape = itr - 1;
+                    const uint32_t value = DecodeLiteralScalar(escape, endIter, unitMax, escapeError);
+                    if (!escapeError.empty()) return output;
+                    output += static_cast<char>(value);
+                    itr = escape;
                 }
                 else output += ProcessEscapeChar(itr, endIter);
             }

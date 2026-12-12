@@ -1888,9 +1888,11 @@ bool LLVMBackend::FindUnassignableCxxField(const std::string& typeName, uint8_t 
         return !IsCxxRecord(typeName) && walk(typeName, "");
 }
 
-std::string LLVMBackend::CxxSameClassAssignmentRefusal(const std::string& typeName, uint8_t kinds)
+std::string LLVMBackend::CxxSameClassAssignmentRefusal(const std::string& typeName, uint8_t kinds,
+                                                       bool rvalueReceiver)
 {
-        if (!CxxSameClassAssignmentRefused(typeName, kinds)) return {};
+        // The lvalue-receiver mask says nothing about a prvalue receiver: probe clang for it.
+        if (!rvalueReceiver && !CxxSameClassAssignmentRefused(typeName, kinds)) return {};
         // Clang deletes the implicit copy assignment because of a reference member: cflat's own
         // wording names the class and the first reference member (the reference is a pointer slot).
         const auto record = cxxRecordEntries_.find(typeName);
@@ -1905,7 +1907,7 @@ std::string LLVMBackend::CxxSameClassAssignmentRefusal(const std::string& typeNa
                 "is a reference; construct a new object instead", DisplayCxxClassName(typeName), member);
         }
         const uint8_t kind = kinds & static_cast<uint8_t>(-kinds);
-        const std::string key = typeName + "|" + std::to_string(kind);
+        const std::string key = typeName + "|" + std::to_string(kind) + (rvalueReceiver ? "|rv" : "");
         if (auto known = cxxAssignRefusals_.find(key); known != cxxAssignRefusals_.end())
             return known->second;
         std::string& refusal = cxxAssignRefusals_[key];
@@ -1921,9 +1923,11 @@ std::string LLVMBackend::CxxSameClassAssignmentRefusal(const std::string& typeNa
                                      | cflat_cinterop::CxxAssignRefusedConstLvalue)) != 0;
         const std::string source = (constSource ? "const " : "") + ownerSpelling;
         const std::string wrapperName = std::format("__cflat_assign_refusal_{:016x}",
-            HashWrapperKey(typeName + "|assign-refusal-" + std::to_string(kind) + "|" + ownerSpelling));
+            HashWrapperKey(typeName + "|assign-refusal-" + std::to_string(kind)
+                + (rvalueReceiver ? "|rv" : "") + "|" + ownerSpelling));
         const std::string wrapperSource = "extern \"C\" __attribute__((weak)) void " + wrapperName
-            + "(" + ownerSpelling + " * p0, " + source + " * p1) { *p0 = "
+            + "(" + ownerSpelling + " * p0, " + source + " * p1) { "
+            + (rvalueReceiver ? "static_cast<" + ownerSpelling + " &&>(*p0)" : std::string("*p0")) + " = "
             + (lvalue ? std::string("*p1") : "static_cast<" + source + " &&>(*p1)") + "; }\n";
         CxxRequestGroupScope groupScope(*this, &group);
         CSigEntry signature;
@@ -7844,11 +7848,25 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
             std::string source;
             std::vector<std::string> calls;
         };
-        auto makeWrapper = [&](const std::vector<std::string>& calls, bool literal) {
+        auto makeWrapper = [&](const std::vector<std::string>& calls, bool literal, bool braceDefault = false) {
             const std::string savedTypeDefaultArgument = typeDefaultArgument;
             const std::string typeDefaultSuffix = typeDefaultTrailing
                 ? "_" + std::to_string(++typeDefaultProbeCounter) : std::string();
-            if (typeDefaultTrailing)
+            // Brace retry passes `{}` as C++ would; proxy gates (plain + braced) keep a set the default's type
+            // alone would decide ambiguous, and a template cannot win the braced gate.
+            std::string braceGate;
+            if (braceDefault)
+            {
+                const std::string proxy = "__cflat_unbound_default_any" + typeDefaultSuffix + "{}";
+                typeDefaultArgument = proxy;
+                braceGate = " using __cflat_unbound_default_gate" + typeDefaultSuffix + " = decltype("
+                    + makeTarget(calls) + ");";
+                typeDefaultArgument = "{" + proxy + "}";
+                braceGate += " using __cflat_unbound_default_list_gate" + typeDefaultSuffix + " = decltype("
+                    + makeTarget(calls) + ");";
+                typeDefaultArgument = "{}";
+            }
+            else if (typeDefaultTrailing)
                 typeDefaultArgument = "__cflat_unbound_default_value_type" + typeDefaultSuffix + "{}";
             const std::string target = makeTarget(calls);
             std::string guardKey;
@@ -7979,9 +7997,15 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
             }
             wrapper.source += "extern \"C\" __attribute__((weak)) decltype(auto) " + wrapper.name + "("
                 + parameters + ") noexcept(noexcept(" + call + ")) { return " + call + ";"
-                + narrowingCheck + placeCheck + " }\n";
+                + narrowingCheck + placeCheck + braceGate + " }\n";
             if (hasDeferredMoveLeaf) wrapper.source.insert(0, "#include <utility>\n");
-            if (typeDefaultTrailing)
+            if (braceDefault)
+            {
+                wrapper.source.insert(0, "struct __cflat_unbound_default_any" + typeDefaultSuffix
+                    + " { template<class T> operator T() const; };\n");
+                typeDefaultArgument = savedTypeDefaultArgument;
+            }
+            else if (typeDefaultTrailing)
             {
                 std::string probeSource = typeDefaultProbeSource;
                 for (std::string_view name : {
@@ -8146,6 +8170,9 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
             for (const auto& [index, spelling] : literalCallArguments) literalCalls[index] = spelling;
             wrappers.push_back(makeWrapper(literalCalls, true));
         }
+        // Deduction from the address misses a candidate widened by trailing C++ defaults or beside a template.
+        if (typeDefaultTrailing && deferredPlaceGuards.empty() && literalCallArguments.empty())
+            wrappers.push_back(makeWrapper(callArguments, false, true));
         for (const FreeWrapper& wrapper : wrappers)
             if (auto fit = functionTable.find(wrapper.bindName); fit != functionTable.end())
                 for (const auto& symbol : fit->second)

@@ -85,3 +85,7 @@ inline int free_non_template_better(int, int) { return 1407; }
 template<class U> inline int free_non_template_better(U, long) { return 1408; }
 
 }
+
+// LITARG: unsigned literal arguments that fit the parameter.
+inline unsigned char litargCppU8(unsigned char value) { return value; }
+inline unsigned short litargCppU16(unsigned short value) { return value; }

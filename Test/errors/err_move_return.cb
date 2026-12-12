@@ -54,4 +54,15 @@ move Widget* forwardOwned(move Widget* w)
     return move w;
 }
 
+struct ReturnStore { unique Widget* p = nullptr; };
+
+expect_error("use of moved variable 'x'") {
+    move Widget* storeUniqueThenReturn(unique Widget* x)
+    {
+        ReturnStore h = default;
+        h.p = x;
+        return x;
+    }
+}
+
 extern int main() { return 0; }

@@ -36,6 +36,10 @@ expect_error("constant integer operation '<<' is undefined for folded values 1 a
 expect_error("value argument '9223372036854775808' does not fold to an integer") {
     i64 wideBeyondI64() { WideArgSig<9223372036854775808> s = default; return s.v(); }
 }
+struct WideArgMin<i64 K> { i64 v() { return K; } };
+expect_error("value argument '9223372036854775808' does not fold to an integer of type 'i64'") {
+    i64 wideMinUnsigned() { WideArgMin<-9223372036854775808> s = default; return s.v(); }
+}
 expect_error("value argument '4294967296' is outside the range of 'u32'") {
     u32 wideNarrowU32() { WideArgU32<4294967296> s = default; return s.v(); }
 }

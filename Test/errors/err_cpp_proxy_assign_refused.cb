@@ -11,8 +11,16 @@ ProxyFlatValue makeProxyFlatValue()
 extern int main()
 {
     expect_error("Left side of assignment is not an addressable lvalue") {
-        cpppa.ImplicitBox box = default;
-        box[0] = box[0];
+        cpppv.RQA rqa = default;
+        int refused = (cpppv.mkRQA() = rqa).v;
+    }
+    expect_error("overload resolution selected deleted operator '='") {
+        int refusedDeleted = (cpppv.mkRD() = cpppv.mkRD()).v;
+    }
+    expect_error("clang: no viable overloaded '='") {
+        cpppv.MQ mqSrc = default;
+        mqSrc.v = 4;
+        int refusedAmp = (cpppv.mkMQ() = mqSrc).v;
     }
     expect_error("Left side of assignment is not an addressable lvalue") {
         std.vector<bool> bits = default;

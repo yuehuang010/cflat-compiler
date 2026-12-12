@@ -232,6 +232,7 @@
 import cpp "library/cpp_interop_cxxpick.hpp";
 import cpp "library/cpp_interop_cxxpick_mtpl.hpp";
 import cpp "library/cpp_interop_cxxpick_fr.hpp";
+import cpp "library/cpp_pbyval.hpp";
 import cpp "library/cpp_hreftern.hpp";
 import cpp "library/cpp_hrefptr.hpp";
 import cpp "library/cpp_cgrref.hpp";
@@ -6375,6 +6376,7 @@ ConvPtrRN convPtrRetN(ConvPtrDerived* p) { return p; }
 ConvPtrR convPtrRetNull() { return nullptr; }
 int convPtrCf(ConvPtrR r) { return r.value + 120; }
 int convPtrCfN(ConvPtrRN r) { return r.value + 120; }
+int convPtrCfBool(ConvPtrRBool r) { return r.value; }
 int convPtrCfo(ConvPtrFoo* p) { return 91; }
 int convPtrCfo(ConvPtrR r) { return 92; }
 ConvPtrR convPtrRetT(bool c, ConvPtrFoo* a, ConvPtrFoo* b) { return c ? a : b; }
@@ -11213,8 +11215,19 @@ int CoreCollectionMoveReleaseLegs()
     return 0;
 }
 
+int litargCppCallLegs()
+{
+    if (litargCppU8(200) != 200) return 301700;
+    if (litargCppU16(40000) != 40000) return 301701;
+    return 0;
+}
+
 extern int main()
 {
+    int litargCode = litargCppCallLegs();
+    if (litargCode != 0) return litargCode;
+    int explicitMoveCode = CppExplicitMoveLegs();
+    if (explicitMoveCode != 0) return explicitMoveCode;
     int collectionReleaseCode = CoreCollectionMoveReleaseLegs();
     if (collectionReleaseCode != 0) return collectionReleaseCode;
     int cgrrefLegCode = CgrrefAcceptLegs();
@@ -16229,6 +16242,13 @@ extern int main()
             || cpi_t98.fixedCrefPair(fixedLocal) != 54 || cpi_t98.fixedCrefPair(cpi_t98.T98_FIXED_VALUE) != 54
             || cpi_t98.fixedRvalPick(cpi_t98.T98_FIXED_VALUE) != 56 || fixedCrefCtor.n != 58) return 98922;
     }
+    // BVALUE B2: an unnamed enum's enumerator (and an auto copy) picks ov(int) (clang 1); one beside a
+    // past-INT_MAX enumerator stays unsigned (clang 2).
+    {
+        auto b2Local = cpi_t98.T98_B2_NARROW;
+        if (cpi_t98.b2Pick(cpi_t98.T98_B2_NARROW) != 1 || cpi_t98.b2Pick(b2Local) != 1) return 99598;
+        if (cpi_t98.b2Pick(cpi_t98.T98_B2_WIDE) != 2 || cpi_t98.b2Pick(cpi_t98.T98_B2_WIDE_BIG) != 2) return 99599;
+    }
     // T98: enum macros retain their type for template deduction and paren construction.
     if (cpi_t98.macroTypeTemplate(T98_NAMED_MACRO) != 1) return 99300;
     cpi_t98.MacroNamedPick t98ParenPick = cpi_t98.MacroNamedPick(T98_NAMED_MACRO);
@@ -20635,13 +20655,13 @@ extern int main()
     }
     if (cppi.dtor_count() != 1)                  return 572;
 
-    // `move p` on a T* binds the T&& leg with the POINTEE's address (the pointer value, never
-    // the slot holding it); the heap object is still destroyed and freed at scope exit.
+    // `move *p` binds the T&& leg with the POINTEE's address; a bare T* binds no reference (RAWREF).
+    // The heap object is still destroyed and freed at scope exit.
     cppi.reset_counts();
     {
         cppi.Tracked* rvrefP = new cppi.Tracked(10);
-        if (cppi.take_either(rvrefP) != 1)         return 573;
-        if (cppi.take_either(move rvrefP) != 2)    return 574;
+        if (cppi.take_either(*rvrefP) != 1)        return 573;
+        if (cppi.take_either(move *rvrefP) != 2)   return 574;
         if (cppi.move_count() != 1)              return 575;
         if (cppi.dtor_count() != 1)              return 576;   // the callee's moved-to local
     }
@@ -21895,9 +21915,8 @@ extern int main()
     if (mix18BraceULong.v != 1) return 65081;
     m18ov.TieU mix18CopyBraceULong = {mix18L};
     if (mix18CopyBraceULong.v != 1) return 65082;
-    // MIX18 r3: identity binds (same scalar type) keep master's pick (the const& overload, 1); a literal picks int (2).
-    char mix18C = 3; short mix18Sh = 2; long long mix18Ll = 7;
-    if (m18ov.gi(mix18I) != 1 || m18ov.gc(mix18C) != 1 || m18ov.gs(mix18Sh) != 1 || m18ov.gll(mix18Ll) != 1) return 65065;
+    // MIX18 r3: a literal picks int (2). Lvalue identity binds are a clang tie (LVAMB ruling), refused in
+    // Test/errors/err_cpp_byvalue_ref_ambiguous.cb.
     if (m18ov.gi(4) != 2) return 65066;
     t460gate.X t460GateValue = default;
     if (t460gate.f(t460GateValue, 2) != 82) return 65028;
@@ -27193,6 +27212,7 @@ extern int main()
     if (convPtrCfo(convPtrFp) != 91)                                   return 9767;
     // `Foo*` -> bool -> ConvPtrRBool(bool): one implicit conversion sequence, as in C++.
     if (convptr_frb(convPtrFp) != 46 || convptr_frb(convPtrNull) != 47) return 9768;
+    if (convPtrCfBool(convPtrFp) != 46)                               return 97920;
     ConvPtrRBool convPtrRb = convPtrFp;
     if (convPtrRb.value != 46)                                         return 9769;
     // A standard conversion to bool beats the user conversion.
@@ -30791,7 +30811,27 @@ extern int main()
     if (!proxyBits[0] || !proxyBits[1]) return 3530;
     cpppa.ProxyIntBox proxyInts = default;
     proxyInts[0] = proxyInts[1] = 3;
-    if (proxyInts[0] != 3 || proxyInts[1] != 3) return 3531;
+    if (proxyInts[0] != 0 || proxyInts[1] != 3) return 3531;
+    // PRVASGN: the proxy temporary is copy-assigned (clang): the statement's value is 3, slot 0 stays 0.
+    cpppa.ProxyIntBox proxyIntsV = default;
+    int proxyStmtValue = proxyIntsV[0] = proxyIntsV[1] = 3;
+    if (proxyStmtValue != 3 || proxyIntsV[0] != 0) return 35311;
+    // Prvalue destinations: implicit copy assignment, and a `&&`-qualified operator= (clang binds both).
+    cpppa.ImplicitBox prvalueBox = default;
+    prvalueBox[0] = prvalueBox[0];
+    cpppv.Triv prvalueTriv = default;
+    prvalueTriv.v = 7;
+    if ((cpppv.mkTriv() = prvalueTriv).v != 7) return 35312;
+    cpppv.RQ2 prvalueRq = default;
+    prvalueRq.v = 4;
+    if ((cpppv.mkRQ2() = prvalueRq).v != 104) return 35313;
+    cpppv.RD prvalueRd = default;
+    prvalueRd.v = 4;
+    if ((cpppv.mkRD() = prvalueRd).v != 104) return 35314;
+    cpppv.MX prvalueMx = default;
+    prvalueMx.v = 4;
+    if ((cpppv.mkMX() = prvalueMx).v != 104) return 35315;
+    if ((cpppv.mkMQ() = cpppv.mkMQ()).v != 200) return 35316;
     cpppa.BoolOnlyBox boolOnly = default;
     if (!(boolOnly[1] == true)) return 3532;
     if (boolOnly[1] == false) return 3533;
@@ -36813,10 +36853,10 @@ extern int main()
         || cppcr.ptrref_cbool(ptrRefP) != 1) return 3205;
     cppcr.PtrRefS ptrRefS = default; ptrRefS.v = 23;
     cppcr.PtrRefS* ptrRefSP = &ptrRefS;
-    if (cppcr.ptrref_struct(ptrRefSP) != 103) return 3206;
+    if (cppcr.ptrref_struct(*ptrRefSP) != 103) return 3206;
     cppcr.PtrRefDerived ptrRefDerived = default; ptrRefDerived.v = 29; ptrRefDerived.extra = 31;
     cppcr.PtrRefBase* ptrRefBaseP = &ptrRefDerived;
-    if (cppcr.ptrref_base(ptrRefBaseP) != 129) return 3207;
+    if (cppcr.ptrref_base(*ptrRefBaseP) != 129) return 3207;
     double[1] ptrRefDoubles = { 7.0 };
     double* ptrRefDP = &ptrRefDoubles[0];
     if (cppcr.ptrref_double(ptrRefDP) != 57) return 3208;
@@ -37613,6 +37653,8 @@ extern int main()
     if (carrReadDataN() != 10) return 82353;
     int cuaCode = CuaUnsignedArithArgLegs();
     if (cuaCode != 0) return cuaCode;
+    int pbyCode = PbyvalRulingLegs();
+    if (pbyCode != 0) return pbyCode;
     int volptrCode = VolptrLegs();
     if (volptrCode != 0) return volptrCode;
     int logambCode = logambPositiveLegs();
@@ -37926,10 +37968,11 @@ int OpMoveNontrivialLegs()
     q &= cppi_opmv.TQ(2);
     if (q.v != 3) return 31721;
     // The moved source is dead afterwards, exactly as after `f(move d)`.
-    expect_error("use of moved variable 'dUse'") {
+    // CPPMOVED (B15): the explicitly moved-from UD stays readable; its operator&= zeroes it (clang).
+    {
         cppi_opmv.UD cUse = cppi_opmv.UD(1); cppi_opmv.UD dUse = cppi_opmv.UD(4);
         cUse &= move dUse;
-        int after = dUse.v;
+        if (cUse.v != 5 || dUse.v != 0) return 3027206;
     }
     // A C++ class T&& call result is a CFlat class xvalue backed by the referent address.
     std.optional<std.string> t9StringOptional = std.optional<std.string>(std.string("xyz"));
@@ -38674,6 +38717,31 @@ int Ubd4DefaultShapes()
     if (unbdef4bound.db(1, default) != 11) return 9;
     if (unbdef4bound.o1(1, default) != 100) return 10;
     if (unbdef4bound.o2(1, default) != 1) return 11;
+    return 0;
+}
+// UNBRES: one non-template candidate viable by arity - widened by trailing C++ defaults, or beside a
+// function template of another arity - takes the trailing `default` as clang's `{}` (value, ctor/dtor).
+int Ubd4ArityDefaults()
+{
+    unbdef4.reset(); if (unbdef4.ld(1, default) != 104) return 1;
+    if (unbdef4.stats() != 101) return 2;
+    unbdef4.reset(); if (unbdef4.ld2(1, default) != 145) return 3;
+    if (unbdef4.stats() != 101) return 4;
+    unbdef4.reset(); if (unbdef4.mx(1, default) != 70) return 5;
+    if (unbdef4.stats() != 101) return 6;
+    unbdef4.reset(); if (unbdef4.ld(2, default) != unbdef4bound.ld(2, default)) return 7;
+    if (unbdef4.stats() != 202) return 8;
+    unbdef4.reset(); if (unbdef4.mx(2, default) != unbdef4bound.mx(2, default)) return 9;
+    if (unbdef4.stats() != 202) return 10;
+    unbdef4.reset(); if (unbdef4.ld2(2, default) != unbdef4bound.ld2(2, default)) return 11;
+    if (unbdef4.stats() != 202) return 12;
+    unbdef4.reset(); if (unbdef4.t3(1, default) != 41) return 13;
+    if (unbdef4.stats() != 101) return 14;
+    int value = 0;
+    unbdef4.reset();
+    { unbdef4.C x = unbdef4.C(7); value = unbdef4.lv(x, default); }
+    if (value != 704) return 15;
+    if (unbdef4.stats() != 213) return 16;
     return 0;
 }
 int T518BoundDefaultTail(bool c)
@@ -44161,6 +44229,7 @@ int LoweredUserDtorAssignLegs(int argc)
     int defaultPairResult = T518DefaultValuePairs(false);
     if (Ubd4RvalueRef() != 0) return 53101;
     if (Ubd4DefaultShapes() != 0) return 53102;
+    if (Ubd4ArityDefaults() != 0) return 53103;
     if (T518UnboundDefaultTail(false) != T518BoundDefaultTail(false)) return 51871;
     if (T518UnboundDefaultTail(true) != T518BoundDefaultTail(true)) return 51872;
     if (T518DefaultTernaryPairs(false) != 0) return 51873;
@@ -48608,9 +48677,10 @@ int logdtorPositiveLegs()
     return 0;
 }
 
-// ASGWORD / REFBASG: a scalar assigned into a C++ class binds an operator= whose parameter is
-// a class reached through a converting constructor (clang: BC(7) temporary). Values as clang.
+// ASGWORD / REFBASG: a scalar binds operator= through a converting constructor (clang: BC(7)).
+// NULLASGN2 adds the pointer-versus-integral scalar overload controls below.
 import cpp "library/cpp_asgword.hpp";
+struct NullAsgn2Native { int a = 3; };
 int cxxAsgwordLegs()
 {
     cpp_asgword.RefB rb = default;
@@ -48632,6 +48702,46 @@ int cxxAsgwordLegs()
     cpp_asgword.BYV by = default;
     by = 7;
     if (by.v != 407) return 13822;
+    // nullptr reaches operator=(const BN&) / (const BPt&) via BN(nullptr_t) / BPt(int*); no zero store.
+    cpp_asgword.HN hn = default;
+    hn = nullptr;
+    if (hn.v != 113) return 13823;
+    cpp_asgword.HP hp = default;
+    hp = nullptr;
+    if (hp.v != 111) return 13824;
+    // A literal 0 binds the pointer / nullptr_t taker as clang does, not a zero store or a refusal.
+    cpp_asgword.PA pa = default;
+    pa = 0;
+    if (pa.v != 300) return 13825;
+    cpp_asgword.NA na = default;
+    na = 0;
+    if (na.v != 9) return 13826;
+    cpp_asgword.HP hz = default;
+    hz = 0;
+    if (hz.v != 111) return 13827;
+    cpp_asgword.PZ pz = default;
+    pz = 0;
+    if (pz.b != 21) return 13828;
+    cpp_asgword.PA pal = default;
+    pal = 0L;
+    if (pal.v != 300) return 13829;
+    cpp_asgword.PI pi = default;
+    pi = 0;
+    if (pi.v != 7) return 13830;
+    cpp_asgword.PL pll = default;
+    pll = 0L;
+    if (pll.v != 1) return 13831;
+    cpp_asgword.OA oa = default;
+    oa = 7;
+    if (oa.v != 70) return 13832;
+    NullAsgn2Native native = default;
+    native = 0;
+    if (native.a != 0) return 13833;
+    // NULLASGN3 r2: zero brace elements of C++ aggregate arrays are accepted (clang: 0).
+    cpp_asgword.PA[2] pav = { 0, 0 };
+    if (pav[0].v != 0 || pav[1].v != 0) return 13834;
+    cpp_asgword.AsgPod[1] apod = { 0 };
+    if (apod[0].a != 0 || apod[0].b != 0) return 13835;
     return 0;
 }
 
@@ -48773,6 +48883,10 @@ int KfoldBraceIdentityLegs()
     int kpv = kp1.v * 100 + kpn->v;
     delete kpn;
     if (kpv != 9090) return 98430;
+    // BVALUE B8: a const double header global binds the header object too (clang 90, paren and brace).
+    kfwd.KDB kdb1 = {kfwd.pgcd};
+    kfwd.KDB kdb2 = kfwd.KDB(kfwd.pgcd);
+    if (kdb1.v != 90 || kdb2.v != 90) return 98431;
     return 0;
 }
 
@@ -49670,5 +49784,274 @@ int NewEmptyLegs()
     newempty.CtorD cl{ };
     if (cl.a != 7 || cl.b != 8) return 301575;
     if (newempty.ctors() - before != 2) return 301576;
+    return 0;
+}
+
+// PBYVAL: by-value vs reference C++ overloads. Lvalue rows tie (clang: ambiguous) and are refused in
+// Test/errors/err_cpp_byvalue_ref_ambiguous.cb. The literal and int&& rvalue rows keep the by-value
+// pick (ruling: by-value beats a materialized const T& / T&& temporary). Other rows: clang value.
+int PbyvalRulingLegs()
+{
+    int k = 3;
+    if (pbyvalV(4) != 1) return 99062;
+    if (pbyvalR(4) != 1) return 99063;
+    if (pbyvalM(4) != 1) return 99064;
+    if (pbyvalE(k) != 1) return 99065;
+    if (pbyvalL(k) != 2) return 99066;
+    if (pbyvalX(4) != 1) return 99067;
+    return 0;
+}
+// CPPMOVED (B15): an EXPLICIT `move x` of an imported C++ class value leaves x a live moved-from
+// object: readable, assignable, destroyed once at scope exit. Values/counts: clang++ -std=c++20.
+import cpp "library/cpp_fwdmv.hpp";
+int CppMvTrackedLegs()
+{
+    cppi.Tracked src = cppi.Tracked(1);
+    cppi.Tracked dst = move src;
+    if (dst.value() != 1) return 3027001;
+    if (src.value() != -1) return 3027002;
+    cppi.Tracked again = cppi.Tracked(2);
+    cppi.take_tracked((cppi.Tracked)(move again));
+    if (again.value() != -1) return 3027003;
+    return 0;
+}
+int CppMvRefParenLeg()
+{
+    cpp_fwdmv.fbox_reset();
+    {
+        cpp_fwdmv.FBox a = cpp_fwdmv.FBox(4, 1);
+        cpp_fwdmv.FRef k = cpp_fwdmv.FRef(move a);
+        if (k.v != 304) return 3027011;
+        if (a.v != 4) return 3027012;
+        a = cpp_fwdmv.FBox(9);
+        if (a.v != 9) return 3027013;
+    }
+    if (cpp_fwdmv.fbox_get(0) != 2 || cpp_fwdmv.fbox_get(2) != 0) return 3027014;
+    if (cpp_fwdmv.fbox_get(4) != 1 || cpp_fwdmv.fbox_get(5) != 2) return 3027015;
+    if (cpp_fwdmv.fbox_get(6) != 1 || cpp_fwdmv.fbox_get(7) != 0) return 3027016;
+    return 0;
+}
+int CppMvValBraceLeg()
+{
+    cpp_fwdmv.fbox_reset();
+    {
+        cpp_fwdmv.FBox a = cpp_fwdmv.FBox(4, 1);
+        cpp_fwdmv.FVal k{move a};
+        if (k.v != 104) return 3027021;
+        if (a.v != -1) return 3027022;
+        a = cpp_fwdmv.FBox(9);
+        if (a.v != 9) return 3027023;
+    }
+    if (cpp_fwdmv.fbox_get(0) != 2 || cpp_fwdmv.fbox_get(2) != 1) return 3027024;
+    if (cpp_fwdmv.fbox_get(4) != 1 || cpp_fwdmv.fbox_get(5) != 3) return 3027025;
+    if (cpp_fwdmv.fbox_get(6) != 1 || cpp_fwdmv.fbox_get(7) != 0) return 3027026;
+    return 0;
+}
+int CppMvRefILBraceLeg()
+{
+    cpp_fwdmv.fbox_reset();
+    {
+        cpp_fwdmv.FBox a = cpp_fwdmv.FBox(4, 1);
+        cpp_fwdmv.FRefIL k{move a, {1, 2}};
+        if (k.v != 406) return 3027031;
+        if (a.v != 4) return 3027032;
+        a = cpp_fwdmv.FBox(9);
+        if (a.v != 9) return 3027033;
+    }
+    if (cpp_fwdmv.fbox_get(0) != 2 || cpp_fwdmv.fbox_get(2) != 0) return 3027034;
+    if (cpp_fwdmv.fbox_get(4) != 1 || cpp_fwdmv.fbox_get(5) != 2) return 3027035;
+    if (cpp_fwdmv.fbox_get(6) != 1 || cpp_fwdmv.fbox_get(7) != 0) return 3027036;
+    return 0;
+}
+int CppMvValILNewLeg()
+{
+    cpp_fwdmv.fbox_reset();
+    {
+        cpp_fwdmv.FBox a = cpp_fwdmv.FBox(4, 1);
+        cpp_fwdmv.FValIL* k = new cpp_fwdmv.FValIL(move a, {1, 2});
+        if (k->v != 206) return 3027041;
+        delete k;
+        if (a.v != -1) return 3027042;
+        a = cpp_fwdmv.FBox(9);
+        if (a.v != 9) return 3027043;
+    }
+    if (cpp_fwdmv.fbox_get(0) != 2 || cpp_fwdmv.fbox_get(2) != 1) return 3027044;
+    if (cpp_fwdmv.fbox_get(4) != 1 || cpp_fwdmv.fbox_get(5) != 3) return 3027045;
+    if (cpp_fwdmv.fbox_get(6) != 1 || cpp_fwdmv.fbox_get(7) != 0) return 3027046;
+    return 0;
+}
+int CppMvFwdILNewLeg()
+{
+    cpp_fwdmv.fbox_reset();
+    {
+        cpp_fwdmv.FBox a = cpp_fwdmv.FBox(4, 1);
+        cpp_fwdmv.FFwdIL* k = new cpp_fwdmv.FFwdIL(move a, {1, 2});
+        if (k->v != 606) return 3027051;
+        delete k;
+        if (a.v != 4) return 3027052;
+        a = cpp_fwdmv.FBox(9);
+        if (a.v != 9) return 3027053;
+    }
+    if (cpp_fwdmv.fbox_get(0) != 2 || cpp_fwdmv.fbox_get(2) != 0) return 3027054;
+    if (cpp_fwdmv.fbox_get(4) != 1 || cpp_fwdmv.fbox_get(5) != 2) return 3027055;
+    if (cpp_fwdmv.fbox_get(6) != 1 || cpp_fwdmv.fbox_get(7) != 0) return 3027056;
+    return 0;
+}
+int CppMvFwdTempLeg()
+{
+    cpp_fwdmv.fbox_reset();
+    {
+        cpp_fwdmv.FBox a = cpp_fwdmv.FBox(4, 1);
+        int r = cpp_fwdmv.FFwd(move a).v;
+        if (r != 504) return 3027061;
+        if (a.v != 4) return 3027062;
+        a = cpp_fwdmv.FBox(9);
+        if (a.v != 9) return 3027063;
+    }
+    if (cpp_fwdmv.fbox_get(0) != 2 || cpp_fwdmv.fbox_get(2) != 0) return 3027064;
+    if (cpp_fwdmv.fbox_get(4) != 1 || cpp_fwdmv.fbox_get(5) != 2) return 3027065;
+    if (cpp_fwdmv.fbox_get(6) != 1 || cpp_fwdmv.fbox_get(7) != 0) return 3027066;
+    return 0;
+}
+int CppExplicitMoveLegs()
+{
+    int tracked = CppMvTrackedLegs();
+    if (tracked != 0) return tracked;
+    int assignCode = CppMvAssignLegs();
+    if (assignCode != 0) return assignCode;
+    int moreCode = CppMvSecondMoveLegs();
+    if (moreCode != 0) return moreCode;
+    moreCode = CppMvTernaryLegs();
+    if (moreCode != 0) return moreCode;
+    moreCode = CppMvStaticSecondMoveLeg();
+    if (moreCode != 0) return moreCode;
+    moreCode = CppMvEarlyCallLeg();
+    if (moreCode != 0) return moreCode;
+    moreCode = CppMvEarlyParenLeg();
+    if (moreCode != 0) return moreCode;
+    int refParen = CppMvRefParenLeg();
+    if (refParen != 0) return refParen;
+    int valBrace = CppMvValBraceLeg();
+    if (valBrace != 0) return valBrace;
+    int refIL = CppMvRefILBraceLeg();
+    if (refIL != 0) return refIL;
+    int valIL = CppMvValILNewLeg();
+    if (valIL != 0) return valIL;
+    int fwdIL = CppMvFwdILNewLeg();
+    if (fwdIL != 0) return fwdIL;
+    return CppMvFwdTempLeg();
+}
+
+struct CppMvAssignHolder { cpp_fwdmv.FBox f = cpp_fwdmv.FBox(9, 1); };
+// CPPMOVED (B15) r3: `dst = move src` (assignment) is an explicit move too: src stays a live moved-from
+// object. Values and counts: clang++ -std=c++20 twin (scratch/cppmoved/r3/twin/twin.cpp).
+int CppMvAssignCountsOk(int ctor, int moveAssign, int dtor)
+{
+    return cpp_fwdmv.fbox_get(0) == ctor && cpp_fwdmv.fbox_get(4) == moveAssign
+        && cpp_fwdmv.fbox_get(5) == dtor && cpp_fwdmv.fbox_get(6) == dtor
+        && cpp_fwdmv.fbox_get(7) == 1 && cpp_fwdmv.fbox_get(1) == 0
+        && cpp_fwdmv.fbox_get(2) == 0 && cpp_fwdmv.fbox_get(3) == 0 ? 1 : 0;
+}
+int CppMvAssignLegs()
+{
+    cpp_fwdmv.fbox_reset();
+    {
+        cpp_fwdmv.FBox a = cpp_fwdmv.FBox(5, 1);
+        cpp_fwdmv.FBox b = cpp_fwdmv.FBox(6, 1);
+        b = move a;
+        if (b.v != 5 || a.v != -1) return 3027301;
+    }
+    if (CppMvAssignCountsOk(2, 1, 2) == 0) return 3027302;
+    cpp_fwdmv.fbox_reset();
+    {
+        cpp_fwdmv.FBox c = cpp_fwdmv.FBox(7, 1);
+        cpp_fwdmv.FBox d = cpp_fwdmv.FBox(8, 1);
+        cpp_fwdmv.FBox* p = &c;
+        *p = move d;
+        if (c.v != 8 || d.v != -1) return 3027303;
+    }
+    if (CppMvAssignCountsOk(2, 1, 2) == 0) return 3027304;
+    cpp_fwdmv.fbox_reset();
+    {
+        cpp_fwdmv.FBox e = cpp_fwdmv.FBox(10, 1);
+        CppMvAssignHolder h = default;
+        h.f = move e;
+        if (h.f.v != 10 || e.v != -1) return 3027305;
+    }
+    if (CppMvAssignCountsOk(2, 1, 2) == 0) return 3027306;
+    cpp_fwdmv.fbox_reset();
+    {
+        cpp_fwdmv.FBox a = cpp_fwdmv.FBox(5, 1);
+        cpp_fwdmv.FBox[2] arr = { cpp_fwdmv.FBox(1, 1), cpp_fwdmv.FBox(2, 1) };
+        arr[1] = move a;
+        if (arr[1].v != 5 || a.v != -1) return 3027307;
+    }
+    if (CppMvAssignCountsOk(3, 1, 3) == 0) return 3027308;
+    cpp_fwdmv.fbox_reset();
+    {
+        cpp_fwdmv.FBox g = cpp_fwdmv.FBox(11, 1);
+        cpp_fwdmv.FBox x = cpp_fwdmv.FBox(12, 1);
+        cpp_fwdmv.FBox y = cpp_fwdmv.FBox(13, 1);
+        x = y = move g;
+        if (x.v != 11 || y.v != 11 || g.v != -1) return 3027309;
+    }
+    if (cpp_fwdmv.fbox_get(0) != 3 || cpp_fwdmv.fbox_get(3) != 1 || cpp_fwdmv.fbox_get(4) != 1) return 3027310;
+    if (cpp_fwdmv.fbox_get(5) != 3 || cpp_fwdmv.fbox_get(7) != 1) return 3027311;
+    return 0;
+}
+// CPPMOVED (B15) r2b: explicit moves of an imported C++ class leave a live moved-from object.
+// Values: clang++ -std=c++20 on the same headers. Argument-order-dependent values are not asserted.
+int CppMvSecondMoveLegs()
+{
+    cppi.Tracked s3 = cppi.Tracked(3);
+    int a = cppi.take_tracked((cppi.Tracked)(move s3));
+    int b = cppi.take_tracked((cppi.Tracked)(move s3));
+    if (a != 3 || b != -1 || s3.value() != -1) return 3027201;
+    cppi.Tracked s4 = cppi.Tracked(4);
+    int c = cppi.take_tracked((cppi.Tracked)(move s4));
+    int d = cppi.take_tracked(move s4);
+    if (c != 4 || d != -1 || s4.value() != -1) return 3027202;
+    return 0;
+}
+int CppMvTernaryLegs()
+{
+    cppi.Tracked s5 = cppi.Tracked(5);
+    bool choose = true;
+    int r = cppi.take_tracked(choose ? (cppi.Tracked)(move s5) : cppi.make_tracked(6));
+    if (r != 5 || s5.value() != -1) return 3027203;
+    cppi.Tracked s5f = cppi.Tracked(5);
+    bool keep = false;
+    int rf = cppi.take_tracked(keep ? (cppi.Tracked)(move s5f) : cppi.make_tracked(6));
+    if (rf != 6 || s5f.value() != 5) return 3027204;
+    return 0;
+}
+int CppMvStaticSecondMoveLeg()
+{
+    cppi.Tracked s1 = cppi.Tracked(1);
+    static cppi.Tracked first = move s1;
+    static cppi.Tracked second = move s1;
+    if (first.value() != 1 || second.value() != -1 || s1.value() != -1) return 3027205;
+    return 0;
+}
+int CppMvEarlyCallLeg()
+{
+    int base = refcall.live;
+    {
+        refcall.C u = refcall.C(4);
+        int r = refcall.take(move u, refcall.bump(u), refcall.C(2));
+        if (refcall.live - base != 1) return 3027207;
+    }
+    if (refcall.live - base != 0) return 3027208;
+    return 0;
+}
+int CppMvEarlyParenLeg()
+{
+    int base = dirord.live;
+    {
+        dirord.C s = dirord.C(1);
+        dirord.T3 t = dirord.T3(move s, dirord.bump(s), dirord.C(2));
+        if (dirord.live - base != 1) return 3027209;
+    }
+    if (dirord.live - base != 0) return 3027210;
     return 0;
 }

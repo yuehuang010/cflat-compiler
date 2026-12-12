@@ -374,6 +374,43 @@ enum AliasBacked : EnumByte { AB_HI = 200 };
 // Initializer the pre-pass cannot fold statically, so the codegen folder supplies it: the u64
 // maximum must widen unsigned, not sign-extend to -1.
 enum DynU64 : u64 { DU64_MAX = 18446744073709551615 - 0 };
+// A bool (i1) initializer into a wider global or enum value is 1, not -1: bool is unsigned in C.
+int tBoolGlobalInt = true;
+int tBoolGlobalCmp = 1 < 2;
+u64 tBoolGlobalU64 = (bool)5;
+i16 tBoolGlobalI16 = true;
+double tBoolGlobalDouble = true;
+int tNegGlobalStaysNeg = -1;
+u8 tU8GlobalMax = 255;
+namespace BoolNs { int bn = true; }
+enum BoolEnumI32 : i32 { BE_TRUE = true, BE_CMP = 1 < 2 };
+enum BoolEnumU8 : u8 { BU8_TRUE = true, BU8_CMP = 1 < 2, BU8_MAX = 255 };
+// A wider constant into a bool global is a truth test (2 is true), and an unsigned-backed enum
+// member folds zero-extended (200, not -56), including as an array size.
+bool tBoolGlobalTwo = 2;
+const int tU8EnumFold = BoolEnumU8.BU8_MAX;
+int[BoolEnumU8.BU8_MAX] tU8EnumSizedArr;
+enum WideU32Enum : u32 { WU_MAX = 4294967295, WU_HI = 3000000000 };
+const u32 tU32EnumFold = WideU32Enum.WU_MAX;
+const int tU32EnumFoldInt = WideU32Enum.WU_MAX;
+// A double constant initializing a float global converts like a local (round to nearest).
+float tFloatGlobal37 = 3.7;
+float tFloatGlobal01 = 0.1;
+float tFloatGlobalCastD = (double)2.5;
+const float tFloatConst37 = 3.7;
+float tFloatGlobalHuge = 1e300;
+const i64 tU32EnumGlobalI64Const = WideU32Enum.WU_HI;
+i64 tU32EnumGlobalI64 = WideU32Enum.WU_HI;
+u64 tU32EnumGlobalU64 = WideU32Enum.WU_HI;
+bool tBoolEnumGlobalU8 = WideU8.WU8_BIG;
+enum BoolI32GlobalEnum : i32 { BIGE_TWO = 2 };
+bool tBoolEnumGlobalI32 = BoolI32GlobalEnum.BIGE_TWO;
+int tU8EnumGlobalInt = WideU8.WU8_BIG;
+i16 tU8EnumGlobalI16 = WideU8.WU8_BIG;
+double tU32EnumGlobalDouble = WideU32Enum.WU_HI;
+enum WideU64GlobalEnum : u64 { WGUE_MID = 5000000000, WGUE_MAX = 0xFFFFFFFFFFFFFFFF };
+const u64 tU64EnumGlobalConst = WideU64GlobalEnum.WGUE_MID;
+u64 tU64EnumGlobalMax = WideU64GlobalEnum.WGUE_MAX;
 
 namespace EnumNs { enum Facing : int { Back = -7, Fwd = 7 }; }
 
@@ -971,6 +1008,38 @@ bool testEnum()
     result &= Test("enum_u64_two_to_the_63", (u64)huge, (u64)9223372036854775808);
     result &= Test("enum_u64_dynamic_max", (u64)DynU64.DU64_MAX, (u64)18446744073709551615);
     result &= Test("enum_aliased_backing_unsigned", (int)AliasBacked.AB_HI, 200);
+    result &= Test("global_bool_init_int", tBoolGlobalInt, 1);
+    result &= Test("global_bool_cmp_init_int", tBoolGlobalCmp, 1);
+    result &= Test("global_bool_init_u64", (i64)tBoolGlobalU64, 1);
+    result &= Test("global_bool_init_i16", (int)tBoolGlobalI16, 1);
+    result &= Test("global_bool_init_double", (int)tBoolGlobalDouble, 1);
+    result &= Test("global_bool_init_namespaced", BoolNs.bn, 1);
+    result &= Test("global_neg_one_init_stays", tNegGlobalStaysNeg, -1);
+    result &= Test("global_u8_max_init", (int)tU8GlobalMax, 255);
+    result &= Test("enum_bool_value_i32", (int)BoolEnumI32.BE_TRUE + (int)BoolEnumI32.BE_CMP * 10, 11);
+    result &= Test("enum_bool_value_u8", (int)BoolEnumU8.BU8_TRUE + (int)BoolEnumU8.BU8_CMP * 10 + (int)BoolEnumU8.BU8_MAX * 100, 25511);
+    result &= Test("global_bool_init_two_is_true", (int)tBoolGlobalTwo, 1);
+    result &= Test("enum_u8_member_const_fold", tU8EnumFold, 255);
+    result &= Test("enum_u8_member_array_size", (int)sizeof(tU8EnumSizedArr), 1020);
+    result &= Test("enum_u32_member_const_fold", (i64)tU32EnumFold, (i64)4294967295);
+    result &= Test("enum_u32_member_const_fold_int", tU32EnumFoldInt, -1);
+    float lf37 = 3.7;
+    float lf01 = 0.1;
+    result &= Test("global_float_from_double_37", tFloatGlobal37 == lf37, true);
+    result &= Test("global_float_from_double_01", tFloatGlobal01 == lf01, true);
+    result &= Test("global_float_from_double_cast", (int)(tFloatGlobalCastD * 10), 25);
+    result &= Test("global_const_float_from_double", (int)(tFloatConst37 * 10 + 0.5), 37);
+    result &= Test("global_float_from_huge_double_inf", tFloatGlobalHuge > 3.0e38, true);
+    result &= Test("enum_u32_global_i64_const", tU32EnumGlobalI64Const, (i64)3000000000);
+    result &= Test("enum_u32_global_i64", tU32EnumGlobalI64, (i64)3000000000);
+    result &= Test("enum_u32_global_u64", (i64)tU32EnumGlobalU64, (i64)3000000000);
+    result &= Test("enum_u8_global_bool_truth", (int)tBoolEnumGlobalU8, 1);
+    result &= Test("enum_i32_global_bool_truth", (int)tBoolEnumGlobalI32, 1);
+    result &= Test("enum_u8_global_int", tU8EnumGlobalInt, 200);
+    result &= Test("enum_u8_global_i16", (int)tU8EnumGlobalI16, 200);
+    result &= Test("enum_u32_global_double", (i64)tU32EnumGlobalDouble, (i64)3000000000);
+    result &= Test("enum_u64_member_const_fold_global", (i64)tU64EnumGlobalConst, (i64)5000000000);
+    result &= Test("enum_u64_max_global", tU64EnumGlobalMax == (u64)0xFFFFFFFFFFFFFFFF, true);
 
     // Namespaced enum, qualified from outside; and an alias of an enum used as a type.
     result &= Test("enum_namespaced_qualified", (int)EnumNs.Facing.Back, -7);
@@ -2523,9 +2592,24 @@ struct BoolBraceFloat
 };
 bool boolBraceFlag(int k) { return k > 0; }
 
+const double PoisonKInRangeConstDouble = 2.9;
+
 bool testNoArgCtorFieldSeedingCasts()
 {
     bool result = true;
+    const double poisonkLocalConstDouble = 2.9;
+    result &= Test("poisonk_cast_i32_fractional", (int)2.9, 2);
+    result &= Test("poisonk_cast_u8_max", (int)(u8)255.0, 255);
+    result &= Test("poisonk_cast_i32_min", (int)-2147483648.0, (int)-2147483648.0);
+    result &= Test("poisonk_cast_u32_4e9", (i64)(u32)4e9, (i64)4000000000);
+    result &= Test("poisonk_global_const_cast", (int)PoisonKInRangeConstDouble, 2);
+    result &= Test("poisonk_local_const_cast", (int)poisonkLocalConstDouble, 2);
+    int poisonkConstBranch = 0;
+    if const ((int)2.5 == 2)
+    {
+        poisonkConstBranch = 1;
+    }
+    result &= Test("poisonk_if_const_cast", poisonkConstBranch, 1);
     // Oracle: the synthetic default ctor. These pin the values the ctor cases must match, and
     // go red if that path's conversions ever change.
     SeedCastNoCtor o;
@@ -6699,6 +6783,16 @@ second"#;
     result &= Test("wide_character_literal", (wchar)L'b', (wchar)'b');
     result &= Test("utf16_character_literal", (c16)u'\u263a', (c16)0x263a);
     result &= Test("utf32_character_literal", (c32)U'\U0001f600', (c32)0x1f600);
+    // Hex and octal escapes at the top of their code unit decode exactly.
+    result &= Test("char_hex_escape_ff", (int)'\xff' & 255, 255);
+    result &= Test("char_hex_escape_41", (int)'\x41', 65);
+    (const char)* octEdges = "\377\101";
+    result &= Test("str_octal_escape_377", (int)octEdges[0] & 255, 255);
+    result &= Test("str_octal_escape_101", (int)octEdges[1], 65);
+    (const wchar)* wideHexEdge = L"\x1234";
+    result &= Test("wide_hex_escape_1234", (wchar)wideHexEdge[0], (wchar)0x1234);
+    (const c32)* utf32HexEdge = U"\x12345";
+    result &= Test("utf32_hex_escape_12345", (c32)utf32HexEdge[0], (c32)0x12345);
 
     return result;
 }
@@ -6749,6 +6843,13 @@ int testNewWithConstructor()
     return 123;
 }
 
+int unsextDtorCount = 0;
+struct UnsextDtor
+{
+    int v = 1;
+    ~UnsextDtor() { unsextDtorCount++; }
+};
+
 bool testNewArrayConstructor()
 {
     bool result = true;
@@ -6760,6 +6861,34 @@ bool testNewArrayConstructor()
     result &= Test("new_arr_ctor_1_num1", arr[1].num1, 1);
     result &= Test("new_arr_ctor_2_num3", arr[2].num3, 3);
     delete[3] arr;
+
+    // UNSEXT: an unsigned count widens by its own signedness (u8 200 is 200, not -56).
+    u8 cnt8 = 200;
+    u16 cnt16 = 40000;
+    char* nb = new char[cnt8];
+    result &= Test("new_u8_count_not_null", nb == nullptr, false);
+    nb[199] = 4;
+    result &= Test("new_u8_count_last_elem", nb[199], 4);
+    delete[200] nb;
+    int* nw = new int[cnt16];
+    result &= Test("new_u16_count_not_null", nw == nullptr, false);
+    nw[39999] = 5;
+    result &= Test("new_u16_count_last_elem", nw[39999], 5);
+    delete[40000] nw;
+    MyStruct* ua = new MyStruct[cnt8];
+    result &= Test("new_u8_ctor_count_last_num1", ua[199].num1, 1);
+    delete[200] ua;
+    // UNSEXT r2: delete[n] with an unsigned narrow count must run every element destructor.
+    u8 dn8 = 200;
+    u16 dn16 = 40000;
+    unsextDtorCount = 0;
+    UnsextDtor* da = new UnsextDtor[dn8];
+    delete[dn8] da;
+    result &= Test("delete_u8_count_runs_200_dtors", unsextDtorCount, 200);
+    unsextDtorCount = 0;
+    UnsextDtor* db = new UnsextDtor[dn16];
+    delete[dn16] db;
+    result &= Test("delete_u16_count_runs_40000_dtors", unsextDtorCount, 40000);
 
     return result;
 }
@@ -6808,6 +6937,9 @@ class Point : IString
     }
 };
 
+struct FmtHolder { string name = default; };
+alias string* fmtPickPtr(alias string* s) { return s; }
+
 bool testFormatString()
 {
     bool result = true;
@@ -6846,9 +6978,123 @@ bool testFormatString()
     string intStr = "n={n}";
     result &= Test("fmt_int", intStr.data(), "n=7");
 
+    string u8IntStr = u8"n={n}";
+    result &= Test("fmt_u8_int", u8IntStr.data(), "n=7");
+    int u8Left = 42;
+    int u8Right = 7;
+    string u8TwoSegments = u8"{u8Left}{u8Right}";
+    result &= Test("fmt_u8_two_segments", u8TwoSegments.data(), "427");
+
+    (const c8)* u8PlainPointer = u8"abc";
+    auto u8PlainAuto = u8"abc";
+    string u8PlainString = u8"abc";
+    auto u8EscapedAuto = u8"{{x}}";
+    result &= Test("u8 plain c8 pointer value", (int)u8PlainPointer[0], 97);
+    result &= Test("u8 plain auto value", (int)u8PlainAuto[1], 98);
+    result &= Test("u8 plain string value", u8PlainString, "abc");
+    bool u8EscapedBracesCorrect = u8EscapedAuto[0] == (c8)'{' && u8EscapedAuto[1] == (c8)'x'
+        && u8EscapedAuto[2] == (c8)'}' && u8EscapedAuto[3] == (c8)0;
+    result &= Test("u8 escaped braces", u8EscapedBracesCorrect, true);
+
     float f = 1.5;
     string floatStr = "f={f}";
     result &= Test("fmt_float", floatStr.data(), "f=1.5");
+
+    int postfixCounter = 0;
+    string postfixValue = "{postfixCounter++},{postfixCounter++},{postfixCounter}";
+    string postfixObserved = "{postfixValue}|i={postfixCounter}";
+    result &= Test("fmt_postfix_increment_segments", postfixObserved.data(), "0,1,2|i=2");
+
+    int middleCounter = 1;
+    string middleValue = "{middleCounter}|{middleCounter++}|{middleCounter}";
+    string middleObserved = "{middleValue}|x={middleCounter}";
+    result &= Test("fmt_postfix_increment_middle_read", middleObserved.data(), "1|1|2|x=2");
+
+    int decrementCounter = 2;
+    string decrementValue = "{decrementCounter--}{decrementCounter}";
+    string decrementObserved = "{decrementValue}|i={decrementCounter}";
+    result &= Test("fmt_postfix_decrement_segments", decrementObserved.data(), "21|i=1");
+
+    string label = "S";
+    int mixedCounter = 0;
+    double mixedValue = 2.5;
+    string mixedSegments = "{label}{mixedCounter++}{mixedValue}{mixedCounter}";
+    string mixedObserved = "{mixedSegments}|i={mixedCounter}";
+    result &= Test("fmt_postfix_mixed_segment_types", mixedObserved.data(), "S02.51|i=1");
+
+    u8 narrowCounter = 0;
+    string narrowValue = "{narrowCounter++}{narrowCounter}";
+    string narrowObserved = "{narrowValue}|n={narrowCounter}";
+    result &= Test("fmt_postfix_u8_counter", narrowObserved.data(), "01|n=1");
+
+    i64 wideCounter = 0;
+    string wideValue = "{wideCounter++}{wideCounter}";
+    string wideObserved = "{wideValue}|n={wideCounter}";
+    result &= Test("fmt_postfix_i64_counter", wideObserved.data(), "01|n=1");
+
+    Point fieldCounter = Point();
+    string fieldValue = "{fieldCounter.x++}{fieldCounter.x}";
+    string fieldObserved = "{fieldValue}|n={fieldCounter.x}";
+    result &= Test("fmt_postfix_struct_field", fieldObserved.data(), "01|n=1");
+
+    // string* and borrowed string segments format the pointee, like {*p}.
+    string fmtPointee = "z";
+    string* fmtPtr = &fmtPointee;
+    string fmtPtrStr = "[{fmtPtr}]";
+    result &= Test("fmt_string_ptr", fmtPtrStr.data(), "[z]");
+    string fmtDerefStr = "[{*fmtPtr}]";
+    result &= Test("fmt_string_deref", fmtDerefStr.data(), "[z]");
+    list<string> fmtList;
+    fmtList.add("a");
+    fmtList.add("b");
+    string fmtIndexStr = "[{fmtList[0]}]";
+    result &= Test("fmt_list_index_string", fmtIndexStr.data(), "[a]");
+    string fmtGetStr = "[{fmtList.get(1)}]";
+    result &= Test("fmt_list_get_string", fmtGetStr.data(), "[b]");
+    FmtHolder fmtHolder = FmtHolder();
+    fmtHolder.name = "nm";
+    FmtHolder* fmtHolderPtr = &fmtHolder;
+    string fmtFieldStr = "[{fmtHolderPtr->name}]";
+    result &= Test("fmt_string_field_via_ptr", fmtFieldStr.data(), "[nm]");
+    string fmtAliasStr = "[{fmtPickPtr(fmtPtr)}]";
+    result &= Test("fmt_alias_string_ptr", fmtAliasStr.data(), "[z]");
+
+    // Interpolation inside a loop: segment arrays must not grow the stack per pass.
+    int loopFmtTotal = 0;
+    for (int li = 0; li < 300000; li++) { string ls = "it {li}"; loopFmtTotal += ls.length(); }
+    string loopFmtStr = "{loopFmtTotal}";
+    result &= Test("fmt_loop_no_stack_growth", loopFmtStr.data(), "2588890");
+
+    // nameof inside a segment formats the name (local and field operand).
+    int x = 1;
+    char fmtBrace = '}';
+    string fmtNameofStr = "[{nameof(x)}={x}]";
+    result &= Test("fmt_nameof_local", fmtNameofStr.data(), "[x=1]");
+    string fmtNameofField = "[{nameof(fmtHolder.name)}]";
+    result &= Test("fmt_nameof_field", fmtNameofField.data(), "[name]");
+
+    // Braces and quotes inside char/string literals in a segment are data, not delimiters.
+    string fmtCharRb = "[{'}'}]";
+    result &= Test("fmt_char_close_brace", fmtCharRb.data(), "[}]");
+    string fmtCharLb = "[{'{'}]";
+    result &= Test("fmt_char_open_brace", fmtCharLb.data(), "[{]");
+    string fmtCharQuote = "[{'\''}]";
+    result &= Test("fmt_char_escaped_quote", fmtCharQuote.data(), "[']");
+    string fmtCharBackslash = "[{'\\'}]";
+    result &= Test("fmt_char_backslash", fmtCharBackslash.data(), "[\\]");
+    string fmtCharCond = "[{fmtBrace == '}' ? 1 : 0}]";
+    result &= Test("fmt_char_close_brace_cond", fmtCharCond.data(), "[1]");
+    string fmtDoubled = "[{{x}} {x}]";
+    result &= Test("fmt_doubled_braces_kept", fmtDoubled.data(), "[{{x}} 1]");
+    string fmtVerbatim = "[{\"}\"}]";
+    result &= Test("fmt_verbatim_quote_brace", fmtVerbatim.data(), "[{\"}\"}]");
+    // An apostrophe in JSON-ish text must not pair with one in a later segment.
+    string fmtJsonApos = "{\"a\": \"it's\"} {x} {\"b\": \"don't\"}";
+    result &= Test("fmt_json_apostrophe_pair", fmtJsonApos.data(), "{{\"a\": \"it's\"}} 1 {{\"b\": \"don't\"}}");
+    // An apostrophe in a comment inside a segment is text, not a char literal.
+    int y = 2;
+    string fmtCommentApos = "{x /* it's */}-{y /* don't */}";
+    result &= Test("fmt_comment_apostrophe_segment", fmtCommentApos.data(), "1-2");
 
     return result;
 }
@@ -10014,6 +10260,25 @@ enum VaByte : u8 { VA_BYTE = 9 };
 int vaRowLenOf(int[] v) { int c = 0; for (int e in v) c++; return c; }
 int vaPtrRowLenOf(int*[] v) { int c = 0; for (int* e in v) c++; return c; }
 
+// Unions with a 16/32-byte alignment member (i128, simd): size/align/offset match clang (C17 twin).
+union U128LegUnion { char c = default; i128 w = default; };
+struct U128LegHolder { char c = default; U128LegUnion u = default; };
+union U128LegDouble { i128 a = default; double d = default; };
+union U128LegBytes { u128 a = default; char[20] b = default; };
+struct U128LegMixed { char c = default; int i = default; U128LegUnion u = default; };
+union U128LegIntWide { int i = default; i128 w = default; };
+struct U128LegIntHolder { char c = default; U128LegIntWide u = default; };
+union U128LegCharDouble { char c = default; double d = default; };
+struct U128LegCharHolder { char c = default; U128LegCharDouble u = default; };
+union U128LegVec { simd<float,4> v = default; char c = default; };
+struct U128LegVecHolder { char c = default; U128LegVec u = default; };
+union U128LegVec8 { simd<double,4> v = default; char c = default; };
+
+// Array sizes take C unsigned arithmetic: an unsigned operand decides the sign (ARRSIZE).
+struct ArrSizeUStruct { int[((u32)5 - 10 > 0) + 10] f = default; };
+struct ArrSizeGen<int N> { int[(N - (u32)5 > 0) + 10] f = default; };
+int[((u32)1 > -1) + 10] arrSizeUGlobal;
+
 bool testFixedArrays()
 {
     bool result = true;
@@ -10456,9 +10721,63 @@ bool testFixedArrays()
     result &= Test("union_array_2d_elem", (int)ru.rows[1][2], 88);
     result &= Test("union_array_2d_untouched", (int)ru.rows[0][0], 0);
 
+    result &= Test("u128_union_char_i128_size", (int)sizeof(U128LegUnion), 16);
+    result &= Test("u128_union_char_i128_align", (int)alignof(U128LegUnion), 16);
+    result &= Test("u128_holder_size", (int)sizeof(U128LegHolder), 32);
+    result &= Test("u128_holder_offset", (int)__builtin_offsetof(U128LegHolder, u), 16);
+    result &= Test("u128_i128_double_size", (int)sizeof(U128LegDouble), 16);
+    result &= Test("u128_i128_double_align", (int)alignof(U128LegDouble), 16);
+    result &= Test("u128_bytes_size", (int)sizeof(U128LegBytes), 32);
+    result &= Test("u128_bytes_align", (int)alignof(U128LegBytes), 16);
+    result &= Test("u128_mixed_size", (int)sizeof(U128LegMixed), 32);
+    result &= Test("u128_mixed_offset", (int)__builtin_offsetof(U128LegMixed, u), 16);
+    result &= Test("u128_int_i128_align", (int)alignof(U128LegIntWide), 16);
+    result &= Test("u128_int_holder_offset", (int)__builtin_offsetof(U128LegIntHolder, u), 16);
+    result &= Test("u128_char_double_align", (int)alignof(U128LegCharDouble), 8);
+    result &= Test("u128_char_double_holder_offset", (int)__builtin_offsetof(U128LegCharHolder, u), 8);
+    result &= Test("u128_simd_f4_align", (int)alignof(U128LegVec), 16);
+    result &= Test("u128_simd_f4_holder_offset", (int)__builtin_offsetof(U128LegVecHolder, u), 16);
+    result &= Test("u128_simd_d4_size", (int)sizeof(U128LegVec8), 32);
+    U128LegUnion[2] u128Arr = default;
+    result &= Test("u128_array_stride", (int)((char*)&u128Arr[1] - (char*)&u128Arr[0]), 16);
+    U128LegUnion u128Rt = default;
+    u128Rt.w = (i128)-5;
+    result &= Test("u128_union_i128_roundtrip", (int)(i64)u128Rt.w, -5);
+    U128LegBytes u128Bytes = default;
+    u128Bytes.a = (u128)1234567;
+    result &= Test("u128_bytes_roundtrip", (int)(i64)u128Bytes.a, 1234567);
+
     // FP global initialized from an integer literal: the value must survive, not just compile.
     result &= Test("global_float_from_int_literal", (int)(gFloatFromInt * 10.0), 10);
     result &= Test("global_double_from_int_literal", (int)(gDoubleFromInt * 10.0), 20);
+
+    // Unsigned operands in local array sizes, and the signed sizes that must not change.
+    int[((u32)1 > -1) + 10] arrSizeU1 = default;
+    result &= Test("arr_size_unsigned_gt_m1", (int)(sizeof(arrSizeU1) / 4), 10);
+    int[(-(u32)1 > 0) + 10] arrSizeU2 = default;
+    result &= Test("arr_size_unsigned_neg_gt0", (int)(sizeof(arrSizeU2) / 4), 11);
+    int[(-1 % (u32)3 == 0) + 10] arrSizeU3 = default;
+    result &= Test("arr_size_unsigned_mod", (int)(sizeof(arrSizeU3) / 4), 11);
+    int[(u32)7 / -1 + 50] arrSizeU4 = default;
+    result &= Test("arr_size_unsigned_div", (int)(sizeof(arrSizeU4) / 4), 50);
+    int[(-7 / (u32)2 > 0) + 20] arrSizeU5 = default;
+    result &= Test("arr_size_unsigned_div_signed_lhs", (int)(sizeof(arrSizeU5) / 4), 21);
+    int[((u32)3 * -1 > 0) + 10] arrSizeU6 = default;
+    result &= Test("arr_size_unsigned_mul", (int)(sizeof(arrSizeU6) / 4), 11);
+    int[((-1 < (u32)0)) + 10] arrSizeU7 = default;
+    result &= Test("arr_size_unsigned_lt_neg1", (int)(sizeof(arrSizeU7) / 4), 10);
+    int[3 * 4] arrSizeS1 = default;
+    result &= Test("arr_size_signed_mul", (int)(sizeof(arrSizeS1) / 4), 12);
+    int[1 << 4] arrSizeS2 = default;
+    result &= Test("arr_size_signed_shift", (int)(sizeof(arrSizeS2) / 4), 16);
+    int[sizeof(int)] arrSizeS3 = default;
+    result &= Test("arr_size_signed_sizeof", (int)(sizeof(arrSizeS3) / 4), 4);
+    // Struct field, file-scope global and generic value-arg field sizes.
+    ArrSizeUStruct arrSizeUS = default;
+    result &= Test("arr_size_unsigned_struct_field", (int)(sizeof(arrSizeUS) / 4), 11);
+    result &= Test("arr_size_unsigned_global", (int)(sizeof(arrSizeUGlobal) / 4), 10);
+    ArrSizeGen<3> arrSizeG = default;
+    result &= Test("arr_size_unsigned_generic_field", (int)(sizeof(arrSizeG) / 4), 11);
 
     return result;
 }

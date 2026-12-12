@@ -1,0 +1,49 @@
+// An lvalue (or const lvalue) argument into a by-value and a reference C++ overload is a tie
+// ([over.ics.rank] orders only two references): clang refuses both, so CFlat refuses them.
+// Literal and rvalue rows keep the by-value pick (see PbyvalRulingLegs in test_cpp_interop.cb).
+import cpp "cpp_pbyval.hpp";
+
+expect_error("ambiguous call to 'pbyvalV'") {
+    int lvalueConstRef() { int k = 3; return pbyvalV(k); }
+}
+
+expect_error("ambiguous call to 'pbyvalV'") {
+    int constLocalConstRef() { const int k = 3; return pbyvalV(k); }
+}
+
+expect_error("ambiguous call to 'pbyvalM'") {
+    int lvalueMutableRef() { int k = 3; return pbyvalM(k); }
+}
+
+expect_error("ambiguous call to 'pbyvalC'") {
+    int lvalueChar() { char c = 3; return pbyvalC(c); }
+}
+
+expect_error("ambiguous call to 'pbyvalD'") {
+    int lvalueDouble() { double d = 2.5; return pbyvalD(d); }
+}
+
+expect_error("ambiguous call to 'pbyvalEn'") {
+    int lvalueEnum() { PbyE e = PbyE.PbyE1; return pbyvalEn(e); }
+}
+
+expect_error("ambiguous call to 'pbyvalSc'") {
+    int lvalueScopedEnum() { PbyS s = PbyS.S1; return pbyvalSc(s); }
+}
+
+expect_error("matches more than one constructor overload") {
+    int ctorParenLvalue() { int k = 3; PbyCtor p = PbyCtor(k); return p.v; }
+}
+
+expect_error("brace constructor call 'PbyCtor' does not match") {
+    int ctorBraceLvalue() { int k = 3; PbyCtor p {k}; return p.v; }
+}
+
+expect_error("matches more than one constructor overload") {
+    int ctorNewConstLvalue() { const int k = 3; PbyCtor* p = new PbyCtor(k); return p->v; }
+}
+
+extern int main()
+{
+    return 0;
+}

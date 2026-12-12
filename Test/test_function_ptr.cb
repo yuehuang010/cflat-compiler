@@ -8525,6 +8525,43 @@ bool testLamcapInterpolatedCaptures()
     return result;
 }
 
+// LAMT: a lambda literal's parameter spelled with the enclosing generic parameter resolves through
+// the instantiation's substitutions, in a generic function, a generic method and a sort comparator.
+T lamtApply<T>(T v) { Lambda<T(T)> f = (T a) => { return a; }; return f(v); }
+T lamtPlus<T>(T v) { T w = v; Lambda<T(T)> f = (T a) => { return a + w; }; return f(v); }
+struct LamtHolder<T>
+{
+    T v = default;
+    T go() { Lambda<T(T)> f = (T a) => { return a + v; }; return f(v); }
+};
+list<T> lamtSortDesc<T>(list<T> l) { l.sort((T a, T b) => { return a > b; }); return l; }
+U lamtNested<U>(U x, Lambda<U(U)> f) { return f(x); }
+T lamtOuter<T>(T v) { Lambda<T(T)> f = (T a) => { return a; }; return lamtNested<T>(v, f); }
+T lamtPtr<T>(T v) { T w = v; Lambda<T(T*)> f = (T* q) => { return *q; }; return f(&w); }
+int lamtCount<T>(list<T> src) { Lambda<int(list<T>)> f = (list<T> q) => { return q.count(); }; return f(src); }
+
+bool testLamtGenericLambdaParams()
+{
+    bool result = true;
+    result &= Test("lamt_fn_int", lamtApply<int>(5), 5);
+    result &= Test("lamt_fn_string", lamtApply<string>("hi"), "hi");
+    result &= Test("lamt_fn_capture", lamtPlus<int>(4), 8);
+    LamtHolder<int> hi = default;
+    hi.v = 4;
+    result &= Test("lamt_method_int", hi.go(), 8);
+    LamtHolder<string> hs = default;
+    hs.v = "ab";
+    result &= Test("lamt_method_string", hs.go(), "abab");
+    list<int> l;
+    l.add(1); l.add(3); l.add(2);
+    list<int> sorted = lamtSortDesc<int>(l);
+    result &= Test("lamt_sort_desc", sorted[0] * 100 + sorted[1] * 10 + sorted[2], 321);
+    result &= Test("lamt_nested", lamtOuter<int>(6), 6);
+    result &= Test("lamt_pointer_param", lamtPtr<int>(8), 8);
+    result &= Test("lamt_list_param", lamtCount<int>(l), 3);
+    return result;
+}
+
 extern int main(int argc, char** argv)
 {
     // The tooling regression harness passes one argument and calls this twice. The second call
@@ -8797,6 +8834,7 @@ extern int main(int argc, char** argv)
     total++; passed += testFunctionValueByValueTempDestroyedOnce() ? 1 : 0;
     total++; passed += testAliasFn3PureCFlatAliases() ? 1 : 0;
     total++; passed += testLamcapInterpolatedCaptures() ? 1 : 0;
+    total++; passed += testLamtGenericLambdaParams() ? 1 : 0;
 
     printf("Function pointer / lambda tests: %d/%d passed.\n", passed, total);
     return passed == total ? 0 : 1;

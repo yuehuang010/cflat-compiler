@@ -217,6 +217,9 @@ inline bool IsNullptrTypedExpressionTree(antlr4::tree::ParseTree* node)
 // Rebuilds for-init `S s;` trees into the statement shape. Call on every tree straight after
 // CFlatParser produces it, before it is cached or shared across threads; never later.
 void NormalizeForInitTree(CFlatParser& parser, antlr4::tree::ParseTree* root);
+
+// The 19 hook-aware stdio bodies in core/cruntime.cb (internal to CFlat; see the linkage choice).
+bool IsHookAwareCoreStdio(const std::string& name);
 #include "VcpkgResolver.h"
 #include "NugetResolver.h"
 #include "LlvmHelpers.h"
@@ -285,6 +288,10 @@ struct GenericTemplateState
         // Innermost instantiation is a C function-like macro: its body text has synthetic
         // line numbers, so every diagnostic in it reports this origin (the use site).
         bool macroExpansion = false;
+        // File the instantiated template body was written in, when it differs from file. Diagnostics
+        // raised inside that body name it; note is appended to the headline of those diagnostics.
+        std::string bodyFile;
+        std::string note;
     };
     ActiveInstantiationOrigin activeInstantiationOrigin;
 
@@ -906,6 +913,11 @@ struct ScopedLookupOptions
 class LLVMBackend
 {
 public:
+    // Display name of the file a template was written in; empty for the main file or an unnamed stream.
+    static std::string TemplateBodyFileName(const antlr4::ParserRuleContext* tmpl);
+    // " (in 'Name<A, B>' instantiated at file(line,col))" for diagnostics inside a template body.
+    std::string TemplateInstantiationNote(const std::string& templateName,
+        const std::vector<std::string>& typeArgs, const std::string& file, size_t line, size_t column) const;
     // Clang's same-class copy request for one class and constness (see RequestSameClassCopy).
     struct SameClassCopyRequest
     {
@@ -2203,6 +2215,8 @@ public:
 
     struct NamedVariable
     {
+        // Hidden type-switch scrutinee owner: freed only while this ptr slot still holds its box.
+        llvm::Value* InterfaceReleaseGuardSlot = nullptr;
     public:
         LLVMBackend::TypeAndValue TypeAndValue;
         LLVMBackend::TypeAndValue OriginalArgumentType;
@@ -2232,6 +2246,9 @@ public:
         // Set only when a field assignment rebuilt its unique wrapper from the RHS value.
         bool IsUniqueFieldAssignmentResult = false;
         bool OwnsInterfaceBox = false;   // true when a plain interface local adopted an owned box
+        // The owned box is a heap copy of a produced class temp: no caller frees it, so a
+        // non-'move' return of this local is refused (as the stack box was).
+        bool OwnsProducedInterfaceBox = false;
         bool IsAdoptable = false;        // compiler-generated node already owned by its parent tree
         bool IsNewAllocated = false;     // true only for 'new'-allocated locals - enables refcount on field escape (cleared on null-source transfer)
         uint64_t AllocAlignment = 0;     // per-allocation alignment from `new T[n] alignas(N)` (>16 = over-aligned); frees via __delete_aligned
@@ -2258,8 +2275,7 @@ public:
         // A proven C++ record pointer at a C++ class slot (call argument, operator operand,
         // copy-init) may convert through a pointer-taking ctor. Transient, not cached.
         bool AllowCxxClassPointerCtorConversion = false;
-        // Also `Foo*` -> bool -> `T(bool)`: C++ calls and copy-init only; CFlat calls refuse the
-        // pointer -> bool step. Transient, not cached.
+        // Also `Foo*` -> bool -> `T(bool)` at class parameters. Transient, not cached.
         bool AllowCxxClassPointerBoolCtorConversion = false;
         // C++ identity of a built-in arithmetic result (`l + 1` is C++ `long`, typed i64 here),
         // for C++ template deduction only; native typing never reads it. Transient.
@@ -2506,6 +2522,8 @@ public:
         llvm::BasicBlock* ExplicitNullBlock = nullptr; // the block the move was recorded in - the deref guard only fires inside this same block
         bool PointeeMove = false; // the tracked move consumed *this binding's pointee*, not the pointer binding
         llvm::BasicBlock* PointeeMoveBlock = nullptr;
+        // ExplicitlyMovedNull came from a `move *p` (pointee), not a whole `move p`; joins keep it.
+        bool ExplicitNullFromPointee = false;
         bool AddressEscaped = false; // '&name' was taken - the pointee may have been rewritten through it, so the deref guard is latched off for good
         std::unordered_set<std::string> MovedFields; // compile-time: field names moved out of this variable via a 'move' of a sub-path (e.g. `node->left`) - the base stays usable
         // compile-time: `static` local - Storage is a module global with program lifetime, not an
@@ -3302,6 +3320,8 @@ public:
         std::string TypeName;
         uint64_t AllocAlign = 0;
         bool IsOwningPtr = false;
+        // A `move IFace` fat value: a consuming site frees it via DeleteInterfaceValue.
+        bool IsOwningInterface = false;
     };
     std::vector<OwnedReturnReleaseTemp> ownedReturnReleaseTemps_;
 
@@ -4968,6 +4988,8 @@ private:
     std::unordered_set<std::string> importedEnumeratorGlobals_;
     // Bound "Enum.Enumerator" names of unnamed-namespace enums -> declaring header.
     std::unordered_map<std::string, std::string> cxxAnonEnumeratorFiles_;
+    // Enum name of an unnamed-namespace enum -> declaring header (B4 whole-name clash check).
+    std::unordered_map<std::string, std::string> cxxAnonEnumHeaders_;
     // Unnamed-namespace enum names refused as ambiguous -> the reason every enumerator reports.
     std::unordered_map<std::string, std::string> cxxClashedAnonEnums_;
     // C++ enumerators from unnamed enums have no TypeAndValue spelling; retain their resolved
@@ -6136,6 +6158,8 @@ private:
         bool isPacked = false;
         // Carried through the header cache for the CANONBIT layout fallback.
         bool fallbackToBlobOnLayoutMismatch = false;
+        bool anonymousTypedef = false;          // see RawRecord::anonymousTypedef
+        bool forwardDeclared = false;           // see RawRecord::forwardDeclared
         uint64_t sizeBytes = 0;
         uint64_t alignBytes = 0;
         bool isTrivial = false;
@@ -6553,8 +6577,9 @@ private:
     {
         std::string name;
         std::string stringValue;
+        // Integer defines: the macro type tag ("int", or "define:<rung>" for a wider literal type). Empty = string.
+        std::string integerTag;
         int64_t     intValue = 0;
-        bool        isInt = false;
     };
     std::vector<UserDefine> userDefines_;
     // ANTLR ecosystem kept alive so generic-template ctx pointers remain valid. Imported
@@ -6773,6 +6798,8 @@ private:
     // The same from a `?:` / `??` join's interned borrowed-field arm (InternViewFieldBorrow id).
     void SetVariableJoinFieldProvenance(const std::string& varName, uint32_t joinFieldBorrow);
     void SetVariableOwnsInterfaceBox(const std::string& varName, bool value);
+    // Flags the live local of this name (never creates one, unlike GetOrCreateStackVariable).
+    void SetVariableOwnsProducedInterfaceBox(const std::string& varName, bool value);
     void SetVariableRawNewArray(const std::string& varName, bool value,
                                 llvm::Value* rawArrayLength = nullptr);
     void SetVariableOwnFlagValue(const std::string& varName, bool mayOwn, llvm::Value* value,
@@ -6938,7 +6965,7 @@ private:
 
     // Null-safe reverse-order element destruction shared by scope cleanup and `delete[n]`.
     void EmitCountedArrayDestruction(llvm::Value* ptrVal, const std::string& typeName,
-                                     llvm::Value* count);
+                                     llvm::Value* count, bool countIsUnsigned = false);
 
     // True when this variable owns a heap-boxed interface value freed at scope exit: a `unique`
     // interface local (IsOwning set from its `new` / move source) or a `unique` interface param.
@@ -7049,6 +7076,13 @@ private:
     // True when `value` is a still-unadopted owning-POINTER temp: an owning-RETURN call result or
     // a raw `new` result. Exactly the set RegisterOwnedPtrTemp accepts.
     bool IsOwningPtrTempValue(llvm::Value* value) const;
+    // True when `value` is a still-unadopted `move IFace` call result (a fat value, never a ptr).
+    bool IsOwningInterfaceTempValue(llvm::Value* value) const;
+    // Ledger a `move IFace` temp passed to a borrowing interface parameter; true when registered.
+    // A non-null `lateCallee` (body not yet emitted) gates the free on its post-walk retain proof.
+    bool RegisterBorrowedInterfaceArgTemp(const NamedVariable& arg, const TypeAndValue& param,
+                                          const llvm::Function* lateCallee = nullptr,
+                                          unsigned argIndex = 0);
     bool ValueContainsOwningPtrTemp(llvm::Value* value) const;
     void CheckUnprovenOwningPtrTempArgs(const llvm::Function* target,
                                        llvm::ArrayRef<llvm::Value*> args,
@@ -7075,6 +7109,8 @@ private:
                                                 llvm::ArrayRef<llvm::Value*> args);
     // Pre-call form for a direct CFlat callee with a body: gate owning temps, including an owned
     // PHI/SELECT under a join, so the landing pad follows the same retain proof as normal cleanup.
+    // A CFlat function declared ahead of its body: an llvm declaration, not a C/C++ prototype.
+    bool CFlatBodyArrivesLater(const llvm::Function* callee) const;
     void RegisterDirectOwningPtrArgsBeforeCall(const llvm::Function* callee,
                                                llvm::ArrayRef<llvm::Value*> args);
     void RegisterDeferredCallReleaseGate(llvm::Value* value, const llvm::Function& callee,
@@ -7496,6 +7532,20 @@ private:
         ReportingFileScope& operator=(const ReportingFileScope&) = delete;
     };
 
+    // Diagnostics raised while a generic body from another file compiles name that file.
+    struct TemplateBodyFileScope
+    {
+        LLVMBackend* backend_;
+        std::string saved_;
+        bool active_;
+        TemplateBodyFileScope(LLVMBackend* backend, const std::string& bodyFile)
+            : backend_(backend), saved_(backend->sourceFileName), active_(!bodyFile.empty())
+        { if (active_) backend_->sourceFileName = bodyFile; }
+        ~TemplateBodyFileScope() { if (active_) backend_->sourceFileName = saved_; }
+        TemplateBodyFileScope(const TemplateBodyFileScope&) = delete;
+        TemplateBodyFileScope& operator=(const TemplateBodyFileScope&) = delete;
+    };
+
     // Re-ask the recorded questions now that every body is complete, and reject what is proven.
     void ResolveTempUniqueFieldArgEscapes();
     void ResolveOwningLocalBorrowingHelperArgs(bool aborted = false);
@@ -7521,6 +7571,8 @@ private:
     // Worklist half of ParameterRetainsArgument: true when `root`, any pointer derived from it, or
     // any pointer read out of its pointee can outlive the call. An unrecognized user escapes.
     bool OwningPtrEscapes(const llvm::Value* root, int depth, bool returnIsEscape = true);
+    // A `cflat.iface-dispatch` call: true unless every implementor provably keeps no receiver.
+    bool InterfaceDispatchMayRetainReceiver(const llvm::CallBase* call, int depth);
 
     /*
      * Backward origin walk for the store-through rule: can `val` name memory the CALLER still
@@ -9815,6 +9867,17 @@ private:
     bool cTypeMapExceededPointerDepth_ = false;
     // > 0 while mapping a function signature's return or parameter.
     int cTypeMapSignatureNesting_ = 0;
+    // > 0 while a C signature or global maps for the header cache: a C tag a CFlat struct
+    // shadows maps as the record it names, so the cached facts do not depend on the importer.
+    int cTypeMapShadowedTagNesting_ = 0;
+    struct ShadowedCTagMappingScope
+    {
+        LLVMBackend& backend;
+        explicit ShadowedCTagMappingScope(LLVMBackend& b) : backend(b) { ++backend.cTypeMapShadowedTagNesting_; }
+        ~ShadowedCTagMappingScope() { --backend.cTypeMapShadowedTagNesting_; }
+    };
+    bool IsShadowedCTagByValue(const TypeAndValue& tv) const;
+    bool IsKnownCRecordTag(const std::string& tag) const;
     bool MapCTypeToTypeAndValueImpl(std::string ctype, TypeAndValue& out,
                                     std::unordered_set<std::string>& visited,
                                     bool cxxBoundary);
@@ -10151,6 +10214,9 @@ public:
     static bool ParameterMayTakeNullConstant(const TypeAndValue& parameter);
     bool IsImportedCxxFunctionMacroName(const std::string& name) const { return IsImportedCxxFunctionMacro(name); }
 
+    // A type-switch arm binding's data pointer may outlive a plain borrow (copy, capture, consume).
+    bool TypeCaseBindingMayEscape(const llvm::Value* data) { return OwningPtrEscapes(data, 0, true); }
+    void NullOwnerAtConsumption(llvm::Value* dataPtr, llvm::StoreInst* bindStore, llvm::Value* ownerSlot);
     // Public view of ParameterRetainsArgument (conservative: unknown callees retain).
     bool CalleeMayRetainArgument(const llvm::Function* fn, unsigned argIndex)
     {
@@ -11412,6 +11478,10 @@ public:
     // operator delete. A null data pointer (already deleted) makes the whole thing a no-op.
     // When fatStorage is non-null its data field is nulled so a second delete is also a no-op.
     void DeleteInterfaceValue(llvm::Value* fatVal, const std::string& ifaceName, llvm::Value* fatStorage);
+    // Heap box for a produced CFlat class temp that a plain interface local will own (freed by
+    // DeleteInterfaceValue). Returns nullptr for C++ records / class-scope allocators: keep the stack box.
+    llvm::Value* BoxProducedClassTempOnHeap(llvm::Value* structVal, const std::string& structName,
+                                            const std::string& ifaceName);
 
     // Returns true if the given constant is a pooled string literal (length known at compile time).
     bool IsStringLiteralConstant(llvm::Constant* c) const;
@@ -12001,11 +12071,15 @@ public:
     //   the same type, starts a fresh unit).
     // - A bitfield wider than the underlying type is a hard error.
     // - Non-bitfield fields end any open run and pass through as their own slot.
+    // Imported C records on SysV/Darwin widen a run only if its slot offset meets the wider
+    // type's alignment; `packedCRecord` uses byte alignment for a packed record.
     std::vector<DeclTypeAndValue> PackBitfields(
         const std::vector<DeclTypeAndValue>& in,
         std::vector<BitfieldInfo>& outBitfields,
         bool itaniumPacking = false,
-        bool unionPacking = false);
+        bool unionPacking = false,
+        bool alignAwareCRecordPacking = false,
+        bool packedCRecord = false);
 
     // Effective alignment of a struct FIELD's slot: the max of the type's ABI alignment,
     // the field's own `alignas(N)`, and the field TYPE's `alignas` (an over-aligned struct
@@ -12154,7 +12228,8 @@ public:
 
     llvm::Value* CreateOperation(const std::string& oper, llvm::Value* left, llvm::Value* right);
 
-    llvm::Value* CreateOperation(Operation op, llvm::Value* left, llvm::Value* right);
+    // intIsUnsigned: signedness of the integer operand of a pointer +/- integer.
+    llvm::Value* CreateOperation(Operation op, llvm::Value* left, llvm::Value* right, bool intIsUnsigned = false);
 
     // Signedness-aware: chooses ZExt vs SExt, UDiv vs SDiv, ICMP_UGT vs ICMP_SGT, etc.
     llvm::Value* CreateOperation(Operation op, llvm::Value* left, llvm::Value* right,
@@ -12267,7 +12342,7 @@ public:
      */
     llvm::Value* ConvertIntegerCallArgument(llvm::Value* value, llvm::Type* destType,
         bool srcIsUnsigned, const std::string& paramSpelling, const std::string& what,
-        unsigned arithNarrowWidth = 0);
+        unsigned arithNarrowWidth = 0, bool fittingLiteral = false);
 
     // A declared signature in CFlat spelling, e.g. "int(char*, ...)", for diagnostics that
     // have to show two signatures side by side.
@@ -12292,7 +12367,9 @@ public:
     // runtime value (folded constants stay int, as master folds them); the wider width.
     static unsigned ArithResultNarrowWidth(const TypedValue& lhs, const TypedValue& rhs);
 
-    ScalarArgConversion ClassifyScalarArgConversion(const NamedVariable& arg, const TypeAndValue& param) const;
+    // literalFit=false judges an integer literal as its C++ type (clang ties): ignores the fit widening.
+    ScalarArgConversion ClassifyScalarArgConversion(const NamedVariable& arg, const TypeAndValue& param,
+        bool literalFit = true) const;
     // The value a C++ scalar reference parameter binds (the parameter itself when not a reference).
     static TypeAndValue ScalarArgumentReferent(const TypeAndValue& param);
     // RULING (one predicate for the rank tie-break and the tier count): a C++ `const T&` scalar, not
@@ -12306,6 +12383,8 @@ public:
 
     // Integer width of a call argument (enum backing, else 32 for an unscoped enum; bool 1), or -1.
     int CallArgumentIntegerBits(const NamedVariable& arg) const;
+    // An unsuffixed integer literal whose value the integer parameter holds (`f8(200)` to a u8).
+    bool IntegerLiteralFitsParameter(const NamedVariable& arg, const TypeAndValue& param) const;
     // Every viable constructor of a C++ class is refused by the scalar table (clang must not pick a
     // narrowing overload silently).
     bool CxxCtorSetRequiresNarrowing(const std::string& typeName,
@@ -12458,6 +12537,10 @@ public:
     std::set<std::string> cRecords_;
     // C forward records that no imported header completed; sized records ignore stale names.
     std::set<std::string> cOpaqueForwardRecordNames_;
+    // C tags whose no-forward definition was skipped because a CFlat struct owns the name.
+    std::set<std::string> cTagsShadowedByCFlat_;
+    // A C record embedding a shadowed tag by value: its uses are refused with this text (by name).
+    std::map<std::string, std::string> cRecordClashRefusals_;
     // CFlat struct definitions of the compile, pre-scanned before imports: a C definition never
     // completes a shell that a CFlat struct of the same name owns.
     std::set<std::string> cflatStructNames_;
@@ -13058,6 +13141,7 @@ public:
      * legal to hold through a pointer and illegal to construct, copy or name a member of.
      */
     bool RejectUnsupportedCxxLayout(const std::string& typeName);
+    bool RejectClashedCRecord(const std::string& typeName);
     // The same refusal reached from an LLVM storage type: peels fixed-array dimensions and names
     // the refused C++ class when the element is its unsized shell. False for any other type.
     bool RejectUnsizedCxxLayout(llvm::Type* type);
@@ -13144,6 +13228,17 @@ public:
         if (pendingCxxRecordProjections_.count(typeName) != 0)
             const_cast<LLVMBackend*>(this)->EnsureCxxRecordProjected(typeName, false);
         return cxxNontrivialRecords_.count(typeName) != 0;
+    }
+    // B15: an imported C++ class value (not a CFlat `[cpp] struct`, which is CFlat-native).
+    bool IsExplicitMoveExemptCxxClass(const std::string& typeName) const
+    {
+        return IsForeignNontrivialCxxClass(typeName) && !HasTypeAnnotation(typeName, "cpp");
+    }
+    // B15: the live variable `name` is an imported C++ class value (explicit moves leave it live).
+    bool IsExplicitMoveExemptCxxVariable(const std::string& name)
+    {
+        const auto* bound = FindLiveNamedVariable(name);
+        return bound != nullptr && IsExplicitMoveExemptCxxClass(bound->TypeAndValue.TypeName);
     }
     bool HasNontrivialCxxSpecialMembersForUnion(const std::string& typeName) const
     {
@@ -14152,6 +14247,13 @@ public:
     // sizeof/alignof to disambiguate sizeof(Type) from sizeof(variable) - the type
     // meaning wins, matching C.
     bool IsKnownTypeName(const std::string& name) const;
+    // B4: the refusal for an unnamed-namespace enum name another import also declares, else empty.
+    std::string CxxClashedAnonEnumRefusal(const std::string& name) const
+    {
+        const auto it = cxxClashedAnonEnums_.find(name);
+        return it == cxxClashedAnonEnums_.end() ? std::string()
+                                                : std::format("'{}' is ambiguous: {}", name, it->second);
+    }
 
     llvm::Type* GetType(const LLVMBackend::TypeAndValue& typeAndValue, llvm::Type* autoType = nullptr, bool allowPointer = true) const;
     // Drain the waiting pointer-only instance named `name`, if a listener is active. Cheap when no
@@ -14214,7 +14316,8 @@ public:
     // Clang's refusal of a same-class `dst = src` on C++ class `typeName` when the source may be
     // any of `kinds` (cflat_cinterop::CxxAssignRefused bits) and clang refuses every one of them;
     // empty when clang accepts one, or the record is unknown. Text is clang's, "clang: " prefixed.
-    std::string CxxSameClassAssignmentRefusal(const std::string& typeName, uint8_t kinds);
+    std::string CxxSameClassAssignmentRefusal(const std::string& typeName, uint8_t kinds,
+                                              bool rvalueReceiver = false);
     // The extractor's verdict alone: clang refuses a same-class `dst = src` for every one of `kinds`.
     bool CxxSameClassAssignmentRefused(const std::string& typeName, uint8_t kinds) const;
     // Clang refuses the same-class copy-init of trivially copyable imported class `typeName` from
@@ -14745,6 +14848,8 @@ public:
         int second = 0;
         bool cxxViable = false;
         bool implicitObjectCvNonViable = false;
+        // A `T*` into a C++ class reference: no binding, so the candidate is out (not a fallback).
+        bool rawPointerToReference = false;
         // An unjudged function value against a parameter holding what the CFlat mapping erases.
         bool functionValueUnproven = false;
         bool functionValueUnranked = false;   // any Unranked verdict: the parameter is function-typed
@@ -14839,6 +14944,7 @@ public:
         bool& hasTemplate);
     bool CxxFunctionSymbolSpellings(const FunctionSymbol& symbol, std::string& result,
         std::vector<std::string>& parameters, bool& isNoexcept) const;
+    bool IsCxxRawPointerToClassReference(const NamedVariable& arg, const TypeAndValue& param) const;
     std::vector<CxxConversionRank> RankCxxConversionSequences(
         const std::vector<NamedVariable>& arguments, const FunctionSymbol& candidate,
         bool allowTemplateClassConversion = false);
@@ -15252,6 +15358,9 @@ public:
     bool IsExplicitlyMovedNullHere(const NamedVariable& nv) const;
     bool IsMovedDerefHere(const NamedVariable& nv) const;
     std::string MovedDerefDiagnostic(const NamedVariable& nv) const;
+    // `*p = v` / `construct_at(p, v)` over a moved pointee: revive p on this path (see definition).
+    void RevivePointeeAfterStore(const std::string& name);
+    bool IsPointeeReinitTarget(const NamedVariable& nv) const;
 
     // Cross-block half: log this dereference for the MAY-null fixpoint. Only whole-local owning
     // pointers/interfaces can ever receive a SetNull event, so nothing else is worth logging.
@@ -15891,6 +16000,8 @@ public:
     // The binding behind a slot, for guards that need its ownership flags and not just its name.
     // Same search order as FindVariableNameByStorage; null when the slot is not a live binding.
     const NamedVariable* FindVariableByStorage(const llvm::Value* slot) const;
+    // The local a moved interface value was loaded from (the load's slot); null if none.
+    const NamedVariable* FindMovedIfaceOwner(const llvm::Value* fatValue, std::string* nameOut) const;
 
     // Native CFlat const object (local, parameter, global) whose storage `address` lands in by value
     // (GEPs only, no load). C/C++ globals and C++ records keep their own const checks; null if none.
@@ -17205,7 +17316,11 @@ public:
     // 438: C anonymous typedef records retain public bit-fields (CANONBIT).
     // 439: preserve the CANONBIT opaque fallback for newly unrepresentable record layouts.
     // 440: C header statics carry their initializer (CHSTATIC).
-    static constexpr int kCHeaderCacheVersion = 440;
+    // 441: constructor-template constraints are preserved for opaque-pointer deduction.
+    // 443: C record anonymous-typedef + forward-declared flags; a C tag a CFlat struct shadows maps
+    // importer-independently.
+    // 444: constructor-template default-argument and constraint-kind metadata (KTBRACE).
+    static constexpr int kCHeaderCacheVersion = 444;
     static std::string CompilerBuildStamp();
     static std::string EffectiveBuildStamp();
     // THE switch for "the compiler build is part of cache entry validity": header/request

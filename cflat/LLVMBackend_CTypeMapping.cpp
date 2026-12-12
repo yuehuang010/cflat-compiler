@@ -2029,6 +2029,17 @@ bool LLVMBackend::TryMapCxxForeignSpelling(const std::string& ctype, TypeAndValu
         return true;
     }
 
+bool LLVMBackend::IsKnownCRecordTag(const std::string& tag) const
+{
+        return dataStructures.find(tag) != dataStructures.end()
+            || (cTypeMapShadowedTagNesting_ > 0 && cTagsShadowedByCFlat_.count(tag) != 0);
+}
+
+bool LLVMBackend::IsShadowedCTagByValue(const TypeAndValue& tv) const
+{
+        return !tv.Pointer && !tv.IsFunctionPointer && cTagsShadowedByCFlat_.count(tv.TypeName) != 0;
+}
+
 bool LLVMBackend::MapCTypeToTypeAndValueImpl(std::string ctype, TypeAndValue& out,
                                     std::unordered_set<std::string>& visited,
                                     bool cxxBoundary)
@@ -2217,7 +2228,7 @@ bool LLVMBackend::MapCTypeToTypeAndValueImpl(std::string ctype, TypeAndValue& ou
             std::string tag = base;
             // Trim any trailing whitespace (shouldn't happen post-normalize but be defensive).
             while (!tag.empty() && tag.back() == ' ') tag.pop_back();
-            if (tag.empty() || dataStructures.find(tag) == dataStructures.end())
+            if (tag.empty() || !IsKnownCRecordTag(tag))
                 return false;
             out.TypeName = tag;
             out.Pointer = false;
@@ -2279,7 +2290,7 @@ bool LLVMBackend::MapCTypeToTypeAndValueImpl(std::string ctype, TypeAndValue& ou
             }
             else if (ptr > 0)
                 mapped = "void"; // unknown pointee (struct*, function ptr, ...) -> opaque ptr
-            else if (dataStructures.find(base) != dataStructures.end())
+            else if (IsKnownCRecordTag(base))
             {
                 // Bare typedef-style spelling resolved to a registered C struct (e.g. clang
                 // emitted "Point" for a `typedef struct Point Point;` without the tag prefix).

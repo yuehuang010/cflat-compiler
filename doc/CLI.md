@@ -179,8 +179,10 @@ The `core/` directory is always on the import search path; only `runtime.cb` is 
 | `--define` | `-D` | `NAME[=value]` | Define a global compile-time macro (repeatable). |
 
 `-DNAME` and `-D NAME` are both accepted, as is `-DNAME=value`. With no `=value` the macro is
-`1`. A value that parses as a whole integer (base 0, so `0x1f` works) becomes an `int` macro;
-anything else becomes a `string` macro.
+`1`. A value that is an integer literal - decimal, `0x` hex or leading-`0` octal, an optional `u`,
+`l` or `ll` suffix, an optional leading `-` - becomes an integer macro typed as that literal is in
+source: `int` when it fits, otherwise the wider type the literal gets (so `-DA=3000000000` is a
+64-bit value and `-DA=7u` an unsigned one). Anything else becomes a `string` macro.
 
 Defines are **global and immutable for the whole compilation**: a `.cb` source can read them
 but can neither add nor change one. That is what keeps module and bitcode processing

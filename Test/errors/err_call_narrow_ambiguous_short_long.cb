@@ -7,6 +7,11 @@ int f(long x) { return 2; }
 int g(int x) { return 1; }
 int g(long long x) { return 2; }
 struct GNarrow { int m(int x) { return 1; } int m(long long x) { return 2; } };
+int litargErr8(u8 x) { return (int)x; }
+int litargErr16(u16 x) { return (int)x; }
+int litargErr32(u32 x) { return (int)x; }
+int litargRank32(u32 x) { return 1; }
+int litargRank32(i64 x) { return 2; }
 
 extern int main()
 {
@@ -22,6 +27,18 @@ extern int main()
         u64 u = 3;
         GNarrow gn = default;
         int r = gn.m(u + 1);
+    }
+    expect_error("no overload of 'litargErr8' matches") {
+        litargErr8(256);
+    }
+    expect_error("no overload of 'litargErr16' matches") {
+        litargErr16(65536);
+    }
+    expect_error("no overload of 'litargErr32' matches") {
+        litargErr32(4294967296);
+    }
+    expect_error("ambiguous call to 'litargRank32'") {
+        int selected = litargRank32(3000000000);
     }
     return 0;
 }

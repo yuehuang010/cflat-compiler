@@ -327,6 +327,8 @@ struct RsOuter {
     u8 ub = 22; i64 big = 33; u64 ubig = 44; RsCol col = RsCol.RsB;
 };
 struct RsLists { list<u64> lu = default; list<bool> lb = default; list<string> ls = default; list<RsOuter> lo = default; };
+struct RsVal { int v = 0; };
+struct RsElems { list<RsCol> lc = default; list<char> lch = default; list<long> llo = default; list<ulong> lul = default; list<RsVal> lin = default; };
 
 i64   retI64()   { return 5; }
 float retFloat() { return 1.0f; }
@@ -1022,6 +1024,14 @@ extern int main()
         total++; passed += Test("fromJson_list_nested_skip", k.lo.count() == 2 && k.lo[0].l64.count() == 2 && k.lo[0].l64[1] == 2 && k.lo[1].l64.count() == 1 && k.lo[1].l64[0] == 5, true);
         RsLists x = XmlBuilder.fromXml<RsLists>("<RsLists><lu><i>-1</i><i>18446744073709551616</i><i> 1e3 </i></lu><lo><i><l64><i>3</i><i>3.5</i></l64><li><i>x</i><i>4294967296</i><i>7</i></li></i></lo></RsLists>");
         total++; passed += Test("fromXml_list_skip", x.lu.count() == 1 && x.lu[0] == 1000 && x.lo.count() == 1 && x.lo[0].l64.count() == 1 && x.lo[0].l64[0] == 3 && x.lo[0].li.count() == 1 && x.lo[0].li[0] == 7, true);
+        // Enum, char, long, ulong and struct list elements: a non-fitting element is skipped, the rest fill.
+        RsElems ej = JsonBuilder.fromJson<RsElems>("{\"lc\":[1,2,3,300,-1,\"x\",2],\"lch\":[65,-1,300,\"a\",66],\"llo\":[1,-5,\"x\",2147483647],\"lul\":[1,4294967295,-1,9],\"lin\":[{\"v\":4},5,{\"v\":6},null,[1]]}");
+        total++; passed += Test("fromJson_list_enum_char_long_skip", ej.lc.count() == 4 && (int)ej.lc[0] == 1 && (int)ej.lc[2] == 3 && (int)ej.lc[3] == 2 && ej.lch.count() == 3 && (int)ej.lch[1] == -1 && (int)ej.lch[2] == 66 && ej.llo.count() == 3 && ej.llo[1] == -5 && ej.llo[2] == 2147483647, true);
+        total++; passed += Test("fromJson_list_ulong_struct_skip", ej.lul.count() == 3 && (u64)ej.lul[1] == 4294967295 && ej.lul[2] == 9, true);
+        RsElems ee = JsonBuilder.fromJson<RsElems>("{\"lc\":[],\"lch\":[],\"llo\":[],\"lul\":[],\"lin\":[]}");
+        total++; passed += Test("fromJson_list_elem_empty", ee.lc.count() == 0 && ee.lch.count() == 0 && ee.llo.count() == 0 && ee.lul.count() == 0 && ee.lin.count() == 0, true);
+        RsElems ex = XmlBuilder.fromXml<RsElems>("<RsElems><lc><i>2</i><i>300</i><i>1</i></lc><lch><i>65</i><i>300</i><i>x</i><i>-1</i></lch><llo><i>-7</i><i>x</i></llo><lul><i>1</i><i>-1</i></lul><lin><i><v>3</v></i><i>7</i></lin></RsElems>");
+        total++; passed += Test("fromXml_list_enum_char_long_skip", ex.lc.count() == 2 && (int)ex.lc[1] == 1 && ex.lch.count() == 2 && (int)ex.lch[1] == -1 && ex.llo.count() == 1 && ex.llo[0] == -7 && ex.lul.count() == 1, true);
     }
     // JSON parser: \u escapes (surrogate pair -> 4-byte UTF-8), \b, \f, strtod-exact numbers.
     {

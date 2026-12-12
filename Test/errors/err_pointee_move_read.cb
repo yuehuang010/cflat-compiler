@@ -75,4 +75,57 @@ expect_error("pointee of 'p' was moved; reassign 'p' before using it") {
     }
 }
 
+// REINITPT: a whole store `*p = v` re-initialises a moved pointee; these neighbours stay refused.
+expect_error("pointee of 'p' was moved") {
+    int pointeeReinitReadBeforeStore(T494Pointee* p)
+    {
+        T494Pointee moved = move *p;
+        int value = p->value;
+        *p = move moved;
+        return value;
+    }
+}
+
+expect_error("pointee of 'p' was moved") {
+    struct T494ReinitDtor { int value = 5; ~T494ReinitDtor() { } };
+    int pointeeReinitOneBranchThenRead(T494ReinitDtor* p)
+    {
+        T494ReinitDtor moved = move *p;
+        if (t494PointeeCondition()) {
+            *p = move moved;
+        }
+        return p->value;
+    }
+}
+
+expect_error("pointee of 'p' was moved") {
+    int pointeeReinitOwnedOneBranchThenRead()
+    {
+        T494Pointee* p = new T494Pointee();
+        T494Pointee moved = move *p;
+        if (t494PointeeCondition()) {
+            *p = move moved;
+        }
+        return p->value;
+    }
+}
+
+expect_error("pointee of 'p' was moved") {
+    int pointeeReinitFieldStoreIsNotWhole(T494Pointee* p)
+    {
+        T494Pointee moved = move *p;
+        p->value = 1;
+        return p->other;
+    }
+}
+
+expect_error("pointee of 'p' was moved") {
+    T494Pointee t494ReinitMake(int value) { T494Pointee made = { value = value }; return made; }
+    void pointeeReinitSourceReadsTarget(T494Pointee* p)
+    {
+        T494Pointee moved = move *p;
+        *p = t494ReinitMake(p->value);
+    }
+}
+
 extern int main() { return 0; }

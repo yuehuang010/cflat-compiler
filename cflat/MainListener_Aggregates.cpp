@@ -7497,13 +7497,13 @@ std::vector<std::string> MainListener::ParseGenericTypeParameters(
                     std::string defaultSpelling;
                     if (auto* defExpr = entry->valueParameterDeclaration()->shiftExpression())
                     {
-                        auto folded = FoldCompileTimeIntWide(Compiler(entry), defExpr);
+                        auto folded = FoldCompileTimeValueArgSpelling(Compiler(entry), defExpr);
                         if (!folded)
                             LogErrorContext(entry, std::format(
                                 "default for value parameter '{}' must be a compile-time constant "
                                 "(got '{}')", typeParams.back(), defExpr->getText()));
                         else
-                            defaultSpelling = std::to_string(*folded);
+                            defaultSpelling = *folded;
                     }
                     valueDefaults->push_back(defaultSpelling);
                 }

@@ -1444,8 +1444,10 @@ void LLVMBackend::RegisterEnumSpecifier(CFlatParser::EnumSpecifierContext* ctx,
                     llvm::APInt folded(kEnumEvalBits, 0);
                     if (!dynamicEval(cond, folded))
                         LogErrorMessage("enum value must be a constant integer expression");
-                    // int-typed folds (<= 32 bits) keep their sign so `-1 - 0` under u32 is
-                    // rejected as -1; wider folds widen the way the backing type reads them.
+                    // A 1-bit fold is a bool (`A = true`): zero-extend. Int folds (<= 32 bits) keep
+                    // their sign so `-1 - 0` under u32 is rejected; wider folds widen as the backing type reads.
+                    else if (folded.getBitWidth() == 1)
+                        value = folded.zext(kEnumEvalBits);
                     else if (folded.getBitWidth() <= 32 || !isUnsigned)
                         value = folded.sextOrTrunc(kEnumEvalBits);
                     else
@@ -1567,7 +1569,11 @@ bool LLVMBackend::TryGetEnumMemberInt(const std::string& enumSpelling, const std
         if (it == globalNamedVariable.end() || it->second == nullptr) return false;
         auto* ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(it->second->getInitializer());
         if (ci == nullptr || ci->getBitWidth() > 64) return false;
-        out = ci->getSExtValue();
+        // Stored at the backing width: an unsigned backing (`enum E : u8 { A = 200 }`) zero-extends.
+        TypeAndValue backing;
+        backing.TypeName = GetEnumBackingType(enumKey);
+        const bool isUnsigned = !backing.TypeName.empty() && backing.IsUnsignedInteger() != -1;
+        out = isUnsigned ? (int64_t)ci->getZExtValue() : ci->getSExtValue();
         return true;
     }
 
@@ -3296,6 +3302,8 @@ nlohmann::json LLVMBackend::RecordToJson(const CRecordEntry& r, CCachePathTable*
         if (r.isOpaqueForward) j["of"] = true;
         if (r.isPacked) j["pk"] = true;
         if (r.fallbackToBlobOnLayoutMismatch) j["fbm"] = true;
+        if (r.anonymousTypedef) j["at"] = true;
+        if (r.forwardDeclared) j["fd"] = true;
         if (r.isTrivial) j["tv"] = true;
         if (r.isTriviallyCopyable) j["tc"] = true;
         if (r.isTriviallyRelocatable) j["tr"] = true;
@@ -3405,7 +3413,29 @@ nlohmann::json LLVMBackend::RecordToJson(const CRecordEntry& r, CCachePathTable*
             for (const auto& t : r.ctorTemplates)
             {
                 nlohmann::json tj = {{"h", t.head}, {"pt", t.paramTypes}, {"df", t.defaulted}};
+                if (t.hasConstraint) tj["hc"] = true;
                 if (t.hasParameterPack) tj["hp"] = true;
+                if (!t.templateTypeParamNames.empty()) tj["tn"] = t.templateTypeParamNames;
+                if (!t.templateTypeParamDefaulted.empty())
+                {
+                    nlohmann::json defaults = nlohmann::json::array();
+                    for (uint8_t value : t.templateTypeParamDefaulted)
+                        defaults.push_back(static_cast<int>(value != 0));
+                    tj["td"] = std::move(defaults);
+                }
+                if (!t.paramTemplateTypeUses.empty())
+                {
+                    nlohmann::json uses = nlohmann::json::array();
+                    for (const auto& parameterUses : t.paramTemplateTypeUses)
+                    {
+                        nlohmann::json row = nlohmann::json::array();
+                        for (uint8_t value : parameterUses)
+                            row.push_back(static_cast<int>(value != 0));
+                        uses.push_back(std::move(row));
+                    }
+                    tj["tu"] = std::move(uses);
+                }
+                if (t.hasRequiredOtherTemplateParameter) tj["to"] = true;
                 if (t.variadic) tj["va"] = true;
                 if (t.isDeleted) tj["dl"] = true;
                 if (t.isExplicit) tj["ex"] = true;
@@ -3461,6 +3491,8 @@ LLVMBackend::CRecordEntry LLVMBackend::RecordFromJson(const SjVal& j, const CCac
         r.isOpaqueForward = j.value("of", r.isCxx && j.value("sz", uint64_t{0}) == 0);
         r.isPacked = j.value("pk", false);
         r.fallbackToBlobOnLayoutMismatch = j.value("fbm", false);
+        r.anonymousTypedef = j.value("at", false);
+        r.forwardDeclared = j.value("fd", false);
         r.isTrivial = j.value("tv", false);
         r.isTriviallyCopyable = j.value("tc", false);
         r.isTriviallyRelocatable = j.value("tr", false);
@@ -3579,7 +3611,20 @@ LLVMBackend::CRecordEntry LLVMBackend::RecordFromJson(const SjVal& j, const CCac
             ct.head = t.value("h", std::string{});
             ct.paramTypes = t["pt"].to_string_vector();
             for (uint64_t value : t["df"].to_u64_vector()) ct.defaulted.push_back(value != 0 ? 1 : 0);
+            ct.hasConstraint = t.value("hc", false);
             ct.hasParameterPack = t.value("hp", false);
+            if (t.contains("tn")) ct.templateTypeParamNames = t["tn"].to_string_vector();
+            if (t.contains("td"))
+                for (uint64_t value : t["td"].to_u64_vector())
+                    ct.templateTypeParamDefaulted.push_back(value != 0 ? 1 : 0);
+            if (t.contains("tu"))
+                for (const auto& row : t["tu"])
+                {
+                    ct.paramTemplateTypeUses.emplace_back();
+                    for (uint64_t value : row.to_u64_vector())
+                        ct.paramTemplateTypeUses.back().push_back(value != 0 ? 1 : 0);
+                }
+            ct.hasRequiredOtherTemplateParameter = t.value("to", false);
             ct.variadic = t.value("va", false);
             ct.isDeleted = t.value("dl", false);
             ct.isExplicit = t.value("ex", false);

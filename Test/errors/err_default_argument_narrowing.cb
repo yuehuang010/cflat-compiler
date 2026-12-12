@@ -1,0 +1,69 @@
+// Native CFlat defaults follow the no-implicit-narrowing call rule at the declaration site.
+expect_error("default argument")
+{
+    int defaultNarrowU8(u8 x = 300) { return (int)x; }
+}
+
+expect_error("default argument")
+{
+    int defaultNarrowI8(i8 x = -129) { return (int)x; }
+}
+
+expect_error("default argument")
+{
+    int defaultNarrowI16(i16 x = 40000) { return (int)x; }
+}
+
+expect_error("default argument")
+{
+    int defaultNarrowI32(i32 x = 4294967296) { return x; }
+}
+
+expect_error("default argument")
+{
+    int defaultNarrowConstant(u8 x = 100 + 200) { return (int)x; }
+}
+
+T defaultNarrowGeneric<T>(T x = 300) { return x; }
+expect_error("default argument")
+{
+    u8 value = defaultNarrowGeneric<u8>();
+}
+
+expect_error("default argument")
+{
+    struct DefaultNarrowMethod
+    {
+        int Read(u8 x = 300) { return (int)x; }
+    };
+}
+
+expect_error("default argument")
+{
+    struct DefaultNarrowCtor
+    {
+        u8 value = 0;
+        DefaultNarrowCtor(u8 x = 300) { value = x; }
+    };
+}
+
+import "defnarrow_macros.h";
+enum DnEnum : int { BIG = 300, OK = 7 };
+
+expect_error("default argument") {
+    int defaultNarrowEnumMember(u8 x = DnEnum.BIG) { return (int)x; }
+}
+
+expect_error("default argument") {
+    int defaultNarrowMacro(u8 x = DN_MACRO_BIG) { return (int)x; }
+}
+
+expect_error("default argument") {
+    int defaultNarrowNegativeU8(u8 x = -129) { return (int)x; }
+}
+
+expect_error("loses the fractional part") {
+    int defaultNarrowFloatToInt(int x = 2.5) { return x; }
+}
+
+extern int main() { return 0; }

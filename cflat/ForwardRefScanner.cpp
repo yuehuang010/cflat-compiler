@@ -1416,7 +1416,7 @@ void ForwardRefScanner::ScanFunctionDefinition(CFlatParser::FunctionDefinitionCo
                 compiler, func, directReturnProbe, allParams, nullptr)
                 == ValueStructReturnKind::AllBorrowedParam;
             const bool returnsMovedByValueParam = ReturnsOnlyMovedByValueParam(
-                func, directReturnProbe, allParams);
+                compiler, func, directReturnProbe, allParams);
             const bool lambdaNamesParam = LambdaNamesReturnTypeParam(func, directReturnProbe, allParams);
             if (returnsDirectByValueParam || returnsMovedByValueParam || lambdaNamesParam)
                 if (auto it = compiler->functionTable.find(name); it != compiler->functionTable.end())
@@ -3105,7 +3105,7 @@ void ForwardRefScanner::SeedConstIntGlobals(CFlatParser::TranslationUnitContext*
         {
             for (auto* dimension : directDims)
             {
-                auto folded = FoldCompileTimeInt(compilerLLVM, dimension);
+                auto folded = FoldCompileTimeIntWide(compilerLLVM, dimension);
                 if (!folded || *folded <= 0)
                 {
                     fixedArray = false;
@@ -3397,10 +3397,10 @@ LLVM_ATTRIBUTE_NOINLINE static void ResolveDefaultedCxxAliasTypeArgumentForScan(
 std::string ForwardRefScanner::ResolveForwardTypeArg(CFlatParser::TypeParameterEntryContext* entry) {
         if (entry->shiftExpression() != nullptr && entry->typeSpecifier() == nullptr)
         {
-            auto folded = FoldCompileTimeIntWide(Compiler(entry), entry->shiftExpression());
+            auto folded = FoldCompileTimeValueArgSpelling(Compiler(entry), entry->shiftExpression());
             if (!folded)
                 return "0";
-            return std::to_string(*folded);
+            return *folded;
         }
         bool isUnique = TypeArgHasUnique(entry);
         bool isAlias = TypeArgHasAlias(entry);
@@ -3554,8 +3554,11 @@ std::string ForwardRefScanner::ResolveForwardTypeArg(CFlatParser::TypeParameterE
                             return ParseDeclarationSpecifiers(d);
                         };
                     LexicalConstParserScope lexicalScope(&parseType);
-                    if (auto folded = FoldCompileTimeIntWide(Compiler(entry), typeSpec->genericIdentifier()))
-                        return std::to_string(*folded);
+                    if (auto folded = FoldCompileTimeValueArgSpelling(Compiler(entry), typeSpec->genericIdentifier()))
+                        return *folded;
+                    if (auto member = FoldQualifiedEnumMemberTypeArg(Compiler(entry),
+                            typeSpec->qualifiedGenericIdentifier()))
+                        return std::to_string(*member);
                 }
             }
             // A function-type alias resolves to the SAME encoded closure name as the direct
@@ -4136,8 +4139,8 @@ void ForwardRefScanner::CollectGenericTemplateDecls(antlr4::RuleContext* ctx, bo
                                 valueParams.push_back(ValueParameterTypeSpelling(entry));
                                 std::string defaultSpelling;
                                 if (auto* defExpr = entry->valueParameterDeclaration()->shiftExpression())
-                                    if (auto folded = FoldCompileTimeIntWide(compiler, defExpr))
-                                        defaultSpelling = std::to_string(*folded);
+                                    if (auto folded = FoldCompileTimeValueArgSpelling(compiler, defExpr))
+                                        defaultSpelling = *folded;
                                 valueDefaults.push_back(defaultSpelling);
                             }
                             else
@@ -5301,12 +5304,12 @@ void ForwardRefScanner::PreRegisterGlobals(CFlatParser::ExternalDeclarationConte
         if (!knownType(type)) return;
         if (type.ArraySize != nullptr)
         {
-            auto size = FoldCompileTimeInt(compilerLLVM, type.ArraySize);
+            auto size = FoldCompileTimeIntWide(compilerLLVM, type.ArraySize);
             if (!size || *size <= 0) return;
             type.ConstArraySize = static_cast<uint64_t>(*size);
             for (auto* dim : type.ExtraArrayDims)
             {
-                auto inner = FoldCompileTimeInt(compilerLLVM, dim);
+                auto inner = FoldCompileTimeIntWide(compilerLLVM, dim);
                 if (!inner || *inner <= 0) return;
                 type.ConstInnerDimensions.push_back(static_cast<uint64_t>(*inner));
             }
@@ -5341,7 +5344,7 @@ void ForwardRefScanner::PreRegisterGlobals(CFlatParser::ExternalDeclarationConte
             auto itemType = type;
             if (direct->assignmentExpression() != nullptr)
             {
-                auto size = FoldCompileTimeInt(compilerLLVM, direct->assignmentExpression());
+                auto size = FoldCompileTimeIntWide(compilerLLVM, direct->assignmentExpression());
                 if (!itemType.Pointer || !size || *size <= 0) continue;
                 itemType.ConstArraySize = static_cast<uint64_t>(*size);
             }

@@ -1,0 +1,44 @@
+interface IOvlNullptr { int f(int* p); int f(char* p); };
+int ovlNullptrFree(int* p) { return 21; }
+int ovlNullptrFree(char* p) { return 22; }
+class OvlNullptr : IOvlNullptr
+{
+    int f(int* p) { return 11; }
+    int f(char* p) { return 12; }
+};
+class OvlNullptrDirect
+{
+    int f(int* p) { return 11; }
+    int f(char* p) { return 12; }
+};
+interface IOvlNullptrGeneric<T> { int f(T* p); int f(char* p); };
+class OvlNullptrGeneric : IOvlNullptrGeneric<int>
+{
+    int f(int* p) { return 11; }
+    int f(char* p) { return 12; }
+};
+int callOvlNullptrGeneric<T>(IOvlNullptrGeneric<T> value) { return value.f(nullptr); }
+
+extern int main()
+{
+    expect_error("ambiguous call") {
+        int result = ovlNullptrFree(nullptr);
+    }
+
+    OvlNullptrDirect direct = default;
+    expect_error("ambiguous call") {
+        int result = direct.f(nullptr);
+    }
+
+    OvlNullptr concrete = default;
+    IOvlNullptr iface = concrete;
+    expect_error("ambiguous call") {
+        int result = iface.f(nullptr);
+    }
+
+    OvlNullptrGeneric generic = default;
+    IOvlNullptrGeneric<int> genericIface = generic;
+    expect_error("ambiguous call") {
+        int result = callOvlNullptrGeneric(genericIface);
+    }
+}

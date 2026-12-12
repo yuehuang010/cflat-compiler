@@ -3,6 +3,11 @@
 extern int main()
 {
     int n = 4;
+    // A 128-bit count cannot be sized to the 64-bit allocation: a located diagnostic, not a verifier failure.
+    u128 wide = 5;
+    expect_error("array count of type 'u128' must fit in 64 bits") {
+        char* w = new char[wide];
+    }
     expect_error("alignas: value 24 is not a power of two");
     double[] p = new double[n] alignas(24);
     return 0;

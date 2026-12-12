@@ -1,0 +1,1 @@
+struct Holder<T> { T v; void touch() { v.missing(); } };

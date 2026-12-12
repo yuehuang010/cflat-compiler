@@ -5,6 +5,10 @@ struct GcdTwo<T> { T value = default; GcdTwo(T a, T b) { value = a + b; } };
 struct GcdSides<T> { T value = default; GcdSides(T a, int b) { value = a; } GcdSides(int a, T b) { value = b; } };
 struct GcdFixed<T> { T value = default; GcdFixed(int v) { } };
 struct GcdAgg<T> { T value = default; };
+// GENBRACE: designated braces deduce each parameter from its field; an uncovered parameter is refused.
+struct GcdPair<A, B> { A first = default; B second = default; };
+struct GcdPos<T> { T value = default; };
+struct GcdPt { int v = 5; };
 // Its only constructor sits in an `if const` arm that int (the deduced T) does not take.
 struct GcdWide<T> { T value = default; if const (sizeof(T) > 4) { GcdWide(T v) { value = v; } } };
 
@@ -38,6 +42,28 @@ extern int main()
     }
     expect_error("cannot deduce the type arguments of generic type 'GcdWide' from these arguments") {
         auto w = GcdWide(3);
+    }
+    // A const pointee stays const (T = (const GcdPt)*): a write through the field is refused.
+    expect_error("it is reached through a pointer to const") {
+        GcdPt pt;
+        const GcdPt* cp = &pt;
+        GcdAgg a{value = cp};
+        a.value->v = 3;
+    }
+    // A fixed array deduces no T (C++ would decay it; not ruled), as `GcdBox(arr)` deduces none.
+    expect_error("'GcdAgg' is a generic type") {
+        int[3] arr;
+        GcdAgg a{value = arr};
+    }
+    expect_error("cannot deduce the type arguments of generic type 'GcdBox' from these arguments") {
+        int[3] arr;
+        auto b = GcdBox(arr);
+    }
+    expect_error("'GcdPair' is a generic type") {
+        GcdPair half{first = 1};
+    }
+    expect_error("positional initializers are not supported for struct type 'GcdPos'") {
+        GcdPos p{3};
     }
     return 0;
 }

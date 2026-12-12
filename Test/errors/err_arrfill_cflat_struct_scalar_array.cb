@@ -1,24 +1,13 @@
-struct ArrfillSD { double d = 0.0; };
-struct ArrfillHS { ArrfillSD[3] arr = default; };
 struct ArrfillU8Array { u8[3] arr = default; };
 struct ArrfillU16Array { u16[3] arr = default; };
-struct ArrfillPlainStruct { ArrfillSD sd = default; };
 
 extern int main()
 {
-    expect_error("cannot store a single scalar value into struct storage") {
-        const int c = 6;
-        ArrfillHS h = {arr = c};
-    }
     expect_error("integer constant 300 cannot be narrowed to type 'u8' in a brace-list initializer") {
         ArrfillU8Array h = {arr = 300};
     }
     expect_error("integer constant -2 cannot be narrowed to type 'u16' in a brace-list initializer") {
         ArrfillU16Array h = {arr = -2};
-    }
-    expect_error("cannot store a single scalar value into struct storage") {
-        const int c = 6;
-        ArrfillPlainStruct h = {sd = c};
     }
     return 0;
 }

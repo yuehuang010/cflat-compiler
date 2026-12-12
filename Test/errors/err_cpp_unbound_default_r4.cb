@@ -18,5 +18,7 @@ extern int main()
     expect_error("'default' needs a known target type here") { unbdef4.fa(1, default); }
     expect_error("'default' needs a known target type here") { unbdef5.fl(c ? default : a, default); }
     expect_error("'default' needs a known target type here") { unbdef5.am(c ? default : RetC5(), default); }
+    // UNBRES: a same-arity template beside the set cannot mask that only the default's type decides it.
+    expect_error("'default' needs a known target type here") { unbdef4.o1m(1, default); }
     return 0;
 }

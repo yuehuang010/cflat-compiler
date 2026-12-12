@@ -3584,6 +3584,63 @@ CopyableHolder pickCopyable(CopyableHolder h, int c)
     return t;
 }
 
+move Resource* uniqRetPlain(unique Resource* x) { return x; }
+int uniqRetSeen = 0;
+move Resource* uniqRetAfterUse(unique Resource* x) { uniqRetSeen = x->id; return x; }
+move Resource* uniqRetChoice(unique Resource* x, unique Resource* y, bool c)
+{
+    if (c) return x;
+    return y;
+}
+T uniqRetIdentity<T>(T x) { return x; }
+
+int testUniqueReturnParam()
+{
+    int passed = 0;
+    bool resultOk = false;
+
+    dtorCount = 0;
+    {
+        unique Resource* x = new Resource();
+        x->id = 101;
+        unique Resource* y = uniqRetPlain(x);
+        resultOk = dtorCount == 0 && y->id == 101;
+    }
+    passed += Test("uniq_return_param_plain", resultOk && dtorCount == 1, true);
+
+    dtorCount = 0;
+    uniqRetSeen = 0;
+    {
+        unique Resource* x = new Resource();
+        x->id = 102;
+        unique Resource* y = uniqRetAfterUse(x);
+        resultOk = dtorCount == 0 && y->id == 102 && uniqRetSeen == 102;
+    }
+    passed += Test("uniq_return_param_after_use", resultOk && dtorCount == 1, true);
+
+    dtorCount = 0;
+    {
+        unique Resource* x = new Resource();
+        x->id = 103;
+        unique Resource* y = new Resource();
+        y->id = 104;
+        unique Resource* selected = uniqRetChoice(x, y, true);
+        resultOk = dtorCount == 1 && selected->id == 103;
+    }
+    passed += Test("uniq_return_param_conditional", resultOk && dtorCount == 2, true);
+
+    dtorCount = 0;
+    {
+        unique Resource* x = new Resource();
+        x->id = 105;
+        unique Resource* y = uniqRetIdentity(x);
+        resultOk = dtorCount == 0 && y->id == 105;
+    }
+    passed += Test("uniq_return_generic_identity", resultOk && dtorCount == 1, true);
+
+    return passed;
+}
+
 
 /*
  * ACCEPT set for the unique-field borrow provenance (the reject legs are in
@@ -21398,6 +21455,119 @@ int testR3CastMallocSink()
     return 1;
 }
 
+// REINITPT: a store through `p` (`*p = v`, `construct_at(p, v)`) re-initialises a moved pointee,
+// exactly as `x = v` re-initialises a moved local. Live dtors count non-zero-filled values only.
+int reinitptValueDtors = 0;
+int reinitptDtors = 0;
+struct ReinitPt { int v = 0; ~ReinitPt() { if (v != 0) reinitptValueDtors++; reinitptDtors++; } };
+[unique] struct ReinitPtU { int v = 0; ~ReinitPtU() { if (v != 0) reinitptValueDtors++; reinitptDtors++; } };
+void reinitptSwap(ReinitPt* a, ReinitPt* b) { ReinitPt t = move *a; *a = move *b; *b = move t; }
+void reinitptSwapU(ReinitPtU* a, ReinitPtU* b) { ReinitPtU t = move *a; *a = move *b; *b = move t; }
+void reinitptCopyBack(ReinitPt* a) { ReinitPt t = move *a; t.v = t.v + 10; *a = t; }
+int reinitptStoreThenRead(ReinitPt* a) { ReinitPt t = move *a; t.v = t.v * 3; *a = move t; return a->v; }
+void reinitptConstructSwap(ReinitPt* a, ReinitPt* b)
+{
+    ReinitPt t = move *a;
+    construct_at(a, move *b);
+    construct_at(b, move t);
+}
+int reinitptConstructThenRead(ReinitPt* b) { ReinitPt t = move *b; t.v = 7; construct_at(b, move t); return b->v; }
+void reinitptSwapLoop(ReinitPt* a, ReinitPt* b, int n)
+{
+    for (int i = 0; i < n; i++) { ReinitPt t = move *a; *a = move *b; *b = move t; }
+}
+int reinitptBothBranches(ReinitPt* a, bool c)
+{
+    ReinitPt t = move *a;
+    if (c) { *a = move t; } else { ReinitPt n = { v = 40 }; *a = move n; }
+    return a->v;
+}
+int reinitptSwapPair(int x, int y)
+{
+    ReinitPt a = { v = x };
+    ReinitPt b = { v = y };
+    reinitptSwap(&a, &b);
+    return a.v * 10 + b.v;
+}
+int reinitptSwapPairU(int x, int y)
+{
+    ReinitPtU a = { v = x };
+    ReinitPtU b = { v = y };
+    reinitptSwapU(&a, &b);
+    return a.v * 10 + b.v;
+}
+int reinitptCopyBackValue()
+{
+    ReinitPt a = { v = 5 };
+    reinitptCopyBack(&a);
+    return a.v;
+}
+int reinitptStoreThenReadValue()
+{
+    ReinitPt a = { v = 4 };
+    return reinitptStoreThenRead(&a) * 100 + a.v;
+}
+int reinitptConstructSwapPair()
+{
+    ReinitPt a = { v = 1 };
+    ReinitPt b = { v = 2 };
+    reinitptConstructSwap(&a, &b);
+    return a.v * 10 + b.v;
+}
+int reinitptConstructThenReadValue()
+{
+    ReinitPt a = { v = 3 };
+    return reinitptConstructThenRead(&a) * 10 + a.v;
+}
+int reinitptSwapLoopPair(int n)
+{
+    ReinitPt a = { v = 1 };
+    ReinitPt b = { v = 2 };
+    reinitptSwapLoop(&a, &b, n);
+    return a.v * 10 + b.v;
+}
+int reinitptBothBranchesValue(bool c)
+{
+    ReinitPt a = { v = 6 };
+    return reinitptBothBranches(&a, c);
+}
+
+int testReinitptPointeeStore()
+{
+    int passed = 0;
+    // REINITPT: `*p = v` / `construct_at(p, v)` re-initialise a moved pointee; vd = dtors of live values.
+    reinitptValueDtors = 0; reinitptDtors = 0;
+    passed += Test("reinitpt_swap_value", reinitptSwapPair(1, 2), 21);
+    passed += Test("reinitpt_swap_dtors", reinitptValueDtors * 100 + reinitptDtors, 205);
+    reinitptValueDtors = 0; reinitptDtors = 0;
+    passed += Test("reinitpt_swap_unique_value", reinitptSwapPairU(1, 2), 21);
+    passed += Test("reinitpt_swap_unique_dtors", reinitptValueDtors * 100 + reinitptDtors, 204);
+    reinitptValueDtors = 0; reinitptDtors = 0;
+    passed += Test("reinitpt_copy_back_value", reinitptCopyBackValue(), 15);
+    passed += Test("reinitpt_copy_back_dtors", reinitptValueDtors * 100 + reinitptDtors, 203);
+    reinitptValueDtors = 0; reinitptDtors = 0;
+    passed += Test("reinitpt_store_then_read_value", reinitptStoreThenReadValue(), 1212);
+    passed += Test("reinitpt_store_then_read_dtors", reinitptValueDtors * 100 + reinitptDtors, 103);
+    reinitptValueDtors = 0; reinitptDtors = 0;
+    passed += Test("reinitpt_construct_swap_value", reinitptConstructSwapPair(), 21);
+    passed += Test("reinitpt_construct_swap_dtors", reinitptValueDtors * 100 + reinitptDtors, 203);
+    reinitptValueDtors = 0; reinitptDtors = 0;
+    passed += Test("reinitpt_construct_then_read_value", reinitptConstructThenReadValue(), 77);
+    passed += Test("reinitpt_construct_then_read_dtors", reinitptValueDtors * 100 + reinitptDtors, 102);
+    reinitptValueDtors = 0; reinitptDtors = 0;
+    passed += Test("reinitpt_swap_loop3_value", reinitptSwapLoopPair(3), 21);
+    passed += Test("reinitpt_swap_loop3_dtors", reinitptValueDtors * 100 + reinitptDtors, 211);
+    reinitptValueDtors = 0; reinitptDtors = 0;
+    passed += Test("reinitpt_swap_loop2_value", reinitptSwapLoopPair(2), 12);
+    reinitptValueDtors = 0; reinitptDtors = 0;
+    passed += Test("reinitpt_both_branches_true", reinitptBothBranchesValue(true), 6);
+    passed += Test("reinitpt_both_branches_true_dtors", reinitptValueDtors * 100 + reinitptDtors, 103);
+    reinitptValueDtors = 0; reinitptDtors = 0;
+    passed += Test("reinitpt_both_branches_false", reinitptBothBranchesValue(false), 40);
+    passed += Test("reinitpt_both_branches_false_dtors", reinitptValueDtors * 100 + reinitptDtors, 204);
+    return passed;
+}
+
 extern int main()
 {
     int passed = 0;
@@ -21858,6 +22028,9 @@ extern int main()
 
     passed += testUniqueLocalAndParam();
     total += 24;
+
+    passed += testUniqueReturnParam();
+    total += 4;
 
     passed += testUniqueLocalReassignMove();
     total += 98;
@@ -22330,6 +22503,8 @@ extern int main()
     passed += testT476AutoUniqueFieldAcceptSet();
     total += 7;
     passed += testT479UniqueInterfaceFieldChain();
+    total += 7;
+    passed += testUifasgUniqueInterfaceAssign();
     total += 8;
     passed += testT388AcceptSet();
     total += 12;
@@ -22819,6 +22994,8 @@ extern int main()
     total += 129;
     passed += testOwnhuntMoveCoalesceDeclaration();
     total += 1;
+    passed += testReinitptPointeeStore();
+    total += 19;
     printf("\n%d / %d tests passed.\n", passed, total);
     return passed == total ? 0 : 1;
 }
@@ -26965,6 +27142,8 @@ class T476AutoImpl : T476AutoIface
 struct T476AutoIfaceBox { unique T476AutoIface i = default; };
 using T479IfaceAlias = T476AutoIface;
 struct T479IfaceAliasBox { unique T479IfaceAlias i = default; };
+// UIFASG: a nullptr field default on a unique interface is the empty wrapper.
+struct UifasgNullIfaceBox { unique T476AutoIface i = nullptr; };
 struct T376Implicit
 {
     unique T376PS* p = nullptr;
@@ -27724,6 +27903,114 @@ int testT479UniqueInterfaceFieldChain()
     after = (i64)HeapAudit.reportLeaks() - before;
     passed += Test("t479_struct_field_nonchain_control_value_dtor_heap",
         value == 479 && fieldsNull && t376ChainDtors == 1 && live == 1 && after == 0, true);
+
+    return passed;
+}
+
+// UIFASG: '=' into a unique interface LOCAL moves from a same-type local or field (as the field
+// destination and `unique C*` twins do), and nullptr resets a local, a field and a field default.
+int testUifasgUniqueInterfaceAssign()
+{
+    int passed = 0;
+    int value = 0;
+    bool isNull = false;
+    int mid = 0;
+    i64 before = 0;
+    i64 after = 0;
+    HeapAudit.enable();
+
+    t376ChainDtors = 0;
+    before = (i64)HeapAudit.reportLeaks();
+    {
+        unique T476AutoIface a = new T476AutoImpl();
+        unique T476AutoIface b = new T476AutoImpl();
+        a = b;
+        mid = t376ChainDtors;
+        value = a.tag();
+    }
+    after = (i64)HeapAudit.reportLeaks() - before;
+    passed += Test("uifasg_local_from_local_moves",
+        value == 476 && mid == 1 && t376ChainDtors == 2 && after == 0, true);
+
+    t376ChainDtors = 0;
+    before = (i64)HeapAudit.reportLeaks();
+    {
+        T476AutoIfaceBox h = default;
+        h.i = new T476AutoImpl();
+        unique T476AutoIface c = new T476AutoImpl();
+        c = h.i;
+        mid = t376ChainDtors;
+        isNull = h.i == nullptr;
+        value = c.tag();
+    }
+    after = (i64)HeapAudit.reportLeaks() - before;
+    passed += Test("uifasg_local_from_field_moves",
+        value == 476 && isNull && mid == 1 && t376ChainDtors == 2 && after == 0, true);
+
+    t376ChainDtors = 0;
+    before = (i64)HeapAudit.reportLeaks();
+    {
+        unique T476AutoIface a = new T476AutoImpl();
+        a = nullptr;
+        mid = t376ChainDtors;
+        isNull = a == nullptr;
+    }
+    after = (i64)HeapAudit.reportLeaks() - before;
+    passed += Test("uifasg_local_nullptr_reset",
+        isNull && mid == 1 && t376ChainDtors == 1 && after == 0, true);
+
+    t376ChainDtors = 0;
+    before = (i64)HeapAudit.reportLeaks();
+    {
+        T476AutoIfaceBox h = default;
+        h.i = new T476AutoImpl();
+        h.i = nullptr;
+        mid = t376ChainDtors;
+        isNull = h.i == nullptr;
+    }
+    after = (i64)HeapAudit.reportLeaks() - before;
+    passed += Test("uifasg_field_nullptr_reset",
+        isNull && mid == 1 && t376ChainDtors == 1 && after == 0, true);
+
+    t376ChainDtors = 0;
+    before = (i64)HeapAudit.reportLeaks();
+    {
+        UifasgNullIfaceBox n = default;
+        isNull = n.i == nullptr;
+        n.i = new T476AutoImpl();
+        value = n.i.tag();
+    }
+    after = (i64)HeapAudit.reportLeaks() - before;
+    passed += Test("uifasg_field_default_nullptr",
+        isNull && value == 476 && t376ChainDtors == 1 && after == 0, true);
+
+    t376ChainDtors = 0;
+    before = (i64)HeapAudit.reportLeaks();
+    {
+        unique T476AutoIface a = new T476AutoImpl();
+        for (int i = 0; i < 3; i++)
+        {
+            unique T476AutoIface b = new T476AutoImpl();
+            a = b;
+        }
+        mid = t376ChainDtors;
+        value = a.tag();
+    }
+    after = (i64)HeapAudit.reportLeaks() - before;
+    passed += Test("uifasg_loop_one_destroy_per_iteration",
+        value == 476 && mid == 3 && t376ChainDtors == 4 && after == 0, true);
+
+    t376ChainDtors = 0;
+    before = (i64)HeapAudit.reportLeaks();
+    {
+        unique T476AutoIface a = new T476AutoImpl();
+        a = a;
+        mid = t376ChainDtors;
+        value = a.tag();
+    }
+    after = (i64)HeapAudit.reportLeaks() - before;
+    passed += Test("uifasg_self_assign_keeps_object",
+        value == 476 && mid == 0 && t376ChainDtors == 1 && after == 0, true);
 
     return passed;
 }

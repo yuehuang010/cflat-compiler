@@ -24,6 +24,10 @@ bool IsNaN(double value)
 {
     return value != value;
 }
+bool IsNaNF(float value)
+{
+    return value != value;
+}
 // Math u64 twins: a long / ulong / uint argument ranks as its fixed-width twin (ruling 2026-12-05).
 int MathPickTwin(i64 p) { return 1; }
 int MathPickTwin(u64 p) { return 2; }
@@ -112,6 +116,19 @@ int main()
     total++; passed += Test("Math.clamp(7.0,0.0,5.0)",   (float)Math.clamp(7.0, 0.0, 5.0),       5.0f);
     total++; passed += Test("Math.min(2f,5f)",           Math.min(2.0f, 5.0f),                   2.0f);
     total++; passed += Test("Math.max(2f,5f)",           Math.max(2.0f, 5.0f),                   5.0f);
+
+    double mathZero = 0.0;
+    double mathNan = mathZero / mathZero;
+    float mathFloatZero = 0.0f;
+    float mathFloatNan = mathFloatZero / mathFloatZero;
+    total++; passed += Test("Math.min double NaN both orders",
+        IsNaN(Math.min(mathNan, 1.0)) && IsNaN(Math.min(1.0, mathNan)), true);
+    total++; passed += Test("Math.max double NaN both orders",
+        IsNaN(Math.max(mathNan, 1.0)) && IsNaN(Math.max(1.0, mathNan)), true);
+    total++; passed += Test("Math.min float NaN both orders",
+        IsNaNF(Math.min(mathFloatNan, 1.0f)) && IsNaNF(Math.min(1.0f, mathFloatNan)), true);
+    total++; passed += Test("Math.max float NaN both orders",
+        IsNaNF(Math.max(mathFloatNan, 1.0f)) && IsNaNF(Math.max(1.0f, mathFloatNan)), true);
 
     // exp / exp2 via llvm intrinsics (method form)
     total++; passed += Test("Math.exp(0.0)",   (float)Math.exp(0.0),   1.0f);

@@ -226,6 +226,12 @@ struct FixedPick {
     int m(int) { return 63; }
     int m(T98FixedEnum) { return 64; }
 };
+// BVALUE B2: an unnamed enum's enumerator that fits int is int (C and C++ agree), so ov(int) wins;
+// beside a past-INT_MAX enumerator the enum is unsigned and ov(unsigned) wins (clang 1 / 2).
+enum { T98_B2_NARROW = 5 };
+enum { T98_B2_WIDE = 5, T98_B2_WIDE_BIG = 0x80000000u };
+inline int b2Pick(int) { return 1; }
+inline int b2Pick(unsigned) { return 2; }
 inline int macroTypePick2(T98NamedEnum, int) { return 12; }
 inline int macroTypePick2(int, int) { return 13; }
 inline int macroCommaId(int x) { return x; }

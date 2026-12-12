@@ -1,0 +1,27 @@
+// A named fixed-array FIELD copies a source of the same element type and extents, as the local
+// form does. A count mismatch, a bare pointer and a view are refused: before, the array's
+// pointer bits (or the view's) were stored into the field without any check.
+
+struct FacField { int[3] f = default; };
+struct FacChar { char[3] c = default; };
+
+extern int main()
+{
+    expect_error("cannot initialize fixed array 'int[3]' from 'int[4]'") {
+        int[4] src = {1, 2, 3, 4};
+        FacField fac = { f = src };
+    }
+    expect_error("cannot initialize fixed array 'int[3]' from a pointer-valued expression") {
+        int[3] arr = {1, 2, 3};
+        int* p = arr;
+        FacField fac = { f = p };
+    }
+    expect_error("cannot initialize fixed array 'int[3]' from array-view 'int[]'") {
+        int[3] arr = {1, 2, 3};
+        int[] v = arr;
+        FacField fac = { f = v };
+    }
+    expect_error("too many initializers for 'char[3]': string literal has 5 characters") {
+        FacChar fch = { c = "hello" };
+    }
+}

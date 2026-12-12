@@ -4687,7 +4687,7 @@ bool MainListener::RefuseImmovableAssignSource(LLVMBackend* compiler, antlr4::Pa
  */
 bool MainListener::RefuseUnassignableCxxSource(LLVMBackend* compiler, antlr4::ParserRuleContext* ctx,
         const std::string& operatorText, const LLVMBackend::NamedVariable& leftNV,
-        const LLVMBackend::NamedVariable& rightNV, int rvalue)
+        const LLVMBackend::NamedVariable& rightNV, int rvalue, bool prvalueReceiver)
 {
         if (operatorText != "=" || leftNV.TypeAndValue.Pointer || rightNV.TypeAndValue.Pointer)
             return false;
@@ -4735,7 +4735,8 @@ bool MainListener::RefuseUnassignableCxxSource(LLVMBackend* compiler, antlr4::Pa
                 compiler->DisplayCxxClassName(fieldType), fieldRefusal));
             return true;
         }
-        const std::string refusal = compiler->CxxSameClassAssignmentRefusal(typeName, kinds);
+        const std::string refusal = compiler->CxxSameClassAssignmentRefusal(typeName, kinds,
+            prvalueReceiver);
         if (refusal.empty()) return false;
         LogErrorContext(ctx, refusal);
         return true;
@@ -5469,6 +5470,8 @@ llvm::Value* MainListener::ParseAssignmentExpression(
             std::string operatorText = AssignmentOperatorText(ctx);
             auto assignCtx = ctx->assignmentExpression();
             std::optional<LLVMBackend::NamedVariable> castAssignmentRight;
+            // Set by ASGACC: the destination is a materialized prvalue temporary (a `&&` operator= binds).
+            bool prvalueDestination = false;
             auto takeCastAssignmentRight = [&]() -> std::optional<LLVMBackend::NamedVariable> {
                 if (!castAssignmentRight.has_value()) return std::nullopt;
                 auto value = std::move(*castAssignmentRight);
@@ -5707,8 +5710,9 @@ llvm::Value* MainListener::ParseAssignmentExpression(
 
                 // `_ = <call>();` on an owning-POINTER return (`move R*`): the thing being dropped
                 // is the returned POINTER, so free THAT (dtor + delete) at end-of-full-expression.
+                // A `move IFace` fat value is freed the same way, through its vtable dtor.
                 if (const auto* owned = compiler->FindOwnedReturnEntry(rhsNV.Primary);
-                    owned != nullptr && owned->IsOwningPtr)
+                    owned != nullptr && (owned->IsOwningPtr || owned->IsOwningInterface))
                 {
                     compiler->RegisterOwnedPtrTemp(rhsNV.Primary);
                     return rhsNV.Primary;
@@ -5747,6 +5751,29 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                 castAssignmentRight = ParseAssignmentExpressionNamed(assignCtx);
             }
 
+            // `*p = v` over a moved pointee re-initialises it like `x = v` on a moved local; the target
+            // is no read, p revives after the RHS. An alias store `q = p; *q = v` leaves p alone.
+            struct PointeeReinitScope {
+                MainListener* self;
+                LLVMBackend* compiler;
+                std::string name;
+                int uncaught = std::uncaught_exceptions();
+                ~PointeeReinitScope()
+                {
+                    self->pointeeReinitTarget_ = nullptr;
+                    if (name.empty() || std::uncaught_exceptions() != uncaught) return;
+                    compiler->RevivePointeeAfterStore(name);
+                }
+            } pointeeReinit{ this, compiler, {} };
+            if (operatorText == "=" && castTargetCtx == nullptr && unaryCtx != nullptr
+                && unaryCtx->unaryOperator() != nullptr && unaryCtx->unaryOperator()->Star() != nullptr)
+                if (auto* pointer = BareIdentifierInExpression(unaryCtx->castExpression()))
+                    if (const auto* binding = compiler->FindLiveNamedVariable(pointer->getText());
+                        binding != nullptr && compiler->IsPointeeReinitTarget(*binding))
+                    {
+                        pointeeReinit.name = pointer->getText();
+                        pointeeReinitTarget_ = unaryCtx;
+                    }
             // The target of an assignment stays an array so a whole-member store is refused below.
             auto namedVar = [&]() {
                 if (castTargetCtx != nullptr)
@@ -5754,6 +5781,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                 FlexibleArrayKeepScope keep(flexibleArrayKeep_, DirectOperandPostfixes(unaryCtx));
                 return ParseUnaryExpression(unaryCtx);
             }();
+            pointeeReinitTarget_ = nullptr;
             if (castTargetCtx != nullptr && namedVar.IsRvalue && namedVar.Storage != nullptr)
                 namedVar.IsRvalue = false;
             MaterializeCxxFunctionPointerReference(compiler, namedVar, true);
@@ -5816,29 +5844,29 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                     castAssignmentRight = ParseAssignmentExpressionNamed(assignCtx);
                 }
                 auto& source = *castAssignmentRight;
-                // A ref-qualified operator= (`&` refuses a prvalue object, `&&` is not on the lvalue
-                // path's list) keeps the prvalue path.
+                // An `&`-qualified operator= refuses a prvalue object (clang: no viable operator=) and
+                // keeps the prvalue path; `&&` and implicit / user operator= bind the temporary (clang).
                 compiler->EnsureCxxAssignmentProjected(prvalueClass);
                 const auto* classInfo = compiler->GetCxxClassInfo(prvalueClass);
-                auto refQualified = [](const LLVMBackend::CxxClassInfo::Structor& op) {
-                    return op.refQualifier != cflat_cinterop::CxxRefQualifierNone;
+                auto lvalueQualified = [](const LLVMBackend::CxxClassInfo::Structor& op) {
+                    return op.refQualifier == cflat_cinterop::CxxRefQualifierLValue;
                 };
-                const bool keepPrvaluePath = classInfo != nullptr
-                    && (refQualified(classInfo->copyAssign) || refQualified(classInfo->moveAssign)
-                        || std::any_of(classInfo->copyAssignOverloads.begin(),
-                               classInfo->copyAssignOverloads.end(), refQualified)
-                        || std::any_of(classInfo->moveAssignOverloads.begin(),
-                               classInfo->moveAssignOverloads.end(), refQualified));
-                // Only a user-declared copy / move operator= is observable on a temporary; an implicit
-                // one keeps the "not an addressable lvalue" refusal (err_cpp_proxy_assign_refused).
-                auto record = compiler->cxxRecordEntries_.find(prvalueClass);
-                const bool userAssign = record != compiler->cxxRecordEntries_.end()
-                    && std::any_of(record->second.members.begin(), record->second.members.end(),
-                           [](const auto& member) {
-                               return member.name == "operator=" && !member.isImplicit
-                                   && (member.isCopyAssign || member.isMoveAssign);
-                           });
-                if (userAssign && !keepPrvaluePath && !source.TypeAndValue.Pointer
+                // The prvalue path stays only when `&` is the sole kind: an unqualified or `&&`
+                // operator= binds the temporary (clang), so the `&` refusal is not the whole story.
+                auto anyOp = [&](auto pred) {
+                    return classInfo != nullptr
+                        && ((classInfo->hasCopyAssign && pred(classInfo->copyAssign))
+                            || (classInfo->hasMoveAssign && pred(classInfo->moveAssign))
+                            || std::any_of(classInfo->copyAssignOverloads.begin(),
+                                   classInfo->copyAssignOverloads.end(), pred)
+                            || std::any_of(classInfo->moveAssignOverloads.begin(),
+                                   classInfo->moveAssignOverloads.end(), pred));
+                };
+                auto nonLvalueQualified = [&](const LLVMBackend::CxxClassInfo::Structor& op) {
+                    return !lvalueQualified(op);
+                };
+                const bool keepPrvaluePath = anyOp(lvalueQualified) && !anyOp(nonLvalueQualified);
+                if (!keepPrvaluePath && !source.TypeAndValue.Pointer
                     && !source.TypeAndValue.IsRvalueRef
                     && compiler->ResolveTypeAlias(source.TypeAndValue.TypeName)
                         == compiler->ResolveTypeAlias(prvalueClass))
@@ -5864,7 +5892,9 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                             compiler->RegisterOwnedStructTemp(source.Storage, prvalueClass);
                     }
                     namedVar.IsRvalue = false;
-                    if (RefuseUnassignableCxxSource(compiler, ctx, operatorText, namedVar, source))
+                    prvalueDestination = true;
+                    if (RefuseUnassignableCxxSource(compiler, ctx, operatorText, namedVar, source,
+                            -2, prvalueDestination))
                         return nullptr;
                 }
             }
@@ -6417,9 +6447,11 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                     auto lvalueReceiverAssignment = [&](const auto& overloads, const auto& fallback,
                                                         int wantConstRhs = -1)
                         -> const LLVMBackend::CxxClassInfo::Structor* {
-                        auto viable = [](const auto& c) {
-                            return c.refQualifier == cflat_cinterop::CxxRefQualifierNone
-                                || c.refQualifier == cflat_cinterop::CxxRefQualifierLValue;
+                        // A prvalue receiver binds `&&` (and unqualified) operators, never `&`.
+                        auto viable = [&](const auto& c) {
+                            if (prvalueDestination)
+                                return c.refQualifier != cflat_cinterop::CxxRefQualifierLValue;
+                            return c.refQualifier != cflat_cinterop::CxxRefQualifierRValue;
                         };
                         if (wantConstRhs >= 0)
                         {
@@ -6437,9 +6469,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                                             == compiler->ResolveTypeAlias(candidate.params[0].TypeName))
                                         return &candidate;
                             if (wantConstRhs == 1 && overloads.empty()
-                                && fallback.rhsConstRef == (wantConstRhs == 1)
-                                && (fallback.refQualifier == cflat_cinterop::CxxRefQualifierNone
-                                    || fallback.refQualifier == cflat_cinterop::CxxRefQualifierLValue))
+                                && fallback.rhsConstRef == (wantConstRhs == 1) && viable(fallback))
                                 return &fallback;
                             if (wantConstRhs == 1) return nullptr;
                             if (wantConstRhs == 0 && info != nullptr
@@ -6451,9 +6481,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                         for (const auto& candidate : overloads)
                             if (viable(candidate))
                                 return &candidate;
-                        if (overloads.empty()
-                            && (fallback.refQualifier == cflat_cinterop::CxxRefQualifierNone
-                                || fallback.refQualifier == cflat_cinterop::CxxRefQualifierLValue))
+                        if (overloads.empty() && viable(fallback))
                             return &fallback;
                         return nullptr;
                     };
@@ -6715,7 +6743,8 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                         // Whole-variable source only when its storage IS the variable: `move *p` moves the
                         // pointee, and `p` stays usable as in C++.
                         const auto* binding = compiler->FindVariableByStorage(moveSourceNV.Storage);
-                        if (binding != nullptr && !binding->TypeAndValue.VariableName.empty())
+                        if (binding != nullptr && !binding->TypeAndValue.VariableName.empty()
+                            && !compiler->IsExplicitMoveExemptCxxVariable(binding->TypeAndValue.VariableName))
                             compiler->MarkVariableMoved(binding->TypeAndValue.VariableName);
                     };
 
@@ -7086,7 +7115,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                     {
                         if (sameTypeSource && !xvalueSource
                             && RefuseUnassignableCxxSource(compiler, ctx, operatorText, namedVar,
-                                   rhsNV, sameTypeRvalue))
+                                   rhsNV, sameTypeRvalue, prvalueDestination))
                             return nullptr;
                         auto* classType = compiler->GetType(tempType);
                         llvm::Value* trivialCopy = nullptr;
@@ -7447,6 +7476,10 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                     {
                         LLVMBackend::NamedVariable converted = rhsNV;
                         compiler->SetCurrentDebugLocation(ctx->getStart()->getLine());
+                        // A literal `0` keeps its identity: a null pointer constant for `T(int*)`, as clang.
+                        if (converted.LiteralIdentity.empty() && ctx->assignmentExpression() != nullptr)
+                            converted.LiteralIdentity = CxxLiteralOperandIdentity(
+                                ctx->assignmentExpression());
                         switch (compiler->ConvertThroughCxxConvertingCtor(
                                     converted, tn, nullptr, conversionRefusal,
                                     /*directInit*/ false, /*allowScalarNarrowing*/ true))
@@ -7650,7 +7683,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                     if (sameTypeSource && !rhsDefault && !adoptedRaw && !clangSelectedTransfer
                         && !lvalueMoveRefused && !deletedRvalueRefused
                         && RefuseUnassignableCxxSource(compiler, ctx, operatorText, namedVar, rhsNV,
-                               sameTypeRvalue))
+                               sameTypeRvalue, prvalueDestination))
                         return nullptr;
 
                     auto emitMoveTransfer = [&](bool assignment) {
@@ -8712,7 +8745,8 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                 rightNV.IsRvalue = true;
             }
             if (RefuseImmovableAssignSource(compiler, ctx, operatorText, rightNV)) return nullptr;
-            if (RefuseUnassignableCxxSource(compiler, ctx, operatorText, namedVar, rightNV))
+            if (RefuseUnassignableCxxSource(compiler, ctx, operatorText, namedVar, rightNV, -2,
+                    prvalueDestination))
                 return nullptr;
             // A '?:' or '??' arm that is a chain through such a middle is a borrow of e, as `a = p;` is.
             if (operatorText == "=" && rightNV.ChainedAssignSlot == nullptr
@@ -9545,9 +9579,21 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                     if (!nonConstLvalue) { allRefOperators = false; break; }
                     sawRefOperator = true;
                 }
+                // Reaching here means no operator= took it. A zero constant must not raw-store over
+                // the live object, skipping operator= and the destructor.
+                const bool nullPointer = rightNV.TypeAndValue.IsCxxNullptrT
+                    || llvm::isa_and_nonnull<llvm::ConstantPointerNull>(rhsScalar);
+                const bool nullAssignmentValue = nullPointer
+                    || (rhsScalar != nullptr && llvm::isa<llvm::Constant>(rhsScalar)
+                        && llvm::cast<llvm::Constant>(rhsScalar)->isNullValue()
+                        && rhsScalar->getType()->isIntegerTy());
                 if (scalarRvalue && allRefOperators && sawRefOperator)
                     LogErrorContext(ctx, "C++ 'operator=' cannot bind its right operand because the "
                         "CFlat expression is an rvalue and the parameter is a non-const reference.");
+                else if (nullAssignmentValue && !namedVar.TypeAndValue.Pointer)
+                    LogErrorContext(ctx, std::format("cannot assign {} to C++ class '{}': it has no "
+                        "viable operator= or converting constructor.",
+                        nullPointer ? "nullptr" : "0", namedVar.TypeAndValue.TypeName));
             }
             if (copiedOwnerWasRebound && rightNV.BorrowsOwningLocal
                 && rightNV.OwningLocalStorage != nullptr)
@@ -9596,7 +9642,11 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                 {
                     if (auto* constant = llvm::dyn_cast<llvm::Constant>(right);
                         constant != nullptr && constant->isNullValue())
+                    {
+                        // nullptr owns nothing: reset to empty, freeing the old pointee.
                         right = llvm::Constant::getNullValue(compiler->GetFatPtrType());
+                        sourceOwnsInterface = true;
+                    }
                     else if (sourceOwnsInterface)
                     {
                         std::string armFailure;
@@ -9624,7 +9674,9 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                         || rightNV.IsExplicitMove
                         || rightNV.TypeAndValue.IsMove
                         || compiler->lastCallReturnsOwned
-                        || compiler->FindOwnedReturnEntry(rightNV.Primary) != nullptr;
+                        || compiler->FindOwnedReturnEntry(rightNV.Primary) != nullptr
+                        || (llvm::isa<llvm::Constant>(right)
+                            && llvm::cast<llvm::Constant>(right)->isNullValue());
                     if (sourceOwnsInterface)
                     {
                         std::string sourceInterface = compiler->ResolveFatInterfaceSrcName(
@@ -10727,6 +10779,8 @@ llvm::Value* MainListener::ParseAssignmentExpression(
 
             // Interface upcast: struct* -> fat pointer when assigning to an interface variable.
             // Mirrors the same logic in the declaration initializer path (ParseDeclaration).
+            // Set when a produced class temp became a heap box this local owns (below).
+            bool heapBoxedProducedTemp = false;
             // An 'IA[]' destination is a THIN view over fat elements, not a fat value, so it is
             // never a boxing target - the declarator door excludes views the same way.
             if (operatorText == "=" && namedVar.TypeAndValue.IsInterface
@@ -10760,9 +10814,19 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                     // refcounts an escaping `new`), so only a plain slot adopts here.
                     bool destAdopts = llvm::isa_and_nonnull<llvm::AllocaInst>(destination)
                         || llvm::isa_and_nonnull<llvm::GlobalVariable>(destination);
+                    // A produced class temp adopted by a plain local gets a HEAP box: the owning
+                    // teardown and the reassign drop free a heap block, never a stack spill.
+                    llvm::Value* producedStruct = right;
                     right = BoxConcreteIntoInterface(
                         ctx, right, rightNV.TypeAndValue.Pointer, structName,
                         namedVar.TypeAndValue.TypeName, &rightNV, destAdopts);
+                    if (destAdopts && !rightNV.TypeAndValue.Pointer && rightNV.Storage == nullptr)
+                        if (auto* heapFat = compiler->BoxProducedClassTempOnHeap(
+                                producedStruct, structName, namedVar.TypeAndValue.TypeName))
+                        {
+                            right = heapFat;
+                            heapBoxedProducedTemp = true;
+                        }
                 }
                 // Same provable rejection as the decl-init spelling; a fat-ptr DESTINATION only,
                 // since an 'IFoo*' slot stores a pointer and never bitcasts to the fat struct.
@@ -10816,20 +10880,31 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                 bool sourceIsOwnedInterfaceResult =
                     compiler->FindOwnedReturnEntry(rightNV.Primary) != nullptr
                     || (srcIsOwnedForUniqueIface && TopLevelMoveExpression(assignCtx));
-                bool sourceTransfersInterfaceOwnership =
-                    sourceIsOwnedInterfaceResult
-                    && (rightNV.Storage == nullptr || moveFromNamedInterface
-                        || boxedOwnershipTransferred);
+                bool sourceTransfersInterfaceOwnership = heapBoxedProducedTemp
+                    || (sourceIsOwnedInterfaceResult
+                        && (rightNV.Storage == nullptr || moveFromNamedInterface
+                            || boxedOwnershipTransferred));
+                // A move from an owning local carries that local's produced-box flag too.
+                bool carriesProducedBox = heapBoxedProducedTemp;
+                if (moveFromNamedInterface && sourceTransfersInterfaceOwnership)
+                    if (const auto* srcOwner = rightNV.Storage != nullptr
+                            ? compiler->FindVariableByStorage(rightNV.Storage)
+                            : compiler->FindMovedIfaceOwner(right, nullptr))
+                        carriesProducedBox = srcOwner->OwnsProducedInterfaceBox;
                 if (moveFromNamedInterface)
                 {
                     compiler->builder->CreateStore(
                         llvm::Constant::getNullValue(compiler->GetFatPtrType()), rightNV.Storage);
                     if (!rightNV.CallerName.empty())
+                    {
                         compiler->MarkVariableMoved(rightNV.CallerName);
+                    }
                 }
                 compiler->SetVariableOwning(namedVar.CallerName, sourceTransfersInterfaceOwnership);
                 compiler->SetVariableOwnsInterfaceBox(
                     namedVar.CallerName, sourceTransfersInterfaceOwnership);
+                compiler->SetVariableOwnsProducedInterfaceBox(
+                    namedVar.CallerName, sourceTransfersInterfaceOwnership && carriesProducedBox);
             }
 
             // D5 (assignment leg): a `unique` interface local owns a heap-boxed object, and its
@@ -10860,7 +10935,18 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                 && !llvm::isa_and_nonnull<llvm::AllocaInst>(destination)
                 && !llvm::isa_and_nonnull<llvm::GlobalVariable>(destination)
                 && IsUniqueFieldRead(rightNV);
+            // A same-type unique<IFace> wrapper source (local or field) moves on the owning-struct
+            // path below, as the field destination and `unique C*` twins do. T479: chains stay refused.
+            bool coreUniqueIfaceValueMove = operatorText == "=" && destUniqueIface
+                && !destLegacyUniqueIface && right != nullptr
+                && !rightNV.TypeAndValue.Pointer && rightNV.TypeAndValue.ConstArraySize == 0
+                && compiler->IsCoreUniqueType(rightNV.TypeAndValue.TypeName)
+                && compiler->ResolveTypeAlias(rightNV.TypeAndValue.TypeName)
+                    == compiler->ResolveTypeAlias(namedVar.TypeAndValue.TypeName)
+                && right->getType()->isStructTy()
+                && rightNV.ChainedAssignSlot == nullptr && !IsChainedAssignmentShape(assignCtx);
             if (operatorText == "=" && destUniqueIface && !uniqueIfaceFieldImplicitMove
+                && !coreUniqueIfaceValueMove
                 && !srcIsOwnedForUniqueIface && !srcIsNullForUniqueIface)
             {
                 LogErrorContext(ctx, std::format(
@@ -10868,6 +10954,21 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                     "it (or is a stack value), so this would leak or free a stack address at scope "
                     "exit; assign 'new', a 'move' expression, a move-returning call, or 'nullptr'",
                     namedVar.CallerName));
+                return finishStore(right);
+            }
+            // A unique<IFace> FIELD fed a non-owning interface value (the reset path above did not
+            // adopt it): same refusal, instead of the wrapper-vs-fat-pointer cast error.
+            if (operatorText == "=" && !destUniqueIface && right != nullptr
+                && right->getType() == compiler->GetFatPtrType() && !srcIsNullForUniqueIface
+                && !namedVar.TypeAndValue.Pointer
+                && compiler->IsCoreUniqueType(namedVar.TypeAndValue.TypeName)
+                && compiler->IsInterfaceType(MangledGenericArgument(
+                    *compiler, namedVar.TypeAndValue.TypeName)))
+            {
+                LogErrorContext(ctx, std::format(
+                    "cannot assign a borrowed value to unique interface field '{}' - the source "
+                    "still owns it (or is a stack value); assign 'new', a 'move' expression, a "
+                    "move-returning call, or 'nullptr'", DescribeUniqueFieldOwner(namedVar)));
                 return finishStore(right);
             }
 

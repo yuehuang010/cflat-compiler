@@ -121,11 +121,30 @@ class list<T> : IEnumerable<T>, IList<T>, ICopyable<list<T>>
     // stored: single body, no `if const`, same store rule as add() above - a COPYABLE value is
     // copied (caller's original intact), a borrow aliased, a NON-COPYABLE owner or `unique`
     // pointer is CONSUMED (inferred owning sink, no `move` keyword needed at the call site).
-    void set(int index, T value)
+    // Split by `if const` at method level, not inside one body: a second `value` use in a
+    // discarded branch would cost a C++ class its last-use move into the slot.
+    if const (is_pointer(T) || is_primitive(T) || is_cpp_class(T) || !is_movable(T))
     {
-        _checkBounds(index, "set");
-        _releaseAt(index);
-        construct_at(&_data[index], value);
+        void set(int index, T value)
+        {
+            _checkBounds(index, "set");
+            _releaseAt(index);
+            construct_at(&_data[index], value);
+        }
+    }
+    if const (!is_pointer(T) && !is_primitive(T) && !is_cpp_class(T) && is_movable(T))
+    {
+        void set(int index, T value)
+        {
+            // `value` may be a shallow borrow of the very slot being released (l.set(i, l[i])):
+            // build the new element in raw stack storage first, release, then relocate it in.
+            _checkBounds(index, "set");
+            u8[sizeof(T) + alignof(T)] raw;
+            T* tmp = (T*)(((u64)&raw[0] + (u64)alignof(T) - 1u) & ~((u64)alignof(T) - 1u));
+            construct_at(&tmp[0], value);
+            _releaseAt(index);
+            construct_at(&_data[index], move tmp[0]);
+        }
     }
 
     // set()'s transfer counterpart, guarded exactly like add(move T) above. Declaration order
@@ -341,51 +360,136 @@ class list<T> : IEnumerable<T>, IList<T>, ICopyable<list<T>>
             }
         }
 
-        // Lomuto partition: pivot at _data[hi], returns final pivot index.
+        // Hoare partition around the pivot kept at hi; both scans stop on equal keys, so
+        // equal keys split evenly. Returns the pivot's final index p: [lo,p) <= pivot <= (p,hi].
         int _partition(int lo, int hi, Lambda<bool(T, T)> compare)
         {
-            int i = lo - 1;
-            int j = lo;
-            while (j < hi)
+            int i = lo;
+            int j = hi - 1;
+            while (true)
             {
-                if (compare(_data[j], _data[hi]))
-                {
-                    i++;
-                    _swap(i, j);
-                }
-                j++;
+                while (i < hi && compare(_data[i], _data[hi])) i++;
+                while (j > lo && compare(_data[hi], _data[j])) j--;
+                if (i >= j) break;
+                _swap(i, j);
+                i++;
+                j--;
             }
-            i++;
-            _swap(i, hi);
+            if (i != hi) _swap(i, hi);
             return i;
         }
 
-        // Place the median of _data[lo], _data[mid], _data[hi] at position hi.
-        void _medianPivot(int lo, int mid, int hi, Lambda<bool(T, T)> compare)
+        // Index of the median of _data[a], _data[b], _data[c]; moves nothing.
+        int _med3(int a, int b, int c, Lambda<bool(T, T)> compare)
         {
-            if (compare(_data[hi], _data[lo])) _swap(lo, hi);
-            if (compare(_data[mid], _data[lo])) _swap(lo, mid);
-            if (compare(_data[hi], _data[mid])) _swap(mid, hi);
-            _swap(mid, hi);
+            int x = a;
+            int y = b;
+            if (compare(_data[y], _data[x])) { x = b; y = a; }
+            if (compare(_data[c], _data[x])) return x;
+            if (compare(_data[y], _data[c])) return y;
+            return c;
         }
 
-        // Recursive quicksort over [lo, hi] using median-of-three pivot selection.
-        void _qsort(int lo, int hi, Lambda<bool(T, T)> compare)
+        // Pivot index: median of three for small ranges, ninther (median of three medians) above 40.
+        int _pivotIndex(int lo, int hi, Lambda<bool(T, T)> compare)
         {
-            if (lo >= hi) return;
             int mid = lo + (hi - lo) / 2;
-            _medianPivot(lo, mid, hi, compare);
-            int p = _partition(lo, hi, compare);
-            _qsort(lo, p - 1, compare);
-            _qsort(p + 1, hi, compare);
+            if (hi - lo <= 40) return _med3(lo, mid, hi, compare);
+            int s = (hi - lo) / 8;
+            int a = _med3(lo, lo + s, lo + 2 * s, compare);
+            int b = _med3(mid - s, mid, mid + s, compare);
+            int c = _med3(hi - 2 * s, hi - s, hi, compare);
+            return _med3(a, b, c, compare);
+        }
+
+        // Insertion sort for short ranges; only adjacent swaps, so the element-move rules hold.
+        void _insertion(int lo, int hi, Lambda<bool(T, T)> compare)
+        {
+            int i = lo + 1;
+            while (i <= hi)
+            {
+                int j = i;
+                while (j > lo && compare(_data[j], _data[j - 1]))
+                {
+                    _swap(j, j - 1);
+                    j--;
+                }
+                i++;
+            }
+        }
+
+        // Sift the max-heap node at offset root down within the count elements starting at lo.
+        void _siftDown(int lo, int root, int count, Lambda<bool(T, T)> compare)
+        {
+            int r = root;
+            while (2 * r + 1 < count)
+            {
+                int child = 2 * r + 1;
+                if (child + 1 < count && compare(_data[lo + child], _data[lo + child + 1])) child++;
+                if (!compare(_data[lo + r], _data[lo + child])) break;
+                _swap(lo + r, lo + child);
+                r = child;
+            }
+        }
+
+        // Heapsort fallback past the depth limit; swaps only, so move-only elements stay valid.
+        void _heapsort(int lo, int hi, Lambda<bool(T, T)> compare)
+        {
+            int count = hi - lo + 1;
+            int i = count / 2 - 1;
+            while (i >= 0) { _siftDown(lo, i, count, compare); i--; }
+            int end = count - 1;
+            while (end > 0)
+            {
+                _swap(lo, lo + end);
+                _siftDown(lo, 0, end, compare);
+                end--;
+            }
+        }
+
+        // Introsort: quicksort recursing into the smaller side, heapsort past the depth limit.
+        // Hoare partition stops on equal keys; insertion sort below 16 elements.
+        void _qsort(int lo, int hi, int depth, Lambda<bool(T, T)> compare)
+        {
+            while (lo < hi)
+            {
+                if (hi - lo < 16)
+                {
+                    _insertion(lo, hi, compare);
+                    return;
+                }
+                if (depth == 0)
+                {
+                    _heapsort(lo, hi, compare);
+                    return;
+                }
+                depth--;
+                _swap(_pivotIndex(lo, hi, compare), hi);
+                int p = _partition(lo, hi, compare);
+                if (p - lo < hi - p)
+                {
+                    _qsort(lo, p - 1, depth, compare);
+                    lo = p + 1;
+                }
+                else
+                {
+                    _qsort(p + 1, hi, depth, compare);
+                    hi = p - 1;
+                }
+            }
         }
 
         // Sort in-place using a comparator: compare(a, b) returns true if a should
-        // come before b. Uses quicksort (O(n log n) average). Not stable.
+        // come before b. Introsort: O(n log n) worst case. Not stable.
         void sort(Lambda<bool(T, T)> compare)
         {
             if (_size > 1)
-                _qsort(0, _size - 1, compare);
+            {
+                int depth = 0;
+                int m = _size;
+                while (m > 1) { m = m / 2; depth++; }
+                _qsort(0, _size - 1, 2 * depth, compare);
+            }
         }
     }
     else

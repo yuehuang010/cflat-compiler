@@ -2066,6 +2066,10 @@ const LLVMBackend::CxxClassInfo::Structor* LLVMBackend::SelectCxxConstructorList
             for (size_t i = 0; i < argTypes.size(); ++i)
             {
                 const auto& want = c.params[i + 1];
+                // RAWREF: the call routes' predicate; a `T*` binds no class reference parameter.
+                if (argVars != nullptr && i < argVars->size()
+                    && IsCxxRawPointerToClassReference((*argVars)[i], want))
+                { ok = false; break; }
                 if (argVars != nullptr && i < argVars->size())
                 {
                     FunctionSymbol spelledCtor;
@@ -6222,7 +6226,7 @@ LLVMBackend::CxxConvertingCtorResult LLVMBackend::ConvertThroughCxxConvertingCto
                 tieInfo != nullptr)
                 for (const CxxClassInfo::Structor& candidate : tieInfo->constructors)
                     if (candidate.params.size() == 2 && !candidate.isExplicit && !candidate.isDeleted
-                        && ClassifyScalarArgConversion(probe, candidate.params[1])
+                        && ClassifyScalarArgConversion(probe, candidate.params[1], false)
                             == ScalarArgConversion::Narrow)
                         scalarTableTie = true;
             std::string widenWhy;

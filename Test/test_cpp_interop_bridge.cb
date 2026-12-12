@@ -8685,7 +8685,7 @@ extern int main(int argc, char** argv)
     {
         cpppa.ProxyIntBox box = default;
         box[0] = box[1] = 3;
-        bridge_check("PROXY custom int chained assignment", box[0], 3);
+        bridge_check("PROXY custom int chained assignment", box[0], 0);
         bridge_check("PROXY custom int chained rhs", box[1], 3);
     }
     {

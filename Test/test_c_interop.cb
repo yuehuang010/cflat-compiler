@@ -69,6 +69,8 @@ import "library/c_variadic_fnptr.h";
 import "library/c_fnabi2_long.h";
 import package "cinterop/mathlib.h" lib "cinterop/mathlib.lib" define "ML_EXTRA";
 import "library/c_macro_helpers.h";
+import "library/cbf_mixed_storage.h";
+import "library/cbf_mixed_storage.c";
 import "library/c_macro_drop.h";
 int c_drop_hits = 0;
 int c_drop_pure = 5;
@@ -83,10 +85,17 @@ import "library/c_header_static_user.c";
 import "library/float_macros.h";
 import "library/c_array_dim_macro.h";
 import cpp "library/cpp_array_dim_macro.hpp";
+import "library/arrfill_elision.h";
 // Accept side of the conflicting-declaration check: prototypes identical to ones already
 // bound (core putn/printf, and c_add from cinterop.c above) must be a silent no-op.
 import "library/extern_agree_core.h";
 import "string.cb";
+
+struct ArrfillElisionCPHolder { ArrfillElisionCP cp = default; };
+struct ArrfillElisionCQHolder { ArrfillElisionCQ cq = default; };
+struct ArrfillElisionCPArrayHolder { ArrfillElisionCP[2] arr = default; };
+struct ArrfillElisionBFHolder { ArrfillElisionBF bf = default; };
+struct ArrfillElisionUHolder { ArrfillElisionU u = default; };
 
 using C_TDCAST_FlatUsing = int;
 typedef int C_TDCAST_FlatTypedef;
@@ -692,8 +701,40 @@ extern alias AliasRet cflat_alias_ret() { return gAliasRet; }
 // CFlat owns OpqClash: the C definition of the same tag must not replace its layout.
 struct OpqClash { int a; int b; };
 
+// CFlat owns OpqNoFwd too: no forward declares it, and the C definition must not replace its layout.
+struct OpqNoFwd { int a; int b; };
+
+// The C typedef TD names an anonymous record, not a tag: the CFlat struct TD does not shadow its layout.
+struct TD { int a; int b; };
+
+// A C typedef naming the shadowed tag NF reads as the CFlat struct NF (CFlat layout).
+struct NF { int a; int b; };
+
+// NFW has a C forward declaration: the no-forward clash rules do not apply to it.
+struct NFW { int a; int b; };
+
 extern int main()
 {
+    ArrfillElisionBF directBitfield = {a = 13};
+    ArrfillElisionBFHolder elidedBitfield = {bf = 13};
+    ArrfillElisionBFHolder nestedBitfield = {bf = {a = 13}};
+    if (directBitfield.a != 5 || directBitfield.b != 0
+        || elidedBitfield.bf.a != 5 || elidedBitfield.bf.b != 0 || elidedBitfield.bf.c != 0
+        || nestedBitfield.bf.a != 5 || nestedBitfield.bf.b != 0) return 9095;
+    ArrfillElisionU directUnion = {i = 6};
+    ArrfillElisionUHolder elidedUnion = {u = 6};
+    ArrfillElisionUHolder nestedUnion = {u = {i = 6}};
+    if (directUnion.i != 6 || elidedUnion.u.i != 6 || nestedUnion.u.i != 6) return 9096;
+
+    ArrfillElisionCPHolder elisionCP = {cp = 6};
+    if (elisionCP.cp.a != 6 || elisionCP.cp.b != 0.0) return 9091;
+    ArrfillElisionCQHolder elisionCQ = {cq = 6};
+    if (elisionCQ.cq.b != 6.0 || elisionCQ.cq.a != 0) return 9092;
+    ArrfillElisionCH elisionNested = {cp = 6};
+    if (elisionNested.cp.a != 6 || elisionNested.cp.b != 0.0) return 9093;
+    ArrfillElisionCPArrayHolder elisionArray = {arr = 6};
+    if (elisionArray.arr[0].a != 6 || elisionArray.arr[0].b != 0.0
+        || elisionArray.arr[1].a != 0 || elisionArray.arr[1].b != 0.0) return 9094;
     gAliasRet.x = 5;
     gAliasRet.y = 9;
     if (call_cflat_alias_ret() != 59) return 17001;
@@ -1429,6 +1470,77 @@ extern int main()
     if (namedNestedUnionBits.a != 5 || namedNestedUnionBits.b != -7
         || cbf_named_anon_nested_union_check(namedNestedUnionBits) != 1) return 370;
 
+    // ---- Section Q4: C bitfield storage-unit alignment ---------------------
+    CBF_MixedStorageSpec specFromC = cbf_mixed_storage_spec_from_c();
+    if ((int)sizeof(CBF_MixedStorageSpec) != cbf_mixed_storage_spec_size()) return 390;
+    if (specFromC.a != 0xabcdeu || specFromC.b != 0x54321u
+        || specFromC.c != 0x123456789aULL) return 391;
+    CBF_MixedStorageSpec specFromFlat = default;
+    specFromFlat.a = 0xabcdeu; specFromFlat.b = 0x54321u; specFromFlat.c = 0x123456789aULL;
+    if (cbf_mixed_storage_spec_check(specFromFlat) != 1) return 392;
+
+    CBF_MixedStoragePair pairFromC = cbf_mixed_storage_pair_from_c();
+    if ((int)sizeof(CBF_MixedStoragePair) != cbf_mixed_storage_pair_size()) return 393;
+    if (pairFromC.a != 0xabcdeu || pairFromC.b != 0x54321u) return 394;
+    CBF_MixedStoragePair pairFromFlat = default;
+    pairFromFlat.a = 0xabcdeu; pairFromFlat.b = 0x54321u;
+    if (cbf_mixed_storage_pair_check(pairFromFlat) != 1) return 395;
+
+    CBF_MixedStorageStraddle straddleFromC = cbf_mixed_storage_straddle_from_c();
+    if ((int)sizeof(CBF_MixedStorageStraddle) != cbf_mixed_storage_straddle_size()) return 396;
+    if (straddleFromC.a != 0xabcdeu || straddleFromC.c != 0x123456789aULL) return 397;
+    CBF_MixedStorageStraddle straddleFromFlat = default;
+    straddleFromFlat.a = 0xabcdeu; straddleFromFlat.c = 0x123456789aULL;
+    if (cbf_mixed_storage_straddle_check(straddleFromFlat) != 1) return 398;
+
+    CBF_MixedStorageSigned signedFromC = cbf_mixed_storage_signed_from_c();
+    if ((int)sizeof(CBF_MixedStorageSigned) != cbf_mixed_storage_signed_size()) return 399;
+    if (signedFromC.a != -12345 || signedFromC.b != -23456
+        || signedFromC.c != -0x123456789aLL) return 400;
+    CBF_MixedStorageSigned signedFromFlat = default;
+    signedFromFlat.a = -12345; signedFromFlat.b = -23456; signedFromFlat.c = -0x123456789aLL;
+    if (cbf_mixed_storage_signed_check(signedFromFlat) != 1) return 401;
+
+    CBF_MixedStorageZero zeroFromC = cbf_mixed_storage_zero_from_c();
+    if ((int)sizeof(CBF_MixedStorageZero) != cbf_mixed_storage_zero_size()) return 402;
+    if (zeroFromC.a != 0xabcdeu || zeroFromC.b != 0x54321u
+        || zeroFromC.c != 0x123456789aULL) return 403;
+    CBF_MixedStorageZero zeroFromFlat = default;
+    zeroFromFlat.a = 0xabcdeu; zeroFromFlat.b = 0x54321u; zeroFromFlat.c = 0x123456789aULL;
+    if (cbf_mixed_storage_zero_check(zeroFromFlat) != 1) return 404;
+
+    CBF_MixedStorageCharMix charMixFromC = cbf_mixed_storage_charmix_from_c();
+    if ((int)sizeof(CBF_MixedStorageCharMix) != cbf_mixed_storage_charmix_size()) return 405;
+    if (charMixFromC.a != 5u || charMixFromC.b != 0x1234567u) return 406;
+    CBF_MixedStorageCharMix charMixFromFlat = default;
+    charMixFromFlat.a = 5u; charMixFromFlat.b = 0x1234567u;
+    if (cbf_mixed_storage_charmix_check(charMixFromFlat) != 1) return 407;
+
+    CBF_MixedStorageBeforeInt beforeIntFromC = cbf_mixed_storage_before_int_from_c();
+    if ((int)sizeof(CBF_MixedStorageBeforeInt) != cbf_mixed_storage_before_int_size()) return 408;
+    if (beforeIntFromC.x != -99 || beforeIntFromC.a != 0xabcdeu
+        || beforeIntFromC.b != 0xfedcbu) return 409;
+    CBF_MixedStorageBeforeInt beforeIntFromFlat = default;
+    beforeIntFromFlat.x = -99; beforeIntFromFlat.a = 0xabcdeu; beforeIntFromFlat.b = 0xfedcbu;
+    if (cbf_mixed_storage_before_int_check(beforeIntFromFlat) != 1) return 410;
+
+    CBF_MixedStorageAfterChar afterCharFromC = cbf_mixed_storage_after_char_from_c();
+    if ((int)sizeof(CBF_MixedStorageAfterChar) != cbf_mixed_storage_after_char_size()) return 411;
+    if (afterCharFromC.c != 'w' || afterCharFromC.a != 0xabcdef0123ULL
+        || afterCharFromC.s != -321) return 412;
+    CBF_MixedStorageAfterChar afterCharFromFlat = default;
+    afterCharFromFlat.c = 'w'; afterCharFromFlat.a = 0xabcdef0123ULL; afterCharFromFlat.s = -321;
+    if (cbf_mixed_storage_after_char_check(afterCharFromFlat) != 1) return 413;
+
+    CBF_MixedStorageAroundChar aroundCharFromC = cbf_mixed_storage_around_char_from_c();
+    if ((int)sizeof(CBF_MixedStorageAroundChar) != cbf_mixed_storage_around_char_size()) return 414;
+    if (aroundCharFromC.x != 'q' || aroundCharFromC.a != -1000
+        || aroundCharFromC.b != 300000 || aroundCharFromC.y != 'z') return 415;
+    CBF_MixedStorageAroundChar aroundCharFromFlat = default;
+    aroundCharFromFlat.x = 'q'; aroundCharFromFlat.a = -1000;
+    aroundCharFromFlat.b = 300000; aroundCharFromFlat.y = 'z';
+    if (cbf_mixed_storage_around_char_check(aroundCharFromFlat) != 1) return 416;
+
     // ---- Section R: extern global variables (header-bind + .c auto-extern) ---
     // mathlib.h declares `extern int/double/const char*` globals; the import-package
     // path binds them as declaration-only, mutable CFlat globals resolved against
@@ -1659,6 +1771,21 @@ extern int main()
     OpqClash clashed = {a = 1, b = 2};
     if (sizeof(OpqClash) != 8) return 368;
     if (clashed.b != 2) return 369;
+    // The no-forward twin: CFlat keeps 8 bytes while the C definition of the same tag is 16.
+    OpqNoFwd noFwd = {a = 1, b = 2};
+    if (sizeof(OpqNoFwd) != 8) return 372;
+    if (noFwd.b != 2) return 373;
+    if (opq_nofwd_size() != 16) return 374;
+    // The typedef-named C record keeps its 16-byte layout (master behaviour): sizeof and the C view agree.
+    if (sizeof(TD) != 16) return 375;
+    if (td_size() != 16) return 376;
+    if (sizeof(NF) != 8) return 377;
+    if (sizeof(NFT) != sizeof(NF)) return 378;
+    // With the forward, OUTW and nfw_byval stay as on master (no clash refusal).
+    OUTW* outw = outw_get();
+    if (outw.z != 77) return 379;
+    NFW nfw = default;
+    if (nfw_byval(nfw) != 41) return 380;
 
     // Identical C layouts under two headers: accepted.
     CTagSame ctSame = default;

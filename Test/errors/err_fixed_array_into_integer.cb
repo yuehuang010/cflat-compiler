@@ -1,0 +1,42 @@
+// A fixed array is a pointer: storing it into an integer slot is refused like a view or pointer.
+struct ArrnumS { int value = default; };
+struct ArrnumAgg<T> { T value = default; };
+int[3] arrnumGlobal = { 7, 8, 9 };
+expect_error("from a value of type 'int[3]' - a pointer is not a number") {
+    int arrnumGlobalBad = arrnumGlobal;
+}
+extern int main()
+{
+    expect_error("from a value of type 'int[3]' - a pointer is not a number") {
+        int[3] arr = { 7, 8, 9 };
+        int x = arr;
+    }
+    expect_error("from a value of type 'int[3]' - a pointer is not a number") {
+        int[3] arr = { 7, 8, 9 };
+        int x = 0;
+        x = arr;
+    }
+    expect_error("from a value of type 'int[3]' - a pointer is not a number") {
+        int[3] arr = { 7, 8, 9 };
+        int x = 0;
+        x += arr;
+    }
+    expect_error("from a value of type 'int[3]' - a pointer is not a number") {
+        int[3] arr = { 7, 8, 9 };
+        ArrnumS s = { value = arr };
+    }
+    expect_error("from a value of type 'int[3]' - a pointer is not a number") {
+        int[3] arr = { 7, 8, 9 };
+        ArrnumAgg<int> a = { value = arr };
+    }
+    expect_error("from a value of type 'int[3]' - a pointer is not a number") {
+        int[3] arr = { 7, 8, 9 };
+        ArrnumS s = { .value = arr };
+    }
+    expect_error("from a value of type 'int[3]' - a pointer is not a number") {
+        int[3] arr = { 7, 8, 9 };
+        int[2] e = { 1, 2 };
+        e[0] = arr;
+    }
+    return 0;
+}

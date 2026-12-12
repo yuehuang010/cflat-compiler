@@ -94,6 +94,139 @@ namespace cflat_cinterop
 {
     using namespace clang;
 
+    static bool CxxSFINAEIdentifier(const IdentifierInfo* identifier)
+    {
+        return identifier != nullptr
+            && (identifier->isStr("enable_if") || identifier->isStr("enable_if_t"));
+    }
+
+    static bool CxxDependentTraitType(const NestedNameSpecifier& qualifier)
+    {
+        const Type* type = qualifier.getAsType();
+        return type != nullptr && type->getAs<TemplateSpecializationType>() != nullptr;
+    }
+
+    // Member or name lookup on a dependent type can fail (SFINAE); sizeof-style expressions cannot.
+    class CxxDependentLookupVisitor : public RecursiveASTVisitor<CxxDependentLookupVisitor>
+    {
+    public:
+        bool found = false;
+
+        bool VisitCXXDependentScopeMemberExpr(CXXDependentScopeMemberExpr*) { found = true; return false; }
+        bool VisitDependentScopeDeclRefExpr(DependentScopeDeclRefExpr*) { found = true; return false; }
+    };
+
+    static bool CxxSFINAEDecltype(QualType type)
+    {
+        const auto* decltype_type = type->getAs<DecltypeType>();
+        if (decltype_type == nullptr || !decltype_type->isInstantiationDependentType()) return false;
+        CxxDependentLookupVisitor visitor;
+        visitor.TraverseStmt(const_cast<Expr*>(decltype_type->getUnderlyingExpr()));
+        return visitor.found;
+    }
+
+    // A dependent argument of a void-yielding alias (std::void_t<typename T::type>).
+    static bool CxxSFINAEArgument(QualType argument)
+    {
+        if (argument.isNull() || !argument->isInstantiationDependentType()) return false;
+        return CxxSFINAEDecltype(argument) || argument->getAs<DependentNameType>() != nullptr;
+    }
+
+    static bool CxxSFINAEType(QualType type)
+    {
+        if (type.isNull()) return false;
+        if (const auto* specialization = type->getAs<TemplateSpecializationType>())
+        {
+            const TemplateDecl* templ = specialization->getTemplateName().getAsTemplateDecl();
+            if (templ != nullptr && CxxSFINAEIdentifier(templ->getIdentifier())) return true;
+            // void_t-like alias: its canonical type ignores the argument, the written form uses it.
+            if (specialization->isTypeAlias() && type->isInstantiationDependentType()
+                && type.getCanonicalType()->isVoidType())
+                for (const TemplateArgument& argument : specialization->template_arguments())
+                    if (argument.getKind() == TemplateArgument::Type
+                        && CxxSFINAEArgument(argument.getAsType())) return true;
+        }
+        if (CxxSFINAEDecltype(type)) return true;
+        // A nested-type lookup on a parameter (typename T::type) fails for a CFlat struct.
+        if (const auto* dependent = type->getAs<DependentNameType>();
+            dependent != nullptr && CxxSFINAEArgument(type)) return true;
+        if (const auto* dependent = type->getAs<DependentNameType>())
+            return dependent->getIdentifier() != nullptr
+                && dependent->getIdentifier()->isStr("type")
+                && CxxDependentTraitType(dependent->getQualifier());
+        return false;
+    }
+
+    class CxxSFINAEDefaultExprVisitor
+        : public RecursiveASTVisitor<CxxSFINAEDefaultExprVisitor>
+    {
+    public:
+        bool found = false;
+
+        bool VisitTypeLoc(TypeLoc typeLoc)
+        {
+            found = CxxSFINAEType(typeLoc.getType());
+            return !found;
+        }
+
+        bool VisitDeclRefExpr(DeclRefExpr* expression)
+        {
+            const auto* named = llvm::dyn_cast<NamedDecl>(expression->getDecl());
+            found = named != nullptr && CxxSFINAEIdentifier(named->getIdentifier());
+            return !found;
+        }
+
+        bool VisitDependentScopeDeclRefExpr(DependentScopeDeclRefExpr* expression)
+        {
+            found = CxxSFINAEIdentifier(expression->getNameInfo().getName().getAsIdentifierInfo());
+            return !found;
+        }
+
+        bool VisitCXXDependentScopeMemberExpr(CXXDependentScopeMemberExpr* expression)
+        {
+            const IdentifierInfo* member =
+                expression->getMemberNameInfo().getName().getAsIdentifierInfo();
+            found = CxxSFINAEIdentifier(member)
+                || (member != nullptr && member->isStr("type")
+                    && CxxDependentTraitType(expression->getQualifier()));
+            return !found;
+        }
+    };
+
+    static bool CxxSFINAEDefaultExpression(const Expr* expression)
+    {
+        if (expression == nullptr) return false;
+        if (CxxSFINAEType(expression->getType())) return true;
+        CxxSFINAEDefaultExprVisitor visitor;
+        visitor.TraverseStmt(const_cast<Expr*>(expression));
+        return visitor.found;
+    }
+
+    class CxxTemplateTypeParamUseVisitor
+        : public RecursiveASTVisitor<CxxTemplateTypeParamUseVisitor>
+    {
+    public:
+        CxxTemplateTypeParamUseVisitor(unsigned depth, const std::vector<int>& typeIndices,
+            std::vector<uint8_t>& uses)
+            : depth_(depth), typeIndices_(typeIndices), uses_(uses) {}
+
+        bool VisitTemplateTypeParmType(const TemplateTypeParmType* type)
+        {
+            if (type->getDepth() == depth_ && type->getIndex() < typeIndices_.size())
+            {
+                const int typeIndex = typeIndices_[type->getIndex()];
+                if (typeIndex >= 0 && static_cast<size_t>(typeIndex) < uses_.size())
+                    uses_[static_cast<size_t>(typeIndex)] = 1;
+            }
+            return true;
+        }
+
+    private:
+        unsigned depth_;
+        const std::vector<int>& typeIndices_;
+        std::vector<uint8_t>& uses_;
+    };
+
     static bool HasTrivialUsableCopyAssignment(const CXXRecordDecl* record)
     {
         for (const CXXMethodDecl* method : record->methods())
@@ -5237,6 +5370,8 @@ namespace cflat_cinterop
                         CanonicalSpelling(ctx, ctx.getTypeDeclType(llvm::cast<TypeDecl>(ed))));
                     e.isUnnamedEnum = true;
                     e.underlyingType = CanonicalSpelling(ctx, ed->getIntegerType());
+                    if (!ed->isScoped() && !ed->getPromotionType().isNull())
+                        e.promotedType = CanonicalSpelling(ctx, ed->getPromotionType());
                     e.isScoped = ed->isScoped();
                 }
             }
@@ -5682,8 +5817,56 @@ namespace cflat_cinterop
                     llvm::raw_string_ostream head(ct.head);
                     ftd->getTemplateParameters()->print(head, ctx, pp);
                     head.flush();
+                    ct.hasConstraint = ftd->getTemplateParameters()->getRequiresClause() != nullptr
+                        || !ctor->getTrailingRequiresClause().isNull();
+                    std::vector<int> templateTypeIndices;
+                    unsigned templateTypeDepth = 0;
+                    bool hasTemplateTypeDepth = false;
+                    for (const NamedDecl* parameter : *ftd->getTemplateParameters())
+                    {
+                        if (const auto* type = llvm::dyn_cast<TemplateTypeParmDecl>(parameter))
+                        {
+                            if (!hasTemplateTypeDepth)
+                            {
+                                templateTypeDepth = type->getDepth();
+                                hasTemplateTypeDepth = true;
+                            }
+                            templateTypeIndices.push_back(
+                                static_cast<int>(ct.templateTypeParamNames.size()));
+                            ct.templateTypeParamNames.push_back(type->getNameAsString());
+                            ct.templateTypeParamDefaulted.push_back(type->hasDefaultArgument() ? 1 : 0);
+                            ct.hasRequiredOtherTemplateParameter =
+                                ct.hasRequiredOtherTemplateParameter || type->isParameterPack();
+                            ct.hasConstraint = ct.hasConstraint || type->hasTypeConstraint()
+                                || (type->hasDefaultArgument()
+                                    && CxxSFINAEType(type->getDefaultArgument().getArgument().getAsType()));
+                        }
+                        else if (const auto* value = llvm::dyn_cast<NonTypeTemplateParmDecl>(parameter))
+                        {
+                            templateTypeIndices.push_back(-1);
+                            ct.hasRequiredOtherTemplateParameter = ct.hasRequiredOtherTemplateParameter
+                                || !value->hasDefaultArgument();
+                            ct.hasConstraint = ct.hasConstraint || (value->hasDefaultArgument()
+                                && (CxxSFINAEType(value->getType())
+                                    || CxxSFINAEDefaultExpression(
+                                        value->getDefaultArgument().getArgument().getAsExpr())));
+                        }
+                        else if (const auto* templ = llvm::dyn_cast<TemplateTemplateParmDecl>(parameter))
+                        {
+                            templateTypeIndices.push_back(-1);
+                            ct.hasRequiredOtherTemplateParameter = ct.hasRequiredOtherTemplateParameter
+                                || !templ->hasDefaultArgument();
+                        }
+                    }
                     for (const ParmVarDecl* p : ctor->parameters())
                     {
+                        ct.paramTemplateTypeUses.emplace_back(ct.templateTypeParamNames.size(), 0);
+                        if (hasTemplateTypeDepth)
+                        {
+                            CxxTemplateTypeParamUseVisitor uses(
+                                templateTypeDepth, templateTypeIndices, ct.paramTemplateTypeUses.back());
+                            uses.TraverseType(p->getType());
+                        }
                         // Non-dependent parameters are stored canonical: a typedef ("Small") classifies as its scalar.
                         QualType paramType = p->getType();
                         if (!paramType->isDependentType()) paramType = paramType.getCanonicalType();
@@ -6910,6 +7093,8 @@ namespace cflat_cinterop
 
                 RawRecord rec;
                 rec.name = rd->getNameAsString();
+                rec.anonymousTypedef = anonymousTypedef;
+                if (const RecordDecl* def = rd->getDefinition()) rec.forwardDeclared = def->getPreviousDecl() != nullptr;
                 // An unnamed record keeps an empty name - the caller synthesizes its tag, and a
                 // qualified spelling would hand it the "(unnamed struct at ...)" placeholder.
                 rec.qualifiedName = rec.name;
@@ -8105,6 +8290,21 @@ namespace cflat_cinterop
                             std::cout << "[verbose]   C++ namespace variable " << qualified
                                       << " rounded long double to double (loss of precision)\n";
                         g.isCxxConstexpr = true;
+                        // KFOLD: a reference binds the header object, as for an integer (float / double
+                        // only: a long double object is wider than CFlat's double shadow).
+                        const QualType objectType = vd->getType().getCanonicalType().getUnqualifiedType();
+                        if (!ctx.hasSameType(objectType, ctx.DoubleTy) && !ctx.hasSameType(objectType, ctx.FloatTy))
+                        {
+                            st.out.globals.push_back(std::move(g));
+                            return true;
+                        }
+                        const std::string objectLinkage = CxxLinkageName(ctx, vd);
+                        g.foldedObjectSymbol = g.isInternalLinkage
+                            ? StaticCxxGlobalAlias(st.req.cxxImportGroupKey, objectLinkage) : objectLinkage;
+                        if (g.isInternalLinkage)
+                            for (auto* list : {&st.out.weakPromoteSymbols, &st.out.weakPromotePerGroupSymbols})
+                                if (std::find(list->begin(), list->end(), objectLinkage) == list->end())
+                                    list->push_back(objectLinkage);
                         st.out.globals.push_back(std::move(g));
                         return true;
                     }

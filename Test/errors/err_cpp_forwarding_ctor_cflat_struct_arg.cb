@@ -31,4 +31,34 @@ extern int main()
         CsErrS* pk = &o;
         int ktv = cpp_krseg.KrsegKtpar(pk, {1}).v;
     }
+    expect_error("has no C++ spelling") {
+        CsErrS* pk = &o;
+        cpp_krseg.KrsegKtpar k{pk, {1}};
+    }
+    expect_error("has no C++ spelling") {
+        CsErrS* pk = &o;
+        cpp_krseg.KrsegKtparVpMix s{pk, {1}};
+    }
+    expect_error("has no C++ spelling") {
+        CsErrS* pk = &o;
+        cpp_krseg.KrsegKtparOvT s{pk, {1}};
+    }
+    expect_error("has no C++ spelling") {
+        CsErrS* pk = &o;
+        cpp_krseg.KrsegKtparIsVoid s{pk, {1}};
+    }
+    // KTBRACE r3: another template T position must not make two opaque pointers spellable.
+    expect_error("has no C++ spelling") {
+        CsErrS* pk = &o;
+        cpp_krseg.KrsegKtbraceTwinPtr s{pk, pk};
+    }
+    expect_error("has no C++ spelling") {
+        CsErrS* pk = &o;
+        cpp_krseg.KrsegKtbraceTwinPtrMixed s{pk, pk};
+    }
+    // KTBRACE r4: a plain template default does not make T* spellable.
+    expect_error("has no C++ spelling") {
+        CsErrS* pk = &o;
+        cpp_krseg.KrsegKtbracePlainDefault s{pk, {1}};
+    }
 }

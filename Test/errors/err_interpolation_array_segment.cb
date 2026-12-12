@@ -1,0 +1,15 @@
+// A fixed non-char array segment has no operator string; refuse it like an ordinary call.
+// A string** segment is refused too (only string and string* format).
+extern int main()
+{
+    expect_error("no overload of 'operator string' matches the given arguments") {
+        string s = "abc";
+        string* p = &s;
+        string** pp = &p;
+        string q = "[{pp}]";
+    }
+    expect_error("no overload of 'operator string' matches the given arguments");
+    int[2] a = {1, 2};
+    string r = "[{a}]";
+    return 0;
+}

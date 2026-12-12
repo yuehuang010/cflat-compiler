@@ -443,6 +443,40 @@ class Regex
         return _newNodeRepeat(atom, nVal, mVal);
     }
 
+    // True if a valid {n}, {n,} or {n,m} quantifier starts at the cursor; consumes nothing.
+    bool _braceQuantAhead()
+    {
+        int p = 1;                                  // offset 0 is the '{'
+        int lo = 0;
+        int nd = 0;
+        while (true)
+        {
+            i8 d = _peekAt(p);
+            if (d < '0' || d > '9') break;
+            lo = lo * 10 + ((int)d - (int)'0');
+            p++; nd++;
+        }
+        if (nd == 0) return false;
+        int hi = lo;
+        if (_peekAt(p) == ',')
+        {
+            p++;
+            hi = -1;                                // {n,} is unbounded
+            int md = 0;
+            int v = 0;
+            while (true)
+            {
+                i8 d = _peekAt(p);
+                if (d < '0' || d > '9') break;
+                v = v * 10 + ((int)d - (int)'0');
+                p++; md++;
+            }
+            if (md > 0) hi = v;
+        }
+        if (_peekAt(p) != '}') return false;
+        return hi == -1 || hi >= lo;
+    }
+
     // Parse a single atom: group, class, '.', anchor, escape, or literal byte.
     int _parseAtom()
     {
@@ -467,6 +501,9 @@ class Regex
         if (c == '^') { _consume(); return _newNodeAssert(0); }
         if (c == '$') { _consume(); return _newNodeAssert(1); }
         if (c == '\\') { _consume(); return _parseEscape(); }
+        // A quantifier with nothing to repeat ('(?' also lands here via the group body).
+        if (c == '*' || c == '+' || c == '?') { _ok = false; return -1; }
+        if (c == '{' && _braceQuantAhead()) { _ok = false; return -1; }
         if (c == 0) { _ok = false; return -1; }
         _consume();
         ByteSet bs; bs._zero(); bs.setBit((int)c & 0xFF);

@@ -58,6 +58,9 @@ T pick<T>(T a, T b)
     }
 }
 
+// A u64 value argument: a u64 define keeps its unsigned type, so 18446744073709551615 is not -1.
+struct NuMax<u64 K> { u64 get() { return K; } };
+
 extern int main()
 {
     if const (CLI_DEF_ON)
@@ -99,5 +102,17 @@ extern int main()
     simd<float, CLI_SIMD_LANES> defineLanes = 3.0;
     simd<float, CLI_CONST_LANES> constLanes = 4.0;
     printf("simd define=%d const=%d\n", (int)defineLanes[0], (int)constLanes[0]);
+
+    // Wide -D integers are typed as their literals: 3000000000 is i64, 7u is unsigned int (7u - 8 wraps),
+    // 0x80000000 is unsigned int, and a wide define folds in an if const.
+    int wideIfConst = 0;
+    if const (CLI_DEF_BIG > 0) { wideIfConst = 1; }
+    i64 wideBig = CLI_DEF_BIG;
+    printf("wide big=%lld u=%u umin8=%u hex=%u ifc=%d\n", wideBig, CLI_DEF_U, CLI_DEF_U - 8,
+           CLI_DEF_HEX, wideIfConst);
+    // A negative unsigned define is unary minus on 5u: u32 4294967291.
+    printf("neg u=%u\n", CLI_DEF_NEGU);
+    NuMax<CLI_DEF_U64MAX> umax = default;
+    printf("u64 max=%llu\n", umax.get());
     return 0;
 }

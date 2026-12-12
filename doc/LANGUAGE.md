@@ -177,21 +177,19 @@ conversion, so `toString()` and the `string` conversion operator do the decimal
 conversion in CFlat. Pass an `i128` to a variadic C function only after converting it
 yourself.
 
-**Mixed-signedness arithmetic follows C's usual arithmetic conversions, with one deliberate
-difference in the RESULT width.** An `i8`/`i16`/`u8`/`u16` operand is promoted to a signed
-`i32` before the operation, so `(i8)-1 < (u8)3` is true and `(i8)-1 / (u8)3` is `0`, exactly as
-C computes them. Unlike C, when BOTH operands were sub-int the result is narrowed back to the
-wider operand's width, so a narrow expression keeps its narrow type: `(u8)200 + (u8)100` is
-`44`, not `300`. The narrowing is invisible when the result is stored back into a
-sub-int variable, but it IS visible when a widening operand overflows the narrow width and the
-result is read as an `int`: `(u8)200 * 1000` is `3392`, not `200000`, and `(u8)200 << 2` is `32`,
-not `800`. Signedness itself - `/`, `%`, the comparisons and `>>` - now follows C.
+**Mixed-signedness arithmetic follows C's usual arithmetic conversions.** An
+`i8`/`i16`/`u8`/`u16` operand is promoted to a signed `i32` before the operation, and the result
+IS that `int`, exactly as C computes it: `(i8)-1 < (u8)3` is true, `(i8)-1 / (u8)3` is `0`,
+`(u8)200 + (u8)100` is `300`, `(u8)200 * 1000` is `200000`, and `(u8)200 << 2` is `800`.
+Storing the result into a sub-int variable truncates at the store (`u8 r = a + b;` with
+`a = 200`, `b = 100` leaves `r` at `44`). Signedness - `/`, `%`, the comparisons and `>>` -
+follows C.
 At 32 bits and wider the C rule applies unchanged: the unsigned operand wins when its width
 covers the other's, so `(i32)-1 < (u32)3` is false.
 
 Unary `-` and `~` on a sub-int operand, and a `?:` whose two arms are sub-int with DIFFERENT
-signedness, are C-exact with no narrowing back: the result is a signed `int`. So `-(u8)128` is
-`-128`, `~(u8)128` is `-129`, and `cond ? (u8)255 : (i8)-1` is `-1`. Storing the result back
+signedness, are C-exact as well: the result is a signed `int`. So `-(u8)128` is
+`-128`, `~(u8)128` is `-129`, and `cond ? (u8)255 : (i8)-1` is `-1` when `cond` is false. Storing the result back
 into a narrow variable truncates as C does (`u8 x = -(u8)128;` leaves `x` at `128`), and so does
 returning it from a function whose declared return type is narrower (`u8 f(u8 x) { return -x; }`
 returns `128` for `x == 128`).
@@ -3491,7 +3489,7 @@ Note: `program` remains required at the start of a managed-entry-point definitio
 **Reserved compiler intrinsics** (built-in pseudo-functions - cannot be redefined):
 
 `annotationof`, `construct_at`, `embed`, `expect_error`, `is_assignable`, `is_const`, `is_copyable`,
-`is_cpp_class`, `is_interface`, `is_pointer`, `is_primitive`, `is_string`, `is_unique`, `json_const`, `nameof`,
+`is_cpp_class`, `is_enum`, `is_interface`, `is_pointer`, `is_primitive`, `is_string`, `is_unique`, `json_const`, `nameof`,
 `reflect`, `reflect_set`, `sizeof`, `typeof`, `xml_const`
 
 **Compiler-recognized methods** (not reserved - you define them on a type, the

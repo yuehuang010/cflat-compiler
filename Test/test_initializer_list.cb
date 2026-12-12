@@ -118,8 +118,42 @@ struct ArrfillNativeAliasHolder { ArrfillNativeAlias arr = default; };
 struct ArrfillNativeDouble { double[3] arr = default; };
 struct ArrfillNativeOuter { ArrfillNativeDouble h = default; };
 struct ArrfillNativeFieldDefault { ArrfillNativeDouble h = {arr = 6}; };
+struct ElideNativeSD { double d = 0.0; int i = 0; };
+struct ElideNativeSI { int a = 0; double b = 0.0; };
+struct ElideNativeU8 { u8 b = 0; int k = 7; };
+struct ElideNativeU8Holder { ElideNativeU8 sc = default; };
+struct ElideNativeBool { bool b = false; int k = 7; };
+struct ElideNativeBoolHolder { ElideNativeBool sb = default; };
+struct ElideNativeReturnHolder { ElideNativeSD sd = default; };
+struct ElideNativeArrayDefault { int[3] a = {1, 2, 3}; int k = 7; };
+struct ElideNativeArrayDefaultHolder { ElideNativeArrayDefault sa = default; };
+struct ElideNativeArrayHolder { ElideNativeSD[3] arr = default; };
+struct ElideNativeFieldHolder { ElideNativeSD sd = default; };
+struct ElideNativeIntHolder { ElideNativeSI si = default; };
+struct ElideNativeOuter { ElideNativeFieldHolder h = {sd = 4}; };
+struct ElideNativeGeneric<T> { T value = default; };
+ElideNativeReturnHolder ElideNativeReturn(int value) { return {sd = value}; }
+int ElideNativeTake(ElideNativeFieldHolder h) { return (int)h.sd.d; }
 struct FbaShort  { int[3] a = { 4 }; };                     // short list: trailing slots zero
 struct FbaChar   { char[4] c = { 'a', 'b', 'c' }; };        // char element, NUL-terminated tail
+struct StrfCF   { char[6] c = default; };                    // string literal into a char[N] field
+struct StrfIn   { char[6] c = default; };
+struct StrfOut  { StrfIn i = default; int z = 9; };         // nested struct field
+struct StrfGen<T> { char[6] c = default; T v = default; };  // generic owner
+struct StrfEmpty { char[4] c = default; };
+struct StrfU8   { u8[6] c = default; };
+struct StrfI8   { i8[6] c = default; };
+struct StrfEsc  { char[4] c = default; };
+struct StrfArrEl { char[6] c = default; };
+struct StrfArr  { StrfArrEl[2] a = default; };             // struct element holding a char field
+// Byte-wise compare of a literal copy against the local `char[N] r = "...";` oracle.
+int StrfDiff(char* a, char* b, int n) { int bad = 0; for (int i = 0; i < n; i++) if (a[i] != b[i]) bad++; return bad; }
+struct FbaCopy   { int[3] f = default; };                     // named copy of a local array
+struct FbaCopyK  { int k = 0; int[3] f = default; };          // mixed list: scalar then array
+struct FbaOuter  { FbaCopy inner = default; };                // nested named copy
+struct FbaGen<T> { T[3] f = default; };                       // generic array field
+struct FbaElem   { int v = 0; };
+struct FbaElemArr { FbaElem[2] ss = default; };               // array of struct elements
 struct FbaPtr    { FbIn*[2] p = { nullptr, nullptr }; };    // pointer ELEMENT, positional
 struct FbaNamed  { FbSeed[2] s = { x = 5 }; };              // NAMED list: seed once, splat over N
 struct FbaStr    { string[2] s = { "ab", "cd" }; };         // OWNING element: value + no leak
@@ -1785,6 +1819,7 @@ int TestNbconstNestedBraceAcceptSet()
 // KTPAR: paren C++ ctor wrappers spell a CFlat record pointer as `void *` for a non-template void* ctor
 // (clang++ -std=c++20 binds Hf* to void*); a template `T*` ctor refuses it (see err_cpp_forwarding_ctor_cflat_struct_arg).
 struct KtparHf { int f = 0; };
+struct KtparGf { int g = 0; };
 
 int TestKtparOpaquePointerParen()
 {
@@ -1799,6 +1834,43 @@ int TestKtparOpaquePointerParen()
     delete heap;
     cpp_krseg.KrsegKtparOv1 overload = cpp_krseg.KrsegKtparOv1(ph, {1});
     passed += Test("ktpar void* overload over int* picks void*", overload.v, 1);
+    return passed;
+}
+
+int TestKtbraceNonTemplateBoolAccept()
+{
+    int passed = 0;
+    KtparHf hb;
+    KtparHf* ph = &hb;
+    cpp_krseg.KrsegKtparBoolVp accepted{ph, {1}};
+    passed += Test("ktbrace bool/void* non-template set picks void*", accepted.v, 2);
+    return passed;
+}
+
+int TestKtbraceTemplateViabilityAcceptSet()
+{
+    int passed = 0;
+    KtparHf hb;
+    KtparHf* ph = &hb;
+    KtparGf gb;
+    KtparGf* pg = &gb;
+    cpp_krseg.KrsegKtbraceDeductionConflict conflict{ph, 5};
+    cpp_krseg.KrsegKtbraceRequires constrained{ph, {1}};
+    cpp_krseg.KrsegKtbraceEnableIf enabled{ph, {1}};
+    cpp_krseg.KrsegKtbraceTrailingRequires trailing{ph, {1}};
+    cpp_krseg.KrsegKtbraceTwinPtrMixed different{ph, pg};
+    passed += Test("ktbrace conflicting template deduction selects void*", conflict.v, 1);
+    passed += Test("ktbrace requires removes template candidate", constrained.v, 1);
+    passed += Test("ktbrace enable_if removes template candidate", enabled.v, 1);
+    passed += Test("ktbrace trailing requires removes template candidate", trailing.v, 1);
+    // KTBRACE r4: different opaque pointees conflict for the repeated T.
+    passed += Test("ktbrace different opaque pointers conflict and select void*", different.v, 1);
+    cpp_krseg.KrsegKtbraceVoidT voidDefault{ph, {1}};
+    cpp_krseg.KrsegKtbraceDecltype decltypeDefault{ph, {1}};
+    passed += Test("ktbrace void_t default over opaque pointer selects void*", voidDefault.v, 1);
+    passed += Test("ktbrace decltype default over opaque pointer selects void*", decltypeDefault.v, 1);
+    cpp_krseg.KrsegKtbraceNestedType nestedDefault{ph, {1}};
+    passed += Test("ktbrace nested-type default over opaque pointer selects void*", nestedDefault.v, 1);
     return passed;
 }
 
@@ -2163,6 +2235,87 @@ int TestArrfillNativeElementConversions()
     return passed;
 }
 
+int TestBraceElisionNativeStructFields()
+{
+    int passed = 0;
+    const int elisionConst = 6;
+    int runtimeValue = 6;
+    ElideNativeSD directDouble = {d = runtimeValue};
+    ElideNativeFieldHolder runtimeDouble = {sd = runtimeValue};
+    passed += Test("arrfill elision runtime int to double matches direct field",
+        directDouble.d == 6.0 && runtimeDouble.sd.d == directDouble.d, true);
+    int byteValue = 200;
+    ElideNativeU8 directU8 = {b = byteValue};
+    ElideNativeU8Holder runtimeU8 = {sc = byteValue};
+    passed += Test("arrfill elision runtime int to u8 matches direct field",
+        directU8.b == 200 && runtimeU8.sc.b == directU8.b, true);
+    ElideNativeBool directBool = {b = 2};
+    ElideNativeBoolHolder elidedBool = {sb = 2};
+    passed += Test("arrfill elision int to bool matches direct field",
+        directBool.b && elidedBool.sb.b == directBool.b, true);
+    ElideNativeReturnHolder returned = ElideNativeReturn(runtimeValue);
+    passed += Test("arrfill elision L25 returns runtime int in first double leaf",
+        returned.sd.d == 6.0 && returned.sd.i == 0, true);
+
+    ElideNativeArrayHolder arrayHolder = {arr = elisionConst};
+    passed += Test("arrfill elision S1 initializes first array leaf", arrayHolder.arr[0].d == 6.0
+        && arrayHolder.arr[0].i == 0 && arrayHolder.arr[1].d == 0.0
+        && arrayHolder.arr[2].d == 0.0, true);
+    ElideNativeFieldHolder fieldHolder = {sd = elisionConst};
+    passed += Test("arrfill elision S2 initializes first struct leaf",
+        fieldHolder.sd.d == 6.0 && fieldHolder.sd.i == 0, true);
+    ElideNativeGeneric<ElideNativeSD> genericHolder = {value = 6};
+    passed += Test("arrfill elision L09 reaches generic first leaf",
+        genericHolder.value.d == 6.0 && genericHolder.value.i == 0, true);
+    ElideNativeFieldHolder* heapHolder = new ElideNativeFieldHolder{sd = 3};
+    passed += Test("arrfill elision L26 initializes new first leaf",
+        heapHolder.sd.d == 3.0 && heapHolder.sd.i == 0, true);
+    delete heapHolder;
+    ElideNativeOuter outer = {};
+    passed += Test("arrfill elision L27 initializes default first leaf",
+        outer.h.sd.d == 4.0 && outer.h.sd.i == 0, true);
+    passed += Test("arrfill elision L29 initializes by-value brace argument",
+        ElideNativeTake({sd = 2}), 2);
+    ElideNativeFieldHolder floatingHolder = {sd = 2.5};
+    passed += Test("arrfill elision L30 converts floating first leaf",
+        floatingHolder.sd.d == 2.5 && floatingHolder.sd.i == 0, true);
+    ElideNativeIntHolder intHolder = {si = 6};
+    passed += Test("arrfill elision L31 preserves native int-first value",
+        intHolder.si.a == 6 && intHolder.si.b == 0.0, true);
+    ElideNativeArrayDefaultHolder scalarArray = {sa = 6};
+    ElideNativeArrayDefaultHolder nestedArray = {sa = {a = {6}}};
+    passed += Test("arrfill elision array scalar matches nested brace tail",
+        scalarArray.sa.a[0] == 6 && scalarArray.sa.a[1] == 0
+        && scalarArray.sa.a[2] == 0 && scalarArray.sa.k == 7
+        && scalarArray.sa.a[0] == nestedArray.sa.a[0]
+        && scalarArray.sa.a[1] == nestedArray.sa.a[1]
+        && scalarArray.sa.a[2] == nestedArray.sa.a[2]
+        && scalarArray.sa.k == nestedArray.sa.k, true);
+    return passed;
+}
+
+int TestArrnumAccept()
+{
+    int passed = 0;
+    int[3] arrnumArr = {7, 8, 9};
+    int arrnumElem = arrnumArr[1];
+    passed += Test("arrnum accept element read into int", arrnumElem, 8);
+    int[3] arrnumCopy = arrnumArr;
+    passed += Test("arrnum accept fixed array copy", arrnumCopy[2], 9);
+    int* arrnumPtr = arrnumArr;
+    passed += Test("arrnum accept pointer decay into pointer", arrnumPtr[0], 7);
+    int arrnumCast = (int)arrnumArr;
+    passed += Test("arrnum accept explicit int cast", arrnumCast != 0, true);
+    i64 arrnumCast64 = (i64)arrnumArr;
+    passed += Test("arrnum accept explicit i64 cast", arrnumCast64 != 0, true);
+    bool arrnumBool = arrnumArr;
+    passed += Test("arrnum accept bool exempt from pointer rule", arrnumBool, true);
+    int[2][3] arrnumGrid = {{1, 2, 3}, {4, 5, 6}};
+    int arrnumCell = arrnumGrid[1][2];
+    passed += Test("arrnum accept nested element read", arrnumCell, 6);
+    return passed;
+}
+
 extern int main()
 {
     int passed = 0;
@@ -2185,9 +2338,13 @@ extern int main()
     total++; passed += Test("arrfill accept array view field unchanged", arrfillView.view[0] + arrfillView.view[1], 17);
     total += 9;
     passed += TestArrfillNativeScalarSites();
+    total += 7;
+    passed += TestArrnumAccept();
     total += 8;
     passed += TestArrfillNativeElementConversions();
-    total += 16;
+    total += 8;
+    passed += TestBraceElisionNativeStructFields();
+    total += 21;
     passed += TestDeclBraceScalarLvalues();
     total += 4;
     passed += TestRvbrValueCategory();
@@ -2633,6 +2790,63 @@ extern int main()
     FbaChar fbac;
     total++; passed += Test("fixed-array field brace char element", fbac.c[1], 'b');
     total++; passed += Test("fixed-array field brace char tail is NUL", (int)fbac.c[3], 0);
+
+    // A string literal into a char[N] field copies its bytes, as the local `char[N] r = "...";` does.
+    char[6] strfRef = "hi";
+    StrfCF strfNamed = { c = "hi" };
+    total++; passed += Test("char field literal named", StrfDiff(strfNamed.c, strfRef, 6), 0);
+    StrfCF strfDes = { .c = "hi" };
+    total++; passed += Test("char field literal designator", StrfDiff(strfDes.c, strfRef, 6), 0);
+    StrfCF* strfNew = new StrfCF{ c = "hi" };
+    total++; passed += Test("char field literal new-expression", StrfDiff(strfNew.c, strfRef, 6), 0);
+    StrfOut strfOut = { i = { c = "hi" } };
+    total++; passed += Test("char field literal nested struct", StrfDiff(strfOut.i.c, strfRef, 6) + (strfOut.z - 9), 0);
+    StrfGen<int> strfGen = { c = "hi", v = 3 };
+    total++; passed += Test("char field literal generic owner", StrfDiff(strfGen.c, strfRef, 6) + (strfGen.v - 3), 0);
+    char[6] strfExact = "hello";
+    StrfCF strfFit = { c = "hello" };
+    total++; passed += Test("char field literal exact fit", StrfDiff(strfFit.c, strfExact, 6), 0);
+    char[4] strfZero = "";
+    StrfEmpty strfEmp = { c = "" };
+    total++; passed += Test("char field literal empty", StrfDiff(strfEmp.c, strfZero, 4), 0);
+    StrfU8 strfU = { c = "hi" };
+    int strfUBad = 0;
+    for (int i = 0; i < 6; i++) if ((int)strfU.c[i] != (int)strfRef[i]) strfUBad++;
+    total++; passed += Test("u8 field literal copy", strfUBad, 0);
+    StrfI8 strfI = { c = "hi" };
+    int strfIBad = 0;
+    for (int i = 0; i < 6; i++) if ((int)strfI.c[i] != (int)strfRef[i]) strfIBad++;
+    total++; passed += Test("i8 field literal copy", strfIBad, 0);
+    char[4] strfEscRef = "a\0b";
+    StrfEsc strfEsc = { c = "a\0b" };
+    total++; passed += Test("char field literal escaped NUL", StrfDiff(strfEsc.c, strfEscRef, 4), 0);
+    StrfCF strfNull = { c = nullptr };
+    int strfNullNZ = 0;
+    for (int i = 0; i < 6; i++) if (strfNull.c[i] != 0) strfNullNZ++;
+    total++; passed += Test("char field literal null keeps zero store", strfNullNZ, 0);
+    StrfArr strfArr = { a = { {c = "hi"}, {c = "yo"} } };
+    char[6] strfYo = "yo";
+    total++; passed += Test("char field literal struct element", StrfDiff(strfArr.a[0].c, strfRef, 6) + StrfDiff(strfArr.a[1].c, strfYo, 6), 0);
+
+    // A named ARRAY source copies element by element (was the array's pointer bits). Each value
+    // is positional-weighted, so a pointer read or a reversed copy cannot produce it.
+    int[3] fca = { 1, 2, 3 };
+    FbaCopy fbcopy = { f = fca };
+    total++; passed += Test("fixed-array field copy named", fbcopy.f[0] * 100 + fbcopy.f[1] * 10 + fbcopy.f[2], 123);
+    FbaCopyK fbck = { k = 9, f = fca };
+    total++; passed += Test("fixed-array field copy mixed list", fbck.k * 1000 + fbck.f[0] * 100 + fbck.f[1] * 10 + fbck.f[2], 9123);
+    fca[0] = 50;
+    total++; passed += Test("fixed-array field copy is independent of source", fbcopy.f[0], 1);
+    FbaOuter fbout = { inner = { f = fca } };
+    total++; passed += Test("fixed-array field copy nested", fbout.inner.f[0] * 100 + fbout.inner.f[1] * 10 + fbout.inner.f[2], 5023);
+    FbaGen<int> fbgen = { f = fca };
+    total++; passed += Test("fixed-array field copy generic", fbgen.f[0] * 100 + fbgen.f[1] * 10 + fbgen.f[2], 5023);
+    FbaCopy* fbnew = new FbaCopy{ f = fca };
+    total++; passed += Test("fixed-array field copy via new", fbnew->f[0] * 100 + fbnew->f[1] * 10 + fbnew->f[2], 5023);
+    delete fbnew;
+    FbaElem[2] fbsrc = { {v = 4}, {v = 5} };
+    FbaElemArr fbea = { ss = fbsrc };
+    total++; passed += Test("fixed-array field copy struct elements", fbea.ss[0].v * 10 + fbea.ss[1].v, 45);
 
     // Pointer ELEMENT with a POSITIONAL list is legal (the named form is rejected - see
     // Test/errors/err_field_brace_reject.cb); nullptr must land as a real null store.
@@ -3317,7 +3531,11 @@ extern int main()
     passed += TestNbconstNestedBraceAcceptSet();
     total += 4;
     passed += TestKtparOpaquePointerParen();
-    total += 10;
+    total += 1;
+    passed += TestKtbraceNonTemplateBoolAccept();
+    total += 14;
+    passed += TestKtbraceTemplateViabilityAcceptSet();
+    total += 4;
     passed += TestCrefidNestedBraceReferenceMember();
     total += 17;
     passed += TestNestaggNestedBraceAggregate();

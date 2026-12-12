@@ -732,7 +732,7 @@ std::string MainListener::ResolveTypeArgEntryRaw(CFlatParser::TypeParameterEntry
         if (outUnresolvedTypeArgument != nullptr) *outUnresolvedTypeArgument = false;
         if (entry->shiftExpression() != nullptr && entry->typeSpecifier() == nullptr)
         {
-            auto folded = FoldCompileTimeIntWide(Compiler(entry), entry->shiftExpression());
+            auto folded = FoldCompileTimeValueArgSpelling(Compiler(entry), entry->shiftExpression());
             if (!folded)
             {
                 if (outUnresolvedTypeArgument != nullptr)
@@ -742,7 +742,7 @@ std::string MainListener::ResolveTypeArgEntryRaw(CFlatParser::TypeParameterEntry
                         entry->getText()));
                 return "0";
             }
-            return std::to_string(*folded);
+            return *folded;
         }
         auto* typeSpec = entry->typeSpecifier();
         // `unique` ownership qualifier (D10): a leading Identifier == "unique". Any other leading
@@ -1016,9 +1016,12 @@ std::string MainListener::ResolveTypeArgEntryRaw(CFlatParser::TypeParameterEntry
                                      return ParseDeclarationSpecifiers(d);
                                  };
                              LexicalConstParserScope lexicalScope(&parseType);
-                             return FoldCompileTimeIntWide(Compiler(entry), typeSpec->genericIdentifier());
+                             return FoldCompileTimeValueArgSpelling(Compiler(entry), typeSpec->genericIdentifier());
                          }())
-                    return std::to_string(*folded);
+                    return *folded;
+                else if (auto member = FoldQualifiedEnumMemberTypeArg(Compiler(entry),
+                             typeSpec->qualifiedGenericIdentifier()))
+                    return std::to_string(*member);
                 else if ((typeSpec->qualifiedGenericIdentifier() != nullptr || forceRootType)
                          && !Compiler(entry)->IsCxxForeignTypeRegistered(base))
                     // Silent: a dotted argument may be a value (`ns.Dir.Right`) folded later.
@@ -2340,10 +2343,15 @@ LLVMBackend::DeclTypeAndValue MainListener::ParseDeclarationSpecifiers(CFlatPars
                         // A plain dotted name from a C++ import: a class, or a typedef for a
                         // specialization (`std.string`). A miss is silent - the ordinary
                         // unknown-type diagnostic below is the right report for a typo.
-                        std::string cxxError;
-                        Compiler(declSpecs)->TryRequestCxxType(typeName, {}, typeName, cxxError);
-                        if (cxxError.find("could not be instantiated:") != std::string::npos)
-                            LogCxxErrorContext(typeSpec, cxxError);
+                        std::string cxxError = Compiler(declSpecs)->CxxClashedAnonEnumRefusal(typeName);
+                        if (!cxxError.empty())
+                            LogErrorContext(typeSpec, cxxError);   // B4: the whole name is ambiguous
+                        else
+                        {
+                            Compiler(declSpecs)->TryRequestCxxType(typeName, {}, typeName, cxxError);
+                            if (cxxError.find("could not be instantiated:") != std::string::npos)
+                                LogCxxErrorContext(typeSpec, cxxError);
+                        }
                     }
                     if (!canonicalTypeName.empty() && memberType == nullptr) typeName = canonicalTypeName;
                     if (resolvedDefaultedAlias) typeName = defaultedAliasType;
@@ -6117,7 +6125,7 @@ void MainListener::ParseFunctionDefinition(CFlatParser::FunctionDefinitionContex
             Compiler(), func, directReturnProbe, allParams, nullptr)
             == ValueStructReturnKind::AllBorrowedParam;
         const bool returnsMovedByValueParam = ReturnsOnlyMovedByValueParam(
-            func, directReturnProbe, allParams);
+            Compiler(), func, directReturnProbe, allParams);
         if (!returnType.external && compiler->TypeOwnsUniquePointer(returnType.TypeName))
         {
             std::string borrowedParam;
@@ -13434,7 +13442,9 @@ cxx_dtor_ready:
                     movedSource, typeName, slot, refusal);
                 if (verdict == LLVMBackend::CxxConvertingCtorResult::Converted)
                 {
-                    compiler->MarkVariableMoved(srcName);
+                    // RULING (B15): an explicit move of an imported C++ class value is not marked.
+                    if (!compiler->IsExplicitMoveExemptCxxClass(srcNV->TypeAndValue.TypeName))
+                        compiler->MarkVariableMoved(srcName);
                     return true;
                 }
                 if (verdict == LLVMBackend::CxxConvertingCtorResult::Refused)
@@ -13470,7 +13480,9 @@ cxx_dtor_ready:
                 LogErrorContext(moveExpr, moveRefusal);
             // RULING: the moved-from object is compile-time consumed but STILL destroyed at scope
             // exit - C++ has no null state to leave behind, so its destructor must run.
-            compiler->MarkVariableMoved(srcName);
+            // B15: an explicit move of an imported C++ class value stays readable (not marked).
+            if (!compiler->IsExplicitMoveExemptCxxClass(typeName))
+                compiler->MarkVariableMoved(srcName);
             return true;
         }
 
@@ -15224,8 +15236,34 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                         bareSpelling = true;
                 const std::string injected = !base.empty() && bareSpelling
                     ? InjectedClassInstance(base, declSpec) : std::string();
+                // GENBRACE: `Agg a{value = 3}` and `Agg a = {value = 3}` deduce from the named
+                // fields; a positional `Box b{3}` gets the refusal the explicit `Box<int> b{3}` gets.
+                auto* braceList = initDecl->LeftBrace() != nullptr ? initDecl->initializerList()
+                    : initDecl->initializer() != nullptr && initDecl->initializer()->LeftBrace() != nullptr
+                        ? initDecl->initializer()->initializerList() : nullptr;
+                const bool braced = initDecl->LeftBrace() != nullptr
+                    || (initDecl->initializer() != nullptr && initDecl->initializer()->LeftBrace() != nullptr);
+                // fieldInit() returns by value: keep the list alive for the whole scan.
+                const auto braceFields = braceList != nullptr ? braceList->fieldInit()
+                    : std::vector<CFlatParser::FieldInitContext*>{};
+                const bool positionalBraces = std::any_of(braceFields.begin(), braceFields.end(),
+                    [](auto* field) { return field->Identifier() == nullptr; });
                 if (!injected.empty())
                     typeAndValue.TypeName = injected;
+                else if (!base.empty() && positionalBraces)
+                {
+                    LogErrorContext(initDecl, std::format(
+                        "positional initializers are not supported for struct type '{}'; use 'field = value'",
+                        base));
+                    continue;
+                }
+                else if (!base.empty() && braced && !braceFields.empty()
+                    && !NativeTemplateDeclaresConstructor(base))
+                {
+                    const std::string mangled = DeduceDesignatedAggregateTemplate(base, braceList, initDecl);
+                    if (mangled.empty()) continue;
+                    typeAndValue.TypeName = mangled;
+                }
                 else if (!base.empty() && initDecl->initializer() != nullptr
                     && initDecl->initializer()->assignmentExpression() != nullptr)
                 {
@@ -15597,6 +15635,8 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                 bool pendingGlobalDefaultConstruction = false;
                 LLVMBackend::NamedVariable interfaceSourceNV;
                 bool haveInterfaceSourceNV = false;
+                // A produced class temp boxed to the heap; this plain local owns the box.
+                bool heapBoxedProducedTemp = false;
                 LLVMBackend::NamedVariable initializerSourceNV;
                 bool haveInitializerSourceNV = false;
                 // The initializer expression's null-cast provenance (NamedVariable::IsDataNullCast).
@@ -16016,12 +16056,19 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                             && hasDottedPostfix(hasDottedPostfix, assignmentExpression);
                         if (IsGroupedFoldCandidate(assignmentExpression))
                         {
-                            globalIntegerFoldCandidate = FoldCompileTimeInt(compiler, assignmentExpression);
+                            globalIntegerFoldCandidate = FoldCompileTimeIntWide(compiler, assignmentExpression);
+                            // The wide fold stops at INT64_MAX; a u64 member above it keeps the narrow fold's bits.
+                            if (!globalIntegerFoldCandidate)
+                                globalIntegerFoldCandidate = FoldCompileTimeInt(compiler, assignmentExpression);
                             if (globalIntegerFoldCandidate && initType != nullptr && initType->isIntegerTy())
                             {
-                                right = llvm::ConstantInt::get(initType,
-                                    llvm::APInt(initType->getIntegerBitWidth(),
-                                        static_cast<uint64_t>(*globalIntegerFoldCandidate), false, true));
+                                if (initType->isIntegerTy(1))
+                                    right = llvm::ConstantInt::getBool(initType->getContext(),
+                                        *globalIntegerFoldCandidate != 0);
+                                else
+                                    right = llvm::ConstantInt::get(initType,
+                                        llvm::APInt(initType->getIntegerBitWidth(),
+                                            static_cast<uint64_t>(*globalIntegerFoldCandidate), false, true));
                                 foldedGlobalIntegerInit = true;
                             }
                         }
@@ -16190,9 +16237,38 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 {
                                     // Shared boxing helper: shape rejection, data-pointer selection
                                     // and the owning-source transfer all live there now.
+                                    // A produced class temp in a local is boxed on the heap and owned by
+                                    // this local (as a reassign is), so reassign and scope exit free it.
+                                    bool boxesProducedTemp = !global_scope && !isStaticLocal
+                                        && !rightNV.TypeAndValue.Pointer
+                                        && compiler->BorrowedOwningStructTempQualifies(rightNV);
+                                    llvm::Value* producedStruct = right;
                                     right = BoxConcreteIntoInterface(
                                         assignmentExpression, right, rightNV.TypeAndValue.Pointer,
                                         structName, typeAndValue.TypeName, &rightNV);
+                                    auto* boxed = llvm::dyn_cast_or_null<llvm::InsertValueInst>(right);
+                                    if (boxesProducedTemp && boxed != nullptr
+                                        && llvm::isa<llvm::AllocaInst>(boxed->getInsertedValueOperand()))
+                                    {
+                                        if (auto* heapFat = compiler->BoxProducedClassTempOnHeap(
+                                                producedStruct, structName, typeAndValue.TypeName))
+                                        {
+                                            right = heapFat;
+                                            heapBoxedProducedTemp = true;
+                                        }
+                                        else
+                                        {
+                                            // C++ records keep the stack spill as a hidden local of this scope.
+                                            auto tempType = rightNV.TypeAndValue;
+                                            tempType.VariableName = "__cflat_iface_temp_" + typeAndValue.VariableName;
+                                            auto& tempVar = compiler->GetOrCreateStackVariable(tempType.VariableName);
+                                            tempVar.Storage = boxed->getInsertedValueOperand();
+                                            tempVar.Primary = nullptr;
+                                            tempVar.BaseType = rightNV.BaseType;
+                                            tempVar.TypeAndValue = tempType;
+                                            compiler->RecordMoveGenBind(tempType.VariableName);
+                                        }
+                                    }
                                 }
                                 // Provably unboxable: a primitive-element array / view / 'T**'.
                                 // The helper throws; the empty body keeps control out of the store.
@@ -16558,7 +16634,8 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                                 typeAndValue.TypeName, staticSlot, rightNV.Storage,
                                                 /*useMove*/ true, "into static local");
                                         }
-                                        if (bareSource) compiler->MarkVariableMoved(movedName);
+                                        if (bareSource && !compiler->IsExplicitMoveExemptCxxVariable(movedName))
+                                            compiler->MarkVariableMoved(movedName);
                                         continue;
                                     }
                                 }
@@ -17259,7 +17336,13 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                         true, typeAndValue.IsAlias || bindAliasReference,
                                         declaratorName, assignmentExpression);
                                 }
-                                srcIsUnsigned = rightNV.TypeAndValue.IsUnsignedInteger() != -1;
+                                auto sourceType = rightNV.TypeAndValue;
+                                if (sourceType.EnumBacking.empty())
+                                    if (const std::string enumKey =
+                                            compiler->ResolveEnumTypeName(sourceType.TypeName);
+                                        !enumKey.empty())
+                                        sourceType.EnumBacking = compiler->GetEnumBackingType(enumKey);
+                                srcIsUnsigned = sourceType.IsUnsignedInteger() != -1;
                                 genericFuncCallerName = rightNV.CallerName;
                                 // A copy of a holder carrying a bonded closure escapes the tracking:
                                 // the copy could then be returned or stored past the captured local.
@@ -18248,12 +18331,25 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                         {
                             auto folded = globalIntegerFoldCandidate
                                 ? globalIntegerFoldCandidate
-                                : FoldCompileTimeInt(compiler, initializer->assignmentExpression());
+                                : FoldCompileTimeIntWide(compiler, initializer->assignmentExpression());
+                            if (!folded) folded = FoldCompileTimeInt(compiler, initializer->assignmentExpression());
                             auto* initType = compiler->GetType(typeAndValue);
                             if (folded && initType != nullptr && initType->isIntegerTy())
-                                right = llvm::ConstantInt::get(initType,
-                                    llvm::APInt(initType->getIntegerBitWidth(), static_cast<uint64_t>(*folded),
-                                                false, true));
+                            {
+                                if (initType->isIntegerTy(1))
+                                    right = llvm::ConstantInt::getBool(initType->getContext(), *folded != 0);
+                                else
+                                    right = llvm::ConstantInt::get(initType,
+                                        llvm::APInt(initType->getIntegerBitWidth(), static_cast<uint64_t>(*folded),
+                                                    false, true));
+                            }
+                            else if (folded && initType != nullptr && initType->isFloatingPointTy())
+                            {
+                                auto* integer = llvm::ConstantInt::getSigned(
+                                    llvm::IntegerType::get(initType->getContext(), 64), *folded);
+                                right = LLVMBackend::ConvertIntegerConstantToFloatingPoint(
+                                    integer, initType, false);
+                            }
                             else if (initType != nullptr && (initType->isIntegerTy() || initType->isFloatingPointTy()))
                                 if (auto* constant = FoldGlobalInitOverConstGlobals(
                                         right, constFoldableGlobals_, compiler->module->getDataLayout());
@@ -19304,17 +19400,39 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                     {
                         // Initializing from an interface local that ADOPTED its box transfers the
                         // box, so exactly one of the two destructs it (mirrors 'string b = a').
+                        // A `move` source's copy does not carry the owning flags: resolve the moved
+                        // local by its slot, so `move s` hands its box to this declaration.
+                        std::string srcOwnerName = interfaceSourceNV.CallerName;
+                        bool srcOwnsBox = interfaceSourceNV.OwnsInterfaceBox;
+                        bool srcOwnsProduced = interfaceSourceNV.OwnsProducedInterfaceBox;
+                        if (haveInterfaceSourceNV && (interfaceSourceNV.TypeAndValue.IsMove
+                                || interfaceSourceNV.IsExplicitMove))
+                        {
+                            std::string movedName;
+                            if (const auto* owner = compiler->FindMovedIfaceOwner(right, &movedName);
+                                owner != nullptr && owner->OwnsProducedInterfaceBox && !movedName.empty())
+                            {
+                                srcOwnerName = movedName;
+                                srcOwnsBox = true;
+                                srcOwnsProduced = true;
+                            }
+                        }
                         bool adoptsSourceBox = haveInterfaceSourceNV
-                            && interfaceSourceNV.OwnsInterfaceBox
-                            && !interfaceSourceNV.CallerName.empty()
+                            && srcOwnsBox
+                            && !srcOwnerName.empty()
                             && interfaceSourceNV.FieldName.empty()
                             && !typeAndValue.Pointer
                             && !typeAndValue.IsUnique
                             && !typeAndValue.IsAlias;
-                        if (adoptsSourceBox)
+                        // A move keeps the source's flags: its slot is nulled at runtime, so
+                        // the source's scope-exit free is a no-op on the moved path only.
+                        bool srcIsMove = interfaceSourceNV.TypeAndValue.IsMove
+                            || interfaceSourceNV.IsExplicitMove;
+                        if (adoptsSourceBox && !srcIsMove)
                         {
-                            compiler->SetVariableOwning(interfaceSourceNV.CallerName, false);
-                            compiler->SetVariableOwnsInterfaceBox(interfaceSourceNV.CallerName, false);
+                            compiler->SetVariableOwning(srcOwnerName, false);
+                            compiler->SetVariableOwnsInterfaceBox(srcOwnerName, false);
+                            compiler->SetVariableOwnsProducedInterfaceBox(srcOwnerName, false);
                         }
                         if (haveInterfaceSourceNV)
                         {
@@ -19324,7 +19442,15 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                             {
                                 destNV.IsOwning = true;
                                 destNV.OwnsInterfaceBox = true;
+                                destNV.OwnsProducedInterfaceBox = srcOwnsProduced;
                             }
+                        }
+                        if (heapBoxedProducedTemp)
+                        {
+                            auto& ownedNV = compiler->GetOrCreateStackVariable(name);
+                            ownedNV.IsOwning = true;
+                            ownedNV.OwnsInterfaceBox = true;
+                            ownedNV.OwnsProducedInterfaceBox = true;
                         }
                         TagInterfaceBoxProvenance(name, right);
                     }
@@ -19856,34 +19982,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                             // into the destination aggregate. A pointer-to-array cast reads pointer
                             // bits and is invalid IR; this is the same zero-fill + byte-store result
                             // as a positional brace initializer, folded into one constant store.
-                            auto* literalGlobal = llvm::dyn_cast<llvm::GlobalVariable>(
-                                rightConst->stripPointerCasts());
-                            auto* literalBytes = literalGlobal == nullptr ? nullptr
-                                : llvm::dyn_cast<llvm::ConstantDataSequential>(literalGlobal->getInitializer());
-                            if (literalBytes == nullptr || !destArrTy->getElementType()->isIntegerTy(8))
-                            {
-                                LogErrorContext(direct, std::format(
-                                    "cannot initialize fixed array '{}' from this string literal",
-                                    DescribeArrayShape(typeAndValue)));
-                            }
-                            std::string bytes = literalBytes->getAsString().str();
-                            // The pooled global includes its terminating NUL. C permits an exact
-                            // fit without it, but not fewer slots than the visible bytes.
-                            size_t visible = bytes.empty() ? 0 : bytes.size() - 1;
-                            if (visible > typeAndValue.ConstArraySize)
-                                LogErrorContext(direct, std::format(
-                                    "too many initializers for '{}[{}]': string literal has {} characters",
-                                    SpellType(*compiler, typeAndValue), typeAndValue.ConstArraySize, visible));
-                            std::vector<llvm::Constant*> elements;
-                            elements.reserve((size_t)typeAndValue.ConstArraySize);
-                            for (size_t i = 0; i < typeAndValue.ConstArraySize; ++i)
-                            {
-                                uint8_t ch = i < bytes.size() ? (uint8_t)bytes[i] : 0;
-                                elements.push_back(llvm::ConstantInt::get(
-                                    destArrTy->getElementType(), ch));
-                            }
-                            compiler->builder->CreateStore(
-                                llvm::ConstantArray::get(destArrTy, elements), alloc);
+                            EmitFixedArrayLiteralStore(direct, typeAndValue, alloc, destArrTy, rightConst);
                         }
                         else if (destIsFixedArray && srcIsArrayShaped)
                         {
@@ -20058,7 +20157,19 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                         initializerSourceNV, right, typeAndValue.TypeName,
                                         /*assignment*/ false))
                                     right = sliced;
-                            auto* initStore = (movedCxxReturn || loweredCopyInitInPlace)
+                            // A C++ class has no zero value: clang refuses `T t = 0;` with no converting
+                            // ctor, and a raw zero store would skip its member initializers.
+                            const bool zeroIntoCxxClass = !typeAndValue.Pointer && !typeAndValue.IsAlias
+                                && right != nullptr && right->getType()->isIntegerTy()
+                                && llvm::isa<llvm::Constant>(right)
+                                && llvm::cast<llvm::Constant>(right)->isNullValue()
+                                && compiler->IsCxxRecord(typeAndValue.TypeName);
+                            if (zeroIntoCxxClass)
+                                LogCopyInitRefusalContext(compiler, direct, std::format(
+                                    "cannot initialize C++ class '{}' from 0: no converting "
+                                    "constructor takes it",
+                                    compiler->DisplayCxxClassName(typeAndValue.TypeName)));
+                            auto* initStore = (movedCxxReturn || loweredCopyInitInPlace || zeroIntoCxxClass)
                                 ? nullptr : compiler->CreateAssignment(right, alloc, srcIsUnsigned,
                                     nrvoLocal ? compiler->GetType(typeAndValue) : nullptr,
                                     typeAndValue.IsUnsignedInteger() != -1,

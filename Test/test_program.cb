@@ -5,6 +5,8 @@ import "malloc_allocator.cb";
 import "test_helper.cb";
 import program "library/hello_imported.cb" as Hello;
 import program "library/hello_c_program.c" as HelloC;
+import "library/c_stdio_hook.c";
+import cpp "library/c_stdio_hook.hpp";
 
 // ---------------------------------------------------------------------------
 // Program definitions
@@ -577,6 +579,48 @@ bool testOnStdoutNullByDefault() {
     p.run(args);
     p.WaitForExit();
     result &= Test("onStdout default null count", g_stdout_count, 0);
+    return result;
+}
+
+// C and C++ stdio are not CFlat print: only the CFlat printf reaches the hook.
+program StdoutForeignObjects {
+    int main(move list<string> args) {
+        printf("cflat\n");
+        int c = c_stdio_say();
+        int cpp = cpp_stdio_say();
+        return c + cpp;
+    }
+};
+
+// &printf passed to a C function-pointer parameter keeps the hooked CFlat body; the
+// foreign printf beside it must still bypass the hook (count 1, not 2).
+program StdoutFnPointer {
+    int main(move list<string> args) {
+        int r = c_stdio_callback(&printf);
+        int c = c_stdio_say();
+        return r + c;
+    }
+};
+
+bool testOnStdoutForeignObjectsBypassHook() {
+    bool result = true;
+    g_stdout_count = 0;
+    StdoutForeignObjects p;
+    p.onStdout = capture_stdout;
+    list<string> args;
+    p.run(args);
+    p.WaitForExit();
+    result &= Test("onStdout C/C++ stdio bypasses hook", g_stdout_count, 1);
+    result &= Test("onStdout C/C++ stdio exitCode", p.exitCode, 18);
+    // &printf handed to C is still the CFlat body: the C callback's call is hooked.
+    g_stdout_count = 0;
+    StdoutFnPointer q;
+    q.onStdout = capture_stdout;
+    list<string> args2;
+    q.run(args2);
+    q.WaitForExit();
+    result &= Test("onStdout &printf to C hooked", g_stdout_count, 1);
+    result &= Test("onStdout &printf to C exitCode", q.exitCode, 15);
     return result;
 }
 
@@ -1660,6 +1704,7 @@ extern int main() {
     total++; passed += testOnStdoutNamedCallback()       ? 1 : 0;
     total++; passed += testOnStdoutSecondCallback()      ? 1 : 0;
     total++; passed += testOnStdoutNullByDefault()       ? 1 : 0;
+    total++; passed += testOnStdoutForeignObjectsBypassHook() ? 1 : 0;
     total++; passed += testOnStdinFgets()                ? 1 : 0;
     total++; passed += testOnStdinScanf()                ? 1 : 0;
     total++; passed += testOnStdinNullByDefault()        ? 1 : 0;

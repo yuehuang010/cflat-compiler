@@ -30,6 +30,35 @@ int testFileReadWrite()
     return passed;
 }
 
+bool readLineContractCase(string path, string contents, string first, string second, string third)
+{
+    File.remove(path);
+    if (!File.writeAllText(path, contents)) return false;
+    File* f = new File;
+    if (!f->openRead(path)) { delete f; File.remove(path); return false; }
+    string a = f->readLine();
+    string b = f->readLine();
+    string c = f->readLine();
+    bool ok = a == first && b == second && c == third;
+    delete f;
+    File.remove(path);
+    return ok;
+}
+
+bool readLinesRetainInteriorCR(string path)
+{
+    File.remove(path);
+    if (!File.writeAllText(path, "a\rb\r\nc")) return false;
+    File* f = new File;
+    if (!f->openRead(path)) { delete f; File.remove(path); return false; }
+    list<string>* lines = f->readLines();
+    bool ok = lines->count() == 2 && lines->get(0) == "a\rb" && lines->get(1) == "c";
+    delete lines;
+    delete f;
+    File.remove(path);
+    return ok;
+}
+
 // ── File class: open / writeLine / readLine / size ────────────────────────────
 
 int testFileClass()
@@ -65,6 +94,14 @@ int testFileClass()
     i64 sz = s->size();
     passed += Test("file size 12", sz == 12, true);
     delete s;
+
+    bool lineContract = readLineContractCase("test_fs_cr_contract.txt", "a\r\nb", "a", "b", "");
+    lineContract = readLineContractCase("test_fs_cr_contract.txt", "a\rb\r\nc", "a\rb", "c", "") && lineContract;
+    lineContract = readLineContractCase("test_fs_cr_contract.txt", "a\r", "a", "", "") && lineContract;
+    lineContract = readLineContractCase("test_fs_cr_contract.txt", "\r\n\r\n", "", "", "") && lineContract;
+    lineContract = readLineContractCase("test_fs_cr_contract.txt", "ab\ncd", "ab", "cd", "") && lineContract;
+    lineContract = readLinesRetainInteriorCR("test_fs_cr_contract.txt") && lineContract;
+    passed += Test("readLine strips only line-ending CR", lineContract, true);
 
     File.remove(path);
     return passed;
@@ -160,6 +197,14 @@ int testFileStaticHelpers()
     passed += Test("isDir on directory",  File.isDirectory(dpath), true);
     passed += Test("isFile on directory", File.isFile(dpath),      false);
     passed += Test("isFile on missing",   File.isFile(missing),    false);
+    passed += Test("Directory.exists on file",      Directory.exists(fpath), false);
+    passed += Test("Directory.exists on directory", Directory.exists(dpath), true);
+    passed += Test("Directory.exists on missing",   Directory.exists(missing), false);
+    Directory* fdir = new Directory;
+    fdir->init(fpath);
+    passed += Test("Directory instance exists on file", fdir->exists(), false);
+    fdir->init(dpath);
+    passed += Test("Directory instance exists on directory", fdir->exists(), true);
 
     string csrc = "test_fs_copy_src.txt";
     string cdst = "test_fs_copy_dst.txt";
@@ -316,6 +361,28 @@ int testPathClass()
 
     string tmp = Path.getTempPath();
     passed += Test("getTempPath not empty", tmp.length() > 0, true);
+    bool tempRoot = tmp.length() == 1 && tmp.data()[0] == '/';
+    if const (__WINDOWS__)
+        tempRoot = tmp.length() == 3 && tmp.data()[1] == ':' && tmp.data()[2] == '\\';
+    bool tempPathOk = false;
+    if (tmp.length() > 0)
+    {
+        char last = tmp.data()[tmp.length() - 1];
+        tempPathOk = tempRoot || (last != '/' && last != '\\');
+    }
+    string tempFile = Path.getTempFile("ab");
+    bool tempFileOk = tempFile.length() > 0 && Path.getDirectory(tempFile) == tmp;
+    string combined = Path.combine(tmp, "f");
+    string expectedCombined = tmp;
+    if (tmp.length() > 0 && tmp.data()[tmp.length() - 1] != '/' && tmp.data()[tmp.length() - 1] != '\\')
+    {
+        if const (__WINDOWS__) expectedCombined = expectedCombined + "\\";
+        else expectedCombined = expectedCombined + "/";
+    }
+    expectedCombined = expectedCombined + "f";
+    bool combineOk = combined == expectedCombined;
+    passed += Test("temp path and file use one separator", tempPathOk && tempFileOk && combineOk, true);
+    File.remove(tempFile);
 
     return passed;
 }
@@ -453,13 +520,13 @@ extern int main()
     int r;
 
     r = testFileReadWrite();        passed += r; total += 9;
-    r = testFileClass();            passed += r; total += 10;
+    r = testFileClass();            passed += r; total += 11;
     r = testFileMove();             passed += r; total += 4;
     r = testDirectoryFunctions();   passed += r; total += 6;
     r = testDirectoryClass();       passed += r; total += 4;
-    r = testFileStaticHelpers();    passed += r; total += 7;
+    r = testFileStaticHelpers();    passed += r; total += 12;
     r = testFileInstanceMethods();  passed += r; total += 16;
-    r = testPathClass();            passed += r; total += 17;
+    r = testPathClass();            passed += r; total += 18;
     r = testDirectoryExtended();    passed += r; total += 8;
     r = testMappedFile();           passed += r; total += 14;
 

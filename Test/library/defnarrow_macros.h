@@ -1,0 +1,2 @@
+#define DN_MACRO_BIG 300
+#define DN_MACRO_SMALL 200

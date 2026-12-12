@@ -1,0 +1,19 @@
+struct OpconvAmbigLeft {};
+struct OpconvAmbigOne
+{
+    OpconvAmbigOne(int value) {}
+};
+struct OpconvAmbigTwo
+{
+    OpconvAmbigTwo(int value) {}
+};
+int operator-(OpconvAmbigLeft lhs, OpconvAmbigOne rhs) { return 1; }
+int operator-(OpconvAmbigLeft lhs, OpconvAmbigTwo rhs) { return 2; }
+
+extern int main()
+{
+    expect_error("ambiguous call to 'operator-'") {
+        OpconvAmbigLeft lhs = default;
+        int result = lhs - 5;
+    }
+}

@@ -8,6 +8,7 @@
 #include <thread>
 #include <fstream>
 #include <iterator>
+#include <string_view>
 #include <llvm/Demangle/Demangle.h>
 #include <llvm/Support/xxhash.h>
 #include <llvm/IR/IRBuilder.h>
@@ -87,6 +88,12 @@ bool LLVMBackend::RankedCxxParameterBaseSpelling(const TypeAndValue& parameter, 
 {
         if (!parameter.IsScopedEnum && enumPromotedTypes_.count(parameter.TypeName) != 0)
         {
+            // An unnamed enum's key is no C++ name: spell it by its alias or decltype(enumerator).
+            if (std::string unnamed = CxxUnnamedEnumTypeSpelling(parameter.TypeName); !unnamed.empty())
+            {
+                spelling = std::move(unnamed);
+                return true;
+            }
             spelling = parameter.TypeName;
             for (size_t pos = 0; (pos = spelling.find('.', pos)) != std::string::npos; pos += 2)
                 spelling.replace(pos, 1, "::");
@@ -138,6 +145,128 @@ static bool CxxBraceTemplateFits(const cflat_cinterop::RawCxxCtorTemplate& ctor,
         for (const auto& brace : braceArguments)
             if (brace.parameterIndex + 1 >= ctor.paramTypes.size() + 1) return false;
         return true;
+}
+
+static bool CxxCtorTemplateDeducesOpaquePointer(
+        const cflat_cinterop::RawCxxCtorTemplate& ctor, size_t argumentCount,
+        size_t parameterIndex, size_t argumentIndex, const LLVMBackend::NamedVariable& argument,
+        bool copyListInit,
+        const std::vector<size_t>& argumentParameterIndices,
+        const std::vector<bool>& opaquePointerArguments,
+        const std::vector<LLVMBackend::TypeAndValue>& argumentTypes,
+        const std::vector<std::string>& opaquePointerTypeNames)
+{
+        if (ctor.isDeleted || ctor.access != cflat_cinterop::AccessPublic
+            || (copyListInit && ctor.isExplicit) || !argument.TypeAndValue.Pointer
+            || ctor.hasConstraint || ctor.hasRequiredOtherTemplateParameter)
+            return false;
+        size_t packIndex = ctor.paramTypes.size();
+        if (ctor.hasParameterPack)
+        {
+            for (size_t i = 0; i < ctor.paramTypes.size(); ++i)
+                if (ctor.paramTypes[i].ends_with("...")) { packIndex = i; break; }
+            if (packIndex == ctor.paramTypes.size() || packIndex + 1 != ctor.paramTypes.size()) return false;
+        }
+        const size_t fixedCount = ctor.hasParameterPack ? packIndex : ctor.paramTypes.size();
+        if (argumentCount > fixedCount && !ctor.hasParameterPack && !ctor.variadic) return false;
+        if (argumentCount < fixedCount)
+            for (size_t i = argumentCount; i < fixedCount; ++i)
+                if (i >= ctor.defaulted.size() || ctor.defaulted[i] == 0) return false;
+        if (ctor.paramTypes.empty()) return false;
+        if (!ctor.hasParameterPack && parameterIndex >= ctor.paramTypes.size()) return false;
+        if (ctor.hasParameterPack && parameterIndex >= packIndex && packIndex >= ctor.paramTypes.size())
+            return false;
+        const size_t patternIndex = ctor.hasParameterPack && parameterIndex >= packIndex
+            ? packIndex : parameterIndex;
+        std::string pattern;
+        for (char c : ctor.paramTypes[patternIndex])
+            if (!std::isspace(static_cast<unsigned char>(c))) pattern += c;
+        if (pattern.ends_with("...")) pattern.resize(pattern.size() - 3);
+
+        if (ctor.hasParameterPack || ctor.variadic || ctor.templateTypeParamNames.empty()
+            || ctor.templateTypeParamDefaulted.size() != ctor.templateTypeParamNames.size()
+            || ctor.paramTemplateTypeUses.size() != ctor.paramTypes.size())
+            return false;
+        for (const auto& uses : ctor.paramTemplateTypeUses)
+            if (uses.size() != ctor.templateTypeParamNames.size()) return false;
+        std::vector<std::string> typeParameters;
+        size_t deducedTypeParameterIndex = ctor.templateTypeParamNames.size();
+        for (size_t typeIndex = 0; typeIndex < ctor.templateTypeParamNames.size(); ++typeIndex)
+        {
+            const bool usedInParameter = std::any_of(ctor.paramTemplateTypeUses.begin(),
+                ctor.paramTemplateTypeUses.end(), [&](const std::vector<uint8_t>& uses) {
+                    return uses[typeIndex] != 0;
+                });
+            if (!usedInParameter)
+            {
+                if (!ctor.templateTypeParamDefaulted[typeIndex]) return false;
+                continue;
+            }
+            if (ctor.templateTypeParamNames[typeIndex].empty()) return false;
+            deducedTypeParameterIndex = typeIndex;
+            typeParameters.push_back(ctor.templateTypeParamNames[typeIndex]);
+        }
+        if (typeParameters.size() != 1) return false;
+        if (argumentIndex >= argumentTypes.size() || argumentIndex >= opaquePointerTypeNames.size())
+            return false;
+        const auto sameOpaquePointeeType = [&](size_t otherIndex) {
+            if (otherIndex >= argumentTypes.size() || otherIndex >= opaquePointerTypeNames.size())
+                return false;
+            const auto& first = argumentTypes[argumentIndex];
+            const auto& other = argumentTypes[otherIndex];
+            return opaquePointerTypeNames[argumentIndex] == opaquePointerTypeNames[otherIndex]
+                && first.ValuePointerDepth() == other.ValuePointerDepth()
+                && first.PointeeConstMask() == other.PointeeConstMask();
+        };
+        const std::string& name = typeParameters.front();
+        for (size_t other = 0; other < ctor.paramTypes.size(); ++other)
+        {
+            if (other == patternIndex || !ctor.paramTemplateTypeUses[other][deducedTypeParameterIndex])
+                continue;
+            for (size_t otherArgumentIndex = 0;
+                 otherArgumentIndex < argumentParameterIndices.size(); ++otherArgumentIndex)
+                if (argumentParameterIndices[otherArgumentIndex] == other
+                    && (!opaquePointerArguments[otherArgumentIndex]
+                        || !sameOpaquePointeeType(otherArgumentIndex)))
+                    return false;
+        }
+        {
+            for (size_t at = pattern.find(name); at != std::string::npos; at = pattern.find(name, at + 1))
+            {
+                const auto identifier = [](char c) {
+                    return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+                };
+                if ((at != 0 && identifier(pattern[at - 1]))
+                    || (at + name.size() < pattern.size() && identifier(pattern[at + name.size()])))
+                    continue;
+                std::string remainder = pattern;
+                remainder.erase(at, name.size());
+                for (const std::string_view qualifier : { "const", "volatile", "restrict", "__restrict__" })
+                    for (size_t q = 0; (q = remainder.find(qualifier, q)) != std::string::npos; )
+                    {
+                        const size_t qEnd = q + qualifier.size();
+                        if ((q != 0 && identifier(remainder[q - 1]))
+                            || (qEnd < remainder.size() && identifier(remainder[qEnd])))
+                        { q = qEnd; continue; }
+                        remainder.erase(q, qualifier.size());
+                    }
+                if (!std::all_of(remainder.begin(), remainder.end(), [](char c) {
+                        return c == '*' || c == '&'; }))
+                    continue;
+                const size_t stars = static_cast<size_t>(std::count(pattern.begin(), pattern.end(), '*'));
+                if (stars > argument.TypeAndValue.ValuePointerDepth()) continue;
+                const size_t ref = pattern.find('&');
+                const bool rvalue = argument.IsRvalue || argument.IsExplicitMove;
+                const bool topConst = pattern.rfind("const") != std::string::npos
+                    && (pattern.rfind('*') == std::string::npos
+                        || pattern.rfind("const") > pattern.rfind('*'));
+                const bool rvalueRef = pattern.find("&&") != std::string::npos;
+                if (rvalueRef && !rvalue && !(stars == 0 && remainder == "&&" && !topConst)) continue;
+                if (ref != std::string::npos && !rvalueRef && rvalue && !topConst) continue;
+                return true;
+            }
+        }
+        return false;
 }
 
 // FWDTPL: a viable constructor template is ranked by clang beside fitting non-template constructors,
@@ -2799,6 +2928,32 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
         };
         const size_t constructorArgumentCount = sourceArgumentCount != 0
             ? sourceArgumentCount : elements.size();
+        std::vector<size_t> constructorArgumentParameterIndices;
+        std::vector<bool> constructorOpaquePointerArguments;
+        std::vector<std::string> constructorOpaquePointerTypeNames;
+        bool constructorArgumentShapesReady = false;
+        auto prepareConstructorArgumentShapes = [&](size_t opaqueIndex) {
+            if (constructorArgumentShapesReady) return;
+            constructorArgumentParameterIndices.resize(elements.size());
+            constructorOpaquePointerArguments.resize(elements.size(), false);
+            constructorOpaquePointerTypeNames.resize(elements.size());
+            for (size_t index = 0; index < elements.size(); ++index)
+            {
+                constructorArgumentParameterIndices[index] = sourceParameterIndex(index);
+                if (index == opaqueIndex)
+                    constructorOpaquePointerArguments[index] = true;
+                else
+                {
+                    std::string ignored;
+                    constructorOpaquePointerArguments[index] =
+                        CxxOpaqueCflatPointerSpelling(elements[index].TypeAndValue, ignored);
+                }
+                if (constructorOpaquePointerArguments[index])
+                    constructorOpaquePointerTypeNames[index] =
+                        ResolveTypeAlias(elements[index].TypeAndValue.TypeName);
+            }
+            constructorArgumentShapesReady = true;
+        };
         // FNREFCTOR: with no caller target, the constructor's own `R (&)(A)` parameter types element i.
         auto ctorFunctionRefSpelling = [&](size_t i) -> std::string {
             const size_t parameterIndex = sourceParameterIndex(i);
@@ -3224,10 +3379,25 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
             }
             // A function value (`{fn}`, a function<> slot) is its thin pointer, as a call argument.
             else if (type.IsThinFnPtr() && CxxThinFunctionPointerSpelling(type, spelling)) {}
-            // BRREF: a CFlat struct pointer has no C++ spelling; it spells as `void *` (const kept) and clang
-            // checks the binding against the constructor parameter (an `int *` parameter is still refused).
+            // Reject only an unconstrained template whose type parameter appears in this pointer parameter alone.
+            // Otherwise leave the void* stand-in to clang for overload resolution.
             else if (CxxOpaqueCflatPointerSpelling(type, spelling))
             {
+                const auto rawRecord = cxxRecordEntries_.find(ResolveTypeAlias(typeName));
+                if (rawRecord != cxxRecordEntries_.end()
+                    && std::any_of(rawRecord->second.ctorTemplates.begin(), rawRecord->second.ctorTemplates.end(),
+                        [&](const cflat_cinterop::RawCxxCtorTemplate& ctor) {
+                            prepareConstructorArgumentShapes(i);
+                            return CxxCtorTemplateDeducesOpaquePointer(ctor, constructorArgumentCount,
+                                sourceParameterIndex(i), i, elements[i], copyListInit,
+                                constructorArgumentParameterIndices, constructorOpaquePointerArguments,
+                                elementTypes, constructorOpaquePointerTypeNames);
+                        }))
+                {
+                    error = std::format("C++ brace-list element type '{}' has no C++ spelling",
+                                        DisplayTypeNameForDiagnostic(type.TypeName));
+                    return false;
+                }
                 voidConverted = true;
                 elementVoidPrvalue[i] = true;
             }
@@ -4615,7 +4785,7 @@ bool LLVMBackend::CxxConstructorNeedsClangResolution(
             {
                 const TypeAndValue& want = selected->params[i + 1];
                 const std::string& have = cxxArgs[i].TypeAndValue.TypeName;
-                const ScalarArgConversion conv = ClassifyScalarArgConversion(cxxArgs[i], want);
+                const ScalarArgConversion conv = ClassifyScalarArgConversion(cxxArgs[i], want, false);
                 const bool longMeetsOther = !have.empty() && have != want.TypeName
                     && (have == "long" || have == "ulong" || want.TypeName == "long"
                         || want.TypeName == "ulong");
@@ -4633,7 +4803,7 @@ bool LLVMBackend::CxxConstructorNeedsClangResolution(
                         || cxxArgs.size() > candidate.params.size() - 1)
                         continue;
                     for (size_t i = 0; i < cxxArgs.size(); ++i)
-                        if (ClassifyScalarArgConversion(cxxArgs[i], candidate.params[i + 1])
+                        if (ClassifyScalarArgConversion(cxxArgs[i], candidate.params[i + 1], false)
                             == ScalarArgConversion::Narrow)
                         {
                             // Clang-only set: the listed pick is not C++'s; surface its refusal.

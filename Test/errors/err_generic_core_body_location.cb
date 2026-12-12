@@ -1,0 +1,10 @@
+import "genloc_holder.cb";
+struct K { int a = 0; };
+extern int main()
+{
+    expect_error("Unknown identifier 'missing'. (in 'Holder<K>' instantiated at") {
+        Holder<K> h;
+        h.touch();
+    }
+    return 0;
+}

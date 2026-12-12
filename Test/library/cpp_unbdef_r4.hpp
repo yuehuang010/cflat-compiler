@@ -32,6 +32,16 @@ namespace unbdef4
         inline int pt(int a, int* p) { return a * 10 + (p == nullptr ? 1 : 2); }
         inline int db(int a, double b) { return a * 10 + (int)(b + 1.5); }
         inline int fa(int a, auto b) { return a * 10 + (int)b; }
+        inline int ld(int a, C b, int c = 4) { return a * 100 + b.v + c; }
+        inline int ld2(int a, const C& b, int c = 4, int d = 5) { return a * 100 + b.v + c * 10 + d; }
+        inline int mx(int a, C b) { return a * 70 + b.v; }
+        template <class T> inline int mx(T) { return 5; }
+        inline int t3(int a, C b) { return a * 40 + b.v + 1; }
+        template <class T, class U> inline int t3(T, U) { return 7; }
+        inline int lv(C a, C b, int c = 4) { return a.v * 100 + b.v * 10 + c; }
+        inline int o1m(int a, int b) { return 100 + b; }
+        inline int o1m(int a, C b) { return 200 + b.v; }
+        template <class T, class U> inline int o1m(T, U) { return 6; }
     }
 }
 namespace unbdef4bound
@@ -46,4 +56,8 @@ namespace unbdef4bound
     inline int o1(int a, unbdef4::C b) { return 200 + b.v; }
     inline int o2(int a, double b) { return 1; }
     inline int o2(int a, int b) { return 2; }
+    inline int ld(int a, unbdef4::C b, int c = 4) { return a * 100 + b.v + c; }
+    inline int ld2(int a, const unbdef4::C& b, int c = 4, int d = 5) { return a * 100 + b.v + c * 10 + d; }
+    inline int mx(int a, unbdef4::C b) { return a * 70 + b.v; }
+    template <class T> inline int mx(T) { return 5; }
 }

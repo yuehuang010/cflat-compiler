@@ -1972,7 +1972,7 @@ bool LLVMBackend::IsImplicitPointerToNumber(const TypeAndValue& destTV,
     if (sourceNV.IsStringLiteral) return true;
     const std::string sourceType = ResolveTypeAlias(sourceTV.TypeName);
     if (!sourceTV.Pointer && !sourceTV.IsFunctionPointer && sourceType == resolved
-        && (sourceTV.ConstArraySize != 0 || !value->getType()->isPointerTy()))
+        && !value->getType()->isPointerTy())
         return false;
     if (sourceTV.IsArrayView) return true;
     return value->getType()->isPointerTy();

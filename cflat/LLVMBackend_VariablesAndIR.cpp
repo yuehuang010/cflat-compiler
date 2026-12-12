@@ -108,11 +108,16 @@ llvm::GlobalVariable* LLVMBackend::CreateGlobalVariable(TypeAndValue typeValue, 
                 {
                     // Extend/truncate as an APInt: getIntN takes uint64_t, so a negative
                     // getSExtValue would arrive as 0xFFFF... and fail LLVM 23's bit-width check.
+                    // A bool (i1) source is unsigned in C: `int g = true;` is 1, not -1.
+                    const bool zeroExtend = srcIsUnsigned || intValue->getType()->isIntegerTy(1);
                     unsigned destBits = destinationType->getIntegerBitWidth();
-                    llvm::APInt converted = srcIsUnsigned
-                        ? intValue->getValue().zextOrTrunc(destBits)
-                        : intValue->getValue().sextOrTrunc(destBits);
-                    initValue = llvm::ConstantInt::get(*context, converted);
+                    // A bool global is a truth test (`bool g = 2;` is true), never a 1-bit truncation.
+                    if (destBits == 1)
+                        initValue = llvm::ConstantInt::getBool(*context, !intValue->isZero());
+                    else
+                        initValue = llvm::ConstantInt::get(*context, zeroExtend
+                            ? intValue->getValue().zextOrTrunc(destBits)
+                            : intValue->getValue().sextOrTrunc(destBits));
                 }
             }
             else if (auto fpValue = llvm::dyn_cast<llvm::ConstantFP>(initValue);
@@ -138,10 +143,9 @@ llvm::GlobalVariable* LLVMBackend::CreateGlobalVariable(TypeAndValue typeValue, 
             }
             else if (auto fpValue = llvm::dyn_cast<llvm::ConstantFP>(initValue))
             {
-                // Widen a narrower FP constant to the global's type (float -> double is implicit).
-                // Narrowing is left alone so it still errors at use.
-                if (destinationType->isFloatingPointTy() &&
-                    fpValue->getType()->getScalarSizeInBits() < destinationType->getScalarSizeInBits())
+                // Convert an FP constant to the global's FP type like a local (`float g = 3.7;`):
+                // round to nearest, an out-of-range double becomes inf, as clang does.
+                if (destinationType->isFloatingPointTy() && fpValue->getType() != destinationType)
                 {
                     llvm::APFloat widened = fpValue->getValueAPF();
                     bool losesInfo = false;
@@ -167,6 +171,9 @@ llvm::GlobalVariable* LLVMBackend::CreateGlobalVariable(TypeAndValue typeValue, 
 
         // A global's initializer is a Constant, so nothing casts it: a single non-aggregate value
         // on aggregate/vector storage fails module verification with no source location.
+        if (initValue != nullptr && initValue->containsUndefOrPoisonElement())
+            LogError(std::format("global variable '{}' initializer contains poison or undef",
+                                 typeValue.VariableName));
         bool destIsWideStorage = destinationType != nullptr
             && (destinationType->isAggregateType() || destinationType->isVectorTy());
         bool srcIsSingleValue = initValue != nullptr
@@ -196,6 +203,10 @@ llvm::GlobalVariable* LLVMBackend::CreateGlobalVariable(TypeAndValue typeValue, 
                                   llvm::cast<llvm::FixedVectorType>(destinationType)->getNumElements())
                     : DescribeAggregateStorageShape(destinationType, elementTypeSpelling)));
         }
+
+        if (initValue != nullptr && destinationType != nullptr && initValue->getType() != destinationType)
+            LogError(std::format("global variable '{}' initializer type does not match its declared type",
+                                 typeValue.VariableName));
 
         // Extern globals link to the bare C symbol: a namespaced declaration like
         // os.posix's `stdout` must resolve to libc `stdout`, not a symbol literally
@@ -1763,11 +1774,28 @@ std::vector<LLVMBackend::DeclTypeAndValue> LLVMBackend::PackBitfields(
         const std::vector<DeclTypeAndValue>& in,
         std::vector<BitfieldInfo>& outBitfields,
         bool itaniumPacking,
-        bool unionPacking)
+        bool unionPacking,
+        bool alignAwareCRecordPacking,
+        bool packedCRecord)
 {
         std::vector<DeclTypeAndValue> out;
         outBitfields.clear();
         int synthIdx = 0;
+        uint64_t naturalEnd = 0;
+        bool naturalEndKnown = true;
+        const auto& dataLayout = module->getDataLayout();
+        auto appendNaturalField = [&](const DeclTypeAndValue& field) {
+            if (!alignAwareCRecordPacking || !naturalEndKnown) return;
+            llvm::Type* fieldType = GetType(field);
+            if (fieldType == nullptr || !fieldType->isSized())
+            {
+                naturalEndKnown = false;
+                return;
+            }
+            const uint64_t alignment = packedCRecord ? 1 : GetFieldSlotAlignment(field, fieldType);
+            naturalEnd = llvm::alignTo(naturalEnd, alignment)
+                + static_cast<uint64_t>(dataLayout.getTypeAllocSize(fieldType));
+        };
         if (unionPacking)
         {
             for (const auto& field : in)
@@ -1833,6 +1861,7 @@ std::vector<LLVMBackend::DeclTypeAndValue> LLVMBackend::PackBitfields(
             if (!cur.IsBitfield)
             {
                 out.push_back(cur);
+                appendNaturalField(out.back());
                 i++;
                 continue;
             }
@@ -1875,6 +1904,24 @@ std::vector<LLVMBackend::DeclTypeAndValue> LLVMBackend::PackBitfields(
             // by-value aggregate coercion preserves flags above bit 0.
             if (storage.TypeName == "bool")
                 storage.TypeName = "u8";
+            uint64_t storageOffset = 0;
+            bool storageOffsetKnown = false;
+            if (alignAwareCRecordPacking && naturalEndKnown)
+            {
+                llvm::Type* storageType = GetType(storage);
+                if (storageType != nullptr && storageType->isSized())
+                {
+                    const uint64_t alignment = packedCRecord ? 1 : GetFieldSlotAlignment(storage, storageType);
+                    storageOffset = naturalEnd - (naturalEnd % alignment);
+                    bitOffset = static_cast<unsigned>((naturalEnd - storageOffset) * 8);
+                    if (bitOffset + cur.BitWidth > currentStorageBits)
+                    {
+                        storageOffset = llvm::alignTo(naturalEnd, alignment);
+                        bitOffset = 0;
+                    }
+                    storageOffsetKnown = true;
+                }
+            }
             storage.VariableName = "__bf" + std::to_string(synthIdx++);
             storage.IsBitfield = false;     // the storage slot itself isn't a bitfield
             storage.IsBitfieldStorage = true;
@@ -1923,6 +1970,14 @@ std::vector<LLVMBackend::DeclTypeAndValue> LLVMBackend::PackBitfields(
                     // Doesn't fit - leave it for the outer loop to start a new unit.
                     break;
                 }
+                if (alignAwareCRecordPacking && bfStorageBits > currentStorageBits)
+                {
+                    llvm::Type* bfType = GetType(bf);
+                    if (bfType == nullptr || !bfType->isSized() || !storageOffsetKnown)
+                        break;
+                    const uint64_t alignment = packedCRecord ? 1 : GetFieldSlotAlignment(bf, bfType);
+                    if (storageOffset % alignment != 0) break;
+                }
                 if (itaniumPacking && bfStorageBits > currentStorageBits)
                 {
                     currentStorageBits = bfStorageBits;
@@ -1946,6 +2001,14 @@ std::vector<LLVMBackend::DeclTypeAndValue> LLVMBackend::PackBitfields(
                 // Anonymous (no name) bitfield reserves bits but is unreachable.
                 bitOffset += bf.BitWidth;
                 i++;
+            }
+            if (alignAwareCRecordPacking)
+            {
+                llvm::Type* storageType = GetType(out[storageIdx]);
+                if (storageOffsetKnown && storageType != nullptr && storageType->isSized())
+                    naturalEnd = storageOffset + static_cast<uint64_t>(dataLayout.getTypeAllocSize(storageType));
+                else
+                    naturalEndKnown = false;
             }
             // Outer-loop continue: next iteration handles whatever didn't fit.
         }
@@ -2298,6 +2361,7 @@ llvm::StructType* LLVMBackend::CreateUnionType(const std::string& name,
 {
         uint64_t maxSize = 1;
         llvm::Align maxAlign(1);
+        llvm::Type* maxAlignMemberTy = nullptr;
         for (const auto& tv : typeAndValues)
         {
             auto* t = GetType(tv);
@@ -2308,7 +2372,7 @@ llvm::StructType* LLVMBackend::CreateUnionType(const std::string& name,
             uint64_t sz = module->getDataLayout().getTypeAllocSize(t);
             llvm::Align al = module->getDataLayout().getABITypeAlign(t);
             if (sz > maxSize) maxSize = sz;
-            if (al > maxAlign) maxAlign = al;
+            if (al > maxAlign) { maxAlign = al; maxAlignMemberTy = t; }
             if (tv.UserAlignValue > userAlign) userAlign = tv.UserAlignValue;
         }
         if (userAlign > 1)
@@ -2319,17 +2383,39 @@ llvm::StructType* LLVMBackend::CreateUnionType(const std::string& name,
 
         // Pick an integer element type that satisfies maxAlign so the LLVM struct
         // inherits the correct ABI alignment (LLVM sets struct align = max(element aligns)).
-        llvm::Type* alignTy;
-        switch (maxAlign.value())
+        llvm::Type* bodyTy = nullptr;
+        const auto& dl = module->getDataLayout();
+        if (maxAlign.value() > 8)
         {
-            case 8:  alignTy = builder->getInt64Ty(); break;
-            case 4:  alignTy = builder->getInt32Ty(); break;
-            case 2:  alignTy = builder->getInt16Ty(); break;
-            default: alignTy = builder->getInt8Ty();  break;
+            // Over-8 alignment (i128, simd, cap-lowered C unions): an element whose ABI
+            // alignment is exactly maxAlign, then tail padding up to the rounded size.
+            llvm::Type* alignElem = llvm::IntegerType::get(*context, maxAlign.value() * 8);
+            if (dl.getABITypeAlign(alignElem) != maxAlign)
+                alignElem = maxAlignMemberTy;
+            if (alignElem != nullptr && dl.getABITypeAlign(alignElem) == maxAlign)
+            {
+                uint64_t total = (maxSize + maxAlign.value() - 1) / maxAlign.value() * maxAlign.value();
+                uint64_t tail = total - dl.getTypeAllocSize(alignElem);
+                std::vector<llvm::Type*> elems{alignElem};
+                if (tail > 0)
+                    elems.push_back(llvm::ArrayType::get(builder->getInt8Ty(), tail));
+                bodyTy = llvm::StructType::get(*context, elems);
+            }
         }
-        uint64_t elemSize = module->getDataLayout().getTypeAllocSize(alignTy);
-        uint64_t numElems = (maxSize + elemSize - 1) / elemSize;
-        auto* bodyTy = llvm::ArrayType::get(alignTy, numElems);
+        if (bodyTy == nullptr)
+        {
+            llvm::Type* alignTy;
+            switch (maxAlign.value())
+            {
+                case 8:  alignTy = builder->getInt64Ty(); break;
+                case 4:  alignTy = builder->getInt32Ty(); break;
+                case 2:  alignTy = builder->getInt16Ty(); break;
+                default: alignTy = builder->getInt8Ty();  break;
+            }
+            uint64_t elemSize = dl.getTypeAllocSize(alignTy);
+            uint64_t numElems = (maxSize + elemSize - 1) / elemSize;
+            bodyTy = llvm::ArrayType::get(alignTy, numElems);
+        }
 
         auto it = dataStructures.find(name);
         llvm::StructType* unionTy;
@@ -2901,7 +2987,7 @@ bool LLVMBackend::CheckUndefinedConstantIntegerOperation(Operation op,
     return false;
 }
 
-llvm::Value* LLVMBackend::CreateOperation(Operation op, llvm::Value* left, llvm::Value* right)
+llvm::Value* LLVMBackend::CreateOperation(Operation op, llvm::Value* left, llvm::Value* right, bool intIsUnsigned)
 {
         if (left == nullptr)
             return right;
@@ -3065,9 +3151,10 @@ llvm::Value* LLVMBackend::CreateOperation(Operation op, llvm::Value* left, llvm:
                         LogError("cannot use a value of type '" + indexType
                                  + "' as a pointer arithmetic index; the index must be an integer");
                 }
+                // Widen by signedness first, then negate: `p - u8` negates at 64 bits.
+                intVal = Upconvert(intVal, i64Ty, intIsUnsigned);
                 if ((op == Operation::Subtract || op == Operation::MinusAssignment) && leftIsPtr)
                     intVal = builder->CreateNeg(intVal, "neg");
-                intVal = Upconvert(intVal, i64Ty);
                 return builder->CreateGEP(builder->getInt8Ty(), ptrVal, intVal, "ptrarith");
             }
             case Operation::Equal:
@@ -3315,7 +3402,7 @@ llvm::Value* LLVMBackend::CreateOperation(Operation op, llvm::Value* left, llvm:
 
         // Delegate pointer operations before Upconvert can corrupt pointer/int pairs.
         if (left->getType()->isPointerTy() || right->getType()->isPointerTy())
-            return CreateOperation(op, left, right);
+            return CreateOperation(op, left, right, left->getType()->isPointerTy() ? rightIsUnsigned : leftIsUnsigned);
 
         // simd<T,N> operands: element-wise ops. A <N x iX>/<N x float> answers false to the scalar
         // isFloatingPointTy() check below, so vectors must be handled before the integer switch.

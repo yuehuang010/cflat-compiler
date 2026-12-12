@@ -41,6 +41,8 @@ struct dictionary<K, V>
         int h = 0;
         if const (is_primitive(K))
             h = Hash(key) % _capacity;
+        else if const (is_enum(K))
+            h = Hash((i64)key) % _capacity;
         else if const (is_interface(K))
             compile_error("dictionary<K, V> does not support an interface key type; an interface value is a fat pointer with no stable identity to hash");
         else if const (is_pointer(K))
@@ -232,34 +234,74 @@ struct dictionary<K, V>
     // released first via _releaseValueAt (a `unique` value is freed, a value type destructed, a
     // borrowed pointer just dropped). set() always takes the value (insert-or-assign), so - unlike
     // add() - there is no duplicate-refusal path.
-    void set(alias K key, V value)
+    // set()'s slot step: find or claim the slot for key and release an overwritten value, leaving
+    // the value slot empty for the caller's store.
+    // Guarded like the transfer overloads below: the key copy is its own error on an owning key.
+    if const (!is_unique(K) && is_movable(K) && is_movable(V))
     {
-        if const (!is_movable(K) || !is_movable(V))
-            compile_error("dictionary<K, V>: key or value type is [immovable] - the container relocates entries; use dictionary<K*, V*>");
-        else
+        int _setSlotFor(alias K key)
         {
-            // See add(): the key copy below is its own error on an owning key, so poison the body.
-            if const (is_unique(K)) compile_error("dictionary keys cannot be 'unique'; a lookup reads the key for hashing/equality and would move it out. Use 'dictionary<K*, V>' for a borrowed key, or a primitive/owning-value key, and manage the key lifetime separately.");
+            if (_capacity == 0) _init(8);
+            // Self-aliasing guard, exactly as in add(): copy before the rehash frees _keys.
+            K k = key.copy();
+            _maybeRehash();
+
+            int updateSlot = _insertSlotFor(k);
+            if (updateSlot == -1)
+            {
+                updateSlot = _findSlot(k);
+                _releaseValueAt(updateSlot);
+            }
             else
             {
-                if (_capacity == 0) _init(8);
-                // Self-aliasing guard, exactly as in add(): copy before the rehash frees _keys.
-                K k = key.copy();
-                _maybeRehash();
+                _placeKeyAt(updateSlot, k);
+                _status[updateSlot] = 1;
+                _count++;
+            }
+            return updateSlot;
+        }
+    }
 
-                int updateSlot = _insertSlotFor(k);
-                if (updateSlot == -1)
-                {
-                    updateSlot = _findSlot(k);
-                    _releaseValueAt(updateSlot);
-                }
+    // Split by `if const` at method level, not inside one body: a second `value` use in a
+    // discarded branch would cost a C++ class its last-use move into the slot.
+    if const (is_pointer(V) || is_primitive(V) || is_cpp_class(V) || !is_movable(V))
+    {
+        void set(alias K key, V value)
+        {
+            if const (!is_movable(K) || !is_movable(V))
+                compile_error("dictionary<K, V>: key or value type is [immovable] - the container relocates entries; use dictionary<K*, V*>");
+            else
+            {
+                // See add(): the key copy below is its own error on an owning key, so poison the body.
+                if const (is_unique(K)) compile_error("dictionary keys cannot be 'unique'; a lookup reads the key for hashing/equality and would move it out. Use 'dictionary<K*, V>' for a borrowed key, or a primitive/owning-value key, and manage the key lifetime separately.");
                 else
                 {
-                    _placeKeyAt(updateSlot, k);
-                    _status[updateSlot] = 1;
-                    _count++;
+                    int updateSlot = _setSlotFor(key);
+                    construct_at(&_values[updateSlot], value);
                 }
-                construct_at(&_values[updateSlot], value);
+            }
+        }
+    }
+    if const (!is_pointer(V) && !is_primitive(V) && !is_cpp_class(V) && is_movable(V))
+    {
+        void set(alias K key, V value)
+        {
+            if const (!is_movable(K) || !is_movable(V))
+                compile_error("dictionary<K, V>: key or value type is [immovable] - the container relocates entries; use dictionary<K*, V*>");
+            else
+            {
+                // See add(): the key copy below is its own error on an owning key, so poison the body.
+                if const (is_unique(K)) compile_error("dictionary keys cannot be 'unique'; a lookup reads the key for hashing/equality and would move it out. Use 'dictionary<K*, V>' for a borrowed key, or a primitive/owning-value key, and manage the key lifetime separately.");
+                else
+                {
+                    // `value` may be a shallow borrow of the very slot being released (d.set(k, d.get(k))):
+                    // build the new value in raw stack storage first, release, then relocate it in.
+                    u8[sizeof(V) + alignof(V)] raw;
+                    V* tmp = (V*)(((u64)&raw[0] + (u64)alignof(V) - 1u) & ~((u64)alignof(V) - 1u));
+                    construct_at(&tmp[0], value);
+                    int updateSlot = _setSlotFor(key);
+                    construct_at(&_values[updateSlot], move tmp[0]);
+                }
             }
         }
     }

@@ -10,6 +10,8 @@ int convPtrCfBool(ConvPtrRBool r) { return r.value; }
 // Two CFlat overloads each reached through a converting ctor to a different class tie, as in C++.
 int convPtrTwoR(ConvPtrR r) { return 1; }
 int convPtrTwoR(ConvPtrRN r) { return 2; }
+int convPtrCf2(ConvPtrR r) { return 10 + r.value; }
+int convPtrCf2(ConvPtrRBool r) { return 20 + r.value; }
 int convPtrTwoI(ConvPtrI r) { return 1; }
 int convPtrTwoI(ConvPtrI2 r) { return 2; }
 int convPtrOvBool(ConvPtrR r) { return 1; }
@@ -35,12 +37,11 @@ extern int main()
     expect_error("ambiguous call to 'convptr_ob2'") {
         int r1 = convptr_ob2(fp);
     }
-    // A CFlat call refuses the pointer -> bool step, so ConvPtrRBool(bool) is not reached.
-    expect_error("no overload of 'convPtrCfBool'") {
-        int r2 = convPtrCfBool(fp);
-    }
     expect_error("ambiguous call to 'convPtrTwoR'") {
         int r3 = convPtrTwoR(fp);
+    }
+    expect_error("ambiguous call to 'convPtrCf2'") {
+        int rCf2 = convPtrCf2(fp);
     }
     int iv = 1;
     expect_error("ambiguous call to 'convPtrTwoI'") {

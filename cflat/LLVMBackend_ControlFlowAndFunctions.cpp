@@ -1143,7 +1143,10 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
                         IndirectArgIsUnsigned(argNVs, i),
                         SpellType(*this, TypeAndValue{ .TypeName = funcPtrType.FuncPtrParams[i].TypeName }),
                         std::format("parameter {} of a call through a function value", i + 1),
-                        IndirectArgArithWidth(argNVs, i));
+                        IndirectArgArithWidth(argNVs, i),
+                        argNVs != nullptr && i < argNVs->size()
+                            && IntegerLiteralFitsParameter((*argNVs)[i], ScalarArgumentReferent(
+                                FuncPtrParamAsTypeAndValue(funcPtrType.FuncPtrParams[i], i))));
                 CheckIndirectCallArgShape(args[i], destTy, i, funcPtrType.FuncPtrParams[i].TypeName);
                 abiArgs.push_back(args[i]);
                 TypeAndValue pTV = FuncPtrParamAsTypeAndValue(funcPtrType.FuncPtrParams[i], i);
@@ -1351,7 +1354,10 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
                         IndirectArgIsUnsigned(argNVs, i),
                         SpellType(*this, TypeAndValue{ .TypeName = funcPtrType.FuncPtrParams[i].TypeName }),
                         std::format("parameter {} of a call through a function value", i + 1),
-                        IndirectArgArithWidth(argNVs, i));
+                        IndirectArgArithWidth(argNVs, i),
+                        argNVs != nullptr && i < argNVs->size()
+                            && IntegerLiteralFitsParameter((*argNVs)[i], ScalarArgumentReferent(
+                                FuncPtrParamAsTypeAndValue(funcPtrType.FuncPtrParams[i], i))));
             CheckIndirectCallArgShape(args[i], destTy, i, funcPtrType.FuncPtrParams[i].TypeName);
             userArgs.push_back(args[i]);
             TypeAndValue pTV = FuncPtrParamAsTypeAndValue(funcPtrType.FuncPtrParams[i], i);
@@ -1633,7 +1639,7 @@ llvm::Value* LLVMBackend::CoerceToBoolCondition(llvm::Value* cond, bool allowOpe
 
 llvm::Value* LLVMBackend::ConvertIntegerCallArgument(llvm::Value* value, llvm::Type* destType,
         bool srcIsUnsigned, const std::string& paramSpelling, const std::string& what,
-        unsigned arithNarrowWidth)
+        unsigned arithNarrowWidth, bool fittingLiteral)
 {
         if (value == nullptr || destType == nullptr)
             return value;
@@ -1650,7 +1656,8 @@ llvm::Value* LLVMBackend::ConvertIntegerCallArgument(llvm::Value* value, llvm::T
         // An int built from narrow operands (`s + 1`) reaches a narrow parameter the way C converts it:
         // the value is truncated. ClassifyScalarArgConversion admitted only these.
         if (srcType->getIntegerBitWidth() > destType->getIntegerBitWidth()
-            && arithNarrowWidth != 0 && arithNarrowWidth <= destType->getIntegerBitWidth())
+            && ((arithNarrowWidth != 0 && arithNarrowWidth <= destType->getIntegerBitWidth())
+                || fittingLiteral))
             return builder->CreateTrunc(value, destType);
         // Narrowing has no implicit conversion at a call argument. Without this the mistyped
         // value reached the LLVM verifier as "Call parameter type does not match function
@@ -3552,6 +3559,15 @@ bool LLVMBackend::OverloadSlotIsDefined(const std::string& functionName, const L
         return true;
     }
 
+bool IsHookAwareCoreStdio(const std::string& name)
+{
+    static const std::set<std::string, std::less<>> names = {
+        "printf", "sprintf", "snprintf", "vprintf", "vsprintf", "vsnprintf", "puts", "putchar",
+        "putn", "fputs", "fputc", "putc", "fprintf", "fgets", "scanf", "getchar", "getc",
+        "sscanf", "fscanf"};
+    return names.contains(name);
+}
+
 llvm::Function* LLVMBackend::CreateFunctionDefinition(const std::string& functionName, const LLVMBackend::TypeAndValue& returnType, const std::vector<LLVMBackend::TypeAndValue>& arguments, bool external, bool varargs, size_t line, bool returnsOwned, bool isMethod, CallingConv callConv, size_t scopeLine, const std::string& linkageName, size_t column)
 {
         // A signature parked during the scan must reach the function table before this body
@@ -3698,6 +3714,10 @@ llvm::Function* LLVMBackend::CreateFunctionDefinition(const std::string& functio
         //     its identity. We only internalize here, where a body is being attached - never on
         //     declaration-only protos (an internal declaration with no body is invalid IR).
         if (!external && functionName != "main")
+            fn->setLinkage(llvm::Function::InternalLinkage);
+        // RULED 2026-12-05: core's hook-aware stdio bodies bind to CFlat call sites only, so a
+        // separately compiled C/C++ object's printf reaches host libc, not the hook.
+        else if (external && CurrentSourceIsCoreLibrary() && IsHookAwareCoreStdio(functionName))
             fn->setLinkage(llvm::Function::InternalLinkage);
 
         if (callConv == CallingConv::Stdcall && platformValue == 32)

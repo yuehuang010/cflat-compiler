@@ -490,7 +490,10 @@ llvm::Type* LLVMBackend::GetType(const LLVMBackend::TypeAndValue& typeAndValue, 
                         TypeAndValue displayType;
                         displayType.TypeName = resolvedTypeName;
                         const std::string formed = SpellType(*this, displayType);
-                        if (!ReportArrayViewInstantiationFailure(formed))
+                        // B4: a clashed unnamed-namespace enum name is not unknown but ambiguous.
+                        if (const std::string clash = CxxClashedAnonEnumRefusal(resolvedTypeName); !clash.empty())
+                            LogError(clash);
+                        else if (!ReportArrayViewInstantiationFailure(formed))
                             LogErrorMessage("unknown type '{}'", { formed });
                     }
                     type = builder->getVoidTy();

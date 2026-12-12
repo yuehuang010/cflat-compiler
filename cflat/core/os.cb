@@ -1290,7 +1290,12 @@ namespace os
     i32 temp_dir(char* buf, i64 len) {
         if const (__WINDOWS__) {
             i32 n = os.windows.GetTempPathA((i32)len, buf);
-            if (n > 0 && buf[n - 1] == '\\') { buf[n - 1] = 0; n = n - 1; }
+            while (n > 1 && buf[n - 1] == '\\'
+                && !(n == 3 && buf[1] == ':' && buf[2] == '\\'))
+            {
+                buf[n - 1] = 0;
+                n = n - 1;
+            }
             return n;
         } else {
             char* env = os.posix.getenv("TMPDIR");
@@ -1299,6 +1304,7 @@ namespace os
             i32 n = 0;
             while (src[n] != 0 && (i64)n < len - 1) { buf[n] = src[n]; n = n + 1; }
             buf[n] = 0;
+            while (n > 1 && buf[n - 1] == '/') { buf[n - 1] = 0; n = n - 1; }
             return n;
         }
     }
@@ -1315,7 +1321,7 @@ namespace os
         } else {
             // Build "<tmpdir>/<prefix>XXXXXX", mkstemp it, then close the fd.
             i32 n = temp_dir(buf, len);
-            buf[n] = '/'; n = n + 1;
+            if (buf[n - 1] != '/') { buf[n] = '/'; n = n + 1; }
             const char* p = (const char*)prefix;
             i32 i = 0;
             while (p[i] != 0 && (i64)n < len - 7) { buf[n] = p[i]; n = n + 1; i = i + 1; }

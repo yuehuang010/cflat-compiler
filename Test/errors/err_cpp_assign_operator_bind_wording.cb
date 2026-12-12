@@ -44,4 +44,39 @@ extern int main()
         cpp_asgword.NoAssign x = default;
         x = 7;
     }
+    // A zero or nullptr rvalue with no viable operator= or converting ctor is no zero-init: refused
+    // (a raw store would skip operator= and the destructor). Clang refuses both.
+    expect_error("cannot assign 0 to C++ class") {
+        cpp_asgword.NoAssign x = default;
+        x = 0;
+    }
+    // nullptr converts to no int, so `BC(int)` does not make operator=(const BC&) viable.
+    expect_error("cannot assign nullptr to C++ class") {
+        cpp_asgword.RefB x = default;
+        x = nullptr;
+    }
+    // A header constexpr zero is not a null pointer constant in C++.
+    expect_error("cannot assign 0 to C++ class") {
+        cpp_asgword.PA x = default;
+        x = cpp_asgword.Z0;
+    }
+    // Literal zero makes long and pointer conversions indistinguishable, as clang reports.
+    expect_error("use of overloaded operator '=' is ambiguous") {
+        cpp_asgword.PL x = default;
+        x = 0;
+    }
+    // Declaration init is copy-init: a zero with no converting ctor is refused (clang: no viable
+    // conversion), not a raw zero store that skips the default member initializer.
+    expect_error("cannot initialize C++ class") {
+        cpp_asgword.PA x = 0;
+    }
+    expect_error("cannot initialize C++ class") {
+        cpp_asgword.PA x = cpp_asgword.Z0;
+    }
+    expect_error("cannot initialize C++ class") {
+        cpp_asgword.OA x = 0;
+    }
+    expect_error("cannot initialize C++ class") {
+        static cpp_asgword.PA s = 0;
+    }
 }

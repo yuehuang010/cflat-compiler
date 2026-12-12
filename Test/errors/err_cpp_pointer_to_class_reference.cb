@@ -1,0 +1,65 @@
+import cpp "cpp_ptr_class_ref.hpp";
+
+extern int main()
+{
+    expect_error("no overload of 'take_either' matches the given arguments") {
+        PRTracked* rvrefP = prt_ptr();
+        take_either(rvrefP);
+    }
+    expect_error("no overload of 'qi_free' matches the given arguments") {
+        QI* p = qi_ptr();
+        qi_free(p);
+    }
+    // `move p` is still a pointer: it binds neither `const T&` nor `T&&` (move *p is the spelling).
+    expect_error("no overload of 'take_either' matches the given arguments") {
+        PRTracked* moveP = prt_ptr();
+        take_either(move moveP);
+    }
+    // The constructor route refuses a `T*` at a class reference parameter like the call routes.
+    expect_error("C++ class 'PRK' has no constructor whose parameter types match these arguments") {
+        PRTracked* ctorP = prt_ptr();
+        PRK k = PRK(ctorP);
+    }
+    expect_error("C++ class 'PRK' has no constructor whose parameter types match these arguments") {
+        PRTracked* moveCtorP = prt_ptr();
+        PRK k = PRK(move moveCtorP);
+    }
+    expect_error("C++ class 'PRK' has no constructor whose parameter types match these arguments") {
+        PRTracked* newP = prt_ptr();
+        PRK* k = new PRK(newP);
+    }
+    // RAWREF residue: an unnamed `T*` call result is refused like a named one (free, ctor, new).
+    expect_error("no overload of 'take_either' matches the given arguments") {
+        take_either(prt_ptr());
+    }
+    expect_error("no overload of 'qi_free' matches the given arguments") {
+        qi_free(qi_ptr());
+    }
+    expect_error("C++ class 'PRK' has no constructor whose parameter types match these arguments") {
+        PRK k = PRK(prt_ptr());
+    }
+    expect_error("C++ class 'PRK' has no constructor whose parameter types match these arguments") {
+        PRK* newUnnamed = new PRK(prt_ptr());
+    }
+    expect_error("no overload of 'PRS.sm' matches the given arguments") {
+        int staticP = PRS.sm(prt_ptr());
+    }
+    expect_error("no overload of 'm' matches the given arguments") {
+        PRS s;
+        int methodP = s.m(prt_ptr());
+    }
+    // TERNREF: a ternary of `T*` arms is a pointer prvalue even with a call arm.
+    expect_error("no overload of 'take_either' matches the given arguments") {
+        PRTracked* tern = prt_ptr();
+        bool tc = true;
+        take_either(tc ? tern : prt_ptr());
+    }
+    // `T*` into `const PRTracked&` drops out: the `const void*` overload is the one picked.
+    if (take_both(prt_ptr()) != 4) return 1;
+    {
+        PRTracked* tern2 = prt_ptr();
+        bool tc2 = false;
+        if (take_both(tc2 ? tern2 : prt_ptr()) != 4) return 1;
+    }
+    return 0;
+}
