@@ -1470,12 +1470,20 @@ namespace
             clang::Scope tuScope(nullptr, clang::Scope::DeclScope, sema->getDiagnostics());
             const bool lendScope = sema->TUScope == nullptr;
             if (lendScope) sema->TUScope = &tuScope;
+            clang::ASTContext& ctx = sema->getASTContext();
+            // A chunk whose Parse failed can leave Sema with no current context, which
+            // MarkFunctionReferenced reads: lend the translation unit for the walk.
+            const bool lendContext = sema->CurContext == nullptr;
+            if (lendContext) sema->CurContext = ctx.getTranslationUnitDecl();
             struct ScopeReset
             {
-                clang::Sema& sema; bool active;
-                ~ScopeReset() { if (active) sema.TUScope = nullptr; }
-            } scopeReset{*sema, lendScope};
-            clang::ASTContext& ctx = sema->getASTContext();
+                clang::Sema& sema; bool active; bool context;
+                ~ScopeReset()
+                {
+                    if (active) sema.TUScope = nullptr;
+                    if (context) sema.CurContext = nullptr;
+                }
+            } scopeReset{*sema, lendScope, lendContext};
             auto checkVTableDelete = [&](const clang::CXXRecordDecl* record) {
                 if (record == nullptr || !record->hasDefinition()
                     || !record->getDefinition()->isDynamicClass())

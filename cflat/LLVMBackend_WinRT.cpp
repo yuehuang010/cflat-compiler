@@ -6600,6 +6600,13 @@ llvm::Value* LLVMBackend::CallInterfaceMethod(llvm::Value* ifacePtr, const std::
 
             if (byValSlot)
             {
+                // A CFlat holder prvalue (struct with a C++ field) from a call: its lowered sret
+                // source is the one owned temp, moved into the by-value slot as a native call does.
+                if (nv.Storage == nullptr && nv.IsRvalue && !nv.TypeAndValue.Pointer
+                    && !IsForeignNontrivialCxxClass(param.TypeName)
+                    && HasForeignNontrivialCxxField(param.TypeName))
+                    if (auto* produced = llvm::dyn_cast_or_null<llvm::LoadInst>(nv.Primary))
+                        nv.Storage = produced->getPointerOperand();
                 if (nv.Storage == nullptr)
                 {
                     LogError(std::format(
@@ -6615,12 +6622,15 @@ llvm::Value* LLVMBackend::CallInterfaceMethod(llvm::Value* ifacePtr, const std::
                     && ResolveTypeAlias(nv.TypeAndValue.TypeName)
                         == ResolveTypeAlias(param.TypeName);
                 const bool cxxObject = IsForeignNontrivialCxxClass(param.TypeName);
-                const bool ownedCxxPrvalue = cxxObject && !param.IsMove && !nv.IsExplicitMove
+                const bool holderParam = !cxxObject && HasForeignNontrivialCxxField(param.TypeName);
+                const bool ownedCxxPrvalue = (cxxObject || holderParam) && !param.IsMove
+                    && !nv.IsExplicitMove
                     && IsOwnedCxxPrvalueArgument(
                         nv, cxxSretRecipe.paramSlots[recipeIndex].structTy);
-                if (cxxObject && (ownedCxxPrvalue || forwardedDefaultParam))
+                if ((cxxObject && (ownedCxxPrvalue || forwardedDefaultParam))
+                    || (holderParam && ownedCxxPrvalue))
                 {
-                    if (IsCxxParamDestroyedInCallee(param.TypeName))
+                    if (IsCxxParamDestroyedInCallee(param.TypeName) || holderParam)
                     {
                         if (auto* storageJoin = llvm::dyn_cast_or_null<llvm::PHINode>(nv.Storage))
                             for (unsigned arm = 0; arm < storageJoin->getNumIncomingValues(); ++arm)

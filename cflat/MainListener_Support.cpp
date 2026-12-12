@@ -1775,6 +1775,19 @@ void SeedScanTimeLocalVariableTypes(
     }
 }
 
+// True when a name resolves to a value (local, parameter, implicit-this field, member, or
+// global) at this point, so `name.K` is member access, not a namespace-qualified lookup.
+static bool QualifierNamesValue(LLVMBackend* compiler, const std::string& name)
+{
+    if (compiler->GetScopedLocalOrArgument(name).Storage != nullptr) return true;
+    if (compiler->GetFunctionArgument(name).GetValue() != nullptr) return true;
+    if (compiler->FindImplicitThisField(name, nullptr, nullptr) != nullptr) return true;
+    if (compiler->GetMemberVariable(name).Storage != nullptr) return true;
+    const std::string resolved = compiler->ResolveQualifiedName(name);
+    if (compiler->GetGlobalVariableNV(resolved).Storage != nullptr) return true;
+    return compiler->GetScanTimeGlobalVariableType(resolved).has_value();
+}
+
 std::optional<int64_t> FoldCompileTimeIntLeaf(LLVMBackend* compiler, antlr4::tree::ParseTree* node) {
         if (node == nullptr) return std::nullopt;
 
@@ -1998,6 +2011,18 @@ std::optional<int64_t> FoldCompileTimeIntLeaf(LLVMBackend* compiler, antlr4::tre
                     if (compiler->TryGetEnumMemberInt(gid->Identifier()->getText(),
                                                       member->getText(), ev))
                         return InScannerInt32Range(ev) ? std::optional<int64_t>(ev) : std::nullopt;
+                }
+                // `A.K`: a namespace-qualified const folds like its unqualified spelling, unless
+                // `A` names a value (member access on it is not a qualified lookup).
+                if (member != nullptr && gid != nullptr && gid->genericTypeParameters() == nullptr
+                    && gid->Identifier() != nullptr
+                    && !QualifierNamesValue(compiler, gid->Identifier()->getText()))
+                {
+                    int64_t cv = 0;
+                    const std::string qualified = compiler->ResolveQualifiedName(
+                        gid->Identifier()->getText() + "." + member->getText());
+                    if (compiler->TryGetConstGlobalInt(qualified, cv))
+                        return InScannerInt32Range(cv) ? std::optional<int64_t>(cv) : std::nullopt;
                 }
             }
             // C++ enum members keep their fully qualified spelling in the global registry, so

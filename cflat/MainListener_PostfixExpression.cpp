@@ -2027,6 +2027,33 @@ static bool IsSimpleCxxBraceEvaluation(const LLVMBackend& compiler,
     return true;
 }
 
+std::string MainListener::CxxSimpleConstructionClassOf(CFlatParser::AssignmentExpressionContext* expression)
+{
+        auto* compiler = Compiler(expression);
+        if (!IsSimpleCxxClassConstruction(*compiler, expression)
+            || !IsSimpleCxxBraceEvaluation(*compiler, expression))
+            return {};
+        auto* construction = SoleCxxConstructionPostfix(expression);
+        auto* primary = construction != nullptr ? construction->primaryExpression() : nullptr;
+        auto* generic = primary != nullptr ? primary->genericIdentifier() : nullptr;
+        if (generic == nullptr || generic->Identifier() == nullptr) return {};
+        std::string sourceType = generic->Identifier()->getText();
+        for (auto* member : construction->memberNameToken())
+        {
+            auto* identifier = member->Identifier();
+            if (identifier == nullptr) return {};
+            sourceType += "." + identifier->getText();
+        }
+        return compiler->ResolveTypeAlias(compiler->ResolveQualifiedName(sourceType));
+}
+
+bool MainListener::IsCxxSimpleBraceCopyElement(CFlatParser::AssignmentExpressionContext* expression)
+{
+        auto* compiler = Compiler(expression);
+        return !IsSimpleCxxClassConstruction(*compiler, expression)
+            && IsSimpleCxxBraceEvaluation(*compiler, expression);
+}
+
 static bool IsLiteralOnlyTree(antlr4::tree::ParseTree* node)
 {
     if (auto* primary = dynamic_cast<CFlatParser::PrimaryExpressionContext*>(node))
@@ -2039,6 +2066,75 @@ static bool IsLiteralOnlyTree(antlr4::tree::ParseTree* node)
 bool MainListener::IsCxxBraceDeferrableConstruction(antlr4::tree::ParseTree* node) const
 {
     return compilerLLVM != nullptr && IsSoleCxxClassConstruction(*compilerLLVM, node);
+}
+
+/*
+ * REFMEM3: an argument of a deferrable `T(args)` that may yield a C++ class prvalue (a construction,
+ * a call whose callee can return a class by value, a ternary arm of those, or any shape not typed
+ * here). Literals, bare names, `move name`, member reads and calls with no class result do not.
+ */
+bool MainListener::HasCxxClassPrvalueArgument(antlr4::tree::ParseTree* node) const
+{
+    if (!IsCxxBraceDeferrableConstruction(node)) return false;
+    auto* compiler = compilerLLVM;
+    auto classResult = [&](auto&& self, antlr4::tree::ParseTree* argument) -> bool {
+        if (argument == nullptr) return true;
+        if (IsLiteralOnlyTree(argument) || BareIdentifierInExpression(argument) != nullptr)
+            return false;
+        if (auto* move = TopLevelMoveExpression(argument))
+            return BareIdentifierInExpression(move->unaryExpression()) == nullptr;
+        if (IsCxxBraceDeferrableConstruction(argument)) return true;
+        if (auto* conditional = SoleTernaryExpression(argument))
+            return self(self, conditional->expression()) || self(self, conditional->conditionalExpression());
+        auto* postfix = SolePostfixExpressionShape(argument);
+        auto* primary = postfix != nullptr ? postfix->primaryExpression() : nullptr;
+        auto* generic = primary != nullptr ? primary->genericIdentifier() : nullptr;
+        if (generic == nullptr || generic->Identifier() == nullptr || generic->genericTypeParameters() != nullptr)
+            return true;
+        if (postfix->LeftParen().empty())
+            return false;
+        // A call: every overload of the (namespace-qualified) callee must return a non-class value.
+        if (compiler == nullptr || postfix->LeftParen().size() != 1 || !PostfixExpressionEndsInCall(postfix)
+            || compiler->IsCFlatVariableBinding(generic->Identifier()->getText()))
+            return true;
+        std::string calleeName = generic->Identifier()->getText();
+        for (auto* member : postfix->memberNameToken())
+            calleeName += "." + member->getText();
+        auto* overloads = compiler->FindCFlatCallCandidates(calleeName);
+        if (overloads == nullptr || overloads->empty())
+        {
+            compiler->TryBindCxxFunction(calleeName);
+            overloads = compiler->FindCFlatCallCandidates(calleeName);
+        }
+        if (overloads == nullptr || overloads->empty()) return true;
+        return std::any_of(overloads->begin(), overloads->end(), [&](const auto& symbol) {
+            return !symbol.ReturnType.Pointer && symbol.ReturnType.PointerDepth == 0
+                && compiler->IsCxxRecord(compiler->ResolveTypeAlias(symbol.ReturnType.TypeName));
+        });
+    };
+    for (auto* list : SoleCxxConstructionPostfix(node)->argumentExpressionList())
+        for (auto* argument : list->argumentNamedExpression())
+            if (classResult(classResult, argument->assignmentExpression()))
+                return true;
+    return false;
+}
+
+std::string MainListener::CxxBraceDeferrableConstructionClass(antlr4::tree::ParseTree* node) const
+{
+    if (!IsCxxBraceDeferrableConstruction(node)) return {};
+    auto* postfix = SoleCxxConstructionPostfix(node);
+    auto* generic = postfix->primaryExpression() != nullptr
+        ? postfix->primaryExpression()->genericIdentifier() : nullptr;
+    if (generic == nullptr || generic->Identifier() == nullptr
+        || generic->genericTypeParameters() != nullptr)
+        return {};
+    std::string constructed = generic->Identifier()->getText();
+    for (auto* member : postfix->memberNameToken())
+    {
+        if (member->Identifier() == nullptr) return {};
+        constructed += "." + member->Identifier()->getText();
+    }
+    return compilerLLVM->ResolveTypeAlias(compilerLLVM->ResolveQualifiedName(constructed));
 }
 
 // BRACEPRV: a later brace element whose evaluation has no side effect a deferred constructor
@@ -13031,62 +13127,104 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             brace.allIntegerLiterals = true;
                                             auto* list = namedArgument->initializerList();
                                             std::vector<llvm::Value*> preparedBraceSlots;
-                                            if (!laterCallArgumentsQuiet && list != nullptr
+                                            // `T(list, ...)` of a C++ class: its constructors are not in functionTable.
+                                            const bool cxxBraceConstructorCall = structVar.BaseType == nullptr
+                                                && Compiler(ctx)->IsForeignCxxClassWithConstructors(functionName);
+                                            if (list != nullptr
                                                 && !list->fieldInit().empty()
-                                                && funcSym != nullptr && funcSym->IsCxx
-                                                && uniqueResolvedCallCandidate
-                                                && !Compiler(ctx)->HasCxxFunctionTemplate(functionName)
-                                                && structVar.BaseType == nullptr
+                                                && ((funcSym != nullptr && funcSym->IsCxx
+                                                     && !Compiler(ctx)->HasCxxFunctionTemplate(functionName)
+                                                     && (structVar.BaseType == nullptr
+                                                         || (funcSym->IsMethod && paramOffset == 1
+                                                             && !callReceiverType.empty())))
+                                                    || cxxBraceConstructorCall)
                                                 && implicitCallReceiver.GetValue() == nullptr)
                                             {
                                                 const size_t functionDot = functionName.rfind('.');
-                                                const bool cxxFreeFunction = functionDot != std::string::npos
+                                                const bool cxxFreeFunction = structVar.BaseType == nullptr
+                                                    && functionDot != std::string::npos
                                                     && Compiler(ctx)->IsCxxNamespace(
                                                         functionName.substr(0, functionDot))
                                                     && !Compiler(ctx)->IsDataStructure(
                                                         functionName.substr(0, functionDot));
+                                                auto constructionType = [&](auto* expression) {
+                                                    return CxxSimpleConstructionClassOf(expression);
+                                                };
+                                                // A class element with no conversion function rules out every
+                                                // initializer_list-of-scalar overload.
+                                                std::string stuckClass;
+                                                for (auto* element : list->fieldInit())
+                                                    if (element->assignmentExpression().size() == 1)
+                                                        if (const std::string type = constructionType(
+                                                                element->assignmentExpression(0));
+                                                            !type.empty() && Compiler(ctx)->IsCxxRecord(type)
+                                                            && Compiler(ctx)->CxxClassHasNoConversion(type))
+                                                        {
+                                                            stuckClass = type;
+                                                            break;
+                                                        }
                                                 std::string preparedElementType;
-                                                if (cxxFreeFunction
-                                                    && Compiler(ctx)->GetUniqueCxxBraceFunctionClassElementType(
+                                                if ((cxxBraceConstructorCall
+                                                     && Compiler(ctx)->GetUniqueCxxBraceConstructorClassElementType(
                                                         functionName, brace.parameterIndex,
-                                                        namedArgCtx.size(), preparedElementType))
+                                                        namedArgCtx.size(), list->fieldInit().size(),
+                                                        stuckClass, preparedElementType))
+                                                    || (!cxxBraceConstructorCall && cxxFreeFunction
+                                                     && Compiler(ctx)->GetUniqueCxxBraceFunctionClassElementType(
+                                                        functionName, brace.parameterIndex,
+                                                        namedArgCtx.size(), list->fieldInit().size(),
+                                                        stuckClass, preparedElementType))
+                                                    || (structVar.BaseType != nullptr
+                                                        && Compiler(ctx)->GetUniqueCxxBraceMethodClassElementType(
+                                                            callReceiverType,
+                                                            functionDot == std::string::npos ? functionName
+                                                                : functionName.substr(functionDot + 1),
+                                                            brace.parameterIndex, paramOffset + namedArgCtx.size(),
+                                                            list->fieldInit().size(), stuckClass,
+                                                            preparedElementType)))
                                                 {
                                                     auto constructionMatches = [&](auto* expression) {
-                                                        if (!IsSimpleCxxClassConstruction(
-                                                                *Compiler(ctx), expression)
-                                                            || !IsSimpleCxxBraceEvaluation(
-                                                                *Compiler(ctx), expression))
-                                                            return false;
-                                                        auto* construction =
-                                                            SoleCxxConstructionPostfix(expression);
-                                                        auto* primary = construction != nullptr
-                                                            ? construction->primaryExpression() : nullptr;
-                                                        auto* generic = primary != nullptr
-                                                            ? primary->genericIdentifier() : nullptr;
-                                                        if (generic == nullptr
-                                                            || generic->Identifier() == nullptr)
-                                                            return false;
-                                                        std::string sourceType =
-                                                            generic->Identifier()->getText();
-                                                        for (auto* member : construction->memberNameToken())
-                                                        {
-                                                            auto* identifier = member->Identifier();
-                                                            if (identifier == nullptr) return false;
-                                                            sourceType += "." + identifier->getText();
-                                                        }
-                                                        sourceType = Compiler(ctx)->ResolveTypeAlias(
-                                                            Compiler(ctx)->ResolveQualifiedName(sourceType));
-                                                        return sourceType == Compiler(ctx)->ResolveTypeAlias(
-                                                            preparedElementType);
+                                                        const std::string sourceType = constructionType(expression);
+                                                        return !sourceType.empty() && sourceType
+                                                            == Compiler(ctx)->ResolveTypeAlias(preparedElementType);
                                                     };
+                                                    // An element is the element type's own construction (built in
+                                                    // place) or a literal / bare name (converted or copied in place).
                                                     bool exactClassElements = true;
+                                                    // A nested `{a, b}` of literals / names is the element type's own
+                                                    // copy-list-initialization, built in place too.
+                                                    auto simpleNestedList = [&](CFlatParser::FieldInitContext* element) {
+                                                        auto* nested = element->initializerList();
+                                                        if (nested == nullptr || element->Identifier() != nullptr
+                                                            || element->Colon() != nullptr)
+                                                            return false;
+                                                        for (auto* field : nested->fieldInit())
+                                                            if (field->initializerList() != nullptr
+                                                                || field->Identifier() != nullptr
+                                                                || field->Colon() != nullptr
+                                                                || field->assignmentExpression().size() != 1
+                                                                || IsSimpleCxxClassConstruction(*Compiler(ctx),
+                                                                    field->assignmentExpression(0))
+                                                                || !IsSimpleCxxBraceEvaluation(*Compiler(ctx),
+                                                                    field->assignmentExpression(0)))
+                                                                return false;
+                                                        return true;
+                                                    };
                                                     for (auto* element : list->fieldInit())
-                                                        if (element->initializerList() != nullptr
+                                                        if (simpleNestedList(element)) continue;
+                                                        else if (element->initializerList() != nullptr
                                                             || element->Identifier() != nullptr
                                                             || element->Colon() != nullptr
                                                             || element->assignmentExpression().size() != 1
-                                                            || !constructionMatches(
-                                                                element->assignmentExpression(0)))
+                                                            || (!constructionMatches(element->assignmentExpression(0))
+                                                                && (IsSimpleCxxClassConstruction(*Compiler(ctx),
+                                                                        element->assignmentExpression(0))
+                                                                    || !IsSimpleCxxBraceEvaluation(*Compiler(ctx),
+                                                                        element->assignmentExpression(0)))
+                                                                && !(SoleTernaryExpression(element->assignmentExpression(0))
+                                                                         != nullptr
+                                                                     && Compiler(ctx)->IsForeignNontrivialCxxClass(
+                                                                         preparedElementType))))
                                                         {
                                                             exactClassElements = false;
                                                             break;
@@ -13203,6 +13341,23 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                             valid = false;
                                                             break;
                                                         }
+                                                        if (brace.hasPreconstructedClassBacking)
+                                                        {
+                                                            std::string nestedBackingError;
+                                                            if (!Compiler(ctx)->EmitCxxBraceElementToSlot(
+                                                                    nestedElement,
+                                                                    brace.preconstructedClassElementType,
+                                                                    preparedBraceSlots[braceIndex],
+                                                                    "into a brace-list element",
+                                                                    nestedBackingError, true))
+                                                            {
+                                                                LogErrorContext(element, nestedBackingError.empty()
+                                                                    ? "cannot construct C++ brace-list element in its backing slot"
+                                                                    : nestedBackingError);
+                                                                valid = false;
+                                                                break;
+                                                            }
+                                                        }
                                                         brace.hasCxxClassElements = true;
                                                         brace.hasNestedBraceElements = true;
                                                         brace.elements.push_back(std::move(nestedElement));
@@ -13270,6 +13425,12 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                         cxxDirectConstructionBraceElement_,
                                                         armConstruction ? true
                                                             : cxxDirectConstructionBraceElement_);
+                                                    // A slot-built element targets its own slot: the enclosing argument's
+                                                    // parameter type (an outer call's `int`) must not veto the deferral.
+                                                    llvm::SaveAndRestore<LLVMBackend::TypeAndValue> directSlotTarget(
+                                                        cxxDirectConstructionTargetType_,
+                                                        directSlotConstruction ? LLVMBackend::TypeAndValue{}
+                                                            : cxxDirectConstructionTargetType_);
                                                     brace.allIntegerLiterals = brace.allIntegerLiterals
                                                         && JsonConstIntegerToken(expression->getText());
                                                     Compiler(ctx)->lastCxxRetTemp_ = nullptr;
@@ -13303,7 +13464,48 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                         uniqueVoidBraceDestination);
                                                     CxxCallArgumentScope cxxElementArgumentScope(
                                                         inCxxCallArgument_, true);
+                                                    // A `?:` element of a slot-backed list builds its selected arm in
+                                                    // the slot (C++17 elision), as a ternary field initializer does.
+                                                    const bool slotTernary = brace.hasPreconstructedClassBacking
+                                                        && SoleTernaryExpression(expression) != nullptr
+                                                        && Compiler(ctx)->IsForeignNontrivialCxxClass(
+                                                            brace.preconstructedClassElementType);
+                                                    if (slotTernary)
+                                                    {
+                                                        Compiler(ctx)->pendingCxxTernaryDeclDest_ =
+                                                            preparedBraceSlots[braceIndex];
+                                                        Compiler(ctx)->pendingCxxTernaryDeclTypeName_ =
+                                                            brace.preconstructedClassElementType;
+                                                        Compiler(ctx)->pendingCxxTernaryDeclConsumed_ = false;
+                                                        Compiler(ctx)->pendingCxxTernaryDeclFailed_ = false;
+                                                    }
                                                     auto elementNV = ParseAssignmentExpressionNamed(expression);
+                                                    bool slotTernaryBuilt = false;
+                                                    if (slotTernary)
+                                                    {
+                                                        slotTernaryBuilt = Compiler(ctx)->pendingCxxTernaryDeclConsumed_
+                                                            && !Compiler(ctx)->pendingCxxTernaryDeclFailed_;
+                                                        Compiler(ctx)->pendingCxxTernaryDeclDest_ = nullptr;
+                                                        Compiler(ctx)->pendingCxxTernaryDeclTypeName_.clear();
+                                                        Compiler(ctx)->pendingCxxTernaryDeclConsumed_ = false;
+                                                        Compiler(ctx)->pendingCxxTernaryDeclFailed_ = false;
+                                                        if (slotTernaryBuilt)
+                                                        {
+                                                            Compiler(ctx)->lastCxxRetTemp_ = nullptr;
+                                                            Compiler(ctx)->lastCxxRetValue_ = nullptr;
+                                                            // The join left no value; the element is the built slot.
+                                                            LLVMBackend::TypeAndValue slotType;
+                                                            slotType.TypeName = brace.preconstructedClassElementType;
+                                                            llvm::Type* slotTy = Compiler(ctx)->GetType(slotType);
+                                                            elementNV = {};
+                                                            elementNV.TypeAndValue = slotType;
+                                                            elementNV.Storage = preparedBraceSlots[braceIndex];
+                                                            elementNV.Primary = Compiler(ctx)->builder->CreateLoad(
+                                                                slotTy, preparedBraceSlots[braceIndex], "cxx.brace.slot.ternary");
+                                                            elementNV.BaseType = slotTy;
+                                                            elementNV.IsRvalue = true;
+                                                        }
+                                                    }
                                                     if (uniqueVoidBraceDestination
                                                         && elementNV.Primary != nullptr
                                                         && elementNV.Primary->getType()->isPointerTy())
@@ -13394,7 +13596,11 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                         Compiler(ctx)->RecordCxxConstantBraceElement(elementVar, elementValue);
                                                     }
                                                     std::string backingError;
-                                                    if (brace.hasPreconstructedClassBacking
+                                                    if (slotTernaryBuilt)
+                                                        Compiler(ctx)->RegisterOwnedStructTemp(
+                                                            preparedBraceSlots[braceIndex],
+                                                            brace.preconstructedClassElementType);
+                                                    else if (brace.hasPreconstructedClassBacking
                                                         && !Compiler(ctx)->EmitCxxBraceElementToSlot(
                                                             elementVar,
                                                             brace.preconstructedClassElementType,
@@ -13413,6 +13619,14 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                 }
                                             if (valid)
                                             {
+                                                // Caller slots hold E, not the literals: the wrapper views them as E.
+                                                if (brace.hasPreconstructedClassBacking && !brace.hasCxxClassElements)
+                                                {
+                                                    brace.allIntegerLiterals = false;
+                                                    brace.hasCxxClassElements = true;
+                                                    brace.hasMixedElements = brace.hasNonCxxElements;
+                                                    brace.cxxElementType = brace.preconstructedClassElementType;
+                                                }
                                                 LLVMBackend::NamedVariable placeholder;
                                                 placeholder.TypeAndValue.TypeName = "__cflat_brace_arg";
                                                 arguments.emplace_back(std::move(placeholder));
@@ -14150,6 +14364,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         && !cxxMemberReceiver
                                         && (functionName.starts_with("std.")
                                             || !Compiler(ctx)->HasCxxFunctionTemplate(functionName));
+                                    llvm::SaveAndRestore<bool> unboundFreeCallArgumentScope(
+                                        inCxxUnboundFreeCallArgument_, cxxFreeWrapper && funcSym == nullptr);
                                     const bool cxxTemplateWrapper = funcSym == nullptr
                                         && (Compiler(ctx)->HasCxxFunctionTemplate(functionName)
                                             || (structVar.BaseType != nullptr
@@ -14338,6 +14554,139 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             }
                                         }
                                     }
+                                    /*
+                                     * REFMEM4: a side-effect-free lvalue path over a name - `b.f`, `p->f`,
+                                     * `arr[i]`, `*p`, a C++ global, element or field. It is typed without
+                                     * emission and must name addressable, non-const storage of exactly the
+                                     * referent type (no bitfield or union view).
+                                     */
+                                    std::unordered_map<antlr4::tree::ParseTree*, std::string> lvaluePathTypes;
+                                    std::unordered_set<antlr4::tree::ParseTree*> provenLvaluePathArguments;
+                                    auto exactMutableLvaluePathBinding = [&](
+                                        CFlatParser::AssignmentExpressionContext* expression,
+                                        const std::string& referent) {
+                                        auto isPathShape = [&](auto&& self, antlr4::tree::ParseTree* node,
+                                                               bool underDeref) -> bool {
+                                            auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node);
+                                            if (rule == nullptr) return false;
+                                            if (auto* unary = dynamic_cast<CFlatParser::UnaryExpressionContext*>(rule);
+                                                unary != nullptr && unary->postfixExpression() == nullptr)
+                                            {
+                                                auto* op = unary->unaryOperator();
+                                                return unary->children.size() == 2 && op != nullptr
+                                                    && op->Star() != nullptr && unary->castExpression() != nullptr
+                                                    && self(self, unary->castExpression(), true);
+                                            }
+                                            auto* postfix = dynamic_cast<CFlatParser::PostfixExpressionContext*>(rule);
+                                            // Only single-child wrappers descend: a cast, call or binary operator stops it.
+                                            if (postfix == nullptr)
+                                                return rule->children.size() == 1
+                                                    && self(self, rule->children.front(), underDeref);
+                                            auto* primary = postfix->primaryExpression();
+                                            auto* generic = primary != nullptr ? primary->genericIdentifier() : nullptr;
+                                            if (generic == nullptr || generic->Identifier() == nullptr
+                                                || generic->genericTypeParameters() != nullptr
+                                                || !postfix->LeftParen().empty() || !postfix->QuestionDot().empty()
+                                                || !postfix->PlusPlus().empty() || !postfix->MinusMinus().empty()
+                                                || !postfix->Tilde().empty())
+                                                return false;
+                                            for (auto* member : postfix->memberNameToken())
+                                                if (member->Identifier() == nullptr) return false;
+                                            for (auto* index : postfix->expression())
+                                                if (!IsCxxSideEffectFreeScalarExpression(index)
+                                                    && !isLiteralArgumentTree(isLiteralArgumentTree, index))
+                                                    return false;
+                                            return postfix->children.size() > 1 || underDeref;
+                                        };
+                                        if (expression == nullptr || !isPathShape(isPathShape, expression, false))
+                                            return false;
+                                        auto memo = lvaluePathTypes.find(expression);
+                                        if (memo == lvaluePathTypes.end())
+                                        {
+                                            bool addressable = false;
+                                            bool aborted = false;
+                                            UnevaluatedOperandType operand;
+                                            // The probe is silent: any diagnostic aborts it (not proven) and the
+                                            // real lowering reports it in its own context, as before.
+                                            auto* backend = Compiler(ctx);
+                                            const bool savedSuppress = backend->suppressErrors_;
+                                            backend->suppressErrors_ = true;
+                                            try
+                                            {
+                                                operand = EvaluateOperandTypeOnly([&]() {
+                                                    auto value = ParseAssignmentExpressionNamed(expression);
+                                                    addressable = value.Storage != nullptr
+                                                        && value.BitfieldStorage == nullptr
+                                                        && value.UnionFieldType == nullptr && !value.IsTopLevelConst;
+                                                    return value;
+                                                });
+                                            }
+                                            catch (const SpeculativeEvalAbort&) { aborted = true; }
+                                            catch (...)
+                                            {
+                                                backend->suppressErrors_ = savedSuppress;
+                                                throw;
+                                            }
+                                            backend->suppressErrors_ = savedSuppress;
+                                            const auto& type = operand.Type;
+                                            const bool plainObject = !aborted && addressable && !operand.IsRvalue
+                                                && !type.TypeName.empty() && !type.Pointer && !type.IsAlias
+                                                && !type.IsCxxRef() && !type.ElemPointer && !type.IsArrayView
+                                                && !type.IsFunctionPointer && type.ConstArraySize <= 0
+                                                && type.ConstInnerDimensions.empty() && type.ConstMask == 0
+                                                && !type.IsCxxRefToPointer && type.PointerDepth == 0;
+                                            memo = lvaluePathTypes.emplace(expression, plainObject
+                                                ? Compiler(ctx)->ResolveTypeAlias(type.TypeName)
+                                                : std::string()).first;
+                                        }
+                                        if (memo->second.empty() || memo->second != referent) return false;
+                                        provenLvaluePathArguments.insert(expression);
+                                        return true;
+                                    };
+                                    /*
+                                     * A named non-const variable (local, argument or CFlat global) whose type
+                                     * is exactly the referent of a mutable scalar or C++ class `T&` parameter:
+                                     * the caller-side constructor binds that variable itself.
+                                     */
+                                    auto exactMutableReferenceBinding = [&](
+                                        CFlatParser::ArgumentNamedExpressionContext* argument,
+                                        const LLVMBackend::TypeAndValue& param) {
+                                        auto* backend = Compiler(ctx);
+                                        const std::string referent = backend->ResolveTypeAlias(param.TypeName);
+                                        if (argument == nullptr || argument->Identifier() != nullptr
+                                            || argument->assignmentExpression() == nullptr
+                                            || param.IsCxxRefToPointer || param.IsFunctionPointer
+                                            || param.ElemPointer || param.PointerDepth > 1
+                                            || (!param.IsPrimitive() && !backend->IsCxxRecord(referent)))
+                                            return false;
+                                        auto* identifier = BareIdentifierInExpression(argument->assignmentExpression());
+                                        if (identifier == nullptr)
+                                            return exactMutableLvaluePathBinding(
+                                                argument->assignmentExpression(), referent);
+                                        const std::string name = identifier->getText();
+                                        auto variable = backend->GetScopedLocalOrArgument(name);
+                                        LLVMBackend::TypeAndValue type = variable.TypeAndValue;
+                                        if (type.TypeName.empty())
+                                        {
+                                            auto global = backend->globalVariableTypes.find(name);
+                                            auto storage = backend->globalNamedVariable.find(name);
+                                            if (global == backend->globalVariableTypes.end()
+                                                || storage == backend->globalNamedVariable.end()
+                                                || storage->second == nullptr || storage->second->isConstant()
+                                                || backend->constGlobalInts_.contains(name)
+                                                || backend->constGlobalFPs_.contains(name))
+                                                return false;
+                                            type = global->second;
+                                        }
+                                        else if (variable.IsTopLevelConst)
+                                            return false;
+                                        return !type.TypeName.empty() && (!type.Pointer || type.IsAlias)
+                                            && !type.ElemPointer && !type.IsArrayView && !type.IsFunctionPointer
+                                            && type.ConstArraySize <= 0 && type.ConstInnerDimensions.empty()
+                                            && !type.CxxConstRef() && !type.PointeeConstBit()
+                                            && !type.IsCxxRefToPointer && type.PointerDepth <= (type.IsAlias ? 1 : 0)
+                                            && backend->ResolveTypeAlias(type.TypeName) == referent;
+                                    };
                                     bool directConstructionHasMutableRefParameter = false;
                                     bool directConstructionHasNonSimpleArgument = false;
                                     bool directConstructionHasClassParameter = false;
@@ -14365,6 +14714,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             if (!constructorLists.empty())
                                             {
                                                 auto constructorArgs = constructorLists.back()->argumentNamedExpression();
+                                                std::vector<antlr4::tree::ParseTree*> nonSimpleArguments;
                                                 for (const auto& constructorArg : constructorArgs)
                                                 {
                                                     auto* expression = constructorArg->assignmentExpression();
@@ -14398,7 +14748,10 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                             }
                                                         }
                                                         if (!isVariable)
+                                                        {
                                                             directConstructionHasNonSimpleArgument = true;
+                                                            nonSimpleArguments.push_back(expression);
+                                                        }
                                                     }
                                                 }
                                                 for (const auto& ctor : info->constructors)
@@ -14416,10 +14769,19 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                                     param.TypeName));
                                                         if (classParameter)
                                                             directConstructionHasClassParameter = true;
-                                                        if (!param.IsPrimitive() || param.Pointer)
+                                                        // A mutable scalar reference (`int&`) binds the lvalue argument itself.
+                                                        const bool mutableScalarReference = param.IsPrimitive()
+                                                            && param.IsCxxRef() && !param.CxxConstRef()
+                                                            && !param.IsRvalueRef && param.PointerDepth <= 1;
+                                                        if ((!param.IsPrimitive() || param.Pointer)
+                                                            && !mutableScalarReference)
                                                             scalarConstructor = false;
                                                         if (!param.IsCxxRef() || param.CxxConstRef()
                                                             || param.IsRvalueRef)
+                                                            continue;
+                                                        // REFMEM3: a mutable reference bound to a same-type named variable
+                                                        // builds in the caller (clang's lifetime); any other binding defers.
+                                                        if (exactMutableReferenceBinding(constructorArgs[i], param))
                                                             continue;
                                                         directConstructionHasMutableRefParameter = true;
                                                         break;
@@ -14428,6 +14790,13 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                         directConstructionHasScalarConstructor = true;
                                                     if (directConstructionHasMutableRefParameter) break;
                                                 }
+                                                // REFMEM4: an lvalue path proven to bind a mutable reference reads as a variable.
+                                                if (!nonSimpleArguments.empty()
+                                                    && std::all_of(nonSimpleArguments.begin(), nonSimpleArguments.end(),
+                                                        [&](antlr4::tree::ParseTree* argument) {
+                                                            return provenLvaluePathArguments.contains(argument);
+                                                        }))
+                                                    directConstructionHasNonSimpleArgument = false;
                                             }
                                         }
                                     }
@@ -21540,8 +21909,9 @@ LLVMBackend::NamedVariable MainListener::ParseIdentifier(antlr4::tree::TerminalN
             auto str = compiler->CreateGlobalString("__FUNCTION__", compiler->GetCurrentFunctionName());
             namedVar.Primary = str;
             namedVar.BaseType = str->getType();
+            // false: the default reads its own function's context, not a formal or 'this'.
             if (defaultParamResolutionObserver_)
-                defaultParamResolutionObserver_(namedVar, true);
+                defaultParamResolutionObserver_(namedVar, false);
             return namedVar;
         }
 

@@ -5,6 +5,18 @@ import cpp "cpp_interop_basic.h";
 // T293: with a cpp import present, a sibling re-init does not revive a nested moved CFlat unique
 // field (the C++ call invokes used to hide the dereference from the null dataflow).
 import "unique.cb";
+import cpp "cpp_interop_lastuse.h";
+// REFMEM4 r2: a moved unique pointer read inside a C++ mutable-reference ctor argument `R(p->f)`
+// keeps the dereference diagnostic (the caller-side binding probe reports nothing of its own).
+struct RefPathBox { int f = 0; ~RefPathBox() { } };
+expect_error("dereference of moved variable 'p'") {
+    int movedPathIntoMutableRef()
+    {
+        unique RefPathBox* p = new RefPathBox();
+        _ = move p;
+        return bvparam2.oneR(bvparam2.R(p->f)) + bvparam2.g();
+    }
+}
 struct SibReP { int v = 0; ~SibReP() { } };
 struct SibReS { unique SibReP* p = nullptr; };
 struct SibReO { SibReS b; SibReS c; };

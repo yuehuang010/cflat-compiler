@@ -1277,6 +1277,62 @@ int defTmp2LateOverloadSet(double a)
     defTmp2DoubleOverloadCalls++;
     return 10;
 }
+// DEFTMP3: a later default reads an earlier DEFAULTED formal's value as bound at that call
+// (master: 'Undefined variable a' at the definition).
+int defTmp3Pair(int a = 5, int b = a + 1) { return a * 100 + b; }
+int defTmp3Chain(int a = 1, int b = a + 1, int c = b * 10) { return a * 10000 + b * 100 + c; }
+int* defTmp3Pb(int a = 5, alias DefTmpP d = defTmpMkP(a * 2)) { return &d.v; }
+int defTmp3ByValue(int a = 5, DefTmpP d = defTmpMkP(a * 2)) { return a * 100 + d.v; }
+int defTmp3Both(DefTmpP a = defTmpMkP(3), DefTmpP d = defTmpMkP(a.v * 2)) { return a.v * 100 + d.v; }
+int defTmp3AliasFirst(alias DefTmpP a = defTmpMkP(3), int b = a.v + 1) { return a.v * 100 + b; }
+int defTmp3Str(string s = "ab", int n = (int)s.length(), string t = s + "x")
+{
+    return n * 10 + (int)t.length();
+}
+int defTmp3Double(double a = 3, int b = (int)(a * 2.5)) { return b; }
+int defTmp3U8(u8 a = 200, int b = a + 100) { return b; }
+struct DefTmp3Host { int k = 1; int m(int a = 5, int b = a + k) { return a * 100 + b; } };
+int defTmp3Generic<T>(T x, int a = 5, int b = a + 1) { return (int)x + a * 100 + b; }
+// `move <formal>` in a default empties the argument the callee receives: one owner, one dtor
+// (master trapped on the double free).
+int defTmp3OwnCtor = 0;
+int defTmp3OwnDtor = 0;
+struct DefTmp3Own
+{
+    int v = default;
+    DefTmp3Own(int x) { v = x; defTmp3OwnCtor++; }
+    ~DefTmp3Own() { defTmp3OwnDtor++; }
+};
+unique<DefTmp3Own> defTmp3MkOwn(int x) { unique<DefTmp3Own> u = new DefTmp3Own(x); return move u; }
+int DefTmp3OwnSeen(int value)
+{
+    int seen = value * 100 + defTmp3OwnCtor * 10 + defTmp3OwnDtor;
+    defTmp3OwnCtor = 0;
+    defTmp3OwnDtor = 0;
+    return seen;
+}
+int defTmp3MoveScalar(unique<DefTmp3Own> a, int b = a->v, unique<DefTmp3Own> c = move a)
+{
+    return b * 100 + c->v;
+}
+int defTmp3MoveThenRead(unique<DefTmp3Own> a, unique<DefTmp3Own> c = move a, int b = a == nullptr ? 1 : 2)
+{
+    return b * 100 + c->v;
+}
+int defTmp3MoveFormal(unique<DefTmp3Own> a, unique<DefTmp3Own> c = move a)
+{
+    return (a == nullptr ? 1 : 2) * 100 + c->v;
+}
+int defTmp3MoveDefaulted(unique<DefTmp3Own> a = defTmp3MkOwn(2), unique<DefTmp3Own> b = move a)
+{
+    return (a == nullptr ? 1 : 2) * 100 + b->v;
+}
+// An explicit `move y` argument read by a later default (master: 214; r2 failed module verification).
+int defTmp3MovedArgRead(unique<DefTmp3Own> a, unique<DefTmp3Own> c = defTmp3MkOwn(1),
+                        int b = a == nullptr ? 1 : 2)
+{
+    return b * 100 + c->v * 10 + a->v;
+}
 DefTmpN defTmpGlobal = default;
 int defTmpBumpGlobal(alias DefTmpN d = defTmpGlobal) { d.v = d.v + 1; return d.v; }
 int defTmpByvPick(DefTmpP d = defTmpPick()) { return d.v; }
@@ -1450,6 +1506,51 @@ bool testDefaultParamNativeTemporaries()
     result &= Test("deftmp2_pointer_param_borrow", DefTmpPSeen(r), 60);
     r = DefTmpFnCaller();
     result &= Test("deftmp2_function_pointer_default_overload", r, 12);
+    // DEFTMP3: earlier defaulted formals; DefTmpPSeen = value * 10 + live (poisoned -999 if dead).
+    r = defTmp3Pair() * 1000000 + defTmp3Pair(1) * 1000 + defTmp3Pair(1, 2);
+    result &= Test("deftmp3_scalar_pair", r, 506102102);
+    result &= Test("deftmp3_chain_none", defTmp3Chain(), 10220);
+    result &= Test("deftmp3_chain_one", defTmp3Chain(2), 20330);
+    result &= Test("deftmp3_chain_two", defTmp3Chain(2, 3), 20330);
+    result &= Test("deftmp3_chain_all", defTmp3Chain(2, 3, 4), 20304);
+    r = *defTmp3Pb();
+    result &= Test("deftmp3_alias_borrow_defaulted", DefTmpPSeen(r), 100);
+    r = *defTmp3Pb(3);
+    result &= Test("deftmp3_alias_borrow_explicit", DefTmpPSeen(r), 60);
+    r = defTmp3ByValue();
+    result &= Test("deftmp3_byvalue_defaulted", DefTmpPSeen(r), 5100);
+    r = defTmp3ByValue(3, DefTmpP(1));
+    result &= Test("deftmp3_byvalue_explicit", DefTmpPSeen(r), 3010);
+    r = defTmp3Both();
+    result &= Test("deftmp3_struct_formal_defaulted", DefTmpPSeen(r), 3060);
+    r = defTmp3Both(DefTmpP(4));
+    result &= Test("deftmp3_struct_formal_explicit", DefTmpPSeen(r), 4080);
+    r = defTmp3AliasFirst();
+    result &= Test("deftmp3_alias_formal_defaulted", DefTmpPSeen(r), 3040);
+    r = defTmp3Str() * 10000 + defTmp3Str("xyz") * 100 + defTmp3Str("xyz", 1);
+    result &= Test("deftmp3_string_literal_formal", r, 233414);
+    result &= Test("deftmp3_double_formal", defTmp3Double() * 100 + defTmp3Double(2.0), 705);
+    result &= Test("deftmp3_u8_formal", defTmp3U8(), 300);
+    DefTmp3Host defTmp3Host = default;
+    r = defTmp3Host.m() * 1000000 + defTmp3Host.m(2) * 1000 + defTmp3Host.m(2, 3);
+    result &= Test("deftmp3_method_formal", r, 506203203);
+    result &= Test("deftmp3_generic_formal", defTmp3Generic<int>(1000) * 10000 + defTmp3Generic<int>(1000, 2), 15061203);
+    r = defTmp3MoveScalar(defTmp3MkOwn(6));
+    result &= Test("deftmp3_move_formal_after_scalar", DefTmp3OwnSeen(r), 60611);
+    r = defTmp3MoveThenRead(defTmp3MkOwn(6));
+    result &= Test("deftmp3_move_formal_then_read", DefTmp3OwnSeen(r), 10611);
+    r = defTmp3MoveFormal(defTmp3MkOwn(6));
+    result &= Test("deftmp3_move_formal_callsite", DefTmp3OwnSeen(r), 10611);
+    r = defTmp3MoveDefaulted();
+    result &= Test("deftmp3_move_defaulted_formal", DefTmp3OwnSeen(r), 10211);
+    r = defTmp3MoveDefaulted(defTmp3MkOwn(2));
+    result &= Test("deftmp3_move_defaulted_explicit", DefTmp3OwnSeen(r), 10211);
+    unique<DefTmp3Own> defTmp3Moved = defTmp3MkOwn(4);
+    r = defTmp3MovedArgRead(move defTmp3Moved);
+    result &= Test("deftmp3_explicit_move_arg_read", DefTmp3OwnSeen(r), 21422);
+    unique<DefTmp3Own> defTmp3Moved2 = defTmp3MkOwn(4);
+    r = defTmp3MoveFormal(move defTmp3Moved2);
+    result &= Test("deftmp3_explicit_move_arg_moved", DefTmp3OwnSeen(r), 10411);
     // An alias default naming a global binds the global itself, as C++ `N& d = g` does.
     defTmpGlobal.v = 40;
     r = defTmpBumpGlobal();

@@ -317,6 +317,7 @@ import cpp "library/cpp_cachekey_box.hpp";
 import cpp "library/cpp_cachekey_leaf_dbl.hpp";
 import cpp "library/cpp_cachekey_macro_bind.hpp" define "CKEYM_LIMIT=41";
 import cpp "library/cpp_cachekey_macro_refuse.hpp";
+import cpp "library/cpp_rangefor_ptr.h";
 import "library/cpp_interop_gfield_a.cb";
 import "library/cpp_interop_gfield_b.cb";
 import "test_helper.cb";
@@ -3696,6 +3697,52 @@ int bridge_range_raw_pointer_element()
     return sum;
 }
 
+// operator* returning T*& (pointer element of a C++ container): the loop variable is the pointer.
+int bridge_rfp_vec_explicit() { auto v = cpprfp.vec(); int s = 0; for (cpprfp.R* p in v) s += p->id; return s; }
+int bridge_rfp_vec_auto() { auto v = cpprfp.vec(); int s = 0; for (auto p in v) s += p->id; return s; }
+int bridge_rfp_vec_alias() { auto v = cpprfp.vec(); int s = 0; for (alias cpprfp.R* p in v) s += p->id; return s; }
+int bridge_rfp_vec_write()
+{
+    auto v = cpprfp.vec();
+    for (cpprfp.R* p in v) p->id = 9;
+    for (auto q in v) q->id = q->id + 1;
+    return v[0]->id + v[1]->id;
+}
+int bridge_rfp_vec_nested()
+{
+    auto v = cpprfp.vec();
+    int s = 0;
+    for (cpprfp.R* p in v) { for (auto q in v) s += p->id * 10 + q->id; }
+    return s;
+}
+int bridge_rfp_const_vec() { auto v = cpprfp.cvec(); int s = 0; for (auto p in v) s += p->id; return s; }
+int bridge_rfp_int_vec() { auto v = cpprfp.ivec(); int s = 0; for (int* p in v) s += *p; for (auto q in v) s += *q * 10; return s; }
+int bridge_rfp_ptrptr_vec() { auto v = cpprfp.pvec(); int s = 0; for (cpprfp.R** p in v) s += (*p)->id; for (auto q in v) s += (*q)->id * 10; return s; }
+int bridge_rfp_list() { auto v = cpprfp.lst(); int s = 0; for (cpprfp.R* p in v) s += p->id; for (auto q in v) s += q->id * 10; return s; }
+int bridge_rfp_deque() { auto v = cpprfp.deq(); int s = 0; for (cpprfp.R* p in v) s += p->id; for (auto q in v) s += q->id * 10; return s; }
+int bridge_rfp_array() { auto v = cpprfp.arr(); int s = 0; for (cpprfp.R* p in v) s += p->id; for (auto q in v) s += q->id * 10; return s; }
+int bridge_rfp_refbox()
+{
+    auto v = cpprfp.refbox();
+    int s = 0;
+    for (cpprfp.R* p in v) s += p->id;
+    for (auto q in v) s += q->id * 10;
+    for (cpprfp.R* w in v) w->id = 9;
+    return s + v.items[0]->id * 100 + v.items[1]->id * 1000;
+}
+int bridge_rfp_valbox() { auto v = cpprfp.valbox(); int s = 0; for (cpprfp.R* p in v) s += p->id; for (auto q in v) s += q->id * 10; return s; }
+int bridge_rfp_fnvec_auto() { auto v = cpprfp.fvec(); int s = 0; for (auto f in v) s += f(10); return s; }
+int bridge_rfp_fnvec_alias_auto() { auto v = cpprfp.fvec(); int s = 0; for (alias auto f in v) s += f(10); return s; }
+int bridge_rfp_fnvec_explicit() { auto v = cpprfp.fvec(); int s = 0; for (cpprfp.Fn f in v) { for (auto g in v) s += f(g(10)); } return s; }
+int bridge_rfp_fnbox_const_ref()
+{
+    auto v = cpprfp.fnbox();
+    int s = 0;
+    for (auto f in v) s += f(10);
+    for (alias auto g in v) s += g(20) * 100;
+    return s;
+}
+
 int bridge_range_set()
 {
     std.set<int> values = default;
@@ -5292,6 +5339,23 @@ extern int main(int argc, char** argv)
     bridge_check("range-for map key/value", bridge_range_map(), 25);
     bridge_check("range-for map alias mutation", bridge_range_map_alias(), 20);
     bridge_check("range-for raw pointer element", bridge_range_raw_pointer_element(), 11);
+    bridge_check("range-for T*& vector explicit", bridge_rfp_vec_explicit(), 3);
+    bridge_check("range-for T*& vector auto", bridge_rfp_vec_auto(), 3);
+    bridge_check("range-for T*& vector alias", bridge_rfp_vec_alias(), 3);
+    bridge_check("range-for T*& vector write through pointer", bridge_rfp_vec_write(), 20);
+    bridge_check("range-for T*& vector nested", bridge_rfp_vec_nested(), 66);
+    bridge_check("range-for T*& vector<const R*> auto", bridge_rfp_const_vec(), 3);
+    bridge_check("range-for T*& vector<int*>", bridge_rfp_int_vec(), 33);
+    bridge_check("range-for T*& vector<R**>", bridge_rfp_ptrptr_vec(), 33);
+    bridge_check("range-for T*& list", bridge_rfp_list(), 33);
+    bridge_check("range-for T*& deque", bridge_rfp_deque(), 33);
+    bridge_check("range-for T*& array", bridge_rfp_array(), 33);
+    bridge_check("range-for T*& user iterator", bridge_rfp_refbox(), 9933);
+    bridge_check("range-for T* by-value user iterator", bridge_rfp_valbox(), 33);
+    bridge_check("range-for Fn& vector auto", bridge_rfp_fnvec_auto(), 23);
+    bridge_check("range-for Fn& vector alias auto", bridge_rfp_fnvec_alias_auto(), 23);
+    bridge_check("range-for Fn& vector explicit nested", bridge_rfp_fnvec_explicit(), 52);
+    bridge_check("range-for const Fn& user iterator", bridge_rfp_fnbox_const_ref(), 4323);
     bridge_check("range-for set", bridge_range_set(), 13);
     bridge_check("range-for list", bridge_range_list(), 9);
     bridge_check("range-for array", bridge_range_array(), 14);
@@ -9373,7 +9437,7 @@ extern int main(int argc, char** argv)
         if (prvarg.sideCount() != 1) return 44632;
     }
     // PRVARG round 2: a derived-to-base by-value argument beside a class prvalue links and binds the
-    // base subobject, as clang does; the direct call is not taken for it.
+    // base subobject, as clang does; a trivially copyable base last argument takes the direct call.
     {
         prvarg.Dt sliceLvalue = prvarg.Dt(44);
         if (prvarg.slice_by_value(prvarg.Ev(1), sliceLvalue) != 44) return 44633;
@@ -9433,6 +9497,56 @@ extern int main(int argc, char** argv)
         if (prvarg.one_tmpl(prvarg.Priv(7)) != 7) return 44695;
         if (prvarg.ctorCount() != 1 || prvarg.copyCount() != 0 || prvarg.moveCount() != 0
             || prvarg.dtorCount() != 1) return 44696;
+    }
+    // PRVARG3: a non-constant or class default, a literal bound to `U&&`, a name starting with
+    // `operator`, a later argument that converts (narrowing, derived-to-base) and a repeated explicit
+    // call (a deleted-move class too) are built in the parameter as clang does: no move, one dtor.
+    {
+        prvarg.resetCounts();
+        if (prvarg.def_scalar(prvarg.Ev(1), prvarg.next_side()) != 112) return 44697;
+        if (prvarg.ctorCount() != 1 || prvarg.copyCount() != 0 || prvarg.moveCount() != 0
+            || prvarg.dtorCount() != 1 || prvarg.sideCount() != 2) return 44698;
+        prvarg.resetCounts();
+        if (prvarg.def_class(prvarg.Ev(1), prvarg.next_side()) != 113) return 44699;
+        if (prvarg.ctorCount() != 2 || prvarg.copyCount() != 0 || prvarg.moveCount() != 0
+            || prvarg.dtorCount() != 2 || prvarg.sideCount() != 1) return 44700;
+        prvarg.resetCounts();
+        if (prvarg.literal_fwd(prvarg.Ev(1), "ab", prvarg.next_side()) != 131) return 44701;
+        if (prvarg.ctorCount() != 1 || prvarg.copyCount() != 0 || prvarg.moveCount() != 0
+            || prvarg.dtorCount() != 1 || prvarg.sideCount() != 1) return 44702;
+        prvarg.resetCounts();
+        if (prvarg.operator_named(prvarg.Ev(1), prvarg.next_side()) != 11) return 44703;
+        if (prvarg.ctorCount() != 1 || prvarg.copyCount() != 0 || prvarg.moveCount() != 0
+            || prvarg.dtorCount() != 1 || prvarg.sideCount() != 1) return 44704;
+        i64 convertWide = 4;
+        prvarg.resetCounts();
+        if (prvarg.narrow_long(prvarg.Ev(1), convertWide) != 4) return 44705;
+        if (prvarg.ctorCount() != 1 || prvarg.copyCount() != 0 || prvarg.moveCount() != 0
+            || prvarg.dtorCount() != 1) return 44706;
+        prvarg.Dt convertSlice = prvarg.Dt(44);
+        prvarg.resetCounts();
+        if (prvarg.slice_by_value(prvarg.Ev(1), convertSlice) != 44) return 44707;
+        if (prvarg.ctorCount() != 1 || prvarg.copyCount() != 0 || prvarg.moveCount() != 0
+            || prvarg.dtorCount() != 1) return 44708;
+        prvarg.resetCounts();
+        if (prvarg.free_tmpl<prvarg.Del>(prvarg.Del(7), prvarg.next_side()) != 7001) return 44711;
+        if (prvarg.ctorCount() != 1 || prvarg.moveCount() != 0 || prvarg.dtorCount() != 1) return 44712;
+        prvarg.resetCounts();
+        if (prvarg.free_tmpl<prvarg.Ev>(prvarg.Ev(7), prvarg.next_side()) != 7001) return 44713;
+        if (prvarg.ctorCount() != 1 || prvarg.copyCount() != 0 || prvarg.moveCount() != 0
+            || prvarg.dtorCount() != 1 || prvarg.sideCount() != 1) return 44714;
+        prvarg.resetCounts();
+        if (prvarg.free_tmpl<prvarg.Ev>(prvarg.Ev(7), prvarg.next_side()) != 7001) return 44715;
+        if (prvarg.ctorCount() != 1 || prvarg.copyCount() != 0 || prvarg.moveCount() != 0
+            || prvarg.dtorCount() != 1 || prvarg.sideCount() != 1) return 44716;
+        prvarg.Dt sliceSource = prvarg.Dt(5);
+        prvarg.set_slice_target(&sliceSource);
+        prvarg.resetCounts();
+        if (prvarg.slice_default(prvarg.Ev(1), sliceSource) != 51) return 44717;
+        if (prvarg.ctorCount() != 1 || prvarg.moveCount() != 0 || prvarg.dtorCount() != 1) return 44718;
+        prvarg.resetCounts();
+        if (prvarg.fn_default(prvarg.Ev(1), 4) != 142) return 44719;
+        if (prvarg.ctorCount() != 1 || prvarg.moveCount() != 0 || prvarg.dtorCount() != 1) return 44720;
     }
 
     // BRACEPRV legs: code() = ctor*1000 + copy*100 + move*10 + dtor, read before the scope ends;

@@ -5384,9 +5384,13 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             && compiler->IsForeignNontrivialCxxClass(
                 compiler->ResolveTypeAlias(outerExpected.TypeName))
             && (IsDirectCallArgument(ctx) || IsCallArgumentThroughParens(ctx));
+        // An unbound C++ free call names no parameter yet: one slot serves every binding clang picks.
+        const bool unboundCxxFreeArgument = inCxxUnboundFreeCallArgument_
+            && outerExpected.TypeName.empty()
+            && (IsDirectCallArgument(ctx) || IsCallArgumentThroughParens(ctx));
         const bool cxxCallArgumentShape = (inCxxCallArgument_
                 && IsWholeCxxCallArgumentShape(ctx, outerExpected))
-            || nativeCxxByValueArgument
+            || nativeCxxByValueArgument || unboundCxxFreeArgument
             || IsParenthesizedBinaryOperandShape(ctx);
         if (!cxxTernaryDecl && use != ResultUse::Discard
             && cxxCallArgumentShape
@@ -5935,9 +5939,17 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                     LLVMBackend::OwnedTempMark armFlushMark = armMark;
                     for (llvm::Value* slot : callerOwnedProducerSlots)
                     {
+                        // Each leaf of an inner join keeps its own arm's live flag: an unflagged
+                        // re-registration would destroy the never-built leaf too.
+                        llvm::Value* leafLive = nullptr;
+                        for (size_t i = armMark.Structs;
+                             i < compiler->pendingOwnedStructTemps.size(); ++i)
+                            if (compiler->pendingOwnedStructTemps[i].Alloca == slot)
+                                leafLive = compiler->pendingOwnedStructTemps[i].LiveFlag;
                         if (compiler->IsOwnedStructTempSince(armMark, slot))
                             compiler->ReleaseOwnedStructTempInPlace(slot);
-                        compiler->RegisterOwnedCxxParamTempAt(slot, armType.TypeName, insertAt++);
+                        compiler->RegisterOwnedCxxParamTempAt(slot, armType.TypeName, insertAt++,
+                            leafLive);
                     }
                     for (llvm::Value* slot : callerOwnedProducerSlots)
                     {
@@ -8110,6 +8122,79 @@ LLVM_ATTRIBUTE_NOINLINE static bool LowerCxxReferenceJoinArmToPointer(
         return true;
 }
 
+// The C++ class of a mixed-class `?:` (nested joins included) typed from its leaves unevaluated,
+// when every level joins to that one class prvalue; empty otherwise (same class, pointer, ill).
+std::string MainListener::UnevaluatedMixedCxxJoinClass(CFlatParser::ConditionalExpressionContext* ctx)
+{
+        auto* compiler = Compiler(ctx);
+        using Category = LLVMBackend::CxxArmCategory;
+        struct Arm { LLVMBackend::TypeAndValue type; Category category = Category::Prvalue; };
+        bool mixed = false;
+        // Every nested join must build the claimed class: an inner `A : A` join stays legacy.
+        std::vector<std::string> levelResults;
+        std::function<std::optional<Arm>(antlr4::tree::ParseTree*)> armOf;
+        auto joinOf = [&](CFlatParser::ConditionalExpressionContext* join)
+            -> std::optional<Arm> {
+            if (join->expression() == nullptr || join->conditionalExpression() == nullptr)
+                return std::nullopt;
+            auto trueArm = armOf(join->expression());
+            if (!trueArm) return std::nullopt;
+            auto falseArm = armOf(join->conditionalExpression());
+            if (!falseArm) return std::nullopt;
+            if (trueArm->type.TypeName != falseArm->type.TypeName) mixed = true;
+            const auto verdict = compiler->ClassifyCxxTernary(trueArm->type,
+                trueArm->category, falseArm->type, falseArm->category);
+            using Kind = LLVMBackend::CxxTernaryVerdict::Kind;
+            if (verdict.kind == Kind::Ill || verdict.kind == Kind::Ambiguous)
+                return std::nullopt;
+            Arm result = verdict.resultIsTrue ? *trueArm : *falseArm;
+            result.category = verdict.kind == Kind::LvalueRef ? Category::Lvalue
+                : verdict.kind == Kind::XvalueRef ? Category::Xvalue : Category::Prvalue;
+            levelResults.push_back(result.type.TypeName);
+            return result;
+        };
+        armOf = [&](antlr4::tree::ParseTree* node) -> std::optional<Arm> {
+            if (auto* nested = ArmTernaryThroughParens(node)) return joinOf(nested);
+            UnevaluatedOperandType operand;
+            if (auto* expression = dynamic_cast<CFlatParser::ExpressionContext*>(node);
+                expression != nullptr && expression->assignmentExpression() != nullptr)
+                operand = EvaluateOperandTypeOnly([&]() {
+                    return ParseAssignmentExpressionNamed(expression->assignmentExpression());
+                });
+            else if (auto* conditional =
+                         dynamic_cast<CFlatParser::ConditionalExpressionContext*>(node))
+                operand = EvaluateOperandTypeOnly([&]() {
+                    auto value = ParseConditionalExpression(conditional, ResultUse::Value);
+                    LLVMBackend::NamedVariable named;
+                    named.Primary = value.value;
+                    named.Storage = value.storage;
+                    named.TypeAndValue = value.hasSourceType ? value.sourceType
+                        : InferTernaryArmType(value.value);
+                    named.IsRvalue = value.isRvalue;
+                    named.IsExplicitMove = value.isExplicitMove;
+                    return named;
+                });
+            else
+                return std::nullopt;
+            Arm arm{ operand.Type };
+            arm.type.TypeName = compiler->ResolveTypeAlias(arm.type.TypeName);
+            if (!operand.HasValue || arm.type.Pointer || arm.type.PointerDepth != 0
+                || !compiler->IsCxxRecord(arm.type.TypeName))
+                return std::nullopt;
+            arm.category = TopLevelMoveExpression(node) != nullptr
+                    || (operand.IsRvalue && arm.type.IsRvalueRef) ? Category::Xvalue
+                : operand.IsRvalue ? Category::Prvalue : Category::Lvalue;
+            return arm;
+        };
+        const auto joined = joinOf(ctx);
+        if (!joined || !mixed || joined->category != Category::Prvalue
+            || !compiler->IsForeignNontrivialCxxClass(joined->type.TypeName))
+            return std::string();
+        for (const auto& level : levelResults)
+            if (level != joined->type.TypeName) return std::string();
+        return joined->type.TypeName;
+}
+
 LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
         CFlatParser::ConditionalExpressionContext* ctx, ResultUse use) {
         RequireStackHeadroom(ctx);
@@ -9182,19 +9267,29 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
             && outerExpected.CxxReferentLevel() == 0
             && compiler->IsForeignNontrivialCxxClass(outerExpected.TypeName)
             && IsWholeCxxCallArgumentShape(ctx, outerExpected);
+        // A generic CFlat callee has no parameter class before deduction: claim the slot for
+        // the mixed join's C++ prvalue class, typed from the leaves like clang's join type.
+        const std::string nestedJoinClass = nestedCallTernaryArm && !inCxxCallArgument_
+                && outerExpected.TypeName.empty() && !outerExpected.Pointer
+                && !outerExpected.IsFunctionPointer
+                && compiler->pendingCxxTernaryDeclDest_ == nullptr
+                && IsWholeCxxCallArgumentShape(ctx, outerExpected)
+            ? UnevaluatedMixedCxxJoinClass(ctx) : std::string();
+        const std::string& cxxCallClaimType = nestedJoinClass.empty()
+            ? outerExpected.TypeName : nestedJoinClass;
         const bool cxxCallDefaultTernary = constRefNestedCallTernary
             || (claimsCxxTernaryDecl && inCallArgument_
             && !outerExpected.Pointer && !outerExpected.IsAlias
             && !outerExpected.IsRvalueRef
-            && compiler->IsForeignNontrivialCxxClass(outerExpected.TypeName)
+            && compiler->IsForeignNontrivialCxxClass(cxxCallClaimType)
             && (IsDefaultOnlyExpression(ctx->expression())
                 || IsDefaultOnlyExpression(ctx->conditionalExpression())
                 || HasDefaultOnlyTernaryArm(ctx->expression())
                 || HasDefaultOnlyTernaryArm(ctx->conditionalExpression())
                 || nestedCallTernaryArm)
-            && IsWholeCxxCallArgumentShape(ctx, outerExpected));
+            && (!nestedJoinClass.empty() || IsWholeCxxCallArgumentShape(ctx, outerExpected)));
         auto* cxxCallTernaryType = cxxCallDefaultTernary
-            ? compiler->GetType(LLVMBackend::TypeAndValue{ .TypeName = outerExpected.TypeName })
+            ? compiler->GetType(LLVMBackend::TypeAndValue{ .TypeName = cxxCallClaimType })
             : nullptr;
         llvm::Value* cxxCallTernarySlot = cxxCallTernaryType != nullptr
             ? compiler->AllocaAtEntry(cxxCallTernaryType, nullptr, "cxx.ternary.arg") : nullptr;
@@ -9227,7 +9322,7 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
                 backend->pendingCxxTernaryDeclConsumed_ = savedConsumed;
                 backend->pendingCxxTernaryDeclFailed_ = savedFailed;
             }
-        } cxxCallTernaryPending(compiler, cxxCallTernarySlot, outerExpected.TypeName);
+        } cxxCallTernaryPending(compiler, cxxCallTernarySlot, cxxCallClaimType);
         // A non-class pointer leaf (a string literal) of a nested claim joins as a scalar.
         llvm::SaveAndRestore<bool> nestedCallClaimScope(cxxNestedCallTernaryClaim_,
             cxxNestedCallTernaryClaim_ || (cxxCallTernarySlot != nullptr && nestedCallTernaryArm));

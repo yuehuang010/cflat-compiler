@@ -364,10 +364,15 @@ bool MainListener::IsWholeCxxCallArgumentShape(
                 node = rule->parent;
             }
         }
+        // An overloaded C++ callee has no parameter type yet: the cast alone names the argument type.
+        const bool castNamesArgument = inCxxCallArgument_
+            && cxxCallArgumentExpectedType_.TypeName.empty();
         if (expected.TypeName.empty() || expected.Pointer || expected.PointerDepth > 0
-            || cxxCallArgumentExpectedType_.TypeName.empty()
-            || cxxCallArgumentExpectedType_.Pointer || cxxCallArgumentExpectedType_.PointerDepth > 0
-            || compilerLLVM->GetType(expected) != compilerLLVM->GetType(cxxCallArgumentExpectedType_))
+            || (!castNamesArgument && (cxxCallArgumentExpectedType_.TypeName.empty()
+                || cxxCallArgumentExpectedType_.Pointer
+                || cxxCallArgumentExpectedType_.PointerDepth > 0
+                || compilerLLVM->GetType(expected)
+                    != compilerLLVM->GetType(cxxCallArgumentExpectedType_))))
             return false;
 
         bool sawTypeCast = false;
@@ -375,6 +380,17 @@ bool MainListener::IsWholeCxxCallArgumentShape(
         {
             if (dynamic_cast<CFlatParser::ArgumentNamedExpressionContext*>(node) != nullptr)
                 return sawTypeCast;
+            // `new T{(C)(k ? a : b)}`: a positional brace element of `new` is a constructor argument.
+            if (auto* field = dynamic_cast<CFlatParser::FieldInitContext*>(node))
+            {
+                if (!inCxxCallArgument_ || field->Identifier() != nullptr
+                    || field->Colon() != nullptr || field->initializerList() != nullptr
+                    || field->assignmentExpression().size() != 1)
+                    return false;
+                auto* list = dynamic_cast<CFlatParser::InitializerListContext*>(field->parent);
+                return sawTypeCast && list != nullptr
+                    && dynamic_cast<CFlatParser::NewExpressionContext*>(list->parent) != nullptr;
+            }
             if (auto* cast = dynamic_cast<CFlatParser::CastExpressionContext*>(node))
             {
                 if (cast->castTypeName() != nullptr && cast->castExpression() != nullptr)

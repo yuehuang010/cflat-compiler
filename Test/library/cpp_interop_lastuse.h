@@ -641,6 +641,7 @@ namespace dirord
     inline int events[32];
     inline int count = 0;
     inline int throwSecond = 0;
+    inline int refternChoice = 0;
     inline int allocations = 0;
     inline int frees = 0;
     inline int live = 0;
@@ -670,6 +671,44 @@ namespace dirord
         static void operator delete(void* p) noexcept { ++frees; ::operator delete(p); }
     };
     struct Host { C s; Host() : s(1) {} };
+    // REFMEM3: by-value first, reference second - braced elements still run left to right.
+    struct TRR { TRR(C first, const C& second) { record(42); } ~TRR() { record(43); } };
+    // A nested construction whose arguments are class-returning calls (T2 44/45).
+    inline C mk(int v) { return C(v); }
+    struct T2 { T2(T inner, C last) { record(44); } ~T2() { record(45); } };
+    // REFMEM3: a reference-member aggregate builds its by-value class member in place. CT copies
+    // throw when throwSecond == 3 (ctor 50+v, copy 60+v, dtor 70+v).
+    struct AR { const C& r; C m; };
+    struct CT
+    {
+        int v;
+        explicit CT(int x) : v(x) { ++live; record(50 + x); }
+        CT(const CT& other) : v(other.v) { if (throwSecond == 3) throw 3; ++live; record(60 + v); }
+        ~CT() { --live; record(70 + v); }
+    };
+    struct ART { const C& r; CT m; };
+    struct ARC { const C& r; C m; };
+    struct ARR { const C& r1; const C& r2; C m; };
+    struct RRA { C&& r; C m; };
+    struct DerivedC : C
+    {
+        explicit DerivedC(int x) : C(x) { record(200 + x); }
+        ~DerivedC() { record(230 + v); }
+    };
+    // REFTERN: a member subobject past padding; the temp is the whole H (dtor 80, member 33).
+    struct RH
+    {
+        long pad;
+        C c;
+        explicit RH(int x) : pad(123), c(x) {}
+        ~RH() { record(80); }
+    };
+    inline int pick(const C& value) { record(60); return value.v + 600; }
+    inline int pick(C&& value) { record(61); return value.v + 610; }
+    inline int pickRvalueRef(const RRA& value)
+    {
+        return pick(static_cast<C&&>(value.r));
+    }
     inline C global(1);
     using Callback = int (*)();
     inline int guard(Callback fn)
@@ -701,12 +740,36 @@ namespace bvparam2
     };
     inline int g() { record(70); return 2; }
     inline int one(C value) { record(50); return value.value; }
+    // REFMEM3: a by-value parameter whose constructor takes a MUTABLE reference.
+    struct R
+    {
+        int v;
+        R(int& x) : v(x) { x += 100; ++liveObjects; record(300 + v); }
+        R(const R& other) : v(other.v) { ++liveObjects; record(310); }
+        R(R&& other) noexcept : v(other.v) { ++liveObjects; record(320); }
+        ~R() { --liveObjects; record(330); }
+    };
+    inline int oneR(R value) { record(54); return value.v; }
+    // REFMEM4: lvalue paths bound by R's mutable reference - C++ global, element, field.
+    inline int gR = 7;
+    inline int gRArr[3] = { 7, 8, 9 };
+    struct RField { int f; int arr[2]; };
+    struct CBox { C c; };
+    struct RC
+    {
+        int v;
+        RC(C& c) : v(c.value) { c.value += 100; ++liveObjects; record(400 + v); }
+        RC(const RC& other) : v(other.v) { ++liveObjects; record(410); }
+        ~RC() { --liveObjects; record(430); }
+    };
+    inline int oneRC(RC value) { record(56); return value.v; }
     inline int cref2(const C& first, const C& second)
     { record(60); return first.value * 10 + second.value; }
     template <class T> inline int templateOne(T value) { record(52); return value.value; }
     struct Host
     {
         int memberOne(C value) { record(51); return value.value; }
+        int memberR(R value) { record(55); return value.v; }
         template <class T> int memberTemplateOne(T value) { record(53); return value.value; }
     };
     struct Add { int value; };

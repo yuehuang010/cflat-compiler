@@ -3824,6 +3824,7 @@ private:
     // break/continue - see straightLineJumped_); loops/switch restore it (they fall through).
     bool straightLineReturned_ = false;
     llvm::BasicBlock* expectErrorRecoveryBlock_ = nullptr;
+    // Second argument: true for a formal / 'this' binding, false for a context read (__FUNCTION__).
     std::function<void(const LLVMBackend::NamedVariable&, bool)>
         defaultParamResolutionObserver_;
     size_t defaultCallSiteFactoryCounter_ = 0;
@@ -3996,6 +3997,8 @@ private:
     bool callArgDestinationUnique_ = false;
     const CFlatParser::PostfixExpressionContext* directViewCallArgument_ = nullptr;
     bool inCxxCallArgument_ = false;
+    // An argument of a C++ free function call that binds through its clang wrapper (no bound symbol).
+    bool inCxxUnboundFreeCallArgument_ = false;
     // A call argument `?:` with a nested `?:` arm builds its slot in place (MIXRES).
     bool cxxNestedCallTernaryClaim_ = false;
     LLVMBackend::TypeAndValue cxxCallArgumentExpectedType_;
@@ -5954,6 +5957,8 @@ public:
     // Falls back to value-only for complex expressions (ternary, binary ops, etc.).
     LLVMBackend::NamedVariable ParseAssignmentExpressionNamed(CFlatParser::AssignmentExpressionContext* ctx,
                                                               ResultUse use = ResultUse::Value);
+    bool ConvertBoundDefaultFormal(LLVMBackend::NamedVariable& bound,
+                                   const LLVMBackend::TypeAndValue& formal, bool sourceUnsigned);
     LLVMBackend::NamedVariable EvaluateCFlatDefaultArgument(const std::string& functionName,
         size_t parameterIndex, const LLVMBackend::TypeAndValue& parameterType,
         std::vector<LLVMBackend::NamedVariable>& earlierArguments);
@@ -5962,6 +5967,29 @@ public:
     // BRACEPRV: a sole C++ class construction element, and a later element that cannot observe a
     // deferred element constructor running after it (see TryEmitForeignCxxAggregateBraceInitFields).
     bool IsCxxBraceDeferrableConstruction(antlr4::tree::ParseTree* node) const;
+    // The resolved class a deferrable brace construction `T(args)` builds; empty otherwise.
+    std::string CxxBraceDeferrableConstructionClass(antlr4::tree::ParseTree* node) const;
+    // A deferrable brace construction `T(args)` with an argument that may be a C++ class prvalue.
+    bool HasCxxClassPrvalueArgument(antlr4::tree::ParseTree* node) const;
+    // A named `std.initializer_list<E>` keeps scalar and class-element backing for v's scope.
+    // False when the shape is not that one (the caller keeps its own path).
+    bool TryEmitNamedCxxInitializerListLocal(const std::string& typeName,
+                                             CFlatParser::InitializerListContext* list,
+                                             antlr4::ParserRuleContext* errorContext,
+                                             llvm::Value* slotValue);
+    /*
+     * Builds the flat elements of a C++ class brace list into array[0..n) in source order: a
+     * `T(args)` or `?:` element in place, anything else copied or converted there. scopeLifetime
+     * makes each a hidden scope local, else a full-expression temp. False after a logged error.
+     */
+    bool EmitCxxClassBraceElementsToArray(const std::vector<CFlatParser::FieldInitContext*>& fields,
+                                          const std::string& elementType, llvm::ArrayType* arrayTy,
+                                          llvm::Value* array, bool scopeLifetime,
+                                          std::vector<LLVMBackend::NamedVariable>* built);
+    // The resolved class a simple `T(args)` expression constructs, or empty.
+    std::string CxxSimpleConstructionClassOf(CFlatParser::AssignmentExpressionContext* expression);
+    // A literal or bare-name brace element (not a class construction): copied or converted in place.
+    bool IsCxxSimpleBraceCopyElement(CFlatParser::AssignmentExpressionContext* expression);
     bool IsQuietCxxBraceElement(antlr4::tree::ParseTree* node) const;
     const void* CxxSretElementCallSite(CFlatParser::AssignmentExpressionContext* assign,
                                        const std::string& typeName);
@@ -8273,6 +8301,7 @@ public:
     void MaterializeDefaultArgument(antlr4::ParserRuleContext* ctx, LLVMBackend::NamedVariable& argNV,
         const LLVMBackend::TypeAndValue& dest, bool directLoweredSret = false);
     LLVMBackend::TypeAndValue InferTernaryArmType(llvm::Value* value);
+    std::string UnevaluatedMixedCxxJoinClass(CFlatParser::ConditionalExpressionContext* ctx);
     LLVMBackend::TypeAndValue InferTernaryArmType(const LLVMBackend::TypedValue& value);
     LLVMBackend::TypeAndValue CxxCompareOperandType(const LLVMBackend::TypedValue& value);
     // Pointee name of a `??` / `?:` pointer join, read from its arms (empty when unproven).

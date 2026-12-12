@@ -1,6 +1,18 @@
 // A file-scope `if const` whose condition reads a mutable global variable is NOT a
 // compile-time constant. It must be rejected with a clean diagnostic - previously this
 // SIGSEGV'd the compiler because the condition emitted a load with no active insert block.
+// A local `A` of struct type shadows namespace `A`, so `A.K` is member access, not a constant.
+struct IfConstShadow { int K = 5; };
+namespace IfConstShadowNs { const int K = 1; }
+int ifConstLocalShadow()
+{
+    IfConstShadow IfConstShadowNs = default;
+    expect_error("'if const' condition must be a compile-time constant expression") {
+        if const (IfConstShadowNs.K == 1) { return 7; } else { return 8; }
+    }
+    return 0;
+}
+
 int ifConstMutableFlag = 1;
 
 expect_error("'if const' condition must be a compile-time constant expression");
@@ -9,5 +21,6 @@ if const (ifConstMutableFlag) { int fileScopeDecl = 1; }
 
 extern int main()
 {
-    return 0;
+    return ifConstLocalShadow();
 }
+

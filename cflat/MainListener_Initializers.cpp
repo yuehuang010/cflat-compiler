@@ -2087,6 +2087,117 @@ llvm::Value* MainListener::ParseFieldDefaultInitializer(
             compiler->lastOwningResult = false;
             compiler->lastCallReturnsOwned = false;
         }
+        const bool sameCxxObject = compiler->IsCxxRecord(nv.TypeAndValue.TypeName)
+            && !nv.TypeAndValue.Pointer
+            && compiler->ResolveTypeAlias(nv.TypeAndValue.TypeName)
+                == compiler->ResolveTypeAlias(field.TypeName);
+        const bool cxxValueField = !field.Pointer && !field.IsAlias && !field.IsArrayView
+            && field.ConstArraySize == 0 && compiler->IsCxxRecord(field.TypeName);
+        auto refuseCxxFieldConversion = [&](const LLVMBackend::NamedVariable& source,
+                                            const std::string& refusal) {
+            if (source.TypeAndValue.Pointer)
+            {
+                std::string pointerRefusal = refusal;
+                if (refusal.find("declared explicit") != std::string::npos)
+                    pointerRefusal = std::format("no implicit conversion applies here - construct it as '{}(...)'",
+                        compiler->DisplayCxxClassName(field.TypeName));
+                if (pointerRefusal.find("no implicit conversion applies here") != std::string::npos)
+                {
+                    LogErrorContext(ae, std::format(
+                        "cannot initialize value of type '{}' with a pointer of type '{}'; {}",
+                        SpellType(*compiler, field), SpellType(*compiler, source.TypeAndValue),
+                        pointerRefusal));
+                    return;
+                }
+            }
+            const std::string detail = refusal.empty()
+                ? std::format("use '{}(args)', '= default', a '{}' lvalue, or 'move <{}> lvalue'",
+                    compiler->DisplayCxxClassName(field.TypeName),
+                    compiler->DisplayCxxClassName(field.TypeName),
+                    compiler->DisplayCxxClassName(field.TypeName))
+                : refusal;
+            LogErrorContext(ae, std::format("cannot initialize C++ class '{}' from this expression; {}",
+                compiler->DisplayCxxClassName(field.TypeName), detail));
+        };
+        if (val != nullptr && val->getType()->isStructTy() && cxxValueField
+            && compiler->IsCxxRecord(nv.TypeAndValue.TypeName) && !nv.TypeAndValue.Pointer)
+        {
+            llvm::Type* classType = compiler->GetType(field);
+            llvm::Value* slot = intoSlot;
+            if (slot == nullptr && classType != nullptr)
+                slot = compiler->AllocaAtEntry(classType, nullptr, "field.cxx.value.init");
+            if (slot != nullptr && classType != nullptr && sameCxxObject && nv.Storage != nullptr
+                && (!nv.IsRvalue || nv.IsExplicitMove))
+            {
+                const bool useMove = nv.IsExplicitMove
+                    || (compiler->IsCxxRvalueReferenceArgument(nv)
+                        && compiler->FindCxxCopyCtor(field.TypeName) == nullptr
+                        && compiler->FindCxxMoveCtor(field.TypeName) != nullptr);
+                compiler->EmitCxxCopyOrMoveConstruct(field.TypeName, slot, nv.Storage, useMove,
+                    std::format("into field '{}.{}'", structName, field.VariableName).c_str(),
+                    field.DiagnosticTypeName, compiler->CxxConstReceiverKind(nv) != 0);
+                if (nv.IsExplicitMove && !nv.CallerName.empty())
+                    compiler->MarkVariableMoved(nv.CallerName);
+                if (intoSlot != nullptr)
+                {
+                    if (constructedInPlace != nullptr) *constructedInPlace = true;
+                    return nullptr;
+                }
+                return compiler->builder->CreateLoad(classType, slot);
+            }
+            if (slot != nullptr && classType != nullptr && !sameCxxObject)
+            {
+                auto source = nv;
+                source.Primary = val;
+                source.BaseType = val->getType();
+                std::string refusal;
+                const auto converted = compiler->ConvertThroughCxxConvertingCtor(
+                    source, field.TypeName, slot, refusal, /*directInit*/ false,
+                    /*allowScalarNarrowing*/ false);
+                if (converted == LLVMBackend::CxxConvertingCtorResult::Converted)
+                {
+                    compiler->FlushOwnedTempsSince(fieldInitTemps, nullptr);
+                    if (intoSlot != nullptr)
+                    {
+                        if (constructedInPlace != nullptr) *constructedInPlace = true;
+                        return nullptr;
+                    }
+                    return compiler->builder->CreateLoad(classType, slot);
+                }
+                refuseCxxFieldConversion(source, refusal);
+            }
+        }
+        // A pointer-valued field default can use the same converting constructor as a local.
+        // A nonviable conversion is refused just as the identical local declaration is.
+        if (val != nullptr && val->getType()->isPointerTy() && !sameCxxObject
+            && !field.Pointer && !field.IsAlias && !field.IsArrayView
+            && field.ConstArraySize == 0 && compiler->IsCxxRecord(field.TypeName))
+        {
+            llvm::Type* classType = compiler->GetType(field);
+            if (classType != nullptr)
+            {
+                llvm::Value* slot = intoSlot;
+                if (slot == nullptr)
+                    slot = compiler->AllocaAtEntry(classType, nullptr, "field.cxx.ptr.init");
+                auto source = nv;
+                source.Primary = val;
+                source.BaseType = val->getType();
+                std::string refusal;
+                const auto converted = compiler->ConvertThroughCxxConvertingCtor(
+                    source, field.TypeName, slot, refusal, /*directInit*/ false,
+                    /*allowScalarNarrowing*/ false);
+                if (converted == LLVMBackend::CxxConvertingCtorResult::Converted)
+                {
+                    if (intoSlot != nullptr)
+                    {
+                        if (constructedInPlace != nullptr) *constructedInPlace = true;
+                        return nullptr;
+                    }
+                    return compiler->builder->CreateLoad(classType, slot);
+                }
+                refuseCxxFieldConversion(source, refusal);
+            }
+        }
         if (srcIsUnsigned != nullptr)
             *srcIsUnsigned = nv.TypeAndValue.IsUnsignedInteger() != -1;
         if (RejectImplicitPrimitiveToPointer(

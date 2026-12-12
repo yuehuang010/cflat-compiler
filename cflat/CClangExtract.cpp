@@ -3781,7 +3781,12 @@ namespace cflat_cinterop
                 {
                     sig.paramTypes.push_back(CanonicalSpelling(ctx, p->getType()));
                     sig.paramNames.push_back(p->getNameAsString());
-                    sig.defaultArgs.push_back(DefaultArgumentOf(p, ctx));
+                    // Only free C++ non-variadic declarations have the scalar default-init route.
+                    const bool scalarDefaultRoute = sig.isCxx && !fd->isExternC() && !fd->isVariadic();
+                    RawDefaultArg defaultArg = DefaultArgumentOf(p, ctx, scalarDefaultRoute);
+                    if (scalarDefaultRoute && defaultArg.kind == "nonconst_scalar")
+                        defaultArg.kind = "nonconst_scalar_wrapper";
+                    sig.defaultArgs.push_back(std::move(defaultArg));
                     QueueIncompleteCxxType(st, ctx, p->getType());
                     QueueFunctionPointerAbi(st, ctx, p->getType());
                 }
@@ -3838,6 +3843,9 @@ namespace cflat_cinterop
                          * owner is the receiver or a fixed non-virtual base; MSVC class sret differs.
                          */
                         const auto* memberCall = llvm::dyn_cast_or_null<CXXMemberCallExpr>(outer);
+                        // A member template set's wrapper may select a non-template sibling (clang's tie-break).
+                        const bool selectedNonTemplateMemberRecorded =
+                            fd->getDeclName().isIdentifier() && fd->getName().starts_with("__cflat_tpl_");
                         // The receiver before any derived-to-base cast: a base member needs `this` adjusted.
                         QualType objectType = memberCall != nullptr
                             ? memberCall->getImplicitObjectArgument()->IgnoreParenImpCasts()->getType()
@@ -3853,7 +3861,8 @@ namespace cflat_cinterop
                                         || objectRecord->isVirtuallyDerivedFrom(method->getParent())))
                                 || method->isStatic()
                                 || method->isOverloadedOperator() || method->isVirtual()
-                                || method->getPrimaryTemplate() == nullptr
+                                || (method->getPrimaryTemplate() == nullptr
+                                    && !selectedNonTemplateMemberRecorded)
                                 || (ctx.getTargetInfo().getCXXABI().isMicrosoft()
                                     && method->getReturnType()->isRecordType()))
                                 callee = nullptr;
@@ -3951,6 +3960,8 @@ namespace cflat_cinterop
                                 sig.selectedCalleeDefaults.push_back(DefaultArgumentOf(p, ctx, true));
                             if (callee->hasExternalFormalLinkage())
                                 sig.selectedCalleeSymbol = CxxLinkageName(ctx, callee);
+                            if (callee->isOverloadedOperator())
+                                sig.selectedCalleeOperator = getOperatorSpelling(callee->getOverloadedOperator());
                         }
                     }
                 }
@@ -3964,9 +3975,9 @@ namespace cflat_cinterop
                     && fd->getName().starts_with("__cflat_dfi_"))
                     if (std::string mismatch = CheckDefaultInitIdentity(fd, ctx); !mismatch.empty())
                         sig.bindRefusal = "C++ default initializer refused: " + mismatch;
-                if (st.req.cxxMode && !fd->isVariadic() && sig.bindRefusal.empty())
+                if (st.req.cxxMode && sig.bindRefusal.empty())
                     st.abiWork.emplace_back(st.out.sigs.size(), fd);
-                else if (st.req.cxxMode && fd->isVariadic() && inlineFunction
+                if (st.req.cxxMode && fd->isVariadic() && inlineFunction
                          && fd->hasExternalFormalLinkage() && sig.bindRefusal.empty()
                          && fd->hasBody())
                     st.inlineVariadicWork.push_back(fd);
@@ -8728,7 +8739,8 @@ namespace cflat_cinterop
             // hasBody(), not getDefinition(): a defaulted or deleted member is already "a
             // definition" in the AST, and only a real body is something CodeGen can emit.
             for (const auto& [idx, fd] : st.abiWork)
-                if (fd != nullptr && !declHasErrors(fd) && !fd->getType()->isDependentType()
+                if (fd != nullptr && !fd->isVariadic() && !declHasErrors(fd)
+                    && !fd->getType()->isDependentType()
                     && fd->hasBody())
                     request(GlobalDecl(fd));
             for (const FunctionDecl* fd : st.inlineVariadicWork)

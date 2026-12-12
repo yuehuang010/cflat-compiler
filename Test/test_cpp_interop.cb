@@ -229,8 +229,9 @@
 
 import cpp {"library/cpp_interop_basic.h", "library/cpp_constrec_accept.hpp", "library/cpp_rangeadl.hpp", "library/cpp_raw_string_base.hpp", "library/cpp_arrbound.hpp", "library/cpp_bracefold_base.hpp"};
 import cpp {"library/cpp_braceback.hpp", "vector"};
+import cpp "library/cpp_ilist_named.hpp";
 import "application.cb";
-import cpp {"library/cpp_defarg_trace.hpp", "library/cpp_cdefarg.hpp", "library/cpp_mixs2.hpp", "library/cpp_defcls.hpp", "library/cpp_braceprv.hpp", "library/cpp_interop_mixcond3.h"};
+import cpp {"library/cpp_defarg_trace.hpp", "library/cpp_cdefarg.hpp", "library/cpp_mixs2.hpp", "library/cpp_defcls.hpp", "library/cpp_braceprv.hpp", "library/cpp_interop_mixcond3.h", "library/cpp_copycount.hpp"};
 import cpp {"library/cpp_hdrglob_a.hpp", "library/cpp_hdrglob_b.hpp"};
 import cpp "library/cpp_hdrglob_r3_a.hpp";
 import cpp "library/cpp_hdrglob_r3_b.hpp";
@@ -249,6 +250,9 @@ import cpp "library/cpp_hdrglob_r7_inline_y.hpp";
 import "library/cpp_hdrglob_r9_flag.cb";
 if const (HDRGLOB_R9_ENABLED == 1) { import cpp "library/cpp_hdrglob_r9_z.hpp"; }
 import cpp "library/cpp_hdrglob_r9_y.hpp";
+// IFCORDER qualified: a namespace-qualified imported const selects the arm at its source position.
+if const (HdrGlobNs.ENABLED == 1) { import cpp "library/cpp_hdrglob_r9_ns_z.hpp"; }
+import cpp "library/cpp_hdrglob_r9_ns_y.hpp";
 import cpp "library/cpp_hdrglob_r5_order_x.hpp";
 if const (__MACOS__) {
     import cpp "library/cpp_hdrglob_r5_order_z.hpp";
@@ -307,6 +311,7 @@ import cpp "library/cpp_inline_static_b.hpp";
 import cpp {"library/cpp_derefcopy.hpp", "coroutine", "library/t7_coroutine_generator.hpp"};
 // The `T&` constructor-parameter checks lock a CFlat-owned std.mutex through std.lock_guard / std.unique_lock.
 import cpp {"mutex", "library/cpp_interop_throw.h"};
+import cpp "library/cpp_ntvar.hpp";
 import cpp "library/cpp_interop_scoped_enum.h";
 import cpp {"library/cpp_interop_errc.h", "library/cpp_t49_enum_args.hpp", "library/cpp_ctortpl.hpp", "library/cpp_t86_literals.hpp", "library/cpp_t100_long_double.hpp", "library/cpp_arithld_longdouble.hpp"};
 enum T49Own : int { T49V = 6 };
@@ -593,7 +598,7 @@ t50v.V* t50Up(t50v.L* p) { return p; }
 int t50Take(t50v.V* v) { return v == nullptr ? -1 : v.value; }
 import cpp {"library/t31_minmax_brace.hpp", "library/cpp_t63_brace_decl.hpp"};
 enum T276Cf : u8 { T276C0, T276C1 };
-import cpp {"library/cpp_t135_field_brace.hpp", "library/cpp_t78_scalar_table.h", "library/cpp_interop_t104_refparam.hpp", "library/cpp_t87_null_zero.h", "library/cpp_t132_s7_byval.hpp", "library/cpp_t310_fldinit.hpp", "library/cpp_private_base_shadow.h", "library/cpp_mixed_access.hpp", "library/cpp_private_overloads.hpp", "library/cpp_move_operand_ops.hpp", "library/cpp_copy_parity.hpp", "library/cpp_copy_ctor_pick.hpp", "library/cpp_retelide.hpp"};
+import cpp {"library/cpp_t135_field_brace.hpp", "library/cpp_t78_scalar_table.h", "library/cpp_interop_t104_refparam.hpp", "library/cpp_t87_null_zero.h", "library/cpp_t132_s7_byval.hpp", "library/cpp_t310_fldinit.hpp", "library/cpp_gidef2_fieldinit.hpp", "library/cpp_private_base_shadow.h", "library/cpp_mixed_access.hpp", "library/cpp_private_overloads.hpp", "library/cpp_move_operand_ops.hpp", "library/cpp_copy_parity.hpp", "library/cpp_copy_ctor_pick.hpp", "library/cpp_retelide.hpp"};
 // GRPLEAK: three separate lines on purpose - a request on the host line includes the other two.
 import cpp "library/cpp_grpleak_dep.hpp";
 // (a separate line: its header must not see the line above's macros)
@@ -654,6 +659,32 @@ struct T310FieldW { t310.IntC c = 5; };
 struct T310FieldK { t310.KP k = 0; };
 struct T310FieldCT { t310.CT c = 5; };
 struct T310FieldCTL { t310.CT c = 5L; };
+const int t310GiNamed = 31;
+int t310GiCall() { return 37; }
+void* t310GiNullPointer() { return nullptr; }
+int t310GiPointerStorage = 7;
+void* t310GiPointer() { return &t310GiPointerStorage; }
+struct T310GiInner { int value = 23; };
+struct T310GiHolder {
+    int k = 5;
+    T310GiInner inner = default;
+    t310.GiRN value = nullptr;
+};
+[cpp] struct T310GiCppHolder { int k = 5; t310.GiRN value = nullptr; };
+struct T310GiLiteralHolder { t310.GiRN value = 29; };
+struct T310GiNamedHolder { t310.GiRN value = t310GiNamed; };
+struct T310GiCallHolder { t310.GiRN value = t310GiCall(); };
+struct T310GiCallPtrHolder { t310.GiRN value = t310GiNullPointer(); };
+struct T310GiNonNullPtrHolder { t310.GiRN value = t310GiPointer(); };
+struct T310GiStringHolder { t310.GiStringRN value = "hello"; };
+struct T310GiPlainHolder { t310.GiPlainRN value = nullptr; };
+struct T310GiPlainIntHolder { t310.GiPlainRN value = 29; };
+struct T310GiOuter { T310GiHolder held = default; };
+int t310GiTake(T310GiHolder h = default) { return h.value.value; }
+struct T17GiLvalueField { gidef2_fld.RN value = gidef2_fld.gRN; };
+struct T17GiPrvalueField { gidef2_fld.RN value = gidef2_fld.makeRN(); };
+struct T17GiMoveField { gidef2_fld.RN value = move gidef2_fld.moveFieldSource; };
+struct T17GiFromOtherField { gidef2_fld.FromOther value = *gidef2_fld.otherPtr(); };
 int t248ViaConstFnParam(const function<int(int)> p)
 {
     return t63.call_t232_fn_pick(t63.CallT232FnPick(p));
@@ -4512,6 +4543,61 @@ int T513Mixcond4SecondProbe(bool k)
     t513mix.W w = t513mix.W(50, k ? t513mix.mkBV(9) : t513mix.mkA(3));
     return w.v;
 }
+// MIXCOND5: a mixed `?:` nested in a mixed `?:` into a generic CFlat callee (the join class is
+// typed before deduction), and paren / cast / `new` brace constructor arguments without a unique
+// class parameter. Values and order match clang++ -std=c++20.
+int T513Mixcond5Gg<T>(T v) { return v.v; }
+int T513Mixcond5GenericProbe(int form, bool k, bool j)
+{
+    t513mix.t513M3Reset();
+    if (form == 0) return T513Mixcond5Gg(k ? (j ? t513mix.mkBV(1) : t513mix.mkA(2)) : t513mix.mkBV(3));
+    if (form == 1) return T513Mixcond5Gg(k ? (j ? t513mix.mkA(1) : t513mix.mkBV(2)) : t513mix.mkA(3));
+    if (form == 2) return T513Mixcond5Gg(k ? t513mix.mkBV(3) : (j ? t513mix.mkA(2) : t513mix.mkBV(1)));
+    // Accept-set: an inner same-class join under a mixed outer one keeps the legacy lowering.
+    return T513Mixcond5Gg(k ? (j ? t513mix.mkA(1) : t513mix.mkA(2)) : t513mix.mkBV(3));
+}
+// GENDTOR: an inner same-class join with an lvalue leaf (by-value param or local) converted by
+// BV(A) destroys only the leaf its arm built; the other leaf's slot never runs ~A.
+int T513GendtorHh<T>(T x, int form, bool k, bool j)
+{
+    if (form == 0) return T513Mixcond5Gg(k ? (j ? x : t513mix.mkA(2)) : t513mix.mkBV(3));
+    if (form == 1) return T513Mixcond5Gg(k ? (j ? t513mix.mkA(2) : x) : t513mix.mkBV(3));
+    if (form == 2) return T513Mixcond5Gg(k ? t513mix.mkBV(3) : (j ? x : t513mix.mkA(2)));
+    if (form == 3)
+        return T513Mixcond5Gg(k ? (j ? ((k == j) ? x : t513mix.mkA(1)) : t513mix.mkA(2))
+            : t513mix.mkBV(3));
+    t513mix.A y = t513mix.mkA(7);
+    return T513Mixcond5Gg(k ? (j ? y : t513mix.mkA(2)) : t513mix.mkBV(3));
+}
+int T513GendtorProbe(int form, bool k, bool j)
+{
+    t513mix.t513M3Reset();
+    return T513GendtorHh(t513mix.mkA(5), form, k, j);
+}
+int T513Mixcond5CtorProbe(int form, bool k)
+{
+    t513mix.t513M3Reset();
+    if (form == 0) { t513mix.W2 w = t513mix.W2(k ? t513mix.mkBV(9) : t513mix.mkA(3)); return w.v; }
+    if (form == 1) { t513mix.W12 w = t513mix.W12(k ? t513mix.mkBV(9) : t513mix.mkA(3)); return w.v; }
+    if (form == 2) { t513mix.W6 w = t513mix.W6(k ? t513mix.mkBV(9) : t513mix.mkA(3)); return w.v; }
+    if (form == 3) { t513mix.WR2 w = t513mix.WR2(k ? t513mix.mkBV(9) : t513mix.mkA(3)); return w.v; }
+    if (form == 4)
+    {
+        t513mix.W w = t513mix.W((t513mix.BV)(k ? t513mix.mkBV(9) : t513mix.mkA(3)));
+        return w.v;
+    }
+    if (form == 5)
+    {
+        t513mix.W* braced = new t513mix.W{(t513mix.BV)(k ? t513mix.mkBV(9) : t513mix.mkA(3))};
+        int bracedValue = braced->v;
+        delete braced;
+        return bracedValue;
+    }
+    t513mix.W* w = new t513mix.W((t513mix.BV)(k ? t513mix.mkBV(9) : t513mix.mkA(3)));
+    int value = w->v;
+    delete w;
+    return value;
+}
 int T513M2C14Probe(bool k, bool j)
 {
     t513V10Reset();
@@ -4758,6 +4844,79 @@ DefTmpCxxHolder DefTmpCxxMakeHolder() { return default; }
 int DefTmpCxxHolderValue(DefTmpCxxHolder h = DefTmpCxxMakeHolder())
 {
     return h.item.value + 7;
+}
+// DEFTMP3: a C++ class default naming an earlier formal is built in the caller's statement, so its
+// native temp is still live at the next operand (master built it in the wrapper: the read was 0).
+int DefTmpCxxLiveNow() { return defTmpCxxLive * 100; }
+int DefTmpCxxDefaulted(int a = 5, cppdefcls.Trace d = cppdefcls.Trace(DefTmpCxxMk(a * 2).value))
+{
+    return a * 100 + d.value;
+}
+int DefTmpCxxClassFirst(cppdefcls.Trace a = cppdefcls.Trace(3), int b = a.value + 1)
+{
+    return a.value * 100 + b;
+}
+// `b = a` copy-constructs a second object and `b = move a` move-constructs it, like clang; master
+// aliased a and b for a caller above the definition and refused a defaulted a.
+int DefTmp3CxxCopy(cppdefcls.Trace a, cppdefcls.Trace b = a) { b.value = 99; return a.value; }
+int DefTmp3CxxCopyAbove(cppdefcls.Trace a, cppdefcls.Trace b = a);
+int DefTmp3CxxCopyAboveCaller() { return DefTmp3CxxCopyAbove(cppdefcls.Trace(7)); }
+int DefTmp3CxxCopyAbove(cppdefcls.Trace a, cppdefcls.Trace b = a) { b.value = 99; return a.value; }
+int DefTmp3CxxCopyDefaulted(int x, cppdefcls.Trace a = cppdefcls.Trace(x), cppdefcls.Trace b = a)
+{
+    return a.value * 100 + b.value;
+}
+int DefTmp3CxxMoveDefaulted(int x, cppdefcls.Trace a = cppdefcls.Trace(x), cppdefcls.Trace b = move a)
+{
+    return a.value * 100 + b.value;
+}
+// A later default reads the moved-from formal (-1), as clang does; the move acts on the parameter,
+// never on the caller's lvalue (master: 707, the read ran before the move).
+int DefTmp3CxxMoveRead(cppdefcls.MoveClear a, cppdefcls.MoveClear b = move a, int c = a.v)
+{
+    return c * 100 + b.v;
+}
+int DefTmp3CxxCondMoveRead(bool k, cppdefcls.MoveClear a,
+                           cppdefcls.MoveClear b = k ? move a : cppdefcls.MoveClear(1), int c = a.v)
+{
+    return c * 100 + b.v;
+}
+int DefTmp3CxxMoveOnly(cppdefcls.MoveClear a, cppdefcls.MoveClear b = move a) { return a.v * 100 + b.v; }
+// Defaults run left to right after an lvalue C++ argument too (r3 ran the scalar c before b).
+int defTmp3Seq = 0;
+int DefTmp3Tick(int t) { defTmp3Seq = defTmp3Seq * 10 + t; return t; }
+cppdefcls.MoveClear DefTmp3MkClear(int x) { return cppdefcls.MoveClear(x); }
+int DefTmp3CxxOrder(cppdefcls.MoveClear a, cppdefcls.MoveClear b = DefTmp3MkClear(DefTmp3Tick(2)),
+                    int c = DefTmp3Tick(3) + a.v)
+{
+    return c * 100 + b.v;
+}
+int DefTmp3CxxOrderRead(cppdefcls.MoveClear a, cppdefcls.MoveClear b = cppdefcls.MoveClear(DefTmp3Tick(2) + a.v),
+                        int c = DefTmp3Tick(3) + a.v)
+{
+    return c * 100 + b.v;
+}
+// Every later default kind runs after the C++ default b (master crashed on the lvalue forms).
+string DefTmp3MkStr(int t) { string s = "abc"; return s; }
+int DefTmp3CxxThenString(cppdefcls.MoveClear a, cppdefcls.MoveClear b = DefTmp3MkClear(DefTmp3Tick(2)),
+                         string s = DefTmp3MkStr(DefTmp3Tick(3)))
+{
+    return b.v * 100 + (int)s.length();
+}
+int DefTmp3CxxThenNative(cppdefcls.MoveClear a, cppdefcls.MoveClear b = DefTmp3MkClear(DefTmp3Tick(2)),
+                         DefTmpCxxN o = DefTmpCxxMk(DefTmp3Tick(3)))
+{
+    return b.v * 100 + o.value;
+}
+int DefTmp3CxxThenUnique(cppdefcls.MoveClear a, cppdefcls.MoveClear b = DefTmp3MkClear(DefTmp3Tick(2)),
+                         unique<DefTmpCxxN> u = DefTmpCxxMkU(DefTmp3Tick(3)))
+{
+    return b.v * 100 + u->value;
+}
+// A narrowing scalar default converts like a declaration (r4 refused it on the prvalue path).
+int DefTmp3CxxNarrow(cppdefcls.MoveClear a, cppdefcls.MoveClear b = DefTmp3MkClear(2), u8 g = a.v + 250)
+{
+    return (int)g + b.v * 10;
 }
 
 interface IOvlRound1DerivedPointer
@@ -6149,6 +6308,7 @@ struct RvHolder { RvRN value = nullptr; };
 interface IRvHolder { int n(RvHolder h); };
 class RvHolderImpl : IRvHolder { int n(RvHolder h) { return h.value.value; } };
 RvRN rv_make(RvFoo* p) { return p; }
+RvHolder rv_holder_make(RvFoo* p) { RvHolder h = { value = p }; return h; }
 int rv_direct(RvRN r) { return r.value; }
 int testRvInterfaceArgs()
 {
@@ -6203,6 +6363,10 @@ int testRvInterfaceArgs()
         holderValue = holderIface.n(holder);
     }
     if (holderValue != 3 || rv_counts() != 112) if (failure == 0) failure = 100317;
+    // IFACEHOLD: a holder prvalue call result passes through an interface by value, one ctor and one dtor (clang).
+    rv_reset();
+    int holderPrValue = holderIface.n(rv_holder_make(fp));
+    if (holderPrValue != 3 || rv_counts() != 101) if (failure == 0) failure = 100319;
     return failure;
 }
 // ETARG: an expression template / class value copy-initializes a CFlat callee's by-value C++
@@ -6320,8 +6484,96 @@ void* cjDepth2Return(bool condition, void* mutableValue)
     return condition ? cj.getcpp_() : mutableValue;
 }
 
+int NTVarGenericD2<T>(T* event) { return ntvar_test.free_d2(*event, ntvar_test.side()); }
+
+int NTVarInteropRegression()
+{
+    ntvar_test.reset();
+    int value = ntvar_test.free_var(ntvar_test.Event(1), 2, ntvar_test.side());
+    if (value != 121 || ntvar_test.copy_count() != 0 || ntvar_test.move_count() != 0
+        || ntvar_test.dtor_count() != 1) return 91001;
+
+    {
+        ntvar_test.Event event = ntvar_test.Event(1);
+        ntvar_test.reset();
+        value = ntvar_test.free_var(event, 2, ntvar_test.side());
+        if (value != 121 || ntvar_test.copy_count() != 1 || ntvar_test.move_count() != 0
+            || ntvar_test.dtor_count() != 1) return 91002;
+    }
+
+    {
+        ntvar_test.Derived derived = ntvar_test.Derived(4);
+        ntvar_test.reset();
+        value = ntvar_test.free_base_var(ntvar_test.Event(1), derived, 2, ntvar_test.side());
+        if (value != 143 || ntvar_test.copy_count() != 0 || ntvar_test.move_count() != 0
+            || ntvar_test.dtor_count() != 1) return 91003;
+    }
+
+    ntvar_test.Trivial trivial = default;
+    trivial.value = 7;
+    ntvar_test.reset();
+    if (ntvar_test.free_trivial(trivial, 2, ntvar_test.side()) != 721) return 91004;
+    if (ntvar_test.free_trivial_tail(2, trivial) != 702) return 91005;
+    if (ntvar_test.c_trivial_tail(2, trivial) != 702) return 91006;
+
+    ntvar_test.reset();
+    value = ntvar_test.free_d2(ntvar_test.Event(1), ntvar_test.side());
+    if (value != 112 || ntvar_test.copy_count() != 0 || ntvar_test.move_count() != 0
+        || ntvar_test.dtor_count() != 1) return 91007;
+
+    ntvar_test.reset();
+    value = ntvar_test.free_d2_over(ntvar_test.Event(1), 2);
+    if (value != 121 || ntvar_test.copy_count() != 0 || ntvar_test.move_count() != 0
+        || ntvar_test.dtor_count() != 1 || ntvar_test.sides != 1) return 91012;
+
+    {
+        ntvar_test.Event event = ntvar_test.Event(1);
+        ntvar_test.reset();
+        value = NTVarGenericD2(&event);
+        if (value != 112 || ntvar_test.copy_count() != 1 || ntvar_test.move_count() != 0
+            || ntvar_test.dtor_count() != 1 || ntvar_test.sides != 2) return 91013;
+    }
+
+    {
+        ntvar_test.Host host = default;
+        ntvar_test.reset();
+        value = host.member(ntvar_test.Event(1), 2, ntvar_test.side());
+        if (value != 121 || ntvar_test.copy_count() != 0 || ntvar_test.move_count() != 0
+            || ntvar_test.dtor_count() != 1) return 91008;
+    }
+
+    // extern "C" dynamic scalar default stays on the wrapper path (review r1: fix exe skipped side()).
+    ntvar_test.reset();
+    value = ntvar_test.ntvar_ecd(1);
+    if (value != 11 || ntvar_test.sides != 1) return 91014;
+
+    ntvar_test.reset();
+    value = ntvar_test.Host.stat(ntvar_test.Event(1), 2, ntvar_test.side());
+    if (value != 121 || ntvar_test.copy_count() != 0 || ntvar_test.move_count() != 0
+        || ntvar_test.dtor_count() != 1) return 91009;
+
+    ntvar_test.reset();
+    value = ntvar_test.c_var(ntvar_test.Event(1), 2, ntvar_test.side());
+    if (value != 121 || ntvar_test.copy_count() != 0 || ntvar_test.move_count() != 0
+        || ntvar_test.dtor_count() != 1) return 91010;
+
+    ntvar_test.reset();
+    value = ntvar_test.free_pick(ntvar_test.Event(1), 2, ntvar_test.side());
+    if (value != 122 || ntvar_test.copy_count() != 0 || ntvar_test.move_count() != 0
+        || ntvar_test.dtor_count() != 1) return 91011;
+
+    expect_error("cannot pass non-trivial C++ class 'ntvar_test.Event'") {
+        ntvar_test.free_tail(2, ntvar_test.Event(7));
+    }
+    return 0;
+}
+
+using IlNamedIntList = std.initializer_list<int>;
+
 extern int main()
 {
+    int ntvarStatus = NTVarInteropRegression();
+    if (ntvarStatus != 0) return ntvarStatus;
     int arrBoundCppRc = arrBoundCppAccept();
     if (arrBoundCppRc != 0) return arrBoundCppRc;
     int cppopeqRc = CppopeqAccept();
@@ -7032,6 +7284,7 @@ extern int main()
             || hdrglobR7InlineAfter != 1) return 52822;
     }
     if (hdrglob_r9.sequence_now() != 324 || *hdrglob_r9.sz() != 3) return 52823;
+    if (hdrglobns.sequence_now() != 324) return 52824;
     if (hdrglob_r3_order.sequence_now() != 356412) return 52812;
 
     // FPABI r3: C++ function-pointer parameters require C ABI entries for thin CFlat callbacks.
@@ -7968,6 +8221,196 @@ extern int main()
         if (t310.liveCount() != t310LiveL + 1) return 13312;
     }
     if (t310.liveCount() != t310LiveL) return 13313;
+    // GIDEF accept-set: existing scalar and direct-initialization paths stay unchanged.
+    t310.giReset();
+    {
+        T310GiLiteralHolder h = default;
+        if (h.value.value != 29 || t310.giCtorCount() != 1 || t310.giLiveCount() != 1)
+            return 14920;
+    }
+    if (t310.giDtorCount() != 1 || t310.giLiveCount() != 0) return 14921;
+    t310.giReset();
+    {
+        T310GiNamedHolder h = default;
+        if (h.value.value != 31 || t310.giCtorCount() != 1 || t310.giLiveCount() != 1)
+            return 14922;
+    }
+    if (t310.giDtorCount() != 1 || t310.giLiveCount() != 0) return 14923;
+    t310.giReset();
+    {
+        T310GiCallHolder h = default;
+        if (h.value.value != 37 || t310.giCtorCount() != 1 || t310.giLiveCount() != 1)
+            return 14924;
+    }
+    if (t310.giDtorCount() != 1 || t310.giLiveCount() != 0) return 14925;
+    t310.giPlainReset();
+    { T310GiPlainIntHolder h = default; if (h.value.value != 29) return 14926; }
+    if (t310.giPlainCtorCount() != 1) return 14927;
+    t310.giReset();
+    { t310.GiRN value = nullptr; if (value.value != 17) return 14928; }
+    if (t310.giCtorCount() != 1 || t310.giDtorCount() != 1 || t310.giLiveCount() != 0)
+        return 14929;
+    t310.giStringReset();
+    { t310.GiStringRN value = "hello"; if (value.value != 59) return 14930; }
+    if (t310.giStringCtorCount() != 1 || t310.giStringDtorCount() != 1
+        || t310.giStringLiveCount() != 0) return 14931;
+    t310.giReset();
+    { t310.GiCxxHolder value = default; if (value.value.value != 17) return 14932; }
+    if (t310.giCtorCount() != 1 || t310.giDtorCount() != 1 || t310.giLiveCount() != 0)
+        return 14933;
+    // GIDEF: every CFlat default-construction spelling evaluates the pointer member initializer.
+    t310.giReset();
+    {
+        T310GiHolder h = default;
+        if (h.k != 5 || h.inner.value != 23 || h.value.value != 17
+            || t310.giCtorCount() != 1 || t310.giDtorCount() != 0 || t310.giLiveCount() != 1)
+            return 14934;
+    }
+    if (t310.giDtorCount() != 1 || t310.giLiveCount() != 0) return 14935;
+    t310.giReset();
+    {
+        T310GiHolder h;
+        if (h.value.value != 17 || t310.giCtorCount() != 1 || t310.giDtorCount() != 0
+            || t310.giLiveCount() != 1) return 14936;
+    }
+    if (t310.giDtorCount() != 1 || t310.giLiveCount() != 0) return 14937;
+    t310.giReset();
+    {
+        T310GiHolder h = {};
+        if (h.value.value != 17 || t310.giCtorCount() != 1 || t310.giDtorCount() != 0
+            || t310.giLiveCount() != 1) return 14938;
+    }
+    if (t310.giDtorCount() != 1 || t310.giLiveCount() != 0) return 14939;
+    t310.giReset();
+    {
+        T310GiHolder h {};
+        if (h.value.value != 17 || t310.giCtorCount() != 1 || t310.giDtorCount() != 0
+            || t310.giLiveCount() != 1) return 14940;
+    }
+    if (t310.giDtorCount() != 1 || t310.giLiveCount() != 0) return 14941;
+    t310.giReset();
+    {
+        T310GiHolder* h = new T310GiHolder;
+        const bool good = h.value.value == 17 && t310.giCtorCount() == 1
+            && t310.giDtorCount() == 0 && t310.giLiveCount() == 1;
+        delete h;
+        if (!good || t310.giDtorCount() != 1 || t310.giLiveCount() != 0) return 14942;
+    }
+    t310.giReset();
+    {
+        T310GiHolder* h = new T310GiHolder();
+        const bool good = h.value.value == 17 && t310.giCtorCount() == 1
+            && t310.giDtorCount() == 0 && t310.giLiveCount() == 1;
+        delete h;
+        if (!good || t310.giDtorCount() != 1 || t310.giLiveCount() != 0) return 14943;
+    }
+    t310.giReset();
+    {
+        T310GiHolder[2] h = default;
+        if (h[0].value.value != 17 || h[1].value.value != 17 || t310.giCtorCount() != 2
+            || t310.giDtorCount() != 0 || t310.giLiveCount() != 2) return 14944;
+    }
+    if (t310.giDtorCount() != 2 || t310.giLiveCount() != 0) return 14945;
+    t310.giReset();
+    {
+        T310GiOuter h = default;
+        if (h.held.value.value != 17 || t310.giCtorCount() != 1 || t310.giDtorCount() != 0
+            || t310.giLiveCount() != 1) return 14946;
+    }
+    if (t310.giDtorCount() != 1 || t310.giLiveCount() != 0) return 14947;
+    t310.giReset();
+    if (t310GiTake() != 17 || t310.giCtorCount() != 1 || t310.giDtorCount() != 1
+        || t310.giLiveCount() != 0) return 14948;
+    t310.giStringReset();
+    {
+        T310GiStringHolder h = default;
+        if (h.value.value != 59 || t310.giStringCtorCount() != 1
+            || t310.giStringDtorCount() != 0 || t310.giStringLiveCount() != 1) return 14949;
+    }
+    if (t310.giStringDtorCount() != 1 || t310.giStringLiveCount() != 0) return 14950;
+    t310.giPlainReset();
+    { T310GiPlainHolder h = default; if (h.value.value != 43) return 14951; }
+    if (t310.giPlainCtorCount() != 1) return 14952;
+    t310.giReset();
+    { T310GiCallPtrHolder h = default; if (h.value.value != 17) return 14953; }
+    if (t310.giCtorCount() != 1 || t310.giDtorCount() != 1 || t310.giLiveCount() != 0)
+        return 14954;
+    t310.giReset();
+    { T310GiNonNullPtrHolder h = default; if (h.value.value != 19) return 14955; }
+    if (t310.giCtorCount() != 1 || t310.giDtorCount() != 1 || t310.giLiveCount() != 0)
+        return 14956;
+    t310.giReset();
+    {
+        T310GiCppHolder h = default;
+        if (h.k != 5 || h.value.value != 17 || t310.giCtorCount() != 1
+            || t310.giDtorCount() != 0 || t310.giLiveCount() != 1) return 14957;
+    }
+    if (t310.giDtorCount() != 1 || t310.giLiveCount() != 0) return 14958;
+    // GIDEF2: field defaults use the same C++ copy, prvalue, move and converting ctors as locals.
+    gidef2_fld.resetRN();
+    {
+        gidef2_fld.RN local = gidef2_fld.gRN;
+        if (local.value != 71 || gidef2_fld.rnCopyCount() != 1
+            || gidef2_fld.rnLiveCount() != 1) return 14960;
+    }
+    if (gidef2_fld.rnDtorCount() != 1 || gidef2_fld.rnLiveCount() != 0
+        || gidef2_fld.rnDuplicateReleaseCount() != 0) return 14961;
+    gidef2_fld.resetRN();
+    {
+        T17GiLvalueField field = default;
+        if (field.value.value != 71 || gidef2_fld.rnCtorCount() != 1
+            || gidef2_fld.rnCopyCount() != 1 || gidef2_fld.rnLiveCount() != 1)
+            return 14962;
+    }
+    if (gidef2_fld.rnDtorCount() != 1 || gidef2_fld.rnLiveCount() != 0
+        || gidef2_fld.rnDuplicateReleaseCount() != 0) return 14963;
+    // C++17 prvalue elision already constructs the field directly; keep it to one constructor.
+    gidef2_fld.resetRN();
+    {
+        gidef2_fld.RN local = gidef2_fld.makeRN();
+        if (local.value != 73 || gidef2_fld.rnCtorCount() != 1
+            || gidef2_fld.rnCopyCount() != 0 || gidef2_fld.rnLiveCount() != 1)
+            return 14964;
+    }
+    if (gidef2_fld.rnDtorCount() != 1 || gidef2_fld.rnLiveCount() != 0) return 14965;
+    gidef2_fld.resetRN();
+    {
+        T17GiPrvalueField field = default;
+        if (field.value.value != 73 || gidef2_fld.rnCtorCount() != 1
+            || gidef2_fld.rnCopyCount() != 0 || gidef2_fld.rnLiveCount() != 1)
+            return 14966;
+    }
+    if (gidef2_fld.rnDtorCount() != 1 || gidef2_fld.rnLiveCount() != 0) return 14967;
+    gidef2_fld.resetRN();
+    {
+        gidef2_fld.RN local = move gidef2_fld.moveLocalSource;
+        if (local.value != 83 || gidef2_fld.rnMoveCount() != 1
+            || gidef2_fld.rnLiveCount() != 1) return 14968;
+    }
+    if (gidef2_fld.rnDtorCount() != 1 || gidef2_fld.rnLiveCount() != 0
+        || gidef2_fld.rnDuplicateReleaseCount() != 0) return 14969;
+    gidef2_fld.resetRN();
+    {
+        T17GiMoveField field = default;
+        if (field.value.value != 83 || gidef2_fld.rnMoveCount() != 1
+            || gidef2_fld.rnLiveCount() != 1) return 14970;
+    }
+    if (gidef2_fld.rnDtorCount() != 1 || gidef2_fld.rnLiveCount() != 0
+        || gidef2_fld.rnDuplicateReleaseCount() != 0) return 14971;
+    gidef2_fld.resetFrom();
+    {
+        gidef2_fld.FromOther local = *gidef2_fld.otherPtr();
+        if (local.value != 103 || gidef2_fld.fromCtorCount() != 1
+            || gidef2_fld.fromLiveCount() != 1) return 14972;
+    }
+    if (gidef2_fld.fromDtorCount() != 1 || gidef2_fld.fromLiveCount() != 0) return 14973;
+    gidef2_fld.resetFrom();
+    {
+        T17GiFromOtherField field = default;
+        if (field.value.value != 103 || gidef2_fld.fromCtorCount() != 1
+            || gidef2_fld.fromLiveCount() != 1) return 14974;
+    }
+    if (gidef2_fld.fromDtorCount() != 1 || gidef2_fld.fromLiveCount() != 0) return 14975;
     // T310 ITEM 8: `new K{0}` is the paren form's constructor call (clang: 1).
     t310.KP* t310KNew = new t310.KP{0};
     if (t310KNew.was_null != 1) return 13307;
@@ -9217,6 +9660,36 @@ extern int main()
     if const (__WINDOWS__) { mixcond4CastBraceTrueTraceMatches = true; }
     if (mixcond4CastBraceTrueValue != 9 || !mixcond4CastBraceTrueTraceMatches
         || !T513MixresTrace(5174)) return 95332;
+    if (T513Mixcond5GenericProbe(0, true, true) != 1 || !T513MixresTrace(57)) return 95333;
+    if (T513Mixcond5GenericProbe(0, true, false) != 102 || !T513MixresTrace(1674)) return 95334;
+    if (T513Mixcond5GenericProbe(0, false, true) != 3 || !T513MixresTrace(57)) return 95335;
+    if (T513Mixcond5GenericProbe(1, true, true) != 101 || !T513MixresTrace(1674)) return 95336;
+    if (T513Mixcond5GenericProbe(1, true, false) != 2 || !T513MixresTrace(57)) return 95337;
+    if (T513Mixcond5GenericProbe(1, false, false) != 103 || !T513MixresTrace(1674)) return 95338;
+    if (T513Mixcond5GenericProbe(2, false, true) != 102 || !T513MixresTrace(1674)) return 95339;
+    if (T513Mixcond5GenericProbe(2, false, false) != 1 || !T513MixresTrace(57)) return 95340;
+    if (T513Mixcond5GenericProbe(3, true, false) != 102 || !T513MixresTrace(1674)) return 95341;
+    if (T513Mixcond5GenericProbe(3, false, true) != 3 || !T513MixresTrace(57)) return 95342;
+    for (int mixcond5Form = 0; mixcond5Form < 7; mixcond5Form++)
+    {
+        int mixcond5Base = mixcond5Form == 3 ? 3000 : 1000;
+        if (T513Mixcond5CtorProbe(mixcond5Form, false) != mixcond5Base + 103
+            || !T513MixresTrace(1674)) return 95343 + mixcond5Form * 2;
+        if (T513Mixcond5CtorProbe(mixcond5Form, true) != mixcond5Base + 9
+            || !T513MixresTrace(57)) return 95344 + mixcond5Form * 2;
+    }
+    // GENDTOR: values and traces from clang++ -std=c++20; the live count catches a stray ~A.
+    int[20] gendtorValues = { 105, 102, 3, 3, 102, 105, 3, 3, 3, 3, 105, 102, 105, 102, 3, 3,
+        107, 102, 3, 3 };
+    int[20] gendtorTraces = { 126744, 116744, 1574, 1574, 116744, 126744, 1574, 1574, 1574, 1574,
+        126744, 116744, 126744, 116744, 1574, 1574, 11267444, 11167444, 115744, 115744 };
+    for (int gendtorAt = 0; gendtorAt < 20; gendtorAt++)
+    {
+        int gendtorCell = gendtorAt % 4;
+        if (T513GendtorProbe(gendtorAt / 4, gendtorCell < 2, gendtorCell % 2 == 0)
+                != gendtorValues[gendtorAt]
+            || !T513MixresTrace(gendtorTraces[gendtorAt])) return 95357 + gendtorAt;
+    }
     if (T513V12Probe(true, 11) != t513V12TrueExpected) return 95175;
     if (T513V12Probe(false, 11) != 200057) return 95176;
     // By-value B(A): MSVC destroys A inside B(A), so A dies before the callee's B (clang-cl 1647).
@@ -12547,8 +13020,9 @@ extern int main()
     if (defClsCaught != -1 || !cppdefcls.trace_is("by")
         || cppdefcls.live_count() != defClsCallsiteBase) return 86135;
     cppdefcls.reset_trace();
+    // clang order: last dies with first at the end of the caller's full expression (DEFTMP3)
     defClsCallsiteStatus = DefClsCallsiteObserve(
-        DefClsTraceEarlier(cppdefcls.make(1)), 1006, 1, "bby", 86136);
+        DefClsTraceEarlier(cppdefcls.make(1)), 1006, 2, "bb", 86136);
     if (defClsCallsiteStatus != 0 || !cppdefcls.trace_is("bbyy")
         || cppdefcls.live_count() != defClsCallsiteBase) return 86136;
 
@@ -12634,6 +13108,117 @@ extern int main()
     defTmpCxxValue = DefTmpCxxHolderValue();
     if (defTmpCxxValue != 7 || cppdefcls.live_count() != defTmpCxxHolderBase)
         return 86195;
+    // DEFTMP3: value + 100 * (native temps live at the second operand); clang: 1 (the hand-expanded
+    // f(Trace(4), Trace(Mk(4 + 1).value)) keeps Mk's temp to the end of the full expression).
+    defTmpCxxLive = 0;
+    defTmpCxxValue = DefTmpCxxEarlier(cppdefcls.Trace(4)) + DefTmpCxxLiveNow();
+    if (defTmpCxxValue != 145 || defTmpCxxLive != 0
+        || cppdefcls.live_count() != defTmpCxxBase) return 86196;
+    defTmpCxxValue = DefTmpCxxEarlierUnique(cppdefcls.Trace(4)) + DefTmpCxxLiveNow();
+    if (defTmpCxxValue != 146 || defTmpCxxLive != 0
+        || cppdefcls.live_count() != defTmpCxxBase) return 86197;
+    // An earlier DEFAULTED formal: master reported 'Undefined variable a'.
+    defTmpCxxValue = DefTmpCxxDefaulted() + DefTmpCxxLiveNow();
+    if (defTmpCxxValue != 610 || defTmpCxxLive != 0
+        || cppdefcls.live_count() != defTmpCxxBase) return 86198;
+    defTmpCxxValue = DefTmpCxxDefaulted(3) + DefTmpCxxLiveNow();
+    if (defTmpCxxValue != 406 || defTmpCxxLive != 0
+        || cppdefcls.live_count() != defTmpCxxBase) return 86199;
+    defTmpCxxValue = DefTmpCxxClassFirst() * 1000 + DefTmpCxxClassFirst(cppdefcls.Trace(7));
+    if (defTmpCxxValue != 304708 || cppdefcls.live_count() != defTmpCxxBase) return 86200;
+    // DEFTMP3 r2: clang copies / moves into b (two objects, two dtors).
+    cppdefcls.reset_trace();
+    defTmpCxxValue = DefTmp3CxxCopy(cppdefcls.Trace(7));
+    if (defTmpCxxValue != 7 || !cppdefcls.trace_is("bpyy")
+        || cppdefcls.live_count() != defTmpCxxBase) return 86216;
+    cppdefcls.reset_trace();
+    defTmpCxxValue = DefTmp3CxxCopyAboveCaller();
+    if (defTmpCxxValue != 7 || !cppdefcls.trace_is("bpyy")
+        || cppdefcls.live_count() != defTmpCxxBase) return 86217;
+    cppdefcls.reset_trace();
+    defTmpCxxValue = DefTmp3CxxCopyDefaulted(7);
+    if (defTmpCxxValue != 707 || !cppdefcls.trace_is("bpyy")
+        || cppdefcls.live_count() != defTmpCxxBase) return 86218;
+    cppdefcls.reset_trace();
+    defTmpCxxValue = DefTmp3CxxCopyDefaulted(7, cppdefcls.Trace(7));
+    if (defTmpCxxValue != 707 || !cppdefcls.trace_is("bpyy")
+        || cppdefcls.live_count() != defTmpCxxBase) return 86219;
+    cppdefcls.reset_trace();
+    defTmpCxxValue = DefTmp3CxxMoveDefaulted(8);
+    if (defTmpCxxValue != 808 || !cppdefcls.trace_is("bmyy")
+        || cppdefcls.live_count() != defTmpCxxBase) return 86220;
+    cppdefcls.reset_trace();
+    defTmpCxxValue = DefTmp3CxxMoveDefaulted(8, cppdefcls.Trace(8));
+    if (defTmpCxxValue != 808 || !cppdefcls.trace_is("bmyy")
+        || cppdefcls.live_count() != defTmpCxxBase) return 86221;
+    cppdefcls.reset_trace();
+    defTmpCxxValue = DefTmp3CxxMoveRead(cppdefcls.MoveClear(7));
+    if (defTmpCxxValue != -93 || !cppdefcls.trace_is("bmyy")
+        || cppdefcls.live_count() != defTmpCxxBase) return 86222;
+    cppdefcls.reset_trace();
+    defTmpCxxValue = DefTmp3CxxCondMoveRead(true, cppdefcls.MoveClear(7));
+    if (defTmpCxxValue != -93 || !cppdefcls.trace_is("bmyy")
+        || cppdefcls.live_count() != defTmpCxxBase) return 86223;
+    cppdefcls.reset_trace();
+    defTmpCxxValue = DefTmp3CxxCondMoveRead(false, cppdefcls.MoveClear(7));
+    if (defTmpCxxValue != 701 || !cppdefcls.trace_is("bbyy")
+        || cppdefcls.live_count() != defTmpCxxBase) return 86224;
+    {
+        cppdefcls.MoveClear defTmp3Source = cppdefcls.MoveClear(5);
+        cppdefcls.reset_trace();
+        defTmpCxxValue = DefTmp3CxxMoveOnly(defTmp3Source);
+        if (defTmpCxxValue != -95 || defTmp3Source.v != 5 || !cppdefcls.trace_is("pmyy"))
+            return 86225;
+        cppdefcls.MoveClear defTmp3Moved = cppdefcls.MoveClear(6);
+        cppdefcls.reset_trace();
+        defTmpCxxValue = DefTmp3CxxMoveOnly(move defTmp3Moved);
+        if (defTmpCxxValue != -94 || !cppdefcls.trace_is("mmyy")) return 86226;
+    }
+    if (cppdefcls.live_count() != defTmpCxxBase) return 86227;
+    {
+        defTmp3Seq = 0;
+        cppdefcls.MoveClear defTmp3Lv = cppdefcls.MoveClear(DefTmp3Tick(1));
+        defTmpCxxValue = DefTmp3CxxOrder(defTmp3Lv);
+        if (defTmpCxxValue != 402 || defTmp3Seq != 123) return 86228;
+        defTmp3Seq = 0;
+        defTmpCxxValue = DefTmp3CxxOrder(cppdefcls.MoveClear(DefTmp3Tick(1)));
+        if (defTmpCxxValue != 402 || defTmp3Seq != 123) return 86229;
+        defTmp3Seq = 0;
+        cppdefcls.MoveClear defTmp3Lv2 = cppdefcls.MoveClear(DefTmp3Tick(1));
+        defTmpCxxValue = DefTmp3CxxOrderRead(defTmp3Lv2) * 1000;
+        defTmpCxxValue += DefTmp3CxxOrderRead(cppdefcls.MoveClear(DefTmp3Tick(1)));
+        if (defTmpCxxValue != 403403 || defTmp3Seq != 123123) return 86230;
+        // The lvalue form of the moved-from read: the copy is moved, the caller's object is not.
+        cppdefcls.MoveClear defTmp3Src = cppdefcls.MoveClear(7);
+        cppdefcls.reset_trace();
+        defTmpCxxValue = DefTmp3CxxMoveRead(defTmp3Src);
+        if (defTmpCxxValue != -93 || defTmp3Src.v != 7 || !cppdefcls.trace_is("pmyy")) return 86231;
+    }
+    if (cppdefcls.live_count() != defTmpCxxBase) return 86232;
+    {
+        defTmp3Seq = 0;
+        defTmpCxxLive = 0;
+        cppdefcls.MoveClear defTmp3Kind1 = cppdefcls.MoveClear(DefTmp3Tick(1));
+        defTmpCxxValue = DefTmp3CxxThenString(defTmp3Kind1) * 1000;
+        defTmpCxxValue += DefTmp3CxxThenString(cppdefcls.MoveClear(DefTmp3Tick(1)));
+        if (defTmpCxxValue != 203203 || defTmp3Seq != 123123 || defTmpCxxLive != 0) return 86233;
+        defTmp3Seq = 0;
+        defTmpCxxLive = 0;
+        cppdefcls.MoveClear defTmp3Kind2 = cppdefcls.MoveClear(DefTmp3Tick(1));
+        defTmpCxxValue = DefTmp3CxxThenNative(defTmp3Kind2) * 1000;
+        defTmpCxxValue += DefTmp3CxxThenNative(cppdefcls.MoveClear(DefTmp3Tick(1)));
+        if (defTmpCxxValue != 203203 || defTmp3Seq != 123123 || defTmpCxxLive != 0) return 86234;
+        defTmp3Seq = 0;
+        defTmpCxxLive = 0;
+        cppdefcls.MoveClear defTmp3Kind3 = cppdefcls.MoveClear(DefTmp3Tick(1));
+        defTmpCxxValue = DefTmp3CxxThenUnique(defTmp3Kind3) * 1000;
+        defTmpCxxValue += DefTmp3CxxThenUnique(cppdefcls.MoveClear(DefTmp3Tick(1)));
+        if (defTmpCxxValue != 203203 || defTmp3Seq != 123123 || defTmpCxxLive != 0) return 86235;
+        cppdefcls.MoveClear defTmp3Narrow = cppdefcls.MoveClear(6);
+        defTmpCxxValue = DefTmp3CxxNarrow(defTmp3Narrow) * 100 + DefTmp3CxxNarrow(cppdefcls.MoveClear(6));
+        if (defTmpCxxValue != 2020) return 86236;
+    }
+    if (cppdefcls.live_count() != defTmpCxxBase) return 86237;
 
     // CDEFARG: an omitted by-value C++ class default is built in its parameter slot after the
     // explicit arguments (prvalue elided, lvalue copied, move moved) and lives to the end of the
@@ -17948,28 +18533,293 @@ extern int main()
     if (brcPackPtrValue != 1
         || cppcr.BrcPackPtrCounted<long>.made - brcPackPtrMade != 1
         || cppcr.BrcPackPtrCounted<long>.gone - brcPackPtrGone != 1) return 7304;
-    // Forwarding and non-const lvalue packs stay refused until generated wrappers can preserve
-    // their category; const A&... remains rankable from its declared parameter pattern.
+    // Forwarding, non-const lvalue and multi-parameter packs rank by category (clang 2 2 2 1 2 2):
+    // A&& and A& take the lvalue, the A& pack cannot bind a temporary, pair<U, A> / array<int, N>.
     int brcPackArg = 5;
-    expect_error("passes an argument into a parameter pack") {
-        cppcr.BrcPackFwd<long>({2, 3}, brcPackArg);
+    auto brcPair = cppcr.brc_pack_pair();
+    auto brcArr = cppcr.brc_pack_arr();
+    if (cppcr.BrcPackFwd<long>({2, 3}, brcPackArg).which != 2
+        || cppcr.BrcPackFwd<long>({2, 3}, 5).which != 2
+        || cppcr.BrcPackLRef<long>({2, 3}, brcPackArg).which != 2
+        || cppcr.BrcPackLRef<long>({2, 3}, 5).which != 1)                    return 7314;
+    if (cppcr.BrcPackPair<long>({2, 3}, 7, brcPair).which != 2
+        || cppcr.BrcPackArr<long>({2, 3}, brcArr).which != 2)                return 7315;
+    // Class arguments into a pack: a prvalue binds A&& with no copy, an lvalue A& mutates it.
+    int brcPkMade = cppcr.BrcPkC.made;
+    int brcPkCopies = cppcr.BrcPkC.copies;
+    int brcPkMoves = cppcr.BrcPkC.moves;
+    int brcPkGone = cppcr.BrcPkC.gone;
+    {
+        auto brcPkR = cppcr.BrcPackCls<long>({2, 3}, cppcr.BrcPkC(4));
+        if (brcPkR.which * 10 + brcPkR.tag != 24)                            return 7316;
     }
-    expect_error("passes an argument into a parameter pack") {
-        cppcr.BrcPackFwd<long>({2, 3}, 5);
+    {
+        cppcr.BrcPkC brcPkL = cppcr.BrcPkC(4);
+        auto brcPkO = cppcr.BrcPackCls<long>({2, 3}, brcPkL);
+        auto brcPkQ = cppcr.BrcPackMut<long>({2, 3}, brcPkL);
+        if (brcPkO.which * 10 + brcPkO.tag != 24
+            || brcPkQ.which * 100 + brcPkL.v != 214)                         return 7317;
     }
-    // The A&... pack cannot bind this temporary; clang picks the long overload.
-    expect_error("passes an argument into a parameter pack") {
-        cppcr.BrcPackLRef<long>({2, 3}, 5);
+    if ((cppcr.BrcPkC.made - brcPkMade) * 1000 + (cppcr.BrcPkC.copies - brcPkCopies) * 100
+        + (cppcr.BrcPkC.moves - brcPkMoves) * 10 + cppcr.BrcPkC.gone - brcPkGone != 2002) return 7318;
+    // A class-element list is built in the caller in source order before a later argument, for a
+    // conversion, an lvalue, overloads, a default, a member, a ternary element, an inner call, a
+    // nested list and a constructor (clang traces).
+    cppcr.brct_take();
+    { int brctR = cppcr.brct_fr2({1, cppcr.BrcTE(2)}, cppcr.brct_mark()); cppcr.brct_ev(brctR % 10); }
+    if (cppcr.brct_take() != 129650)                                           return 7319;
+    {
+        cppcr.BrcTE brctE = cppcr.BrcTE(2);
+        int brctR = cppcr.brct_fr2({cppcr.BrcTE(1), brctE}, cppcr.brct_mark());
+        cppcr.brct_ev(brctR % 10);
     }
-    // clang picks the pair<U, A>... template (2); refused, never the silent sibling pick (1).
-    expect_error("passes an argument into a parameter pack") {
-        auto brcPair = cppcr.brc_pack_pair();
-        cppcr.BrcPackPair<long>({2, 3}, 7, brcPair);
+    if (cppcr.brct_take() != 21796506)                                         return 7324;
+    { int brctR = cppcr.brct_fr5({cppcr.BrcTE(1), cppcr.BrcTE(2)}, cppcr.brct_mark()); cppcr.brct_ev(brctR % 10); }
+    if (cppcr.brct_take() != 129650)                                           return 7325;
+    { int brctR = cppcr.brct_fr6({cppcr.BrcTE(1), cppcr.BrcTE(2)}, cppcr.brct_mark()); cppcr.brct_ev(brctR % 10); }
+    if (cppcr.brct_take() != 129653)                                           return 7326;
+    {
+        cppcr.BrcTM brctO = cppcr.BrcTM();
+        int brctR = brctO.m({cppcr.BrcTE(1), cppcr.BrcTE(2)}, cppcr.brct_mark());
+        cppcr.brct_ev(brctR % 10);
     }
-    expect_error("passes an argument into a parameter pack") {
-        auto brcArr = cppcr.brc_pack_arr();
-        cppcr.BrcPackArr<long>({2, 3}, brcArr);
+    if (cppcr.brct_take() != 129650)                                           return 7327;
+    {
+        int brctC = 1;
+        int brctR = cppcr.brct_fr2({cppcr.BrcTE(1), brctC != 0 ? cppcr.BrcTE(2) : cppcr.BrcTE(3)},
+                                   cppcr.brct_mark());
+        cppcr.brct_ev(brctR % 10);
     }
+    if (cppcr.brct_take() != 129650)                                           return 7328;
+    {
+        int brctR = cppcr.brct_fr2({cppcr.BrcTE(1), cppcr.BrcTE(2)},
+                                   cppcr.brct_fr2({cppcr.BrcTE(3)}, cppcr.brct_mark()));
+        cppcr.brct_ev(brctR % 10);
+    }
+    if (cppcr.brct_take() != 12397650)                                         return 7329;
+    { int brctR = cppcr.brct_fr2({{1}, {2}}, cppcr.brct_mark()); cppcr.brct_ev(brctR % 10); }
+    if (cppcr.brct_take() != 129650)                                           return 7334;
+    {
+        cppcr.BrcTS3 brctS = cppcr.BrcTS3({cppcr.BrcTE(1), cppcr.BrcTE(2)}, cppcr.brct_mark());
+        int brctR = brctS.w;
+        cppcr.brct_ev(brctR % 10);
+    }
+    cppcr.brct_mark();
+    if (cppcr.brct_take() != 1296509)                                          return 7335;
+    {
+        cppcr.BrcTS3 brctS = cppcr.BrcTS3({1, cppcr.BrcTE(2)}, cppcr.brct_mark());
+        int brctR = brctS.w;
+        cppcr.brct_ev(brctR % 10);
+    }
+    cppcr.brct_mark();
+    if (cppcr.brct_take() != 1296509)                                          return 7336;
+    cppcr.brct_ev(cppcr.BrcTS3({cppcr.BrcTE(1), cppcr.BrcTE(2)}, cppcr.brct_mark()).w % 10);
+    if (cppcr.brct_take() != 129065)                                           return 7337;
+    // Overloads on the list's element: a class element without a conversion function rules out
+    // initializer_list<int>; nested `{x}` elements are x's own conversion (clang 202 202 102 142).
+    int brctPick = cppcr.brct_g({cppcr.BrcTE(1), cppcr.BrcTE(2)});
+    if (brctPick != 202 || cppcr.brct_take() != 1265)                          return 7338;
+    brctPick = cppcr.brct_g({1, cppcr.BrcTE(2)});
+    if (brctPick != 202 || cppcr.brct_take() != 1265)                          return 7345;
+    if (cppcr.brct_g({{1}, {2}}) != 102 || cppcr.brct_h({{4}, {5}}) != 142) return 7346;
+    // Integer literals into initializer_list<BrcTE>: each element is built once (clang 12 trace 12659).
+    int brctLit = cppcr.brct_fr({1, 2});
+    cppcr.brct_mark();
+    if (brctLit != 12 || cppcr.brct_take() != 12659)                         return 7347;
+    // A named initializer_list local keeps its class backing to the end of its scope.
+    {
+        std.initializer_list<cppcr.BrcTE> brctValues = {cppcr.BrcTE(1), cppcr.BrcTE(2)};
+        cppcr.brct_mark();
+        cppcr.brct_ev(cppcr.brct_fr(brctValues) % 10);
+    }
+    cppcr.brct_mark();
+    if (cppcr.brct_take() != 1292659)                                          return 7339;
+    for (int brctI = 0; brctI < 2; brctI++)
+    {
+        std.initializer_list<cppcr.BrcTE> brctValues = {cppcr.BrcTE(1), cppcr.BrcTE(2)};
+        cppcr.brct_mark();
+        cppcr.brct_ev(cppcr.brct_fr(brctValues) % 10);
+    }
+    cppcr.brct_mark();
+    if (cppcr.brct_take() != 1292651292659)                                    return 7342;
+    {
+        cppcr.BrcTE brctE = cppcr.BrcTE(3);
+        std.initializer_list<cppcr.BrcTE> brctValues = {brctE, cppcr.BrcTE(2)};
+        cppcr.brct_mark();
+        cppcr.brct_ev(cppcr.brct_fr(brctValues) % 10);
+    }
+    cppcr.brct_mark();
+    if (cppcr.brct_take() != 372926779)                                        return 7343;
+    {
+        // A named std::string list converts each literal in its backing (clang 23).
+        std.initializer_list<std.string> brctStrs = {"ab", "cde"};
+        if (cppcr.brct_strs(brctStrs) != 23)                                   return 7348;
+    }
+    // ILIST: named scalar, pointer, enum, and trivial-record arrays survive a later call.
+    {
+        std.initializer_list<int> ilNamedInt = {3, 4};
+        std.initializer_list<int> ilNamedIntDirect{9};
+        std.initializer_list<i64> ilNamedI64 = {1, 2, 3};
+        std.initializer_list<i64> ilNamedI64Direct{9};
+        std.initializer_list<double> ilNamedDouble = {1.0, 2.0, 3.0};
+        std.initializer_list<double> ilNamedDoubleDirect{9.0};
+        ilnamed.clobber();
+        if (ilnamed.sum_int(ilNamedInt) != 34 || ilnamed.pick(ilNamedInt) != 134
+            || ilnamed.sum_int(ilNamedIntDirect) != 9 || ilnamed.pick(ilNamedIntDirect) != 109
+            || ilnamed.sum_i64(ilNamedI64) != 123 || ilnamed.sum_i64(ilNamedI64Direct) != 9
+            || ilnamed.sum_double(ilNamedDouble) != 123.0 || ilnamed.pick(ilNamedDouble) != 323
+            || ilnamed.sum_double(ilNamedDoubleDirect) != 9.0
+            || ilnamed.pick(ilNamedDoubleDirect) != 209) return 96701;
+    }
+    // The string-literal pointer elements keep their caller-frame array in both list spellings.
+    {
+        std.initializer_list<char*> ilNamedText = {"a", "bc"};
+        std.initializer_list<char*> ilNamedTextDirect{"z"};
+        ilnamed.clobber();
+        if (ilnamed.sum_text(ilNamedText) != 3
+            || ilnamed.sum_text(ilNamedTextDirect) != 1) return 96702;
+    }
+    // Enum values and trivial C++ records use the same named backing lifetime.
+    {
+        std.initializer_list<ilnamed.Color> ilNamedColors = {ilnamed.Red, ilnamed.Blue};
+        std.initializer_list<ilnamed.Color> ilNamedColorDirect{ilnamed.Red};
+        std.initializer_list<ilnamed.Trivial> ilNamedTrivial = {
+            ilnamed.make_trivial(3), ilnamed.make_trivial(4)};
+        std.initializer_list<ilnamed.Trivial> ilNamedTrivialDirect{ilnamed.make_trivial(9)};
+        ilnamed.clobber();
+        if (ilnamed.sum_color(&ilNamedColors) != 34
+            || ilnamed.sum_color(&ilNamedColorDirect) != 3
+            || ilnamed.sum_trivial(ilNamedTrivial) != 34
+            || ilnamed.sum_trivial(ilNamedTrivialDirect) != 9) return 96703;
+    }
+    // C++ converting constructors initialize every class element, including trivial classes.
+    {
+        std.initializer_list<ilnamed.Conv> ilNamedConv = {5, 6};
+        ilnamed.Conv ilNamedConvSource = ilnamed.Conv(8);
+        std.initializer_list<ilnamed.Conv> ilNamedConvVariable = {
+            ilNamedConvSource, ilnamed.seven()};
+        ilnamed.clobber();
+        if (ilnamed.sum_conv(ilNamedConv) != 56) return 96707;
+        if (ilnamed.sum_conv(ilNamedConvVariable) != 87) return 96710;
+    }
+    // Nested braces construct each record directly in its named backing slot.
+    {
+        std.initializer_list<ilnamed.Trivial> ilNamedNestedTrivial = {{3}, {4}};
+        ilnamed.clobber();
+        if (ilnamed.sum_trivial(ilNamedNestedTrivial) != 34) return 96708;
+    }
+    {
+        std.initializer_list<ilnamed.NestedCtorWrap> ilNestedCtorWrap = {{{3}}};
+        if (ilnamed.sum_nested_ctor_wrap(ilNestedCtorWrap) != 3) return 96717;
+        std.initializer_list<ilnamed.NestedCtorPair> ilNestedCtorPair = {{{1}, {2}}};
+        if (ilnamed.sum_nested_ctor_pair(ilNestedCtorPair) != 12) return 96718;
+        std.initializer_list<ilnamed.NestedCtorOverload> ilNestedCtorOverload = {{{3}, {4}}};
+        if (ilnamed.sum_nested_ctor_overload(ilNestedCtorOverload) != 307) return 96719;
+        std.initializer_list<ilnamed.NestedNameLength> ilNestedNameLength = {{{"abc"}}, {{"hello"}}};
+        ilnamed.clobber();
+        if (ilnamed.sum_nested_name_length(ilNestedNameLength) != 35) return 96720;
+    }
+    ilnamed.reset_nested_items();
+    {
+        std.initializer_list<ilnamed.NestedItem> ilNamedNestedItems = {{1}, {2}};
+        ilnamed.clobber();
+        if (ilnamed.sum_nested_items(ilNamedNestedItems) != 12
+            || ilnamed.nested_item_constructed() != 2 || ilnamed.nested_item_destroyed() != 0)
+            return 96709;
+    }
+    if (ilnamed.nested_item_destroyed() != 2) return 96709;
+    // Pointer element lists use pointer conversions, including a nonzero base adjustment.
+    {
+        ilnamed.Trivial ilPointerTrivialA = default;
+        ilnamed.Trivial ilPointerTrivialB = default;
+        ilPointerTrivialA.value = 3;
+        ilPointerTrivialB.value = 4;
+        std.initializer_list<ilnamed.Trivial*> ilPointerTrivials = {
+            &ilPointerTrivialA, &ilPointerTrivialB};
+        if (ilnamed.sum_trivial_pointers(ilPointerTrivials) != 34) return 96711;
+    }
+    ilnamed.reset_items();
+    {
+        ilnamed.Item ilPointerItemA = ilnamed.Item(3);
+        ilnamed.Item ilPointerItemB = ilnamed.Item(4);
+        int ilPointerItemsMade = ilnamed.item_constructed();
+        std.initializer_list<ilnamed.Item*> ilPointerItems = {&ilPointerItemA, &ilPointerItemB};
+        if (ilnamed.sum_item_pointers(ilPointerItems) != 34
+            || ilnamed.item_constructed() != ilPointerItemsMade
+            || ilnamed.item_destroyed() != 0) return 96712;
+    }
+    if (ilnamed.item_destroyed() != 2) return 96712;
+    {
+        ilnamed.PointerBase ilPointerBase = default;
+        ilPointerBase.baseValue = 8;
+        std.initializer_list<ilnamed.PointerBase*> ilPointerBases = {&ilPointerBase};
+        if (ilnamed.sum_base_pointers(ilPointerBases) != 8) return 96713;
+        ilnamed.PointerDerived ilPointerDerived = default;
+        ilPointerDerived.baseValue = 6;
+        std.initializer_list<ilnamed.PointerBase*> ilPointerDerivedBases = {&ilPointerDerived};
+        if (ilnamed.sum_base_pointers(ilPointerDerivedBases) != 6) return 96714;
+    }
+    {
+        int ilPointerValue = 4;
+        std.initializer_list<void*> ilVoidPointers = {&ilPointerValue, nullptr};
+        std.initializer_list<int*> ilNullIntPointers = {0, &ilPointerValue};
+        if (ilnamed.count_void_pointers(ilVoidPointers) != 1
+            || ilnamed.sum_int_pointers(ilNullIntPointers) != 4) return 96715;
+    }
+    {
+        std.initializer_list<ilnamed.Trivial> ilPointerNested3 = {{{1}}, {2}};
+        if (ilnamed.sum_trivial(ilPointerNested3) != 12) return 96716;
+    }
+    // Empty, one-element, and three-element lists cover copy-list and direct-list syntax.
+    {
+        std.initializer_list<int> ilNamedEmpty = {};
+        std.initializer_list<int> ilNamedOne = {5};
+        std.initializer_list<int> ilNamedOneDirect{5};
+        std.initializer_list<int> ilNamedThree = {1, 2, 3};
+        std.initializer_list<int> ilNamedThreeDirect{1, 2, 3};
+        ilnamed.clobber();
+        if (ilnamed.sum_int(ilNamedEmpty) != 0 || ilnamed.sum_int(ilNamedOne) != 5
+            || ilnamed.sum_int(ilNamedOneDirect) != 5 || ilnamed.sum_int(ilNamedThree) != 123
+            || ilnamed.sum_int(ilNamedThreeDirect) != 123) return 96704;
+    }
+    // Nested scopes, repeated loop initialization, and two live backing arrays stay distinct.
+    {
+        std.initializer_list<int> ilNamedOuter = {7, 8};
+        int ilNamedTotal = 0;
+        {
+            std.initializer_list<int> ilNamedInner = {1, 2, 3};
+            ilnamed.clobber();
+            if (ilnamed.sum_int(ilNamedOuter) != 78
+                || ilnamed.sum_int(ilNamedInner) != 123) return 96705;
+        }
+        ilnamed.clobber();
+        if (ilnamed.sum_int(ilNamedOuter) != 78) return 96705;
+        for (int ilNamedI = 1; ilNamedI <= 3; ilNamedI += 1)
+        {
+            std.initializer_list<int> ilNamedEach = {ilNamedI, ilNamedI + 1, ilNamedI + 2};
+            ilnamed.clobber();
+            ilNamedTotal += ilnamed.sum_int(ilNamedEach);
+        }
+        std.initializer_list<int> ilNamedA = {2, 3};
+        std.initializer_list<int> ilNamedB = {4, 5};
+        ilnamed.clobber();
+        if (ilNamedTotal != 702 || ilnamed.sum_int(ilNamedA) != 23
+            || ilnamed.sum_int(ilNamedB) != 45 || ilnamed.pick(ilNamedA) != 123) return 96705;
+    }
+    // A CFlat type alias and a shadowing local both retain their own backing array.
+    {
+        IlNamedIntList ilNamedValues = {1, 2, 3};
+        {
+            IlNamedIntList ilNamedValues = {4, 5, 6};
+            ilnamed.clobber();
+            if (ilnamed.sum_int(ilNamedValues) != 456) return 96706;
+        }
+        ilnamed.clobber();
+        if (ilnamed.sum_int(ilNamedValues) != 123) return 96706;
+    }
+    // A function name whose pointee const differs is not viable, in either declaration order.
+    if (cppcr.brcfp_f(cppcr.brcfp_g, {1, 2}) != 1
+        || cppcr.brcfp_fb(cppcr.brcfp_g, {1, 2}) != 1)                       return 7344;
     // Integer literals into a backed double list, and a copying list (clang: 12, 23).
     if (cppcr.brc_ild_sum({1, 2}) != 12.0 || cppcr.brc_vec({2, 3}) != 23)   return 7186;
     // Brace backing in loop and ternary control flow stays in the caller entry block. The nested
@@ -30871,9 +31721,280 @@ int DirordLegPrvalues()
     if (r != -1 || !DirordSame(wantThrow, 2) || dirord.live != 1) return 57014;
     return 0;
 }
+// REFMEM3: the brace forms follow clang too: a by-value class prvalue element is built in its
+// parameter, a class lvalue element is copied at its position (inside the brace wrapper).
+int DirordBraceLocal() { dirord.C s = dirord.C(1); dirord.T t = { s, dirord.C(2) }; return 0; }
+int DirordBracePrvalues() { dirord.T t { dirord.C(1), dirord.C(2) }; return 0; }
+int DirordBraceReverse() { dirord.C s = dirord.C(1); dirord.T t = { dirord.C(2), s }; return 0; }
+int DirordBraceField() { dirord.Host h = default; dirord.T t = { h.s, dirord.C(2) }; return 0; }
+int DirordBraceNew() { dirord.C s = dirord.C(1); dirord.T* t = new dirord.T { s, dirord.C(2) }; delete t; return 0; }
+int DirordBraceRefSecond() { dirord.TRR t = { dirord.C(1), dirord.C(2) }; return 0; }
+int DirordBraceNestedCall() { dirord.T2 t = { dirord.T(dirord.mk(1), dirord.mk(2)), dirord.C(3) }; return 0; }
+int DirordBraceLegs()
+{
+    int[8] want = { 1, 11, 2, 40, 32, 31, 41, 31 };
+    int[4] wantThrow = { 1, 11, 31, 31 };
+    dirord.reset(0);
+    int r = dirord.guard(DirordBraceLocal);
+    if (r != 0 || !DirordSame(want, 8) || dirord.live != 1) return 57015;
+    dirord.reset(1);
+    r = dirord.guard(DirordBraceLocal);
+    if (r != -1 || !DirordSame(wantThrow, 4) || dirord.live != 1) return 57016;
+    int[6] wantPrvalues = { 1, 2, 40, 32, 31, 41 };
+    dirord.reset(0);
+    r = dirord.guard(DirordBracePrvalues);
+    if (r != 0 || !DirordSame(wantPrvalues, 6) || dirord.live != 1) return 57017;
+    int[8] wantReverse = { 1, 2, 11, 40, 31, 32, 41, 31 };
+    dirord.reset(0);
+    r = dirord.guard(DirordBraceReverse);
+    if (r != 0 || !DirordSame(wantReverse, 8) || dirord.live != 1) return 57018;
+    dirord.reset(0);
+    r = dirord.guard(DirordBraceField);
+    if (r != 0 || !DirordSame(want, 8) || dirord.live != 1) return 57019;
+    dirord.reset(0);
+    r = dirord.guard(DirordBraceNew);
+    if (r != 0 || !DirordSame(want, 8) || dirord.allocations != 1 || dirord.frees != 1
+        || dirord.live != 1) return 57020;
+    dirord.reset(1);
+    r = dirord.guard(DirordBraceNew);
+    if (r != -1 || !DirordSame(wantThrow, 4) || dirord.allocations != 1 || dirord.frees != 1
+        || dirord.live != 1) return 57021;
+    // Only the element order is pinned: C(1) before C(2), and a throwing C(2) after C(1) is built.
+    dirord.reset(0);
+    r = dirord.guard(DirordBraceRefSecond);
+    if (r != 0 || dirord.size() < 2 || dirord.at(0) != 1 || dirord.at(1) != 2 || dirord.live != 1)
+        return 57025;
+    int[2] wantRefSecondThrow = { 1, 31 };
+    dirord.reset(1);
+    r = dirord.guard(DirordBraceRefSecond);
+    if (r != -1 || !DirordSame(wantRefSecondThrow, 2) || dirord.live != 1) return 57026;
+    // The inner call results build T's parameters in place: C(1) and C(2) are never moved.
+    dirord.reset(0);
+    r = dirord.guard(DirordBraceNestedCall);
+    bool movedInner = false;
+    for (int i = 0; i < dirord.size(); i++)
+        if (dirord.at(i) == 21 || dirord.at(i) == 22) movedInner = true;
+    if (r != 0 || movedInner || dirord.size() < 3 || dirord.at(0) != 1 || dirord.at(1) != 2
+        || dirord.live != 1) return 57027;
+    return 0;
+}
+// REFMEM3: a reference-member aggregate builds its by-value class member in place (no extra
+// move + destroy); the bound temporary stays extended and is destroyed when a wrapper throws.
+int DirordRefAggregate()
+{
+    dirord.AR a = { dirord.C(1), dirord.C(2) };
+    dirord.record(a.r.v * 10 + a.m.v + 100);
+    return 0;
+}
+int DirordRefAggregateCopyThrow()
+{
+    dirord.CT ct = dirord.CT(1);
+    dirord.throwSecond = 3;
+    dirord.ART a = { dirord.C(4), ct };
+    return a.m.v;
+}
+int DirordRefAggregateLegs()
+{
+    dirord.reset(0);
+    int r = dirord.guard(DirordRefAggregate);
+    // Destruction order of the extended temp vs the aggregate is not pinned here.
+    if (r != 0 || dirord.size() != 5 || dirord.at(0) != 1 || dirord.at(1) != 2 || dirord.at(2) != 112
+        || dirord.at(3) + dirord.at(4) != 63 || dirord.live != 1) return 57022;
+    dirord.reset(1);
+    r = dirord.guard(DirordRefAggregate);
+    int[2] wantThrow = { 1, 31 };
+    if (r != -1 || !DirordSame(wantThrow, 2) || dirord.live != 1) return 57023;
+    dirord.reset(0);
+    r = dirord.guard(DirordRefAggregateCopyThrow);
+    int[4] wantCopyThrow = { 51, 4, 34, 71 };
+    if (r != -1 || !DirordSame(wantCopyThrow, 4) || dirord.live != 1) return 57024;
+    return 0;
+}
+// REFTERN: the reference-member temp must live through the aggregate's scope use.
+// Event 99 marks that use; the selected-arm dtor must follow it.
+int DirordRefTernaryAssign()
+{
+    bool c = dirord.refternChoice != 0;
+    dirord.ARC a = { c ? dirord.C(3) : dirord.C(4), dirord.C(2) };
+    dirord.record(99);
+    return dirord.pick(a.r) * 100 + a.r.v * 10 + a.m.v;
+}
+int DirordRefTernaryFalse()
+{
+    bool c = dirord.refternChoice != 0;
+    dirord.ARC a = { c ? dirord.C(3) : dirord.C(4), dirord.C(2) };
+    dirord.record(99);
+    return dirord.pick(a.r) * 100 + a.r.v * 10 + a.m.v;
+}
+int DirordRefTernaryDirect()
+{
+    bool c = dirord.refternChoice != 0;
+    dirord.ARC a { c ? dirord.C(3) : dirord.C(4), dirord.C(2) };
+    dirord.record(99);
+    return dirord.pick(a.r) * 100 + a.r.v * 10 + a.m.v;
+}
+int DirordRefTernaryParen()
+{
+    bool c = dirord.refternChoice != 0;
+    dirord.ARC a = { (c ? dirord.C(3) : dirord.C(4)), dirord.C(2) };
+    dirord.record(99);
+    return dirord.pick(a.r) * 100 + a.r.v * 10 + a.m.v;
+}
+int DirordRefTernaryNested()
+{
+    bool c = dirord.refternChoice != 0;
+    bool d = dirord.refternChoice == 0;
+    dirord.ARC a = { c ? (d ? dirord.C(3) : dirord.C(4)) : dirord.C(5), dirord.C(2) };
+    dirord.record(99);
+    return dirord.pick(a.r) * 100 + a.r.v * 10 + a.m.v;
+}
+int DirordRefTernaryMixed()
+{
+    dirord.C s = dirord.C(6);
+    bool c = dirord.refternChoice != 0;
+    dirord.ARC a = { c ? dirord.C(3) : s, dirord.C(2) };
+    dirord.record(99);
+    return dirord.pick(a.r) * 100 + a.r.v * 10 + a.m.v;
+}
+int DirordRefTernaryDerived()
+{
+    bool c = dirord.refternChoice != 0;
+    dirord.ARC a = { c ? dirord.DerivedC(3) : dirord.DerivedC(4), dirord.C(2) };
+    dirord.record(99);
+    return dirord.pick(a.r) * 100 + a.r.v * 10 + a.m.v;
+}
+int DirordRefTernaryTwoRefs()
+{
+    bool c = dirord.refternChoice != 0;
+    dirord.ARR a = { c ? dirord.C(3) : dirord.C(4), c ? dirord.C(5) : dirord.C(6), dirord.C(2) };
+    dirord.record(99);
+    int first = dirord.pick(a.r1);
+    int second = dirord.pick(a.r2);
+    return first * 1000 + second * 10 + a.m.v;
+}
+int DirordRefTernaryRvalueRef()
+{
+    bool c = dirord.refternChoice != 0;
+    dirord.RRA a = { c ? dirord.C(3) : dirord.C(4), dirord.C(2) };
+    dirord.record(99);
+    return dirord.pickRvalueRef(a) * 100 + a.r.v * 10 + a.m.v;
+}
+int DirordRefTernaryLoopBreak()
+{
+    int sum = 0;
+    for (int i = 0; i < 3; i++)
+    {
+        dirord.ARC a = { i == 0 ? dirord.C(3) : dirord.C(4), dirord.C(2) };
+        dirord.record(99 + i);
+        sum += dirord.pick(a.r) * 1000 + a.r.v * 10 + a.m.v;
+        if (i == 1) break;
+    }
+    return sum;
+}
+int DirordRefTernaryEarlyReturn()
+{
+    bool c = dirord.refternChoice != 0;
+    dirord.ARC a = { c ? dirord.C(3) : dirord.C(4), dirord.C(2) };
+    dirord.record(99);
+    return dirord.pick(a.r) * 100 + a.r.v * 10 + a.m.v;
+}
+// REFTERN: a plain prvalue element follows the same order: the bound temp dies after the aggregate.
+int DirordRefPlainOrder()
+{
+    dirord.ARC a = { dirord.C(3), dirord.C(2) };
+    dirord.record(99);
+    return dirord.pick(a.r) * 100 + a.r.v * 10 + a.m.v;
+}
+// REFTERN: a conditional member subobject binds through its whole H temp, which dies after the aggregate.
+int DirordRefMemberTernary()
+{
+    bool c = dirord.refternChoice != 0;
+    dirord.ARC a = { (c ? dirord.RH(3) : dirord.RH(4)).c, dirord.C(2) };
+    dirord.record(99);
+    return dirord.pick(a.r) * 100 + a.r.v * 10 + a.m.v;
+}
+int DirordRefTernaryLegs()
+{
+    int[6] want = { 3, 2, 99, 60, 32, 33 };
+    dirord.refternChoice = 1;
+    dirord.reset(0);
+    int r = dirord.guard(DirordRefTernaryAssign);
+    if (r != 60332 || !DirordSame(want, 6) || dirord.live != 1) return 57120;
+    int[6] wantFalse = { 4, 2, 99, 60, 32, 34 };
+    dirord.refternChoice = 0;
+    dirord.reset(0);
+    r = dirord.guard(DirordRefTernaryFalse);
+    if (r != 60442 || !DirordSame(wantFalse, 6) || dirord.live != 1) return 57121;
+    dirord.refternChoice = 1;
+    dirord.reset(0);
+    r = dirord.guard(DirordRefTernaryDirect);
+    if (r != 60332 || !DirordSame(want, 6) || dirord.live != 1) return 57122;
+    dirord.refternChoice = 1;
+    dirord.reset(0);
+    r = dirord.guard(DirordRefTernaryParen);
+    if (r != 60332 || !DirordSame(want, 6) || dirord.live != 1) return 57123;
+    dirord.refternChoice = 1;
+    dirord.reset(0);
+    r = dirord.guard(DirordRefTernaryNested);
+    if (r != 60442 || !DirordSame(wantFalse, 6) || dirord.live != 1) return 57124;
+    int[8] wantMixed = { 6, 16, 2, 99, 60, 32, 36, 36 };
+    dirord.refternChoice = 0;
+    dirord.reset(0);
+    r = dirord.guard(DirordRefTernaryMixed);
+    if (r != 60662 || !DirordSame(wantMixed, 8) || dirord.live != 1) return 57125;
+    int[8] wantDerived = { 4, 204, 2, 99, 60, 32, 234, 34 };
+    dirord.refternChoice = 0;
+    dirord.reset(0);
+    r = dirord.guard(DirordRefTernaryDerived);
+    if (r != 60442 || !DirordSame(wantDerived, 8) || dirord.live != 1) return 57126;
+    int[9] wantTwoRefs = { 3, 5, 2, 99, 60, 60, 32, 35, 33 };
+    dirord.refternChoice = 1;
+    dirord.reset(0);
+    r = dirord.guard(DirordRefTernaryTwoRefs);
+    if (r != 609052 || !DirordSame(wantTwoRefs, 9) || dirord.live != 1) return 57127;
+    int[6] wantRvalueRef = { 4, 2, 99, 61, 32, 34 };
+    dirord.refternChoice = 0;
+    dirord.reset(0);
+    r = dirord.guard(DirordRefTernaryRvalueRef);
+    if (r != 61442 || !DirordSame(wantRvalueRef, 6) || dirord.live != 1) return 57128;
+    int[12] wantLoop = { 3, 2, 99, 60, 32, 33, 4, 2, 100, 60, 32, 34 };
+    dirord.reset(0);
+    r = dirord.guard(DirordRefTernaryLoopBreak);
+    if (r != 1207074 || !DirordSame(wantLoop, 12) || dirord.live != 1) return 57129;
+    dirord.refternChoice = 1;
+    dirord.reset(0);
+    r = dirord.guard(DirordRefTernaryEarlyReturn);
+    if (r != 60332 || !DirordSame(want, 6) || dirord.live != 1) return 57130;
+    int[6] wantPlain = { 3, 2, 99, 60, 32, 33 };
+    dirord.reset(0);
+    r = dirord.guard(DirordRefPlainOrder);
+    if (r != 60332 || !DirordSame(wantPlain, 6) || dirord.live != 1) return 57131;
+    int[7] wantMember = { 3, 2, 99, 60, 32, 80, 33 };
+    dirord.refternChoice = 1;
+    dirord.reset(0);
+    r = dirord.guard(DirordRefMemberTernary);
+    if (r != 60332 || !DirordSame(wantMember, 7) || dirord.live != 1) return 57132;
+    int[7] wantMemberFalse = { 4, 2, 99, 60, 32, 80, 34 };
+    dirord.refternChoice = 0;
+    dirord.reset(0);
+    r = dirord.guard(DirordRefMemberTernary);
+    if (r != 60442 || !DirordSame(wantMemberFalse, 7) || dirord.live != 1) return 57133;
+    int[3] wantMemberThrow = { 3, 80, 33 };
+    dirord.refternChoice = 1;
+    dirord.reset(1);
+    r = dirord.guard(DirordRefMemberTernary);
+    if (r != -1 || !DirordSame(wantMemberThrow, 3) || dirord.live != 1) return 57134;
+    return 0;
+}
 int DirordLegs()
 {
-    int r = DirordLegLocal();
+    int r = DirordBraceLegs();
+    if (r != 0) return r;
+    r = DirordRefAggregateLegs();
+    if (r != 0) return r;
+    r = DirordRefTernaryLegs();
+    if (r != 0) return r;
+    r = DirordLegLocal();
     if (r != 0) return r;
     r = DirordLegReverse();
     if (r != 0) return r;
@@ -30893,6 +32014,79 @@ bool Bvparam2Same(int* want, int n)
     for (int i = 0; i < n; i++)
         if (bvparam2.at(i) != want[i]) return false;
     return true;
+}
+struct Bvparam2Box { int f = default; };
+// REFMEM4: an RC(C&) parameter bound to a C++ class field of a local C++ box.
+int Bvparam2ClassPath()
+{
+    bvparam2.CBox box = { bvparam2.C(7) };
+    bvparam2.reset();
+    int r = bvparam2.oneRC(bvparam2.RC(box.c)) + bvparam2.cref2(bvparam2.C(2), bvparam2.C(3));
+    return r * 1000 + box.c.value;
+}
+// REFMEM4: a mutable reference bound to an lvalue path (CFlat field, element, deref; C++ global,
+// global element, field) also builds R in the caller: it dies last and the write lands in place.
+int Bvparam2PathLegs()
+{
+    int[8] wantPath = { 307, 54, 2, 3, 60, 33, 32, 330 };
+    Bvparam2Box pathBox = default;
+    pathBox.f = 7;
+    bvparam2.reset();
+    int fromField = bvparam2.oneR(bvparam2.R(pathBox.f)) + bvparam2.cref2(bvparam2.C(2), bvparam2.C(3));
+    if (fromField != 30 || pathBox.f != 107 || !Bvparam2Same(wantPath, 8)) return 57122;
+    int[3] pathArr = { 1, 7, 3 };
+    int pathIndex = 1;
+    bvparam2.reset();
+    int fromElement = bvparam2.oneR(bvparam2.R(pathArr[pathIndex]))
+        + bvparam2.cref2(bvparam2.C(2), bvparam2.C(3));
+    if (fromElement != 30 || pathArr[1] != 107 || !Bvparam2Same(wantPath, 8)) return 57123;
+    int pathValue = 7;
+    int* pathPtr = &pathValue;
+    bvparam2.reset();
+    int fromDeref = bvparam2.oneR(bvparam2.R(*pathPtr)) + bvparam2.cref2(bvparam2.C(2), bvparam2.C(3));
+    if (fromDeref != 30 || pathValue != 107 || !Bvparam2Same(wantPath, 8)) return 57124;
+    bvparam2.gR = 7;
+    bvparam2.reset();
+    int fromGlobal = bvparam2.oneR(bvparam2.R(bvparam2.gR)) + bvparam2.cref2(bvparam2.C(2), bvparam2.C(3));
+    if (fromGlobal != 30 || bvparam2.gR != 107 || !Bvparam2Same(wantPath, 8)) return 57125;
+    bvparam2.gRArr[2] = 7;
+    bvparam2.reset();
+    int fromGlobalElement = bvparam2.oneR(bvparam2.R(bvparam2.gRArr[pathIndex + 1]))
+        + bvparam2.cref2(bvparam2.C(2), bvparam2.C(3));
+    if (fromGlobalElement != 30 || bvparam2.gRArr[2] != 107 || !Bvparam2Same(wantPath, 8)) return 57126;
+    bvparam2.RField pathRecord = default;
+    pathRecord.f = 7;
+    pathRecord.arr[1] = 7;
+    bvparam2.reset();
+    int fromCxxField = bvparam2.oneR(bvparam2.R(pathRecord.f)) + bvparam2.cref2(bvparam2.C(2), bvparam2.C(3));
+    if (fromCxxField != 30 || pathRecord.f != 107 || !Bvparam2Same(wantPath, 8)) return 57127;
+    int[8] wantPathMember = { 307, 55, 2, 3, 60, 33, 32, 330 };
+    bvparam2.Host pathHost = default;
+    bvparam2.reset();
+    int fromMember = pathHost.memberR(bvparam2.R(pathRecord.arr[pathIndex]))
+        + bvparam2.cref2(bvparam2.C(2), bvparam2.C(3));
+    if (fromMember != 30 || pathRecord.arr[1] != 107 || !Bvparam2Same(wantPathMember, 8)) return 57128;
+    // Condition, `&&` and ternary-arm contexts: R still dies at the full-expression end.
+    pathBox.f = 7;
+    bvparam2.reset();
+    int pathHits = 0;
+    if (bvparam2.oneR(bvparam2.R(pathBox.f)) + bvparam2.cref2(bvparam2.C(2), bvparam2.C(3)) == 30)
+        pathHits++;
+    if (pathHits != 1 || pathBox.f != 107 || !Bvparam2Same(wantPath, 8)) return 57129;
+    pathValue = 7;
+    bvparam2.reset();
+    bool pathBoth = bvparam2.oneR(bvparam2.R(*pathPtr)) > 0
+        && bvparam2.cref2(bvparam2.C(2), bvparam2.C(3)) > 0;
+    if (!pathBoth || pathValue != 107 || !Bvparam2Same(wantPath, 8)) return 57130;
+    bvparam2.gR = 7;
+    bool pathFlag = pathHits == 1;
+    bvparam2.reset();
+    int fromArm = (pathFlag ? bvparam2.oneR(bvparam2.R(bvparam2.gR)) : 0)
+        + bvparam2.cref2(bvparam2.C(2), bvparam2.C(3));
+    if (fromArm != 30 || bvparam2.gR != 107 || !Bvparam2Same(wantPath, 8)) return 57131;
+    int[9] wantClassPath = { 407, 56, 2, 3, 60, 33, 32, 430, 137 };
+    if (Bvparam2ClassPath() != 30107 || !Bvparam2Same(wantClassPath, 9)) return 57132;
+    return 0;
 }
 int Bvparam2Legs()
 {
@@ -30952,7 +32146,23 @@ int Bvparam2Legs()
     int fromMemberTemplate = host.memberTemplateOne(bvparam2.C(bvparam2.g()))
         + bvparam2.cref2(bvparam2.C(2), bvparam2.C(3));
     if (fromMemberTemplate != 25 || !Bvparam2Same(wantMemberTemplate, 9)) return 57109;
-    return 0;
+
+    // REFMEM3: a constructor taking a MUTABLE reference to a named variable builds the parameter
+    // in the caller, so it lives to the full-expression end; the variable itself is written.
+    int[8] wantMutable = { 307, 54, 2, 3, 60, 33, 32, 330 };
+    bvparam2.reset();
+    int mutableArg = 7;
+    int fromMutable = bvparam2.oneR(bvparam2.R(mutableArg))
+        + bvparam2.cref2(bvparam2.C(2), bvparam2.C(3));
+    if (fromMutable != 30 || mutableArg != 107 || !Bvparam2Same(wantMutable, 8)) return 57120;
+    int[8] wantMutableMember = { 307, 55, 2, 3, 60, 33, 32, 330 };
+    bvparam2.reset();
+    mutableArg = 7;
+    int fromMutableMember = host.memberR(bvparam2.R(mutableArg))
+        + bvparam2.cref2(bvparam2.C(2), bvparam2.C(3));
+    if (fromMutableMember != 30 || mutableArg != 107 || !Bvparam2Same(wantMutableMember, 8))
+        return 57121;
+    return Bvparam2PathLegs();
 }
 int LoweredUserDtorAssignLegs(int argc)
 {
@@ -34336,11 +35546,12 @@ int LoweredUserDtorAssignLegs(int argc)
     if (T518NativeGlobal() != 70201010) return 51860;
     if (T518ExtraMoveReturn() != 1000010) return 51840;
     if (T518ExtraMoveDefault() != 1000010) return 51841;
+    // COPYCOUNT: the returned prvalue is elided into the parameter, as clang (was 11102, one move).
     int prvalueDyn = T518PrvalueDynDefault();
     int prvalueDynStats = prvalueDyn % 100000;
     int prvalueDynBorn = prvalueDynStats / 10000 + prvalueDynStats / 1000 % 10
         + prvalueDynStats / 100 % 10;
-    if (prvalueDyn / 100000 != 11102 || prvalueDynBorn != prvalueDynStats / 10 % 10) return 51843;
+    if (prvalueDyn / 100000 != 11002 || prvalueDynBorn != prvalueDynStats / 10 % 10) return 51843;
     if (T518DirectLater() != 70310010) return 51844;
     if (T518DirectSingle() != 170210010) return 51845;
     if (T518DirectTernary(true) != 10310010) return 51846;
@@ -34379,6 +35590,94 @@ int LoweredUserDtorAssignLegs(int argc)
     // Pointer depth 3 in C++ signatures: exact-depth binding, returns, typedefs, templates, fields.
     int deepPtrR = deepPtrLegs();
     if (deepPtrR != 0) return deepPtrR;
+    int copycountR = copycountLegs();
+    if (copycountR != 0) return copycountR;
+    return 0;
+}
+
+// COPYCOUNT legs 13640-13657: by-value class arguments built in place, counted against clang++
+// -std=c++20 (value, St::sig() = ctor/copy/move/dtor digits, St::order evaluation trace).
+bool copycountIs(int v, int value, int sig, int order)
+{
+    bool ok = v == value && copycount.St.sig() == sig && copycount.St.order == order;
+    copycount.St.reset();
+    return ok;
+}
+
+int copycountLegs()
+{
+    int v = 0;
+    bool t = true;
+    bool f = false;
+    copycount.St.reset();
+    // Member set: the non-template member clang picks on a tie takes its prvalue argument in place.
+    { copycount.Host h = default; copycount.C x = copycount.C(7); copycount.St.reset(); v = h.mix(f ? default : x); }
+    if (!copycountIs(v, 117, 102, 0)) return 13640;
+    { copycount.Host h = default; copycount.C x = copycount.C(7); copycount.St.reset(); v = h.mix(t ? default : x); }
+    if (!copycountIs(v, 10, 1002, 0)) return 13641;
+    { copycount.Host h = default; v = h.mix(copycount.C(3)); }
+    if (!copycountIs(v, 13, 1001, 0)) return 13642;
+    { copycount.Host h = default; v = h.mix(copycount.mk(3)); }
+    if (!copycountIs(v, 13, 1001, 0)) return 13642;
+    { copycount.Host h = default; v = h.mix(t ? copycount.C(3) : copycount.C(4)); }
+    if (!copycountIs(v, 13, 1001, 0)) return 13642;
+    { copycount.Host h = default; copycount.C x = copycount.C(7); copycount.St.reset(); v = h.mix(t ? x : copycount.C(4)); }
+    if (!copycountIs(v, 117, 102, 0)) return 13643;
+    { copycount.Host2 h = default; copycount.C x = copycount.C(7); copycount.St.reset(); v = h.mc(f ? default : x); }
+    if (!copycountIs(v, 158, 102, 0)) return 13644;
+    { copycount.Host2 h = default; copycount.C x = copycount.C(7); copycount.St.reset(); v = h.m2(f ? default : x, 2); }
+    if (!copycountIs(v, 1142, 102, 0)) return 13645;
+    { copycount.Host2 h = default; v = h.m2(copycount.C(3), 2); }
+    if (!copycountIs(v, 102, 1001, 0)) return 13646;
+    { copycount.HostD d = default; copycount.C x = copycount.C(7); copycount.St.reset(); v = d.mix(f ? default : x); }
+    if (!copycountIs(v, 117, 102, 0)) return 13647;
+    { copycount.Host h = default; copycount.Host* p = &h; copycount.C x = copycount.C(7); copycount.St.reset(); v = p.mix(f ? default : x); }
+    if (!copycountIs(v, 117, 102, 0)) return 13647;
+    // A non-final constructor pack deduces empty, so `a` binds by value (no reference read late).
+    { int x = 0; v = copycount.PackLead(x, copycount.bump(&x)).v; }
+    if (!copycountIs(v, 1010, 0, 0)) return 13648;
+    { int x = 0; copycount.PackLead p = copycount.PackLead(x, copycount.bump(&x)); v = p.v; }
+    if (!copycountIs(v, 1010, 0, 0)) return 13648;
+    { int x = 0; v = copycount.PackD(x, copycount.bump(&x)).v; }
+    if (!copycountIs(v, 3013, 0, 0)) return 13649;
+    { int x = 0; v = copycount.PackD(x, copycount.bump(&x), 4).v; }
+    if (!copycountIs(v, 3014, 0, 0)) return 13649;
+    // Unbound free calls (class without a destructor): defaults and ternary arms built in place.
+    { v = copycount.hdef(copycount.H(5)); }
+    if (!copycountIs(v, 50001, 2000, 0)) return 13650;
+    { v = copycount.hdef(copycount.hmk(5)); }
+    if (!copycountIs(v, 50001, 2000, 5)) return 13650;
+    { v = copycount.hdef3(copycount.H(5)); }
+    if (!copycountIs(v, 52001, 2000, 0)) return 13650;
+    { v = copycount.hdef3(copycount.H(5), 4); }
+    if (!copycountIs(v, 54001, 2000, 0)) return 13650;
+    { v = copycount.hord(copycount.hmk(3)); }
+    if (!copycountIs(v, 35, 1000, 35)) return 13651;
+    { v = copycount.hone(t ? copycount.H(3) : copycount.H(4)); }
+    if (!copycountIs(v, 3, 1000, 0)) return 13652;
+    { v = copycount.hone(f ? copycount.H(3) : copycount.H(4)); }
+    if (!copycountIs(v, 4, 1000, 0)) return 13652;
+    { copycount.H lv = copycount.H(8); copycount.St.reset(); v = copycount.hone(t ? copycount.H(3) : lv); }
+    if (!copycountIs(v, 3, 1000, 0)) return 13652;
+    { copycount.H lv = copycount.H(8); copycount.St.reset(); v = copycount.hone(f ? copycount.H(3) : lv); }
+    if (!copycountIs(v, 108, 100, 0)) return 13653;
+    { v = copycount.hone((t ? copycount.H(3) : copycount.H(4))); }
+    if (!copycountIs(v, 3, 1000, 0)) return 13652;
+    { v = copycount.hone(t ? copycount.H(3) : (f ? copycount.H(4) : copycount.H(5))); }
+    if (!copycountIs(v, 3, 1000, 0)) return 13652;
+    { copycount.H lv = copycount.H(8); copycount.St.reset(); v = copycount.hmix2(t ? copycount.H(3) : lv, copycount.H(6)); }
+    if (!copycountIs(v, 3006, 2000, 0)) return 13654;
+    { v = copycount.hmix2(t ? copycount.H(3) : copycount.H(4), t ? copycount.H(5) : copycount.H(6)); }
+    if (!copycountIs(v, 3005, 2000, 0)) return 13654;
+    { v = copycount.hdef(t ? copycount.H(3) : copycount.H(4)); }
+    if (!copycountIs(v, 30001, 2000, 0)) return 13655;
+    // Sole aggregate element from a call returning the member class: built in the member.
+    { copycount.Holder h{ copycount.mk(5) }; v = h.c.v; }
+    if (!copycountIs(v, 5, 1001, 0)) return 13656;
+    { copycount.Holder h = { copycount.mk(5) }; v = h.c.v; }
+    if (!copycountIs(v, 5, 1001, 0)) return 13656;
+    { copycount.Holder h{ copycount.mkc(5) }; v = h.c.v; }
+    if (!copycountIs(v, 5, 1001, 0)) return 13657;
     return 0;
 }
 

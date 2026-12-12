@@ -2701,6 +2701,7 @@ nlohmann::json LLVMBackend::SigToJson(const CSigEntry& e, CCachePathTable* files
             if (e.selectedCalleeOwnerIsReceiver) j["scor"] = true;
             if (!e.selectedCalleeTemplateArgs.empty()) j["scta"] = e.selectedCalleeTemplateArgs;
             if (!e.selectedCalleeSymbol.empty()) j["scs"] = e.selectedCalleeSymbol;
+            if (!e.selectedCalleeOperator.empty()) j["scop"] = e.selectedCalleeOperator;
             nlohmann::json scd = nlohmann::json::array();
             for (const auto& d : e.selectedCalleeDefaults) scd.push_back({{"k", d.kind}, {"v", d.value}});
             j["scd"] = std::move(scd);
@@ -2774,6 +2775,7 @@ LLVMBackend::CSigEntry LLVMBackend::SigFromJson(const SjVal& j, const CCachePath
         e.selectedCalleeOwnerIsReceiver = j.value("scor", false);
         e.selectedCalleeTemplateArgs = j.value("scta", std::string());
         e.selectedCalleeSymbol = j.value("scs", std::string());
+        e.selectedCalleeOperator = j.value("scop", std::string());
         if (j.contains("scd"))
             for (const auto& d : j["scd"])
                 e.selectedCalleeDefaults.push_back({ d.value("k", std::string{}), d.value("v", std::string{}) });

@@ -1,4 +1,5 @@
 #include "MainListener.h"
+#include <llvm/Support/SaveAndRestore.h>
 #include <llvm/Analysis/ValueTracking.h>
 
 void MainListener::CheckReturnedStructFramePointerFields(
@@ -6394,12 +6395,29 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                                 sourceType = compiler->lastCallReturnType;
                                 auto* elementTemp = compiler->lastCxxRetTemp_;
                                 auto* elementMarker = compiler->lastCxxRetValue_;
-                                if (sourceType.IsAlias && !sourceType.Pointer
+                                // A T*& result (IsCxxRefToPointer) is the address of the T* slot too.
+                                if (sourceType.IsAlias
+                                    && (!sourceType.Pointer || sourceType.IsCxxRefToPointer)
                                     && elementValue != nullptr && elementValue->getType()->isPointerTy())
                                 {
                                     elementResultIsReference = true;
                                     sourceType.IsAlias = false;
-                                    auto* elementType = compiler->GetType(sourceType);
+                                    sourceType.IsCxxRefToPointer = false;
+                                    llvm::Type* elementType = nullptr;
+                                    if (sourceType.IsFunctionPointer)
+                                    {
+                                        // Fn& carries the reference as Pointer; peel it like
+                                        // MaterializeCxxFunctionPointerReference, const as bit 0.
+                                        const bool isConstRef = sourceType.CxxConstRef();
+                                        sourceType.DropCxxRef();
+                                        sourceType.Pointer = false;
+                                        sourceType.ElemPointer = false;
+                                        sourceType.PointerDepth = 0;
+                                        if (isConstRef) sourceType.ConstMask |= 1u;
+                                        elementType = compiler->BuildThinFnPtrType(sourceType);
+                                    }
+                                    else
+                                        elementType = compiler->GetType(sourceType);
                                     elementStorage = elementValue;
                                     elementValue = compiler->CreateLoad(elementType, elementStorage);
                                 }
@@ -7620,6 +7638,48 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
         return;
     }
 
+// Reads an earlier formal's bound value as the formal's own scalar type, as the call converts it
+// (an int literal bound to a double, a narrower integer to a wider one, a char* to a 'string').
+// Returns false when the bound value cannot be read as the formal without a call conversion.
+bool MainListener::ConvertBoundDefaultFormal(LLVMBackend::NamedVariable& bound,
+                                             const LLVMBackend::TypeAndValue& formal, bool sourceUnsigned)
+{
+    auto& compiler = *compilerLLVM;
+    LLVMBackend::TypeAndValue valueFormal = formal;
+    if (!valueFormal.Pointer) { valueFormal.IsAlias = false; valueFormal.IsRvalueRef = false; }
+    llvm::Type* formalType = compiler.GetType(valueFormal);
+    if (formalType == nullptr) return false;
+    llvm::Value* value = bound.Primary;
+    if (value == nullptr && bound.Storage != nullptr && bound.BaseType != nullptr
+        && bound.BaseType != formalType
+        && (bound.BaseType->isIntegerTy() || bound.BaseType->isFloatingPointTy()))
+        value = compiler.CreateLoad(bound.BaseType, bound.Storage);
+    if (value == nullptr) return bound.Storage != nullptr;
+    llvm::Type* valueType = value->getType();
+    if (valueType == formalType) return true;
+    auto& builder = *compiler.builder;
+    if (formalType->isIntegerTy() && valueType->isIntegerTy())
+        value = formalType->getIntegerBitWidth() == 1 ? compiler.CoerceToBoolCondition(value)
+            : valueType->getIntegerBitWidth() > formalType->getIntegerBitWidth()
+                ? builder.CreateTrunc(value, formalType)
+                : compiler.Upconvert(value, formalType, sourceUnsigned);
+    else if (formalType->isFloatingPointTy() && valueType->isIntegerTy())
+        value = sourceUnsigned ? builder.CreateUIToFP(value, formalType)
+                               : builder.CreateSIToFP(value, formalType);
+    else if (formalType->isFloatingPointTy() && valueType->isFloatingPointTy())
+        value = builder.CreateFPCast(value, formalType);
+    else if (!valueFormal.Pointer && valueFormal.TypeName == "string" && valueType->isPointerTy()
+             && !bound.TypeAndValue.IsFunctionPointer)
+        value = compiler.CoerceCharPointerToString(value);   // a non-owning borrow, as a declaration
+    else
+        return false;
+    if (value == nullptr || value->getType() != formalType) return false;
+    bound.Primary = value;
+    bound.BaseType = value->getType();
+    bound.Storage = nullptr;
+    return true;
+}
+
 LLVMBackend::NamedVariable MainListener::EvaluateCFlatDefaultArgument(
         const std::string& functionName, size_t parameterIndex,
         const LLVMBackend::TypeAndValue& parameterType,
@@ -7684,6 +7744,34 @@ LLVMBackend::NamedVariable MainListener::EvaluateCFlatDefaultArgument(
         lambdaExpectedType = parameterType;
     else if (const auto* encoded = compiler->GetEncodedClosureType(parameterType.TypeName))
         lambdaExpectedType = *encoded;
+    struct ReloadBoundArgument
+    {
+        size_t Index; llvm::Value* Slot; llvm::Type* Type; std::string Name;
+    };
+    struct ReloadBoundArguments
+    {
+        LLVMBackend& Compiler;
+        std::vector<LLVMBackend::NamedVariable>& Arguments;
+        std::vector<ReloadBoundArgument> Entries;
+        ~ReloadBoundArguments()
+        {
+            if (Compiler.builder->GetInsertBlock() == nullptr
+                || Compiler.stackNamedVariable.empty()) return;
+            const auto& bound = Compiler.stackNamedVariable.front().functionArgument;
+            for (const auto& entry : Entries)
+            {
+                // Only a formal the default moved from hands the callee a different value.
+                auto found = bound.find(entry.Name);
+                if (found == bound.end()
+                    || (!found->second.IsMoved && !found->second.ExplicitlyMovedNull
+                        && found->second.MovedFields.empty())) continue;
+                auto& argument = Arguments[entry.Index];
+                argument.Primary = Compiler.CreateLoad(entry.Type, entry.Slot);
+                argument.BaseType = entry.Type;
+            }
+        }
+    } reloadBound{ *compiler, earlierArguments, {} };
+    auto& reloadBoundArguments = reloadBound.Entries;
     compiler->stackNamedVariable.emplace_back();
     auto& boundFrame = compiler->stackNamedVariable.back();
     for (size_t i = 0; i < earlierArguments.size()
@@ -7706,11 +7794,42 @@ LLVMBackend::NamedVariable MainListener::EvaluateCFlatDefaultArgument(
             actualArgument.IsDefaultParamForward = true;
         }
         auto argument = actualArgument;
+        // An explicit `move y` argument already left y: the formal is a plain value in its own slot.
+        const bool movedOutArgument = actualArgument.IsExplicitMove && !actualArgument.IsRvalue
+            && actualArgument.Primary != nullptr && actualArgument.Primary->getType()->isStructTy()
+            && !formal.Pointer && !formal.IsRvalueRef && !compiler->IsCxxRecord(formal.TypeName);
+        if (movedOutArgument)
+        {
+            argument = LLVMBackend::NamedVariable{};
+            argument.Primary = actualArgument.Primary;
+            argument.BaseType = actualArgument.BaseType;
+            argument.TypeAndValue = actualArgument.TypeAndValue;
+        }
+        ConvertBoundDefaultFormal(argument, formal,
+            actualArgument.TypeAndValue.IsUnsignedInteger() != -1);
         argument.TypeAndValue = formal;
         argument.TypeAndValue.VariableName = formal.VariableName;
         argument.CallerName = formal.VariableName;
         argument.IsRvalue = false;
         argument.IsExplicitMove = false;
+        // The formal is a named lvalue: `b = a` copies it and `move a` moves from it, never
+        // re-passing the argument's own prvalue slot as a second owner.
+        argument.IsCxxPrvalueTemp = false;
+        argument.IsCxxPrvalueConditional = false;
+        argument.IsCxxPrvalueSubobject = false;
+        argument.IsCxxPrvaluePointerSubobject = false;
+        argument.IsCxxDirectConstruction = false;
+        argument.IsCxxMoveSelected = false;
+        argument.IsCFlatBraceInitTemp = false;
+        argument.IsDefaultParamForward = false;
+        argument.IsDefaultArgument = false;
+        argument.IsDirectMoveCall = false;
+        argument.IsMoveCallResultJoin = false;
+        argument.IsMovedArmCallResultJoin = false;
+        argument.HasOwnedStructTempRange = false;
+        argument.CxxEarlyCopySlot = nullptr;
+        argument.CxxEarlyCopyDecision = nullptr;
+        argument.CxxEarlyCopyJoin = nullptr;
         // A method receiver arrives as the object's address; `this` binds a slot holding it,
         // like a method body's own `this`, so a nested implicit-this call never loads the object.
         if (formal.Pointer && !actualArgument.TypeAndValue.Pointer
@@ -7729,6 +7848,13 @@ LLVMBackend::NamedVariable MainListener::EvaluateCFlatDefaultArgument(
             argument.Storage = compiler->CreateAlloca(argument.Primary->getType());
             compiler->builder->CreateStore(argument.Primary, argument.Storage);
         }
+        // A native struct value the call passes by value is re-read from the bound slot once the
+        // default ran: a `move <formal>` default empties the very value the callee receives.
+        if (actualArgument.Primary != nullptr && actualArgument.Primary->getType()->isStructTy()
+            && argument.Storage != nullptr && !formal.Pointer && !formal.IsAlias
+            && !formal.IsRvalueRef && !compiler->IsCxxRecord(formal.TypeName))
+            reloadBoundArguments.push_back(
+                { i, argument.Storage, actualArgument.Primary->getType(), formal.VariableName });
         boundFrame.functionArgument.emplace(formal.VariableName, std::move(argument));
     }
     LLVMBackend::NamespaceScope namespaceScope(compiler, defaultContext.NamespaceName);
@@ -7759,7 +7885,70 @@ LLVMBackend::NamedVariable MainListener::EvaluateCFlatDefaultArgument(
 
     if (initializer->assignmentExpression() != nullptr)
     {
+        // A sole `?:` C++ class default builds its selected arm in a parameter slot here, as the
+        // wrapper's declaration does, so a later default sees a moved-from arm source.
+        const bool cxxValueDefault = !parameterType.Pointer && !parameterType.IsAlias
+            && !parameterType.IsRvalueRef && compiler->IsCxxRecord(parameterType.TypeName);
+        llvm::Type* cxxRecordType = cxxValueDefault ? compiler->GetType(
+            LLVMBackend::TypeAndValue{ .TypeName = parameterType.TypeName }) : nullptr;
+        llvm::Value* ternarySlot = nullptr;
+        if (cxxRecordType != nullptr && cxxRecordType->isSized()
+            && SoleTernaryExpression(initializer->assignmentExpression()) != nullptr)
+            ternarySlot = compiler->AllocaAtEntry(cxxRecordType, nullptr, "cxx.default.ternary");
+        llvm::SaveAndRestore<llvm::Value*> ternaryDest(compiler->pendingCxxTernaryDeclDest_,
+            ternarySlot != nullptr ? ternarySlot : compiler->pendingCxxTernaryDeclDest_);
+        llvm::SaveAndRestore<std::string> ternaryType(compiler->pendingCxxTernaryDeclTypeName_,
+            ternarySlot != nullptr ? parameterType.TypeName : compiler->pendingCxxTernaryDeclTypeName_);
+        llvm::SaveAndRestore<bool> ternaryConsumed(compiler->pendingCxxTernaryDeclConsumed_,
+            ternarySlot != nullptr ? false : compiler->pendingCxxTernaryDeclConsumed_);
+        llvm::SaveAndRestore<bool> ternaryFailed(compiler->pendingCxxTernaryDeclFailed_,
+            ternarySlot != nullptr ? false : compiler->pendingCxxTernaryDeclFailed_);
         auto parsed = ParseAssignmentExpressionNamed(initializer->assignmentExpression());
+        if (ternarySlot != nullptr && compiler->pendingCxxTernaryDeclConsumed_
+            && !compiler->pendingCxxTernaryDeclFailed_)
+        {
+            LLVMBackend::NamedVariable built;
+            built.TypeAndValue = LLVMBackend::TypeAndValue{ .TypeName = parameterType.TypeName };
+            built.BaseType = cxxRecordType;
+            built.Primary = compiler->CreateLoad(cxxRecordType, ternarySlot);
+            built.Storage = ternarySlot;
+            built.IsRvalue = true;
+            built.IsCxxPrvalueTemp = true;
+            compiler->RegisterOwnedStructTemp(ternarySlot, parameterType.TypeName);
+            return built;
+        }
+        // `move <object>` move-constructs the parameter here, so a later default reads the
+        // moved-from source as C++ does; the call owns the result like any prvalue default.
+        if (parsed.IsExplicitMove && parsed.Storage != nullptr && !parameterType.Pointer
+            && !parameterType.IsAlias && !parameterType.IsRvalueRef
+            && !parsed.TypeAndValue.Pointer
+            && parsed.TypeAndValue.TypeName == parameterType.TypeName
+            && compiler->IsCxxRecord(parameterType.TypeName))
+        {
+            llvm::Type* recordType = compiler->GetType(
+                LLVMBackend::TypeAndValue{ .TypeName = parameterType.TypeName });
+            if (recordType == nullptr || !recordType->isSized()) return {};
+            auto* slot = compiler->AllocaAtEntry(recordType, nullptr, "cxx.default.move",
+                compiler->module->getDataLayout().getABITypeAlign(recordType).value());
+            std::string refusal;
+            if (!compiler->EmitCxxExplicitMoveTransfer(parameterType.TypeName, slot, parsed.Storage,
+                    compiler->CxxConstReceiverKind(parsed) != 0, false,
+                    parsed.TypeAndValue.VariableName, refusal))
+            {
+                if (!refusal.empty()) compiler->LogError(refusal);
+                return {};
+            }
+            LLVMBackend::NamedVariable moved;
+            moved.TypeAndValue = LLVMBackend::TypeAndValue{ .TypeName = parameterType.TypeName };
+            moved.BaseType = recordType;
+            moved.Primary = compiler->CreateLoad(recordType, slot);
+            moved.Storage = slot;
+            moved.IsRvalue = true;
+            moved.IsCxxPrvalueTemp = true;
+            moved.IsCxxMoveSelected = true;
+            compiler->RegisterOwnedStructTemp(slot, parameterType.TypeName);
+            return moved;
+        }
         if (compiler->IsCoreUniqueType(parameterType.TypeName)
             && parsed.Primary != nullptr
             && llvm::isa<llvm::ConstantPointerNull>(parsed.Primary))
@@ -7871,6 +8060,7 @@ void MainListener::GenerateDefaultParamOverloads(
                 context.TypeConstDepths[typeParam] = activeTypeSubstitutions.ConstDepth(typeParam);
 
         std::vector<bool> defaultParamNeedsWrapper(params.size(), false);
+        std::vector<bool> defaultParamReadsContext(params.size(), false);
         for (int cutoff = firstDefault; cutoff < (int)params.size(); cutoff++)
         {
             std::vector<LLVMBackend::TypeAndValue> wrapperParams(params.begin(), params.begin() + cutoff);
@@ -7933,6 +8123,7 @@ void MainListener::GenerateDefaultParamOverloads(
                 callArgs.push_back(arg);
             }
 
+            std::vector<std::tuple<size_t, llvm::Value*, std::string>> reloadDefaultArgs;
             for (int i = cutoff; i < (int)params.size(); i++)
             {
                 const auto activeKey = std::make_pair(fullMangledName, static_cast<size_t>(i));
@@ -8198,9 +8389,9 @@ void MainListener::GenerateDefaultParamOverloads(
                         } restore{ defaultParamResolutionObserver_, defaultParamResolutionObserver_ };
                         if (cutoff == i)
                             defaultParamResolutionObserver_ =
-                                [&](const LLVMBackend::NamedVariable&, bool callerContextBinding) {
-                                    if (callerContextBinding)
-                                        defaultParamNeedsWrapper[i] = true;
+                                [&](const LLVMBackend::NamedVariable&, bool formalBinding) {
+                                    defaultParamNeedsWrapper[i] = true;
+                                    if (!formalBinding) defaultParamReadsContext[i] = true;
                                 };
                         defNV = ParseAssignmentExpressionNamed(ae);
                     }
@@ -8334,9 +8525,8 @@ void MainListener::GenerateDefaultParamOverloads(
                             } restore{ defaultParamResolutionObserver_, defaultParamResolutionObserver_ };
                             if (cutoff == i)
                                 defaultParamResolutionObserver_ =
-                                    [&](const LLVMBackend::NamedVariable&, bool callerContextBinding) {
-                                        if (callerContextBinding)
-                                            defaultParamNeedsWrapper[i] = true;
+                                    [&](const LLVMBackend::NamedVariable&, bool) {
+                                        defaultParamNeedsWrapper[i] = true;
                                     };
                             EmitConstructedFieldOverrides(alloca, params[i].TypeName, initList);
                         }
@@ -8405,6 +8595,48 @@ void MainListener::GenerateDefaultParamOverloads(
                     else if (bits == 128) namedVar.TypeAndValue.TypeName = "u128";
                 }
                 callArgs.push_back(namedVar);
+
+                // A later default reads this formal as bound at the call: bind the computed value
+                // under the formal's name (a plain view - the call above owns any temporary).
+                if (defaultVal != nullptr && !params[i].VariableName.empty()
+                    && !compiler->stackNamedVariable.empty())
+                {
+                    LLVMBackend::NamedVariable bound;
+                    bound.TypeAndValue = params[i];
+                    bound.TypeAndValue.IsMove = false;
+                    if (!params[i].Pointer) bound.TypeAndValue.IsAlias = false;
+                    bound.CallerName = params[i].VariableName;
+                    bound.Primary = defaultVal;
+                    bound.BaseType = defaultVal->getType();
+                    bound.Storage = namedVar.Storage;
+                    // A default still needing a call conversion (a converting constructor) stays
+                    // unbound: a later default naming it reports it undefined.
+                    if (ConvertBoundDefaultFormal(bound, params[i], defaultIsUnsigned))
+                    {
+                        if (bound.Storage == nullptr && bound.Primary->getType()->isStructTy())
+                        {
+                            bound.Storage = compiler->CreateAlloca(bound.Primary->getType());
+                            compiler->builder->CreateStore(bound.Primary, bound.Storage);
+                            // Forward what the slot holds after later defaults (a `move` empties it).
+                            if (callArgs.back().Primary == defaultVal)
+                                reloadDefaultArgs.push_back(
+                                    { callArgs.size() - 1, bound.Storage, params[i].VariableName });
+                        }
+                        compiler->stackNamedVariable.back().functionArgument.insert_or_assign(
+                            params[i].VariableName, std::move(bound));
+                    }
+                }
+            }
+
+            for (const auto& [index, slot, name] : reloadDefaultArgs)
+            {
+                const auto& bound = compiler->stackNamedVariable.back().functionArgument;
+                auto found = bound.find(name);
+                if (found == bound.end()
+                    || (!found->second.IsMoved && !found->second.ExplicitlyMovedNull
+                        && found->second.MovedFields.empty())) continue;
+                auto* type = callArgs[index].Primary->getType();
+                callArgs[index].Primary = compiler->CreateLoad(type, slot);
             }
 
             // The prefix frame forwards move params and MS-ABI C++ values; the callee owns destruction.
@@ -8603,6 +8835,20 @@ void MainListener::GenerateDefaultParamOverloads(
                         else if (params[i].DefaultValue != nullptr
                             && compiler->IsNativeCallSiteDefaultParam(params[i]))
                             symbol.DefaultArguments[i].kind = "cflat_callsite";
+                        else if (defaultParamNeedsWrapper[i] && !defaultParamReadsContext[i]
+                            && params[i].DefaultValue != nullptr
+                            && params[i].DefaultValue->assignmentExpression() != nullptr
+                            && !params[i].Pointer && !params[i].IsAlias && !params[i].IsRvalueRef
+                            && (params[i].IsPrimitive()
+                                || (compiler->HasCxxClassMember(params[i].TypeName)
+                                    && compiler->IsCxxRecord(params[i].TypeName))))
+                        {
+                            // A C++ class or scalar default naming an earlier formal is evaluated
+                            // inline at the call site: its temporaries live to the caller's statement.
+                            symbol.DefaultArguments[i].kind = "cflat_callsite";
+                            compiler->cflatDefaultArgumentContexts[fullMangledName][i]
+                                .InlineReadsFormal = true;
+                        }
                     break;
                 }
     }

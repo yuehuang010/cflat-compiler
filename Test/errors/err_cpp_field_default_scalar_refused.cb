@@ -1,5 +1,6 @@
 import cpp "cpp_t310_fldinit.hpp";
 import cpp "cpp_t132_s7_byval.hpp";
+import cpp "cpp_gidef2_fieldinit.hpp";
 
 // A scalar field default of a C++ class type takes the same constructor selection as a local: a
 // floating initializer through an integer-only constructor is refused, and a literal 0 that clang
@@ -15,6 +16,21 @@ expect_error("cannot initialize C++ class 't310.KP' from this expression") {
 }
 expect_error("C++ variadic constructor call 't132.S7' does not match (clang: conversion from 'int' to 't132::S7' is ambiguous)") {
     struct T310TieField { t132.S7 s = 0; };
+}
+expect_error("cannot initialize C++ class 'gidef2_fld.RN' from this expression") {
+    struct T17BadPointerField { gidef2_fld.RN value = gidef2_fld.rnPtr(); };
+}
+expect_error("cannot initialize C++ class 'gidef2_fld.RN' from this expression") {
+    struct T17BadStringField { gidef2_fld.RN value = "hello"; };
+}
+expect_error("the implicit conversion from 'std.nullptr_t' is ambiguous") {
+    struct T17AmbiguousField { gidef2_fld.Amb value = nullptr; };
+}
+expect_error("no implicit conversion applies here - construct it as 'gidef2_fld.ExplicitOnly(...)'") {
+    struct T17ExplicitField { gidef2_fld.ExplicitOnly value = gidef2_fld.nullPtr(); };
+}
+expect_error("cannot initialize C++ class 'gidef2_fld.NoMatch' from this expression") {
+    struct T17NoMatchField { gidef2_fld.NoMatch value = gidef2_fld.nullPtr(); };
 }
 extern int main()
 {

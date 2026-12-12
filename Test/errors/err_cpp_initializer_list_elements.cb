@@ -1,0 +1,35 @@
+import cpp "cpp_ilist_named.hpp";
+
+extern int main()
+{
+    expect_error("non-constant-expression cannot be narrowed from type 'long long' to 'int' in initializer list") {
+        i64 big = 5000000000;
+        std.initializer_list<int> values = {big};
+    }
+    expect_error("constant expression evaluates to -1 which cannot be narrowed to type 'unsigned int'") {
+        std.initializer_list<u32> values = {-1};
+    }
+    expect_error("constant expression evaluates to 300 which cannot be narrowed to type 'char'") {
+        std.initializer_list<char> values = {300};
+    }
+    expect_error("cannot initialize an array element of type 'int *const' with an lvalue of type 'char *'") {
+        char value = 1;
+        char* pointer = &value;
+        std.initializer_list<int*> values = {pointer};
+    }
+    expect_error("no viable conversion") {
+        ilnamed.Other other = {5};
+        std.initializer_list<ilnamed.Trivial> values = {other};
+    }
+    expect_error("cannot initialize an array element of type 'ilnamed::PointerBase *const' with an lvalue of type 'const ilnamed::PointerDerived *'") {
+        ilnamed.PointerDerived derived = default;
+        (const ilnamed.PointerDerived)* constDerived = &derived;
+        std.initializer_list<ilnamed.PointerBase*> values = {constDerived};
+    }
+    expect_error("cannot initialize an array element of type 'void *const' with an lvalue of type 'const int *'") {
+        int value = 1;
+        (const int)* constPointer = &value;
+        std.initializer_list<void*> values = {constPointer};
+    }
+    return 0;
+}

@@ -677,6 +677,7 @@ bool LLVMBackend::MapRawSig(const cflat_cinterop::RawSig& r, CSigEntry& e)
         e.selectedCalleeTemplateArgs = r.selectedCalleeTemplateArgs;
         e.selectedCalleeDefaults = r.selectedCalleeDefaults;
         e.selectedCalleeSymbol = r.selectedCalleeSymbol;
+        e.selectedCalleeOperator = r.selectedCalleeOperator;
         e.retSpelling = r.retType;
         e.defaultArgs = r.defaultArgs;
         e.name     = r.name;
@@ -955,6 +956,7 @@ void LLVMBackend::RebindCxxCachedSignatures(std::vector<CSigEntry>& sigs)
             raw.selectedCalleeTemplateArgs = cached.selectedCalleeTemplateArgs;
             raw.selectedCalleeDefaults = cached.selectedCalleeDefaults;
             raw.selectedCalleeSymbol = cached.selectedCalleeSymbol;
+            raw.selectedCalleeOperator = cached.selectedCalleeOperator;
             raw.paramNames = cached.paramNames;
             raw.defaultArgs = cached.defaultArgs;
             raw.variadic = cached.variadic;
@@ -1321,11 +1323,11 @@ const LLVMBackend::FunctionSymbol* LLVMBackend::FindFunctionSymbolByUniqueName(
 
 /*
  * Whether a call through default wrapper `wrapper` (its first `arity` parameters) can call
- * `original` directly: the kept parameters agree, every omitted default is a constant CFlat can
- * spell or a by-value C++ class default with captured text passed in memory, and one is a class.
+ * `original` directly: defaults are constants, captured class defaults, or captured free-function
+ * scalar defaults with a nontrivial by-value prefix.
  */
 bool LLVMBackend::CxxDirectDefaultEligible(const FunctionSymbol& wrapper, const FunctionSymbol& original,
-                                           size_t arity)
+                                           size_t arity, bool allowScalarDefaults)
 {
         if (!original.IsCxx || original.Variadic || !original.Recipe.hasLowering
             || wrapper.Parameters.size() != arity || original.Parameters.size() <= arity
@@ -1341,11 +1343,30 @@ bool LLVMBackend::CxxDirectDefaultEligible(const FunctionSymbol& wrapper, const 
                 return false;
         }
         bool classDefault = false;
+        bool scalarDefault = false;
+        bool nontrivialByValuePrefix = false;
+        for (size_t i = 0; i < arity; ++i)
+            nontrivialByValuePrefix = nontrivialByValuePrefix
+                || (original.Recipe.paramSlots[i].kind == AbiSlot::ByVal
+                    && original.Recipe.paramSlots[i].structTy != nullptr
+                    && IsForeignNontrivialCxxClass(original.Parameters[i].TypeName));
         for (size_t i = arity; i < original.Parameters.size(); ++i)
         {
             const TypeAndValue& param = original.Parameters[i];
             const cflat_cinterop::RawDefaultArg& def = original.DefaultArguments[i];
             if (param.IsAlias || param.IsRvalueRef || param.IsCxxRef()) return false;
+            if (def.kind == "nonconst_scalar_wrapper")
+            {
+                const size_t scopeEnd = def.value.find('\x1f');
+                const size_t typeEnd = scopeEnd == std::string::npos
+                    ? std::string::npos : def.value.find('\x1f', scopeEnd + 1);
+                if (!allowScalarDefaults || !param.IsPrimitive() || param.Pointer
+                    || param.ElemPointer || param.IsFunctionPointer
+                    || typeEnd == std::string::npos)
+                    return false;
+                scalarDefault = true;
+                continue;
+            }
             if (def.kind != "nonconst")
             {
                 if (def.kind.empty() || def.kind == "unsupported"
@@ -1360,7 +1381,7 @@ bool LLVMBackend::CxxDirectDefaultEligible(const FunctionSymbol& wrapper, const 
                 return false;
             classDefault = true;
         }
-        return classDefault;
+        return classDefault || (scalarDefault && nontrivialByValuePrefix);
 }
 
 /*
@@ -1377,7 +1398,8 @@ bool LLVMBackend::TryCxxDirectDefaultInit(const std::string& wrapperName,
         const FunctionSymbol* wrapper = FindFunctionSymbolByUniqueName(wrapperName);
         const FunctionSymbol* original = FindFunctionSymbolByUniqueName(request.linkage);
         if (wrapper == nullptr || original == nullptr
-            || !CxxDirectDefaultEligible(*wrapper, *original, request.arity))
+            || !CxxDirectDefaultEligible(*wrapper, *original, request.arity,
+                                         /*allowScalarDefaults*/ !request.member))
             return false;
         const std::vector<std::string>* spellings = nullptr;
         std::string owner;
@@ -1415,10 +1437,19 @@ bool LLVMBackend::EnsureCxxDefaultInitHelper(const std::string& linkage,
         for (size_t i = 0; i < defaults.size(); ++i)
         {
             const cflat_cinterop::RawDefaultArg& def = defaults[i];
+            const bool scalarDefault = def.kind == "nonconst_scalar_wrapper";
             const size_t split = def.value.find('\x1f');
-            if (def.kind != "nonconst" || split == std::string::npos) continue;
+            if ((def.kind != "nonconst" && !scalarDefault) || split == std::string::npos
+                || (scalarDefault && member)) continue;
             const std::string scope = def.value.substr(0, split);
-            const std::string text = def.value.substr(split + 1);
+            size_t textStart = split + 1;
+            if (scalarDefault)
+            {
+                const size_t typeEnd = def.value.find('\x1f', textStart);
+                if (typeEnd == std::string::npos) continue;
+                textStart = typeEnd + 1;
+            }
+            const std::string text = def.value.substr(textStart);
             const std::string stem = helper + "_" + std::to_string(i);
             source += "using " + stem + "_t = " + spellings[i] + ";\n";
             if (!scope.empty()) source += "namespace " + scope + " { ";
@@ -1516,7 +1547,8 @@ void LLVMBackend::SwitchCxxDefaultWrapperToDirect(FunctionSymbol& candidate,
         if (request == cxxDefaultWrapperRequests_.end() || !request->second.direct) return;
         const FunctionSymbol* found = FindFunctionSymbolByUniqueName(request->second.linkage);
         if (found == nullptr || matched.size() != request->second.arity
-            || !CxxDirectDefaultEligible(candidate, *found, request->second.arity))
+            || !CxxDirectDefaultEligible(candidate, *found, request->second.arity,
+                                         /*allowScalarDefaults*/ !request->second.member))
         {
             // Not this call's shape after all: the forwarding wrapper's body is requested now.
             request->second.direct = false;
@@ -1533,7 +1565,21 @@ void LLVMBackend::SwitchCxxDefaultWrapperToDirect(FunctionSymbol& candidate,
             NamedVariable value;
             value.TypeAndValue = param;
             value.IsRvalue = true;
-            if (def.kind == "nonconst")
+            if (def.kind == "nonconst_scalar_wrapper")
+            {
+                llvm::Type* scalarTy = GetType(param);
+                auto* slot = AllocaAtEntry(scalarTy, nullptr, "cxx.default.scalar",
+                    module->getDataLayout().getABITypeAlign(scalarTy).value());
+                auto* initTy = llvm::FunctionType::get(builder->getVoidTy(),
+                    { builder->getInt32Ty(), builder->getPtrTy() }, false);
+                CreateCallOrInvoke(initTy, module->getOrInsertFunction(
+                        CxxDefaultInitHelperName(original.UniqueName), initTy).getCallee(),
+                    { builder->getInt32(static_cast<int>(i)), slot }, /*mayUnwind*/ true);
+                value.Storage = slot;
+                value.BaseType = scalarTy;
+                value.Primary = CreateLoad(scalarTy, slot);
+            }
+            else if (def.kind == "nonconst")
             {
                 const AbiSlot& slot = original.Recipe.paramSlots[i];
                 value.Storage = AllocaAtEntry(slot.structTy, nullptr, "cxx.default.arg", slot.align);

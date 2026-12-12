@@ -2099,6 +2099,8 @@ public:
         std::vector<TypeAndValue> Parameters;
         std::unordered_map<std::string, std::string> TypeSubstitutions;
         std::unordered_map<std::string, int> TypeConstDepths;
+        // An inline-only call-site default (no factory) that names an earlier formal.
+        bool InlineReadsFormal = false;
     };
 
     struct ManifestFragment
@@ -5535,6 +5537,7 @@ private:
         std::string selectedCalleeTemplateArgs;
         std::vector<cflat_cinterop::RawDefaultArg> selectedCalleeDefaults;
         std::string selectedCalleeSymbol;
+        std::string selectedCalleeOperator;
         std::string name;
         std::string linkageName; // C++ ABI symbol; empty for C
         TypeAndValue ret;
@@ -5603,7 +5606,7 @@ private:
                                  const std::vector<cflat_cinterop::RawSig>& sigs,
                                  const std::vector<cflat_cinterop::RawRecord>& records);
     bool CxxDirectDefaultEligible(const FunctionSymbol& wrapper, const FunctionSymbol& original,
-                                  size_t arity);
+                                  size_t arity, bool allowScalarDefaults);
     const FunctionSymbol* FindFunctionSymbolByUniqueName(const std::string& uniqueName) const;
     static std::string CxxDefaultInitHelperName(const std::string& linkageName);
     bool EnsureCxxDefaultInitHelper(const std::string& linkage,
@@ -7347,7 +7350,8 @@ private:
     void RegisterOwnedStructTemp(llvm::Value* alloca, const std::string& typeName);
     // Same, destroyed only when the i1 at `liveFlag` is set (a conditionally constructed temp).
     void RegisterOwnedStructTemp(llvm::Value* alloca, const std::string& typeName, llvm::Value* liveFlag);
-    void RegisterOwnedCxxParamTempAt(llvm::Value* alloca, const std::string& typeName, size_t index);
+    void RegisterOwnedCxxParamTempAt(llvm::Value* alloca, const std::string& typeName, size_t index,
+                                     llvm::Value* liveFlag = nullptr);
     void DestroyMovedCxxArgSourceTemp(llvm::Value* source, llvm::Value* destination);
     /*
      * T518: whether the IR emitted after `anchor` (in `block`; nullptr = from its start) up to the
@@ -7386,6 +7390,9 @@ private:
     size_t MarkAliasDeclTemps() const;
     void DeferAliasDeclStructTemp(llvm::Value* alloca);
     void SettleAliasDeclTemps(size_t mark, bool bound);
+    void RequeueLocalAboveSettledTemps(llvm::Value* slot, uint64_t firstSeq);
+    llvm::Value* JoinCompleteObjectRoot(llvm::Value* value,
+        const std::unordered_set<const llvm::Value*>& selectedSlots);
     // Hidden scope local owning `temp` until the current scope exits; false when not dominating.
     bool ExtendOwnedStructTempToScope(const PendingOwnedStructTemp& temp);
     void DiscardAliasDeclTemps(size_t mark);
@@ -8382,7 +8389,8 @@ private:
                                     std::string& registeredName, std::string& error,
                                     bool typeDefaultTrailing = false,
                                     const std::vector<size_t>* knownByValueArguments = nullptr,
-                                    bool adlCall = false);
+                                    bool adlCall = false,
+                                    const std::vector<std::pair<size_t, bool>>* convertedArguments = nullptr);
     // Operator form: the infix wrapper bound under registeredName (free or template).
     bool SwitchCxxOperatorDirectByValueCall(const std::string& functionName,
                                             std::vector<NamedVariable>& arguments,
@@ -8391,6 +8399,14 @@ private:
     // each free wrapper's request group (primary, dependencies), and by-address callee getters.
     std::string lastCxxFreeWrapperLinkage_;
     std::unordered_map<std::string, std::pair<size_t, std::vector<size_t>>> cxxFreeWrapperGroups_;
+    // A template wrapper whose call took the direct by-value route: its repeat calls take it too.
+    struct CxxDirectRoute
+    {
+        bool probe = false;                  // the wrapper is a probe: its prvalue is never built
+        std::vector<size_t> probeArguments;
+        std::string probeClass;
+    };
+    std::unordered_map<std::string, CxxDirectRoute> cxxDirectRoutedTemplateWrappers_;
     std::unordered_map<std::string, std::string> cxxDirectCalleeGetters_;
     std::unordered_map<std::string, uint64_t> cxxDirectCalleeThisAdjust_;
     // Operator selections called by the selected callee's symbol; the getter stays demanded.
@@ -8435,9 +8451,34 @@ private:
                                  std::vector<NamedVariable>& arguments,
                                  std::vector<CxxBraceArgument>& braceArguments,
                                  std::string& error);
+    // The one class E every C++ overload that can take a braced list of elementCount elements at
+    // parameterIndex declares there as std::initializer_list<E> (defaults may cover the tail).
+    // stuckClass, when set, is a list element's class with no conversion function.
     bool GetUniqueCxxBraceFunctionClassElementType(const std::string& functionName,
                                                    size_t parameterIndex, size_t arity,
+                                                   size_t elementCount,
+                                                   const std::string& stuckClass,
                                                    std::string& elementType);
+    // The same for an instance member of ownerType: parameterIndex and arity count `this`.
+    bool GetUniqueCxxBraceMethodClassElementType(const std::string& ownerType,
+                                                 const std::string& memberName,
+                                                 size_t parameterIndex, size_t arity,
+                                                 size_t elementCount, const std::string& stuckClass,
+                                                 std::string& elementType);
+    // The same for a constructor of the C++ class typeName (parameterIndex and arity skip `this`);
+    // a constructor template, pack or variadic constructor that fits refuses.
+    bool GetUniqueCxxBraceConstructorClassElementType(const std::string& typeName,
+                                                      size_t parameterIndex, size_t arity,
+                                                      size_t elementCount,
+                                                      const std::string& stuckClass,
+                                                      std::string& elementType);
+    // One overload's parameter for the helpers above: 1 records its initializer_list<E>
+    // class E in `found` (all must agree), 0 skips a scalar that cannot take the list, -1 refuses.
+    // An initializer_list of a scalar is skipped too when stuckClass (an element) never reaches it.
+    int CxxBraceSlotClassElement(const std::string& parameter, size_t elementCount,
+                                 const std::string& stuckClass, std::string& found);
+    // True when the C++ class and every base is known and declares no conversion function.
+    bool CxxClassHasNoConversion(const std::string& type);
     // The C++ type a braced scalar element is ranked as (literal/declared type, enum promotion).
     std::string CxxBraceElementIdentity(const NamedVariable& element) const;
     std::string CxxBraceSelectorElement(const NamedVariable& element,
@@ -8473,6 +8514,13 @@ private:
                                    llvm::Value* destination, const char* context,
                                    std::string& error, bool registerDestinationDtor = true);
     static bool IsBareNullptrBraceLiteral(const NamedVariable& element);
+    // Builds the std::initializer_list object at listSlot (its CFlat type listTypeName) over
+    // the caller-owned array `data` of `count` element objects, through a generated thunk.
+    bool EmitCxxInitializerListOverArray(const std::string& listTypeName,
+                                         const std::string& elementSpelling,
+                                         const std::string& elementTypeName,
+                                         llvm::Value* listSlot, llvm::Value* data,
+                                         size_t count, std::string& error);
     bool CxxRecordFieldTypeSpelling(const std::string& typeName,
                                     const std::string& fieldName,
                                     std::string& spelling,

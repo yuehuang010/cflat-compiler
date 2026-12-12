@@ -8763,12 +8763,12 @@ void LLVMBackend::RegisterOwnedStructTemp(llvm::Value* alloca, const std::string
     }
 
 void LLVMBackend::RegisterOwnedCxxParamTempAt(llvm::Value* alloca, const std::string& typeName,
-                                              size_t index)
+                                              size_t index, llvm::Value* liveFlag)
 {
         if (alloca == nullptr || typeName.empty()) return;
         index = std::min(index, pendingOwnedStructTemps.size());
         pendingOwnedStructTemps.insert(pendingOwnedStructTemps.begin() + static_cast<long>(index),
-            { alloca, typeName, builder->GetInsertBlock() });
+            { alloca, typeName, builder->GetInsertBlock(), liveFlag });
     }
 
 void LLVMBackend::DestroyMovedCxxArgSourceTemp(llvm::Value* source, llvm::Value* destination)
@@ -9053,12 +9053,164 @@ void LLVMBackend::SettleAliasDeclTemps(size_t mark, bool bound)
             const AliasDeclTemp& t = aliasDeclTemps_[i];
             auto it = std::find_if(pendingOwnedStructTemps.begin(), pendingOwnedStructTemps.end(),
                 [&](const PendingOwnedStructTemp& e) { return e.Alloca == t.Alloca; });
-            if (it == pendingOwnedStructTemps.end()) continue;
-            ExtendOwnedStructTempToScope(*it);
-            std::erase_if(pendingOwnedStructTemps,
-                [&](const PendingOwnedStructTemp& e) { return e.Alloca == t.Alloca; });
+            if (it != pendingOwnedStructTemps.end())
+            {
+                ExtendOwnedStructTempToScope(*it);
+                std::erase_if(pendingOwnedStructTemps,
+                    [&](const PendingOwnedStructTemp& e) { return e.Alloca == t.Alloca; });
+                continue;
+            }
+            // A conditional reference binding points at the selected arm through a pointer PHI.
+            auto slots = FindPendingStructTempOwnersOf(t.Alloca);
+            std::vector<PendingOwnedStructTemp> selected;
+            std::string typeName;
+            bool completeJoin = !slots.empty() && t.Alloca->getType()->isPointerTy();
+            for (llvm::Value* slot : slots)
+            {
+                auto source = std::find_if(pendingOwnedStructTemps.begin(),
+                    pendingOwnedStructTemps.end(), [&](const PendingOwnedStructTemp& e) {
+                        return e.Alloca == slot && e.ArrayCount == 0
+                            && IsCxxRecord(e.TypeName);
+                    });
+                if (source == pendingOwnedStructTemps.end())
+                {
+                    completeJoin = false;
+                    break;
+                }
+                if (typeName.empty()) typeName = source->TypeName;
+                else if (ResolveTypeAlias(typeName) != ResolveTypeAlias(source->TypeName))
+                {
+                    completeJoin = false;
+                    break;
+                }
+                selected.push_back(*source);
+            }
+            std::unordered_set<const llvm::Value*> selectedSlots;
+            for (const auto& source : selected) selectedSlots.insert(source.Alloca);
+            std::unordered_set<const llvm::Value*> leaves;
+            std::unordered_map<const llvm::Value*, int> states;
+            std::function<bool(const llvm::Value*)> collectLeaves = [&](const llvm::Value* value) {
+                if (selectedSlots.contains(value))
+                {
+                    leaves.insert(value);
+                    return true;
+                }
+                if (value == nullptr) return false;
+                auto state = states.find(value);
+                if (state != states.end()) return state->second == 1 || state->second == 2;
+                states.emplace(value, 1);
+                bool valid = false;
+                if (const auto* phi = llvm::dyn_cast<llvm::PHINode>(value))
+                {
+                    valid = phi->getNumIncomingValues() != 0;
+                    for (const llvm::Value* incoming : phi->incoming_values())
+                        valid = collectLeaves(incoming) && valid;
+                }
+                else if (const auto* select = llvm::dyn_cast<llvm::SelectInst>(value))
+                    valid = collectLeaves(select->getTrueValue())
+                        && collectLeaves(select->getFalseValue());
+                else if (const auto* op = llvm::dyn_cast<llvm::Operator>(value);
+                    op != nullptr && (op->getOpcode() == llvm::Instruction::BitCast
+                        || op->getOpcode() == llvm::Instruction::AddrSpaceCast))
+                    valid = collectLeaves(op->getOperand(0));
+                else if (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(value))
+                    valid = collectLeaves(gep->getPointerOperand());
+                states[value] = valid ? 2 : 3;
+                return valid;
+            };
+            completeJoin = completeJoin && collectLeaves(t.Alloca) && leaves == selectedSlots;
+            llvm::Type* objectType = completeJoin
+                ? GetType(TypeAndValue{ .TypeName = typeName }) : nullptr;
+            if (!completeJoin || objectType == nullptr) continue;
+            // The owner names the whole object the join selects, never the bound interior pointer.
+            llvm::Value* root = JoinCompleteObjectRoot(t.Alloca, selectedSlots);
+            if (root == nullptr) continue;
+            const std::string name = "$alias" + std::to_string(nextDeclSequence++);
+            NamedVariable& owner = GetOrCreateStackVariable(name);
+            owner.Storage = root;
+            owner.BaseType = objectType;
+            owner.TypeAndValue.TypeName = typeName;
+            owner.TypeAndValue.VariableName = name;
+            owner.IsOwningStruct = true;
+            if (std::any_of(selected.begin(), selected.end(), [](const auto& source) {
+                    return source.LiveFlag != nullptr;
+                }))
+            {
+                owner.ConditionalDropFlag = AllocaAtEntry(
+                    builder->getInt1Ty(), nullptr, "alias.join.live");
+                llvm::Value* selectedLive = builder->getInt1(false);
+                for (const auto& source : selected)
+                {
+                    llvm::Value* sourceLive = source.LiveFlag != nullptr
+                        ? static_cast<llvm::Value*>(builder->CreateLoad(
+                            builder->getInt1Ty(), source.LiveFlag, "alias.arm.live"))
+                        : static_cast<llvm::Value*>(builder->getInt1(true));
+                    auto* isSelected = builder->CreateICmpEQ(root, source.Alloca,
+                        "alias.arm.selected");
+                    selectedLive = builder->CreateSelect(isSelected, sourceLive, selectedLive,
+                        "alias.join.selected.live");
+                }
+                builder->CreateStore(selectedLive, owner.ConditionalDropFlag);
+            }
+            owner.DeclarationBlock = builder->GetInsertBlock();
+            owner.DeclarationScopeDepth = stackNamedVariable.size();
+            std::erase_if(pendingOwnedStructTemps, [&](const PendingOwnedStructTemp& e) {
+                return std::any_of(selected.begin(), selected.end(), [&](const auto& source) {
+                    return source.Alloca == e.Alloca;
+                });
+            });
         }
         aliasDeclTemps_.resize(std::min(mark, aliasDeclTemps_.size()));
+    }
+
+llvm::Value* LLVMBackend::JoinCompleteObjectRoot(llvm::Value* value,
+    const std::unordered_set<const llvm::Value*>& selectedSlots)
+{
+        // Mirrors the leaf walk of the join (validated by the caller): a join PHI or select is rebuilt
+        // over each arm's complete object, so an interior member/base pointer maps to its object.
+        std::unordered_map<const llvm::Value*, llvm::Value*> roots;
+        std::function<llvm::Value*(llvm::Value*)> rootOf = [&](llvm::Value* current) -> llvm::Value* {
+            if (selectedSlots.contains(current)) return current;
+            if (auto memo = roots.find(current); memo != roots.end()) return memo->second;
+            if (auto* phi = llvm::dyn_cast<llvm::PHINode>(current))
+            {
+                auto* rootPhi = llvm::PHINode::Create(phi->getType(), phi->getNumIncomingValues(),
+                    "cxx_object_join", phi);
+                roots.emplace(current, rootPhi);
+                for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i)
+                    rootPhi->addIncoming(rootOf(phi->getIncomingValue(i)), phi->getIncomingBlock(i));
+                return rootPhi;
+            }
+            llvm::Value* root = nullptr;
+            if (auto* select = llvm::dyn_cast<llvm::SelectInst>(current))
+                root = builder->CreateSelect(select->getCondition(), rootOf(select->getTrueValue()),
+                    rootOf(select->getFalseValue()), "cxx_object_select");
+            else if (auto* op = llvm::dyn_cast<llvm::Operator>(current);
+                op != nullptr && (op->getOpcode() == llvm::Instruction::BitCast
+                    || op->getOpcode() == llvm::Instruction::AddrSpaceCast))
+                root = rootOf(op->getOperand(0));
+            else if (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(current))
+                root = rootOf(gep->getPointerOperand());
+            roots.emplace(current, root);
+            return root;
+        };
+        return rootOf(value);
+    }
+
+void LLVMBackend::RequeueLocalAboveSettledTemps(llvm::Value* slot, uint64_t firstSeq)
+{
+        // The local was registered before its initializer ran, so its sequence is older than the
+        // owners settled since firstSeq. Scope exit drops newest first: take a newer sequence so
+        // the local (and its by-value members) die before the temps it extends, as clang does.
+        if (slot == nullptr || stackNamedVariable.empty()) return;
+        for (auto& entry : stackNamedVariable.back().namedVariable)
+        {
+            NamedVariable& local = entry.second;
+            if (local.Storage != slot || local.DeclSequence == 0 || local.DeclSequence >= firstSeq)
+                continue;
+            local.DeclSequence = nextDeclSequence++;
+            return;
+        }
     }
 
 void LLVMBackend::DiscardAliasDeclTemps(size_t mark)

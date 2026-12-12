@@ -13,4 +13,53 @@ inline int takePRv(PRv value) { return value.v; }
 struct HideOk { int v; HideOk(int) : v(33) {} HideOk(long) : v(1) {} private: HideOk(char) : v(2) {} };
 inline int takeHideOk(HideOk value) { return value.v; }
 struct PTc { int v; PTc(long x) : v(1) {} protected: PTc(char) : v(2) {} };
+
+inline int giCtors = 0;
+inline int giDtors = 0;
+inline int giLive = 0;
+inline void giReset() { giCtors = giDtors = giLive = 0; }
+inline int giCtorCount() { return giCtors; }
+inline int giDtorCount() { return giDtors; }
+inline int giLiveCount() { return giLive; }
+struct GiRN {
+    int value;
+    int* resource;
+    GiRN(void* p) : value(p == nullptr ? 17 : 19), resource(new int(1)) {
+        ++giCtors;
+        ++giLive;
+    }
+    GiRN(int v) : value(v), resource(new int(1)) { ++giCtors; ++giLive; }
+    GiRN(const GiRN& other) : value(other.value), resource(new int(1)) {
+        ++giCtors;
+        ++giLive;
+    }
+    ~GiRN() { delete resource; ++giDtors; --giLive; }
+};
+struct GiCxxHolder { GiRN value = nullptr; };
+
+inline int giPlainCtors = 0;
+inline void giPlainReset() { giPlainCtors = 0; }
+inline int giPlainCtorCount() { return giPlainCtors; }
+struct GiPlainRN {
+    int value;
+    GiPlainRN(void* p) : value(p == nullptr ? 43 : 47) { ++giPlainCtors; }
+    GiPlainRN(int v) : value(v) { ++giPlainCtors; }
+};
+
+inline int giStringCtors = 0;
+inline int giStringDtors = 0;
+inline int giStringLive = 0;
+inline void giStringReset() { giStringCtors = giStringDtors = giStringLive = 0; }
+inline int giStringCtorCount() { return giStringCtors; }
+inline int giStringDtorCount() { return giStringDtors; }
+inline int giStringLiveCount() { return giStringLive; }
+struct GiStringRN {
+    int value;
+    int* resource;
+    GiStringRN(const char* p) : value(p == nullptr ? 53 : 59), resource(new int(1)) {
+        ++giStringCtors;
+        ++giStringLive;
+    }
+    ~GiStringRN() { delete resource; ++giStringDtors; --giStringLive; }
+};
 }

@@ -272,6 +272,7 @@ namespace cflat_cinterop
         std::string selectedCalleeTemplateArgs;
         std::vector<RawDefaultArg> selectedCalleeDefaults;
         std::string selectedCalleeSymbol;  // Itanium/MSVC symbol of the selected callee, external linkage only
+        std::string selectedCalleeOperator;  // operator spelling ("<<") when the selected callee is one
         bool variadic = false;
         bool isCxx = false;
         bool isInline = false;

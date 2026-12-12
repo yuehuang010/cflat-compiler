@@ -597,7 +597,8 @@ bool HasNonConstDefaultSuffix(const std::vector<cflat_cinterop::RawDefaultArg>& 
         {
             if (defaults[i].kind.empty()) return false;
             if (defaults[i].kind == "unsupported") continue;
-            if (defaults[i].kind == "nonconst") return true;
+            if (defaults[i].kind == "nonconst"
+                || defaults[i].kind == "nonconst_scalar_wrapper") return true;
         }
         return false;
 }

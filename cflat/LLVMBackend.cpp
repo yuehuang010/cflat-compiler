@@ -2416,7 +2416,7 @@ public:
 
             if (auto* declaration = external->declaration())
             {
-                RememberPriorConstNames(declaration, frame.namespaceName);
+                RememberPriorRootNames(declaration, frame.namespaceName);
                 continue;
             }
 
@@ -2447,17 +2447,14 @@ private:
         std::string namespaceName;
     };
 
-    void RememberPriorConstNames(CFlatParser::DeclarationContext* declaration,
+    void RememberPriorRootNames(CFlatParser::DeclarationContext* declaration,
                                  const std::string& namespaceName)
     {
         auto* specs = declaration->declarationSpecifiers();
         auto* list = declaration->initDeclaratorList();
         if (specs == nullptr || list == nullptr) return;
-        bool isConst = false;
-        for (auto* spec : specs->declarationSpecifier())
-            isConst = isConst || spec->typeQualifier() != nullptr;
-        if (!isConst) return;
 
+        // Every root declaration counts: a non-const global `A` can shadow a namespace `A.K`.
         for (auto* init : list->initDeclarator())
         {
             auto* declarator = init->declarator();
@@ -2465,7 +2462,7 @@ private:
             auto* identifier = LexicalDirectDeclaratorIdentifier(direct);
             if (identifier == nullptr) continue;
             const std::string name = identifier->getText();
-            priorConstNames_.insert(namespaceName.empty() ? name : namespaceName + "." + name);
+            priorRootNames_.insert(namespaceName.empty() ? name : namespaceName + "." + name);
         }
     }
 
@@ -2473,17 +2470,19 @@ private:
                               const std::string& namespaceName) const
     {
         if (node == nullptr) return false;
+        // The member after a `.` is not a name lookup: `A.K` names only `A` (and bare names).
+        if (dynamic_cast<CFlatParser::MemberNameTokenContext*>(node) != nullptr) return false;
         if (auto* terminal = dynamic_cast<antlr4::tree::TerminalNode*>(node))
         {
             if (terminal->getSymbol()->getType() != CFlatParser::Identifier) return false;
             const std::string name = terminal->getText();
             for (std::string scope = namespaceName; !scope.empty(); )
             {
-                if (priorConstNames_.count(scope + "." + name) != 0) return true;
+                if (priorRootNames_.count(scope + "." + name) != 0) return true;
                 auto separator = scope.rfind('.');
                 scope = separator == std::string::npos ? std::string{} : scope.substr(0, separator);
             }
-            return priorConstNames_.count(name) != 0;
+            return priorRootNames_.count(name) != 0;
         }
         for (auto* child : node->children)
             if (ReferencesPriorConst(child, namespaceName)) return true;
@@ -2493,7 +2492,7 @@ private:
     void PushSelectedIfConst(CFlatParser::IfConstDeclarationContext* ifConst,
                              bool inNamespace, const std::string& namespaceName)
     {
-        // A preceding root const is not seeded until after imports. Keep this arm late so the
+        // A preceding root declaration is not seeded until after imports. Keep this arm late so the
         // early walk cannot select against a same-named imported constant instead.
         if (ReferencesPriorConst(ifConst->expression(), namespaceName)) return;
         auto decision = FoldCompileTimeInt(compiler_, ifConst->expression());
@@ -2517,7 +2516,7 @@ private:
 
     LLVMBackend* compiler_ = nullptr;
     std::vector<Frame> frames_;
-    std::unordered_set<std::string> priorConstNames_;
+    std::unordered_set<std::string> priorRootNames_;
 };
 
 } // namespace
@@ -5869,6 +5868,7 @@ void LLVMBackend::ResetForReanalysis()
     activeCxxRequestGroup_ = nullptr;
     cxxTemplateOwnerGroup_.clear();
     cxxFreeWrapperGroups_.clear();
+    cxxDirectRoutedTemplateWrappers_.clear();
     cxxDirectCalleeGetters_.clear();
     cxxDirectCalleeThisAdjust_.clear();
     cxxDirectCalleeSymbols_.clear();

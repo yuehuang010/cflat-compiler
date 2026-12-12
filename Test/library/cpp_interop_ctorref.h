@@ -927,3 +927,61 @@ struct ScalarRefPtr {
 inline const long& scalar_cref(const long& x) { return x; }
 inline long& scalar_refl(long& x) { return x; }
 }
+// BRACE: class-element brace lists built in the caller (trace digits: ctor value, 7 copy, 8 move,
+// value % 10 + 4 dtor, 9 mark), and class arguments into a forwarding / lvalue ctor pack.
+namespace cppcr {
+inline long long brct_trace = 0;
+inline void brct_ev(int digit) { brct_trace = brct_trace * 10 + digit; }
+inline int brct_mark() { brct_ev(9); return 0; }
+inline long long brct_take() { long long t = brct_trace; brct_trace = 0; return t; }
+struct BrcTE {
+    int value;
+    BrcTE(int v) : value(v) { brct_ev(v); }
+    BrcTE(const BrcTE& other) : value(other.value) { brct_ev(7); }
+    BrcTE(BrcTE&& other) : value(other.value) { brct_ev(8); }
+    ~BrcTE() { brct_ev(value % 10 + 4); }
+};
+inline int brct_fr(std::initializer_list<BrcTE> values) {
+    int result = 0;
+    for (const BrcTE& value : values) result = result * 10 + value.value;
+    return result;
+}
+inline int brct_fr2(std::initializer_list<BrcTE> values, int k) { return brct_fr(values) * 10 + k; }
+inline int brct_fr5(std::initializer_list<BrcTE> values, int k) { return brct_fr(values) * 10 + k; }
+inline int brct_fr5(int a, int k) { return a + k; }
+inline int brct_fr6(std::initializer_list<BrcTE> values, int k, int j = 3) { return brct_fr(values) * 10 + k + j; }
+struct BrcTM { int m(std::initializer_list<BrcTE> values, int k) { return brct_fr(values) * 10 + k; } };
+struct BrcTS3 { int w; BrcTS3(std::initializer_list<BrcTE> values, int k) : w(brct_fr(values) * 10 + k) {} };
+inline int brct_g(std::initializer_list<int> values) { return 100 + (int)values.size(); }
+inline int brct_g(std::initializer_list<BrcTE> values) { return 200 + (int)values.size(); }
+inline int brct_strs(std::initializer_list<std::string> v) { int r = 0; for (auto& s : v) r = r * 10 + (int)s.size(); return r; }
+inline int brct_h(std::initializer_list<int> values) { return 100 + *values.begin() * 10 + (int)values.size(); }
+inline int brct_h(std::initializer_list<BrcTE> values) { return 200 + (int)values.size(); }
+struct BrcPkC {
+    inline static int made = 0, copies = 0, moves = 0, gone = 0;
+    int v;
+    BrcPkC(int x) : v(x) { ++made; }
+    BrcPkC(const BrcPkC& o) : v(o.v) { ++copies; }
+    BrcPkC(BrcPkC&& o) : v(o.v) { ++moves; }
+    ~BrcPkC() { ++gone; }
+};
+template <class T> struct BrcPackCls {
+    int which; long tag;
+    BrcPackCls(std::initializer_list<T>, long) : which(1), tag(0) {}
+    template <class... A> BrcPackCls(std::initializer_list<T>, A&&... a) : which(2), tag(0) { ((tag = tag * 10 + a.v), ...); }
+};
+template <class T> struct BrcPackMut {
+    int which;
+    BrcPackMut(std::initializer_list<T>, long) : which(1) {}
+    template <class... A> BrcPackMut(std::initializer_list<T>, A&... a) : which(2) { ((a.v += 10), ...); }
+};
+}
+// BRACE: a function name whose pointee const differs from the function-pointer parameter is not
+// viable, so the other overload wins in either declaration order (clang 1, 1).
+namespace cppcr {
+inline void brcfp_g(const int*) { }
+inline int brcfp_f(bool, std::initializer_list<long>) { return 1; }
+inline int brcfp_f(void (*)(int*), std::initializer_list<long>) { return 2; }
+inline int brcfp_fb(void (*)(int*), std::initializer_list<long>) { return 2; }
+inline int brcfp_fb(bool, std::initializer_list<long>) { return 1; }
+}

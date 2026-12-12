@@ -44,6 +44,12 @@ struct W
     W(int x, BV b) noexcept : v(b.v + x + 1000) {}
 };
 
+// MIXCOND5: overloaded, template-ctor and `const T&` constructors take a mixed `?:` argument.
+struct W2 { int v; W2(BV b) noexcept : v(b.v + 1000) {} W2(A a) noexcept : v(a.v + 2000) {} };
+struct W12 { int v; W12(BV b) noexcept : v(b.v + 1000) {} W12(int x) noexcept : v(x) {} };
+struct W6 { int v; W6(BV b) noexcept : v(b.v + 1000) {} template <class T> W6(T, int) noexcept : v(6) {} };
+struct WR2 { int v; WR2(const BV& b) noexcept : v(b.v + 3000) {} WR2(int x) noexcept : v(x) {} };
+
 inline A mkA(int value) noexcept { return A(value); }
 inline BV mkBV(int value = 20) noexcept { return BV(value); }
 inline int ctakeBV(BV value) noexcept { return value.v; }

@@ -41,4 +41,14 @@ namespace cppdefcls
         ~Implicit() noexcept { mark('y'); --live; }
     };
     inline Implicit make_implicit(int n) noexcept { return Implicit(n); }
+
+    // The move constructor empties its source (-1), so a later reader sees the moved-from state.
+    struct MoveClear
+    {
+        int v;
+        explicit MoveClear(int x) noexcept : v(x) { mark('b'); ++live; }
+        MoveClear(const MoveClear& other) noexcept : v(other.v) { mark('p'); ++live; }
+        MoveClear(MoveClear&& other) noexcept : v(other.v) { other.v = -1; mark('m'); ++live; }
+        ~MoveClear() noexcept { mark('y'); --live; }
+    };
 }

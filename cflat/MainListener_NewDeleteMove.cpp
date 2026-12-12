@@ -513,12 +513,14 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
                     }
                     // DIRORD: a by-value class lvalue with a later sibling that may have an effect is
                     // copied at its position (clang's order); the selected constructor decides at the call.
-                    if (!braceCxxArgs && !ctorRefTernary && !ternaryElisionArm && !selfElisionArm
+                    // `new K{...}` elements are positional by construction (braceCxxArgs).
+                    if (!ctorRefTernary && !ternaryElisionArm && !selfElisionArm
                         && !nv.IsRvalue && !nv.IsExplicitMove && nv.Storage != nullptr
                         && !nv.IsCxxDirectConstruction && nv.CxxClosureSignature.empty()
                         && !nv.TypeAndValue.Pointer && nv.TypeAndValue.PointerDepth == 0
                         && !nv.TypeAndValue.IsInterface && compiler->IsCxxRecord(nv.TypeAndValue.TypeName)
                         && [&]() {
+                            if (braceCxxArgs) return true;
                             auto* argList = ctx->argumentExpressionList();
                             if (argList == nullptr) return false;
                             for (auto* na : argList->argumentNamedExpression())

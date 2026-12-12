@@ -8310,6 +8310,42 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                         allOmittedHaveFactories = false;
                         break;
                     }
+                    // The inline default reads earlier formals unconverted: an argument that still
+                    // needs a conversion to its formal's type keeps the call on the wrapper.
+                    if (auto contexts = cflatDefaultArgumentContexts.find(declaration.UniqueName);
+                        contexts != cflatDefaultArgumentContexts.end() && i < contexts->second.size()
+                        && contexts->second[i].InlineReadsFormal)
+                    {
+                        bool exactArguments = true;
+                        for (size_t k = 0; k < callArguments.size() && k < binding.PosMap.size(); ++k)
+                        {
+                            const int64_t position = binding.PosMap[k];
+                            if (position < 0
+                                || static_cast<size_t>(position) >= declaration.Parameters.size())
+                                continue;
+                            if (declaration.IsMethod && position == 0) continue;   // the receiver
+                            TypeAndValue formal = declaration.Parameters[static_cast<size_t>(position)];
+                            const NamedVariable& actual = callArguments[k];
+                            if (!formal.Pointer) { formal.IsAlias = false; formal.IsRvalueRef = false; }
+                            llvm::Type* formalType = GetType(formal);
+                            llvm::Type* actualType = actual.BaseType != nullptr ? actual.BaseType
+                                : actual.Primary != nullptr ? actual.Primary->getType() : nullptr;
+                            // An integer literal is typed by its smallest fit; it widens losslessly.
+                            const bool widenedLiteral = formalType != nullptr && actualType != nullptr
+                                && formalType->isIntegerTy() && actualType->isIntegerTy()
+                                && llvm::isa_and_nonnull<llvm::ConstantInt>(actual.Primary)
+                                && actualType->getIntegerBitWidth() <= formalType->getIntegerBitWidth();
+                            if (formalType == nullptr || (actualType != formalType && !widenedLiteral)
+                                || (formal.Pointer && (actual.TypeAndValue.TypeName != formal.TypeName
+                                    || actual.TypeAndValue.PointerDepth != formal.PointerDepth)))
+                                exactArguments = false;
+                        }
+                        if (!exactArguments)
+                        {
+                            allOmittedHaveFactories = false;
+                            break;
+                        }
+                    }
                     const TypeAndValue& param = declaration.Parameters[i];
                     if ((!param.Pointer && !param.IsAlias && !param.IsRvalueRef
                             && HasCxxClassMember(param.TypeName))
@@ -8317,6 +8353,45 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                         hasOmittedClassDefault = true;
                 }
                 if (!allOmittedHaveFactories || !hasOmittedClassDefault) continue;
+                // The call site defers a by-value C++ object default that follows a C++ argument it
+                // cannot prove an owned prvalue (an omitted earlier default may yield an lvalue). Every
+                // later default then waits for the deferred pass, which lowers only scalars and C++
+                // objects: any other later kind keeps the whole call on the wrapper (in order).
+                {
+                    auto cxxByValue = [&](size_t index) {
+                        const TypeAndValue& p = declaration.Parameters[index];
+                        return !p.Pointer && !p.IsAlias && !p.IsRvalueRef
+                            && IsForeignNontrivialCxxClass(p.TypeName);
+                    };
+                    auto deferredLowerable = [&](size_t index) {
+                        const TypeAndValue& p = declaration.Parameters[index];
+                        return cxxByValue(index) || (p.IsPrimitive() && !p.Pointer && !p.IsAlias
+                            && !p.IsRvalueRef && !p.IsArrayView);
+                    };
+                    std::vector<const NamedVariable*> explicitAt(declaration.Parameters.size(), nullptr);
+                    for (size_t k = 0; k < callArguments.size() && k < binding.PosMap.size(); ++k)
+                        if (binding.PosMap[k] >= 0
+                            && static_cast<size_t>(binding.PosMap[k]) < explicitAt.size())
+                            explicitAt[static_cast<size_t>(binding.PosMap[k])] = &callArguments[k];
+                    bool unprovenCxxBefore = false;
+                    bool deferred = false;
+                    bool outOfOrder = false;
+                    for (size_t i = 0; i < declaration.Parameters.size() && !outOfOrder; ++i)
+                    {
+                        if (!supplied[i])
+                        {
+                            if (deferred && !deferredLowerable(i)) outOfOrder = true;
+                            if (cxxByValue(i) && unprovenCxxBefore) deferred = true;
+                        }
+                        if (!cxxByValue(i)) continue;
+                        llvm::Type* slotTy = i < declaration.Recipe.paramSlots.size()
+                            ? declaration.Recipe.paramSlots[i].structTy : nullptr;
+                        if (!supplied[i] || explicitAt[i] == nullptr
+                            || !IsOwnedCxxPrvalueArgument(*explicitAt[i], slotTy))
+                            unprovenCxxBefore = true;
+                    }
+                    if (outOfOrder) continue;
+                }
                 if (!callArguments.empty()
                     && MatchFunction(callArguments, declaration.Parameters, declaration.Variadic,
                                      true, &declaration.DefaultArguments).empty())
@@ -10059,8 +10134,20 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                                 && (initializer->Default() != nullptr
                                     || initializer->LeftBrace() != nullptr));
                     };
-                    bool deferFactory = false;
-                    for (size_t argIndex = 0; argIndex < matched.size()
+                    // A deferred (-3 / -2) default is filled after the C++ parameter slots are built:
+                    // a by-value C++ object, or a scalar after a deferred default (left to right).
+                    const auto& defaultParam = candidate.Parameters[i];
+                    const bool deferrableDefault = i < candidate.Recipe.paramSlots.size()
+                        && candidate.Recipe.paramSlots[i].kind == AbiSlot::ByVal
+                        && IsForeignNontrivialCxxClass(defaultParam.TypeName);
+                    const bool deferrableScalar = !deferrableDefault && defaultParam.IsPrimitive()
+                        && !defaultParam.Pointer && !defaultParam.IsAlias
+                        && !defaultParam.IsRvalueRef && !defaultParam.IsArrayView;
+                    bool deferFactory = deferrableScalar
+                        && std::any_of(matched.begin(), matched.end(), [](const NamedVariable& m) {
+                               return m.CxxDefaultInitIndex == -3 || m.CxxDefaultInitIndex == -2;
+                           });
+                    for (size_t argIndex = 0; deferrableDefault && argIndex < matched.size()
                          && argIndex < candidate.Parameters.size()
                          && argIndex < candidate.Recipe.paramSlots.size(); ++argIndex)
                     {
@@ -10101,6 +10188,28 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                                 {
                                     parsed.Storage = lastLoweredRetTemp_;
                                     parsed.IsCxxPrvalueTemp = true;
+                                }
+                                // A scalar default converts like the declaration `T p = expr;`.
+                                llvm::Type* scalarType = deferrableScalar
+                                    ? GetType(candidate.Parameters[i]) : nullptr;
+                                if (scalarType != nullptr && parsed.Primary != nullptr
+                                    && parsed.Primary->getType() != scalarType
+                                    && (parsed.Primary->getType()->isIntegerTy()
+                                        || parsed.Primary->getType()->isFloatingPointTy()))
+                                {
+                                    const bool sourceUnsigned
+                                        = parsed.TypeAndValue.IsUnsignedInteger() != -1;
+                                    llvm::Value* converted = scalarType->isIntegerTy(1)
+                                        ? CoerceToBoolCondition(parsed.Primary)
+                                        : ConvertScalarToType(parsed.Primary, scalarType, sourceUnsigned,
+                                              candidate.Parameters[i].IsUnsignedInteger() != -1);
+                                    NamedVariable scalar;
+                                    scalar.TypeAndValue = candidate.Parameters[i];
+                                    scalar.Primary = converted;
+                                    scalar.BaseType = converted->getType();
+                                    scalar.IsRvalue = true;
+                                    scalar.IsDefaultParamForward = true;
+                                    parsed = std::move(scalar);
                                 }
                                 value = std::move(parsed);
                                 evaluatedInline = true;
@@ -10517,8 +10626,23 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
             RefuseConstReceiverMethodCall(candidate, matched.front(), functionName, receiverText);
         auto candParamItr = candidate.Parameters.begin();
         size_t argIndex = 0;
+        // Deferred scalar defaults: (matched index, argList position), filled in parameter order below.
+        std::vector<std::pair<size_t, size_t>> deferredScalarArgs;
         for (auto& arg : matched)
         {
+            if ((arg.CxxDefaultInitIndex == -3 || arg.CxxDefaultInitIndex == -2)
+                && arg.Primary == nullptr && arg.Storage == nullptr
+                && argIndex < candidate.Parameters.size()
+                && !IsForeignNontrivialCxxClass(candidate.Parameters[argIndex].TypeName))
+            {
+                llvm::Type* placeholderType = GetType(candidate.Parameters[argIndex]);
+                deferredScalarArgs.push_back({ argIndex, argList.size() });
+                argList.push_back(placeholderType != nullptr
+                    ? llvm::PoisonValue::get(placeholderType) : nullptr);
+                if (candParamItr != candidate.Parameters.end() - 1) ++candParamItr;
+                argIndex++;
+                continue;
+            }
             // Variadic arguments past the declared parameter list must not be dispatched
             // through pointer-parameter logic (candParamItr points at the last declared
             // param, which for printf is 'ptr %fmt' - causing all variadic args to be
@@ -12213,9 +12337,70 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
         if (candidate.Recipe.hasLowering && (candidate.IsCxx || cxxClassReturn || cxxClassParam))
         {
             size_t insertedCxxParamTemps = 0;
+            // An earlier C++ object already built in its parameter slot is the formal a deferred
+            // default names: `move a` / `a.v = 1` act on it, never on the caller's source.
+            auto evaluateDeferredDefault = [&](size_t i) {
+                std::vector<NamedVariable> boundArgs = matched;
+                std::vector<bool> rebound(boundArgs.size(), false);
+                for (size_t j = 0; j < i && j < cxxIndirectArgAddrs.size()
+                     && j < boundArgs.size(); ++j)
+                {
+                    if (cxxIndirectArgAddrs[j] == nullptr
+                        || candidate.Recipe.paramSlots[j].kind != AbiSlot::ByVal
+                        || candidate.Recipe.paramSlots[j].structTy == nullptr
+                        || !IsForeignNontrivialCxxClass(candidate.Parameters[j].TypeName))
+                        continue;
+                    NamedVariable formal;
+                    formal.TypeAndValue = candidate.Parameters[j];
+                    formal.Storage = cxxIndirectArgAddrs[j];
+                    formal.BaseType = candidate.Recipe.paramSlots[j].structTy;
+                    formal.Primary = CreateLoad(formal.BaseType, formal.Storage);
+                    boundArgs[j] = std::move(formal);
+                    rebound[j] = true;
+                }
+                NamedVariable parsed = cflatDefaultArgumentEvaluator(
+                    candidate.UniqueName, i, candidate.Parameters[i], boundArgs);
+                for (size_t j = 0; j < boundArgs.size() && j < matched.size(); ++j)
+                    if (!rebound[j]) matched[j] = std::move(boundArgs[j]);
+                return parsed;
+            };
             for (size_t i = 0; i < candidate.Recipe.paramSlots.size()
                             && i < candidate.Parameters.size(); ++i)
             {
+                auto deferredScalar = std::find_if(deferredScalarArgs.begin(), deferredScalarArgs.end(),
+                    [&](const auto& entry) { return entry.first == i; });
+                if (deferredScalar != deferredScalarArgs.end())
+                {
+                    const auto& param = candidate.Parameters[i];
+                    llvm::Value* value = nullptr;
+                    bool sourceUnsigned = false;
+                    if (matched[i].CxxDefaultInitIndex == -3 && cflatDefaultArgumentEvaluator)
+                    {
+                        NamedVariable parsed = evaluateDeferredDefault(i);
+                        value = parsed.Primary;
+                        if (value == nullptr && parsed.Storage != nullptr)
+                            value = CreateLoad(GetType(parsed.TypeAndValue), parsed.Storage);
+                        sourceUnsigned = parsed.TypeAndValue.IsUnsignedInteger() != -1;
+                    }
+                    if (value == nullptr)
+                        value = CreateOverloadedFunctionCall(matched[i].CallerName, {});
+                    llvm::Type* target = argList[deferredScalar->second] != nullptr
+                        ? argList[deferredScalar->second]->getType() : nullptr;
+                    if (value == nullptr || target == nullptr)
+                        LogErrorMessage("cannot evaluate default argument for parameter '{}' of '{}'",
+                                        { param.VariableName, diagnosticFunctionName });
+                    if (target->isIntegerTy(1) && !value->getType()->isIntegerTy(1))
+                        value = CoerceToBoolCondition(value);
+                    else if (value->getType() != target)
+                        value = ConvertScalarToType(value, target, sourceUnsigned,
+                                                    param.IsUnsignedInteger() != -1);
+                    matched[i].Primary = value;
+                    matched[i].BaseType = value->getType();
+                    matched[i].IsRvalue = true;
+                    matched[i].CxxDefaultInitIndex = -1;
+                    argList[deferredScalar->second] = value;
+                    continue;
+                }
                 if (candidate.Recipe.paramSlots[i].kind != AbiSlot::ByVal) continue;
                 const std::string& pn = candidate.Parameters[i].TypeName;
                 const bool cxxObject = IsForeignNontrivialCxxClass(pn);
@@ -12225,9 +12410,7 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                     && matched[i].CxxDefaultInitIndex == -3)
                 {
                     NamedVariable parsed;
-                    if (cflatDefaultArgumentEvaluator)
-                        parsed = cflatDefaultArgumentEvaluator(
-                            candidate.UniqueName, i, candidate.Parameters[i], matched);
+                    if (cflatDefaultArgumentEvaluator) parsed = evaluateDeferredDefault(i);
                     if (parsed.Primary == nullptr && parsed.Storage == nullptr)
                     {
                         llvm::Value* generated =
