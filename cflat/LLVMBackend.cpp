@@ -5812,10 +5812,12 @@ void LLVMBackend::ReleaseCxxIncrementalGroups()
 void LLVMBackend::ResetForReanalysis()
 {
     printedDiagnostics_.clear();
+    anonRecordDeclHeaders_.clear();
     viewFieldBorrows_.clear();
     viewFieldBorrowIds_.clear();
     movedStateMergeStack_.reset();
     nativeConvertingCtorArgs_ = false;
+    implicitUniqueReset = false;   // a throw inside the implicit reset must not leak the window
     cflatDefaultArgumentContexts.clear();
     activeCFlatDefaultArgumentEvaluations.clear();
     scanTimeGlobalVariableTypes_.clear();
@@ -5943,6 +5945,9 @@ void LLVMBackend::ResetForReanalysis()
     cxxDirectCalleeSymbols_.clear();
     cxxFunctionTemplates_.clear();
     cxxFunctionTemplateOwnerGroup_.clear();
+    cxxAmbiguousAnonTemplates_.clear();
+    cxxAnonTemplateSites_.clear();
+    cxxNamedTemplateFiles_.clear();
     cxxNonPublicMemberOperatorTemplates_.clear();
     cxxFunctionSignatures_.clear();
     cxxFunctionParameterSpellingsByLinkage_.clear();
@@ -5968,8 +5973,11 @@ void LLVMBackend::ResetForReanalysis()
     completingCxxSpecialMembers_ = false;
     cxxPendingSpecialBySpelling_.clear();
     cxxForeignNamespaces_.clear();
+    cxxAnonymousNamespaceClassNames_.clear();
     cxxNestedNamespaceNames_.clear();
     cxxHeaderGlobalSymbols_.clear();
+    cxxFoldedObjectSymbols_.clear();
+    cxxFoldedObjectShadows_.clear();
     cxxThreadLocalAccessors_.clear();
     cxxThreadLocalNames_.clear();
     cxxEarlyMoveBranches_.clear();
@@ -6147,6 +6155,7 @@ void LLVMBackend::ResetForReanalysis()
     cxxUdcByValueRedirect_ = false;
     cxxXvaluePointerConversions_.clear();
     cxxTernaryVerdicts_.clear();
+    cxxCompoundVerdicts_.clear();
     cxxAssignRefusals_.clear();
     cxxTriviallyCopyableRecords_.clear();
     cxxNontrivialRecords_.clear();
@@ -6269,6 +6278,8 @@ void LLVMBackend::ResetForReanalysis()
     scopedEnumTypes_.clear();
     scopedCppEnumeratorHints_.clear();
     importedEnumeratorGlobals_.clear();
+    cxxAnonEnumeratorFiles_.clear();
+    cxxClashedAnonEnums_.clear();
     cxxUnnamedEnumExpressions_.clear();
     cxxUnnamedEnumAliases_.clear();
     cxxUnnamedEnumAliasByType_.clear();
@@ -6367,6 +6378,7 @@ void LLVMBackend::ResetForReanalysis()
     lastTernaryJoinShape = {};
     lastCallReturnValueCv_ = 0;
     cxxFilteredOperatorCandidates_.clear();
+    cxxOfferedTemplateBinding_.clear();
     lastCallReturnsOwned = false;
     lastOwningResult = false;
     lastMovedFromContainerSlot = false;
@@ -6453,6 +6465,7 @@ void LLVMBackend::ResetForReanalysis()
     pendingInitAllocAlign = 0;
     lastCallReturnsAllocAlign = 0;
     lastCallIsBonded = false;
+    cxxOperatorClassRefConversion = false;
     cxxEarlyMovedSources_.clear();
     lastCxxRequestClangRejected_ = false;
     lastCxxVariadicCtorClangRefused_ = false;
@@ -8777,6 +8790,7 @@ static llvm::json::Object SerializeFuncSym(const std::string& key, const FS& s)
     if (s.LambdaNamesReturnTypeParam) o["lnrp"] = true;
     if (s.ReturnsGlobalBorrow) o["rgb"] = true;
     if (s.ReturnsParameterBorrow) o["rpb"] = true;
+    if (s.ReturnsInferredOwned) o["rio"] = true;
     if (s.ReturnsSingleParameterIndex >= 0) o["rpi"] = s.ReturnsSingleParameterIndex;
     if (s.HasCFlatBody) o["cb"] = true;
     if (s.CannotUnwind) o["nu"] = true;
@@ -9649,6 +9663,8 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
     scopedEnumTypes_.clear();
     scopedCppEnumeratorHints_.clear();
     importedEnumeratorGlobals_.clear();
+    cxxAnonEnumeratorFiles_.clear();
+    cxxClashedAnonEnums_.clear();
     cxxUnnamedEnumExpressions_.clear();
     cxxUnnamedEnumAliases_.clear();
     cxxUnnamedEnumAliasByType_.clear();
@@ -9784,6 +9800,7 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
             if (auto v = fo->getBoolean("lnrp")) sym.LambdaNamesReturnTypeParam = *v;
             if (auto v = fo->getBoolean("rgb")) sym.ReturnsGlobalBorrow = *v;
             if (auto v = fo->getBoolean("rpb")) sym.ReturnsParameterBorrow = *v;
+            if (auto v = fo->getBoolean("rio")) sym.ReturnsInferredOwned = *v;
             if (auto v = fo->getInteger("rpi"))
                 sym.ReturnsSingleParameterIndex = static_cast<int>(*v);
             if (auto v = fo->getBoolean("cb")) sym.HasCFlatBody = *v;

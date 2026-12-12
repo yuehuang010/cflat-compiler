@@ -1,0 +1,10 @@
+// Same refusal when the later header uses the anonymous-namespace record only as a by-value
+// parameter (its record is never otherwise extracted). One import-time expectation per file.
+expect_error("is declared in an anonymous namespace in both 'cpp_anon_h1.hpp' and 'cpp_anon_h3.hpp'");
+import cpp "cpp_anon_h1.hpp";
+import cpp "cpp_anon_h3.hpp";
+
+extern int main()
+{
+    return 0;
+}

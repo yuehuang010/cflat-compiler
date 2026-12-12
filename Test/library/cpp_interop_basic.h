@@ -4565,3 +4565,78 @@ inline int srf_takekr(SrfPk*&& p) { return p->v; }
 struct SrfPrCtor { int v; SrfPrCtor(int*&& p) : v(*p) {} };
 struct SrfCprCtor { int v; SrfCprCtor(const int*&& p) : v(*p + 1) {} };
 template <class T> int srf_tq(int*&& p, T k) { return *p + k; }
+struct SrfCtorWrap { int v; SrfCtorWrap(int* const& p) : v(*p + 20) {} };
+struct SrfCtorOver { int v; SrfCtorOver(int*&& p) : v(*p) {} SrfCtorOver(SrfCtorWrap w) : v(w.v) {} };
+struct SrfCtorTemplate { int v; SrfCtorTemplate(int*&& p) : v(*p) {} template<class T> SrfCtorTemplate(T&&) : v(35) {} };
+struct SrfCtorBool { int v; SrfCtorBool(int*&& p) : v(*p) {} SrfCtorBool(bool) : v(40) {} };
+struct SrfCtorConstRef { int v; SrfCtorConstRef(int*&& p) : v(*p) {} SrfCtorConstRef(int* const&) : v(55) {} };
+inline int srf_ctorov_over(int*&&) { return 1; }
+inline int srf_ctorov_over(int* const&) { return 2; }
+inline int srf_ctorov_over(const int* const&) { return 2; }
+template<class T> inline int srf_ctorov_tov(int*&&, T) { return 1; }
+template<class T> inline int srf_ctorov_tov(int* const&, T) { return 2; }
+template<class T> inline int srf_ctorov_tcov(T*&&) { return 1; }
+template<class T> inline int srf_ctorov_tcov(T* const&) { return 2; }
+inline int srf_ctorov_tqo(int*&&) { return 1; }
+template<class T> inline int srf_ctorov_tqo(T* const&) { return 2; }
+inline int srf_ctorov_forward_choice(int*&&) { return 3; }
+inline int srf_ctorov_forward_choice(int*&) { return 4; }
+template<class T> inline int srf_ctorov_forward(T&& p) { return srf_ctorov_forward_choice(static_cast<T&&>(p)); }
+
+// MVCGLB: C++ const globals refuse a move; a non-const global moves whole.
+inline int mvcglb_nint = 3;
+struct MvcglbBox { int v; MvcglbBox(int x) : v(x) {} MvcglbBox(const MvcglbBox& o) : v(o.v) {} };
+inline MvcglbBox mvcglb_nbox(4);
+inline MvcglbBox* const mvcglb_gpb = &mvcglb_nbox;
+struct MvcglbG { int* p; };
+inline int mvcglb_fh = 7;
+inline const MvcglbG mvcglb_gs{&mvcglb_fh};
+// FWRANK: a forwarding T&& beside a non-template const& overload. Clang ranks each argument category.
+inline int srf_fwdrank_value = 5;
+inline int* const srf_fwdrank_cptr = &srf_fwdrank_value;
+inline int* srf_fwdrank_mkp() { return &srf_fwdrank_value; }
+template<class T> inline int srf_fwdrank_p(T&&) { return 60; }
+inline int srf_fwdrank_p(int* const&) { return 61; }
+template<class T> inline int srf_fwdrank_i(T&&) { return 60; }
+inline int srf_fwdrank_i(const int&) { return 61; }
+// FWCTOR: a forwarding ctor / T&& beside a non-template const& (const lvalue ties it, a const xvalue binds T&&).
+struct SrfFwctorK { int v; template<class T> SrfFwctorK(T&&) : v(60) {} SrfFwctorK(const int&) : v(61) {} };
+template<class T> inline int srf_fwctor_d(T&&) { return 60; }
+inline int srf_fwctor_d(const int&&) { return 61; }
+inline const int srf_fwctor_gci = 7;
+template<class T> inline int srf_fwctor_f(T&&) { return 60; }
+inline int srf_fwctor_f(const int&) { return 61; }
+template<class T> struct SrfFwctorW { T x; };
+template<class T> inline int srf_fwctor_w(SrfFwctorW<T>&&) { return 60; }
+inline int srf_fwctor_w(const SrfFwctorW<int>&) { return 61; }
+// FOLDGLB: a folded const global read at a C++ reference binds the global's own object (its address).
+inline const int srf_fgl_gci = 7;
+inline const int* srf_fgl_addr() { return &srf_fgl_gci; }
+inline bool srf_fgl_same(const int& r) { return &r == srf_fgl_addr(); }
+template<class T> inline bool srf_fgl_fwd(T&& r) { return &r == srf_fgl_addr(); }
+template<class T> inline bool srf_fgl_ref(T& r) { return &r == srf_fgl_addr(); }
+inline int srf_fgl_rr(int&& x) { return x; }
+inline int srf_fgl_byval(int) { return 1; }
+inline int srf_fgl_byval(const int&) { return 2; }
+template<int N> inline int srf_fgl_tn() { return N; }
+// FOLDID: namespaced and class-static folded consts bind their C++ objects; a ?: of two
+// folded const globals is an lvalue naming the selected object.
+namespace srf_fid { inline constexpr int nv = 9; }
+struct SrfFidS { static constexpr int v = 3; };
+inline const int srf_fid_g2 = 17;
+inline bool srf_fid_same_nv(const int& r) { return &r == &srf_fid::nv; }
+inline bool srf_fid_same_v(const int& r) { return &r == &SrfFidS::v; }
+template<class T> inline bool srf_fid_fwd_v(T&& r) { return &r == &SrfFidS::v; }
+inline bool srf_fid_same_g2(const int& r) { return &r == &srf_fid_g2; }
+inline bool srf_fid_yes() { return true; }
+inline int srf_fid_rr(int&& x) { return x; }
+inline const int srf_fid_g3 = 23;
+inline bool srf_fid_same_g3(const int& r) { return &r == &srf_fid_g3; }
+// FOLDMIX: a folded const global beside a non-folded lvalue of its type; the join names the selected object.
+inline int srf_fmx_nf = 4;
+inline bool srf_fmx_same(const int& r, const int* p) { return &r == p; }
+inline const int* srf_fmx_g2() { return &srf_fid_g2; }
+inline const int* srf_fmx_nfaddr() { return &srf_fmx_nf; }
+inline unsigned srf_fmx_ru(unsigned&& x) { return x; }
+inline int srf_fmx_rs(int&& x) { return x; }
+inline int srf_fmx_mut(int& r) { r = 42; return r; }

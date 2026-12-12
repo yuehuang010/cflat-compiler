@@ -154,5 +154,201 @@ extern int main()
         cxxconvlq.DLOQ dloqMove = default;
         if (move dloqMove) {}
     }
+    // DELTPL: the deleted conversion template wins for a non-const lvalue in every bool context.
+    expect_error("is deleted") {
+        cxxconvlq.DTT dttIf = default;
+        if (dttIf) {}
+    }
+    expect_error("is deleted") {
+        cxxconvlq.DTT dttNot = default;
+        bool notDtt = !dttNot;
+    }
+    expect_error("is deleted") {
+        cxxconvlq.DTT dttWhile = default;
+        while (dttWhile) { break; }
+    }
+    expect_error("is deleted") {
+        cxxconvlq.DTT dttTernary = default;
+        int dttChoice = dttTernary ? 1 : 2;
+    }
+    expect_error("is deleted") {
+        cxxconvlq.DTT dttAnd = default;
+        if (dttAnd && true) {}
+    }
+    expect_error("is deleted") {
+        cxxconvlq.DTT dttOr = default;
+        if (dttOr || false) {}
+    }
+    // DELTPL explicit casts keep the lvalue deleted error and report the xvalue's & refusal.
+    expect_error("is deleted") {
+        cxxconvlq.DLOQ dloqCastLvalue = default;
+        bool dloqCast = (bool)dloqCastLvalue;
+    }
+    expect_error("is &-qualified and cannot be called on an rvalue receiver") {
+        cxxconvlq.DLOQ dloqCastXvalue = default;
+        bool dloqCast = (bool)move dloqCastXvalue;
+    }
+    // DELGEN: Clang selects and then refuses each deleted conversion-function template.
+    expect_error("is deleted") {
+        cxxconvlq.DTTUnqualified dttu = default;
+        if (dttu) {}
+    }
+    expect_error("is deleted") {
+        cxxconvlq.DTTUnqualifiedBool dttub = default;
+        bool dttubNot = !dttub;
+    }
+    // DELCAST: an explicit cast spelling selects the same deleted template clang does.
+    expect_error("is deleted") {
+        cxxconvlq.DTT dtc = default;
+        int dtcInt = (int)dtc;
+    }
+    expect_error("is deleted") {
+        cxxconvlq.DTT dtcLong = default;
+        long dtcLongValue = (long)dtcLong;
+    }
+    expect_error("is deleted") {
+        cxxconvlq.DTT dtcDouble = default;
+        double dtcDoubleValue = (double)dtcDouble;
+    }
+    // DELPTR: pointer targets select the deleted `operator T()` in explicit and implicit forms.
+    expect_error("is deleted") {
+        cxxconvlq.DTT dtcIntPointer = default;
+        int* dtcIntPointerValue = (int*)dtcIntPointer;
+    }
+    expect_error("is deleted") {
+        cxxconvlq.DTT dtcConstIntPointer = default;
+        const int* dtcConstIntPointerValue = (const int*)dtcConstIntPointer;
+    }
+    expect_error("is deleted") {
+        cxxconvlq.DTT dtcVoidPointer = default;
+        void* dtcVoidPointerValue = (void*)dtcVoidPointer;
+    }
+    expect_error("no 'operator cxxconvlq.DTTTarget*' defined") {
+        cxxconvlq.DTT dtcClassPointer = default;
+        cxxconvlq.DTTTarget* dtcClassPointerValue = (cxxconvlq.DTTTarget*)dtcClassPointer;
+    }
+    expect_error("is deleted") {
+        cxxconvlq.DTT dtcIntPointerPointer = default;
+        int** dtcIntPointerPointerValue = (int**)dtcIntPointerPointer;
+    }
+    expect_error("is deleted") {
+        cxxconvlq.DTT dtcImplicitIntPointer = default;
+        int* dtcImplicitIntPointerValue = dtcImplicitIntPointer;
+    }
+    expect_error("is deleted") {
+        cxxconvlq.DTT dtcImplicitConstIntPointer = default;
+        const int* dtcImplicitConstIntPointerValue = dtcImplicitConstIntPointer;
+    }
+    expect_error("is deleted") {
+        cxxconvlq.DTT dtcImplicitVoidPointer = default;
+        void* dtcImplicitVoidPointerValue = dtcImplicitVoidPointer;
+    }
+    expect_error("the right-hand side must be a pointer") {
+        cxxconvlq.DTT dtcImplicitClassPointer = default;
+        cxxconvlq.DTTTarget* dtcImplicitClassPointerValue = dtcImplicitClassPointer;
+    }
+    expect_error("is deleted") {
+        cxxconvlq.DTT dtcImplicitIntPointerPointer = default;
+        int** dtcImplicitIntPointerPointerValue = dtcImplicitIntPointerPointer;
+    }
+    // DELPTR r4: a volatile pointee has no spelling on the conversion-template route; refused like master.
+    expect_error("no overload of 'cxxconvlq.dttTakeVolatile' matches") {
+        cxxconvlq.DTTLivePointer dtvVolatile = default;
+        int r = cxxconvlq.dttTakeVolatile(dtvVolatile);
+    }
+    expect_error("no overload of 'cxxconvlq.dttTakeCVolatile' matches") {
+        cxxconvlq.DTTLivePointer dtvCVolatile = default;
+        int r = cxxconvlq.dttTakeCVolatile(dtvCVolatile);
+    }
+    expect_error("is deleted") {
+        cxxconvlq.DTTBaseDerived dttbd = default;
+        while (dttbd) { break; }
+    }
+    expect_error("is deleted") {
+        cxxconvlq.DTTDerived dttd = default;
+        int dttdValue = dttd ? 1 : 2;
+    }
+    expect_error("is deleted") {
+        cxxconvlq.DTTTwo dtttwo = default;
+        int dtttwoValue = dtttwo ? 1 : 2;
+    }
+    expect_error("is deleted") {
+        cxxconvlq.DTTRef dttr = default;
+        if (dttr && true) {}
+    }
+    expect_error("is deleted") {
+        cxxconvlq.DTTRequires dttreq = default;
+        if (dttreq || false) {}
+    }
+    // DELGEN r2: access along the base path survives a warm cache; a deleted template beats a live operator int.
+    expect_error("is inaccessible") {
+        cxxconvlq.DTTProtected dttprot = default;
+        if (dttprot) {}
+    }
+    expect_error("is deleted") {
+        cxxconvlq.DTTIntLive dttil = default;
+        if (dttil) {}
+    }
+    expect_error("is deleted") {
+        cxxconvlq.DTTIntLive dttild = default;
+        double dttildValue = dttild;
+    }
+    expect_error("is inaccessible") {
+        cxxconvlq.DTTPrivateBase dttpb = default;
+        if (dttpb) {}
+    }
+    expect_error("is deleted") {
+        cxxconvlq.DTTPrivate dttp = default;
+        if (!dttp) {}
+    }
+    expect_error("is deleted") {
+        cxxconvlq.DTT dttCopyBool = default;
+        bool dttCopyB = dttCopyBool;
+    }
+    expect_error("is deleted") {
+        cxxconvlq.DTT dttCopyInt = default;
+        int dttCopyI = dttCopyInt;
+    }
+    // HOLDREF: an rvalue holder never binds `operator A&() &` (clang: no viable conversion).
+    expect_error("not 'cxxconv6.HrH'") {
+        if (cxxconv6.HrH(2) && cxxconv6.HrA(4)) {}
+    }
+    // HOLDREF r3-r5: ties clang reports as ambiguous (two int&/long& conversions; a free or member long operator).
+    expect_error("clang: use of overloaded operator '+=' is ambiguous (with operand types 'cxxconv6::HrE' and 'int')") {
+        cxxconv6.HrE hrTwo = cxxconv6.HrE(1);
+        hrTwo += 1;
+    }
+    expect_error("clang: use of overloaded operator '*=' is ambiguous (with operand types 'cxxconv6::HrG' and 'int')") {
+        cxxconv6.HrG hrFree = cxxconv6.HrG(3);
+        hrFree *= 2;
+    }
+    expect_error("clang: use of overloaded operator '*=' is ambiguous (with operand types 'cxxconv6::HrN' and 'int')") {
+        cxxconv6.HrN hrMem = cxxconv6.HrN(3);
+        hrMem *= 2;
+    }
+    // HREFDBL r2: clang ties - free `const long&` parameter, by-value class parameter, two T& plus a written op.
+    expect_error("clang: use of overloaded operator '+=' is ambiguous (with operand types 'cxxconv6::HdL' and 'int')") {
+        cxxconv6.HdL hrCref = cxxconv6.HdL(3);
+        hrCref += 1;
+    }
+    expect_error("clang: use of overloaded operator '+=' is ambiguous (with operand types 'cxxconv6::HdK' and 'int')") {
+        cxxconv6.HdK hrCls = cxxconv6.HdK(3);
+        hrCls += 1;
+    }
+    expect_error("clang: use of overloaded operator '+=' is ambiguous (with operand types 'cxxconv6::HdW' and 'int')") {
+        cxxconv6.HdW hrTwoW = cxxconv6.HdW(3);
+        hrTwoW += 1;
+    }
+    // CHAINLEFT: an int / bool variable reaches `long long` and `unsigned` by conversions alike; clang refuses.
+    expect_error("ambiguous call to 'cxxconv6.operator||': no candidate ranks better than the others") {
+        cxxconv6.ChLQ chlQInt = cxxconv6.ChLQ(1);
+        int chlN = 1;
+        if (chlQInt || chlN) {}
+    }
+    expect_error("ambiguous call to 'cxxconv6.operator||': no candidate ranks better than the others") {
+        cxxconv6.ChLQ chlQBool = cxxconv6.ChLQ(1);
+        bool chlB = true;
+        if (chlQBool || chlB) {}
+    }
     return 0;
 }

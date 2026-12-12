@@ -500,6 +500,158 @@ namespace cflat_cinterop
             return key;
         }
 
+        /*
+         * Group-independent identity of an internal free function, for binding one copy when two
+         * import groups reach it. ALLOWLIST: builtin/enum-typed literals, params and locals, builtin
+         * operators and casts, plain control flow, int/float/enum constants (values folded) and calls
+         * to internal non-template free functions that pass the same test. Anything else sets perCopy.
+         */
+        uint64_t SiteBodyKey(const clang::FunctionDecl* root, bool& perCopy)
+        {
+            uint64_t key = 14695981039346656037ULL;
+            auto mix = [&](const std::string& text) {
+                for (unsigned char c : text) key = (key ^ c) * 1099511628211ULL;
+                key = (key ^ 0xffu) * 1099511628211ULL;
+            };
+            auto typeOk = [&](clang::QualType type) {
+                const clang::Type* t = type.getCanonicalType().getTypePtr();
+                if (const auto* et = llvm::dyn_cast<clang::EnumType>(t))
+                {
+                    const clang::EnumDecl* ed = et->getDecl()->getDefinition();
+                    if (ed == nullptr) return false;
+                    t = ed->getIntegerType().getCanonicalType().getTypePtr();
+                }
+                const auto* bt = llvm::dyn_cast<clang::BuiltinType>(t);
+                if (bt == nullptr) return false;
+                mix(std::to_string((int)bt->getKind()));
+                return true;
+            };
+            std::set<const clang::FunctionDecl*> seen;
+            std::vector<const clang::FunctionDecl*> queue{root};
+            std::function<bool(const clang::Stmt*)> walk = [&](const clang::Stmt* s) -> bool {
+                if (s == nullptr) return true;
+                mix(s->getStmtClassName());
+                if (const auto* e = llvm::dyn_cast<clang::Expr>(s); e != nullptr && !typeOk(e->getType()))
+                    return false;
+                switch (s->getStmtClass())
+                {
+                case clang::Stmt::CompoundStmtClass: case clang::Stmt::ReturnStmtClass:
+                case clang::Stmt::IfStmtClass: case clang::Stmt::WhileStmtClass:
+                case clang::Stmt::DoStmtClass: case clang::Stmt::ForStmtClass:
+                case clang::Stmt::BreakStmtClass: case clang::Stmt::ContinueStmtClass:
+                case clang::Stmt::NullStmtClass: case clang::Stmt::SwitchStmtClass:
+                case clang::Stmt::CaseStmtClass: case clang::Stmt::DefaultStmtClass:
+                case clang::Stmt::ParenExprClass: case clang::Stmt::ConditionalOperatorClass:
+                    break;
+                case clang::Stmt::BinaryOperatorClass: case clang::Stmt::CompoundAssignOperatorClass:
+                    mix(std::to_string((int)llvm::cast<clang::BinaryOperator>(s)->getOpcode()));
+                    break;
+                case clang::Stmt::CStyleCastExprClass: case clang::Stmt::CXXFunctionalCastExprClass:
+                case clang::Stmt::CXXStaticCastExprClass: case clang::Stmt::ConstantExprClass:
+                case clang::Stmt::CXXBoolLiteralExprClass:
+                    break;
+                case clang::Stmt::IntegerLiteralClass:
+                    mix(llvm::toString(llvm::cast<clang::IntegerLiteral>(s)->getValue(), 10, true));
+                    break;
+                case clang::Stmt::CharacterLiteralClass:
+                    mix(std::to_string(llvm::cast<clang::CharacterLiteral>(s)->getValue()));
+                    break;
+                case clang::Stmt::FloatingLiteralClass:
+                    mix(llvm::toString(llvm::cast<clang::FloatingLiteral>(s)->getValue().bitcastToAPInt(),
+                                       16, false));
+                    break;
+                case clang::Stmt::ImplicitCastExprClass:
+                    if (llvm::cast<clang::ImplicitCastExpr>(s)->getCastKind() == clang::CK_FunctionToPointerDecay)
+                        return false;
+                    mix(std::to_string((int)llvm::cast<clang::ImplicitCastExpr>(s)->getCastKind()));
+                    break;
+                case clang::Stmt::UnaryOperatorClass:
+                {
+                    const auto op = llvm::cast<clang::UnaryOperator>(s)->getOpcode();
+                    if (op == clang::UO_AddrOf || op == clang::UO_Deref) return false;
+                    mix(std::to_string((int)op));
+                    break;
+                }
+                case clang::Stmt::DeclStmtClass:
+                    for (const clang::Decl* d : llvm::cast<clang::DeclStmt>(s)->decls())
+                    {
+                        const auto* v = llvm::dyn_cast<clang::VarDecl>(d);
+                        if (v == nullptr || !v->hasLocalStorage() || !typeOk(v->getType())) return false;
+                        mix(v->getNameAsString());
+                        if (!walk(v->getInit())) return false;
+                    }
+                    return true;
+                case clang::Stmt::DeclRefExprClass:
+                {
+                    const clang::ValueDecl* d = llvm::cast<clang::DeclRefExpr>(s)->getDecl();
+                    mix(d->getNameAsString());
+                    if (const auto* c = llvm::dyn_cast<clang::EnumConstantDecl>(d))
+                    {
+                        mix(llvm::toString(c->getInitVal(), 10));
+                        return true;
+                    }
+                    const auto* v = llvm::dyn_cast<clang::VarDecl>(d);
+                    if (v == nullptr || !typeOk(v->getType())) return false;
+                    if (v->hasLocalStorage()) return true;
+                    // A global: only a constant, folded by value.
+                    if (!v->isUsableInConstantExpressions(v->getASTContext())) return false;
+                    const clang::APValue* value = const_cast<clang::VarDecl*>(v)->evaluateValue();
+                    if (value != nullptr && value->isInt()) mix(llvm::toString(value->getInt(), 10));
+                    else if (value != nullptr && value->isFloat())
+                        mix(llvm::toString(value->getFloat().bitcastToAPInt(), 16, false));
+                    else return false;
+                    return true;
+                }
+                case clang::Stmt::CallExprClass:
+                {
+                    const auto* call = llvm::cast<clang::CallExpr>(s);
+                    const clang::FunctionDecl* callee = call->getDirectCallee();
+                    if (callee == nullptr || llvm::isa<clang::CXXMethodDecl>(callee)
+                        || callee->isTemplated() || callee->isTemplateInstantiation()
+                        || callee->getTemplateSpecializationKind() != clang::TSK_Undeclared
+                        || callee->hasExternalFormalLinkage() || callee->getBuiltinID() != 0)
+                        return false;
+                    mix(callee->getNameAsString());
+                    queue.push_back(callee);
+                    for (const clang::Expr* arg : call->arguments())
+                        if (!walk(arg)) return false;
+                    return true;
+                }
+                default:
+                    return false;
+                }
+                for (const clang::Stmt* child : s->children())
+                    if (!walk(child)) return false;
+                return true;
+            };
+            while (!queue.empty())
+            {
+                const clang::FunctionDecl* fd = queue.back();
+                queue.pop_back();
+                if (fd->getDefinition() != nullptr) fd = fd->getDefinition();
+                if (!seen.insert(fd).second) continue;
+                if (!fd->hasBody() || llvm::isa<clang::CXXMethodDecl>(fd) || fd->isTemplated()
+                    || fd->isTemplateInstantiation() || fd->isVariadic() || !typeOk(fd->getReturnType()))
+                {
+                    perCopy = true;
+                    return key;
+                }
+                mix(std::to_string(const_cast<clang::FunctionDecl*>(fd)->getODRHash()));
+                for (const clang::ParmVarDecl* p : fd->parameters())
+                    if (!typeOk(p->getType()) || p->hasDefaultArg())
+                    {
+                        perCopy = true;
+                        return key;
+                    }
+                if (!walk(fd->getBody()))
+                {
+                    perCopy = true;
+                    return key;
+                }
+            }
+            return key;
+        }
+
         // True when a constant value is or contains an address (pointer, reference, member
         // pointer, label difference) - something no two import groups can share by value.
         bool ApValueHoldsAddress(const clang::APValue& v)
@@ -1499,6 +1651,40 @@ namespace cflat_cinterop
             return n;
         }
 
+        std::string CxxVisibleQualifiedName(const NamedDecl* decl)
+        {
+            if (decl == nullptr) return {};
+            std::vector<std::string> parts;
+            if (!decl->getNameAsString().empty()) parts.push_back(decl->getNameAsString());
+            for (const DeclContext* dc = decl->getDeclContext(); dc != nullptr; dc = dc->getParent())
+            {
+                if (const auto* ns = llvm::dyn_cast<NamespaceDecl>(dc))
+                {
+                    if (!ns->isAnonymousNamespace() && !ns->getNameAsString().empty())
+                        parts.push_back(ns->getNameAsString());
+                }
+                else if (const auto* record = llvm::dyn_cast<RecordDecl>(dc))
+                    if (!record->getNameAsString().empty()) parts.push_back(record->getNameAsString());
+            }
+            std::reverse(parts.begin(), parts.end());
+            std::string out;
+            for (const std::string& part : parts)
+            {
+                if (!out.empty()) out += ".";
+                out += part;
+            }
+            return out;
+        }
+
+        std::string CxxRecordImportName(const CXXRecordDecl* record)
+        {
+            if (record == nullptr) return {};
+            if (llvm::isa<ClassTemplateSpecializationDecl>(record))
+                return CxxForeignIdentity(CanonicalSpelling(
+                    record->getASTContext(), record->getASTContext().getCanonicalTagType(record)));
+            return CxxQualifiedName(record);
+        }
+
         bool IsHiddenFriend(const FunctionDecl* fd)
         {
             return fd != nullptr
@@ -2401,6 +2587,14 @@ namespace cflat_cinterop
             return GlobalDecl(md);
         }
 
+        // A static-inline thunk's declaration may be a constructor: clang asserts on GlobalDecl(FunctionDecl)
+        // for one, so it takes the variant-aware form.
+        GlobalDecl LocalInlineGlobal(const FunctionDecl* fd)
+        {
+            if (const auto* md = llvm::dyn_cast<CXXMethodDecl>(fd)) return MemberGlobalDecl(md);
+            return GlobalDecl(fd);
+        }
+
         // Treat same-class `T&&` overloads as move members when Clang does not flag templates.
         bool IsSameClassRvalueParameter(const CXXMethodDecl* md)
         {
@@ -3260,6 +3454,203 @@ namespace cflat_cinterop
             return sm.getLocForStartOfFile(sm.getMainFileID());
         }
 
+        int ConversionTemplateTargetForm(const CXXConversionDecl* conversion,
+                                         const FunctionTemplateDecl* functionTemplate)
+        {
+            if (conversion == nullptr || functionTemplate == nullptr) return CxxConversionTargetOther;
+            const auto* parameters = functionTemplate->getTemplateParameters();
+            const auto* parameter = parameters->size() == 1
+                ? llvm::dyn_cast<TemplateTypeParmDecl>(parameters->getParam(0)) : nullptr;
+            if (parameter == nullptr || parameter->isParameterPack()) return CxxConversionTargetOther;
+            const auto isTargetParameter = [parameter](QualType type) {
+                const auto* target = type.getUnqualifiedType()->getAs<TemplateTypeParmType>();
+                return target != nullptr && target->getDecl() == parameter;
+            };
+            QualType target = conversion->getConversionType();
+            if (target->isLValueReferenceType() && isTargetParameter(target->getPointeeType()))
+                return CxxConversionTargetLvalueRef;
+            if (target->isPointerType() && isTargetParameter(target->getPointeeType()))
+                return CxxConversionTargetPointer;
+            if (isTargetParameter(target)) return CxxConversionTargetType;
+            return CxxConversionTargetOther;
+        }
+
+        struct VisibleConversionTemplate
+        {
+            NamedDecl* foundDecl = nullptr;
+            AccessSpecifier access = AS_public; // along the inheritance path, not as declared
+            FunctionTemplateDecl* functionTemplate = nullptr;
+            CXXConversionDecl* conversion = nullptr;
+            int templateIndex = -1;
+        };
+
+        cflat_cinterop::RawCxxConversionSelection ResolveConversionSelection(
+            Sema& sema, CXXRecordDecl* record, QualType targetType, bool allowExplicit,
+            const std::vector<VisibleConversionTemplate>& conversions,
+            const std::unordered_map<const FunctionTemplateDecl*, int>& templateIndices,
+            std::vector<cflat_cinterop::RawCxxConversionTemplate>& templates)
+        {
+            cflat_cinterop::RawCxxConversionSelection selection;
+            ASTContext& ctx = sema.getASTContext();
+            PrintingPolicy policy = ctx.getPrintingPolicy();
+            policy.FullyQualifiedName = true;
+            policy.SuppressScope = false;
+            selection.targetType = targetType.getCanonicalType().getAsString(policy);
+            selection.allowExplicit = allowExplicit;
+
+            SourceLocation loc = SemaLocationForDecl(ctx, record);
+            QualType objectType = ctx.getCanonicalTagType(record);
+            OpaqueValueExpr from(loc, objectType, VK_LValue);
+            // Only this kind compares the result-to-target conversion, as clang's own init does.
+            OverloadCandidateSet candidates(loc, OverloadCandidateSet::CSK_InitByUserDefinedConversion);
+            for (const auto& conversion : conversions)
+            {
+                if (conversion.foundDecl == nullptr) continue;
+                DeclAccessPair found = DeclAccessPair::make(conversion.foundDecl, conversion.access);
+                if (conversion.functionTemplate != nullptr)
+                    sema.AddTemplateConversionCandidate(conversion.functionTemplate, found, record,
+                        &from, targetType, candidates, false, allowExplicit);
+                else if (conversion.conversion != nullptr)
+                    sema.AddConversionCandidate(conversion.conversion, found, record,
+                        &from, targetType, candidates, false, allowExplicit);
+            }
+
+            const bool isBool = ctx.hasSameType(targetType.getCanonicalType(), ctx.BoolTy);
+            for (auto& candidate : candidates)
+            {
+                FunctionTemplateDecl* functionTemplate = nullptr;
+                if (candidate.Function != nullptr)
+                    functionTemplate = candidate.Function->getPrimaryTemplate();
+                if (functionTemplate == nullptr && candidate.FoundDecl.getDecl() != nullptr)
+                    functionTemplate = llvm::dyn_cast<FunctionTemplateDecl>(
+                        candidate.FoundDecl.getDecl()->getUnderlyingDecl());
+                auto index = templateIndices.find(functionTemplate);
+                if (index == templateIndices.end()) continue;
+                auto& templateInfo = templates[static_cast<size_t>(index->second)];
+                if (isBool && allowExplicit)
+                {
+                    templateInfo.boolContextViable = candidate.Viable;
+                    if (candidate.Function != nullptr)
+                    {
+                        ConstraintSatisfaction satisfaction;
+                        templateInfo.boolConstraintSatisfied =
+                            sema.CheckFunctionConstraints(candidate.Function, satisfaction)
+                                ? true : satisfaction.IsSatisfied;
+                    }
+                }
+                else if (isBool)
+                    templateInfo.boolCopyInitViable = candidate.Viable;
+            }
+
+            OverloadCandidateSet::iterator best;
+            const OverloadingResult result = candidates.BestViableFunction(sema, loc, best);
+            selection.isAmbiguous = result == OR_Ambiguous;
+            if (result != OR_Success && result != OR_Deleted) return selection;
+            if (best->Function == nullptr) return selection;
+            selection.hasWinner = true;
+            selection.isDeleted = best->Function->isDeleted();
+            selection.access = MapAccess(best->FoundDecl.getAccess());
+            FunctionTemplateDecl* winnerTemplate = best->Function->getPrimaryTemplate();
+            if (winnerTemplate == nullptr && best->FoundDecl.getDecl() != nullptr)
+                winnerTemplate = llvm::dyn_cast<FunctionTemplateDecl>(
+                    best->FoundDecl.getDecl()->getUnderlyingDecl());
+            if (auto index = templateIndices.find(winnerTemplate); index != templateIndices.end())
+            {
+                selection.isTemplate = true;
+                selection.templateIndex = index->second;
+                auto& templateInfo = templates[static_cast<size_t>(index->second)];
+                if (isBool && allowExplicit) templateInfo.boolContextSelected = true;
+                else if (isBool) templateInfo.boolCopyInitSelected = true;
+            }
+            return selection;
+        }
+
+        void ExtractCxxConversionTemplates(Sema& sema, CXXRecordDecl* record,
+                                           cflat_cinterop::RawRecord& raw)
+        {
+            if (record == nullptr || !record->hasDefinition() || record->isDependentContext()) return;
+            std::vector<VisibleConversionTemplate> conversions;
+            std::unordered_map<const FunctionTemplateDecl*, int> templateIndices;
+            ASTContext& ctx = sema.getASTContext();
+            PrintingPolicy policy = ctx.getPrintingPolicy();
+            policy.FullyQualifiedName = true;
+            policy.SuppressScope = false;
+            const auto visibleConversions = record->getVisibleConversionFunctions();
+            for (auto it = visibleConversions.begin(); it != visibleConversions.end(); ++it)
+            {
+                NamedDecl* foundDecl = *it;
+                const NamedDecl* underlying = foundDecl->getUnderlyingDecl();
+                const auto* functionTemplate = llvm::dyn_cast<FunctionTemplateDecl>(underlying);
+                const auto* conversion = functionTemplate != nullptr
+                    ? llvm::dyn_cast<CXXConversionDecl>(functionTemplate->getTemplatedDecl())
+                    : llvm::dyn_cast<CXXConversionDecl>(underlying);
+                if (conversion == nullptr) continue;
+                VisibleConversionTemplate visible;
+                visible.foundDecl = foundDecl;
+                visible.access = it.getAccess();
+                visible.conversion = const_cast<CXXConversionDecl*>(conversion);
+                if (functionTemplate != nullptr)
+                {
+                    visible.functionTemplate = const_cast<FunctionTemplateDecl*>(functionTemplate);
+                    visible.templateIndex = static_cast<int>(raw.conversionTemplates.size());
+                    templateIndices.emplace(functionTemplate, visible.templateIndex);
+                    cflat_cinterop::RawCxxConversionTemplate templateInfo;
+                    const CXXRecordDecl* owner = conversion->getParent();
+                    templateInfo.declaringRecord = QualType(ctx.getCanonicalTagType(owner))
+                        .getAsString(policy);
+                    templateInfo.targetPattern = conversion->getConversionType().getAsString(policy);
+                    templateInfo.targetForm = ConversionTemplateTargetForm(conversion, functionTemplate);
+                    templateInfo.access = MapAccess(it.getAccess());
+                    templateInfo.refQualifier = conversion->getRefQualifier() == RQ_LValue
+                        ? CxxRefQualifierLValue
+                        : conversion->getRefQualifier() == RQ_RValue
+                            ? CxxRefQualifierRValue : CxxRefQualifierNone;
+                    templateInfo.isConst = conversion->isConst();
+                    templateInfo.isVolatile = conversion->isVolatile();
+                    templateInfo.isDeleted = conversion->isDeleted();
+                    templateInfo.isExplicit = conversion->isExplicit();
+                    raw.conversionTemplates.push_back(std::move(templateInfo));
+                }
+                conversions.push_back(std::move(visible));
+            }
+            if (raw.conversionTemplates.empty()) return;
+
+            // Record scalar and pointer targets in both copy-init and explicit forms.
+            const std::vector<QualType> scalarTargets = {
+                ctx.BoolTy, ctx.CharTy, ctx.SignedCharTy, ctx.UnsignedCharTy,
+                ctx.ShortTy, ctx.UnsignedShortTy, ctx.IntTy,
+                ctx.UnsignedIntTy, ctx.LongTy, ctx.UnsignedLongTy,
+                ctx.LongLongTy, ctx.UnsignedLongLongTy, ctx.FloatTy,
+                ctx.DoubleTy, ctx.LongDoubleTy, ctx.WCharTy,
+                ctx.Char8Ty, ctx.Char16Ty, ctx.Char32Ty
+            };
+            std::vector<QualType> pointerTargets;
+            std::unordered_set<std::string> pointerTargetKeys;
+            auto addPointerTarget = [&](QualType pointee) {
+                QualType pointer = ctx.getPointerType(pointee).getCanonicalType();
+                if (pointerTargetKeys.insert(pointer.getAsString(policy)).second)
+                    pointerTargets.push_back(pointer);
+            };
+            for (const auto& scalar : scalarTargets)
+            {
+                addPointerTarget(scalar);
+                addPointerTarget(ctx.getConstType(scalar));
+            }
+            addPointerTarget(ctx.VoidTy);
+            addPointerTarget(ctx.getPointerType(ctx.IntTy));
+
+            for (const auto& targetType : scalarTargets)
+                for (const bool allowExplicit : { false, true })
+                    raw.conversionSelections.push_back(ResolveConversionSelection(
+                        sema, record, targetType, allowExplicit, conversions, templateIndices,
+                        raw.conversionTemplates));
+            for (const auto& targetType : pointerTargets)
+                for (const bool allowExplicit : { false, true })
+                    raw.conversionSelections.push_back(ResolveConversionSelection(
+                        sema, record, targetType, allowExplicit, conversions, templateIndices,
+                        raw.conversionTemplates));
+        }
+
         /*
          * Clang's own overload resolution for `dst = src` with a non-const lvalue dst of record
          * `cxx` and a (const or non-const) lvalue or rvalue src. `selectsConstRef`: the selected
@@ -3544,6 +3935,20 @@ namespace cflat_cinterop
                 return physical == presumed ? std::string() : physical;
             }
 
+            // Real path of the header declaring `d`, only for a decl in an anonymous namespace.
+            std::string AnonymousDeclHeader(const Decl* d) const
+            {
+                if (!d->isInAnonymousNamespace()) return {};
+                SourceLocation loc = sm.getExpansionLoc(d->getLocation());
+                if (loc.isInvalid() || !loc.isFileID()) return {};
+                if (auto fileEntry = sm.getFileEntryRefForID(sm.getFileID(loc)))
+                {
+                    const llvm::StringRef realPath = fileEntry->getFileEntry().tryGetRealPathName();
+                    if (!realPath.empty()) return realPath.str();
+                }
+                return sm.getFilename(loc).str();
+            }
+
             SourceLocation DeclFileLoc(const Decl* d) const
             {
                 SourceLocation loc = d->getLocation();
@@ -3596,7 +4001,13 @@ namespace cflat_cinterop
                     || !st.emittedFunctionTemplates.insert(ftd).second)
                     return true;
                 const auto* fd = ftd->getTemplatedDecl();
-                if (fd == nullptr || !fd->hasExternalFormalLinkage())
+                if (fd == nullptr) return true;
+                // A namespace-scope template in an unnamed namespace has internal linkage; it binds
+                // under its visible name, as the ANONFN functions do.
+                const auto* anonNamespace = llvm::dyn_cast<NamespaceDecl>(fd->getDeclContext());
+                const bool anonNamespaceTemplate = anonNamespace != nullptr
+                    && anonNamespace->isAnonymousNamespace() && anonNamespace->getParent()->isTranslationUnit();
+                if (!anonNamespaceTemplate && !fd->hasExternalFormalLinkage())
                     return true;
                 if (IsHiddenFriend(fd)) return true;
                 // A FREE binary operator template has no identifier, so the ordinary gate below
@@ -3688,7 +4099,7 @@ namespace cflat_cinterop
                     ? CxxEnclosingNamespaceName(fd)
                     : partialOwner != nullptr || specOwner != nullptr
                         ? ownerName + "." + fd->getNameAsString()
-                        : CxxQualifiedName(fd);
+                        : anonNamespaceTemplate ? CxxVisibleQualifiedName(fd) : CxxQualifiedName(fd);
                 // An operator's name is never a dotted identifier ("std.operator+"); the
                 // namespace prefix it carries is validated instead.
                 if (isFreeBinaryOperatorTemplate)
@@ -3771,6 +4182,7 @@ namespace cflat_cinterop
                 result.file = file;
                 result.physicalFile = PhysicalFileOf(fd, file);
                 result.line = line;
+                result.anonNamespace = anonNamespaceTemplate;
                 result.col = col;
                 st.out.functionTemplates.push_back(std::move(result));
                 return true;
@@ -4089,6 +4501,10 @@ namespace cflat_cinterop
                 // C/C++ static inline helpers are callable through a per-module definition.
                 // Keep ordinary internal functions hidden; the demand path handles these bodies.
                 const bool inlineFunction = fd->isInlined() || fd->isInlineSpecified();
+                const auto* namespaceContext = llvm::dyn_cast<NamespaceDecl>(fd->getDeclContext());
+                const bool anonNamespaceFunction = st.req.cxxMode && fd->hasBody()
+                    && namespaceContext != nullptr && namespaceContext->isAnonymousNamespace()
+                    && namespaceContext->getParent()->isTranslationUnit();
                 // An unnamed-type parameter (`f(AT)`) makes a plain function unique-external: clang
                 // emits it internal like a static inline, so it binds the same thunk.
                 const bool uniqueExternalInline = inlineFunction && fd->hasExternalFormalLinkage()
@@ -4098,7 +4514,7 @@ namespace cflat_cinterop
                     && (fd->getStorageClass() == SC_Static || !fd->hasExternalFormalLinkage()
                         || uniqueExternalInline);
                 if ((fd->getStorageClass() == SC_Static || !fd->hasExternalFormalLinkage())
-                    && !internalInline) return true;
+                    && !internalInline && !anonNamespaceFunction) return true;
                 if (st.req.definitionsOnly && !fd->isThisDeclarationADefinition()) return true;
                 if (st.req.cxxMode && fd->getType()->isDependentType()) return true;
                 std::string file; int line = 1, col = 0;
@@ -4108,9 +4524,11 @@ namespace cflat_cinterop
                 sig.declaredByRequestHeader = st.req.tagRequestHeaderFunctions
                     && fd->getPrimaryTemplate() == nullptr && !fd->isTemplateInstantiation()
                     && !sm.isInMainFile(sm.getExpansionLoc(fd->getLocation()));
-                sig.name = st.req.cxxMode ? CxxQualifiedName(fd) : fd->getNameAsString();
-                if (st.req.cxxMode && (fd->isInAnonymousNamespace()
-                    || (fd->getOverloadedOperator() == OO_None && !IsValidDottedName(sig.name))))
+                sig.name = st.req.cxxMode
+                    ? (anonNamespaceFunction ? CxxVisibleQualifiedName(fd) : CxxQualifiedName(fd))
+                    : fd->getNameAsString();
+                if (st.req.cxxMode
+                    && fd->getOverloadedOperator() == OO_None && !IsValidDottedName(sig.name))
                     return true;
                 sig.qualifiedName = sig.name;
                 // C declarations link by their own name: leaving this empty keeps
@@ -4145,7 +4563,9 @@ namespace cflat_cinterop
                         RecordDecl* rd = rt->getDecl()->getDefinition();
                         const auto* cxx = llvm::dyn_cast_or_null<CXXRecordDecl>(rd);
                         std::string recordName;
-                        if (rd != nullptr && (cxx == nullptr || cxx->isCLike()))
+                        if (cxx != nullptr && cxx->isInAnonymousNamespace())
+                            recordName = CxxRecordImportName(cxx);
+                        else if (rd != nullptr && (cxx == nullptr || cxx->isCLike()))
                         {
                             if (const TypedefNameDecl* td = rd->getTypedefNameForAnonDecl())
                                 recordName = td->getNameAsString();
@@ -4154,6 +4574,7 @@ namespace cflat_cinterop
                         }
                         if (!recordName.empty()) EmitDefinedRecord(rd, recordName);
                     }
+                EmitAnonymousSignatureRecord(fd->getReturnType());
                 QueueIncompleteCxxType(st, ctx, fd->getReturnType());
                 for (const ParmVarDecl* p : fd->parameters())
                 {
@@ -4165,6 +4586,7 @@ namespace cflat_cinterop
                     if (scalarDefaultRoute && defaultArg.kind == "nonconst_scalar")
                         defaultArg.kind = "nonconst_scalar_wrapper";
                     sig.defaultArgs.push_back(std::move(defaultArg));
+                    EmitAnonymousSignatureRecord(p->getType());
                     QueueIncompleteCxxType(st, ctx, p->getType());
                     QueueFunctionPointerAbi(st, ctx, p->getType());
                 }
@@ -4403,15 +4825,28 @@ namespace cflat_cinterop
                     st.inlineVariadicWork.push_back(fd);
                 // A C++ static inline is internal to each companion module, like clang's per-TU
                 // copy. The program binds a thunk under a body-keyed name (StaticInlineBodyKey).
-                if (st.req.cxxMode && internalInline && !sig.linkageName.empty())
+                if (st.req.cxxMode && (internalInline || anonNamespaceFunction)
+                    && !sig.linkageName.empty())
                 {
                     uint64_t key = StaticInlineBodyKey(fd, st.req.cxxImportGroupKey);
+                    /*
+                     * The site key is group-independent: two import groups reaching the same body
+                     * (SiteBodyKey allowlist) share it, and the backend binds that function once.
+                     * Any other body stays per-group.
+                     */
+                    bool perCopy = false;
+                    uint64_t siteKey = SiteBodyKey(fd, perCopy);
                     // Two overloads on different unnamed enums mangle alike: the location tells them apart.
-                    if (uniqueExternalInline)
+                    if (uniqueExternalInline || anonNamespaceFunction)
                         for (unsigned char c : std::format("@{}:{}:{}", file, line, col))
+                        {
                             key = (key ^ c) * 1099511628211ULL;
-                    std::string programName = std::format("__cflat_sl_{:016x}_{}", key, sig.linkageName);
-                    if (uniqueExternalInline)
+                            siteKey = (siteKey ^ c) * 1099511628211ULL;
+                        }
+                    if (perCopy) siteKey = key;
+                    std::string programName = std::format("__cflat_sl_{:016x}_{:016x}_{}", key, siteKey,
+                                                          sig.linkageName);
+                    if (uniqueExternalInline || anonNamespaceFunction)
                         st.out.localInlineDecls.emplace_back(programName, fd->getCanonicalDecl());
                     else
                         st.out.localInlineAliases.emplace_back(sig.linkageName, programName);
@@ -4760,6 +5195,23 @@ namespace cflat_cinterop
                 if (st.req.cxxMode && ed->isThisDeclarationADefinition() && ed->enumerators().empty()
                     && !ed->isDependentContext() && !ed->getDeclContext()->isFunctionOrMethod())
                     PublishEnumType(ed);
+                // A named enum directly in an unnamed namespace is a value-position qualifier
+                // (`TSE.TX`), so it is seeded like an unnamed-namespace class.
+                if (st.req.cxxMode && ed->getIdentifier())
+                    if (const auto* ns = llvm::dyn_cast<NamespaceDecl>(ed->getDeclContext());
+                        ns != nullptr && ns->isAnonymousNamespace() && ns->getParent()->isTranslationUnit())
+                    {
+                        std::string file; int line = 1, col = 0;
+                        if (LocOfRaw(ed, file, line, col) && st.InScope(file))
+                        {
+                            const std::string name = CxxVisibleQualifiedName(ed);
+                            if (!name.empty()
+                                && std::find(st.out.anonymousNamespaceClassNames.begin(),
+                                             st.out.anonymousNamespaceClassNames.end(), name)
+                                    == st.out.anonymousNamespaceClassNames.end())
+                                st.out.anonymousNamespaceClassNames.push_back(name);
+                        }
+                    }
                 return true;
             }
 
@@ -4775,11 +5227,21 @@ namespace cflat_cinterop
                 if (st.req.cxxMode)
                 {
                     std::string qualified = CxxQualifiedName(ec);
+                    // An enum directly in an unnamed namespace is spelled "Enum.Enumerator" (no scope).
+                    bool anonymousSpelling = false;
+                    if (ed != nullptr && ed->getIdentifier() != nullptr)
+                        if (const auto* ns = llvm::dyn_cast<NamespaceDecl>(ed->getDeclContext());
+                            ns != nullptr && ns->isAnonymousNamespace() && ns->getParent()->isTranslationUnit())
+                        {
+                            qualified = ed->getNameAsString() + "." + ec->getNameAsString();
+                            anonymousSpelling = true;
+                        }
                     if (qualified != e.name && IsValidDottedName(qualified)
                         && !ec->getDeclContext()->isTranslationUnit())
                     {
                         RawEnum q = e;
                         q.name = qualified;
+                        q.inAnonymousNamespace = anonymousSpelling;
                         st.out.enums.push_back(std::move(q));
                     }
                     if (ed != nullptr && !ed->isScoped())
@@ -5093,7 +5555,9 @@ namespace cflat_cinterop
                     const auto* conversion = ftd != nullptr
                         ? llvm::dyn_cast<CXXConversionDecl>(ftd->getTemplatedDecl()) : nullptr;
                     if (conversion != nullptr && ftd->getAccess() == AS_public)
+                    {
                         rec.hasConversionTemplate = true;
+                    }
                     if (ctor == nullptr) continue;
                     if (ftd->getAccess() == AS_public && !ctor->isDeleted())
                         rec.hasCtorTemplate = true;
@@ -5120,6 +5584,8 @@ namespace cflat_cinterop
                     ct.access = MapAccess(ftd->getAccess());
                     rec.ctorTemplates.push_back(std::move(ct));
                 }
+                if (st.ci != nullptr && st.ci->hasSema())
+                    ExtractCxxConversionTemplates(st.ci->getSema(), const_cast<CXXRecordDecl*>(cxx), rec);
                 rec.isAggregate = cxx->isAggregate();
 
                 /*
@@ -5504,6 +5970,11 @@ namespace cflat_cinterop
                     m.needsLocalDefinition = md->isImplicit() || md->isDefaulted()
                                           || inlineMember
                                           || (pattern != nullptr && pattern->isDefined());
+                    // An out-of-line definition of an anonymous-namespace class member is internal
+                    // without `inline`: clang emits it only where used, so it binds the thunk too.
+                    const bool anonClassDefinition = cxx->isInAnonymousNamespace()
+                        && memberDefinition != nullptr && !md->isImplicit() && !md->isDefaulted();
+                    m.needsLocalDefinition = m.needsLocalDefinition || anonClassDefinition;
                     // Structors on Itanium/Darwin hand 'this' back; the caller ignores it, so the
                     // declaration carries a void* result rather than a mistyped void.
                     if (ctor != nullptr || dtor != nullptr)
@@ -5536,8 +6007,10 @@ namespace cflat_cinterop
                         m.overrideParamTypes.push_back(UnnamedEnumOverrideSpelling(p->getType()));
                         m.paramNames.push_back(p->getNameAsString());
                         m.defaultArgs.push_back(DefaultArgumentOf(p, ctx));
+                        EmitAnonymousSignatureRecord(p->getType());
                         QueueIncompleteCxxType(st, ctx, p->getType());
                     }
+                    EmitAnonymousSignatureRecord(md->getReturnType());
                     QueueIncompleteCxxType(st, ctx, md->getReturnType());
                     // A default-argument wrapper spells the receiver, result and parameters at
                     // namespace scope; one naming a non-public member type cannot be built.
@@ -5605,7 +6078,8 @@ namespace cflat_cinterop
                     // A member taking an unnamed enum (`S::m(AT)`) is unique-external: clang emits it
                     // internal, so it binds a Decl-keyed static-inline thunk like a free function.
                     const bool unnamedEnumMemberShape = st.req.cxxMode && !m.linkageName.empty()
-                        && ctor == nullptr && dtor == nullptr && cxx->isExternallyVisible()
+                        && (dtor == nullptr || cxx->isInAnonymousNamespace())
+                        && (cxx->isExternallyVisible() || cxx->isInAnonymousNamespace())
                         && !md->isExternallyVisible()
                         && (md->getTemplateSpecializationKind() == TSK_Undeclared
                             || (md->getTemplateSpecializationKind() == TSK_ImplicitInstantiation
@@ -5616,7 +6090,7 @@ namespace cflat_cinterop
                             key = (key ^ c) * 1099511628211ULL;
                         return std::format("__cflat_sl_{:016x}_{}", key, m.linkageName);
                     };
-                    if (unnamedEnumMemberShape && inlineMember)
+                    if (unnamedEnumMemberShape && (inlineMember || anonClassDefinition))
                     {
                         std::string programName = programNameFor();
                         st.out.localInlineDecls.emplace_back(programName, md->getCanonicalDecl());
@@ -5717,6 +6191,9 @@ namespace cflat_cinterop
                             sv.ctype = CanonicalSpelling(ctx, vd->getType());
                             sv.isCompileTimeConstant = true;
                             sv.constantValue = ApsIntToLongLong(result.Val.getInt());
+                            // An out-of-class definition later in the header still gives the member storage.
+                            if (vd->hasExternalFormalLinkage() && vd->getDefinition() != nullptr)
+                                sv.foldedObjectSymbol = CxxLinkageName(ctx, vd);
                             sv.access = MapAccess(vd->getAccess());
                             rememberInitializerFailure(sv);
                             LocOfRaw(vd, sv.file, sv.line, sv.col);
@@ -5757,9 +6234,16 @@ namespace cflat_cinterop
                     // in-class declaration reached here is not.
                     const bool isInlineVar =
                         vd->isInline() || (definition != nullptr && definition->isInline());
+                    const auto* declaringRecord =
+                        llvm::dyn_cast<CXXRecordDecl>(vd->getDeclContext());
+                    // Any enclosing anonymous namespace gives internal linkage, not only a
+                    // top-level one (`namespace N { namespace { struct C { static inline int s; }; } }`).
+                    const bool anonymousNamespaceClass = declaringRecord != nullptr
+                        && declaringRecord->isInAnonymousNamespace();
                     const bool emitLocal =
                         (st.req.RecordsDefinitionDemand() || st.req.assumeInlineDefinitions)
-                        && ((vd->isConstexpr() || isInlineVar || isImplicitTemplateMember)
+                        && ((vd->isConstexpr() || isInlineVar || isImplicitTemplateMember
+                             || anonymousNamespaceClass)
                             && definition != nullptr);
                     // Not instantiated yet: bind the symbol now, emit the definition after the walk.
                     if (definition == nullptr && isImplicitTemplateMember
@@ -5807,6 +6291,16 @@ namespace cflat_cinterop
                     sv.ctype = CanonicalSpelling(ctx, vd->getType());
                     sv.access = MapAccess(vd->getAccess());
                     sv.linkageName = CxxLinkageName(ctx, vd);
+                    if (emitLocal && anonymousNamespaceClass)
+                    {
+                        const std::string originalLinkage = sv.linkageName;
+                        sv.linkageName = StaticCxxGlobalAlias(
+                            st.req.cxxImportGroupKey, originalLinkage);
+                        if (st.req.demandPlan != nullptr)
+                            st.req.demandPlan->renamed[sv.linkageName] = originalLinkage;
+                        st.out.weakPromoteSymbols.push_back(originalLinkage);
+                        st.out.weakPromotePerGroupSymbols.push_back(originalLinkage);
+                    }
                     if (emitLocal)
                     {
                         const bool dynamicInitializer = HasDynamicInitializer(definition);
@@ -6074,6 +6568,7 @@ namespace cflat_cinterop
                     }
                     rec.qualifiedName = tag;
                     rec.isCxx = true;
+                    rec.declHeader = AnonymousDeclHeader(rd);
                 }
                 rec.name = std::move(tag);
                 if (!st.emittedOpaqueForward.insert(rec.name).second) return;
@@ -6108,6 +6603,7 @@ namespace cflat_cinterop
                 rec.qualifiedName = cflatName;
                 rec.isUnion = cxx->isUnion();
                 rec.isCxx = true;
+                rec.declHeader = AnonymousDeclHeader(cxx);
                 rec.isOpaqueForward = true;
                 rec.file = ofile; rec.line = oline; rec.col = ocol;
                 rec.physicalFile = PhysicalFileOf(cxx, ofile);
@@ -6124,11 +6620,36 @@ namespace cflat_cinterop
             bool VisitRecordDecl(RecordDecl* rd)
             {
                 if (!rd->getIdentifier()) return true;
+                if (st.req.cxxMode)
+                    if (const auto* cxx = llvm::dyn_cast<CXXRecordDecl>(rd);
+                        cxx != nullptr && cxx->isInAnonymousNamespace())
+                        if (const auto* ns = llvm::dyn_cast<NamespaceDecl>(rd->getDeclContext());
+                            ns != nullptr && ns->isAnonymousNamespace())
+                        {
+                            std::string file; int line = 1, col = 0;
+                            if (LocOfRaw(cxx, file, line, col) && st.InScope(file))
+                            {
+                                const std::string name = CxxVisibleQualifiedName(cxx);
+                                if (!name.empty()
+                                    && std::find(st.out.anonymousNamespaceClassNames.begin(),
+                                                 st.out.anonymousNamespaceClassNames.end(), name)
+                                        == st.out.anonymousNamespaceClassNames.end())
+                                    st.out.anonymousNamespaceClassNames.push_back(name);
+                            }
+                        }
                 // Retain in-scope forward handles so a pointer signature or CFlat type can bind it.
                 // A definition in this translation unit is handled by its definition decl below.
                 if (!rd->isThisDeclarationADefinition())
                 {
                     EmitOpaqueForwardRecord(rd);
+                    return true;
+                }
+                if (const auto* cxx = llvm::dyn_cast<CXXRecordDecl>(rd);
+                    cxx != nullptr && cxx->isInAnonymousNamespace())
+                {
+                    const std::string name = cxx->isPolymorphic()
+                        ? CxxRecordImportName(cxx) : std::string();
+                    EmitDefinedRecord(rd, name);
                     return true;
                 }
 
@@ -6179,6 +6700,26 @@ namespace cflat_cinterop
                     if (identity.empty()) continue;
                     EmitDefinedRecord(def, identity);
                 }
+            }
+
+            /*
+             * An anonymous-namespace record a C++ signature or field names (by value, or through
+             * a pointer or reference) is emitted with its declaring header, so a second header's
+             * same-spelled record meets the refusal even when nothing else requests it.
+             */
+            void EmitAnonymousSignatureRecord(QualType qt)
+            {
+                if (!st.req.cxxMode) return;
+                QualType t = qt.getCanonicalType();
+                while (t->isPointerType() || t->isReferenceType())
+                    t = t->getPointeeType().getCanonicalType();
+                while (const ConstantArrayType* cat = ctx.getAsConstantArrayType(t))
+                    t = cat->getElementType().getCanonicalType();
+                const auto* rt = t->getAs<RecordType>();
+                RecordDecl* rd = rt != nullptr ? rt->getDecl()->getDefinition() : nullptr;
+                if (rd == nullptr || !rd->isInAnonymousNamespace()) return;
+                const std::string name = CxxQualifiedName(rd);
+                if (!name.empty()) EmitDefinedRecord(rd, name);
             }
 
             void EmitDefinedRecord(RecordDecl* rd, const std::string& nameOverride,
@@ -6273,9 +6814,11 @@ namespace cflat_cinterop
                                         && st.InScope(definitionFile))
                                         RecordInternalDynamicInitializerDefinition(definition);
                                 }
-                        return;
+                        if (nameOverride.empty()) return;
+                        if (const auto* cxx = llvm::dyn_cast<CXXRecordDecl>(rd))
+                            rec.qualifiedName = CxxRecordImportName(cxx);
                     }
-                    if (const auto* cxx = llvm::dyn_cast<CXXRecordDecl>(rd))
+                    else if (const auto* cxx = llvm::dyn_cast<CXXRecordDecl>(rd))
                     {
                         if (const auto* spec = llvm::dyn_cast<ClassTemplateSpecializationDecl>(cxx);
                             spec != nullptr
@@ -6292,6 +6835,7 @@ namespace cflat_cinterop
                 }
                 rec.isUnion = rd->isUnion();
                 rec.isCxx = st.req.cxxMode;
+                if (st.req.cxxMode) rec.declHeader = AnonymousDeclHeader(rd);
                 rec.file = file; rec.line = line; rec.col = col;
                 rec.physicalFile = PhysicalFileOf(rd, file);
                 rec.inScope = forcedBase || !nameOverride.empty() || !st.req.requireInScope
@@ -6335,8 +6879,7 @@ namespace cflat_cinterop
                             const auto* brd = b.getType()->getAsCXXRecordDecl();
                             RawCxxBase rb;
                             rb.canonicalType = CanonicalSpelling(ctx, b.getType());
-                            rb.name = rb.canonicalType.empty() ? (brd != nullptr
-                                ? CxxQualifiedName(brd) : std::string())
+                            rb.name = brd != nullptr ? CxxRecordImportName(brd)
                                 : CxxForeignIdentity(rb.canonicalType);
                             rb.access = MapAccess(b.getAccessSpecifier());
                             rb.isVirtual = b.isVirtual();
@@ -6353,8 +6896,7 @@ namespace cflat_cinterop
                             if (vrd == nullptr || vrd->getDefinition() == nullptr) continue;
                             RawCxxBase rb;
                             rb.canonicalType = CanonicalSpelling(ctx, vb.getType());
-                            rb.name = rb.canonicalType.empty() ? CxxQualifiedName(vrd)
-                                : CxxForeignIdentity(rb.canonicalType);
+                            rb.name = CxxRecordImportName(vrd);
                             rb.access = MapAccess(vb.getAccessSpecifier());
                             rb.isVirtual = true;
                             rb.offsetBytes = (uint64_t)selfLayout
@@ -6411,6 +6953,7 @@ namespace cflat_cinterop
                 else if (!flattened) CollectFields(rd, rec.name, rec);
                 // Before the owner, so the batch already holds every by-value field's record.
                 if (rec.layoutRefusal.empty()) EmitFieldSpecializationRecords(rd);
+                for (const FieldDecl* f : rd->fields()) EmitAnonymousSignatureRecord(f->getType());
                 st.out.records.push_back(std::move(rec));
                 if (!memberDecls.empty())
                 {
@@ -6429,10 +6972,7 @@ namespace cflat_cinterop
                                 const auto* base = b.getType()->getAsCXXRecordDecl();
                                 if (base == nullptr || base->getDefinition() == nullptr) continue;
                                 CXXRecordDecl* def = base->getDefinition();
-                                const std::string baseType = CanonicalSpelling(ctx, b.getType());
-                                EmitDefinedRecord(def, baseType.empty()
-                                                       ? std::string()
-                                                       : CxxForeignIdentity(baseType), true);
+                                EmitDefinedRecord(def, CxxRecordImportName(def), true);
                                 emitBases(def);
                             }
                         };
@@ -7342,8 +7882,11 @@ namespace cflat_cinterop
                     }
                 }
                 const bool requestedSpecialization = !requestedName.empty();
+                // An anonymous-namespace object is named by its visible spelling (the request TU
+                // sees it through the implicit using-directive); its storage is per import group.
                 const std::string qualified = requestedSpecialization ? requestedName
-                                                                        : CxxQualifiedName(vd);
+                    : vd->isInAnonymousNamespace() ? CxxVisibleQualifiedName(vd)
+                                                   : CxxQualifiedName(vd);
                 auto skipVar = [&](const char* why) {
                     if (st.req.verbose)
                         std::cout << "[verbose]   C++ namespace variable " << qualified
@@ -7385,6 +7928,8 @@ namespace cflat_cinterop
                 g.name = requestedSpecialization ? requestedName : vd->getNameAsString();
                 g.qualifiedName = qualified;
                 g.ctype = CanonicalSpelling(ctx, vd->getType().getUnqualifiedType());
+                // An anonymous-namespace class object publishes its record with this header.
+                if (vd->isInAnonymousNamespace()) EmitAnonymousSignatureRecord(vd->getType());
                 g.isConst = isConst;
                 g.file = file; g.line = line; g.col = col;
                 // One object per TU (per import group), folded or not.
@@ -7402,6 +7947,14 @@ namespace cflat_cinterop
                         g.isCompileTimeConstant = true;
                         g.constantValue = ApsIntToLongLong(result.Val.getInt());
                         g.isCxxConstexpr = true;
+                        // Reads fold; a reference binds the object the header TU emits under this symbol.
+                        const std::string objectLinkage = CxxLinkageName(ctx, vd);
+                        g.foldedObjectSymbol = g.isInternalLinkage
+                            ? StaticCxxGlobalAlias(st.req.cxxImportGroupKey, objectLinkage) : objectLinkage;
+                        if (g.isInternalLinkage)
+                            for (auto* list : {&st.out.weakPromoteSymbols, &st.out.weakPromotePerGroupSymbols})
+                                if (std::find(list->begin(), list->end(), objectLinkage) == list->end())
+                                    list->push_back(objectLinkage);
                         st.out.globals.push_back(std::move(g));
                         return true;
                     }
@@ -9908,7 +10461,7 @@ namespace cflat_cinterop
                     plan->renamed[programName] = mangled;
                 for (const auto& [programName, decl] : st.out.localInlineDecls)
                 {
-                    plan->bound[programName] = GlobalDecl(decl).getAsOpaquePtr();
+                    plan->bound[programName] = LocalInlineGlobal(decl).getAsOpaquePtr();
                     plan->thunkPrograms.insert(programName);
                 }
                 ++plan->recordedChunks;
@@ -9947,7 +10500,7 @@ namespace cflat_cinterop
                     fn != nullptr && fn->hasLocalLinkage())
                     AddStaticInlineProgramThunk(*mod, fn, programName);
             for (const auto& [programName, decl] : st.out.localInlineDecls)
-                if (llvm::Function* fn = mod->getFunction(cg.GetMangledName(GlobalDecl(decl)));
+                if (llvm::Function* fn = mod->getFunction(cg.GetMangledName(LocalInlineGlobal(decl)));
                     fn != nullptr && fn->hasLocalLinkage())
                     AddStaticInlineProgramThunk(*mod, fn, programName);
 

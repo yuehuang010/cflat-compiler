@@ -1255,6 +1255,10 @@ namespace
                 return false;
             if (!noDeferBodyKeys.empty() && noDeferBodyKeys.count(StableFunctionKey(fd)) != 0)
                 return false;
+            // An internal free function's body is its cross-group identity (StaticInlineBodyKey).
+            if (!llvm::isa<clang::CXXMethodDecl>(fd)
+                && (fd->isInAnonymousNamespace() || fd->getStorageClass() == clang::SC_Static))
+                return false;
             // A ctor-initializer or function-try-block is not a plain brace run; parse those.
             const clang::Token& open = parser->getCurToken();
             if (!open.is(clang::tok::l_brace)) return false;

@@ -6451,6 +6451,9 @@ void MainListener::ParseFunctionDefinition(CFlatParser::FunctionDefinitionContex
                             func, allParams, returnIfConst);
                         sym.ReturnsSingleParameterIndex = ReturnsSingleParameterIndex(
                             func, allParams, returnIfConst);
+                        sym.ReturnsInferredOwned = ReturnsInferredOwned(
+                            func, allParams, returnIfConst,
+                            [&](const std::string& callee) { return FunctionNameIsExternC(compiler->functionTable, callee); });
                     }
                     break;
                 }
@@ -8059,6 +8062,14 @@ std::string MainListener::CxxSoleCallResultClass(antlr4::tree::ParseTree* node,
 }
 
 // The element spelling of a `[const] std::initializer_list<E> [&]` parameter; empty otherwise.
+// A '*' inside a template argument list (`Box<int *>`) belongs to the argument: only the '*'s after
+// the last '>' make the spelling a pointer, as MapCTypeToTypeAndValueImpl counts them.
+static bool HasDeclaratorStar(const std::string& spelling)
+{
+        const size_t close = spelling.rfind('>');
+        return spelling.find('*', close == std::string::npos ? 0 : close + 1) != std::string::npos;
+}
+
 static std::string InitListElementSpelling(std::string spelling)
 {
         constexpr std::string_view prefix = "std::initializer_list<";
@@ -8066,7 +8077,7 @@ static std::string InitListElementSpelling(std::string spelling)
         if (spelling.ends_with(" &")) spelling.resize(spelling.size() - 2);
         if (!spelling.starts_with(prefix) || !spelling.ends_with(">")) return {};
         std::string element = spelling.substr(prefix.size(), spelling.size() - prefix.size() - 1);
-        if (element.starts_with("const ")) element.erase(0, 6);
+        if (element.starts_with("const ") && !HasDeclaratorStar(element)) element.erase(0, 6);
         return element;
 }
 
@@ -8105,15 +8116,35 @@ bool MainListener::CxxInitListCtorTakesClass(const std::string& typeName,
             // the clang spelling mapped to its cflat type.
             const std::string spelled = ctor.paramSpellings.size() >= 2
                 ? InitListElementSpelling(ctor.paramSpellings[1]) : std::string();
+            // A pointer element (`W *`, `const W **`): a conversion operator returning a pointer that converts.
+            // A function or member-function pointer element (`R (*)(P...)`, `R (C::*)(P...)`, maybe noexcept).
+            std::string compactSpelled = spelled;
+            std::erase(compactSpelled, ' ');
+            const bool functionPointerSpelling =
+                (spelled.find("(*)") != std::string::npos || spelled.find("::*)") != std::string::npos)
+                && (spelled.ends_with(")") || spelled.ends_with("noexcept")
+                    || (compactSpelled.find("(*)(") != std::string::npos
+                        && compactSpelled.ends_with("]")));
+            if (functionPointerSpelling)
+            {
+                if (compiler->HasImplicitFunctionPointerConversionTo(result, spelled))
+                        return true;
+                continue;
+            }
+            if (HasDeclaratorStar(spelled))
+            {
+                if (compiler->HasImplicitPointerConversionTo(result, spelled)) return true;
+                continue;
+            }
             LLVMBackend::TypeAndValue mapped;
-            if (!spelled.empty() && spelled.find('*') == std::string::npos
+            if (!spelled.empty() && !HasDeclaratorStar(spelled)
                 && compiler->MapCTypeToTypeAndValue(spelled, mapped, true)
                 && !mapped.Pointer && !mapped.ElemPointer && !mapped.TypeName.empty())
             {
                 compiler->EnsureCxxRecordProjected(mapped.TypeName, false);
                 element = compiler->ResolveTypeAlias(mapped.TypeName);
             }
-            if (element.empty() || element.find('$') != std::string::npos) continue;
+            if (element.empty()) continue;
             if (element == result || compiler->IsCxxBaseOf(element, result)) return true;
             if (!compiler->CxxConversionOperatorTo(result,
                     LLVMBackend::TypeAndValue{ .TypeName = element }, false).empty())
@@ -12911,6 +12942,7 @@ cxx_dtor_ready:
                         argVar.Storage = ctorArgumentAddresses[ai].Storage;
                         argVar.IsExplicitMove = ctorArgumentAddresses[ai].IsExplicitMove;
                         argVar.IsRvalue = ctorArgumentAddresses[ai].IsRvalue;
+                        argVar.IsTopLevelConst = ctorArgumentAddresses[ai].IsTopLevelConst;
                         // A slot-bound `&p` is the lvalue p itself, so it takes the T* slot shape.
                         if (argVar.Storage != nullptr && ctorArgumentAddresses[ai].IsCxxAddressOfPointerValue)
                         {
@@ -16386,14 +16418,39 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                            DeclSpecHasConst(declSpec), name, line,
                                            allocList))
                                     continue;
+                                // A folded C++ const global names its object: a const alias binds that global.
+                                const bool foldedConstAlias = rightNV.Storage == nullptr
+                                    && typeAndValue.IsConstObject() && !typeAndValue.Pointer
+                                    && compiler->IsCxxFoldedConstObject(rightNV)
+                                    && rightNV.CxxFoldedConstGlobal->getValueType()
+                                        == compiler->GetType(typeAndValue);
+                                // A mutable alias to a folded const global would write read-only storage.
+                                if (!global_scope && rightNV.Storage == nullptr && !typeAndValue.Pointer
+                                    && !typeAndValue.IsConstObject() && typeAndValue.IsAlias
+                                    && compiler->IsCxxFoldedConstObject(rightNV)
+                                    && rightNV.CxxFoldedConstGlobal->getValueType()
+                                        == compiler->GetType(typeAndValue))
+                                    LogErrorContext(direct, std::format(
+                                        "cannot take a mutable pointer to '{}': it is declared const",
+                                        rightNV.CxxFoldedConstGlobal->getName().str()));
+                                // Same for any stored const C/C++ object (`global::g`, `extern const`).
+                                else if (!global_scope && rightNV.Storage != nullptr && !typeAndValue.Pointer
+                                    && !typeAndValue.IsConstObject() && typeAndValue.IsAlias
+                                    && compiler->IsConstHeaderGlobal(llvm::dyn_cast<llvm::GlobalVariable>(
+                                        llvm::getUnderlyingObject(rightNV.Storage)))
+                                    && !compiler->IsCxxMutableFieldAccess(rightNV.Storage))
+                                    LogErrorContext(direct, std::format(
+                                        "cannot take a mutable pointer to '{}': it is declared const",
+                                        assignmentExpression->getText()));
                                 if (!global_scope && !typeAndValue.Pointer
-                                    && rightNV.Storage != nullptr
+                                    && (rightNV.Storage != nullptr || foldedConstAlias)
                                     && typeAndValue.IsAlias)
                                 {
                                     if (AliasResultMayBorrowOwnedTemp(compiler, rightNV, ownedTemps.mark))
                                         LogErrorContext(direct,
                                             "cannot bind an alias to a reference that may refer to a temporary; bind the temporary to a local first");
-                                    aliasStorage = rightNV.Storage;
+                                    aliasStorage = rightNV.Storage != nullptr ? rightNV.Storage
+                                        : compiler->CxxFoldedObjectStorage(rightNV.CxxFoldedConstGlobal);
                                     aliasSourceName = rightNV.CallerName;
                                     bindAliasReference = true;
                                     aliasSourceIsAlias = rightNV.TypeAndValue.IsAlias;
@@ -19481,6 +19538,24 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 bool hasImplicitConversion = false;
                                 bool ambiguousConversion = false;
                                 std::vector<std::string> ambiguousConversionCandidates;
+                                if (cxxAggregate && scalarDestination)
+                                    if (const auto* selection = compiler->CxxConversionTemplateSelectionFor(
+                                            initializerSourceNV, typeAndValue, false);
+                                        selection != nullptr
+                                        && (selection->isDeleted
+                                            || selection->access != cflat_cinterop::AccessPublic))
+                                    {
+                                        if (selection->isDeleted)
+                                            LogErrorContext(direct, std::format(
+                                                "member conversion function template of C++ class '{}' is deleted "
+                                                "(clang selected it for this conversion)",
+                                                compiler->DisplayCxxClassName(sourceType.TypeName)));
+                                        else
+                                            LogErrorContext(direct, std::format(
+                                                "member conversion function template of C++ class '{}' is inaccessible "
+                                                "(clang selected it for this conversion)",
+                                                compiler->DisplayCxxClassName(sourceType.TypeName)));
+                                    }
                                 if (cxxAggregate && scalarDestination)
                                     hasImplicitConversion = !compiler->CxxConversionOperatorTo(
                                         sourceType.TypeName, typeAndValue, false, nullptr,

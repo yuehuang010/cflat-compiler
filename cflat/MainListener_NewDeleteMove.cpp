@@ -3564,6 +3564,9 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
         }
 
         argNV.IsExplicitMove = true;
+        if (argNV.TypeAndValue.Pointer
+            && compiler->CxxPointerObjectIsConst(argNV, argNV.Storage))
+            argNV.IsTopLevelConst = true;
         llvm::Value* ptrVal = LoadNamedVariable(argNV);
         if (!cxxBaseTarget.empty() && !argNV.TypeAndValue.Pointer
             && compiler->IsCxxTriviallyCopyableRecord(argNV.TypeAndValue.TypeName)
@@ -5029,14 +5032,19 @@ bool MainListener::RefuseConstWrite(antlr4::ParserRuleContext* ctx,
         if (cxxChecked && RefuseCxxConstReferentWrite(ctx, destination, cxxOperation, constElement))
             return true;
         if (RefuseConstObjectWrite(ctx, target, destination, nativeOperation)) return true;
-        return cxxChecked && RefuseCxxConstReferentWrite(ctx, destination, cxxOperation, constElement, true);
+        // A non-pointer named object is the destination itself, never one of its elements.
+        const bool wholeObject = !target.TypeAndValue.Pointer && !target.IsElementAccess
+            && !target.TypeAndValue.CxxConstRef() && target.FieldName.empty();
+        return cxxChecked
+            && RefuseCxxConstReferentWrite(ctx, destination, cxxOperation, constElement, true, wholeObject);
 }
 
 bool MainListener::RefuseCxxConstReferentWrite(antlr4::ParserRuleContext* ctx,
                                                llvm::Value* destination,
                                                const std::string& operation,
                                                bool constElement,
-                                               bool fallback) {
+                                               bool fallback,
+                                               bool wholeObject) {
         std::string target = ctx != nullptr ? ctx->getText() : std::string();
         if (target.ends_with("++") || target.ends_with("--")) target.resize(target.size() - 2);
         auto* compiler = Compiler(ctx);
@@ -5048,6 +5056,13 @@ bool MainListener::RefuseCxxConstReferentWrite(antlr4::ParserRuleContext* ctx,
                  step = gep->getPointerOperand())
                 if (compiler->IsConstructingStorage(gep->getPointerOperand())) return false;
             if (!constElement) return false;
+            if (wholeObject)
+            {
+                LogErrorContext(ctx, std::format(
+                    "cannot {} '{}': it is a C++ const variable, so its storage is read-only",
+                    operation, target));
+                return true;
+            }
             LogErrorContext(ctx, std::format(
                 "cannot {} '{}': it is an element of a C++ const reference, so its storage is "
                 "read-only", operation, target));
@@ -5177,7 +5192,10 @@ bool MainListener::RefuseConstObjectWrite(antlr4::ParserRuleContext* ctx,
                                           const LLVMBackend::NamedVariable& target,
                                           llvm::Value* destination,
                                           const std::string& operation) {
-        if (ctx == nullptr || destination == nullptr) return false;
+        // A folded C++ const scalar global has no storage (its read is a constant): the global
+        // it folded from still judges the move.
+        if (ctx == nullptr || (destination == nullptr && target.CxxFoldedConstGlobal == nullptr))
+            return false;
         auto cause = Compiler(ctx)->FindConstWriteCause(destination);
         using Kind = LLVMBackend::ConstWriteCause::CauseKind;
         // A union arm shares the union's address (no field GEP), so the arm comes from the access.
@@ -5185,9 +5203,30 @@ bool MainListener::RefuseConstObjectWrite(antlr4::ParserRuleContext* ctx,
             && Compiler(ctx)->IsNativeConstObject(target.TypeAndValue)
             && !Compiler(ctx)->IsConstructingStorage(destination);
         if (unionArm) cause.Name = target.TypeAndValue.VariableName;
+        // A C++ const global moved whole or through a field (`move gpc`, `move gs.p`): a header
+        // global is no ConstObjectRoot, so it is judged here. A by-value C++ class moves by copy
+        // constructor (checked below), so it is exempt; a class pointer is a slot move and is not.
+        const bool cxxClassByValue = Compiler(ctx)->IsCxxRecord(target.TypeAndValue.TypeName)
+            && !target.TypeAndValue.Pointer;
+        if (operation == "move" && cause.Kind == Kind::None && !unionArm && !cxxClassByValue)
+        {
+            // Walk the GEP chain to its base global; a load stops the walk (a pointee is out of scope).
+            llvm::GlobalVariable* cxxGlobal = nullptr;
+            if (destination != nullptr && !Compiler(ctx)->IsCxxMutableFieldAccess(destination))
+                cxxGlobal = llvm::dyn_cast_or_null<llvm::GlobalVariable>(
+                    llvm::getUnderlyingObject(destination));
+            if (cxxGlobal == nullptr) cxxGlobal = target.CxxFoldedConstGlobal;
+            if (cxxGlobal != nullptr && Compiler(ctx)->IsConstHeaderGlobal(cxxGlobal))
+            {
+                LogErrorContext(ctx, std::format(
+                    "cannot move out of const '{}': 'move' nulls the source, which is a write. Let the "
+                    "last use consume it, or drop 'const'", ctx->getText()));
+                return true;
+            }
+        }
         if (cause.Kind == Kind::None && !unionArm) return false;
         // `move` of a const C++ class object is std::move: it binds the copy constructor.
-        if (operation == "move" && Compiler(ctx)->IsCxxRecord(target.TypeAndValue.TypeName)) return false;
+        if (operation == "move" && cxxClassByValue) return false;
         // A const element reached from a C global keeps the C-object wording of
         // RefuseCxxConstReferentWrite, which reports every such write.
         if (cause.Kind == Kind::ThroughPointer && operation != "move"

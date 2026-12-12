@@ -1790,24 +1790,47 @@ std::string LLVMBackend::StripFixedArrayDims(const std::string& ctype, std::vect
 std::string LLVMBackend::CxxRecordPointeeTag(const std::string& spelling, int& outPtr)
 {
         outPtr = 0;
-        std::string s = spelling;
-        if (s.find('(') != std::string::npos || s.find('[') != std::string::npos)
-            return std::string();   // function pointer / array: not a plain record pointer
-        const bool isReference = s.find('&') != std::string::npos;
-        for (const char* w : { "const", "volatile", "restrict", "__restrict", "__restrict__",
-                               "struct", "class", "union", "&" })
-            EraseDeclaratorToken(s, w);
-        outPtr = (int)std::count(s.begin(), s.end(), '*') + (isReference ? 1 : 0);
-        if (outPtr == 0) return std::string();
-        s.erase(std::remove(s.begin(), s.end(), '*'), s.end());
-        size_t a = s.find_first_not_of(" \t");
-        size_t b = s.find_last_not_of(" \t");
-        if (a == std::string::npos) return std::string();
-        s = s.substr(a, b - a + 1);
-        if (s.find(' ') != std::string::npos) return std::string();   // a multi-word builtin type
-        // "ns::Class" is the same type CFlat registered as "ns.Class".
-        for (size_t pos; (pos = s.find("::")) != std::string::npos; ) s.replace(pos, 2, ".");
-        return s;
+        const std::string anonPrefix = "(anonymous namespace)::";
+        auto tagFor = [&](std::string s, bool preserveAnonymous, int& ptrLevels) {
+            if (preserveAnonymous)
+            {
+                for (size_t at; (at = s.find(anonPrefix)) != std::string::npos; )
+                    s.replace(at, anonPrefix.size(), "\x01");
+            }
+            else
+            {
+                for (size_t at; (at = s.find(anonPrefix)) != std::string::npos; )
+                    s.erase(at, anonPrefix.size());
+            }
+            ptrLevels = 0;
+            if (s.find('(') != std::string::npos || s.find('[') != std::string::npos)
+                return std::string();   // function pointer / array: not a plain record pointer
+            const bool isReference = s.find('&') != std::string::npos;
+            for (const char* w : { "const", "volatile", "restrict", "__restrict", "__restrict__",
+                                   "struct", "class", "union", "&" })
+                EraseDeclaratorToken(s, w);
+            ptrLevels = (int)std::count(s.begin(), s.end(), '*') + (isReference ? 1 : 0);
+            if (ptrLevels == 0) return std::string();
+            s.erase(std::remove(s.begin(), s.end(), '*'), s.end());
+            size_t a = s.find_first_not_of(" \t");
+            size_t b = s.find_last_not_of(" \t");
+            if (a == std::string::npos) return std::string();
+            s = s.substr(a, b - a + 1);
+            if (s.find(' ') != std::string::npos) return std::string();
+            for (size_t pos; (pos = s.find("::")) != std::string::npos; ) s.replace(pos, 2, ".");
+            if (preserveAnonymous)
+                for (size_t at; (at = s.find('\x01')) != std::string::npos; )
+                    s.replace(at, 1, "(anonymous namespace).");
+            return s;
+        };
+        int legacyPtr = 0;
+        int visiblePtr = 0;
+        std::string legacy = tagFor(spelling, true, legacyPtr);
+        std::string visible = tagFor(spelling, false, visiblePtr);
+        outPtr = legacyPtr != 0 ? legacyPtr : visiblePtr;
+        if (!legacy.empty() && cxxRecords_.count(legacy) != 0) return legacy;
+        if (!visible.empty() && cxxRecords_.count(visible) != 0) return visible;
+        return !legacy.empty() ? legacy : visible;
     }
 
 std::string LLVMBackend::AggregatePointeeTag(const std::string& spelling, int& outPtr)
@@ -1880,10 +1903,7 @@ bool LLVMBackend::TryMapCxxForeignSpelling(const std::string& ctype, TypeAndValu
         mapped = false;
         // A top-level std::function keeps its own callable mapping; only the '(' of a function
         // pointer / function type declines here, not one nested in a template argument.
-        if (IsTopLevelStdFunctionSpelling(ctype)
-            || (CxxSpellingHasTopLevelParen(ctype)
-                && cflat_cinterop::CxxUnnamedEnumTypeKey(ctype).empty()))
-            return false;
+        if (IsTopLevelStdFunctionSpelling(ctype)) return false;
         std::string s = ctype;
         int ptr = 0;
         int stars = 0;
@@ -2122,6 +2142,12 @@ bool LLVMBackend::MapCTypeToTypeAndValueImpl(std::string ctype, TypeAndValue& ou
                 base.erase(0, std::strlen(tag));
                 break;
             }
+        // The enum's written spelling, kept for diagnostics once it decays to int below.
+        const std::string declaredEnum = base;
+        // An unnamed-namespace enum is spelled "enum (anonymous namespace)::E"; drop the unwritten scope.
+        if (enumTag)
+            for (size_t at; (at = base.find("(anonymous namespace)::")) != std::string::npos; )
+                base.erase(at, std::strlen("(anonymous namespace)::"));
         for (size_t pos; (pos = base.find("::")) != std::string::npos; ) base.replace(pos, 2, ".");
 
         // A REFERENCE to a T** (or deeper) keeps the pointee: the reference is the ABI's extra
@@ -2167,6 +2193,8 @@ bool LLVMBackend::MapCTypeToTypeAndValueImpl(std::string ctype, TypeAndValue& ou
                 return true;
             }
             mapped = "int";
+            // The decayed int keeps the enum's spelling for overload diagnostics.
+            if (enumTag && ptr == 0) out.DiagnosticTypeName = declaredEnum;
         }
         else if (ptr == 0 && (structTag || unionTag))
         {

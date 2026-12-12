@@ -5142,9 +5142,13 @@ llvm::Value* LLVMBackend::LowerAliasByPointerArg(const NamedVariable& arg,
             if (LowerCxxReferenceToBase(arg.TypeAndValue.TypeName, param.TypeName, arg, address))
                 return address;
         }
-        if (arg.Storage != nullptr && arg.BaseType == paramTy && sameReferentType
+        // A folded C++ const global still names its object: the reference binds that global's storage.
+        llvm::Value* sameSlot = arg.Storage;
+        if (sameSlot == nullptr && !arg.TypeAndValue.Pointer && IsCxxFoldedConstObject(arg))
+            sameSlot = CxxFoldedObjectStorage(arg.CxxFoldedConstGlobal);
+        if (sameSlot != nullptr && arg.BaseType == paramTy && sameReferentType
             && !arg.TypeAndValue.IsInterface)
-            return arg.Storage;
+            return sameSlot;
         llvm::Value* value = arg.Primary != nullptr ? arg.Primary : LoadArgStorage(arg);
         value = ConvertCxxOperatorFloatOperand(value, arg, param);
         // An integer null constant of another width (`0UL` into `const int&`) is the zero of the

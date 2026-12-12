@@ -1,0 +1,38 @@
+// `p -= q` / `p += q` with a pointer or array-view RHS is refused: a pointer is not a number.
+// `p - q` (integer result) and `p -= n` (integer step) stay legal; see Test/test_basic.cb.
+
+struct PtrHolder { int* p; int* q; };
+
+expect_error("need an integer step, not a pointer or view") {
+    int f(int* p, int* q) { p -= q; return *p; }
+}
+
+expect_error("need an integer step, not a pointer or view") {
+    int g(int* p, int* q) { p += q; return *p; }
+}
+
+expect_error("need an integer step, not a pointer or view") {
+    int h(int[] v, int[] w) { v -= w; return v[0]; }
+}
+
+expect_error("need an integer step, not a pointer or view") {
+    int k(PtrHolder s) { s.p -= s.q; return *s.p; }
+}
+
+expect_error("need an integer step, not a pointer or view") {
+    int m(int* p, int* q) { int* r = p; r -= q; return *r; }
+}
+
+// PTRDIFF: the other compound operators on a pointer say a pointer is not a number.
+expect_error("a pointer is not a number - '*=' does not apply to a pointer") {
+    int mulPtr(int* p, int* q) { p *= q; return *p; }
+}
+
+expect_error("a pointer is not a number - '>>=' does not apply to a pointer") {
+    int shrPtr(int* p) { p >>= 2; return *p; }
+}
+
+extern int main()
+{
+    return 0;
+}

@@ -1,0 +1,44 @@
+// In-place `+=` / `-=` on a thin `int[]` array-view is pointer arithmetic (it advances the view),
+// banned like `v + 1`. One scoped block per spelling; element writes and re-assignment stay legal.
+
+struct ViewHolder { int[] v; int n; };
+
+expect_error("pointer arithmetic is not allowed on an array-view") {
+    int f(int[] a) { a += 1; return a[0]; }
+}
+
+expect_error("pointer arithmetic is not allowed on an array-view") {
+    int g(int[] a) { a -= 1; return a[0]; }
+}
+
+expect_error("pointer arithmetic is not allowed on an array-view") {
+    int h(ViewHolder s) { s.v += 1; return s.v[0]; }
+}
+
+expect_error("pointer arithmetic is not allowed on an array-view") {
+    int k(ViewHolder s) { s.v -= 2; return s.v[0]; }
+}
+
+expect_error("pointer arithmetic is not allowed on an array-view") {
+    int m(int[] a) { int[] b = a; b += 1; return b[0]; }
+}
+
+expect_error("pointer arithmetic is not allowed on an array-view") {
+    int n(int[] a) { alias int[] b = a; b -= 1; return b[0]; }
+}
+
+expect_error("pointer arithmetic is not allowed on an array-view") {
+    T p<T>(T[] a) { a += 1; return a[0]; }
+    int q() { int[] v; return p(v); }
+}
+
+// VIEWCMP: a scoped C++ enum step on a view reports the view refusal (not only the enum one).
+import cpp "cpp_view_scoped_enum.hpp";
+expect_error("pointer arithmetic is not allowed on an array-view") {
+    int scopedEnumStep(int[] a) { a += ViewCe.VA; return a[0]; }
+}
+
+// An unscoped C++ enum constant on the right of `view += E` takes the enum-pointer compound path.
+expect_error("pointer arithmetic is not allowed on an array-view");
+import cpp "c_tag_enum_width.hpp";
+int enumStep(int[] a) { a += CTEW_A; return a[0]; }

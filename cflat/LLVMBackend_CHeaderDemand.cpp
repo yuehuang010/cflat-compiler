@@ -100,7 +100,8 @@ bool LLVMBackend::ExtractCHeaderClang(const std::vector<std::string>& headerPath
                              std::vector<cflat_cinterop::RawClassTemplate>* outClassTemplates,
                              std::vector<cflat_cinterop::RawDynamicInitializer>* outDynamicInitializers,
                              std::vector<std::pair<std::string, std::string>>*
-                                 outVariableTemplateDependencies)
+                                 outVariableTemplateDependencies,
+                             std::vector<std::string>* outAnonymousNamespaceClassNames)
 {
         if (headerPaths.empty()) return false;
         if (outHeaderFailure) *outHeaderFailure = false;
@@ -395,6 +396,8 @@ bool LLVMBackend::ExtractCHeaderClang(const std::vector<std::string>& headerPath
         if (outVariableTemplateNames) *outVariableTemplateNames = raw.variableTemplateNames;
         if (outVariableTemplateDependencies)
             *outVariableTemplateDependencies = raw.variableTemplateDependencies;
+        if (outAnonymousNamespaceClassNames)
+            *outAnonymousNamespaceClassNames = raw.anonymousNamespaceClassNames;
         if (outClassTemplateSpecializations)
             *outClassTemplateSpecializations = raw.classTemplateSpecializations;
         if (outUsingDirectives) *outUsingDirectives = raw.usingDirectives;
@@ -547,6 +550,7 @@ bool LLVMBackend::ExtractCHeaderClang(const std::vector<std::string>& headerPath
                 e.isTypeOnly = re.isTypeOnly;
                 e.promotedType = re.promotedType;
                 e.isScoped = re.isScoped;
+                if (re.inAnonymousNamespace) e.anonNamespaceFile = re.file;
                 e.value = re.value;
                 e.line = re.line ? re.line : 1; e.col = re.col < 0 ? 0 : re.col;
                 outEnums.push_back(std::move(e));
@@ -882,6 +886,13 @@ bool LLVMBackend::CxxSpellingForCflatType(const std::string& cflatType, std::str
             fit != cxxCflatToCxxSpelling_.end())
         {
             out = fit->second;
+            // Unnamed-namespace records: `(anonymous namespace)::` is not C++ text, at any depth.
+            for (const std::string anon = "(anonymous namespace)::"; ;)
+            {
+                const size_t at = out.find(anon);
+                if (at == std::string::npos) break;
+                out.erase(at, anon.size());
+            }
             for (int i = 0; i < ptr; ++i) out += " *";
             return true;
         }
@@ -913,7 +924,9 @@ bool LLVMBackend::CxxSpellingForCflatType(const std::string& cflatType, std::str
                         {
                             const size_t dot = type.base.find('.');
                             if (dot == std::string::npos
-                                || cxxForeignNamespaces_.count(type.base.substr(0, dot)) == 0)
+                                || (cxxForeignNamespaces_.count(type.base.substr(0, dot)) == 0
+                                    && cxxAnonymousNamespaceClassNames_.count(
+                                        type.base.substr(0, dot)) == 0))
                                 return false;
                             baseSpelling = type.base;
                             for (size_t pos = 0;
@@ -926,7 +939,9 @@ bool LLVMBackend::CxxSpellingForCflatType(const std::string& cflatType, std::str
                     {
                         const size_t dot = type.base.find('.');
                         if (dot == std::string::npos
-                            || cxxForeignNamespaces_.count(type.base.substr(0, dot)) == 0)
+                            || (cxxForeignNamespaces_.count(type.base.substr(0, dot)) == 0
+                                && cxxAnonymousNamespaceClassNames_.count(
+                                    type.base.substr(0, dot)) == 0))
                             return false;
                         baseSpelling = type.base;
                         for (size_t pos = 0;
@@ -1005,7 +1020,8 @@ bool LLVMBackend::CxxSpellingForCflatType(const std::string& cflatType, std::str
             out = cflat_cinterop::GeneratedCflatStructCxxName(base);
         }
         else if (auto dot = base.find('.'); dot != std::string::npos
-                 && cxxForeignNamespaces_.count(base.substr(0, dot)) != 0
+                 && (cxxForeignNamespaces_.count(base.substr(0, dot)) != 0
+                     || cxxAnonymousNamespaceClassNames_.count(base.substr(0, dot)) != 0)
                  && dataStructures.count(base) == 0)
         {
             // A dotted name under an imported C++ namespace that no request has registered yet:
@@ -2570,12 +2586,46 @@ static std::string NameCxxParameter(const std::string& type, const std::string& 
  * ref-qualified overload, a default argument that does not survive) errors on its own line, is
  * error-recovered, and leaves every other member emitted.
  */
-std::string LLVMBackend::BuildCxxRequestOdrUses(const cflat_cinterop::RawRecord& rec,
+/*
+ * Clang spells an unnamed-namespace type "(anonymous namespace)::X" in its canonical text, which is
+ * not C++ source. The request TU sees the unnamed namespace's members at global scope through its
+ * implicit using-directive, so the qualifier is dropped wherever a spelling becomes source text.
+ */
+static std::string StripUnnamedNamespaceText(std::string s)
+{
+        const std::string anon = "(anonymous namespace)::";
+        for (size_t at; (at = s.find(anon)) != std::string::npos; ) s.erase(at, anon.size());
+        return s;
+}
+
+// A copy of `rec` whose spellings are C++ source text; nullopt when none names an unnamed namespace.
+static std::optional<cflat_cinterop::RawRecord> CxxSourceRecord(const cflat_cinterop::RawRecord& rec)
+{
+        const auto has = [](const std::string& s) { return s.find("(anonymous namespace)::") != std::string::npos; };
+        bool any = has(rec.canonicalCtype)
+            || std::any_of(rec.bases.begin(), rec.bases.end(), [&](const auto& b) { return has(b.canonicalType); })
+            || std::any_of(rec.members.begin(), rec.members.end(), [&](const auto& m) {
+                   return has(m.retType) || std::any_of(m.paramTypes.begin(), m.paramTypes.end(), has); });
+        if (!any) return std::nullopt;
+        cflat_cinterop::RawRecord out = rec;
+        out.canonicalCtype = StripUnnamedNamespaceText(out.canonicalCtype);
+        for (auto& b : out.bases) b.canonicalType = StripUnnamedNamespaceText(b.canonicalType);
+        for (auto& m : out.members)
+        {
+            m.retType = StripUnnamedNamespaceText(m.retType);
+            for (auto& t : m.paramTypes) t = StripUnnamedNamespaceText(t);
+        }
+        return out;
+}
+
+std::string LLVMBackend::BuildCxxRequestOdrUses(const cflat_cinterop::RawRecord& rawRec,
                                                const std::string& marker,
                                                const std::string& tagPrefix,
                                                bool incrementalSource) const
 {
         using Member = cflat_cinterop::RawCxxMember;
+        const auto sourceRec = CxxSourceRecord(rawRec);
+        const cflat_cinterop::RawRecord& rec = sourceRec ? *sourceRec : rawRec;
         // Over an incomplete [cpp] struct argument every body is instantiated, so the request
         // is refused here rather than after the struct is defined.
         const bool evaluated = !cxxIncompleteArgumentSpelling_.empty()
@@ -2718,8 +2768,10 @@ std::string LLVMBackend::BuildCxxVirtualThunks(
         std::set<std::string> emitted;
         unsigned recv = 0;
         bool anyCtorThunk = false;
-        for (const auto& rec : records)
+        for (const auto& rawRec : records)
         {
+            const auto sourceRec = CxxSourceRecord(rawRec);
+            const cflat_cinterop::RawRecord& rec = sourceRec ? *sourceRec : rawRec;
             // A record whose layout is refused keeps every instance member refused before the
             // vtable slot is ever consulted, so a thunk for it would never be reached.
             if (rec.canonicalCtype.empty() || !rec.layoutRefusal.empty()) continue;
@@ -2823,7 +2875,7 @@ std::string LLVMBackend::BuildCxxRequestInheritedOdrUses(
                     if (r.name == b.name) { base = &r; break; }
                 if (base == nullptr) continue;
                 const std::string baseMarker = marker + "_base" + std::to_string(n);
-                src += "typedef " + b.canonicalType + " " + baseMarker + ";\n";
+                src += "typedef " + StripUnnamedNamespaceText(b.canonicalType) + " " + baseMarker + ";\n";
                 src += BuildCxxRequestOdrUses(*base, baseMarker,
                                               tagPrefix + "i" + std::to_string(n) + "_",
                                               incrementalSource);
@@ -3746,6 +3798,7 @@ std::string LLVMBackend::CxxRejectedOwnerProbesKey(const CxxRequestGroup& group)
         raw.name = cached.name;
         raw.isUnion = cached.isUnion;
         raw.isCxx = cached.isCxx;
+        raw.declHeader = cached.declHeader;
         raw.isOpaqueForward = cached.isOpaqueForward;
         raw.specialMembersPending = cached.specialMembersPending;
         raw.isPacked = cached.isPacked;
@@ -3786,6 +3839,8 @@ std::string LLVMBackend::CxxRejectedOwnerProbesKey(const CxxRequestGroup& group)
         raw.hasCopyCtor = cached.hasCopyCtor;
         raw.hasCtorTemplate = cached.hasCtorTemplate;
         raw.hasConversionTemplate = cached.hasConversionTemplate;
+        raw.conversionTemplates = cached.conversionTemplates;
+        raw.conversionSelections = cached.conversionSelections;
         raw.hasAssignTemplate = cached.hasAssignTemplate;
         raw.moveAssignBindsConstRef = cached.moveAssignBindsConstRef;
         raw.moveAssignConstSourceBindsConstRef = cached.moveAssignConstSourceBindsConstRef;
@@ -4191,16 +4246,40 @@ void LLVMBackend::RegisterCxxFunctionTemplates(
                 cxxNonPublicMemberOperatorTemplates_.insert(t.name);
                 continue;
             }
+            if (t.kind == cflat_cinterop::RawFunctionTemplate::Free && group < cxxImportGroups_.size())
+                NoteCxxAnonTemplateClash(t, group);
             auto& entries = cxxFunctionTemplates_[t.name];
+            /*
+             * A named top-level ::tz hides an unnamed-namespace tz from qualified lookup. When the
+             * name has an unnamed-namespace template, the wrapper calls it unqualified so both overload.
+             */
+            auto topLevel = [](const cflat_cinterop::RawFunctionTemplate& e) {
+                return e.kind == cflat_cinterop::RawFunctionTemplate::Free && e.cxxSpelling.starts_with("::")
+                    && e.cxxSpelling.find("::", 2) == std::string::npos;
+            };
+            cflat_cinterop::RawFunctionTemplate unqualified;
+            const cflat_cinterop::RawFunctionTemplate* incoming = &t;
+            if (t.anonNamespace || std::any_of(entries.begin(), entries.end(),
+                                               [](const auto& e) { return e.anonNamespace; }))
+            {
+                for (auto& e : entries)
+                    if (topLevel(e)) e.cxxSpelling.erase(0, 2);
+                if (topLevel(t))
+                {
+                    unqualified = t;
+                    unqualified.cxxSpelling.erase(0, 2);
+                    incoming = &unqualified;
+                }
+            }
             const bool duplicate = std::any_of(entries.begin(), entries.end(), [&](const auto& old) {
-                return old.kind == t.kind && old.cxxSpelling == t.cxxSpelling
+                return old.kind == incoming->kind && old.cxxSpelling == incoming->cxxSpelling
                     && old.minArity == t.minArity && old.maxArity == t.maxArity
                     && old.typeParameterCount == t.typeParameterCount
                     && old.hasParameterPack == t.hasParameterPack
                     && old.parameterTypes == t.parameterTypes;
             });
             if (duplicate) continue;
-            entries.push_back(t);
+            entries.push_back(*incoming);
             if (group < cxxImportGroups_.size())
                 cxxFunctionTemplateOwnerGroup_.emplace(t.name, group);
             if (!t.owner.empty())
@@ -4223,6 +4302,60 @@ void LLVMBackend::RegisterCxxFunctionTemplates(
                                "template <...> " + t.name + "(...)");
             }
         }
+}
+
+/*
+ * An unnamed-namespace function template is one copy per import group (per C++ TU). Refused at a
+ * call, order-independently: the same site reached by two groups, two different unnamed-namespace
+ * sites from different groups, or an unnamed-namespace one next to a named one from another group
+ * (clang: ambiguous). Within one group both are one TU's overloads and resolve normally.
+ */
+void LLVMBackend::NoteCxxAnonTemplateClash(const cflat_cinterop::RawFunctionTemplate& t, size_t group)
+{
+        auto base = [](const std::string& file) { return std::filesystem::path(file).filename().string(); };
+        const std::string& name = t.name;
+        auto& sites = cxxAnonTemplateSites_[name];
+        auto refuse = [&](std::string reason) {
+            cxxAmbiguousAnonTemplates_.try_emplace(name, std::format("'{}' is ambiguous: {}", name, reason));
+        };
+        if (!t.anonNamespace)
+        {
+            cxxNamedTemplateFiles_[name].try_emplace(group, t.file);
+            for (const auto& [anonSite, groups] : sites)
+                if (groups.size() > groups.count(group))
+                {
+                    refuse(std::format("C++ function template '{}' is declared in an anonymous namespace in '{}', "
+                                       "and '{}' declares '{}' too; CFlat cannot tell which one is meant - give "
+                                       "the template a named namespace", name,
+                                       base(anonSite.substr(0, anonSite.find('\x1f'))), base(t.file), name));
+                    break;
+                }
+            return;
+        }
+        const std::string site = std::format("{}\x1f{}\x1f{}", t.file, t.line, t.col);
+        for (const auto& [otherSite, groups] : sites)
+        {
+            if (groups.count(group) != 0) continue;
+            const std::string otherFile = otherSite.substr(0, otherSite.find('\x1f'));
+            if (otherSite == site)
+                refuse(std::format("C++ function template '{}' is declared in an anonymous namespace in '{}', "
+                                   "which more than one import group includes; each group has its own copy "
+                                   "(import the headers as one group)", name, base(t.file)));
+            else
+                refuse(std::format("C++ function template '{}' is declared in an anonymous namespace in both "
+                                   "'{}' and '{}'; cflat cannot tell them apart - give one a named namespace",
+                                   name, base(otherFile), base(t.file)));
+        }
+        sites[site].insert(group);
+        if (auto named = cxxNamedTemplateFiles_.find(name); named != cxxNamedTemplateFiles_.end())
+            for (const auto& [namedGroup, namedFile] : named->second)
+                if (namedGroup != group)
+                {
+                    refuse(std::format("C++ function template '{}' is declared in an anonymous namespace in '{}', "
+                                       "and '{}' declares '{}' too; CFlat cannot tell which one is meant - give "
+                                       "the template a named namespace", name, base(t.file), base(namedFile), name));
+                    break;
+                }
 }
 
 bool LLVMBackend::HasCxxFunctionTemplate(const std::string& qualifiedName) const
@@ -4720,6 +4853,11 @@ bool LLVMBackend::IsCxxNamespace(const std::string& name) const
         const size_t dot = name.find('.');
         const std::string lead = dot == std::string::npos ? name : name.substr(0, dot);
         return !lead.empty() && cxxForeignNamespaces_.count(lead) != 0;
+}
+
+bool LLVMBackend::IsCxxAnonymousNamespaceClassName(const std::string& name) const
+{
+        return cxxAnonymousNamespaceClassNames_.count(name) != 0;
 }
 
 std::string LLVMBackend::ResolveCxxFunctionTemplateName(const std::string& owner,

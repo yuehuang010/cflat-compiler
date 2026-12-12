@@ -2460,6 +2460,12 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
         lastCxxRequestClangRejected_ = false;
         lastCxxRequestNoViableAtRequest_ = false;
         registeredName.clear();
+        if (auto ambiguous = cxxAmbiguousAnonTemplates_.find(functionName);
+            ambiguous != cxxAmbiguousAnonTemplates_.end())
+        {
+            error = ambiguous->second;
+            return false;
+        }
         const bool hasDirectConstructionArgument = std::any_of(
             arguments.begin(), arguments.end(), [](const auto& argument) {
                 return argument.IsCxxDirectConstruction;
@@ -2843,6 +2849,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                 : candidate.kind == cflat_cinterop::RawFunctionTemplate::InstanceMember
                     || candidate.kind == cflat_cinterop::RawFunctionTemplate::StaticMember;
             if (!kindMatches || explicitArgs.size() > explicitCapacity(candidate)) continue;
+            if (!IsCxxOfferedTemplate(candidate)) continue;
             if (pass == 0 && !kindsAccept(candidate)) continue;
             if (instance && arguments.empty()) continue;
             const unsigned arity = (unsigned)arguments.size() - (instance ? 1u : 0u);
@@ -2969,7 +2976,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
             const unsigned arity = (unsigned)arguments.size() - (wantInstance ? 1u : 0u);
             for (const auto& c : templatesIt->second)
                 if ((c.kind == cflat_cinterop::RawFunctionTemplate::InstanceMember) == wantInstance
-                    && arity >= c.minArity && arity <= c.maxArity)
+                    && arity >= c.minArity && arity <= c.maxArity && IsCxxOfferedTemplate(c))
                     visit(c);
         };
         // A scalar at a reference position is spelled by value category; see the registration.
@@ -3297,12 +3304,6 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
             expression += close;
             return true;
         };
-        // A bound non-template overload of the name may take a const object the template refuses.
-        bool boundCxxSibling = false;
-        if (auto bound = functionTable.find(functionName); bound != functionTable.end())
-            for (const auto& symbol : bound->second)
-                boundCxxSibling = boundCxxSibling
-                    || (symbol.IsCxx && !symbol.UniqueName.starts_with("__cflat_tpl_"));
         for (size_t i = selected->kind == cflat_cinterop::RawFunctionTemplate::InstanceMember ? 1u : 0u;
              i < arguments.size(); ++i)
         {
@@ -3312,6 +3313,15 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
             bool anyLvalueReference = false, allLvalueReference = true, anyReference = false;
             bool anyPointerConstRef = false, allPointerConstRef = true;
             size_t fittingCount = 0;
+            bool boundCxxSibling = false;
+            if (auto bound = functionTable.find(functionName); bound != functionTable.end())
+                for (const auto& symbol : bound->second)
+                {
+                    if (!symbol.IsCxx || symbol.UniqueName.starts_with("__cflat_tpl_")
+                        || symbol.Parameters.size() != arguments.size())
+                        continue;
+                    boundCxxSibling = true;
+                }
             fittingTemplates([&](const cflat_cinterop::RawFunctionTemplate& c) {
                 ++fittingCount;
                 const std::string* type = templateParameterAt(c, declaredIndex);
@@ -3374,9 +3384,12 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                 && !braceForArgument(i) && !stringLiteralArgument
                 && (anyReference || forwardingPosition || uniqueRegistration))
             {
-                // The moved object, for a `T*&&` const-drop check: only where this template alone binds it.
-                if (arg.TypeAndValue.Pointer && !forwardingPosition && fittingCount == 1 && !boundCxxSibling
-                    && IsCxxMovedScalarObject(arg))
+                if (arg.TypeAndValue.Pointer && IsCxxMovedScalarObject(arg)
+                    && CxxPointerObjectIsConst(arg, arg.Storage))
+                    arg.IsTopLevelConst = true;
+                // A lone template uses this source for the existing const-drop diagnostic.
+                if (arg.TypeAndValue.Pointer && !forwardingPosition && fittingCount == 1
+                    && !boundCxxSibling && IsCxxMovedScalarObject(arg))
                     arguments[i].CxxMovedPointerObject = arg.Storage;
                 arguments[i].IsRvalue = true;
                 arguments[i].Storage = nullptr;
@@ -3397,6 +3410,10 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                         arguments[i].TypeAndValue.TypeName = arith;
                     arguments[i].InferSourceTypeName = arith;
                 }
+            // A folded C++ const global is read as its value; a reference binds the global's own object.
+            if (bindsCallerLvalue && !classArgument && arguments[i].Storage == nullptr
+                && IsCxxFoldedConstObject(arg))
+                arguments[i].Storage = CxxFoldedObjectStorage(arg.CxxFoldedConstGlobal);
             // A proven lvalue with no recorded slot (`ref()` of a `T&` result): the loaded address.
             if (bindsCallerLvalue && !classArgument && arguments[i].Storage == nullptr)
                 if (auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(arg.Primary))
@@ -3627,6 +3644,23 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                 spelling = "const " + spelling;
                 constSpelled = true;
             }
+            // A const scalar lvalue at a reference position keeps its const: a non-template `const T&` ties it.
+            else if (!arg.TypeAndValue.Pointer && !classArgument && provenLvalue
+                     && (forwardingPosition || anyReference) && arg.TypeAndValue.IsConstObject()
+                     && !spelling.starts_with("const "))
+            {
+                spelling = "const " + spelling;
+                constSpelled = true;
+            }
+            // A const scalar xvalue (`move c`) keeps its const: `T&&` then deduces `const T` and ties a
+            // non-template `const T&&`, where a bare `T&&` would bind the non-template's `int&&` instead.
+            else if (!arg.TypeAndValue.Pointer && !classArgument && arg.IsExplicitMove
+                     && (forwardingPosition || anyReference) && arg.TypeAndValue.IsConstObject()
+                     && !spelling.starts_with("const "))
+            {
+                spelling = "const " + spelling;
+                constSpelled = true;
+            }
             else if ((arg.TypeAndValue.PointeeConstBit() && arg.TypeAndValue.Pointer
                       || cxxCharPointerJoinIsConst(arg))
                      && !arg.TypeAndValue.IsFunctionPointer && spelling.ends_with("*")
@@ -3634,6 +3668,31 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
             {
                 spelling = "const " + spelling;
                 constSpelled = true;
+            }
+            // A C++ `volatile T*` result deduces `U = volatile T` at `U*`, as clang does from the source.
+            if (arg.TypeAndValue.Pointer && arg.TypeAndValue.IsCxxPointeeVolatile
+                && !arg.TypeAndValue.IsFunctionPointer && arg.TypeAndValue.ValuePointerDepth() == 1
+                && spelling.ends_with("*"))
+                PrependCv(spelling, "volatile ");
+            llvm::Value* movedPointerObject = arg.CxxMovedPointerObject != nullptr
+                ? arg.CxxMovedPointerObject
+                : arg.Storage != nullptr && IsCxxMovedScalarObject(arg) ? arg.Storage
+                : arg.IsExplicitMove ? arg.MoveSourceStorage : nullptr;
+            // A lone template keeps the caller's pointer spelling: the const-drop diagnostic at the call
+            // site reports it, where a const wrapper would fail inside clang first.
+            const bool loneTemplateSpelling = fittingCount == 1 && !boundCxxSibling && !forwardingPosition;
+            if (arg.TypeAndValue.Pointer && !arg.TypeAndValue.IsFunctionPointer && !loneTemplateSpelling
+                && (arg.IsTopLevelConst || (provenLvalue && arg.Storage != nullptr
+                    && CxxPointerObjectIsConst(arg, arg.Storage))
+                    || (movedPointerObject != nullptr
+                    && CxxPointerObjectIsConst(arg, movedPointerObject))))
+            {
+                const size_t star = spelling.rfind('*');
+                if (star != std::string::npos)
+                {
+                    spelling.insert(star + 1, " const");
+                    constSpelled = true;
+                }
             }
             const bool classRvalue = classArgument && arg.IsRvalue;
             if (classRvalue && arg.IsCxxDirectConstruction)
@@ -3695,8 +3754,12 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                 else spelling += " &";
             }
             else if (classRvalue) spelling += " &&";
+            // `move x` of a class beside a reference overload is an xvalue: a `W<T>&&` must bind it.
+            else if (classArgument && arg.IsExplicitMove && anyReference && !forwardingReference)
+                spelling += " &&";
             if (!forwardingReference && classArgument
-                     && arg.Storage != nullptr && !arg.IsRvalue)
+                     && arg.Storage != nullptr && !arg.IsRvalue
+                     && !(arg.IsExplicitMove && anyReference))
                 spelling += " &";
             // A non-const lvalue reference binds the CALLER's object, not a wrapper copy.
             else if (!forwardingReference && bindsCallerLvalue) spelling += " &";
@@ -3760,9 +3823,11 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                 continue;
             }
             std::string spelling;
-            if (!CxxTemplateArgSpellingForCflatType(typeArg, spelling))
+            // `const T` (an operator template's `U*` deduced from a const pointee) spells T, then const.
+            const bool constArg = typeArg.starts_with("const ");
+            if (!CxxTemplateArgSpellingForCflatType(constArg ? typeArg.substr(6) : typeArg, spelling))
                 return noMatch("an explicit type argument cannot be spelled in C++");
-            cxxExplicitArgs.push_back(std::move(spelling));
+            cxxExplicitArgs.push_back(constArg ? "const " + spelling : std::move(spelling));
         }
 
         std::string explicitSuffix;
@@ -3795,7 +3860,11 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                 const std::string staticTarget = selected->kind
                     == cflat_cinterop::RawFunctionTemplate::StaticMember
                     ? ownerSpelling + "::" + selected->memberName : selected->cxxSpelling;
-                targetCall = staticTarget + explicitSuffix + "(";
+                // An unqualified spelling (unnamed-namespace overloads) is parenthesised: no ADL.
+                targetCall = staticTarget.find("::") != std::string::npos
+                        || selected->kind == cflat_cinterop::RawFunctionTemplate::StaticMember
+                    ? staticTarget + explicitSuffix + "("
+                    : "(" + staticTarget + explicitSuffix + ")(";
             }
             if (!infixForm)
             {
@@ -4919,6 +4988,12 @@ bool LLVMBackend::RequestCxxFunctionTemplateValue(const std::string& templateNam
 {
         registeredName.clear();
         error.clear();
+        if (auto ambiguous = cxxAmbiguousAnonTemplates_.find(templateName);
+            ambiguous != cxxAmbiguousAnonTemplates_.end())
+        {
+            error = ambiguous->second;
+            return false;
+        }
         std::string key = templateName;
         if (!cxxFunctionTemplates_.contains(key))
             if (const size_t dot = templateName.rfind('.'); dot != std::string::npos)

@@ -1,0 +1,51 @@
+// The INTERIOR-POINTER rule: a pointer built by arithmetic or a field address (`q + k`, `&q[k]`,
+// `&p->f`) is never an owning slot. Binding it to a `move` SINK parameter would make the callee free
+// storage the owning slot still holds - a double free - so every such result is refused, zero offset
+// included. Moving the owning slot itself (`sink(q)`, `sink(move q)`, `sink(new int[4])`) stays legal.
+void sinkInt(move int* s) { delete s; }
+struct Rec { int first; int second; };
+
+// 1. Nonzero offset off an owning local.
+expect_error("cannot move pointer arithmetic into move parameter 's' of 'sinkInt'") {
+    void nonzeroLocal() { int* q = new int[4]; sinkInt(q + 1); }
+}
+
+// 2. Zero offset: the GEP is a no-op address, but `q` is not nulled, so the sink frees it twice.
+expect_error("cannot move pointer arithmetic into move parameter 's' of 'sinkInt'") {
+    void zeroOffsetLocal() { int* q = new int[4]; sinkInt(q + 0); }
+}
+
+// 3. Indexed element address of an owning local.
+expect_error("cannot move pointer arithmetic into move parameter 's' of 'sinkInt'") {
+    void indexedLocal() { int* q = new int[4]; sinkInt(&q[0]); }
+}
+
+// 4. Field address of a heap record, first field (zero offset).
+expect_error("cannot move pointer arithmetic into move parameter 's' of 'sinkInt'") {
+    void fieldAddress() { Rec* p = new Rec; sinkInt(&p->first); }
+}
+
+// 5. Nonzero offset off a global owning pointer.
+int* gOwned = nullptr;
+expect_error("cannot move pointer arithmetic into move parameter 's' of 'sinkInt'") {
+    void globalOffset() { gOwned = new int[4]; sinkInt(gOwned + 1); }
+}
+
+// 6. Zero offset off a `move` parameter: still an interior address of the caller's block.
+expect_error("cannot move pointer arithmetic into move parameter 's' of 'sinkInt'") {
+    void forwardZero(move int* s) { sinkInt(s + 0); }
+}
+
+// 7. Interior pointer off an owning field of `this`.
+expect_error("cannot move pointer arithmetic into move parameter 's' of 'sinkInt'") {
+    struct Holder
+    {
+        int* d = nullptr;
+        void go() { sinkInt(d + 1); }
+    };
+}
+
+extern int main()
+{
+    return 0;
+}

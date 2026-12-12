@@ -4245,6 +4245,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
             // never called - `obj.method` without '()' - which otherwise returns an empty
             // NamedVariable that callers dereference (SIGSEGV). See the exit check below.
             std::string danglingMemberName;
+            std::string danglingMemberQualifier;  // namespaceContext of that name, e.g. "TS" for "TS.s"
             std::string danglingMemberOwner;
             bool postfixMemberCallPending = false;
             bool danglingIsMethod = false;
@@ -5315,6 +5316,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             || prevToken == CFlatParser::QuestionDot)
                         {
                             danglingMemberName = terminal->getText();
+                            danglingMemberQualifier = namespaceContext;
                             // Canonical source path of the RECEIVER of the member being walked
                             // ("o.inner.ready" for '.release') - the spelling lock(...) records.
                             lastMemberReceiverPath = ArrowNormalizeLockText(ReceiverSourceText());
@@ -5435,7 +5437,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 std::string ownerSpelling;
                                 if (Compiler(ctx)->CxxSpellingForCflatType(owner, ownerSpelling))
                                     hasQualifiedMember = Compiler(ctx)->TryBindCxxNamespaceConstant(
-                                        qualifiedName, ownerSpelling + "::" + memberName, {});
+                                        qualifiedName, ownerSpelling + "::" + memberName, {}, nullptr,
+                                        /*memoizeMiss*/ !IsFollowedByDot(ctx, terminal));
                             }
                             /*
                              * `std.cout.flush()`: a dotted name under a C++ namespace that is not a
@@ -5474,7 +5477,10 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     hasQualifiedMember = true;
                             }
                             const bool qualifiedCxxNamespace = Compiler(ctx)->IsCxxNamespace(qualifiedName);
-                            if (qualifiedCxxNamespace && !Compiler(ctx)->IsNamespace(qualifiedName)
+                            const bool qualifiedAnonymousClass =
+                                Compiler(ctx)->IsCxxAnonymousNamespaceClassName(qualifiedName);
+                            if ((qualifiedCxxNamespace || qualifiedAnonymousClass)
+                                && !Compiler(ctx)->IsNamespace(qualifiedName)
                                 && !hasQualifiedMember
                                 && IsFollowedByDot(ctx, terminal))
                             {
@@ -5497,10 +5503,13 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     interfaceVar = {};
                                     break;
                                 }
-                                namespaceContext = qualifiedName;
-                                // The root-only state is preserved through nested namespace links.
-                                primaryIdentifier = namespaceContext;
-                                namedVar = {};
+                                if (qualifiedCxxNamespace)
+                                {
+                                    namespaceContext = qualifiedName;
+                                    // The root-only state is preserved through nested namespace links.
+                                    primaryIdentifier = namespaceContext;
+                                    namedVar = {};
+                                }
                             }
                             else if ((Compiler(ctx)->IsNamespace(qualifiedName)
                                 || (qualifiedCxxNamespace && IsFollowedByDot(ctx, terminal)))
@@ -5548,6 +5557,19 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     resolvedQualifiedName = Compiler(ctx)->ResolveTypeAlias(qualifiedName);
                                     qualifiedDataStructure = Compiler(ctx)->IsDataStructure(qualifiedName)
                                         || Compiler(ctx)->IsDataStructure(resolvedQualifiedName);
+                                    // A nested enum of an unnamed-namespace class is published by this
+                                    // request as a namespace: its enumerators follow as members.
+                                    if (!isFileAlias && !qualifiedDataStructure
+                                        && Compiler(ctx)->IsNamespace(qualifiedName)
+                                        && IsFollowedByDot(ctx, terminal))
+                                    {
+                                        namespaceContext = qualifiedName;
+                                        primaryIdentifier = namespaceContext;
+                                        namedVar = {};
+                                        structVar = {};
+                                        interfaceVar = {};
+                                        break;
+                                    }
                                 }
                                 if (!isFileAlias && qualifiedDataStructure
                                     && Compiler(ctx)->GetLocalVariable(memberName).Storage == nullptr
@@ -7402,6 +7424,25 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     }
                                 }
                             }
+                            const bool anonymousNamespaceClassQualifier = followedByDot
+                                && !nameIsVariable && !localTypeMember
+                                && Compiler(ctx)->IsCxxAnonymousNamespaceClassName(idName);
+                            if (anonymousNamespaceClassQualifier
+                                && !Compiler(ctx)->IsDataStructure(qualifiedName))
+                            {
+                                std::string cxxError;
+                                if (Compiler(ctx)->TryRequestCxxType(idName, {}, idName, cxxError))
+                                {
+                                    namespaceContext = Compiler(ctx)->ResolveTypeAlias(
+                                        Compiler(ctx)->ResolveQualifiedName(idName));
+                                    primaryIdentifier = namespaceContext;
+                                    namedVar = {};
+                                    structVar = {};
+                                    interfaceVar = {};
+                                }
+                                else if (!cxxError.empty())
+                                    LogCxxErrorContext(prevPrimary, cxxError);
+                            }
                             if (genericTypeParameter)
                             {
                                 std::string concreteType = typeSubstitution->second;
@@ -8010,10 +8051,19 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         // pointer width below: LLVM treats GEP indices as SIGNED, so a narrow
                         // unsigned index (e.g. (u8)b with b >= 128) would sign-extend to a
                         // negative offset. Single evaluation - do not also call ParseExpression.
+                        const bool cxxSubscriptReceiver = Compiler(ctx)->IsCxxRecord(
+                                structVar.TypeAndValue.TypeName)
+                            || Compiler(ctx)->IsCxxRecord(namedVar.TypeAndValue.TypeName);
                         LLVMBackend::TypeAndValue indexExpectedType;
-                        indexExpectedType.TypeName = "int";
-                            DeclExpectedTypeScope indexExpectedScope(&declExpectedType, indexExpectedType, true);
-                        auto idxNamed = ParseAssignmentExpressionNamed(expressCtx->assignmentExpression());
+                        if (!cxxSubscriptReceiver) indexExpectedType.TypeName = "int";
+                        DeclExpectedTypeScope indexExpectedScope(&declExpectedType, indexExpectedType, true);
+                        const bool cxxIndexArgument = inCxxCallArgument_
+                            || (cxxSubscriptReceiver
+                                && SoleTernaryExpression(expressCtx->assignmentExpression()) != nullptr);
+                        auto idxNamed = [&] {
+                            CxxCallArgumentScope cxxArgumentScope(inCxxCallArgument_, cxxIndexArgument);
+                            return ParseAssignmentExpressionNamed(expressCtx->assignmentExpression());
+                        }();
                         bool idxIsUnsigned = idxNamed.TypeAndValue.IsUnsignedInteger() != -1;
                         auto rvalue = LoadNamedVariable(idxNamed);
                         ProcessPlusPlus();
@@ -16310,6 +16360,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     argVar.TypeAndValue.PointerDepth = argNV.TypeAndValue.PointerDepth;
                                     argVar.TypeAndValue.CxxSpelledCvrQualifier =
                                         argNV.TypeAndValue.CxxSpelledCvrQualifier;
+                                    // A C++ `volatile T*` result keeps its volatile pointee: [conv.qual] judges it.
+                                    argVar.TypeAndValue.IsCxxPointeeVolatile = argNV.TypeAndValue.IsCxxPointeeVolatile;
                                     if (argNV.IsCxxAddressOfPointerValue)
                                     {
                                         argVar.TypeAndValue.TypeName = argNV.TypeAndValue.TypeName;
@@ -17048,6 +17100,12 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                             || argument.IsStringLiteral
                                                             || argument.TypeAndValue.PointeeConstBit()
                                                             || compiler->CxxArgumentPointeeConst(argument));
+                                                    // A forwarding `T&&` binds an rvalue as an rvalue reference, which
+                                                    // beats a non-template `const T&` ([over.ics.rank] 3.2.3): no tie.
+                                                    exact = exact && !(hasForwardingReferenceTemplate
+                                                        && parameter.IsAlias && !parameter.IsRvalueRef
+                                                        && (argument.IsRvalue
+                                                            || compiler->IsCxxRvalueReferenceArgument(argument)));
                                                 }
                                                 hasExactNonWrapper = hasExactNonWrapper || exact;
                                             }
@@ -19221,6 +19279,10 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         "'{}' is a method of {}; did you mean to call it? Write '{}()'.",
                         danglingMemberName, owner, danglingMemberName));
                 }
+                else if (std::string refusal = danglingMemberQualifier.empty() ? std::string()
+                             : Compiler(ctx)->GetCxxBindingRefusal(danglingMemberQualifier + "." + danglingMemberName);
+                         !refusal.empty())
+                    LogErrorContext(ctx, refusal);
                 else
                 {
                     LogErrorContext(ctx, std::format(

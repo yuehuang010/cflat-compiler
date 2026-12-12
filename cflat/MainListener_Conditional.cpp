@@ -9,6 +9,64 @@
 #include "CxxSpelling.h"
 
 namespace {
+bool IsCxxOperatorClassOperand(LLVMBackend* compiler, llvm::Value* value,
+                               const std::string& sourceTypeName)
+{
+    if (compiler == nullptr) return false;
+    if (!sourceTypeName.empty() && compiler->IsCxxRecord(sourceTypeName)) return true;
+    auto* type = value != nullptr ? llvm::dyn_cast<llvm::StructType>(value->getType()) : nullptr;
+    return type != nullptr && type->hasName() && compiler->IsCxxRecord(type->getName().str());
+}
+
+// HJLEFT: `ctx` is the whole (possibly parenthesized) LEFT operand of a binary operator or the
+// operand of unary + - ~ !, the mirror of SoleTernaryExpression on the operand side.
+bool IsSoleOperatorOperandTernary(CFlatParser::ConditionalExpressionContext* ctx,
+                                  bool rightOperandToo = false,
+                                  bool* compoundAssignmentLhs = nullptr)
+{
+    if (compoundAssignmentLhs != nullptr) *compoundAssignmentLhs = false;
+    antlr4::tree::ParseTree* child = ctx;
+    for (auto* node = ctx->parent; node != nullptr; child = node, node = node->parent)
+    {
+        auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node);
+        if (rule == nullptr) return false;
+        if (rule->children.size() == 1) continue;
+        if (auto* primary = dynamic_cast<CFlatParser::PrimaryExpressionContext*>(rule);
+            primary != nullptr && primary->children.size() == 3 && primary->expression() == child)
+            continue;
+        if (auto* assignment = dynamic_cast<CFlatParser::AssignmentExpressionContext*>(rule);
+            assignment != nullptr && assignment->unaryExpression() == child
+            && assignment->assignmentOperator() != nullptr)
+        {
+            const bool isCompound = assignment->assignmentOperator()->getStart()->getType()
+                != CFlatParser::Assign;
+            if (compoundAssignmentLhs != nullptr) *compoundAssignmentLhs = isCompound;
+            return isCompound && !rightOperandToo;
+        }
+        if (auto* unary = dynamic_cast<CFlatParser::UnaryExpressionContext*>(rule);
+            unary != nullptr && unary->unaryOperator() != nullptr)
+        {
+            auto* unaryOp = unary->unaryOperator();
+            return unary->castExpression() == child && unary->children.size() == 2
+                && (unaryOp->Plus() || unaryOp->Minus() || unaryOp->Tilde() || unaryOp->Not());
+        }
+        const bool binary = dynamic_cast<CFlatParser::MultiplicativeExpressionContext*>(rule)
+            || dynamic_cast<CFlatParser::AdditiveExpressionContext*>(rule)
+            || dynamic_cast<CFlatParser::ShiftExpressionContext*>(rule)
+            || dynamic_cast<CFlatParser::SpaceshipExpressionContext*>(rule)
+            || dynamic_cast<CFlatParser::RelationalExpressionContext*>(rule)
+            || dynamic_cast<CFlatParser::EqualityExpressionContext*>(rule)
+            || dynamic_cast<CFlatParser::AndExpressionContext*>(rule)
+            || dynamic_cast<CFlatParser::ExclusiveOrExpressionContext*>(rule)
+            || dynamic_cast<CFlatParser::InclusiveOrExpressionContext*>(rule)
+            || dynamic_cast<CFlatParser::LogicalAndExpressionContext*>(rule)
+            || dynamic_cast<CFlatParser::LogicalOrExpressionContext*>(rule);
+        return binary && rule->children.size() >= 3
+            && (rule->children[0] == child || rightOperandToo);
+    }
+    return false;
+}
+
 class ShortCircuitMovedStateScope
 {
 public:
@@ -162,6 +220,70 @@ LLVM_ATTRIBUTE_NOINLINE LLVMBackend::TypedValue MainListener::ParseTernaryMoveAr
         ProcessPlusPlus();
         CarryNestedTernaryBorrow(Compiler(armCtx), value);
         return value;
+}
+
+// A ternary under a compound `op=` (not `=`) with no call argument between: its selected slot is an operand.
+static bool UnderCompoundAssignment(antlr4::tree::ParseTree* node)
+{
+        for (auto* parent = node->parent; parent != nullptr; parent = parent->parent)
+        {
+            if (dynamic_cast<CFlatParser::ArgumentNamedExpressionContext*>(parent) != nullptr
+                || dynamic_cast<CFlatParser::ArgumentExpressionListContext*>(parent) != nullptr)
+                return false;
+            if (auto* assignment = dynamic_cast<CFlatParser::AssignmentExpressionContext*>(parent);
+                HasAssignmentOperator(assignment))
+                return assignment->assignmentOperator() != nullptr
+                    && assignment->assignmentOperator()->getStart()->getType() != CFlatParser::Assign;
+        }
+        return false;
+}
+
+// A `?:` that is the RIGHT operand of a binary operator, shift, or assignment (`=`, `op=`). Its
+// verdict is the C++ operand verdict: a cast arm makes the join a prvalue (clang). Climbs through
+// parentheses and expression wrappers; an argument list or any other statement context stops it.
+static bool IsOperatorRightOperand(antlr4::tree::ParseTree* node)
+{
+        antlr4::tree::ParseTree* child = node;
+        for (auto* parent = node->parent; parent != nullptr; child = parent, parent = parent->parent)
+        {
+            if (dynamic_cast<CFlatParser::ArgumentNamedExpressionContext*>(parent) != nullptr
+                || dynamic_cast<CFlatParser::ArgumentExpressionListContext*>(parent) != nullptr)
+                return false;
+            auto indexOf = [&](antlr4::tree::ParseTree* at) {
+                for (size_t i = 0; i < parent->children.size(); ++i)
+                    if (parent->children[i] == at) return i;
+                return size_t(0);
+            };
+            if (dynamic_cast<CFlatParser::MultiplicativeExpressionContext*>(parent) != nullptr
+                || dynamic_cast<CFlatParser::AdditiveExpressionContext*>(parent) != nullptr
+                || dynamic_cast<CFlatParser::ShiftExpressionContext*>(parent) != nullptr
+                || dynamic_cast<CFlatParser::EqualityExpressionContext*>(parent) != nullptr
+                || dynamic_cast<CFlatParser::RelationalExpressionContext*>(parent) != nullptr
+                || dynamic_cast<CFlatParser::AndExpressionContext*>(parent) != nullptr
+                || dynamic_cast<CFlatParser::ExclusiveOrExpressionContext*>(parent) != nullptr
+                || dynamic_cast<CFlatParser::InclusiveOrExpressionContext*>(parent) != nullptr
+                || dynamic_cast<CFlatParser::LogicalAndExpressionContext*>(parent) != nullptr
+                || dynamic_cast<CFlatParser::LogicalOrExpressionContext*>(parent) != nullptr
+                || dynamic_cast<CFlatParser::SpaceshipExpressionContext*>(parent) != nullptr
+                || dynamic_cast<CFlatParser::TypeCheckExpressionContext*>(parent) != nullptr)
+            {
+                if (parent->children.size() > 1) return indexOf(child) > 0;
+                continue;   // a pass-through level with no operator
+            }
+            if (auto* assignment = dynamic_cast<CFlatParser::AssignmentExpressionContext*>(parent);
+                assignment != nullptr && HasAssignmentOperator(assignment))
+                return indexOf(child) > 0;
+            if (dynamic_cast<CFlatParser::ConditionalExpressionContext*>(parent) != nullptr
+                || dynamic_cast<CFlatParser::AssignmentExpressionContext*>(parent) != nullptr
+                || dynamic_cast<CFlatParser::ExpressionContext*>(parent) != nullptr
+                || dynamic_cast<CFlatParser::PrimaryExpressionContext*>(parent) != nullptr
+                || dynamic_cast<CFlatParser::PostfixExpressionContext*>(parent) != nullptr
+                || dynamic_cast<CFlatParser::UnaryExpressionContext*>(parent) != nullptr
+                || dynamic_cast<CFlatParser::CastExpressionContext*>(parent) != nullptr)
+                continue;
+            return false;
+        }
+        return false;
 }
 
 // The poison read of an incomplete (unsized) C++ class: its only address is the arm's storage.
@@ -2137,7 +2259,7 @@ static bool TernaryArmIsUnsigned(LLVMBackend* compiler, const LLVMBackend::Typed
 }
 
 // The one implicit scalar conversion a class offers (its own result name), or empty when none or several.
-static std::string ClassSoleScalarConversionResult(LLVMBackend* compiler, const std::string& className)
+std::string ClassSoleScalarConversionResult(LLVMBackend* compiler, const std::string& className)
 {
     compiler->EnsureCxxConversionOperatorsProjected(className);
     const auto* info = compiler->GetCxxClassInfo(className);
@@ -8227,10 +8349,14 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
         // arms of different types join through a conversion, also a prvalue (a cast arm was converted by its type).
         const bool addressOperand = TernaryIsAddressOperand(ctx);
         const bool memberReceiver = TernaryIsMemberReceiver(ctx);
+        const bool assignmentTarget = TernaryIsAssignmentTarget(ctx);
+        // A right operand of a C++ operator (`c op= (b ? k : j)`, `c * (...)`, `x = (...)`): a cast arm
+        // makes the whole join a prvalue (clang). One verdict here; the operator paths read isRvalue.
+        const bool compoundOperand = !assignmentTarget && IsOperatorRightOperand(ctx);
         const bool trueArmIsRvalue = trueShape.isRvalue
-            || ((addressOperand || memberReceiver) && isExplicitValueCastArm(expressionTrueCtx));
+            || ((addressOperand || memberReceiver || compoundOperand) && isExplicitValueCastArm(expressionTrueCtx));
         const bool falseArmIsRvalue = falseShape.isRvalue
-            || ((addressOperand || memberReceiver) && isExplicitValueCastArm(expressionFalseCtx));
+            || ((addressOperand || memberReceiver || compoundOperand) && isExplicitValueCastArm(expressionFalseCtx));
         auto armSourceType = [](llvm::Value* arm) -> llvm::Type* {
             if (auto* cast = llvm::dyn_cast<llvm::CastInst>(arm)) return cast->getSrcTy();
             return arm->getType();
@@ -8637,8 +8763,38 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             && !trueArmIsRvalue && !falseArmIsRvalue
             && isAddressableLvalue(trueValue, trueStorage) && isAddressableLvalue(falseValue, falseStorage)
             && !trueTempField && !falseTempField;
+        // `c op= (b ? k : j)`: a scalar selected slot binds the C++ `T&` operand, as a call argument does.
+        const bool compoundScalarOperandJoin = compoundOperand && scalarLvalueJoin
+            && !trueArmIsRvalue && !falseArmIsRvalue;
+        // `(c ? a : b) += v` on native records: the operator writes the SELECTED object (clang), never a joined copy.
+        auto nativeRecordArm = [&](llvm::Value* value) {
+            auto* st = llvm::dyn_cast_or_null<llvm::StructType>(value != nullptr ? value->getType() : nullptr);
+            return st != nullptr && st->hasName() && !compiler->IsCxxRecord(st->getName().str());
+        };
+        // Plain `=` on owning records keeps the sink join (already writes the selected object).
+        bool assignCompound = false;
+        const bool assignmentLhs = TernaryIsAssignmentTargetLhs(ctx, &assignCompound);
+        const bool ownedPlainArms = !assignCompound
+            && (isOwningRecordValue(trueValue) || isOwningRecordValue(falseValue));
+        const bool assignTargetRecord = assignmentLhs && !ownedPlainArms
+            && nativeRecordArm(trueValue) && nativeRecordArm(falseValue);
+        const bool assignTargetJoin = assignTargetRecord
+            && trueValue->getType() == falseValue->getType()
+            && !trueArmIsRvalue && !falseArmIsRvalue
+            && isAddressableLvalue(trueValue, trueStorage) && isAddressableLvalue(falseValue, falseStorage)
+            && !trueTempField && !falseTempField;
+        if (assignTargetRecord && !assignTargetJoin)
+        {
+            if (assignCompound)
+                LogErrorContext(ctx, "the conditional left operand of a compound assignment must select an "
+                    "addressable object in both arms: an arm here is a temporary or converted value");
+            else
+                LogErrorContext(ctx, "the conditional left operand of an assignment must select an "
+                    "addressable object in both arms: an arm here is a temporary or converted value");
+            return {};
+        }
         const bool collapseStorageJoin = collapseLvalueArms || collapseSinkJoin || addressLvalueJoin
-            || memberReceiverJoin;
+            || memberReceiverJoin || compoundScalarOperandJoin || assignTargetJoin;
         // A scalar arm rewritten after its load (`i++`, `i--`) names no lvalue slot; records keep their join.
         const bool scalarSlotRewritten = trueValue != nullptr && falseValue != nullptr
             && (((trueValue->getType()->isIntegerTy() || trueValue->getType()->isFloatingPointTy())
@@ -8662,7 +8818,15 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
         const LLVMBackend::TypeAndValue falsePointerArmType = falseShape.hasSourceType
             ? falseShape.sourceType : InferTernaryArmType(falseValue);
         // `&(c ? p : q)` names the selected pointer slot too; owning arms still keep the value join.
-        const bool pointerSlotJoin = (inCallArgument_ || addressOperand)
+        // Array views stay out: `T[]` arithmetic is banned, so a view LHS keeps its refusal.
+        const bool viewArms = truePointerArmType.IsArrayView || falsePointerArmType.IsArrayView;
+        // Arms differing in pointee const are a value (clang: not assignable), never one slot.
+        auto pointerArmConstMask = [](const LLVMBackend::TypedValue& shape, const LLVMBackend::TypeAndValue& type) {
+            return shape.cxxPointeeConstMask | type.PointeeConstMask() | (shape.cxxPointeeConst ? 1u : 0u);
+        };
+        const bool samePointeeConst = pointerArmConstMask(trueShape, truePointerArmType)
+            == pointerArmConstMask(falseShape, falsePointerArmType);
+        const bool pointerSlotJoin = (inCallArgument_ || addressOperand || (assignmentTarget && !viewArms))
             && trueValue != nullptr && falseValue != nullptr
             && trueValue->getType()->isPointerTy() && falseValue->getType()->isPointerTy()
             && trueStorage != nullptr && falseStorage != nullptr
@@ -8672,7 +8836,8 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             && pointerSlotArm(trueStorage) && pointerSlotArm(falseStorage)
             && !trueSlotRewritten && !falseSlotRewritten
             && truePointerArmType.TypeName == falsePointerArmType.TypeName
-            && truePointerArmType.PointerDepth == falsePointerArmType.PointerDepth;
+            && truePointerArmType.PointerDepth == falsePointerArmType.PointerDepth
+            && samePointeeConst;
         // A moved arm of a record (CFlat or C++) zeroes its source here; a consumer reading the
         // storage join (construct, or a conversion operator) restores the selected source first.
         const bool zeroedMoveArms = cxxRecordJoin && !cxxTernaryDecl && loweredJoinTemp == nullptr
@@ -8692,6 +8857,52 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             }
             compiler->builder->restoreIP(savedIP);
         }
+        // FOLDMIX: the other arm must be the folded object's own C++ type (not a same-width unsigned or a
+        // promoted short): a converted arm value over its narrower slot must not join the object.
+        auto sameFoldedArmType = [&](llvm::GlobalVariable* folded, const LLVMBackend::TypeAndValue& arm) {
+            const LLVMBackend::TypeAndValue* object = compiler->GlobalTypeOf(folded);
+            return object != nullptr && !object->Pointer && !arm.Pointer && object->PointerDepth == arm.PointerDepth
+                && compiler->ResolveTypeAlias(object->TypeName) == compiler->ResolveTypeAlias(arm.TypeName);
+        };
+        // FOLDID: two folded C++ const globals of one type are lvalues: the join names the selected object.
+        // An arm that is itself such a join (nested `?:`) already carries the joined objects as storage.
+        llvm::GlobalVariable* trueFolded = trueStorage == nullptr ? trueShape.cxxFoldedConstObject
+            : compiler->CxxFoldedJoinShadow(trueStorage);
+        llvm::GlobalVariable* falseFolded = falseStorage == nullptr ? falseShape.cxxFoldedConstObject
+            : compiler->CxxFoldedJoinShadow(falseStorage);
+        const bool trueAddressable = trueStorage != nullptr || trueFolded != nullptr;
+        const bool falseAddressable = falseStorage != nullptr || falseFolded != nullptr;
+        if (scalarLvalueJoin && trueAddressable && falseAddressable
+            && !trueShape.isExplicitMove && !falseShape.isExplicitMove)
+        {
+            // FOLDMIX (r2): a folded arm keeps its object only beside an arm of the object's exact type.
+            auto otherArmIsFoldedType = [&](llvm::GlobalVariable* folded, llvm::GlobalVariable* otherFolded,
+                const LLVMBackend::TypeAndValue& otherArm, llvm::Value* otherValue) {
+                return otherFolded != nullptr ? compiler->SameCxxFoldedObjectType(folded, otherFolded)
+                    : otherValue->getType() == folded->getValueType() && sameFoldedArmType(folded, otherArm);
+            };
+            if (trueStorage == nullptr && trueFolded != nullptr
+                && trueFolded->getValueType() == trueValue->getType()
+                && otherArmIsFoldedType(trueFolded, falseFolded, falsePointerArmType, falseValue))
+                trueStorage = compiler->CxxFoldedObjectStorage(trueFolded);
+            if (falseStorage == nullptr && falseFolded != nullptr
+                && falseFolded->getValueType() == falseValue->getType()
+                && otherArmIsFoldedType(falseFolded, trueFolded, truePointerArmType, trueValue))
+                falseStorage = compiler->CxxFoldedObjectStorage(falseFolded);
+        }
+        // FOLDMIX: a folded arm beside an addressable non-folded arm of its type binds its own object too.
+        else if (scalarLvalueJoin && !trueShape.isExplicitMove && !falseShape.isExplicitMove
+            && (trueStorage == nullptr && trueFolded != nullptr && falseStorage != nullptr && falseFolded == nullptr
+                && !falseTempField && isAddressableLvalue(falseValue, falseStorage)
+                && !isBorrowedTernaryArm(falseStorage)
+                && trueFolded->getValueType() == falseValue->getType() && sameFoldedArmType(trueFolded, falsePointerArmType)))
+            trueStorage = compiler->CxxFoldedObjectStorage(trueFolded);
+        else if (scalarLvalueJoin && !trueShape.isExplicitMove && !falseShape.isExplicitMove
+            && (falseStorage == nullptr && falseFolded != nullptr && trueStorage != nullptr && trueFolded == nullptr
+                && !trueTempField && isAddressableLvalue(trueValue, trueStorage)
+                && !isBorrowedTernaryArm(trueStorage)
+                && falseFolded->getValueType() == trueValue->getType() && sameFoldedArmType(falseFolded, truePointerArmType)))
+            falseStorage = compiler->CxxFoldedObjectStorage(falseFolded);
         if (sharedCxxRetTemp != nullptr && trueStorage == sharedCxxRetTemp
             && falseStorage == sharedCxxRetTemp)
             cxxLvalueStorageJoin = sharedCxxRetTemp;
@@ -8958,7 +9169,9 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
         result.isRvalue = liftedArm || loweredJoined != nullptr || (cxxRecordJoin
             && (cxxLvalueStorageJoin == nullptr || bothOwnedCxxTempArms))
             || (trueShape.isRvalue && falseShape.isRvalue
-                && !trueShape.isExplicitMove && !falseShape.isExplicitMove);
+                && !trueShape.isExplicitMove && !falseShape.isExplicitMove)
+            || (compoundOperand && (isExplicitValueCastArm(expressionTrueCtx)
+                || isExplicitValueCastArm(expressionFalseCtx)));
         // r3: a `?:` of narrow int arms keeps the wider arm mark (both arms narrow, one runtime).
         result.arithNarrowWidth = LLVMBackend::ArithResultNarrowWidth(trueShape, falseShape);
         JoinTernaryPointerShape(result, trueShape, falseShape, inCallArgument_ || inCxxCallArgument_);
@@ -9111,7 +9324,11 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             // enumerator (EnumBacking "int", RegisterCEnums) and its enum's u32 value differ in type.
             if (!left.TypeName.empty() && left.TypeName == right.TypeName
                 && left.IntegralSpelling() == right.IntegralSpelling())
+            {
                 common = left;
+                // A const lvalue in EITHER arm makes the joined lvalue const ([expr.cond]/4).
+                if (!common.Pointer && !right.Pointer && right.IsConstObject()) common.ConstMask |= right.ConstMask;
+            }
             else
             {
                 if (isEnum(left))
@@ -10772,6 +10989,7 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
         // a slot of another class T is left to the consumer, which converts the H join to T.
         std::string holderJoinClass;
         auto holderJoinCategory = LLVMBackend::CxxArmCategory::Lvalue;
+        bool holderJoinRefusedForVolatileReference = false;
         auto holderJoinLeaf = [&](antlr4::tree::ParseTree* node) { return HolderJoinLeafTyped(node); };
         auto holderJoinForOtherClass = [&](const std::string& target) {
             if (!claimsCxxTernaryDecl || target.empty() || !compiler->IsCxxRecord(target)
@@ -10782,6 +11000,13 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
             if (holder.empty() || holder == resolvedTarget || compiler->IsCxxBaseOf(resolvedTarget, holder))
                 return false;
             holderJoinClass = holder;
+            if (outerExpected.IsCxxRef() && !outerExpected.IsRvalueRef
+                && outerExpected.CxxConstRef() && outerExpected.IsCxxPointeeVolatile
+                && compiler->HasImplicitClassConversionOperator(holder))
+            {
+                holderJoinRefusedForVolatileReference = true;
+                return true;
+            }
             return true;
         };
         // HOLDJOIN: a call to another class first joins same-class C++ holder arms, then converts.
@@ -10792,18 +11017,29 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
             && ((!outerExpected.Pointer && !outerExpected.IsAlias && !outerExpected.IsRvalueRef)
                 || directCxxRefArgument))
             holderJoinForOtherClass(cxxCallClaimType);
-        // A compound operator parses its RHS before overload resolution supplies the parameter type.
-        // Keep a converting holder's mixed-category C++ join as a prvalue for that later binding.
-        if (holderJoinClass.empty() && claimsCxxTernaryDecl && inCxxCallArgument_
-            && !inCallArgument_ && outerExpected.TypeName.empty() && !outerExpected.Pointer
+        // Operator operands bind after resolution: keep a converting holder's mixed join a prvalue
+        // (call/compound RHS, binary LHS; a scalar-converting holder also on the RHS and unary - + ~ !).
+        const bool classJoinOperand = (inCxxCallArgument_ && !inCallArgument_)
+            || IsSoleOperatorOperandTernary(ctx);
+        bool compoundAssignmentLhsOperand = false;
+        const bool scalarJoinOperand = IsSoleOperatorOperandTernary(
+            ctx, /*rightOperandToo*/ true, &compoundAssignmentLhsOperand);
+        const bool classJoinTarget = compoundAssignmentLhsOperand
+            || (classJoinOperand && outerExpected.TypeName.empty() && !outerExpected.Pointer);
+        // A unary operand inherits the expected type of `int r = -(...)`; the scalar join does not
+        // depend on it (its result is the operator's operand, not the destination).
+        if (holderJoinClass.empty() && claimsCxxTernaryDecl
+            && (classJoinTarget || scalarJoinOperand)
             && holderJoinLeaf(ctx))
         {
             const std::string holder = UnevaluatedMixedCxxJoinClass(ctx, &holderJoinCategory);
             if (!holder.empty() && holderJoinCategory == LLVMBackend::CxxArmCategory::Prvalue
-                && compiler->HasImplicitClassConversionOperator(holder))
+                && ((classJoinTarget && compiler->HasImplicitClassConversionOperator(holder))
+                    || (scalarJoinOperand && compiler->HasImplicitScalarConversionOperator(holder))))
                 holderJoinClass = holder;
         }
-        const bool cxxCallDefaultTernary = (constRefNestedCallTernary
+        const bool cxxCallDefaultTernary = !holderJoinRefusedForVolatileReference
+            && (constRefNestedCallTernary
             || (claimsCxxTernaryDecl && inCallArgument_
             && !outerExpected.Pointer && !outerExpected.IsAlias
             && !outerExpected.IsRvalueRef
@@ -11122,6 +11358,17 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
         return {};
     }
 
+// The unary expression a chain of single-child rules ends in (`a`, not `a + b`), else null.
+static CFlatParser::UnaryExpressionContext* SoleUnaryOfChain(antlr4::ParserRuleContext* node)
+{
+    while (node != nullptr)
+    {
+        if (auto* unary = dynamic_cast<CFlatParser::UnaryExpressionContext*>(node)) return unary;
+        if (node->children.size() != 1) return nullptr;
+        node = dynamic_cast<antlr4::ParserRuleContext*>(node->children[0]);
+    }
+    return nullptr;
+}
 
 /*
  * C++ lets a class overload && and ||. Such an overload is an ORDINARY call: C++ itself drops
@@ -11133,14 +11380,240 @@ LLVMBackend::TypedValue MainListener::TryClassLogicalOperatorChain(
         const std::string& op, antlr4::ParserRuleContext* ctx,
         const LLVMBackend::TypedValue& first,
         const std::function<LLVMBackend::TypedValue(size_t)>& parseOperand,
-        size_t operandCount) {
+        const std::function<bool(size_t)>& isSoleTernaryOperand,
+        const std::function<CFlatParser::UnaryExpressionContext*(size_t)>& soleUnaryOperand,
+        size_t operandCount, size_t& resumeAt) {
         auto* compiler = Compiler(ctx);
-        if (first.value == nullptr || !first.value->getType()->isStructTy()) return {};
+        resumeAt = 1;
+        if (first.value == nullptr) return {};
+        if (!first.value->getType()->isStructTy())
+        {
+            if (operandCount < 2) return {};
+            bool selectedFreeOperator = false;
+            EvaluateOperandTypeOnly([&]() {
+                auto rhs = parseOperand(1);
+                auto* rhsType = rhs.value != nullptr
+                    ? llvm::dyn_cast<llvm::StructType>(rhs.value->getType()) : nullptr;
+                if (rhsType != nullptr && rhsType->hasName()
+                    && compiler->IsCxxRecord(rhsType->getName().str()))
+                {
+                    const std::string rhsName = rhsType->getName().str();
+                    const auto candidates = compiler->functionTable.find("operator" + op);
+                    const bool hasExactRightClassCandidate = (candidates != compiler->functionTable.end()
+                        && std::any_of(candidates->second.begin(), candidates->second.end(),
+                            [&](const auto& candidate) {
+                                if (!candidate.IsCxx || candidate.IsMethod
+                                    || candidate.Parameters.size() != 2) return false;
+                                const std::string& parameter = candidate.Parameters[1].TypeName;
+                                return parameter == rhsName || compiler->IsCxxBaseOf(parameter, rhsName);
+                            }))
+                        || HasCxxFreeOperatorForLeftClass(rhsName, "operator" + op, 1);
+                    if (hasExactRightClassCandidate)
+                        TryBinaryOperatorOverload(first.value, op, rhs.value, ctx, first.elemType,
+                            rhs.pointerDepth, rhs.elemPointer, first.receiverStorage, rhs.receiverStorage,
+                            false, true, first.isRvalue, rhs.isRvalue, first.sourceTypeName,
+                            rhs.sourceTypeName, first.pointerDepth, first.elemPointer, {}, {}, false,
+                            {}, {}, false, {}, {}, rhs.cxxPointeeConst, first.cxxArithIdentity,
+                            rhs.cxxArithIdentity, rhs.isExplicitMove, first.isExplicitMove,
+                            first.hasSourceType && first.sourceType.IsCxxNullptrT,
+                            rhs.hasSourceType && rhs.sourceType.IsCxxNullptrT, false,
+                            first.cxxPointeeConst, first.cxxObjectCv, rhs.cxxObjectCv, first.isAlias,
+                            false, nullptr, nullptr, rhs.bitfieldStorage, nullptr, {},
+                            &selectedFreeOperator);
+                }
+                LLVMBackend::NamedVariable named;
+                named.Primary = rhs.value;
+                named.Storage = rhs.storage;
+                return named;
+            });
+            if (!selectedFreeOperator) return {};
+
+            auto rhs = [&]() {
+                CxxCallArgumentScope cxxArgumentScope(inCxxCallArgument_, true);
+                return parseOperand(1);
+            }();
+            NormalizeCxxReferenceOperand(ctx, rhs);
+            bool selectedAgain = false;
+            llvm::Value* accumulator = first.value;
+            llvm::Value* accumulatorStorage = first.receiverStorage;
+            bool accumulatorIsRvalue = first.isRvalue;
+            llvm::Type* accumulatorRefType = nullptr;
+            std::string accumulatorSourceTypeName = first.sourceTypeName;
+            llvm::Value* folded = TryBinaryOperatorOverload(first.value, op, rhs.value, ctx,
+                first.elemType, rhs.pointerDepth, rhs.elemPointer, first.receiverStorage,
+                rhs.receiverStorage, false, true, first.isRvalue, rhs.isRvalue,
+                first.sourceTypeName, rhs.sourceTypeName, first.pointerDepth, first.elemPointer,
+                {}, {}, false, {}, {}, false, {}, {}, rhs.cxxPointeeConst,
+                first.cxxArithIdentity, rhs.cxxArithIdentity, rhs.isExplicitMove,
+                first.isExplicitMove,
+                first.hasSourceType && first.sourceType.IsCxxNullptrT,
+                rhs.hasSourceType && rhs.sourceType.IsCxxNullptrT, false,
+                first.cxxPointeeConst, first.cxxObjectCv, rhs.cxxObjectCv, first.isAlias,
+                false, nullptr, nullptr, rhs.bitfieldStorage, nullptr, {}, &selectedAgain);
+            if (folded == nullptr || !selectedAgain) return {};
+            CarryCxxOperatorResult(ctx, folded, operandCount > 2, accumulator,
+                                   accumulatorStorage, accumulatorIsRvalue,
+                                   accumulatorRefType, accumulatorSourceTypeName);
+            resumeAt = 2;
+            LLVMBackend::TypedValue result{ accumulator, false };
+            result.receiverStorage = accumulatorStorage;
+            result.cxxRefValueType = accumulatorRefType;
+            result.isRvalue = accumulatorIsRvalue;
+            result.sourceTypeName = accumulatorSourceTypeName;
+            result.isAlias = accumulatorRefType != nullptr && compiler->lastCallReturnType.IsAlias;
+            return result;
+        }
         auto* structTy = llvm::cast<llvm::StructType>(first.value->getType());
         if (structTy->isLiteral() || !structTy->hasName()) return nullptr;
         const std::string typeName = structTy->getName().str();
+        // HJBUILT: a free operator taking another class this one converts to (`operator T&() &`) is
+        // a class operator too; the fold binds it through clang like the binary operators do.
+        auto classReaches = [&](const std::string& from, const std::string& to) {
+            uint64_t offset = 0;
+            bool inaccessible = false;
+            return from == to || compiler->HasImplicitClassConversionTo(from, to)
+                || compiler->FindCxxBaseOffset(from, to, offset, inaccessible);
+        };
+        // The right operand (index) must reach the other parameter too, else C++ uses the
+        // short-circuiting built-in (`h && 1`). Its type comes from an unevaluated probe, made only
+        // when a candidate fits. A scalar parameter takes only the operand's exact scalar type.
+        // An enum parameter takes only that enum's own operand. The enum is read from an unevaluated
+        // probe of the operand's unary expression; a cast operand reads its source type instead.
+        auto operandEnumKey = [&](size_t index) {
+            CFlatParser::UnaryExpressionContext* unary = soleUnaryOperand(index);
+            if (unary == nullptr)
+            {
+                // A cast operand (`(E)3`) is not a sole unary; its enum is the type it yields.
+                std::string spelled;
+                EvaluateOperandTypeOnly([&]() {
+                    const LLVMBackend::TypedValue value = parseOperand(index);
+                    spelled = value.sourceTypeName;
+                    LLVMBackend::NamedVariable named;
+                    named.Primary = value.value;
+                    named.Storage = value.storage;
+                    return named;
+                });
+                return compiler->ResolveEnumTypeName(spelled);
+            }
+            const UnevaluatedOperandType type = EvaluateOperandTypeOnly([&]() {
+                return ParseUnaryExpression(unary, ResultUse::Value);
+            });
+            return compiler->ResolveEnumTypeName(type.Type.TypeName);
+        };
+        auto hasFreeOperatorViaConversion = [&](const std::string& leftName, size_t index) {
+            // A `T&` conversion (`operator A&() &`) reaches the free operator too (clang binds it).
+            if (index >= operandCount
+                || !compiler->HasImplicitClassConversionOperator(leftName, false, true)) return false;
+            auto found = compiler->functionTable.find("operator" + op);
+            if (found == compiler->functionTable.end()) return false;
+            std::optional<UnevaluatedOperandType> rightOperand;
+            for (const auto& candidate : found->second)
+            {
+                if (!candidate.IsCxx || candidate.IsMethod || candidate.Parameters.size() != 2) continue;
+                const std::string& left = candidate.Parameters[0].TypeName;
+                const std::string& right = candidate.Parameters[1].TypeName;
+                if (left == leftName || !compiler->IsCxxRecord(left)
+                    || !compiler->HasImplicitClassConversionTo(leftName, left)) continue;
+                if (!rightOperand)
+                    rightOperand = EvaluateOperandTypeOnly([&]() {
+                        const LLVMBackend::TypedValue value = parseOperand(index);
+                        LLVMBackend::NamedVariable named;
+                        named.Primary = value.value;
+                        named.Storage = value.storage;
+                        return named;
+                    });
+                if (!compiler->IsCxxRecord(right))
+                {
+                    // An enum parameter takes only its own enum (no int -> enum, no other enum).
+                    const std::string rightEnum = compiler->ResolveEnumTypeName(right);
+                    if (!rightEnum.empty())
+                    {
+                        if (operandEnumKey(index) == rightEnum) return true;
+                        continue;
+                    }
+                    // An arithmetic operand reaches an arithmetic parameter by a standard conversion;
+                    // the overload path then picks or reports ambiguity (literals type narrow, `1` is i8).
+                    if (rightOperand->ValueType != nullptr
+                        && (rightOperand->ValueType->isIntegerTy()
+                            || rightOperand->ValueType->isFloatingPointTy())
+                        && right != "void" && LLVMBackend::IsPrimitiveTypeName(right))
+                        return true;
+                    continue;
+                }
+                auto* structTy = rightOperand->ValueType != nullptr
+                    ? llvm::dyn_cast<llvm::StructType>(rightOperand->ValueType) : nullptr;
+                if (structTy != nullptr && structTy->hasName()
+                    && compiler->IsCxxRecord(structTy->getName().str())
+                    && classReaches(structTy->getName().str(), right))
+                    return true;
+            }
+            return false;
+        };
+        /*
+         * A free operator whose first parameter is the class itself is used only when the right
+         * operand (index) can bind its other parameter; else C++ takes the short-circuiting
+         * built-in (`r && se(1)` beside only an explicit `R(int)`). Read from an unevaluated
+         * probe; any shape not proven unbindable keeps the operator.
+         */
+        auto directOperatorTakesOperand = [&](const std::string& leftName, size_t index) {
+            auto found = compiler->functionTable.find("operator" + op);
+            if (index >= operandCount || found == compiler->functionTable.end()) return true;
+            std::optional<UnevaluatedOperandType> rightOperand;
+            auto implicitCtorTakes = [&](const std::string& record) {
+                compiler->EnsureCxxRecordProjected(record, false);
+                auto entry = compiler->cxxRecordEntries_.find(record);
+                if (entry == compiler->cxxRecordEntries_.end()) return true;
+                for (const auto& ctor : entry->second.ctorTemplates)
+                    if (!ctor.isExplicit && !ctor.isDeleted && !ctor.paramTypes.empty()) return true;
+                for (const auto& member : entry->second.members)
+                    if (member.kind == cflat_cinterop::RawCxxMember::Constructor && !member.isExplicit
+                        && !member.isDeleted && member.paramTypes.size() >= 2
+                        && !member.isCopyCtor && !member.isMoveCtor)
+                        return true;
+                return false;
+            };
+            for (const auto& candidate : found->second)
+            {
+                if (candidate.Parameters.empty() || candidate.Parameters[0].TypeName != leftName)
+                    continue;
+                // Members and non-C++ candidates are not judged here: they keep the operator.
+                if (!candidate.IsCxx || candidate.IsMethod || candidate.Parameters.size() != 2)
+                    return true;
+                if (!rightOperand)
+                    rightOperand = EvaluateOperandTypeOnly([&]() {
+                        const LLVMBackend::TypedValue value = parseOperand(index);
+                        LLVMBackend::NamedVariable named;
+                        named.Primary = value.value;
+                        named.Storage = value.storage;
+                        return named;
+                    });
+                const auto& parameter = candidate.Parameters[1];
+                auto* operandType = rightOperand->ValueType;
+                if (operandType == nullptr || !compiler->IsCxxRecord(parameter.TypeName)
+                    || parameter.Pointer != parameter.IsAlias)
+                    return true;
+                auto* operandClass = llvm::dyn_cast<llvm::StructType>(operandType);
+                if (operandClass != nullptr && operandClass->hasName())
+                {
+                    const std::string source = operandClass->getName().str();
+                    if (classReaches(source, parameter.TypeName)
+                        || implicitCtorTakes(parameter.TypeName))
+                        return true;
+                    continue;
+                }
+                if (operandClass != nullptr || implicitCtorTakes(parameter.TypeName))
+                    return true;
+            }
+            return false;
+        };
+        // A namespace free operator taking the class first is a class operator too: the fold
+        // ranks it against the built-in (clang's exact user match beats the bool conversion).
+        auto hasClassOperator = [&](const std::string& name) {
+            return HasOperatorOverloadForFirstParam("operator" + op, name)
+                || HasCxxFreeOperatorForLeftClass(name, "operator" + op);
+        };
         if (!compiler->IsCxxRecord(typeName)
-            || !HasOperatorOverloadForFirstParam("operator" + op, typeName))
+            || (!hasClassOperator(typeName) && !hasFreeOperatorViaConversion(typeName, 1)))
             return {};
 
         llvm::Value* accumulator = first.value;
@@ -11148,9 +11621,39 @@ LLVMBackend::TypedValue MainListener::TryClassLogicalOperatorChain(
         bool accumulatorIsRvalue = first.isRvalue;
         llvm::Type* accumulatorRefType = nullptr;
         std::string accumulatorSourceTypeName = first.sourceTypeName;
-        for (size_t i = 1; i < operandCount; ++i)
+        // Each link is decided by the accumulator's current type. Once it is not a class with an
+        // operator for this link, the built-in short-circuits the rest: the caller resumes at i.
+        size_t i = 1;
+        for (; i < operandCount; ++i)
         {
-            auto rv = ParseCxxFoldOperand(compiler, [&] { return parseOperand(i); });
+            auto* accumulatorClass = accumulator != nullptr
+                ? llvm::dyn_cast<llvm::StructType>(accumulator->getType()) : nullptr;
+            if (accumulatorClass == nullptr || !accumulatorClass->hasName()) break;
+            const std::string accumulatorName = accumulatorClass->getName().str();
+            if (!compiler->IsCxxRecord(accumulatorName)
+                || (!hasClassOperator(accumulatorName)
+                    && !hasFreeOperatorViaConversion(accumulatorName, i)))
+                break;
+            if (HasOperatorOverloadForFirstParam("operator" + op, accumulatorName)
+                && !directOperatorTakesOperand(accumulatorName, i)
+                && !hasFreeOperatorViaConversion(accumulatorName, i))
+                break;
+            auto rv = [&] {
+                auto* accumulatorType = accumulator != nullptr
+                    ? llvm::dyn_cast<llvm::StructType>(accumulator->getType()) : nullptr;
+                const std::string accumulatorTypeName = accumulatorType != nullptr
+                    && accumulatorType->hasName() ? accumulatorType->getName().str()
+                                                  : accumulatorSourceTypeName;
+                const bool cxxOperatorArgument = inCxxCallArgument_
+                    || (accumulatorType != nullptr && accumulatorType->hasName()
+                        && IsCxxOperatorClassOperand(compiler, accumulator, accumulatorSourceTypeName)
+                        && compiler->IsCxxRecord(accumulatorTypeName)
+                        && !accumulatorTypeName.empty()
+                        && HasOperatorOverloadForFirstParam("operator" + op, accumulatorTypeName)
+                        && isSoleTernaryOperand(i));
+                CxxCallArgumentScope cxxArgumentScope(inCxxCallArgument_, cxxOperatorArgument);
+                return ParseCxxFoldOperand(compiler, [&] { return parseOperand(i); });
+            }();
             NormalizeCxxReferenceOperand(ctx, rv);
             CxxFoldSretScope foldSret(compiler, i + 1 < operandCount);
             llvm::Value* folded = accumulator != nullptr && accumulator->getType()->isStructTy()
@@ -11173,8 +11676,8 @@ LLVMBackend::TypedValue MainListener::TryClassLogicalOperatorChain(
                 : nullptr;
             if (folded == nullptr)
             {
-                // Past the first call the accumulator is the operator's own result (a bool for
-                // the usual C++ spelling), so the rest of the chain is the ordinary reduction.
+                // No overload took this operand: reduce it as the built-in does. The loop then
+                // stops at the next link, since the accumulator is no longer a class.
                 accumulator = compiler->CoerceToBoolCondition(
                     accumulator == first.value ? ConvertConditionToBool(first)
                                                : ConvertConditionToBool(accumulator));
@@ -11191,6 +11694,7 @@ LLVMBackend::TypedValue MainListener::TryClassLogicalOperatorChain(
                                        accumulatorStorage, accumulatorIsRvalue,
                                        accumulatorRefType, accumulatorSourceTypeName);
         }
+        resumeAt = i;
         LLVMBackend::TypedValue result{ accumulator, false };
         result.receiverStorage = accumulatorStorage;
         result.cxxRefValueType = accumulatorRefType;
@@ -11223,11 +11727,20 @@ LLVMBackend::TypedValue MainListener::ParseLogicalOrExpression(CFlatParser::Logi
             });
             firstPostfix->Flush();
             firstPostfix.reset();
+            size_t resumeAt = 1;
+            LLVMBackend::TypedValue seed = firstOperand;
+            bool resumed = false;
             if (LLVMBackend::TypedValue classChain = TryClassLogicalOperatorChain(
                     "||", ctx, firstOperand,
                     [&](size_t i) { return ParseLogicalAndExpression(logicCtxs[i], ResultUse::Value); },
-                    logicCtxs.size()))
-                return classChain;
+                    [&](size_t i) { return SoleTernaryExpression(logicCtxs[i]) != nullptr; },
+                    [&](size_t i) { return SoleUnaryOfChain(logicCtxs[i]); },
+                    logicCtxs.size(), resumeAt))
+            {
+                if (resumeAt >= logicCtxs.size()) return classChain;
+                seed = classChain;
+                resumed = true;
+            }
 
             LLVMBackend::TypeAndValue boolValue = { .TypeName = "bool",.VariableName = "", .Pointer = false };
             auto resultStorage = compiler->CreateAlloca(compiler->GetType(boolValue));
@@ -11236,8 +11749,17 @@ LLVMBackend::TypedValue MainListener::ParseLogicalOrExpression(CFlatParser::Logi
             auto resumeBlock = compiler->CreateBasicBlock("resumeOR");
             llvm::BasicBlock* logicStart = nullptr;   // dominates every operand and the resume
 
-            for (const auto& logicCtx : logicCtxs)
+            // A class fold that stopped early hands its accumulator to the built-in from resumeAt on.
+            size_t builtinFrom = 0;
+            if (resumed)
             {
+                left = compiler->CoerceToBoolCondition(ConvertConditionToBool(seed));
+                compiler->CreateAssignment(left, resultStorage);
+                builtinFrom = resumeAt;
+            }
+            for (size_t k = builtinFrom; k < logicCtxs.size(); ++k)
+            {
+                const auto& logicCtx = logicCtxs[k];
                 if (left == nullptr)
                 {
                     left = compiler->CoerceToBoolCondition(ConvertConditionToBool(firstOperand));
@@ -11306,13 +11828,22 @@ LLVMBackend::TypedValue MainListener::ParseLogicalAndExpression(CFlatParser::Log
             });
             firstPostfix->Flush();
             firstPostfix.reset();
+            size_t resumeAt = 1;
+            LLVMBackend::TypedValue seed = firstOperand;
+            bool resumed = false;
             if (LLVMBackend::TypedValue classChain = TryClassLogicalOperatorChain(
                     "&&", ctx, firstOperand,
                     [&](size_t i) { return ParseCxxFoldOperand(compiler, [&] {
                         return ParseInclusiveOrExpression(inclusiveCtxs[i], ResultUse::Value);
                     }); },
-                    inclusiveCtxs.size()))
-                return classChain;
+                    [&](size_t i) { return SoleTernaryExpression(inclusiveCtxs[i]) != nullptr; },
+                    [&](size_t i) { return SoleUnaryOfChain(inclusiveCtxs[i]); },
+                    inclusiveCtxs.size(), resumeAt))
+            {
+                if (resumeAt >= inclusiveCtxs.size()) return classChain;
+                seed = classChain;
+                resumed = true;
+            }
 
             LLVMBackend::TypeAndValue boolValue = { .TypeName = "bool",.VariableName = "", .Pointer = false };
             auto resultStorage = compiler->CreateAlloca(compiler->GetType(boolValue));
@@ -11321,8 +11852,17 @@ LLVMBackend::TypedValue MainListener::ParseLogicalAndExpression(CFlatParser::Log
             auto resumeBlock = compiler->CreateBasicBlock("resumeAND");
             llvm::BasicBlock* logicStart = nullptr;   // dominates every operand and the resume
 
-            for (const auto& inclusiveCtx : inclusiveCtxs)
+            // A class fold that stopped early hands its accumulator to the built-in from resumeAt on.
+            size_t builtinFrom = 0;
+            if (resumed)
             {
+                left = compiler->CoerceToBoolCondition(ConvertConditionToBool(seed));
+                compiler->CreateAssignment(left, resultStorage);
+                builtinFrom = resumeAt;
+            }
+            for (size_t k = builtinFrom; k < inclusiveCtxs.size(); ++k)
+            {
+                const auto& inclusiveCtx = inclusiveCtxs[k];
                 if (left == nullptr)
                 {
                     left = compiler->CoerceToBoolCondition(ConvertConditionToBool(firstOperand));
@@ -11398,9 +11938,15 @@ LLVMBackend::TypedValue MainListener::ParseInclusiveOrExpression(CFlatParser::In
             for (size_t i = 1; i < exclusiveCtxs.size(); i++)
             {
                 compiler->lastCallReturnsOwned = false;
-                auto rv = ParseCxxFoldOperand(compiler, [&] {
-                    return ParseExclusiveOrExpression(exclusiveCtxs[i], ResultUse::Value);
-                });
+                const bool cxxOperatorArgument = inCxxCallArgument_
+                    || (IsCxxOperatorClassOperand(compiler, acc, accumulatorSourceTypeName)
+                        && SoleTernaryExpression(exclusiveCtxs[i]) != nullptr);
+                auto rv = [&] {
+                    CxxCallArgumentScope cxxArgumentScope(inCxxCallArgument_, cxxOperatorArgument);
+                    return ParseCxxFoldOperand(compiler, [&] {
+                        return ParseExclusiveOrExpression(exclusiveCtxs[i], ResultUse::Value);
+                    });
+                }();
                 NormalizeCxxReferenceOperand(ctx, rv);
                 RegisterBorrowedStringOperandTemp(compiler, rv.value);
                 compiler->RegisterOwnedPtrTemp(rv.value);
@@ -11515,9 +12061,15 @@ LLVMBackend::TypedValue MainListener::ParseExclusiveOrExpression(CFlatParser::Ex
             for (size_t i = 1; i < andCtxs.size(); i++)
             {
                 compiler->lastCallReturnsOwned = false;
-                auto rv = ParseCxxFoldOperand(compiler, [&] {
-                    return ParseAndExpression(andCtxs[i], ResultUse::Value);
-                });
+                const bool cxxOperatorArgument = inCxxCallArgument_
+                    || (IsCxxOperatorClassOperand(compiler, acc, accumulatorSourceTypeName)
+                        && SoleTernaryExpression(andCtxs[i]) != nullptr);
+                auto rv = [&] {
+                    CxxCallArgumentScope cxxArgumentScope(inCxxCallArgument_, cxxOperatorArgument);
+                    return ParseCxxFoldOperand(compiler, [&] {
+                        return ParseAndExpression(andCtxs[i], ResultUse::Value);
+                    });
+                }();
                 NormalizeCxxReferenceOperand(ctx, rv);
                 RegisterBorrowedStringOperandTemp(compiler, rv.value);
                 compiler->RegisterOwnedPtrTemp(rv.value);

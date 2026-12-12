@@ -4,6 +4,7 @@
 // Moving out of the owning SLOT reached through the borrow (`move parent->children[i]`,
 // `move _root`) stays legal; the positive legs live in Test/test_move.cb.
 import "unique.cb";
+import "sink_cm.h";
 
 class Ci { int r = 7; ~Ci() { } };
 void sink(move Ci* q) { delete q; }
@@ -94,6 +95,116 @@ expect_error("use of moved variable 's.p'") {
         sink(c ? new Ci() : s.p);
         int value = s.p->r;
     }
+}
+
+// 6. Derived borrows: pointer arithmetic, a plain-pointer CFlat call return, and a C comma macro.
+// None of them is an owning slot, so none may reach a `move` sink parameter.
+void sinkRawPtr(move int* q) { }
+int* plainIdentity(int* p) { return p; }
+
+expect_error("cannot move pointer arithmetic") {
+    void arithSink(int* s) { sinkRawPtr(s + 1); }
+}
+
+expect_error("cannot move the borrowed result of 'plainIdentity'") {
+    void callSink(int* v) { sinkRawPtr(plainIdentity(v)); }
+}
+
+expect_error("cannot move the borrowed result of 'plainIdentity'") {
+    void callAddrSink() { int y = 1; sinkRawPtr(plainIdentity(&y)); }
+}
+
+expect_error("cannot move the borrowed result of a C macro") {
+    void macroSink(int* s) { sinkRawPtr(SINK_CM(1, s)); }
+}
+
+// 7. r2: interior pointers are never owning, and a call result is a borrow unless the callee
+// infers it owned (a fresh `new` or an owned local on every return).
+struct R2Box { int* c = nullptr; };
+int* r2Pick(int* t, int* s) { return s; }
+move int* r2MkRaw() { return new int(1); }
+int* r2Reassign(int* b) { int* r = new int(1); r = b; return r; }
+
+expect_error("cannot move pointer arithmetic") {
+    void r2ArrNew() { int* q = new int[4]; sinkRawPtr(q + 1); }
+}
+expect_error("cannot move pointer arithmetic") {
+    void r2OwnParam(move int* s) { sinkRawPtr(s + 1); }
+}
+expect_error("cannot move pointer arithmetic") {
+    void r2FieldArith(R2Box* b) { sinkRawPtr(b->c + 1); }
+}
+expect_error("cannot move pointer arithmetic") {
+    void r2LocalCopy(int* s) { int* q = s; sinkRawPtr(q + 1); }
+}
+expect_error("cannot move pointer arithmetic") {
+    void r2CallArith(int* s) { sinkRawPtr(plainIdentity(s) + 1); }
+}
+expect_error("cannot move the borrowed result of 'r2Pick'") {
+    void r2Derived(int* s) { sinkRawPtr(r2Pick(r2MkRaw(), s)); }
+}
+expect_error("cannot move the borrowed result of 'r2Reassign'") {
+    void r2ReassignSink(int* b) { sinkRawPtr(r2Reassign(b)); }
+}
+expect_error("cannot move the borrowed result of a function value") {
+    void r2Indirect() { int y = 1; function<int*(int*)> g = (int* p) => { return p; }; sinkRawPtr(g(&y)); }
+}
+expect_error("cannot move the borrowed result of a C macro") {
+    void r2MacroOwnedFirst(int* s) { sinkRawPtr(SINK_CM(new int(1), s)); }
+}
+
+// 8. r3: a named return counts as owned only when it resolves to the local declared from `new`
+// in an enclosing block. A parameter, field or global with the same name is a borrow.
+struct R3 { int v = 0; };
+void sinkR3(move R3* p) { delete p; }
+R3* r3Global = nullptr;
+R3* r3ShadowParam(R3* r, int k) { if (k != 0) { R3* r = new R3(); return r; } return r; }
+R3* r3ShadowGlobal(int k) { if (k != 0) { R3* r3Global = new R3(); return r3Global; } return r3Global; }
+struct R3Holder
+{
+    R3* d = nullptr;
+    R3* get(int k) { if (k != 0) { R3* d = new R3(); return d; } return d; }
+};
+expect_error("cannot move the borrowed result of 'r3ShadowParam' into move parameter 'p' of 'sinkR3'") {
+    void r3UseParam(R3* s) { sinkR3(r3ShadowParam(s, 0)); }
+}
+expect_error("cannot move the borrowed result of 'r3ShadowGlobal' into move parameter 'p' of 'sinkR3'") {
+    void r3UseGlobal() { sinkR3(r3ShadowGlobal(0)); }
+}
+expect_error("cannot move the borrowed result of 'get' into move parameter 'p' of 'sinkR3'") {
+    void r3UseField(R3Holder* h) { sinkR3(h->get(0)); }
+}
+// Explicit reset keeps the reset-specific borrowed-value text (the generic move check defers to it).
+struct R3Box { unique R3* u = nullptr; };
+R3* r3Bor(R3* s) { return s; }
+expect_error("cannot reset unique<R3> 't' from borrowed value 'r3Bor'") {
+    void r3ExplicitReset(R3Box* t, R3* s) { t->u.reset(r3Bor(s)); }
+}
+
+// A `return` above the shadowing declaration in the same block names the outer field or global.
+struct R4 { int v = 0; };
+void sinkR4(move R4* p) { delete p; }
+struct R4Holder { R4* d = nullptr; R4* get(int k) { if (k != 0) { return d; } R4* d = new R4(); return d; } };
+R4* r4Global = nullptr;
+R4* r4UseBeforeDecl(int k) { if (k != 0) { return r4Global; } R4* r4Global = new R4(); return r4Global; }
+expect_error("cannot move the borrowed result of 'get' into move parameter 'p' of 'sinkR4'") {
+    void r4UseFieldBeforeDecl(R4Holder* h) { sinkR4(h->get(1)); }
+}
+expect_error("cannot move the borrowed result of 'r4UseBeforeDecl' into move parameter 'p' of 'sinkR4'") {
+    void r4UseGlobalBeforeDecl() { sinkR4(r4UseBeforeDecl(1)); }
+}
+
+// A `for`-header local ends with the loop: a `return d;` after it names the outer field or global.
+struct R5 { int v = 0; };
+void sinkR5(move R5* p) { delete p; }
+struct R5Holder { R5* d = nullptr; R5* get(int k) { for (R5* d = new R5(); k < 0; k++) { } return d; } };
+R5* r5Global = nullptr;
+R5* r5ForInit(int k) { for (R5* r5Global = new R5(); k < 0; k++) { } return r5Global; }
+expect_error("cannot move the borrowed result of 'get' into move parameter 'p' of 'sinkR5'") {
+    void r5UseFieldAfterLoop(R5Holder* h) { sinkR5(h->get(0)); }
+}
+expect_error("cannot move the borrowed result of 'r5ForInit' into move parameter 'p' of 'sinkR5'") {
+    void r5UseGlobalAfterLoop() { sinkR5(r5ForInit(0)); }
 }
 
 extern int main()

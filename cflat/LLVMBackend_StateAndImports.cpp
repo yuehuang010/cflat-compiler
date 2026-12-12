@@ -2878,6 +2878,7 @@ nlohmann::json LLVMBackend::FunctionTemplateToJson(
                  {"cn", t.isConst},
                  {"nx", t.isNoexcept}, {"a", t.access},
                  {"ln", t.line}, {"co", t.col} };
+        if (t.anonNamespace) j["an"] = true;
         PathToJson(j, t.file, files);
         return j;
     }
@@ -2908,6 +2909,7 @@ cflat_cinterop::RawFunctionTemplate LLVMBackend::FunctionTemplateFromJson(
         t.templateParameterKinds = j.value("tk", std::string{});
         t.isConst = j.value("cn", false);
         t.isNoexcept = j.value("nx", false);
+        t.anonNamespace = j.value("an", false);
         t.access = j.value("a", 0);
         t.file = PathFromJson(j, files);
         t.line = j.value("ln", 1);
@@ -2924,6 +2926,7 @@ nlohmann::json LLVMBackend::EnumToJson(const CEnumEntry& e)
         if (!e.underlyingType.empty()) j["ut"] = e.underlyingType;
         if (!e.promotedType.empty()) j["pt"] = e.promotedType;
         if (e.isScoped) j["sc"] = true;
+        if (!e.anonNamespaceFile.empty()) j["af"] = e.anonNamespaceFile;
         return j;
     }
 
@@ -2940,6 +2943,7 @@ LLVMBackend::CEnumEntry LLVMBackend::EnumFromJson(const SjVal& j)
         e.underlyingType = j.value("ut", std::string{});
         e.promotedType = j.value("pt", std::string{});
         e.isScoped = j.value("sc", false);
+        e.anonNamespaceFile = j.value("af", std::string{});
         return e;
     }
 
@@ -2964,6 +2968,7 @@ nlohmann::json LLVMBackend::GlobalToJson(const CGlobalEntry& g)
                 j["cv"] = g.constantValue;
         }
         if (g.isCxxConstexpr) j["cxce"] = true;
+        if (!g.foldedObjectSymbol.empty()) j["fos"] = g.foldedObjectSymbol;
         if (g.isCxxClassObject) j["cxco"] = true;
         if (!g.bindRefusal.empty()) j["br"] = g.bindRefusal;
         if (!g.file.empty()) j["fl"] = g.file;
@@ -2992,6 +2997,7 @@ LLVMBackend::CGlobalEntry LLVMBackend::GlobalFromJson(const SjVal& j)
         }
         g.constantValue = j.value("cv", (int64_t)0);
         g.isCxxConstexpr = j.value("cxce", false);
+        g.foldedObjectSymbol = j.value("fos", std::string{});
         g.isCxxClassObject = j.value("cxco", false);
         g.bindRefusal = j.value("br", std::string{});
         g.file = j.value("fl", std::string{});
@@ -3197,6 +3203,7 @@ nlohmann::json LLVMBackend::CxxStaticVarToJson(
         PathToJson(j, v.file, files);
         if (v.access != 0)   j["ac"] = v.access;
         if (!v.initializerFailure.empty()) j["if"] = v.initializerFailure;
+        if (!v.foldedObjectSymbol.empty()) j["fos"] = v.foldedObjectSymbol;
         return j;
     }
 
@@ -3220,6 +3227,7 @@ cflat_cinterop::RawCxxStaticVar LLVMBackend::CxxStaticVarFromJson(
         v.col         = j.value("co", 0);
         v.access      = j.value("ac", 0);
         v.initializerFailure = j.value("if", std::string{});
+        v.foldedObjectSymbol = j.value("fos", std::string{});
         return v;
     }
 
@@ -3236,6 +3244,7 @@ nlohmann::json LLVMBackend::RecordToJson(const CRecordEntry& r, CCachePathTable*
         // C++ layout facts drive CreateStructType's alignment/packing; dropping them on a warm
         // cache would silently re-lay-out the record.
         if (r.isCxx)    j["cx"] = true;
+        if (!r.declHeader.empty()) j["dh"] = r.declHeader;
         if (r.isOpaqueForward) j["of"] = true;
         if (r.isPacked) j["pk"] = true;
         if (r.isTrivial) j["tv"] = true;
@@ -3356,6 +3365,28 @@ nlohmann::json LLVMBackend::RecordToJson(const CRecordEntry& r, CCachePathTable*
             }
             j["ctt"] = ts;
         }
+        if (!r.conversionTemplates.empty())
+        {
+            nlohmann::json ts = nlohmann::json::array();
+            for (const auto& t : r.conversionTemplates)
+                ts.push_back({{"dr", t.declaringRecord}, {"tp", t.targetPattern},
+                              {"tf", t.targetForm}, {"ac", t.access}, {"rq", t.refQualifier},
+                              {"cn", t.isConst}, {"vl", t.isVolatile}, {"dl", t.isDeleted},
+                              {"ex", t.isExplicit}, {"bcq", t.boolConstraintSatisfied},
+                              {"bcv", t.boolContextViable}, {"bcs", t.boolContextSelected},
+                              {"biv", t.boolCopyInitViable}, {"bis", t.boolCopyInitSelected}});
+            j["cvt"] = ts;
+        }
+        if (!r.conversionSelections.empty())
+        {
+            nlohmann::json selections = nlohmann::json::array();
+            for (const auto& s : r.conversionSelections)
+                selections.push_back({{"ty", s.targetType}, {"ix", s.templateIndex},
+                                      {"ac", s.access}, {"ae", s.allowExplicit},
+                                      {"hw", s.hasWinner}, {"am", s.isAmbiguous},
+                                      {"tp", s.isTemplate}, {"dl", s.isDeleted}});
+            j["cvs"] = selections;
+        }
         if (!r.staticVars.empty())
         {
             nlohmann::json vs = nlohmann::json::array();
@@ -3377,6 +3408,7 @@ LLVMBackend::CRecordEntry LLVMBackend::RecordFromJson(const SjVal& j, const CCac
         r.inScope = j.value("sc", true);
         r.uuid    = j.value("id", std::string{});
         r.isCxx    = j.value("cx", false);
+        r.declHeader = j.value("dh", std::string{});
         r.isOpaqueForward = j.value("of", r.isCxx && j.value("sz", uint64_t{0}) == 0);
         r.isPacked = j.value("pk", false);
         r.isTrivial = j.value("tv", false);
@@ -3503,6 +3535,38 @@ LLVMBackend::CRecordEntry LLVMBackend::RecordFromJson(const SjVal& j, const CCac
             ct.isExplicit = t.value("ex", false);
             ct.access = t.value("ac", 0);
             r.ctorTemplates.push_back(std::move(ct));
+        }
+        if (j.contains("cvt")) for (const auto& t : j["cvt"])
+        {
+            cflat_cinterop::RawCxxConversionTemplate ct;
+            ct.declaringRecord = t.value("dr", std::string{});
+            ct.targetPattern = t.value("tp", std::string{});
+            ct.targetForm = static_cast<decltype(ct.targetForm)>(t.value("tf", (int)cflat_cinterop::CxxConversionTargetOther));
+            ct.access = static_cast<decltype(ct.access)>(t.value("ac", (int)cflat_cinterop::AccessPublic));
+            ct.refQualifier = static_cast<decltype(ct.refQualifier)>(t.value("rq", (int)cflat_cinterop::CxxRefQualifierNone));
+            ct.isConst = t.value("cn", false);
+            ct.isVolatile = t.value("vl", false);
+            ct.isDeleted = t.value("dl", false);
+            ct.isExplicit = t.value("ex", false);
+            ct.boolConstraintSatisfied = t.value("bcq", false);
+            ct.boolContextViable = t.value("bcv", false);
+            ct.boolContextSelected = t.value("bcs", false);
+            ct.boolCopyInitViable = t.value("biv", false);
+            ct.boolCopyInitSelected = t.value("bis", false);
+            r.conversionTemplates.push_back(std::move(ct));
+        }
+        if (j.contains("cvs")) for (const auto& s : j["cvs"])
+        {
+            cflat_cinterop::RawCxxConversionSelection selection;
+            selection.targetType = s.value("ty", std::string{});
+            selection.templateIndex = s.value("ix", -1);
+            selection.access = static_cast<decltype(selection.access)>(s.value("ac", (int)cflat_cinterop::AccessPublic));
+            selection.allowExplicit = s.value("ae", false);
+            selection.hasWinner = s.value("hw", false);
+            selection.isAmbiguous = s.value("am", false);
+            selection.isTemplate = s.value("tp", false);
+            selection.isDeleted = s.value("dl", false);
+            r.conversionSelections.push_back(std::move(selection));
         }
         if (j.contains("sv")) for (const auto& v : j["sv"]) r.staticVars.push_back(CxxStaticVarFromJson(v, files));
         if (j.contains("fs")) for (const auto& f : j["fs"]) r.fields.push_back(FieldFromJson(f));
@@ -3898,6 +3962,7 @@ bool LLVMBackend::TryLoadCHeaderDiskCache(
         // v233 records const on a C++ reference to an array field so indexed writes are refused.
         // v363 carries direct C++ member names so base fields and methods respect hiding.
         // v369 carries C++ enums with no enumerators as type-only entries ("to").
+        // v376 carries top-level anonymous-namespace C++ class names for dotted demand.
         if (version != kCHeaderCacheVersion) return cacheMiss("cache version");
         // Under CacheBuildStampEnabled() an entry is the output of the build that wrote it. The
         // disk key leaves the stamp out so a rebuild overwrites entries in place.
@@ -3987,6 +4052,8 @@ bool LLVMBackend::TryLoadCHeaderDiskCache(
                         dependency.value("dependency", std::string{}));
             if (j.contains("classTemplateSpecializations"))
                 entry.classTemplateSpecializations = j["classTemplateSpecializations"].to_string_vector();
+            if (j.contains("anonymousNamespaceClassNames"))
+                entry.anonymousNamespaceClassNames = j["anonymousNamespaceClassNames"].to_string_vector();
             if (j.contains("cxxGroupNamespaces"))
                 entry.cxxGroupNamespaces = j["cxxGroupNamespaces"].to_string_vector();
             if (j.contains("enums"))      for (const auto& e : j["enums"])      entry.enums.push_back(EnumFromJson(e));
@@ -4569,6 +4636,8 @@ void LLVMBackend::WriteCHeaderDiskCache(
             j["variableTemplateDependencies"] = std::move(dependencies);
         }
         j["classTemplateSpecializations"] = entry.classTemplateSpecializations;
+        if (!entry.anonymousNamespaceClassNames.empty())
+            j["anonymousNamespaceClassNames"] = entry.anonymousNamespaceClassNames;
         if (!entry.cxxGroupNamespaces.empty()) j["cxxGroupNamespaces"] = entry.cxxGroupNamespaces;
         nlohmann::json enums = nlohmann::json::array();
         for (const auto& e : entry.enums) enums.push_back(EnumToJson(e));

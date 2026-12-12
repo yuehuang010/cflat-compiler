@@ -58,3 +58,12 @@ expect_error("cannot be narrowed to type 'short'") {
         return 0;
     }
 }
+
+// LKFPTR 2: a derived pointer through a private or protected base is refused by brace init (clang: error).
+expect_error("clang: cannot cast 'LfDPriv' to its private base class 'LfW'") {
+    int BrlistLkfPrivateBaseElement() { brlist.LkfRPriv v{ brlist.mkLkfRPriv() }; return v.k; }
+}
+
+expect_error("clang: cannot cast 'LfDProt' to its protected base class 'LfW'") {
+    int BrlistLkfProtectedBaseElement() { brlist.LkfRProt v{ brlist.mkLkfRProt() }; return v.k; }
+}

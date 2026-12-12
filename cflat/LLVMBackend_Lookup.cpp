@@ -809,6 +809,8 @@ bool LLVMBackend::IsCxxRvalueReferenceArgument(const NamedVariable& arg) const
         // Every imported macro constant, and a `?:` joining two of them, is a C++ prvalue.
         if (arg.IsCxxMacroGlobal || arg.IsCxxMacroJoin) return true;
         if (arg.IsExplicitMove) return true;
+        // The preserved header-global provenance outranks value-capture flags: the named object is an lvalue.
+        if (IsCxxFoldedConstObject(arg)) return false;
         if (IsCxxRvalueRefClassResult(arg)) return true;
         llvm::Value* storage = arg.Storage;
         if (storage == nullptr && !arg.CallerName.empty())
@@ -836,6 +838,11 @@ bool LLVMBackend::IsCxxRvalueReferenceArgument(const NamedVariable& arg) const
             && arg.BaseType->isStructTy() && !arg.BaseType->isSized())
             return false;
         if (arg.Primary == nullptr || arg.Primary == storage) return false;
+        // A read of a const global folds to its initializer (no load): still the lvalue object.
+        if (auto* constGlobal = llvm::dyn_cast<llvm::GlobalVariable>(storage);
+            constGlobal != nullptr && constGlobal->isConstant() && constGlobal->hasInitializer()
+            && arg.Primary == constGlobal->getInitializer())
+            return false;
         auto* load = llvm::dyn_cast<llvm::LoadInst>(arg.Primary);
         return load == nullptr || load->getPointerOperand() != storage;
 }
@@ -847,7 +854,7 @@ bool LLVMBackend::IsCxxRvalueReferenceArgument(const NamedVariable& arg) const
  */
 bool LLVMBackend::IsProvenCxxScalarLvalue(const NamedVariable& arg, bool thinFnPtrSlot) const
 {
-        if (arg.CxxLvalueKind == 0 || arg.CxxLvalueKind == 3 || arg.IsExplicitMove) return false;
+        if (arg.CxxLvalueKind == 3 || arg.IsExplicitMove) return false;
         // An imported integer-zero macro is a literal prvalue, as IsCxxRvalueReferenceArgument says.
         if (IsNullPointerConstantArgument(arg, true)) return false;
         if (arg.IsCxxMacroGlobal || arg.IsCxxMacroJoin) return false;
@@ -866,8 +873,11 @@ bool LLVMBackend::IsProvenCxxScalarLvalue(const NamedVariable& arg, bool thinFnP
             return load != nullptr && llvm::isa<llvm::CallBase>(load->getPointerOperand())
                 && (arg.Storage == nullptr || arg.Storage == load->getPointerOperand());
         }
+        // A folded header const global is an lvalue even where a caller did not retain its syntax category.
+        if (IsCxxFoldedConstObject(arg)) return true;
         if (arg.IsRvalue) return false;
         if (arg.TypeAndValue.IsAlias) return true;
+        if (arg.CxxLvalueKind == 0) return false;
         if (arg.Storage == nullptr) return false;
         // An imported enumerator is a prvalue in C++ ([expr.prim.id.unqual]); its global is no object.
         if (IsCxxEnumeratorPrvalueStorage(arg.Storage)) return false;

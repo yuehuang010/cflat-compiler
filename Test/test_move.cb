@@ -21377,10 +21377,35 @@ int tupleownDestructureAcceptSet()
     return passed;
 }
 
+// r2: owned returns, move returns and `new` reach a move pointer sink.
+struct R2Node { int v = 0; };
+void r2Sink(move R2Node* p) { delete p; }
+R2Node* r2Owned() { R2Node* r = new R2Node(); r->v = 7; return r; }
+move R2Node* r2MoveRet() { return new R2Node(); }
+int testR2OwnedSinks()
+{
+    r2Sink(r2Owned());
+    r2Sink(r2MoveRet());
+    r2Sink(new R2Node());
+    return 1;
+}
+// r3: a C allocator reached through a cast inside a CFlat helper is still an owned return.
+int* r3Mkm() { return (int*)malloc(4); }
+void r3SinkRaw(move int* p) { }
+int testR3CastMallocSink()
+{
+    r3SinkRaw(r3Mkm());
+    return 1;
+}
+
 extern int main()
 {
     int passed = 0;
     int total  = 0;
+    total += 1;
+    passed += testR2OwnedSinks();
+    total += 1;
+    passed += testR3CastMallocSink();
     total += 16;
     passed += testTrapjoinAcceptSet();
     total += 6;
@@ -22793,6 +22818,7 @@ extern int main()
     passed += testViewEscape3AcceptSet();
     total += 129;
     passed += testOwnhuntMoveCoalesceDeclaration();
+    total += 1;
     printf("\n%d / %d tests passed.\n", passed, total);
     return passed == total ? 0 : 1;
 }
@@ -34410,6 +34436,19 @@ int ownhuntCallLhsLocal()
     return code;
 }
 
+// Accept-set of the interior-pointer rule: the owning slot itself and a fresh `new` stay legal at a
+// raw `move` sink (the interior forms are refused, see Test/errors/err_move_sink_interior_pointer.cb).
+void ownhuntFreeInt(move int* s) { delete s; }
+int ownhuntOwnerSinkAccept()
+{
+    int* q = new int[4];
+    ownhuntFreeInt(move q);
+    ownhuntFreeInt(new int[4]);
+    int* r = new int[4];
+    ownhuntFreeInt(r);
+    return 1;
+}
+
 int testOwnhuntMoveCoalesceDeclaration()
 {
     int passed = 0;
@@ -34623,5 +34662,6 @@ int testOwnhuntMoveCoalesceDeclaration()
     // `mk(7) ?? d`: the call result is taken, the local `d` is not and is destroyed at scope exit.
     passed += Test("ownhunt_call_arm_local_value", ownhuntCallLhsLocal(), 70);
     passed += Test("ownhunt_call_arm_local_dtors", dtorCount, 2);
+    passed += Test("ownhunt_interior_sink_owner_accept", ownhuntOwnerSinkAccept(), 1);
     return passed;
 }

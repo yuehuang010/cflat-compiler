@@ -252,7 +252,21 @@ void LLVMBackend::RegisterCSignatures(const std::vector<CSigEntry>& sigs, const 
              * the table with this exact (retyped) signature, has nothing left to register.
              */
             std::string boundKey;
-            if (e.isCxx && !e.linkageName.empty() && programAlias.empty())
+            /*
+             * An internal-linkage C++ function is one declaration (file, line) in every import
+             * group that reaches it: the group-keyed program name differs, the site does not.
+             * The core after the group key is the site body key (CClangExtract), equal only for
+             * identical bodies with no per-copy state, so differing copies stay ambiguous.
+             */
+            if (e.isCxx && e.linkageName.starts_with("__cflat_sl_") && !e.file.empty()
+                && programAlias.empty())
+            {
+                const size_t core = e.linkageName.find('_', 11);
+                boundKey = std::format("site\x1f{}\x1f{}\x1f{}\x1f{}", e.name, e.file, e.line,
+                                       core == std::string::npos ? e.linkageName : e.linkageName.substr(core + 1));
+                if (cxxBoundSignatureKeys_.count(boundKey) != 0) continue;
+            }
+            else if (e.isCxx && !e.linkageName.empty() && programAlias.empty())
             {
                 boundKey = e.name + '\x1f' + e.linkageName;
                 if (cxxBoundSignatureKeys_.count(boundKey) != 0
@@ -653,6 +667,20 @@ std::optional<int> LLVMBackend::CxxByValueOverloadRank(const std::vector<std::st
         const auto scalarOf = [&](const NamedVariable& arg) {
             const TypeAndValue& tv = arg.TypeAndValue;
             if (tv.Pointer || tv.ElemPointer) return std::string();
+            if (!tv.IsScopedEnum && !tv.EnumBacking.empty())
+            {
+                const std::string enumKey = ResolveEnumTypeName(tv.TypeName);
+                if (!enumKey.empty() && !IsScopedEnumTypeName(enumKey))
+                {
+                    std::string identity = CxxUnscopedEnumPromotedIdentity(arg);
+                    if (identity.empty()) identity = IntegerArgumentIdentity(arg, true);
+                    std::string spelling;
+                    if (CxxSpellingForCflatType(identity, spelling))
+                        return SqueezeCxxSpelling(spelling);
+                }
+            }
+            if (CxxScalarSpelling(arg.LiteralIdentity)) return arg.LiteralIdentity;
+            if (CxxScalarSpelling(arg.CxxArithIdentity)) return arg.CxxArithIdentity;
             if (!tv.TypeName.empty())
             {
                 const std::string spelling = classOf(arg);
@@ -710,6 +738,26 @@ std::optional<int> LLVMBackend::CxxByValueOverloadRank(const std::vector<std::st
                 const int refusedRank = CxxScalarRank(r.base, scalar);
                 const int otherRank = CxxScalarRank(o.base, scalar);
                 rank = refusedRank < otherRank ? 1 : refusedRank > otherRank ? -1 : 0;
+            }
+            else if (r.ref == 0 && CxxScalarSpelling(r.base) && !o.pointer
+                     && (o.ref == 0 || (o.ref == 1 && o.isConst) || o.ref == 2))
+            {
+                const std::string scalar = scalarOf(argument);
+                std::string classType;
+                for (const auto& [name, record] : cxxRecordEntries_)
+                {
+                    std::string spelling;
+                    if (CxxSpellingForCflatType(name, spelling)
+                        && SqueezeCxxSpelling(spelling) == o.base)
+                    {
+                        classType = name;
+                        break;
+                    }
+                }
+                if (classType.empty() && IsCxxRecord(o.base)) classType = o.base;
+                if (scalar.empty() || classType.empty()) return std::nullopt;
+                // A user-defined conversion to a class ranks below every standard scalar conversion.
+                rank = 1;
             }
             if (!rank.has_value()) return std::nullopt;
             refusedBetter = refusedBetter || *rank > 0;
@@ -939,6 +987,42 @@ std::string LLVMBackend::RefusedInstanceMemberOverloadRefusal(const std::string&
         // No raw record for the selected member: its receiver qualifiers are unknown, so accept as today.
         if (selectedRaw == members.end()) return {};
         const std::vector<std::string> selectedSpellings = declared(*selectedRaw);
+        // Clang's implicit object parameter (C++20 [over.match.funcs]/4-5, [over.ics.rank]/3.2.3, 3.2.6).
+        // Returns +1 refused better, -1 selected better, 0 no preference, nullopt refused not viable.
+        // cflat objects carry no volatile qualifier, so the receiver is never volatile here.
+        const bool receiverRvalue = IsCxxRvalueReferenceArgument(arguments.front());
+        const bool receiverConst = arguments.front().TypeAndValue.IsConstObject();
+        using cflat_cinterop::CxxRefQualifierLValue;
+        using cflat_cinterop::CxxRefQualifierNone;
+        using cflat_cinterop::CxxRefQualifierRValue;
+        const auto receiverRank = [&](const cflat_cinterop::RawCxxMember& m,
+                                      const cflat_cinterop::RawCxxMember& s) -> std::optional<int> {
+            if (receiverConst && !m.isConst) return std::nullopt;
+            const bool viable = m.refQualifier == CxxRefQualifierNone
+                || (m.refQualifier == CxxRefQualifierLValue && (!receiverRvalue || m.isConst))
+                || (m.refQualifier == CxxRefQualifierRValue && receiverRvalue);
+            if (!viable) return std::nullopt;
+            if (receiverRvalue && m.refQualifier != CxxRefQualifierNone
+                && s.refQualifier != CxxRefQualifierNone && m.refQualifier != s.refQualifier)
+                return m.refQualifier == CxxRefQualifierRValue ? 1 : -1;
+            // cv as a set: a proper subset binds better; unordered sets give no preference.
+            const auto cvBits = [](const cflat_cinterop::RawCxxMember& x) {
+                return (x.isConst ? 1 : 0) | (x.isVolatile ? 2 : 0);
+            };
+            const int mb = cvBits(m);
+            const int sb = cvBits(s);
+            if (mb == sb) return 0;
+            if ((mb & sb) == mb) return 1;
+            if ((mb & sb) == sb) return -1;
+            return 0;
+        };
+        // Argument and receiver rankings: a conflict is ambiguous (a tie), agreement decides.
+        const auto combine = [](int argument, int receiver) {
+            const bool better = argument > 0 || receiver > 0;
+            const bool worse = argument < 0 || receiver < 0;
+            if (better && worse) return 0;
+            return better ? 1 : worse ? -1 : 0;
+        };
 
         for (const auto& refused : members)
         {
@@ -947,21 +1031,20 @@ std::string LLVMBackend::RefusedInstanceMemberOverloadRefusal(const std::string&
                 || refused.paramTypes.size() < callArguments.size() + 1
                 || refused.defaultArgs.size() != refused.paramTypes.size())
                 continue;
-            // Equal receiver qualifiers make the implicit object parameter tie; otherwise accept as today.
-            if (refused.isConst != selectedRaw->isConst || refused.isVolatile != selectedRaw->isVolatile
-                || refused.refQualifier != selectedRaw->refQualifier)
-                continue;
             bool defaultsAvailable = true;
             for (size_t i = callArguments.size() + 1; i < refused.defaultArgs.size(); ++i)
                 defaultsAvailable = defaultsAvailable && !refused.defaultArgs[i].kind.empty()
                     && refused.defaultArgs[i].kind != "unsupported";
             if (!defaultsAvailable) continue;
             const std::vector<std::string> refusedParams = declared(refused);
-            const std::optional<int> rank = CxxByValueOverloadRank(refusedParams, selectedSpellings,
-                                                                    callArguments);
-            if (!rank.has_value() || *rank < 0) continue;
+            const std::optional<int> argumentRank = CxxByValueOverloadRank(refusedParams, selectedSpellings,
+                                                                            callArguments);
+            const std::optional<int> implicitRank = receiverRank(refused, *selectedRaw);
+            if (!argumentRank.has_value() || !implicitRank.has_value()) continue;
+            const int rank = combine(*argumentRank, *implicitRank);
+            if (rank < 0) continue;
             displayName = DisplayCxxClassName(typeName) + "." + name;
-            if (*rank == 0)
+            if (rank == 0)
             {
                 tieShape = refusedParams;
                 return {};
@@ -2324,6 +2407,7 @@ bool LLVMBackend::MapRawGlobal(const cflat_cinterop::RawGlobalVar& r, CGlobalEnt
         e.isFloatConstant = r.isFloatConstant;
         e.floatValue = r.floatValue;
         e.isCxxConstexpr = r.isCxxConstexpr;
+        e.foldedObjectSymbol = r.foldedObjectSymbol;
         e.isCxxClassObject = r.isCxxClassObject;
         e.file = r.file;
         e.isInternalLinkage = r.isInternalLinkage;
@@ -3021,6 +3105,22 @@ void LLVMBackend::PruneRecordsToNeededClosure(cflat_cinterop::ExtractResult& raw
         records.swap(kept);
     }
 
+/*
+ * CFlat has no per-header identity for an anonymous-namespace C++ record yet: two such records
+ * with one spelling from different headers would merge into one type. The second is refused.
+ * The same header (any import spelling) is one type, so it is never refused.
+ */
+void LLVMBackend::CheckAnonymousRecordDeclHeader(const CRecordEntry& rec)
+{
+        const auto [it, inserted] = anonRecordDeclHeaders_.emplace(rec.name, rec.declHeader);
+        if (inserted || it->second == rec.declHeader) return;
+        LogErrorMessage("C++ class '{}' is declared in an anonymous namespace in both '{}' and '{}'; "
+                        "cflat cannot tell them apart - give one a named namespace",
+                        { DisplayCxxClassName(rec.name),
+                          std::filesystem::path(it->second).filename().string(),
+                          std::filesystem::path(rec.declHeader).filename().string() });
+}
+
 void LLVMBackend::MapRawRecords(const cflat_cinterop::ExtractResult& raw, std::vector<CRecordEntry>& out)
 {
         for (const auto& r : raw.records)
@@ -3028,6 +3128,7 @@ void LLVMBackend::MapRawRecords(const cflat_cinterop::ExtractResult& raw, std::v
             CRecordEntry rec;
             rec.name = r.name; rec.isUnion = r.isUnion;
             rec.isCxx = r.isCxx; rec.isPacked = r.isPacked;
+            rec.declHeader = r.declHeader;
             rec.isOpaqueForward = r.isOpaqueForward;
             rec.specialMembersPending = r.specialMembersPending;
             rec.isTriviallyCopyable = r.isTriviallyCopyable;
@@ -3068,6 +3169,8 @@ void LLVMBackend::MapRawRecords(const cflat_cinterop::ExtractResult& raw, std::v
             rec.hasDefaultCtor = r.hasDefaultCtor; rec.hasCopyCtor = r.hasCopyCtor;
             rec.hasCtorTemplate = r.hasCtorTemplate;
             rec.hasConversionTemplate = r.hasConversionTemplate;
+            rec.conversionTemplates = r.conversionTemplates;
+            rec.conversionSelections = r.conversionSelections;
             rec.hasAssignTemplate = r.hasAssignTemplate;
             rec.moveAssignBindsConstRef = r.moveAssignBindsConstRef;
             rec.moveAssignConstSourceBindsConstRef = r.moveAssignConstSourceBindsConstRef;

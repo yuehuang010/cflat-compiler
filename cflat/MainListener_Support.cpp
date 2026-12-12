@@ -1473,10 +1473,18 @@ StaticMemberFoldResult ResolveCxxStaticMemberPath(
             return {};
         std::string root = qualified->Identifier()->getText();
         for (size_t i = 0; i + 1 < members.size(); ++i) root += "." + members[i]->getText();
-        // Only a root that already names an imported C++ type (or an alias of one) can own a
-        // static member here; a CFlat namespace path stays a type and never reaches clang.
+        // A cached anonymous-class lead may need a type request before its static member is known.
+        // CFlat namespace paths stay outside that request path.
         const std::string target = compiler->ResolveTypeAlias(compiler->ResolveQualifiedName(root));
-        if (!compiler->IsImportedCxxTypeRegistered(target)) return {};
+        if (!compiler->IsImportedCxxTypeRegistered(target))
+        {
+            if (!compiler->IsCxxAnonymousNamespaceClassName(root)) return {};
+            std::string cxxError;
+            if (!compiler->TryRequestCxxType(root, {}, root, cxxError)) return {};
+        }
+        const std::string resolvedTarget = compiler->ResolveTypeAlias(
+            compiler->ResolveQualifiedName(root));
+        if (!compiler->IsImportedCxxTypeRegistered(resolvedTarget)) return {};
         const std::vector<StaticPathSegment> segments{ { members.back()->getText(), nullptr } };
         return ResolveStaticPath(compiler, root, nullptr, segments, qualified->Identifier()->getText());
     }
@@ -5256,6 +5264,200 @@ bool ReturnsParameterBorrow(CFlatParser::FunctionDefinitionContext* func,
         if (ReturnedPointerParameterIndex(func, expr, allParams) >= 0) return true;
     return false;
 }
+// A `new` expression reached through single-child rules only (the whole returned value).
+static bool IsDirectNewExpression(antlr4::tree::ParseTree* node)
+{
+    while (node != nullptr)
+    {
+        if (dynamic_cast<CFlatParser::NewExpressionContext*>(node) != nullptr) return true;
+        if (node->children.size() != 1) return false;
+        node = node->children[0];
+    }
+    return false;
+}
+// Identifier tokens spelled `name` under node. A member access (`name->f`, `name.f`) reads the
+// pointee and cannot rebind the local, so it is not counted.
+static size_t CountIdentifierTokens(antlr4::tree::ParseTree* node, const std::string& name)
+{
+    if (node == nullptr) return 0;
+    if (auto* terminal = dynamic_cast<antlr4::tree::TerminalNode*>(node))
+    {
+        if (terminal->getSymbol()->getType() != CFlatParser::Identifier
+            || terminal->getText() != name) return 0;
+        antlr4::tree::ParseTree* at = terminal;
+        while (at->parent != nullptr && at->parent->children.size() == 1) at = at->parent;
+        if (at->parent != nullptr)
+        {
+            const auto& siblings = at->parent->children;
+            const auto next = std::find(siblings.begin(), siblings.end(), at) + 1;
+            if (next != siblings.end())
+                if (auto* op = dynamic_cast<antlr4::tree::TerminalNode*>(*next))
+                    if (op->getText() == "->" || op->getText() == ".") return 0;
+        }
+        return 1;
+    }
+    size_t count = 0;
+    for (auto* child : node->children) count += CountIdentifierTokens(child, name);
+    return count;
+}
+// Every declarator (with its initializer) that declares a local `name` under node.
+static void CollectLocalInitDeclarators(antlr4::tree::ParseTree* node, const std::string& name,
+    std::vector<CFlatParser::InitDeclaratorContext*>& out)
+{
+    if (node == nullptr) return;
+    if (auto* init = dynamic_cast<CFlatParser::InitDeclaratorContext*>(node))
+    {
+        auto* declarator = init->declarator();
+        if (declarator != nullptr && declarator->directDeclarator() != nullptr
+            && getDirectDeclName(declarator->directDeclarator()) == name)
+            out.push_back(init);
+    }
+    for (auto* child : node->children) CollectLocalInitDeclarators(child, name, out);
+}
+// A `nullptr` return owns and borrows nothing.
+static bool IsNullReturn(antlr4::tree::ParseTree* node)
+{
+    while (node != nullptr)
+    {
+        if (auto* token = dynamic_cast<antlr4::tree::TerminalNode*>(node))
+            return token->getSymbol()->getType() == CFlatParser::NullPtrConstant;
+        if (node->children.size() != 1) return false;
+        node = node->children[0];
+    }
+    return false;
+}
+// The callee name of a direct call `name(...)` used as a whole expression, else empty.
+static std::string DirectCallCalleeName(CFlatParser::ExpressionContext* expr)
+{
+    antlr4::tree::ParseTree* node = expr;
+    while (node != nullptr && dynamic_cast<CFlatParser::PostfixExpressionContext*>(node) == nullptr)
+    {
+        // `(T*)call(...)`: a cast does not change what the call hands back.
+        if (dynamic_cast<CFlatParser::CastExpressionContext*>(node) != nullptr && node->children.size() == 4)
+            node = node->children[3];
+        else if (node->children.size() == 1)
+            node = node->children[0];
+        else
+            break;
+    }
+    auto* postfix = dynamic_cast<CFlatParser::PostfixExpressionContext*>(node);
+    if (postfix == nullptr || postfix->primaryExpression() == nullptr
+        || postfix->children.size() < 3)
+        return {};
+    auto* generic = postfix->primaryExpression()->genericIdentifier();
+    auto* terminal = dynamic_cast<antlr4::tree::TerminalNode*>(postfix->children[1]);
+    if (generic == nullptr || generic->Identifier() == nullptr
+        || generic->genericTypeParameters() != nullptr || terminal == nullptr
+        || terminal->getSymbol()->getType() != CFlatParser::LeftParen)
+        return {};
+    return generic->Identifier()->getText();
+}
+// The scope that declares an initializer's local: its compound statement, or the `for` statement
+// whose header declares it (that local ends with the loop).
+static antlr4::tree::ParseTree* DeclaringBlock(CFlatParser::InitDeclaratorContext* init)
+{
+    for (antlr4::tree::ParseTree* p = init->parent; p != nullptr; p = p->parent)
+        if (dynamic_cast<CFlatParser::CompoundStatementContext*>(p) != nullptr
+            || dynamic_cast<CFlatParser::IterationStatementContext*>(p) != nullptr) return p;
+    return nullptr;
+}
+// True when the return's nearest declaring block holds one of decls. A return outside every such
+// block resolves to a parameter, field or global of that name, never to the local.
+static bool ReturnResolvesToLocal(antlr4::tree::ParseTree* ret,
+    const std::vector<CFlatParser::InitDeclaratorContext*>& decls)
+{
+    for (antlr4::tree::ParseTree* p = ret->parent; p != nullptr; p = p->parent)
+        for (auto* init : decls)
+            // Declared before the return in source order: a `return d;` above `R* d = ...` is the outer name.
+            if (DeclaringBlock(init) == p
+                && init->getSourceInterval().a < ret->getSourceInterval().a) return true;
+    return false;
+}
+// Every function definition named `name` anywhere under node (free functions and struct methods).
+static void CollectFunctionDefinitionsNamed(antlr4::tree::ParseTree* node, const std::string& name,
+    std::vector<CFlatParser::FunctionDefinitionContext*>& out)
+{
+    if (node == nullptr) return;
+    if (auto* def = dynamic_cast<CFlatParser::FunctionDefinitionContext*>(node))
+        if (def->directDeclarator() != nullptr && getDirectDeclName(def->directDeclarator()) == name)
+            out.push_back(def);
+    for (auto* child : node->children) CollectFunctionDefinitionsNamed(child, name, out);
+}
+// Inferred ownership of a plain pointer return: every return hands back a fresh `new`, a local
+// declared from a `new` that the return resolves to (inside the declaring block), a direct call to
+// a function that is itself inferred owned, or a direct call to an extern C function (through
+// casts). Any other return leaves the result a borrow.
+static bool ReturnsInferredOwnedImpl(CFlatParser::FunctionDefinitionContext* func,
+                                     const IfConstEvaluator& evalIfConst,
+                                     const std::function<bool(const std::string&)>& isExternCCallee,
+                                     std::vector<CFlatParser::FunctionDefinitionContext*>& visiting)
+{
+    if (func == nullptr || func->compoundStatement() == nullptr) return false;
+    if (std::find(visiting.begin(), visiting.end(), func) != visiting.end()) return false;
+    std::vector<CFlatParser::ExpressionContext*> returns;
+    CollectOwnReturnExpressions(func->compoundStatement(), returns, evalIfConst);
+    if (returns.empty()) return false;
+    visiting.push_back(func);
+    bool owned = true;
+    for (auto* expr : returns)
+    {
+        if (IsDirectNewExpression(expr) || IsNullReturn(expr)) continue;
+        const std::string callee = DirectCallCalleeName(expr);
+        if (!callee.empty())
+        {
+            std::vector<CFlatParser::FunctionDefinitionContext*> defs;
+            antlr4::tree::ParseTree* root = func;
+            while (root->parent != nullptr) root = root->parent;
+            CollectFunctionDefinitionsNamed(root, callee, defs);
+            // No CFlat definition in the tree: an extern C callee (malloc and friends) hands out owned memory.
+            owned = defs.empty()
+                ? (isExternCCallee && isExternCCallee(callee))
+                : std::all_of(defs.begin(), defs.end(), [&](auto* def) {
+                      return ReturnsInferredOwnedImpl(def, evalIfConst, isExternCCallee, visiting); });
+            if (!owned) break;
+            continue;
+        }
+        const std::string name = DirectReturnIdentifier(expr);
+        std::vector<CFlatParser::InitDeclaratorContext*> decls;
+        if (!name.empty()) CollectLocalInitDeclarators(func->compoundStatement(), name, decls);
+        // The return must name a local declared in an enclosing block; a parameter, field or
+        // global with the same name is never owned.
+        const bool allNew = !decls.empty() && std::all_of(decls.begin(), decls.end(), [](auto* init) {
+            return init->initializer() != nullptr && init->initializer()->assignmentExpression() != nullptr
+                && IsDirectNewExpression(init->initializer()->assignmentExpression()); });
+        if (!allNew || !ReturnResolvesToLocal(expr, decls))
+        {
+            owned = false;
+            break;
+        }
+        size_t returnsNamed = 0;
+        for (auto* other : returns)
+            if (DirectReturnIdentifier(other) == name) ++returnsNamed;
+        if (CountIdentifierTokens(func->compoundStatement(), name) != decls.size() + returnsNamed)
+        {
+            owned = false;
+            break;
+        }
+    }
+    visiting.pop_back();
+    return owned;
+}
+bool FunctionNameIsExternC(const std::unordered_map<std::string, std::vector<LLVMBackend::FunctionSymbol>>& table, const std::string& name)
+{
+    auto it = table.find(name);
+    return it != table.end() && !it->second.empty()
+        && std::all_of(it->second.begin(), it->second.end(),
+            [](const LLVMBackend::FunctionSymbol& sym) { return sym.External && !sym.IsCxx; });
+}
+bool ReturnsInferredOwned(CFlatParser::FunctionDefinitionContext* func,
+                          const std::vector<LLVMBackend::TypeAndValue>& allParams,
+                          const IfConstEvaluator& evalIfConst,
+                          const std::function<bool(const std::string&)>& isExternCCallee)
+{
+    (void)allParams;
+    std::vector<CFlatParser::FunctionDefinitionContext*> visiting;
+    return ReturnsInferredOwnedImpl(func, evalIfConst, isExternCCallee, visiting);
+}
 int ReturnsSingleParameterIndex(
     CFlatParser::FunctionDefinitionContext* func,
     const std::vector<LLVMBackend::TypeAndValue>& allParams,
@@ -5275,7 +5477,7 @@ int ReturnsSingleParameterIndex(
 void SetPointerBorrowReturnSummaries(
     std::vector<LLVMBackend::FunctionSymbol>& overloads,
     const std::vector<LLVMBackend::TypeAndValue>& allParams,
-    bool returnsGlobal, bool returnsParameter, int singleParameterIndex)
+    bool returnsGlobal, bool returnsParameter, int singleParameterIndex, bool returnsInferredOwned)
 {
     for (auto& sym : overloads)
         if (sym.ReturnType.Pointer && sym.Parameters.size() == allParams.size()
@@ -5285,6 +5487,7 @@ void SetPointerBorrowReturnSummaries(
             sym.ReturnsGlobalBorrow = returnsGlobal;
             sym.ReturnsParameterBorrow = returnsParameter;
             sym.ReturnsSingleParameterIndex = singleParameterIndex;
+            sym.ReturnsInferredOwned = returnsInferredOwned;
         }
 }
 bool UniquePointerSourceIsOwned(const LLVMBackend::NamedVariable& source)

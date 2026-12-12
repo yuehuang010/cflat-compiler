@@ -1456,7 +1456,9 @@ void ForwardRefScanner::ScanFunctionDefinition(CFlatParser::FunctionDefinitionCo
                 SetPointerBorrowReturnSummaries(it->second, allParams,
                     ReturnsOnlyModuleGlobals(func, allParams, scannerIfConst),
                     ReturnsParameterBorrow(func, allParams, scannerIfConst),
-                    ReturnsSingleParameterIndex(func, allParams, scannerIfConst));
+                    ReturnsSingleParameterIndex(func, allParams, scannerIfConst),
+                    ReturnsInferredOwned(func, allParams, scannerIfConst,
+                        [&](const std::string& callee) { return FunctionNameIsExternC(compiler->functionTable, callee); }));
             }
 
         // Populate RequiredLocks from the function's lock clause and any extra locks

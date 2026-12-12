@@ -430,6 +430,36 @@ bool MainListener::IsWholeCxxCallArgumentShape(
         return false;
 }
 
+// C++ built-in compound on a class lvalue: its conversions clang can bind to `T& op= R` are the
+// non-const lvalue references to a primitive type (not `&&`-qualified: the operand is an lvalue).
+// Two distinct ones set ambiguous and return empty.
+static std::string ClassCompoundScalarConversion(LLVMBackend* compiler, const std::string& className,
+    bool& ambiguous)
+{
+    compiler->EnsureCxxConversionOperatorsProjected(className);
+    const auto* info = compiler->GetCxxClassInfo(className);
+    if (info == nullptr) return {};
+    std::string sole;
+    for (const auto& method : info->directMethods)
+    {
+        CxxReferenceKind returnRef = CxxReferenceKind::None;
+        const std::string spelled = CxxSpellingWithoutRef(method.raw.retType, &returnRef);
+        if (!method.spellable || !method.raw.isConversion || method.raw.isExplicit
+            || method.raw.isDeleted || !method.raw.bindRefusal.empty()
+            || method.raw.refQualifier == cflat_cinterop::CxxRefQualifierRValue
+            || returnRef != CxxReferenceKind::Lvalue || spelled.find("const") != std::string::npos
+            || !LLVMBackend::IsPrimitiveTypeName(compiler->ResolveTypeAlias(method.ret.TypeName)))
+            continue;
+        if (!sole.empty() && sole != method.ret.TypeName)
+        {
+            ambiguous = true;
+            return {};
+        }
+        sole = method.ret.TypeName;
+    }
+    return sole;
+}
+
 LLVMBackend::NamedVariable MainListener::ParseAssignmentExpressionNamed(CFlatParser::AssignmentExpressionContext* ctx,
                                                               ResultUse use) {
         // Parentheses around a complete RHS are transparent, just as in declaration
@@ -9364,6 +9394,41 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                 }
                 if (!refusal.empty()) LogErrorContext(ctx, refusal);
             }
+            // No C++ operator= took this scalar rvalue. A declared non-const lvalue reference
+            // operator= names its bind reason, not the aggregate storage rule.
+            if (operatorText == "=" && destination != nullptr && !namedVar.TypeAndValue.Pointer
+                && compiler->IsCxxRecord(namedVar.TypeAndValue.TypeName))
+            {
+                auto* rhsScalar = rightNV.Primary;
+                const bool scalarRvalue = rightNV.IsRvalue && !rightNV.TypeAndValue.Pointer
+                    && rhsScalar != nullptr && (rhsScalar->getType()->isIntegerTy()
+                        || rhsScalar->getType()->isFloatingPointTy())
+                    && !(llvm::isa<llvm::Constant>(rhsScalar)
+                        && llvm::cast<llvm::Constant>(rhsScalar)->isNullValue());
+                // Every declared operator= must be a non-const lvalue-ref taker (and one must
+                // exist); any other overload, such as a converting const T&, may still accept.
+                const auto* cxxInfo = compiler->GetCxxClassInfo(namedVar.TypeAndValue.TypeName);
+                bool sawRefOperator = false;
+                bool allRefOperators = cxxInfo != nullptr;
+                if (cxxInfo != nullptr) for (const auto& method : cxxInfo->directMethods)
+                {
+                    if (method.raw.name != "operator=" || method.raw.isImplicit
+                        || method.raw.isDeleted)
+                        continue;
+                    // paramTypes[0] is 'this'; the spelling carries the reference.
+                    CxxReferenceKind kind = CxxReferenceKind::None;
+                    std::string spelled;
+                    if (method.raw.paramTypes.size() == 2 && method.raw.bindRefusal.empty())
+                        spelled = CxxSpellingWithoutRef(method.raw.paramTypes[1], &kind);
+                    const bool nonConstLvalue = kind == CxxReferenceKind::Lvalue
+                        && spelled.find("const") == std::string::npos;
+                    if (!nonConstLvalue) { allRefOperators = false; break; }
+                    sawRefOperator = true;
+                }
+                if (scalarRvalue && allRefOperators && sawRefOperator)
+                    LogErrorContext(ctx, "C++ 'operator=' cannot bind its right operand because the "
+                        "CFlat expression is an rvalue and the parameter is a non-const reference.");
+            }
             if (copiedOwnerWasRebound && rightNV.BorrowsOwningLocal
                 && rightNV.OwningLocalStorage != nullptr)
             {
@@ -10094,7 +10159,11 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                         : cflat_llvm::PointerTo(wrapperTy);
                     resetReceiver.TypeAndValue.Pointer = true;
                     resetReceiver.TypeAndValue.VariableName.clear();
-                    compiler->CreateOverloadedFunctionCall("reset", { resetReceiver, resetArg });
+                    // The implicit reset of a field assignment keeps its pre-r2 accept (borrowed source).
+                    {
+                        LLVMBackend::ImplicitUniqueResetScope resetScope(compiler->implicitUniqueReset);
+                        compiler->CreateOverloadedFunctionCall("reset", { resetReceiver, resetArg });
+                    }
                     // After the reset's own borrow check, so a chained or borrowed source keeps its text.
                     if (!destinationIsField)
                         RejectRawHeapArrayIntoUniqueLocal(
@@ -10832,6 +10901,76 @@ llvm::Value* MainListener::ParseAssignmentExpression(
             // A C++ compound operator mutates the receiver in place; expression uses keep its
             // declared result type, while a discarded statement result is ignored.
             bool cxxCompoundInPlace = false;
+            // C++ built-in compound: with no compound operator for this class operand, clang binds its
+            // sole lvalue scalar conversion (`operator int&() &`) and writes through that int&.
+            if (operatorText != "=" && right != nullptr && !namedVar.IsRvalue
+                && (right->getType()->isIntegerTy() || right->getType()->isFloatingPointTy())
+                && !namedVar.TypeAndValue.Pointer && compiler->IsCxxRecord(namedVar.TypeAndValue.TypeName))
+            {
+                const std::string classLeft = namedVar.TypeAndValue.TypeName;
+                const std::string compoundName = "operator" + operatorText;
+                const bool written = HasOperatorOverloadForFirstParam(compoundName, classLeft)
+                    || HasCxxFreeOperatorForLeftClass(classLeft, compoundName)
+                    || compiler->HasCxxFunctionTemplateMember(classLeft, compoundName);
+                bool scalarAmbiguous = false;
+                const std::string scalarName = ClassCompoundScalarConversion(compiler, classLeft, scalarAmbiguous);
+                // A literal right operand carries no TypeName: its LLVM type names the primitive.
+                const std::string rightPrim = !rightNV.TypeAndValue.TypeName.empty()
+                    ? compiler->ResolveTypeAlias(rightNV.TypeAndValue.TypeName)
+                    : right->getType()->isDoubleTy() ? std::string("double")
+                    : right->getType()->isFloatTy() ? std::string("float")
+                    : right->getType()->isIntegerTy(64) ? std::string("long")
+                    : std::string("int");
+                // A written operator or two `T&` conversions compete with the built-in `T& op= R`:
+                // clang ranks them, an ambiguity is its relayed text.
+                bool useBuiltin = !written && !scalarName.empty();
+                if ((written && !scalarName.empty()) || scalarAmbiguous)
+                {
+                    using Kind = LLVMBackend::CxxCompoundVerdict::Kind;
+                    // The right operand's category from its form: a designator (or a `T&` call result) is an
+                    // lvalue; casts, `move`, literals and arithmetic bind `R&&`.
+                    const int8_t rightKind = CxxArgumentLvalueKind(assignCtx);
+                    const bool rightLvalue = rightKind == 1 || rightKind == 3
+                        || (rightKind == 2 && rightNV.TypeAndValue.IsCxxRef() && !rightNV.TypeAndValue.IsRvalueRef);
+                    // A scalar lvalue `?:` yields a join of loaded values; reload its selected slot so
+                    // the operand carries the address a C++ `T&` binds (the ternary's own load is not one).
+                    if (rightLvalue && rightKind == 1 && rightNV.Storage != nullptr && right == rightNV.Primary
+                        && (right->getType()->isIntegerTy() || right->getType()->isFloatingPointTy())
+                        && !(llvm::isa<llvm::LoadInst>(right)
+                             && llvm::cast<llvm::LoadInst>(right)->getPointerOperand() == rightNV.Storage))
+                    {
+                        right = compiler->builder->CreateLoad(right->getType(), rightNV.Storage);
+                        rightNV.Primary = right;
+                    }
+                    // A const lvalue (const arm of a `?:`, const pointee, folded const global) is `const R`:
+                    // a written `R&` operator is not viable for it (clang picks the built-in).
+                    const bool rightConst = rightLvalue && compiler->IsCxxConstScalarSource(rightNV);
+                    const auto verdict = compiler->ClassifyCxxClassCompound(classLeft, operatorText,
+                        rightPrim, !rightLvalue, scalarName, rightConst);
+                    if (verdict.kind == Kind::Ambiguous)
+                    {
+                        LogErrorContext(ctx, verdict.error);
+                        return nullptr;
+                    }
+                    if (verdict.kind == Kind::Builtin) useBuiltin = true;
+                    else if (verdict.kind == Kind::Written) useBuiltin = false;
+                }
+                LLVMBackend::TypeAndValue refDest;
+                refDest.TypeName = scalarName;
+                refDest.Pointer = true;
+                refDest.IsAlias = true;
+                refDest.MarkCxxRef();
+                LLVMBackend::NamedVariable referent = namedVar;
+                if (useBuiltin
+                    && compiler->ApplyCxxConversionOperator(referent, refDest, false, true, {}, nullptr))
+                {
+                    referent.TypeAndValue = LLVMBackend::TypeAndValue{ .TypeName = scalarName };
+                    referent.BaseType = compiler->GetType(referent.TypeAndValue);
+                    referent.Primary = referent.Storage;
+                    destination = referent.Storage;
+                    namedVar = referent;
+                }
+            }
             if (operatorText != "=")
             {
                 // `w += k` READS w; derefLoad bypasses LoadNamedVariable, so log the move use it
@@ -10841,14 +10980,27 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                 llvm::Value* left = derefOrPoison();
                 bool lhsUnsigned = namedVar.TypeAndValue.IsUnsignedInteger() != -1;
 
-                // Pointer compound arithmetic: use element-typed GEP (C semantics).
+                // A pointer is not a number: `p -= q` would store the element difference into
+                // a pointer slot. The integer step forms below stay the only legal compounds.
                 if (namedVar.TypeAndValue.Pointer
+                    && (operatorText == "+=" || operatorText == "-=")
+                    && right && right->getType()->isPointerTy())
+                {
+                    LogErrorContext(ctx, "a pointer is not a number - '+=' / '-=' need an integer step, not a pointer or view; "
+                        "subtract two pointers with 'p - q' and step by an integer");
+                    right = left;
+                }
+                // Pointer compound arithmetic: use element-typed GEP (C semantics).
+                else if (namedVar.TypeAndValue.Pointer
                     && (operatorText == "+=" || operatorText == "-=")
                     && right && right->getType()->isIntegerTy()
                     && MainListener::CxxImportedEnumKey(compiler,
                         rightNV.TypeAndValue.TypeName,
                         rightNV.TypeAndValue.PointerDepth, right).empty())
                 {
+                    // A thin `T[]` view has no pointer arithmetic: same refusal as `v + 1`.
+                    if (namedVar.TypeAndValue.IsArrayView)
+                        LogArrayViewArithmetic(ctx);
                     auto elemTV = namedVar.TypeAndValue;
                     elemTV.ElemPointer ? (elemTV.ElemPointer = false) : (elemTV.Pointer = false, elemTV.IsInterfacePointer = false);
                     auto* et = compiler->GetType(elemTV);
@@ -11103,13 +11255,19 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                     if (cxxEnumPointerCompound && overload == nullptr)
                     {
                         if (compiler->IsScopedEnumTypeName(enumPointerCompoundKey))
+                        {
+                            // A view has no arithmetic whatever the step: its refusal comes first.
+                            if (namedVar.TypeAndValue.IsArrayView) LogArrayViewArithmetic(unaryCtx);
                             LogErrorContext(unaryCtx, std::format(
                                 "no viable C++ operator 'operator{}' for imported enum and pointer operands",
                                 operatorText));
+                        }
                         auto elemTV = namedVar.TypeAndValue;
                         elemTV.ElemPointer ? (elemTV.ElemPointer = false)
                                            : (elemTV.Pointer = false, elemTV.IsInterfacePointer = false);
                         auto* et = compiler->GetType(elemTV);
+                        if (namedVar.TypeAndValue.IsArrayView)
+                            LogArrayViewArithmetic(unaryCtx);
                         if (et != nullptr && et->isVoidTy())
                             LogVoidPointerArithmetic(unaryCtx);
                         auto* idx = compiler->Upconvert(right, compiler->builder->getInt64Ty(), rhsUnsigned);
@@ -11234,6 +11392,18 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                 return stored;
             }
 
+            // A void native compound operator mutated its receiver in place: there is nothing to store.
+            if (usedCompoundOverload && right != nullptr && right->getType()->isVoidTy())
+            {
+                if (assignmentResult != nullptr)
+                {
+                    LogErrorContext(unaryCtx, std::format(
+                        "compound assignment '{}' on type '{}' returns void: its result has no value to use",
+                        operatorText, SpellType(*compiler, namedVar.TypeAndValue)));
+                    return nullptr;
+                }
+                return finishStore(derefOrPoison());
+            }
             // An overloaded compound assignment replaces the live LHS with its returned value.
             // Release the old owner first; this covers locals, fields, arrays and dereferences.
             if (usedCompoundOverload && right != nullptr && right->getType()->isStructTy())

@@ -3102,7 +3102,9 @@ void MainListener::PreDeclareInstantiationMembers(
                     SetPointerBorrowReturnSummaries(it->second, declAllParams,
                         ReturnsOnlyModuleGlobals(func, declAllParams, returnIfConst),
                         ReturnsParameterBorrow(func, declAllParams, returnIfConst),
-                        ReturnsSingleParameterIndex(func, declAllParams, returnIfConst));
+                        ReturnsSingleParameterIndex(func, declAllParams, returnIfConst),
+                        ReturnsInferredOwned(func, declAllParams, returnIfConst,
+                            [&](const std::string& callee) { return FunctionNameIsExternC(compiler->functionTable, callee); }));
                 }
 
             // Generic instantiations bypass ForwardRefScanner, so declare default wrappers now.

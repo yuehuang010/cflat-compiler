@@ -1,0 +1,26 @@
+// A void native compound operator has no result: using it as a value is refused.
+struct VoidCompound { int v = 0; void operator+=(int r) { v = v + r; } };
+struct ValueCompound { int v = 0; ValueCompound operator+=(int r) { v = v + r; return *this; } };
+VoidCompound makeVoidCompound() { VoidCompound s; return s; }
+ValueCompound makeValueCompound() { ValueCompound s; return s; }
+
+extern int main()
+{
+    VoidCompound s;
+    expect_error("compound assignment '+=' on type 'VoidCompound' returns void") {
+        int x = (s += 4);
+    }
+    expect_error("compound assignment '+=' on type 'VoidCompound' returns void") {
+        (s += 1) += 2;
+    }
+    int c = 1;
+    // A temporary arm has no object for the operator to write (the write would be lost).
+    expect_error("conditional left operand of a compound assignment must select an addressable object") {
+        (c ? s : makeVoidCompound()) += 5;
+    }
+    ValueCompound v;
+    expect_error("conditional left operand of a compound assignment must select an addressable object") {
+        (c ? makeValueCompound() : v) += 5;
+    }
+    return 0;
+}

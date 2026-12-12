@@ -1,0 +1,10 @@
+// Two anonymous-namespace C++ records with one spelling from different headers are refused
+// (CFlat has no per-header identity for them yet).
+expect_error("is declared in an anonymous namespace in both 'cpp_anon_h1.hpp' and 'cpp_anon_h2.hpp'");
+import cpp "cpp_anon_h1.hpp";
+import cpp "cpp_anon_h2.hpp";
+
+extern int main()
+{
+    return 0;
+}

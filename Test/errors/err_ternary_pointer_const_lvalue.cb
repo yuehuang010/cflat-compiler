@@ -1,0 +1,18 @@
+// A ?: of `int*` and `const int*` arms is a value, not an assignable pointer slot (clang: not assignable).
+import cpp "cpp_interop_basic.h";
+
+extern int main()
+{
+    int[4] arr = {1, 2, 3, 4};
+    int* p = &arr[0];
+    int k = 1;
+    cppi.PrimitiveConstRankHolder h = {};
+    h.value = &arr[1];
+    expect_error("not an addressable lvalue") {
+        (k ? p : h.value) = h.value;
+    }
+    expect_error("not an addressable lvalue") {
+        (k ? h.value : p) += 1;
+    }
+    return 0;
+}

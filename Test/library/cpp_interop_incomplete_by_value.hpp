@@ -71,6 +71,42 @@ struct FftieMethodRefAccept {
     int f(IS value, int x) &&;
     int f(const IS& value, int x) & { return 77; }
 };
+int inctpl_free_template(IS value, long x);
+template<class T> inline int inctpl_free_template(const IS& value, T x) { return 35; }
+int inctpl_free_accept(IS value, long x);
+inline int inctpl_free_accept(const IS& value, int x) { return 36; }
+struct InctplMemberTemplate {
+    int f(IS value, int x);
+    int f(const IS& value, long x) { return 42; }
+    template<class T> int f(const IS& value, T* x) { return 43; }
+};
+struct InctplMemberAccept {
+    int f(IS value, long x);
+    int f(const IS& value, int x) { return 62; }
+};
+struct InctplS { InctplS(int x) {} };
+int inctpl_byval_class(IS value, int x);
+inline int inctpl_byval_class(const IS& value, InctplS x) { return 53; }
+int inctpl_cref_class(IS value, int x);
+inline int inctpl_cref_class(const IS& value, const InctplS& x) { return 54; }
+struct InctplR2TemplateCtor { template<class U> InctplR2TemplateCtor(U x) {} };
+int inctpl_r2_t1(IS value, int x);
+inline int inctpl_r2_t1(const IS& value, InctplR2TemplateCtor x) { return 13; }
+struct InctplR2ConstRefCtor { InctplR2ConstRefCtor(const int& x) {} };
+int inctpl_r2_r1(IS value, int x);
+inline int inctpl_r2_r1(const IS& value, InctplR2ConstRefCtor x) { return 14; }
+struct InctplR2LongCtor { InctplR2LongCtor(long x) {} };
+int inctpl_r2_l1(IS value, int x);
+inline int inctpl_r2_l1(const IS& value, InctplR2LongCtor x) { return 15; }
+struct InctplR2ShortCtor { InctplR2ShortCtor(int x) {} };
+int inctpl_r2_bb1(IS value, int x);
+inline int inctpl_r2_bb1(const IS& value, InctplR2ShortCtor x) { return 29; }
+enum InctplR2Enum { INCTPL_R2_ENUM = 1 };
+struct InctplR2EnumCtor { InctplR2EnumCtor(int x) {} };
+int inctpl_r2_en1(IS value, int x);
+inline int inctpl_r2_en1(const IS& value, InctplR2EnumCtor x) { return 21; }
+int inctpl_cross(int first, short second, IS value);
+template<class T> inline int inctpl_cross(long first, T second, const IS& value) { return 61; }
 int fftie_free_better(IS value, int x);
 inline int fftie_free_better(const IS& value, long x) { return 30; }
 int fftie_free_ptr(IS value, const char* text);
@@ -87,3 +123,20 @@ struct FftieMethod {
     int ptr(IS value, const char* text);
     int ptr(const IS& value, const char* text) { return 56; }
 };
+struct FfrecvNonConst { int f(IS value, int x); int f(const IS& value, int x) const { return 2; } };
+struct FfrecvTie { int f(IS value, long x); int f(const IS& value, int x) const { return 2; } };
+struct FfrecvBothBetter { int f(IS value, int x); int f(const IS& value, long x) const { return 2; } };
+struct FfrecvConstObj { int f(IS value, int x); int f(const IS& value, int x) const { return 2; } };
+struct FfrecvLongConst { int f(IS value, long x) const; int f(const IS& value, int x) { return 1; } };
+struct FfrecvRefQualRvalue { int f(IS value, int x) &&; int f(const IS& value, int x) const& { return 2; } };
+struct FfrecvRefQualLvalue { int f(IS value, int x) &&; int f(const IS& value, int x) & { return 2; } };
+struct FfrecvRvalUnq { int f(IS value, long x) &&; inline int f(const IS& value, int x) { return 22; } };
+struct FfrecvRvalRefDiff { int f(IS value, int x) &&; inline int f(const IS& value, int x) const & { return 26; } };
+struct FfrecvVolBoth { int f(IS value, int x) volatile; inline int f(const IS& value, long x) volatile { return 30; } };
+struct FfrecvVolTie { int f(IS value, int x) volatile; inline int f(const IS& value, int x) volatile { return 31; } };
+struct FfrecvRvalIncomplete { int f(IS value, int x); inline int f(const IS& value, int x) const & { return 24; } };
+struct FfrecvRvalAmbig { int f(IS value, int x) const &; inline int f(const IS& value, long x) { return 25; } };
+inline FfrecvRvalUnq ffrecv_rv_unq() { return FfrecvRvalUnq{}; }
+inline FfrecvRvalRefDiff ffrecv_rv_refdiff() { return FfrecvRvalRefDiff{}; }
+inline FfrecvRvalIncomplete ffrecv_rv_incomplete() { return FfrecvRvalIncomplete{}; }
+inline FfrecvRvalAmbig ffrecv_rv_ambig() { return FfrecvRvalAmbig{}; }

@@ -1,4 +1,5 @@
 #pragma once
+#include <type_traits>
 namespace cxxconv {
 inline int hitsLRef = 0;
 inline int hitsRRef = 0;
@@ -489,12 +490,292 @@ struct TrivRefQAdd {
     explicit TrivRefQAdd(int v) : x(v) {}
     TrivRefQAdd& operator+=(const T& value) { x += value.x; return *this; }
 };
+struct TrivRefQOps {
+    int x;
+    explicit TrivRefQOps(int v) : x(v) {}
+    TrivRefQOps& operator<<(const T& value) { x = x * 100 + value.x; return *this; }
+    int operator|(const T& value) const { return x * 100 + value.x; }
+    int operator^(const T& value) const { return x * 100 + value.x; }
+    bool operator==(const T& value) const { return x == value.x; }
+    bool operator&&(const T& value) const { return value.x == 7; }
+    bool operator||(const T& value) const { return value.x == 7; }
+    int operator[](const T& value) const { return x * 100 + value.x; }
+};
+inline int operator+(const TrivRefQOps& left, const T& value) {
+    return left.x * 100 + value.x;
+}
+// HJLEFT: the holder `?:` on the LEFT of a free operator, and as a free unary operand.
+// HJBUILT r2: a free operator&& / || whose right parameter the right operand cannot reach falls back
+// to the short-circuiting built-in (operator bool), so the right operand may not run.
+inline int scSide = 0;
+inline int scSe(int v) { scSide += 1; return v; }
+struct ScA { int x; explicit ScA(int v) : x(v) {} };
+inline bool operator&&(const ScA& l, const ScA& r) { hits += 1000; return l.x + r.x == 8; }
+inline bool operator||(const ScA& l, const ScA& r) { hits += 1000; return l.x + r.x == 10; }
+struct ScHolder { ScA a; explicit ScHolder(int v) : a(v) {}
+    operator ScA&() & { hits += 1; return a; } operator ScA() && { hits += 100; return a; }
+    operator bool() const { hits += 10; return a.x != 0; } };
+struct TrivRefQLhs {
+    int x;
+    explicit TrivRefQLhs(int v) : x(v) {}
+};
+inline int operator+(const T& value, const TrivRefQLhs& right) { return value.x * 100 + right.x; }
+inline int operator*(const T& value, const TrivRefQLhs& right) { return value.x * 1000 + right.x; }
+inline int operator<<(const T& value, const TrivRefQLhs& right) { return value.x * 100 + right.x + 50; }
+inline bool operator==(const T& value, const TrivRefQLhs& right) { return value.x == right.x; }
+inline int operator+=(const T& value, const TrivRefQLhs& right) { return value.x * 1000 + right.x; }
+inline int operator-=(const T& value, const TrivRefQLhs& right) { return value.x * 1000 + right.x + 100000; }
+inline int operator*=(const T& value, const TrivRefQLhs& right) { return value.x * 1000 + right.x + 200000; }
+inline int operator<<=(const T& value, const TrivRefQLhs& right) { return value.x * 1000 + right.x + 300000; }
+struct TrivRefQMemberHolder {
+    int x;
+    explicit TrivRefQMemberHolder(int v) : x(v) {}
+    operator T&() & { hits += 1; return trivRefQRef; }
+    operator T() && { hits += 100; return T(x); }
+    int operator+=(const TrivRefQLhs& right) { return 40000 + x * 10 + right.x; }
+};
+inline TrivRefQMemberHolder mkTrivRefQMemberHolder(int v) { return TrivRefQMemberHolder(v); }
+// HJBUILT: free && / || through a holder conversion (lvalue 42 + 1 misses, prvalue 7 + 1 hits).
+inline bool operator&&(const T& value, const TrivRefQLhs& right) { return value.x + right.x == 8; }
+inline bool operator||(const T& value, const TrivRefQLhs& right) { return value.x + right.x == 10; }
+// HJBUILT: a holder whose conversions are to int (by-value pair), used by built-in operators.
+struct IntRefQHolder {
+    int x;
+    explicit IntRefQHolder(int v) : x(v) {}
+    operator int() & { hits += 1; return 42; }
+    operator int() && { hits += 100; return x; }
+};
+inline IntRefQHolder mkIntRefQHolder(int v) { return IntRefQHolder(v); }
+inline int operator-(const T& value) { return -value.x; }
+inline int operator~(const T& value) { return value.x * 3; }
+inline int takeTConstVolatileRef(const volatile T& value) { return value.x; }
 // `operator T2() const&` only: a value conversion of `move h` is a prvalue, copy-assigned.
 struct ValConstRef2 {
     T2 t;
     explicit ValConstRef2(int v) : t(v) {}
     operator T2() const& { hits += 10; return T2(t.x); }
 };
+// CHAINSC: each link of a class && / || chain is decided by the accumulator's current type.
+inline int chSide = 0;
+inline int chSe(int v) { chSide += 1; return v; }
+struct ChA { int x; explicit ChA(int v) : x(v) {} };
+inline bool operator&&(const ChA& l, const ChA& r) { return l.x + r.x == 8; }
+inline bool operator||(const ChA& l, const ChA& r) { return l.x + r.x == 10; }
+struct ChH { ChA a; explicit ChH(int v) : a(v) {}
+    operator ChA&() & { return a; }
+    operator ChA() && { return a; }
+    operator bool() const { return a.x != 0; } };
+// CHAINSC r2: a free operator|| whose right parameter is int, reached by an int right operand.
+struct ChI { int x; explicit ChI(int v) : x(v) {} };
+inline bool operator||(const ChI& l, int r) { return l.x == r; }
+struct ChJ { ChI a; explicit ChJ(int v) : a(v) {}
+    operator ChI&() & { return a; }
+    operator ChI() && { return a; }
+    operator bool() const { return a.x != 0; } };
+// CHAINSC r3: int + double overloads; a double right operand picks the double one.
+inline int chPick = 0;
+struct ChD { int x; explicit ChD(int v) : x(v) {} };
+inline bool operator||(const ChD& l, int r) { chPick = 1; return l.x == r; }
+inline bool operator||(const ChD& l, double r) { chPick = 2; return l.x == r; }
+inline bool operator||(const ChD& l, long long r) { chPick = 3; return l.x == r; }
+inline bool operator||(const ChD& l, unsigned r) { chPick = 4; return l.x == (int)r; }
+struct ChK { ChD a; explicit ChK(int v) : a(v) {}
+    operator ChD&() & { return a; }
+    operator ChD() && { return a; }
+    operator bool() const { return a.x != 0; } };
+// HOLDREF: the only conversion is an lvalue-ref-qualified `operator A&() &` (clang binds it to lvalues only).
+inline int hrHits = 0;
+struct HrA { int x; explicit HrA(int v) : x(v) {} };
+inline bool operator&&(const HrA& l, const HrA& r) { return l.x + r.x == 8; }
+inline bool operator||(const HrA& l, const HrA& r) { return l.x + r.x == 10; }
+struct HrH { HrA a; explicit HrH(int v) : a(v) {}
+    operator HrA&() & { ++hrHits; return a; } };
+struct HrC { int v; explicit HrC(int x) : v(x) {}
+    operator int&() & { ++hrHits; return v; } };
+// CHAINENUM: an enum right parameter takes only its own enum; int and other enums stay built-in.
+inline int chePick = 0;
+enum ChE { ChE0 = 0, ChE3 = 3 };
+enum ChF { ChF0 = 0, ChF3 = 3 };
+enum class ChEC { A = 0, B = 3 };
+using ChEA = ChE;
+inline ChE chEv() { return ChE3; }
+inline ChF chFv() { return ChF3; }
+inline ChEC chECv() { return ChEC::B; }
+inline ChEA chEAv() { return ChE3; }
+struct ChEH { int x; explicit ChEH(int v) : x(v) {} };
+struct ChEHold { ChEH a; explicit ChEHold(int v) : a(v) {}
+    operator ChEH&() & { return a; }
+    operator ChEH() && { return a; }
+    operator bool() const { return a.x != 0; } };
+inline bool operator||(const ChEH& l, ChE r) { chePick = 3; return l.x == (int)r; }
+struct ChEK { int x; explicit ChEK(int v) : x(v) {} };
+struct ChEKHold { ChEK a; explicit ChEKHold(int v) : a(v) {}
+    operator ChEK&() & { return a; }
+    operator ChEK() && { return a; }
+    operator bool() const { return a.x != 0; } };
+inline bool operator||(const ChEK& l, ChEC r) { chePick = 1; return l.x == (int)r; }
+// A deduced operator template parameter sees the enum operand as its enum, not int.
+inline int cheKind(int) { return 3; }
+inline int cheKind(ChE) { return 7; }
+template<class T> int operator%(const ChEH&, T r) { return cheKind(r); }
+// CHAINLEFT: a `char`-based enum ranks exact enum > fixed-underlying promotion > int promotion;
+// a class-left && / || whose right operand binds no parameter takes the short-circuit built-in.
+enum ChLC : char { ChLC0 = 0, ChLC3 = 3 };
+struct ChLX { int x; explicit ChLX(int v) : x(v) {} };
+inline int operator^(const ChLX&, ChLC) { return 6; }
+inline int operator^(const ChLX&, int) { return 7; }
+inline int operator^(const ChLX&, char) { return 8; }
+inline int operator&(const ChLX&, int) { return 31; }
+inline int operator&(const ChLX&, char) { return 32; }
+inline int operator-(const ChLX&, const ChLC&) { return 51; }
+inline int operator-(const ChLX&, char) { return 52; }
+inline int chlDt = 0;
+inline int chlSide = 0;
+inline int chlPick = 0;
+inline int chlSe(int v) { ++chlSide; return v; }
+struct ChLR { int x; explicit ChLR(int v) : x(v) {} ChLR(const ChLR& o) : x(o.x) {}
+    ~ChLR() { ++chlDt; } operator bool() const { return x != 0; } };
+inline ChLR operator&&(const ChLR& l, const ChLR& r) { return ChLR(l.x * r.x); }
+inline ChLR operator||(const ChLR& l, const ChLR& r) { return ChLR(l.x + r.x); }
+struct ChLQ { int x; explicit ChLQ(int v) : x(v) {} };
+inline bool operator||(const ChLQ& l, long long r) { chlPick = 3; return l.x == r; }
+inline bool operator||(const ChLQ& l, unsigned r) { chlPick = 4; return l.x == (int)r; }
+// The same ranking after a conversion function: `operator ChLC()` then identity > char > int.
+struct ChLCE { int x; explicit ChLCE(int v) : x(v) {} operator ChLC() const { return ChLC3; } };
+inline int chlF(ChLC) { return 1; }
+inline int chlF(char) { return 2; }
+inline int chlG(char) { return 3; }
+inline int chlG(int) { return 4; }
+// HOLDREF r2: an int& conversion beside a const double one; only the int& is a modifiable lvalue for `+=`.
+struct HrD { int v; explicit HrD(int x) : v(x) {}
+    operator int&() & { ++hrHits; return v; }
+    operator double() const { return 0.5; } };
+// HOLDREF r3: a free `operator*=(HrF&, int)` is exact, so it wins over the built-in `int& *= int`.
+struct HrF { int v; explicit HrF(int x) : v(x) {}
+    operator int&() & { ++hrHits; return v; } };
+inline void operator*=(HrF& c, int k) { c.v = c.v * 10 + k; }
+// HOLDREF r4: a member `operator*=(int)` is exact and wins over the built-in.
+struct HrM { int v; explicit HrM(int x) : v(x) {}
+    operator int&() & { ++hrHits; return v; }
+    void operator*=(int k) { v = v * 10 + k; } };
+// HOLDREF r5: two lvalue-ref conversions (int& and long&) tie for `+=`; a free long operator ties `*=`.
+struct HrE { int v; long lv; explicit HrE(int x) : v(x), lv(0) {}
+    operator int&() & { ++hrHits; return v; }
+    operator long&() & { return lv; } };
+struct HrG { int v; explicit HrG(int x) : v(x) {}
+    operator int&() & { ++hrHits; return v; } };
+inline void operator*=(HrG&, long) {}
+struct HrN { int v; explicit HrN(int x) : v(x) {}
+    operator int&() & { ++hrHits; return v; }
+    void operator*=(long k) { v = v * 10 + (int)k; } };
+// HREFDBL r2: an exact `char` parameter, an exact overload among two, and an `&&`-only conversion
+// all keep the written operator; an enum parameter is not viable, so the built-in `int& += int` wins.
+struct HdC { int v; explicit HdC(int x) : v(x) {}
+    operator int&() & { ++hrHits; return v; }
+    void operator+=(char k) { v = v * 10 + k; } };
+struct HdO { int v; explicit HdO(int x) : v(x) {}
+    operator int&() & { ++hrHits; return v; }
+    void operator+=(int k) { v = v * 10 + k; }
+    void operator+=(long k) { v = v * 100 + (int)k; } };
+struct HdR { int v; explicit HdR(int x) : v(x) {}
+    operator int&() && { ++hrHits; return v; }
+    void operator+=(long k) { v = v * 10 + (int)k; } };
+enum HdEn { HdEnA = 1 };
+struct HdU { int v; explicit HdU(int x) : v(x) {}
+    operator int&() & { ++hrHits; return v; }
+    void operator+=(HdEn) { v = -1; } };
+// HREFDBL r3: an `int&&` parameter binds a literal (written wins), never a named int (built-in wins).
+struct HdV { int v; explicit HdV(int x) : v(x) {}
+    operator int&() & { ++hrHits; return v; }
+    void operator+=(int&& k) { v = v * 10 + k; } };
+// HREFDBL r2: clang ties - a free `const long&` parameter, a by-value class parameter, two T& conversions.
+struct HdL { int v; explicit HdL(int x) : v(x) {}
+    operator int&() & { return v; } };
+inline void operator+=(HdL&, const long&) {}
+struct HdB { int x; HdB(int v) : x(v) {} };
+struct HdK { int v; explicit HdK(int x) : v(x) {}
+    operator int&() & { return v; }
+    void operator+=(HdB) {} };
+struct HdW { int v; unsigned u; explicit HdW(int x) : v(x), u(0) {}
+    operator int&() & { return v; }
+    operator unsigned&() & { return u; }
+    void operator+=(long) {} };
+// CMPLONG: no conversion operator; a suffixed literal (`2L`, `2LL`, `2UL`) reaches a free compound operator.
+struct CmL { long v; explicit CmL(long x) : v(x) {} };
+inline void operator*=(CmL& c, long k) { c.v = c.v * 10 + 1; }
+struct CmLL { long v; explicit CmLL(long x) : v(x) {} };
+inline void operator*=(CmLL& c, long long k) { c.v = c.v * 10 + 6; }
+struct CmUL { long v; explicit CmUL(long x) : v(x) {} };
+inline void operator*=(CmUL& c, unsigned long k) { c.v = c.v * 10 + 4; }
+inline void operator*=(CmUL& c, long k) { c.v = c.v * 10 + 1; }
+struct CmIL { long v; explicit CmIL(long x) : v(x) {} };
+inline void operator*=(CmIL& c, int k) { c.v = c.v * 10 + 2; }
+inline void operator*=(CmIL& c, long k) { c.v = c.v * 10 + 1; }
+// CMPLONG r2: free binary sets; a folded `-2L` takes its rung (long) over int/long long, clang ties the rest.
+struct CmNI { long v; explicit CmNI(long x) : v(x) {} };
+inline int operator*(const CmNI&, int) { return 8; }
+inline int operator*(const CmNI&, long) { return 9; }
+struct CmNL { long v; explicit CmNL(long x) : v(x) {} };
+inline int operator*(const CmNL&, long) { return 1; }
+inline int operator*(const CmNL&, long long) { return 2; }
+struct CmNU { long v; explicit CmNU(long x) : v(x) {} };
+inline int operator*(const CmNU&, unsigned long) { return 3; }
+inline int operator*(const CmNU&, long) { return 4; }
+// CMPLONG r3: a sole candidate takes a suffixed literal of another 64-bit name (integral conversion).
+inline int cmplongGL(long k) { return (int)k * 16; }
+struct CmSL { long v; explicit CmSL(long x) : v(x) {} };
+inline int operator*(const CmSL&, long long k) { return (int)k + 40; }
+// CMPLONG r4: an integer never converts to an enum, so `c * 2LL` has one viable candidate (long).
+enum CmEE { CmEE0, CmEE1 };
+struct CmTE { long v; explicit CmTE(long x) : v(x) {} };
+inline int operator*(const CmTE&, CmEE) { return 1; }
+inline int operator*(const CmTE&, long k) { return (int)k + 50; }
+// A `?:` of two int lvalues is the `int&` operand of the written operator (clang: r aliases the arm).
+struct HdTw { int v; explicit HdTw(int x) : v(x) {}
+    operator int&() & { return v; }
+    HdTw& operator+=(int& r) { r = 7; v += 1000; return *this; } };
+// A const arm / const pointee is a `const int` lvalue: `int&` is not viable, the built-in wins.
+inline constexpr int HdKC = 3;
+inline const int hdCk = 6;
+inline const int* hdCp() { return &hdCk; }
+// TPLRIV: a free template beside a `long` operator. clang: the template wins an int / long long / unsigned
+// literal (exact), ties the `long` only on a long literal (non-template wins); TS constrains U to int.
+struct TpTT { int v; explicit TpTT(int x) : v(x) {} };
+template <class U> int operator*(const TpTT&, U) { return 1; }
+inline int operator*(const TpTT&, long) { return 2; }
+struct TpTS { int v; explicit TpTS(int x) : v(x) {} };
+template <class U, class = std::enable_if_t<std::is_same_v<U, int>>> int operator*(const TpTS&, U) { return 1; }
+inline int operator*(const TpTS&, long) { return 2; }
+// TPLRIV r3: a named operand ties the deduced template with an equal non-template (non-template wins);
+// `const U&`, a deduced receiver in a nested namespace and a right-hand class deduce too.
+struct TpXU { int v; explicit TpXU(int x) : v(x) {} };
+template <class U> int operator*(const TpXU&, U) { return 1; }
+inline int operator*(const TpXU&, int) { return 2; }
+inline int operator*(const TpXU&, long) { return 3; }
+struct TpXK { int v; explicit TpXK(int x) : v(x) {} };
+template <class U> int operator*(const TpXK&, const U&) { return 1; }
+inline int operator*(const TpXK&, long) { return 2; }
+struct TpYB { int w; explicit TpYB(int x) : w(x) {} };
+struct TpXB { int v; explicit TpXB(int x) : v(x) {} };
+template <class U> int operator*(const TpXB&, U) { return 1; }
+inline int operator*(const TpXB&, const TpYB&) { return 2; }
+namespace tpn {
+struct XC { int v; explicit XC(int x) : v(x) {} };
+template <class C, class U> int operator*(const C&, U) { return 1; }
+inline int operator*(const XC&, long) { return 2; }
+}
+namespace tpr {
+struct RT { int v; explicit RT(int x) : v(x) {} };
+template <class U> int operator*(U, const RT&) { return 1; }
+inline int operator*(long, const RT&) { return 2; }
+}
+// TPLRIV r4: a const pointee deduces through `U*` (U = const int) and `const U*` (U = int).
+struct TpXP { int v; explicit TpXP(int x) : v(x) {} };
+template <class U> int operator*(const TpXP&, U*) { return 1; }
+inline int operator*(const TpXP&, const void*) { return 2; }
+struct TpXV { int v; explicit TpXV(int x) : v(x) {} };
+template <class U> int operator*(const TpXV&, const U*) { return 1; }
+inline int operator*(const TpXV&, const void*) { return 2; }
 }
 #define CXXCONV_WIDE_MACRO 6L
 #define CXXCONV_WIDE_BIG 5000000000L
@@ -698,6 +979,53 @@ inline DLCQ DLCQV() { return DLCQ{}; }
 inline DLCQ&& DLCQX() { static DLCQ c; return static_cast<DLCQ&&>(c); }
 struct DLOQ { explicit operator bool() & = delete; };
 inline DLOQ DLOQV() { return DLOQ{}; }
+// DELTPL: a deleted conversion template wins for a non-const lvalue; const & is used on xvalues.
+struct DTT { template <class T> operator T() & = delete; operator bool() const & { return true; } };
+struct DTTLive { template <class T> operator T() & { return T{}; } operator bool() const & { return true; } };
+struct DTTUnqualified { template <class T> operator T() = delete; operator bool() const & { return true; } };
+struct DTTUnqualifiedBool { template <class T> operator T() & = delete; operator bool() const { return true; } };
+struct DTTBase { template <class T> operator T() & = delete; operator bool() const & { return true; } };
+struct DTTBaseDerived : DTTBase {};
+struct DTTDerived : DTT {};
+struct DTTTwo { template <class T> operator T() & = delete; template <class T> operator T*() & = delete; operator bool() const & { return true; } };
+struct DTTRef { template <class T> operator T&() & = delete; operator bool() const & { return true; } };
+struct DTTRequires { template <class T> requires (sizeof(T) == 1) operator T() & = delete; operator bool() const & { return true; } };
+struct DTTPrivate { private: template <class T> operator T() & = delete; public: operator bool() const & { return true; } };
+struct DTTReverse { template <class T> operator T() & { return T{}; } operator bool() const & = delete; };
+struct DTTProtected { protected: template <class T> operator T() & { return T(1); } public: operator bool() const & { return true; } };
+struct DTTIntLive { template <class T> operator T() = delete; operator int() { return 5; } };
+// DELCAST: a non-template `operator int() &` ties the deleted template; clang picks the non-template.
+struct DTTCastPick { template <class T> operator T() & = delete; operator int() & { return 7; } };
+struct DTTTarget {};
+// DELPTR accept-set: the live pointer template returns a distinct non-null marker per target.
+struct DTTLivePointer {
+    template <class T> operator T*() & { static int marker; return reinterpret_cast<T*>(&marker); }
+    operator bool() const & { return true; }
+};
+struct DTTLiveBase { template <class T> operator T() & { return T(1); } };
+struct DTTPrivateBase : private DTTLiveBase { public: operator bool() const & { return true; } };
+// DELPTR: a live `operator T()` template returns T() for T = double* (a null pointer), never a double.
+struct DTTLiveAll { template <class T> operator T() { return T(); } };
+// DELPTR r3: a const pointee selects the const specialization. Each specialization returns a
+// slot tagged by its own pointee constness: slot 0 = non-const, slot 1 = const.
+inline int dttConstPtrTags[2];
+template <class T> struct DTTPointeeSlot { static constexpr int value = 0; };
+template <class T> struct DTTPointeeSlot<const T> { static constexpr int value = 1; };
+template <class T> struct DTTValueSlot { static constexpr int value = 0; };
+template <class T> struct DTTValueSlot<const T*> { static constexpr int value = 1; };
+struct DTTConstPointerTag { template <class T> operator T*() & { return reinterpret_cast<T*>(&dttConstPtrTags[DTTPointeeSlot<T>::value]); } };
+template <class T> struct DTTIsPointer { static constexpr bool value = false; };
+template <class T> struct DTTIsPointer<T*> { static constexpr bool value = true; };
+struct DTTConstValueTag {
+    template <class T> operator T() & {
+        if constexpr (DTTIsPointer<T>::value) return reinterpret_cast<T>(&dttConstPtrTags[DTTValueSlot<T>::value]);
+        else return T();
+    }
+};
+inline int dttSlotOf(const void* p) { return p == &dttConstPtrTags[1] ? 1 : 0; }
+// DELPTR r4: volatile pointee parameters; a conversion template must not reach them (refused, not wrong).
+inline int dttTakeVolatile(volatile int* p) { return p != nullptr ? 1 : 0; }
+inline int dttTakeCVolatile(const volatile int* p) { return p != nullptr ? 2 : 0; }
 }
 namespace cxxconvcn {
 struct CN { explicit operator bool() { return false; } };

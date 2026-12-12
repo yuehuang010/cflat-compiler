@@ -1,0 +1,19 @@
+// A suffixed literal whose type is not the exact name of a C++ integer parameter ties with the
+// other candidates in clang (ambiguous); CFlat refuses the call rather than picking one.
+import cpp "cpp_interop_cxxconv.hpp";
+
+extern int main()
+{
+    cxxconv6.CmNI c = cxxconv6.CmNI(3);
+    expect_error("no overload of 'cxxconv6.operator*' matches") {
+        int r = c * 2LL;
+    }
+    expect_error("no overload of 'cxxconv6.operator*' matches") {
+        int r = c * 2UL;
+    }
+    cxxconv6.CmNU u = cxxconv6.CmNU(3);
+    expect_error("no overload of 'cxxconv6.operator*' matches") {
+        int r = u * 2LL;
+    }
+    return 0;
+}

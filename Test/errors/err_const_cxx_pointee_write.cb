@@ -1,6 +1,12 @@
 // Const phase 5b: writes through a const C++ pointee, to a const C++ field, through a
 // `mutable const T*` member and to a const C++ field of a CFlat struct are refused like clang.
 import cpp "cpp_interop_proxy_assign.h";
+import cpp "cpp_const_nsvar.hpp";
+
+// ANONVAR: a write to a namespace-scope C++ const variable names the variable, not an element.
+expect_error("it is a C++ const variable, so its storage is read-only") {
+    int nsvarWrite() { cnv.CNV = 3; return 0; }
+}
 
 struct C5bWrap { const cpppa.C5bIn l = default; };
 struct C5bWrapR { const cpppa.C5bIn r = default; };

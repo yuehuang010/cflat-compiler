@@ -352,6 +352,7 @@ namespace cflat_cinterop
         bool isConst = false;
         bool isNoexcept = false;
         int access = 0; // AccessPublic
+        bool anonNamespace = false;  // declared in an unnamed namespace (per-TU copies)
         std::string file;
         std::string physicalFile;  // real file if `#line` / a macro expansion differs from `file`
         int line = 1;
@@ -383,6 +384,8 @@ namespace cflat_cinterop
         std::string underlyingType;
         std::string promotedType;   // integral promotion target of an unscoped enum
         bool isScoped = false;
+        // The "Enum.Enumerator" spelling of an enum declared directly in an unnamed namespace.
+        bool inAnonymousNamespace = false;
         long long value = 0;
         std::string file;
         std::string physicalFile;  // real file if `#line` / a macro expansion differs from `file`
@@ -427,6 +430,46 @@ namespace cflat_cinterop
         bool isDeleted = false;
         bool isExplicit = false;
         int access = 0;                    // RawAccess
+    };
+
+    enum CxxConversionTargetForm
+    {
+        CxxConversionTargetOther = 0,
+        CxxConversionTargetType = 1,
+        CxxConversionTargetLvalueRef = 2,
+        CxxConversionTargetPointer = 3
+    };
+
+    // One visible conversion-function template, including inherited declarations.
+    struct RawCxxConversionTemplate
+    {
+        std::string declaringRecord;
+        std::string targetPattern;
+        int targetForm = CxxConversionTargetOther;
+        int access = AccessPublic;
+        int refQualifier = CxxRefQualifierNone;
+        bool isConst = false;
+        bool isVolatile = false;
+        bool isDeleted = false;
+        bool isExplicit = false;
+        bool boolConstraintSatisfied = false;
+        bool boolContextViable = false;
+        bool boolContextSelected = false;
+        bool boolCopyInitViable = false;
+        bool boolCopyInitSelected = false;
+    };
+
+    // Clang's winner for a scalar conversion from a mutable lvalue, cached per record.
+    struct RawCxxConversionSelection
+    {
+        std::string targetType;
+        int templateIndex = -1;
+        int access = AccessPublic;
+        bool allowExplicit = false;
+        bool hasWinner = false;
+        bool isAmbiguous = false;
+        bool isTemplate = false;
+        bool isDeleted = false;
     };
 
     // One exported member function of a C++ class: an instance method, a static method, a
@@ -540,6 +583,8 @@ namespace cflat_cinterop
         bool isFloatConstant = false;
         double floatValue = 0.0;
         int access = AccessPublic;
+        // A folded member's C++ object symbol: a reference binds that object (FOLDID).
+        std::string foldedObjectSymbol;
         std::string initializerFailure;
         std::string file;
         int line = 1;
@@ -563,6 +608,8 @@ namespace cflat_cinterop
         std::string name;           // tag name; empty for anonymous (caller synthesizes)
         bool isUnion = false;
         bool isCxx = false;
+        // Real path of the header declaring a C++ record in an anonymous namespace ("" otherwise).
+        std::string declHeader;
         bool isOpaqueForward = false;
         bool isPacked = false;
         uint64_t sizeBytes = 0;
@@ -620,6 +667,8 @@ namespace cflat_cinterop
         // members, so only a clang-resolved `T(args)` wrapper can reach them.
         bool hasCtorTemplate = false;
         bool hasConversionTemplate = false;
+        std::vector<RawCxxConversionTemplate> conversionTemplates;
+        std::vector<RawCxxConversionSelection> conversionSelections;
         // A non-deleted `operator=` TEMPLATE: it can beat the bound copy / move assignment.
         bool hasAssignTemplate = false;
         // Clang's overload resolution for `dst = src` on a non-const lvalue dst: true when the
@@ -738,6 +787,8 @@ namespace cflat_cinterop
         bool isFloatConstant = false;
         double floatValue = 0.0;
         bool isCxxConstexpr = false;
+        // A folded scalar's C++ object symbol (mangled, or the group alias when internal).
+        std::string foldedObjectSymbol;
         // Request-only marker: the object has a C++ record type and needs class binding first.
         bool isCxxClassObject = false;
         bool isInternalLinkage = false;  // C++ internal linkage: one object per import group
@@ -980,6 +1031,7 @@ namespace cflat_cinterop
         std::vector<std::string> classTemplateSpecializations;
         std::vector<RawEnum> enums;
         std::vector<RawRecord> records;
+        std::vector<std::string> anonymousNamespaceClassNames;
         std::vector<RawTypedef> typedefs;
         std::vector<RawFunctionPointerAbi> functionPointerAbis;
         std::vector<RawGlobalVar> globals;

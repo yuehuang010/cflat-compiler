@@ -1,0 +1,35 @@
+// VOLPTR: a C++ `volatile int*` result does not convert to a pointer whose pointee drops volatile
+// ([conv.qual]; clang: "no matching function"). Pre-fix the volatile pointee was lost at the call
+// argument, so each call bound the `const void*` / `void*` / `int*` overload.
+import cpp "cpp_volptr.hpp";
+
+extern int main()
+{
+    expect_error("discard the volatile qualifier of its pointee") {
+        int a = volptr.f(volptr.getv());
+    }
+    expect_error("discard the volatile qualifier of its pointee") {
+        int b = volptr.takeConst(volptr.getv());
+    }
+    expect_error("discard the volatile qualifier of its pointee") {
+        int c = volptr.takeVoid(volptr.getv());
+    }
+    expect_error("discard the volatile qualifier of its pointee") {
+        int d = volptr.takeInt(volptr.getv());
+    }
+    expect_error("discard the volatile qualifier of its pointee") {
+        int e = volptr.takeConst(volptr.getcv());
+    }
+    expect_error("discard the volatile qualifier of its pointee") {
+        int g = volptr.takeS(volptr.gets());
+    }
+    expect_error("discard the volatile qualifier of its pointee") {
+        volptr.W w;
+        int h = w.m(volptr.getv());
+    }
+    // An unnamed header parameter is named by its position.
+    expect_error("to C++ parameter 1 ('void *'): the conversion would discard the volatile") {
+        int k = volptr.takeVoid(volptr.getv());
+    }
+    return 0;
+}

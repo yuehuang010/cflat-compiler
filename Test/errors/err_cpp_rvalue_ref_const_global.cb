@@ -1,0 +1,11 @@
+// CGRREF: a const global is an lvalue; `int&&` cannot bind it (clang: lvalue, const). Pre-fix it
+// passed the global's address and the callee's write hit read-only storage (SIGBUS at run time).
+import cpp "cpp_cgrref.hpp";
+
+const int cgrrefGk = 5;
+expect_error("parameter 'r' of 'cgrref_take_rref'") {
+    int callRef() { return cgrref_take_rref(cgrrefGk); }
+}
+expect_error("parameter 'r' of 'm'") {
+    int callMethod() { CgrrefMethod cm = CgrrefMethod(); return cm.m(cgrrefGk); }
+}

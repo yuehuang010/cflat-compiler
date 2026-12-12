@@ -1,0 +1,43 @@
+import cpp "cpp_logamb.hpp";
+
+extern int main()
+{
+    expect_error("operator '&&' is ambiguous") {
+        logamb.RI a = logamb.RI(2);
+        logamb.RI value = a && logamb.se(0);
+    }
+    expect_error("operator '&&' is ambiguous") {
+        logamb.RI a = logamb.RI(2);
+        logamb.RI value = a && 0;
+    }
+    expect_error("operator '&&' is ambiguous") {
+        logamb.RI a = logamb.RI(2);
+        logamb.RI value = 0 && a;
+    }
+    expect_error("operator '||' is ambiguous") {
+        logamb.RI a = logamb.RI(2);
+        logamb.RI value = a || logamb.se(0);
+    }
+    expect_error("operator '||' is ambiguous") {
+        logamb.RI a = logamb.RI(2);
+        logamb.RI value = a || 0;
+    }
+    expect_error("operator '||' is ambiguous") {
+        logamb.RI a = logamb.RI(2);
+        logamb.RI value = 0 || a;
+    }
+    expect_error("operator '&&' is ambiguous") {
+        logamb.EB a = logamb.EB(2);
+        logamb.EB value = a && 5;
+    }
+    expect_error("operator '&&' is ambiguous") {
+        logamb.EB a = logamb.EB(2);
+        bool t = true;
+        logamb.EB value = a && t;
+    }
+    expect_error("operator '&&' is ambiguous") {
+        logamb.EB a = logamb.EB(2);
+        logamb.EB value = 5 && a;
+    }
+    return 0;
+}

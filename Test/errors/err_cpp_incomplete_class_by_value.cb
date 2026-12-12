@@ -165,6 +165,81 @@ extern int main()
         FftieMethod m = default;
         m.ptr(*p, "x");
     }
+    expect_error("member 'f' of C++ class 'FfrecvNonConst' takes 'IS' by value") {
+        IS* p = is_ptr();
+        FfrecvNonConst m = default;
+        m.f(*p, 1);
+    }
+    expect_error("call to 'FfrecvTie.f' is ambiguous") {
+        IS* p = is_ptr();
+        FfrecvTie m = default;
+        m.f(*p, 1);
+    }
+    expect_error("member 'f' of C++ class 'FfrecvBothBetter' takes 'IS' by value") {
+        IS* p = is_ptr();
+        FfrecvBothBetter m = default;
+        m.f(*p, 1);
+    }
+    expect_error("member 'f' of C++ class 'FfrecvVolBoth' takes 'IS' by value") {
+        IS* p = is_ptr();
+        FfrecvVolBoth v = default;
+        v.f(*p, 1);
+    }
+    expect_error("call to 'FfrecvVolTie.f' is ambiguous") {
+        IS* p = is_ptr();
+        FfrecvVolTie v = default;
+        v.f(*p, 1);
+    }
+    expect_error("member 'f' of C++ class 'FfrecvRvalIncomplete' takes 'IS' by value") {
+        IS* p = is_ptr();
+        ffrecv_rv_incomplete().f(*p, 1);
+    }
+    expect_error("member 'f' of C++ class 'FfrecvRvalRefDiff' takes 'IS' by value") {
+        IS* p = is_ptr();
+        ffrecv_rv_refdiff().f(*p, 1);
+    }
+    expect_error("call to 'FfrecvRvalAmbig.f' is ambiguous") {
+        IS* p = is_ptr();
+        ffrecv_rv_ambig().f(*p, 1);
+    }
+    expect_error("argument 1 of 'inctpl_byval_class' has incomplete C++ class type 'IS'") {
+        IS* p = is_ptr();
+        inctpl_byval_class(*p, 1);
+    }
+    expect_error("argument 1 of 'inctpl_cref_class' has incomplete C++ class type 'IS'") {
+        IS* p = is_ptr();
+        inctpl_cref_class(*p, 1);
+    }
+    expect_error("argument 1 of 'inctpl_r2_t1' has incomplete C++ class type 'IS'") {
+        IS* p = is_ptr();
+        inctpl_r2_t1(*p, 1);
+    }
+    expect_error("argument 1 of 'inctpl_r2_r1' has incomplete C++ class type 'IS'") {
+        IS* p = is_ptr();
+        inctpl_r2_r1(*p, 1);
+    }
+    expect_error("argument 1 of 'inctpl_r2_l1' has incomplete C++ class type 'IS'") {
+        IS* p = is_ptr();
+        inctpl_r2_l1(*p, 1);
+    }
+    expect_error("argument 1 of 'inctpl_r2_bb1' has incomplete C++ class type 'IS'") {
+        IS* p = is_ptr();
+        short sh = 1;
+        inctpl_r2_bb1(*p, sh);
+    }
+    expect_error("argument 1 of 'inctpl_r2_en1' has incomplete C++ class type 'IS'") {
+        IS* p = is_ptr();
+        inctpl_r2_en1(*p, INCTPL_R2_ENUM);
+    }
+    expect_error("argument type 'IS' is incomplete") {
+        IS* p = is_ptr();
+        InctplMemberTemplate m = default;
+        m.f(*p, 1);
+    }
+    expect_error("call to 'inctpl_cross' is ambiguous") {
+        IS* p = is_ptr();
+        inctpl_cross(1, 1, *p);
+    }
     expect_error("no overload of 'ovl' matches the given arguments") {
         ovl("s");
     }

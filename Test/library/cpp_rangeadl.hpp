@@ -78,3 +78,6 @@ struct RangeAdlGlobalOuter {
     friend int* end(Inner& value) { return values + 2; }
     inline static int values[2] = {1, 2};
 };
+// FOLDID: an internal-linkage folded const binds this group's own object (one import group only).
+constexpr int srf_fid_cg = 5;
+static inline bool srf_fid_same_cg(const int& r) { return &r == &srf_fid_cg; }

@@ -607,6 +607,7 @@ bool LLVMBackend::TryRequestCxxType(const std::string& baseName,
         {
             const std::string lead = baseName.substr(0, baseName.find('.'));
             if (!unqualifiedTemplateRequest && cxxForeignNamespaces_.count(lead) == 0
+                && cxxAnonymousNamespaceClassNames_.count(lead) == 0
                 && !IsCxxForeignTypeRegistered(lead)
                 && cxxCflatToCxxSpelling_.count(lead) == 0)
                 return skipped("its leading segment is not an imported C++ namespace");
@@ -1308,7 +1309,7 @@ bool LLVMBackend::TryBindCHeaderMacro(const std::string& name)
 bool LLVMBackend::TryBindCxxNamespaceConstant(const std::string& cflatName,
                                               const std::string& baseName,
                                               const std::vector<std::string>& typeArgs,
-                                              bool* notConstant)
+                                              bool* notConstant, bool memoizeMiss)
 {
         if (notConstant != nullptr) *notConstant = false;
         if (!HasCxxImportGroup() || cflatName.empty() || baseName.empty()) return false;
@@ -1341,6 +1342,9 @@ bool LLVMBackend::TryBindCxxNamespaceConstant(const std::string& cflatName,
                                      cxxVariable, error);
         cxxTypeOwnerGroup_.erase(cflatName);
         cxxTypeOwnerDependencyGroups_.erase(cflatName);
+        // A multi-group miss memoizes the decltype probe's refusal under cflatName.
+        if (!bound && !memoizeMiss && cxxNotConstantVariables_.count(cflatName) == 0)
+            cxxForeignRequests_.erase(cflatName);
         if (notConstant != nullptr) *notConstant = cxxNotConstantVariables_.count(cflatName) != 0;
         return bound && GetGlobalVariableNV(cflatName).Storage != nullptr;
 }
@@ -2267,6 +2271,8 @@ void LLVMBackend::RegisterCEnums(const std::vector<CEnumEntry>& enums, const std
             if (cxxBoundary && e.isScoped && e.name.size() > e.enumType.size()
                 && e.name.compare(0, e.enumType.size(), e.enumType) == 0 && e.name[e.enumType.size()] == '.')
                 scopedCppEnumeratorHints_.try_emplace(e.name.substr(e.enumType.size() + 1), e.enumType);
+            if (cxxBoundary && RefuseCxxAnonEnumeratorClash(e.name, e.anonNamespaceFile, fileForLsp))
+                continue;
             // First writer wins: a hand-written declaration or an earlier header takes
             // precedence over a duplicate constant name.
             if (globalNamedVariable.count(e.name)) continue;
@@ -2410,7 +2416,8 @@ void LLVMBackend::CheckCxxNamespaceConflicts(const std::vector<CSigEntry>& sigs,
                                "a function", nullptr });
         for (const CEnumEntry& e : enums)
         {
-            if (e.isTypeOnly) continue;
+            // An unnamed-namespace spelling is per header; a clash is refused at use instead.
+            if (e.isTypeOnly || !e.anonNamespaceFile.empty()) continue;
             const std::string of = e.enumType.empty() ? std::string{} : " of '" + e.enumType + "'";
             note(e.name, { false, "enumerator",
                            "enumerator:" + e.enumType + "=" + std::to_string(e.value),
@@ -2486,6 +2493,70 @@ void LLVMBackend::CheckCxxNamespaceConflicts(const std::vector<CSigEntry>& sigs,
             note(name, { true, "alias", (isEnum ? "enum:" : "class:") + tv.TypeName,
                          "an alias of '" + tv.TypeName + "'", nullptr });
         }
+}
+
+/*
+ * An unnamed-namespace enum's "Enum.Enumerator" (anonFile = its header) and any other binding of
+ * that spelling (anonFile empty) from another header have no single referent. Returns true when
+ * `name` must NOT bind: the bound entry is withdrawn and every use reports the refusal. The same
+ * header reached again binds once.
+ */
+bool LLVMBackend::RefuseCxxAnonEnumeratorClash(const std::string& name, const std::string& anonFile,
+                                               const std::string& otherFile)
+{
+        if (name.find('.') == std::string::npos) return false;
+        if (auto rit = cxxBindingRefusals_.find(name);
+            rit != cxxBindingRefusals_.end() && rit->second.starts_with(std::format("'{}' is ambiguous:", name)))
+            return true;
+        const auto owner = cxxAnonEnumeratorFiles_.find(name);
+        if (anonFile.empty() && owner == cxxAnonEnumeratorFiles_.end()) return false;
+        auto base = [](const std::string& f) { return std::filesystem::path(f).filename().string(); };
+        const std::string enumName = name.substr(0, name.rfind('.'));
+        std::string reason;
+        if (auto clashed = cxxClashedAnonEnums_.find(enumName); clashed != cxxClashedAnonEnums_.end())
+            reason = clashed->second;   // a sibling enumerator already clashed: the enum is ambiguous
+        else if (!anonFile.empty() && owner == cxxAnonEnumeratorFiles_.end())
+        {
+            if (!globalNamedVariable.count(name))
+            {
+                cxxAnonEnumeratorFiles_.emplace(name, anonFile);
+                return false;
+            }
+            const auto prev = cxxNamespaceEntities_.find("V:" + name);
+            const bool known = prev != cxxNamespaceEntities_.end() && prev->second.file != nullptr;
+            reason = std::format("C++ enum '{}' is declared in an anonymous namespace in '{}', and {} "
+                                 "declares '{}' too; CFlat cannot tell which one is meant - give the enum "
+                                 "a named namespace", enumName, base(anonFile),
+                                 known ? "'" + base(*prev->second.file) + "'" : std::string("another import"),
+                                 name);
+        }
+        else if (anonFile.empty())
+            reason = std::format("C++ enum '{}' is declared in an anonymous namespace in '{}', and '{}' "
+                                 "declares '{}' too; CFlat cannot tell which one is meant - give the enum "
+                                 "a named namespace", enumName, base(owner->second), base(otherFile), name);
+        else
+        {
+            std::error_code ec;
+            if (owner->second == anonFile
+                || (std::filesystem::equivalent(owner->second, anonFile, ec) && !ec))
+                return true;   // one header, already bound
+            reason = std::format("C++ enum '{}' is declared in an anonymous namespace in both '{}' and '{}'; "
+                                 "cflat cannot tell them apart - give one a named namespace",
+                                 enumName, base(owner->second), base(anonFile));
+        }
+        // C++ finds the enum name itself ambiguous, so every enumerator of it is withdrawn.
+        cxxClashedAnonEnums_.try_emplace(enumName, reason);
+        auto withdraw = [&](const std::string& member) {
+            cxxBindingRefusals_[member] = std::format("'{}' is ambiguous: {}", member, reason);
+            globalNamedVariable.erase(member);
+            constGlobalInts_.erase(member);
+        };
+        withdraw(name);
+        for (const auto& [member, file] : cxxAnonEnumeratorFiles_)
+            if (member.size() > enumName.size() + 1 && member.starts_with(enumName + ".")
+                && member.find('.', enumName.size() + 1) == std::string::npos)
+                withdraw(member);
+        return true;
 }
 
 /*
@@ -2631,6 +2702,7 @@ void LLVMBackend::RegisterCGlobals(const std::vector<CGlobalEntry>& globals, con
             // Each import group owns its C++ internal statics (V14), so a CFlat use of a name two
             // groups define as two objects has no single referent: it is refused as ambiguous.
             const bool folded = e.isCxxConstexpr && e.isCompileTimeConstant && e.linkageName.empty();
+            if (RefuseCxxAnonEnumeratorClash(e.name, {}, e.file.empty() ? fileForLsp : e.file)) continue;
             if (NoteCxxGroupStatic(e, folded, fileForLsp)) continue;
             if (CompleteIncompleteCArrayGlobal(e)) continue;
             if (globalNamedVariable.count(e.name)) continue;  // first writer wins
@@ -2671,6 +2743,8 @@ void LLVMBackend::RegisterCGlobals(const std::vector<CGlobalEntry>& globals, con
                 global->setDLLStorageClass(llvm::GlobalValue::DLLImportStorageClass);
             if (global != nullptr && !e.fromCxxHeader) cGlobalSymbols_.insert(global->getName().str());
             if (global != nullptr && e.fromCxxHeader) cxxHeaderGlobalSymbols_.insert(global->getName().str());
+            if (global != nullptr && e.fromCxxHeader && isConstant && !e.foldedObjectSymbol.empty())
+                cxxFoldedObjectSymbols_[global->getName().str()] = e.foldedObjectSymbol;
             if (global != nullptr && e.isCxxConstexpr && e.isCompileTimeConstant && e.isFloatConstant)
                 global->setMetadata("cflat.cxx.constexpr.float",
                     llvm::MDNode::get(*context, llvm::MDString::get(*context, "true")));
@@ -3927,6 +4001,9 @@ LLVMBackend::CRecordLayoutDef LLVMBackend::CRecordLayoutDefOf(const CRecordEntry
 void LLVMBackend::RegisterCRecords(std::vector<CRecordEntry>& records, const std::string& fileForLsp)
 {
         if (records.empty()) return;
+        // Cold and warm (header cache) records both register here, so the check sees every import.
+        for (const CRecordEntry& r : records)
+            if (r.isCxx && !r.declHeader.empty()) CheckAnonymousRecordDeclHeader(r);
         // A C++ view of a tag is checked against the C definition an earlier import completed (and the
         // reverse), before the eager C++ path below can register it; a C++ view is never stored over a C one.
         for (const CRecordEntry& r : records)
@@ -7953,6 +8030,44 @@ void LLVMBackend::RegisterCxxClassMembers(const CRecordEntry& r, const std::stri
             tv.ConstMask |= CxxSpellingPointeeConstMask(sv.ctype, tv.ValuePointerDepth());
             MarkCxxDeclaredConstField(tv, CxxSpellingHasTopLevelObjectConst(sv.ctype));
             const std::string regName = r.name + "." + sv.name;
+            // A per-group static of an anonymous-namespace class: every import group that seeds the
+            // class owns its own object, so a CFlat use of the member has no single referent.
+            if (sv.linkageName.starts_with("__cflat_sv_"))
+            {
+                // The registry holds only classes declared directly in an unnamed namespace, so a
+                // nested owner (TO.TI, nn.NC.In) is looked up by its nearest registered prefix.
+                std::string owner = r.name;
+                auto registered = [&](const std::string& name) {
+                    return std::any_of(cxxImportGroups_.begin(), cxxImportGroups_.end(),
+                        [&](const CxxImportGroup& g) { return g.anonymousNamespaceClassNames.count(name) != 0; });
+                };
+                while (!owner.empty() && !registered(owner))
+                {
+                    const size_t dot = owner.rfind('.');
+                    owner = dot == std::string::npos ? std::string() : owner.substr(0, dot);
+                }
+                std::vector<std::string> reaching;
+                for (const auto& g : cxxImportGroups_)
+                    if (!owner.empty() && g.anonymousNamespaceClassNames.count(owner) != 0 && !g.headers.empty())
+                        reaching.push_back(std::filesystem::path(g.headers.front()).filename().string());
+                if (reaching.size() >= 2)
+                {
+                    cxxBindingRefusals_[regName] = std::format(
+                        "'{}' is ambiguous: C++ static member '{}' of anonymous-namespace class '{}' has "
+                        "one copy per import group, and the imports of '{}' and '{}' each reach it; "
+                        "CFlat cannot tell which one is meant. Import them in one group so the member has "
+                        "one copy: import cpp {{\"{}\", \"{}\"}};",
+                        regName, sv.name, DisplayCxxClassName(r.name), reaching[0], reaching[1],
+                        reaching[0], reaching[1]);
+                    globalNamedVariable.erase(regName);
+                    constGlobalInts_.erase(regName);
+                    continue;
+                }
+            }
+            if (auto rit = cxxBindingRefusals_.find(regName);
+                rit != cxxBindingRefusals_.end()
+                && rit->second.starts_with(std::format("'{}' is ambiguous:", regName)))
+                continue;  // refused above on an earlier pass; never rebound
             if (globalNamedVariable.count(regName)) continue;
             for (size_t pos = 0; (pos = regName.find('.', pos)) != std::string::npos; ++pos)
                 RegisterNamespace(regName.substr(0, pos));
@@ -7975,6 +8090,9 @@ void LLVMBackend::RegisterCxxClassMembers(const CRecordEntry& r, const std::stri
                                  /*externalDecl*/ !sv.isCompileTimeConstant,
                                  /*srcIsUnsigned*/ false, sv.linkageName);
             MarkCxxConstGlobal(staticGlobal);
+            if (staticGlobal != nullptr && llvm::isa_and_nonnull<llvm::ConstantInt>(init)
+                && !sv.foldedObjectSymbol.empty())
+                cxxFoldedObjectSymbols_[staticGlobal->getName().str()] = sv.foldedObjectSymbol;
             // An in-class floating initializer is constexpr in C++, so it folds in C++ braces like a constexpr global.
             if (sv.isCompileTimeConstant && sv.isFloatConstant)
                 staticGlobal->setMetadata("cflat.cxx.constexpr.float",
@@ -10810,6 +10928,16 @@ bool LLVMBackend::CompileCHeaderGroup(const std::vector<std::string>& headerPath
                 cxxImportGroups_[cxxGroupIndex].namespaces.insert(name);
             }
         };
+        auto replayAnonymousNamespaceClassNames = [&](const std::vector<std::string>& names) {
+            if (!cppMode) return;
+            for (const auto& name : names)
+                if (!name.empty())
+                {
+                    cxxAnonymousNamespaceClassNames_.insert(name);
+                    if (cxxGroupIndex < cxxImportGroups_.size())
+                        cxxImportGroups_[cxxGroupIndex].anonymousNamespaceClassNames.insert(name);
+                }
+        };
 
         // Best-effort alias retry: a macro that still cannot be resolved is dropped, exactly as
         // the first registration pass drops it. A real header carries many such macros.
@@ -11083,6 +11211,7 @@ bool LLVMBackend::CompileCHeaderGroup(const std::vector<std::string>& headerPath
         std::vector<std::pair<std::string, std::string>> hitVariableTemplateDependencies;
         std::vector<std::string> hitClassTemplateSpecializations;
         std::vector<std::string> hitGroupNamespaces;
+        std::vector<std::string> hitAnonymousNamespaceClassNames;
         std::vector<cflat_cinterop::RawFunctionPointerAbi> hitFunctionPointerAbis;
         std::string hitCxxBitcode;
         std::string hitDemandKey;
@@ -11119,6 +11248,7 @@ bool LLVMBackend::CompileCHeaderGroup(const std::vector<std::string>& headerPath
                     hitVariableTemplateDependencies = entry.variableTemplateDependencies;
                     hitClassTemplateSpecializations = entry.classTemplateSpecializations;
                     hitGroupNamespaces = entry.cxxGroupNamespaces;
+                    hitAnonymousNamespaceClassNames = entry.anonymousNamespaceClassNames;
                     hitFunctionPointerAbis = entry.functionPointerAbis;
                     hitCxxBitcode = entry.cxxBitcode;
                     for (const auto& dep : entry.deps) hitDepPaths.push_back(dep.path);
@@ -11146,6 +11276,7 @@ bool LLVMBackend::CompileCHeaderGroup(const std::vector<std::string>& headerPath
                     hitVariableTemplateDependencies = entry.variableTemplateDependencies;
                     hitClassTemplateSpecializations = entry.classTemplateSpecializations;
                     hitGroupNamespaces = entry.cxxGroupNamespaces;
+                    hitAnonymousNamespaceClassNames = entry.anonymousNamespaceClassNames;
                     hitFunctionPointerAbis = entry.functionPointerAbis;
                     hitCxxBitcode = entry.cxxBitcode;
                     for (const auto& dep : entry.deps) hitDepPaths.push_back(dep.path);
@@ -11191,6 +11322,7 @@ bool LLVMBackend::CompileCHeaderGroup(const std::vector<std::string>& headerPath
                     cxxImportGroups_[cxxGroupIndex].variableTemplateDependencies[owner].insert(dependency);
             }
             replayCxxGroupNamespaces(hitGroupNamespaces);
+            replayAnonymousNamespaceClassNames(hitAnonymousNamespaceClassNames);
             // The C++ definitions this header needed were emitted on the cold run; relink the very
             // same bitcode instead of running CodeGen again.
             AdoptCxxCompanionBitcode(hitCxxBitcode);
@@ -11301,6 +11433,7 @@ bool LLVMBackend::CompileCHeaderGroup(const std::vector<std::string>& headerPath
                 for (const auto& classTemplate : diskEntry.classTemplates)
                     cxxClassTemplateParameters_[classTemplate.name] = classTemplate;
                 replayCxxGroupNamespaces(diskEntry.cxxGroupNamespaces);
+                replayAnonymousNamespaceClassNames(diskEntry.anonymousNamespaceClassNames);
                 if (verbose) std::cout << std::format("[verbose] C header disk cache hit for {}\n", fileForLsp);
                 {
                     std::lock_guard<std::mutex> lock(cFileSigCacheMutex_);
@@ -11414,6 +11547,7 @@ bool LLVMBackend::CompileCHeaderGroup(const std::vector<std::string>& headerPath
         std::vector<cflat_cinterop::RawFunctionTemplate> functionTemplates;
         std::vector<cflat_cinterop::RawClassTemplate> classTemplates;
         std::vector<std::string> classTemplateNames;
+        std::vector<std::string> anonymousNamespaceClassNames;
         std::vector<std::string> variableTemplateNames;
         std::vector<std::pair<std::string, std::string>> variableTemplateDependencies;
         std::vector<std::string> classTemplateSpecializations;
@@ -11461,7 +11595,8 @@ bool LLVMBackend::CompileCHeaderGroup(const std::vector<std::string>& headerPath
                                      &usingDirectives, &namespaceAliases, &classTemplateNames,
                                      &variableTemplateNames,
                                      &classUsings, &classTemplateSpecializations, &classTemplates,
-                                     &dynamicInitializers, &variableTemplateDependencies))
+                                     &dynamicInitializers, &variableTemplateDependencies,
+                                     &anonymousNamespaceClassNames))
             {
                 if (prereqFailure)
                     ReportOrphanHeader(headerPaths, prereqMsg, cppMode);
@@ -11475,6 +11610,7 @@ bool LLVMBackend::CompileCHeaderGroup(const std::vector<std::string>& headerPath
                 }
                 return false;
             }
+            replayAnonymousNamespaceClassNames(anonymousNamespaceClassNames);
             rememberMacroDependencies(includes);
             if (cppMode) NoteCxxDynamicInitializers(dynamicInitializers);
             // C inline demand inputs, computed once per group (never per signature, never C++:
@@ -11532,6 +11668,7 @@ bool LLVMBackend::CompileCHeaderGroup(const std::vector<std::string>& headerPath
             entry.variableTemplateNames = variableTemplateNames;
             entry.variableTemplateDependencies = variableTemplateDependencies;
             entry.classTemplateSpecializations = classTemplateSpecializations;
+            entry.anonymousNamespaceClassNames = anonymousNamespaceClassNames;
             entry.cxxGroupNamespaces = seededGroupNamespaces;
             entry.enums = enums;
             entry.records = records;

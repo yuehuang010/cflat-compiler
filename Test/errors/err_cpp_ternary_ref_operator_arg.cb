@@ -1,0 +1,40 @@
+// A `?:` whose arms are not same-type lvalues is a prvalue: a C++ `int&` operand refuses it (clang).
+import cpp "cpp_hreftern.hpp";
+
+extern int main()
+{
+    hreftern.M m;
+    hreftern.S s;
+    hreftern.F f;
+    hreftern.A x;
+    int a = 3;
+    int b = 5;
+    long l = 9;
+    const int k = 7;
+    bool t = true;
+    expect_error("no overload of 'operator+=' matches the given arguments") {
+        m += (t ? a : l);
+    }
+    expect_error("the const 'int' value cannot bind the non-const reference parameter") {
+        m += (t ? a : k);
+    }
+    expect_error("is a non-const lvalue reference and cannot bind an rvalue") {
+        m += (t ? a : 7);
+    }
+    expect_error("is a non-const lvalue reference and cannot bind an rvalue") {
+        s << (t ? a : 7);
+    }
+    expect_error("cannot bind its right operand because the CFlat expression is an rvalue") {
+        m += (t ? a : (int)b);
+    }
+    expect_error("cannot bind its right operand because the CFlat expression is an rvalue") {
+        int r = f * (t ? a : (int)b);
+    }
+    expect_error("cannot store a single scalar value into struct storage") {
+        x = (t ? a : (int)b);
+    }
+    expect_error("is a non-const lvalue reference and cannot bind an rvalue") {
+        s << (t ? a : (int)b);
+    }
+    return 0;
+}

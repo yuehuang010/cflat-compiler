@@ -1,0 +1,22 @@
+import cpp "cpp_anon_enum_clash_a.hpp";
+import cpp "cpp_anon_enum_clash_b.hpp";
+import cpp "cpp_anon_enum_clash_c.hpp";
+
+// An enum declared in an imported header's unnamed namespace and another declaration of the same
+// spelling in a separately imported header: the imports succeed and the unique names bind; a use
+// of the shared name is refused (clang: "reference to 'E' is ambiguous").
+extern int main()
+{
+    int unique = (int)AnonClashOnlyB.V + (int)AnonClashSolo.S;
+    expect_error("'AnonClashE.B' is ambiguous: C++ enum 'AnonClashE' is declared in an anonymous namespace in") {
+        int x = (int)AnonClashE.B;
+    }
+    // The whole enum name is ambiguous, so a member only the unnamed-namespace enum has is too.
+    expect_error("'AnonClashNs.B' is ambiguous: C++ enum 'AnonClashNs' is declared in an anonymous namespace in") {
+        int y = (int)AnonClashNs.B;
+    }
+    expect_error("C++ enum 'AnonClashTwin' is declared in an anonymous namespace in both") {
+        int z = (int)AnonClashTwin.T;
+    }
+    return unique;
+}

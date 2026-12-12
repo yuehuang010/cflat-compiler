@@ -7,4 +7,11 @@ expect_error("no overload of 'cxxconv6.takeTRef' matches the given arguments") {
     }
 }
 
+expect_error("no overload of 'cxxconv6.takeTConstVolatileRef' matches the given arguments") {
+    int holderTernaryConstVolatileRef(int k) {
+        cxxconv6.TrivRefQHolder h = cxxconv6.TrivRefQHolder(5);
+        return cxxconv6.takeTConstVolatileRef(k ? h : cxxconv6.mkTrivRefQHolder(7));
+    }
+}
+
 extern int main() { return 0; }

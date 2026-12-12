@@ -2377,6 +2377,8 @@ public:
         int8_t CxxLvalueKind = -1;
         // The unary operator path carries the operand address for either `this` or a free ref arg.
         bool IsCxxUnaryOperatorReceiver = false;
+        // A binary free C++ operator's class operand passed as its address for a reference parameter.
+        bool IsCxxOperatorObjectAddress = false;
         // Unary C++ dispatch: the viable member overloads already chosen over every free candidate
         // (UniqueNames). When non-empty the operator resolver ranks only these.
         std::vector<std::string> CxxPinnedMemberNames;
@@ -2812,6 +2814,7 @@ public:
         llvm::Value* storage    = nullptr;  // lvalue storage for an addressable alias result/join
         llvm::Value* receiverStorage = nullptr; // lvalue storage retained for synthesized method calls
         llvm::Value* bitfieldStorage = nullptr; // NamedVariable::BitfieldStorage of a bitfield operand
+        llvm::GlobalVariable* cxxFoldedConstObject = nullptr; // a folded C++ const global read (FOLDID)
         // Non-null when `value` is the POINTER a C++ operator returned for a `T&` result: the
         // referenced value type, so an outer precedence level can reload the real object.
         llvm::Type*  cxxRefValueType = nullptr;
@@ -3053,6 +3056,8 @@ public:
         bool ReturnsGlobalBorrow = false;
         // Parse-tree summary: at least one live 'return' resolves to a borrowed pointer parameter.
         bool ReturnsParameterBorrow = false;
+        // Plain pointer return whose every path hands back a fresh `new` / an owned local (not a borrow).
+        bool ReturnsInferredOwned = false;
         // Index when every live return forwards the same pointer parameter; otherwise -1.
         int ReturnsSingleParameterIndex = -1;
         bool IsMethod = false;    // true when registered as a struct/class method (has implicit self pointer)
@@ -4493,7 +4498,20 @@ private:
     // must not be guarded (see IsExplicitlyMovedNullHere). The normal in-function lowering
     // branches and does not raise this. Not part of the --init cache round-trip (transient state).
     int suppressExplicitNullDerefGuard_ = 0;
+    // HOLDREF: set while a binary operator binds its operands; a `T&` conversion (`operator A&() &`)
+    // then reaches a const A& / by-value parameter. Function-call ranking keeps it off.
+    bool cxxOperatorClassRefConversion = false;
     bool lastCallIsBonded = false;           // set when the last call returned a bonded (borrowed) value
+    // Set only while an assignment into a unique field emits its implicit unique<T>::reset(move p).
+    bool implicitUniqueReset = false;
+    // Restores the previous value on every exit path, including a thrown error.
+    struct ImplicitUniqueResetScope
+    {
+        bool& flag;
+        bool previous;
+        explicit ImplicitUniqueResetScope(bool& f) : flag(f), previous(f) { flag = true; }
+        ~ImplicitUniqueResetScope() { flag = previous; }
+    };
     // Set with lastCallReturnType: cv bits of a by-value C++ class result (a cv prvalue).
     int lastCallReturnValueCv_ = 0;
     bool lastCallBondByAddress = false;      // set when the bond originates from a by-address lambda capture (kind A)
@@ -4884,6 +4902,10 @@ private:
     std::unordered_map<std::string, std::string> scopedCppEnumeratorHints_;
     // Globals created for imported C/C++ enumerators: named constants, foldable like enum members.
     std::unordered_set<std::string> importedEnumeratorGlobals_;
+    // Bound "Enum.Enumerator" names of unnamed-namespace enums -> declaring header.
+    std::unordered_map<std::string, std::string> cxxAnonEnumeratorFiles_;
+    // Unnamed-namespace enum names refused as ambiguous -> the reason every enumerator reports.
+    std::unordered_map<std::string, std::string> cxxClashedAnonEnums_;
     // C++ enumerators from unnamed enums have no TypeAndValue spelling; retain their resolved
     // global identity so constructor wrappers can pass the original enum expression to Clang.
     std::unordered_map<const llvm::GlobalVariable*, std::string> cxxUnnamedEnumExpressions_;
@@ -5207,7 +5229,7 @@ private:
     bool cppStrictNoexcept_ = false;
     /*
      * M5b - ONE `import cpp` statement: its headers in the order the statement spells them, its
-     * -D defines, the namespaces it seeded and the qualified C++ names it published. A type
+     * -D defines, its namespace/class leads and the qualified C++ names it published. A type
      * request re-parses exactly one group, so an import never changes the translation unit or the
      * cache identity of a request made for a different import. Recorded at the import site, NOT
      * inside the extractor: a warm header cache skips extraction entirely.
@@ -5218,6 +5240,7 @@ private:
         std::vector<std::string> headers;
         std::vector<std::string> defines;
         std::unordered_set<std::string> namespaces;
+        std::unordered_set<std::string> anonymousNamespaceClassNames;
         std::unordered_set<std::string> publishedNames;
         std::unordered_set<std::string> specializedTemplates;
         std::unordered_map<std::string, std::unordered_set<std::string>>
@@ -5337,6 +5360,12 @@ private:
     std::unordered_map<std::string, std::vector<cflat_cinterop::RawFunctionTemplate>>
         cxxFunctionTemplates_;
     std::unordered_map<std::string, size_t> cxxFunctionTemplateOwnerGroup_;
+    // Free function templates by name: unnamed-namespace declaration sites (file:line:col) with the
+    // import groups reaching each, and per import group the header of a named one. A call to a name
+    // in cxxAmbiguousAnonTemplates_ is refused with the stored reason.
+    std::unordered_map<std::string, std::map<std::string, std::set<size_t>>> cxxAnonTemplateSites_;
+    std::unordered_map<std::string, std::map<size_t, std::string>> cxxNamedTemplateFiles_;
+    std::unordered_map<std::string, std::string> cxxAmbiguousAnonTemplates_;
     // Dotted names of protected / private member operator templates (never callable from CFlat).
     std::unordered_set<std::string> cxxNonPublicMemberOperatorTemplates_;
     std::unordered_map<std::string, size_t> cxxFunctionOwnerGroup_;
@@ -5363,12 +5392,18 @@ private:
      * struct is about to define could otherwise be captured by a same-named foreign record.
      */
     std::unordered_set<std::string> cxxForeignNamespaces_;
+    // Keep class leads separate so expression lookup does not mistake them for namespaces.
+    std::unordered_set<std::string> cxxAnonymousNamespaceClassNames_;
     // Namespace names spelled inside an imported C++ header, INCLUDING a system header whose
     // own namespaces are otherwise not harvested. Used only to recognize a namespace path.
     std::unordered_set<std::string> cxxNestedNamespaceNames_;
     // Emitted symbols of globals a C++ header declares, plus CFlat const globals of C++ class
     // type (any constness). Origin only: it picks the C/C++ wording; ConstMask decides const.
     std::unordered_set<std::string> cxxHeaderGlobalSymbols_;
+    // Folded C++ const shadow global name -> the C++ object symbol a reference binds.
+    std::unordered_map<std::string, std::string> cxxFoldedObjectSymbols_;
+    // Object returned by CxxFoldedObjectStorage -> its shadow (a nested ?: join recognizes its arms).
+    std::unordered_map<const llvm::Value*, llvm::GlobalVariable*> cxxFoldedObjectShadows_;
     // Emitted symbols of globals declared by a C header (any constness). Wording only, as above.
     std::unordered_set<std::string> cGlobalSymbols_;
     // A C/C++ header global (or CFlat const C++ class global) whose ConstMask object level is const.
@@ -5378,6 +5413,17 @@ private:
     // Operator candidates hidden for one call by the const/rvalue reference filter; the
     // no-overload diagnostic names them. Set and cleared around that call only.
     std::vector<FunctionSymbol> cxxFilteredOperatorCandidates_;
+    // Offered operator template specializations by wrapper linkage: per position 0 = not deduced,
+    // 1 = declared `U` (by value), 2 = `U&`, 3 = `const U&` (RankCxxConversionSequences).
+    std::map<std::string, std::vector<int>> cxxOfferedTemplateBinding_;
+    // Set around an offered operator template's request: the wrapper is spelled against that template only.
+    std::optional<cflat_cinterop::RawFunctionTemplate> cxxOfferedTemplate_;
+    bool IsCxxOfferedTemplate(const cflat_cinterop::RawFunctionTemplate& raw) const
+    {
+        return !cxxOfferedTemplate_ || (raw.name == cxxOfferedTemplate_->name
+            && raw.file == cxxOfferedTemplate_->file && raw.line == cxxOfferedTemplate_->line
+            && raw.col == cxxOfferedTemplate_->col);
+    }
     // Storage a C++ const reference produced (a const-reference call result or member), derived
     // from the callee's / member's ConstMask; a store whose underlying object is it writes through it.
     bool IsCxxConstReferent(llvm::Value* destination) const;
@@ -5441,6 +5487,10 @@ private:
     // CONSTMV: an explicit `move` of a scalar loaded from its own storage (an xvalue of that object).
     bool IsCxxMovedScalarObject(const NamedVariable& arg) const;
     bool IsCxxFoldedConstObject(const NamedVariable& arg) const;
+    llvm::GlobalVariable* CxxFoldedObjectStorage(llvm::GlobalVariable* shadow);
+    llvm::GlobalVariable* CxxFoldedJoinShadow(const llvm::Value* storage) const;
+    bool SameCxxFoldedObjectType(llvm::GlobalVariable* a, llvm::GlobalVariable* b) const;
+    bool CxxPointerObjectIsConst(const NamedVariable& arg, llvm::Value* object) const;
     // CONSTREST: 0 = binds, 1 = drops a pointee const, 2 = a moved const pointer object drops const.
     LLVM_ATTRIBUTE_NOINLINE int CxxPointerRvalueReferenceDropsConst(
         const FunctionSymbol& candidate, size_t index, const NamedVariable& arg) const;
@@ -5889,6 +5939,8 @@ private:
         std::string underlyingType;
         std::string promotedType;
         bool isScoped = false;
+        // Declaring header of an "Enum.Enumerator" spelling of an unnamed-namespace enum; else empty.
+        std::string anonNamespaceFile;
         long long value = 0;
         int line = 1;
         int col = 0;
@@ -5908,6 +5960,8 @@ private:
         double floatValue = 0.0;
         bool isCxxConstexpr = false;
         bool isCxxClassObject = false;
+        // A folded scalar's C++ object symbol: a reference binds that object, not the CFlat shadow.
+        std::string foldedObjectSymbol;
         // Refusal saved with the header record so incomplete/unsupported arrays survive cache hits.
         std::string bindRefusal;
         // Declaring header; with line/col it tells one declaration reached through two import
@@ -5992,6 +6046,7 @@ private:
         std::string name;                       // tag name (e.g. "Point")
         bool isUnion = false;                   // tagUsed == "union"
         bool isCxx = false;
+        std::string declHeader;                 // real path of the declaring header (anon namespace only)
         bool isOpaqueForward = false;
         bool isPacked = false;
         uint64_t sizeBytes = 0;
@@ -6044,6 +6099,8 @@ private:
         bool hasCopyCtor = false;
         bool hasCtorTemplate = false;
         bool hasConversionTemplate = false;
+        std::vector<cflat_cinterop::RawCxxConversionTemplate> conversionTemplates;
+        std::vector<cflat_cinterop::RawCxxConversionSelection> conversionSelections;
         bool hasAssignTemplate = false;
         bool moveAssignBindsConstRef = false;
         bool moveAssignConstSourceBindsConstRef = false;
@@ -6133,6 +6190,8 @@ private:
         std::vector<std::string> variableTemplateNames;
         std::vector<std::pair<std::string, std::string>> variableTemplateDependencies;
         std::vector<std::string> classTemplateSpecializations;
+        // Top-level anonymous-namespace classes are lookup leads, not namespace declarations.
+        std::vector<std::string> anonymousNamespaceClassNames;
         // Namespace leads a C++ header extraction seeded into its import group (signature
         // spellings, included headers). A hit replays them: they order owner-group candidates.
         std::vector<std::string> cxxGroupNamespaces;
@@ -6208,6 +6267,7 @@ private:
              + entry.variableTemplateNames.size()
              + entry.variableTemplateDependencies.size()
              + entry.classTemplateSpecializations.size()
+             + entry.anonymousNamespaceClassNames.size()
              + entry.cxxGroupNamespaces.size() + entry.enums.size() + entry.records.size()
              + entry.macros.size() + entry.funcMacros.size() + entry.globals.size()
              + entry.cxxDynamicInitializerSymbols.size()
@@ -8674,6 +8734,7 @@ private:
         const std::vector<cflat_cinterop::RawFunctionTemplate>& templates, size_t group,
         const std::string& fileForLsp);
     bool HasCxxFunctionTemplate(const std::string& qualifiedName) const;
+    void NoteCxxAnonTemplateClash(const cflat_cinterop::RawFunctionTemplate& t, size_t group);
     bool HasCxxFunctionTemplateForRecordArgument(const std::string& qualifiedName,
                                                  const std::string& recordType,
                                                  size_t arity) const;
@@ -9243,13 +9304,15 @@ public:
     bool FoldableStaticValue(const cflat_cinterop::RawCxxStaticVar& variable, int64_t value);
     CxxStaticDataValueStatus LookupCxxStaticDataValue(
         const std::string& owner, const std::string& member, int64_t& value);
+    bool IsCxxAnonymousNamespaceClassName(const std::string& name) const;
 private:
     // Binds a constant C++ namespace-scope variable (or variable-template specialization)
     // `baseName<typeArgs>` (dotted CFlat path) as the constexpr global `cflatName`; true when bound.
     // `notConstant`: the variable exists but its initializer is not a constant initialization.
+    // `memoizeMiss` false: a miss leaves `cflatName` free for a type request (`NE.SE.SX`).
     bool TryBindCxxNamespaceConstant(const std::string& cflatName, const std::string& baseName,
                                      const std::vector<std::string>& typeArgs = {},
-                                     bool* notConstant = nullptr);
+                                     bool* notConstant = nullptr, bool memoizeMiss = true);
     // `ns.v` (dotted) names a class-typed C++ namespace-scope object (std.chrono.February,
     // std.nullopt), binding it on first ask: an lvalue of its class, never an enumerator.
     bool IsCxxNamespaceClassObject(const std::string& qualifiedName);
@@ -9573,7 +9636,7 @@ private:
     // The CFlat dotted name of the class a C++ pointer spelling points at ("const ns::C *" ->
     // "ns.C"), or "" when it is not a pointer to a class. See the definition for why
     // AggregatePointeeTag cannot answer this for C++.
-    static std::string CxxRecordPointeeTag(const std::string& spelling, int& outPtr);
+    std::string CxxRecordPointeeTag(const std::string& spelling, int& outPtr);
     static std::string AggregatePointeeTag(const std::string& spelling, int& outPtr);
 
     // The last MapCTypeToTypeAndValue failed on a pointer deeper than the carrier holds.
@@ -9703,7 +9766,8 @@ private:
                              std::vector<cflat_cinterop::RawClassTemplate>* outClassTemplates = nullptr,
                              std::vector<cflat_cinterop::RawDynamicInitializer>* outDynamicInitializers = nullptr,
                              std::vector<std::pair<std::string, std::string>>*
-                                 outVariableTemplateDependencies = nullptr);
+                                 outVariableTemplateDependencies = nullptr,
+                             std::vector<std::string>* outAnonymousNamespaceClassNames = nullptr);
 
     // Extract externally-linkable functions a .c file DEFINES, via the clang C++ API. Records
     // are registered up front (struct-by-value). Used by the .c auto-extern path.
@@ -9753,6 +9817,8 @@ private:
 
     void RegisterCGlobals(const std::vector<CGlobalEntry>& globals, const std::string& fileForLsp);
     bool CompleteIncompleteCArrayGlobal(const CGlobalEntry& e);
+    bool RefuseCxxAnonEnumeratorClash(const std::string& name, const std::string& anonFile,
+                                      const std::string& otherFile);
     bool NoteCxxGroupStatic(const CGlobalEntry& e, bool folded, const std::string& importHeader);
 
     void RegisterCRecords(std::vector<CRecordEntry>& records, const std::string& fileForLsp);
@@ -11888,6 +11954,13 @@ public:
     static bool IsProvableNonHeapAddress(llvm::Value* value);
     bool RejectMoveParamFromNonHeapAddress(const std::string& functionName,
                                            const std::string& paramName, llvm::Value* value);
+    // Refuses an EXPRESSION result that is a borrow (pointer arithmetic on a borrowed parameter,
+    // a plain-pointer CFlat call return, a borrowing C macro) at a `move` pointer parameter.
+    bool DirectCallIsDerivedFromTemp(const llvm::CallBase* call, const FunctionSymbol* symbol,
+                                     const llvm::Function* fn) const;
+    bool RejectMoveParamFromBorrowedPointerValue(const std::string& functionName,
+                                                 const std::string& paramName,
+                                                 const NamedVariable& arg, llvm::Value* value);
     // The same proof for a NAMED source: its Primary when it has one, else a fixed array's storage
     // (an array name decays to its element pointer without a Primary value of its own).
     static bool IsProvableNonHeapAddressSource(const NamedVariable& source);
@@ -12250,6 +12323,14 @@ public:
     enum class CxxArmCategory { Lvalue, Xvalue, Prvalue };
     // ClassifyCxxTernary verdicts, keyed by both arms' names, cv and category.
     std::unordered_map<std::string, CxxTernaryVerdict> cxxTernaryVerdicts_;
+    // clang's pick for `c op= r` on a C++ class lvalue beside a `T&` conversion (built-in candidate).
+    struct CxxCompoundVerdict
+    {
+        enum class Kind { Unknown, Ill, Ambiguous, Written, Builtin };
+        Kind kind = Kind::Unknown;
+        std::string error; // clang's relayed text for Ambiguous
+    };
+    std::unordered_map<std::string, CxxCompoundVerdict> cxxCompoundVerdicts_;
     // CxxSameClassAssignmentRefusal results, keyed "<type>|<kind bit>".
     std::unordered_map<std::string, std::string> cxxAssignRefusals_;
     std::string cppStructAccessContext_;
@@ -13053,6 +13134,8 @@ public:
                                         bool allowTemplateRequest = true,
                                         bool allowNonzeroDerivedOffset = true,
                                         int* standardConversionRank = nullptr) const;
+    const cflat_cinterop::RawCxxConversionSelection* CxxConversionTemplateSelectionFor(
+        const NamedVariable& receiver, const TypeAndValue& dest, bool allowExplicit) const;
     std::string ScoreCxxConversionOperatorArgument(const NamedVariable& arg,
                                                    const TypeAndValue& param,
                                                    bool preserveAmbiguous,
@@ -13182,9 +13265,21 @@ public:
     bool HasImplicitClassConversionOperator(const std::string& sourceType,
                                             bool includePointerTargets = false,
                                             bool includeClassReferenceTargets = false);
+    // HJBUILT: true when `sourceType` has a non-explicit conversion to a built-in scalar (the
+    // built-in operator reach of HasImplicitClassConversionOperator, which skips scalars).
+    bool HasImplicitScalarConversionOperator(const std::string& sourceType);
     // True when `sourceType` (public bases included) has a non-explicit, non-template conversion
     // operator whose result is the class `targetType` by value.
     bool HasImplicitClassConversionTo(const std::string& sourceType, const std::string& targetType);
+    // True when `sourceType` (public bases included) has a non-explicit conversion operator whose result
+    // (pointer or reference to one) converts to the clang pointer spelling `elementSpelling` by [conv.ptr]
+    // and [conv.qual]. A void element takes any object pointer of depth one or more.
+    bool HasImplicitPointerConversionTo(const std::string& sourceType, const std::string& elementSpelling);
+    // True when `sourceType` has a non-explicit conversion operator returning a function pointer (or
+    // member function pointer) whose spelling matches `functionPointer` ignoring spaces, e.g. `int (*)(int)`.
+    // A `noexcept` result converts to either spelling; a plain result never converts to a noexcept one.
+    bool HasImplicitFunctionPointerConversionTo(const std::string& sourceType,
+                                                const std::string& functionPointer);
     // The class result of the ONE implicit conversion operator of `sourceType` (public bases included)
     // that yields `targetType` or a class derived from it; empty when none, several, or a template.
     std::string CxxSourceOperatorResultClass(const std::string& sourceType,
@@ -13198,6 +13293,13 @@ public:
     // arm is a declared-only call, so no copy is modelled). Cached per arm pair.
     CxxTernaryVerdict ClassifyCxxTernary(const TypeAndValue& trueArm, CxxArmCategory trueCategory,
                                          const TypeAndValue& falseArm, CxxArmCategory falseCategory);
+    // Asks clang which candidate `*(C*)p op= (R)r` selects: a written operator, the built-in through
+    // the class's `T&` conversion (T = scalarType), or an ambiguity. rightRvalue: r is an xvalue
+    // (a literal or temporary binds `R&&`); rightConst: r is a `const R` lvalue. Cached per
+    // class/op/R/cv/category/T.
+    CxxCompoundVerdict ClassifyCxxClassCompound(const std::string& className, const std::string& op,
+                                                const std::string& rightType, bool rightRvalue,
+                                                const std::string& scalarType, bool rightConst = false);
     // Lowers one arm of a classified conditional to the result: a reference result yields the
     // arm's referent address (no copy), a prvalue result a new object built by clang. A discarded
     // result of a thunked prvalue arm is evaluated whole by clang (no result object kept).
@@ -13613,6 +13715,9 @@ public:
     std::map<std::string, std::string> cppStructOverrideNames_;
     // Retained extractor records let a refused member be rebound when its specialization is used.
     std::map<std::string, CRecordEntry> cxxRecordEntries_;
+    // Anonymous-namespace C++ record spelling -> real path of its declaring header (first one seen).
+    std::map<std::string, std::string> anonRecordDeclHeaders_;
+    void CheckAnonymousRecordDeclHeader(const CRecordEntry& rec);
     // CxxReferenceParameterSpelling: method linkage -> (record key, member index) of its last
     // match. Re-checked against cxxRecordEntries_ on use, so a stale slot only costs the scan.
     mutable std::unordered_map<std::string, std::pair<std::string, size_t>> cxxMethodLinkageMemo_;
@@ -14439,6 +14544,9 @@ public:
         bool constRefTemporary = false;
         // CXXCALL6: ranked by the non-const scalar `T&` identity rule (unjudged before it).
         bool scalarLvalueIdentity = false;
+        // [over.ics.rank] 4.2: an unscoped enum with a fixed underlying type promoted to that type
+        // beats its promotion to the promoted underlying type (both rank 1).
+        bool enumUnderlyingPromotion = false;
         // Same-rank tie-breakers ([over.ics.rank] 3.2.5 / 3.2.6 / 4.4): a reference or pointer
         // binding to `cvBase` itself, `cv` bit 1 const and bit 2 volatile; a derived-to-base (or
         // to `void*`) conversion from `from` to `toClass`; an implicit object's ref-qualifier.
@@ -14529,6 +14637,11 @@ public:
                                              const TypeAndValue& param) const;
     static int RankIntegerConversion(const std::string& argIdentity, const std::string& paramIdentity,
                                      bool cxxCandidate = false);
+    // A suffixed 64-bit literal converted at candidate's parameter `index` while another candidate (a twin
+    // differing only there, or a function template) also binds it: clang ties or prefers the other.
+    bool SuffixedLiteralConversionHasRival(
+        const std::vector<std::pair<std::vector<NamedVariable>, FunctionSymbol>>& candidates,
+        const FunctionSymbol& candidate, size_t index, const NamedVariable& arg) const;
     // C++ binary-operator floating RHS converted for a parameter the operator rule admits (Overloads.cpp).
     llvm::Value* ConvertCxxOperatorFloatOperand(llvm::Value* value, const NamedVariable& arg,
                                                 const TypeAndValue& param);
@@ -16817,7 +16930,19 @@ public:
     // 367: a pack element's deduced bit names its pack and element ("P<k>/<j>").
     // 368: C forward records carry the opaque-forward marker into the header cache.
     // 370: function-like macro entries record variadic tails ("v").
-    static constexpr int kCHeaderCacheVersion = 370;
+    // 372: C++ records retain conversion-template facts and clang's scalar conversion winners.
+    // 373: anonymous-namespace C++ records carry their declaring header.
+    // 374: C++ extraction publishes anonymous-namespace functions and record layouts.
+    // 375: anonymous-namespace variables are harvested under their visible name.
+    // 376: folded static-member object symbols are cached only for actual definitions.
+    // 377: top-level anonymous-namespace class names seed dotted type/member demand.
+    // 378: unnamed-namespace enums publish "Enum.Enumerator" tagged with their declaring header.
+    // 379: static members of classes in any nested anonymous namespace get per-group storage.
+    // 380: C++ static-inline program names carry a group-independent site body key.
+    // 381: function templates record an unnamed-namespace declaration ("an").
+    // 382: C++ conversion-template selections include scalar, void and int** pointer targets.
+    // 383: class static members of anonymous-namespace classes reached by two import groups are refused.
+    static constexpr int kCHeaderCacheVersion = 383;
     static std::string CompilerBuildStamp();
     static std::string EffectiveBuildStamp();
     // THE switch for "the compiler build is part of cache entry validity": header/request

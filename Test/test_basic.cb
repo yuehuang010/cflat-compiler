@@ -10056,6 +10056,26 @@ bool testFixedArrays()
     vaSameWidth[1][1] = 7;
     u32[] vaSameWidthView = vaSameWidth[1];
     result &= Test("row_view_same_width_reads", vaSameWidthView[1], 7);
+    // Element compound writes and view re-assignment stay legal; only in-place view arithmetic is refused.
+    int[3] vaCompound = default;
+    int[] vaCompoundView = vaCompound;
+    vaCompoundView[1] += 4;
+    vaCompoundView[2] -= 1;
+    result &= Test("view_element_compound_write", vaCompound[1] + vaCompound[2], 3);
+    int[3] vaCompoundOther = default;
+    vaCompoundOther[0] = 8;
+    vaCompoundView = vaCompoundOther;
+    result &= Test("view_reassign_after_compound", vaCompoundView[0], 8);
+    // Integer steps and pointer difference stay legal; `p -= q` with a pointer RHS is refused.
+    int[4] pdArr = {1, 2, 3, 4};
+    int* pdP = &pdArr[3];
+    int* pdQ = &pdArr[0];
+    pdP -= 2;
+    result &= Test("ptr_compound_int_step", *pdP, 2);
+    int pdDiff = pdP - pdQ;
+    result &= Test("ptr_difference_is_integer", pdDiff, 1);
+    pdP += pdDiff;
+    result &= Test("ptr_compound_diff_step", *pdP, 3);
 
     // Multi-dimensional copy: extents must match on every dimension.
     int[2][3] mdSrc = default;

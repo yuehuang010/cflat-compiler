@@ -1953,6 +1953,11 @@ const LLVMBackend::CxxClassInfo::Structor* LLVMBackend::SelectCxxConstructorList
             size_t exact = 0;
             size_t promotion = 0;
             size_t currentReferencePreference = 0;
+            FunctionSymbol candidateSymbol;
+            candidateSymbol.IsCxx = true;
+            candidateSymbol.IsMethod = true;
+            candidateSymbol.UniqueName = c.linkageName;
+            candidateSymbol.Parameters = c.params;
             for (size_t i = 0; i < argTypes.size(); ++i)
             {
                 const auto& want = c.params[i + 1];
@@ -2045,6 +2050,10 @@ const LLVMBackend::CxxClassInfo::Structor* LLVMBackend::SelectCxxConstructorList
                     }
                 }
                 const bool rvalue = argumentIsRvalue(i);
+                if (want.Pointer && want.IsRvalueRef && argVars != nullptr
+                    && i < argVars->size()
+                    && CxxPointerRvalueReferenceDropsConst(candidateSymbol, i + 1, (*argVars)[i]) == 2)
+                { ok = false; break; }
                 const bool functionPointerValue = got.IsFunctionPointer
                     || got.TypeName == "__c_fn_ptr" || !got.FuncPtrReturnTypeName.empty();
                 const bool functionPointerToInteger = functionPointerValue && !want.Pointer
@@ -3025,6 +3034,17 @@ LLVMBackend::CxxArgConversion LLVMBackend::ClassifyCxxImplicitArgument(
 
         argType.IsScopedEnum = argType.IsScopedEnum || IsScopedEnumTypeName(argType.TypeName);
         if (argType.TypeName.empty()) return CxxArgConversion::NotApplicable;
+        if (param.IsAlias && !param.IsRvalueRef && param.CxxConstRef()
+            && param.IsCxxPointeeVolatile && !argType.Pointer
+            && IsCxxRecord(argType.TypeName) && IsCxxRecord(param.TypeName)
+            && !IsCxxBaseOf(param.TypeName, argType.TypeName))
+        {
+            // A volatile lvalue reference cannot bind a converting-constructor temporary.
+            // Keep only a source conversion operator whose result binds to this reference.
+            return CxxConversionOperatorTo(argType.TypeName, param, false,
+                nullptr, nullptr, nullptr, &arg).empty()
+                ? CxxArgConversion::NotApplicable : CxxArgConversion::Convertible;
+        }
         const size_t sourceTemplate = argType.TypeName.find('$');
         const size_t targetTemplate = param.TypeName.find('$');
         const bool bothTemplateSpecializations = sourceTemplate != std::string::npos
@@ -3170,7 +3190,8 @@ LLVMBackend::CxxArgConversion LLVMBackend::ClassifyCxxImplicitArgument(
         // clang copy-initializes the result (an ambiguous or explicit route refuses there).
         const bool byValueClassParam = cxxByValueParam && !param.Pointer && !param.IsCxxRef();
         if ((byValueClassParam || param.IsRvalueRef || param.CxxConstRef()) && !argType.Pointer
-            && IsCxxRecord(argType.TypeName) && HasImplicitClassConversionOperator(argType.TypeName))
+            && IsCxxRecord(argType.TypeName) && HasImplicitClassConversionOperator(argType.TypeName, false,
+                                                                           cxxOperatorClassRefConversion))
         {
             NamedVariable probe = arg;
             probe.TypeAndValue = argType;
@@ -4049,7 +4070,7 @@ bool LLVMBackend::MaterializeImplicitCxxClassArgument(NamedVariable& arg,
         const bool operatorOnly = ctor == nullptr && !slicesToBase && !argType.Pointer
             && (byValueClassParam || param.IsRvalueRef || param.CxxConstRef())
             && IsCxxRecord(argType.TypeName)
-            && HasImplicitClassConversionOperator(argType.TypeName);
+            && HasImplicitClassConversionOperator(argType.TypeName, false, cxxOperatorClassRefConversion);
         const bool unnamedEnumTemplateSelection = CxxUnnamedEnumTemplateArgument(param.TypeName, arg);
         const bool defaultedCtorTie = HasDefaultedCxxConstructorTie(
             param.TypeName, { argType }, /*allowExplicit*/ false);
@@ -4278,6 +4299,39 @@ bool LLVMBackend::HasImplicitClassConversionOperator(const std::string& sourceTy
         return hasOperator(hasOperator, sourceType);
 }
 
+// HJBUILT: a scalar conversion function (`operator int() &`, `operator int&&() &&`) of the class.
+bool LLVMBackend::HasImplicitScalarConversionOperator(const std::string& sourceType)
+{
+        std::set<std::string> visited;
+        auto hasOperator = [&](auto&& self, const std::string& type) -> bool {
+            if (!visited.insert(type).second) return false;
+            EnsureCxxRecordProjected(type, false);
+            auto record = cxxRecordEntries_.find(type);
+            if (record == cxxRecordEntries_.end()) return false;
+            for (const auto& member : record->second.members)
+            {
+                if (!member.isConversion || member.isExplicit || member.isDeleted) continue;
+                TypeAndValue returnType;
+                if (MapCTypeToTypeAndValue(member.retType, returnType, /*cxxBoundary*/ true)
+                    && returnType.IsPrimitive() && !returnType.Pointer && !returnType.ElemPointer)
+                    return true;
+            }
+            for (const auto& base : record->second.bases)
+                if (base.access == cflat_cinterop::AccessPublic && self(self, base.name))
+                    return true;
+            return false;
+        };
+        return hasOperator(hasOperator, sourceType);
+}
+
+// A '*' inside a template argument list (`Box<int *>`) belongs to the argument: only the '*'s after
+// the last '>' make the spelling a pointer, as MapCTypeToTypeAndValueImpl counts them.
+static bool HasDeclaratorStar(const std::string& spelling)
+{
+        const size_t close = spelling.rfind('>');
+        return spelling.find('*', close == std::string::npos ? 0 : close + 1) != std::string::npos;
+}
+
 bool LLVMBackend::HasImplicitClassConversionTo(const std::string& sourceType, const std::string& targetType)
 {
         std::set<std::string> visited;
@@ -4294,9 +4348,257 @@ bool LLVMBackend::HasImplicitClassConversionTo(const std::string& sourceType, co
                 // A reference return converts by value too; a derived result converts to its base.
                 const std::string result = ResolveTypeAlias(returnType.TypeName);
                 // A C++ reference maps to Pointer with no '*' in its spelling; a pointer has one.
-                if (member.retType.find('*') == std::string::npos && !returnType.ElemPointer
+                if (!HasDeclaratorStar(member.retType) && !returnType.ElemPointer
                     && (result == ResolveTypeAlias(targetType) || IsCxxBaseOf(targetType, result)))
                     return true;
+            }
+            for (const auto& base : record->second.bases)
+                if (base.access == cflat_cinterop::AccessPublic && self(self, base.name))
+                    return true;
+            return false;
+        };
+        return hasOperator(hasOperator, sourceType);
+}
+
+// A clang pointer spelling split into its base and per-level cv: cv[0] is the base object, cv[i] the
+// i-th pointer object counted from the base, so cv.size() - 1 is the depth; the outermost pointer
+// object is cv.back() and no conversion looks at it. Template arguments keep their '*'s.
+enum : unsigned { kCvConst = 1, kCvVolatile = 2 };
+struct PointerSpelling
+{
+        std::string base;
+        std::vector<unsigned> cv;
+        std::string arraySuffix;
+        bool ok = false;
+};
+
+static bool IsSpellingWordChar(char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; }
+
+// The cv bit for a whole `const` / `volatile` word at spelling[i], else 0; len gets the word length.
+static unsigned CvWordAt(const std::string& spelling, size_t i, size_t& len)
+{
+        static const std::pair<std::string_view, unsigned> words[] = {{"const", kCvConst}, {"volatile", kCvVolatile}};
+        for (const auto& [word, bit] : words)
+                if (spelling.compare(i, word.size(), word) == 0
+                    && (i + word.size() == spelling.size() || !IsSpellingWordChar(spelling[i + word.size()])))
+                {
+                        len = word.size();
+                        return bit;
+                }
+        return 0;
+}
+
+static PointerSpelling ParsePointerSpelling(const std::string& spelling)
+{
+        PointerSpelling out;
+        size_t prefixStar = std::string::npos;
+        size_t groupOpen = std::string::npos;
+        size_t groupStar = std::string::npos;
+        size_t groupEnd = std::string::npos;
+        std::string arraySuffix;
+        int angle = 0;
+        for (size_t i = 0; i < spelling.size(); ++i)
+        {
+                if (spelling[i] == '<') ++angle;
+                else if (spelling[i] == '>') --angle;
+                else if (spelling[i] == '(' && angle == 0)
+                {
+                        size_t candidate = i + 1;
+                        while (candidate < spelling.size() && spelling[candidate] == ' ') ++candidate;
+                        if (candidate == spelling.size() || spelling[candidate] != '*') return out;
+                        groupOpen = i;
+                        groupStar = candidate;
+                        groupEnd = spelling.find(')', groupStar + 1);
+                        if (groupEnd == std::string::npos) return out;
+                        arraySuffix = spelling.substr(groupEnd + 1);
+                        std::erase(arraySuffix, ' ');
+                        if (arraySuffix.empty()) return out;
+                        int brackets = 0;
+                        for (char c : arraySuffix)
+                        {
+                                if (brackets == 0 && c != '[') return out;
+                                if (c == '[') ++brackets;
+                                else if (c == ']' && --brackets < 0) return out;
+                        }
+                        if (brackets != 0) return out;
+                        break;
+                }
+                else if (spelling[i] == '*' && angle == 0 && prefixStar == std::string::npos)
+                {
+                        prefixStar = i;
+                }
+        }
+        if (groupOpen == std::string::npos && prefixStar == std::string::npos) return out;
+        const size_t baseEnd = prefixStar != std::string::npos ? prefixStar : groupOpen;
+        std::string head = spelling.substr(0, baseEnd);
+        while (!head.empty() && head.back() == ' ') head.pop_back();
+        unsigned baseCv = 0;
+        for (size_t len = 0;;)
+        {
+                const unsigned bit = CvWordAt(head, 0, len);
+                if (!bit || len == head.size() || head[len] != ' ') break;
+                baseCv |= bit;
+                head.erase(0, len + 1);
+        }
+        out.cv.push_back(baseCv);
+        if (head.empty()) return out;
+        out.base = head;
+        out.arraySuffix = std::move(arraySuffix);
+        auto parsePointerLevels = [&](size_t begin, size_t end) {
+            for (size_t i = begin; i < end;)
+            {
+                size_t len = 0;
+                if (spelling[i] == ' ') ++i;
+                else if (spelling[i] == '*') { out.cv.push_back(0); ++i; }
+                else if (const unsigned bit = CvWordAt(spelling, i, len))
+                {
+                    out.cv.back() |= bit;
+                    i += len;
+                }
+                else return false;
+            }
+            return true;
+        };
+        if (prefixStar != std::string::npos
+            && !parsePointerLevels(prefixStar, groupOpen == std::string::npos
+                ? spelling.size() : groupOpen))
+                return out;
+        if (groupOpen != std::string::npos && !parsePointerLevels(groupStar, groupEnd))
+                return out;
+        if (out.cv.size() < 2) return out;
+        out.ok = true;
+        return out;
+}
+
+// [conv.qual]: a source pointer converts to a target of the same depth when no cv is dropped, and
+// cv is added at a level only if every level between it and the outermost pointer is const too.
+static bool QualificationConverts(const std::vector<unsigned>& source, const std::vector<unsigned>& target)
+{
+        const size_t levels = target.size() - 1;
+        for (size_t i = 0; i < levels; ++i)
+        {
+                if (source[i] & ~target[i]) return false;
+                if (source[i] == target[i]) continue;
+                for (size_t j = i + 1; j < levels; ++j)
+                        if (!(target[j] & kCvConst)) return false;
+        }
+        return true;
+}
+
+static bool ArraySuffixConverts(const std::string& source, const std::string& target)
+{
+        if (source == target) return true;
+        if (!target.starts_with("[]") || !source.starts_with('[')) return false;
+        const size_t sourceClose = source.find(']');
+        if (sourceClose <= 1 || sourceClose == std::string::npos
+            || source.substr(sourceClose + 1) != target.substr(2))
+                return false;
+        return std::all_of(source.begin() + 1, source.begin() + sourceClose,
+                           [](unsigned char c) { return std::isdigit(c) != 0; });
+}
+
+bool LLVMBackend::HasImplicitPointerConversionTo(const std::string& sourceType, const std::string& elementSpelling)
+{
+        const PointerSpelling element = ParsePointerSpelling(elementSpelling);
+        if (!element.ok) return false;
+        const size_t elementDepth = element.cv.size() - 1;
+        const bool voidTarget = element.base == "void";
+        std::string target;
+        if (!voidTarget)
+        {
+                LLVMBackend::TypeAndValue mappedTarget;
+                if (!MapCTypeToTypeAndValue(element.base, mappedTarget, true)
+                    || mappedTarget.Pointer || mappedTarget.ElemPointer || mappedTarget.TypeName.empty())
+                        return false;
+                EnsureCxxRecordProjected(mappedTarget.TypeName, false);
+                target = ResolveTypeAlias(mappedTarget.TypeName);
+        }
+        std::set<std::string> visited;
+        auto hasOperator = [&](auto&& self, const std::string& type) -> bool {
+            if (!visited.insert(type).second) return false;
+            EnsureCxxRecordProjected(type, false);
+            auto record = cxxRecordEntries_.find(type);
+            if (record == cxxRecordEntries_.end()) return false;
+            for (const auto& member : record->second.members)
+            {
+                if (!member.isConversion || member.isExplicit || member.isDeleted) continue;
+                // The clang spelling of the result: `[cv] P *...` with an optional `&`.
+                std::string spelled = member.retType;
+                while (!spelled.empty() && (spelled.back() == '&' || spelled.back() == ' ')) spelled.pop_back();
+                const PointerSpelling result = ParsePointerSpelling(spelled);
+                if (!result.ok) continue;
+                const size_t resultDepth = result.cv.size() - 1;
+                if (voidTarget && elementDepth == 1)
+                {
+                        LLVMBackend::TypeAndValue mapped;
+                        if (!MapCTypeToTypeAndValue(result.base, mapped, true)
+                            || mapped.Pointer || mapped.ElemPointer || mapped.TypeName.empty())
+                                continue;
+                        // [conv.ptr]: `[cv] void *` takes a pointer whose pointee is no more const than it is.
+                        if (result.cv[resultDepth - 1] & ~element.cv[0]) continue;
+                        return true;
+                }
+                if (resultDepth != elementDepth
+                    || !ArraySuffixConverts(result.arraySuffix, element.arraySuffix)
+                    || !QualificationConverts(result.cv, element.cv))
+                        continue;
+                if (voidTarget)
+                {
+                        if (result.base == "void") return true;
+                        continue;
+                }
+                LLVMBackend::TypeAndValue mapped;
+                if (!MapCTypeToTypeAndValue(result.base, mapped, true)
+                    || mapped.Pointer || mapped.ElemPointer || mapped.TypeName.empty())
+                        continue;
+                const std::string resultClass = ResolveTypeAlias(mapped.TypeName);
+                if (resultDepth > 1 || !element.arraySuffix.empty())
+                {
+                        if (resultClass == target) return true;
+                        continue;
+                }
+                // A private/protected base keeps the element viable (clang picks the list ctor);
+                // the access error is refused at the element conversion.
+                uint64_t offset = 0;
+                bool inaccessible = false;
+                if (FindCxxBaseOffset(resultClass, target, offset, inaccessible) || inaccessible) return true;
+            }
+            for (const auto& base : record->second.bases)
+                if (base.access == cflat_cinterop::AccessPublic && self(self, base.name))
+                    return true;
+            return false;
+        };
+        return hasOperator(hasOperator, sourceType);
+}
+
+// A function or member-function pointer spelling without its `noexcept` (spaces ignored).
+static std::string FunctionPointerKey(std::string spelling, bool& isNoexcept)
+{
+        while (!spelling.empty() && spelling.back() == ' ') spelling.pop_back();
+        isNoexcept = spelling.ends_with("noexcept");
+        if (isNoexcept) spelling.resize(spelling.size() - 8);
+        std::erase(spelling, ' ');
+        return spelling;
+}
+
+bool LLVMBackend::HasImplicitFunctionPointerConversionTo(const std::string& sourceType,
+                                                         const std::string& functionPointer)
+{
+        bool wantNoexcept = false;
+        const std::string wanted = FunctionPointerKey(functionPointer, wantNoexcept);
+        std::set<std::string> visited;
+        auto hasOperator = [&](auto&& self, const std::string& type) -> bool {
+            if (!visited.insert(type).second) return false;
+            EnsureCxxRecordProjected(type, false);
+            auto record = cxxRecordEntries_.find(type);
+            if (record == cxxRecordEntries_.end()) return false;
+            for (const auto& member : record->second.members)
+            {
+                if (!member.isConversion || member.isExplicit || member.isDeleted) continue;
+                bool resultNoexcept = false;
+                const std::string key = FunctionPointerKey(member.retType, resultNoexcept);
+                // [conv.fctptr]: a noexcept function pointer converts to a plain one, never the reverse.
+                if (key == wanted && (resultNoexcept || !wantNoexcept)) return true;
             }
             for (const auto& base : record->second.bases)
                 if (base.access == cflat_cinterop::AccessPublic && self(self, base.name))
@@ -4632,6 +4934,83 @@ LLVMBackend::CxxTernaryVerdict LLVMBackend::ClassifyCxxTernary(const TypeAndValu
             }
         }
         cxxTernaryVerdicts_[key] = verdict;
+        return verdict;
+}
+
+/*
+ * `c op= r` on a C++ class lvalue that also has a `T&` conversion: [over.built] adds `T& op= R`
+ * through that conversion, so clang ranks it against the written operators. Ask clang instead of
+ * ranking by hand: "valid" compiles the expression, "written" reads its result type (the built-in
+ * yields exactly T&), "distinct" proves no written candidate also yields T&.
+ */
+LLVMBackend::CxxCompoundVerdict LLVMBackend::ClassifyCxxClassCompound(const std::string& className,
+        const std::string& op, const std::string& rightType, bool rightRvalue,
+        const std::string& scalarType, bool rightConst)
+{
+        CxxCompoundVerdict verdict;
+        const std::string key = className + "|" + op + "|" + rightType + (rightConst ? "|c" : "")
+            + (rightRvalue ? "|rv|" : "|lv|") + scalarType;
+        if (auto known = cxxCompoundVerdicts_.find(key); known != cxxCompoundVerdicts_.end())
+            return known->second;
+        std::string classSpelling;
+        std::string rightSpelling;
+        std::string scalarSpelling;
+        auto owner = cxxTypeOwnerGroup_.find(className);
+        if (owner == cxxTypeOwnerGroup_.end() || !CxxSpellingForCflatType(className, classSpelling)
+            || !CxxSpellingForCflatType(rightType, rightSpelling)
+            || (!scalarType.empty() && !CxxSpellingForCflatType(scalarType, scalarSpelling)))
+            return verdict;
+        if (rightConst) rightSpelling = "const " + rightSpelling;
+        CxxRequestGroup group = MakeCxxClassRequestGroup(owner->second, className);
+        if (group.headers.empty()) return verdict;
+        const uint64_t keyHash = HashWrapperKey(key);
+        const std::string expr = "(*p0 " + op + (rightRvalue ? " static_cast<" + rightSpelling + " &&>(r))"
+                                                             : " r)");
+        std::string lastError;
+        auto probe = [&](const std::string& tag, const std::string& prefix, const std::string& check) {
+            const std::string name = std::format("__cflat_compound_{}_{:016x}", tag, keyHash);
+            const std::string source = "#include <type_traits>\n" + prefix
+                + "extern \"C\" __attribute__((weak)) void " + name + "(" + classSpelling + " * p0, "
+                + rightSpelling + " r) { using R = decltype" + expr + "; " + check
+                + " }\n";
+            CxxRequestGroupScope groupScope(*this, &group);
+            CSigEntry ignored;
+            std::string error;
+            const bool accepted = RequestGeneratedCxxWrapper(group, source, name, "COMPOUND_PROBE",
+                                                             ignored, error);
+            if (!accepted) lastError = error;
+            return accepted;
+        };
+        using Kind = CxxCompoundVerdict::Kind;
+        if (!probe("valid", "", ""))
+        {
+            verdict.kind = lastError.find("ambiguous") != std::string::npos ? Kind::Ambiguous : Kind::Ill;
+            verdict.error = lastError.starts_with("clang: ") ? lastError : "clang: " + lastError;
+        }
+        else if (scalarSpelling.empty()
+                 || probe("written", "", "static_assert(!std::is_same_v<R, " + scalarSpelling + " &>, \"\");"))
+            verdict.kind = Kind::Written;
+        else
+        {
+            // SFINAE, not requires-expressions: -std=c++17 probes must classify too (clang rejects requires there).
+            const std::string tag = std::format("{:016x}", keyHash);
+            const std::string helper = "__cflat_compound_distinct_" + tag;
+            const std::string freeName = "__cflat_compound_free_" + tag;
+            const std::string memberName = "__cflat_compound_member_" + tag;
+            const std::string arg = rightRvalue ? "std::declval<R_&&>()" : "std::declval<R_&>()";
+            const std::string prefix = "#include <utility>\n"
+                "template <class C_, class R_, class T_, class = void> struct " + freeName + " : std::true_type {};\n"
+                "template <class C_, class R_, class T_> struct " + freeName + "<C_, R_, T_, std::enable_if_t<"
+                "std::is_same_v<decltype(operator" + op + "(std::declval<C_&>(), " + arg + ")), T_&>>> : std::false_type {};\n"
+                "template <class C_, class R_, class T_, class = void> struct " + memberName + " : std::true_type {};\n"
+                "template <class C_, class R_, class T_> struct " + memberName + "<C_, R_, T_, std::enable_if_t<"
+                "std::is_same_v<decltype(std::declval<C_&>().operator" + op + "(" + arg + ")), T_&>>> : std::false_type {};\n"
+                "template <class C_, class R_, class T_> constexpr bool " + helper + "() { return " + freeName
+                + "<C_, R_, T_>::value && " + memberName + "<C_, R_, T_>::value; }\n";
+            verdict.kind = probe("distinct", prefix, "static_assert(" + helper + "<" + classSpelling + ", "
+                + rightSpelling + ", " + scalarSpelling + ">(), \"\");") ? Kind::Builtin : Kind::Unknown;
+        }
+        cxxCompoundVerdicts_[key] = verdict;
         return verdict;
 }
 
@@ -7416,8 +7795,24 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
         if (ambiguous != nullptr) *ambiguous = false;
         if (derivedResult != nullptr) *derivedResult = false;
         if (standardConversionRank != nullptr) *standardConversionRank = 0;
-        if (sourceTypeName.empty() || dest.TypeName.empty() || dest.TypeName == "void") return {};
+        if (sourceTypeName.empty() || dest.TypeName.empty()) return {};
         if (sourceTypeName == dest.TypeName) return {};
+        const auto* selectedTemplate = receiver != nullptr
+            ? CxxConversionTemplateSelectionFor(*receiver, dest, allowExplicit) : nullptr;
+        if (selectedTemplate != nullptr
+            && (selectedTemplate->isDeleted || selectedTemplate->access != cflat_cinterop::AccessPublic))
+        {
+            if (!allowExplicit) return {};
+            if (selectedTemplate->isDeleted)
+                LogError("member conversion function template of C++ class '"
+                         + DisplayCxxClassName(sourceTypeName)
+                         + "' is deleted (clang selected it for this conversion)");
+            else
+                LogError("member conversion function template of C++ class '"
+                         + DisplayCxxClassName(sourceTypeName)
+                         + "' is inaccessible (clang selected it for this conversion)");
+        }
+        if (dest.TypeName == "void") return {};
         auto hasConversionTemplate = [&](auto&& self, const std::string& type) -> bool {
             auto record = cxxRecordEntries_.find(type);
             if (record == cxxRecordEntries_.end()) return false;
@@ -7534,7 +7929,8 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
             auto rank = [&](const cflat_cinterop::RawCxxMember& m) {
                 if (constReceiver && !m.isConst) return -1;
                 if (!rvalueReceiver && m.refQualifier == cflat_cinterop::CxxRefQualifierRValue) return -1;
-                if (rvalueReceiver && m.refQualifier == cflat_cinterop::CxxRefQualifierLValue) return -1;
+                if (rvalueReceiver && m.refQualifier == cflat_cinterop::CxxRefQualifierLValue
+                    && !(m.isConst && !m.isVolatile)) return -1;
                 if (!rvalueReceiver) return m.isConst ? 1 : 0;
                 return (m.refQualifier == cflat_cinterop::CxxRefQualifierRValue ? 0 : 1) + (m.isConst ? 2 : 0);
             };
@@ -7548,7 +7944,36 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
                 }
             return true;
         };
-        if (allowExplicit)
+        const bool boolTarget = dest.IsPrimitive() && !dest.Pointer
+            && CanonicalPrimitiveTypeName(ResolveTypeAlias(dest.TypeName)) == "bool";
+        const bool deletedCheckReceiverConst = receiver != nullptr
+            && (receiver->TypeAndValue.IsConstObject() || receiver->TypeAndValue.CxxConstRef());
+        const bool deletedCheckReceiverRvalue = receiver != nullptr && IsCxxObjectRvalue(*receiver);
+        if (allowExplicit && boolTarget && receiver != nullptr
+            && !deletedCheckReceiverConst && deletedCheckReceiverRvalue)
+            if (auto record = cxxRecordEntries_.find(sourceTypeName);
+                record != cxxRecordEntries_.end() && !record->second.hasConversionTemplate
+                && record->second.bases.empty())
+            {
+                size_t conversionCount = 0;
+                bool hasOnlyDeletedLvalueBoolConversion = false;
+                for (const auto& member : record->second.members)
+                {
+                    if (!member.isConversion) continue;
+                    ++conversionCount;
+                    TypeAndValue result;
+                    if (member.isDeleted
+                        && member.refQualifier == cflat_cinterop::CxxRefQualifierLValue
+                        && !(member.isConst && !member.isVolatile)
+                        && self->MapCTypeToTypeAndValue(member.retType, result, true)
+                        && !result.Pointer
+                        && CanonicalPrimitiveTypeName(ResolveTypeAlias(result.TypeName)) == "bool")
+                        hasOnlyDeletedLvalueBoolConversion = true;
+                }
+                if (conversionCount == 1 && hasOnlyDeletedLvalueBoolConversion)
+                    LogError("C++ member 'operator bool' is &-qualified and cannot be called on an rvalue receiver");
+            }
+        if (allowExplicit && selectedTemplate == nullptr)
             if (auto record = cxxRecordEntries_.find(sourceTypeName);
                 record != cxxRecordEntries_.end())
                 for (const auto& member : record->second.members)
@@ -7689,9 +8114,22 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
         auto requestTemplateConversion = [&]() -> std::string {
             if (!receiverKnown || !hasConversionTemplate(hasConversionTemplate, sourceTypeName))
                 return {};
+            // A volatile pointee cannot be spelled on this route (TypeAndValue carries no volatile
+            // target); refuse like master instead of requesting the non-volatile specialization.
+            if (dest.Pointer && dest.IsCxxPointeeVolatile) return {};
+            // A plain pointer target asks clang for T* (the wrapper returns the pointer), never the
+            // pointee. Class references (IsAlias) are pointer-shaped too and keep the referent spelling.
+            std::string targetName = dest.TypeName;
+            if (dest.Pointer && !dest.IsAlias && !dest.IsRvalueRef && !dest.IsCxxRefToPointer
+                && dest.ValuePointerDepth() == 1 && !dest.IsFunctionPointer && !dest.IsArrayView
+                && !dest.IsInterfacePointer && !dest.ElemPointer)
+                targetName += "*";
+            // A const pointee is part of the requested target: `const int*` asks for `operator const int*()`.
+            if (dest.Pointer && (dest.ConstMask & TypeAndValue::ConstBitAt(0)) != 0 && targetName != dest.TypeName)
+                targetName = "const " + targetName;
             std::string wrapperName;
             std::string wrapperError;
-            if (self->RequestCxxConversionOperatorTemplate(sourceTypeName, dest.TypeName,
+            if (self->RequestCxxConversionOperatorTemplate(sourceTypeName, targetName,
                     receiverConst, allowExplicit, wrapperName, wrapperError))
                 return wrapperName;
             return {};
@@ -7736,6 +8174,7 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
                     // lvalue one; `const X&` binds either.
                     const bool lvalueResult = ret.IsAlias && !ret.IsRvalueRef;
                     const bool xvalueResult = ret.IsRvalueRef && ret.Pointer && !ret.IsAlias;
+                    if (dest.IsCxxPointeeVolatile && !dest.IsRvalueRef && xvalueResult) return false;
                     const bool resultBinds = rvalueClassReferenceTarget ? xvalueResult
                         : dest.CxxConstRef() ? lvalueResult || xvalueResult : lvalueResult;
                     if (!resultBinds || ret.ElemPointer) return false;
@@ -8126,6 +8565,45 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
         return viable.front().name;
 }
 
+const cflat_cinterop::RawCxxConversionSelection* LLVMBackend::CxxConversionTemplateSelectionFor(
+        const NamedVariable& receiver, const TypeAndValue& dest, bool allowExplicit) const
+{
+        const bool scalarTarget = dest.IsPrimitive() && !dest.Pointer && !dest.ElemPointer;
+        const bool pointerTarget = dest.Pointer && !dest.IsFunctionPointer && !dest.IsArrayView
+            && !dest.IsInterfacePointer;
+        if ((!scalarTarget && !pointerTarget) || dest.IsAlias
+            || receiver.TypeAndValue.Pointer || receiver.TypeAndValue.ElemPointer
+            || !IsCxxRecord(receiver.TypeAndValue.TypeName)
+            || IsCxxObjectRvalue(receiver)
+            || receiver.TypeAndValue.IsConstObject() || receiver.TypeAndValue.CxxConstRef())
+            return nullptr;
+        std::string targetSpelling;
+        if (!CxxSpellingForCflatType(ResolveTypeAlias(dest.TypeName), targetSpelling)) return nullptr;
+        if (pointerTarget)
+        {
+            if ((dest.ConstMask & TypeAndValue::ConstBitAt(0)) != 0)
+                targetSpelling = "const " + targetSpelling;
+            const int depth = dest.ValuePointerDepth();
+            if (depth <= 0) return nullptr;
+            for (int level = 1; level <= depth; ++level)
+            {
+                targetSpelling += " *";
+                if (level < depth
+                    && (dest.ConstMask & TypeAndValue::ConstBitAt(level)) != 0)
+                    targetSpelling += " const";
+            }
+        }
+        const std::string targetKey = SqueezeCxxSpelling(targetSpelling);
+        auto record = cxxRecordEntries_.find(receiver.TypeAndValue.TypeName);
+        if (record == cxxRecordEntries_.end()) return nullptr;
+        for (const auto& selection : record->second.conversionSelections)
+            if (selection.hasWinner && selection.isTemplate
+                && selection.allowExplicit == allowExplicit
+                && SqueezeCxxSpelling(selection.targetType) == targetKey)
+                return &selection;
+        return nullptr;
+}
+
 /*
  * Report the ambiguity CxxConversionOperatorTo detected. Split from the lookup because the
  * lookup also runs as an overload-ranking PREDICATE, where LogError (which throws) must not.
@@ -8183,6 +8661,22 @@ bool LLVMBackend::ApplyCxxConversionOperator(NamedVariable& nv, const TypeAndVal
                 return ApplyCxxConversionOperator(nv, referent, allowExplicit, /*bindScalarReference*/ true,
                                                   proven, intermediate);
         }
+        if (!allowExplicit)
+            if (const auto* selection = CxxConversionTemplateSelectionFor(nv, dest, false);
+                selection != nullptr
+                && (selection->isDeleted || selection->access != cflat_cinterop::AccessPublic))
+            {
+                if (selection->isDeleted)
+                {
+                    LogError("member conversion function template of C++ class '"
+                             + DisplayCxxClassName(sourceTypeName)
+                             + "' is deleted (clang selected it for this conversion)");
+                }
+                else
+                    LogError("member conversion function template of C++ class '"
+                             + DisplayCxxClassName(sourceTypeName)
+                             + "' is inaccessible (clang selected it for this conversion)");
+            }
         bool needsStandard = false;
         bool ambiguous = false;
         std::vector<std::string> ambiguousCandidates;

@@ -2473,6 +2473,17 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
                 if (type.IsCxxPointeeVolatile) PrependCv(spelling, "volatile ");
                 if (type.IsCxxRefToPointer && type.CxxConstRef() && !pointerXvalue)
                     spelling += " const";
+                // A moved const pointer object keeps its top-level const: `T* const&&` (clang picks by it).
+                llvm::Value* movedObject = elements[i].CxxMovedPointerObject != nullptr
+                    ? elements[i].CxxMovedPointerObject
+                    : elements[i].Storage != nullptr && IsCxxMovedScalarObject(elements[i]) ? elements[i].Storage
+                    : elements[i].IsExplicitMove ? elements[i].MoveSourceStorage : nullptr;
+                const size_t pointerStar = spelling.rfind('*');
+                if (pointerXvalue && pointerStar != std::string::npos
+                    && (elements[i].IsTopLevelConst || (movedObject != nullptr
+                        && CxxPointerObjectIsConst(elements[i], movedObject)))
+                    && spelling.find("const", pointerStar) == std::string::npos)
+                    spelling.insert(pointerStar + 1, " const");
                 spelling += pointerXvalue ? " &&" : " &";
             }
             // A class element binds by reference: clang copies an lvalue, moves an rvalue; a const
@@ -2484,6 +2495,14 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
                 const bool isConst = CxxConstReceiverKind(elements[i]) != 0;
                 spelling += xvalue ? (isConst ? " const &&" : " &&") : isConst ? " const &" : " &";
             }
+            // A named const scalar binds as `const T&`: clang ties a non-template `const T&` with a `T&&`.
+            // A folded const local arrives as a named rvalue with no storage (CallerName names it).
+            else if (!type.Pointer && (type.IsInteger() != -1 || type.IsFloatingPoint() != -1)
+                     && type.IsConstObject() && !elements[i].IsExplicitMove
+                     && (IsProvenCxxScalarLvalue(elements[i])
+                         || (elements[i].IsRvalue && elements[i].Storage == nullptr
+                             && !elements[i].CallerName.empty())))
+                spelling = "const " + spelling + " &";
             elementParameters[i] = "p" + std::to_string(nextParameter++);
             elementParameterTypes[i] = parameterTypes.size();
             parameterTypes.push_back(std::move(spelling));
@@ -4345,6 +4364,16 @@ bool LLVMBackend::RequestCxxVariadicConstructor(
                 // keeps no pointee const), so its declared variable is the source of truth.
                 if (declaredPointeeConst(arg) && !spelling.starts_with("const "))
                     spelling = "const " + spelling;
+                llvm::Value* movedPointerObject = arg.CxxMovedPointerObject != nullptr
+                    ? arg.CxxMovedPointerObject
+                    : arg.Storage != nullptr && IsCxxMovedScalarObject(arg) ? arg.Storage
+                    : arg.IsExplicitMove ? arg.MoveSourceStorage : nullptr;
+                const size_t pointerStar = spelling.rfind('*');
+                if (pointerStar != std::string::npos
+                    && (arg.IsTopLevelConst || (movedPointerObject != nullptr
+                        && CxxPointerObjectIsConst(arg, movedPointerObject)))
+                    && spelling.find("const", pointerStar) == std::string::npos)
+                    spelling.insert(pointerStar + 1, " const");
                 if (arg.TypeAndValue.IsCxxPointeeVolatile) PrependCv(spelling, "volatile ");
                 const bool xvalue = stringLiteral || IsCxxRvalueReferenceArgument(arg);
                 if (arg.TypeAndValue.IsCxxRefToPointer && arg.TypeAndValue.CxxConstRef() && !xvalue)
@@ -4515,6 +4544,11 @@ bool LLVMBackend::RequestCxxVariadicConstructor(
                         || !nullConstantSpelling(arguments[i]).empty();
                     if (spelling.ends_with(" &&")) spelling.resize(spelling.size() - 3);
                     else if (spelling.ends_with(" &")) spelling.resize(spelling.size() - 2);
+                    // A const scalar lvalue keeps its const: a `const T&` ctor ties it, a `T&&` ctor deduces `const T`.
+                    const bool constLvalue = !xvalue && arguments[i].TypeAndValue.IsConstObject()
+                        && !arguments[i].TypeAndValue.Pointer && !IsCxxRecord(arguments[i].TypeAndValue.TypeName)
+                        && IsProvenCxxScalarLvalue(arguments[i]) && !spelling.starts_with("const ");
+                    if (constLvalue) spelling = "const " + spelling;
                     exact.push_back(xvalue ? spelling : spelling + " &");
                 }
                 // One mirror per wrapper: the same exact types can reach two wrappers.
@@ -4868,12 +4902,16 @@ bool LLVMBackend::RequestCxxConversionOperatorTemplate(const std::string& typeNa
         }
         std::string ownerSpelling;
         std::string targetSpelling;
+        // A "const " prefix spells a const pointee (`const int*`); CxxSpellingForCflatType takes the bare type.
+        const bool constTarget = targetType.starts_with("const ");
+        const std::string bareTarget = constTarget ? targetType.substr(6) : targetType;
         if (!CxxSpellingForCflatType(typeName, ownerSpelling)
-            || !CxxSpellingForCflatType(targetType, targetSpelling))
+            || !CxxSpellingForCflatType(bareTarget, targetSpelling))
         {
             error = "the C++ conversion type is not spellable";
             return false;
         }
+        if (constTarget) targetSpelling = "const " + targetSpelling;
         const std::string key = typeName + "|conversion-template|" + targetType + "|"
             + (receiverConst ? "const|" : "mutable|")
             + (allowExplicit ? "explicit" : "implicit") + (lvalueReference ? "|lref" : "")
@@ -4917,8 +4955,8 @@ bool LLVMBackend::RequestCxxConversionOperatorTemplate(const std::string& typeNa
 /*
  * Import groups that could own a C++ base name, best first: groups that published the name,
  * then a system group whose header IS the name
- * (`std::vector` from `import cpp "vector"`), then groups that seeded the leading namespace, then
- * every other C++ group; import order within each tier. Only the first candidate that actually
+ * (`std::vector` from `import cpp "vector"`), then groups that seeded the leading namespace or
+ * anonymous class, then every other C++ group; import order within each tier. Only the first candidate that actually
  * declares the name is used.
  */
 std::vector<size_t> LLVMBackend::CandidateCxxGroupsFor(const std::string& cxxBase)
@@ -4930,7 +4968,7 @@ std::vector<size_t> LLVMBackend::CandidateCxxGroupsFor(const std::string& cxxBas
         const std::string leaf = lastSep == std::string::npos ? cxxBase : cxxBase.substr(lastSep + 2);
         const size_t firstSep = cxxBase.find("::");
         const std::string lead = firstSep == std::string::npos ? cxxBase : cxxBase.substr(0, firstSep);
-        std::vector<size_t> published, byName, byNamespace, rest;
+        std::vector<size_t> published, byName, byNamespace, byAnonymousClass, rest;
         for (size_t i = 0; i < cxxImportGroups_.size(); ++i)
         {
             const CxxImportGroup& g = cxxImportGroups_[i];
@@ -4942,11 +4980,14 @@ std::vector<size_t> LLVMBackend::CandidateCxxGroupsFor(const std::string& cxxBas
                     || std::filesystem::path(h).stem().string() == leaf;
             if (headerIsName) { byName.push_back(i); continue; }
             if (g.namespaces.count(lead) != 0) { byNamespace.push_back(i); continue; }
+            if (g.anonymousNamespaceClassNames.count(lead) != 0)
+            { byAnonymousClass.push_back(i); continue; }
             rest.push_back(i);
         }
         std::vector<size_t> order = std::move(published);
         order.insert(order.end(), byName.begin(), byName.end());
         order.insert(order.end(), byNamespace.begin(), byNamespace.end());
+        order.insert(order.end(), byAnonymousClass.begin(), byAnonymousClass.end());
         order.insert(order.end(), rest.begin(), rest.end());
         return order;
     }
@@ -5559,7 +5600,12 @@ bool LLVMBackend::RequestCxxForeignType(const std::string& cflatName, const std:
                 CEnumEntry e = entries[i];
                 e.enumType = cflatName;
                 e.name = cflatName + "." + bare;
+                // Demand for an unnamed-namespace enum rebinds the extracted spelling: same entity.
+                if (auto anon = cxxAnonEnumeratorFiles_.find(e.name);
+                    anon != cxxAnonEnumeratorFiles_.end() && cxxAnonymousNamespaceClassNames_.count(cflatName))
+                    e.anonNamespaceFile = anon->second;
                 constants.push_back(e);
+                e.anonNamespaceFile.clear();
                 if (!head.isScoped)
                 {
                     e.name = parent.empty() ? bare : parent + "." + bare;
@@ -5651,6 +5697,13 @@ bool LLVMBackend::RequestCxxForeignType(const std::string& cflatName, const std:
         auto bindRequestEnumerator = [&](const std::string& enumSpelling, long long value) {
             std::string spelled = enumSpelling;
             if (spelled.starts_with("enum ")) spelled.erase(0, 5);
+            // Clang spells an unnamed-namespace enum "(anonymous namespace)::E": not C++ text, so drop it.
+            for (const std::string anon = "(anonymous namespace)::"; ;)
+            {
+                const size_t at = spelled.find(anon);
+                if (at == std::string::npos) break;
+                spelled.erase(at, anon.size());
+            }
             const std::string identity = CanonicalCxxForeignIdentity(spelled);
             if (identity.empty())
                 return fail(std::format("'{}' has no bindable C++ enum type '{}'", cxxSpelling, spelled));

@@ -76,6 +76,8 @@ LLVM_ATTRIBUTE_NOINLINE static void SetFunctionPointerArrayViewShape(
 }
 
 std::string FlexibleArrayMemberLengthError(const LLVMBackend::TypeAndValue& type);
+// The class's sole implicit scalar conversion result (`operator int&() &` counts), or empty.
+std::string ClassSoleScalarConversionResult(LLVMBackend* compiler, const std::string& className);
 
 // Every postfix expression that IS the operand of `sizeof` / `&`: the outer one and each
 // parenthesised layer down to the member expression. Empty when the operand is anything more
@@ -1639,7 +1641,16 @@ int ReturnsSingleParameterIndex(
 void SetPointerBorrowReturnSummaries(
     std::vector<LLVMBackend::FunctionSymbol>& overloads,
     const std::vector<LLVMBackend::TypeAndValue>& allParams,
-    bool returnsGlobal, bool returnsParameter, int singleParameterIndex);
+    bool returnsGlobal, bool returnsParameter, int singleParameterIndex,
+    bool returnsInferredOwned = false);
+
+// Inferred ownership of a plain pointer return (see the definition).
+bool ReturnsInferredOwned(CFlatParser::FunctionDefinitionContext* func,
+                          const std::vector<LLVMBackend::TypeAndValue>& allParams,
+                          const IfConstEvaluator& evalIfConst = {},
+                          const std::function<bool(const std::string&)>& isExternCCallee = {});
+// True when every overload of `name` in the backend's function table is an extern C function.
+bool FunctionNameIsExternC(const std::unordered_map<std::string, std::vector<LLVMBackend::FunctionSymbol>>& table, const std::string& name);
 
 bool UniquePointerSourceIsOwned(const LLVMBackend::NamedVariable& source);
 
@@ -7025,7 +7036,8 @@ public:
     // typeName. Used to decide whether a shift operator should dispatch to an overload
     // (member or free) instead of a primitive bit-shift.
     bool HasOperatorOverloadForFirstParam(const std::string& opName, const std::string& typeName);
-    bool HasCxxFreeOperatorForLeftClass(const std::string& typeName, const std::string& opName);
+    bool HasCxxFreeOperatorForLeftClass(const std::string& typeName, const std::string& opName,
+                                        size_t classParameter = 0);
 
     struct ShiftOperand
     {
@@ -7094,6 +7106,7 @@ public:
                                                   ResultUse use = ResultUse::Value);
 
     void LogVoidPointerArithmetic(antlr4::ParserRuleContext* ctx);
+    void LogArrayViewArithmetic(antlr4::ParserRuleContext* ctx);
     // "Is opaque pointee": a C++ record no import completed has no size, so `p + n`, `p++`, `delete p`
     // cannot be lowered. A CFlat struct defined later in the file is not one. Does not log.
     bool IsOpaquePointee(antlr4::ParserRuleContext* ctx, llvm::Type* pointee);
@@ -7233,7 +7246,9 @@ public:
         const std::string& op, antlr4::ParserRuleContext* ctx,
         const LLVMBackend::TypedValue& first,
         const std::function<LLVMBackend::TypedValue(size_t)>& parseOperand,
-        size_t operandCount);
+        const std::function<bool(size_t)>& isSoleTernaryOperand,
+        const std::function<CFlatParser::UnaryExpressionContext*(size_t)>& soleUnaryOperand,
+        size_t operandCount, size_t& resumeAt);
 
     // > 0 while a C++20 rewrite re-enters TryBinaryOperatorOverload; the ADL infix request is
     // made only for the operator as written, where clang applies the rewrites itself.
@@ -7338,7 +7353,8 @@ public:
         // Bitfield word of a bitfield rhs operand: a non-const reference never binds it.
         llvm::Value* rhsBitfieldStorage = nullptr,
         antlr4::ParserRuleContext* enumCompoundRefusalCtx = nullptr,
-        const std::string& enumCompoundOperator = std::string());
+        const std::string& enumCompoundOperator = std::string(),
+        bool* cxxFreeOperatorSelected = nullptr);
 
     LLVMBackend::TypedValue ParseMultiplicativeExpression(CFlatParser::MultiplicativeExpressionContext* ctx,
                                                            ResultUse use = ResultUse::Value);
@@ -8751,7 +8767,7 @@ public:
     // fallback: only the last-resort refusal of a const element no other check proved.
     bool RefuseCxxConstReferentWrite(antlr4::ParserRuleContext* ctx, llvm::Value* destination,
                                      const std::string& operation, bool constElement = false,
-                                     bool fallback = false);
+                                     bool fallback = false, bool wholeObject = false);
     // Every write path: the C/C++ wording first, then the native const checks, then the fallback.
     // True when it refused.
     bool RefuseConstWrite(antlr4::ParserRuleContext* ctx, const LLVMBackend::NamedVariable& target,

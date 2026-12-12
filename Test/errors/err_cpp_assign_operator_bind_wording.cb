@@ -1,0 +1,39 @@
+// A scalar rvalue a C++ class's operator= can only bind to a non-const lvalue reference is refused
+// naming operator= and the bind reason. A class with no operator= at all keeps the storage wording.
+// Discriminator: each block compiles if the refusal is lost, and the wording names the wrong rule.
+import cpp "cpp_asgword.hpp";
+
+extern int main()
+{
+    // Literal rvalue into `operator=(int&)`.
+    expect_error("C++ 'operator=' cannot bind its right operand because the CFlat expression is an rvalue and the parameter is a non-const reference.") {
+        cpp_asgword.RefAssign x = default;
+        x = 7;
+    }
+    // Prvalue call result.
+    expect_error("C++ 'operator=' cannot bind its right operand because the CFlat expression is an rvalue and the parameter is a non-const reference.") {
+        cpp_asgword.RefAssign x = default;
+        x = cpp_asgword.se(3);
+    }
+    // Mixed type: a double rvalue.
+    expect_error("C++ 'operator=' cannot bind its right operand because the CFlat expression is an rvalue and the parameter is a non-const reference.") {
+        cpp_asgword.RefAssign x = default;
+        x = 7.5;
+    }
+    // A declared operator= that is not a non-const lvalue-ref taker (const B&) keeps the storage wording.
+    expect_error("cannot store a single scalar value into struct storage") {
+        cpp_asgword.RefAndB x = default;
+        x = 7;
+    }
+    // Clang accepts x = 7 here via converting BC(int) into const BC&; CFlat refuses (pre-existing) and
+    // must keep the storage wording, not the bind reason.
+    expect_error("cannot store a single scalar value into struct storage") {
+        cpp_asgword.RefB x = default;
+        x = 7;
+    }
+    // No operator= at all: the storage wording is unchanged.
+    expect_error("cannot store a single scalar value into struct storage") {
+        cpp_asgword.NoAssign x = default;
+        x = 7;
+    }
+}

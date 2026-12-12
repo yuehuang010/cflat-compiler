@@ -952,6 +952,7 @@ int LLVMBackend::CxxConstReceiverKind(const NamedVariable& receiver) const
         const bool functionPointer = t.IsFunctionPointer
             || (receiver.HasOriginalArgumentType && receiver.OriginalArgumentType.IsFunctionPointer);
         if (receiver.IsTopLevelConst && (!t.Pointer || functionPointer)) return 1;
+        if (IsCxxFoldedConstObject(receiver)) return 2;
         for (llvm::Value* v : { receiver.Storage, receiver.Primary })
         {
             if (v == nullptr || !v->getType()->isPointerTy()) continue;
@@ -2709,6 +2710,78 @@ bool LLVMBackend::RejectMoveParamFromNonHeapAddress(const std::string& functionN
         return true;
 }
 
+// A method result on an owning temporary's own receiver (`makeBox().t`), a unique field borrow, or a
+// unique<T> accessor keeps the owner's own, more specific diagnostics. Free functions never qualify.
+bool LLVMBackend::DirectCallIsDerivedFromTemp(const llvm::CallBase* call,
+        const FunctionSymbol* symbol, const llvm::Function* fn) const
+{
+        // A pass-through of an owning temporary (`rwPassthru(makeBox().t)`) keeps its own diagnostics.
+        if (FindPendingLaunderTempUniqueField(call) != nullptr
+            || FindLaunderedTempUniqueField(call) != nullptr) return true;
+        const int passed = symbol->ReturnsSingleParameterIndex;
+        if (passed >= 0 && static_cast<unsigned>(passed) < call->arg_size())
+        {
+            llvm::Value* source = call->getArgOperand(static_cast<unsigned>(passed));
+            if (IsOwningPtrTempValue(source) || IsMovedOutPtrValue(source)
+                || IsOwnedNewTemp(source)
+                || FindPendingLaunderTempUniqueField(source) != nullptr) return true;
+        }
+        if (!symbol->IsMethod) return false;
+        if (FindUniqueFieldBorrowReturn(fn) != nullptr) return true;
+        if (!symbol->Parameters.empty() && IsCoreUniqueType(symbol->Parameters.front().TypeName))
+            return true;
+        if (call->arg_size() == 0) return false;
+        llvm::Value* receiver = call->getArgOperand(0);
+        return IsOwningPtrTempValue(receiver) || IsMovedOutPtrValue(receiver)
+            || IsOwnedNewTemp(receiver);
+}
+
+bool LLVMBackend::RejectMoveParamFromBorrowedPointerValue(const std::string& functionName,
+        const std::string& paramName, const NamedVariable& arg, llvm::Value* value)
+{
+        if (value == nullptr || !arg.TypeAndValue.Pointer) return false;
+        std::string source;
+        // An interior pointer is never an owning slot: any GEP is refused, zero offset included (`q + 0`,
+        // `&p->first`), since the owning slot stays live and the sink frees it a second time.
+        if (llvm::isa<llvm::GEPOperator>(value))
+            source = "pointer arithmetic";
+        // A plain-pointer call result is a borrow unless the callee infers it owned (`return new`/owned local).
+        const bool ownedTemp = IsOwnedNewTemp(value) || IsOwningPtrTempValue(value)
+            || IsMovedOutPtrValue(value);
+        if (source.empty() && !ownedTemp)
+            if (auto* call = llvm::dyn_cast<llvm::CallBase>(value))
+            {
+                const llvm::Function* fn = call->getCalledFunction();
+                if (fn == nullptr)
+                {
+                    // Indirect call: the closure's declared return decides (no inference for values).
+                    if (!arg.TypeAndValue.IsMove)
+                        source = "the borrowed result of a function value";
+                }
+                else if (const FunctionSymbol* symbol = FindSymbolForFunction(fn);
+                         symbol != nullptr && !symbol->IsCxx && !symbol->External
+                         && symbol->ReturnType.Pointer && !symbol->ReturnType.IsMove
+                         && !symbol->ReturnsInferredOwned
+                         && !DisplayDiagnosticName(symbol->SourceName).starts_with("operator new")
+                         && !DirectCallIsDerivedFromTemp(call, symbol, fn))
+                    source = std::format("the borrowed result of '{}'",
+                                         DisplayDiagnosticName(symbol->SourceName));
+            }
+        // A C macro wrapper whose pointer arguments include a borrow (`CM(1, &x)`, `CM(new T, s)`).
+        if (source.empty())
+            if (auto* load = llvm::dyn_cast<llvm::LoadInst>(value))
+            {
+                auto* wrapper = llvm::dyn_cast<llvm::CallBase>(load->getPointerOperand());
+                if (wrapper != nullptr && wrapper->getCalledFunction() != nullptr
+                    && wrapper->getCalledFunction()->getName().starts_with("__cflat_free_")
+                    && wrapper->getMetadata("cflat.cmacro.pointer.borrowed") != nullptr)
+                    source = "the borrowed result of a C macro";
+            }
+        if (source.empty()) return false;
+        LogBorrowedPointerMoveSinkError(source, paramName, functionName, "", false);
+        return true;
+}
+
 llvm::Value* LLVMBackend::CreateOperation(const std::string& oper, llvm::Value* left, llvm::Value* right)
 {
         if (left == nullptr)
@@ -2797,6 +2870,19 @@ llvm::Value* LLVMBackend::CreateOperation(Operation op, llvm::Value* left, llvm:
                     return type->isPointerTy() ? std::string("pointer")
                                                : LlvmTypeToTypeName(type);
                 };
+                // A pointer is not a number: only '+=' / '-=' with an integer step reach a pointer.
+                const bool numericCompound = op == Operation::MultiplyAssignment
+                    || op == Operation::DivideAssignment || op == Operation::ModAssignment
+                    || op == Operation::LeftShiftAssignment || op == Operation::RightShiftAssignment
+                    || op == Operation::AndAssignment || op == Operation::OrAssignment
+                    || op == Operation::XorAssignment;
+                if (numericCompound)
+                {
+                    LogError(std::format(
+                        "a pointer is not a number - '{}=' does not apply to a pointer; "
+                        "only '+=' / '-=' with an integer step do", opText));
+                    return nullptr;
+                }
                 LogError(std::format(
                     "cannot apply binary operator '{}' to operands of type '{}' and '{}': "
                     "pointer arithmetic is limited to pointer +/- integer, pointer - pointer, "

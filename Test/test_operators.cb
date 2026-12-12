@@ -1355,6 +1355,7 @@ extern int main()
     if (ternaddrLegs() != 15) return 81;
     if (ternaddrDeepLegs() != 10) return 82;
     if (ternresAcceptLegs() != 7) return 67067;
+    if (ternresPointerLegs() != 3) return 67071;
     if (ternresPrvalueMemberReadLegs() != 4) return 67068;
     if (ternresMemberChainLegs() != 3) return 67069;
     if (nestedReceiverLegs() != 10) return 83;
@@ -1365,6 +1366,9 @@ extern int main()
     if (shiftNativeCallResultLegs() != 6) return 79;
     if (spaceshipLegs() != 54) return 101;
     if (spaceshipForwardDefaultedUse() != 1) return 102;
+    if (natVoidCompoundLegs() != 10) return 103;
+    if (natTernaryLhsCompoundLegs() != 7) return 104;
+    if (ternAsgLegs() != 9) return 105;
     return (callPassed == 12 && terPassed == 23 && ptrOpPassed == 8 && uPassed == 3
         && unsignedLiteralPassed == 8 && unsignedAcceptPassed == 7
         && chainPassed == 11 && softPassed == 1 && promoPassed == 11
@@ -2981,6 +2985,33 @@ int ternaddrLegs()
 
 struct TernresRecord { int value; };
 struct TernresCharField { char value; };
+struct TernresPtrPair { int* left; int* right; };
+// `?:` of two pointer lvalues is the lvalue itself on the LHS of compound, plain, and postfix forms.
+int ternresPointerLegs()
+{
+    int passed = 0;
+    bool t = true;
+    int [4] ternresPtrArr = {10, 20, 30, 40};
+    int* ternresPtrP = &ternresPtrArr[0];
+    int* ternresPtrQ = &ternresPtrArr[2];
+    (t ? ternresPtrP : ternresPtrQ) += 2;
+    (t ? ternresPtrP : ternresPtrQ) -= 1;
+    (t ? ternresPtrP : ternresPtrQ)++;
+    passed += Test("ternres_pointer_compound_lvalue", *ternresPtrP * 1000 + *ternresPtrQ, 30030) ? 1 : 0;
+    t = false;
+    (t ? ternresPtrP : ternresPtrQ) = &ternresPtrArr[3];
+    passed += Test("ternres_pointer_plain_lvalue", *ternresPtrQ, 40) ? 1 : 0;
+    TernresPtrPair ternresPtrPair = default;
+    ternresPtrPair.left = &ternresPtrArr[0];
+    ternresPtrPair.right = &ternresPtrArr[2];
+    t = true;
+    (t ? ternresPtrPair.left : ternresPtrPair.right) += 3;
+    t = false;
+    (t ? ternresPtrPair.left : ternresPtrPair.right) -= 1;
+    passed += Test("ternres_pointer_field_compound_lvalue",
+        *ternresPtrPair.left * 1000 + *ternresPtrPair.right, 40020) ? 1 : 0;
+    return passed;
+}
 TernresRecord makeTernresRecord()
 {
     TernresRecord result;
@@ -3519,5 +3550,134 @@ int spaceshipLegs()
     passed += Test("declared == before defaulted spaceship", equalityBeforeLeft == equalityBeforeRight, false);
     passed += Test("declared == before spaceship does not mask order", equalityBeforeLeft < equalityBeforeRight, true);
 
+    return passed;
+}
+
+// NATERN: a void native compound operator writes its receiver in place; nothing is stored back.
+struct NatVoidAcc { int v = 0;
+    void operator+=(int r) { v = v + r; }
+    void operator-=(int r) { v = v - r; }
+    void operator*=(int r) { v = v * r; }
+    void operator<<=(int r) { v = v << r; }
+    void twice(int r) { *this += r; *this += r; } };
+struct NatVoidWide { int v = 0; void operator+=(i64 r) { v = v + (int)r; } };
+struct NatVoidSum { int v = 0; void operator+=(NatVoidSum o) { v = v + o.v; } };
+struct NatVoidFree { int v = 0; };
+void operator+=(NatVoidFree* f, int r) { f->v = f->v + r; }
+struct NatVoidHolder { NatVoidAcc acc; };
+struct NatVoidMixed { int v = 0; void operator+=(int r) { v = v + r; }
+    NatVoidMixed operator+=(NatVoidMixed o) { v = v + o.v; return *this; } };
+int natVoidDtors = 0;
+struct NatVoidOwned { int* p = nullptr; int n = 0;
+    NatVoidOwned() { p = new int[4]; n = 0; }
+    ~NatVoidOwned() { delete p; natVoidDtors = natVoidDtors + 1; }
+    void operator+=(int r) { p[n] = r; n = n + 1; } };
+int natVoidCompoundLegs()
+{
+    int passed = 0;
+    bool b = natVoidDtors == 0;
+    int k = 4;
+    int j = 6;
+    i64 w = 9;
+    NatVoidAcc a; a.v = 1; a += k;
+    if (a.v == 5) passed++;
+    NatVoidAcc t; t.v = 1; t += (b ? k : j); t += (b ? (b ? 1 : 2) : 3);
+    if (t.v == 6) passed++;
+    NatVoidAcc m; m.v = 10; m -= 3; m *= 2; m <<= 1;
+    if (m.v == 28) passed++;
+    NatVoidWide wide; wide.v = 1; wide += (b ? k : w);
+    if (wide.v == 5) passed++;
+    NatVoidSum s; s.v = 1; NatVoidSum s1; s1.v = 3; NatVoidSum s2; s2.v = 7; s += (b ? s1 : s2);
+    if (s.v == 4) passed++;
+    NatVoidFree f; f.v = 1; f += 4;
+    if (f.v == 5) passed++;
+    NatVoidHolder h; h.acc.v = 1; h.acc += 4; NatVoidAcc[2] arr; arr[1].v = 2; arr[1] += 3;
+    NatVoidAcc* p = &h.acc; *p += 10;
+    if (h.acc.v + arr[1].v == 20) passed++;
+    NatVoidAcc tw; tw.v = 1; tw.twice(3);
+    if (tw.v == 7) passed++;
+    int got = 0;
+    { NatVoidOwned o; o += 3; o += 4; got = o.p[0] + o.p[1] + o.n; }
+    if (got == 9 && natVoidDtors == 1) passed++;
+    NatVoidMixed mx; mx.v = 1; mx += 4; NatVoidMixed mo; mo.v = 10; mx += mo;
+    if (mx.v == 15) passed++;
+    return passed;
+}
+
+// NATERN r3: a `?:` compound LHS writes the SELECTED object, for void and value-returning operators.
+struct NatTernVal { int v = 0; NatTernVal operator+=(int r) { v = v + r * 2; return *this; } };
+struct NatTernHolder { NatVoidAcc acc; };
+int natTernaryLhsCompoundLegs()
+{
+    int passed = 0;
+    int one = natVoidDtors >= 0 ? 1 : 0;
+    int c = one;
+    NatVoidAcc a; NatVoidAcc b;
+    (c ? a : b) += 5; c = 0; (c ? a : b) += 2;
+    if (a.v == 5 && b.v == 2) passed++;
+    NatTernVal va; NatTernVal vb;
+    c = one; (c ? va : vb) += 5; c = 0; (c ? va : vb) += 2;
+    if (va.v == 10 && vb.v == 4) passed++;
+    c = one;
+    NatTernVal vt = ((c ? va : vb) += 1);
+    if (va.v == 12 && vt.v == 12) passed++;
+    NatVoidAcc x; NatVoidAcc y; NatVoidAcc z; int d = one - 1;
+    (c ? (d ? x : y) : z) += 5; (d ? z : (c ? x : y)) += 1;
+    if (x.v == 1 && y.v == 5 && z.v == 0) passed++;
+    NatTernHolder h; NatVoidAcc[2] arr;
+    (c ? h.acc : arr[1]) += 3; c = 0; (c ? h.acc : arr[1]) += 4;
+    NatVoidAcc* p = &h.acc; (c ? arr[0] : *p) += 1;
+    if (h.acc.v == 4 && arr[1].v == 4 && arr[0].v == 0) passed++;
+    c = one;
+    (c ? a : b) -= 1; (c ? a : b) *= 3;
+    if (a.v == 12 && b.v == 2) passed++;
+    int got = 0;
+    { NatVoidOwned o1; NatVoidOwned o2; int dtorsBefore = natVoidDtors;
+      (c ? o1 : o2) += 3; c = 0; (c ? o1 : o2) += 4;
+      got = o1.p[0] + o2.p[0] + o1.n + o2.n + (natVoidDtors - dtorsBefore) * 100; }
+    if (got == 9) passed++;
+    return passed;
+}
+// TERNASG: a plain `=` with a `?:` LHS on native records writes the SELECTED object (as the compound form does).
+struct TernAsgRec { int v = 0; };
+struct TernAsgPair { TernAsgRec x; TernAsgRec y; };
+int ternAsgDtors = 0;
+struct TernAsgDtor { int v = 0; ~TernAsgDtor() { ternAsgDtors = ternAsgDtors + 1; } };
+int ternAsgLegs()
+{
+    int passed = 0;
+    int one = natVoidDtors >= 0 ? 1 : 0;
+    TernAsgRec a; TernAsgRec b; TernAsgRec n; n.v = 70;
+    int c = one;
+    (c ? a : b) = n;
+    if (a.v == 70 && b.v == 0) passed++;
+    TernAsgRec m; m.v = 9; c = 0;
+    (c ? a : b) = m;
+    if (b.v == 9 && a.v == 70) passed++;
+    TernAsgRec a2; int d = 0; c = 0;
+    (c ? a : (d ? a2 : b)) = n;
+    if (b.v == 70 && a2.v == 0) passed++;
+    TernAsgPair p; c = one;
+    (c ? p.x : p.y) = n;
+    if (p.x.v == 70 && p.y.v == 0) passed++;
+    TernAsgRec[2] arr; c = one;
+    (c ? arr[0] : arr[1]) = m;
+    if (arr[0].v == 9 && arr[1].v == 0) passed++;
+    TernAsgRec* pa = &a; TernAsgRec* pb = &b; c = 0;
+    (c ? *pa : *pb) = m;
+    if (b.v == 9) passed++;
+    TernAsgRec q; q.v = 33; c = one;
+    (c ? a : b) = move q;
+    if (a.v == 33) passed++;
+    int xs = 0; int ys = 0; c = one;
+    (c ? xs : ys) = 5;
+    if (xs == 5 && ys == 0) passed++;
+    // Dtor count of the ternary store equals the plain `x = z` store (same temporaries).
+    int before = ternAsgDtors;
+    { TernAsgDtor x; TernAsgDtor y; TernAsgDtor z; z.v = 5; x = z; }
+    int plainDtors = ternAsgDtors - before;
+    before = ternAsgDtors;
+    { TernAsgDtor x; TernAsgDtor y; TernAsgDtor z; z.v = 5; c = one; (c ? x : y) = z; }
+    if (ternAsgDtors - before == plainDtors && plainDtors > 0) passed++;
     return passed;
 }

@@ -1,0 +1,32 @@
+import cpp "cpp_anonsmamb_a.hpp";
+import cpp "cpp_anonsmamb_b.hpp";
+
+// A static data member of a class in an anonymous namespace, reached through two separate import
+// groups: each group owns one object, so a CFlat read, write or address-of has no single referent
+// (ANONVAR's rule for namespace-scope variables). Static member functions are not refused.
+extern int main()
+{
+    expect_error("'AnonSmambTs.s' is ambiguous: C++ static member 's' of anonymous-namespace class 'AnonSmambTs'") {
+        AnonSmambTs.s = 7;
+    }
+    expect_error("'AnonSmambTs.s' is ambiguous: C++ static member 's' of anonymous-namespace class 'AnonSmambTs'") {
+        int x = AnonSmambTs.s;
+    }
+    expect_error("'AnonSmambTs.s' is ambiguous: C++ static member 's' of anonymous-namespace class 'AnonSmambTs'") {
+        int* p = &AnonSmambTs.s;
+    }
+    expect_error("'anonsmamb_nn.AnonSmambNc.s' is ambiguous: C++ static member 's' of anonymous-namespace class 'anonsmamb_nn.AnonSmambNc'") {
+        anonsmamb_nn.AnonSmambNc.s = 7;
+    }
+    expect_error("'anonsmamb_nn.AnonSmambNc.s' is ambiguous: C++ static member 's' of anonymous-namespace class 'anonsmamb_nn.AnonSmambNc'") {
+        int y = anonsmamb_nn.AnonSmambNc.s;
+    }
+    // A static member of a class nested inside an anonymous-namespace class: the owner is the outer one.
+    expect_error("'AnonSmambTo.Ti.u' is ambiguous: C++ static member 'u' of anonymous-namespace class 'AnonSmambTo.Ti'") {
+        AnonSmambTo.Ti.u = 9;
+    }
+    expect_error("'anonsmamb_nn.AnonSmambNc.In.t' is ambiguous: C++ static member 't' of anonymous-namespace class 'anonsmamb_nn.AnonSmambNc.In'") {
+        int z = anonsmamb_nn.AnonSmambNc.In.t;
+    }
+    return anonsmambReadA() - anonsmambReadB();
+}

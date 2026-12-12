@@ -5,6 +5,12 @@ import cpp "cpp_interop_basic.cpp";
 import cpp "cpp_t217_mutable.hpp";
 import cpp "cpp_t450_round2.hpp";
 
+// MVCGLB: `move` of a C++ const global is refused at the move (CFlat's move nulls its source).
+expect_error("cannot move out of const 'srf_gpc'") {
+    int* mvcglbRet() { return move srf_gpc; }
+}
+int mvcglbSink(move int* p) { return *p; }
+
 extern int main()
 {
     // An out-of-line `extern const int`: the object binds, the write does not.
@@ -181,6 +187,37 @@ extern int main()
         const int c = 5;
         int t = srf_takerr(move c);
     }
+    // FOLDGLB: a folded const global is an lvalue, so it cannot bind the non-const `int&&` parameter.
+    expect_error("parameter 'x' of 'srf_fgl_rr' is an rvalue reference; pass 'move <arg>' or a temporary") {
+        int t = srf_fgl_rr(srf_fgl_gci);
+    }
+    // FOLDID: a ?: of two folded const globals is an lvalue too.
+    expect_error("parameter 'x' of 'srf_fid_rr' is an rvalue reference; pass 'move <arg>' or a temporary") {
+        bool b = srf_fid_yes();
+        int t = srf_fid_rr(b ? srf_fgl_gci : srf_fid_g2);
+    }
+    expect_error("parameter 'x' of 'srf_fid_rr' is an rvalue reference; pass 'move <arg>' or a temporary") {
+        bool b = srf_fid_yes();
+        int t = srf_fid_rr(b ? (b ? srf_fgl_gci : srf_fid_g2) : srf_fid_g3);
+    }
+    // FOLDMIX: a folded global beside a non-folded lvalue is still const: a write through the join is refused.
+    expect_error("cannot assign to 'r': it is reached through a pointer to const ('srf_fid_g2')") {
+        bool b = srf_fid_yes();
+        int loc = 5;
+        alias int r = b ? srf_fid_g2 : loc;
+        r = 9;
+    }
+    // FOLDGLB: a mutable alias to a folded const global would write read-only storage.
+    expect_error("cannot take a mutable pointer to 'srf_fgl_gci': it is declared const") {
+        alias int srf_fgl_m = srf_fgl_gci;
+    }
+    // FOLDNS r2: the same for a stored C++ const object, however it is named.
+    expect_error("cannot take a mutable pointer to 'global::srf_fgl_gci': it is declared const") {
+        alias int srf_fgl_m2 = global::srf_fgl_gci;
+    }
+    expect_error("cannot take a mutable pointer to 'cppi.nsobj.kLinked': it is declared const") {
+        alias int srf_fgl_m3 = cppi.nsobj.kLinked;
+    }
     expect_error("the moved const 'double' value cannot bind the non-const rvalue reference parameter 'x'") {
         const double d = 1.5;
         double t = srf_takedrr(move d);
@@ -239,4 +276,9 @@ extern int main()
     expect_error("the moved const 'int*' value cannot bind the non-const rvalue reference parameter") {
         int t = srf_tq(move srf_gpc, 1);
     }
+    expect_error("cannot move out of const 'srf_gpc'") { int* mq = move srf_gpc; }
+    expect_error("cannot move out of const 'srf_gpc'") { int ms = mvcglbSink(move srf_gpc); }
+    expect_error("cannot move out of const 'srf_kcg'") { int mk = move srf_kcg; }
+    expect_error("cannot move out of const 'mvcglb_gpb'") { MvcglbBox* mb = move mvcglb_gpb; }
+    expect_error("cannot move out of const 'mvcglb_gs.p'") { int* mf = move mvcglb_gs.p; }
 }

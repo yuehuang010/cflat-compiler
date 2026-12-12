@@ -485,6 +485,67 @@ inline bool TernaryIsAddressOperand(CFlatParser::ConditionalExpressionContext* c
     }
     return false;
 }
+// True when the `?:` is itself the assignment LHS or the operand of postfix ++/--:
+// `(c ? p : q) += v`, `(c ? p : q) = v`, `(c ? p : q)++`. Such a join names the selected slot.
+inline bool TernaryIsAssignmentTarget(CFlatParser::ConditionalExpressionContext* ctx)
+{
+    antlr4::tree::ParseTree* from = ctx;
+    for (antlr4::tree::ParseTree* node = ctx != nullptr ? ctx->parent : nullptr;
+         node != nullptr; from = node, node = node->parent)
+    {
+        if (auto* assignment = dynamic_cast<CFlatParser::AssignmentExpressionContext*>(node))
+        {
+            if (!HasAssignmentOperator(assignment)) continue;
+            return assignment->unaryExpression() == from;
+        }
+        if (auto* postfix = dynamic_cast<CFlatParser::PostfixExpressionContext*>(node);
+            postfix != nullptr && postfix->children.size() > 1)
+        {
+            auto* op = dynamic_cast<antlr4::tree::TerminalNode*>(postfix->children.back());
+            return postfix->children[0] == from && op != nullptr
+                && (op->getSymbol()->getType() == CFlatParser::PlusPlus
+                    || op->getSymbol()->getType() == CFlatParser::MinusMinus)
+                && postfix->children.size() == 2;
+        }
+        if (auto* primary = dynamic_cast<CFlatParser::PrimaryExpressionContext*>(node);
+            primary != nullptr && primary->expression() != nullptr && primary->LeftParen() != nullptr)
+            continue;
+        auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node);
+        if (rule == nullptr || rule->children.size() != 1) return false;
+    }
+    return false;
+}
+// True when the `?:` is the LHS of an assignment (`=` or `op=`), through parentheses and through the
+// arms of an enclosing `?:`: `(c ? a : (d ? x : y)) = v` names the selected object at every level.
+// *compoundOut reports whether the operator is compound (not `=`).
+inline bool TernaryIsAssignmentTargetLhs(CFlatParser::ConditionalExpressionContext* ctx, bool* compoundOut = nullptr)
+{
+    antlr4::tree::ParseTree* from = ctx;
+    for (antlr4::tree::ParseTree* node = ctx != nullptr ? ctx->parent : nullptr;
+         node != nullptr; from = node, node = node->parent)
+    {
+        if (auto* assignment = dynamic_cast<CFlatParser::AssignmentExpressionContext*>(node))
+        {
+            if (!HasAssignmentOperator(assignment)) continue;
+            if (assignment->unaryExpression() != from || assignment->assignmentOperator() == nullptr) return false;
+            if (compoundOut != nullptr)
+                *compoundOut = assignment->assignmentOperator()->getStart()->getType() != CFlatParser::Assign;
+            return true;
+        }
+        if (auto* primary = dynamic_cast<CFlatParser::PrimaryExpressionContext*>(node);
+            primary != nullptr && primary->expression() != nullptr && primary->LeftParen() != nullptr)
+            continue;
+        if (auto* cond = dynamic_cast<CFlatParser::ConditionalExpressionContext*>(node);
+            cond != nullptr && cond->children.size() > 1)
+        {
+            if (cond->Question() == nullptr || cond->children[0] == from) return false;
+            continue;
+        }
+        auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node);
+        if (rule == nullptr || rule->children.size() != 1) return false;
+    }
+    return false;
+}
 inline bool TernaryIsMemberReceiver(CFlatParser::ConditionalExpressionContext* ctx)
 {
     antlr4::tree::ParseTree* from = ctx;

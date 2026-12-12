@@ -1174,7 +1174,9 @@ LLVMBackend::TypeAndValue MainListener::ParseTypeNameParts(
                     const size_t scope = typeValue.TypeName.rfind('.');
                     if (!compilerLLVM->IsKnownTypeName(typeValue.TypeName)
                         && scope != std::string::npos
-                        && compilerLLVM->IsCxxNamespacePath(typeValue.TypeName.substr(0, scope)))
+                        && (compilerLLVM->IsCxxNamespacePath(typeValue.TypeName.substr(0, scope))
+                            || compilerLLVM->IsCxxAnonymousNamespaceClassName(
+                                typeValue.TypeName.substr(0, scope))))
                     {
                         std::string cxxError;
                         if (!compilerLLVM->TryRequestCxxType(
@@ -1246,7 +1248,9 @@ LLVMBackend::TypeAndValue MainListener::ParseTypeNameParts(
         {
             const size_t scope = typeValue.TypeName.rfind('.');
             if (scope != std::string::npos
-                && compilerLLVM->IsCxxNamespacePath(typeValue.TypeName.substr(0, scope)))
+                && (compilerLLVM->IsCxxNamespacePath(typeValue.TypeName.substr(0, scope))
+                    || compilerLLVM->IsCxxAnonymousNamespaceClassName(
+                        typeValue.TypeName.substr(0, scope))))
             {
                 std::string cxxError;
                 if (!compilerLLVM->TryRequestCxxType(
@@ -2455,6 +2459,9 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                 namedVar.TypeAndValue.IsRvalueRef = false;
                 namedVar.IsRvalue = true;
             }
+            if (opText == "&" && namedVar.Storage == nullptr
+                && compiler->IsCxxFoldedConstObject(namedVar))
+                namedVar.Storage = compiler->CxxFoldedObjectStorage(namedVar.CxxFoldedConstGlobal);
             // A unary operator's result is a new value, never the folded C++ const object (CONSTREST).
             namedVar.CxxFoldedConstGlobal = nullptr;
 

@@ -1,0 +1,16 @@
+// A plain assignment to a `?:` on native records must select an object in both arms: a temporary arm is refused.
+struct TernAsgErrRec { int v = 0; };
+TernAsgErrRec makeTernAsgErrRec() { TernAsgErrRec s; return s; }
+
+extern int main()
+{
+    TernAsgErrRec a; TernAsgErrRec n;
+    int c = 1;
+    expect_error("conditional left operand of an assignment must select an addressable object") {
+        (c ? a : makeTernAsgErrRec()) = n;
+    }
+    expect_error("conditional left operand of an assignment must select an addressable object") {
+        (c ? makeTernAsgErrRec() : a) = n;
+    }
+    return 0;
+}

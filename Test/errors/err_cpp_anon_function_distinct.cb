@@ -1,0 +1,60 @@
+// Same-named anonymous-namespace functions from two headers, each taking its own enum: two
+// declarations, so the call is ambiguous. The candidates must show the enum types, not int.
+import cpp "cpp_anonshr_d1.hpp";
+import cpp "cpp_anonshr_d2.hpp";
+// One header under two macro values: different bodies. A static local: one object per group.
+import cpp "cpp_anonshr_m1.hpp";
+import cpp "cpp_anonshr_m2.hpp";
+import cpp "cpp_anontpl_x.hpp";
+import cpp "cpp_anontpl_y.hpp";
+
+extern int main()
+{
+    expect_error("asU((anonymous namespace)::AsT1), asU((anonymous namespace)::AsT2)") {
+        int r = asU(AsP1);
+    }
+    expect_error("asMac(), asMac()") {
+        int m = asMac();
+    }
+    expect_error("asCnt(), asCnt()") {
+        int c = asCnt();
+    }
+    // Differences outside the body text: a constexpr value, a method, a constructor; state in a method.
+    expect_error("asUseKC(), asUseKC()") {
+        int k = asUseKC();
+    }
+    expect_error("asUseMth(), asUseMth()") {
+        int v = asUseMth();
+    }
+    expect_error("asUseCtor(), asUseCtor()") {
+        int t = asUseCtor();
+    }
+    expect_error("asUseMthState(), asUseMthState()") {
+        int s = asUseMthState();
+    }
+    // A record layout read by sizeof / alignof, and a template called in the body.
+    expect_error("asSz(), asSz()") {
+        int z = asSz();
+    }
+    expect_error("asAl(), asAl()") {
+        int a = asAl();
+    }
+    expect_error("asUseTt(), asUseTt()") {
+        int u = asUseTt();
+    }
+    // A function template in an unnamed namespace reached by two import groups: one copy per group.
+    expect_error("which more than one import group includes; each group has its own copy") {
+        int tv = asTv(1);
+    }
+    expect_error("which more than one import group includes; each group has its own copy") {
+        int tc = asTcnt(1);
+    }
+    // An unnamed-namespace template next to a named one of the same name, either import order.
+    expect_error("too; CFlat cannot tell which one is meant - give the template a named namespace") {
+        int xa = asTfxA(1);
+    }
+    expect_error("too; CFlat cannot tell which one is meant - give the template a named namespace") {
+        int xb = asTfxB(1);
+    }
+    return 0;
+}
