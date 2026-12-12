@@ -1745,6 +1745,67 @@ static bool TernaryJoinIsUnsigned(bool trueUnsigned, unsigned trueBits,
     return trueUnsigned ? trueBits >= falseBits : falseBits >= trueBits;
 }
 
+// An unscoped C++ enum arm reads unsigned through its backing, but clang promotes it first
+// ([conv.prom]: int when the values fit), so the join takes the promoted type's signedness.
+static std::string UnscopedEnumArmPromotedType(LLVMBackend* compiler, const LLVMBackend::TypedValue& shape)
+{
+    if (!shape.hasSourceType || shape.sourceType.IsScopedEnum) return {};
+    const std::string identity = !shape.cxxArithIdentity.empty()
+        ? shape.cxxArithIdentity : shape.sourceType.TypeName;
+    return compiler->CxxEnumPromotedTypeName(identity);
+}
+
+static bool TernaryArmIsUnsigned(LLVMBackend* compiler, const LLVMBackend::TypedValue& shape)
+{
+    const std::string promoted = UnscopedEnumArmPromotedType(compiler, shape);
+    if (!promoted.empty())
+        return LLVMBackend::TypeAndValue{ .TypeName = promoted }.IsUnsignedInteger() != -1;
+    return shape.isUnsigned;
+}
+
+// The one implicit scalar conversion a class offers (its own result name), or empty when none or several.
+static std::string ClassSoleScalarConversionResult(LLVMBackend* compiler, const std::string& className)
+{
+    compiler->EnsureCxxConversionOperatorsProjected(className);
+    const auto* info = compiler->GetCxxClassInfo(className);
+    if (info == nullptr) return {};
+    std::string sole;
+    for (const auto& method : info->directMethods)
+    {
+        // directMethods map a `T&` return as a bare pointer; the clang spelling says it is a reference.
+        CxxReferenceKind returnRef = CxxReferenceKind::None;
+        CxxSpellingWithoutRef(method.raw.retType, &returnRef);
+        const auto& result = method.ret;
+        const bool scalarResult = !result.Pointer || result.IsCxxRef()
+            || result.IsAlias || result.IsRvalueRef || returnRef == CxxReferenceKind::Lvalue;
+        if (!method.spellable || !method.raw.isConversion || method.raw.isExplicit
+            || method.raw.isDeleted || !method.raw.bindRefusal.empty() || !scalarResult
+            || !LLVMBackend::IsPrimitiveTypeName(compiler->ResolveTypeAlias(method.ret.TypeName)))
+            continue;
+        if (!sole.empty() && sole != method.ret.TypeName) return {};
+        sole = method.ret.TypeName;
+    }
+    return sole;
+}
+
+// clang joins an unscoped enum arm with a class arm by the usual arithmetic conversions of the
+// promoted enum and the class's conversion result ([expr.cond]); other joins keep scalarType.
+static LLVMBackend::TypeAndValue ClassArmJoinTarget(LLVMBackend* compiler,
+    const LLVMBackend::TypeAndValue& classType, const LLVMBackend::TypedValue& scalarShape,
+    const LLVMBackend::TypeAndValue& scalarType)
+{
+    const std::string promoted = UnscopedEnumArmPromotedType(compiler, scalarShape);
+    const std::string result = promoted.empty() ? std::string()
+        : ClassSoleScalarConversionResult(compiler, classType.TypeName);
+    if (result.empty()) return scalarType;
+    LLVMBackend::TypeAndValue p{ .TypeName = promoted }, r{ .TypeName = result };
+    if (r.IsFloatingPoint() != -1) return r;
+    const int widthP = p.IsInteger(), widthR = r.IsInteger();
+    if (widthP == -1 || widthR == -1) return scalarType;
+    if (widthR > widthP || (widthR == widthP && r.IsUnsignedInteger() != -1)) return r;
+    return p;
+}
+
 
 
 // Distinct pointer pointees need an explicit cast, except for a direct C++ derived-to-base join.
@@ -2279,11 +2340,291 @@ bool MainListener::UnifyTernaryArmTypes(CFlatParser::ConditionalExpressionContex
             }
         }
 
+        // A C++ scoped enum converts to no other type, so it joins only with the same enum ([expr.cond]).
+        {
+            const bool trueScopedArm = trueShape.hasSourceType && trueShape.sourceType.IsScopedEnum;
+            const bool falseScopedArm = falseShape.hasSourceType && falseShape.sourceType.IsScopedEnum;
+            const bool sameScopedEnum = trueScopedArm && falseScopedArm
+                && trueShape.sourceType.TypeName == falseShape.sourceType.TypeName;
+            if ((trueScopedArm || falseScopedArm) && !sameScopedEnum
+                && (trueValue->getType()->isIntegerTy() || trueValue->getType()->isFloatingPointTy())
+                && (falseValue->getType()->isIntegerTy() || falseValue->getType()->isFloatingPointTy()))
+            {
+                auto armSpelling = [&](const LLVMBackend::TypedValue& shape) {
+                    const bool named = shape.hasSourceType && !shape.sourceType.TypeName.empty();
+                    return SpellType(*compiler, named ? shape.sourceType
+                        : LLVMBackend::TypeAndValue{ .TypeName = "int" });
+                };
+                LogErrorContext(ctx, std::format(
+                    "conditional expression has no common type for '{}' and '{}': a scoped enum converts to no other type",
+                    armSpelling(trueShape), armSpelling(falseShape)));
+            }
+        }
+
         if (trueValue->getType() == falseValue->getType())
             return true;
 
         auto* ft = falseValue->getType();
         auto* tt = trueValue->getType();
+        if (ctx->Question() != nullptr)
+        {
+            auto isCxxClassValue = [&](const LLVMBackend::TypedValue& shape, llvm::Value* value,
+                                       LLVMBackend::TypeAndValue& type) {
+                if (value == nullptr || !value->getType()->isStructTy()) return false;
+                type = shape.hasSourceType ? shape.sourceType : InferTernaryArmType(shape);
+                auto* record = llvm::cast<llvm::StructType>(value->getType());
+                if (type.TypeName.empty() && record->hasName()) type.TypeName = record->getName().str();
+                return compiler->IsCxxRecord(type.TypeName);
+            };
+            auto scalarJoinType = [&](const LLVMBackend::TypedValue& shape, llvm::Value* value,
+                                      antlr4::tree::ParseTree* arm,
+                                      LLVMBackend::TypeAndValue& type) {
+                if (value == nullptr) return false;
+                const std::string identity = !shape.cxxArithIdentity.empty()
+                    ? shape.cxxArithIdentity
+                    : shape.hasSourceType ? shape.sourceType.TypeName : std::string();
+                if (value->getType()->isFloatingPointTy())
+                {
+                    const bool single = value->getType()->isFloatTy();
+                    const std::string expected = single ? "float" : "double";
+                    if (!identity.empty() && identity != expected) return false;
+                    type.TypeName = expected;
+                    return true;
+                }
+                if (!value->getType()->isIntegerTy()) return false;
+                // C integer promotion: an untyped integer narrower than int joins as int.
+                // The LLVM width alone never names an i8, i16 or i32 (untyped literals reach here narrowed).
+                const unsigned width = value->getType()->getIntegerBitWidth();
+                const bool untyped = identity.empty();
+                if (width == 32 && (untyped || identity == "int" || identity == "i32"))
+                {
+                    type.TypeName = "int";
+                    return true;
+                }
+                auto isIntegerLiteralArm = [](antlr4::tree::ParseTree* node) {
+                    auto* postfix = SolePostfixExpressionShape(node);
+                    if (postfix == nullptr || postfix->children.size() != 1) return false;
+                    auto* primary = postfix->primaryExpression();
+                    return primary != nullptr && primary->Constant() != nullptr;
+                };
+                if (width >= 8 && width < 32
+                    && (untyped || (width == 8 && identity == "i8" && isIntegerLiteralArm(arm))))
+                {
+                    type.TypeName = "int";
+                    return true;
+                }
+                // An unscoped enum arm joins as its backing integer (clang promotes the enumerator).
+                const std::string enumName = identity.empty() ? std::string() : compiler->ResolveEnumTypeName(identity);
+                if (!enumName.empty() && !(shape.hasSourceType && shape.sourceType.IsScopedEnum))
+                {
+                    LLVMBackend::TypeAndValue backing{ .TypeName = compiler->GetEnumBackingType(enumName) };
+                    // The promoted type (clang's [conv.prom] target) wins when the arm already has its width.
+                    const std::string promoted = compiler->CxxEnumPromotedTypeName(enumName);
+                    if (!promoted.empty() && compiler->GetType(LLVMBackend::TypeAndValue{ .TypeName = promoted })
+                            == value->getType())
+                        backing.TypeName = promoted;
+                    if (backing.TypeName.empty() || compiler->GetType(backing) != value->getType()) return false;
+                    type = std::move(backing);
+                    return true;
+                }
+                // Other integral arms: the identity must name exactly the generated type.
+                const std::string name = identity.empty()
+                    ? InferTernaryArmType(value).TypeName : identity;
+                if (name.empty()
+                    || !LLVMBackend::IsPrimitiveTypeName(compiler->ResolveTypeAlias(name)))
+                    return false;
+                LLVMBackend::TypeAndValue candidate{ .TypeName = name };
+                if (compiler->GetType(candidate) != value->getType()) return false;
+                type = std::move(candidate);
+                return true;
+            };
+            LLVMBackend::TypeAndValue trueClassType, falseClassType, trueScalarType, falseScalarType;
+            const bool trueClassArm = isCxxClassValue(trueShape, trueValue, trueClassType);
+            const bool falseClassArm = isCxxClassValue(falseShape, falseValue, falseClassType);
+            const bool trueScalarArm = scalarJoinType(trueShape, trueValue, ctx->expression(), trueScalarType);
+            const bool falseScalarArm = scalarJoinType(falseShape, falseValue, ctx->conditionalExpression(), falseScalarType);
+            auto hasImplicitScalarConversion = [&](const LLVMBackend::TypeAndValue& sourceType) {
+                compiler->EnsureCxxConversionOperatorsProjected(sourceType.TypeName);
+                const auto* info = compiler->GetCxxClassInfo(sourceType.TypeName);
+                if (info == nullptr) return false;
+                return std::any_of(info->directMethods.begin(), info->directMethods.end(),
+                    [&](const auto& method) {
+                        const auto& result = method.ret;
+                        // directMethods map a `T&` return as a bare pointer (no reference marks);
+                        // the clang spelling is the only place that says it is a reference.
+                        CxxReferenceKind returnRef = CxxReferenceKind::None;
+                        CxxSpellingWithoutRef(method.raw.retType, &returnRef);
+                        const bool scalarResult = !result.Pointer || result.IsCxxRef()
+                            || result.IsAlias || result.IsRvalueRef
+                            || returnRef == CxxReferenceKind::Lvalue;
+                        return method.spellable && method.raw.isConversion
+                            && !method.raw.isExplicit && !method.raw.isDeleted
+                            && method.raw.bindRefusal.empty() && scalarResult
+                            && LLVMBackend::IsPrimitiveTypeName(
+                                compiler->ResolveTypeAlias(result.TypeName));
+                    });
+            };
+            // [expr.cond]/4: a scalar arm that converts to the class through a non-explicit
+            // one-argument constructor makes the class/scalar pair ambiguous in both directions.
+            auto convertsFromScalar = [&](const LLVMBackend::TypeAndValue& classType) {
+                const auto* info = compiler->GetCxxClassInfoWithConstructors(classType.TypeName);
+                if (info == nullptr) return false;
+                return std::any_of(info->constructors.begin(), info->constructors.end(),
+                    [&](const auto& ctor) {
+                        if (ctor.isExplicit || ctor.isDeleted || ctor.isCopyCtor || ctor.isMoveCtor
+                            || ctor.params.size() < 2)
+                            return false;
+                        for (size_t n = 2; n < ctor.params.size(); ++n)
+                            if (n >= ctor.defaultArgs.size() || ctor.defaultArgs[n].kind.empty())
+                                return false;
+                        const auto& param = ctor.params[1];
+                        return (!param.Pointer
+                                || (param.IsCxxRef() && (param.CxxConstRef() || param.IsRvalueRef)))
+                            && !param.IsCxxRefToPointer
+                            && LLVMBackend::IsPrimitiveTypeName(compiler->ResolveTypeAlias(param.TypeName));
+                    });
+            };
+            auto applyScalarConversion = [&](LLVMBackend::NamedVariable& source,
+                                             const LLVMBackend::TypeAndValue& dest) {
+                auto converted = source;
+                if (compiler->ApplyCxxConversionOperator(converted, dest,
+                        /*allowExplicit*/ false))
+                {
+                    source = std::move(converted);
+                    return true;
+                }
+                const auto* info = compiler->GetCxxClassInfo(source.TypeAndValue.TypeName);
+                if (info == nullptr) return false;
+                for (const auto& method : info->directMethods)
+                {
+                    if (!method.spellable || !method.raw.isConversion || method.raw.isExplicit
+                        || method.raw.isDeleted || !method.raw.bindRefusal.empty()
+                        || !LLVMBackend::IsPrimitiveTypeName(
+                            compiler->ResolveTypeAlias(method.ret.TypeName)))
+                        continue;
+                    LLVMBackend::TypeAndValue intermediate;
+                    intermediate.TypeName = method.ret.TypeName;
+                    if (compiler->ResolveTypeAlias(intermediate.TypeName)
+                        == compiler->ResolveTypeAlias(dest.TypeName))
+                        continue;
+                    converted = source;
+                    if (!compiler->ApplyCxxConversionOperator(converted, intermediate,
+                            /*allowExplicit*/ false))
+                        continue;
+                    llvm::Type* targetType = compiler->GetType(
+                        const_cast<LLVMBackend::TypeAndValue&>(dest));
+                    if (targetType == nullptr) return false;
+                    // The intermediate's own signedness decides the extension (unsigned zero-extends).
+                    if (converted.Primary->getType() != targetType)
+                        converted.Primary = compiler->CreateCast(converted.Primary, targetType,
+                            intermediate.IsUnsignedInteger() == -1, dest.IsUnsignedInteger() != -1);
+                    converted.Storage = nullptr;
+                    converted.TypeAndValue = dest;
+                    converted.TypeAndValue.VariableName.clear();
+                    converted.IsRvalue = true;
+                    converted.IsExplicitMove = false;
+                    converted.IsCxxPrvalueTemp = false;
+                    source = std::move(converted);
+                    return true;
+                }
+                return false;
+            };
+            auto coerceScalarArm = [&](llvm::Value*& value, LLVMBackend::TypedValue& shape,
+                                       bool isUnsigned, llvm::Type* targetType,
+                                       const std::function<void()>& selectArm) {
+                if (value == nullptr || targetType == nullptr || value->getType() == targetType)
+                    return;
+                selectArm();
+                if (value->getType()->isIntegerTy() && targetType->isIntegerTy())
+                    value = compiler->Upconvert(value, targetType, isUnsigned);
+                else
+                    value = compiler->CreateCast(value, targetType, true, isUnsigned);
+                shape.value = value;
+            };
+            if (trueClassArm && falseScalarArm && !falseClassArm)
+            {
+                atTrue();
+                LLVMBackend::NamedVariable source;
+                source.Primary = trueValue;
+                source.BaseType = trueValue->getType();
+                source.TypeAndValue = trueClassType;
+                source.Storage = trueShape.storage != nullptr ? trueShape.storage : trueStorage;
+                source.IsRvalue = trueShape.isRvalue;
+                source.IsExplicitMove = trueShape.isExplicitMove;
+                if (source.Storage == nullptr && !source.IsRvalue && !source.IsExplicitMove)
+                    source.Storage = compiler->StorageOfLoadedCxxObject(source.Primary);
+                source.IsCxxPrvalueTemp = trueShape.isRvalue && !trueShape.isExplicitMove
+                    && source.Storage == nullptr;
+                source.IsCxxPrvalueConditional = trueShape.isCxxPrvalueConditional;
+                if (hasImplicitScalarConversion(trueClassType) && convertsFromScalar(trueClassType))
+                    LogErrorContext(ctx, std::format(
+                        "conditional expression is ambiguous; '{}' can be converted to '{}' and vice versa",
+                        compiler->DisplayCxxClassName(trueClassType.TypeName),
+                        SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName = falseScalarType.TypeName })));
+                const LLVMBackend::TypeAndValue trueClassTarget = ClassArmJoinTarget(
+                    compiler, trueClassType, falseShape, falseScalarType);
+                if (hasImplicitScalarConversion(trueClassType)
+                    && applyScalarConversion(source, trueClassTarget))
+                {
+                    trueValue = source.Primary;
+                    trueShape.value = trueValue;
+                    trueShape.sourceType = trueClassTarget;
+                    trueShape.sourceTypeName = trueClassTarget.TypeName;
+                    trueShape.hasSourceType = true;
+                    trueShape.storage = nullptr;
+                    trueShape.receiverStorage = nullptr;
+                    trueShape.isAlias = false;
+                    trueShape.isRvalue = true;
+                    trueShape.isExplicitMove = false;
+                    trueShape.isCxxPrvalueConditional = false;
+                    coerceScalarArm(falseValue, falseShape, falseIsUnsigned,
+                        trueValue->getType(), atFalse);
+                }
+            }
+            else if (falseClassArm && trueScalarArm && !trueClassArm)
+            {
+                atFalse();
+                LLVMBackend::NamedVariable source;
+                source.Primary = falseValue;
+                source.BaseType = falseValue->getType();
+                source.TypeAndValue = falseClassType;
+                source.Storage = falseShape.storage != nullptr ? falseShape.storage : falseStorage;
+                source.IsRvalue = falseShape.isRvalue;
+                source.IsExplicitMove = falseShape.isExplicitMove;
+                if (source.Storage == nullptr && !source.IsRvalue && !source.IsExplicitMove)
+                    source.Storage = compiler->StorageOfLoadedCxxObject(source.Primary);
+                source.IsCxxPrvalueTemp = falseShape.isRvalue && !falseShape.isExplicitMove
+                    && source.Storage == nullptr;
+                source.IsCxxPrvalueConditional = falseShape.isCxxPrvalueConditional;
+                if (hasImplicitScalarConversion(falseClassType) && convertsFromScalar(falseClassType))
+                    LogErrorContext(ctx, std::format(
+                        "conditional expression is ambiguous; '{}' can be converted to '{}' and vice versa",
+                        compiler->DisplayCxxClassName(falseClassType.TypeName),
+                        SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName = trueScalarType.TypeName })));
+                const LLVMBackend::TypeAndValue falseClassTarget = ClassArmJoinTarget(
+                    compiler, falseClassType, trueShape, trueScalarType);
+                if (hasImplicitScalarConversion(falseClassType)
+                    && applyScalarConversion(source, falseClassTarget))
+                {
+                    falseValue = source.Primary;
+                    falseShape.value = falseValue;
+                    falseShape.sourceType = falseClassTarget;
+                    falseShape.sourceTypeName = falseClassTarget.TypeName;
+                    falseShape.hasSourceType = true;
+                    falseShape.storage = nullptr;
+                    falseShape.receiverStorage = nullptr;
+                    falseShape.isAlias = false;
+                    falseShape.isRvalue = true;
+                    falseShape.isExplicitMove = false;
+                    falseShape.isCxxPrvalueConditional = false;
+                    coerceScalarArm(trueValue, trueShape, trueIsUnsigned,
+                        falseValue->getType(), atTrue);
+                }
+            }
+        }
+
+        ft = falseValue->getType();
+        tt = trueValue->getType();
         auto* strTy = llvm::StructType::getTypeByName(*compiler->context, "string");
         auto isCoreUniqueStruct = [&](llvm::Type* type) -> bool {
             auto* structTy = llvm::dyn_cast<llvm::StructType>(type);
@@ -5013,7 +5354,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                 if (trueStorage == nullptr && llvm::isa_and_nonnull<llvm::PHINode>(trueValue))
                     trueStorage = trueTv.receiverStorage;
                 trueAlias = trueTv.isAlias;
-                trueUnsigned = trueTv.isUnsigned;
+                trueUnsigned = TernaryArmIsUnsigned(compiler, trueTv);
             }
             // Owning-call snapshot of the TRUE arm, taken before the false arm can overwrite the last call.
             // A parenthesized nested ?: arm arrives with its join value but without its TypedValue bits.
@@ -5233,7 +5574,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             auto falseTv = parsedFalse.first;
             falseValue = falseTv.value;
             falseShape = falseTv;
-            falseUnsigned = falseTv.isUnsigned;
+            falseUnsigned = TernaryArmIsUnsigned(compiler, falseTv);
             falseStorage = falseTv.storage;
             // A NESTED `?:` arm publishes its own storage join on receiverStorage: a PHI
             // beside the value PHI names the selected object, so seed this arm from it.
@@ -7452,11 +7793,16 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             ? (llvm::cast<llvm::StructType>(trueValue->getType())->hasName()
                 ? llvm::cast<llvm::StructType>(trueValue->getType())->getName().str() : std::string())
             : std::string();
+        const bool truePrvalueSubobject = trueShape.isRvalue && trueStorage != nullptr
+            && compiler->IsFieldOfOwnedStructTemp(trueStorage, trueValue);
+        const bool falsePrvalueSubobject = falseShape.isRvalue && falseStorage != nullptr
+            && compiler->IsFieldOfOwnedStructTemp(falseStorage, falseValue);
         const bool loweredJoinArms = !cxxTernaryDecl && use != ResultUse::Discard
             && !closureJoinOwnsArms && !trueAlias && !falseAlias
             && (trueExplicitMove || falseExplicitMove || trueJoinSlot != nullptr
                 || falseJoinSlot != nullptr || trueLoweredRetTemp != nullptr
-                || falseLoweredRetTemp != nullptr) && !loweredJoinName.empty()
+                || falseLoweredRetTemp != nullptr || truePrvalueSubobject
+                || falsePrvalueSubobject) && !loweredJoinName.empty()
             && compiler->NeedsCxxLoweringType(loweredJoinName)
             && (trueExplicitMove ? trueStorage != nullptr
                 : trueJoinSlot != nullptr || trueLoweredRetTemp != nullptr || trueStorage != nullptr)
@@ -7496,16 +7842,16 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             llvm::Type* loweredType = trueValue->getType();
             auto* joinTemp = compiler->CreateAlloca(loweredType);
             auto buildLoweredArm = [&](llvm::Value* value, llvm::Value* storage, bool explicitMove,
-                                       llvm::AllocaInst* freshTemp) {
+                                       bool prvalueSubobject, llvm::AllocaInst* freshTemp) {
                 if (freshTemp != nullptr)
                 {
                     compiler->UnregisterOwnedStructTemp(freshTemp);
                     freshTemp->replaceAllUsesWith(joinTemp);
                     return;
                 }
-                if (explicitMove)
+                if (explicitMove || prvalueSubobject)
                 {
-                    compiler->builder->CreateStore(value, storage);
+                    if (explicitMove) compiler->builder->CreateStore(value, storage);
                     // A const lvalue arm makes the composite const: the moved arm is copied.
                     if (lvalueJoinConst())
                         compiler->EmitLoweredMemberwiseCopy(loweredJoinName, loweredType, joinTemp,
@@ -7514,7 +7860,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                         compiler->EmitLoweredMemberwiseMove(loweredJoinName, loweredType, joinTemp,
                             storage, "into a conditional expression");
                     // The source is left a live moved-from object, so its scope exit destroys it.
-                    compiler->MarkStorageNotExplicitlyMovedNull(storage);
+                    if (explicitMove) compiler->MarkStorageNotExplicitlyMovedNull(storage);
                     return;
                 }
                 compiler->EmitLoweredMemberwiseCopy(loweredJoinName, loweredType, joinTemp,
@@ -7536,12 +7882,12 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             };
             // A throwing member copy emits an invoke that splits the arm block: track its new end.
             atTrue();
-            buildLoweredArm(trueValue, trueStorage, trueExplicitMove,
+            buildLoweredArm(trueValue, trueStorage, trueExplicitMove, truePrvalueSubobject,
                 freshArmTemp(trueValue, trueStorage, trueExplicitMove,
                     trueJoinSlot != nullptr ? trueJoinSlot : trueLoweredRetTemp, trueMark));
             trueEnd = compiler->builder->GetInsertBlock();
             atFalse();
-            buildLoweredArm(falseValue, falseStorage, falseExplicitMove,
+            buildLoweredArm(falseValue, falseStorage, falseExplicitMove, falsePrvalueSubobject,
                 freshArmTemp(falseValue, falseStorage, falseExplicitMove,
                     falseJoinSlot != nullptr ? falseJoinSlot : falseLoweredRetTemp, falseMark));
             falseEnd = compiler->builder->GetInsertBlock();
@@ -8080,8 +8426,10 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                 return !compiler->ResolveEnumTypeName(type.TypeName).empty();
             };
             LLVMBackend::TypeAndValue common;
-            // Same-type arms keep their type with no promotion ([expr.cond]/7), lvalues included.
-            if (!left.TypeName.empty() && left.TypeName == right.TypeName)
+            // Same-type arms keep their type with no promotion ([expr.cond]/7), lvalues included. A C
+            // enumerator (EnumBacking "int", RegisterCEnums) and its enum's u32 value differ in type.
+            if (!left.TypeName.empty() && left.TypeName == right.TypeName
+                && left.IntegralSpelling() == right.IntegralSpelling())
                 common = left;
             else
             {
@@ -8092,7 +8440,8 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                     else if (auto promoted = compiler->enumPromotedTypes_.find(enumKey);
                              promoted != compiler->enumPromotedTypes_.end())
                         left.TypeName = promoted->second;
-                    else left.TypeName = compiler->GetEnumBackingType(enumKey);
+                    else left.TypeName = !left.EnumBacking.empty() ? left.EnumBacking
+                        : compiler->GetEnumBackingType(enumKey);
                 }
                 if (isEnum(right))
                 {
@@ -8101,7 +8450,8 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                     else if (auto promoted = compiler->enumPromotedTypes_.find(enumKey);
                              promoted != compiler->enumPromotedTypes_.end())
                         right.TypeName = promoted->second;
-                    else right.TypeName = compiler->GetEnumBackingType(enumKey);
+                    else right.TypeName = !right.EnumBacking.empty() ? right.EnumBacking
+                        : compiler->GetEnumBackingType(enumKey);
                 }
                 auto promoted = [](std::string type) {
                     if (type == "bool" || type == "char" || type == "i8" || type == "u8"
@@ -8566,10 +8916,13 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
                     *compiler, outerExpected.TypeName)));
         const bool uniqueInterfaceDestination = IsOwningUniqueInterfaceField(outerExpected);
         auto trackGlobalUniquePointerArm = [&](llvm::Value* value, llvm::Value* storage,
-                                                const LLVMBackend::TypedValue& shape) {
-            if (!uniquePointerDestination || value == nullptr || storage == nullptr
+                                                const LLVMBackend::TypedValue& shape,
+                                                bool movedPointerLikeDestination) {
+            if ((!uniquePointerDestination && !movedPointerLikeDestination)
+                || value == nullptr || storage == nullptr
                 || !shape.hasSourceType || !shape.sourceType.IsUnique
-                || !shape.sourceType.Pointer || shape.isExplicitMove
+                || !shape.sourceType.Pointer
+                || (shape.isExplicitMove && !movedPointerLikeDestination)
                 || !llvm::isa<llvm::GlobalVariable>(storage))
                 return;
             LLVMBackend::NamedVariable source;
@@ -8799,6 +9152,61 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
                 return false;
             };
             const bool wholeJoinIsMoved = isWholeJoinMove();
+            const bool autoDeclarationDestination = collapseLvalueArms
+                && [&]() {
+                    for (auto* node = static_cast<antlr4::tree::ParseTree*>(ctx);
+                        node != nullptr; node = node->parent)
+                    {
+                        auto* declaration = dynamic_cast<CFlatParser::DeclarationContext*>(node);
+                        if (declaration == nullptr) continue;
+                        auto* specifiers = declaration->declarationSpecifiers();
+                        return specifiers != nullptr
+                            && std::ranges::any_of(specifiers->declarationSpecifier(), [](auto* specifier) {
+                                auto* typeSpecifier = specifier->typeSpecifier();
+                                return typeSpecifier != nullptr && typeSpecifier->Auto() != nullptr;
+                            });
+                    }
+                    return false;
+                }();
+            // `a ?? (b ?? g)` (and `a ?? b ?? g`): the inner join has no published destination, so it
+            // takes the global-arm rule from the enclosing '??' it is a direct operand of.
+            auto inheritsUniqueGlobalArms = [&]() {
+                auto* node = static_cast<antlr4::tree::ParseTree*>(ctx);
+                while (node != nullptr && node->parent != nullptr)
+                {
+                    auto* parent = node->parent;
+                    if (auto* conditional = dynamic_cast<CFlatParser::ConditionalExpressionContext*>(parent);
+                        conditional != nullptr && conditional->QuestionQuestion() != nullptr
+                        && (conditional->logicalOrExpression() == node
+                            || conditional->conditionalExpression() == node))
+                        return std::ranges::find(uniqueGlobalArmJoins_, conditional)
+                            != uniqueGlobalArmJoins_.end();
+                    const bool parenthesized = dynamic_cast<CFlatParser::PrimaryExpressionContext*>(parent)
+                        != nullptr && static_cast<CFlatParser::PrimaryExpressionContext*>(parent)->expression() == node;
+                    if (parent->children.size() != 1 && !parenthesized) return false;
+                    node = parent;
+                }
+                return false;
+            };
+            // A whole `move` join into a `move T*` parameter is a sink: its owning global arm is nulled too.
+            const bool moveSinkGlobalArms = inCallArgument_ && outerExpected.IsMove
+                && outerExpected.Pointer && wholeJoinIsMoved;
+            const bool movedRawPointerDestination = wholeJoinIsMoved
+                && outerExpected.Pointer && !outerExpected.IsUnique
+                && !outerExpected.IsArrayView && !outerExpected.IsInterface;
+            const bool movedPointerLikeDestination = wholeJoinIsMoved
+                && (autoDeclarationDestination
+                    || movedRawPointerDestination);
+            const bool uniqueGlobalArmDestination = uniquePointerDestination || moveSinkGlobalArms
+                || movedRawPointerDestination || inheritsUniqueGlobalArms();
+            // Only unique-destination joins lend their arm lowering to nested '??'. An `auto` move
+            // does not: it would turn a nested struct join into a raw-pointer join it cannot consume.
+            if (uniqueGlobalArmDestination) uniqueGlobalArmJoins_.push_back(ctx);
+            struct UniqueGlobalArmJoinPop {
+                std::vector<const antlr4::ParserRuleContext*>& joins;
+                bool active;
+                ~UniqueGlobalArmJoinPop() { if (active) joins.pop_back(); }
+            } uniqueGlobalArmJoinPop{ uniqueGlobalArmJoins_, uniqueGlobalArmDestination };
             // Null-coalescing: lhs ?? rhs  ->  (lhs != null) ? lhs : rhs
             // Per-arm cast occurrence, exactly as ParseTernaryBranches scopes its two arms.
             llvm::Value* lhs = nullptr;
@@ -8901,8 +9309,13 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
             // materialized. Otherwise the wrapper dtors run at function exit and leave the
             // returned interface pointing at freed storage. Keep the join raw while the two
             // branch-local releases are emitted; the return path boxes it afterward.
-            bool moveUniquePointerJoin = compiler->currentFunctionReturnsOwned
-                && compiler->currentFunctionReturnTV.IsInterface;
+            const bool movedUniquePointerReturn = wholeJoinIsMoved
+                && compiler->currentFunctionReturnsOwned
+                && compiler->currentFunctionReturnTV.Pointer
+                && compiler->currentFunctionReturnTV.IsUnique
+                && !compiler->currentFunctionReturnTV.ElemPointer;
+            bool moveUniquePointerJoin = (compiler->currentFunctionReturnsOwned
+                && compiler->currentFunctionReturnTV.IsInterface) || movedUniquePointerReturn;
             if (moveUniquePointerJoin)
             {
                 auto* lhsStruct = llvm::dyn_cast<llvm::StructType>(lhs->getType());
@@ -8939,11 +9352,15 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
             };
             // An owning unique FIELD lhs (`o.p`) takes the same raw arm: only the taken path nulls it.
             // A field reached through a borrowed `this` keeps the struct join (T466 pins its sink).
-            const bool uniqueFieldJoin = !moveUniquePointerJoin && lhsUniqueFieldRead
+            // A moved `auto` join whose lhs is itself a join ((gg ?? gh) ?? d) keeps the struct shape:
+            // the inner join's result slot is no field owner, so it must not take the raw arm.
+            const bool joinLhsOfAutoMove = autoDeclarationDestination && wholeJoinIsMoved
+                && compiler->FindUniqueFieldReadJoin(lhs) != nullptr;
+            const bool uniqueFieldJoin = !moveUniquePointerJoin && !joinLhsOfAutoMove && lhsUniqueFieldRead
                 && !lhsTv.sourceRootIsBorrowedThisField && ownedUniqueShape(lhs, lhsStorage, lhsTv);
             const bool localUniqueJoin = !moveUniquePointerJoin && !lhsUniqueFieldRead
                 && owningUniqueLocal(lhs, lhsStorage, lhsTv);
-            const bool globalUniqueJoin = uniquePointerDestination && !lhsUniqueFieldRead
+            const bool globalUniqueJoin = uniqueGlobalArmDestination && !lhsUniqueFieldRead
                 && ownedUniqueShape(lhs, lhsStorage, lhsTv)
                 && llvm::isa_and_nonnull<llvm::GlobalVariable>(lhsStorage);
             const bool rawUniqueJoin = uniqueFieldJoin || localUniqueJoin || globalUniqueJoin;
@@ -9203,7 +9620,7 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
                 // An owning unique LOCAL rhs joins like the lhs local: its slot is a join source.
                 const bool rhsOwnedLocal = !moveUniquePointerJoin && !rhsUniqueFieldRead
                     && owningUniqueLocal(rhs, rhsStorage, rhsShape);
-                const bool rhsOwnedGlobal = uniquePointerDestination && !rhsUniqueFieldRead
+                const bool rhsOwnedGlobal = uniqueGlobalArmDestination && !rhsUniqueFieldRead
                     && ownedUniqueShape(rhs, rhsStorage, rhsShape)
                     && llvm::isa_and_nonnull<llvm::GlobalVariable>(rhsStorage);
                 // A raw-pointer coalesce result observes a desugared unique field on its RHS.
@@ -9398,8 +9815,8 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
                 compiler->PropagateBondedValue(lhs, rhs, joined);
                 compiler->RegisterJoinArmCastOccurrence(joined, 0, lhsOcc);
                 compiler->RegisterJoinArmCastOccurrence(joined, 1, rhsOcc);
-                trackGlobalUniquePointerArm(lhs, lhsStorage, lhsTv);
-                trackGlobalUniquePointerArm(rhs, rhsStorage, rhsShape);
+                trackGlobalUniquePointerArm(lhs, lhsStorage, lhsTv, movedPointerLikeDestination);
+                trackGlobalUniquePointerArm(rhs, rhsStorage, rhsShape, movedPointerLikeDestination);
                 compiler->PropagateUniqueFieldRead(lhs, rhs, joined);
                 bool rawJoin = (compiler->IsRawArrayResult(lhs)
                         || compiler->IsRawArrayResult(rhs))
@@ -9468,6 +9885,29 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
                 if (st != nullptr && st->hasName()
                     && compiler->IsCoreUniqueType(st->getName().str()))
                 {
+                    // An `auto` move joins the arms as unique structs: a global unique arm is a join
+                    // source here too, or its slot is never nulled (the pointer branch does this).
+                    auto trackGlobalUniqueStructArm = [&](llvm::Value* value, llvm::Value* storage) {
+                        auto* global = llvm::dyn_cast_or_null<llvm::GlobalVariable>(storage);
+                        auto* slotType = global != nullptr
+                            ? llvm::dyn_cast<llvm::StructType>(global->getValueType()) : nullptr;
+                        if (value == nullptr || slotType == nullptr || !slotType->hasName()
+                            || !compiler->IsCoreUniqueType(slotType->getName().str())) return;
+                        LLVMBackend::NamedVariable source;
+                        source.Primary = value;
+                        source.Storage = storage;
+                        source.BaseType = value->getType();
+                        source.CallerName = compiler->FindVariableNameByStorage(storage);
+                        source.TypeAndValue.IsUnique = true;
+                        source.TypeAndValue.Pointer = true;
+                        source.IsOwning = true;
+                        compiler->RegisterUniqueFieldRead(value, storage, {}, source);
+                    };
+                    if (movedPointerLikeDestination)
+                    {
+                        trackGlobalUniqueStructArm(lhs, lhsStorage);
+                        trackGlobalUniqueStructArm(rhs, rhsStorage);
+                    }
                     compiler->RegisterNullCoalesceJoin(
                         joined, { { lhs, lhsBr->getParent(),
                                         coalesceArmIsProvenBorrow(lhsTv, lhs, lhsStorage),
@@ -9767,7 +10207,7 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
                         auto trueTv = ParseTernaryArmExpression(expressionTrueCtx);
                         trueValue = trueTv.value;
                         trueShape = trueTv;
-                        trueUnsigned = trueTv.isUnsigned;
+                        trueUnsigned = TernaryArmIsUnsigned(compiler, trueTv);
                     }
                 };
                 auto parseFalseArm = [&]() {
@@ -9787,7 +10227,7 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
                         expressionFalseCtx, outerExpected);
                     falseValue = falseTv.value;
                     falseShape = falseTv;
-                    falseUnsigned = falseTv.isUnsigned;
+                    falseUnsigned = TernaryArmIsUnsigned(compiler, falseTv);
                 };
                 {
                     SuppressExplicitNullDerefGuardScope suppressGuard(compiler);

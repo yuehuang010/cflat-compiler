@@ -1,0 +1,6 @@
+// A struct WRAPPING a zero-size CFlat struct, both defined later: refused at module end at the
+// diff site, as for a defined-first wrapper. Its own file: one deferred refusal is reported per compile.
+expect_error("pointer difference: the element type has no size");
+int pdEmptyWrapDiff(PdEmptyW* p, PdEmptyW* q) { return (int)(q - p); }
+struct PdEmptyE2 { };
+struct PdEmptyW { PdEmptyE2 e = default; };

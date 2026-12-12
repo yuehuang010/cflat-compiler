@@ -6500,13 +6500,15 @@ bool FunctionDeclaresReturnType(CFlatParser::FunctionDefinitionContext* func)
         if (spec->typeSpecifier() != nullptr) return true;
     return false;
 }
-std::string DescribeParameterTypes(const std::vector<LLVMBackend::TypeAndValue>& params)
+std::string DescribeParameterTypes(const LLVMBackend& compiler,
+                                   const std::vector<LLVMBackend::TypeAndValue>& params)
 {
     std::string text;
     for (const auto& p : params)
     {
         if (!text.empty()) text += ", ";
-        text += p.TypeName;
+        const std::string unnamed = compiler.CxxUnnamedEnumDiagnosticName(p.TypeName);
+        text += unnamed.empty() ? p.TypeName : unnamed;
         // An array-view param carries Pointer too, but spells as 'T[]', never 'T[]*'.
         if (p.IsArrayView) text += "[]";
         else if (p.Pointer) text += std::string(p.ValuePointerDepth(), '*');

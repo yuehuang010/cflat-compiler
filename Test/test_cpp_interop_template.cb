@@ -181,8 +181,14 @@
 };
 
 import cpp "library/cpp_interop_basic.h";
+import cpp "library/cpp_variadic_cflat_tail.hpp";
+extern int cvt_vararg_c_plain(int n, ...);
+extern int cvt_vararg_c_int(int n, ...);
+extern int cvt_vararg_c_double(int n, ...);
+extern int cvt_vararg_c_ptr(int n, ...);
 import cpp "library/cpp_t55_ternary.hpp";
 import cpp "library/cpp_interop_basic.cpp";
+import cpp "library/cpp_interop_opaque_late_fwd.hpp";
 import cpp "library/cpp_interop_freeoptpl.h";
 import cpp "library/cpp_interop_deleted.h";
 
@@ -253,6 +259,7 @@ import cpp "cassert" define "NDEBUG";
 import cpp "library/cpp_cachekey_box.hpp";
 import cpp "library/cpp_cachekey_leaf_int.hpp";
 import cpp "library/cpp_cachekey_macro_refuse.hpp";
+import cpp "library/cpp_variadic_template_tail.hpp";
 struct T383CppAliasOuter
 {
     struct GCellAlias<T> { int tag = default; };
@@ -639,6 +646,8 @@ struct T358GateHolder { T358Gate<> implicit; T358Gate<int> explicitArg; T358Gate
 
 extern int main()
 {
+    CxxIncNoSig* noSig = nullptr;
+    if (noSig != nullptr) return 298315;
     // T358: clang treats T358Gate<> and T358Gate<int> as the same specialization for overload selection.
     T358Gate<> defaultTypeControl = default;
     T358Gate<int> explicitTypeControl = default;
@@ -4092,6 +4101,34 @@ extern int main()
         if (packedConstructed.value != 37)                                 return 2607;
     }
 
+    // ---- C variadic tails: accepted class and scalar values (section 5400-5413) -----------------
+    {
+        cvt.Plain plain = cvt.Plain(4);
+        if (cvt.vsum(1, plain, 2) != 1)                                     return 5400;
+        char[32] buf = default;
+        if (cvt.fmt(buf, 42) != 2 || buf[0] != '4')                         return 5401;
+        plain.value = 7;
+        if (cvt.read_plain(10, plain) != 17)                                return 5402;
+        if (cvt.read_int(10, 9) != 19)                                      return 5403;
+        if (cvt.read_double(10, 1.1) != 21)                                 return 5404;
+        int varargTarget = 9;
+        if (cvt.read_ptr(10, &varargTarget) != 19)                          return 5405;
+        if (cvt.read_int_fn(10, 9) != 19)                                   return 5406;
+        if (cvt.read_double_fn(10, 1.1) != 21)                              return 5407;
+        if (cvt.read_ptr_fn(10, &varargTarget) != 19)                       return 5408;
+        if (cvt_vararg_c_plain(10, plain) != 17)                            return 5409;
+        if (cvt_vararg_c_int(10, 9) != 19)                                  return 5410;
+        if (cvt_vararg_c_double(10, 1.1) != 21)                             return 5411;
+        if (cvt_vararg_c_ptr(10, &varargTarget) != 19)                      return 5412;
+        if (cvt.read_plain_fn(10, plain) != 17)                             return 5413;
+        cvt.Pair pair = default; pair.a = 3; pair.b = 4;
+        if (cvt.read_pair_fn(1, pair, 7) != 42)                            return 5414;
+        if (cvt.pair_holder.fn(1, pair, 7) != 42)                           return 5415;
+        cvt.Wide wide = default; wide.a = 1; wide.b = 2; wide.c = 3;
+        if (cvt.read_wide_fn(1, wide, 7) != 131)                           return 5416;
+        if (cvt.wide_holder.fn(1, wide, 7) != 131)                          return 5417;
+    }
+
     // ---- global-scope C++ class templates (section 2640-2659) ---------------------------------
     {
         GlobalBox<int> globalInt = default;
@@ -5314,6 +5351,24 @@ extern int main()
     // this file's lookup only: test_cpp_interop_bridge.cb binds it from an earlier group.
     expect_error("Undefined variable CKEYM_LIMIT.") {
         int ckeyRefused = CKEYM_LIMIT;
+    }
+    // CXXCRASH: a trivially copyable class still passes through the `...` of a function template,
+    // a member template and a variadic constructor, and a non-trivial class in a NAMED template
+    // parameter stays legal (clang: 123, 15, 7, 6, 3, 123).
+    {
+        vtt.Plain vttLead = default;
+        vttLead.value = 1;
+        vtt.Plain vttTail = default;
+        vttTail.value = 5;
+        if (vtt.lead(vttLead, 2, 3) != 123) return 76010;
+        if (vtt.tail_of<vtt.Plain>(1, vttTail) != 15) return 76011;
+        vtt.Holder vttHolder = default;
+        if (vttHolder.member(vttTail, 1) != 7) return 76012;
+        if (vtt.Holder.stat(vttTail, 1) != 6) return 76013;
+        vtt.Build vttBuild = vtt.Build(1, 2);
+        if (vttBuild.sum != 3) return 76014;
+        vtt.Counted vttCounted = vtt.Counted(1);
+        if (vtt.lead(vttCounted, 2, 3) != 123) return 76015;
     }
     return 0;
 }

@@ -406,6 +406,15 @@ bool LLVMBackend::ExtractCHeaderClang(const std::vector<std::string>& headerPath
         // Default expressions stay on the harvested surface. Forwarding bodies are requested
         // by overload matching, and cached independently of this header entry.
 
+        // One tag defined twice in this bind (clang reports it): relayed, not cached.
+        if (!raw.tagRedefinitions.empty())
+        {
+            const auto& dup = raw.tagRedefinitions.front();
+            LogError(std::format("clang: {} at {}:{}", dup.message,
+                ShortenImportPathForDisplay(dup.file), dup.line));
+            return false;
+        }
+
         // clang drops dependent decls on prereq errors, so registering the remnants would expose
         // a partial/wrong-sized API. Refuse and let the caller suggest a grouped import.
         if (raw.prereqErrors > 0)
@@ -438,6 +447,10 @@ bool LLVMBackend::ExtractCHeaderClang(const std::vector<std::string>& headerPath
         {
             if (re.isScoped && !re.enumType.empty()) RegisterScopedEnumType(re.enumType);
             if (!re.enumType.empty()) importedEnumTypes_.insert(re.enumType);
+            // An unnamed-enum parameter maps to its key only once the key is known, as on a warm
+            // rebind; without it the signature binds the parameter as plain int.
+            if (cxxMode && re.isUnnamedEnum && !re.name.empty())
+                RememberCxxUnnamedEnumKey(re.enumType, CxxNameFromCflat(re.name));
             if (re.enumType.empty() || re.underlyingType.empty()) continue;
             TypeAndValue backing;
             if (MapCTypeToTypeAndValue(re.underlyingType, backing, cxxMode))
@@ -468,6 +481,7 @@ bool LLVMBackend::ExtractCHeaderClang(const std::vector<std::string>& headerPath
             llvm::TimeTraceScope adoptScope("AdoptTypedefs", headerPath);
             AdoptRawTypedefs(raw);
         }
+        CollectTypeAliases(raw, outTypeAliases);
 
         // Records first so struct-by-value param/return types resolve; pruned to the by-value
         // closure so dependency structs (e.g. POINT for MSG) are included but unrelated ones aren't.
@@ -482,7 +496,6 @@ bool LLVMBackend::ExtractCHeaderClang(const std::vector<std::string>& headerPath
             // are registered, so the user can write MSG/RECT/WNDCLASSEXA, not tagMSG/...
             CollectRecordTypedefAliases(raw, outAliases);
             RegisterRecordAliases(outAliases);
-            CollectTypeAliases(raw, outTypeAliases);
             if (cxxMode) RegisterTypeAliasSymbols(outTypeAliases, true);
             RegisterCxxFunctionPointerAbis(raw.functionPointerAbis);
         }
@@ -530,6 +543,8 @@ bool LLVMBackend::ExtractCHeaderClang(const std::vector<std::string>& headerPath
         {
                 CEnumEntry e;
                 e.name = re.name; e.enumType = re.enumType; e.underlyingType = re.underlyingType;
+                e.isUnnamedEnum = re.isUnnamedEnum;
+                e.isTypeOnly = re.isTypeOnly;
                 e.promotedType = re.promotedType;
                 e.isScoped = re.isScoped;
                 e.value = re.value;
@@ -756,6 +771,11 @@ std::string LLVMBackend::DeclaredPrimitiveIdentityForCxxArgument(const NamedVari
  */
 bool LLVMBackend::CxxImportedEnumElementSpelling(const std::string& cflatType, std::string& out) const
 {
+        if (std::string spelling = CxxUnnamedEnumTypeSpelling(cflatType); !spelling.empty())
+        {
+            out = std::move(spelling);
+            return true;
+        }
         const std::string enumKey = ResolveEnumTypeName(cflatType);
         if (enumKey.empty() || importedEnumTypes_.count(enumKey) == 0 || IsScopedEnumTypeName(enumKey))
             return false;
@@ -788,6 +808,13 @@ bool LLVMBackend::CxxSpellingForCflatType(const std::string& cflatType, std::str
         std::string base = cflatType;
         int ptr = 0;
         while (!base.empty() && base.back() == '*') { base.pop_back(); ++ptr; }
+        // An unnamed enum's CFlat key is not C++: every wrapper spells its alias.
+        if (std::string spelling = CxxUnnamedEnumTypeSpelling(base); !spelling.empty())
+        {
+            out = std::move(spelling);
+            for (int i = 0; i < ptr; ++i) out += " *";
+            return true;
+        }
         if (ptr == 0 && !StdOrderingCategoryOf(base).empty())
         {
             out = base;
@@ -3166,26 +3193,49 @@ bool LLVMBackend::RequestCxxVariadicCallAbi(
         const FunctionSymbol& candidate, const std::vector<NamedVariable>& arguments,
         cflat_cinterop::RawAbi& abi, std::string& error)
 {
+        return RequestCxxVariadicCallAbiImpl(&candidate, nullptr, arguments, abi, error);
+}
+
+bool LLVMBackend::RequestCxxVariadicCallAbi(
+        const TypeAndValue& functionPointer, const std::vector<NamedVariable>& arguments,
+        cflat_cinterop::RawAbi& abi, std::string& error)
+{
+        return RequestCxxVariadicCallAbiImpl(nullptr, &functionPointer, arguments, abi, error);
+}
+
+bool LLVMBackend::RequestCxxVariadicCallAbiImpl(
+        const FunctionSymbol* candidate, const TypeAndValue* functionPointer,
+        const std::vector<NamedVariable>& arguments, cflat_cinterop::RawAbi& abi,
+        std::string& error)
+{
         error.clear();
-        if (!candidate.IsCxx || !candidate.Variadic || candidate.UniqueName.empty()
-            || arguments.size() <= candidate.Parameters.size())
+        if ((candidate == nullptr) == (functionPointer == nullptr))
+            return false;
+        const size_t fixedCount = candidate != nullptr
+            ? candidate->Parameters.size() : functionPointer->FuncPtrParams.size();
+        if (arguments.size() <= fixedCount
+            || (candidate != nullptr
+                && (!candidate->IsCxx || !candidate->Variadic || candidate->UniqueName.empty()))
+            || (functionPointer != nullptr
+                && (!functionPointer->IsThinFnPtr() || !functionPointer->FuncPtrVariadic)))
             return false;
 
         size_t primary = static_cast<size_t>(-1);
         std::string primaryType;
-        if (candidate.IsMethod && !candidate.Parameters.empty())
+        std::string functionPointerSpelling;
+        if (candidate != nullptr && candidate->IsMethod && !candidate->Parameters.empty())
         {
-            auto owner = cxxTypeOwnerGroup_.find(candidate.Parameters.front().TypeName);
+            auto owner = cxxTypeOwnerGroup_.find(candidate->Parameters.front().TypeName);
             if (owner != cxxTypeOwnerGroup_.end())
             {
                 primary = owner->second;
                 primaryType = owner->first;
             }
         }
-        else
+        else if (candidate != nullptr)
         {
-            const std::string& name = candidate.SourceName.empty()
-                ? candidate.UniqueName : candidate.SourceName;
+            const std::string& name = candidate->SourceName.empty()
+                ? candidate->UniqueName : candidate->SourceName;
             auto owner = cxxFunctionOwnerGroup_.find(name);
             if (owner != cxxFunctionOwnerGroup_.end()) primary = owner->second;
             else if (const size_t dot = name.rfind('.'); dot != std::string::npos)
@@ -3196,27 +3246,43 @@ bool LLVMBackend::RequestCxxVariadicCallAbi(
                     primaryType = memberOwner->first;
                 }
         }
-        if (primary >= cxxImportGroups_.size()) return false;
-
         std::string receiverTypeSpelling;
-        if (candidate.IsMethod && !candidate.Parameters.empty())
-            CxxSpellingForCflatType(candidate.Parameters.front().TypeName,
+        if (candidate != nullptr && candidate->IsMethod && !candidate->Parameters.empty())
+            CxxSpellingForCflatType(candidate->Parameters.front().TypeName,
                                     receiverTypeSpelling);
 
         std::vector<size_t> dependencies;
         std::unordered_set<std::string> visited;
-        // The receiver's owner request compiled against more than its primary group.
         if (!primaryType.empty()) CollectCxxTypeOwnerGroups(primaryType, dependencies, visited);
+        if (functionPointer != nullptr)
+        {
+            if (!CxxThinFunctionPointerSpelling(*functionPointer, functionPointerSpelling))
+                return false;
+            TypeAndValue returnType;
+            std::vector<TypeAndValue> fixedParams;
+            UnpackFuncPtrSignature(*functionPointer, returnType, fixedParams);
+            auto addSignatureOwner = [&](const TypeAndValue& type) {
+                if (type.TypeName.empty()) return;
+                CollectCxxTypeOwnerGroups(type.TypeName, dependencies, visited);
+                if (primary >= cxxImportGroups_.size())
+                    if (auto owner = cxxTypeOwnerGroup_.find(type.TypeName);
+                        owner != cxxTypeOwnerGroup_.end())
+                        primary = owner->second;
+            };
+            addSignatureOwner(returnType);
+            for (const TypeAndValue& param : fixedParams) addSignatureOwner(param);
+        }
+
         std::vector<std::string> tailSpellings;
-        tailSpellings.reserve(arguments.size() - candidate.Parameters.size());
+        tailSpellings.reserve(arguments.size() - fixedCount);
         uint64_t requestHash = 14695981039346656037ULL;
         auto hashText = [&](const std::string& text) {
             for (unsigned char byte : text)
                 requestHash = (requestHash ^ byte) * 1099511628211ULL;
         };
-        hashText(candidate.UniqueName);
+        hashText(candidate != nullptr ? candidate->UniqueName : functionPointerSpelling);
         if (!receiverTypeSpelling.empty()) hashText(receiverTypeSpelling);
-        for (size_t i = candidate.Parameters.size(); i < arguments.size(); ++i)
+        for (size_t i = fixedCount; i < arguments.size(); ++i)
         {
             const NamedVariable& argument = arguments[i];
             const TypeAndValue& type = argument.TypeAndValue;
@@ -3260,9 +3326,15 @@ bool LLVMBackend::RequestCxxVariadicCallAbi(
             tailSpellings.push_back(spelling);
             hashText(spelling);
             if (!cflatType.empty())
+            {
+                if (primary >= cxxImportGroups_.size())
+                    if (auto owner = cxxTypeOwnerGroup_.find(cflatType);
+                        owner != cxxTypeOwnerGroup_.end())
+                        primary = owner->second;
                 CollectCxxTypeOwnerGroups(cflatType, dependencies, visited);
+            }
         }
-        if (tailSpellings.empty()) return false;
+        if (tailSpellings.empty() || primary >= cxxImportGroups_.size()) return false;
 
         CxxRequestGroup group = MakeCxxRequestGroup(primary, dependencies);
         if (group.headers.empty()) return false;
@@ -3284,16 +3356,27 @@ bool LLVMBackend::RequestCxxVariadicCallAbi(
             aliasSource += "using " + alias + " = " + tailSpellings[i] + ";\n";
             aliases.push_back(std::move(alias));
         }
+        std::string functionPointerAlias;
+        if (functionPointer != nullptr)
+        {
+            functionPointerAlias = aliasStem + "fn";
+            aliasSource += "using " + functionPointerAlias + " = "
+                + functionPointerSpelling + ";\n";
+            aliasSource += "static_assert(sizeof(" + functionPointerAlias + ") > 0);\n";
+        }
 
         cflat_cinterop::VariadicCallAbiRequest callRequest;
-        callRequest.targetLinkageName = candidate.UniqueName;
-        callRequest.instanceMethod = candidate.IsMethod;
+        callRequest.targetLinkageName = candidate != nullptr ? candidate->UniqueName : "";
+        callRequest.instanceMethod = candidate != nullptr && candidate->IsMethod;
         callRequest.receiverTypeAlias = receiverAlias;
+        callRequest.functionPointerTypeAlias = functionPointerAlias;
         callRequest.argumentTypeAliases = aliases;
         const std::string requestSource = BuildCxxRequestIncludes(group) + aliasSource;
         const std::vector<std::string> requestArgs = BuildCxxRequestClangArgs(group);
 
-        const std::string cacheName = "T204 variadic call ABI " + candidate.UniqueName;
+        const std::string cacheName = candidate != nullptr
+            ? "T204 variadic call ABI " + candidate->UniqueName
+            : "T204 variadic function pointer ABI " + functionPointerSpelling;
         const std::string cacheKey = CxxTypeRequestCacheKey(
             group, cacheName, requestSource, requestArgs, /*emitDefinitions*/ false) + "|T204VARABI";
         CFileSigCacheEntry cached;
@@ -3645,6 +3728,7 @@ std::string LLVMBackend::CxxRejectedOwnerProbesKey(const CxxRequestGroup& group)
         raw.name = cached.name;
         raw.isUnion = cached.isUnion;
         raw.isCxx = cached.isCxx;
+        raw.isOpaqueForward = cached.isOpaqueForward;
         raw.specialMembersPending = cached.specialMembersPending;
         raw.isPacked = cached.isPacked;
         raw.sizeBytes = cached.sizeBytes;
@@ -4875,8 +4959,9 @@ static bool CxxBraceElementNarrows(const LLVMBackend::NamedVariable& source, llv
         // target represents exactly is exempt, floating -> integer never is.
         const bool srcUnsigned = have->isIntegerTy(1)
             || source.TypeAndValue.IsUnsignedInteger() != -1;
-        auto* constInt = source.CxxConstantValue != nullptr ? source.CxxConstantValue
-                                                            : llvm::dyn_cast<llvm::ConstantInt>(value);
+        auto* constInt = source.CxxBraceSignedOverflow ? nullptr
+            : source.CxxConstantValue != nullptr ? source.CxxConstantValue
+                                                 : llvm::dyn_cast<llvm::ConstantInt>(value);
         auto* constFp = llvm::dyn_cast<llvm::ConstantFP>(value);
         bool narrows = false;
         // `int` and `unsigned` share one LLVM type: same type is exempt only with equal sign.
@@ -4893,15 +4978,15 @@ static bool CxxBraceElementNarrows(const LLVMBackend::NamedVariable& source, llv
         }
         else if (have->isFloatingPointTy())
         {
+            // A constant is exempt when its value is in range, exact or not (clang: 0.1 into float is fine).
             bool lossy = false;
             llvm::APFloat narrowed = constFp != nullptr ? constFp->getValueAPF()
                                                         : llvm::APFloat(0.0);
             narrows = elementTy->getPrimitiveSizeInBits().getFixedValue()
                     < have->getPrimitiveSizeInBits().getFixedValue()
                 && (constFp == nullptr
-                    || narrowed.convert(elementTy->getFltSemantics(),
-                           llvm::APFloat::rmNearestTiesToEven, &lossy) != llvm::APFloat::opOK
-                    || lossy);
+                    || (narrowed.convert(elementTy->getFltSemantics(),
+                           llvm::APFloat::rmNearestTiesToEven, &lossy) & llvm::APFloat::opOverflow) != 0);
         }
         else
         {
@@ -4924,10 +5009,10 @@ static bool CxxBraceElementNarrows(const LLVMBackend::NamedVariable& source, llv
 
 bool LLVMBackend::CheckCxxBraceNarrowing(const CxxBraceArgument& brace, const std::string& element,
                                          const std::string& owner, const char* role,
-                                         std::string& error)
+                                         std::string& error, bool boolElement)
 {
         TypeAndValue elementType;
-        if (!IsCxxScalarBraceElement(element)
+        if (!((boolElement && element == "bool") || IsCxxScalarBraceElement(element))
             || !MapCTypeToTypeAndValue(element, elementType, true))
             return true;
         llvm::Type* elementTy = GetType(elementType);

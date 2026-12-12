@@ -1,0 +1,7 @@
+// One C enum tag with two definitions (one value needs more than int): the second is refused.
+// A file takes one file-scope expect_error, so this is its own file.
+import "c_tag_enum_a.h";
+expect_error("C enum 'CTagEnum' is defined differently in");
+import "c_tag_enum_b.h";
+
+extern int main() { return 0; }

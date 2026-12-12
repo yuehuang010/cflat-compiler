@@ -1,0 +1,5 @@
+// One C struct tag with two layouts in one grouped import (one TU): clang reports the redefinition, relayed with the clang: prefix.
+expect_error("redefinition of 'CTagClash'");
+import { "c_tag_clash_a.h", "c_tag_clash_b.h" };
+
+extern int main() { return 0; }

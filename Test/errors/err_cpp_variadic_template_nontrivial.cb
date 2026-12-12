@@ -1,0 +1,35 @@
+// CXXCRASH: a non-trivial C++ class in the `...` tail of a function template, a member template or
+// a variadic constructor is clang's error, reported at the call. Pre-fix each compiled (the wrapper
+// silences clang's warnings) and the program trapped when the call ran.
+import cpp "cpp_variadic_template_tail.hpp";
+
+extern int main()
+{
+    vtt.Counted counted = vtt.Counted(3);
+    expect_error("cannot pass object of non-trivial type 'vtt::Counted' through variadic function") {
+        int a = vtt.lead(counted, 2, counted);
+    }
+    expect_error("cannot pass object of non-trivial type 'vtt::Counted' through variadic function") {
+        int b = vtt.lead(vtt.Counted(1), 2, vtt.Counted(4));
+    }
+    expect_error("cannot pass object of non-trivial type 'vtt::Counted' through variadic function") {
+        int c = vtt.tail_of<vtt.Counted>(1, counted);
+    }
+    expect_error("cannot pass object of non-trivial type 'vtt::Counted' through variadic method") {
+        vtt.Holder holder = default;
+        int d = holder.member(counted, counted);
+    }
+    expect_error("cannot pass object of non-trivial type 'vtt::Counted' through variadic function") {
+        int e = vtt.Holder.stat(counted, move counted);
+    }
+    expect_error("cannot pass object of non-trivial type 'vtt::Counted' through variadic constructor") {
+        vtt.Build built = vtt.Build(1, counted);
+    }
+    expect_error("cannot pass object of non-trivial type 'vtt::Counted' through variadic constructor") {
+        vtt.BuildT<int> builtT = vtt.BuildT<int>(1, counted);
+    }
+    expect_error("cannot pass object of non-trivial type 'vtt::Counted' through variadic constructor") {
+        vtt.Build* heap = new vtt.Build(1, counted);
+    }
+    return 0;
+}

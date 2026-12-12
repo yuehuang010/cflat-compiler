@@ -2919,6 +2919,8 @@ nlohmann::json LLVMBackend::EnumToJson(const CEnumEntry& e)
 {
         nlohmann::json j = {{"n", e.name}, {"v", e.value}, {"ln", e.line}, {"co", e.col}};
         if (!e.enumType.empty()) j["et"] = e.enumType;
+        if (e.isUnnamedEnum) j["ue"] = true;
+        if (e.isTypeOnly) j["to"] = true;
         if (!e.underlyingType.empty()) j["ut"] = e.underlyingType;
         if (!e.promotedType.empty()) j["pt"] = e.promotedType;
         if (e.isScoped) j["sc"] = true;
@@ -2933,6 +2935,8 @@ LLVMBackend::CEnumEntry LLVMBackend::EnumFromJson(const SjVal& j)
         e.line = j.value("ln", 1);
         e.col = j.value("co", 0);
         e.enumType = j.value("et", std::string{});
+        e.isUnnamedEnum = j.value("ue", false);
+        e.isTypeOnly = j.value("to", false);
         e.underlyingType = j.value("ut", std::string{});
         e.promotedType = j.value("pt", std::string{});
         e.isScoped = j.value("sc", false);
@@ -3061,6 +3065,8 @@ nlohmann::json LLVMBackend::CxxMemberToJson(
                             {"pt", m.paramTypes}, {"pn", m.paramNames},
                             {"ln", m.line}, {"co", m.col}};
         if (!m.linkageName.empty()) j["lk"] = m.linkageName;
+        if (!m.overrideRetType.empty())       j["ort"] = m.overrideRetType;
+        if (!m.overrideParamTypes.empty())    j["opt"] = m.overrideParamTypes;
         PathToJson(j, m.file, files);
         if (m.variadic)             j["va"] = true;
         if (m.isInline)             j["il"] = true;
@@ -3126,6 +3132,8 @@ cflat_cinterop::RawCxxMember LLVMBackend::CxxMemberFromJson(
         m.col         = j.value("co", 0);
         if (j.contains("pt")) m.paramTypes = j["pt"].to_string_vector();
         if (j.contains("pn")) m.paramNames = j["pn"].to_string_vector();
+        m.overrideRetType      = j.value("ort", std::string{});
+        if (j.contains("opt")) m.overrideParamTypes = j["opt"].to_string_vector();
         m.variadic             = j.value("va", false);
         m.isInline             = j.value("il", false);
         m.requiresConstructorWrapper = j.value("cw", false);
@@ -3228,6 +3236,7 @@ nlohmann::json LLVMBackend::RecordToJson(const CRecordEntry& r, CCachePathTable*
         // C++ layout facts drive CreateStructType's alignment/packing; dropping them on a warm
         // cache would silently re-lay-out the record.
         if (r.isCxx)    j["cx"] = true;
+        if (r.isOpaqueForward) j["of"] = true;
         if (r.isPacked) j["pk"] = true;
         if (r.isTrivial) j["tv"] = true;
         if (r.isTriviallyCopyable) j["tc"] = true;
@@ -3368,6 +3377,7 @@ LLVMBackend::CRecordEntry LLVMBackend::RecordFromJson(const SjVal& j, const CCac
         r.inScope = j.value("sc", true);
         r.uuid    = j.value("id", std::string{});
         r.isCxx    = j.value("cx", false);
+        r.isOpaqueForward = j.value("of", r.isCxx && j.value("sz", uint64_t{0}) == 0);
         r.isPacked = j.value("pk", false);
         r.isTrivial = j.value("tv", false);
         r.isTriviallyCopyable = j.value("tc", false);
@@ -3886,6 +3896,7 @@ bool LLVMBackend::TryLoadCHeaderDiskCache(
         // v129 stamps every entry with the compiler build that wrote it ("cstamp").
         // v233 records const on a C++ reference to an array field so indexed writes are refused.
         // v363 carries direct C++ member names so base fields and methods respect hiding.
+        // v369 carries C++ enums with no enumerators as type-only entries ("to").
         if (version != kCHeaderCacheVersion) return cacheMiss("cache version");
         // Under CacheBuildStampEnabled() an entry is the output of the build that wrote it. The
         // disk key leaves the stamp out so a rebuild overwrites entries in place.

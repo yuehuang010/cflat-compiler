@@ -1419,8 +1419,25 @@ llvm::Value* LLVMBackend::ConvertCxxOperatorFloatOperand(llvm::Value* value, con
             : builder->CreateFPToSI(value, targetType);
 }
 
-// An unnamed-enum enumerator (a constant macro naming one shares its global): CFlat holds it as
-// int, so C++ overloads and templates are told its enum type. Lvalues keep master's int handling.
+void LLVMBackend::DropUnnamedEnumMacroIdentity(std::vector<NamedVariable>& arguments) const
+{
+        for (NamedVariable& arg : arguments)
+        {
+            auto* gv = llvm::dyn_cast_or_null<llvm::GlobalVariable>(arg.Storage);
+            if (gv == nullptr || cxxUnnamedEnumMacros_.count(gv->getName().str()) == 0
+                || arg.TypeAndValue.Pointer)
+                continue;
+            if (!ResolveEnumTypeName(arg.TypeAndValue.TypeName).empty())
+            {
+                arg.TypeAndValue.TypeName = "int";
+                arg.TypeAndValue.EnumBacking.clear();
+            }
+            if (!ResolveEnumTypeName(arg.InferSourceTypeName).empty()) arg.InferSourceTypeName.clear();
+        }
+}
+
+// An unnamed-enum enumerator (a constant macro naming one shares its global) retains its identity
+// for C++ overload and template wrappers.
 bool LLVMBackend::IsUnnamedEnumValue(const NamedVariable& arg) const
 {
         if (arg.TypeAndValue.Pointer || arg.TypeAndValue.ElemPointer) return false;
@@ -1447,6 +1464,126 @@ std::string LLVMBackend::CxxUnnamedEnumValueSpelling(const NamedVariable& arg) c
 {
         if (!IsUnnamedEnumValue(arg)) return {};
         return "decltype(" + *CxxUnnamedEnumExpression(arg.Storage) + ")";
+}
+
+std::string LLVMBackend::CxxUnnamedEnumAliasForType(const std::string& typeName) const
+{
+        std::string base = typeName;
+        while (!base.empty() && base.back() == '*') base.pop_back();
+        if (base.rfind("enum ", 0) == 0) base.erase(0, 5);
+        for (size_t pos; (pos = base.find("::")) != std::string::npos; )
+            base.replace(pos, 2, ".");
+        // An unnamed enum's CFlat key names its alias directly (the key is not a registered enum).
+        if (auto alias = cxxUnnamedEnumAliasByType_.find(base); alias != cxxUnnamedEnumAliasByType_.end())
+            return alias->second;
+        std::string enumKey = ResolveEnumTypeName(base);
+        if (enumKey.empty() && enumBackingTypes.count(base) != 0) enumKey = base;
+        if (!enumKey.empty())
+            if (auto alias = cxxUnnamedEnumAliasByType_.find(enumKey);
+                alias != cxxUnnamedEnumAliasByType_.end())
+                return alias->second;
+        return cxxUnnamedEnumAliases_.count(base) != 0 ? base : std::string();
+}
+
+std::string LLVMBackend::CxxUnnamedEnumAliasForArgument(const NamedVariable& arg) const
+{
+        if (cxxMacroIdentitySuppressed_ && HasUnnamedEnumMacroArgument({ arg })) return {};
+        if (std::string alias = CxxUnnamedEnumAliasForType(arg.TypeAndValue.TypeName);
+            !alias.empty())
+            return alias;
+        if (std::string alias = CxxUnnamedEnumAliasForType(arg.InferSourceTypeName);
+            !alias.empty())
+            return alias;
+        if (arg.Storage != nullptr)
+        {
+            if (const TypeAndValue* declared = FindDeclaredTypeAndValueForStorage(arg.Storage))
+                if (std::string alias = CxxUnnamedEnumAliasForType(declared->TypeName);
+                    !alias.empty())
+                    return alias;
+            if (const TypeAndValue* field = FindDeclaredFieldTypeAndValueForStorage(arg.Storage))
+                if (std::string alias = CxxUnnamedEnumAliasForType(field->TypeName);
+                    !alias.empty())
+                    return alias;
+        }
+        if (auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(arg.Primary))
+            if (const TypeAndValue* field = FindDeclaredFieldTypeAndValueForStorage(
+                    load->getPointerOperand()))
+                return CxxUnnamedEnumAliasForType(field->TypeName);
+        return {};
+}
+
+std::string LLVMBackend::CxxUnnamedEnumArgumentTypeSpelling(const NamedVariable& arg) const
+{
+        if (const std::string value = CxxUnnamedEnumValueSpelling(arg); !value.empty())
+            return value;
+        if (arg.TypeAndValue.Pointer || arg.TypeAndValue.ElemPointer) return {};
+        std::string alias = CxxUnnamedEnumAliasForArgument(arg);
+        if (alias.empty()) return CxxUnnamedEnumTypeSpelling(arg.TypeAndValue.TypeName);
+        for (size_t pos; (pos = alias.find('.')) != std::string::npos; )
+            alias.replace(pos, 1, "::");
+        return alias;
+}
+
+std::string LLVMBackend::CxxUnnamedEnumDisplayName(const std::string& typeName) const
+{
+        if (!typeName.starts_with("__cxx_unnamed_enum_")) return {};
+        if (auto alias = cxxUnnamedEnumAliasByType_.find(typeName);
+            alias != cxxUnnamedEnumAliasByType_.end())
+            return alias->second;
+        const std::string backing = GetEnumBackingType(typeName);
+        return backing == "i64" || backing == "u64" ? backing : std::string("int");
+}
+
+std::string LLVMBackend::CxxUnnamedEnumDiagnosticName(const std::string& typeName) const
+{
+        if (!typeName.starts_with("__cxx_unnamed_enum_")) return {};
+        if (auto alias = cxxUnnamedEnumAliasByType_.find(typeName);
+            alias != cxxUnnamedEnumAliasByType_.end())
+            return alias->second;
+        return "(unnamed enum)";
+}
+
+std::string LLVMBackend::CxxUnnamedEnumTypeSpelling(const std::string& typeName) const
+{
+        std::string spelling = CxxUnnamedEnumAliasForType(typeName);
+        if (!spelling.empty())
+        {
+            for (size_t pos; (pos = spelling.find('.')) != std::string::npos; )
+                spelling.replace(pos, 1, "::");
+            return spelling;
+        }
+        std::string base = typeName;
+        while (!base.empty() && base.back() == '*') base.pop_back();
+        std::string key = cxxUnnamedEnumDecltypeByType_.count(base) != 0 ? base
+            : ResolveEnumTypeName(base);
+        auto it = cxxUnnamedEnumDecltypeByType_.find(key);
+        return it != cxxUnnamedEnumDecltypeByType_.end() ? it->second : std::string();
+}
+
+/*
+ * An unnamed enum's key (CxxUnnamedEnumTypeKey) without an alias is spelled through one of its
+ * enumerators, and clang's own spelling of the type (wrapper signatures) maps back to the key.
+ */
+void LLVMBackend::RememberCxxUnnamedEnumKey(const std::string& key, const std::string& enumerator)
+{
+        static constexpr std::string_view prefix = "__cxx_unnamed_enum_";
+        if (!key.starts_with(prefix)
+            || !cxxUnnamedEnumDecltypeByType_.try_emplace(key, "decltype(" + enumerator + ")").second)
+            return;
+        auto hex = [](char c) { return c <= '9' ? c - '0' : c - 'a' + 10; };
+        std::string spelling;
+        for (size_t i = prefix.size(); i < key.size(); ++i)
+            if (key[i] == '_' && i + 2 < key.size())
+            {
+                spelling.push_back(static_cast<char>(hex(key[i + 1]) * 16 + hex(key[i + 2])));
+                i += 2;
+            }
+            else
+                spelling.push_back(key[i]);
+        cxxForeignTypeSpellings_.try_emplace(SqueezeCxxSpelling(spelling), key);
+        for (size_t pos; (pos = spelling.find("::")) != std::string::npos; )
+            spelling.replace(pos, 2, ".");
+        cxxForeignTypeSpellings_.try_emplace(SqueezeCxxSpelling(spelling), key);
 }
 
 /*
@@ -2481,7 +2618,12 @@ bool LLVMBackend::CxxDeductionWrapperDeducesOther(const NamedVariable& arg, cons
                 : !arith.empty() ? arith
                 : arg.InferSourceTypeName.empty() ? a.TypeName : arg.InferSourceTypeName;
             std::string argumentSpelling;
-            if (!sourceType.empty() && spellIdentity(sourceType, argumentSpelling))
+            // An unnamed enum has several spellings (alias, decltype); its key is the identity.
+            const std::string sourceEnum = ResolveEnumTypeName(sourceType);
+            const bool sameUnnamedEnum = !sourceEnum.empty()
+                && sourceEnum == ResolveEnumTypeName(param.TypeName)
+                && !CxxUnnamedEnumTypeSpelling(sourceEnum).empty();
+            if (!sameUnnamedEnum && !sourceType.empty() && spellIdentity(sourceType, argumentSpelling))
             {
                 // Compare the bare type: no cv, reference or elaborated `enum` keyword.
                 auto canonical = [](const std::string& spelling) {
@@ -2676,6 +2818,39 @@ void LLVMBackend::PreferCxxDeepPointerExact(const std::vector<std::vector<CxxCon
                         }
 }
 
+int LLVMBackend::CxxStandardScalarConversionRank(const std::string& fromName,
+                                                 const std::string& toName) const
+{
+        const std::string from = CanonicalPrimitiveTypeName(ResolveTypeAlias(fromName));
+        const std::string to = CanonicalPrimitiveTypeName(ResolveTypeAlias(toName));
+        auto integerBits = [&](const std::string& name) {
+            TypeAndValue probe;
+            probe.TypeName = name;
+            return probe.IsInteger();
+        };
+        if (from == to) return 0;
+        const std::string enumName = ResolveEnumTypeName(fromName);
+        if (!enumName.empty() && !IsScopedEnumTypeName(enumName))
+        {
+            const auto backing = enumBackingTypes.find(enumName);
+            const auto promoted = enumPromotedTypes_.find(enumName);
+            if (backing != enumBackingTypes.end() && promoted != enumPromotedTypes_.end())
+            {
+                const std::string backingName = CanonicalPrimitiveTypeName(ResolveTypeAlias(backing->second));
+                const std::string promotedName = CanonicalPrimitiveTypeName(ResolveTypeAlias(promoted->second));
+                const bool narrowFixed = backingName == "bool"
+                    || (integerBits(backingName) > 0 && integerBits(backingName) < 32);
+                if (narrowFixed && to == backingName) return 0;
+                if (to == promotedName) return 1;
+            }
+            return 2;
+        }
+        if (from == "float" && to == "double") return 1;
+        if (to == "int" && (from == "bool" || (integerBits(from) > 0 && integerBits(from) < 32)))
+            return 1;
+        return 2;
+}
+
 std::vector<LLVMBackend::CxxConversionRank> LLVMBackend::RankCxxConversionSequences(
         const std::vector<NamedVariable>& arguments, const FunctionSymbol& candidate,
         bool allowTemplateClassConversion)
@@ -2733,12 +2908,7 @@ std::vector<LLVMBackend::CxxConversionRank> LLVMBackend::RankCxxConversionSequen
             return name;
         };
         auto arithmeticRank = [&](const std::string& from, const std::string& to) {
-            if (from == to) return 0;
-            if (from == "float" && to == "double") return 1;
-            // Integral promotion: bool and every integer type narrower than int, to int.
-            if (to == "int" && (from == "bool" || (integerBits(from) > 0 && integerBits(from) < 32)))
-                return 1;
-            return 2;
+            return CxxStandardScalarConversionRank(from, to);
         };
         auto classConversionOperator = [&](const NamedVariable& source,
                                            const TypeAndValue& target,
@@ -3337,7 +3507,7 @@ std::vector<LLVMBackend::CxxConversionRank> LLVMBackend::RankCxxConversionSequen
                     bool ambiguous = false;
                     std::vector<std::string> ambiguousOperators;
                     const std::string op = CxxConversionOperatorTo(arg.TypeAndValue.TypeName, param,
-                        false, &needsStandard, &ambiguous, &ambiguousOperators, &arg.TypeAndValue);
+                        false, &needsStandard, &ambiguous, &ambiguousOperators, &arg);
                     if (op.empty())
                     {
                         out.rank = kCxxNonViableRank;
@@ -3644,7 +3814,7 @@ std::vector<LLVMBackend::CxxConversionRank> LLVMBackend::RankCxxConversionSequen
                 bool ambiguous = false;
                 std::vector<std::string> ambiguousOperators;
                 const std::string op = CxxConversionOperatorTo(arg.TypeAndValue.TypeName, param, false, &needsStandard,
-                                                               &ambiguous, &ambiguousOperators, &arg.TypeAndValue);
+                                                               &ambiguous, &ambiguousOperators, &arg);
                 if (!ambiguous && !op.empty() && !needsStandard)
                 {
                     out.rank = 3;
@@ -3739,7 +3909,7 @@ std::vector<LLVMBackend::CxxConversionRank> LLVMBackend::RankCxxConversionSequen
                 bool ambiguous = false;
                 std::vector<std::string> ambiguousOperators;
                 const std::string op = CxxConversionOperatorTo(at.TypeName, param, false,
-                    &needsStandard, &ambiguous, &ambiguousOperators, &at);
+                    &needsStandard, &ambiguous, &ambiguousOperators, &arg);
                 if (!op.empty() || ambiguous)
                 {
                     out.rank = 3;
@@ -3840,7 +4010,7 @@ std::vector<LLVMBackend::CxxConversionRank> LLVMBackend::RankCxxConversionSequen
                     const TypeAndValue referenceParam = param;
                     // The object's cv picks the operator: a const object reaches only `operator const T&() const`.
                     if (std::string op = CxxConversionOperatorTo(at.TypeName, referenceParam, false, nullptr,
-                                                                 nullptr, nullptr, &at); !op.empty())
+                                                                 nullptr, nullptr, &arg); !op.empty())
                     {
                         out.rank = 3;
                         out.cxxViable = true;
@@ -3856,7 +4026,10 @@ std::vector<LLVMBackend::CxxConversionRank> LLVMBackend::RankCxxConversionSequen
                 }
                 if (reference && !constReference)
                     continue;
-                const std::string to = arithmeticName(param.TypeName);
+                // wchar_t / char16_t / char32_t are not arithmetic for ranking, but an exact result still binds.
+                const bool wideCharParam = param.TypeName == "wchar" || param.TypeName == "c16"
+                    || param.TypeName == "c32";
+                const std::string to = wideCharParam ? param.TypeName : arithmeticName(param.TypeName);
                 if (to.empty())
                     continue;
                 TypeAndValue dest;
@@ -3865,7 +4038,7 @@ std::vector<LLVMBackend::CxxConversionRank> LLVMBackend::RankCxxConversionSequen
                 bool ambiguous = false;
                 std::vector<std::string> ambiguousOperators;
                 const std::string op = CxxConversionOperatorTo(at.TypeName, dest, false, &needsStandard,
-                                                               &ambiguous, &ambiguousOperators);
+                                                               &ambiguous, &ambiguousOperators, &arg);
                 out.from = at.TypeName;
                 if (ambiguous)
                 {
@@ -3881,8 +4054,12 @@ std::vector<LLVMBackend::CxxConversionRank> LLVMBackend::RankCxxConversionSequen
                     out.cxxViable = true;
                     out.userFunction = op;
                     const size_t spelled = op.rfind("operator ");
-                    const std::string from = arithmeticName(op.substr(spelled + 9));
-                    out.second = !needsStandard ? 0 : from.empty() ? 2 : arithmeticRank(from, to);
+                    // An unscoped enum result ranks by its promotion ([over.ics.rank] 4.1: enum -> int is a promotion).
+                    const std::string resultType = op.substr(spelled + 9);
+                    const std::string enumResult = ResolveEnumTypeName(resultType);
+                    const std::string from = arithmeticName(resultType);
+                    out.second = !needsStandard ? 0 : !enumResult.empty() ? arithmeticRank(enumResult, to)
+                        : from.empty() ? 2 : arithmeticRank(from, to);
                     // CXXCALL5: a `const T&` binding of an exact result ties against a non-const `T&`
                     // sibling on cv alone (3.2.6), as the reference branch above records it.
                     if (constReference && !param.IsRvalueRef && !needsStandard)
@@ -3931,16 +4108,7 @@ std::vector<LLVMBackend::CxxConversionRank> LLVMBackend::RankCxxConversionSequen
                     out.from = at.TypeName;
                     continue;
                 }
-                const std::string promotedName = arithmeticName(promoted->second);
-                const auto backing = enumBackingTypes.find(sourceEnum);
-                const std::string backingName = backing != enumBackingTypes.end()
-                    ? arithmeticName(backing->second) : std::string();
-                // bool is narrower than int too: clang ranks `enum : bool` to bool over int.
-                const bool narrowFixed = !backingName.empty()
-                    && (backingName == "bool" || (integerBits(backingName) > 0
-                                                  && integerBits(backingName) < 32));
-                out.rank = narrowFixed && to == backingName ? 0
-                    : !promotedName.empty() && to == promotedName ? 1 : 2;
+                out.rank = CxxStandardScalarConversionRank(sourceEnum, to);
                 out.cxxViable = true;
                 out.from = sourceEnum;
                 if (reference)
@@ -4299,6 +4467,10 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
             // Declared arguments converted through a user conversion or bool coercion.
             std::vector<bool> userConversionArguments;
             std::vector<bool> boolCoercionArguments;
+            // Per declared argument: the user conversion's standard-tail cost (-1 when none) and its
+            // "op@" key. Same key = same conversion function, so the tails compare per argument.
+            std::vector<int> userConversionCostArguments;
+            std::vector<std::string> userConversionKeyArguments;
             int nullPointerConversions = 0;
         };
         std::vector<Ranked> perfect;
@@ -4490,6 +4662,8 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
             std::vector<int> pointerCosts;
             std::vector<bool> userConversionArguments(arguments.size(), false);
             std::vector<bool> boolCoercionArguments(arguments.size(), false);
+            std::vector<int> userConversionCostArguments(arguments.size(), -1);
+            std::vector<std::string> userConversionKeyArguments(arguments.size());
             bool enumToIntegerConversion = false;
             integerCosts.reserve(arguments.size());
             pointerCosts.reserve(arguments.size());
@@ -4633,6 +4807,8 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                     && IsCxxRvalueReferenceArgument(arg);
                 const size_t paramIndex = std::distance(candidate.Parameters.begin(), candidateParamItr);
                 const int userConversionsBeforeArgument = userConversions;
+                const int userConversionCostBeforeArgument = userConversionCost;
+                const size_t userConversionNamesBeforeArgument = userConversionNames.size();
                 const int boolCoercionsBeforeArgument = boolCoercions;
                 const bool cxxPointerValueParam = candidate.IsCxx
                     && !candidateParamItr->IsAlias && !candidateParamItr->IsRvalueRef
@@ -4886,12 +5062,14 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                     // convert x into some other class that happens to have a `slice` member.
                     const bool cxxReceiverParam = candidate.IsCxx && candidate.IsMethod
                                                && paramIndex == 0;
+                    bool viaSourceOperator = false;
                     cxxUserCtorConversion = !cxxReceiverParam
                         && !pointerShadowedByBool(arg, paramIndex)
                         && (CanImplicitlyConstructCxxClass(arg, *candidateParamItr,
                                 cxxByValueParam || cxxIndirectValueParam, candidates.size() > 1)
                             || (!candidate.IsCxx
-                                && CflatClassParamCopyInitsByCtorTemplate(arg, *candidateParamItr))
+                                && CflatClassParamCopyInitsByCtorTemplate(arg, *candidateParamItr,
+                                                                          &viaSourceOperator))
                             || (nativeConvertingCtorArgs_ && !candidate.IsCxx
                                 && NativeConvertingCtorArgument(arg, *candidateParamItr)));
                     if (cxxUserCtorConversion)
@@ -4907,9 +5085,28 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                             // A CFlat callee's converting ctor is a user conversion too: two through
                             // different classes tie (ambiguous), a standard sequence beats it.
                             ++userConversions;
-                            userConversionNames += std::format("ctor@{}:{}|",
-                                std::distance(candidate.Parameters.begin(), candidateParamItr),
-                                candidateParamItr->TypeName);
+                            // Keyed on the conversion FUNCTION: one operator reaching two targets
+                            // ranks by its second standard sequence (derived-to-base costs one).
+                            if (const std::string opResult = viaSourceOperator
+                                    ? CxxSourceOperatorResultClass(arg.TypeAndValue.TypeName,
+                                                                   candidateParamItr->TypeName)
+                                    : std::string();
+                                !opResult.empty())
+                            {
+                                userConversionNames += std::format("op@{}:{}=>{}|",
+                                    std::distance(candidate.Parameters.begin(), candidateParamItr),
+                                    arg.TypeAndValue.TypeName, opResult);
+                                if (opResult != ResolveTypeAlias(candidateParamItr->TypeName))
+                                    ++userConversionCost;
+                            }
+                            else if (viaSourceOperator)
+                                userConversionNames += std::format("op@{}:{}->{}|",
+                                    std::distance(candidate.Parameters.begin(), candidateParamItr),
+                                    arg.TypeAndValue.TypeName, candidateParamItr->TypeName);
+                            else
+                                userConversionNames += std::format("ctor@{}:{}|",
+                                    std::distance(candidate.Parameters.begin(), candidateParamItr),
+                                    candidateParamItr->TypeName);
                         }
                     }
                     // Mirror of the line above in the conversion-OPERATOR direction: a class
@@ -5270,11 +5467,13 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                     // convert x into some other class that happens to have a `slice` member.
                     const bool cxxReceiverParam = candidate.IsCxx && candidate.IsMethod
                                                && paramIndex == 0;
+                    bool viaSourceOperator = false;
                     if (!cxxReceiverParam && !pointerShadowedByBool(arg, paramIndex)
                         && (CanImplicitlyConstructCxxClass(arg, *candidateParamItr,
                                 cxxByValueParam || cxxIndirectValueParam, candidates.size() > 1)
                             || (!candidate.IsCxx
-                                && CflatClassParamCopyInitsByCtorTemplate(arg, *candidateParamItr))
+                                && CflatClassParamCopyInitsByCtorTemplate(arg, *candidateParamItr,
+                                                                          &viaSourceOperator))
                             || (nativeConvertingCtorArgs_ && !candidate.IsCxx
                                 && NativeConvertingCtorArgument(arg, *candidateParamItr))))
                     {
@@ -5289,9 +5488,28 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                             // A CFlat callee's converting ctor is a user conversion too: two through
                             // different classes tie (ambiguous), a standard sequence beats it.
                             ++userConversions;
-                            userConversionNames += std::format("ctor@{}:{}|",
-                                std::distance(candidate.Parameters.begin(), candidateParamItr),
-                                candidateParamItr->TypeName);
+                            // Keyed on the conversion FUNCTION: one operator reaching two targets
+                            // ranks by its second standard sequence (derived-to-base costs one).
+                            if (const std::string opResult = viaSourceOperator
+                                    ? CxxSourceOperatorResultClass(arg.TypeAndValue.TypeName,
+                                                                   candidateParamItr->TypeName)
+                                    : std::string();
+                                !opResult.empty())
+                            {
+                                userConversionNames += std::format("op@{}:{}=>{}|",
+                                    std::distance(candidate.Parameters.begin(), candidateParamItr),
+                                    arg.TypeAndValue.TypeName, opResult);
+                                if (opResult != ResolveTypeAlias(candidateParamItr->TypeName))
+                                    ++userConversionCost;
+                            }
+                            else if (viaSourceOperator)
+                                userConversionNames += std::format("op@{}:{}->{}|",
+                                    std::distance(candidate.Parameters.begin(), candidateParamItr),
+                                    arg.TypeAndValue.TypeName, candidateParamItr->TypeName);
+                            else
+                                userConversionNames += std::format("ctor@{}:{}|",
+                                    std::distance(candidate.Parameters.begin(), candidateParamItr),
+                                    candidateParamItr->TypeName);
                         }
                     }
                     // Opaque pointers scored the class REFERENCE a match above; with a `bool`
@@ -6010,6 +6228,9 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                 {
                     userConversionArguments[paramIndex] = userConversions > userConversionsBeforeArgument;
                     boolCoercionArguments[paramIndex] = boolCoercions > boolCoercionsBeforeArgument;
+                    userConversionCostArguments[paramIndex] = userConversionCost - userConversionCostBeforeArgument;
+                    userConversionKeyArguments[paramIndex] = userConversions > userConversionsBeforeArgument
+                        ? userConversionNames.substr(userConversionNamesBeforeArgument) : std::string();
                 }
                 if (standardCosts.back() < 0
                     && IsNullPointerConstantArgument(arg, candidate.IsCxx)
@@ -6106,6 +6327,8 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                 ranked.pointerCosts = std::move(pointerCosts);
                 ranked.userConversionArguments = std::move(userConversionArguments);
                 ranked.boolCoercionArguments = std::move(boolCoercionArguments);
+                ranked.userConversionCostArguments = std::move(userConversionCostArguments);
+                ranked.userConversionKeyArguments = std::move(userConversionKeyArguments);
                 ranked.ellipsisArguments.resize(arguments.size(), false);
                 if (!candidate.IsCxx && candidate.Variadic)
                     for (size_t i = candidate.Parameters.size(); i < arguments.size(); ++i)
@@ -6235,6 +6458,27 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                 return false;
             if (!compareCosts(a.integerCosts, b.integerCosts))
                 return false;
+            // [over.ics.rank] 3.3: user sequences through the SAME conversion function compare their
+            // standard tails; through different functions they are indistinguishable on that argument.
+            const size_t userCount = std::min(a.userConversionCostArguments.size(),
+                                              b.userConversionCostArguments.size());
+            for (size_t i = 0; i < userCount; ++i)
+            {
+                const int aCost = a.userConversionCostArguments[i];
+                const int bCost = b.userConversionCostArguments[i];
+                if (aCost < 0 || bCost < 0) continue;
+                // clang: an ambiguous sequence is indistinguishable from any user sequence, so it never
+                // makes its candidate better; it can only keep the candidate from dominating.
+                const bool aAmbiguous = a.userConversionKeyArguments[i].starts_with("ambiguous{");
+                const bool bAmbiguous = b.userConversionKeyArguments[i].starts_with("ambiguous{");
+                if (aAmbiguous && !bAmbiguous) return false;
+                if (bAmbiguous) continue;
+                if (!a.userConversionKeyArguments[i].starts_with("op@")
+                    || a.userConversionKeyArguments[i] != b.userConversionKeyArguments[i])
+                    continue;
+                if (aCost > bCost) return false;
+                if (aCost < bCost) strictlyBetter = true;
+            }
             return strictlyBetter;
         };
         auto pointerCostsCross = [](const Ranked& a, const Ranked& b) {
@@ -7066,7 +7310,15 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
             if (!cxxRanking)
             {
                 keepLowest(best, [](const Ranked& r) { return r.userConversions; });
-                keepLowest(best, [](const Ranked& r) { return r.userConversionCost; });
+                // A source-operator copy-init (`op@`) next to a different conversion function is
+                // ambiguous whatever the standard tails cost ([over.ics.rank]/3.3).
+                const bool sourceOperatorTie = std::any_of(best.begin(), best.end(),
+                        [](const Ranked* r) { return r->userConversionNames.find("op@")
+                                                  != std::string::npos; })
+                    && std::any_of(best.begin(), best.end(), [&](const Ranked* r) {
+                           return r->userConversionNames != best.front()->userConversionNames; });
+                if (!sourceOperatorTie)
+                    keepLowest(best, [](const Ranked& r) { return r.userConversionCost; });
             }
             // Prefer agreeing function-pointer shapes, then fewer integer -> bool coercions.
             keepLowest(best, [](const Ranked& r) { return r.shapeMismatches; });
@@ -7107,9 +7359,18 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
             // Two user-defined sequences through DIFFERENT conversion functions are ambiguous in
             // C++, never ordered - report the tie instead of taking the legacy declaration-order
             // pick, which would make the answer depend on header order.
-            if (best.size() > 1 && best.front()->userConversions > 0 && tiedOut != nullptr
+            const bool differentUserConversionFunctions = best.size() > 1
                 && std::any_of(best.begin(), best.end(), [&](const Ranked* r) {
-                       return r->userConversionNames != best.front()->userConversionNames; }))
+                       return r->userConversionNames != best.front()->userConversionNames; });
+            const bool sameOperatorAndTailRank = best.size() > 1
+                && !cxxRanking
+                && best.front()->userConversionNames.find("op@") != std::string::npos
+                && std::all_of(best.begin(), best.end(), [&](const Ranked* r) {
+                       return r->userConversionNames == best.front()->userConversionNames
+                           && r->userConversionCost == best.front()->userConversionCost;
+                   });
+            if (best.size() > 1 && best.front()->userConversions > 0 && tiedOut != nullptr
+                && (differentUserConversionFunctions || sameOperatorAndTailRank))
             {
                 for (const Ranked* r : best)
                     tiedOut->push_back(r->pair->second);
@@ -10610,7 +10871,7 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                         || enumBackingTypes.count(param.TypeName) == 0 || at.Pointer || at.ElemPointer
                         || !IsCxxRecord(at.TypeName)
                         || !CxxConversionOperatorTo(at.TypeName, param, false, nullptr, nullptr, nullptr,
-                                                    &at).empty())
+                                                    &arguments[i]).empty())
                         continue;
                     auto record = cxxRecordEntries_.find(at.TypeName);
                     if (record == cxxRecordEntries_.end()) continue;
@@ -11531,7 +11792,7 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                 bool ambiguous = false;
                 std::vector<std::string> ambiguousCandidates;
                 CxxConversionOperatorTo(arg.TypeAndValue.TypeName, param, false, nullptr,
-                    &ambiguous, &ambiguousCandidates, &arg.TypeAndValue, nullptr,
+                    &ambiguous, &ambiguousCandidates, &arg, nullptr,
                     /*allowTemplateRequest*/ false);
                 if (ambiguous)
                     ReportAmbiguousCxxConversion(arg.TypeAndValue.TypeName, param,
@@ -11541,7 +11802,7 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                 && !param.IsCxxRefToPointer && !param.ElemPointer
                 && IsCxxRecord(param.TypeName) && !arg.TypeAndValue.Pointer
                 && !CxxConversionOperatorTo(arg.TypeAndValue.TypeName, param, false,
-                    nullptr, nullptr, nullptr, &arg.TypeAndValue).empty();
+                    nullptr, nullptr, nullptr, &arg).empty();
             if (referenceConversionOperator)
             {
                 if (!ApplyCxxConversionOperator(matched[i], param, false))
@@ -11553,7 +11814,7 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                 && !param.IsAlias && !param.IsCxxRefToPointer && !param.IsFunctionPointer
                 && !arg.TypeAndValue.Pointer
                 && !CxxConversionOperatorTo(arg.TypeAndValue.TypeName, param, false,
-                    nullptr, nullptr, nullptr, &arg.TypeAndValue).empty();
+                    nullptr, nullptr, nullptr, &arg).empty();
             if (pointerConversionOperator)
             {
                 if (!ApplyCxxConversionOperator(matched[i], param, false))
@@ -11647,13 +11908,21 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                     && RetargetCxxEarlyMoveSlotToScalar(matched[i], candidate.Parameters[i]))
                     continue;
                 // Conversion-OPERATOR direction, selected by the same rank above.
-                if (!matched[i].TypeAndValue.Pointer
-                    && !CxxConversionOperatorTo(matched[i].TypeAndValue.TypeName,
-                        candidate.Parameters[i], false, nullptr, nullptr, nullptr,
-                        &matched[i].TypeAndValue).empty()
-                    && !ApplyCxxConversionOperator(matched[i], candidate.Parameters[i], false))
-                    LogErrorMessage("cannot materialize implicit C++ class argument for '{}'",
-                                    { diagnosticFunctionName });
+                if (!matched[i].TypeAndValue.Pointer)
+                {
+                    bool ambiguous = false;
+                    std::vector<std::string> ambiguousCandidates;
+                    const std::string conversion = CxxConversionOperatorTo(
+                        matched[i].TypeAndValue.TypeName, candidate.Parameters[i], false, nullptr,
+                        &ambiguous, &ambiguousCandidates, &matched[i]);
+                    if (!candidate.IsCxx && candidates.size() == 1 && ambiguous)
+                        ReportAmbiguousCxxConversion(matched[i].TypeAndValue.TypeName,
+                                                     candidate.Parameters[i], ambiguousCandidates);
+                    if (!conversion.empty()
+                        && !ApplyCxxConversionOperator(matched[i], candidate.Parameters[i], false))
+                        LogErrorMessage("cannot materialize implicit C++ class argument for '{}'",
+                                        { diagnosticFunctionName });
+                }
                 continue;
             }
             // A deleted converting constructor of a by-value class parameter: clang copy-initializes.
@@ -11786,6 +12055,29 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
             RefuseConstReceiverMethodCall(candidate, matched.front(), functionName, receiverText);
         auto candParamItr = candidate.Parameters.begin();
         size_t argIndex = 0;
+        std::vector<VariadicDiagnostic> variadicDiagnostics;
+        auto variadicDiagnostic = [&](const NamedVariable& arg, std::string message) {
+            VariadicDiagnostic diagnostic;
+            diagnostic.message = std::move(message);
+            diagnostic.expectedText = diagnostic.message;
+            if (arg.SourceExpressionContext != nullptr
+                && arg.SourceExpressionContext->getStart() != nullptr)
+            {
+                diagnostic.line = arg.SourceExpressionContext->getStart()->getLine();
+                diagnostic.column = arg.SourceExpressionContext->getStart()->getCharPositionInLine();
+            }
+            else if (arg.IdentifierLine > 0)
+            {
+                diagnostic.line = static_cast<size_t>(arg.IdentifierLine);
+                diagnostic.column = static_cast<size_t>(arg.IdentifierColumn);
+            }
+            else
+            {
+                diagnostic.line = currentLine;
+                diagnostic.column = currentColumn;
+            }
+            return diagnostic;
+        };
         // Deferred scalar defaults: (matched index, argList position), filled in parameter order below.
         std::vector<std::pair<size_t, size_t>> deferredScalarArgs;
         for (auto& arg : matched)
@@ -12054,21 +12346,38 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                 && !argCxxClassName.empty()
                 && IsForeignNontrivialCxxClass(argCxxClassName))
             {
-                LogError(std::format(
+                // A non-template C++ function's `...` tail names its own C variadic case
+                // (template and C-extern callees keep the slot wording).
+                if (candidate.IsCxx && !candidate.IsCxxTemplateSpecialization)
+                {
+                    variadicDiagnostics.push_back(variadicDiagnostic(arg, std::format(
+                        "cannot pass non-trivial C++ class '{}' through the C variadic '{}' of '{}'; "
+                        "bind it to an owner before passing it",
+                        DisplayCxxClassName(argCxxClassName), "...", diagnosticFunctionName)));
+                }
+                else
+                    variadicDiagnostics.push_back(variadicDiagnostic(arg, std::format(
                     "cannot pass non-trivial C++ class '{}' to the variadic '{}' slot of '{}'; "
                     "bind it to an owner before passing it",
-                    DisplayCxxClassName(argCxxClassName), "...", diagnosticFunctionName));
-                return nullptr;
+                    DisplayCxxClassName(argCxxClassName), "...", diagnosticFunctionName)));
+                ++argIndex;
+                continue;
             }
 
             if (inVariadicRange
                 && (arg.IsExplicitMove || IsOwningPtrTempValue(arg.Primary)
                     || argIsOwningValueRValue))
             {
-                LogErrorMessage(
+                VariadicDiagnostic diagnostic = variadicDiagnostic(arg, std::format(
                     "cannot pass an owning value to the variadic '{}' slot of '{}'; bind the "
-                    "value to an owner first", { "...", diagnosticFunctionName });
-                return nullptr;
+                    "value to an owner first", "...", diagnosticFunctionName));
+                diagnostic.englishTemplate =
+                    "cannot pass an owning value to the variadic '{}' slot of '{}'; bind the "
+                    "value to an owner first";
+                diagnostic.arguments = { "...", diagnosticFunctionName };
+                variadicDiagnostics.push_back(std::move(diagnostic));
+                ++argIndex;
+                continue;
             }
 
             // C++ aggregate varargs need the call-site arrangement: the declaration recipe only
@@ -12126,12 +12435,13 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
             }
             if (!aggregateName.empty() && !variadicCallRecipe.has_value())
             {
-                LogError(std::format(
+                variadicDiagnostics.push_back(variadicDiagnostic(arg, std::format(
                     "cannot pass aggregate value of type '{}' to the variadic '...' slot of {} "
                     "'{}'; pass a pointer or a scalar instead",
                     DisplayCxxClassName(aggregateName), candidate.IsCxx ? "C++" : "C",
-                    diagnosticFunctionName));
-                return nullptr;
+                    diagnosticFunctionName)));
+                ++argIndex;
+                continue;
             }
 
             // Array-view parameter gate (raw-pointer, interface-value and element axes), shared
@@ -12863,12 +13173,25 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                     // the LENGTH to the next slot and crashes on a second '%s'. cflat already
                     // rejects string -> char* at a typed parameter; be consistent and make the
                     // user state the lowering.
-                    LogErrorMessage(
+                    const std::string errorTemplate =
                         "cannot pass '{}' to the variadic '{}' of '{}': a variadic slot is "
                         "untyped and a '{}' is a {} value, not a '{}' - the length "
                         "field would be read as the next argument. Pass the buffer explicitly with "
-                        "'{}' (e.g. {}).", { "string", "...", diagnosticFunctionName, "string", "{ptr,len}",
-                                              "char*", ".data()", "printf(\"%s\", s.data())" });
+                        "'{}' (e.g. {}).";
+                    const std::vector<std::string> errorArguments = {
+                        "string", "...", diagnosticFunctionName, "string", "{ptr,len}",
+                        "char*", ".data()", "printf(\"%s\", s.data())"
+                    };
+                    VariadicDiagnostic diagnostic = variadicDiagnostic(arg, std::format(
+                        "cannot pass '{}' to the variadic '{}' of '{}': a variadic slot is "
+                        "untyped and a '{}' is a {} value, not a '{}' - the length "
+                        "field would be read as the next argument. Pass the buffer explicitly with "
+                        "'{}' (e.g. {}).",
+                        errorArguments[0], errorArguments[1], errorArguments[2], errorArguments[3],
+                        errorArguments[4], errorArguments[5], errorArguments[6], errorArguments[7]));
+                    diagnostic.englishTemplate = errorTemplate;
+                    diagnostic.arguments = errorArguments;
+                    variadicDiagnostics.push_back(std::move(diagnostic));
                 }
 
                 argList.push_back(value);
@@ -12876,6 +13199,12 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
             if (!inVariadicRange && candParamItr != candidate.Parameters.end() - 1)
                 ++candParamItr;
             argIndex++;
+        }
+
+        if (!variadicDiagnostics.empty())
+        {
+            ReportVariadicDiagnostics(variadicDiagnostics);
+            return nullptr;
         }
 
         // A C++ parameter mapped as a plain pointer (a function-typed parameter of a function pointer)

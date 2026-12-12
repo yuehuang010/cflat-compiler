@@ -1049,6 +1049,52 @@ static bool TupleTypeSpecifierNamesUnknownElement(LLVMBackend* compiler, antlr4:
         return false;
 }
 
+/*
+ * The index of the parameter that a free function's whole body returns, when the body is one
+ * `return <name>;` and both the parameter and the return are raw pointers (`T* f(T* p) { return p; }`).
+ * The same shape AliasOriginIdentityParam finds in an emitted body; -1 otherwise.
+ */
+static int IdentityReturnParamIndex(CFlatParser::FunctionDefinitionContext* func,
+                                    const std::vector<LLVMBackend::DeclTypeAndValue>& params,
+                                    const LLVMBackend::TypeAndValue& returnType)
+{
+        if (!returnType.Pointer || returnType.PointerDepth != 1 || returnType.IsMove) return -1;
+        auto* items = func->compoundStatement() != nullptr ? func->compoundStatement()->blockItemList() : nullptr;
+        if (items == nullptr || items->blockItem().size() != 1) return -1;
+        auto* statement = items->blockItem()[0]->statement();
+        auto* jump = statement != nullptr ? statement->jumpStatement() : nullptr;
+        if (jump == nullptr || jump->expression() == nullptr) return -1;
+        // Descend the single-child chain to the bare identifier; `( e )` stands for e.
+        antlr4::tree::ParseTree* node = jump->expression();
+        CFlatParser::PrimaryExpressionContext* primary = nullptr;
+        while (primary == nullptr)
+        {
+            auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node);
+            if (rule == nullptr) return -1;
+            if (auto* paren = dynamic_cast<CFlatParser::PrimaryExpressionContext*>(rule); paren != nullptr)
+            {
+                if (paren->children.size() != 3 || dynamic_cast<CFlatParser::ExpressionContext*>(paren->children[1]) == nullptr)
+                    primary = paren;
+                else
+                    node = paren->children[1];
+                continue;
+            }
+            if (rule->children.size() != 1) return -1;
+            node = rule->children[0];
+        }
+        auto* identifier = primary->genericIdentifier();
+        if (primary->children.size() != 1 || identifier == nullptr || identifier->children.size() != 1
+            || identifier->Identifier() == nullptr)
+            return -1;
+        // The name resolves to the function's own parameter: the only binding a one-statement body sees.
+        const std::string name = identifier->Identifier()->getText();
+        for (size_t i = 0; i < params.size(); ++i)
+            if (params[i].VariableName == name)
+                return params[i].Pointer && params[i].PointerDepth == 1 && !params[i].IsMove
+                    && !params[i].IsAdopt && !params[i].IsUniqueAdoptedParam ? static_cast<int>(i) : -1;
+        return -1;
+}
+
 void ForwardRefScanner::ScanFunctionDefinition(CFlatParser::FunctionDefinitionContext* func, const std::string& structName, const std::string& namespaceName, const std::vector<std::string>& extraRequiredLocks) {
         auto* compiler = Compiler(func);
         // Return-block functions are inlined at call sites - no LLVM proto needed.
@@ -1204,6 +1250,12 @@ void ForwardRefScanner::ScanFunctionDefinition(CFlatParser::FunctionDefinitionCo
                 defaultContexts[i] = { params[i].DefaultValue, namespaceName, contextParams, {}, {} };
         compiler->CreateFunctionDeclaration(name, returnType, allParams, returnType.external, varargs,
                                             returnsOwned, isMethod, returnType.CallConv, linkageName);
+        if (!returnType.external && structName.empty() && namespaceName.empty())
+            if (const int identity = IdentityReturnParamIndex(func, params, returnType); identity >= 0)
+                if (auto functions = compiler->functionTable.find(name); functions != compiler->functionTable.end())
+                    for (auto& symbol : functions->second)
+                        if (symbol.UniqueName == uniqueName && symbol.Function != nullptr)
+                            compiler->aliasIdentityParams[symbol.Function] = identity;
         if (!returnType.external)
         {
             auto functions = compiler->functionTable.find(name);
@@ -1501,6 +1553,10 @@ void ForwardRefScanner::ScanFunctionDefinition(CFlatParser::FunctionDefinitionCo
         {
             if (params[i].DefaultValue != nullptr) { firstDefault = i; break; }
         }
+        // A defaulted wrapper passes its leading parameters on, so it is an identity helper too when
+        // the identity parameter is one of them.
+        const int identity = !returnType.external && structName.empty() && namespaceName.empty()
+            ? IdentityReturnParamIndex(func, params, returnType) : -1;
         for (int cutoff = firstDefault; firstDefault >= 0 && cutoff < (int)params.size(); cutoff++)
         {
             std::vector<LLVMBackend::TypeAndValue> wrapperParams(params.begin(), params.begin() + cutoff);
@@ -1511,6 +1567,8 @@ void ForwardRefScanner::ScanFunctionDefinition(CFlatParser::FunctionDefinitionCo
                 for (auto& symbol : table->second)
                     if (symbol.UniqueName == wrapperUniqueName && !symbol.IsCxx)
                     {
+                        if (identity >= 0 && identity < cutoff && symbol.Function != nullptr)
+                            compiler->aliasIdentityParams[symbol.Function] = identity;
                         if (symbol.DefaultArguments.size() <= symbol.Parameters.size())
                             symbol.DefaultArguments.resize(symbol.Parameters.size() + 1);
                         symbol.DefaultArguments[symbol.Parameters.size()].kind =
@@ -4160,6 +4218,7 @@ void ForwardRefScanner::PreRegisterCppStructNames(antlr4::RuleContext* ctx)
             const std::string name = qualify(ns, str->directDeclarator()->getText());
             const bool isCppStruct = IsGeneratedCppStruct(str);
             if (isCppStruct) compilerLLVM->RegisterCppStructName(name);
+            else compilerLLVM->RegisterCFlatStructName(name);
             for (auto* nested : MemberStructDefinitions(str)) visitStruct(nested, name);
             for (auto* nested : MemberClassDefinitions(str)) visitClass(nested, name);
         };

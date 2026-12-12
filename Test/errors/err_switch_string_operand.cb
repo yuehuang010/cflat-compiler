@@ -1,0 +1,53 @@
+struct SwitchStringStruct
+{
+    int value = 3;
+};
+
+expect_error("string case labels require a 'string' or 'char*' switch operand") {
+    int bad_integer()
+    {
+        switch (1) { case "b": return 1; default: return 0; }
+    }
+}
+
+expect_error("string case labels require a 'string' or 'char*' switch operand") {
+    int bad_struct()
+    {
+        SwitchStringStruct value;
+        switch (value) { case "b": return 1; default: return 0; }
+    }
+}
+
+expect_error("string case labels require a 'string' or 'char*' switch operand") {
+    int bad_integer_pointer()
+    {
+        int* value = new int;
+        switch (value) { case "b": return 1; default: return 0; }
+    }
+}
+
+expect_error("string case labels require a 'string' or 'char*' switch operand") {
+    int bad_nullptr()
+    {
+        switch (nullptr) { case "b": return 1; default: return 0; }
+    }
+}
+
+expect_error("string case labels require a 'string' or 'char*' switch operand") {
+    int bad_fixed_char_array()
+    {
+        const char[2] value = {'b', '\0'};
+        switch (value) { case "b": return 1; default: return 0; }
+    }
+}
+
+expect_error("string case labels require a 'string' or 'char*' switch operand") {
+    int bad_char_view()
+    {
+        const char[2] value = {'b', '\0'};
+        const char[] view = value;
+        switch (view) { case "b": return 1; default: return 0; }
+    }
+}
+
+extern int main() { return 0; }

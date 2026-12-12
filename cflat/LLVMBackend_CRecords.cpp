@@ -1676,12 +1676,16 @@ bool LLVMBackend::RequestCxxTypeInOwningGroup(const std::string& cxxBase,
         if (order.empty())
             return false;
         std::vector<std::string> tried;
-        for (size_t k = 0; k < order.size(); ++k)
+        // A defining group wins; groups that only declare the class are retried after the rest.
+        std::vector<size_t> candidates = order;
+        const size_t definingCount = order.size();
+        for (size_t k = 0; k < candidates.size(); ++k)
         {
-            const bool last = k + 1 == order.size();
+            const bool fallback = k >= definingCount;
+            const bool last = k + 1 == candidates.size();
             std::vector<size_t> requestDeps = deps;
             std::vector<size_t> specializationGroups;
-            const auto& owner = cxxImportGroups_[order[k]];
+            const auto& owner = cxxImportGroups_[candidates[k]];
             auto specializes = [&](size_t index, const std::string& templateName) {
                 return std::any_of(
                     cxxImportGroups_[index].specializedTemplates.begin(),
@@ -1701,7 +1705,7 @@ bool LLVMBackend::RequestCxxTypeInOwningGroup(const std::string& cxxBase,
             };
             for (size_t i = 0; i < cxxImportGroups_.size(); ++i)
             {
-                if (i == order[k] || cxxImportGroups_[i].defines != owner.defines) continue;
+                if (i == candidates[k] || cxxImportGroups_[i].defines != owner.defines) continue;
                 if (specializes(i, cxxBase)) addSpecializationGroup(i);
             }
             std::string ownerDot = cxxBase;
@@ -1739,19 +1743,20 @@ bool LLVMBackend::RequestCxxTypeInOwningGroup(const std::string& cxxBase,
                        != std::string::npos)
                 { dependencyCxx.replace(dependencyPos, 1, "::"); dependencyPos += 2; }
                 for (size_t i = 0; i < cxxImportGroups_.size(); ++i)
-                    if (i != order[k] && cxxImportGroups_[i].defines == owner.defines
+                    if (i != candidates[k] && cxxImportGroups_[i].defines == owner.defines
                         && specializes(i, dependencyCxx))
                         addSpecializationGroup(i);
             }
             if (activeCxxRequestGroup_ == nullptr
-                && CxxTemplateDefineMismatch(cxxBase, spelling, cflatName, order[k], deps, error))
+                && CxxTemplateDefineMismatch(cxxBase, spelling, cflatName, candidates[k], deps, error))
                 return false;
-            CxxRequestGroup group = MakeCxxRequestGroup(order[k], requestDeps);
+            CxxRequestGroup group = MakeCxxRequestGroup(candidates[k], requestDeps);
             group.specializationGroups = std::move(specializationGroups);
             if (group.headers.empty()) continue;
             llvm::TimeTraceScope groupScope("CxxRequestGroup", spelling + " -> " + group.label);
             CxxRequestGroupScope guard(*this, &group);
             std::string localError;
+            rejectOpaqueCxxTypeResults_ = !fallback;
             if (RequestCxxForeignType(cflatName, spelling, localError, /*needDefinitions*/ true,
                                       /*explicitInstantiation*/ !deferIncompleteCodegen,
                                       /*tentative*/ !last || retryable,
@@ -1760,12 +1765,17 @@ bool LLVMBackend::RequestCxxTypeInOwningGroup(const std::string& cxxBase,
                                       /*ownershipProbe*/ true,
                                       /*deferIncompleteCodegen*/ deferIncompleteCodegen))
             {
-                cxxTemplateOwnerGroup_[cxxBase] = order[k];
-                NoteCxxTypeOwner(cflatName, order[k], /*overwrite*/ true);
+                cxxTemplateOwnerGroup_[cxxBase] = candidates[k];
+                NoteCxxTypeOwner(cflatName, candidates[k], /*overwrite*/ true);
                 return true;
             }
+            if (!fallback && localError == kCxxOpaqueOnlyCandidate)
+            {
+                candidates.push_back(candidates[k]);
+                continue;
+            }
             tried.push_back(group.label);
-            cxxRejectedOwnerProbes_[order[k]].insert(spelling);
+            cxxRejectedOwnerProbes_[candidates[k]].insert(spelling);
             if (verbose)
                 std::cout << std::format("[verbose] C++ owner candidate '{}' rejected for {}: {}\n",
                                          group.label, spelling, localError);
@@ -2065,6 +2075,97 @@ void LLVMBackend::RegisterCEnums(const std::vector<CEnumEntry>& enums, const std
             }
             return it->second ? &*it->second : nullptr;
         };
+        // A type-only enum (no enumerators) registers its type, backing and promotion; it has no constants.
+        for (const CEnumEntry& e : enums)
+        {
+            if (!e.isTypeOnly || e.enumType.empty()) continue;
+            if (e.isScoped) RegisterScopedEnumType(e.enumType);
+            importedEnumTypes_.insert(e.enumType);
+            if (cxxBoundary && activeCxxRequestGroup_ != nullptr)
+                NoteCxxTypeOwner(e.enumType, activeCxxRequestGroup_->primary);
+            if (const std::string* backingName = e.underlyingType.empty() ? nullptr
+                                                                           : mappedTypeName(e.underlyingType))
+                RegisterEnumBackingType(e.enumType, *backingName);
+            if (!e.promotedType.empty())
+                if (const std::string* promotedName = mappedTypeName(e.promotedType))
+                    enumPromotedTypes_[e.enumType] = *promotedName;
+        }
+        // C (clang): when ANY enumerator of an enum needs more than int, EVERY enumerator has the
+        // enum's type, so only the enums with no such enumerator read their constants as int.
+        std::unordered_set<std::string> wideCEnumTypes;
+        if (!cxxBoundary)
+            for (const CEnumEntry& e : enums)
+                if (e.value < INT32_MIN || e.value > INT32_MAX) wideCEnumTypes.insert(e.enumType);
+        /*
+         * An enum tag defined by two imports must have one definition (clang: incompatible
+         * definitions). The first is kept; a batch whose enumerators differ from it is refused and
+         * its constants are not registered. A C++ view is compared with a C definition in either
+         * order; a scoped C++ enum never matches a C one; two C++ views are not compared here.
+         */
+        std::unordered_set<std::string> refusedEnumTypes;
+        {
+            // Enumerator order is not part of the definition (clang c23 accepts a reordered repeat).
+            std::unordered_map<std::string, std::vector<std::string>> batchMembers;
+            std::unordered_map<std::string, std::string> batchSignatures;
+            std::unordered_set<std::string> batchScoped;
+            for (const CEnumEntry& e : enums)
+            {
+                if (e.enumType.empty() || e.name.empty() || e.isUnnamedEnum) continue;
+                if (e.isScoped) batchScoped.insert(e.enumType);
+                std::string& sig = batchSignatures[e.enumType];
+                if (sig.empty()) sig = std::string(e.isScoped ? "scoped|" : "")
+                    + e.underlyingType + "|" + e.promotedType + "|";
+                batchMembers[e.enumType].push_back(e.name + "=" + std::to_string(e.value) + ";");
+            }
+            // Backing width in bytes (the mapped underlying type's alloc size; 0 when unmapped).
+            auto enumBytes = [&](const std::string& spelling) -> uint64_t {
+                TypeAndValue mapped;
+                if (spelling.empty() || !MapCTypeToTypeAndValue(spelling, mapped, cxxBoundary)) return 0;
+                llvm::Type* backing = GetType(mapped);
+                return backing == nullptr ? 0 : module->getDataLayout().getTypeAllocSize(backing).getFixedValue();
+            };
+            std::unordered_map<std::string, uint64_t> batchBytes;
+            for (const CEnumEntry& e : enums)
+                if (!e.enumType.empty() && !batchBytes.contains(e.enumType))
+                    batchBytes[e.enumType] = enumBytes(e.underlyingType);
+            std::unordered_map<std::string, std::unordered_map<std::string, std::string>> batchValues;
+            for (const CEnumEntry& e : enums)
+                if (!e.enumType.empty() && !e.name.empty() && !e.isUnnamedEnum)
+                    batchValues[e.enumType][e.name] = std::to_string(e.value);
+            for (auto& [enumType, members] : batchMembers)
+            {
+                std::sort(members.begin(), members.end());
+                for (const std::string& m : members) batchSignatures[enumType] += m;
+            }
+            for (const auto& [enumType, sig] : batchSignatures)
+            {
+                auto prior = cEnumDefs_.find(enumType);
+                if (prior == cEnumDefs_.end())
+                {
+                    cEnumDefs_.emplace(enumType, CEnumLayoutDef{ fileForLsp, sig, cxxBoundary,
+                        batchScoped.count(enumType) != 0, batchValues[enumType], batchBytes[enumType] });
+                    continue;
+                }
+                if (prior->second.isCxx && cxxBoundary) continue;
+                bool clash = prior->second.signature != sig;
+                if (prior->second.isCxx != cxxBoundary)
+                {
+                    // Cross view: a scoped enum never matches a C one; shared enumerators must agree.
+                    clash = prior->second.scoped != (batchScoped.count(enumType) != 0)
+                        || (prior->second.bytes != 0 && batchBytes[enumType] != 0
+                            && prior->second.bytes != batchBytes[enumType]);
+                    for (const auto& [name, value] : batchValues[enumType])
+                        if (auto shared = prior->second.values.find(name);
+                            shared != prior->second.values.end() && shared->second != value)
+                            clash = true;
+                }
+                if (!clash) continue;
+                LogError(std::format("C enum '{}' is defined differently in '{}' and '{}'; "
+                    "one tag takes one layout", enumType,
+                    ShortenImportPathForDisplay(prior->second.file), ShortenImportPathForDisplay(fileForLsp)));
+                refusedEnumTypes.insert(enumType);
+            }
+        }
         std::string runBacking;
         bool runTypeResolved = false;
         llvm::IntegerType* runIntTy = nullptr;
@@ -2072,8 +2173,10 @@ void LLVMBackend::RegisterCEnums(const std::vector<CEnumEntry>& enums, const std
         for (const CEnumEntry& e : enums)
         {
             if (e.name.empty()) continue;
+            if (!e.enumType.empty() && refusedEnumTypes.count(e.enumType) != 0) continue;
             const bool sameRun = runHead != nullptr && !e.enumType.empty()
-                && e.isScoped == runHead->isScoped && e.enumType == runHead->enumType
+                && e.isScoped == runHead->isScoped && e.isUnnamedEnum == runHead->isUnnamedEnum
+                && e.enumType == runHead->enumType
                 && e.underlyingType == runHead->underlyingType
                 && e.promotedType == runHead->promotedType;
             if (!sameRun)
@@ -2128,14 +2231,23 @@ void LLVMBackend::RegisterCEnums(const std::vector<CEnumEntry>& enums, const std
             }
 
             bool wide = (e.value < INT32_MIN || e.value > INT32_MAX);
+            // C17 6.4.4.3p3: the constant is int, so its arithmetic reads int. TypeName keeps the enum
+            // (overload identity); EnumBacking carries the signedness.
+            const bool cIntConstant = !cxxBoundary && !e.isScoped && !e.enumType.empty()
+                && wideCEnumTypes.count(e.enumType) == 0;
+            // A constant of an enum with no name that clang types past int (CClangExtract FillRawEnum).
+            const std::string* unnamedType = e.enumType.empty() && !e.underlyingType.empty()
+                ? mappedTypeName(e.underlyingType) : nullptr;
             TypeAndValue tv;
-            tv.TypeName     = e.enumType.empty() ? (wide ? "i64" : "int") : e.enumType;
-            tv.EnumBacking  = e.enumType.empty() ? std::string{} : runBacking;
+            tv.TypeName     = unnamedType != nullptr ? *unnamedType
+                : e.enumType.empty() ? (wide ? "i64" : "int") : e.enumType;
+            tv.EnumBacking  = e.enumType.empty() ? std::string{}
+                : cIntConstant ? std::string("int") : runBacking;
             tv.IsScopedEnum = e.isScoped;
             tv.VariableName = e.name;
             tv.Pointer      = false;
             llvm::Constant* c = nullptr;
-            if (!e.enumType.empty())
+            if (!e.enumType.empty() && !cIntConstant)
             {
                 if (!runTypeResolved)
                 {
@@ -2148,6 +2260,10 @@ void LLVMBackend::RegisterCEnums(const std::vector<CEnumEntry>& enums, const std
                     c = llvm::ConstantInt::get(et, llvm::APInt(et->getBitWidth(), (uint64_t)e.value,
                                                               e.value < 0, /*implicitTrunc*/ true));
             }
+            if (unnamedType != nullptr)
+                if (auto* ut = llvm::dyn_cast_or_null<llvm::IntegerType>(GetType(tv)))
+                    c = llvm::ConstantInt::get(ut, llvm::APInt(ut->getBitWidth(), (uint64_t)e.value,
+                                                              e.value < 0, /*implicitTrunc*/ true));
             if (c == nullptr)
                 c = wide ? static_cast<llvm::Constant*>(builder->getInt64((uint64_t)e.value))
                          : static_cast<llvm::Constant*>(builder->getInt32((uint32_t)(int32_t)e.value));
@@ -2156,13 +2272,25 @@ void LLVMBackend::RegisterCEnums(const std::vector<CEnumEntry>& enums, const std
             if (auto* gv = CreateGlobalVariable(std::move(tv), c))
             {
                 importedEnumeratorGlobals_.insert(std::string(gv->getName()));
-                if (cxxBoundary && e.enumType.empty())
+                if (cxxBoundary && e.isUnnamedEnum)
+                {
                     cxxUnnamedEnumExpressions_.insert_or_assign(gv, CxxNameFromCflat(e.name));
+                    RememberCxxUnnamedEnumKey(e.enumType, CxxNameFromCflat(e.name));
+                }
             }
 
             if (sink != nullptr)
+            {
+                // An unnamed enum's key is internal: show its alias, else the master spelling.
+                const std::string shown = CxxUnnamedEnumDisplayName(sinkTypeName);
                 sink->Register(SymbolKind::Variable, e.name, fileForLsp, e.line, e.col < 0 ? 0 : e.col,
-                               sinkTypeName + " " + e.name + ConstIntValueSuffix(sinkTypeName, e.value));
+                               (shown.empty() ? sinkTypeName : shown) + " " + e.name
+                                   + ConstIntValueSuffix(shown.empty() ? sinkTypeName
+                                           // Only a u64 backing changes the value text; else the master i64 form.
+                                           : (GetEnumBackingType(sinkTypeName) == "u64" ? std::string("u64")
+                                                                                        : std::string("i64")),
+                                       e.value));
+            }
         }
         if (verbose)
             std::cout << std::format("[verbose]   registered {} C enum constant(s) from {}\n", enums.size(), fileForLsp);
@@ -2224,11 +2352,12 @@ void LLVMBackend::CheckCxxNamespaceConflicts(const std::vector<CSigEntry>& sigs,
                                "a function", nullptr });
         for (const CEnumEntry& e : enums)
         {
+            if (e.isTypeOnly) continue;
             const std::string of = e.enumType.empty() ? std::string{} : " of '" + e.enumType + "'";
             note(e.name, { false, "enumerator",
                            "enumerator:" + e.enumType + "=" + std::to_string(e.value),
                            "an enumerator" + of, nullptr });
-            if (!e.enumType.empty())
+            if (!e.enumType.empty() && !e.isUnnamedEnum)
                 note(e.enumType, { true, "enum", "enum:" + e.enumType, "an enum", nullptr });
         }
         // A class is identified by its canonical qualified name, so a forward declaration, a
@@ -2494,7 +2623,9 @@ void LLVMBackend::RegisterCGlobals(const std::vector<CGlobalEntry>& globals, con
             {
                 const std::string typeText = isConstant
                     ? SpellType(*this, tv)
-                    : tv.TypeName + (tv.Pointer ? "*" : "");
+                    : (CxxUnnamedEnumDisplayName(tv.TypeName).empty() ? tv.TypeName
+                                                                    : CxxUnnamedEnumDisplayName(tv.TypeName))
+                        + (tv.Pointer ? "*" : "");
                 s->Register(SymbolKind::Variable, e.name, fileForLsp, e.line, e.col < 0 ? 0 : e.col,
                             typeText + " " + e.name
                                 + (isConstant ? ConstIntValueSuffix(tv.TypeName, e.constantValue)
@@ -3673,9 +3804,30 @@ void LLVMBackend::EnsureCxxGateSpecialMembersProjected(const std::string& typeNa
         EnsureCxxMemberProjected(typeName, "__copy_move_ctor");
 }
 
+LLVMBackend::CRecordLayoutDef LLVMBackend::CRecordLayoutDefOf(const CRecordEntry& r,
+                                                             const std::string& file)
+{
+        return CRecordLayoutDef{ .file = file, .sizeBytes = r.sizeBytes,
+            .alignBytes = r.alignBytes, .isUnion = r.isUnion, .isPacked = r.isPacked, .isCxx = r.isCxx,
+            .fields = r.fields };
+}
+
 void LLVMBackend::RegisterCRecords(std::vector<CRecordEntry>& records, const std::string& fileForLsp)
 {
         if (records.empty()) return;
+        // A C++ view of a tag is checked against the C definition an earlier import completed (and the
+        // reverse), before the eager C++ path below can register it; a C++ view is never stored over a C one.
+        for (const CRecordEntry& r : records)
+        {
+            if (r.name.empty() || r.isOpaqueForward || !r.isCxx) continue;
+            auto prior = cRecordLayoutDefs_.find(r.name);
+            if (prior == cRecordLayoutDefs_.end())
+                cRecordLayoutDefs_.emplace(r.name, CRecordLayoutDefOf(r, r.file.empty() ? fileForLsp : r.file));
+            else if (!prior->second.isCxx && !CRecordLayoutMatches(prior->second, r))
+                LogError(std::format("C struct '{}' is defined differently in '{}' and '{}'; "
+                    "one tag takes one layout", r.name, ShortenImportPathForDisplay(prior->second.file),
+                    ShortenImportPathForDisplay(r.file.empty() ? fileForLsp : r.file)));
+        }
         /*
          * A same-named import's key is this program's view only. The caller's vector is often a
          * header / request cache entry, so it gets the program-independent names back on return.
@@ -3746,11 +3898,44 @@ void LLVMBackend::RegisterCRecords(std::vector<CRecordEntry>& records, const std
             {
                 if (r.isCxx)
                 {
+                    auto prior = cxxRecordEntries_.find(r.name);
+                    const bool replacesOpaqueForward = !r.isOpaqueForward
+                        && prior != cxxRecordEntries_.end() && prior->second.isOpaqueForward;
                     // A still-pending shell stands for a record the eager path had already laid
-                    // out; a later batch's copy (a request TU) only adds its spellings.
-                    if (pendingCxxRecordProjections_.count(r.name) != 0)
+                    // out; a later batch's copy only adds spellings, unless it completes a forward.
+                    if (pendingCxxRecordProjections_.count(r.name) != 0 && !replacesOpaqueForward)
                     {
                         RememberCxxRecordSpellings(r);
+                        continue;
+                    }
+                    if (replacesOpaqueForward)
+                    {
+                        pendingCxxRecordProjections_.erase(r.name);
+                        cxxRecords_.insert(r.name);
+                        cxxTriviallyRelocatableRecords_.erase(r.name);
+                        cxxTriviallyCopyableRecords_.erase(r.name);
+                        cxxNontrivialRecords_.erase(r.name);
+                        if (r.isTriviallyRelocatable)
+                            cxxTriviallyRelocatableRecords_.insert(r.name);
+                        const bool stdValueRecord = r.name.starts_with("std.pair$")
+                            || r.name.starts_with("std.optional$")
+                            || r.name.starts_with("std.tuple$");
+                        if (r.isTriviallyCopyable || (stdValueRecord && r.hasTrivialDtor))
+                            cxxTriviallyCopyableRecords_.insert(r.name);
+                        else if (!r.isUnion)
+                            cxxNontrivialRecords_.insert(r.name);
+                        if (r.specialMembersPending && activeCxxRequestGroup_ != nullptr)
+                        {
+                            cxxSpecialMemberOwner_[r.name] = activeCxxRequestGroup_->primary;
+                            if (const std::string key = ValueFieldRecordKey(r.canonicalCtype);
+                                !key.empty())
+                                cxxPendingSpecialBySpelling_.emplace(key, r.name);
+                        }
+                        RememberCxxRecordSpellings(r);
+                        if (activeCxxRequestGroup_ != nullptr)
+                            NoteCxxTypeOwner(r.name, activeCxxRequestGroup_->primary,
+                                             /*overwrite*/ true);
+                        cRecords.push_back(r);
                         continue;
                     }
                     auto existing = dataStructures.find(r.name);
@@ -3803,6 +3988,28 @@ void LLVMBackend::RegisterCRecords(std::vector<CRecordEntry>& records, const std
         for (auto& r : records)
         {
             if (r.name.empty()) continue;
+            if (!r.isCxx && r.isOpaqueForward)
+                cOpaqueForwardRecordNames_.insert(r.name);
+            // A definition is checked against the layout an earlier import completed for its tag:
+            // C against C (a repeat is skipped), and a C or C++ view against the other (CFlat binds one name).
+            const std::string defFile = r.file.empty() ? fileForLsp : r.file;
+            if (!r.isOpaqueForward)
+            {
+                if (auto prior = cRecordLayoutDefs_.find(r.name); prior != cRecordLayoutDefs_.end())
+                {
+                    // C++ views are checked in the pre-pass above; a C record is compared with any prior.
+                    if (!r.isCxx && !CRecordLayoutMatches(prior->second, r))
+                        LogError(std::format("C struct '{}' is defined differently in '{}' and '{}'; "
+                            "one tag takes one layout", r.name,
+                            ShortenImportPathForDisplay(prior->second.file),
+                            ShortenImportPathForDisplay(defFile)));
+                    // A C++ view falls through to the existing C-vs-C++ binding rules, as before.
+                    if (!r.isCxx && !prior->second.isCxx) continue;
+                }
+            }
+            const auto prior = cxxRecordEntries_.find(r.name);
+            const bool replacesOpaqueForward = r.isCxx && !r.isOpaqueForward
+                && prior != cxxRecordEntries_.end() && prior->second.isOpaqueForward;
             // The namespace a C++ import declared a class in, so a dotted name under it may be
             // requested as a specialization later (see cxxForeignNamespaces_).
             if (r.isCxx)
@@ -3819,7 +4026,8 @@ void LLVMBackend::RegisterCRecords(std::vector<CRecordEntry>& records, const std
                         cxxForeignTypeSpellings_.emplace(bare, r.name);
                 }
                 if (activeCxxRequestGroup_ != nullptr)
-                    NoteCxxTypeOwner(r.name, activeCxxRequestGroup_->primary);
+                    NoteCxxTypeOwner(r.name, activeCxxRequestGroup_->primary,
+                                     replacesOpaqueForward);
                 for (size_t pos = 0; (pos = r.name.find('.', pos)) != std::string::npos; ++pos)
                     RegisterNamespace(r.name.substr(0, pos));
             }
@@ -3827,15 +4035,23 @@ void LLVMBackend::RegisterCRecords(std::vector<CRecordEntry>& records, const std
             if (existing != dataStructures.end())
             {
                 // The forward pass may create an opaque shell for a requested C++ template
-                // specialization. Keep it in this pass so the extracted layout and members fill it.
-                if (!r.isCxx || existing->second.StructType == nullptr
-                    || !existing->second.StructType->isOpaque())
+                // specialization, or a forward-only declaration completed by a later import.
+                // A C definition completes only an opaque shell an earlier C import left open,
+                // and only when no CFlat struct of that name exists (CFlat keeps its layout).
+                const bool completesCOpaque = !r.isCxx && !r.isOpaqueForward
+                    && cOpaqueForwardRecordNames_.count(r.name) != 0
+                    && !IsCFlatStructName(r.name);
+                if (existing->second.StructType == nullptr
+                    || (r.isCxx && !existing->second.StructType->isOpaque() && !replacesOpaqueForward)
+                    || (!r.isCxx && !(completesCOpaque && existing->second.StructType->isOpaque())))
                     continue;
+                if (!r.isOpaqueForward) cRecordLayoutDefs_.emplace(r.name, CRecordLayoutDefOf(r, defFile));
                 ours.push_back(&r);
                 continue;
             }
             // Create the opaque shell so later fields/records in the same batch can refer to it.
             CreateStructType(r.name, /*typeAndValues*/{});
+            if (!r.isOpaqueForward) cRecordLayoutDefs_.emplace(r.name, CRecordLayoutDefOf(r, defFile));
             ours.push_back(&r);
         }
 
@@ -4456,7 +4672,10 @@ void LLVMBackend::RegisterCRecords(std::vector<CRecordEntry>& records, const std
             if (!tooDeepFields.empty())
                 if (auto it = dataStructures.find(r.name); it != dataStructures.end())
                     tooDeepOpaqueFields_[it->second.StructType] = tooDeepFields;
-            if (!r.isCxx) cRecords_.insert(r.name);
+            if (!r.isCxx)
+            {
+                cRecords_.insert(r.name);
+            }
             if (r.isCxx)
             {
                 cxxRecords_.insert(r.name);
@@ -4611,6 +4830,108 @@ bool LLVMBackend::RejectUnsizedCxxLayout(llvm::Type* type)
             return RejectUnsupportedCxxLayout(name);
         }
         return false;
+    }
+
+bool LLVMBackend::IsNeverCompletedImportedRecord(llvm::Type* type) const
+{
+        auto* structTy = llvm::dyn_cast_or_null<llvm::StructType>(type);
+        if (structTy == nullptr || structTy->isSized()) return false;
+        for (const auto& [name, data] : dataStructures)
+        {
+            if (data.StructType != structTy) continue;
+            if (cOpaqueForwardRecordNames_.count(name) != 0) return true;
+            auto record = cxxRecordEntries_.find(name);
+            if (record != cxxRecordEntries_.end() && record->second.isOpaqueForward) return true;
+        }
+        return false;
+    }
+
+// Only CFlat definitions are tracked in aggregateDefSites_, so a C opaque or never-completed C++
+// shell never matches: its size never arrives.
+bool LLVMBackend::IsDefinedLaterCFlatStruct(llvm::Type* type) const
+{
+        auto* structTy = llvm::dyn_cast_or_null<llvm::StructType>(type);
+        if (structTy == nullptr || structTy->isSized()) return false;
+        for (const auto& [name, data] : dataStructures)
+        {
+            if (data.StructType != structTy) continue;
+            return aggregateDefSites_.count(name) != 0;
+        }
+        return false;
+    }
+
+void LLVMBackend::RecordDeferredPtrDiffElement(llvm::Type* elemType, const std::string& file,
+        size_t line, size_t column)
+{
+        deferredPtrDiffElements_.push_back({ elemType, file, line, column, activeExpectScope_ });
+    }
+
+bool LLVMBackend::DeferredPtrDiffElementHasNoSize(const DeferredPtrDiffElement& entry) const
+{
+        return entry.ElemType == nullptr || !entry.ElemType->isSized()
+            || module->getDataLayout().getTypeAllocSize(entry.ElemType) == 0;
+    }
+
+// Runs once every struct body is set. A zero-size element has no stride to divide by, exactly as
+// at a defined-first site, so the same refusal is raised at the recorded site.
+void LLVMBackend::ResolveDeferredPtrDiffElements()
+{
+        std::vector<DeferredPtrDiffElement> pending;
+        pending.swap(deferredPtrDiffElements_);
+        std::stable_sort(pending.begin(), pending.end(), [](const auto& a, const auto& b)
+        {
+            if (a.File != b.File) return a.File < b.File;
+            if (a.Line != b.Line) return a.Line < b.Line;
+            return a.Column < b.Column;
+        });
+
+        bool hadError = false;
+        std::exception_ptr expectedMatch;
+        const bool previousBatchMode = batchMode_;
+        batchMode_ = true;
+        try
+        {
+            for (size_t i = 0; i < pending.size(); )
+            {
+                size_t end = i + 1;
+                while (end < pending.size() && pending[end].File == pending[i].File
+                    && pending[end].Line == pending[i].Line && pending[end].Column == pending[i].Column)
+                    ++end;
+
+                bool hasNoSize = false;
+                for (size_t j = i; j < end; ++j)
+                    hasNoSize = hasNoSize || DeferredPtrDiffElementHasNoSize(pending[j]);
+                if (hasNoSize)
+                {
+                    ReportingFileScope fileScope(this, pending[i].File, pending[i].Line, pending[i].Column);
+                    try
+                    {
+                        LogError("pointer difference: the element type has no size, "
+                                 "so there is no element count to divide by. Cast both "
+                                 "pointers to a typed pointer first.");
+                    }
+                    // A file-scope expect_error match still ends the compile (master), after the drain.
+                    catch (const ExpectedErrorReceived&)
+                    {
+                        if (!expectedMatch) expectedMatch = std::current_exception();
+                    }
+                    catch (const CompilerAbortException&)
+                    {
+                        hadError = true;
+                    }
+                }
+                i = end;
+            }
+        }
+        catch (...)
+        {
+            batchMode_ = previousBatchMode;
+            throw;
+        }
+        batchMode_ = previousBatchMode;
+        if (hadError)
+            FailCompilation("pointer difference: the element type has no size");
+        if (expectedMatch) std::rethrow_exception(expectedMatch);
     }
 
 bool LLVMBackend::RejectAbstractCxxClass(const std::string& typeName, const char* what)
@@ -8441,6 +8762,33 @@ void LLVMBackend::RegisterCppStructName(const std::string& structName)
         if (!structName.empty()) cppStructNames_.insert(structName);
 }
 
+void LLVMBackend::RegisterCFlatStructName(const std::string& structName)
+{
+        if (!structName.empty()) cflatStructNames_.insert(structName);
+}
+
+bool LLVMBackend::IsCFlatStructName(const std::string& structName) const
+{
+        return cflatStructNames_.count(structName) != 0;
+}
+
+bool LLVMBackend::CRecordLayoutMatches(const CRecordLayoutDef& def, const CRecordEntry& r)
+{
+        if (def.sizeBytes != r.sizeBytes || def.alignBytes != r.alignBytes || def.isUnion != r.isUnion
+            || def.isPacked != r.isPacked || def.fields.size() != r.fields.size())
+            return false;
+        for (size_t i = 0; i < def.fields.size(); ++i)
+        {
+            const CRecordFieldEntry& a = def.fields[i];
+            const CRecordFieldEntry& b = r.fields[i];
+            if (a.name != b.name || a.ctype != b.ctype || a.offsetBytes != b.offsetBytes
+                || a.sizeBytes != b.sizeBytes || a.bitOffset != b.bitOffset || a.bitWidth != b.bitWidth
+                || a.isBitfield != b.isBitfield || a.inherited != b.inherited)
+                return false;
+        }
+        return true;
+}
+
 bool LLVMBackend::IsCppStructName(const std::string& structName) const
 {
         return cppStructNames_.count(structName) != 0;
@@ -8650,9 +8998,71 @@ static bool SameCppMappedType(const LLVMBackend::TypeAndValue& left,
             && left.IsRvalueRef == right.IsRvalueRef;
 }
 
+/*
+ * The `<stable>_nd` entry runs the override body with its forwarded by-value C++ parameters left
+ * alive: the twin passes them by reference and C++ destroys them once. The clone is the body
+ * minus the calls of each parameter's own registered destructor on that parameter (`targets`:
+ * argument index -> destructor); a copy or local made from it keeps its destroy. nullptr when a
+ * parameter with a destructor has no such call to drop (the clone would destroy it twice).
+ */
+static llvm::Function* CloneOverrideBodyKeepingParams(
+    llvm::Function* body, const std::vector<std::pair<unsigned, llvm::Function*>>& targets)
+{
+    llvm::ValueToValueMapTy valueMap;
+    llvm::Function* clone = llvm::CloneFunction(body, valueMap);  // already in the module
+    clone->setName("nd_" + body->getName().str());
+    clone->setLinkage(llvm::GlobalValue::InternalLinkage);
+    for (const auto& [index, destructor] : targets)
+    {
+        llvm::Value* keep = clone->getArg(index);
+        std::vector<llvm::CallBase*> dead;
+        for (auto& block : *clone)
+            for (auto& inst : block)
+                if (auto* call = llvm::dyn_cast<llvm::CallBase>(&inst))
+                    if (call->getCalledFunction() == destructor && call->arg_size() == 1
+                        && call->getArgOperand(0) == keep)
+                        dead.push_back(call);
+        if (dead.empty())
+        {
+            clone->eraseFromParent();
+            return nullptr;
+        }
+        for (auto* call : dead)
+        {
+            if (!call->use_empty()) call->replaceAllUsesWith(keep);
+            // An invoked destroy (EH-protected scope) becomes a plain branch to its normal edge.
+            if (auto* invoke = llvm::dyn_cast<llvm::InvokeInst>(call))
+            {
+                invoke->getUnwindDest()->removePredecessor(invoke->getParent());
+                llvm::BranchInst::Create(invoke->getNormalDest(), invoke->getIterator());
+            }
+            call->eraseFromParent();
+        }
+    }
+    return clone;
+}
+
+bool LLVMBackend::CxxOverrideParamUsesNonDestroyingEntry(const TypeAndValue& param) const
+{
+    if (param.Pointer || param.PointerDepth != 0 || param.IsArrayView || param.IsAlias
+        || param.IsRvalueRef || param.CxxConstRef() || param.IsCxxRefToPointer)
+        return false;
+    return CxxOverrideParamForwardsByValue(param.TypeName)
+        && !CxxClassOverrideParamIsBorrowed(param.TypeName);
+}
+
+bool LLVMBackend::CxxOverrideHasNonDestroyingEntry(const std::vector<TypeAndValue>& params) const
+{
+    return std::any_of(params.begin(), params.end(),
+                       [&](const TypeAndValue& param) {
+                           return CxxOverrideParamUsesNonDestroyingEntry(param);
+                       });
+}
+
 llvm::Function* LLVMBackend::EmitCppStructOverrideThunk(
     llvm::Function* original, const std::string& structName,
-    const std::string& methodName, const std::vector<TypeAndValue>& params)
+    const std::string& methodName, const std::vector<TypeAndValue>& params,
+    bool nonDestroyingEntry)
 {
         if (original == nullptr) return nullptr;
         std::string baseName;
@@ -8661,6 +9071,26 @@ llvm::Function* LLVMBackend::EmitCppStructOverrideThunk(
             baseName.clear();
         if (!GetCppStructOverrideName(structName, methodName, params, stableName))
             return nullptr;
+        if (nonDestroyingEntry)
+        {
+            std::vector<std::pair<unsigned, llvm::Function*>> targets;
+            // The user parameters (each plus its raw-array count, if any) end the body's list.
+            size_t slots = 0;
+            for (const auto& param : params) slots += ParameterCarriesRawArrayCount(param) ? 2 : 1;
+            if (slots > original->arg_size()) return nullptr;
+            size_t index = original->arg_size() - slots;
+            for (size_t i = 0; i < params.size();
+                 index += ParameterCarriesRawArrayCount(params[i]) ? 2 : 1, ++i)
+            {
+                if (!CxxOverrideParamUsesNonDestroyingEntry(params[i])) continue;
+                // A trivially destructible class has no destroy for the body to drop.
+                if (auto* destructor = GetOrCreateCxxClassDestructor(params[i].TypeName))
+                    targets.emplace_back(static_cast<unsigned>(index), destructor);
+            }
+            original = CloneOverrideBodyKeepingParams(original, targets);
+            if (original == nullptr) return nullptr;
+            stableName += "_nd";
+        }
         if (stableName.starts_with("__cflat_mth_"))
         {
             const CSigEntry* helperSig = nullptr;
@@ -9309,7 +9739,9 @@ void LLVMBackend::RegisterCMacros(const std::vector<CMacroEntry>& macros)
 
             if (auto* s = GetSymbolSink())
                 s->Register(SymbolKind::Variable, m.name, m.file, m.line, m.col < 0 ? 0 : m.col,
-                            tv.TypeName + (tv.Pointer ? "* " : " ") + m.name + valSuffix);
+                            (CxxUnnamedEnumDisplayName(tv.TypeName).empty() ? tv.TypeName
+                                                                             : CxxUnnamedEnumDisplayName(tv.TypeName))
+                                + (tv.Pointer ? "* " : " ") + m.name + valSuffix);
         }
         if (verbose && !macros.empty())
             std::cout << std::format("[verbose]   registered {} C macro constant(s) (of {} object-like candidates)\n",

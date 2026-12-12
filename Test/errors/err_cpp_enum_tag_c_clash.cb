@@ -1,0 +1,6 @@
+// One C++ enum tag, then a C enum with other enumerator values: the C import is refused in either order.
+import cpp "c_tag_enum_clash.hpp";
+expect_error("is defined differently in");
+import "c_tag_enum_clash.h";
+
+extern int main() { return 0; }

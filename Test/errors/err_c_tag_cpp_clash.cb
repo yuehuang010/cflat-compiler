@@ -1,0 +1,6 @@
+// One C struct tag, a C definition then a C++ view with another layout: CFlat binds one name, so the C++ import is refused.
+import "c_tag_clash_a.h";
+expect_error("is defined differently in");
+import cpp "c_tag_clash_cpp.hpp";
+
+extern int main() { return 0; }

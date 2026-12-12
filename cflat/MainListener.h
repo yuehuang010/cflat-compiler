@@ -2482,7 +2482,8 @@ bool FunctionDeclaresReturnType(CFlatParser::FunctionDefinitionContext* func);
 
 // Render a parameter type list for a diagnostic, e.g. "int, string*". Types only:
 // parameter names are not part of a function signature.
-std::string DescribeParameterTypes(const std::vector<LLVMBackend::TypeAndValue>& params);
+std::string DescribeParameterTypes(const LLVMBackend& compiler,
+                                   const std::vector<LLVMBackend::TypeAndValue>& params);
 
 // ForwardRefScanner performs a lightweight pre-pass over the AST to register
 // all function signatures and struct type shells before the main code-gen walk.
@@ -2770,7 +2771,7 @@ void ScanInterfaceDefinition(CFlatParser::InterfaceDefinitionContext* ctx,
                     Compiler(func)->LogError(std::format(
                         "duplicate {} '{}({})' - a {} with the same parameter types is "
                         "already defined on line {}. Parameter names are not part of the signature.",
-                        noun, baseTypeName, DescribeParameterTypes(allCtorParams), noun, seen->second));
+                        noun, baseTypeName, DescribeParameterTypes(*Compiler(func), allCtorParams), noun, seen->second));
                 }
                 seenCtorSignatures[ctorKey] = func->getStart()->getLine();
 
@@ -3807,6 +3808,8 @@ private:
         bool isTypeSwitch = false;                // true if this switch contains type cases
         bool isArmStyle = false;                  // true if any case uses => syntax
         llvm::Value* condValue = nullptr;         // switch condition value (needed for bound var extraction)
+        LLVMBackend::TypeAndValue condType;
+        bool hasCondType = false;
         // Moved state before the body, and the exit states that reach resume (breaks, arm ends).
         // Labels merge preSwitchMoved in (dispatch may skip earlier cases); resume merges all exits.
         LLVMBackend::MovedStateSnapshot preSwitchMoved;
@@ -3998,6 +4001,8 @@ private:
         LogErrorContext(ctx, "expression or statement is nested too deeply; split it into named temporaries");
     }
     bool inCallArgument_ = false;
+    // '??' joins into a `unique T*` destination: a '??' operand nested in one inherits it.
+    std::vector<const antlr4::ParserRuleContext*> uniqueGlobalArmJoins_;
     llvm::Value* deferredConditionalCallMoveSlot_ = nullptr;
     struct ConditionalCallMoveSlotFunctionScope {
         llvm::Value*& slot;
@@ -5463,7 +5468,7 @@ public:
      * local is excluded: that borrow is one the user spelled, and copying it silently would make a
      * second owner.
      */
-    static bool IsImplicitCopyableStringTemp(const LLVMBackend::NamedVariable& nv);
+    bool IsImplicitCopyableStringTemp(const LLVMBackend::NamedVariable& nv);
 
     // The DECLARED half of the predicate above, read straight off the NamedVariable the
     // member-access branch built. Also the condition under which the read is ledgered.
@@ -5581,6 +5586,11 @@ public:
                                       const std::string& fieldDesc,
                                       antlr4::ParserRuleContext* ctx);
 
+    // True when every arm of a '??' join is a slot a `move` may null (owning global / local / unique field).
+    bool JoinArmsAllOwningUnique(const LLVMBackend::UniqueFieldReadJoin& join);
+    // True when every arm of a '??' join is a unique source, an owned `new`, a null, or a nested such join.
+    bool JoinArmsCovered(const LLVMBackend::UniqueFieldReadJoin& join);
+
     /*
      * RULED 2026-08-10 (uniform implicit move): a plain `=` between two `unique` fields MOVES.
      * Null the source field so the destination is the sole owner. Emitted before the drop-old that
@@ -5589,7 +5599,8 @@ public:
      */
     void EmitImplicitUniqueFieldMove(LLVMBackend::NamedVariable& rightNV, llvm::Value* right,
                                      llvm::Value* destination, const std::string& destIfaceName,
-                                     antlr4::ParserRuleContext* ctx);
+                                     antlr4::ParserRuleContext* ctx,
+                                     bool allowOwningGlobalArms = false);
 
     /*
      * Reject an allocation-alignment disagreement storing into a struct field. The alignment of an
@@ -5764,8 +5775,11 @@ public:
                                    unsigned depth) const;
     static bool PointsIntoStackFrame(llvm::Value* value);
     // What a non-escaping scalar pointer slot may hold just before `before` (end of `atBlock` when null).
+    // Optional outputs identify stores reached only over a loop back edge and report whether such a store exists.
     static bool ReachingPointerSlotStores(llvm::AllocaInst* slot, llvm::BasicBlock* atBlock,
-                                          llvm::Instruction* before, std::vector<llvm::Value*>& stored);
+                                          llvm::Instruction* before, std::vector<llvm::Value*>& stored,
+                                          bool* crossesBackEdge = nullptr,
+                                          std::vector<llvm::Value*>* backEdgeOnly = nullptr);
     static bool IsFrameOwnedBorrowingMemberCall(const LLVMBackend* compiler, llvm::Value* value);
     // Field twin of ReachingPointerSlotStores: the pointers a constant-offset field of a local
     // struct may hold (null entry = whole-struct store). False when an escape of the struct hides it.
@@ -7067,6 +7081,10 @@ public:
                                                   ResultUse use = ResultUse::Value);
 
     void LogVoidPointerArithmetic(antlr4::ParserRuleContext* ctx);
+    // "Is opaque pointee": a C++ record no import completed has no size, so `p + n`, `p++`, `delete p`
+    // cannot be lowered. A CFlat struct defined later in the file is not one. Does not log.
+    bool IsOpaquePointee(antlr4::ParserRuleContext* ctx, llvm::Type* pointee);
+    void LogOpaquePointeeArithmetic(antlr4::ParserRuleContext* ctx);
     LLVMBackend::TypedValue ParseAdditiveExpression(CFlatParser::AdditiveExpressionContext* ctx,
                                                      ResultUse use = ResultUse::Value);
 

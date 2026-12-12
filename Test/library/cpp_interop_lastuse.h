@@ -1070,6 +1070,32 @@ namespace cxxcall
     inline const Mut7& gmut7() { return gmut7r(); }
     inline int ovr7(int&) { return 1; }
     inline int ovr7(const int&) { return 2; }
+    struct CtorMut { int value; CtorMut(int& x) : value(x) {} };
+    struct CtorConstRef { int value; CtorConstRef(const int& x) : value(10 + x) {} };
+    struct CtorValue { int value; CtorValue(int x) : value(20 + x) {} };
+    struct CtorForward { int value; template <class T> CtorForward(T& x) : value(30 + (int)x) {} };
+    struct CtorOver { int value; CtorOver(int& x) : value(40 + x) {} CtorOver(const int& x) : value(50 + x) {} };
+    enum CtorE { CtorEOne = 1 };
+    struct CtorEnumMut { int value; CtorEnumMut(CtorE& x) : value((int)x) {} };
+    struct CtorClassObj { int value; };
+    inline const CtorClassObj& ctorConstObject() { static CtorClassObj value{6}; return value; }
+    inline CtorClassObj& ctorMutableObject() { static CtorClassObj value{6}; return value; }
+    struct CtorClassMut { int value; CtorClassMut(CtorClassObj& x) : value(x.value) {} };
+    struct CtorClassConstRef { int value; CtorClassConstRef(const CtorClassObj& x) : value(80 + x.value) {} };
+    struct CtorClassOver
+    {
+        int value;
+        CtorClassOver(CtorClassObj& x) : value(90 + x.value) {}
+        CtorClassOver(const CtorClassObj& x) : value(100 + x.value) {}
+    };
+    struct CtorClassForward
+    {
+        int value;
+        template <class T> CtorClassForward(T& x) : value(110 + x.value) {}
+    };
+    struct CtorMut2 { int value; CtorMut2(int a, int& b) : value(a + b) {} };
+    struct CtorAgg { int& ref; };
+    inline int CtorAggGlobal = 6;
     struct MO
     {
         int v;

@@ -3897,6 +3897,65 @@ bool testForwardInStruct()
     return result;
 }
 
+// A pointer to a CFlat struct defined LATER in the file: arithmetic, ++/--, compound assignment and
+// delete compile and run as in normal order (the body is not emitted yet where these uses sit).
+int fwdPtrArith(FwdPtrA* p)
+{
+    FwdPtrA* x = p + 1;
+    x++;
+    x -= 2;
+    return x == p ? 0 : 15;
+}
+
+int fwdPtrDelete(move FwdPtrA* h)
+{
+    delete h;
+    return 0;
+}
+
+// Pointer difference and comparison on a struct defined LATER: the element size of
+// `q - p` resolves once the body arrives, as the GEP of `p + n` does.
+int fwdPtrDiff(FwdPtrA* p, FwdPtrA* q) { return (int)(q - p); }
+int fwdPtrDiffNeg(FwdPtrA* p, FwdPtrA* q) { return (int)(p - q); }
+int fwdPtrDiffLocal(FwdPtrA* p) { FwdPtrA* r = p + 2; return (int)(r - p); }
+int fwdPtrDiffLong(FwdPtrA* p, FwdPtrA* q) { long d = q - p; return (int)d; }
+int fwdPtrDiffTernary(FwdPtrA* p, FwdPtrA* q) { return (int)(p != nullptr ? q - p : 0); }
+int fwdPtrDiffAssign(FwdPtrA* p) { FwdPtrA* r = p; r += 2; return (int)(r - p); }
+int fwdPtrSubInt(FwdPtrA* p) { FwdPtrA* r = p - 1; return (r + 1) == p ? 0 : 15; }
+int fwdPtrCompare(FwdPtrA* p, FwdPtrA* q) { return (p < q ? 1 : 0) + (p == q ? 2 : 0); }
+
+struct FwdPtrMethod
+{
+    int step(FwdPtrA* p)
+    {
+        FwdPtrA* x = p + 1;
+        x--;
+        return x == p ? 0 : 15;
+    }
+};
+
+struct FwdPtrA { int a = default; };
+
+bool testForwardPointerArith()
+{
+    bool result = true;
+    FwdPtrA* h = new FwdPtrA();
+    result &= Test("arith on fwd-defined struct pointer", fwdPtrArith(h), 0);
+    FwdPtrMethod m = FwdPtrMethod();
+    result &= Test("member arith on fwd-defined struct pointer", m.step(h), 0);
+    result &= Test("delete of fwd-defined struct pointer", fwdPtrDelete(move h), 0);
+    FwdPtrA[4] arr;
+    result &= Test("pointer difference on fwd-defined struct", fwdPtrDiff(&arr[0], &arr[3]), 3);
+    result &= Test("pointer difference negative on fwd-defined struct", fwdPtrDiffNeg(&arr[0], &arr[3]), -3);
+    result &= Test("pointer difference after add on fwd-defined struct", fwdPtrDiffLocal(&arr[0]), 2);
+    result &= Test("pointer difference to long on fwd-defined struct", fwdPtrDiffLong(&arr[0], &arr[3]), 3);
+    result &= Test("pointer difference in ternary on fwd-defined struct", fwdPtrDiffTernary(&arr[0], &arr[3]), 3);
+    result &= Test("pointer difference after += on fwd-defined struct", fwdPtrDiffAssign(&arr[0]), 2);
+    result &= Test("pointer minus int on fwd-defined struct", fwdPtrSubInt(&arr[1]), 0);
+    result &= Test("pointer compare on fwd-defined struct", fwdPtrCompare(&arr[0], &arr[3]), 1);
+    return result;
+}
+
 // Return block: the function body is inlined at every call site.
 // 'return' inside the block returns from the caller.
 inline int doubleValue(int x)
@@ -10748,6 +10807,7 @@ extern int main()
     total++; passed += testMutualRecursion()             ? 1 : 0;
     total++; passed += testForwardFunctionWithStruct()   ? 1 : 0;
     total++; passed += testForwardInStruct()             ? 1 : 0;
+    total++; passed += testForwardPointerArith()         ? 1 : 0;
     total++; passed += testReturnBlock()                 ? 1 : 0;
     total++; passed += testAssertReturnBlock()           ? 1 : 0;
     total++; passed += testExplicitIntTypes()            ? 1 : 0;

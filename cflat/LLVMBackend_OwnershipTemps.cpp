@@ -250,6 +250,12 @@ const LLVMBackend::NullCoalesceJoin* LLVMBackend::FindNullCoalesceJoin(const llv
         return nullptr;
     }
 
+void LLVMBackend::MarkNullCoalesceJoinMovedOut(const llvm::Value* joined)
+{
+        for (auto& entry : nullCoalesceJoins_)
+            if (entry.Joined == joined) { entry.MovedOutToOwner = true; return; }
+    }
+
 void LLVMBackend::AttachNullCoalesceFallback(llvm::Value* joined, const NullCoalesceFallback& fallback)
 {
         if (joined == nullptr || fallback.Slot == nullptr) return;
@@ -1579,6 +1585,57 @@ void LLVMBackend::LogError(const std::string& message) const
         EmitError(cflat_cinterop::DemangleGeneratedCflatStructNames(message));
 }
 
+void LLVMBackend::ReportVariadicDiagnostics(
+    const std::vector<VariadicDiagnostic>& diagnostics) const
+{
+        if (diagnostics.empty()) return;
+        auto* self = const_cast<LLVMBackend*>(this);
+        auto report = [&](const VariadicDiagnostic& diagnostic) {
+            self->SetSourceLocation(diagnostic.line, diagnostic.column);
+            if (!diagnostic.englishTemplate.empty())
+                LogErrorMessage(diagnostic.englishTemplate, diagnostic.arguments);
+            else
+                LogError(diagnostic.message);
+        };
+        if (!expectedError.empty())
+        {
+            auto expected = std::find_if(diagnostics.begin(), diagnostics.end(), [&](const auto& d) {
+                const std::string& text = d.expectedText.empty() ? d.message : d.expectedText;
+                return text.find(expectedError) != std::string::npos;
+            });
+            report(expected == diagnostics.end() ? diagnostics.front() : *expected);
+        }
+
+        const bool wasBatchMode = batchMode_;
+        self->batchMode_ = true;
+        std::optional<CompilerAbortException> firstError;
+        try
+        {
+            for (const auto& diagnostic : diagnostics)
+            {
+                try
+                {
+                    report(diagnostic);
+                }
+                catch (const CompilerAbortException& error)
+                {
+                    if (!firstError.has_value()) firstError = error;
+                }
+            }
+        }
+        catch (...)
+        {
+            self->batchMode_ = wasBatchMode;
+            throw;
+        }
+        self->batchMode_ = wasBatchMode;
+        if (!firstError.has_value()) return;
+        self->SetSourceLocation(firstError->line, firstError->column);
+        if (diagnosticSink_ != nullptr)
+            throw *firstError;
+        FailCompilation(firstError->message);
+}
+
 void LLVMBackend::LogRawError(const std::string& message) const
 {
         EmitError(cflat_cinterop::DemangleGeneratedCflatStructNames(message));
@@ -1622,12 +1679,22 @@ void LLVMBackend::EmitError(std::string message, const std::string& sourceMessag
             self->currentLine = fragmentDiagnosticAnchor_.line;
             self->currentColumn = fragmentDiagnosticAnchor_.column;
         }
+        // A diagnostic inside a macro expansion reports the call that expanded it: the generated
+        // body is parsed with its own line numbers, so its tokens never name the use site.
+        if (positioned && gts.activeInstantiationOrigin.valid
+            && gts.activeInstantiationOrigin.macroExpansion)
+        {
+            auto* self = const_cast<LLVMBackend*>(this);
+            self->sourceFileName = gts.activeInstantiationOrigin.file;
+            self->currentLine = gts.activeInstantiationOrigin.line;
+            self->currentColumn = gts.activeInstantiationOrigin.column;
+        }
         // An expect_error match is not a real diagnostic - test it before the sink dispatch so it
         // never reaches the editor as a live error, nor aborts LSP analysis of the rest of the file.
         const std::string& matchMessage = sourceMessage.empty() ? message : sourceMessage;
         bool isExpectedMatch = !expectedError.empty()
             && matchMessage.find(expectedError) != std::string::npos;
-        if (isExpectedMatch)
+        if (isExpectedMatch && !suppressFileScopeExpectationMatch_)
             const_cast<LLVMBackend*>(this)->MarkFileScopeExpectationMatched();
         // The expectation that caught its error drops the #8 entries it owns.
         if (isExpectedMatch)
@@ -6373,7 +6440,7 @@ const llvm::Function* LLVMBackend::FunctionPointerTargetFromStorage(const llvm::
             return FunctionPointerTargetFromLocal(storage);
         const auto* global = llvm::dyn_cast_or_null<llvm::GlobalVariable>(storage);
         if (global == nullptr || !global->hasInitializer()) return nullptr;
-        for (const llvm::User* user : global->users())
+        for (const llvm::User* user : global->materialized_users())
         {
             const auto* load = llvm::dyn_cast<llvm::LoadInst>(user);
             if (load == nullptr || load->getPointerOperand() != global) return nullptr;
@@ -6459,7 +6526,7 @@ std::vector<const llvm::Function*> LLVMBackend::FunctionPointerTargetsFromStorag
         }
         addTarget(global->getInitializer());
         size_t loads = 0;
-        for (const llvm::User* user : global->users())
+        for (const llvm::User* user : global->materialized_users())
         {
             if (const auto* load = llvm::dyn_cast<llvm::LoadInst>(user))
             {
@@ -9617,43 +9684,245 @@ static const llvm::Value* AliasOriginAddressBase(const llvm::Value* address, int
         return nullptr;
 }
 
+/*
+ * The index of the parameter the function returns when its whole body is `return <param>;`. A body
+ * already emitted is read as IR: one entry block holding the parameter's slot, its reload and the
+ * return. A callee not yet emitted (declared, body later in the file) takes the parse-tree answer.
+ */
+static int AliasOriginIdentityParamIR(const llvm::Function* function)
+{
+        if (function->size() != 1 || !function->getReturnType()->isPointerTy())
+            return -1;
+        const llvm::StoreInst* param = nullptr;
+        const llvm::LoadInst* reload = nullptr;
+        bool returned = false;
+        for (const llvm::Instruction& inst : function->getEntryBlock())
+        {
+            if (llvm::isa<llvm::AllocaInst>(inst)) continue;
+            if (auto* store = llvm::dyn_cast<llvm::StoreInst>(&inst); store != nullptr && param == nullptr
+                && llvm::isa<llvm::Argument>(store->getValueOperand()) && llvm::isa<llvm::AllocaInst>(store->getPointerOperand()))
+            {
+                param = store;
+                continue;
+            }
+            if (auto* load = llvm::dyn_cast<llvm::LoadInst>(&inst); load != nullptr && param != nullptr && reload == nullptr
+                && load->getPointerOperand() == param->getPointerOperand())
+            {
+                reload = load;
+                continue;
+            }
+            if (auto* ret = llvm::dyn_cast<llvm::ReturnInst>(&inst); ret != nullptr && reload != nullptr
+                && ret->getReturnValue() == reload)
+            {
+                returned = true;
+                continue;
+            }
+            return -1;
+        }
+        if (!returned) return -1;
+        for (const llvm::Argument& arg : function->args())
+            if (&arg == param->getValueOperand()) return static_cast<int>(arg.getArgNo());
+        return -1;
+}
+
+static int AliasOriginIdentityParam(const llvm::Function* function,
+                                    const std::unordered_map<const llvm::Function*, int>& declared)
+{
+        if (function == nullptr) return -1;
+        // An emitted body is read as IR first; a declaration, or a defaulted wrapper (`call f(p, 3)`),
+        // takes the parse-tree answer ForwardRefScanner recorded.
+        if (!function->isDeclaration())
+            if (const int index = AliasOriginIdentityParamIR(function); index >= 0) return index;
+        auto found = declared.find(function);
+        return found != declared.end() ? found->second : -1;
+}
+
+/*
+ * One reaching value of a pointer local for a read. `arm` marks a value out of a `?:` join (a PHI):
+ * the join is a union of its arms, and an arm on another object is skipped rather than unknown.
+ * `??` lowers through a temp slot, not a PHI: the stores reaching its slot are its arms (the left
+ * value and the fallback), marked the same way, so the two spellings agree.
+ */
+struct AliasReachingValue
+{
+        llvm::Value* value = nullptr;
+        bool arm = false;
+        // Came through a reload of another pointer local (a copy): its back-edge status is not checked.
+        bool copied = false;
+};
+
+/*
+ * Expands one reaching value into `out`: a join (PHI) into its arms, a reload of another pointer
+ * local into that local's reaching values before the reload, and a call to a visibly identity
+ * helper into its pointer argument. Everything else is a leaf. False when the expansion is unknown.
+ * A reload of a `??` result (its temp slot) expands the slot's stores as join arms.
+ */
+static bool AliasOriginExpandReaching(llvm::Value* value, bool arm, std::vector<AliasReachingValue>& out,
+                                      std::set<std::pair<const llvm::Value*, bool>>& seen,
+                                      const std::unordered_map<const llvm::Function*, int>& identities,
+                                      const LLVMBackend& compiler)
+{
+        constexpr size_t kMaxReaching = 64;
+        if (!seen.insert({ value, arm }).second) return true;
+        if (out.size() >= kMaxReaching) return false;
+        if (auto* join = llvm::dyn_cast<llvm::PHINode>(value); join != nullptr)
+        {
+            for (llvm::Value* incoming : join->incoming_values())
+                if (!AliasOriginExpandReaching(incoming, true, out, seen, identities, compiler)) return false;
+            return true;
+        }
+        if (auto* reload = llvm::dyn_cast<llvm::LoadInst>(value); reload != nullptr
+            && llvm::isa<llvm::AllocaInst>(reload->getPointerOperand()))
+        {
+            std::vector<llvm::Value*> copied;
+            auto* source = llvm::cast<llvm::AllocaInst>(reload->getPointerOperand());
+            if (!MainListener::ReachingPointerSlotStores(source, reload->getParent(), reload, copied) || copied.empty())
+                return false;
+            // The stores into a `??` result slot are its join arms (the left value and the fallback).
+            const bool coalesce = compiler.FindNullCoalesceJoin(reload) != nullptr;
+            const size_t first = out.size();
+            for (llvm::Value* reaching : copied)
+                if (!AliasOriginExpandReaching(reaching, arm || coalesce, out, seen, identities, compiler))
+                    return false;
+            for (size_t i = first; i < out.size(); ++i) out[i].copied = true;
+            return true;
+        }
+        if (auto* call = llvm::dyn_cast<llvm::CallBase>(value); call != nullptr)
+        {
+            const int index = AliasOriginIdentityParam(call->getCalledFunction(), identities);
+            if (index >= 0 && index < static_cast<int>(call->arg_size()))
+                return AliasOriginExpandReaching(call->getArgOperand(index), arm, out, seen, identities, compiler);
+        }
+        out.push_back({ value, arm });
+        return true;
+}
+
 bool LLVMBackend::AliasOriginPointerTarget(const llvm::Value* pointerSlot, const llvm::Value* slot,
-                                           uint64_t slotSize, int64_t& at, int64_t& size,
-                                           const llvm::Value** place, llvm::BasicBlock* atBlock,
-                                           llvm::Instruction* before) const
+                                           uint64_t slotSize, std::vector<std::pair<int64_t, int64_t>>& spans,
+                                           bool* widened, std::vector<const llvm::Value*>* places,
+                                           llvm::BasicBlock* atBlock, llvm::Instruction* before) const
 {
         auto* local = llvm::dyn_cast_or_null<llvm::AllocaInst>(const_cast<llvm::Value*>(pointerSlot));
         if (local == nullptr || local == slot || module == nullptr || atBlock == nullptr
             || !local->getAllocatedType()->isPointerTy())
             return false;
         std::vector<llvm::Value*> reaching;
-        if (!MainListener::ReachingPointerSlotStores(local, atBlock, before, reaching) || reaching.empty())
+        std::vector<llvm::Value*> backEdgeOnly;
+        if (!MainListener::ReachingPointerSlotStores(local, atBlock, before, reaching, nullptr,
+                slot == nullptr ? &backEdgeOnly : nullptr) || reaching.empty())
             return false;
-        const llvm::DataLayout& dl = module->getDataLayout();
-        bool first = true;
-        const llvm::Value* common = slot;
-        for (llvm::Value* value : reaching)
+        bool usingBackEdgePlaces = false;
+        if (slot == nullptr && !backEdgeOnly.empty())
         {
-            int64_t offset = 0;
-            const llvm::Value* base = llvm::GetPointerBaseWithConstantOffset(value, offset, dl);
-            if (common == nullptr && (llvm::isa<llvm::AllocaInst>(base) || llvm::isa<llvm::Argument>(base)))
-                common = base;
-            if (base != common || offset < 0 || (slot != nullptr && offset >= static_cast<int64_t>(slotSize)))
-                return false;
-            int64_t bytes = slot != nullptr ? static_cast<int64_t>(slotSize) - offset
-                : std::numeric_limits<int64_t>::max() / 4;
-            if (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(value);
-                gep != nullptr && gep->getResultElementType()->isSized())
-                bytes = std::min(bytes, static_cast<int64_t>(dl.getTypeAllocSize(gep->getResultElementType())));
-            else if (const auto* whole = llvm::dyn_cast<llvm::AllocaInst>(value); whole != nullptr && whole == base)
-                bytes = std::min(bytes, static_cast<int64_t>(dl.getTypeAllocSize(whole->getAllocatedType())));
-            // A mix of places (`k ? &x.inner : &x.u`) is unknown.
-            if (!first && offset != at) return false;
-            at = offset;
-            size = first ? bytes : std::max(size, bytes);
-            first = false;
+            const bool plainPlaces = std::all_of(backEdgeOnly.begin(), backEdgeOnly.end(), [](llvm::Value* value) {
+                if (llvm::isa<llvm::AllocaInst>(value) || llvm::isa<llvm::ConstantPointerNull>(value)) return true;
+                const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(value);
+                return gep != nullptr && gep->hasAllConstantIndices();
+            });
+            if (plainPlaces)
+            {
+                // A back-edge rebind is a store target; the first-pass value stays unknown as in ALIASRET7.
+                reaching = backEdgeOnly;
+                usingBackEdgePlaces = true;
+            }
         }
-        if (place != nullptr) *place = common;
+        // Expand each selected reaching value through joins, copies and identity helpers.
+        std::vector<AliasReachingValue> values;
+        std::set<std::pair<const llvm::Value*, bool>> seen;
+        for (llvm::Value* value : reaching)
+            if (!AliasOriginExpandReaching(value, false, values, seen, aliasIdentityParams, *this)) return false;
+        // Acyclic plain places and back-edge-only store targets may name several places; other loop sets stay unknown.
+        // Copies also stay unknown because their reaching stores are not the pointer slot's direct definitions.
+        bool multiPlain = false;
+        {
+            size_t plainValues = 0;
+            bool copiedPlain = false;
+            for (const AliasReachingValue& item : values)
+            {
+                if (item.arm || llvm::isa<llvm::ConstantPointerNull>(item.value)) continue;
+                ++plainValues;
+                copiedPlain = copiedPlain || item.copied;
+            }
+            if (plainValues >= 2 && !copiedPlain)
+            {
+                if (usingBackEdgePlaces) multiPlain = true;
+                else
+                {
+                    std::vector<llvm::Value*> again;
+                    bool crosses = false;
+                    multiPlain = MainListener::ReachingPointerSlotStores(local, atBlock, before, again, &crosses)
+                        && !crosses;
+                }
+            }
+        }
+        constexpr int64_t kAny = std::numeric_limits<int64_t>::max() / 4;
+        const llvm::DataLayout& dl = module->getDataLayout();
+        bool plain = false;
+        const llvm::Value* plainPlace = nullptr;
+        spans.clear();
+        if (places != nullptr) places->clear();
+        if (widened != nullptr) *widened = false;
+        for (const AliasReachingValue& item : values)
+        {
+            const llvm::Value* value = item.value;
+            // A null reaching value (an arm or a provably null `??` left side) holds no origin bytes.
+            if (llvm::isa<llvm::ConstantPointerNull>(value)) continue;
+            int64_t offset = 0;
+            int64_t bytes = slot != nullptr ? static_cast<int64_t>(slotSize) : kAny;
+            const llvm::Value* base = nullptr;
+            const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(value);
+            if (slot != nullptr && gep != nullptr && !gep->hasAllConstantIndices())
+            {
+                // A run-time index stands for the whole array it indexes, as for the kills.
+                int64_t lo = 0, hi = 0;
+                base = AliasOriginAddressBase(value, 0, dl, lo, hi);
+                if (lo != -kAny) { offset = lo; bytes = hi - lo; }
+                else offset = 0;
+                if (widened != nullptr) *widened = true;
+            }
+            else
+            {
+                base = llvm::GetPointerBaseWithConstantOffset(value, offset, dl);
+                if (slot != nullptr) bytes = static_cast<int64_t>(slotSize) - offset;
+                if (gep != nullptr && gep->getResultElementType()->isSized())
+                    bytes = std::min(bytes, static_cast<int64_t>(dl.getTypeAllocSize(gep->getResultElementType())));
+                else if (const auto* whole = llvm::dyn_cast<llvm::AllocaInst>(value); whole != nullptr && whole == base)
+                    bytes = std::min(bytes, static_cast<int64_t>(dl.getTypeAllocSize(whole->getAllocatedType())));
+            }
+            if (slot == nullptr)
+            {
+                // A store: each local or parameter this may point into is a place; an arm on another object is skipped.
+                if (!llvm::isa<llvm::AllocaInst>(base) && !llvm::isa<llvm::Argument>(base))
+                {
+                    if (item.arm) continue;
+                    return false;
+                }
+                if (offset < 0) return false;
+                // Direct (non-join) values must name one place: a loop that re-points the pointer is
+                // flow-insensitive here, so several direct places stay unknown (no kill, as before).
+                if (!item.arm && !multiPlain && plainPlace != nullptr && base != plainPlace) return false;
+                if (!item.arm) plainPlace = base;
+                spans.emplace_back(offset, bytes);
+                if (places != nullptr) places->push_back(base);
+                continue;
+            }
+            // An arm on another object (a local other than the origin, a global, a load of a global pointer)
+            // is not the origin. A parameter or call-result arm stays unknown: the read is not resolved.
+            const auto* loaded = llvm::dyn_cast<llvm::LoadInst>(base);
+            const bool otherObject = llvm::isa<llvm::AllocaInst>(base) || llvm::isa<llvm::GlobalVariable>(base)
+                || (loaded != nullptr && llvm::isa<llvm::GlobalVariable>(loaded->getPointerOperand()));
+            if ((item.arm || multiPlain) && otherObject && base != slot) continue;
+            if (base != slot || offset < 0 || offset >= static_cast<int64_t>(slotSize)) return false;
+            spans.emplace_back(offset, bytes);
+            plain = plain || !item.arm;
+        }
+        if (spans.empty()) return false;
+        if (slot == nullptr) return true;
+        // A mix of plain places (`k ? &x.inner : &o.inner` through a loop) at different offsets is unknown;
+        // join arms on the origin may differ and read their union. Acyclic plain places read like arms.
+        if (plain && !multiPlain)
+            for (const auto& span : spans)
+                if (span.first != spans.front().first) return false;
         return true;
 }
 
@@ -9854,27 +10123,52 @@ void LLVMBackend::ResolveAliasOriginVias(llvm::Function* F)
             if (point != nullptr && event.viaInclusive) before = point->getNextNode();
             else if (point == nullptr && block != nullptr) before = block->empty() ? nullptr : &block->front();
             const bool isUse = event.kind == movedf::EventKind::Use;
-            int64_t at = 0, bytes = 0;
-            const llvm::Value* place = nullptr;
+            std::vector<std::pair<int64_t, int64_t>> spans;
+            std::vector<const llvm::Value*> places;
+            bool widened = false;
             std::string range;
             if (binding != nullptr && block != nullptr
                 && AliasOriginPointerTarget(event.viaSlot, isUse ? static_cast<const llvm::Value*>(binding->Storage) : nullptr,
-                                            isUse ? binding->RootSize : 0, at, bytes, &place, block, before))
+                                            isUse ? binding->RootSize : 0, spans, &widened, &places, block, before))
             {
-                const int64_t lo = at + (event.viaWhole ? 0 : event.viaLo);
-                const int64_t hi = event.viaWhole ? at + bytes : at + event.viaHi;
+                // The bytes of every reaching place, unioned (a read through a join reads each arm's bytes).
+                const bool whole = event.viaWhole || widened;
                 if (isUse)
                 {
-                    const int64_t from = std::max<int64_t>(lo, 0);
-                    const int64_t to = std::min<int64_t>(hi, static_cast<int64_t>(binding->RootSize));
-                    if (from < to) range = AliasOriginByteRange(from, to);
+                    // One range per reaching place: a read through `k ? &x.f : &x.g` never takes the gap between.
+                    for (const auto& [at, bytes] : spans)
+                    {
+                        const int64_t from = std::max<int64_t>(at + (whole ? 0 : event.viaLo), 0);
+                        const int64_t to = std::min<int64_t>(whole ? at + bytes : at + event.viaHi,
+                                                             static_cast<int64_t>(binding->RootSize));
+                        if (from >= to) continue;
+                        if (!range.empty()) range += '|';
+                        range += AliasOriginByteRange(from, to);
+                    }
                 }
-                else if (size_t root = 0; (range = AliasOriginKillRange(*binding, place, lo, hi, &root)), !range.empty())
-                    // The body's scopes are gone here: the origin name was kept when the store was seen.
-                    aliasOriginKills_.try_emplace(movedf::DisplayPath(binding->Key, range),
-                        AliasOriginKill{ binding->Name,
-                                         root < event.viaOrigins.size() ? event.viaOrigins[root] : std::string(),
-                                         binding->Callee, event.viaDisplay, event.viaLine });
+                else
+                {
+                    // A store kills each reaching span's bytes, one range per span (never the hull: a gap
+                    // between two arms of one origin stays readable). The event joins them with '|'.
+                    std::vector<std::string> pieces;
+                    for (size_t i = 0; i < spans.size() && i < places.size(); ++i)
+                    {
+                        const auto& [at, bytes] = spans[i];
+                        size_t root = 0;
+                        const std::string piece = AliasOriginKillRange(*binding, places[i],
+                            at + (whole ? 0 : event.viaLo), whole ? at + bytes : at + event.viaHi, &root);
+                        uint64_t pieceLo = 0, pieceHi = 0;
+                        if (!movedf::ParseByteRangeField(piece, pieceLo, pieceHi)) continue;
+                        if (std::find(pieces.begin(), pieces.end(), piece) != pieces.end()) continue;
+                        pieces.push_back(piece);
+                        // The body's scopes are gone here: the origin name was kept when the store was seen.
+                        aliasOriginKills_.try_emplace(movedf::DisplayPath(binding->Key, piece),
+                            AliasOriginKill{ binding->Name,
+                                             root < event.viaOrigins.size() ? event.viaOrigins[root] : std::string(),
+                                             binding->Callee, event.viaDisplay, event.viaLine });
+                    }
+                    for (const std::string& piece : pieces) range += (range.empty() ? "" : "|") + piece;
+                }
             }
             event.viaSlot = nullptr;
             event.field = range;
@@ -10003,20 +10297,27 @@ void LLVMBackend::NoteAliasOriginRead(const NamedVariable& receiver, bool asRece
 std::string LLVMBackend::AliasOriginDivergenceMessage(const std::string& key) const
 {
         auto it = aliasOriginKills_.find(key);
-        // A read range ("<key>.@lo:hi") names the earliest kill whose freed range it overlaps.
+        // A read range ("<key>.@lo:hi", or "@lo:hi|@lo:hi" for the arms of a join) names the earliest
+        // kill whose freed range overlaps one of its parts.
         const size_t dot = key.rfind(".@");
-        uint64_t lo = 0, hi = 0;
-        if (it == aliasOriginKills_.end() && dot != std::string::npos
-            && movedf::ParseByteRangeField(key.substr(dot + 1), lo, hi))
+        if (it == aliasOriginKills_.end() && dot != std::string::npos)
         {
             const std::string prefix = key.substr(0, dot + 1);
-            for (auto k = aliasOriginKills_.lower_bound(prefix);
-                 k != aliasOriginKills_.end() && k->first.starts_with(prefix); ++k)
+            for (size_t start = dot + 1; start <= key.size();)
             {
-                uint64_t klo = 0, khi = 0;
-                if (movedf::ParseByteRangeField(k->first.substr(prefix.size()), klo, khi)
-                    && klo < hi && lo < khi && (it == aliasOriginKills_.end() || k->second.Line < it->second.Line))
-                    it = k;
+                const size_t bar = key.find('|', start);
+                uint64_t lo = 0, hi = 0;
+                if (movedf::ParseByteRangeField(key.substr(start, bar == std::string::npos ? std::string::npos : bar - start), lo, hi))
+                    for (auto k = aliasOriginKills_.lower_bound(prefix);
+                         k != aliasOriginKills_.end() && k->first.starts_with(prefix); ++k)
+                    {
+                        uint64_t klo = 0, khi = 0;
+                        if (movedf::ParseByteRangeField(k->first.substr(prefix.size()), klo, khi)
+                            && klo < hi && lo < khi && (it == aliasOriginKills_.end() || k->second.Line < it->second.Line))
+                            it = k;
+                    }
+                if (bar == std::string::npos) break;
+                start = bar + 1;
             }
         }
         if (it == aliasOriginKills_.end()) return {};
@@ -11059,7 +11360,7 @@ bool LLVMBackend::NeedsConditionalDropFlag(const NamedVariable& namedVar) const
         // has multiple predecessors, so a move after the branch remains straight-line cleanup.
         if (llvm::pred_size(moveBlock) != 1) return false;
         auto* predecessor = *llvm::pred_begin(moveBlock);
-        auto* terminator = predecessor->getTerminator();
+        auto* terminator = predecessor->getTerminatorOrNull();
         return terminator != nullptr && terminator->getNumSuccessors() > 1;
     }
 
@@ -11825,7 +12126,7 @@ namespace
         std::unordered_set<llvm::BasicBlock*> members(region.begin(), region.end());
         for (llvm::BasicBlock* block : region)
         {
-            auto* terminator = block->getTerminator();
+            auto* terminator = block->getTerminatorOrNull();
             if (terminator == nullptr) continue;
             std::unordered_set<llvm::BasicBlock*> successors;
             for (llvm::BasicBlock* successor : llvm::successors(block))

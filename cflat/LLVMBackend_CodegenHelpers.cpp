@@ -181,6 +181,10 @@ void LLVMBackend::createFunctionBlock(llvm::Function* fn, const std::string& fri
             if (rawArrayCountArg != nullptr)
                 rawArrayCountArg->setName(itr_nameArg->VariableName + ".raw_array_count");
 
+            // A by-value parameter of an abstract C++ class is no complete object (clang refuses it).
+            if (!itr_nameArg->Pointer && !itr_nameArg->IsArrayView && !itr_nameArg->IsInterface
+                && !ParameterIsAliasByPointer(*itr_nameArg))
+                RejectAbstractCxxClass(itr_nameArg->TypeName, "take a by-value parameter of");
             // A nontrivial imported C++ by-value parameter arrives as the object address. Its
             // destruction remains on the ABI-selected side: caller on Itanium, callee on MS ABI.
             if (abiSlot != nullptr && abiSlot->kind == AbiSlot::ByVal

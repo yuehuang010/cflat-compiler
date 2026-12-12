@@ -1,0 +1,228 @@
+import cpp "cpp_interop_cxxconv.hpp";
+
+extern int main()
+{
+    i64 signedValue = 3;
+    u64 unsignedValue = 3;
+    expect_error("narrows to the C++ field's 'int'") {
+        cxxconv.ScalarAgg a = { .scalar = signedValue };
+    }
+    expect_error("narrows to the C++ field's 'int'") {
+        cxxconv.ScalarAgg a = { scalar = signedValue };
+    }
+    expect_error("narrows to the C++ field's 'int'") {
+        cxxconv.ScalarAgg a = { scalar = { signedValue } };
+    }
+    expect_error("narrows to the C++ field's 'int'") {
+        cxxconv.ScalarAgg a = { .scalar = unsignedValue };
+    }
+    expect_error("narrows to the C++ field's 'int'") {
+        cxxconv.ScalarAgg a = { scalar = unsignedValue };
+    }
+    expect_error("narrows to the C++ field's 'int'") {
+        cxxconv.ScalarAgg a = { scalar = { unsignedValue } };
+    }
+    expect_error("narrows to the C++ field's 'int'") {
+        cxxconv.ScalarAgg a = { .scalar = CXXCONV_WIDE_BIG };
+    }
+    expect_error("narrows to the C++ field's 'int'") {
+        cxxconv.ScalarAgg a = { .scalar = cxxconv.WideEnumFour * 1000000000 };
+    }
+    expect_error("narrows to the C++ field's 'int'") {
+        cxxconv.ScalarAgg a = { .scalar = cxxconv.WideEnumFour + signedValue };
+    }
+    expect_error("narrows to the C++ field's 'int'") {
+        const long kc = 3;
+        cxxconv.ScalarAgg a = { .scalar = kc + signedValue };
+    }
+    expect_error("narrows to the C++ field's 'int'") {
+        bool runtimeFlag = signedValue > 2;
+        cxxconv.ScalarAgg a = { .scalar = runtimeFlag ? cxxconv.WideEnumFour : CXXCONV_WIDE_MACRO };
+    }
+    expect_error("narrows to the C++ field's 'int'") {
+        bool nestedFlag = signedValue > 2;
+        cxxconv.ScalarAgg a = { .scalar = true ? (nestedFlag ? cxxconv.WideEnumFour : 2L) : 3L };
+    }
+    expect_error("narrows to the C++ field's 'int'") {
+        bool andA = signedValue > 2;
+        bool andB = signedValue > 3;
+        cxxconv.ScalarAgg a = { .scalar = (andA && andB) ? cxxconv.WideEnumFour : 2L };
+    }
+    expect_error("narrows to the C++ field's 'int'") {
+        bool chainFlag = signedValue > 2;
+        cxxconv.ScalarAgg a = { .scalar = (true && chainFlag && true) ? cxxconv.WideEnumFour : 2L };
+    }
+    expect_error("narrows to the C++ field's 'int'") {
+        bool orA = signedValue > 2;
+        bool orB = signedValue > 3;
+        cxxconv.ScalarAgg a = { .scalar = (orA || orB) ? cxxconv.WideEnumFour : 2L };
+    }
+    expect_error("narrows to the C++ field's 'int'") {
+        bool andFlag = signedValue > 2;
+        cxxconv.ScalarAgg a = { .scalar = (andFlag && false) ? cxxconv.WideEnumFour : 2L };
+    }
+    expect_error("narrows to the C++ field's 'int'") {
+        cxxconv.LongSrc lcl = cxxconv.LongSrc(5);
+        cxxconv.ScalarAgg a = { .scalar = lcl };
+    }
+    expect_error("narrows to the C++ field's 'int'") {
+        cxxconv.LongSrc lcl = cxxconv.LongSrc(5);
+        cxxconv.ScalarAgg a = { scalar = lcl };
+    }
+    expect_error("narrows to the C++ field's 'short'") {
+        cxxconv.LongSrc lcl = cxxconv.LongSrc(5);
+        cxxconv.ShortAgg a = { .s = lcl };
+    }
+    expect_error("narrows to the C++ field's 'int'") {
+        bool rtFlag = signedValue > 2;
+        cxxconv.LongSrc lcl = cxxconv.LongSrc(5);
+        cxxconv.ScalarAgg a = { .scalar = rtFlag ? cxxconv.WideEnumFour : lcl };
+    }
+    expect_error("narrows to the C++ field's 'int'") {
+        bool rtFlag = signedValue > 2;
+        cxxconv.LongSrc lcl = cxxconv.LongSrc(5);
+        cxxconv.ScalarAgg a = { .scalar = rtFlag ? lcl : 2L };
+    }
+    expect_error("narrows to the C++ field's 'bool'") {
+        cxxconv.LongSrc lcl = cxxconv.LongSrc(5);
+        cxxconv.FnBoolAgg a = { .flag = lcl };
+    }
+    expect_error("narrows to the C++ field's 'bool'") {
+        cxxconv.FnIntSrc isrc = cxxconv.FnIntSrc(5);
+        cxxconv.FnBoolAgg a = { flag = isrc };
+    }
+    expect_error("narrows to the C++ field's 'bool'") {
+        cxxconv.FnBoolAgg a = { .flag = signedValue };
+    }
+    expect_error("narrows to the C++ field's 'bool'") {
+        cxxconv.FnBoolAgg a = { .flag = 2 };
+    }
+    expect_error("narrows to the C++ field's 'u32'") {
+        cxxconv.FnIntSrc isrc = cxxconv.FnIntSrc(5);
+        cxxconv.FnUnsAgg a = { .u = isrc };
+    }
+    expect_error("narrows to the C++ field's 'u32'") {
+        cxxconv.FnUnsAgg a = { .u = signedValue };
+    }
+    expect_error("narrows to the C++ field's 'double'") {
+        cxxconv.LongSrc lcl = cxxconv.LongSrc(5);
+        cxxconv.DoubleAgg a = { .scalar = lcl };
+    }
+    expect_error("narrows to the C++ field's 'double'") {
+        cxxconv.FnIntSrc isrc = cxxconv.FnIntSrc(5);
+        cxxconv.DoubleAgg a = { .scalar = isrc };
+    }
+    expect_error("narrows to the C++ field's 'double'") {
+        cxxconv.DoubleAgg a = { .scalar = signedValue };
+    }
+    expect_error("narrows to the C++ field's 'float'") {
+        cxxconv.FnDblSrc dsrc = cxxconv.FnDblSrc(2.5);
+        cxxconv.FnFltAgg a = { .f = dsrc };
+    }
+    expect_error("narrows to the C++ field's 'float'") {
+        double dv = 2.5;
+        cxxconv.FnFltAgg a = { .f = dv };
+    }
+    expect_error("narrows to the C++ field's 'float'") {
+        double ndv = 2.5;
+        cxxconv.FnFltAgg a = { .f = -ndv };
+    }
+    expect_error("narrows to the C++ field's 'float'") {
+        cxxconv.FnFltAgg a = { .f = 1e300 };
+    }
+    expect_error("narrows to the C++ field's 'float'") {
+        const double kcd = 2.5;
+        cxxconv.FnFltAgg a = { .f = kcd };
+    }
+    expect_error("narrows to the C++ field's 'float'") {
+        cxxconv.FnFltAgg a = { .f = cxxconv.FnKBIG };
+    }
+    expect_error("narrows to the C++ field's 'int'") {
+        cxxconv.ScalarAgg a = { .scalar = CXXCONV_OVF_LMAX + CXXCONV_OVF_LMAX + 2 };
+    }
+    expect_error("narrows to the C++ field's 'short'") {
+        cxxconv.ShortAgg a = { .s = 2147483647 + 2147483647 + 2 };
+    }
+    expect_error("narrows to the C++ field's 'short'") {
+        cxxconv.ShortAgg a = { .s = (-2147483647 - 1) - 2147483647 - 1 };
+    }
+    expect_error("narrows to the C++ field's 'short'") {
+        cxxconv.ShortAgg a = { .s = 2147483647 * 2 + 2 };
+    }
+    expect_error("narrows to the C++ field's 'short'") {
+        cxxconv.ShortAgg a = { .s = CXXCONV_OVF_I32_MAX + CXXCONV_OVF_I32_MAX + 2 };
+    }
+    expect_error("narrows to the C++ field's 'short'") {
+        cxxconv.ShortAgg a = { .s = CXXCONV_OVF_I32_MIN - CXXCONV_OVF_I32_MAX - 1 };
+    }
+    expect_error("narrows to the C++ field's 'short'") {
+        cxxconv.ShortAgg a = { .s = CXXCONV_OVF_I32_MAX * 2 + 2 };
+    }
+    expect_error("narrows to the C++ field's 'int'") {
+        cxxconv.ScalarAgg a = { .scalar = 9223372036854775807LL + 9223372036854775807LL + 2LL };
+    }
+    expect_error("narrows to the C++ field's 'int'") {
+        cxxconv.ScalarAgg a = { .scalar = (-9223372036854775807LL - 1LL) - 9223372036854775807LL - 1LL };
+    }
+    expect_error("narrows to the C++ field's 'int'") {
+        cxxconv.ScalarAgg a = { .scalar = 9223372036854775807LL * 2LL + 2LL };
+    }
+    expect_error("narrows to the C++ field's 'int'") {
+        cxxconv.ScalarAgg a = { .scalar = CXXCONV_OVF_I64_MAX + CXXCONV_OVF_I64_MAX + 2LL };
+    }
+    expect_error("narrows to the C++ field's 'int'") {
+        cxxconv.ScalarAgg a = { .scalar = CXXCONV_OVF_I64_MIN - CXXCONV_OVF_I64_MAX - 1LL };
+    }
+    expect_error("narrows to the C++ field's 'int'") {
+        cxxconv.ScalarAgg a = { .scalar = CXXCONV_OVF_I64_MAX * 2LL + 2LL };
+    }
+    expect_error("narrows to the C++ field's 'short'") {
+        cxxconv.ShortAgg a = { .s = cxxconv.CxxOvfI32Max + cxxconv.CxxOvfI32Max + 2 };
+    }
+    expect_error("narrows to the C++ field's 'short'") {
+        cxxconv.ShortAgg a = { .s = cxxconv.CxxOvfI32Min - cxxconv.CxxOvfI32Max - 1 };
+    }
+    expect_error("narrows to the C++ field's 'short'") {
+        cxxconv.ShortAgg a = { .s = cxxconv.CxxOvfI32Max * 2 + 2 };
+    }
+    expect_error("narrows to the C++ field's 'int'") {
+        cxxconv.ScalarAgg a = { .scalar = cxxconv.CxxOvfI64Max + cxxconv.CxxOvfI64Max + 2LL };
+    }
+    expect_error("narrows to the C++ field's 'int'") {
+        cxxconv.ScalarAgg a = { .scalar = cxxconv.CxxOvfI64Min - cxxconv.CxxOvfI64Max - 1LL };
+    }
+    expect_error("narrows to the C++ field's 'int'") {
+        cxxconv.ScalarAgg a = { .scalar = cxxconv.CxxOvfI64Max * 2LL + 2LL };
+    }
+    expect_error("narrows to the C++ field's 'short'") {
+        cxxconv.ShortAgg a = { .s = -CXXCONV_OVF_I32_MIN + CXXCONV_OVF_I32_MIN };
+    }
+    expect_error("narrows to the C++ field's 'short'") {
+        cxxconv.ShortAgg a = { .s = ((-2147483647 - 1) / -1) + (-2147483647 - 1) };
+    }
+    expect_error("narrows to the C++ field's 'short'") {
+        cxxconv.ShortAgg a = { .s = 1 << 32 };
+    }
+    expect_error("narrows to the C++ field's 'short'") {
+        cxxconv.ShortAgg a = { .s = 1 + (2147483647 + 2147483647 + 2) };
+    }
+    expect_error("narrows to the C++ field's 'short'") {
+        cxxconv.ShortAgg a = { .s = (2147483647 * 3) * 0 };
+    }
+    expect_error("narrows to the C++ field's 'short'") {
+        cxxconv.ShortAgg a = { .s = 0 * (2147483647 + 1) };
+    }
+    expect_error("narrows to the C++ field's 'short'") {
+        cxxconv.ShortAgg a = { .s = (2147483647 + 1) - (2147483647 + 1) + 3 };
+    }
+    expect_error("narrows to the C++ field's 'short'") {
+        cxxconv.ShortAgg a = { 2147483647 + 2147483647 + 2 };
+    }
+    expect_error("narrows to the C++ parameter's 'short'") {
+        cxxconv.CxxOvfShortCtor a = { 2147483647 + 2147483647 + 2 };
+    }
+    expect_error("narrows to the C++ parameter's 'short'") {
+        cxxconv.CxxOvfShortCtor a { 2147483647 + 2147483647 + 2 };
+    }
+    return 0;
+}

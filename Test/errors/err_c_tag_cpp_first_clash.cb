@@ -1,0 +1,6 @@
+// One C struct tag, a C++ view then a C definition with another layout: the C import is refused.
+import cpp "c_tag_clash_cpp.hpp";
+expect_error("is defined differently in");
+import "c_tag_clash_a.h";
+
+extern int main() { return 0; }

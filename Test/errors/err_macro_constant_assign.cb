@@ -12,5 +12,23 @@ extern int main()
     expect_error("cannot increment macro constant 'T98_N5'") {
         T98_N5++;
     }
+    // ANONENUM: an unnamed enum prints its alias, else int - never the internal key.
+    expect_error("from a value of type 'T98AnonEnum'") {
+        T98AnonEnum t98AnonLocal = T98_ANON_VALUE;
+        float* t98AnonPtr = t98AnonLocal;
+    }
+    expect_error("from a value of type 'int'") {
+        auto t98AnonC = cpi_t98.T98_AE_C;
+        float* t98AnonCPtr = t98AnonC;
+    }
     return 0;
+}
+
+// ANONENUM: a namespaced unnamed-enum alias is not visible unqualified.
+expect_error("unknown type 'NsAnonEnum'") {
+    int t98NsBareUse()
+    {
+        NsAnonEnum t98NsBare = cpi_t98.NsAnonValue;
+        return (int)t98NsBare;
+    }
 }

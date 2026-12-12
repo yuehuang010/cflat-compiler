@@ -282,20 +282,19 @@ namespace
                 onParseError();
             groupFunctions.clear();
             groupText.clear();
-            errorGroups.push_back({ std::string(), NoViableAtInput(info), std::string() });
+            llvm::SmallString<256> text;
+            info.FormatDiagnostic(text);
+            const std::string message = text.str().str();
+            errorGroups.push_back({ std::string(), NoViableAtInput(info), std::string(), message,
+                info.getID() == clang::diag::warn_cannot_pass_non_pod_arg_to_vararg
+                    || info.getID() == clang::diag::warn_non_pod_vararg_with_format_string });
             {
-                llvm::SmallString<256> text;
-                info.FormatDiagnostic(text);
                 identities.push_back({ InnermostInstantiation(), ErrorLocation(info),
-                                       text.str().str(), false });
+                                       message, false });
             }
             AppendGroupLine(info);
             ++errors;
-            {
-                llvm::SmallString<256> text;
-                info.FormatDiagnostic(text);
-                lastError = text.str().str();
-            }
+            lastError = message;
             BlameError(info);
             Blame(info);
             for (unsigned i = 0; i < info.getNumArgs() && !incompleteRecordInvolved; ++i)
@@ -1692,8 +1691,10 @@ namespace
                 const clang::CXXMethodDecl* key = ctx.getCurrentKeyFunction(record);
                 const clang::FunctionDecl* keyDef = nullptr;
                 if (key != nullptr && !key->isDefined(keyDef)) return;   // the library's vtable
+                // A pure virtual is not odr-used (it has no body): marking it referenced makes
+                // clang require its definition at end of TU.
                 for (const clang::CXXMethodDecl* method : record->methods())
-                    if (method->isVirtual()) work.push_back(method);
+                    if (method->isVirtual() && !method->isPureVirtual()) work.push_back(method);
                 // The vtable also holds the base members this record does not override.
                 clang::CXXFinalOverriderMap overriders;
                 record->getFinalOverriders(overriders);
@@ -2710,7 +2711,7 @@ std::unique_ptr<CxxIncrementalGroup> CxxIncrementalGroup::Create(
             lazy.active = true;
         }
         int headerBraceDepth = 0;
-        // Set by a parse error or an unclosed scope at the sentinel: the input then ends at eof.
+        // Set by a parse error so clang recovery consumes the rest of the malformed input.
         bool forceEof = false;
         const bool watchTokens = lazy.active || trackHeaderScope;
         IncrementalParseStateRestore parseState(pp, langOpts, diagnostics.consumer);
@@ -2893,7 +2894,6 @@ std::unique_ptr<CxxIncrementalGroup> CxxIncrementalGroup::Create(
                     macroOut->headerScopeOpen = true;
                     // A stray extra `}` (depth < 0) needs no closers: clang recovers from it.
                     if (headerBraceDepth < 0) return;
-                    forceEof = true;
                     // Closers in reverse nesting order; a `;` ends the declaration a `}` cuts off.
                     std::vector<clang::tok::TokenKind> kinds;
                     for (auto it = openDelimiters.rbegin(); it != openDelimiters.rend(); ++it)
@@ -3774,6 +3774,8 @@ bool CxxIncrementalGroup::ParseRequest(const cflat_cinterop::ExtractRequest& req
             merged.localInlineAliases.insert(merged.localInlineAliases.end(),
                                              out.localInlineAliases.begin(),
                                              out.localInlineAliases.end());
+            merged.localInlineDecls.insert(merged.localInlineDecls.end(),
+                                           out.localInlineDecls.begin(), out.localInlineDecls.end());
             out = std::move(merged);
         }
     }

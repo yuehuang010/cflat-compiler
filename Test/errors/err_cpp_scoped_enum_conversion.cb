@@ -52,7 +52,7 @@ extern int main()
     expect_error("C++ has no implicit conversion to enum 'cppi_scope.B'") {
         cppi_scope.onlyB((int)cppi_scope.B.y);
     }
-    expect_error("C++ has no implicit conversion to enum 'cppi_scope.B'") {
+    expect_error("conditional expression has no common type for") {
         cppi_scope.onlyB(n > 0 ? cppi_scope.B.y : 7);
     }
     expect_error("C++ has no implicit conversion to enum 'cppi_scope.U2'") {

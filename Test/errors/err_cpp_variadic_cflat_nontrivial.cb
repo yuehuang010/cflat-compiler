@@ -1,0 +1,104 @@
+// CXXDIAG: a non-template C++ function's C variadic tail (named, temporary, extern "C", member)
+// names the C variadic case at the call. A header template forwarding a non-trivial class to
+// snprintf is clang's error relayed with "clang: ", never a run-time trap.
+import cpp "cpp_variadic_cflat_tail.hpp";
+
+extern int cva(int n, ...);
+struct VFlat { int a; int b; };
+
+extern int main()
+{
+    cvt.Owned owned = cvt.Owned(3);
+    cvt.Owned reverseOwned = cvt.Owned(4);
+    cvt.OtherOwned reverseOther = cvt.OtherOwned(5);
+    char[32] reverseBuf = default;
+    // VARALL r2: clang names variadic arguments in template-body order, which reverses these types.
+    expect_error("clang: cannot pass non-trivial object of type 'cvt::OtherOwned'") {
+        int reverseOne = cvt.fmt2reverse(
+            reverseBuf,
+            reverseOwned,
+            reverseOther);
+    }
+    expect_error("clang: cannot pass non-trivial object of type 'cvt::Owned'") {
+        int reverseTwo = cvt.fmt2reverse(
+            reverseBuf,
+            reverseOther,
+            reverseOwned);
+    }
+    // VARALL r2: duplicate type messages have no unique argument mapping; retain the callsite error.
+    expect_error("clang: cannot pass non-trivial object of type 'cvt::Owned'") {
+        int reverseAmbiguous = cvt.fmt2reverse(reverseBuf, reverseOwned, reverseOwned);
+    }
+    expect_error("cannot pass non-trivial C++ class 'cvt.Owned' through the C variadic '...' of 'cvt.vsum'") {
+        int a = cvt.vsum(1, owned);
+    }
+    expect_error("cannot pass non-trivial C++ class 'cvt.Owned' through the C variadic '...' of 'cvt.vsum'") {
+        int b = cvt.vsum(1, cvt.Owned(5));
+    }
+    expect_error("cannot pass non-trivial C++ class 'cvt.Owned' through the C variadic '...' of 'cvt.cvsum'") {
+        int c = cvt.cvsum(1, owned);
+    }
+    cvt.VM vm = default;
+    expect_error("cannot pass non-trivial C++ class 'cvt.Owned' through the C variadic '...' of 'sum'") {
+        int d = vm.sum(1, owned);
+    }
+    char[32] buf = default;
+    expect_error("clang: cannot pass non-trivial object of type 'cvt::Owned' to variadic function") {
+        int e = cvt.fmt(buf, owned);
+    }
+    // Multi-line call: the bad argument sits alone on its line, and the located error is hand-verified to name that line.
+    expect_error("cannot pass non-trivial C++ class 'cvt.Owned' through the C variadic '...' of 'cvt.vsum'") {
+        int f = cvt.vsum(
+            1,
+            owned);
+    }
+    expect_error("cannot pass non-trivial C++ class 'cvt.Owned' through the C variadic '...' of function pointer 'cvt.read_owned_fn'") {
+        int g = cvt.read_owned_fn(
+            1,
+            owned);
+    }
+    // VARLOC2: the CFlat owning value and CFlat aggregate tails locate at the argument (hand-verified line:col in the report).
+    unique<int> uq = default;
+    VFlat vf = {a = 3, b = 4};
+    expect_error("cannot pass an owning value to the variadic '...' slot of 'cva'") {
+        int h = cva(1,
+            2,
+            move uq);
+    }
+    expect_error("cannot pass aggregate value of type 'VFlat' to the variadic '...' slot of C 'cva'") {
+        int i = cva(1,
+            2,
+            vf);
+    }
+    expect_error("cannot pass aggregate value of type 'VFlat' to the variadic '...' slot of C function pointer 'cvt.read_owned_fn'") {
+        int j = cvt.read_owned_fn(
+            1,
+            vf);
+    }
+    unique<int> secondOwner = default;
+    VFlat secondVf = {a = 5, b = 6};
+    expect_error("cannot pass aggregate value of type 'VFlat' to the variadic '...' slot of C 'cva'") {
+        int k = cva(2, move secondOwner, secondVf);
+    }
+    cvt.Owned pointerFirst = cvt.Owned(7);
+    expect_error("cannot pass non-trivial C++ class 'cvt.Owned' through the C variadic '...' of function pointer 'cvt.read_owned_fn'") {
+        int m = cvt.read_owned_fn(2, secondVf, pointerFirst);
+    }
+    cvt.OtherOwned requestSecond = cvt.OtherOwned(8);
+    expect_error("clang: cannot pass non-trivial object of type 'cvt::OtherOwned'") {
+        int n = cvt.fmt2(buf, owned, requestSecond);
+    }
+    string text = "x";
+    expect_error("cannot pass aggregate value of type 'VFlat' to the variadic '...' slot of C 'cva'") {
+        int o = cva(2, secondVf, text);
+    }
+    // CXXDIAG macro: the expansion reports at this use site (positions checked by hand, see report).
+    cvt.Owned macroOwned = cvt.Owned(9);
+    expect_error("cannot pass non-trivial C++ class 'cvt.Owned' to the variadic '...' slot of 'printf'") {
+        int p = VMAC_NAMED("%d", macroOwned);
+    }
+    expect_error("cannot pass non-trivial object of type 'cvt::Owned' to variadic function") {
+        int q = VMAC_OUTER(macroOwned);
+    }
+    return 0;
+}

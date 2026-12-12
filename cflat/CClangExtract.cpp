@@ -1575,6 +1575,45 @@ namespace cflat_cinterop
             }
         }
 
+        /*
+         * An unnamed enum has no C++ spelling (clang prints "enum ns::(unnamed enum at ...)"). In a
+         * generated override it spells as decltype of one of its enumerators, which names the same
+         * type. Returns "" when no such leaf is reachable through pointers and references, or when
+         * the enum cannot be named (scoped, or inside an unnamed class). An anonymous namespace is an
+         * unwritten scope and is skipped.
+         */
+        std::string UnnamedEnumOverrideSpelling(QualType qt)
+        {
+            const QualType canon = qt.getCanonicalType();
+            const Type* t = canon.getTypePtr();
+            if (const auto* et = llvm::dyn_cast<EnumType>(t))
+            {
+                const EnumDecl* ed = et->getDecl();
+                if (ed->getIdentifier() != nullptr || ed->getTypedefNameForAnonDecl() != nullptr
+                    || ed->isScoped())
+                    return "";
+                for (const EnumConstantDecl* ec : ed->enumerators())
+                {
+                    // Skip unwritten scopes: "(anonymous namespace)::" is not valid C++ text.
+                    PrintingPolicy policy(ec->getASTContext().getLangOpts());
+                    policy.SuppressUnwrittenScope = true;
+                    std::string qualified;
+                    llvm::raw_string_ostream qualifiedOs(qualified);
+                    ec->printQualifiedName(qualifiedOs, policy);
+                    qualifiedOs.flush();
+                    if (qualified.find_first_of("() <>") != std::string::npos) return "";
+                    return std::string(canon.isConstQualified() ? "const " : "")
+                        + "decltype(" + qualified + ")";
+                }
+                return "";
+            }
+            if (!t->isPointerType() && !t->isReferenceType()) return "";
+            const std::string inner = UnnamedEnumOverrideSpelling(t->getPointeeType());
+            if (inner.empty()) return "";
+            if (t->isReferenceType()) return inner + (t->isLValueReferenceType() ? " &" : " &&");
+            return inner + (canon.isConstQualified() ? " * const" : " *");
+        }
+
         // The unary operators CFlat spells `- + ! ~`, as a free function of ONE parameter.
         bool IsBindableFreeUnaryOperator(OverloadedOperatorKind kind)
         {
@@ -2636,6 +2675,9 @@ namespace cflat_cinterop
                 bool tolerated = false;
             };
             std::vector<ErrorNote> errors;
+            // Uncapped: every redefinition of a name in the bind, as (name, file, line).
+            struct TagRedefinitionNote { std::string message, tag, file; unsigned line = 0; };
+            std::vector<TagRedefinitionNote> tagRedefinitions;
             CompilerInstance* ci = nullptr;   // NOINC2: reads Sema's instantiation state
 
             // NOINC2: recompute the first-error facts without the tolerated header-body errors.
@@ -2680,6 +2722,20 @@ namespace cflat_cinterop
                         && info.hasSourceManager() && info.getLocation().isValid()
                         && info.getSourceManager().isInMainFile(
                                info.getSourceManager().getExpansionLoc(info.getLocation()));
+                }
+                // err_redefinition also covers functions and variables; the C pass filters to tags.
+                if (info.getID() == diag::err_redefinition && info.getArgKind(0) == DiagnosticsEngine::ak_identifierinfo
+                    && info.hasSourceManager() && info.getLocation().isValid()
+                    && !info.getSourceManager().isInMainFile(info.getLocation()))
+                {
+                    PresumedLoc pl = info.getSourceManager().getPresumedLoc(info.getLocation());
+                    if (pl.isValid())
+                    {
+                        llvm::SmallString<256> text;
+                        info.FormatDiagnostic(text);
+                        tagRedefinitions.push_back({ text.str().str(), info.getArgIdentifier(0)->getName().str(),
+                                                     pl.getFilename(), pl.getLine() });
+                    }
                 }
                 const bool pushed = errors.size() < 64;
                 if (pushed)
@@ -2748,7 +2804,7 @@ namespace cflat_cinterop
             std::unordered_set<unsigned> emittedProbes;  // probe slots that produced a RawMacro
             std::unordered_set<std::string> emittedGlobals;  // dedup global var redeclarations by name
             std::unordered_set<const BaseUsingDecl*> emittedUsingDecls;
-            std::unordered_set<std::string> emittedOpaqueForward;  // dedup opaque forward-decl records by tag
+            std::unordered_set<std::string> emittedOpaqueForward;  // dedup opaque forward-decl records by identity
             std::unordered_set<const RecordDecl*> emittedDefinedRecords;
             std::unordered_set<std::string> emittedRequestedRecords;
             std::vector<std::string> normDirs; // req.inScopeDirs normalized once (NormPath + trailing-/ stripped)
@@ -2845,6 +2901,7 @@ namespace cflat_cinterop
                 std::string spelling;
             };
             std::vector<IncompleteCxxType> incompleteCxxTypes;
+            std::vector<const CXXRecordDecl*> incompleteOpaqueCxxRecords;
             // Spellings still incomplete after the harvest; the QualTypes above die with the
             // CompilerInstance, so anything read after RunAction must use this instead.
             std::vector<std::string> stillIncompleteSpellings;
@@ -2879,11 +2936,49 @@ namespace cflat_cinterop
             }
         };
 
+        bool ShouldEmitOpaqueCxxTemplateSpecialization(
+            const ClassTemplateSpecializationDecl* specialization)
+        {
+            if (specialization == nullptr) return false;
+            if (specialization->getSpecializationKind() == TSK_ExplicitSpecialization)
+                return true;
+            const ClassTemplateDecl* primary = specialization->getSpecializedTemplate();
+            const CXXRecordDecl* pattern = primary != nullptr ? primary->getTemplatedDecl() : nullptr;
+            return pattern == nullptr || pattern->getDefinition() == nullptr;
+        }
+
+        bool ShouldEmitOpaqueCxxForward(const CXXRecordDecl* cxx)
+        {
+            if (cxx == nullptr || cxx->isInAnonymousNamespace()
+                || cxx->getDescribedClassTemplate() != nullptr || cxx->isDependentContext())
+                return false;
+            const auto* specialization =
+                llvm::dyn_cast<ClassTemplateSpecializationDecl>(cxx);
+            return specialization == nullptr
+                || ShouldEmitOpaqueCxxTemplateSpecialization(specialization);
+        }
+
         void QueueIncompleteCxxType(ExtractState& st, ASTContext& ctx, QualType qt)
         {
             if (!st.req.cxxMode) return;
             // Complete by-value signature types without instantiating their member bodies.
             qt = qt.getCanonicalType();
+            if (qt->isPointerType() || qt->isReferenceType())
+            {
+                QualType pointee = qt;
+                while (pointee->isPointerType() || pointee->isReferenceType())
+                    pointee = pointee->getPointeeType().getCanonicalType();
+                const auto* cxx = pointee->isIncompleteType()
+                    ? pointee->getAsCXXRecordDecl() : nullptr;
+                const auto* specialization = llvm::dyn_cast_or_null<ClassTemplateSpecializationDecl>(cxx);
+                if (ShouldEmitOpaqueCxxForward(cxx)
+                    && (specialization == nullptr
+                        || !specialization->getSpecializedTemplate()->getDeclContext()->isRecord())
+                    && std::find(st.incompleteOpaqueCxxRecords.begin(),
+                                 st.incompleteOpaqueCxxRecords.end(), cxx)
+                        == st.incompleteOpaqueCxxRecords.end())
+                    st.incompleteOpaqueCxxRecords.push_back(cxx);
+            }
             if (!qt->isRecordType() || !qt->isIncompleteType()) return;
             const auto* cxx = qt->getAsCXXRecordDecl();
             if (cxx == nullptr || !llvm::isa<ClassTemplateSpecializationDecl>(cxx)) return;
@@ -3993,8 +4088,14 @@ namespace cflat_cinterop
                 // C/C++ static inline helpers are callable through a per-module definition.
                 // Keep ordinary internal functions hidden; the demand path handles these bodies.
                 const bool inlineFunction = fd->isInlined() || fd->isInlineSpecified();
+                // An unnamed-type parameter (`f(AT)`) makes a plain function unique-external: clang
+                // emits it internal like a static inline, so it binds the same thunk.
+                const bool uniqueExternalInline = inlineFunction && fd->hasExternalFormalLinkage()
+                    && fd->getStorageClass() != SC_Static && !fd->isExternallyVisible()
+                    && fd->getTemplateSpecializationKind() == TSK_Undeclared;
                 const bool internalInline = inlineFunction
-                    && (fd->getStorageClass() == SC_Static || !fd->hasExternalFormalLinkage());
+                    && (fd->getStorageClass() == SC_Static || !fd->hasExternalFormalLinkage()
+                        || uniqueExternalInline);
                 if ((fd->getStorageClass() == SC_Static || !fd->hasExternalFormalLinkage())
                     && !internalInline) return true;
                 if (st.req.definitionsOnly && !fd->isThisDeclarationADefinition()) return true;
@@ -4303,9 +4404,16 @@ namespace cflat_cinterop
                 // copy. The program binds a thunk under a body-keyed name (StaticInlineBodyKey).
                 if (st.req.cxxMode && internalInline && !sig.linkageName.empty())
                 {
-                    std::string programName = std::format("__cflat_sl_{:016x}_{}",
-                        StaticInlineBodyKey(fd, st.req.cxxImportGroupKey), sig.linkageName);
-                    st.out.localInlineAliases.emplace_back(sig.linkageName, programName);
+                    uint64_t key = StaticInlineBodyKey(fd, st.req.cxxImportGroupKey);
+                    // Two overloads on different unnamed enums mangle alike: the location tells them apart.
+                    if (uniqueExternalInline)
+                        for (unsigned char c : std::format("@{}:{}:{}", file, line, col))
+                            key = (key ^ c) * 1099511628211ULL;
+                    std::string programName = std::format("__cflat_sl_{:016x}_{}", key, sig.linkageName);
+                    if (uniqueExternalInline)
+                        st.out.localInlineDecls.emplace_back(programName, fd->getCanonicalDecl());
+                    else
+                        st.out.localInlineAliases.emplace_back(sig.linkageName, programName);
                     sig.linkageName = std::move(programName);
                 }
                 st.out.sigs.push_back(std::move(sig));
@@ -4562,6 +4670,33 @@ namespace cflat_cinterop
                 return std::nullopt;
             }
 
+            // C++ identity of an enum: its dotted name, else its typedef name, else the unnamed-enum key.
+            void FillEnumIdentity(const EnumDecl* ed, RawEnum& e)
+            {
+                if (ed != nullptr && IsValidDottedName(CxxQualifiedName(ed)))
+                {
+                    e.enumType = CxxQualifiedName(ed);
+                    e.underlyingType = CanonicalSpelling(ctx, ed->getIntegerType());
+                    if (!ed->isScoped() && !ed->getPromotionType().isNull())
+                        e.promotedType = CanonicalSpelling(ctx, ed->getPromotionType());
+                    e.isScoped = ed->isScoped();
+                }
+                else if (ed != nullptr && ed->getTypedefNameForAnonDecl() != nullptr)
+                {
+                    e.enumType = ed->getTypedefNameForAnonDecl()->getNameAsString();
+                    e.underlyingType = CanonicalSpelling(ctx, ed->getIntegerType());
+                }
+                else if (ed != nullptr && !ed->getIdentifier())
+                {
+                    // Keep an unnamed enum's canonical identity for CFlat storage and call wrappers.
+                    e.enumType = cflat_cinterop::CxxUnnamedEnumTypeKey(
+                        CanonicalSpelling(ctx, ctx.getTypeDeclType(llvm::cast<TypeDecl>(ed))));
+                    e.isUnnamedEnum = true;
+                    e.underlyingType = CanonicalSpelling(ctx, ed->getIntegerType());
+                    e.isScoped = ed->isScoped();
+                }
+            }
+
             // The enumerator's own record (type, value, source position) under its bare name.
             bool FillRawEnum(EnumConstantDecl* ec, RawEnum& e)
             {
@@ -4570,19 +4705,7 @@ namespace cflat_cinterop
                 if (!LocOf(ec, file, line, col)) return false;
                 e.name = ec->getNameAsString();
                 const auto* ed = llvm::dyn_cast<EnumDecl>(ec->getDeclContext());
-                if (st.req.cxxMode)
-                {
-                    // An unnamed enum ("enum { value = 1 };" inside a class) has no spellable
-                    // type; its enumerators publish as plain integer constants instead.
-                    if (ed != nullptr && IsValidDottedName(CxxQualifiedName(ed)))
-                    {
-                        e.enumType = CxxQualifiedName(ed);
-                        e.underlyingType = CanonicalSpelling(ctx, ed->getIntegerType());
-                        if (!ed->isScoped() && !ed->getPromotionType().isNull())
-                            e.promotedType = CanonicalSpelling(ctx, ed->getPromotionType());
-                        e.isScoped = ed->isScoped();
-                    }
-                }
+                if (st.req.cxxMode) FillEnumIdentity(ed, e);
                 else if (ed != nullptr && ed->getIdentifier())
                 {
                     e.enumType = ed->getNameAsString();
@@ -4594,6 +4717,11 @@ namespace cflat_cinterop
                     e.enumType = td->getNameAsString();
                     e.underlyingType = CanonicalSpelling(ctx, ed->getIntegerType());
                 }
+                // An enum with no name at all has no type to carry; a constant clang does not type
+                // int (an enumerator past INT_MAX widens every one) keeps clang's type instead.
+                else if (ed != nullptr && !ec->getType()->isDependentType()
+                         && !ctx.hasSameType(ec->getType(), ctx.IntTy))
+                    e.underlyingType = CanonicalSpelling(ctx, ec->getType());
                 if (ed != nullptr && ed->isDependentContext())
                 {
                     // Inside a template pattern clang never computes the value; fold it from the
@@ -4606,6 +4734,31 @@ namespace cflat_cinterop
                     e.value = ApsIntToLongLong(ec->getInitVal());
                 e.file = file; e.line = line; e.col = col;
                 e.physicalFile = PhysicalFileOf(ec, file);
+                return true;
+            }
+
+            // Publish an enum's type alone (no enumerator record carries it) under its C++ identity.
+            void PublishEnumType(const EnumDecl* ed)
+            {
+                if (ed == nullptr || ed->isInvalidDecl() || !ed->isComplete()) return;
+                std::string file; int line = 1, col = 0;
+                if (!LocOf(ed, file, line, col)) return;
+                if (st.req.requireInScope && !st.InScope(file)) return;
+                RawEnum e;
+                FillEnumIdentity(ed, e);
+                if (e.enumType.empty()) return;
+                e.isTypeOnly = true;
+                e.file = file; e.line = line; e.col = col;
+                e.physicalFile = PhysicalFileOf(ed, file);
+                st.out.enums.push_back(std::move(e));
+            }
+
+            // An enum with no enumerators has no RawEnum to carry it, so an alias to it dangles.
+            bool VisitEnumDecl(EnumDecl* ed)
+            {
+                if (st.req.cxxMode && ed->isThisDeclarationADefinition() && ed->enumerators().empty()
+                    && !ed->isDependentContext() && !ed->getDeclContext()->isFunctionOrMethod())
+                    PublishEnumType(ed);
                 return true;
             }
 
@@ -5360,6 +5513,10 @@ namespace cflat_cinterop
                     else
                         m.retType = CanonicalSpelling(ctx, isBindableBoolConversion
                             ? conversion->getConversionType() : md->getReturnType());
+                    if (!m.returnsThis)
+                        m.overrideRetType = UnnamedEnumOverrideSpelling(
+                            isBindableBoolConversion ? conversion->getConversionType()
+                                                     : md->getReturnType());
 
                     if (m.kind == RawCxxMember::Instance || m.kind == RawCxxMember::Constructor
                         || m.kind == RawCxxMember::Destructor)
@@ -5368,12 +5525,14 @@ namespace cflat_cinterop
                         // dropped by CFlat, so the const overload differs only in `isConst`).
                         m.paramTypes.push_back(CanonicalSpelling(ctx,
                             ctx.getPointerType(ctx.getCanonicalTagType(cxx))));
+                        m.overrideParamTypes.push_back("");
                         m.paramNames.push_back("this");
                         m.defaultArgs.push_back({});
                     }
                     for (const ParmVarDecl* p : md->parameters())
                     {
                         m.paramTypes.push_back(CanonicalSpelling(ctx, p->getType()));
+                        m.overrideParamTypes.push_back(UnnamedEnumOverrideSpelling(p->getType()));
                         m.paramNames.push_back(p->getNameAsString());
                         m.defaultArgs.push_back(DefaultArgumentOf(p, ctx));
                         QueueIncompleteCxxType(st, ctx, p->getType());
@@ -5442,6 +5601,30 @@ namespace cflat_cinterop
                         && (!m.needsLocalDefinition || emitCandidate))
                         m.linkageName = CxxLinkageName(ctx, MemberGlobalDecl(md));
                     LocOfRaw(md, m.file, m.line, m.col);
+                    // A member taking an unnamed enum (`S::m(AT)`) is unique-external: clang emits it
+                    // internal, so it binds a Decl-keyed static-inline thunk like a free function.
+                    const bool unnamedEnumMemberShape = st.req.cxxMode && !m.linkageName.empty()
+                        && ctor == nullptr && dtor == nullptr && cxx->isExternallyVisible()
+                        && !md->isExternallyVisible()
+                        && (md->getTemplateSpecializationKind() == TSK_Undeclared
+                            || (md->getTemplateSpecializationKind() == TSK_ImplicitInstantiation
+                                && md->getPrimaryTemplate() == nullptr));
+                    const auto programNameFor = [&]() {
+                        uint64_t key = StaticInlineBodyKey(md, st.req.cxxImportGroupKey);
+                        for (unsigned char c : std::format("@{}:{}:{}", m.file, m.line, m.col))
+                            key = (key ^ c) * 1099511628211ULL;
+                        return std::format("__cflat_sl_{:016x}_{}", key, m.linkageName);
+                    };
+                    if (unnamedEnumMemberShape && inlineMember)
+                    {
+                        std::string programName = programNameFor();
+                        st.out.localInlineDecls.emplace_back(programName, md->getCanonicalDecl());
+                        m.linkageName = std::move(programName);
+                    }
+                    // A pure virtual has no body to bind: its name alone is renamed (no thunk entry),
+                    // and calls dispatch through the vtable slot keyed by that name.
+                    else if (unnamedEnumMemberShape && md->isPureVirtual())
+                        m.linkageName = programNameFor();
 
                     if (m.isDeleted && ctor != nullptr && ctor->isDefaultConstructor())
                         rec.hasDeletedDefaultCtor = true;
@@ -5857,33 +6040,94 @@ namespace cflat_cinterop
                 return true;
             }
 
+            void EmitOpaqueForwardRecord(const RecordDecl* rd)
+            {
+                if (!rd->getIdentifier() || !st.req.requireInScope
+                    || (st.req.cxxMode && st.req.definitionsOnly)
+                    || rd->getDefinition() != nullptr)
+                    return;
+                std::string ofile; int oline = 1, ocol = 0;
+                if (!LocOfRaw(rd, ofile, oline, ocol) || !st.InScope(ofile)) return;
+                std::string tag = rd->getNameAsString();
+                RawRecord rec;
+                rec.isUnion = rd->isUnion();
+                rec.isOpaqueForward = true;
+                if (st.req.cxxMode)
+                {
+                    const auto* cxx = llvm::dyn_cast<CXXRecordDecl>(rd);
+                    if (!ShouldEmitOpaqueCxxForward(cxx)) return;
+                    const auto* specialization =
+                        llvm::dyn_cast<ClassTemplateSpecializationDecl>(cxx);
+                    rec.canonicalCtype = CanonicalSpelling(
+                        ctx, ctx.getCanonicalTagType(cxx));
+                    if (rec.canonicalCtype.empty()) return;
+                    if (specialization != nullptr)
+                    {
+                        tag = CxxForeignIdentity(rec.canonicalCtype);
+                        if (tag.empty()) return;
+                    }
+                    else
+                    {
+                        tag = CxxQualifiedName(rd);
+                        if (!IsValidDottedName(tag)) return;
+                    }
+                    rec.qualifiedName = tag;
+                    rec.isCxx = true;
+                }
+                rec.name = std::move(tag);
+                if (!st.emittedOpaqueForward.insert(rec.name).second) return;
+                rec.file = ofile; rec.line = oline; rec.col = ocol;
+                rec.physicalFile = PhysicalFileOf(rd, ofile);
+                rec.inScope = true;  // gated above; empty fields -> opaque shell downstream
+                st.out.records.push_back(std::move(rec));
+            }
+
+            /*
+             * A requested specialization the headers only declare (std::ostream under <iosfwd>):
+             * an opaque shell under the requested name, so a pointer or reference binds and a later
+             * import's definition of the same name completes it. Its declaration may be anywhere.
+             */
+            void EmitRequestedOpaqueSpecialization(const CXXRecordDecl* cxx,
+                                                   const std::string& cflatName)
+            {
+                const auto* specialization =
+                    llvm::dyn_cast_or_null<ClassTemplateSpecializationDecl>(cxx);
+                if (specialization == nullptr || cxx->getDefinition() != nullptr
+                    || cxx->isInvalidDecl() || !ShouldEmitOpaqueCxxForward(cxx)
+                    || specialization->getSpecializedTemplate()->getDeclContext()->isRecord()
+                    || cflatName.empty())
+                    return;
+                RawRecord rec;
+                rec.canonicalCtype = CanonicalSpelling(ctx, ctx.getCanonicalTagType(cxx));
+                if (rec.canonicalCtype.empty()) return;
+                if (!st.emittedOpaqueForward.insert(cflatName).second) return;
+                std::string ofile; int oline = 1, ocol = 0;
+                LocOfRaw(cxx, ofile, oline, ocol);
+                rec.name = cflatName;
+                rec.qualifiedName = cflatName;
+                rec.isUnion = cxx->isUnion();
+                rec.isCxx = true;
+                rec.isOpaqueForward = true;
+                rec.file = ofile; rec.line = oline; rec.col = ocol;
+                rec.physicalFile = PhysicalFileOf(cxx, ofile);
+                rec.inScope = true;
+                st.out.records.push_back(std::move(rec));
+            }
+
+            void EmitQueuedOpaqueForwardRecords()
+            {
+                for (const CXXRecordDecl* rd : st.incompleteOpaqueCxxRecords)
+                    EmitOpaqueForwardRecord(rd);
+            }
+
             bool VisitRecordDecl(RecordDecl* rd)
             {
                 if (!rd->getIdentifier()) return true;
-                // Opaque forward-declared handle (e.g. `typedef struct SDL_Window SDL_Window;` with
-                // no body anywhere in this TU). Register it as an empty-field shell so the backend
-                // creates an opaque struct: usable through a pointer (the C handle idiom), while a
-                // by-value use errors with "incomplete layout". A struct defined elsewhere in the TU
-                // is handled by its own definition decl below, so skip when a definition exists.
+                // Retain in-scope forward handles so a pointer signature or CFlat type can bind it.
+                // A definition in this translation unit is handled by its definition decl below.
                 if (!rd->isThisDeclarationADefinition())
                 {
-                    // Header-bind path only: the in-scope filter confines this to the bound header's
-                    // own types. The .c auto-extern path has no scope filter, so emitting here would
-                    // register every opaque handle from system headers (FILE, ...).
-                    if (!st.req.requireInScope) return true;
-                    if (rd->getDefinition() != nullptr) return true;
-                    std::string ofile; int oline = 1, ocol = 0;
-                    if (!LocOfRaw(rd, ofile, oline, ocol)) return true;
-                    if (!st.InScope(ofile)) return true;
-                    std::string tag = rd->getNameAsString();
-                    if (!st.emittedOpaqueForward.insert(tag).second) return true;
-                    RawRecord rec;
-                    rec.name = std::move(tag);
-                    rec.isUnion = rd->isUnion();
-                    rec.file = ofile; rec.line = oline; rec.col = ocol;
-                    rec.physicalFile = PhysicalFileOf(rd, ofile);
-                    rec.inScope = true;  // gated above; empty fields -> opaque shell downstream
-                    st.out.records.push_back(std::move(rec));
+                    EmitOpaqueForwardRecord(rd);
                     return true;
                 }
 
@@ -6718,7 +6962,11 @@ namespace cflat_cinterop
                             st.req.cxxTypeRequests[i].cxxSpelling);
                         return false;
                     }
-                    if (def == nullptr) continue;
+                    if (def == nullptr)
+                    {
+                        EmitRequestedOpaqueSpecialization(cxx, st.req.cxxTypeRequests[i].cflatName);
+                        continue;
+                    }
                     std::function<void(const CXXRecordDecl*)> emitBases;
                     emitBases = [&](const CXXRecordDecl* current) {
                         for (const CXXBaseSpecifier& base : current->bases())
@@ -6907,6 +7155,12 @@ namespace cflat_cinterop
                 }
                 FillTypedefUnderlying(u, t);
                 st.out.typedefs.push_back(std::move(t));
+                // A walk never reaches an enum of a class template instantiation: publish its type here.
+                if (st.req.cxxMode)
+                    if (const EnumType* et = u->getAs<EnumType>();
+                        et != nullptr && llvm::isa<ClassTemplateSpecializationDecl>(
+                                              et->getDecl()->getDeclContext()))
+                        PublishEnumType(et->getDecl()->getDefinition());
                 QueueFunctionPointerAbi(st, ctx, u);
                 return true;
             }
@@ -7961,6 +8215,30 @@ namespace cflat_cinterop
             if (changed) diags->DropToleratedErrors();
         }
 
+        /*
+         * C mode only: a tag defined twice in one bind (grouped import). Clang reports the second
+         * definition and keeps the first, so only this diagnostic names the second one.
+         */
+        void RecordCTagRedefinitions(ExtractState& st, ASTContext& ctx)
+        {
+            if (st.req.cxxMode || st.ci == nullptr) return;
+            const auto* diags = dynamic_cast<const PrereqDiagConsumer*>(st.ci->getDiagnostics().getClient());
+            if (diags == nullptr) return;
+            for (const auto& note : diags->tagRedefinitions)
+            {
+                // A redefined function or variable is not a tag: the TU must hold a complete tag of that name.
+                const TagDecl* tag = nullptr;
+                for (const NamedDecl* found : ctx.getTranslationUnitDecl()->lookup(&ctx.Idents.get(note.tag)))
+                    if (const auto* td = llvm::dyn_cast<TagDecl>(found); td != nullptr && td->isCompleteDefinition())
+                    {
+                        tag = td;
+                        break;
+                    }
+                if (tag == nullptr) continue;
+                st.out.tagRedefinitions.push_back({ note.message, note.file, note.line });
+            }
+        }
+
         void RecordInScopeHeaderErrors(ExtractState& st)
         {
             st.out.headerErrors = 0;
@@ -8282,8 +8560,10 @@ namespace cflat_cinterop
 
             ComputeCxxMemberAbi(st, ctx, root, cgm, *cg);
 
-            if (!st.req.variadicCallAbiRequest.targetLinkageName.empty())
+            if (!st.req.variadicCallAbiRequest.targetLinkageName.empty()
+                || !st.req.variadicCallAbiRequest.functionPointerTypeAlias.empty())
             {
+                const auto& request = st.req.variadicCallAbiRequest;
                 auto markerType = [&](const std::string& name) -> CanQualType {
                     IdentifierInfo& id = ctx.Idents.get(name);
                     for (NamedDecl* nd : root->lookup(DeclarationName(&id)))
@@ -8292,77 +8572,89 @@ namespace cflat_cinterop
                                 alias->getUnderlyingType().getCanonicalType());
                     return CanQualType();
                 };
-                const bool receiverMarkerResolved =
-                    st.req.variadicCallAbiRequest.receiverTypeAlias.empty()
-                    || !markerType(st.req.variadicCallAbiRequest.receiverTypeAlias).isNull();
-                struct VariadicTargetFinder : RecursiveASTVisitor<VariadicTargetFinder>
+                FunctionDecl* target = nullptr;
+                CanQual<FunctionProtoType> fpt;
+                CXXMethodDecl* method = nullptr;
+                if (!request.targetLinkageName.empty())
                 {
-                    ASTContext& Context;
-                    const std::string& Linkage;
-                    FunctionDecl* Found = nullptr;
-                    VariadicTargetFinder(ASTContext& context, const std::string& linkage)
-                        : Context(context), Linkage(linkage) {}
-                    // A variadic member of a class template lives only in the instantiation.
-                    bool shouldVisitTemplateInstantiations() const { return true; }
-                    bool VisitFunctionDecl(FunctionDecl* fd)
+                    struct VariadicTargetFinder : RecursiveASTVisitor<VariadicTargetFinder>
                     {
-                        if (!fd->isVariadic() || fd->isInvalidDecl()) return true;
-                        const std::string name = fd->isExternC()
-                            ? fd->getNameAsString() : CxxLinkageName(Context, fd);
-                        if (name == Linkage) { Found = fd; return false; }
-                        return true;
+                        ASTContext& Context;
+                        const std::string& Linkage;
+                        FunctionDecl* Found = nullptr;
+                        VariadicTargetFinder(ASTContext& context, const std::string& linkage)
+                            : Context(context), Linkage(linkage) {}
+                        bool shouldVisitTemplateInstantiations() const { return true; }
+                        bool VisitFunctionDecl(FunctionDecl* fd)
+                        {
+                            if (!fd->isVariadic() || fd->isInvalidDecl()) return true;
+                            const std::string name = fd->isExternC()
+                                ? fd->getNameAsString() : CxxLinkageName(Context, fd);
+                            if (name == Linkage) { Found = fd; return false; }
+                            return true;
+                        }
+                    } finder(ctx, request.targetLinkageName);
+                    if (st.contextRoot != nullptr) finder.TraverseDecl(st.contextRoot);
+                    if (finder.Found == nullptr && root != st.contextRoot) finder.TraverseDecl(root);
+                    target = finder.Found;
+                    method = llvm::dyn_cast_or_null<CXXMethodDecl>(target);
+                    if (target != nullptr)
+                    {
+                        CanQualType canon = target->getType()->getCanonicalTypeUnqualified();
+                        if (const auto* type = canon.getTypePtr()->getAs<FunctionProtoType>())
+                            fpt = canon.castAs<FunctionProtoType>();
                     }
-                } finder(ctx, st.req.variadicCallAbiRequest.targetLinkageName);
-                if (st.contextRoot != nullptr) finder.TraverseDecl(st.contextRoot);
-                if (finder.Found == nullptr && root != st.contextRoot) finder.TraverseDecl(root);
+                }
+                else if (CanQualType marker = markerType(request.functionPointerTypeAlias);
+                         !marker.isNull())
+                {
+                    QualType functionType(marker.getTypePtr(), 0);
+                    if (const auto* pointer = functionType->getAs<PointerType>())
+                        functionType = pointer->getPointeeType().getCanonicalType();
+                    if (const auto* type = functionType->getAs<FunctionProtoType>())
+                        fpt = CanQualType::CreateUnsafe(functionType).castAs<FunctionProtoType>();
+                }
+                const bool receiverMarkerResolved = request.receiverTypeAlias.empty()
+                    || !markerType(request.receiverTypeAlias).isNull();
                 if (st.req.verbose)
                     std::cout << std::format(
                         "[verbose] C++ variadic ABI target '{}' {} with {} extra type(s)\n",
-                        st.req.variadicCallAbiRequest.targetLinkageName,
-                        finder.Found == nullptr ? "not found" : "found",
-                        st.req.variadicCallAbiRequest.argumentTypeAliases.size());
-                const auto* foundMethod = llvm::dyn_cast_or_null<CXXMethodDecl>(finder.Found);
-                const bool foundInstanceMethod = foundMethod != nullptr && foundMethod->isInstance();
-                if (finder.Found != nullptr && receiverMarkerResolved
-                    && st.req.variadicCallAbiRequest.instanceMethod == foundInstanceMethod
-                    && !st.req.variadicCallAbiRequest.argumentTypeAliases.empty())
+                        request.targetLinkageName.empty() ? request.functionPointerTypeAlias
+                                                          : request.targetLinkageName,
+                        fpt.isNull() ? "not found" : "found",
+                        request.argumentTypeAliases.size());
+                const bool instanceMethod = method != nullptr && method->isInstance();
+                if (!fpt.isNull() && receiverMarkerResolved
+                    && request.instanceMethod == instanceMethod
+                    && !request.argumentTypeAliases.empty() && fpt->isVariadic())
                 {
-                    CanQualType canon = finder.Found->getType()->getCanonicalTypeUnqualified();
-                    const auto* fptPtr = canon.getTypePtr()->getAs<FunctionProtoType>();
-                    if (fptPtr != nullptr && fptPtr->isVariadic())
+                    std::vector<CanQualType> argTypes;
+                    if (request.instanceMethod && method != nullptr)
+                        argTypes.push_back(CanQualType::CreateUnsafe(
+                            method->getThisType().getCanonicalType()));
+                    for (QualType param : fpt.getTypePtr()->getParamTypes())
+                        argTypes.push_back(CanQualType::CreateUnsafe(param.getCanonicalType()));
+                    bool typesResolved = true;
+                    for (const std::string& alias : request.argumentTypeAliases)
                     {
-                        CanQual<FunctionProtoType> fpt = canon.castAs<FunctionProtoType>();
-                        std::vector<CanQualType> argTypes;
-                        const auto* method = foundMethod;
-                        if (st.req.variadicCallAbiRequest.instanceMethod && method != nullptr)
-                            argTypes.push_back(CanQualType::CreateUnsafe(
-                                method->getThisType().getCanonicalType()));
-                        for (QualType param : fpt.getTypePtr()->getParamTypes())
-                            argTypes.push_back(CanQualType::CreateUnsafe(param.getCanonicalType()));
-                        bool typesResolved = true;
-                        for (const std::string& alias :
-                             st.req.variadicCallAbiRequest.argumentTypeAliases)
-                        {
-                            CanQualType type = markerType(alias);
-                            if (type.isNull()) { typesResolved = false; break; }
-                            argTypes.push_back(type);
-                        }
-                        if (typesResolved)
-                        {
-                            const RequiredArgs required = RequiredArgs::forPrototypePlus(
-                                fpt, st.req.variadicCallAbiRequest.argumentTypeAliases.size());
-                            const CGFunctionInfo& fi = method != nullptr
-                                && st.req.variadicCallAbiRequest.instanceMethod
-                                ? arrangeCXXMethodCall(cgm, fpt->getReturnType(), argTypes,
-                                    fpt->getExtInfo(), fpt->getExtParameterInfos(), required)
-                                : arrangeFreeFunctionCall(cgm, fpt->getReturnType(), argTypes,
-                                    fpt->getExtInfo(), fpt->getExtParameterInfos(), required);
-                            st.out.variadicCallAbi = DescribeAbi(fi);
-                            st.out.hasVariadicCallAbi = st.out.variadicCallAbi.valid;
-                        }
-                        else if (st.req.verbose)
-                            std::cout << "[verbose] C++ variadic ABI argument alias was not found\n";
+                        CanQualType type = markerType(alias);
+                        if (type.isNull()) { typesResolved = false; break; }
+                        argTypes.push_back(type);
                     }
+                    if (typesResolved)
+                    {
+                        const RequiredArgs required = RequiredArgs::forPrototypePlus(
+                            fpt, request.argumentTypeAliases.size());
+                        const CGFunctionInfo& fi = method != nullptr && request.instanceMethod
+                            ? arrangeCXXMethodCall(cgm, fpt->getReturnType(), argTypes,
+                                fpt->getExtInfo(), fpt->getExtParameterInfos(), required)
+                            : arrangeFreeFunctionCall(cgm, fpt->getReturnType(), argTypes,
+                                fpt->getExtInfo(), fpt->getExtParameterInfos(), required);
+                        st.out.variadicCallAbi = DescribeAbi(fi);
+                        st.out.hasVariadicCallAbi = st.out.variadicCallAbi.valid;
+                    }
+                    else if (st.req.verbose)
+                        std::cout << "[verbose] C++ variadic ABI argument alias was not found\n";
                 }
             }
 
@@ -9586,6 +9878,11 @@ namespace cflat_cinterop
                     st.out.weakPromotePerGroupSymbols.end());
                 for (const auto& [mangled, programName] : st.out.localInlineAliases)
                     plan->renamed[programName] = mangled;
+                for (const auto& [programName, decl] : st.out.localInlineDecls)
+                {
+                    plan->bound[programName] = GlobalDecl(decl).getAsOpaquePtr();
+                    plan->thunkPrograms.insert(programName);
+                }
                 ++plan->recordedChunks;
                 st.out.demandRecorded = true;
                 return;
@@ -9619,6 +9916,10 @@ namespace cflat_cinterop
             }
             for (const auto& [mangled, programName] : st.out.localInlineAliases)
                 if (llvm::Function* fn = mod->getFunction(mangled);
+                    fn != nullptr && fn->hasLocalLinkage())
+                    AddStaticInlineProgramThunk(*mod, fn, programName);
+            for (const auto& [programName, decl] : st.out.localInlineDecls)
+                if (llvm::Function* fn = mod->getFunction(cg.GetMangledName(GlobalDecl(decl)));
                     fn != nullptr && fn->hasLocalLinkage())
                     AddStaticInlineProgramThunk(*mod, fn, programName);
 
@@ -9726,6 +10027,7 @@ namespace cflat_cinterop
             st.emittedOpaqueForward.clear();
             st.emittedDefinedRecords.clear();
             st.emittedRequestedRecords.clear();
+            st.incompleteOpaqueCxxRecords.clear();
             st.abiWork.clear();
             st.inlineVariadicWork.clear();
             st.functionPointerAbiWork.clear();
@@ -9778,6 +10080,7 @@ namespace cflat_cinterop
             if (checkHeader)
             {
                 RecordInScopeHeaderErrors(st);
+                RecordCTagRedefinitions(st, ctx);
                 RecordHeaderScopeError(st, ctx);
                 if (st.out.headerErrors > 0)
                 {
@@ -9797,6 +10100,7 @@ namespace cflat_cinterop
                     v.TraverseDecl(root);
                 else if (!st.req.cxxTypeRequests.empty() && !v.ProcessTypeRequests(root)) return;
                 else v.ProcessFunctionRequests(root);
+                v.EmitQueuedOpaqueForwardRecords();
                 v.PublishPendingFriendOperators();
                 v.PublishPendingStaticVarDefs();
             }
@@ -9821,6 +10125,7 @@ namespace cflat_cinterop
                     else if (!st.req.cxxTypeRequests.empty()
                              && !refreshed.ProcessTypeRequests(root)) return;
                     else refreshed.ProcessFunctionRequests(root);
+                    refreshed.EmitQueuedOpaqueForwardRecords();
                     refreshed.PublishPendingFriendOperators();
                     refreshed.PublishPendingStaticVarDefs();
                 }
@@ -10915,6 +11220,14 @@ namespace cflat_cinterop
                 gv->setLinkage(llvm::GlobalValue::WeakODRLinkage);
                 gv->setVisibility(llvm::GlobalValue::DefaultVisibility);
             }
+            // A unique-external inline is found by its declaration, under CodeGen's own `$_N`.
+            for (const std::string& name : want)
+                if (plan.thunkPrograms.count(name) != 0)
+                    if (auto it = plan.bound.find(name); it != plan.bound.end())
+                        if (llvm::Function* fn = mod->getFunction(
+                                cg->GetMangledName(GlobalDecl::getFromOpaquePtr(it->second)));
+                            fn != nullptr && fn->hasLocalLinkage())
+                            AddStaticInlineProgramThunk(*mod, fn, name);
             for (const llvm::GlobalValue& gv : mod->global_values())
                 if (!gv.isDeclaration()) ++stats.definitions;
             for (const std::string& name : want)

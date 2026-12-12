@@ -585,7 +585,7 @@ namespace movedf
     // names bytes [lo, hi) of the binding; two ranges meet when they overlap.
     inline bool ParseByteRangeField(const std::string& field, uint64_t& lo, uint64_t& hi)
     {
-        if (field.size() < 4 || field[0] != '@') return false;
+        if (field.size() < 4 || field[0] != '@' || field.find('|') != std::string::npos) return false;
         const size_t colon = field.find(':');
         if (colon == std::string::npos) return false;
         lo = std::strtoull(field.c_str() + 1, nullptr, 10);
@@ -593,20 +593,42 @@ namespace movedf
         return lo < hi;
     }
 
+    // A read or kill field may name several byte ranges "@lo:hi|@lo:hi" (one per reaching place).
+    inline std::vector<std::string> SplitByteRangeField(const std::string& field)
+    {
+        std::vector<std::string> parts;
+        for (size_t start = 0; !field.empty() && start <= field.size();)
+        {
+            const size_t bar = field.find('|', start);
+            parts.push_back(field.substr(start, bar == std::string::npos ? std::string::npos : bar - start));
+            if (bar == std::string::npos) break;
+            start = bar + 1;
+        }
+        return parts;
+    }
+
     inline bool IsPathMoved(const FlowSet& s, const std::string& name, const std::string& field)
     {
         if (s.count(name)) return true;
         if (field.empty()) return false;
         if (s.count(FieldKey(name, field)) != 0) return true;
-        uint64_t lo = 0, hi = 0;
-        if (!ParseByteRangeField(field, lo, hi)) return false;
+        // A read may name several byte ranges, one per reaching place: "@lo:hi|@lo:hi".
         const std::string prefix = name + '\x1f';
-        for (const std::string& key : s)
+        for (size_t start = 0; start <= field.size();)
         {
-            uint64_t klo = 0, khi = 0;
-            if (key.compare(0, prefix.size(), prefix) == 0
-                && ParseByteRangeField(key.substr(prefix.size()), klo, khi) && klo < hi && lo < khi)
-                return true;
+            const size_t bar = field.find('|', start);
+            const std::string part = field.substr(start, bar == std::string::npos ? std::string::npos : bar - start);
+            uint64_t lo = 0, hi = 0;
+            if (ParseByteRangeField(part, lo, hi))
+                for (const std::string& key : s)
+                {
+                    uint64_t klo = 0, khi = 0;
+                    if (key.compare(0, prefix.size(), prefix) == 0
+                        && ParseByteRangeField(key.substr(prefix.size()), klo, khi) && klo < hi && lo < khi)
+                        return true;
+                }
+            if (bar == std::string::npos) break;
+            start = bar + 1;
         }
         return false;
     }
@@ -655,10 +677,11 @@ namespace movedf
             s.insert(e.name);
             break;
         case EventKind::KillField:
-            if (!e.field.empty())
+            // One key per byte range: an alias store kills each reaching place's span, never the gap between.
+            for (const std::string& part : SplitByteRangeField(e.field))
             {
-                s.insert(FieldKey(e.name, e.field));
-                s.erase(RevivedFieldKey(e.name, e.field));
+                s.insert(FieldKey(e.name, part));
+                s.erase(RevivedFieldKey(e.name, part));
             }
             break;
         case EventKind::GenReviveWhole:
@@ -750,11 +773,14 @@ namespace movedf
                 if (e->kind == EventKind::KillField && !e->field.empty())
                 {
                     const bool ok = e->clobberable && e->anchored;
-                    auto [it, fresh] = tracked.try_emplace(FieldKey(e->name, e->field),
-                                                           TrackedKey{ e->root, e->direct, e->movedAddress, ok });
-                    if (!fresh && (!ok || it->second.root != e->root || it->second.direct != e->direct
-                                || it->second.moved != e->movedAddress))
-                        it->second.ok = false;
+                    for (const std::string& part : SplitByteRangeField(e->field))
+                    {
+                        auto [it, fresh] = tracked.try_emplace(FieldKey(e->name, part),
+                                                               TrackedKey{ e->root, e->direct, e->movedAddress, ok });
+                        if (!fresh && (!ok || it->second.root != e->root || it->second.direct != e->direct
+                                    || it->second.moved != e->movedAddress))
+                            it->second.ok = false;
+                    }
                 }
         std::erase_if(tracked, [](const auto& entry) { return !entry.second.ok; });
         std::unordered_map<std::string, ReachQuery> queries;
@@ -781,7 +807,9 @@ namespace movedf
                         }
                         if (pos == INT_MIN)
                         {
-                            if (e->kind == EventKind::KillField) tracked.erase(FieldKey(e->name, e->field));
+                            if (e->kind == EventKind::KillField)
+                                for (const std::string& part : SplitByteRangeField(e->field))
+                                    tracked.erase(FieldKey(e->name, part));
                             pos = running;
                         }
                         running = std::max(running, pos);
@@ -1175,7 +1203,7 @@ namespace nulldf
                 // An invoke's unwind edge never reaches code after the call, so it is no decision
                 // a later event can be guarded by: only the normal edge is a branch here.
                 std::vector<llvm::BasicBlock*> succs;
-                if (auto* inv = llvm::dyn_cast_or_null<llvm::InvokeInst>(bb->getTerminator()))
+                if (auto* inv = llvm::dyn_cast_or_null<llvm::InvokeInst>(bb->getTerminatorOrNull()))
                     succs.push_back(inv->getNormalDest());
                 else
                     succs.assign(llvm::succ_begin(bb), llvm::succ_end(bb));
@@ -1498,7 +1526,7 @@ namespace nulldf
         };
         for (llvm::BasicBlock* branchBlock : blocks)
         {
-            auto* branch = llvm::dyn_cast_or_null<llvm::BranchInst>(branchBlock->getTerminator());
+            auto* branch = llvm::dyn_cast_or_null<llvm::BranchInst>(branchBlock->getTerminatorOrNull());
             if (branch == nullptr || !branch->isConditional()) continue;
             std::unordered_set<const llvm::Value*> visited;
             std::vector<const llvm::Value*> work{ branch->getCondition() };

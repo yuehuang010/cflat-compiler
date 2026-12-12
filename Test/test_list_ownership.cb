@@ -1891,6 +1891,90 @@ int testPointerOnlyGenericOwnership()
     return passed;
 }
 
+// OWNHUNT: a range-for variable and a user operator[] result both BORROW the element slot.
+// `return keep[0];` kept the receiver's name and skipped the string copy (empty value); `return e;`
+// moved the slot out of the container (caller's element emptied, original leaked); `T t = e;` and
+// `t = e;` bit-copied the element, so `t` freed what the container still held (rc 134).
+int g_ohDead = 0;
+struct OhItem { string name = default; ~OhItem() { g_ohDead++; } };
+struct OhNest { list<int> xs = default; };
+string ohLbl(int k) { return "oh{k}"; }
+string ohSubscriptReturn() { list<string> keep = default; keep.add(ohLbl(1)); return keep[0]; }
+string ohNestedSubscriptReturn()
+{
+    list<list<string>> ll = default;
+    list<string> inner = default;
+    inner.add(ohLbl(2));
+    ll.add(inner);
+    return ll[0][0];
+}
+string ohRangeReturnLocal() { list<string> keep = default; keep.add(ohLbl(3)); for (string e in keep) { return e; } return "none"; }
+string ohRangeReturnBorrowed(list<string>* p) { for (string e in *p) { return e; } return "none"; }
+OhItem ohRangeReturnItem(list<OhItem>* p) { for (OhItem e in *p) { return e; } OhItem z = default; return z; }
+string ohRangeBindReturn() { list<string> keep = default; keep.add(ohLbl(5)); for (string e in keep) { string t = e; return t; } return "none"; }
+string ohRangeAssignReturn() { list<string> keep = default; keep.add(ohLbl(6)); string t = "x"; for (string e in keep) { t = e; } return t; }
+
+int testOwnhuntRangeForAndSubscript()
+{
+    int passed = 0;
+    passed += Test("ownhunt subscript return value", ohSubscriptReturn(), "oh1");
+    passed += Test("ownhunt nested subscript return value", ohNestedSubscriptReturn(), "oh2");
+    passed += Test("ownhunt range return local value", ohRangeReturnLocal(), "oh3");
+    {
+        list<string> p = default;
+        p.add(ohLbl(4));
+        passed += Test("ownhunt range return borrowed value", ohRangeReturnBorrowed(&p), "oh4");
+        passed += Test("ownhunt range return borrowed source kept", p[0], "oh4");
+    }
+    passed += Test("ownhunt range bind return value", ohRangeBindReturn(), "oh5");
+    passed += Test("ownhunt range assign return value", ohRangeAssignReturn(), "oh6");
+    {
+        list<string> c = default;
+        c.add(ohLbl(7));
+        string acc = "";
+        for (string e in c) { string t = e; t += "!"; acc += t; }
+        passed += Test("ownhunt range bind copy value", acc, "oh7!");
+        passed += Test("ownhunt range bind source kept", c[0], "oh7");
+        string[1] fixed = default;
+        fixed[0] = ohLbl(8);
+        string facc = "";
+        for (string e in fixed) { string t = e; facc += t; }
+        passed += Test("ownhunt range bind fixed value", facc, "oh8");
+        passed += Test("ownhunt range bind fixed source kept", fixed[0], "oh8");
+        SHold h = default;
+        for (string e in c) { h.s = e; }
+        passed += Test("ownhunt range field store value", h.s, "oh7");
+        passed += Test("ownhunt range field store source kept", c[0], "oh7");
+    }
+    g_ohDead = 0;
+    {
+        list<OhItem> items = default;
+        OhItem a = default;
+        a.name = ohLbl(9);
+        items.add(a);
+        g_ohDead = 0;
+        string acc = "";
+        for (OhItem e in items) { OhItem t = e; t.name += "?"; acc += t.name; }
+        passed += Test("ownhunt range bind struct value", acc, "oh9?");
+        passed += Test("ownhunt range bind struct copy dtor", g_ohDead, 1);
+        passed += Test("ownhunt range bind struct source kept", items[0].name, "oh9");
+        OhItem r = ohRangeReturnItem(&items);
+        passed += Test("ownhunt range return struct value", r.name, "oh9");
+        passed += Test("ownhunt range return struct source kept", items[0].name, "oh9");
+    }
+    {
+        list<OhNest> nests = default;
+        OhNest n = default;
+        n.xs.add(1);
+        nests.add(n);
+        int count = 0;
+        for (OhNest e in nests) { OhNest t = e; t.xs.add(2); count += t.xs.count(); }
+        passed += Test("ownhunt range bind nested container copy", count, 2);
+        passed += Test("ownhunt range bind nested container source kept", nests[0].xs.count(), 1);
+    }
+    return passed;
+}
+
 extern int main()
 {
     HeapAudit.enable();
@@ -1938,6 +2022,7 @@ extern int main()
     total += 14; passed += testAddSiteAcceptSet();
     total += 4;  passed += testUserDefinedContainersAccept();
     total += 43; passed += testHelperShapeAcceptSet();
+    total += 20; passed += testOwnhuntRangeForAndSubscript();
 
     // Every ownership rule above is only meaningful if nothing leaked.
     int leaks = (int)HeapAudit.reportLeaks();

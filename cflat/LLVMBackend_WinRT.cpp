@@ -6556,7 +6556,7 @@ llvm::Value* LLVMBackend::CallInterfaceMethod(llvm::Value* ifacePtr, const std::
                 bool ambiguous = false;
                 std::vector<std::string> ambiguousCandidates;
                 CxxConversionOperatorTo(nv.TypeAndValue.TypeName, param, false, nullptr,
-                    &ambiguous, &ambiguousCandidates, &nv.TypeAndValue, nullptr,
+                    &ambiguous, &ambiguousCandidates, &nv, nullptr,
                     /*allowTemplateRequest*/ false);
                 if (ambiguous)
                     ReportAmbiguousCxxConversion(nv.TypeAndValue.TypeName, param,
@@ -6567,7 +6567,7 @@ llvm::Value* LLVMBackend::CallInterfaceMethod(llvm::Value* ifacePtr, const std::
                 && !param.IsCxxRefToPointer && !param.ElemPointer && IsCxxRecord(param.TypeName)
                 && !nv.TypeAndValue.Pointer
                 && !CxxConversionOperatorTo(nv.TypeAndValue.TypeName, param, false,
-                    nullptr, nullptr, nullptr, &nv.TypeAndValue).empty();
+                    nullptr, nullptr, nullptr, &nv).empty();
             if (referenceConversionOperator)
             {
                 if (!ApplyCxxConversionOperator(nv, param, false))
@@ -6584,7 +6584,7 @@ llvm::Value* LLVMBackend::CallInterfaceMethod(llvm::Value* ifacePtr, const std::
                     && !param.IsAlias && !param.IsCxxRefToPointer && !param.IsFunctionPointer
                     && !nv.TypeAndValue.Pointer
                     && !CxxConversionOperatorTo(nv.TypeAndValue.TypeName, param, false,
-                        nullptr, nullptr, nullptr, &nv.TypeAndValue).empty();
+                        nullptr, nullptr, nullptr, &nv).empty();
                 if (pointerConversionOperator
                     && !ApplyCxxConversionOperator(nv, param, false))
                 {

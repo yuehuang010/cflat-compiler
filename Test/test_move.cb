@@ -21182,6 +21182,201 @@ int testAliasDfAcceptSet()
     return passed;
 }
 
+int tupleownDtorLive = 0;
+struct TupleOwnDtor
+{
+    int value = 0;
+    TupleOwnDtor(int v) { value = v; tupleownDtorLive = tupleownDtorLive + 1; }
+    ~TupleOwnDtor() { tupleownDtorLive = tupleownDtorLive - 1; }
+};
+(string, int) tupleownStringPair(int n)
+{
+    string s = "t{n}";
+    return (s, n);
+}
+(string, string, string) tupleownStringTriple(int n)
+{
+    string a = "a{n}";
+    string b = "b{n}";
+    string c = "c{n}";
+    return (a, b, c);
+}
+(list<string>, int) tupleownListPair(int n)
+{
+    list<string> values = default;
+    values.add("L{n}");
+    return (values, n);
+}
+((string, int), int) tupleownNestedPair(int n)
+{
+    return (tupleownStringPair(n), n + 1);
+}
+TupleOwnDtor tupleownMakeDtor(int n) { return TupleOwnDtor(n); }
+(TupleOwnDtor, int) tupleownDtorPair(int n) { return (tupleownMakeDtor(n), n); }
+(string, int) tupleownGlobalPair = default;
+struct TupleOwnHolder { (string, int) pair = default; };
+int tupleownReturnBlockValue = 0;
+void tupleownFromReturnBlock()
+{
+    return {
+        (string value, int n) = tupleownStringPair(79);
+        tupleownReturnBlockValue = value == "t79" && n == 79 ? 1 : 0;
+        return;
+    };
+}
+void tupleownReturnBlockRunner() { tupleownFromReturnBlock(); }
+int tupleownDestructureAcceptSet()
+{
+    int passed = 0;
+    HeapAudit.enable();
+    i64 before = HeapAudit.reportLeaks();
+    {
+        (string, int) tuple = tupleownStringPair(61);
+        (string value, int n) = tuple;
+        value += "!";
+        passed += Test("tupleown_named_copy", value == "t61!" && tuple.item_0 == "t61" && n == 61, true);
+    }
+    {
+        (string, int) tuple = tupleownStringPair(62);
+        auto (value, n) = tuple;
+        value += "!";
+        passed += Test("tupleown_auto_named_copy", value == "t62!" && tuple.item_0 == "t62" && n == 62, true);
+    }
+    tupleownGlobalPair = tupleownStringPair(63);
+    {
+        (string value, int n) = tupleownGlobalPair;
+        value += "!";
+        passed += Test("tupleown_global_copy", value == "t63!" && tupleownGlobalPair.item_0 == "t63" && n == 63, true);
+    }
+    tupleownGlobalPair = default;
+    {
+        TupleOwnHolder holder = default;
+        holder.pair = tupleownStringPair(64);
+        (string value, int n) = holder.pair;
+        value += "!";
+        passed += Test("tupleown_field_copy", value == "t64!" && holder.pair.item_0 == "t64" && n == 64, true);
+    }
+    {
+        ((string, int), int) tuple = tupleownNestedPair(65);
+        ((string, int) inner, int n) = tuple;
+        inner.item_0 += "!";
+        passed += Test("tupleown_nested_copy", inner.item_0 == "t65!" && tuple.item_0.item_0 == "t65" && n == 66, true);
+    }
+    {
+        (list<string>, int) tuple = tupleownListPair(66);
+        (list<string> values, int n) = tuple;
+        values.add("copy");
+        passed += Test("tupleown_list_copy", tuple.item_0.count() == 1 && values.count() == 2
+            && tuple.item_0[0] == "L66" && values[0] == "L66" && n == 66, true);
+    }
+    i64 leaksBefore = HeapAudit.reportLeaks();
+    {
+        (var value, int n) = tupleownStringPair(67);
+        passed += Test("tupleown_var_value", value == "t67" && n == 67, true);
+    }
+    passed += Test("tupleown_var_no_leak", HeapAudit.reportLeaks() - leaksBefore, (i64)0);
+    leaksBefore = HeapAudit.reportLeaks();
+    {
+        (auto value, int n) = tupleownStringPair(67);
+        passed += Test("tupleown_auto_entry_value", value == "t67" && n == 67, true);
+    }
+    passed += Test("tupleown_auto_entry_no_leak", HeapAudit.reportLeaks() - leaksBefore, (i64)0);
+    leaksBefore = HeapAudit.reportLeaks();
+    {
+        (string, int) tuple = tupleownStringPair(69);
+        (auto value, int n) = tuple;
+        value += "x";
+        passed += Test("tupleown_auto_entry_named_copy", value == "t69x" && tuple.item_0 == "t69" && n == 69, true);
+    }
+    passed += Test("tupleown_auto_entry_named_no_leak", HeapAudit.reportLeaks() - leaksBefore, (i64)0);
+    leaksBefore = HeapAudit.reportLeaks();
+    {
+        (string a, _, string c) = tupleownStringTriple(68);
+        passed += Test("tupleown_discard_first_value", a == "a68" && c == "c68", true);
+    }
+    passed += Test("tupleown_discard_first_no_leak", HeapAudit.reportLeaks() - leaksBefore, (i64)0);
+    leaksBefore = HeapAudit.reportLeaks();
+    {
+        (string a, _, string c) = tupleownStringTriple(69);
+        passed += Test("tupleown_discard_middle_value", a == "a69" && c == "c69", true);
+    }
+    passed += Test("tupleown_discard_middle_no_leak", HeapAudit.reportLeaks() - leaksBefore, (i64)0);
+    leaksBefore = HeapAudit.reportLeaks();
+    {
+        (string a, string b, _) = tupleownStringTriple(70);
+        passed += Test("tupleown_discard_last_value", a == "a70" && b == "b70", true);
+    }
+    passed += Test("tupleown_discard_last_no_leak", HeapAudit.reportLeaks() - leaksBefore, (i64)0);
+    leaksBefore = HeapAudit.reportLeaks();
+    {
+        list<string> values = default;
+        values.add("literal");
+        string old = "old".copy();
+        values.set(0, move old);
+        for (string element in values) element = "w";
+        passed += Test("tupleown_range_list", values[0] == "w", true);
+    }
+    passed += Test("tupleown_range_list_no_leak", HeapAudit.reportLeaks() - leaksBefore, (i64)0);
+    leaksBefore = HeapAudit.reportLeaks();
+    {
+        array<string> values = new string[1];
+        values.set(0, "literal");
+        string old = "old".copy();
+        values.set(0, move old);
+        for (string element in values) element = "w";
+        passed += Test("tupleown_range_array", values[0] == "w", true);
+    }
+    passed += Test("tupleown_range_array_no_leak", HeapAudit.reportLeaks() - leaksBefore, (i64)0);
+    leaksBefore = HeapAudit.reportLeaks();
+    {
+        string[1] values = default;
+        values[0] = "literal";
+        string old = "old".copy();
+        values[0] = move old;
+        for (string element in values) element = "w";
+        passed += Test("tupleown_range_fixed", values[0] == "w", true);
+    }
+    passed += Test("tupleown_range_fixed_no_leak", HeapAudit.reportLeaks() - leaksBefore, (i64)0);
+    leaksBefore = HeapAudit.reportLeaks();
+    {
+        string[1] values = default;
+        values[0] = "literal";
+        string old = "old".copy();
+        values[0] = move old;
+        string[] view = values;
+        for (string element in view) element = "w";
+        passed += Test("tupleown_range_view", values[0] == "w", true);
+    }
+    passed += Test("tupleown_range_view_no_leak", HeapAudit.reportLeaks() - leaksBefore, (i64)0);
+    tupleownDtorLive = 0;
+    {
+        (TupleOwnDtor value, int n) = tupleownDtorPair(71);
+        passed += Test("tupleown_temp_dtor_value", value.value == 71 && n == 71, true);
+    }
+    passed += Test("tupleown_temp_dtor_once", tupleownDtorLive, 0);
+    tupleownDtorLive = 0;
+    {
+        (_, int n) = tupleownDtorPair(72);
+        passed += Test("tupleown_discard_dtor_value", n, 72);
+    }
+    passed += Test("tupleown_discard_dtor_once", tupleownDtorLive, 0);
+    function<int()> lambda = () => {
+        (string value, int n) = tupleownStringPair(73);
+        return value == "t73" && n == 73 ? 1 : 0;
+    };
+    passed += Test("tupleown_lambda_temp", lambda(), 1);
+    tupleownReturnBlockRunner();
+    passed += Test("tupleown_return_block_temp", tupleownReturnBlockValue, 1);
+    leaksBefore = HeapAudit.reportLeaks();
+    {
+        (string value, int n) = tupleownStringPair(74);
+        passed += Test("tupleown_temp_explicit", value == "t74" && n == 74, true);
+    }
+    passed += Test("tupleown_temp_explicit_no_leak", HeapAudit.reportLeaks() - leaksBefore, (i64)0);
+    passed += Test("tupleown_total_no_leak", HeapAudit.reportLeaks() - before, (i64)0);
+    return passed;
+}
+
 extern int main()
 {
     int passed = 0;
@@ -22210,6 +22405,10 @@ extern int main()
     passed += testMix9ReleaseReturn();
     passed += uqrawAcceptLegs();
     total += 155; // UQRAW, TUPSAFE and MVSINKSLOT accept-set legs (uqrawAcceptLegs)
+    passed += tupleownDestructureAcceptSet();
+    total += 35;
+    passed += uqrawTupleDestructureTempLegs();
+    total += 3;
     total += 28; // MVSLOTLEFT round 2 element and sibling-path legs
     total += 4; // release() results returned as bare pointers (heap-array gate)
     total += 97; // mvfield legs and four CALLEEREF accept-set legs
@@ -22586,12 +22785,14 @@ extern int main()
     passed += testAliasDfAcceptSet();
     total += 30;
     passed += testNborrowAcceptSet();
-    total += 120;
+    total += 156;
     passed += testAliasReturnOriginAndRebind();
-    total += 24;
+    total += 29;
     passed += testViewEscapeCopyAliasAcceptSet();
     total += 30;
     passed += testViewEscape3AcceptSet();
+    total += 129;
+    passed += testOwnhuntMoveCoalesceDeclaration();
     printf("\n%d / %d tests passed.\n", passed, total);
     return passed == total ? 0 : 1;
 }
@@ -31116,6 +31317,19 @@ int uqrawTakeRawTuple((unique UqrawBox*, int) value) { return value.item_0->v + 
     return (owner, n + 1);
 }
 
+int uqrawTupleDestructureTempLegs()
+{
+    int passed = 0;
+    uqrawDtors = 0;
+    {
+        (unique<UqrawBox> owner, int n) = uqrawTupleReturn(81);
+        passed += Test("tupsafe destruct unique value", owner->v, 81);
+        passed += Test("tupsafe destruct unique sibling", n, 82);
+    }
+    passed += Test("tupsafe destruct unique dtor", uqrawDtors, 1);
+    return passed;
+}
+
 int uqrawAcceptLegs()
 {
     int passed = 0;
@@ -33096,6 +33310,8 @@ Resource* arfNew(int id) { Resource* r = new Resource(); r->id = id; return r; }
 bool arfFlag = true;
 bool arfTaken() { return arfFlag; }
 int arfUseN(int n) { return n; }
+ArfP* arfIdPP(ArfP* p) { return p; }
+ArfI* arfIdI(ArfI* p) { return p; }
 // NESC: nested alias-return calls. A named inner source keeps the result a borrow of `a`; only a
 // temporary that flowed down the chain is adopted (master: the outer slot always owned -> abort).
 ArfT arfPick(bool c, ArfT a, ArfT b) { if (c) { return a; } return b; }
@@ -33140,6 +33356,11 @@ ArfA arfMkA()
 }
 int arfRuntimeOne = 1;
 ArfI arfIPass(ArfI w) { return w; }
+ArfI* arfIdp(ArfI* p) { return p; }
+struct ArfGap { ArfI f = default; unique Resource* mid = nullptr; ArfI g = default; };
+ArfGap arfGapPass(ArfGap w) { return w; }
+// ALIASRET5: a defaulted identity helper (declared before its caller) keeps the origin bytes.
+ArfT* arfIdDef(ArfT* p, int k = 0) { return p; }
 
 int testAliasReturnOriginAndRebind()
 {
@@ -33182,6 +33403,13 @@ int testAliasReturnOriginAndRebind()
     { ArfT a = arfMk(1); a.n = 4; ArfT x = arfPass(a); a.u = arfNew(9); v = arfUseN(x.n) + a.u->id; }
     passed += Test("arf_scalar_field_argument_after_store", v, 13);
     passed += Test("arf_scalar_field_argument_after_store_freed", dtorCount, 2);
+    // ALIASRET5: a defaulted identity helper and a provably null `??` fallback read the origin; a
+    // disjoint field store (no free) leaves both legal.
+    dtorCount = 0;
+    { ArfT a = arfMk(1); ArfT x = arfPass(a); ArfT* ip = arfIdDef(&x); a.n = 5; v = ip->u->id; }
+    passed += Test("arf_default_identity_disjoint_store", v, 1);
+    { ArfT a = arfMk(1); ArfT x = arfPass(a); ArfT* n0 = nullptr; ArfT* ip = n0 ?? &x; a.n = 5; v = ip->u->id; }
+    passed += Test("arf_coalesce_null_disjoint_store", v, 1);
     // Part 2 - re-bind ownership (master: the *_freed legs counted a leak, the default leg aborted).
     dtorCount = 0;
     {
@@ -33411,6 +33639,115 @@ int testAliasReturnOriginAndRebind()
     { ArfP a = arfMkP(1, keep); ArfP x = arfPPass(a); int* np = &x.n; a = arfMkP(3, keep); v = *np; }
     passed += Test("arf_int_pointer_after_whole_store", v, 2);
     passed += Test("arf_int_pointer_after_whole_store_freed", dtorCount, 4);
+    // ALIASRET4 - a pointer reaching x by a join, a copy, an identity helper or a run-time index reads
+    // disjoint from the store (the overlapping stores are refused in Test/errors/err_alias_return_origin_store.cb).
+    dtorCount = 0;
+    { ArfP a = arfMkP(1, keep); ArfP x = arfPPass(a); ArfP o = arfMkP(4, keep); bool k = arfRuntimeOne > 0; ArfI* ip = k ? &x.inner : &o.inner; a.u = arfNew(9); v = ip->u->id; }
+    passed += Test("arf_join_pointer_disjoint_store", v, 1);
+    passed += Test("arf_join_pointer_disjoint_store_freed", dtorCount, 5);
+    dtorCount = 0;
+    { ArfP a = arfMkP(1, keep); ArfP x = arfPPass(a); bool k = arfRuntimeOne > 0; ArfI* ip = k ? &x.inner : nullptr; a.u = arfNew(9); v = ip->u->id; }
+    passed += Test("arf_join_null_arm_disjoint_store", v, 1);
+    passed += Test("arf_join_null_arm_disjoint_store_freed", dtorCount, 3);
+    dtorCount = 0;
+    { ArfP a = arfMkP(1, keep); ArfP x = arfPPass(a); ArfP o = arfMkP(4, keep); bool k = arfRuntimeOne > 0; ArfI* ip = k ? &x.inner : &o.inner; o.inner.u = arfNew(9); v = ip->u->id; }
+    passed += Test("arf_join_other_arm_store", v, 1);
+    passed += Test("arf_join_other_arm_store_freed", dtorCount, 5);
+    dtorCount = 0;
+    { ArfP a = arfMkP(1, keep); ArfP x = arfPPass(a); ArfI* ip = &x.inner; ArfI* jp = ip; ip = jp; a.u = arfNew(9); v = jp->u->id; }
+    passed += Test("arf_copy_pointer_disjoint_store", v, 1);
+    passed += Test("arf_copy_pointer_disjoint_store_freed", dtorCount, 3);
+    dtorCount = 0;
+    { ArfP a = arfMkP(1, keep); ArfP x = arfPPass(a); ArfI* ip = arfIdp(&x.inner); a.u = arfNew(9); v = ip->u->id; }
+    passed += Test("arf_identity_helper_disjoint_store", v, 1);
+    passed += Test("arf_identity_helper_disjoint_store_freed", dtorCount, 3);
+    dtorCount = 0;
+    { ArfA a = arfMkA(); ArfA x = arfAPass(a); int i = arfRuntimeOne; ArfI* ip = &x.arr[i]; a.w = arfNew(9); v = ip->u->id; }
+    passed += Test("arf_runtime_index_pointer_disjoint_store", v, 7);
+    passed += Test("arf_runtime_index_pointer_disjoint_store_freed", dtorCount, 4);
+    // ALIASRET4 round 2: a join reads each arm's bytes; a store into the gap between the arms is disjoint.
+    dtorCount = 0;
+    { ArfGap a = default; a.f.u = arfNew(5); a.mid = arfNew(3); a.g.u = arfNew(7); ArfGap x = arfGapPass(a); bool k = arfRuntimeOne > 0; ArfI* ip = k ? &x.f : &x.g; a.mid = arfNew(9); v = ip->u->id; }
+    passed += Test("arf_join_gap_store_between_arms", v, 5);
+    passed += Test("arf_join_gap_store_between_arms_freed", dtorCount, 4);
+    // ALIASRET6: a store through a join, copy or identity helper whose arms are other objects (or a
+    // null left side) frees nothing of the origin; the origin's field stays readable.
+    dtorCount = 0;
+    { ArfP a = arfMkP(1, keep); ArfP x = arfPPass(a); ArfP o = arfMkP(3, keep); ArfP* n0 = nullptr; ArfP* pp = n0 ?? &o; ArfI* ip = &x.inner; pp->inner.u = arfNew(9); v = ip->u->id; }
+    passed += Test("arf_store_through_join_other_disjoint", v, 1);
+    passed += Test("arf_store_through_join_other_disjoint_freed", dtorCount, 5);
+    dtorCount = 0;
+    { ArfP a = arfMkP(1, keep); ArfP x = arfPPass(a); ArfP o = arfMkP(3, keep); ArfP* qp = &o; ArfP* pp = arfIdPP(qp); ArfI* ip = &x.inner; pp->inner.u = arfNew(9); v = ip->u->id; }
+    passed += Test("arf_store_through_copy_other_disjoint", v, 1);
+    passed += Test("arf_store_through_copy_other_disjoint_freed", dtorCount, 5);
+    dtorCount = 0;
+    { ArfP a = arfMkP(1, keep); ArfP x = arfPPass(a); ArfP* n0 = nullptr; ArfP* pp = n0 ?? &a; ArfI* ip = &x.inner; pp->n = 5; pp->u = arfNew(9); v = ip->u->id; }
+    passed += Test("arf_store_through_join_sibling_field", v, 1);
+    passed += Test("arf_store_through_join_sibling_field_freed", dtorCount, 3);
+    // ALIASRET6 round 2: a store through a join of two fields of one origin kills each arm's span only;
+    // the gap field between them (mid) stays readable (a hull over both arms refused it), direct and helper.
+    { ArfGap a = default; a.f.u = arfNew(5); a.mid = arfNew(3); a.g.u = arfNew(7); ArfGap x = arfGapPass(a); ArfI* pp = arfRuntimeOne > 0 ? &a.f : &a.g; pp->u = arfNew(9); v = x.mid->id; }
+    passed += Test("arf_store_through_join_gap_field_read", v, 3);
+    { ArfGap a = default; a.f.u = arfNew(5); a.mid = arfNew(3); a.g.u = arfNew(7); ArfGap x = arfGapPass(a); ArfI* q = arfRuntimeOne > 0 ? &a.f : &a.g; ArfI* pp = arfIdI(q); pp->u = arfNew(9); v = x.mid->id; }
+    passed += Test("arf_store_through_helper_gap_field_read", v, 3);
+    // ALIASRET7: a plain if-rebind to another local (o2) never touches the origin's bytes: accepted, origin read 7.
+    { ArfP a = arfMkP(1, keep); ArfP x = arfPPass(a); ArfP o = arfMkP(3, keep); ArfP o2 = arfMkP(4, keep); ArfP* pp = &o;
+      if (arfRuntimeOne > 0) { pp = &o2; } pp->inner.u = arfNew(9); v = arfUseI(x.inner); }
+    passed += Test("arf_store_through_if_rebind_other_local", v, 7);
+    // ALIASRET7: a plain if / else rebind whose store reaches only the gap-separated fields of one origin: `mid` stays readable.
+    { ArfGap a = default; a.f.u = arfNew(5); a.mid = arfNew(3); a.g.u = arfNew(7); ArfGap x = arfGapPass(a); ArfI* pp = &a.g;
+      if (arfRuntimeOne > 0) { pp = &a.f; } else { pp = &a.g; } pp->u = arfNew(9); v = x.mid->id; }
+    passed += Test("arf_store_through_if_else_gap_field_read", v, 3);
+    // ALIASRET7 round 3: a loop that never stores the pointer sits between the rebind and a store to the fields the
+    // rebind reaches; the gap field stays readable (3) and the loop adds 0 + 1.
+    { ArfGap a = default; a.f.u = arfNew(5); a.mid = arfNew(3); a.g.u = arfNew(7); ArfGap x = arfGapPass(a); ArfI* pp = &a.g;
+      if (arfRuntimeOne > 0) { pp = &a.f; } int s = 0; for (int i = 0; i < 2; i++) { s += i; }
+      pp->u = arfNew(9); v = x.mid->id + s; }
+    passed += Test("arf_store_through_loop_between_gap_field_read", v, 4);
+    // ALIASRET7 round 4: a same-value store before the loop does not hide the in-loop store of the same value (the
+    // store to o is the one that reaches the latch over the back edge), so the origin a is not killed: 7.
+    { ArfP a = arfMkP(1, keep); ArfP x = arfPPass(a); ArfP o = arfMkP(4, keep); ArfP* ap = &a;
+      if (arfRuntimeOne > 5) { ap = &o; }
+      for (int k = 0; k < 2; k++) { if (k == 1) { ap->inner.u = arfNew(9); } ap = &o; }
+      v = arfUseI(x.inner); }
+    passed += Test("arf_store_through_same_value_before_loop", v, 7);
+    // ALIASRET7 round 4: a first-pass rebind ahead of the store in the same loop body: iteration 2 stores into o.
+    { ArfP a = arfMkP(1, keep); ArfP x = arfPPass(a); ArfP o = arfMkP(4, keep); ArfP* ap = &a;
+      for (int k = 0; k < 2; k++) { if (k == 0) { ap = &o; } if (k == 1) { ap->inner.u = arfNew(9); } }
+      v = arfUseI(x.inner); }
+    passed += Test("arf_store_through_first_pass_rebind_in_loop", v, 7);
+    // ALIASLP accept set: loop back-edge places outside the aliased origin stay legal.
+    dtorCount = 0;
+    { ArfP a = arfMkP(1, keep); ArfP x = arfPPass(a); ArfP o = arfMkP(4, keep); ArfP b = arfMkP(6, keep); ArfP* pp = &o;
+      for (int i = 0; i < 3; i++) { pp->inner.u = arfNew(i); pp = &b; } v = arfUseI(x.inner); }
+    passed += Test("arf_store_through_loop_unrelated_rebind", v, 7);
+    passed += Test("arf_store_through_loop_unrelated_rebind_freed", dtorCount, 9);
+    dtorCount = 0;
+    { ArfP a = arfMkP(1, keep); ArfP x = arfPPass(a); ArfP o = arfMkP(4, keep); ArfP* pp = &o;
+      for (int i = 0; i < 3; i++) { pp = &a; } v = arfUseI(x.inner); }
+    passed += Test("arf_loop_rebind_without_pointer_store", v, 7);
+    passed += Test("arf_loop_rebind_without_pointer_store_freed", dtorCount, 4);
+    dtorCount = 0;
+    { ArfP a = arfMkP(1, keep); ArfP x = arfPPass(a); ArfP o = arfMkP(4, keep); ArfP b = arfMkP(6, keep); ArfP* pp = &o; int i = 0;
+      while (i < 3) { pp->inner.u = arfNew(i); pp = &b; i++; } v = arfUseI(x.inner); }
+    passed += Test("arf_store_through_while_unrelated_rebind", v, 7);
+    passed += Test("arf_store_through_while_unrelated_rebind_freed", dtorCount, 9);
+    dtorCount = 0;
+    { ArfP a = arfMkP(1, keep); ArfP x = arfPPass(a); ArfP o = arfMkP(4, keep); ArfP b = arfMkP(6, keep); ArfP* pp = &o; int i = 0;
+      do { pp->inner.u = arfNew(i); pp = &b; i++; } while (i < 3); v = arfUseI(x.inner); }
+    passed += Test("arf_store_through_do_while_unrelated_rebind", v, 7);
+    passed += Test("arf_store_through_do_while_unrelated_rebind_freed", dtorCount, 9);
+    dtorCount = 0;
+    { ArfP a = arfMkP(1, keep); ArfP x = arfPPass(a); ArfP o = arfMkP(4, keep); ArfP b = arfMkP(6, keep); ArfP* pp = &o;
+      for (int i = 0; i < 2; i++) { for (int j = 0; j < 2; j++) { pp->inner.u = arfNew(i + j); pp = &b; } } v = arfUseI(x.inner); }
+    passed += Test("arf_store_through_nested_loop_unrelated_rebind", v, 7);
+    passed += Test("arf_store_through_nested_loop_unrelated_rebind_freed", dtorCount, 10);
+    dtorCount = 0;
+    { ArfP a = arfMkP(1, keep); ArfP x = arfPPass(a); ArfP o = arfMkP(4, keep); ArfP b = arfMkP(6, keep); ArfP* pp = &o;
+      for (int i = 0; i < 4; i++) { pp->inner.u = arfNew(i); pp = &b; if (i == 1) { continue; } if (i == 2) { break; } }
+      v = arfUseI(x.inner); }
+    passed += Test("arf_store_through_break_continue_unrelated_rebind", v, 7);
+    passed += Test("arf_store_through_break_continue_unrelated_rebind_freed", dtorCount, 9);
     delete keep;
     return passed;
 }
@@ -33607,5 +33944,684 @@ int testViewEscape3AcceptSet()
     passed += Test("ve3_weak_local", ve3WeakLocal(true) + ve3WeakLocal(false), 102);
     passed += Test("ve3_part_v", ve3PartV()[2], 43);
     passed += Test("ve3_late_w", ve3LateW()[0], 31);
+    return passed;
+}
+
+/*
+ * OWNHUNT: `unique T* y = move (n ?? d);` declares from a '??' join of two owning locals. The join
+ * reads each arm raw and leaves the null to its destination; the declaration did not null the
+ * taken arm, so `y` and the arm both freed the pointee (rc 134). The `=` twin already nulled it.
+ */
+int ownhuntCoalesceTaken(bool lhsLive)
+{
+    unique Resource* n = nullptr;
+    if (lhsLive)
+    {
+        n = new Resource();
+        n->id = 51;
+    }
+    unique Resource* d = new Resource();
+    d->id = 52;
+    unique Resource* y = move (n ?? d);
+    return y->id;
+}
+
+// Global / static `unique` arms: `move` of an owning global nulls it (global storage ruling).
+unique Resource* gOwnhuntCoalesce = nullptr;
+int ownhuntCoalesceGlobal(bool globalLive)
+{
+    if (globalLive)
+    {
+        gOwnhuntCoalesce = new Resource();
+        gOwnhuntCoalesce->id = 61;
+    }
+    unique Resource* d = new Resource();
+    d->id = 62;
+    unique Resource* y = move (gOwnhuntCoalesce ?? d);
+    return y->id;
+}
+
+int ownhuntCoalesceStatic(bool seed)
+{
+    static unique Resource* s = nullptr;
+    if (seed)
+    {
+        s = new Resource();
+        s->id = 71;
+    }
+    unique Resource* d = new Resource();
+    d->id = 72;
+    unique Resource* y = move (s ?? d);
+    return y->id;
+}
+
+// Right-nested chains: `a ?? b ?? g` is `a ?? (b ?? g)`; the inner join's global arm is nulled too.
+unique Resource* gOwnhuntChain = nullptr;
+int ownhuntCoalesceChain(int shape)
+{
+    unique Resource* a = nullptr;
+    unique Resource* b = nullptr;
+    if (shape == 2)
+    {
+        b = new Resource();
+        b->id = 83;
+    }
+    else
+    {
+        gOwnhuntChain = new Resource();
+        gOwnhuntChain->id = 81;
+    }
+    unique Resource* d = new Resource();
+    d->id = 82;
+    if (shape == 0)
+    {
+        unique Resource* y = move (a ?? b ?? gOwnhuntChain);
+        return y->id;
+    }
+    if (shape == 1)
+    {
+        unique Resource* y = move (a ?? (gOwnhuntChain ?? d));
+        return y->id;
+    }
+    unique Resource* y = move (a ?? b ?? d);
+    return y->id + (b == nullptr ? 100 : 0);
+}
+
+// COALESCE2: the same '??' global / field arms into a `move R*` sink, an assignment and a field store.
+struct OwnhuntHolder { unique Resource* p = default; };
+OwnhuntHolder gOwnhuntHolder;
+unique Resource* gOwnhuntSinkArm = nullptr;
+int ownhuntSinkSeen = 0;
+void ownhuntSink(move Resource* r) { ownhuntSinkSeen = r->id; }
+
+int ownhuntSinkGlobal(bool globalLive)
+{
+    if (globalLive)
+    {
+        gOwnhuntSinkArm = new Resource();
+        gOwnhuntSinkArm->id = 91;
+    }
+    unique Resource* d = new Resource();
+    d->id = 92;
+    ownhuntSink(move (gOwnhuntSinkArm ?? d));
+    return ownhuntSinkSeen;
+}
+
+// `a ?? b ?? g`: the global is the last arm; `a ?? (g ?? d)`: the global is a mid-chain arm.
+int ownhuntSinkChainLast()
+{
+    unique Resource* a = nullptr;
+    unique Resource* b = nullptr;
+    gOwnhuntSinkArm = new Resource();
+    gOwnhuntSinkArm->id = 101;
+    ownhuntSink(move (a ?? b ?? gOwnhuntSinkArm));
+    return ownhuntSinkSeen;
+}
+
+int ownhuntSinkChainMid(bool globalLive)
+{
+    unique Resource* a = nullptr;
+    if (globalLive)
+    {
+        gOwnhuntSinkArm = new Resource();
+        gOwnhuntSinkArm->id = 111;
+    }
+    unique Resource* d = new Resource();
+    d->id = 112;
+    ownhuntSink(move (a ?? (gOwnhuntSinkArm ?? d)));
+    return ownhuntSinkSeen;
+}
+
+int ownhuntSinkFieldArm(bool fieldLive)
+{
+    if (fieldLive)
+    {
+        gOwnhuntHolder.p = new Resource();
+        gOwnhuntHolder.p->id = 121;
+    }
+    unique Resource* d = new Resource();
+    d->id = 122;
+    ownhuntSink(move (gOwnhuntHolder.p ?? d));
+    return ownhuntSinkSeen;
+}
+
+// Assignment into an existing `unique` local: the old value is released after the arm is nulled.
+int ownhuntAssignGlobal(bool globalLive)
+{
+    if (globalLive)
+    {
+        gOwnhuntSinkArm = new Resource();
+        gOwnhuntSinkArm->id = 131;
+    }
+    unique Resource* d = new Resource();
+    d->id = 132;
+    unique Resource* y = new Resource();
+    y->id = 133;
+    y = move (gOwnhuntSinkArm ?? d);
+    return y->id;
+}
+
+// Field store `h.p = move (g ?? d)`: the global arm is nulled and the field's old pointee released.
+int ownhuntFieldStoreGlobal(bool globalLive)
+{
+    if (globalLive)
+    {
+        gOwnhuntSinkArm = new Resource();
+        gOwnhuntSinkArm->id = 141;
+    }
+    unique Resource* d = new Resource();
+    d->id = 142;
+    OwnhuntHolder h;
+    h.p = new Resource();
+    h.p->id = 143;
+    h.p = move (gOwnhuntSinkArm ?? d);
+    return h.p->id;
+}
+
+// Declaration from a struct-field global arm: `gOwnhuntHolder.p` is nulled like a global arm.
+int ownhuntDeclFieldArm(bool fieldLive)
+{
+    if (fieldLive)
+    {
+        gOwnhuntHolder.p = new Resource();
+        gOwnhuntHolder.p->id = 151;
+    }
+    unique Resource* d = new Resource();
+    d->id = 152;
+    unique Resource* y = move (gOwnhuntHolder.p ?? d);
+    return y->id;
+}
+
+int ownhuntAutoDeclGlobal(bool globalLive)
+{
+    if (globalLive)
+    {
+        gOwnhuntSinkArm = new Resource();
+        gOwnhuntSinkArm->id = 161;
+    }
+    unique Resource* d = new Resource();
+    d->id = 162;
+    auto y = move (gOwnhuntSinkArm ?? d);
+    return y->id;
+}
+
+int ownhuntDeclPointerParamField(OwnhuntHolder* pp, bool fieldLive)
+{
+    if (fieldLive)
+    {
+        pp->p = new Resource();
+        pp->p->id = 171;
+    }
+    unique Resource* d = new Resource();
+    d->id = 172;
+    unique Resource* y = move (pp->p ?? d);
+    return y->id;
+}
+
+int ownhuntDeclRawGlobal(bool globalLive)
+{
+    if (globalLive)
+    {
+        gOwnhuntSinkArm = new Resource();
+        gOwnhuntSinkArm->id = 181;
+    }
+    unique Resource* d = new Resource();
+    d->id = 182;
+    Resource* r = move (gOwnhuntSinkArm ?? d);
+    return r->id;
+}
+
+// COALESCE3 round 3: a raw destination from a field arm owns the taken arm and nulls the field.
+int ownhuntRawFieldArm(bool fieldLive)
+{
+    OwnhuntHolder h = default;
+    if (fieldLive)
+    {
+        h.p = new Resource();
+        h.p->id = 191;
+    }
+    unique Resource* d = new Resource();
+    d->id = 193;
+    Resource* r = move (h.p ?? d);
+    return r->id + (h.p == nullptr ? 1000 : 0);
+}
+
+int ownhuntRawParamFieldArm(OwnhuntHolder* pp, bool fieldLive)
+{
+    if (fieldLive)
+    {
+        pp->p = new Resource();
+        pp->p->id = 211;
+    }
+    unique Resource* d = new Resource();
+    d->id = 212;
+    Resource* y = move (pp->p ?? d);
+    return y->id + (pp->p == nullptr ? 1000 : 0);
+}
+
+// COALESCE3: `auto` over two global arms; the taken global is nulled and the later arm is left alone.
+unique Resource* gOwnhuntChainArm = nullptr;
+int ownhuntAutoDeclChain(int shape)
+{
+    if (shape == 1)
+    {
+        gOwnhuntSinkArm = new Resource();
+        gOwnhuntSinkArm->id = 201;
+    }
+    if (shape == 2)
+    {
+        gOwnhuntChainArm = new Resource();
+        gOwnhuntChainArm->id = 202;
+    }
+    unique Resource* d = new Resource();
+    d->id = 203;
+    auto y = move (gOwnhuntSinkArm ?? gOwnhuntChainArm ?? d);
+    return y->id;
+}
+
+// COALESCE3 round 3: a parenthesised inner join under an `auto` move joins like the unparenthesised chain.
+int ownhuntAutoDeclParenChain(int shape)
+{
+    if (shape == 1)
+    {
+        gOwnhuntSinkArm = new Resource();
+        gOwnhuntSinkArm->id = 221;
+    }
+    if (shape == 2)
+    {
+        gOwnhuntChainArm = new Resource();
+        gOwnhuntChainArm->id = 222;
+    }
+    unique Resource* d = new Resource();
+    d->id = 223;
+    auto y = move ((gOwnhuntSinkArm ?? gOwnhuntChainArm) ?? d);
+    return y->id;
+}
+
+Resource* ownhuntRawReturnJoin(bool globalLive)
+{
+    if (globalLive)
+    {
+        gOwnhuntSinkArm = new Resource();
+        gOwnhuntSinkArm->id = 231;
+    }
+    unique Resource* d = new Resource();
+    d->id = 232;
+    Resource* r = move (gOwnhuntSinkArm ?? d);
+    return r;
+}
+
+int ownhuntRawReturnJoinId(bool globalLive)
+{
+    Resource* x = ownhuntRawReturnJoin(globalLive);
+    int id = x->id;
+    delete x;
+    return id;
+}
+
+// COALESCE4: a moved `??` join returned straight from a `unique R*` function nulls its taken arm.
+unique Resource* ownhuntReturnLocal(bool localLive)
+{
+    unique Resource* n = default;
+    if (localLive)
+    {
+        n = new Resource();
+        n->id = 241;
+    }
+    unique Resource* d = new Resource();
+    d->id = 242;
+    return move (n ?? d);
+}
+
+int ownhuntReturnLocalId(bool localLive)
+{
+    unique Resource* x = ownhuntReturnLocal(localLive);
+    return x->id;
+}
+
+unique Resource* ownhuntReturnGlobal(bool globalLive)
+{
+    if (globalLive)
+    {
+        gOwnhuntSinkArm = new Resource();
+        gOwnhuntSinkArm->id = 251;
+    }
+    unique Resource* d = new Resource();
+    d->id = 252;
+    return move (gOwnhuntSinkArm ?? d);
+}
+
+int ownhuntReturnGlobalId(bool globalLive)
+{
+    unique Resource* x = ownhuntReturnGlobal(globalLive);
+    return x->id;
+}
+
+unique Resource* ownhuntReturnField(bool fieldLive)
+{
+    OwnhuntHolder h = default;
+    if (fieldLive)
+    {
+        h.p = new Resource();
+        h.p->id = 261;
+    }
+    unique Resource* d = new Resource();
+    d->id = 262;
+    return move (h.p ?? d);
+}
+
+int ownhuntReturnFieldId(bool fieldLive)
+{
+    unique Resource* x = ownhuntReturnField(fieldLive);
+    return x->id;
+}
+
+// COALESCE4: a pointer-parameter field arm, then a global arm: the taken global is nulled.
+int ownhuntDeclParamThenGlobal(OwnhuntHolder* pp, bool globalLive)
+{
+    if (globalLive)
+    {
+        gOwnhuntSinkArm = new Resource();
+        gOwnhuntSinkArm->id = 271;
+    }
+    unique Resource* d = new Resource();
+    d->id = 272;
+    unique Resource* y = move (pp->p ?? gOwnhuntSinkArm ?? d);
+    return y->id;
+}
+
+// COALESCE4: `auto` from a global-holder field arm and from a local arm: the taken arm is nulled.
+int ownhuntAutoDeclField(bool fieldLive)
+{
+    if (fieldLive)
+    {
+        gOwnhuntHolder.p = new Resource();
+        gOwnhuntHolder.p->id = 281;
+    }
+    unique Resource* d = new Resource();
+    d->id = 282;
+    auto y = move (gOwnhuntHolder.p ?? d);
+    return y->id;
+}
+
+int ownhuntAutoDeclLocal()
+{
+    unique Resource* n = new Resource();
+    n->id = 291;
+    unique Resource* d = new Resource();
+    d->id = 292;
+    auto y = move (n ?? d);
+    return y->id + (n == nullptr ? 1000 : 0);
+}
+
+// COALESCE4: a raw `R*` declaration from a local field arm, then `return r;` (regression guard).
+Resource* ownhuntRawFieldReturn(bool fieldLive)
+{
+    OwnhuntHolder h = default;
+    if (fieldLive)
+    {
+        h.p = new Resource();
+        h.p->id = 301;
+    }
+    unique Resource* d = new Resource();
+    d->id = 302;
+    Resource* r = move (h.p ?? d);
+    return r;
+}
+
+int ownhuntRawFieldReturnId(bool fieldLive)
+{
+    Resource* x = ownhuntRawFieldReturn(fieldLive);
+    int id = x->id;
+    delete x;
+    return id;
+}
+
+// COALESCE4 round 4: an owned call result is a fresh owner arm of a moved '??' join.
+unique Resource* ownhuntMkCall(int v)
+{
+    unique Resource* r = new Resource();
+    r->id = v;
+    return r;
+}
+
+int ownhuntCallLhsGlobal()
+{
+    gOwnhuntSinkArm = new Resource();
+    gOwnhuntSinkArm->id = 5;
+    int code = 0;
+    {
+        unique Resource* y = move (ownhuntMkCall(7) ?? gOwnhuntSinkArm);
+        code = y->id * 10 + (gOwnhuntSinkArm == nullptr ? 1 : 0);
+    }
+    gOwnhuntSinkArm = nullptr;
+    return code;
+}
+
+int ownhuntCallLhsLocal()
+{
+    unique Resource* d = new Resource();
+    d->id = 12;
+    int code = 0;
+    {
+        unique Resource* y = move (ownhuntMkCall(7) ?? d);
+        code = y->id * 10 + (d == nullptr ? 1 : 0);
+    }
+    return code;
+}
+
+int testOwnhuntMoveCoalesceDeclaration()
+{
+    int passed = 0;
+    dtorCount = 0;
+    passed += Test("ownhunt_coalesce_decl_rhs_value", ownhuntCoalesceTaken(false), 52);
+    passed += Test("ownhunt_coalesce_decl_rhs_dtor_once", dtorCount, 1);
+    dtorCount = 0;
+    passed += Test("ownhunt_coalesce_decl_lhs_value", ownhuntCoalesceTaken(true), 51);
+    passed += Test("ownhunt_coalesce_decl_lhs_dtors", dtorCount, 2);
+    dtorCount = 0;
+    {
+        unique Resource* n = nullptr;
+        unique Resource* d = new Resource();
+        d->id = 53;
+        unique Resource* y = default;
+        y = move (n ?? d);
+        passed += Test("ownhunt_coalesce_assign_value", y->id, 53);
+    }
+    passed += Test("ownhunt_coalesce_assign_dtor_once", dtorCount, 1);
+    dtorCount = 0;
+    passed += Test("ownhunt_coalesce_global_null_value", ownhuntCoalesceGlobal(false), 62);
+    passed += Test("ownhunt_coalesce_global_null_dtor_once", dtorCount, 1);
+    dtorCount = 0;
+    passed += Test("ownhunt_coalesce_global_live_value", ownhuntCoalesceGlobal(true), 61);
+    passed += Test("ownhunt_coalesce_global_live_nulled", gOwnhuntCoalesce == nullptr, true);
+    passed += Test("ownhunt_coalesce_global_live_dtors", dtorCount, 2);
+    dtorCount = 0;
+    int staticSum = ownhuntCoalesceStatic(false) + ownhuntCoalesceStatic(true);
+    passed += Test("ownhunt_coalesce_static_values", staticSum, 72 + 71);
+    passed += Test("ownhunt_coalesce_static_dtors", dtorCount, 3);
+    dtorCount = 0;
+    passed += Test("ownhunt_coalesce_chain_global_last_value", ownhuntCoalesceChain(0), 81);
+    passed += Test("ownhunt_coalesce_chain_global_last_nulled", gOwnhuntChain == nullptr, true);
+    passed += Test("ownhunt_coalesce_chain_global_last_dtors", dtorCount, 2);
+    dtorCount = 0;
+    passed += Test("ownhunt_coalesce_chain_global_mid_value", ownhuntCoalesceChain(1), 81);
+    passed += Test("ownhunt_coalesce_chain_global_mid_nulled", gOwnhuntChain == nullptr, true);
+    passed += Test("ownhunt_coalesce_chain_global_mid_dtors", dtorCount, 2);
+    dtorCount = 0;
+    passed += Test("ownhunt_coalesce_chain_local_value", ownhuntCoalesceChain(2), 183);
+    passed += Test("ownhunt_coalesce_chain_local_dtors", dtorCount, 2);
+    dtorCount = 0;
+    // COALESCE2 legs: a global / field arm into a `move` sink, an assignment, a field store, a declaration.
+    passed += Test("ownhunt_sink_global_live_value", ownhuntSinkGlobal(true), 91);
+    passed += Test("ownhunt_sink_global_live_nulled", gOwnhuntSinkArm == nullptr, true);
+    passed += Test("ownhunt_sink_global_live_dtors", dtorCount, 2);
+    dtorCount = 0;
+    passed += Test("ownhunt_sink_global_null_value", ownhuntSinkGlobal(false), 92);
+    passed += Test("ownhunt_sink_global_null_dtors", dtorCount, 1);
+    dtorCount = 0;
+    passed += Test("ownhunt_sink_chain_last_value", ownhuntSinkChainLast(), 101);
+    passed += Test("ownhunt_sink_chain_last_nulled", gOwnhuntSinkArm == nullptr, true);
+    passed += Test("ownhunt_sink_chain_last_dtors", dtorCount, 1);
+    dtorCount = 0;
+    passed += Test("ownhunt_sink_chain_mid_live_value", ownhuntSinkChainMid(true), 111);
+    passed += Test("ownhunt_sink_chain_mid_live_nulled", gOwnhuntSinkArm == nullptr, true);
+    passed += Test("ownhunt_sink_chain_mid_live_dtors", dtorCount, 2);
+    dtorCount = 0;
+    passed += Test("ownhunt_sink_chain_mid_null_value", ownhuntSinkChainMid(false), 112);
+    passed += Test("ownhunt_sink_chain_mid_null_dtors", dtorCount, 1);
+    dtorCount = 0;
+    passed += Test("ownhunt_sink_field_live_value", ownhuntSinkFieldArm(true), 121);
+    passed += Test("ownhunt_sink_field_live_nulled", gOwnhuntHolder.p == nullptr, true);
+    passed += Test("ownhunt_sink_field_live_dtors", dtorCount, 2);
+    dtorCount = 0;
+    passed += Test("ownhunt_sink_field_null_value", ownhuntSinkFieldArm(false), 122);
+    passed += Test("ownhunt_sink_field_null_dtors", dtorCount, 1);
+    dtorCount = 0;
+    passed += Test("ownhunt_assign_global_live_value", ownhuntAssignGlobal(true), 131);
+    passed += Test("ownhunt_assign_global_live_nulled", gOwnhuntSinkArm == nullptr, true);
+    passed += Test("ownhunt_assign_global_live_dtors", dtorCount, 3);
+    dtorCount = 0;
+    passed += Test("ownhunt_assign_global_null_value", ownhuntAssignGlobal(false), 132);
+    passed += Test("ownhunt_assign_global_null_dtors", dtorCount, 2);
+    dtorCount = 0;
+    passed += Test("ownhunt_store_global_live_value", ownhuntFieldStoreGlobal(true), 141);
+    passed += Test("ownhunt_store_global_live_nulled", gOwnhuntSinkArm == nullptr, true);
+    passed += Test("ownhunt_store_global_live_dtors", dtorCount, 3);
+    dtorCount = 0;
+    passed += Test("ownhunt_store_global_null_value", ownhuntFieldStoreGlobal(false), 142);
+    passed += Test("ownhunt_store_global_null_dtors", dtorCount, 2);
+    dtorCount = 0;
+    passed += Test("ownhunt_decl_field_live_value", ownhuntDeclFieldArm(true), 151);
+    passed += Test("ownhunt_decl_field_live_nulled", gOwnhuntHolder.p == nullptr, true);
+    passed += Test("ownhunt_decl_field_live_dtors", dtorCount, 2);
+    dtorCount = 0;
+    passed += Test("ownhunt_decl_field_null_value", ownhuntDeclFieldArm(false), 152);
+    passed += Test("ownhunt_decl_field_null_dtors", dtorCount, 1);
+    // COALESCE3: inferred, pointer-parameter field, and raw-pointer declarations consume moved arms.
+    dtorCount = 0;
+    passed += Test("ownhunt_auto_decl_global_live_value", ownhuntAutoDeclGlobal(true), 161);
+    passed += Test("ownhunt_auto_decl_global_live_nulled", gOwnhuntSinkArm == nullptr, true);
+    passed += Test("ownhunt_auto_decl_global_live_dtors", dtorCount, 2);
+    dtorCount = 0;
+    passed += Test("ownhunt_auto_decl_global_null_value", ownhuntAutoDeclGlobal(false), 162);
+    passed += Test("ownhunt_auto_decl_global_null_nulled", gOwnhuntSinkArm == nullptr, true);
+    passed += Test("ownhunt_auto_decl_global_null_dtors", dtorCount, 1);
+    dtorCount = 0;
+    {
+        OwnhuntHolder h = default;
+        passed += Test("ownhunt_decl_param_field_live_value", ownhuntDeclPointerParamField(&h, true), 171);
+        passed += Test("ownhunt_decl_param_field_live_nulled", h.p == nullptr, true);
+    }
+    passed += Test("ownhunt_decl_param_field_live_dtors", dtorCount, 2);
+    dtorCount = 0;
+    {
+        OwnhuntHolder h = default;
+        passed += Test("ownhunt_decl_param_field_null_value", ownhuntDeclPointerParamField(&h, false), 172);
+        passed += Test("ownhunt_decl_param_field_null_nulled", h.p == nullptr, true);
+    }
+    passed += Test("ownhunt_decl_param_field_null_dtors", dtorCount, 1);
+    dtorCount = 0;
+    passed += Test("ownhunt_decl_raw_global_live_value", ownhuntDeclRawGlobal(true), 181);
+    passed += Test("ownhunt_decl_raw_global_live_nulled", gOwnhuntSinkArm == nullptr, true);
+    passed += Test("ownhunt_decl_raw_global_live_dtors", dtorCount, 2);
+    dtorCount = 0;
+    passed += Test("ownhunt_decl_raw_global_null_value", ownhuntDeclRawGlobal(false), 182);
+    passed += Test("ownhunt_decl_raw_global_null_nulled", gOwnhuntSinkArm == nullptr, true);
+    passed += Test("ownhunt_decl_raw_global_null_dtors", dtorCount, 1);
+    dtorCount = 0;
+    passed += Test("ownhunt_auto_chain_first_value", ownhuntAutoDeclChain(1), 201);
+    passed += Test("ownhunt_auto_chain_first_nulled", gOwnhuntSinkArm == nullptr, true);
+    passed += Test("ownhunt_auto_chain_first_dtors", dtorCount, 2);
+    dtorCount = 0;
+    passed += Test("ownhunt_auto_chain_second_value", ownhuntAutoDeclChain(2), 202);
+    passed += Test("ownhunt_auto_chain_second_nulled", gOwnhuntChainArm == nullptr, true);
+    passed += Test("ownhunt_auto_chain_second_dtors", dtorCount, 2);
+    dtorCount = 0;
+    passed += Test("ownhunt_auto_chain_fallback_value", ownhuntAutoDeclChain(0), 203);
+    passed += Test("ownhunt_auto_chain_fallback_dtors", dtorCount, 1);
+    dtorCount = 0;
+    passed += Test("ownhunt_raw_field_live_value", ownhuntRawFieldArm(true), 1191);
+    passed += Test("ownhunt_raw_field_live_dtors", dtorCount, 2);
+    dtorCount = 0;
+    passed += Test("ownhunt_raw_field_null_value", ownhuntRawFieldArm(false), 1193);
+    passed += Test("ownhunt_raw_field_null_dtors", dtorCount, 1);
+    dtorCount = 0;
+    {
+        OwnhuntHolder h = default;
+        passed += Test("ownhunt_raw_param_field_live_value", ownhuntRawParamFieldArm(&h, true), 1211);
+        passed += Test("ownhunt_raw_param_field_live_nulled", h.p == nullptr, true);
+    }
+    passed += Test("ownhunt_raw_param_field_live_dtors", dtorCount, 2);
+    dtorCount = 0;
+    {
+        OwnhuntHolder h = default;
+        passed += Test("ownhunt_raw_param_field_null_value", ownhuntRawParamFieldArm(&h, false), 1212);
+    }
+    passed += Test("ownhunt_raw_param_field_null_dtors", dtorCount, 1);
+    dtorCount = 0;
+    passed += Test("ownhunt_auto_paren_first_value", ownhuntAutoDeclParenChain(1), 221);
+    passed += Test("ownhunt_auto_paren_first_nulled", gOwnhuntSinkArm == nullptr, true);
+    passed += Test("ownhunt_auto_paren_first_dtors", dtorCount, 2);
+    dtorCount = 0;
+    passed += Test("ownhunt_auto_paren_second_value", ownhuntAutoDeclParenChain(2), 222);
+    passed += Test("ownhunt_auto_paren_second_nulled", gOwnhuntChainArm == nullptr, true);
+    passed += Test("ownhunt_auto_paren_second_dtors", dtorCount, 2);
+    dtorCount = 0;
+    passed += Test("ownhunt_raw_return_join_live_value", ownhuntRawReturnJoinId(true), 231);
+    passed += Test("ownhunt_raw_return_join_live_nulled", gOwnhuntSinkArm == nullptr, true);
+    passed += Test("ownhunt_raw_return_join_live_dtors", dtorCount, 2);
+    dtorCount = 0;
+    passed += Test("ownhunt_raw_return_join_null_value", ownhuntRawReturnJoinId(false), 232);
+    passed += Test("ownhunt_raw_return_join_null_dtors", dtorCount, 1);
+    dtorCount = 0;
+    // COALESCE4 legs: a moved join returned directly from a `unique R*` function, per arm kind.
+    passed += Test("ownhunt_return_join_local_live_value", ownhuntReturnLocalId(true), 241);
+    passed += Test("ownhunt_return_join_local_live_dtors", dtorCount, 2);
+    dtorCount = 0;
+    passed += Test("ownhunt_return_join_local_null_value", ownhuntReturnLocalId(false), 242);
+    passed += Test("ownhunt_return_join_local_null_dtors", dtorCount, 1);
+    dtorCount = 0;
+    passed += Test("ownhunt_return_join_global_live_value", ownhuntReturnGlobalId(true), 251);
+    passed += Test("ownhunt_return_join_global_live_nulled", gOwnhuntSinkArm == nullptr, true);
+    passed += Test("ownhunt_return_join_global_live_dtors", dtorCount, 2);
+    dtorCount = 0;
+    passed += Test("ownhunt_return_join_global_null_value", ownhuntReturnGlobalId(false), 252);
+    passed += Test("ownhunt_return_join_global_null_dtors", dtorCount, 1);
+    dtorCount = 0;
+    passed += Test("ownhunt_return_join_field_live_value", ownhuntReturnFieldId(true), 261);
+    passed += Test("ownhunt_return_join_field_live_dtors", dtorCount, 2);
+    dtorCount = 0;
+    passed += Test("ownhunt_return_join_field_null_value", ownhuntReturnFieldId(false), 262);
+    passed += Test("ownhunt_return_join_field_null_dtors", dtorCount, 1);
+    dtorCount = 0;
+    // COALESCE4: pointer-parameter field arm, then global arm (taken global nulled, one dtor per object).
+    {
+        OwnhuntHolder h = default;
+        passed += Test("ownhunt_decl_param_then_global_value", ownhuntDeclParamThenGlobal(&h, true), 271);
+        passed += Test("ownhunt_decl_param_then_global_nulled", gOwnhuntSinkArm == nullptr, true);
+    }
+    passed += Test("ownhunt_decl_param_then_global_dtors", dtorCount, 2);
+    dtorCount = 0;
+    passed += Test("ownhunt_auto_field_live_value", ownhuntAutoDeclField(true), 281);
+    passed += Test("ownhunt_auto_field_live_nulled", gOwnhuntHolder.p == nullptr, true);
+    passed += Test("ownhunt_auto_field_live_dtors", dtorCount, 2);
+    dtorCount = 0;
+    passed += Test("ownhunt_auto_local_live_value", ownhuntAutoDeclLocal(), 1291);
+    passed += Test("ownhunt_auto_local_live_dtors", dtorCount, 2);
+    dtorCount = 0;
+    passed += Test("ownhunt_raw_field_return_live_value", ownhuntRawFieldReturnId(true), 301);
+    passed += Test("ownhunt_raw_field_return_live_dtors", dtorCount, 2);
+    dtorCount = 0;
+    passed += Test("ownhunt_raw_field_return_null_value", ownhuntRawFieldReturnId(false), 302);
+    passed += Test("ownhunt_raw_field_return_null_dtors", dtorCount, 1);
+    dtorCount = 0;
+    // COALESCE4 round 4: `mk(7) ?? gg` keeps the global (value 70 = 7 and gg not nulled), two dtors.
+    passed += Test("ownhunt_call_arm_global_value", ownhuntCallLhsGlobal(), 70);
+    passed += Test("ownhunt_call_arm_global_dtors", dtorCount, 2);
+    dtorCount = 0;
+    // `mk(7) ?? d`: the call result is taken, the local `d` is not and is destroyed at scope exit.
+    passed += Test("ownhunt_call_arm_local_value", ownhuntCallLhsLocal(), 70);
+    passed += Test("ownhunt_call_arm_local_dtors", dtorCount, 2);
     return passed;
 }

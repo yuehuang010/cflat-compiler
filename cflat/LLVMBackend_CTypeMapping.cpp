@@ -1880,7 +1880,10 @@ bool LLVMBackend::TryMapCxxForeignSpelling(const std::string& ctype, TypeAndValu
         mapped = false;
         // A top-level std::function keeps its own callable mapping; only the '(' of a function
         // pointer / function type declines here, not one nested in a template argument.
-        if (IsTopLevelStdFunctionSpelling(ctype) || CxxSpellingHasTopLevelParen(ctype)) return false;
+        if (IsTopLevelStdFunctionSpelling(ctype)
+            || (CxxSpellingHasTopLevelParen(ctype)
+                && cflat_cinterop::CxxUnnamedEnumTypeKey(ctype).empty()))
+            return false;
         std::string s = ctype;
         int ptr = 0;
         int stars = 0;

@@ -42,6 +42,25 @@ namespace llvm
 
 namespace cflat_cinterop
 {
+    inline std::string CxxUnnamedEnumTypeKey(std::string spelling)
+    {
+        if (spelling.find("(unnamed enum at ") == std::string::npos) return {};
+        if (spelling.rfind("enum ", 0) == 0) spelling.erase(0, 5);
+        static constexpr char hex[] = "0123456789abcdef";
+        std::string key = "__cxx_unnamed_enum_";
+        for (unsigned char c : spelling)
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                || (c >= '0' && c <= '9'))
+                key.push_back(static_cast<char>(c));
+            else
+            {
+                key.push_back('_');
+                key.push_back(hex[c >> 4]);
+                key.push_back(hex[c & 0x0f]);
+            }
+        return key;
+    }
+
     struct RawDynamicInitializer
     {
         std::string symbol;
@@ -186,6 +205,7 @@ namespace cflat_cinterop
         std::string targetLinkageName;
         bool instanceMethod = false;
         std::string receiverTypeAlias;
+        std::string functionPointerTypeAlias;
         std::vector<std::string> argumentTypeAliases;
     };
 
@@ -357,6 +377,9 @@ namespace cflat_cinterop
     {
         std::string name;
         std::string enumType;
+        bool isUnnamedEnum = false;
+        // An enum with no enumerators: carries the type alone (name empty, value unused).
+        bool isTypeOnly = false;
         std::string underlyingType;
         std::string promotedType;   // integral promotion target of an unscoped enum
         bool isScoped = false;
@@ -418,6 +441,10 @@ namespace cflat_cinterop
         std::string linkageName;
         std::string retType;           // canonical spelling ("void" for structors)
         std::vector<std::string> paramTypes;
+        // Spellings a generated C++ override uses where the canonical one names an unnamed enum
+        // ("" = use retType / paramTypes). overrideParamTypes is aligned with paramTypes.
+        std::string overrideRetType;
+        std::vector<std::string> overrideParamTypes;
         std::vector<std::string> paramNames;
         std::vector<RawDefaultArg> defaultArgs; // aligned with paramTypes; entry 0 is `this`
         bool variadic = false;
@@ -536,6 +563,7 @@ namespace cflat_cinterop
         std::string name;           // tag name; empty for anonymous (caller synthesizes)
         bool isUnion = false;
         bool isCxx = false;
+        bool isOpaqueForward = false;
         bool isPacked = false;
         uint64_t sizeBytes = 0;
         uint64_t alignBytes = 0;
@@ -776,6 +804,8 @@ namespace cflat_cinterop
         CxxImportOrder cxxImportGroupOrder;
         // Retry-renamed generated wrappers: program-visible name -> name clang emits.
         std::unordered_map<std::string, std::string> renamed;
+        // Program names of unique-external inlines in `bound`: emitted under a thunk of that name.
+        std::unordered_set<std::string> thunkPrograms;
         unsigned recordedChunks = 0;
         // Set by the group for its demand pass: parse a body the header parse skipped (and the
         // skipped bodies it names). False when there is none or it does not compile.
@@ -977,6 +1007,9 @@ namespace cflat_cinterop
         // Internal-linkage (static) inline functions the program binds: (mangled, program name).
         // The program name folds the body's ODR hash, so distinct bodies never merge.
         std::vector<std::pair<std::string, std::string>> localInlineAliases;
+        // Unique-external inlines (an unnamed-enum parameter): (program name, declaration). Their
+        // `$_N` discriminator differs per mangle context, so they bind by declaration, never by name.
+        std::vector<std::pair<std::string, const clang::FunctionDecl*>> localInlineDecls;
 
         // Companion module produced when req.emitDefinitions is set: raw LLVM bitcode bytes
         // holding the C++ definitions Clang emitted for the bound surface (linkonce_odr inline
@@ -1053,6 +1086,10 @@ namespace cflat_cinterop
         // diagnostic and refuses. Counted from a capped error list, so this is a lower bound.
         unsigned headerErrors = 0;
         std::string firstHeaderError;            // "message at file:line" for the first such error
+        // A tag defined twice in one C bind: clang keeps the first definition and drops the second from
+        // the AST, so its own diagnostic is the only record of it (relayed verbatim, located at file:line).
+        struct CTagRedefinition { std::string message, file; unsigned line = 0; };
+        std::vector<CTagRedefinition> tagRedefinitions;
     };
 
     /*

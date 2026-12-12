@@ -824,6 +824,11 @@ bool LLVMBackend::IsCxxRvalueReferenceArgument(const NamedVariable& arg) const
         // Storage alone is not enough: a conversion keeps the SOURCE variable's slot while its
         // value is a temporary. An lvalue's value is read from that very slot.
         if (llvm::isa<llvm::PHINode>(storage)) return false;   // a '?:' join of addresses
+        // An unsized (incomplete) C++ class has no loadable value: its read is poison, and only the
+        // address binds. Addressable storage behind that poison read is an lvalue (`*p`, `T& f()`).
+        if (llvm::isa_and_nonnull<llvm::PoisonValue>(arg.Primary) && arg.BaseType != nullptr
+            && arg.BaseType->isStructTy() && !arg.BaseType->isSized())
+            return false;
         if (arg.Primary == nullptr || arg.Primary == storage) return false;
         auto* load = llvm::dyn_cast<llvm::LoadInst>(arg.Primary);
         return load == nullptr || load->getPointerOperand() != storage;

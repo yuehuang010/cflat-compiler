@@ -877,7 +877,7 @@ static bool ArgumentAlwaysReturned(const llvm::Function* function, size_t argume
     bool returns = false;
     for (const auto& block : *function)
     {
-        const auto* ret = llvm::dyn_cast_or_null<llvm::ReturnInst>(block.getTerminator());
+        const auto* ret = llvm::dyn_cast_or_null<llvm::ReturnInst>(block.getTerminatorOrNull());
         if (ret == nullptr) continue;
         if (ret->getReturnValue() == nullptr || !isArgument(ret->getReturnValue(), 0)) return false;
         returns = true;
@@ -5143,6 +5143,11 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 LogVoidPointerArithmetic(ctx);
                                 break;
                             }
+                            if (IsOpaquePointee(ctx, et))
+                            {
+                                LogOpaquePointeeArithmetic(ctx);
+                                break;
+                            }
                             auto& increment = PlusPlus[incrementStorage];
                             increment.Amount++;
                             llvm::Type* incrementType = namedVar.UnionFieldType
@@ -5233,6 +5238,11 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             if (et != nullptr && et->isVoidTy())
                             {
                                 LogVoidPointerArithmetic(ctx);
+                                break;
+                            }
+                            if (IsOpaquePointee(ctx, et))
+                            {
+                                LogOpaquePointeeArithmetic(ctx);
                                 break;
                             }
                             auto& increment = PlusPlus[decrementStorage];
@@ -6021,20 +6031,21 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     LLVMBackend::OwnedTempMark{}, structVar.Storage))
                                 Compiler(ctx)->RegisterOwnedStructTemp(
                                     structVar.Storage, structVar.TypeAndValue.TypeName);
-                            // Keep a lowered call result addressable so `move call().field` moves
-                            // from the field slot instead of extracting and copying its bytes.
+                            // Keep a lowered call result addressable so member and array-element
+                            // reads move from the source slot instead of extracting its bytes.
+                            bool arrayFieldSlotOfTemp = false;
                             if (structVar.Storage == nullptr && structVar.Primary != nullptr
                                 && !structVar.TypeAndValue.Pointer
                                 && Compiler(ctx)->IsLoweredCFlatOnlyStruct(structVar.TypeAndValue.TypeName)
                                 && fieldIndex < dataStructure.StructFields.size()
-                                && dataStructure.StructFields[fieldIndex].ConstArraySize == 0
                                 && !dataStructure.StructFields[fieldIndex].IsArrayView
-                                && !dataStructure.StructFields[fieldIndex].IsFlexibleArrayMember
-                                && !llvm::isa<llvm::ArrayType>(Compiler(ctx)->GetType(
-                                    dataStructure.StructFields[fieldIndex])))
+                                && !dataStructure.StructFields[fieldIndex].IsFlexibleArrayMember)
                                 if (auto* resultSlot = Compiler(ctx)->LoweredSretTempOf(
                                         structVar.Primary, structVar.Primary->getType()))
                                 {
+                                    arrayFieldSlotOfTemp = dataStructure.StructFields[fieldIndex].ConstArraySize != 0
+                                        || llvm::isa<llvm::ArrayType>(Compiler(ctx)->GetType(
+                                            dataStructure.StructFields[fieldIndex]));
                                     structVar.Storage = resultSlot;
                                     if (!Compiler(ctx)->IsOwnedTempValue(structVar))
                                         Compiler(ctx)->RegisterOwnedStructTemp(
@@ -6390,6 +6401,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     // can reject it when invoked outside the owning struct's own methods.
                                     namedVar.OwningStructName = structVar.TypeAndValue.TypeName;
                                     namedVar.FieldName        = primaryIdentifier;
+                                    namedVar.IsTempArrayFieldSlot = arrayFieldSlotOfTemp;
+                                    namedVar.IsTempArrayElementSlot = structVar.IsTempArrayElementSlot;
                                     const bool fieldIsPointer = fieldType.Pointer || fieldType.ElemPointer
                                         || fieldType.PointerDepth > 0;
                                     PropagateCxxPrvalueSubobject(namedVar, structVar,
@@ -7697,6 +7710,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             // A parenthesized `?:` joining macro constants stays a prvalue.
                             if (prevPrimary->expression() != nullptr && parenInnerNamed.IsCxxMacroJoin)
                                 namedVar.IsCxxMacroJoin = true;
+                            // Parentheses preserve signed overflow provenance for later narrowing.
+                            if (prevPrimary->expression() != nullptr && childLimit == 1)
+                                namedVar.CxxBraceSignedOverflow = parenInnerNamed.CxxBraceSignedOverflow;
                             // r3: parentheses are transparent to an arithmetic mark: `(s + 1)` is still narrow.
                             if (prevPrimary->expression() != nullptr)
                                 namedVar.ArithNarrowWidth = parenInnerNamed.ArithNarrowWidth;
@@ -8444,6 +8460,10 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             namedVar.MovePathKey.clear();
                             namedVar.MovePathHasDynamicIndex = true;
                         }
+                        // The element of a temp's array field carries the 'move' refusal key, set
+                        // before the receiver refresh so `arr[K].field` inherits it too.
+                        namedVar.IsTempArrayElementSlot = namedVar.IsTempArrayFieldSlot
+                            || namedVar.IsTempArrayElementSlot;
                         // The struct/interface receiver was captured above while the move path
                         // still named the containing array. Refresh it after adding the index so
                         // `arr[K].field` carries the element identity into field lookup.
@@ -11367,6 +11387,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             {
                                 std::vector<llvm::Value*> callArgs;
                                 std::vector<LLVMBackend::NamedVariable> argNVs;
+                                // Parse context per argNVs slot (null for the thin COM receiver): diagnostics locate here.
+                                std::vector<antlr4::ParserRuleContext*> argNVContexts;
                                 std::vector<std::pair<llvm::Value*, std::string>> retainedFnPtrBraceUnwinds;
                                 auto releaseFnPtrBraceUnwinds = [&]() {
                                     auto& entries = Compiler(ctx)->unwindPartial_;
@@ -11392,6 +11414,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 {
                                     callArgs.push_back(pendingThinComReceiver);
                                     argNVs.emplace_back();
+                                    argNVContexts.push_back(nullptr);
                                     pendingThinComReceiver = nullptr;
                                 }
                                 if (argumentList.size() > 0)
@@ -11637,6 +11660,30 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                 && argNV.Storage != sourceStorage && argNV.CxxEarlyCopySlot == nullptr)
                                                 argNV.CxxEarlyCopySlot = llvm::dyn_cast<llvm::AllocaInst>(argNV.Storage);
                                         }
+                                        // A C++ class into a scalar slot converts through its conversion operator,
+                                        // as the direct call does (same ambiguity error); else it reaches verify.
+                                        if (argParamIndex < funcPtrTV.FuncPtrParams.size()
+                                            && !argExpectedDest.Pointer && !argExpectedDest.IsAlias
+                                            && !argNV.TypeAndValue.Pointer
+                                            && backend->IsCxxRecord(argNV.TypeAndValue.TypeName)
+                                            && backend->IsPrimitiveTypeName(backend->ResolveTypeAlias(argExpectedDest.TypeName)))
+                                        {
+                                            bool ambiguous = false;
+                                            std::vector<std::string> ambiguousCandidates;
+                                            const std::string conversion = backend->CxxConversionOperatorTo(
+                                                argNV.TypeAndValue.TypeName, argExpectedDest, false, nullptr,
+                                                &ambiguous, &ambiguousCandidates, &argNV);
+                                            if (ambiguous)
+                                                backend->ReportAmbiguousCxxConversion(
+                                                    argNV.TypeAndValue.TypeName, argExpectedDest, ambiguousCandidates);
+                                            if (!conversion.empty()
+                                                && !backend->ApplyCxxConversionOperator(argNV, argExpectedDest, false))
+                                                LogErrorContext(namedArgument, std::format(
+                                                    "cannot pass C++ class '{}' through a function value: "
+                                                    "it does not convert to parameter {}",
+                                                    backend->DisplayCxxClassName(argNV.TypeAndValue.TypeName),
+                                                    argParamIndex + 1));
+                                        }
                                         auto argValue = argNV.Primary ? argNV.Primary : LoadNamedVariable(argNV);
                                         argValue = backend->CxxFunctionValueClassReferenceArg(
                                             argExpectedDest, argNV, argValue);
@@ -11879,6 +11926,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         }
                                         if (argValue) callArgs.push_back(argValue);
                                         argNVs.push_back(argNV);
+                                        argNVContexts.push_back(namedArgument->assignmentExpression());
 
                                         // Compile-time use-after-move check: arg is a moved variable (or field).
                                         if (argNV.IdentifierLine > 0)
@@ -11906,20 +11954,48 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     LogErrorContext(ctx, std::format(
                                         "call through a function value: expected {} argument(s), got {}",
                                         fixedArgCount, actualArgCount));
-                                // A variadic C signature: an argument past the declared parameters is a `...`
-                                // slot, refused for a by-value aggregate exactly as a direct C variadic call.
+                                std::vector<LLVMBackend::VariadicDiagnostic> variadicDiagnostics;
+                                auto diagnosticForArgument = [&](size_t i, std::string message) {
+                                    LLVMBackend::VariadicDiagnostic diagnostic;
+                                    diagnostic.message = std::move(message);
+                                    diagnostic.expectedText = diagnostic.message;
+                                    antlr4::ParserRuleContext* argCtx =
+                                        i < argNVContexts.size() ? argNVContexts[i] : nullptr;
+                                    if (argCtx != nullptr && argCtx->getStart() != nullptr)
+                                    {
+                                        diagnostic.line = argCtx->getStart()->getLine();
+                                        diagnostic.column = argCtx->getStart()->getCharPositionInLine();
+                                    }
+                                    else if (argNVs[i].IdentifierLine > 0)
+                                    {
+                                        diagnostic.line = static_cast<size_t>(argNVs[i].IdentifierLine);
+                                        diagnostic.column = static_cast<size_t>(argNVs[i].IdentifierColumn);
+                                    }
+                                    return diagnostic;
+                                };
+                                // A variadic C signature has a `...` slot after its declared parameters.
                                 for (size_t i = funcPtrTV.FuncPtrParams.size();
                                      funcPtrTV.FuncPtrVariadic && i < argNVs.size(); i++)
                                 {
                                     const std::string aggregate =
                                         Compiler(ctx)->AggregateVariadicArgumentType(argNVs[i]);
-                                    if (!aggregate.empty())
-                                        Compiler(ctx)->LogError(std::format(
+                                    if (aggregate.empty()) continue;
+                                    auto* compiler = Compiler(ctx);
+                                    if (compiler->IsForeignNontrivialCxxClass(aggregate))
+                                        variadicDiagnostics.push_back(diagnosticForArgument(i, std::format(
+                                            "cannot pass non-trivial C++ class '{}' through the C variadic "
+                                            "'...' of function pointer '{}'; bind it to an owner before passing it",
+                                            compiler->DisplayCxxClassName(aggregate),
+                                            SpellFunctionSymbol(*compiler, functionName))));
+                                    if (!compiler->IsCxxRecord(aggregate))
+                                        variadicDiagnostics.push_back(diagnosticForArgument(i, std::format(
                                             "cannot pass aggregate value of type '{}' to the variadic '...' "
                                             "slot of C function pointer '{}'; pass a pointer or a scalar instead",
-                                            Compiler(ctx)->DisplayCxxClassName(aggregate),
-                                            SpellFunctionSymbol(*Compiler(ctx), functionName)));
+                                            compiler->DisplayCxxClassName(aggregate),
+                                            SpellFunctionSymbol(*compiler, functionName))));
                                 }
+                                if (!variadicDiagnostics.empty())
+                                    Compiler(ctx)->ReportVariadicDiagnostics(variadicDiagnostics);
                                 // Bond/move ownership-mismatch checks against the funcptr's per-param flags.
                                 size_t pcount = std::min(argNVs.size(), funcPtrTV.FuncPtrParams.size());
                                 const llvm::Function* namedFunctionTarget = nullptr;
@@ -16963,15 +17039,23 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                         return;
                                                     }
                                                 }
-                                                if (const std::string cflatMove = CflatValueStdMoveError(
-                                                        *compiler, functionName, arguments);
-                                                    !freeError.empty() && !cflatMove.empty())
+                                                const std::string cflatMove = CflatValueStdMoveError(
+                                                    *compiler, functionName, arguments);
+                                                if (!freeError.empty() && !cflatMove.empty())
                                                     freeError = cflatMove;
                                                 if (!freeError.empty())
-                                                    LogErrorContext(unboundTypeDefaultContext != nullptr
-                                                        ? static_cast<antlr4::ParserRuleContext*>(
-                                                            unboundTypeDefaultContext)
-                                                        : primaryCtx, freeError);
+                                                {
+                                                    auto variadicDiagnostics = cflatMove.empty()
+                                                        ? compiler->CxxRequestVariadicDiagnostics(arguments)
+                                                        : std::vector<LLVMBackend::VariadicDiagnostic>{};
+                                                    if (!variadicDiagnostics.empty())
+                                                        compiler->ReportVariadicDiagnostics(variadicDiagnostics);
+                                                    else
+                                                        LogErrorContext(unboundTypeDefaultContext != nullptr
+                                                            ? static_cast<antlr4::ParserRuleContext*>(
+                                                                unboundTypeDefaultContext)
+                                                            : primaryCtx, freeError);
+                                                }
                                                 return;
                                             }
                                         }
@@ -17238,7 +17322,14 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         && (!templateBesideNonTemplate
                                             || (clangRejected && !clangNoViableAtRequest))
                                         && !nonTemplateArityFallback)
-                                        LogErrorContext(primaryCtx, templateError);
+                                    {
+                                        auto variadicDiagnostics =
+                                            compiler->CxxRequestVariadicDiagnostics(arguments);
+                                        if (!variadicDiagnostics.empty())
+                                            compiler->ReportVariadicDiagnostics(variadicDiagnostics);
+                                        else
+                                            LogErrorContext(primaryCtx, templateError);
+                                    }
                                     compiler->DiscardCxxBraceArguments(arguments, cxxBraceArguments);
                                     cxxBraceArguments.clear();
                                     return;
@@ -17539,6 +17630,10 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             ? arg.InferSourceTypeName : ctorTypes.back().TypeName;
                                 }
                                 std::string why;
+                                if (const std::string cvError = compiler->CxxCtorConstScalarReferenceError(
+                                        functionName, arguments, /*allowExplicit*/ true);
+                                    !cvError.empty())
+                                    LogErrorContext(ctx, cvError);
                                 compiler->TryBindRefusedCxxMember(
                                     functionName, "__ctor", ctorTypes.size());
                                 // A set that narrows on every constructor keeps the clang path's narrowing refusal.
@@ -23587,6 +23682,13 @@ llvm::Value* MainListener::ConvertConditionToBool(const LLVMBackend::TypedValue&
         LLVMBackend::NamedVariable operand;
         operand.Primary = left;
         if (tv.hasSourceType) operand.TypeAndValue = tv.sourceType;
+        if (operand.TypeAndValue.TypeName.empty() && left != nullptr)
+            if (auto* record = llvm::dyn_cast<llvm::StructType>(left->getType());
+                record != nullptr && record->hasName())
+                operand.TypeAndValue.TypeName = record->getName().str();
+        operand.Storage = tv.storage != nullptr ? tv.storage : tv.receiverStorage;
+        operand.IsRvalue = tv.isRvalue;
+        operand.IsExplicitMove = tv.isExplicitMove;
         // A C++ class reference (`const Y&`) lowers to its address: the object is the storage.
         const bool cxxClassOperand = left != nullptr && !operand.TypeAndValue.Pointer
             && !operand.TypeAndValue.ElemPointer && Compiler()->IsCxxRecord(operand.TypeAndValue.TypeName);

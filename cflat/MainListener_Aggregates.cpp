@@ -9,6 +9,20 @@ std::string GenericMemberTemplateSignature(CFlatParser::FunctionDefinitionContex
     return GenericFunctionTemplateSignature(func, compiler);
 }
 
+// Spellings a generated override uses; the extractor fills them where clang's canonical
+// spelling names an unnamed enum (overrideParamTypes / overrideRetType), else the canonical one.
+std::string OverrideParamSpelling(const cflat_cinterop::RawCxxMember& raw, size_t index)
+{
+    if (index < raw.overrideParamTypes.size() && !raw.overrideParamTypes[index].empty())
+        return raw.overrideParamTypes[index];
+    return raw.paramTypes[index];
+}
+
+std::string OverrideRetSpelling(const cflat_cinterop::RawCxxMember& raw)
+{
+    return raw.overrideRetType.empty() ? raw.retType : raw.overrideRetType;
+}
+
 struct AggregateTypeScopeGuard
 {
     std::vector<std::string>& scopes;
@@ -3090,6 +3104,20 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
                     && left.IsRvalueRef == right.IsRvalueRef;
             };
             std::vector<OverrideSourceInfo> overrides;
+            // Clang's raw "enum ns::(unnamed enum at ...)" names no type in generated C++: an unnamed
+            // enum spells the alias CFlat knows it by (its own spelling when no alias is known).
+            auto spellUnnamedEnum = [&](const std::string& raw, const LLVMBackend::TypeAndValue& cflat) {
+                const size_t at = raw.find("(unnamed enum at ");
+                if (at == std::string::npos) return raw;
+                const std::string spelled = compiler->CxxUnnamedEnumTypeSpelling(cflat.TypeName);
+                const size_t start = raw.rfind("enum ", at);
+                size_t end = at;
+                for (int depth = 0; end < raw.size(); ++end)
+                    if (raw[end] == '(') ++depth;
+                    else if (raw[end] == ')' && --depth == 0) break;
+                if (spelled.empty() || start == std::string::npos || end >= raw.size()) return raw;
+                return raw.substr(0, start) + spelled + raw.substr(end + 1);
+            };
             struct CppMethodSourceInfo
             {
                 std::vector<LLVMBackend::DeclTypeAndValue> Params;
@@ -3181,13 +3209,13 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
                         candidatesText += std::format("'{}.{}' expected {}({})",
                             compiler->DisplayCxxClassName(candidate.ownerType), methodName,
                             SpellType(*compiler, candidate.ret),
-                            DescribeParameterTypes(candidateParams));
+                            DescribeParameterTypes(*compiler, candidateParams));
                     }
                     Compiler(func)->LogErrorMessage(
                         "does not override '{}.{}' (expected {}({}); candidates: {})",
                         { compiler->DisplayCxxClassName(expected.ownerType), methodName,
                           SpellType(*compiler, expected.ret),
-                          DescribeParameterTypes(expectedParams), candidatesText });
+                          DescribeParameterTypes(*compiler, expectedParams), candidatesText });
                     continue;
                 }
                 if (matched->raw.isFinal)
@@ -3555,6 +3583,11 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
                     && (!compiler->CxxOverrideParamForwardsByValue(param.TypeName)
                         || compiler->CxxClassOverrideParamIsBorrowed(param.TypeName));
             };
+            auto hasNonDestroyingEntry = [&](const auto& params) {
+                return std::any_of(params.begin(), params.end(), [&](const auto& param) {
+                    return compiler->CxxOverrideParamUsesNonDestroyingEntry(param);
+                });
+            };
             const bool hasByValueCxxRecordOverrideParam = std::any_of(
                 overrides.begin(), overrides.end(), [&](const auto& overrideInfo) {
                     return std::any_of(overrideInfo.Params.begin(), overrideInfo.Params.end(),
@@ -3580,12 +3613,15 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
             for (const auto& overrideInfo : overrides)
             {
                 const auto& raw = overrideInfo.BaseMethod.raw;
-                source += raw.retType + " " + overrideInfo.StableName + "("
+                const auto& baseParams = overrideInfo.BaseMethod.params;
+                source += spellUnnamedEnum(OverrideRetSpelling(raw), overrideInfo.BaseMethod.ret) + " "
+                    + overrideInfo.StableName + "("
                     + (raw.isConst ? "const " : "") + cxxName + "*";
                 for (size_t i = 1; i < raw.paramTypes.size(); ++i)
                 {
                     const size_t paramIndex = i - 1;
-                    std::string paramType = raw.paramTypes[i];
+                    std::string paramType = i < baseParams.size()
+                        ? spellUnnamedEnum(OverrideParamSpelling(raw, i), baseParams[i]) : OverrideParamSpelling(raw, i);
                     if (paramIndex < overrideInfo.Params.size()
                         && isByValueCxxRecord(overrideInfo.Params[paramIndex]))
                     {
@@ -3594,6 +3630,30 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
                         paramType = "__cflat_override_param_type_" + shortName
                             + "<" + paramType + ", " + (borrowed ? "true" : "false") + ">";
                     }
+                    source += ", " + paramType + " "
+                        + (paramIndex < overrideInfo.Params.size()
+                           && !overrideInfo.Params[paramIndex].VariableName.empty()
+                           ? overrideInfo.Params[paramIndex].VariableName
+                           : "p" + std::to_string(paramIndex));
+                }
+                source += ");\n";
+                if (!hasNonDestroyingEntry(overrideInfo.Params)) continue;
+                // `_nd`: forwarded by-value C++ parameters by reference, never destroyed here.
+                source += spellUnnamedEnum(OverrideRetSpelling(raw), overrideInfo.BaseMethod.ret) + " "
+                    + overrideInfo.StableName + "_nd(" + (raw.isConst ? "const " : "") + cxxName + "*";
+                for (size_t i = 1; i < raw.paramTypes.size(); ++i)
+                {
+                    const size_t paramIndex = i - 1;
+                    std::string paramType = i < baseParams.size()
+                        ? spellUnnamedEnum(OverrideParamSpelling(raw, i), baseParams[i]) : OverrideParamSpelling(raw, i);
+                    if (paramIndex < overrideInfo.Params.size()
+                        && compiler->CxxOverrideParamUsesNonDestroyingEntry(overrideInfo.Params[paramIndex]))
+                        paramType += "&";
+                    else if (paramIndex < overrideInfo.Params.size()
+                             && isByValueCxxRecord(overrideInfo.Params[paramIndex]))
+                        paramType = "__cflat_override_param_type_" + shortName + "<" + paramType
+                            + ", " + (isBorrowedCxxOverrideParam(overrideInfo.Params[paramIndex])
+                                      ? "true" : "false") + ">";
                     source += ", " + paramType + " "
                         + (paramIndex < overrideInfo.Params.size()
                            && !overrideInfo.Params[paramIndex].VariableName.empty()
@@ -3778,9 +3838,13 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
             for (const auto& overrideInfo : overrides)
             {
                 const auto& raw = overrideInfo.BaseMethod.raw;
-                source += "    " + raw.retType + " " + overrideInfo.Name + "(";
+                const auto& baseParams = overrideInfo.BaseMethod.params;
+                source += "    " + spellUnnamedEnum(OverrideRetSpelling(raw), overrideInfo.BaseMethod.ret) + " "
+                    + overrideInfo.Name + "(";
                 for (size_t i = 1; i < raw.paramTypes.size(); ++i)
-                    source += (i == 1 ? "" : ", ") + raw.paramTypes[i] + " "
+                    source += (i == 1 ? "" : ", ")
+                        + (i < baseParams.size() ? spellUnnamedEnum(OverrideParamSpelling(raw, i), baseParams[i])
+                                                 : OverrideParamSpelling(raw, i)) + " "
                         + (i - 1 < overrideInfo.Params.size()
                            && !overrideInfo.Params[i - 1].VariableName.empty()
                            ? overrideInfo.Params[i - 1].VariableName
@@ -3788,7 +3852,8 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
                 source += ")" + std::string(raw.isConst ? " const" : "")
                     + (raw.isNoexcept ? " noexcept" : "") + " override { ";
                 if (raw.retType != "void") source += "return ";
-                source += overrideInfo.StableName + "(this";
+                const bool nonDestroying = hasNonDestroyingEntry(overrideInfo.Params);
+                source += overrideInfo.StableName + (nonDestroying ? "_nd" : "") + "(this";
                 for (size_t i = 0; i < overrideInfo.Params.size(); ++i)
                 {
                     const auto& param = overrideInfo.Params[i];
@@ -3797,7 +3862,8 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
                     source += ", ";
                     if (isByValueCxxRecord(param))
                     {
-                        if (isBorrowedCxxOverrideParam(param))
+                        if (isBorrowedCxxOverrideParam(param)
+                            || compiler->CxxOverrideParamUsesNonDestroyingEntry(param))
                             source += paramName;
                         else
                             source += "__cflat_forward_by_value_" + shortName

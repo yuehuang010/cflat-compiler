@@ -6474,6 +6474,13 @@ void MainListener::ParseFunctionDefinition(CFlatParser::FunctionDefinitionContex
                         Compiler(func)->LogErrorMessage(
                             "could not emit the C++ method thunk for '{}.{}'",
                             { compiler->DisplayCxxClassName(structName), overrideMethodName });
+                // The C++ twin binds its forwarded by-value parameters through the `_nd` entry.
+                if (isOverride && compiler->CxxOverrideHasNonDestroyingEntry(overrideParams)
+                    && compiler->EmitCppStructOverrideThunk(
+                           fn, structName, overrideMethodName, overrideParams, true) == nullptr)
+                    Compiler(func)->LogErrorMessage(
+                        "could not emit the C++ method entry for '{}.{}'",
+                        { compiler->DisplayCxxClassName(structName), overrideMethodName });
             }
         }
 
@@ -8363,6 +8370,8 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
         {
             BranchPostfixScope braceElementPostfix(this);
             std::vector<LLVMBackend::NamedVariable> braceElements;
+            std::vector<LLVMBackend::NamedVariable> cvCheckConstructorArguments;
+            bool cvCheckBraceShapeOk = true;
             std::vector<std::string> braceElementTargetTypes;
             std::unordered_map<CFlatParser::FieldInitContext*, LLVMBackend::NamedVariable>
                 prefetchedBraceElements;
@@ -10373,6 +10382,19 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                                 fieldName));
                         }
                     }
+                    // Every top-level element positional and plain, or no const check at all.
+                    if (topLevel && !aggregateClass
+                        && (element->initializerList() != nullptr || element->Identifier() != nullptr
+                            || element->Colon() != nullptr
+                            || element->assignmentExpression().size() != 1))
+                        cvCheckBraceShapeOk = false;
+                    else if (topLevel && !aggregateClass)
+                    {
+                        LLVMBackend::NamedVariable cvArgument = elementNV;
+                        cvArgument.Primary = elementValue;
+                        cvArgument.CxxLvalueKind = CxxArgumentLvalueKind(expression);
+                        cvCheckConstructorArguments.push_back(std::move(cvArgument));
+                    }
                     out += "__cflat_arg_" + std::to_string(braceElements.size()) + "__";
                     PrepareCxxBraceElement(elementNV, elementValue, deferredDefault,
                         targetIsReference, targetSpelling, braceElementTargetTypes);
@@ -10384,6 +10406,12 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
             appendFields(fields, braceExpression, true, typeName);
             braceExpression += "}";
             if (!valid) return true;
+            if (cvCheckBraceShapeOk && !cvCheckConstructorArguments.empty()
+                && cvCheckConstructorArguments.size() == fields.size())
+                if (const std::string cvError = compiler->CxxCtorConstScalarReferenceError(
+                        typeName, cvCheckConstructorArguments, !copyListInit, /*listInit*/ true);
+                    !cvError.empty())
+                    LogErrorContext(errorContext, cvError);
             std::string wrapperName;
             std::string constructorError;
             std::vector<llvm::Value*> braceValues;
@@ -12200,6 +12228,11 @@ cxx_dtor_ready:
                 compiler->CreateOverloadedFunctionCall(wrapperName, wrapperArguments);
                 return true;
             }
+            if (const std::string cvError = compiler->CxxCtorConstScalarReferenceError(
+                    typeName, ctorArgumentAddresses, /*allowExplicit*/ true,
+                    /*listInit*/ hasNonemptyDeclarationBrace);
+                !cvError.empty())
+                LogErrorContext(direct, cvError);
             std::string why;
             compiler->TryBindRefusedCxxMember(typeName, "__ctor", argTypes.size());
             const bool scalarReferenceSet = compiler->CxxCtorSetRankedByCflat(
@@ -12728,6 +12761,21 @@ cxx_dtor_ready:
                     && srcNV->TypeAndValue.IsFloatingPoint() == -1
                     && compiler->CanImplicitlyConstructCxxClass(*srcNV, declType, true))
                 {
+                    // `K k = c;` with a const scalar `c` into `K(int&)`: clang refuses the binding.
+                    LLVMBackend::NamedVariable cvCheckSource = *srcNV;
+                    cvCheckSource.CxxLvalueKind = CxxArgumentLvalueKind(assign);
+                    if (cvCheckSource.Primary == nullptr && cvCheckSource.Storage != nullptr
+                        && cvCheckSource.BaseType != nullptr
+                        && (cvCheckSource.BaseType->isIntegerTy()
+                            || cvCheckSource.BaseType->isFloatingPointTy()))
+                        cvCheckSource.Primary = LoadNamedVariable(cvCheckSource);
+                    if (const std::string cvError = compiler->CxxCtorConstScalarReferenceError(
+                            typeName, { cvCheckSource }, /*allowExplicit*/ false);
+                        !cvError.empty())
+                    {
+                        LogErrorContext(assign, cvError);
+                        return true;
+                    }
                     std::string wrapperName;
                     std::string wrapperError;
                     if (compiler->RequestCxxVariadicConstructor(
@@ -12902,6 +12950,17 @@ cxx_dtor_ready:
             }
             if (consumed) return true;
             if (braceCallElement != nullptr) return emitBraceCallFallback(rightNV);
+            LLVMBackend::NamedVariable cvCheckSource = rightNV;
+            cvCheckSource.CxxLvalueKind = CxxArgumentLvalueKind(assign);
+            if (cvCheckSource.Primary == nullptr && cvCheckSource.Storage != nullptr
+                && cvCheckSource.BaseType != nullptr
+                && (cvCheckSource.BaseType->isIntegerTy()
+                    || cvCheckSource.BaseType->isFloatingPointTy()))
+                cvCheckSource.Primary = LoadNamedVariable(cvCheckSource);
+            if (const std::string cvError = compiler->CxxCtorConstScalarReferenceError(
+                    typeName, { cvCheckSource }, /*allowExplicit*/ false);
+                !cvError.empty())
+                LogErrorContext(assign, cvError);
             const bool sameType = rightNV.TypeAndValue.TypeName == typeName
                                && !rightNV.TypeAndValue.Pointer
                                && ((rightNV.Primary != nullptr
@@ -14937,7 +14996,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                         if (Function == nullptr || *Function == nullptr) return;
                         auto* function = *Function;
                         for (auto& block : *function)
-                            if (block.getTerminator() == nullptr)
+                            if (block.getTerminatorOrNull() == nullptr)
                                 llvm::ReturnInst::Create(*Compiler->context, &block);
                         function->eraseFromParent();
                         *Function = nullptr;
@@ -15851,6 +15910,46 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                     rightNV.IsOwning = true;
                                     rightNV.IsBorrowed = false;
                                     rightNV.BorrowedOrigin.clear();
+                                }
+                                // A moved `??` join leaves the selected source null at the declaration.
+                                else if (!global_scope && right != nullptr
+                                    && (rightNV.IsExplicitMove || rightNV.TypeAndValue.IsMove))
+                                {
+                                    const bool rawPointerDestination = typeAndValue.Pointer
+                                        && !typeAndValue.IsUnique && !typeAndValue.IsArrayView
+                                        && !typeAndValue.IsInterface;
+                                    const bool movedPointerLikeDestination = uniquePointerDestination
+                                        || typeAndValue.TypeName == "auto"
+                                        || rawPointerDestination;
+                                    const auto* coalesceJoin = movedPointerLikeDestination
+                                        ? compiler->FindUniqueFieldReadJoin(right) : nullptr;
+                                    if (coalesceJoin != nullptr)
+                                    {
+                                        const bool hasFieldOrGlobalArm = std::ranges::any_of(
+                                            coalesceJoin->Sources, [](const auto& source) {
+                                                return llvm::isa_and_nonnull<llvm::GlobalVariable>(source.Storage)
+                                                    || llvm::isa_and_nonnull<llvm::GetElementPtrInst>(source.Storage);
+                                            });
+                                        // An owning destination takes every arm: a raw borrowed arm (`R* bp`) would
+                                        // make the destination a second owner of the caller's pointee.
+                                        if (!rawPointerDestination && !JoinArmsCovered(*coalesceJoin))
+                                        {
+                                            LogErrorContext(assignmentExpression,
+                                                "'move' expression requires an addressable source (field or local).");
+                                            return allocList;
+                                        }
+                                        const bool allArmsOwningUnique =
+                                            JoinArmsAllOwningUnique(*coalesceJoin);
+                                        const bool hasGlobalArm = std::ranges::any_of(
+                                            coalesceJoin->Sources, [](const auto& source) {
+                                                return llvm::isa_and_nonnull<llvm::GlobalVariable>(source.Storage);
+                                            });
+                                        if ((!rawPointerDestination || hasFieldOrGlobalArm)
+                                            && (allArmsOwningUnique || !hasGlobalArm))
+                                            EmitImplicitUniqueFieldMove(rightNV, right, nullptr, {},
+                                                assignmentExpression,
+                                                /*allowOwningGlobalArms*/ allArmsOwningUnique);
+                                    }
                                 }
                                 auto* initializerAssignment = typeAndValue.TypeName == "auto"
                                     ? SoleAssignmentExpression(assignmentExpression) : nullptr;
@@ -16977,7 +17076,8 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 && right->getType()->isStructTy())
                             {
                                 if (auto* converted = compiler->ConvertViaImplicitConversionOperator(
-                                        right, typeAndValue))
+                                        right, typeAndValue, haveInitializerSourceNV
+                                            ? &initializerSourceNV : nullptr))
                                     right = converted;
                             }
                             if (right && typeAndValue.Pointer && !typeAndValue.IsFunctionPointer
@@ -18349,6 +18449,24 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 "in move initialization");
                             if (!loweredCopyInitInPlace) return allocList;
                         }
+                        else if (!loweredSretResultRetargeted
+                            && haveInitializerSourceNV
+                            && initializerSourceNV.IsRvalue
+                            && !initializerSourceNV.IsExplicitMove
+                            && srcStorage != nullptr && srcUnionFieldType == nullptr
+                            && right != nullptr && right->getType()->isStructTy()
+                            && compiler->ResolveTypeAlias(srcInferredTypeName)
+                                == compiler->ResolveTypeAlias(typeAndValue.TypeName)
+                            && compiler->IsLoweredCFlatOnlyStruct(typeAndValue.TypeName)
+                            && compiler->IsFieldOfOwnedStructTemp(
+                                srcStorage, initializerSourceNV.Primary))
+                        {
+                            auto sourceNV = initializerSourceNV;
+                            loweredCopyInitInPlace = EmitLoweredValueIntoSlot(compiler,
+                                typeAndValue.TypeName, alloc, sourceNV, right, direct,
+                                "in initialization from a temporary field");
+                            if (!loweredCopyInitInPlace) return allocList;
+                        }
                         else if (srcIsMove && !loweredSretResultRetargeted
                             && srcStorage == nullptr && srcUnionFieldType == nullptr
                             && right != nullptr && right->getType()->isStructTy()
@@ -18417,7 +18535,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                     && initializer->assignmentExpression() != nullptr
                                     && IsDeclaredPointerSubscriptString(
                                         initializer->assignmentExpression(), right, srcStorage, true)));
-                        if (right->getType()->isStructTy()
+                        if (!loweredCopyInitInPlace && right->getType()->isStructTy()
                             && (srcIsNamedSlot || srcIsIndirectOwningLvalue)
                             && !srcIsMove
                             // A foreign C++ sret temp must stay live until its C++ move constructor
@@ -18539,6 +18657,34 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 if (typeAndValue.TypeName == "string")
                                     compiler->GetOrCreateStackVariable(name).IsOwningString = true;
                                 }
+                            }
+                        }
+                        /*
+                         * `T t = e;` from a range-for variable. `e` borrows the live element slot, so a
+                         * plain store made `t` a second owner of the element's buffer: its destructor
+                         * freed what the container still holds (rc 134, emptied element). A by-value
+                         * declaration from a borrow is a copy. Non-copyable owners keep their path.
+                         */
+                        else if (haveInitializerSourceNV && initializerSourceNV.IsRangeForBorrow
+                            && !global_scope && !srcIsMove && !srcIsAlias
+                            && !typeAndValue.Pointer && !typeAndValue.IsAlias
+                            && !initializerSourceNV.TypeAndValue.Pointer
+                            && !initializerSourceNV.TypeAndValue.IsMove
+                            && right->getType()->isStructTy()
+                            && initializer != nullptr
+                            && initializer->assignmentExpression() != nullptr
+                            && compiler->ResolveTypeAlias(typeAndValue.TypeName)
+                                == compiler->ResolveTypeAlias(initializerSourceNV.TypeAndValue.TypeName)
+                            && compiler->IsOwningValueType(typeAndValue.TypeName)
+                            && compiler->IsCopyableType(typeAndValue.TypeName)
+                            && (typeAndValue.TypeName == "string"
+                                || (srcInitGep != nullptr && srcInitGep->getNumIndices() == 1)))
+                        {
+                            right = EmitCopyableOwnerCopy(initializerSourceNV, right, direct);
+                            if (typeAndValue.TypeName == "string")
+                            {
+                                compiler->GetOrCreateStackVariable(name).IsOwningString = true;
+                                didDeepCopyBorrowString = true;
                             }
                         }
                         // Deref / declared-pointer subscript string lvalue: copy, else the local frees the caller's
@@ -18753,7 +18899,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                     hasImplicitConversion = !compiler->CxxConversionOperatorTo(
                                         sourceType.TypeName, typeAndValue, false, nullptr,
                                         &ambiguousConversion, &ambiguousConversionCandidates,
-                                        &sourceType).empty();
+                                        &initializerSourceNV).empty();
                                 if (ambiguousConversion)
                                     compiler->ReportAmbiguousCxxConversion(
                                         sourceType.TypeName, typeAndValue,
@@ -19186,7 +19332,35 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                          * own release paths and keep the channel's plain reading.
                          */
                         auto* initAssignExprOwn = initializer ? initializer->assignmentExpression() : nullptr;
+                        // `R* r = move (X ?? d);` owns the taken arm as `R* r = move X;` does: the
+                        // moved join's arms are all owning unique slots, and the destination frees them.
+                        const auto* movedOwningJoin = !global_scope && typeAndValue.Pointer
+                            && !typeAndValue.IsUnique && !typeAndValue.IsArrayView && !typeAndValue.IsInterface
+                            && initAssignExprOwn != nullptr && TopLevelMoveExpression(initAssignExprOwn) != nullptr
+                            && right != nullptr ? compiler->FindUniqueFieldReadJoin(right) : nullptr;
+                        // A field arm reached through a pointer parameter is borrowed by name, but its move
+                        // transfers (as `R* y = move pp->p;` does): only the by-value roots are refused.
+                        // Only a join that nulls a global or field arm is taken over: local-only arms stay a borrow.
+                        const bool movedJoinIntoRawOwner = movedOwningJoin != nullptr
+                            && std::ranges::any_of(movedOwningJoin->Sources, [](const auto& source) {
+                                return llvm::isa_and_nonnull<llvm::GlobalVariable>(source.Storage)
+                                    || llvm::isa_and_nonnull<llvm::GetElementPtrInst>(source.Storage);
+                            })
+                            && std::ranges::all_of(movedOwningJoin->Sources, [&](const auto& source) {
+                                if (auto* field = llvm::dyn_cast_or_null<llvm::GetElementPtrInst>(source.Storage))
+                                    return compiler->IsOwningFieldAddress(field)
+                                        && !source.Variable.RootIsBorrowedByValueParam
+                                        && !source.Variable.RootIsBorrowedThisField
+                                        && !source.Variable.PointsToBorrowedByValueParam;
+                                LLVMBackend::UniqueFieldReadJoin single;
+                                single.Sources.push_back(source);
+                                return JoinArmsAllOwningUnique(single);
+                            });
+                        // The taken local arm is owned by `r` now: a return of `r` must not read its
+                        // `get(d)` arm as a pointer into this frame.
+                        if (movedJoinIntoRawOwner) compiler->MarkNullCoalesceJoinMovedOut(right);
                         bool initResultOwns = srcIsUniquePointerJoin || srcIsOwningRawPointerJoin
+                            || movedJoinIntoRawOwner
                             || (compiler->lastOwningResult
                             && (!typeAndValue.Pointer
                                 || (initAssignExprOwn != nullptr
@@ -19727,7 +19901,10 @@ bool MainListener::IsImplicitCopyableStringTemp(const LLVMBackend::NamedVariable
         if (nv.MovableTempField) return false;
         // A NAMED `alias` string local (`alias string a = ...; ... = a;`) keeps its reject.
         const bool namedAliasLocal = nv.Storage != nullptr
-            && !nv.IsElementAccess && !nv.CallerName.empty();
+            && !nv.IsElementAccess && !nv.CallerName.empty()
+            // A call result (`keep[0]`) keeps its receiver's name for diagnostics: not the local itself.
+            && (!llvm::isa<llvm::CallBase>(nv.Storage) || compilerLLVM == nullptr
+                || compilerLLVM->FindVariableStorage(nv.CallerName).Storage == nv.Storage);
         return !namedAliasLocal;
     }
 
@@ -20095,6 +20272,66 @@ void MainListener::RejectUniqueTempFieldToField(const LLVMBackend::NamedVariable
         LogErrorContext(ctx, FormatUniqueTempFieldToField(rightNV, fieldDesc));
     }
 
+// Each arm must be a slot a `move` may null: a global / static `unique`, an owning local, or an
+// owning unique field of a local, global or heap owner. Borrowed and alias arms keep their reject.
+bool MainListener::JoinArmsCovered(const LLVMBackend::UniqueFieldReadJoin& join)
+{
+        // Every '??' arm must be a unique source, an owned `new`, a null, or a nested join of those.
+        // A raw `R*` arm (param or borrowed copy) registers no source, so the source check alone misses it.
+        std::function<bool(llvm::Value*, const llvm::BasicBlock*, int)> armOwns;
+        armOwns = [&](llvm::Value* value, const llvm::BasicBlock* block, int depth) -> bool {
+            if (depth > 16) return false;
+            if (llvm::isa_and_nonnull<llvm::ConstantPointerNull>(value)) return true;
+            if (block != nullptr && std::ranges::any_of(join.Sources,
+                    [&](const auto& source) { return source.Block == block; }))
+                return true;
+            // An owned `new` or an owned call result (`mk(7) ?? d`) is a fresh owner, not a borrow.
+            if (value != nullptr && (compilerLLVM->IsOwnedNewTemp(value)
+                || compilerLLVM->IsOwningPtrTempValue(value))) return true;
+            // A unique<T> by-value call result is a fresh owner too; its lhs carries no storage.
+            if (auto* resultStruct = llvm::dyn_cast_or_null<llvm::StructType>(
+                    value != nullptr && llvm::isa<llvm::CallBase>(value) ? value->getType() : nullptr);
+                resultStruct != nullptr && resultStruct->hasName()
+                && compilerLLVM->IsCoreUniqueType(resultStruct->getName().str()))
+                return true;
+            const auto* nested = compilerLLVM->FindNullCoalesceJoin(value);
+            return nested != nullptr && std::ranges::all_of(nested->Arms,
+                [&](const auto& arm) { return armOwns(arm.Value, arm.Block, depth + 1); });
+        };
+        const auto* outer = compilerLLVM->FindNullCoalesceJoin(join.Joined);
+        return outer == nullptr || std::ranges::all_of(outer->Arms,
+            [&](const auto& arm) { return armOwns(arm.Value, arm.Block, 0); });
+}
+
+bool MainListener::JoinArmsAllOwningUnique(const LLVMBackend::UniqueFieldReadJoin& join)
+{
+        if (!JoinArmsCovered(join)) return false;
+        return std::ranges::all_of(join.Sources, [&](const auto& source) {
+            if (auto* global = llvm::dyn_cast_or_null<llvm::GlobalVariable>(source.Storage))
+            {
+                auto* slotType = llvm::dyn_cast<llvm::StructType>(global->getValueType());
+                return slotType != nullptr && slotType->hasName()
+                    && compilerLLVM->IsCoreUniqueType(slotType->getName().str());
+            }
+            if (auto* field = llvm::dyn_cast_or_null<llvm::GetElementPtrInst>(source.Storage))
+                return compilerLLVM->IsOwningFieldAddress(field) && !source.Variable.RootIsBorrowedByValueParam
+                    && !source.Variable.RootIsBorrowedThisField
+                    && !source.Variable.PointsToBorrowedByValueParam
+                    && !source.Variable.IsAliasBorrow && !source.Variable.TypeAndValue.IsAlias;
+            // A raw `R*` param or a copy of a borrowed pointer is no owner: it needs an owning local
+            // (`R* r = move g;`) or a core unique slot, not merely "not borrowed".
+            const auto* local = compilerLLVM->FindVariableByStorage(source.Storage);
+            auto* slot = llvm::dyn_cast_or_null<llvm::AllocaInst>(source.Storage);
+            const auto* slotStruct = slot != nullptr
+                ? llvm::dyn_cast<llvm::StructType>(slot->getAllocatedType()) : nullptr;
+            const bool provablyOwning = local != nullptr && (local->IsOwning
+                || (slotStruct != nullptr && slotStruct->hasName()
+                    && compilerLLVM->IsCoreUniqueType(slotStruct->getName().str())));
+            return slot != nullptr && provablyOwning && !local->IsBorrowed
+                && !local->IsAliasBorrow && !local->TypeAndValue.IsAlias;
+        });
+}
+
 /*
  * The 2026-08-10 implicit-move lowering: null the SOURCE `unique` field so the destination
  * becomes its sole owner. Emitted BEFORE the drop-old that releases the destination's previous
@@ -20104,7 +20341,8 @@ void MainListener::RejectUniqueTempFieldToField(const LLVMBackend::NamedVariable
 void MainListener::EmitImplicitUniqueFieldMove(LLVMBackend::NamedVariable& rightNV,
                                       llvm::Value* right, llvm::Value* destination,
                                       const std::string& destIfaceName,
-                                      antlr4::ParserRuleContext* ctx) {
+                                      antlr4::ParserRuleContext* ctx,
+                                      bool allowOwningGlobalArms) {
         if (compilerLLVM == nullptr || right == nullptr) return;
         if (RejectImplicitThisFieldConsume(compilerLLVM, rightNV, false, ctx)) return;
         // A joined field read has no single Storage. Clear each source in its own predecessor,
@@ -20113,7 +20351,7 @@ void MainListener::EmitImplicitUniqueFieldMove(LLVMBackend::NamedVariable& right
         if (const auto* join = compilerLLVM->FindUniqueFieldReadJoin(rightNV.Primary))
         {
             // A global pointer arm is not heap-allocated: refuse it as the plain move would.
-            if (std::ranges::any_of(join->Sources, [](const auto& source) {
+            if (!allowOwningGlobalArms && std::ranges::any_of(join->Sources, [](const auto& source) {
                     return llvm::isa_and_nonnull<llvm::GlobalVariable>(source.Storage); }))
             {
                 compilerLLVM->LogErrorMessage(

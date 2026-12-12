@@ -722,6 +722,10 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
                         compiler->DisplayCxxClassName(typeName)));
                 }
             }
+            if (const std::string cvError = compiler->CxxCtorConstScalarReferenceError(
+                    typeName, ctorArgVars, /*allowExplicit*/ true);
+                !cvError.empty())
+                LogErrorContext(ctx, cvError);
             std::string why;
             compiler->TryBindRefusedCxxMember(typeName, "__ctor", ctorArgTypes.size());
             bool scalarReferenceSet = compiler->CxxCtorSetRankedByCflat(
@@ -1357,6 +1361,11 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
                         || RejectConstDiscardingConversion(namedArg, argNV, argVal, slotType))
                         return {};
                 }
+                if (argVal != nullptr && argVal->getType()->isStructTy()
+                    && !slotType.Pointer && !slotType.ElemPointer)
+                    if (auto* converted = compiler->ConvertViaImplicitConversionOperator(
+                            argVal, slotType, &argNV))
+                        argVal = converted;
                 if (argVal != nullptr)
                     compiler->CreateAssignment(
                         argVal, typedPtr, argNV.TypeAndValue.IsUnsignedInteger() != -1, elemType);
@@ -2118,6 +2127,18 @@ LLVMBackend::NamedVariable MainListener::ParseDeleteExpression(CFlatParser::Dele
             compiler->DeferOwnedElementDelete(operandNamedVar, static_cast<int>(ctx->getStart()->getLine()),
                 static_cast<int>(ctx->getStart()->getCharPositionInLine()));
 
+        // CFlat refuses delete of a never-completed C++ record: its destructor cannot be known (clang
+        // only warns). Raw 'delete[_]' only frees the buffer, so it stays accepted.
+        if (!isRawFree && !typeName.empty() && !elemIsPtr && !isInterfaceOperand
+            && IsOpaquePointee(ctx, compiler->GetType(LLVMBackend::TypeAndValue{ .TypeName = typeName })))
+        {
+            LogErrorContext(ctx, std::format(
+                "cannot 'delete' '{}': its type is incomplete here (its layout is not available at this "
+                "point), so its destructor and size are unknown",
+                SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName = typeName })));
+            return {};
+        }
+
         // A class whose only class-scope operator delete is not usual has no suitable delete: refused, as clang.
         if (!isArray && !typeName.empty() && !elemIsPtr && compiler->ClassDeleteUnusable(typeName))
         {
@@ -2708,6 +2729,8 @@ void MainListener::AdoptWrapperProvenance(LLVMBackend::NamedVariable& dst,
         dst.IsElementAccess = src.IsElementAccess;
         dst.IsViewElement   = src.IsViewElement;
         dst.IsTempSpillStorage = src.IsTempSpillStorage;
+        dst.IsTempArrayFieldSlot = src.IsTempArrayFieldSlot;
+        dst.IsTempArrayElementSlot = src.IsTempArrayElementSlot;
         // Borrow origin, so a wrapped source is refused wherever the bare one is.
         dst.IsBorrowed             = src.IsBorrowed;
         dst.BorrowedThroughField   = src.BorrowedThroughField;
@@ -2911,6 +2934,16 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
         movedFieldOwnsRead_ = {};
         // An explicit move is an xvalue: a constructed temp's prvalue flag must not let it be elided.
         argNV.IsCxxPrvalueTemp = false;
+        // `move mk().arr[i]`: the element is a CFlat temporary's own slot, refused as the spilled form
+        // was; a C++ holder and a `?:` join never take that slot, so they move as on master.
+        if (argNV.IsTempArrayElementSlot)
+        {
+            LogErrorContext(ctx,
+                "cannot 'move' out of an inline array field of a temporary value - the temporary owns "
+                "the element and destroys it at the end of the full expression. Bind the call result "
+                "to a local first, then move out of it.");
+            return {};
+        }
         // A copied field is non-owning, not [immovable], and holds no C++ class beyond a trivially
         // copyable record (a C++ move ctor must still run and leave the source moved-from).
         const auto copiesAsPlainValue = [&](const LLVMBackend::NamedVariable& nv) {
@@ -3621,6 +3654,37 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
 
         if (argNV.Storage == nullptr)
         {
+            const auto* coalesceJoin = compiler->FindUniqueFieldReadJoin(argNV.Primary);
+            const bool autoMoveJoinInitializer = MoveIsLocalDeclInitializer(ctx)
+                && [&]() {
+                    for (auto* node = static_cast<antlr4::tree::ParseTree*>(ctx);
+                        node != nullptr; node = node->parent)
+                    {
+                        auto* declaration = dynamic_cast<CFlatParser::DeclarationContext*>(node);
+                        if (declaration == nullptr) continue;
+                        auto* specifiers = declaration->declarationSpecifiers();
+                        return specifiers != nullptr
+                            && std::ranges::any_of(specifiers->declarationSpecifier(), [](auto* specifier) {
+                                auto* typeSpecifier = specifier->typeSpecifier();
+                                return typeSpecifier != nullptr && typeSpecifier->Auto() != nullptr;
+                            });
+                    }
+                    return false;
+                }();
+            if (autoMoveJoinInitializer && argNV.TypeAndValue.Pointer
+                && compiler->FindNullCoalesceJoin(argNV.Primary) != nullptr
+                && coalesceJoin != nullptr && JoinArmsAllOwningUnique(*coalesceJoin))
+            {
+                argNV.TypeAndValue.IsMove = true;
+                argNV.IsExplicitMove = true;
+                argNV.IsRvalue = true;
+                argNV.IsOwning = true;
+                argNV.IsBorrowed = false;
+                argNV.BorrowedOrigin.clear();
+                compiler->lastOwningResult = true;
+                compiler->RegisterMovedOutPtrValue(argNV.Primary);
+                return argNV;
+            }
             LogErrorContext(ctx, "'move' expression requires an addressable source (field or local).");
             return {};
         }

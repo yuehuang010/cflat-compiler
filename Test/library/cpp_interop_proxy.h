@@ -55,6 +55,7 @@ inline int ovl_a(const Conv& c)  { return 2; }
 inline int ovl_b(int x)    { return 10; }
 inline int ovl_b(double d) { return 20; }
 struct Both { int v; Both() : v(1) {} operator int() const { return 0; } operator bool() const { return true; } };
+struct Two { operator int() const { return 7; } operator double() const { return 8.5; } };
 inline int ovl_c(bool b) { return b ? 30 : 31; }
 // Each overload is reached through a DIFFERENT conversion operator of Both: ambiguous.
 inline int ovl_two(int x)  { return 1; }

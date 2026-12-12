@@ -152,6 +152,9 @@ inline const std::string kEnumeratorCxxRequestMarker = "__cflat_enumerator_reque
 // Rejection text the owning-group candidate loop recognizes; never shown to the user.
 inline constexpr const char* kCxxOwnershipProbeRejected =
     "C++ ownership probe rejected this candidate";
+// Same loop: this candidate only declares the requested class (an opaque shell); never shown.
+inline constexpr const char* kCxxOpaqueOnlyCandidate =
+    "C++ candidate only declares this class";
 
 
 inline void ScanHeaderNamespaceNames(std::string_view text,

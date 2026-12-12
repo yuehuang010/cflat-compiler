@@ -1,0 +1,59 @@
+import cpp "cpp_interop_cxxconv.hpp";
+// [expr.cond]/4: AmbigConv converts to int (operator int) and int converts to AmbigConv
+// (non-explicit AmbigConv(int)), so clang refuses both mixed ternaries as ambiguous.
+struct TernSeField { int v = default; };
+expect_error("conditional expression has no common type") {
+    int ternSeRet(bool k) { return k ? cxxconv.TernSE.A : 3; }
+}
+extern int main()
+{
+    expect_error("conditional expression is ambiguous") {
+        cxxconv.AmbigConv c = cxxconv.AmbigConv(3);
+        bool k = true;
+        int r = k ? c : 1;
+    }
+    expect_error("conditional expression is ambiguous") {
+        cxxconv.AmbigConv c = cxxconv.AmbigConv(3);
+        bool k = true;
+        int r = k ? 1 : c;
+    }
+    // TERNSCOPE: a C++ scoped enum arm has no common type with an int arm (clang: incompatible operand types).
+    expect_error("conditional expression has no common type") {
+        bool k = true;
+        long long x = k ? cxxconv.TernSE.A : 3;
+    }
+    expect_error("conditional expression has no common type") {
+        bool k = true;
+        double fd = k ? cxxconv.TernSE.A : 2.5;
+    }
+    expect_error("conditional expression has no common type") {
+        bool k = true;
+        float ff = k ? 2.5f : cxxconv.TernSE.B;
+    }
+    expect_error("conditional expression has no common type") {
+        bool k = true;
+        long long y = 0;
+        y = k ? 3 : cxxconv.TernSE.B;
+    }
+    expect_error("conditional expression has no common type") {
+        bool k = true;
+        int r = cxxconv.ternSeTake(k ? cxxconv.TernSE.A : 3);
+    }
+    expect_error("conditional expression has no common type") {
+        bool k = true;
+        int r = cxxconv.ternSeOvl(k ? cxxconv.TernSE.A : 3);
+    }
+    expect_error("conditional expression has no common type") {
+        bool k = true;
+        long long z = k ? cxxconv.TernSE.A : cxxconv.TOVL_U1;
+    }
+    expect_error("conditional expression has no common type") {
+        bool rt = cxxconv.ternSeTake(3) > 2;
+        long long w = rt ? cxxconv.TernSE.A : 3;
+    }
+    expect_error("conditional expression has no common type") {
+        bool k = true;
+        TernSeField h = {v = k ? cxxconv.TernSE.A : 3};
+    }
+    return 0;
+}

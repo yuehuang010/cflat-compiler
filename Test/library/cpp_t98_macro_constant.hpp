@@ -12,6 +12,31 @@
 enum { T98_ANON_VALUE = 17 };
 using T98AnonEnum = decltype(T98_ANON_VALUE);
 #define T98_ANON_MACRO T98_ANON_VALUE
+namespace cpi_t98 {
+template <class T> inline int macroAnonCvFwd(T&&) {
+    return __is_same(T, T98AnonEnum&) ? 21
+        : (__is_same(T, const T98AnonEnum&) ? 23
+        : (__is_same(T, T98AnonEnum) ? 22 : 29));
+}
+template <class T> inline int macroAnonRef(T&) {
+    return __is_same(T, T98AnonEnum) ? 11
+        : (__is_same(T, const T98AnonEnum) ? 12 : 19);
+}
+struct MacroAnonRefCtor {
+    int n;
+    MacroAnonRefCtor(T98AnonEnum&) : n(51) {}
+    MacroAnonRefCtor(const T98AnonEnum&) : n(52) {}
+};
+struct MacroAnonValueCtor {
+    int n;
+    MacroAnonValueCtor(T98AnonEnum) : n(61) {}
+    MacroAnonValueCtor(int) : n(69) {}
+};
+struct MacroAnonHolder {
+    T98AnonEnum a;
+    MacroAnonHolder(T98AnonEnum value) : a(value) {}
+};
+}
 enum T98NamedEnum { T98_NAMED_VALUE = 19 };
 #define T98_NAMED_MACRO T98_NAMED_VALUE
 #define T98_BOOL_MACRO true
@@ -92,10 +117,79 @@ template <class T> inline int macroAnonFwd(T&&) {
 // A namespaced unnamed enum: its enumerator keeps the enum type in a brace list (clang 31).
 enum { NsAnonValue = 23 };
 using NsAnonEnum = decltype(NsAnonValue);
+template <class T> inline int nsMacroAnonCvFwd(T&&) {
+    return __is_same(T, NsAnonEnum&) ? 21
+        : (__is_same(T, const NsAnonEnum&) ? 23
+        : (__is_same(T, NsAnonEnum) ? 22 : 29));
+}
+template <class T> inline int nsMacroAnonRef(T&) {
+    return __is_same(T, NsAnonEnum) ? 11
+        : (__is_same(T, const NsAnonEnum) ? 12 : 19);
+}
+struct NsAnonRefCtor {
+    int n;
+    NsAnonRefCtor(NsAnonEnum&) : n(51) {}
+    NsAnonRefCtor(const NsAnonEnum&) : n(52) {}
+};
 struct NsAnonPick {
     int n;
     NsAnonPick(NsAnonEnum) : n(31) {}
     NsAnonPick(int) : n(30) {}
+};
+// ANONENUM I1: by-value overloads on a later unnamed enum are internal in clang; they link
+// through the decl-keyed static-inline thunk (no $_N name crosses the TU boundary).
+inline int nsMacroTypePick(NsAnonEnum) { return 81; }
+inline int nsMacroTypePick(int) { return 85; }
+enum { T98_AE_B = 2 };
+using T98AnonB = decltype(T98_AE_B);
+enum { T98_AE_C = 7 };
+inline int anonPick(T98AnonEnum) { return 1; }
+inline int anonPick(T98AnonB) { return 2; }
+inline int anonPick(int) { return 3; }
+inline int anonPc(decltype(T98_AE_C)) { return 41; }
+inline int anonPc(int) { return 42; }
+struct T98AnonMeth {
+    int m(T98AnonEnum) { return 1; } int m(T98AnonB) { return 2; } int m(int) { return 3; }
+    static int sm(T98AnonB) { return 7; } static int sm(int) { return 8; }
+};
+struct T98AnonOnly { int only(T98AnonB) { return 9; } static int sonly(T98AnonB) { return 10; } };
+template <class T> struct T98AnonTmpl {
+    int m(T98AnonEnum) { return 1; } int m(T98AnonB) { return 2; } int m(int) { return 3; }
+};
+// ANONVIRT: virtual overloads on unnamed enums pick by the enum type; a derived override wins.
+struct T98AnonVBase {
+    virtual ~T98AnonVBase() {}
+    virtual int vm(T98AnonEnum) { return 8; } virtual int vm(T98AnonB) { return 9; }
+    virtual int vi(int) { return 1; } virtual int vi(T98AnonEnum) { return 2; }
+};
+struct T98AnonVDer : T98AnonVBase {
+    int vm(T98AnonEnum) override { return 18; } int vm(T98AnonB) override { return 19; }
+};
+struct T98AnonVHold { T98AnonEnum a; };
+// ANONVIRT round 2: pure virtuals (no body) on unnamed enums keep the enum identity too.
+struct T98AnonAbs {
+    virtual ~T98AnonAbs() {}
+    virtual int pv(T98AnonEnum) = 0; virtual int pv(T98AnonB) = 0;
+};
+struct T98AnonAbsImpl : T98AnonAbs {
+    int pv(T98AnonEnum) override { return 11; } int pv(T98AnonB) override { return 12; }
+};
+template <class T> struct T98AnonVTemplate {
+    virtual ~T98AnonVTemplate() {}
+    virtual int tv(T98AnonEnum) { return 21; } virtual int tv(T98AnonB) { return 22; }
+};
+struct T98AnonVTemplateDer : T98AnonVTemplate<int> {
+    int tv(T98AnonEnum) override { return 23; }
+};
+// ANONOVR: a [cpp] override of an unnamed-enum parameter, result and pointer parameter is spelled
+// decltype(enumerator) in the generated C++ (the canonical spelling is not C++).
+enum { T98_OV_X = 1, T98_OV_Y = 2 }; using T98OvEnum = decltype(T98_OV_X);
+struct T98OvBase {
+    virtual ~T98OvBase() {}
+    virtual int ov(T98AnonB) { return 91; } virtual int ov(int) { return 93; }
+    virtual T98OvEnum rt(int) { return T98_OV_X; }
+    virtual int qp(T98AnonB*) { return 5; }
+    virtual int nm(T98NamedEnum) { return 6; }
 };
 // WINENUM: a fixed-underlying enum argument is a promotion to its underlying type, never
 // identity (clang in MSVC mode fixes every unscoped enum at int). Int-first order failed on master.
@@ -144,3 +238,33 @@ struct Ulongs {
 #define T98_FIXED_MACRO cpi_t98::T98_FIXED_VALUE
 #define T98_INLINE_MACRO cpi_t98::InlineValue
 #define T98_DEREF (*cpi_t98::derefPointer)
+
+// EMPTYENUM: enums with no enumerators (and an enum of a class template instantiation) reached
+// only through a typedef or decltype must import as types.
+namespace cpi_t98 {
+inline enum {} t98EmptyEnumVar;
+using T98EmptyEnumAlias = decltype(t98EmptyEnumVar);
+struct T98EmptyEnumBase
+{
+    virtual ~T98EmptyEnumBase() {}
+    virtual int ev(T98EmptyEnumAlias) { return 60; }
+};
+inline int t98CallEmpty(T98EmptyEnumBase& b) { return b.ev(t98EmptyEnumVar); }
+inline T98EmptyEnumAlias t98EmptyEnumValue() { return t98EmptyEnumVar; }
+template <class T> struct T98EmptyTmpl { enum { TX = 5 }; };
+using T98EmptyTmplX = decltype(T98EmptyTmpl<int>::TX);
+inline int t98EmptyTmplCall(T98EmptyTmplX e) { return 100 + e; }
+inline T98EmptyTmplX t98EmptyTmplValue() { return T98EmptyTmpl<int>::TX; }
+}
+// ANONINT: an int into an unaliased unnamed-enum overload pair picks the int one (clang 42), the
+// enumerator the enum one (41), declared in either order and namespaced too.
+namespace cpi_t98 {
+enum { T98_AI_R = 5 };
+inline int anonPr(int) { return 42; }
+inline int anonPr(decltype(T98_AI_R)) { return 41; }
+namespace ai {
+enum { T98_AI_N = 9 };
+inline int pn(decltype(T98_AI_N)) { return 41; }
+inline int pn(int) { return 42; }
+}
+}

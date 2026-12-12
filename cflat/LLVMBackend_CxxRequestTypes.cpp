@@ -1,5 +1,6 @@
 #pragma warning(push)
 #pragma warning(disable: 4244 4267)
+#include <algorithm>
 #include <bit>
 #include <cctype>
 #include <cstdlib>
@@ -136,6 +137,30 @@ bool LLVMBackend::RequestCxxBraceConstructor(
                 if (brace.argumentIndex == index) return &brace;
             return nullptr;
         };
+        std::vector<NamedVariable> cvCheckArguments = arguments;
+        bool canCheckConstScalarBinding = true;
+        for (size_t i = 0; i < cvCheckArguments.size(); ++i)
+            if (const CxxBraceArgument* brace = braceForArgument(i); brace != nullptr)
+            {
+                if (brace->elements.size() != 1 || brace->hasCxxClassElements)
+                {
+                    canCheckConstScalarBinding = false;
+                    break;
+                }
+                cvCheckArguments[i] = brace->elements.front();
+                if (cvCheckArguments[i].CxxLvalueKind == 0 || cvCheckArguments[i].CxxLvalueKind == 3)
+                    continue;
+                cvCheckArguments[i].IsRvalue = false;
+                cvCheckArguments[i].TypeAndValue.IsAlias = true;
+            }
+        if (canCheckConstScalarBinding)
+            if (const std::string cvError = CxxCtorConstScalarReferenceError(
+                    typeName, cvCheckArguments, /*allowExplicit*/ true, /*listInit*/ true);
+                !cvError.empty())
+            {
+                error = cvError;
+                return false;
+            }
         std::vector<TypeAndValue> argumentTypes;
         argumentTypes.reserve(arguments.size());
         for (const auto& argument : arguments) argumentTypes.push_back(argument.TypeAndValue);
@@ -1067,6 +1092,412 @@ void LLVMBackend::RecordCxxConstantBraceElement(NamedVariable& element, llvm::Va
         element.CxxConstantValue = llvm::dyn_cast<llvm::ConstantInt>(global->getInitializer());
 }
 
+/*
+ * A floating brace source folded to its constant: a literal, an imported double macro or constexpr object
+ * (the integer path's global criteria), and +-*\/ or an int-to-float or fpext cast over those. A CFlat local
+ * or a call is a runtime value; anything else is not provably either (Unfoldable).
+ */
+LLVMBackend::CxxBraceConstantKind LLVMBackend::EvaluateCxxBraceFloatConstant(llvm::Value* value,
+                                                                            const TypeAndValue& root,
+                                                                            llvm::ConstantFP*& folded)
+{
+        using Kind = CxxBraceConstantKind;
+        folded = nullptr;
+        if (value == nullptr || !value->getType()->isFloatingPointTy()) return Kind::NonConstant;
+        if (auto* constant = llvm::dyn_cast<llvm::ConstantFP>(value))
+        {
+            folded = constant;
+            return Kind::Known;
+        }
+        if (auto* load = llvm::dyn_cast<llvm::LoadInst>(value))
+        {
+            auto* global = llvm::dyn_cast<llvm::GlobalVariable>(load->getPointerOperand());
+            if (global == nullptr) return Kind::NonConstant;   // a named local or a field read
+            auto* init = global->hasInitializer() ? llvm::dyn_cast<llvm::ConstantFP>(global->getInitializer())
+                                                  : nullptr;
+            if (init == nullptr) return Kind::NonConstant;
+            if (cxxMacroGlobalNames_.count(global->getName().str()) != 0 || IsImportedEnumeratorStorage(global))
+            {
+                folded = init;
+                return Kind::Known;
+            }
+            // A file-scope const object with a constant initializer; any other global is a mutable read.
+            for (const auto& [name, storage] : globalNamedVariable)
+            {
+                if (storage != global) continue;
+                auto type = globalVariableTypes.find(name);
+                if (type != globalVariableTypes.end() && !type->second.Pointer && type->second.ConstArraySize == 0
+                    && type->second.IsConstObject())
+                {
+                    folded = init;
+                    return Kind::Known;
+                }
+                break;
+            }
+            return Kind::NonConstant;
+        }
+        // A call result or a parameter is a runtime value.
+        if (llvm::isa<llvm::CallBase>(value) || llvm::isa<llvm::Argument>(value)) return Kind::NonConstant;
+        if (auto* binary = llvm::dyn_cast<llvm::BinaryOperator>(value))
+        {
+            llvm::ConstantFP* lhs = nullptr;
+            llvm::ConstantFP* rhs = nullptr;
+            const Kind lhsKind = EvaluateCxxBraceFloatConstant(binary->getOperand(0), root, lhs);
+            const Kind rhsKind = EvaluateCxxBraceFloatConstant(binary->getOperand(1), root, rhs);
+            if (lhsKind == Kind::NonConstant || rhsKind == Kind::NonConstant) return Kind::NonConstant;
+            if (lhsKind != Kind::Known || rhsKind != Kind::Known) return Kind::Unfoldable;
+            llvm::APFloat result = lhs->getValueAPF();
+            const llvm::APFloat& other = rhs->getValueAPF();
+            switch (binary->getOpcode())
+            {
+            case llvm::Instruction::FAdd: result.add(other, llvm::APFloat::rmNearestTiesToEven); break;
+            case llvm::Instruction::FSub: result.subtract(other, llvm::APFloat::rmNearestTiesToEven); break;
+            case llvm::Instruction::FMul: result.multiply(other, llvm::APFloat::rmNearestTiesToEven); break;
+            case llvm::Instruction::FDiv: result.divide(other, llvm::APFloat::rmNearestTiesToEven); break;
+            default: return Kind::Unfoldable;
+            }
+            folded = llvm::ConstantFP::get(binary->getContext(), result);
+            return Kind::Known;
+        }
+        if (auto* unary = llvm::dyn_cast<llvm::UnaryOperator>(value))
+        {
+            if (unary->getOpcode() != llvm::Instruction::FNeg) return Kind::Unfoldable;
+            llvm::ConstantFP* operand = nullptr;
+            const Kind operandKind = EvaluateCxxBraceFloatConstant(unary->getOperand(0), root, operand);
+            if (operandKind != Kind::Known) return operandKind;
+            llvm::APFloat negated = operand->getValueAPF();
+            negated.changeSign();
+            folded = llvm::ConstantFP::get(unary->getContext(), negated);
+            return Kind::Known;
+        }
+        if (auto* cast = llvm::dyn_cast<llvm::CastInst>(value))
+        {
+            if (cast->getOpcode() == llvm::Instruction::FPExt)
+            {
+                llvm::ConstantFP* operand = nullptr;
+                const Kind operandKind = EvaluateCxxBraceFloatConstant(cast->getOperand(0), root, operand);
+                if (operandKind != Kind::Known) return operandKind;
+                folded = operand;   // widening keeps the value exactly
+                return Kind::Known;
+            }
+            if (cast->getOpcode() == llvm::Instruction::SIToFP || cast->getOpcode() == llvm::Instruction::UIToFP)
+            {
+                llvm::APInt integer;
+                const Kind integerKind = EvaluateCxxBraceConstant(cast->getOperand(0), root, integer);
+                if (integerKind == Kind::NonConstant) return Kind::NonConstant;
+                if (integerKind != Kind::Known) return Kind::Unfoldable;
+                llvm::APFloat converted(cast->getType()->getFltSemantics());
+                converted.convertFromAPInt(integer, cast->getOpcode() == llvm::Instruction::SIToFP,
+                                           llvm::APFloat::rmNearestTiesToEven);
+                folded = llvm::ConstantFP::get(cast->getContext(), converted);
+                return Kind::Known;
+            }
+        }
+        return Kind::Unfoldable;
+}
+
+// The const integer local whose storage is `slot`, with its folded initializer (declaration-time fold).
+std::optional<int64_t> LLVMBackend::FoldedConstLocalAt(const llvm::Value* slot) const
+{
+        if (slot == nullptr) return std::nullopt;
+        for (const auto& frame : stackNamedVariable)
+            for (const auto& entry : frame.namedVariable)
+                if (entry.second.Storage == slot && entry.second.ConstFoldInt.has_value())
+                    return entry.second.ConstFoldInt;
+        return std::nullopt;
+}
+
+/*
+ * A named C++ brace source is a constant expression when every leaf is a literal, an imported enumerator or
+ * macro, a folded const local, or a file-scope const integer with a constant initializer. Arithmetic, casts,
+ * comparisons, selects and CFlat's ternary diamonds over constant leaves fold here.
+ */
+LLVMBackend::CxxBraceConstantKind LLVMBackend::EvaluateCxxBraceConstant(llvm::Value* value,
+                                                                       const TypeAndValue& root,
+                                                                       llvm::APInt& out)
+{
+        using Kind = CxxBraceConstantKind;
+        if (value == nullptr || !value->getType()->isIntegerTy()) return Kind::NonConstant;
+        if (llvm::isa<llvm::PoisonValue>(value)) return Kind::NonConstant;
+        if (auto* constant = llvm::dyn_cast<llvm::ConstantInt>(value))
+        {
+            out = constant->getValue();
+            return Kind::Known;
+        }
+        const unsigned width = value->getType()->getIntegerBitWidth();
+        // Folds one operand pair: NonConstant wins over Unfoldable, Unfoldable over Known.
+        auto combine = [](Kind a, Kind b) {
+            if (a == Kind::NonConstant || b == Kind::NonConstant) return Kind::NonConstant;
+            if (a == Kind::Unfoldable || b == Kind::Unfoldable) return Kind::Unfoldable;
+            return Kind::Known;
+        };
+        auto operationUnsigned = [&](const llvm::BinaryOperator* binary) -> std::optional<bool> {
+            if (auto* metadata = binary->getMetadata("cflat.cxx.brace.unsigned");
+                metadata != nullptr && metadata->getNumOperands() == 1)
+                if (auto* constant = llvm::dyn_cast<llvm::ConstantAsMetadata>(metadata->getOperand(0)))
+                    if (auto* integer = llvm::dyn_cast<llvm::ConstantInt>(constant->getValue()))
+                        return integer->isOne();
+            const unsigned bits = binary->getType()->getIntegerBitWidth();
+            if (root.IsUnsignedInteger() == static_cast<int>(bits)) return true;
+            if (root.IsUnsignedInteger() == -1 && root.IsInteger() == static_cast<int>(bits)) return false;
+            return std::nullopt;
+        };
+        if (auto* load = llvm::dyn_cast<llvm::LoadInst>(value))
+        {
+            llvm::Value* pointer = load->getPointerOperand();
+            if (auto* global = llvm::dyn_cast<llvm::GlobalVariable>(pointer))
+            {
+                NamedVariable leaf;
+                leaf.TypeAndValue = root;
+                leaf.Primary = load;
+                leaf.IsCxxMacroGlobal = cxxMacroGlobalNames_.count(global->getName().str()) != 0;
+                // An imported enumerator or integer macro: its global's constant initializer.
+                RecordCxxConstantBraceElement(leaf, load);
+                if (leaf.CxxConstantValue != nullptr)
+                {
+                    out = leaf.CxxConstantValue->getValue().sextOrTrunc(width);
+                    return Kind::Known;
+                }
+                // A file-scope const integer object with a constant initializer (not a mutable global).
+                for (const auto& [name, storage] : globalNamedVariable)
+                {
+                    if (storage != global) continue;
+                    auto type = globalVariableTypes.find(name);
+                    if (type == globalVariableTypes.end() || type->second.Pointer || type->second.ConstArraySize != 0
+                        || !type->second.IsConstObject())
+                        break;
+                    if (auto* init = llvm::dyn_cast_or_null<llvm::ConstantInt>(global->getInitializer()))
+                    {
+                        out = init->getValue().sextOrTrunc(width);
+                        return Kind::Known;
+                    }
+                    break;
+                }
+                return Kind::NonConstant;   // a mutable global read
+            }
+            if (auto* alloca = llvm::dyn_cast<llvm::AllocaInst>(pointer))
+            {
+                if (auto folded = FoldedConstLocalAt(alloca))
+                {
+                    out = llvm::APInt(width, static_cast<uint64_t>(*folded), true);
+                    return Kind::Known;
+                }
+                // A user local (named slot, not folded) is a runtime read.
+                bool namedSlot = false;
+                for (const auto& frame : stackNamedVariable)
+                    for (const auto& entry : frame.namedVariable)
+                        if (entry.second.Storage == alloca) namedSlot = true;
+                if (namedSlot) return Kind::NonConstant;
+                // A compiler temporary (the `&&` / `||` result slot): its stored values decide.
+                static thread_local std::vector<const llvm::Value*> temporariesInFlight;
+                if (std::find(temporariesInFlight.begin(), temporariesInFlight.end(), alloca)
+                    != temporariesInFlight.end())
+                    return Kind::Unfoldable;
+                temporariesInFlight.push_back(alloca);
+                Kind result = Kind::Unfoldable;
+                // Follows the branches that constant conditions select, from the slot's first store to this
+                // load; the last store on that path is the value read. False on any unknown branch.
+                auto reachingStore = [&](llvm::Value*& reaching) {
+                    llvm::Function* fn = load->getFunction();
+                    llvm::BasicBlock* cur = nullptr;
+                    for (llvm::BasicBlock& block : *fn)
+                    {
+                        const bool stores = std::any_of(block.begin(), block.end(), [&](llvm::Instruction& inst) {
+                            auto* store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+                            return store != nullptr && store->getPointerOperand() == alloca;
+                        });
+                        if (stores) { cur = &block; break; }
+                    }
+                    llvm::Value* last = nullptr;
+                    for (unsigned steps = 0; cur != nullptr && steps < 64; ++steps)
+                    {
+                        for (llvm::Instruction& inst : *cur)
+                        {
+                            if (&inst == load) { reaching = last; return last != nullptr; }
+                            auto* store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+                            if (store != nullptr && store->getPointerOperand() == alloca) last = store->getValueOperand();
+                        }
+                        llvm::Instruction* term = cur->getTerminator();
+                        llvm::BasicBlock* next = nullptr;
+                        if (auto* branch = llvm::dyn_cast_or_null<llvm::BranchInst>(term))
+                        {
+                            if (!branch->isConditional()) next = branch->getSuccessor(0);
+                            else
+                            {
+                                llvm::APInt cond;
+                                if (EvaluateCxxBraceConstant(branch->getCondition(), root, cond) != Kind::Known)
+                                    return false;
+                                next = branch->getSuccessor(cond.isZero() ? 1 : 0);
+                            }
+                        }
+                        else if (auto* invoke = llvm::dyn_cast_or_null<llvm::InvokeInst>(term))
+                            next = invoke->getNormalDest();
+                        cur = next;
+                    }
+                    return false;
+                };
+                llvm::Value* reaching = nullptr;
+                if (reachingStore(reaching) && reaching != nullptr)
+                    result = EvaluateCxxBraceConstant(reaching, root, out);
+                else
+                {
+                    for (llvm::User* user : alloca->users())
+                    {
+                        auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+                        if (store == nullptr || store->getPointerOperand() != alloca) continue;
+                        llvm::APInt ignored;
+                        if (EvaluateCxxBraceConstant(store->getValueOperand(), root, ignored) == Kind::NonConstant)
+                        {
+                            result = Kind::NonConstant;
+                            break;
+                        }
+                    }
+                }
+                temporariesInFlight.pop_back();
+                return result;
+            }
+            return Kind::NonConstant;   // a field or element read
+        }
+        // A call result or a parameter is a runtime value.
+        if (llvm::isa<llvm::CallBase>(value) || llvm::isa<llvm::Argument>(value)) return Kind::NonConstant;
+        if (auto* binary = llvm::dyn_cast<llvm::BinaryOperator>(value))
+        {
+            llvm::APInt lhs, rhs;
+            const Kind both = combine(EvaluateCxxBraceConstant(binary->getOperand(0), root, lhs),
+                                      EvaluateCxxBraceConstant(binary->getOperand(1), root, rhs));
+            if (both != Kind::Known) return both;
+            const unsigned bits = lhs.getBitWidth();
+            switch (binary->getOpcode())
+            {
+            case llvm::Instruction::Add:
+            case llvm::Instruction::Sub:
+            case llvm::Instruction::Mul:
+            {
+                const auto isUnsigned = operationUnsigned(binary);
+                if (!isUnsigned || *isUnsigned)
+                {
+                    out = binary->getOpcode() == llvm::Instruction::Add ? lhs + rhs
+                        : binary->getOpcode() == llvm::Instruction::Sub ? lhs - rhs : lhs * rhs;
+                    return Kind::Known;
+                }
+                bool overflow = false;
+                out = binary->getOpcode() == llvm::Instruction::Add ? lhs.sadd_ov(rhs, overflow)
+                    : binary->getOpcode() == llvm::Instruction::Sub ? lhs.ssub_ov(rhs, overflow)
+                                                                    : lhs.smul_ov(rhs, overflow);
+                return overflow ? Kind::NonConstant : Kind::Known;
+            }
+            case llvm::Instruction::And: out = lhs & rhs; return Kind::Known;
+            case llvm::Instruction::Or: out = lhs | rhs; return Kind::Known;
+            case llvm::Instruction::Xor: out = lhs ^ rhs; return Kind::Known;
+            case llvm::Instruction::Shl:
+            case llvm::Instruction::LShr:
+            case llvm::Instruction::AShr:
+                // An over-wide shift is no constant expression (clang refuses it as well).
+                if (rhs.uge(bits)) return Kind::NonConstant;
+                out = binary->getOpcode() == llvm::Instruction::Shl ? lhs.shl(rhs)
+                    : binary->getOpcode() == llvm::Instruction::LShr ? lhs.lshr(rhs) : lhs.ashr(rhs);
+                return Kind::Known;
+            case llvm::Instruction::SDiv:
+            case llvm::Instruction::SRem:
+                // Division by zero and INT_MIN / -1 are no constant expression.
+                if (rhs.isZero() || (lhs.isMinSignedValue() && rhs.isAllOnes())) return Kind::NonConstant;
+                out = binary->getOpcode() == llvm::Instruction::SDiv ? lhs.sdiv(rhs) : lhs.srem(rhs);
+                return Kind::Known;
+            case llvm::Instruction::UDiv:
+            case llvm::Instruction::URem:
+                if (rhs.isZero()) return Kind::NonConstant;
+                out = binary->getOpcode() == llvm::Instruction::UDiv ? lhs.udiv(rhs) : lhs.urem(rhs);
+                return Kind::Known;
+            default:
+                return Kind::Unfoldable;
+            }
+        }
+        if (auto* compare = llvm::dyn_cast<llvm::ICmpInst>(value))
+        {
+            llvm::APInt lhs, rhs;
+            const Kind both = combine(EvaluateCxxBraceConstant(compare->getOperand(0), root, lhs),
+                                      EvaluateCxxBraceConstant(compare->getOperand(1), root, rhs));
+            if (both != Kind::Known) return both;
+            out = llvm::APInt(width, llvm::ICmpInst::compare(lhs, rhs, compare->getPredicate()) ? 1 : 0);
+            return Kind::Known;
+        }
+        if (auto* cast = llvm::dyn_cast<llvm::CastInst>(value))
+        {
+            llvm::APInt operand;
+            const Kind operandKind = EvaluateCxxBraceConstant(cast->getOperand(0), root, operand);
+            if (operandKind != Kind::Known) return operandKind;
+            switch (cast->getOpcode())
+            {
+            case llvm::Instruction::SExt: out = operand.sext(width); return Kind::Known;
+            case llvm::Instruction::ZExt: out = operand.zext(width); return Kind::Known;
+            case llvm::Instruction::Trunc: out = operand.trunc(width); return Kind::Known;
+            default: return Kind::Unfoldable;
+            }
+        }
+        if (auto* select = llvm::dyn_cast<llvm::SelectInst>(value))
+        {
+            llvm::APInt condition, arm;
+            const Kind condKind = EvaluateCxxBraceConstant(select->getCondition(), root, condition);
+            if (condKind == Kind::NonConstant) return Kind::NonConstant;
+            if (condKind == Kind::Known)
+                return EvaluateCxxBraceConstant(!condition.isZero() ? select->getTrueValue()
+                                                                    : select->getFalseValue(), root, out);
+            // An unknown condition: the select is constant only if both arms are; no fold is made.
+            const Kind trueKind = EvaluateCxxBraceConstant(select->getTrueValue(), root, arm);
+            const Kind falseKind = EvaluateCxxBraceConstant(select->getFalseValue(), root, arm);
+            return combine(trueKind, falseKind) == Kind::NonConstant ? Kind::NonConstant : Kind::Unfoldable;
+        }
+        if (auto* phi = llvm::dyn_cast<llvm::PHINode>(value))
+        {
+            // CFlat lowers `c ? a : b` to a diamond: the condition block branches to two single-predecessor
+            // arms that both reach the join, and the join's PHI picks the arm value.
+            // Not a recognised diamond: a runtime incoming value refuses, anything else is accepted.
+            auto incomingKind = [&]() {
+                for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i)
+                {
+                    llvm::APInt ignored;
+                    if (EvaluateCxxBraceConstant(phi->getIncomingValue(i), root, ignored) == Kind::NonConstant)
+                        return Kind::NonConstant;
+                }
+                return Kind::Unfoldable;
+            };
+            if (phi->getNumIncomingValues() != 2) return incomingKind();
+            // Which side of a conditional branch leads to `arm`: 1 true, 0 false, -1 not a diamond arm.
+            // An arm that calls (an invoke's normal destination) is reached through single-predecessor
+            // blocks, so walk that chain up to the conditional branch.
+            auto armSide = [](const llvm::BasicBlock* arm, const llvm::CondBrInst*& branch) {
+                const llvm::BasicBlock* cur = arm;
+                for (unsigned steps = 0; steps < 8; ++steps)
+                {
+                    const llvm::BasicBlock* pred = cur->getSinglePredecessor();
+                    if (pred == nullptr) return -1;
+                    if (auto* cond = llvm::dyn_cast_or_null<llvm::CondBrInst>(pred->getTerminator()))
+                    {
+                        branch = cond;
+                        if (cond->getSuccessor(0) == cur && cond->getSuccessor(1) != cur) return 1;
+                        if (cond->getSuccessor(1) == cur && cond->getSuccessor(0) != cur) return 0;
+                        return -1;
+                    }
+                    cur = pred;
+                }
+                return -1;
+            };
+            const llvm::CondBrInst* branchA = nullptr;
+            const llvm::CondBrInst* branchB = nullptr;
+            const int sideA = armSide(phi->getIncomingBlock(0), branchA);
+            const int sideB = armSide(phi->getIncomingBlock(1), branchB);
+            if (sideA < 0 || sideB < 0 || branchA != branchB || sideA == sideB) return incomingKind();
+            llvm::APInt condition;
+            const Kind condKind = EvaluateCxxBraceConstant(branchA->getCondition(), root, condition);
+            if (condKind == Kind::NonConstant) return Kind::NonConstant;
+            if (condKind == Kind::Unfoldable) return incomingKind();
+            const unsigned takenIndex = (!condition.isZero() ? 1 : 0) == sideA ? 0 : 1;
+            return EvaluateCxxBraceConstant(phi->getIncomingValue(takenIndex), root, out);
+        }
+        // Any other shape is not understood: unknown, so the caller accepts it as master did.
+        return Kind::Unfoldable;
+}
+
 std::string LLVMBackend::CxxImportedConstantLiteral(const NamedVariable& element) const
 {
         // Imported constants become typed expressions, preserving C++ list-narrowing checks.
@@ -1810,6 +2241,43 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
             const std::string targetType = !(scalarReferenceSet && scalarElement)
                 && elementTargetTypes != nullptr
                 && i < elementTargetTypes->size() ? (*elementTargetTypes)[i] : std::string();
+            if (scalarElement && elements[i].CxxBraceSignedOverflow)
+            {
+                std::string narrowingTarget;
+                const char* narrowingRole = "field";
+                if (selectedConstructor != nullptr && i + 1 < selectedConstructor->params.size())
+                {
+                    const TypeAndValue& parameter = selectedConstructor->params[i + 1];
+                    if (!parameter.Pointer && !parameter.ElemPointer
+                        && !parameter.IsArrayView
+                        && (parameter.IsInteger() != -1 || parameter.IsFloatingPoint() != -1))
+                    {
+                        narrowingTarget = parameter.TypeName;
+                        narrowingRole = "parameter";
+                    }
+                }
+                else
+                {
+                    TypeAndValue parameter;
+                    if (GetUniqueCxxConstructorParameter(typeName, i, elements.size(), parameter)
+                        && !parameter.Pointer && !parameter.ElemPointer && !parameter.IsArrayView
+                        && (parameter.IsInteger() != -1 || parameter.IsFloatingPoint() != -1))
+                    {
+                        narrowingTarget = parameter.TypeName;
+                        narrowingRole = "parameter";
+                    }
+                    else if (selectedConstructor == nullptr)
+                        narrowingTarget = targetType;
+                }
+                if (!narrowingTarget.empty())
+                {
+                    CxxBraceArgument elementBrace;
+                    elementBrace.elements.push_back(elements[i]);
+                    if (!CheckCxxBraceNarrowing(elementBrace, narrowingTarget,
+                            DisplayCxxClassName(typeName), narrowingRole, error))
+                        return false;
+                }
+            }
             if (elements[i].IsCxxDirectConstruction)
             {
                 if (forwardedElementIndices == nullptr || deferredArguments == nullptr
@@ -2055,7 +2523,15 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
             size_t at = 0;
             std::string replacement = param;
             std::string rankedType;
-            const bool hasRankedType = scalarElement
+            // A const unnamed-enum lvalue binds `const AT&` as clang ranks it, never the CFlat pick.
+            // A folded const local arrives as an rvalue; only an enumerator itself is a prvalue.
+            const std::string unnamedEnumType = scalarElement && !elements[i].IsExplicitMove
+                    && elements[i].TypeAndValue.IsConstObject()
+                    && CxxUnnamedEnumValueSpelling(elements[i]).empty()
+                ? CxxUnnamedEnumArgumentTypeSpelling(elements[i]) : std::string();
+            if (!unnamedEnumType.empty())
+                parameterTypes[elementParameterTypes[i]] = "const " + unnamedEnumType + " &";
+            const bool hasRankedType = scalarElement && unnamedEnumType.empty()
                 && (rankedParameterSpelling(i, rankedType)
                     || uniqueMutableScalarReferenceSpelling(i, rankedType));
             if (hasRankedType)
@@ -2433,6 +2909,126 @@ bool LLVMBackend::CxxCtorSetRankedByCflat(
             && (argVars == nullptr || !CxxCtorSetRequiresNarrowing(typeName, argVars));
 }
 
+std::string LLVMBackend::CxxCtorConstScalarReferenceError(
+        const std::string& typeName, const std::vector<NamedVariable>& arguments,
+        bool allowExplicit, bool /*listInit*/) const
+{
+        if (arguments.empty()) return {};
+        const CxxClassInfo* info = GetCxxClassInfoWithConstructors(typeName);
+        if (info == nullptr) return {};
+        const auto record = cxxRecordEntries_.find(typeName);
+        if (record != cxxRecordEntries_.end()
+            && (!record->second.ctorTemplates.empty()
+                || std::any_of(record->second.members.begin(), record->second.members.end(),
+                    [](const cflat_cinterop::RawCxxMember& member) {
+                        return member.kind == cflat_cinterop::RawCxxMember::Constructor
+                            && member.variadic;
+                    })))
+            return {};
+        bool hasConstScalarLvalue = false;
+        for (const NamedVariable& argument : arguments)
+            if (IsCxxConstScalarSource(argument) && !argument.TypeAndValue.Pointer
+                && !argument.TypeAndValue.ElemPointer && IsProvenCxxScalarLvalue(argument))
+                hasConstScalarLvalue = true;
+        if (!hasConstScalarLvalue) return {};
+
+        auto select = [&](const std::vector<NamedVariable>& args) {
+            std::vector<TypeAndValue> types;
+            types.reserve(args.size());
+            for (const NamedVariable& arg : args) types.push_back(arg.TypeAndValue);
+            std::string why;
+            return SelectCxxConstructorListed(typeName, types, why,
+                /*allowNumericConversions*/ true, &args, allowExplicit);
+        };
+        std::vector<NamedVariable> mutableArguments = arguments;
+        for (NamedVariable& argument : mutableArguments)
+            if (IsCxxConstScalarSource(argument) && !argument.TypeAndValue.Pointer
+                && !argument.TypeAndValue.ElemPointer && IsProvenCxxScalarLvalue(argument))
+            {
+                argument.Primary = nullptr;
+                argument.Storage = nullptr;
+                argument.IsTopLevelConst = false;
+                argument.IsRvalue = false;
+                argument.TypeAndValue.SetCxxConstRef(false);
+                argument.TypeAndValue.ConstMask &= ~1u;
+                argument.TypeAndValue.IsAlias = true;
+            }
+        const CxxClassInfo::Structor* constructor = select(arguments);
+        if (constructor == nullptr) constructor = select(mutableArguments);
+        if (constructor == nullptr || constructor->isDeleted
+            || constructor->access != cflat_cinterop::AccessPublic
+            || constructor->params.empty())
+            return {};
+        // Implicit scalar conversion: an enum parameter takes only that enum, a scoped enum converts to nothing
+        // else. Narrowing in a braced list is not judged here (constants may fit), so it counts as converting.
+        auto implicitlyConverts = [&](const TypeAndValue& from, const TypeAndValue& to) {
+            const std::string fromEnum = ResolveEnumTypeName(from.TypeName);
+            const std::string toEnum = ResolveEnumTypeName(to.TypeName);
+            const bool fromIsEnum = from.IsScopedEnum || !fromEnum.empty();
+            const bool toIsEnum = to.IsScopedEnum || !toEnum.empty();
+            if (toIsEnum) return fromIsEnum && (fromEnum.empty() ? from.TypeName : fromEnum)
+                == (toEnum.empty() ? to.TypeName : toEnum);
+            if (from.IsScopedEnum) return false;
+            if (from.TypeName == to.TypeName) return true;
+            const bool fromArithmetic = fromIsEnum || from.IsInteger() != -1 || from.IsFloatingPoint() != -1;
+            const bool toArithmetic = to.TypeName == "bool" || to.IsInteger() != -1 || to.IsFloatingPoint() != -1;
+            return fromArithmetic && toArithmetic;
+        };
+        // Another constructor that takes every const scalar lvalue keeps const: clang picks it, so no error here.
+        for (const auto& other : info->constructors)
+        {
+            if (&other == constructor || other.isDeleted || other.access != cflat_cinterop::AccessPublic
+                || (other.isExplicit && !allowExplicit) || other.params.size() < arguments.size() + 1)
+                continue;
+            bool defaultsCoverRest = true;
+            for (size_t j = arguments.size() + 1; j < other.params.size(); ++j)
+                if (j >= other.defaultArgs.size() || other.defaultArgs[j].kind.empty())
+                    defaultsCoverRest = false;
+            if (!defaultsCoverRest) continue;
+            FunctionSymbol alternative;
+            alternative.IsCxx = true;
+            alternative.IsMethod = true;
+            alternative.UniqueName = other.linkageName;
+            alternative.Parameters = other.params;
+            alternative.Parameters[0].TypeName = typeName;
+            alternative.Parameters[0].VariableName = "this";
+            bool keepsConst = true;
+            for (size_t i = 0; i < arguments.size() && keepsConst; ++i)
+            {
+                const NamedVariable& argument = arguments[i];
+                if (!IsCxxConstScalarSource(argument) || argument.TypeAndValue.Pointer
+                    || argument.TypeAndValue.ElemPointer || !IsProvenCxxScalarLvalue(argument))
+                    continue;
+                const TypeAndValue& want = other.params[i + 1];
+                keepsConst = !IsCxxRecord(want.TypeName) && !want.ElemPointer
+                    && (!want.Pointer || want.CxxConstRef())
+                    && !CxxScalarReferenceDropsConst(alternative, i + 1, argument)
+                    && implicitlyConverts(argument.TypeAndValue, want);
+            }
+            if (keepsConst) return {};
+        }
+        FunctionSymbol candidate;
+        candidate.IsCxx = true;
+        candidate.IsMethod = true;
+        candidate.UniqueName = constructor->linkageName;
+        candidate.Parameters = constructor->params;
+        candidate.Parameters[0].TypeName = typeName;
+        candidate.Parameters[0].VariableName = "this";
+        for (size_t i = 0; i < arguments.size() && i + 1 < candidate.Parameters.size(); ++i)
+            if (CxxScalarReferenceDropsConst(candidate, i + 1, arguments[i]))
+            {
+                TypeAndValue referent = ScalarArgumentReferent(candidate.Parameters[i + 1]);
+                referent.DropCxxRef();
+                referent.IsAlias = false;
+                const std::string type = SpellType(*this, referent);
+                return std::format("argument {} of C++ constructor '{}': binding drops 'const' qualifier "
+                                   "for reference type '{}&'",
+                                   i + 1, DisplayCxxClassName(typeName),
+                                   type.empty() ? referent.TypeName : type);
+            }
+        return {};
+}
+
 /*
  * Ruling 2026-09-04: no implicit narrowing at a call argument (int -> bool the one exception), also
  * where clang accepts. A clang-resolved constructor call is judged on the constructor C++ selects:
@@ -2684,6 +3280,11 @@ bool LLVMBackend::CxxConstructorNeedsClangResolution(
         if (argVars != nullptr
             && std::any_of(argVars->begin(), argVars->end(), [&](const NamedVariable& arg) {
                 return IsUnnamedEnumValue(arg);
+            }))
+            return true;
+        if (argVars != nullptr
+            && std::any_of(argVars->begin(), argVars->end(), [&](const NamedVariable& arg) {
+                return !CxxUnnamedEnumAliasForArgument(arg).empty();
             }))
             return true;
         if (HasDefaultedCxxConstructorTie(typeName, argTypes, allowExplicit)) return true;
@@ -3277,7 +3878,7 @@ bool LLVMBackend::RequestCxxVariadicConstructor(
         // nothing when it fails so the caller keeps its own overload diagnostic.
         const bool unnamedEnumArgument = std::any_of(
             arguments.begin(), arguments.end(), [&](const NamedVariable& arg) {
-                return CxxUnnamedEnumExpression(arg.Storage) != nullptr;
+                return !CxxUnnamedEnumArgumentTypeSpelling(arg).empty();
             });
         bool declaredWrapperCtor = hasVariadicCtor(typeName, seen)
             || unnamedEnumArgument;
@@ -3336,8 +3937,10 @@ bool LLVMBackend::RequestCxxVariadicConstructor(
 
         auto cflatTypeOf = [&](const NamedVariable& arg) {
             if (IsCxxNullTypedArgument(arg)) return std::string("std.nullptr_t");
-            std::string type = !arg.LiteralIdentity.empty()
-                ? arg.LiteralIdentity : arg.TypeAndValue.TypeName;
+            std::string type = CxxUnnamedEnumAliasForArgument(arg);
+            if (type.empty())
+                type = !arg.LiteralIdentity.empty()
+                    ? arg.LiteralIdentity : arg.TypeAndValue.TypeName;
             bool pointer = arg.TypeAndValue.Pointer;
             const bool fixedArray = IsCxxFixedArrayArgument(arg);
             llvm::Type* valueType = arg.Primary != nullptr ? arg.Primary->getType() : arg.BaseType;
@@ -3393,7 +3996,9 @@ bool LLVMBackend::RequestCxxVariadicConstructor(
                 spelling = it->second;
             else
             {
-                spelling = key;
+                // An unnamed enum's CFlat key is not C++: spell its alias.
+                spelling = CxxUnnamedEnumTypeSpelling(key);
+                if (spelling.empty()) spelling = key;
                 for (size_t pos = 0; (pos = spelling.find('.', pos)) != std::string::npos; pos += 2)
                     spelling.replace(pos, 1, "::");
             }
@@ -3519,6 +4124,8 @@ bool LLVMBackend::RequestCxxVariadicConstructor(
             else if ((arg.TypeAndValue.TypeName == "char" && arg.TypeAndValue.Pointer
                     && arg.IsRvalue) || stringLiteral)
                 spelling = "const char *";
+            const std::string unnamedEnumType = CxxUnnamedEnumArgumentTypeSpelling(arg);
+            if (!unnamedEnumType.empty()) spelling = unnamedEnumType;
             else if (spelling.empty() && !CxxThinFunctionPointerSpelling(arg.TypeAndValue, spelling)
                      && !enumSpelling(arg.TypeAndValue, spelling)
                      && !CxxSpellingForCflatType(cflatType, spelling))
@@ -3531,6 +4138,10 @@ bool LLVMBackend::RequestCxxVariadicConstructor(
             const std::string* unnamedEnumExpression = CxxUnnamedEnumExpression(arg.Storage);
             if (unnamedEnumExpression != nullptr)
                 callArgument = *unnamedEnumExpression;
+            if (!unnamedEnumType.empty() && unnamedEnumExpression == nullptr
+                && !arg.IsRvalue && arg.TypeAndValue.IsConstObject()
+                && !spelling.starts_with("const "))
+                spelling = "const " + spelling;
             // An operator result can arrive with only its struct type: key on the resolved name.
             // A record that may not cross by value (an Eigen expression template has bases and
             // a user copy constructor) is forwarded by reference like a nontrivial one.
@@ -4628,6 +5239,8 @@ bool LLVMBackend::RequestCxxForeignType(const std::string& cflatName, const std:
                                         bool ownershipProbe,
                                         bool deferIncompleteCodegen)
 {
+        // Only the owner loop's own request refuses a shell; nested requests never see the flag.
+        const bool rejectOpaqueResult = std::exchange(rejectOpaqueCxxTypeResults_, false);
         RememberCxxMangledArity(cflatName, cxxSpelling);
         std::string effectivePrefixSource = prefixSource.empty()
             ? GeneratedCxxPrefixForSpelling(cxxSpelling) : prefixSource;
@@ -4970,10 +5583,13 @@ bool LLVMBackend::RequestCxxForeignType(const std::string& cflatName, const std:
                 && negative.macros.size() == 1 && negative.macros.front().name == kNegativeCxxRequestMarker)
             {
                 if (negative.macros.front().file == kCxxAllDefaultTemplateRetry)
+                {
+                    rejectOpaqueCxxTypeResults_ = rejectOpaqueResult;
                     return RequestCxxForeignType(cflatName, cxxSpelling + "<>", error,
                                                  needDefinitions, explicitInstantiation, tentative,
                                                  extraSource, prefixSource, persistOnSuccess,
                                                  ownershipProbe);
+                }
                 // A served refused owner probe whose cold chunk left TU state is replayed into this
                 // group's live TU before its next live request (DrainServedOwnerProbes); a stateless one is not.
                 if (ownershipProbe && incrementalRequests && incrementalSpellingSafe
@@ -5246,6 +5862,7 @@ bool LLVMBackend::RequestCxxForeignType(const std::string& cflatName, const std:
                         redirect.macros.push_back(std::move(marker));
                         StoreCxxTypeRequestCache(group, negativeKey, /*emitDefinitions*/ false,
                                                  std::move(redirect), /*allowDisk*/ true, nullptr);
+                        rejectOpaqueCxxTypeResults_ = rejectOpaqueResult;
                         return RequestCxxForeignType(cflatName, cxxSpelling + "<>", error,
                                                      needDefinitions, explicitInstantiation,
                                                      tentative, extraSource, prefixSource,
@@ -5483,6 +6100,15 @@ bool LLVMBackend::RequestCxxForeignType(const std::string& cflatName, const std:
         if (records.empty())
             return fail(std::format("'{}' does not name a C++ class type in the imported headers",
                                     cxxSpelling));
+        // A declaration-only shell loses to any group that defines the class; not memoized, so
+        // the owner loop's last-resort pass replays it from the request cache.
+        if (rejectOpaqueResult)
+            if (const auto* target = findRegisteredRecord(records);
+                target != nullptr && target->isOpaqueForward)
+            {
+                error = kCxxOpaqueOnlyCandidate;
+                return false;
+            }
 
         if (finalCached && ownershipProbe)
         {

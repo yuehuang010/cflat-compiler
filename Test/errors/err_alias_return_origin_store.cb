@@ -224,3 +224,150 @@ expect_error("holds. 'AroT' cannot be copied, so 'move' the value it borrows fro
 }
 
 extern int main() { return 0; }
+
+// ALIASRET4: a pointer local reads the union of its reaching values. A `?:` join with an arm on x,
+// a copy of a tracked pointer (`jp = ip`, `ip = ip`), a helper returning its argument (`aroIdp`) and a
+// run-time index into an array field of x each stand for the bytes they reach; an overlapping store
+// into x refuses the read. Accepted disjoint cases are in Test/test_move.cb (testAliasReturnOriginAndRebind).
+AroI* aroIdp(AroI* p) { return p; }
+expect_error("cannot read 'x' after 'a.inner.u' was reassigned") {
+    int aroJoinOriginArm() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); AroQ o = aroMkQ(); bool k = aroFlag();
+        AroI* ip = k ? &x.inner : &o.inner; a.inner.u = aroNew(9); return aroUseR(ip->u); }
+}
+expect_error("cannot read 'x' after 'a.inner.u' was reassigned") {
+    int aroJoinOriginSecondArm() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); AroQ o = aroMkQ(); bool k = aroFlag();
+        AroI* ip = k ? &o.inner : &x.inner; a.inner.u = aroNew(9); return aroUseR(ip->u); }
+}
+expect_error("cannot read 'x' after 'a.inner.u' was reassigned") {
+    int aroJoinCopy() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); AroQ o = aroMkQ(); bool k = aroFlag();
+        AroI* ip = k ? &x.inner : &o.inner; AroI* jp = ip; a.inner.u = aroNew(9); return aroUseR(jp->u); }
+}
+expect_error("cannot read 'x' after 'a.inner.u' was reassigned") {
+    int aroSelfCopy() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); AroI* ip = &x.inner; ip = ip;
+        a.inner.u = aroNew(9); return aroUseR(ip->u); }
+}
+expect_error("cannot read 'x' after 'a.inner.u' was reassigned") {
+    int aroIdentityHelper() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); AroI* ip = aroIdp(&x.inner);
+        a.inner.u = aroNew(9); return aroUseR(ip->u); }
+}
+expect_error("cannot read 'x' after 'a.arr[1].u' was reassigned") {
+    int aroRuntimeIndexPointer() { AroA a = aroMkA(); AroA x = aroAPass(a); int i = aroOne; AroI* ip = &x.arr[i];
+        a.arr[1].u = aroNew(9); return aroUseR(ip->u); }
+}
+
+// ALIASRET4 round 2: an arm on a global is another object (a store into x overlapping the x arm still
+// refuses); a `?:` join reads each arm's bytes, so a store into the gap between them is accepted
+// (test_move.cb arf_join_gap_store_between_arms); an identity helper defined below its caller is known.
+struct AroHull { AroI f = default; unique AroR* mid = nullptr; AroI g = default; };
+AroHull aroHullPass(AroHull w) { return w; }
+AroI aroGI = default;
+expect_error("cannot read 'x' after 'a.inner.u' was reassigned") {
+    int aroGlobalArm() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); bool k = aroFlag();
+        AroI* ip = k ? &x.inner : &aroGI; a.inner.u = aroNew(9); return aroUseR(ip->u); }
+}
+expect_error("cannot read 'x' after 'a.f.u' was reassigned") {
+    int aroHullArm() { AroHull a = default; a.f.u = aroNew(5); a.g.u = aroNew(7); AroHull x = aroHullPass(a); bool k = aroFlag();
+        AroI* ip = k ? &x.f : &x.g; a.f.u = aroNew(9); return aroUseR(ip->u); }
+}
+expect_error("cannot read 'x' after 'a.inner.u' was reassigned") {
+    int aroIdentityLater() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); AroI* ip = aroIdLater(&x.inner);
+        a.inner.u = aroNew(9); return aroUseR(ip->u); }
+}
+AroI* aroIdLater(AroI* p) { return p; }
+AroI* aroIdDefEarlier(AroI* p, int k = 0) { return p; }
+expect_error("cannot read 'x' after 'a.inner.u' was reassigned") {
+    int aroIdentityParenLater() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); AroI* ip = aroIdParenLater(&x.inner);
+        a.inner.u = aroNew(9); return aroUseR(ip->u); }
+}
+expect_error("cannot read 'x' after 'a.inner.u' was reassigned") {
+    int aroIdentityDefaultLater() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); AroI* ip = aroIdDefLater(&x.inner);
+        a.inner.u = aroNew(9); return aroUseR(ip->u); }
+}
+expect_error("cannot read 'x' after 'a.inner.u' was reassigned") {
+    int aroIdentityDefaultEarlier() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); AroI* ip = aroIdDefEarlier(&x.inner);
+        a.inner.u = aroNew(9); return aroUseR(ip->u); }
+}
+expect_error("cannot read 'x' after 'a.inner.u' was reassigned") {
+    int aroCoalesceNullLeft() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); AroI* n0 = nullptr; AroI* ip = n0 ?? &x.inner;
+        a.inner.u = aroNew(9); return aroUseR(ip->u); }
+}
+AroI* aroIdParenLater(AroI* p) { return (p); }
+AroI* aroIdDefLater(AroI* p, int k = 0) { return p; }
+expect_error("cannot read 'x' after 'a.inner.u' was reassigned") {
+    int aroCoalesceCondLeft() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); AroQ o = aroMkQ(); AroI* n0 = nullptr;
+        if (aroFlag()) { n0 = &o.inner; } AroI* ip = n0 ?? &x.inner;
+        a.inner.u = aroNew(9); return aroUseR(ip->u); }
+}
+
+// ALIASRET6: a store THROUGH a pointer local whose reaching values are a `??` / `?:` join, a copy or an
+// identity helper of the origin kills the origin's bytes like the direct store (master read freed memory).
+// An arm on a global is another object; a store into it kills nothing (accept set: test_move.cb).
+AroI* aroGp = nullptr;
+AroQ* aroIdQ(AroQ* p) { return p; }
+expect_error("cannot read 'x' after 'pp->inner.u' was reassigned") {
+    int aroJoinStoreThrough() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); AroQ* n0 = nullptr; AroQ* pp = n0 ?? &a;
+        AroI* ip = &x.inner; pp->inner.u = aroNew(9); return aroUseR(ip->u); }
+}
+expect_error("cannot read 'x' after 'pp->inner.u' was reassigned") {
+    int aroTernaryStoreThrough() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); AroQ o = aroMkQ(); bool k = aroFlag();
+        AroQ* pp = k ? &o : &a; pp->inner.u = aroNew(9); return aroUseI(x.inner); }
+}
+expect_error("cannot read 'x' after 'bp->inner.u' was reassigned") {
+    int aroCopyStoreThrough() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); AroQ* ap = &a; AroQ* bp = ap;
+        bp->inner.u = aroNew(9); return aroUseI(x.inner); }
+}
+expect_error("cannot read 'x' after 'pp->inner.u' was reassigned") {
+    int aroIdentityStoreThrough() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); AroQ* pp = aroIdQ(&a);
+        pp->inner.u = aroNew(9); return aroUseI(x.inner); }
+}
+expect_error("cannot read 'x' after 'a.inner.u' was reassigned") {
+    int aroGlobalCoalesceLeft() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); AroI* ip = aroGp ?? &x.inner;
+        a.inner.u = aroNew(9); return aroUseR(ip->u); }
+}
+expect_error("cannot read 'x' after 'a.inner.u' was reassigned") {
+    int aroGlobalArmChain() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); AroI* n0 = nullptr; AroI* ip = n0 ?? aroGp ?? &x.inner;
+        a.inner.u = aroNew(9); return aroUseR(ip->u); }
+}
+
+// ALIASRET7: a store through a pointer local rebound on an if / if-else / nested-if path (no loop back edge) kills
+// each reaching origin place, like a join store. The read of the origin's bytes after the store is refused.
+expect_error("cannot read 'x' after 'pp->inner.u' was reassigned") {
+    int aroIfRebindStoreThrough() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); AroQ o = aroMkQ(); AroQ* pp = &o;
+        if (aroFlag()) { pp = &a; } pp->inner.u = aroNew(9); return aroUseI(x.inner); }
+}
+expect_error("cannot read 'x' after 'pp->inner.u' was reassigned") {
+    int aroIfElseStoreThrough() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); AroQ o = aroMkQ(); AroQ* pp = nullptr;
+        if (aroFlag()) { pp = &a; } else { pp = &o; } pp->inner.u = aroNew(9); return aroUseI(x.inner); }
+}
+expect_error("cannot read 'x' after 'pp->inner.u' was reassigned") {
+    int aroNestedIfStoreThrough() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); AroQ o = aroMkQ(); AroQ* pp = &o;
+        if (aroFlag()) { if (aroFlag()) { pp = &a; } } pp->inner.u = aroNew(9); return aroUseI(x.inner); }
+}
+// A rebind inside a loop body that does not cross the back edge (the pointer is re-bound every pass): the reaching
+// set is acyclic, so the store kills the origin and the read after the loop is refused.
+expect_error("cannot read 'x' after 'pp->inner.u' was reassigned") {
+    int aroLoopBodyRebindStoreThrough() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); int s = 0;
+        for (int i = 0; i < 2; i++) { AroQ o = aroMkQ(); AroQ* pp = &o; if (aroFlag()) { pp = &a; }
+            pp->inner.u = aroNew(i); s += 1; }
+        return s + aroUseI(x.inner); }
+}
+
+// ALIASRET7 round 3: a loop that never stores the pointer, between the rebind and the store, does not make the
+// reaching set path-blind: the rebind's values still reach the store without crossing the back edge.
+expect_error("cannot read 'x' after 'pp->inner.u' was reassigned") {
+    int aroLoopBetweenStoreThrough() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); AroQ o = aroMkQ(); AroQ* pp = &o; int s = 0;
+        if (aroFlag()) { pp = &a; } for (int i = 0; i < 2; i++) { s += i; }
+        pp->inner.u = aroNew(9); return s + aroUseI(x.inner); }
+}
+// A store inside a loop body that never re-points the pointer: the rebind reaches it without a back edge.
+expect_error("cannot read 'x' after 'pp->inner.u' was reassigned") {
+    int aroLoopStoreNoRebindThrough() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); AroQ o = aroMkQ(); AroQ* pp = &o;
+        if (aroFlag()) { pp = &a; } for (int i = 0; i < 1; i++) { pp->inner.u = aroNew(9); }
+        return aroUseI(x.inner); }
+}
+// ALIASLP: the slot's bottom-of-loop rebind reaches the next pass's store and frees the alias origin.
+expect_error("cannot read 'x' after 'pp->inner.u' was reassigned") {
+    int aroLoopBackEdgeStoreThrough() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); AroQ o = aroMkQ(); AroQ* pp = &o; int s = 0;
+        for (int i = 0; i < 3; i++) { s += aroUseR(x.inner.u); pp->inner.u = aroNew(i); pp = &a; }
+        return s; }
+}

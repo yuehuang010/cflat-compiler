@@ -590,6 +590,9 @@ std::vector<std::string> LLVMBackend::BuildClangDriverArgs(const std::string& he
         {
             args.push_back("-ferror-limit=0");
             args.push_back("-Wno-everything");
+            // The wrapper pragma covers only its own file: a template body in a header still
+            // hits -Wno-everything, so clang's error would run as a trap. Keep it an error.
+            if (asCxx) args.push_back("-Werror=non-pod-varargs");
             // Typo correction would silently resolve an unknown request spelling to a similar
             // real class (std::make_shared -> std::make_signed) and bind that instead.
             args.push_back("-fno-spell-checking");
@@ -2019,17 +2022,35 @@ void LLVMBackend::AdoptRawTypedefs(const cflat_cinterop::ExtractResult& raw)
     }
 
 /*
- * A C++ alias of an unnamed enum (`using AT = decltype(AN);`) is only remembered by name. It
- * stays the plain integer master maps it to: an lvalue of it has no enum identity to pass on,
- * so the template spelling paths must not spell the alias either.
+ * C++ anonymous enums need a CFlat-safe identity plus a usable C++ alias for wrapper spelling.
+ * Clang's canonical type remains the reverse lookup key for fields and macro declarations.
  */
 void LLVMBackend::RememberCxxAnonymousEnumAlias(const std::string& name,
                                                const std::string& qualifiedName,
                                                const std::string& target)
 {
         if (name.empty() || target.find("(unnamed enum at ") == std::string::npos) return;
-        cxxUnnamedEnumAliases_.insert(name);
-        cxxUnnamedEnumAliases_.insert(qualifiedName.empty() ? name : qualifiedName);
+        const std::string enumType = cflat_cinterop::CxxUnnamedEnumTypeKey(target);
+        if (enumType.empty()) return;
+        // A namespaced alias is reachable only by its qualified name, as any other C++ alias.
+        const std::string alias = qualifiedName.empty() ? name : qualifiedName;
+        cxxUnnamedEnumAliases_.insert(alias);
+        cTypedefMap_.insert_or_assign(alias, enumType);
+        auto [it, inserted] = cxxUnnamedEnumAliasByType_.try_emplace(enumType, alias);
+        if (!inserted && alias.find('.') != std::string::npos)
+            it->second = alias;
+        cxxForeignTypeSpellings_.insert_or_assign(SqueezeCxxSpelling(enumType), enumType);
+        std::string canonical = target;
+        if (canonical.rfind("enum ", 0) == 0) canonical.erase(0, 5);
+        // Wrapper signatures spell a namespaced one `ns::(unnamed enum at ...)`, unconverted.
+        cxxForeignTypeSpellings_.insert_or_assign(SqueezeCxxSpelling(canonical), enumType);
+        for (size_t pos; (pos = canonical.find("::")) != std::string::npos; )
+            canonical.replace(pos, 2, ".");
+        cxxForeignTypeSpellings_.insert_or_assign(SqueezeCxxSpelling(canonical), enumType);
+        if (!qualifiedName.empty())
+            if (size_t dot = qualifiedName.rfind('.'); dot != std::string::npos)
+                cxxForeignTypeSpellings_.insert_or_assign(
+                    SqueezeCxxSpelling(qualifiedName.substr(0, dot + 1) + canonical), enumType);
     }
 
 void LLVMBackend::CollectRecordTypedefAliases(const cflat_cinterop::ExtractResult& raw,
@@ -2090,6 +2111,7 @@ void LLVMBackend::CollectTypeAliases(const cflat_cinterop::ExtractResult& raw,
             entry.line = t.line;
             entry.col = t.col;
             entry.isAnonymousRecord = t.isAnonymousRecord;
+            RememberCxxAnonymousEnumAlias(entry.name, entry.qualifiedName, entry.target);
             out.push_back(std::move(entry));
         }
     }
@@ -2221,6 +2243,18 @@ void LLVMBackend::RegisterTypeAliasSymbols(const std::vector<CTypeAliasEntry>& a
                 RegisterTypeAliasSymbol(a.qualifiedName, a.cxxSpecialization, a.file, a.line, a.col);
                 if (a.name != a.qualifiedName)
                     RegisterTypeAliasSymbol(a.name, a.cxxSpecialization, a.file, a.line, a.col);
+                continue;
+            }
+            if (cxxBoundary && !a.target.empty()
+                && a.target.find("(unnamed enum at ") != std::string::npos)
+            {
+                const std::string target = cflat_cinterop::CxxUnnamedEnumTypeKey(a.target);
+                const std::string& alias = a.qualifiedName.empty() ? a.name : a.qualifiedName;
+                cTypedefMap_.insert_or_assign(alias, target);
+                RegisterTypeAlias(alias, target);
+                RegisterTypeAliasSymbol(a.name, a.target, a.file, a.line, a.col);
+                if (!a.qualifiedName.empty() && a.qualifiedName != a.name)
+                    RegisterTypeAliasSymbol(a.qualifiedName, a.target, a.file, a.line, a.col);
                 continue;
             }
             // Namespaced/class-nested anonymous typedef: clang spells it by the qualified typedef
@@ -2535,6 +2569,7 @@ void LLVMBackend::MapRawRecords(const cflat_cinterop::ExtractResult& raw, std::v
             CRecordEntry rec;
             rec.name = r.name; rec.isUnion = r.isUnion;
             rec.isCxx = r.isCxx; rec.isPacked = r.isPacked;
+            rec.isOpaqueForward = r.isOpaqueForward;
             rec.specialMembersPending = r.specialMembersPending;
             rec.isTriviallyCopyable = r.isTriviallyCopyable;
             rec.isTriviallyRelocatable = r.isTriviallyRelocatable;

@@ -985,6 +985,7 @@ LLVMBackend::NamedVariable MainListener::ParseAssignmentExpressionNamedBody(CFla
                     result.CxxArithIdentity = tv.cxxArithIdentity;
                 result.Storage = tv.storage;
                 result.ArithNarrowWidth = tv.arithNarrowWidth;
+                result.CxxBraceSignedOverflow = tv.cxxBraceSignedOverflow;
                 result.CxxRefValueType = tv.cxxRefValueType;
                 result.ConditionalMoveSources = tv.conditionalMoveSources;
                 result.PointeeMove = tv.sourceIsPointeeMove;
@@ -1009,11 +1010,17 @@ LLVMBackend::NamedVariable MainListener::ParseAssignmentExpressionNamedBody(CFla
                     if (joinShape.value == result.Primary && joinShape.hasSourceType
                         && (result.TypeAndValue.TypeName.empty() || voidCompositeJoin))
                         result.TypeAndValue = joinShape.sourceType;
+                    // A C enumerator (or a join of them) keeps its own int reading (RegisterCEnums).
+                    auto enumBackingOf = [&](const std::string& enumKey) {
+                        return tv.hasSourceType && !tv.sourceType.EnumBacking.empty()
+                                && compilerLLVM->ResolveEnumTypeName(tv.sourceType.TypeName) == enumKey
+                            ? tv.sourceType.EnumBacking : compilerLLVM->GetEnumBackingType(enumKey);
+                    };
                     if (std::string enumKey = compilerLLVM->ResolveEnumTypeName(tv.sourceTypeName);
                         !enumKey.empty() && compilerLLVM->importedEnumTypes_.count(enumKey) != 0)
                     {
                         result.TypeAndValue.TypeName = enumKey;
-                        result.TypeAndValue.EnumBacking = compilerLLVM->GetEnumBackingType(enumKey);
+                        result.TypeAndValue.EnumBacking = enumBackingOf(enumKey);
                         result.TypeAndValue.IsScopedEnum = compilerLLVM->IsScopedEnumTypeName(enumKey);
                         result.TypeAndValue.IsAlias = tv.isAlias;
                     }
@@ -1057,7 +1064,7 @@ LLVMBackend::NamedVariable MainListener::ParseAssignmentExpressionNamedBody(CFla
                                 || compilerLLVM->importedEnumTypes_.count(enumKey) != 0))
                         {
                             result.TypeAndValue.TypeName = enumKey;
-                            result.TypeAndValue.EnumBacking = compilerLLVM->GetEnumBackingType(enumKey);
+                            result.TypeAndValue.EnumBacking = enumBackingOf(enumKey);
                             result.TypeAndValue.IsScopedEnum = compilerLLVM->IsScopedEnumTypeName(enumKey);
                             result.TypeAndValue.IsAlias = tv.isAlias;
                         }
@@ -2684,7 +2691,8 @@ static PointerValueRootKind PointerValueRootImpl(llvm::Value* value, LLVMBackend
                     break;
                 }
                 llvm::Value* current = roots[i];
-                for (llvm::Use& use : current->uses())
+                // materialized_uses(): assert-free on a lazy core module, same set as Release users().
+                for (llvm::Use& use : current->materialized_uses())
                 {
                     llvm::User* user = use.getUser();
                     if (auto* store = llvm::dyn_cast<llvm::StoreInst>(user))
@@ -2867,14 +2875,14 @@ static PointerValueRootKind PointerValueRootImpl(llvm::Value* value, LLVMBackend
                             }
                     // Stores replacing the object (`hh->h = new H()`) hand it in too.
                     for (llvm::Value* object : std::vector<llvm::Value*>(objects))
-                        for (llvm::User* user : llvm::cast<llvm::LoadInst>(object)->getPointerOperand()->users())
+                        for (llvm::User* user : llvm::cast<llvm::LoadInst>(object)->getPointerOperand()->materialized_users())
                             if (auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
                                 store != nullptr && !llvm::isa<llvm::Constant>(store->getValueOperand())
                                 && store->getPointerOperand() == llvm::cast<llvm::LoadInst>(object)->getPointerOperand())
                                 objects.push_back(store->getValueOperand()->stripPointerCasts());
                 }
                 else
-                for (llvm::User* user : pointerSlot->users())
+                for (llvm::User* user : pointerSlot->materialized_users())
                 {
                     if (auto* reload = llvm::dyn_cast<llvm::LoadInst>(user);
                         reload != nullptr && reload->getPointerOperand()->stripPointerCasts() == pointerSlot)
@@ -6542,10 +6550,151 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                             compiler->MarkVariableMoved(binding->TypeAndValue.VariableName);
                     };
 
+                    // A conversion whose result is `tn` itself (`T`, `T&`, `const T&`, `T&&`); a conversion
+                    // to another type (`int&&`) or a pointer result never counts.
+                    // A deleted conversion still joins overload resolution (clang picks it or ties on it).
+                    const auto declaredConversionTo = [&](const auto& member) {
+                        if (!member.isConversion || member.isExplicit
+                            || member.retType.find('*') != std::string::npos)
+                            return false;
+                        LLVMBackend::TypeAndValue result;
+                        return compiler->MapCTypeToTypeAndValue(member.retType, result, true)
+                            && !result.IsPrimitive() && !result.ElemPointer && result.TypeName == tn;
+                    };
+                    const auto convertsToTarget = [&](const auto& member) {
+                        return !member.isDeleted && declaredConversionTo(member);
+                    };
+                    const auto rvalueReferenceToTarget = [&](const auto& member) {
+                        return convertsToTarget(member) && member.retType.find("&&") != std::string::npos;
+                    };
+                    // `operator T&()` and `operator T&&()` (or a value conversion) into a target with a move
+                    // assignment: clang reports the `operator=` choice as ambiguous. No direct bind here.
+                    bool ambiguousReferentPair = false;
                     if (!rhsDefault && !rhsNV.TypeAndValue.Pointer
                         && compiler->IsCxxRecord(rhsNV.TypeAndValue.TypeName)
-                        && compiler->HasImplicitClassConversionOperator(rhsNV.TypeAndValue.TypeName)
+                        && compiler->HasImplicitClassConversionOperator(rhsNV.TypeAndValue.TypeName,
+                                                                        false, true)
                         && rhsNV.TypeAndValue.TypeName != tn)
+                    {
+                    // `operator T&()` / `operator const T&()`: the referent itself is the source, as clang
+                    // binds it (no temporary). An rvalue-ref conversion never binds here.
+                    const auto boundReferent = [&](bool constReferent) {
+                        LLVMBackend::NamedVariable referentNV = rhsNV;
+                        LLVMBackend::TypeAndValue referentDest{ .TypeName = tn, .Pointer = true,
+                                                                .IsAlias = true };
+                        referentDest.SetCxxConstRef(constReferent);
+                        if (useMove || !compiler->ApplyCxxConversionOperator(referentNV, referentDest, false)
+                            || referentNV.Storage == nullptr)
+                            return false;
+                        referentNV.TypeAndValue = LLVMBackend::TypeAndValue{ .TypeName = tn };
+                        referentNV.BaseType = compiler->GetType(tempType);
+                        referentNV.IsRvalue = false;
+                        rhsNV = std::move(referentNV);
+                        return true;
+                    };
+                    // `operator T&&()` alone: the xvalue referent is the source (clang move-assigns it, or
+                    // copy-assigns it into a target without a move assignment).
+                    const auto boundRvalueReferent = [&]() {
+                        LLVMBackend::NamedVariable xvalueNV = rhsNV;
+                        const LLVMBackend::TypeAndValue xvalueDest{ .TypeName = tn, .Pointer = true,
+                                                                    .IsRvalueRef = true };
+                        if (useMove || !compiler->ApplyCxxConversionOperator(xvalueNV, xvalueDest, false)
+                            || xvalueNV.Primary == nullptr || xvalueNV.Storage != nullptr)
+                            return false;
+                        rhsNV = std::move(xvalueNV);
+                        return true;
+                    };
+                    const auto sourceRecord = compiler->cxxRecordEntries_.find(rhsNV.TypeAndValue.TypeName);
+                    // An rvalue-ref result alone never reaches the temporary route (clang copy-assigns it).
+                    const auto* members = sourceRecord != compiler->cxxRecordEntries_.end()
+                        ? &sourceRecord->second.members : nullptr;
+                    const bool rvalueReferentConversion = members != nullptr
+                        && std::any_of(members->begin(), members->end(), rvalueReferenceToTarget);
+                    const bool valueConversion = members != nullptr
+                        && std::any_of(members->begin(), members->end(), [](const auto& member) {
+                            return member.isConversion && !member.isExplicit && !member.isDeleted
+                                && member.retType.find('&') == std::string::npos;
+                        });
+                    // A conversion template keeps the converting-ctor route (its result is a prvalue).
+                    const bool conversionTemplate = sourceRecord != compiler->cxxRecordEntries_.end()
+                        && sourceRecord->second.hasConversionTemplate;
+                    const auto targetRecord = compiler->cxxRecordEntries_.find(tn);
+                    const bool targetMoveAssign = targetRecord != compiler->cxxRecordEntries_.end()
+                        && std::any_of(targetRecord->second.members.begin(),
+                                       targetRecord->second.members.end(), [](const auto& member) {
+                                           // A deleted move-assign still joins overload resolution (C++).
+                                           return member.name == "operator=" && member.isMoveAssign;
+                                       });
+                    // Clang's implicit object parameter decides viability: a non-const member needs a non-const
+                    // source, a `&&` member an rvalue source, and an `&` member an lvalue source unless const.
+                    const bool referentLvalueSource = rhsNV.Storage != nullptr && !rhsNV.IsRvalue;
+                    const bool constReferentSource = compiler->CxxConstReceiverKind(rhsNV) != 0;
+                    const auto viableOnSource = [&](const auto& member) {
+                        return (!constReferentSource || member.isConst)
+                            && (member.refQualifier != cflat_cinterop::CxxRefQualifierRValue || !referentLvalueSource)
+                            && (member.refQualifier != cflat_cinterop::CxxRefQualifierLValue
+                                || referentLvalueSource || member.isConst);
+                    };
+                    const auto anyViableTo = [&](const auto& predicate) {
+                        return members != nullptr && std::any_of(members->begin(), members->end(),
+                            [&](const auto& member) {
+                                return declaredConversionTo(member) && viableOnSource(member) && predicate(member);
+                            });
+                    };
+                    const auto lvalueResult = [](const auto& member) {
+                        return member.retType.find('&') != std::string::npos
+                            && member.retType.find("&&") == std::string::npos;
+                    };
+                    const auto valueOrRvalueResult = [](const auto& member) {
+                        return member.retType.find('&') == std::string::npos
+                            || member.retType.find("&&") != std::string::npos;
+                    };
+                    const bool viableLvalueReferent = anyViableTo([&](const auto& member) {
+                        return !member.isDeleted && lvalueResult(member);
+                    });
+                    // `operator=(const T&)` picks a referent when one is viable, `operator=(T&&)` never
+                    // one: two different conversions, so clang reports the pick ambiguous.
+                    const bool viableDeclaredLvalue = anyViableTo(lvalueResult);
+                    const bool viableValueOrRvalue = anyViableTo(valueOrRvalueResult);
+                    ambiguousReferentPair = targetMoveAssign && viableDeclaredLvalue && viableValueOrRvalue;
+                    if (ambiguousReferentPair)
+                    {
+                        std::string competing;
+                        for (const auto& member : *members)
+                            if (declaredConversionTo(member) && viableOnSource(member))
+                                competing += (competing.empty() ? "" : " and ") + std::string("'") + member.name + "'";
+                        LogErrorContext(assignCtx, std::format(
+                            "assignment to '{}' from '{}' is ambiguous between {}",
+                            compiler->DisplayCxxClassName(tn),
+                            compiler->DisplayCxxClassName(rhsNV.TypeAndValue.TypeName), competing));
+                    }
+                    // A non-const `&&` conversion outranks every value conversion on a non-const object
+                    // (the implicit object parameter); the value overloads are all const here.
+                    const bool rvalueOutranksValues = !constReferentSource
+                        && anyViableTo([](const auto& member) {
+                               return member.retType.find("&&") != std::string::npos && !member.isConst
+                                   && !member.isDeleted; })
+                        && !anyViableTo([](const auto& member) {
+                               return member.retType.find('&') == std::string::npos && !member.isConst
+                                   && !member.isDeleted; });
+                    // A declared `T&` the receiver cannot use never binds while a value or rvalue
+                    // overload is viable; with no alternative, the bind reports clang's refusal.
+                    const bool declaredLvalueTo = members != nullptr && std::any_of(members->begin(), members->end(),
+                        [&](const auto& member) { return declaredConversionTo(member) && lvalueResult(member); });
+                    const bool lvalueReferentUsable = !declaredLvalueTo || viableLvalueReferent || !viableValueOrRvalue;
+                    if (!conversionTemplate && !ambiguousReferentPair && lvalueReferentUsable
+                        && (boundReferent(false) || ((!rvalueReferentConversion || viableLvalueReferent) && boundReferent(true))))
+                    {
+                    }
+                    else if (!conversionTemplate && !ambiguousReferentPair && !viableDeclaredLvalue
+                        && anyViableTo([](const auto& member) {
+                               return member.retType.find("&&") != std::string::npos && !member.isDeleted;
+                           })
+                        && (!valueConversion || rvalueOutranksValues) && boundRvalueReferent())
+                    {
+                    }
+                    else if ((valueConversion || !rvalueReferentConversion)
+                             && compiler->HasImplicitClassConversionOperator(rhsNV.TypeAndValue.TypeName))
                     {
                         forcedTemp = compiler->AllocaAtEntry(
                             compiler->GetType(tempType), nullptr, "cxx.assign.converted");
@@ -6564,6 +6713,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                         }
                         else
                             forcedTemp = nullptr;
+                    }
                     }
 
                     auto* returnedTemp = compiler->lastCxxRetTemp_;
@@ -6785,8 +6935,20 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                      * declared `operator=(U)` wins; otherwise `T(u)` is built and assigned as a
                      * moved temporary, exactly as the spelled `t = T(u);`.
                      */
+                    // An rvalue-ref class conversion alone is never a converting-ctor temporary here:
+                    // clang copy-assigns the xvalue in place.
+                    const bool rvalueOnlyReferentSource = [&]() {
+                        const auto found = compiler->cxxRecordEntries_.find(rhsNV.TypeAndValue.TypeName);
+                        if (found == compiler->cxxRecordEntries_.end()) return false;
+                        const auto& members = found->second.members;
+                        return std::any_of(members.begin(), members.end(), rvalueReferenceToTarget)
+                            && !std::any_of(members.begin(), members.end(), [](const auto& member) {
+                                   return member.isConversion && !member.isExplicit && !member.isDeleted
+                                       && member.retType.find('&') == std::string::npos;
+                               });
+                    }();
                     const bool convertibleSource = !useMove && !adoptedRaw && rhsTemp == nullptr
-                        && !rhsDefault && !xvalueSource
+                        && !rhsDefault && !xvalueSource && !rvalueOnlyReferentSource
                         && (rhsNV.TypeAndValue.Pointer || rhsNV.TypeAndValue.TypeName != tn);
                     if (convertibleSource && !destinationReleased && !destinationConditional)
                     {
@@ -7539,9 +7701,8 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                     }
                 }
 
-            // A range-for variable is a borrow of the current element, not an owning local. For
-            // addressable arrays/views, route the ordinary assignment machinery to that element
-            // slot. Container legs use their write-through `set` operation instead.
+            // A range-for variable borrows the current element. Map addressable elements to the
+            // ordinary element assignment path, which handles old-value cleanup and RHS coercion.
             if (operatorText == "=")
             {
                 // A row loop variable is an ordinary view local: it takes the usual view paths.
@@ -7559,6 +7720,8 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                         namedVar.CallerName.clear();
                         namedVar.FieldName.clear();
                         namedVar.IsRangeForBorrow = false;
+                        namedVar.IsElementAccess = true;
+                        namedVar.IsViewElement = range->isArrayView;
                         destination = namedVar.Storage;
                     }
                     else
@@ -9566,7 +9729,11 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                         return finishStore(right);
                     if (RejectJoinedSourceIntoUniqueField(compiler, rightNV, ctx))
                         return finishStore(right);
-                    EmitImplicitUniqueFieldMove(rightNV, right, nullptr, {}, ctx);
+                    const auto* moveJoin = compiler->FindUniqueFieldReadJoin(rightNV.Primary);
+                    EmitImplicitUniqueFieldMove(rightNV, right, nullptr, {}, ctx,
+                        /*allowOwningGlobalArms*/ moveJoin != nullptr
+                            && (rightNV.IsExplicitMove || rightNV.TypeAndValue.IsMove)
+                            && JoinArmsAllOwningUnique(*moveJoin));
                     rightNV.IsOwning = true;
                     rightNV.IsBorrowed = false;
                     rightNV.BorrowedOrigin.clear();
@@ -10555,7 +10722,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
             {
                 LLVMBackend::TypeAndValue enumDest = namedVar.TypeAndValue;
                 enumDest.TypeName = assignmentEnumKey;
-                if (auto* converted = compiler->ConvertViaImplicitConversionOperator(right, enumDest))
+                if (auto* converted = compiler->ConvertViaImplicitConversionOperator(right, enumDest, &rightNV))
                     right = converted;
                 else
                 {
@@ -10581,7 +10748,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                 && right->getType()->isStructTy())
             {
                 if (auto* converted = compiler->ConvertViaImplicitConversionOperator(
-                        right, namedVar.TypeAndValue))
+                        right, namedVar.TypeAndValue, &rightNV))
                     right = converted;
             }
             if (operatorText == "=" && right && namedVar.TypeAndValue.Pointer && !namedVar.TypeAndValue.IsFunctionPointer
@@ -10626,6 +10793,11 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                     if (et != nullptr && et->isVoidTy())
                     {
                         LogVoidPointerArithmetic(ctx);
+                        right = left;
+                    }
+                    else if (IsOpaquePointee(ctx, et))
+                    {
+                        LogOpaquePointeeArithmetic(ctx);
                         right = left;
                     }
                     else
@@ -11418,9 +11590,13 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                     && RejectConsumeOfBorrowedByValueParamField(compiler, rightNV, ctx))
                     return finishStore(right);
                 const bool destIsUniqueIface = namedVar.TypeAndValue.IsFatInterfaceValue();
+                const auto* moveJoin = compiler->FindUniqueFieldReadJoin(rightNV.Primary);
                 EmitImplicitUniqueFieldMove(
                     rightNV, right, destination,
-                    destIsUniqueIface ? namedVar.TypeAndValue.TypeName : std::string(), ctx);
+                    destIsUniqueIface ? namedVar.TypeAndValue.TypeName : std::string(), ctx,
+                    /*allowOwningGlobalArms*/ moveJoin != nullptr
+                        && (rightNV.IsExplicitMove || rightNV.TypeAndValue.IsMove)
+                        && JoinArmsAllOwningUnique(*moveJoin));
                 if (!destIsUniqueIface)
                     compiler->EmitUniqueFieldDelete(
                         *compiler->builder, destination,
@@ -11558,7 +11734,9 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                 if (!emitted) return finishStore(right);
                 // A prvalue source is a temporary this statement owns, moved from above: only
                 // its moved-from C++ fields remain, its user destructor never runs on the husk.
-                if (fromTemp)
+                const bool sourceIsPrvalueSubobject = rightNV.IsRvalue
+                    && compiler->IsFieldOfOwnedStructTemp(source, rightNV.Primary);
+                if (fromTemp && !sourceIsPrvalueSubobject)
                     if (auto* dtor = compiler->GetOrCreateMovedFromShellDestructor(loweredType))
                         compiler->builder->CreateCall(dtor->getFunctionType(), dtor, { source });
                 if (!namedVar.CallerName.empty() && namedVar.FieldName.empty())
@@ -11743,8 +11921,12 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                     return finishStore(right);
                 if (RejectJoinedSourceIntoUniqueField(compiler, rightNV, ctx))
                     return finishStore(right);
+                const auto* moveJoin = compiler->FindUniqueFieldReadJoin(rightNV.Primary);
                 EmitImplicitUniqueFieldMove(rightNV, right, destination,
-                    destOwnsUniqueInterface ? namedVar.TypeAndValue.TypeName : std::string(), ctx);
+                    destOwnsUniqueInterface ? namedVar.TypeAndValue.TypeName : std::string(), ctx,
+                    /*allowOwningGlobalArms*/ moveJoin != nullptr
+                        && (rightNV.IsExplicitMove || rightNV.TypeAndValue.IsMove)
+                        && JoinArmsAllOwningUnique(*moveJoin));
             }
 
             // A desugared field is non-copyable; move its loaded wrapper after dropping the target.
@@ -11905,6 +12087,17 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                 && IsImplicitCopyableStringTemp(rightNV))
             {
                 rightStringImplicitCopied = AdoptImplicitStringTempCopy(rightNV, right, ctx);
+            }
+            // `t = e;` from a range-for variable: `e` borrows the live element slot, so a plain store
+            // made the destination a second owner of the element's buffer (double free). Copy.
+            if (operatorText == "=" && right != nullptr && !rightStringImplicitCopied
+                && rightNV.IsRangeForBorrow && !rightNV.TypeAndValue.IsMove
+                && !rightNV.TypeAndValue.Pointer && !namedVar.TypeAndValue.IsAlias
+                && rightNV.TypeAndValue.TypeName == "string"
+                && right->getType() == llvm::StructType::getTypeByName(*compiler->context, "string"))
+            {
+                right = compiler->EmitOwnedStringDeepCopy(right);
+                rightStringImplicitCopied = true;
             }
 
             // Same escape into a BORROWING destination (field, local, global, array element) with
@@ -13184,6 +13377,18 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                 if (auto* sliced = compiler->LoadCxxTrivialBaseCopy(rightNV, right,
                         namedVar.TypeAndValue.TypeName, /*assignment*/ true))
                     right = sliced;
+            if (operatorText == "=" && right != nullptr && right->getType()->isStructTy())
+            {
+                const auto& destinationType = namedVar.TypeAndValue;
+                const bool scalarDestination = !destinationType.IsInterface
+                    && !destinationType.IsFunctionPointer
+                    && (destinationType.IsPrimitive()
+                        || destinationType.Pointer || destinationType.ElemPointer);
+                if (scalarDestination)
+                    if (auto* converted = compiler->ConvertViaImplicitConversionOperator(
+                            right, destinationType, &rightNV))
+                        right = converted;
+            }
             auto* assignResult = derefAssign(right, rhsUnsigned);
             if (operatorText == "=" && right != nullptr && right->getType()->isStructTy()
                 && !namedVar.TypeAndValue.Pointer)

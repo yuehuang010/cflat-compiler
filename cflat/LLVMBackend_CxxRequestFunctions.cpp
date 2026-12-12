@@ -80,6 +80,22 @@ bool LLVMBackend::RequestGeneratedCxxWrapper(const CxxRequestGroup& group,
                                              bool persistOnSuccess,
                                              bool allowIncremental)
 {
+        // A non-trivial class into a C `...` is clang's default error that -Wno-everything silences
+        // to a run-time trap; the wrapper keeps it an error, as a plain C++ call has it. The pragma
+        // follows the request's own `#include` lines and every preamble stays an unchanged prefix.
+        std::string guardedSource = requestedSource;
+        {
+            size_t bodyAt = 0;
+            while (guardedSource.compare(bodyAt, 8, "#include") == 0)
+            {
+                const size_t end = guardedSource.find('\n', bodyAt);
+                if (end == std::string::npos) break;
+                bodyAt = end + 1;
+            }
+            guardedSource.insert(bodyAt,
+                "#pragma clang diagnostic push\n#pragma clang diagnostic error \"-Wnon-pod-varargs\"\n");
+            guardedSource += "\n#pragma clang diagnostic pop\n";
+        }
         // A wrapper that hands a CFlat closure to C++ names __cflat_closure<>: define it first.
         std::string withClosurePreamble;
         if (requestedSource.find("__cflat_closure<") != std::string::npos)
@@ -88,19 +104,19 @@ bool LLVMBackend::RequestGeneratedCxxWrapper(const CxxRequestGroup& group,
             if (requestedSource.find("__cflat_string_arg") != std::string::npos
                 || requestedSource.find("__cflat_move_string_arg") != std::string::npos)
                 withClosurePreamble += CxxClosureStringWrapperPreamble();
-            withClosurePreamble += requestedSource;
+            withClosurePreamble += guardedSource;
         }
         // NOINC2: a one-shot TU holds no earlier chunk, so it carries the [cpp] structs it names.
         std::string fallbackSource;
         if (!(UseCxxIncrementalRequests() && allowIncremental))
         {
-            const std::string& named = withClosurePreamble.empty() ? requestedSource
+            const std::string& named = withClosurePreamble.empty() ? guardedSource
                                                                    : withClosurePreamble;
             if (std::string missing = MissingGeneratedCxxRecordDefinitions(named); !missing.empty())
                 fallbackSource = std::move(missing) + named;
         }
         const std::string& wrapperSource = !fallbackSource.empty() ? fallbackSource
-            : withClosurePreamble.empty() ? requestedSource : withClosurePreamble;
+            : withClosurePreamble.empty() ? guardedSource : withClosurePreamble;
         const bool emitDefinitions = symbolSink_ == nullptr;
         const std::string negativeSource = BuildCxxRequestPrologue(group, {}, false) + wrapperSource;
         const std::vector<std::string> negativeArgs = BuildCxxRequestClangArgs(group);
@@ -170,6 +186,7 @@ bool LLVMBackend::RequestGeneratedCxxWrapper(const CxxRequestGroup& group,
                 error = stored.substr(0, split);
                 lastCxxWrapperNoViableAtRequest_ = negative.macros.front().value == 1;
                 lastCxxWrapperCause_ = stored.substr(split + 1, keysAt - split - 1);
+                lastCxxWrapperDiagnosticGroups_.clear();
                 lastCxxWrapperSelectedSymbol_ = stored.substr(symbolAt + 1);
                 std::vector<std::string> keys = storedFailureKeys(stored);
                 NoteCxxFailedInstantiations(keys);
@@ -179,6 +196,8 @@ bool LLVMBackend::RequestGeneratedCxxWrapper(const CxxRequestGroup& group,
         }
         lastCxxWrapperCause_.clear();
         pendingCxxWrapperCause_.clear();
+        lastCxxWrapperDiagnosticGroups_.clear();
+        pendingCxxWrapperDiagnosticGroups_.clear();
         lastCxxWrapperSelectedSymbol_.clear();
         pendingCxxWrapperSelectedSymbol_.clear();
         lastCxxWrapperCauseKeys_.clear();
@@ -227,6 +246,8 @@ bool LLVMBackend::RequestGeneratedCxxWrapper(const CxxRequestGroup& group,
         }
         lastCxxWrapperCause_ = std::move(pendingCxxWrapperCause_);
         pendingCxxWrapperCause_.clear();
+        lastCxxWrapperDiagnosticGroups_ = std::move(pendingCxxWrapperDiagnosticGroups_);
+        pendingCxxWrapperDiagnosticGroups_.clear();
         lastCxxWrapperSelectedSymbol_ = std::move(pendingCxxWrapperSelectedSymbol_);
         pendingCxxWrapperSelectedSymbol_.clear();
         lastCxxWrapperCauseKeys_ = std::move(pendingCxxWrapperCauseKeys_);
@@ -323,6 +344,7 @@ bool LLVMBackend::RequestGeneratedCxxWrapperUncached(const CxxRequestGroup& grou
             bool outsideUnbindable = false;
             auto runRequest = [&](bool emit, cflat_cinterop::ExtractResult& out,
                                   std::string& runError) {
+                lastCxxRequestDiagnosticGroups_.clear();
                 incrementalLocationChecked = false;
                 incrementalErrorsInsideWrapper = false;
                 incrementalErrorsInInstantiations = false;
@@ -350,6 +372,8 @@ bool LLVMBackend::RequestGeneratedCxxWrapperUncached(const CxxRequestGroup& grou
                     out = cflat_cinterop::ExtractResult();
                     const bool parsed = incremental->ParseRequest(req, req.source, out, runError);
                     requestDiagnostics = incremental->LastRequestDiagnostics();
+                    lastCxxRequestDiagnosticGroups_ =
+                        incremental->LastRequestDiagnosticGroups();
                     requestKeys.clear();
                     incrementalErrorsInInstantiations =
                         !incremental->LastRequestDiagnosticGroups().empty();
@@ -443,6 +467,7 @@ bool LLVMBackend::RequestGeneratedCxxWrapperUncached(const CxxRequestGroup& grou
             {
                 error = FirstCxxErrorLine(probeError);
                 pendingCxxWrapperCause_ = requestDiagnostics;
+                pendingCxxWrapperDiagnosticGroups_ = lastCxxRequestDiagnosticGroups_;
                 pendingCxxWrapperCauseKeys_ = requestKeys;
                 pendingCxxWrapperNoViableAtRequest_ = probe.firstErrorNoViableAtRequest;
                 if (failureInsideWrapper != nullptr)
@@ -483,6 +508,7 @@ bool LLVMBackend::RequestGeneratedCxxWrapperUncached(const CxxRequestGroup& grou
                     pendingCxxWrapperSelectedSymbol_ = probeSig->selectedBodyCalleeSymbol.empty()
                         ? probeSig->selectedCalleeSymbol : probeSig->selectedBodyCalleeSymbol;
                 pendingCxxWrapperCause_ = requestDiagnostics;
+                pendingCxxWrapperDiagnosticGroups_ = lastCxxRequestDiagnosticGroups_;
                 pendingCxxWrapperCauseKeys_ = requestKeys;
                 pendingCxxWrapperNoViableAtRequest_ = !probe.firstError.empty()
                     && probe.firstErrorNoViableAtRequest;
@@ -551,6 +577,7 @@ bool LLVMBackend::RequestGeneratedCxxWrapperUncached(const CxxRequestGroup& grou
                     {
                         error = FirstCxxErrorLine(emittedSig->bindRefusal);
                         pendingCxxWrapperCause_ = emittedSig->refusalCause;
+                        pendingCxxWrapperDiagnosticGroups_.clear();
                         pendingCxxWrapperCauseKeys_.clear();
                     }
                     return false;
@@ -2359,6 +2386,7 @@ bool LLVMBackend::RequestCxxFunctionTemplate(const std::string& functionName,
         if (!macroRetryable) return false;
         arguments = std::move(pristine);
         cxxMacroIdentitySuppressed_ = true;
+        DropUnnamedEnumMacroIdentity(arguments);
         return RequestCxxFunctionTemplateOnce(functionName, ownerType, explicitArgs, arguments,
                                               braceArguments, registeredName, error, infixOperator,
                                               uniqueRegistration);
@@ -2492,13 +2520,16 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
         };
         auto cflatTypeOf = [&](const NamedVariable& arg) {
             if (IsCxxNullTypedArgument(arg)) return std::string("std.nullptr_t");
-            std::string type = !arg.LiteralIdentity.empty()
-                ? arg.LiteralIdentity : arg.TypeAndValue.TypeName;
+            std::string type = CxxUnnamedEnumAliasForArgument(arg);
+            const bool unnamedEnumAlias = !type.empty();
+            if (type.empty())
+                type = !arg.LiteralIdentity.empty()
+                    ? arg.LiteralIdentity : arg.TypeAndValue.TypeName;
             const bool arrayBaseType = llvm::isa_and_nonnull<llvm::ArrayType>(arg.BaseType);
             bool pointer = arg.TypeAndValue.Pointer && !arrayBaseType;
             llvm::Type* valueType = arg.Primary != nullptr ? arg.Primary->getType() : arg.BaseType;
             // Unscoped C++ enums lowered to integers keep their identity only at the source.
-            if (!arg.InferSourceTypeName.empty()
+            if (!unnamedEnumAlias && !arg.InferSourceTypeName.empty()
                 && (IsCxxForeignNamespace(arg.InferSourceTypeName)
                     || IsCxxForeignTypeRegistered(arg.InferSourceTypeName)
                     || (cxxTypeOwnerGroup_.count(arg.InferSourceTypeName) != 0
@@ -2606,6 +2637,12 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
             {
                 base.pop_back();
                 ++pointerDepth;
+            }
+            if (std::string unnamed = CxxUnnamedEnumTypeSpelling(base); !unnamed.empty())
+            {
+                spelling = std::move(unnamed);
+                for (int i = 0; i < pointerDepth; ++i) spelling += " *";
+                return true;
             }
             const std::string enumKey = ResolveEnumTypeName(base);
             if (!enumKey.empty()
@@ -3122,8 +3159,23 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                     if (const std::string* unnamedEnum = CxxUnnamedEnumExpression(argument.Storage);
                         unnamedEnum != nullptr)
                     {
-                        const std::string parameter = "p" + std::to_string(flatParameterIndex++);
+                        const std::string parameter = "p"
+                            + std::to_string(parameterSpellings.size());
                         parameterSpellings.push_back("decltype(" + *unnamedEnum + ")");
+                        constructorArguments.push_back(parameter);
+                        continue;
+                    }
+                    if (const std::string unnamedEnumType =
+                            CxxUnnamedEnumArgumentTypeSpelling(argument);
+                        !unnamedEnumType.empty())
+                    {
+                        const std::string parameter = "p"
+                            + std::to_string(parameterSpellings.size());
+                        std::string spelling = unnamedEnumType;
+                        if (!argument.IsRvalue && argument.TypeAndValue.IsConstObject())
+                            spelling = "const " + spelling;
+                        if (IsProvenCxxScalarLvalue(argument)) spelling += " &";
+                        parameterSpellings.push_back(std::move(spelling));
                         constructorArguments.push_back(parameter);
                         continue;
                     }
@@ -3275,8 +3327,10 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                 && !braceForArgument(i)
                 && !stringLiteralArgument && provenLvalue;
             // Read before the rvalue marking below drops the storage that identifies it.
+            const std::string unnamedEnumValueType = classArgument ? std::string()
+                : CxxUnnamedEnumValueSpelling(arg);
             const std::string unnamedEnumType = classArgument ? std::string()
-                                                              : CxxUnnamedEnumValueSpelling(arg);
+                : CxxUnnamedEnumArgumentTypeSpelling(arg);
             /*
              * A scalar without lvalue proof IS an rvalue at a reference position: say so on the
              * argument, so overload matching and the call never take a source variable's address.
@@ -3509,12 +3563,20 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                 constSpelled = constSpelled || spelling.find("const ") != std::string::npos;
                 continue;
             }
+            else if (!unnamedEnumType.empty())
+                spelling = unnamedEnumType;
             else if (!cxxTemplateArgumentSpelling(cflatType, spelling))
                 return noMatch("an argument type cannot be spelled in C++");
             // A volatile class lvalue keeps its volatile in the wrapper, so clang ranks the template
             // against the same cv as the source site (a plain reference overload must not win).
             if (classArgument && (CxxReceiverCv(arg) & 2) != 0) PrependCv(spelling, "volatile ");
-            if (arg.TypeAndValue.CxxConstRef() && !arg.TypeAndValue.Pointer
+            if (!unnamedEnumType.empty() && !arg.IsRvalue
+                && arg.TypeAndValue.IsConstObject() && !spelling.starts_with("const "))
+            {
+                spelling = "const " + spelling;
+                constSpelled = true;
+            }
+            else if (arg.TypeAndValue.CxxConstRef() && !arg.TypeAndValue.Pointer
                 && !arg.TypeAndValue.IsCxxRefToPointer)
             {
                 spelling = "const " + spelling;
@@ -3634,8 +3696,8 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
             else
                 callArguments.push_back(parameter);
             // An unnamed-enum rvalue deduces the enum type in C++, not the int CFlat holds it as.
-            if (!unnamedEnumType.empty())
-                callArguments.back() = "static_cast<" + unnamedEnumType + ">("
+            if (!unnamedEnumValueType.empty())
+                callArguments.back() = "static_cast<" + unnamedEnumValueType + ">("
                     + callArguments.back() + ")";
             if (inlineStringLiteral)
                 literalCallArguments.emplace_back(callArguments.size() - 1,
@@ -5008,6 +5070,7 @@ bool LLVMBackend::RequestCxxFreeFunction(const std::string& functionName,
             if (!macroRetryable) return false;
             arguments = std::move(pristine);
             cxxMacroIdentitySuppressed_ = true;
+            DropUnnamedEnumMacroIdentity(arguments);
             if (!RequestCxxFreeFunctionImpl(functionName, explicitArgs, arguments, registeredName, error,
                                             infixOperator, infixLhsName, infixRhsName, adlCall,
                                             braceGroups, memberOwnerType, typeDefaultTrailing,
@@ -5027,6 +5090,103 @@ bool LLVMBackend::RequestCxxFreeFunction(const std::string& functionName,
         return SwitchCxxDirectByValueCall(functionName, arguments, registeredName, error,
                                           typeDefaultTrailing, nullptr, adlCall, nullptr,
                                           hasNontrivialCxxByValueArgument);
+}
+
+std::vector<LLVMBackend::VariadicDiagnostic> LLVMBackend::CxxRequestVariadicDiagnostics(
+    const std::vector<NamedVariable>& arguments) const
+{
+        std::vector<std::string> nonPodMessages;
+        for (const auto& group : lastCxxWrapperDiagnosticGroups_)
+            if (group.nonPodVarargs) nonPodMessages.push_back(group.message);
+        if (nonPodMessages.size() < 2)
+        {
+            std::vector<std::string> capturedMessages;
+            size_t start = 0;
+            while (start <= lastCxxWrapperCause_.size())
+            {
+                const size_t end = lastCxxWrapperCause_.find('\n', start);
+                const std::string line = lastCxxWrapperCause_.substr(
+                    start, end == std::string::npos ? std::string::npos : end - start);
+                if (line.starts_with("cannot pass object of non-trivial type")
+                    || line.starts_with("cannot pass non-trivial object of type"))
+                    capturedMessages.push_back(line);
+                if (end == std::string::npos) break;
+                start = end + 1;
+            }
+            if (capturedMessages.size() > nonPodMessages.size())
+                nonPodMessages = std::move(capturedMessages);
+        }
+        if (nonPodMessages.size() < 2) return {};
+
+        std::vector<size_t> nontrivialArguments;
+        std::vector<std::string> nontrivialArgumentSpellings;
+        for (size_t i = 0; i < arguments.size(); ++i)
+        {
+            const std::string aggregate = AggregateVariadicArgumentType(arguments[i]);
+            if (!aggregate.empty() && IsForeignNontrivialCxxClass(aggregate))
+            {
+                std::string spelling;
+                if (!CxxSpellingForCflatType(aggregate, spelling)) return {};
+                if (spelling.starts_with("::")) spelling.erase(0, 2);
+                nontrivialArguments.push_back(i);
+                nontrivialArgumentSpellings.push_back(std::move(spelling));
+            }
+        }
+        if (nontrivialArguments.size() != nonPodMessages.size()) return {};
+
+        auto namedType = [](const std::string& message) {
+            size_t start = message.find(" of type '");
+            if (start != std::string::npos)
+                start += std::string(" of type '").size();
+            else
+            {
+                start = message.find(" type '");
+                if (start == std::string::npos) return std::string();
+                start += std::string(" type '").size();
+            }
+            const size_t end = message.find('\'', start);
+            return end == std::string::npos ? std::string() : message.substr(start, end - start);
+        };
+
+        std::vector<VariadicDiagnostic> diagnostics;
+        diagnostics.reserve(nonPodMessages.size());
+        std::vector<bool> matchedArguments(nontrivialArguments.size(), false);
+        for (size_t i = 0; i < nonPodMessages.size(); ++i)
+        {
+            const std::string messageType = namedType(nonPodMessages[i]);
+            if (messageType.empty()) return {};
+            size_t matchedIndex = nontrivialArguments.size();
+            for (size_t j = 0; j < nontrivialArgumentSpellings.size(); ++j)
+                if (nontrivialArgumentSpellings[j] == messageType)
+                {
+                    if (matchedIndex != nontrivialArguments.size()) return {};
+                    matchedIndex = j;
+                }
+            if (matchedIndex == nontrivialArguments.size() || matchedArguments[matchedIndex]) return {};
+            matchedArguments[matchedIndex] = true;
+            const NamedVariable& arg = arguments[nontrivialArguments[matchedIndex]];
+            VariadicDiagnostic diagnostic;
+            diagnostic.message = "clang: " + nonPodMessages[i];
+            diagnostic.expectedText = diagnostic.message;
+            if (arg.SourceExpressionContext != nullptr
+                && arg.SourceExpressionContext->getStart() != nullptr)
+            {
+                diagnostic.line = arg.SourceExpressionContext->getStart()->getLine();
+                diagnostic.column = arg.SourceExpressionContext->getStart()->getCharPositionInLine();
+            }
+            else if (arg.IdentifierLine > 0)
+            {
+                diagnostic.line = static_cast<size_t>(arg.IdentifierLine);
+                diagnostic.column = static_cast<size_t>(arg.IdentifierColumn);
+            }
+            else
+            {
+                diagnostic.line = currentLine;
+                diagnostic.column = currentColumn;
+            }
+            diagnostics.push_back(std::move(diagnostic));
+        }
+        return diagnostics;
 }
 
 bool LLVMBackend::HasNontrivialCxxByValueArgument(const std::string& functionName,
@@ -6237,7 +6397,9 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                 spelling = it->second;
             else
             {
-                spelling = key;
+                // An unnamed enum's CFlat key is not C++: spell its alias.
+                spelling = CxxUnnamedEnumTypeSpelling(key);
+                if (spelling.empty()) spelling = key;
                 for (size_t pos = 0; (pos = spelling.find('.', pos)) != std::string::npos; pos += 2)
                     spelling.replace(pos, 1, "::");
             }
@@ -6567,6 +6729,20 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                         constructorArguments.push_back(parameter);
                         continue;
                     }
+                    if (const std::string unnamedEnumType =
+                            CxxUnnamedEnumArgumentTypeSpelling(argument);
+                        !unnamedEnumType.empty())
+                    {
+                        const std::string parameter = "p"
+                            + std::to_string(parameterSpellings.size());
+                        std::string spelling = unnamedEnumType;
+                        if (!argument.IsRvalue && argument.TypeAndValue.IsConstObject())
+                            spelling = "const " + spelling;
+                        if (IsProvenCxxScalarLvalue(argument)) spelling += " &";
+                        parameterSpellings.push_back(std::move(spelling));
+                        constructorArguments.push_back(parameter);
+                        continue;
+                    }
                     if (IsCxxNullTypedArgument(argument))
                     {
                         parameterSpellings.push_back("std::nullptr_t");
@@ -6730,6 +6906,16 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                 callArguments.push_back("p" + std::to_string(parameterIndex));
                 continue;
             }
+            const std::string unnamedEnumType = CxxUnnamedEnumArgumentTypeSpelling(arg);
+            if (!unnamedEnumType.empty())
+            {
+                spelling = unnamedEnumType;
+                if (!arg.IsRvalue && arg.TypeAndValue.IsConstObject())
+                {
+                    spelling = "const " + spelling;
+                    constSpelled = true;
+                }
+            }
             if (CxxThinFunctionPointerSpelling(type, spelling))
             {
                 if (IsCxxFunctionDesignatorArgument(arg))
@@ -6768,7 +6954,8 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                 constSpelled = constSpelled || spelling.find("const ") != std::string::npos;
                 continue;
             }
-            if (!enumSpelling(type, spelling) && !CxxSpellingForCflatType(cflatType, spelling))
+            if (spelling.empty() && !enumSpelling(type, spelling)
+                && !CxxSpellingForCflatType(cflatType, spelling))
             {
                 error = std::format("C++ free function '{}' has an argument type that cannot be spelled in C++",
                                     functionName);

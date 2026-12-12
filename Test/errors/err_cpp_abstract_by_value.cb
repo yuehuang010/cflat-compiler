@@ -1,0 +1,32 @@
+// CXXCRASH: an abstract C++ class is no complete object, so a by-value parameter, a by-value return,
+// a CFlat struct field and an `auto` local copied from a base pointer are refused like a spelled
+// local (clang: "parameter / return / field / variable type 'Abstract' is an abstract class").
+// Pre-fix they compiled, and the copied object's vtable called the pure virtual at run time.
+// An `alias` local or parameter binds in place and stays legal.
+import cpp "cpp_interop_poly.h";
+import cpp "cpp_interop_poly.cpp";
+
+expect_error("cannot take a by-value parameter of C++ class 'cpppoly.Abstract': it is abstract") {
+    int byValue(cpppoly.Abstract shape) { return shape.pure(); }
+}
+
+expect_error("cannot return a value of C++ class 'cpppoly.Abstract': it is abstract") {
+    cpppoly.Abstract returnCopy(cpppoly.Abstract* shape) { return *shape; }
+}
+
+expect_error("cannot declare a field of C++ class 'cpppoly.Abstract': it is abstract") {
+    struct AbstractHolder { cpppoly.Abstract inner; int k; };
+}
+
+int viaPointer(cpppoly.Abstract* shape) { return shape.pure(); }
+int viaAlias(alias cpppoly.Abstract shape) { return shape.pure(); }
+
+extern int main()
+{
+    cpppoly.Abstract* none = nullptr;
+    expect_error("cannot declare a local of C++ class 'cpppoly.Abstract': it is abstract") {
+        auto copied = *none;
+    }
+    alias cpppoly.Abstract bound = *none;   // an alias binds in place: no object is created
+    return 0;
+}

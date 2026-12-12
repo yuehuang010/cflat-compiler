@@ -5,6 +5,20 @@
 #include <llvm/IR/IntrinsicInst.h>
 #include "MainListener_ExpressionsShared.h"
 
+// The C spelling of an unsigned field for the brace narrowing check: CFlat's `u32` / `u64` names do not map.
+static std::string CxxNarrowingFieldSpelling(const LLVMBackend::TypeAndValue& fieldType)
+{
+    if (fieldType.Pointer || fieldType.IsUnsignedInteger() == -1) return fieldType.TypeName;
+    switch (fieldType.IsUnsignedInteger())
+    {
+    case 8: return "unsigned char";
+    case 16: return "unsigned short";
+    case 32: return "unsigned int";
+    case 64: return "unsigned long long";
+    default: return fieldType.TypeName;
+    }
+}
+
 std::string MainListener::UniqueHiddenGlobalName(LLVMBackend* compiler, const std::string& kind)
 {
         const std::string prefix = std::string(1, char(1)) + "cflat.array_view." + kind + ".";
@@ -1066,7 +1080,9 @@ bool MainListener::EmitForeignCxxValueIntoSlot(
                                                      && sourceNV.OwningStructName.empty()
                                                      && !sourceNV.IsCxxMoveSelected
                                                      && !compiler->IsOwnedTempValue(sourceNV));
-            if (sourceNV.IsElementAccess && sourceNV.IsRvalue)
+            // An element of an owned holder temp is destroyed by that holder's full dtor.
+            if (sourceNV.IsElementAccess && sourceNV.IsRvalue
+                && !compiler->IsFieldOfOwnedStructTemp(sourceNV.Storage, sourceNV.Primary))
                 DestroyForeignCxxRelocationSource(sourceNV);
             // A moved-from C++ object remains alive and still needs its destructor. A CFlat move
             // parameter aliases caller storage, so only its last-use cleanup belongs to the caller.
@@ -1280,6 +1296,14 @@ bool MainListener::EmitOneFieldInit(
             && !fieldType.IsArrayView && fieldType.ConstArraySize == 0
             && (compiler->IsForeignNontrivialCxxClass(fieldType.TypeName)
                 || fieldNeedsClangMovePick);
+        const bool movePrvalueSubobject = destinationIsFresh
+            && rightNV.IsRvalue && !rightNV.IsExplicitMove
+            && rightNV.Storage != nullptr && !fieldType.Pointer && !fieldType.ElemPointer
+            && !fieldType.IsArrayView && fieldType.ConstArraySize == 0
+            && compiler->ResolveTypeAlias(rightNV.TypeAndValue.TypeName)
+                == compiler->ResolveTypeAlias(fieldType.TypeName)
+            && compiler->IsLoweredCFlatOnlyStruct(fieldType.TypeName)
+            && compiler->IsFieldOfOwnedStructTemp(rightNV.Storage, rightNV.Primary);
         llvm::Value* loweredFieldTemp = nullptr;
         if (!destinationIsFresh && compiler->IsLoweredCFlatOnlyStruct(fieldType.TypeName)
             && !rightNV.TypeAndValue.Pointer && rightNV.Primary != nullptr)
@@ -1528,6 +1552,70 @@ bool MainListener::EmitOneFieldInit(
                 val = compiler->AdjustCxxPointerForStore(
                     fieldType, rightNV.TypeAndValue, val, braceDest);
         }
+        // A class value into a scalar or pointer field converts through its implicit conversion
+        // operator, as `=` and a declaration do; else its bytes landed raw on the field.
+        // The operator's result judged here (clang); the scalar check below must not re-judge it with the
+        // class source's own signedness.
+        bool classSourceChecked = false;
+        if (val != nullptr && val->getType()->isStructTy() && fieldType.ConstArraySize == 0)
+            if (auto* fieldLLVMType = compiler->GetType(fieldType);
+                fieldLLVMType != nullptr && (fieldLLVMType->isIntegerTy()
+                    || fieldLLVMType->isFloatingPointTy() || fieldLLVMType->isPointerTy()))
+            {
+                LLVMBackend::TypeAndValue intermediate;
+                if (auto* converted = compiler->ConvertViaImplicitConversionOperator(val, fieldType, &rightNV,
+                                                                                     &intermediate))
+                {
+                    // A class source is never a constant: the operator's result must fit the field (clang).
+                    // A C++ field takes the full scalar rule; a CFlat struct keeps its integer-only check.
+                    const bool cxxField = compiler->IsCxxRecord(typeName);
+                    if ((cxxField ? (fieldLLVMType->isIntegerTy() || fieldLLVMType->isFloatingPointTy())
+                                  : fieldLLVMType->isIntegerTy())
+                        && compiler->GetType(intermediate) != nullptr)
+                    {
+                        LLVMBackend::NamedVariable result;
+                        result.TypeAndValue = intermediate;
+                        result.Primary = llvm::UndefValue::get(compiler->GetType(intermediate));
+                        LLVMBackend::CxxBraceArgument resultBrace;
+                        resultBrace.elements.push_back(result);
+                        std::string narrowingError;
+                        if (!compiler->CheckCxxBraceNarrowing(resultBrace,
+                                cxxField ? CxxNarrowingFieldSpelling(fieldType) : fieldType.TypeName,
+                                std::format("{}.{}", displayTypeName, fieldName), "field", narrowingError,
+                                /*boolElement*/ cxxField))
+                        {
+                            LogErrorContext(braceValueSite, narrowingError);
+                            return false;
+                        }
+                    }
+                    classSourceChecked = true;
+                    val = converted;
+                }
+                else if (auto* st = llvm::cast<llvm::StructType>(val->getType());
+                         st->hasName() && compiler->IsCxxRecord(st->getName().str())
+                         && !fieldType.IsInterface && !fieldType.IsFunctionPointer)
+                {
+                    LogErrorContext(errCtx, std::format(
+                        "cannot brace-initialize field '{}.{}' of type '{}' with a value of C++ class '{}': "
+                        "no implicit conversion applies",
+                        displayTypeName, fieldName, SpellType(*compiler, fieldType),
+                        SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName = st->getName().str() })));
+                    return false;
+                }
+                else if (auto* st = llvm::dyn_cast<llvm::StructType>(val->getType());
+                         st != nullptr && st->hasName()
+                         && compiler->IsDataStructure(st->getName().str())
+                         && !compiler->IsCxxRecord(st->getName().str())
+                         && !fieldType.Pointer && !fieldType.ElemPointer
+                         && !fieldType.IsInterface && !fieldType.IsFunctionPointer
+                         && (fieldLLVMType->isIntegerTy() || fieldLLVMType->isFloatingPointTy()))
+                {
+                    LogErrorContext(errCtx, std::format(
+                        "cannot brace-initialize scalar field '{}.{}' of type '{}' with CFlat aggregate '{}'",
+                        displayTypeName, fieldName, SpellType(*compiler, fieldType), st->getName().str()));
+                    return false;
+                }
+            }
 
         // A string LITERAL is a 'const char*', never a 'T*' - the brace leg of the same gate the
         // declarator and `=` paths apply, so no spelling can seed a struct pointer with characters.
@@ -1598,7 +1686,7 @@ bool MainListener::EmitOneFieldInit(
             // Brace-init always targets a FRESH slot, so a self-assign is impossible here. There is no
             // second copy path in brace-init, so the copied flag is unused.
             bool braceCopied = false;
-            if (!isForeignCxxField
+            if (!isForeignCxxField && !movePrvalueSubobject
                 && RejectOwningValueCopyIntoField(rightNV, val, false, braceCopied, errCtx))
                 return false;
         }
@@ -1724,15 +1812,50 @@ bool MainListener::EmitOneFieldInit(
             auto* fieldLLVMType = compiler->GetType(fieldType);
             // The range check runs before the same-LLVM-type shortcut: '{ f = (u32)4294967295 }'
             // into an int field has equal types but does not fit.
-            if (fieldLLVMType != nullptr && !fieldLLVMType->isIntegerTy(1)
+            if (fieldLLVMType != nullptr
                 && (fieldLLVMType->isIntegerTy() || fieldLLVMType->isFloatingPointTy()))
             {
                 // Named brace fields ('{ f = v }'): T119 constant fit applies to this store.
                 LLVMBackend::NativeBraceScope braceScope(*compiler);
+                if (compiler->IsCxxRecord(typeName) && !classSourceChecked)
+                {
+                    LLVMBackend::CxxBraceArgument fieldBrace;
+                    fieldBrace.elements.push_back(rightNV);
+                    fieldBrace.elements.back().Primary = val;
+                    // A constant expression is checked by its folded value (clang); a runtime leaf is refused.
+                    // Constant shapes with no fold here are accepted, as master did.
+                    llvm::APInt constantValue;
+                    llvm::ConstantFP* foldedFloat = nullptr;
+                    auto constantKind = val->getType()->isFloatingPointTy()
+                        ? compiler->EvaluateCxxBraceFloatConstant(val, rightNV.TypeAndValue, foldedFloat)
+                        : compiler->EvaluateCxxBraceConstant(val, rightNV.TypeAndValue, constantValue);
+                    if (rightNV.CxxBraceSignedOverflow)
+                        constantKind = LLVMBackend::CxxBraceConstantKind::NonConstant;
+                    // A floating source into an integer field narrows whatever its value (clang): never skipped.
+                    if (val->getType()->isFloatingPointTy() && fieldLLVMType->isIntegerTy()
+                        && constantKind == LLVMBackend::CxxBraceConstantKind::Unfoldable)
+                        constantKind = LLVMBackend::CxxBraceConstantKind::NonConstant;
+                    // A folded floating constant is checked by its value; a runtime leaf stays the source itself.
+                    if (constantKind == LLVMBackend::CxxBraceConstantKind::Known && foldedFloat != nullptr)
+                        fieldBrace.elements.back().Primary = foldedFloat;
+                    if (constantKind == LLVMBackend::CxxBraceConstantKind::Known && !foldedFloat)
+                        fieldBrace.elements.back().CxxConstantValue = llvm::ConstantInt::get(
+                            llvm::cast<llvm::IntegerType>(val->getType()), constantValue.getZExtValue());
+                    std::string narrowingError;
+                    if (constantKind != LLVMBackend::CxxBraceConstantKind::Unfoldable
+                        && !compiler->CheckCxxBraceNarrowing(fieldBrace, CxxNarrowingFieldSpelling(fieldType),
+                            std::format("{}.{}", displayTypeName, fieldName), "field", narrowingError,
+                            /*boolElement*/ true))
+                    {
+                        LogErrorContext(braceValueSite, narrowingError);
+                        return false;
+                    }
+                }
                 // The loaded value is no longer a constant; the literal source is checked here.
                 compiler->RefuseNarrowingBraceConstant(rightNV.Primary, rightIsUnsigned, fieldLLVMType,
                     fieldType.IsUnsignedInteger() != -1);
-                if (fieldLLVMType != val->getType())
+                // A bool field takes the truth test below, not a width conversion.
+                if (fieldLLVMType != val->getType() && !fieldLLVMType->isIntegerTy(1))
                     val = compiler->ConvertScalarToType(val, fieldLLVMType, rightIsUnsigned,
                         fieldType.IsUnsignedInteger() != -1);
             }
@@ -1767,6 +1890,16 @@ bool MainListener::EmitOneFieldInit(
                 && !destinationIsFresh && isForeignCxxField
                 && rightNV.TypeAndValue.TypeName != fieldType.TypeName
                 && !val->getType()->isStructTy();
+            if (movePrvalueSubobject)
+            {
+                if (!EmitLoweredValueIntoSlot(compiler, fieldType.TypeName, gep, rightNV, val,
+                                              errCtx, "into a struct field"))
+                    return false;
+                destination = gep;
+                compiler->NoteUnwindPartial(LLVMBackend::UnwindPartialEntry::Kind::Slot,
+                                            gep, fieldType.TypeName);
+                return true;
+            }
             if (!destinationIsFresh && fieldType.IsUnique
                 && fieldType.Pointer)
                 compiler->EmitUniqueFieldDelete(
@@ -2069,6 +2202,10 @@ llvm::Value* MainListener::ParseFieldDefaultInitializer(
             if (slot == nullptr && classType != nullptr)
                 slot = compiler->AllocaAtEntry(classType, nullptr, "field.cxx.init");
             // A tie CFlat cannot judge, or a candidate it drops, is clang's: the same test a local runs.
+            if (const std::string cvError = compiler->CxxCtorConstScalarReferenceError(
+                    field.TypeName, { source }, /*allowExplicit*/ false);
+                !cvError.empty())
+                LogErrorContext(ae, cvError);
             std::string why;
             bool nullPointerCandidate = false;
             std::vector<LLVMBackend::NamedVariable> ctorVars{ source };
@@ -3640,6 +3777,34 @@ void MainListener::EmitFieldInitializer(
                         EmitFieldInitializer(nestedDestination, nestedField.TypeName, nested,
                                              nestedFresh, nullptr, false,
                                              nestedDestination, &nestedField.TypeName);
+                    resumeCompletedObject();
+                    continue;
+                }
+
+                const auto& nestedItems = nested->fieldInit();
+                const bool nestedScalar = !nestedField.Pointer && !nestedField.ElemPointer
+                    && !nestedField.IsArrayView && nestedField.ConstArraySize == 0
+                    && nestedField.ConstInnerDimensions.empty()
+                    && LLVMBackend::IsPrimitiveTypeName(
+                        compiler->ResolveTypeAlias(nestedField.TypeName));
+                // Only C++ aggregates take a one-element nested brace; native structs keep refusing it.
+                if (nestedScalar && compiler->IsCxxRecord(typeName) && nestedItems.size() == 1
+                    && nestedItems.front()->Identifier() == nullptr
+                    && nestedItems.front()->initializerList() == nullptr
+                    && nestedItems.front()->assignmentExpression().size() == 1)
+                {
+                    // A one-element nested brace copy-list-initializes the scalar field.
+                    auto* scalarInit = nestedItems.front();
+                    size_t savedCastOcc = compiler->BeginCastOccurrence();
+                    size_t thisCastOcc = compiler->CurrentCastOccurrence();
+                    auto ownedTempMark = compiler->MarkOwnedTemps();
+                    auto rightNV = ParseAssignmentExpressionNamed(
+                        scalarInit->assignmentExpression(0));
+                    rightNV.CastOccurrenceId = thisCastOcc;
+                    compiler->EndCastOccurrence(savedCastOcc);
+                    suspendCompletedObject(&fieldName);
+                    EmitOneFieldInit(structPtr, sd, typeName, fieldName, rightNV, ownedTempMark,
+                                     scalarInit, destinationIsFresh, deferForeignReplacementDrop);
                     resumeCompletedObject();
                     continue;
                 }

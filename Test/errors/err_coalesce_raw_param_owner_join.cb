@@ -1,0 +1,40 @@
+// A raw `R*` param or a borrowed copy is no owner: a moved '??' join must not take its arm into an
+// owning destination (a `unique R*` return, an `auto` or a `unique R*` declaration). Master refused the
+// first two spellings and double freed the caller's pointee in the third.
+
+struct Res
+{
+    int id = 0;
+    ~Res() { }
+};
+
+expect_error("cannot return this value") {
+    unique Res* retRawParam(Res* bp)
+    {
+        unique Res* d = new Res();
+        return move (bp ?? d);
+    }
+}
+
+expect_error("requires an addressable source (field or local)") {
+    int autoRawParam(Res* bp)
+    {
+        unique Res* d = new Res();
+        auto y = move (bp ?? d);
+        return y->id;
+    }
+}
+
+expect_error("requires an addressable source (field or local)") {
+    int declRawParam(Res* bp)
+    {
+        unique Res* d = new Res();
+        unique Res* y = move (bp ?? d);
+        return y->id;
+    }
+}
+
+extern int main()
+{
+    return 0;
+}

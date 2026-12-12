@@ -514,7 +514,10 @@ std::string MainListener::InstantiateGenericFunction(const std::string& baseName
         {
             const auto& outer = compilerLLVM->gts.activeInstantiationOrigin;
             fnOrigin.templateName = baseName;
-            if (outer.valid)
+            const bool macroCall = compilerLLVM->IsCxxMacroFunctionTemplate(baseName);
+            // A macro called from a user-written generic body reports its own line there; only a
+            // macro expanded inside another macro keeps the outer use site.
+            if (outer.valid && (!macroCall || outer.macroExpansion))
             {
                 // Instantiated from inside another template body: keep the site the user wrote.
                 fnOrigin.file = outer.file;
@@ -528,6 +531,7 @@ std::string MainListener::InstantiateGenericFunction(const std::string& baseName
                 fnOrigin.column = compilerLLVM->currentColumn;
             }
             fnOrigin.valid = !fnOrigin.file.empty();
+            fnOrigin.macroExpansion = macroCall;
             for (const auto& arg : typeArgs)
                 if (arg.size() > 2 && arg.ends_with("[]")) fnOrigin.viewArgs.push_back(arg);
         }

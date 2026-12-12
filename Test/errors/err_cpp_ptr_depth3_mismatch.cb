@@ -1,4 +1,8 @@
 import cpp "cpp_interop_deepptr.hpp";
+import cpp "cpp_opaqueptr_never.hpp";
+import cpp "cpp_opaqueptr_never.cpp";
+import cpp "cpp_interop_opaque_fwd.hpp";
+import "c_opaque_struct.h";
 import "c_interop_deepptr.h";
 
 extern int main()
@@ -287,4 +291,90 @@ expect_error("cannot convert 'function<int()>' to 'function<int()>*' implicitly:
         function<int()>* bad = g;
         return 0;
     }
+}
+
+// A truly opaque pointee (no import completes it) has no size: pointer arithmetic and delete are
+// refused at the operand, never a verifier failure. Derefs, sizeof and indexing were already refused.
+expect_error("pointer arithmetic on a pointer to an incomplete type is not allowed") {
+    int opqErrAdd() { OpqNeverDefined* p = opq_never_make(); OpqNeverDefined* q = p + 1; return 0; }
+}
+expect_error("pointer arithmetic on a pointer to an incomplete type is not allowed") {
+    int opqErrSub() { OpqNeverDefined* p = opq_never_make(); OpqNeverDefined* q = p - 1; return 0; }
+}
+expect_error("pointer arithmetic on a pointer to an incomplete type is not allowed") {
+    int opqErrIntPlus() { OpqNeverDefined* p = opq_never_make(); OpqNeverDefined* q = 1 + p; return 0; }
+}
+expect_error("pointer arithmetic on a pointer to an incomplete type is not allowed") {
+    int opqErrAddEq() { OpqNeverDefined* p = opq_never_make(); p += 1; return 0; }
+}
+expect_error("pointer arithmetic on a pointer to an incomplete type is not allowed") {
+    int opqErrSubEq() { OpqNeverDefined* p = opq_never_make(); p -= 1; return 0; }
+}
+expect_error("pointer arithmetic on a pointer to an incomplete type is not allowed") {
+    int opqErrPostInc() { OpqNeverDefined* p = opq_never_make(); p++; return 0; }
+}
+expect_error("pointer arithmetic on a pointer to an incomplete type is not allowed") {
+    int opqErrPostDec() { OpqNeverDefined* p = opq_never_make(); p--; return 0; }
+}
+expect_error("pointer difference: the element type has no size") {
+    int opqErrDiff() { OpqNeverDefined* p = opq_never_make(); long d = p - opq_never_null(); return 0; }
+}
+expect_error("cannot 'delete' 'OpqNeverDefined': its type is incomplete here") {
+    int opqErrDelete() { OpqNeverDefined* p = opq_never_make(); delete p; return 0; }
+}
+expect_error("type 'OpqNeverDefined' is incomplete here (its layout is not available at this point)") {
+    int opqErrDeref() { OpqNeverDefined* p = opq_never_make(); auto v = *p; return 0; }
+}
+expect_error("sizeof/alignof: type 'OpqNeverDefined' is incomplete") {
+    int opqErrSizeofDeref() { OpqNeverDefined* p = opq_never_make(); return sizeof(*p); }
+}
+expect_error("cannot index 'OpqNeverDefined*'") {
+    int opqErrIndex() { OpqNeverDefined* p = opq_never_make(); auto v = p[0]; return 0; }
+}
+expect_error("Unknown identifier 'v'") {
+    int opqErrMember() { OpqNeverDefined* p = opq_never_make(); return p->v; }
+}
+
+// C opaque records have no element size or destructor when no import completes them.
+expect_error("pointer arithmetic on a pointer to an incomplete type is not allowed") {
+    int cOpqErrAdd() { Opq* p = opq_make(); Opq* q = p + 1; return 0; }
+}
+expect_error("pointer arithmetic on a pointer to an incomplete type is not allowed") {
+    int cOpqErrSub() { Opq* p = opq_make(); Opq* q = p - 1; return 0; }
+}
+expect_error("pointer arithmetic on a pointer to an incomplete type is not allowed") {
+    int cOpqErrIntPlus() { Opq* p = opq_make(); Opq* q = 1 + p; return 0; }
+}
+expect_error("pointer arithmetic on a pointer to an incomplete type is not allowed") {
+    int cOpqErrAddEq() { Opq* p = opq_make(); p += 1; return 0; }
+}
+expect_error("pointer arithmetic on a pointer to an incomplete type is not allowed") {
+    int cOpqErrSubEq() { Opq* p = opq_make(); p -= 1; return 0; }
+}
+expect_error("pointer arithmetic on a pointer to an incomplete type is not allowed") {
+    int cOpqErrPostInc() { Opq* p = opq_make(); p++; return 0; }
+}
+expect_error("pointer arithmetic on a pointer to an incomplete type is not allowed") {
+    int cOpqErrPostDec() { Opq* p = opq_make(); p--; return 0; }
+}
+expect_error("cannot 'delete' 'Opq': its type is incomplete here") {
+    int cOpqErrDelete() { Opq* p = opq_make(); delete p; return 0; }
+}
+
+// A zero-size CFlat struct defined LATER: its size is known only once the body is set, so the
+// refusal comes at module end, at the diff site, as for a defined-first struct.
+expect_error("pointer difference: the element type has no size");
+int pdEmptyDiff(PdEmptyE* p, PdEmptyE* q) { return (int)(q - p); }
+struct PdEmptyE { };
+
+// IOSFWD: <iosfwd> only declares std::wostream here, so it binds as an opaque shell; clang refuses
+// sizeof, a by-value copy and a member call on it too (incomplete type).
+expect_error("sizeof/alignof: type 'std.wostream' is incomplete") {
+    int iosfwdErrSizeof() { return (int)sizeof(std.wostream); }
+}
+expect_error("type 'std.wostream' is incomplete here (its layout is not available at this point)") {
+    int iosfwdErrCopy(std.wostream* p) { std.wostream v = *p; return 0; }
+}
+expect_error("Unknown identifier 'good'") {
+    int iosfwdErrMember(std.wostream* p) { return p->good() ? 1 : 0; }
 }

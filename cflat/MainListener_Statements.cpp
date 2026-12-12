@@ -1,6 +1,7 @@
 #include "MainListener.h"
 #include <llvm/Support/SaveAndRestore.h>
 #include <llvm/Analysis/ValueTracking.h>
+#include <llvm/Analysis/LoopInfo.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/IntrinsicInst.h>
 
@@ -1462,6 +1463,10 @@ void MainListener::ParseDestructuringDeclaration(CFlatParser::DestructuringDecla
         }
 
         const auto& structData = compiler->GetDataStructure(rhsType);
+        const bool tupleSourceIsOwnedTemp = compiler->IsOwnedTempValue(rhsNV);
+        const bool tupleSourceIsTemporary = rhsNV.IsRvalue
+            || tupleSourceIsOwnedTemp
+            || rhsNV.Storage == nullptr;
         auto entries = ctx->destructuringEntry();
 
         if (entries.size() != structData.StructFields.size())
@@ -1485,24 +1490,65 @@ void MainListener::ParseDestructuringDeclaration(CFlatParser::DestructuringDecla
                 fieldIdx++;
             }
 
-            // `_` is the discard wildcard: skip binding this slot entirely. The value stays in
-            // the tuple, so the tuple's own destructor frees it (no extra var -> no double-free).
+            const auto& fieldType = structData.StructFields[fieldIdx];
+            auto* gep = compiler->CreateStructGEP(structType, tupleAlloca, fieldIdx);
+            auto* fieldLLVMType = compiler->GetType(fieldType);
+
+            // A temporary's discarded field has no named owner to release it at scope exit.
             if (entry->declarationSpecifiers() == nullptr && varName == "_")
+            {
+                if (tupleSourceIsTemporary)
+                {
+                    LLVMBackend::NamedVariable discarded;
+                    discarded.TypeAndValue = fieldType;
+                    discarded.Storage = gep;
+                    discarded.BaseType = fieldLLVMType;
+                    discarded.IsOwning = fieldType.IsUnique;
+                    compiler->DropValue(discarded);
+                    compiler->builder->CreateStore(
+                        llvm::Constant::getNullValue(fieldLLVMType), gep);
+                }
                 continue;
+            }
 
             // Two entry forms: `T name` (explicit type) or a bare `name` whose type is inferred
             // from the corresponding tuple field. A bare identifier other than `_` always infers.
             LLVMBackend::TypeAndValue declType = entry->declarationSpecifiers() != nullptr
                 ? static_cast<LLVMBackend::TypeAndValue>(ParseDeclarationSpecifiers(entry->declarationSpecifiers()))
                 : static_cast<LLVMBackend::TypeAndValue>(structData.StructFields[fieldIdx]);
+            if ((declType.TypeName == "var" || declType.TypeName == "auto")
+                && !compiler->IsDataStructure(declType.TypeName))
+                declType = fieldType;
 
-            auto* gep = compiler->CreateStructGEP(structType, tupleAlloca, fieldIdx);
-            auto* fieldLLVMType = compiler->GetType(structData.StructFields[fieldIdx]);
-            auto* fieldVal = compiler->builder->CreateLoad(fieldLLVMType, gep);
+            llvm::Value* fieldVal = compiler->builder->CreateLoad(fieldLLVMType, gep);
+
+            // A named tuple keeps ownership of its fields, so copy copyable owners into locals.
+            // Temporary tuples transfer bound fields and clear their source slots.
+            const bool sameFieldType = declType.TypeName == fieldType.TypeName
+                && declType.Pointer == fieldType.Pointer
+                && declType.IsArrayView == fieldType.IsArrayView;
+            if (!tupleSourceIsTemporary && !rhsNV.TypeAndValue.IsMove && sameFieldType
+                && !fieldType.Pointer && !fieldType.IsArrayView
+                && fieldVal->getType()->isStructTy())
+            {
+                if (fieldType.TypeName == "string")
+                    fieldVal = compiler->EmitOwnedStringDeepCopy(fieldVal);
+                else if (compiler->IsOwningValueType(fieldType.TypeName)
+                    && compiler->IsCopyableType(fieldType.TypeName))
+                {
+                    LLVMBackend::NamedVariable copySource;
+                    copySource.Storage = gep;
+                    copySource.BaseType = fieldLLVMType;
+                    copySource.TypeAndValue = fieldType;
+                    fieldVal = EmitCopyableOwnerCopy(copySource, fieldVal, ctx);
+                }
+            }
 
             // Allocate and store into the new variable
             auto* alloca = compiler->CreateAlloca(fieldLLVMType);
             compiler->builder->CreateStore(fieldVal, alloca);
+            if (tupleSourceIsTemporary)
+                compiler->builder->CreateStore(llvm::Constant::getNullValue(fieldLLVMType), gep);
 
             declType.VariableName = varName;
             LLVMBackend::NamedVariable namedVar;
@@ -1512,6 +1558,9 @@ void MainListener::ParseDestructuringDeclaration(CFlatParser::DestructuringDecla
             compiler->SetStackVariable(varName, namedVar);
             compiler->RecordMoveGenBind(varName); // fresh tuple-destructure binding
         }
+
+        if (tupleSourceIsOwnedTemp)
+            compiler->UnregisterOwnedStructTemp(tupleAlloca);
     }
 
 void MainListener::CollectCasesFromStatement(CFlatParser::StatementContext* stmt, SwitchContext& ctx) {
@@ -1935,11 +1984,18 @@ void MainListener::LogInterfaceReturnDangle(antlr4::ParserRuleContext* ctx, cons
  * debug intrinsic) - a call could then write it - or when the walk grows past its bound.
  */
 bool MainListener::ReachingPointerSlotStores(llvm::AllocaInst* slot, llvm::BasicBlock* atBlock,
-        llvm::Instruction* before, std::vector<llvm::Value*>& stored)
+        llvm::Instruction* before, std::vector<llvm::Value*>& stored, bool* crossesBackEdge,
+        std::vector<llvm::Value*>* backEdgeOnly)
 {
         if (slot == nullptr || atBlock == nullptr || !slot->getAllocatedType()->isPointerTy()
             || slot->isArrayAllocation())
             return false;
+        if (crossesBackEdge != nullptr) *crossesBackEdge = false;
+        if (backEdgeOnly != nullptr) backEdgeOnly->clear();
+        // Built only for a caller that asks about back edges (the dominance test is the back-edge test).
+        std::unique_ptr<llvm::DominatorTree> dom;
+        if (crossesBackEdge != nullptr || backEdgeOnly != nullptr)
+            dom = std::make_unique<llvm::DominatorTree>(*atBlock->getParent());
         for (llvm::User* user : slot->users())
         {
             if (auto* reload = llvm::dyn_cast<llvm::LoadInst>(user); reload != nullptr && reload->getType()->isPointerTy())
@@ -1953,11 +2009,18 @@ bool MainListener::ReachingPointerSlotStores(llvm::AllocaInst* slot, llvm::Basic
                 continue;
             return false;
         }
-        std::unordered_set<llvm::BasicBlock*> visited;
-        std::vector<std::pair<llvm::BasicBlock*, llvm::Instruction*>> work{ { atBlock, before } };
+        // Each work item carries whether its path took a loop back edge; `visited` is keyed by (block, crossed).
+        // A store reached only over a back edge is the flag: a loop that never stores the slot adds no flag.
+        struct Step { llvm::BasicBlock* block; llvm::Instruction* from; bool crossed; };
+        std::unordered_set<llvm::BasicBlock*> visited[2];
+        std::vector<Step> work{ { atBlock, before, false } };
+        // Keyed by the store instruction: two stores of one value are two reaching definitions.
+        std::unordered_set<llvm::StoreInst*> reachedUncrossed;
+        std::vector<llvm::StoreInst*> reachedCrossed;
+        std::vector<llvm::StoreInst*> reached;
         while (!work.empty())
         {
-            auto [block, from] = work.back();
+            auto [block, from, crossed] = work.back();
             work.pop_back();
             bool killed = false;
             for (auto it = from != nullptr ? from->getIterator() : block->end(); it != block->begin();)
@@ -1965,15 +2028,45 @@ bool MainListener::ReachingPointerSlotStores(llvm::AllocaInst* slot, llvm::Basic
                 --it;
                 if (auto* store = llvm::dyn_cast<llvm::StoreInst>(&*it); store != nullptr && store->getPointerOperand() == slot)
                 {
-                    stored.push_back(store->getValueOperand());
+                    llvm::Value* value = store->getValueOperand();
+                    stored.push_back(value);
+                    reached.push_back(store);
+                    if (crossed) reachedCrossed.push_back(store);
+                    else reachedUncrossed.insert(store);
                     killed = true;
                     break;
                 }
             }
             if (killed) continue;
             for (llvm::BasicBlock* pred : llvm::predecessors(block))
-                if (visited.insert(pred).second) work.emplace_back(pred, nullptr);
-            if (stored.size() > 64 || visited.size() > 4096) return false;
+            {
+                const bool next = crossed || (dom != nullptr && dom->dominates(block, pred));
+                if (visited[next ? 1 : 0].insert(pred).second) work.push_back({ pred, nullptr, next });
+            }
+            if (stored.size() > 64 || visited[0].size() + visited[1].size() > 4096) return false;
+        }
+        if (crossesBackEdge != nullptr || backEdgeOnly != nullptr)
+        {
+            for (llvm::StoreInst* hit : reachedCrossed)
+                if (reachedUncrossed.count(hit) == 0)
+                {
+                    if (crossesBackEdge != nullptr) *crossesBackEdge = true;
+                    if (backEdgeOnly != nullptr) backEdgeOnly->push_back(hit->getValueOperand());
+                }
+            if (crossesBackEdge == nullptr) return true;
+            // A loop around the use that stores the slot: a reaching store from outside it is a first-pass value.
+            llvm::LoopInfo loops(*dom);
+            for (llvm::Loop* loop = loops.getLoopFor(atBlock); loop != nullptr; loop = loop->getParentLoop())
+            {
+                bool storesSlot = false;
+                for (llvm::BasicBlock* block : loop->blocks())
+                    for (llvm::Instruction& inst : *block)
+                        if (auto* store = llvm::dyn_cast<llvm::StoreInst>(&inst); store != nullptr && store->getPointerOperand() == slot)
+                            storesSlot = true;
+                if (!storesSlot) continue;
+                for (llvm::StoreInst* hit : reached)
+                    if (!loop->contains(hit->getParent())) *crossesBackEdge = true;
+            }
         }
         return true;
     }
@@ -3363,6 +3456,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
         const auto returnOwnedTempMark = compiler->MarkOwnedTemps();
         // Evaluate via NV path so we can inspect bond info alongside ownership.
         LLVMBackend::NamedVariable returnNV;
+        bool movedUniqueCoalesceReturn = false;
         // Thread a function<> return type into a returned lambda literal so the
         // lambda's invoker is typed from the function's declared return type
         // (`return () => {...};`) instead of defaulting to void. Mirrors the
@@ -3609,6 +3703,13 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             const auto& returnType = compiler->currentFunctionReturnTV;
             const bool uniqueReturnDestination = compiler->IsCoreUniqueType(returnType.TypeName)
                 || (returnType.Pointer && returnType.IsUnique && !returnType.ElemPointer);
+            const auto* movedReturnJoin = compiler->FindUniqueFieldReadJoin(returnNV.Primary);
+            movedUniqueCoalesceReturn = uniqueReturnDestination
+                && returnNV.IsExplicitMove && TopLevelMoveExpression(assignExpr) != nullptr
+                && compiler->FindNullCoalesceJoin(returnNV.Primary) != nullptr
+                && movedReturnJoin != nullptr && JoinArmsAllOwningUnique(*movedReturnJoin);
+            if (movedUniqueCoalesceReturn)
+                compiler->MarkNullCoalesceJoinMovedOut(returnNV.Primary);
             if (uniqueReturnDestination && returnNV.IsExplicitMove
                 && compiler->MoveSourceIsAddressBorrow(returnNV))
                 compiler->LogBorrowedMoveSlotError();
@@ -4081,9 +4182,14 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                 && returnNV.TypeAndValue.TypeName == returnTypeName)
             {
                 compiler->SetCurrentDebugLocation(errCtx->getStart()->getLine());
-                if (compiler->EmitLoweredMemberwiseCopy(returnTypeName, structType, cxxSretDest,
-                                                        returnNV.Storage,
-                                                        "into the return slot"))
+                const bool returnPrvalueSubobject = returnNV.IsRvalue
+                    && compiler->IsFieldOfOwnedStructTemp(returnNV.Storage, returnNV.Primary);
+                const bool emitted = returnPrvalueSubobject
+                    ? compiler->EmitLoweredMemberwiseMove(returnTypeName, structType, cxxSretDest,
+                                                          returnNV.Storage, "into the return slot")
+                    : compiler->EmitLoweredMemberwiseCopy(returnTypeName, structType, cxxSretDest,
+                                                          returnNV.Storage, "into the return slot");
+                if (emitted)
                 {
                     finishLoweredReturn();
                     return;
@@ -4701,6 +4807,8 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                 && localNV.TypeAndValue.TypeName == compiler->currentFunctionReturnTypeName
                 && !compiler->currentFunctionReturnTV.Pointer
                 && !localNV.IsAliasBorrow && !localNV.BorrowsOwnedString
+                // A range-for variable's Storage is the container's element slot, not a local.
+                && !localNV.IsRangeForBorrow
                 && localNV.BorrowedUniqueField.empty()
                 && !compiler->IsBorrowStringParamStorage(localNV.Storage)
                 && !IsBorrowedStructParameter(compiler, retName);
@@ -4982,6 +5090,8 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                 }
                 if (const auto* join = compiler->FindNullCoalesceJoin(value))
                 {
+                    // A join moved into an owning raw declaration hands its arms to the caller.
+                    if (join->MovedOutToOwner) return;
                     for (const auto& arm : join->Arms)
                         walkJoinArms(arm.Value, "??", true);
                     return;
@@ -5117,8 +5227,11 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
         // it; CreateCoreUniqueFromRawPointerCall deliberately treats an unmarked rvalue call as
         // an ownership handoff, which is wrong for a borrowed plain-pointer call result.
         const bool coreUniqueValueReturn = !aliasRefReturn
-            && !compiler->currentFunctionReturnTV.Pointer
-            && compiler->IsCoreUniqueType(compiler->currentFunctionReturnTV.TypeName);
+            && ((!compiler->currentFunctionReturnTV.Pointer
+                    && compiler->IsCoreUniqueType(compiler->currentFunctionReturnTV.TypeName))
+                || (compiler->currentFunctionReturnTV.Pointer
+                    && compiler->currentFunctionReturnTV.IsUnique
+                    && !compiler->currentFunctionReturnTV.ElemPointer));
         if (coreUniqueValueReturn && returnNV.IsBorrowed
             && returnNV.ChainedAssignSlot != nullptr
             && IsChainedAssignmentShape(assignExpr))
@@ -5133,9 +5246,15 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                 returnNV.CallerName = slotName;
             }
         }
+        // A moved `??` join returned as unique: null the taken arm on its own predecessor, as the
+        // declaration consumer does, or the callee's local dtors free the pointer being returned.
+        if (movedUniqueCoalesceReturn && right != nullptr)
+            EmitImplicitUniqueFieldMove(returnNV, right, nullptr, {}, assignExpr,
+                /*allowOwningGlobalArms*/ true);
         const bool rawPointerReturn = coreUniqueValueReturn
             && right != nullptr && right->getType()->isPointerTy()
             && (returnNV.TypeAndValue.Pointer
+                || movedUniqueCoalesceReturn
                 || llvm::isa<llvm::ConstantPointerNull>(right));
         if (rawPointerReturn)
         {
@@ -6074,7 +6193,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             LLVMBackend::TypeAndValue retDest;
             retDest.TypeName = compiler->currentFunctionReturnTypeName;
             if (auto* converted =
-                    compiler->ConvertViaImplicitConversionOperator(right, retDest))
+                    compiler->ConvertViaImplicitConversionOperator(right, retDest, &returnNV))
             {
                 right = converted;
                 returnConvertedByOperator = true;
@@ -6115,6 +6234,8 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
         llvm::Value* retStorage = returnNV.Storage;
         if (retStorage == nullptr && !returnNV.CallerName.empty())
             retStorage = compiler->FindVariableStorage(returnNV.CallerName).Storage;
+        if (returnConvertedByOperator)
+            retStorage = nullptr;
 
         // Interface return upcast. When the function's declared return type is an
         // interface (LLVM { ptr vtable, ptr data } fat pointer), box a concrete
@@ -6429,7 +6550,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
         if (!frameLocalPointerReturn && !compiler->currentFunctionReturnTV.Pointer
             && !compiler->currentFunctionReturnTV.IsAlias && right != nullptr
             && right->getType()->isStructTy())
-            if (auto* returned = compiler->builder->GetInsertBlock()->getTerminator();
+            if (auto* returned = compiler->builder->GetInsertBlock()->getTerminatorOrNull();
                 llvm::isa_and_nonnull<llvm::ReturnInst>(returned))
             {
                 ReturnedStructFrameCandidate candidate{
@@ -8539,7 +8660,22 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                     auto condTyped = ParseConditionalExpression(condAssignCtx->conditionalExpression());
                     condVal = condTyped.value;
                     condIsUnsigned = condTyped.isUnsigned;
+                    if (condTyped.hasSourceType)
+                    {
+                        switchCtx.condType = condTyped.sourceType;
+                        switchCtx.hasCondType = true;
+                    }
                     ProcessPlusPlus();
+                }
+                else if (switchCtx.isStringSwitch && condAssignCtx != nullptr)
+                {
+                    auto condNamed = ParseAssignmentExpressionNamed(condAssignCtx);
+                    condVal = condNamed.Primary;
+                    switchCtx.condType = condNamed.TypeAndValue;
+                    switchCtx.hasCondType = true;
+                    condIsUnsigned = condNamed.TypeAndValue.IsUnsignedInteger() == 1;
+                    ProcessPlusPlus();
+                    EnsureOperatorBoolForValue(condVal);
                 }
                 else
                 {
@@ -8680,8 +8816,30 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                 }
                 else if (switchCtx.isStringSwitch)
                 {
-                    // String switch: emit if-else chain using strcmp on _ptr (field 0)
-                    auto* strPtr = compiler->builder->CreateExtractValue(condVal, { 0u });
+                    const auto& sourceType = switchCtx.condType;
+                    const std::string sourceTypeName = sourceType.TypeName.empty()
+                        ? std::string() : compiler->ResolveTypeAlias(
+                            compiler->ResolveQualifiedName(sourceType.TypeName));
+                    auto* condLLVMType = condVal != nullptr ? condVal->getType() : nullptr;
+                    const bool isStringValue = condStrTy != nullptr && condLLVMType == condStrTy;
+                    const bool isCStringPointer = condLLVMType != nullptr
+                        && condLLVMType->isPointerTy()
+                        && ((sourceTypeName == "char"
+                        && !sourceType.IsArrayView && sourceType.ValuePointerDepth() == 1
+                        && sourceType.Pointer)
+                            || compiler->JoinIsCharPointer(condVal, true));
+                    auto literal = StringLiteralExpressionValue(condAssignCtx);
+                    const bool isNarrowStringLiteral = literal.has_value()
+                        && literal->IsNarrowOrUtf8 && !literal->HasExpressionSegment;
+                    const bool isStringLiteralPointer = isNarrowStringLiteral
+                        && condLLVMType != nullptr && condLLVMType->isPointerTy();
+                    if (!isStringValue && !isCStringPointer && !isStringLiteralPointer)
+                        LogErrorContext(expression,
+                            "string case labels require a 'string' or 'char*' switch operand");
+
+                    llvm::Value* strPtr = isStringValue
+                        ? compiler->builder->CreateExtractValue(condVal, { 0u })
+                        : condVal;
                     auto* strcmpFn = compiler->GetOrDeclareStrcmp();
                     auto* i32Zero = compiler->builder->getInt32(0);
 

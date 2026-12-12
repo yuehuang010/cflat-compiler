@@ -695,6 +695,8 @@ std::string MangleFunctionType(const LLVMBackend& compiler,
 static std::string GenericLocalEnumDisplayName(const LLVMBackend& compiler,
                                                const std::string& spelling)
 {
+    if (std::string unnamed = compiler.CxxUnnamedEnumDisplayName(spelling); !unnamed.empty())
+        return unnamed;
     const std::string enumKey = compiler.ResolveEnumTypeName(spelling);
     if (enumKey != spelling || !compiler.IsGenericLocalEnumKey(enumKey)) return {};
     const size_t dot = enumKey.rfind('.');

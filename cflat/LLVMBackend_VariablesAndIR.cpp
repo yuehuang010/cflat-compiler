@@ -534,6 +534,11 @@ llvm::Value* LLVMBackend::CreateLocalVariable(const TypeAndValue& typeValue, llv
                     "it can only be used through a pointer", SpellType(*this, typeValue)));
             type = builder->getInt8Ty();  // sized placeholder; the error already aborts the compile
         }
+        // `auto x = *base` or a by-value parameter of an abstract class: clang refuses the object,
+        // and its copied vtable calls the pure virtual at run time.
+        else if (!typeValue.Pointer && !typeValue.IsAlias && storageElement != nullptr
+                 && storageElement->isStructTy())
+            RejectAbstractCxxClass(typeValue.TypeName, "declare a local of");
         // GetType returns [N x T] for fixed-size arrays; passing N again as element-count
         // would allocate N x [N x T] - an N x N over-allocation (int[1024] -> 4MB not 4KB).
         if (typeValue.ConstArraySize > 0)
@@ -2153,6 +2158,10 @@ llvm::StructType* LLVMBackend::CreateStructType(const std::string& name,
                 // monomorphization, BEFORE the drain that instantiates this very interface.
                 if (!typeValue.Pointer)
                     RecordInterfaceMaterialization(typeValue.TypeName, "the type of a struct field");
+                // A by-value field of an abstract C++ class is no complete object (clang refuses it).
+                if (!typeValue.Pointer && !typeValue.IsAlias && !typeValue.IsInterface
+                    && !typeValue.IsArrayView && !IsCxxRecord(name))
+                    RejectAbstractCxxClass(typeValue.TypeName, "declare a field of");
                 auto* fieldType = GetType(typeValue);
                 std::string genericBase = std::string(MangledBase(typeValue.TypeName));
                 bool genericShell = genericBase != "unique"

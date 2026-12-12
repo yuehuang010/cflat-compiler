@@ -59,6 +59,8 @@ public:
         // FailureKey: the TU's failure scope, the error's real file:line:col, the Itanium name
         // of the innermost instantiation Sema reported it in, and the error line ("" outside one).
         std::string key;
+        std::string message;
+        bool nonPodVarargs = false;
     };
     // The same diagnostics, one entry per error.
     const std::vector<DiagnosticGroup>& LastRequestDiagnosticGroups() const;

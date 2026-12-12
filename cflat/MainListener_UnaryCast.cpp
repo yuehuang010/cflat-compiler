@@ -1956,6 +1956,33 @@ void MainListener::PropagateCxxPrvalueSubobject(LLVMBackend::NamedVariable& fiel
         const LLVMBackend::NamedVariable& parent,
         const LLVMBackend::TypeAndValue& fieldType, bool fieldIsPointer) const
 {
+        const std::string parentType = compilerLLVM->ResolveTypeAlias(parent.TypeAndValue.TypeName);
+        const std::string fieldTypeName = compilerLLVM->ResolveTypeAlias(fieldType.TypeName);
+        const bool parentIsLoweredHolderTemp = !IsPointerLikeParent(parent.TypeAndValue)
+            && !parent.TypeAndValue.IsAlias
+            && compilerLLVM->IsLoweredCFlatOnlyStruct(parentType)
+            && compilerLLVM->HasForeignNontrivialCxxField(parentType)
+            && (compilerLLVM->IsOwnedTempValue(parent)
+                || (parent.Primary != nullptr
+                    && compilerLLVM->LoweredSretTempOf(parent.Primary,
+                        parent.Primary->getType()) != nullptr)
+                || (parent.IsRvalue && parent.Storage != nullptr
+                    && compilerLLVM->IsFieldOfOwnedStructTemp(parent.Storage, parent.Primary)));
+        const bool fieldIsForeignValue = !fieldIsPointer && !fieldType.Pointer && !fieldType.ElemPointer
+            && !fieldType.IsAlias && !fieldType.IsCxxRef() && !fieldType.IsRvalueRef
+            && !fieldType.IsArrayView && !fieldType.IsFlexibleArrayMember
+            && compilerLLVM->HasForeignNontrivialCxxField(fieldTypeName);
+        if (parentIsLoweredHolderTemp && fieldIsForeignValue)
+        {
+            ClearCxxPrvalueProvenance(field);
+            field.IsRvalue = true;
+            if (compilerLLVM->IsCxxRecord(fieldTypeName))
+            {
+                field.IsCxxPrvalueSubobject = true;
+                field.CxxPrvalueOwnerType = fieldTypeName;
+            }
+            return;
+        }
         const bool parentIsPrvalueObject = !IsPointerLikeParent(parent.TypeAndValue)
             && !parent.TypeAndValue.IsCxxRef()
             && (IsCxxTemporaryPrvalue(parent) || parent.IsCxxPrvalueSubobject
@@ -3136,6 +3163,27 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                     || (operandCategory < 0 && namedVar.IsRvalue))
                     && !constReferenceResult && !xvalueOperand ? nullptr : namedVar.Storage;
                 auto newValue = this->LoadNamedVariable(namedVar);
+                if (namedVar.TypeAndValue.IsUnsignedInteger() == -1)
+                {
+                    llvm::APInt operandValue;
+                    bool knownOperand = false;
+                    if (auto* constant = llvm::dyn_cast_or_null<llvm::ConstantInt>(newValue))
+                    {
+                        operandValue = constant->getValue();
+                        knownOperand = true;
+                    }
+                    else if (auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(newValue))
+                    {
+                        auto* global = llvm::dyn_cast<llvm::GlobalVariable>(load->getPointerOperand());
+                        if (global != nullptr && global->isConstant())
+                            knownOperand = compiler->EvaluateCxxBraceConstant(
+                                newValue, namedVar.TypeAndValue, operandValue)
+                                == LLVMBackend::CxxBraceConstantKind::Known;
+                    }
+                    if (knownOperand && operandValue.getBitWidth() >= 32
+                        && operandValue.isMinSignedValue())
+                        namedVar.CxxBraceSignedOverflow = true;
+                }
                 // r3: a runtime narrow operand marks the negation (C: the int result of a narrow operand).
                 const unsigned unaryMark = newValue == nullptr || llvm::isa<llvm::Constant>(newValue) ? 0u
                     : LLVMBackend::ArithOperandNarrowWidth(NamedArithOperand(namedVar, newValue));

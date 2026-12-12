@@ -4483,3 +4483,10 @@ inline std::vector<int*>& carrMutPtrVec() { static std::vector<int*> v{&carrData
 inline int carrReadDataN() { return carrDataN; }
 // CARR: a C++ array of const pointers is const at its element level only.
 inline int* const carrCxxPArr[2] = { &carrDataN, &carrDataN };
+
+// CPPENUMU: an unsigned int arithmetic result widened to a 64-bit C++ parameter is zero-extended,
+// as clang++ does; the enums give their enumerators an unsigned underlying type.
+enum CuaBig { CUA_BG1 = 1, CUA_BGBIG = 0x80000000u };
+enum CuaU : unsigned int { CUA_EU1 = 1, CUA_EU2 = 2 };
+inline long long cuaPassLL(long long v) { return v; }
+inline unsigned long long cuaPassULL(unsigned long long v) { return v; }

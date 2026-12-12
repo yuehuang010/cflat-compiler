@@ -4,6 +4,19 @@
 // The implicit twin (BitRef::operator bool) converts at every one of those, so each leg here
 // discriminates on the `explicit` keyword alone, not on the shape.
 import cpp "cpp_interop_proxy.h";
+import cpp "cpp_interop_cxxconv.hpp";
+
+int proxy_refq_pick(int v) { return 1; }
+int proxy_refq_pick(double v) { return 2; }
+int proxy_r9_pick(int v) { return 1; }
+int proxy_r9_pick(double v) { return 2; }
+import cpp "cpp_interop_lamconv.h";
+int lamconvThinLong(long v) { return (int)v; }
+
+int proxy_two_long(long v) { return 1; }
+int proxy_two_float(float v) { return 1; }
+int proxy_two_short(short v) { return 1; }
+int proxy_two_bool(bool v) { return 1; }
 
 bool proxy_explicit_return(ExplicitBool e)
 {
@@ -17,6 +30,20 @@ bool proxy_explicit_return(ExplicitBool e)
 
 extern int main()
 {
+    // REFQOP: `operator double() &&` and `operator int()` tie for a prvalue argument (clang: ambiguous).
+    expect_error("ambiguous call to 'proxy_refq_pick'") {
+        int r = proxy_refq_pick(cxxconv.CxxRefqR2());
+    }
+
+    // REFQOP round 3: `operator int() const&` and `operator double() const` tie for a prvalue (clang: ambiguous).
+    expect_error("ambiguous call to 'proxy_r9_pick'") {
+        int r = proxy_r9_pick(cxxconv.CxxRefqR9());
+    }
+    // Round 4: with the explicit `&&` member out, int() const& and double() const tie again (clang: ambiguous).
+    expect_error("ambiguous call to 'proxy_r9_pick'") {
+        int r11 = proxy_r9_pick(cxxconv.CxxRefqR11());
+    }
+
     expect_error("cannot convert 'ExplicitBool' to 'bool'") {
         ExplicitBool e = ExplicitBool(1);
         bool b = e;
@@ -47,6 +74,49 @@ extern int main()
     expect_error("ambiguous call to 'ovl_two': no candidate ranks better") {
         Both bt = default;
         int r = ovl_two(bt);
+    }
+
+    expect_error("conversion from 'Two' to 'long' is ambiguous") {
+        Two two = default;
+        int r = proxy_two_long(two);
+    }
+    expect_error("conversion from 'Two' to 'float' is ambiguous") {
+        Two two = default;
+        int r = proxy_two_float(two);
+    }
+    expect_error("conversion from 'Two' to 'short' is ambiguous") {
+        Two two = default;
+        int r = proxy_two_short(two);
+    }
+    expect_error("conversion from 'Two' to 'bool' is ambiguous") {
+        Two two = default;
+        int r = proxy_two_bool(two);
+    }
+
+    expect_error("conversion from 'cxxconv::CxcRefAmbig' to 'cxxconv::CxcAmbigTracked' is ambiguous") {
+        cxxconv.CxcRefAmbig cr = cxxconv.CxcRefAmbig(5);
+        cxxconv.CxcAmbigTracked c = cr;
+    }
+
+    expect_error("cannot initialize C++ class 'cxxconv.CxcTracked' from this expression") {
+        cxxconv.CxcHExplicitRef h = cxxconv.CxcHExplicitRef(5);
+        cxxconv.CxcTracked c = h;
+    }
+    // LAMCONV: tied operators into a function value's scalar slot (Lambda, function<>, bare function).
+    expect_error("conversion from 'Two' to 'long' is ambiguous") {
+        Lambda<int(long)> lamFn = (long v) => { return (int)v; };
+        Two two = default;
+        int r = lamFn(two);
+    }
+    expect_error("conversion from 'Two' to 'long' is ambiguous") {
+        function<int(long)> thinFn = lamconvThinLong;
+        Two two = default;
+        int r = thinFn(two);
+    }
+    expect_error("conversion from 'LamShortDouble' to 'long' is ambiguous") {
+        function cal = lamconvThinLong;
+        LamShortDouble sd = default;
+        int r = cal(sd);
     }
     return 0;
 }

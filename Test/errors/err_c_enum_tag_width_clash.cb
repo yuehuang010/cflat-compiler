@@ -1,0 +1,6 @@
+// One C enum tag with a 4-byte backing, then a C++ view widened to long long: sizeof would depend on import order, refused.
+import "c_tag_enum_width.h";
+expect_error("is defined differently in");
+import cpp "c_tag_enum_width.hpp";
+
+extern int main() { return 0; }

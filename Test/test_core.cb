@@ -1730,9 +1730,227 @@ int testStringInterpolation()
     return passed;
 }
 
+string switchStringValue()
+{
+    return "b";
+}
+
+int switchStringAllocCount = 0;
+int switchStringFreeCount = 0;
+void switchStringAuditAlloc(void* p, u64 size) { if (p != nullptr) switchStringAllocCount++; }
+void switchStringAuditFree(void* p) { if (p != nullptr) switchStringFreeCount++; }
+move string switchConsumeString(move string value) { return value; }
+
 int testStringSwitch()
 {
     int passed = 0;
+
+    {
+        int literalResult = 0;
+        switch ("b")
+        {
+            case "b": literalResult = 7; break;
+            default: literalResult = 9; break;
+        }
+        passed += Test("switch_literal_scrutinee", literalResult, 7);
+    }
+    {
+        int parenResult = 0;
+        switch (("b"))
+        {
+            case "b": parenResult = 7; break;
+            default: parenResult = 9; break;
+        }
+        passed += Test("switch_paren_literal_scrutinee", parenResult, 7);
+    }
+    {
+        int ternaryResult = 0;
+        switch (true ? "b" : "c")
+        {
+            case "b": ternaryResult = 7; break;
+            default: ternaryResult = 9; break;
+        }
+        passed += Test("switch_ternary_literal_scrutinee", ternaryResult, 7);
+    }
+    {
+        int parenTernaryResult = 0;
+        int c = 1;
+        switch ((c ? "b" : "c"))
+        {
+            case "b": parenTernaryResult = 7; break;
+            default: parenTernaryResult = 9; break;
+        }
+        passed += Test("switch_parenthesized_ternary_literal_scrutinee", parenTernaryResult, 7);
+    }
+    {
+        int nestedTernaryResult = 0;
+        int c = 1;
+        switch (c ? (c ? "b" : "c") : "d")
+        {
+            case "b": nestedTernaryResult = 7; break;
+            default: nestedTernaryResult = 9; break;
+        }
+        passed += Test("switch_nested_ternary_literal_scrutinee", nestedTernaryResult, 7);
+    }
+    {
+        int mixedCstrResult = 0;
+        int c = 1;
+        const char* p = "b";
+        switch (c ? "b" : p)
+        {
+            case "b": mixedCstrResult = 7; break;
+            default: mixedCstrResult = 9; break;
+        }
+        passed += Test("switch_ternary_literal_cstr_scrutinee", mixedCstrResult, 7);
+    }
+    {
+        const char* cstr = "b";
+        int cstrResult = 0;
+        switch (cstr)
+        {
+            case "b": cstrResult = 7; break;
+            default: cstrResult = 9; break;
+        }
+        passed += Test("switch_const_char_pointer_scrutinee", cstrResult, 7);
+    }
+    {
+        int callResult = 0;
+        switch (switchStringValue())
+        {
+            case "b": callResult = 7; break;
+            default: callResult = 9; break;
+        }
+        passed += Test("switch_call_result_scrutinee", callResult, 7);
+    }
+    {
+        int moveResult = 0;
+        switchStringAllocCount = 0;
+        switchStringFreeCount = 0;
+        __alloc_audit_hook = switchStringAuditAlloc;
+        __free_audit_hook = switchStringAuditFree;
+        {
+            string s = "b";
+            switch (move s)
+            {
+                case "b": moveResult = 7; break;
+                default: moveResult = 9; break;
+            }
+        }
+        __alloc_audit_hook = nullptr;
+        __free_audit_hook = nullptr;
+        passed += Test("switch_move_string_scrutinee", moveResult, 7);
+        passed += Test("switch_move_borrowed_string_alloc_free",
+            switchStringAllocCount * 10 + switchStringFreeCount, 0);
+    }
+    {
+        int consumeResult = 0;
+        switchStringAllocCount = 0;
+        switchStringFreeCount = 0;
+        __alloc_audit_hook = switchStringAuditAlloc;
+        __free_audit_hook = switchStringAuditFree;
+        {
+            string s = "a" + "b";
+            switch (switchConsumeString(move s))
+            {
+                case "ab": consumeResult = 7; break;
+                default: consumeResult = 9; break;
+            }
+        }
+        __alloc_audit_hook = nullptr;
+        __free_audit_hook = nullptr;
+        passed += Test("switch_consumed_string_call_scrutinee", consumeResult, 7);
+        passed += Test("switch_consumed_string_call_alloc_free",
+            switchStringAllocCount * 100 + switchStringFreeCount * 10, 110);
+    }
+    {
+        int concatResult = 0;
+        switch ("a" + "b")
+        {
+            case "ab": concatResult = 7; break;
+            default: concatResult = 9; break;
+        }
+        passed += Test("switch_concat_temporary_scrutinee", concatResult, 7);
+    }
+    {
+        string concatenated = "a" + "b";
+        int localConcatResult = 0;
+        switch (concatenated)
+        {
+            case "ab": localConcatResult = 7; break;
+            default: localConcatResult = 9; break;
+        }
+        passed += Test("switch_concat_string_scrutinee", localConcatResult, 7);
+    }
+    {
+        function<string()> makeString = () => "b";
+        int lambdaResult = 0;
+        switch (makeString())
+        {
+            case "b": lambdaResult = 7; break;
+            default: lambdaResult = 9; break;
+        }
+        passed += Test("switch_lambda_call_scrutinee", lambdaResult, 7);
+    }
+    {
+        string left = "b";
+        string right = "c";
+        int ternaryResult = 0;
+        switch (true ? left : right)
+        {
+            case "b": ternaryResult = 7; break;
+            default: ternaryResult = 9; break;
+        }
+        passed += Test("switch_ternary_string_values", ternaryResult, 7);
+    }
+    {
+        string value = "c";
+        int mixedStringTernaryResult = 0;
+        int c = 1;
+        switch (c ? "b" : value)
+        {
+            case "b": mixedStringTernaryResult = 7; break;
+            default: mixedStringTernaryResult = 9; break;
+        }
+        passed += Test("switch_ternary_literal_string_scrutinee", mixedStringTernaryResult, 7);
+    }
+    {
+        int castResult = 0;
+        switch ((string)"b")
+        {
+            case "b": castResult = 7; break;
+            default: castResult = 9; break;
+        }
+        passed += Test("switch_cast_string_scrutinee", castResult, 7);
+    }
+    {
+        int ctorResult = 0;
+        switch (string("b"))
+        {
+            case "b": ctorResult = 7; break;
+            default: ctorResult = 9; break;
+        }
+        passed += Test("switch_constructed_string_scrutinee", ctorResult, 7);
+    }
+    {
+        string localString = "b";
+        int variableResult = 0;
+        switch (localString)
+        {
+            case "b": variableResult = 7; break;
+            default: variableResult = 9; break;
+        }
+        passed += Test("switch_string_variable_scrutinee", variableResult, 7);
+    }
+    {
+        int n = 2;
+        int methodResult = 0;
+        switch (n.toString())
+        {
+            case "2": methodResult = 7; break;
+            default: methodResult = 9; break;
+        }
+        passed += Test("switch_method_result_scrutinee", methodResult, 7);
+    }
 
     string fruit = "Apple";
     int result = -1;
@@ -6510,7 +6728,7 @@ extern int main()
     r = testStringConcat();     passed += r; total += 14;
     r = testStringIString();    passed += r; total += 4;
     r = testStringInterpolation(); passed += r; total += 10;
-    r = testStringSwitch();     passed += r; total += 6;
+    r = testStringSwitch();     passed += r; total += 27;
     r = testStringBuilder();    passed += r; total += 24;
     r = testStringView();       passed += r; total += 73;
     r = testStringAPI();        passed += r; total += 136;

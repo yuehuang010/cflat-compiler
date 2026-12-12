@@ -1,4 +1,5 @@
 import cpp "cpp_interop_explicit.h";
+import cpp "cpp_interop_lastuse.h";
 
 extern int main()
 {
@@ -19,6 +20,40 @@ extern int main()
     // A prvalue never binds a non-const class reference either.
     expect_error("clang: no viable conversion from 'cppexp::RankSource' to 'cppexp::MutableRefRankTarget'") {
         cppexp.MutableRefRankTarget bad = cppexp.rank_temporary();
+    }
+    const int constructorConst = 6;
+    expect_error("binding drops 'const' qualifier") {
+        cxxcall.CtorMut equalBrace = { constructorConst };
+    }
+    expect_error("binding drops 'const' qualifier") {
+        cxxcall.CtorMut directBrace { constructorConst };
+    }
+    expect_error("binding drops 'const' qualifier") {
+        cxxcall.CtorMut copyConvert = constructorConst;
+    }
+    const int[1] constructorConstArray = { 6 };
+    expect_error("binding drops 'const' qualifier") {
+        cxxcall.CtorMut arrayElement = { constructorConstArray[0] };
+    }
+    const int* constructorConstPointer = &constructorConst;
+    expect_error("binding drops 'const' qualifier") {
+        cxxcall.CtorMut pointerDeref = { *constructorConstPointer };
+    }
+    expect_error("binding drops 'const' qualifier") {
+        cxxcall.CtorMut refResult = { cxxcall.gci7() };
+    }
+    expect_error("binding drops 'const' qualifier") {
+        cxxcall.CtorMut constField = { cxxcall.gmut7().s.k };
+    }
+    const cxxcall.CtorE constructorConstEnum = cxxcall.CtorEOne;
+    expect_error("binding drops 'const' qualifier") {
+        cxxcall.CtorEnumMut enumRef = { constructorConstEnum };
+    }
+    expect_error("binding drops 'const' qualifier") {
+        cxxcall.CtorMut2 twoBrace { 1, constructorConst };
+    }
+    expect_error("binding drops 'const' qualifier") {
+        cxxcall.CtorMut2 twoEqualBrace = { 1, constructorConst };
     }
     return 0;
 }

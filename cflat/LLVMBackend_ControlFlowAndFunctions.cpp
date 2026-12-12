@@ -893,6 +893,77 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
             cxxRecipeRet.TypeName = std::move(resolved);
         const AbiRecipe cxxIndirectRecipe = ComputeCxxReturnAbiRecipe(
             cxxRecipeRet, cxxRecipeParams);
+        std::optional<AbiRecipe> variadicCallRecipe;
+        if (funcPtrType.FuncPtrVariadic && argNVs != nullptr
+            && args.size() > funcPtrType.FuncPtrParams.size()
+            && argNVs->size() > funcPtrType.FuncPtrParams.size())
+        {
+            size_t firstCxxAggregate = static_cast<size_t>(-1);
+            std::string aggregateName;
+            for (size_t i = funcPtrType.FuncPtrParams.size(); i < argNVs->size(); ++i)
+            {
+                aggregateName = AggregateVariadicArgumentType((*argNVs)[i]);
+                if (!aggregateName.empty() && IsCxxRecord(aggregateName))
+                {
+                    firstCxxAggregate = i;
+                    break;
+                }
+            }
+            if (firstCxxAggregate != static_cast<size_t>(-1))
+            {
+                cflat_cinterop::RawAbi callAbi;
+                std::string requestError;
+                if (RequestCxxVariadicCallAbi(funcPtrType, *argNVs, callAbi, requestError))
+                {
+                    std::vector<TypeAndValue> callParams = cxxRecipeParams;
+                    for (size_t i = funcPtrType.FuncPtrParams.size(); i < argNVs->size(); ++i)
+                    {
+                        TypeAndValue type = (*argNVs)[i].TypeAndValue;
+                        if (type.TypeName.empty() && (*argNVs)[i].Primary != nullptr)
+                        {
+                            llvm::Type* valueType = (*argNVs)[i].Primary->getType();
+                            if (valueType->isIntegerTy(1)) type.TypeName = "bool";
+                            else if (auto* integer = llvm::dyn_cast<llvm::IntegerType>(valueType))
+                            {
+                                const unsigned width = integer->getBitWidth();
+                                type.TypeName = width <= 32 ? "int" : width <= 64 ? "i64" : "i128";
+                            }
+                            else if (valueType->isFloatTy()) type.TypeName = "float";
+                            else if (valueType->isDoubleTy()) type.TypeName = "double";
+                            else if (auto* record = llvm::dyn_cast<llvm::StructType>(valueType))
+                                type.TypeName = record->getName().str();
+                        }
+                        callParams.push_back(std::move(type));
+                    }
+                    std::string mismatch;
+                    CxxAbiPlanScope abiPlan(*this, &callAbi, &mismatch);
+                    AbiRecipe recipe;
+                    if (BuildAbiRecipeFromClangPlan(
+                            funcPtrType.VariableName, callAbi, cxxRecipeRet, callParams, recipe))
+                        variadicCallRecipe = std::move(recipe);
+                }
+                if (!variadicCallRecipe.has_value())
+                {
+                    const NamedVariable& arg = (*argNVs)[firstCxxAggregate];
+                    if (arg.SourceExpressionContext != nullptr
+                        && arg.SourceExpressionContext->getStart() != nullptr)
+                    {
+                        auto* start = arg.SourceExpressionContext->getStart();
+                        SetSourceLocation(start->getLine(), start->getCharPositionInLine());
+                    }
+                    else if (arg.IdentifierLine > 0)
+                        SetSourceLocation(static_cast<size_t>(arg.IdentifierLine),
+                                          static_cast<size_t>(arg.IdentifierColumn));
+                    const std::string functionName = funcPtrType.VariableName.empty()
+                        ? "function value" : funcPtrType.VariableName;
+                    LogError(std::format(
+                        "cannot pass aggregate value of type '{}' to the variadic '...' slot of C "
+                        "function pointer '{}'; pass a pointer or a scalar instead",
+                        DisplayCxxClassName(aggregateName), functionName));
+                    return nullptr;
+                }
+            }
+        }
         auto materializeCxxIndirectArgs = [&](const std::vector<TypeAndValue::FuncPtrParam>& params,
                                               std::vector<llvm::Value*>& prepared) {
             if (cxxIndirectRecipe.paramSlots.size() < params.size()) return;
@@ -900,7 +971,28 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
             {
                 const auto& slot = cxxIndirectRecipe.paramSlots[i];
                 if (slot.kind != AbiSlot::ByVal) continue;
-                if (argNVs == nullptr || i >= argNVs->size() || (*argNVs)[i].Storage == nullptr)
+                if (argNVs == nullptr || i >= argNVs->size())
+                {
+                    LogError(std::format(
+                        "cannot pass C++ class '{}' through a function value: the argument must "
+                        "have addressable storage so its copy or move constructor can run",
+                        DisplayCxxClassName(params[i].TypeName)));
+                    continue;
+                }
+                const auto& argument = (*argNVs)[i];
+                llvm::Value* sourceStorage = argument.Storage;
+                llvm::AllocaInst* readySlot = argument.CxxEarlyCopySlot;
+                // A lowered holder prvalue already lives in its sret slot; pass that slot as the
+                // by-value parameter instead of moving it through a second temporary.
+                if (sourceStorage == nullptr && argument.Primary != nullptr
+                    && !IsForeignNontrivialCxxClass(params[i].TypeName)
+                    && HasForeignNontrivialCxxField(params[i].TypeName))
+                    if (auto* resultSlot = LoweredSretTempOf(argument.Primary, slot.structTy))
+                    {
+                        sourceStorage = resultSlot;
+                        readySlot = resultSlot;
+                    }
+                if (sourceStorage == nullptr)
                 {
                     LogError(std::format(
                         "cannot pass C++ class '{}' through a function value: the argument must "
@@ -909,8 +1001,8 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
                     continue;
                 }
                 // TERNARY3: an argument copied at its position (before later arguments) is the parameter.
-                if (auto* early = (*argNVs)[i].CxxEarlyCopySlot; early != nullptr
-                    && (*argNVs)[i].Storage == early && early->getAllocatedType() == slot.structTy)
+                if (auto* early = readySlot; early != nullptr
+                    && sourceStorage == early && early->getAllocatedType() == slot.structTy)
                 {
                     if ((!IsForeignNontrivialCxxClass(params[i].TypeName)
                             && HasForeignNontrivialCxxField(params[i].TypeName))
@@ -924,33 +1016,33 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
                 const bool useMove = params[i].IsMove
                     || (IsForeignNontrivialCxxClass(params[i].TypeName)
                         && OwningSinkConsumesConcrete(FuncPtrParamAsTypeAndValue(params[i], i)))
-                    || (*argNVs)[i].IsExplicitMove
-                    || (*argNVs)[i].CxxParamLastUse || (*argNVs)[i].IsRvalue;
+                    || argument.IsExplicitMove
+                    || argument.CxxParamLastUse || argument.IsRvalue;
                 if (!EmitCxxByValueParamConstruct(params[i].TypeName, temp,
-                                                   (*argNVs)[i].Storage, useMove,
+                                                   sourceStorage, useMove,
                                                    "into a by-value function parameter",
-                                                   CxxConstReceiverKind((*argNVs)[i]) != 0))
+                                                   CxxConstReceiverKind(argument) != 0))
                     continue;
-                if ((*argNVs)[i].IsExplicitMove
+                if (argument.IsExplicitMove
                     && IsCxxUniquePtrPointee(CxxUniquePtrPointee(params[i].TypeName))
-                    && !(*argNVs)[i].IsElementAccess
-                    && (*argNVs)[i].FieldName.empty())
+                    && !argument.IsElementAccess
+                    && argument.FieldName.empty())
                 {
                     auto* sourceType = GetType(TypeAndValue{ .TypeName = params[i].TypeName });
                     builder->CreateStore(llvm::Constant::getNullValue(sourceType),
-                                         (*argNVs)[i].Storage);
+                                         sourceStorage);
                 }
                 const bool cflatHolder = !IsForeignNontrivialCxxClass(params[i].TypeName)
                     && HasForeignNontrivialCxxField(params[i].TypeName);
                 if (!cflatHolder && !IsCxxParamDestroyedInCallee(params[i].TypeName))
                     RegisterOwnedStructTemp(temp, params[i].TypeName);
-                if ((*argNVs)[i].CxxParamLastUse
+                if (argument.CxxParamLastUse
                     && !HasForeignNontrivialCxxField(params[i].TypeName)
-                    && !(*argNVs)[i].IsElementAccess
-                    && (*argNVs)[i].FieldName.empty())
+                    && !argument.IsElementAccess
+                    && argument.FieldName.empty())
                 {
-                    const std::string sourceName = (*argNVs)[i].CallerName.empty()
-                        ? (*argNVs)[i].TypeAndValue.VariableName : (*argNVs)[i].CallerName;
+                    const std::string sourceName = argument.CallerName.empty()
+                        ? argument.TypeAndValue.VariableName : argument.CallerName;
                     MarkVariableMoved(sourceName);
                 }
                 if (prepared.size() < params.size()) prepared.resize(params.size(), nullptr);
@@ -988,12 +1080,24 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
             }
             if (ReturnCarriesRawArrayCount(retTV))
                 paramTypes.push_back(cflat_llvm::PointerTo(builder->getInt64Ty()));
-            // A variadic C signature: the tail past the declared slots is passed as a direct variadic
-            // call passes it (default promotions); aggregates in it were refused at the call site.
+            // Scalar variadic tails use default promotions; C++ aggregates use the call-site recipe
+            // below to match Clang's target ABI.
             std::vector<llvm::Value*> variadicTail;
             if (funcPtrType.FuncPtrVariadic)
                 for (size_t t = funcPtrType.FuncPtrParams.size(); t < args.size(); ++t)
                     variadicTail.push_back(PromoteVariadicArgument(args[t]));
+            AbiRecipe variadicTailRecipe;
+            std::vector<llvm::Value*> loweredVariadicTail;
+            if (variadicCallRecipe.has_value())
+            {
+                const size_t fixedCount = funcPtrType.FuncPtrParams.size();
+                variadicTailRecipe.fromClang = true;
+                variadicTailRecipe.paramSlots.assign(
+                    variadicCallRecipe->paramSlots.begin() + fixedCount,
+                    variadicCallRecipe->paramSlots.end());
+                LowerAbiArgs(variadicTailRecipe, variadicTail, nullptr, nullptr,
+                             loweredVariadicTail);
+            }
             auto* retTy   = cxxSretReturn ? builder->getVoidTy() : GetFunctionReturnABIType(retTV);
             // Native aggregates in the signature: the C ABI of the signature (AAPCS / Win64 per
             // target), the same recipe a C caller would use. Shared lowering: LowerAbiArgs.
@@ -1007,6 +1111,7 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
                 : llvm::FunctionType::get(retTy, paramTypes, variadicSig);
             auto* fnPtr   = builder->CreateBitCast(funcPtr, cflat_llvm::PointerTo(cFnTy), "cfn_ptr");
             std::vector<llvm::Value*> abiArgs;
+            unsigned variadicTailParamOffset = 0;
             std::vector<std::pair<unsigned, TypeAndValue>> extParams;
             if (cxxSretReturn) abiArgs.push_back(cxxSret.second);
             std::vector<llvm::Value*> cxxIndirectArgs;
@@ -1062,7 +1167,12 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
             }
             // The C-ABI branch below lowers its own list and appends the tail after the slots.
             if (!thinCAbi)
-                abiArgs.insert(abiArgs.end(), variadicTail.begin(), variadicTail.end());
+            {
+                variadicTailParamOffset = static_cast<unsigned>(abiArgs.size());
+                const auto& tail = variadicCallRecipe.has_value()
+                    ? loweredVariadicTail : variadicTail;
+                abiArgs.insert(abiArgs.end(), tail.begin(), tail.end());
+            }
             lastCallReturnType = retTV;
             lastUniqueOwningCallResult = nullptr;
             llvm::Value* thinSretSlot = nullptr;
@@ -1098,7 +1208,10 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
                 std::vector<llvm::Type*> loweredTys;
                 loweredTys.reserve(loweredArgs.size());
                 for (auto* v : loweredArgs) loweredTys.push_back(v->getType());
-                loweredArgs.insert(loweredArgs.end(), variadicTail.begin(), variadicTail.end());
+                variadicTailParamOffset = static_cast<unsigned>(loweredArgs.size());
+                const auto& tail = variadicCallRecipe.has_value()
+                    ? loweredVariadicTail : variadicTail;
+                loweredArgs.insert(loweredArgs.end(), tail.begin(), tail.end());
                 cFnTy = llvm::FunctionType::get(cFnTy->getReturnType(), loweredTys, variadicSig);
                 abiArgs = std::move(loweredArgs);
             }
@@ -1108,6 +1221,9 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
             // thin function<> = bare C pointer: the callee may be clang -O2 C code (see the helper).
             if (auto* callBase = llvm::dyn_cast_or_null<llvm::CallBase>(result))
             {
+                if (variadicCallRecipe.has_value())
+                    ApplyAbiCallAttributes(callBase, variadicTailRecipe,
+                                           variadicTailParamOffset, false);
                 if (thinCAbi)
                 {
                     ApplyAbiCallAttributes(callBase, thinCRecipe);
@@ -1875,6 +1991,13 @@ LLVMBackend::AbiRecipe LLVMBackend::ComputeCxxReturnAbiRecipe(
             if (it == dataStructures.end() || it->second.StructType == nullptr) return {};
             recipe.retSlot.kind = AbiSlot::SRetReturn;
             recipe.retSlot.structTy = it->second.StructType;
+            if (!recipe.retSlot.structTy->isSized())
+            {
+                if (!RejectUnsizedCxxLayout(recipe.retSlot.structTy))
+                    LogError(std::format("cannot compute C++ ABI alignment for unsized type '{}'",
+                                         SpellType(*this, retType)));
+                return {};
+            }
             recipe.retSlot.align = module->getDataLayout().getABITypeAlign(
                 recipe.retSlot.structTy).value();
         }
@@ -1888,6 +2011,13 @@ LLVMBackend::AbiRecipe LLVMBackend::ComputeCxxReturnAbiRecipe(
             auto& slot = recipe.paramSlots[i];
             slot.kind = AbiSlot::ByVal;
             slot.structTy = it->second.StructType;
+            if (!slot.structTy->isSized())
+            {
+                if (!RejectUnsizedCxxLayout(slot.structTy))
+                    LogError(std::format("cannot compute C++ ABI alignment for unsized type '{}'",
+                                         SpellType(*this, param)));
+                return {};
+            }
             slot.align = module->getDataLayout().getABITypeAlign(slot.structTy).value();
             // A nontrivial C++ value parameter is a caller-owned object on Itanium. Keep the
             // pointer shape, without LLVM's byval copy, so the caller's constructor runs.
@@ -3561,6 +3691,10 @@ llvm::Function* LLVMBackend::CreateFunctionDefinition(const std::string& functio
         // Sibling of the currentFunctionReturn* fields set inside createFunctionBlock: retain the
         // full return TypeAndValue so a returned lambda literal can adopt a function<> return type.
         currentFunctionReturnTV = returnType;
+        // A by-value return of an abstract C++ class is no complete object (clang refuses it).
+        if (!returnType.Pointer && !returnType.IsAlias && !returnType.IsArrayView
+            && !returnType.IsInterface)
+            RejectAbstractCxxClass(returnType.TypeName, "return a value of");
         // Per-function by construction: see globalAssignBorrowOrigin_'s comment.
         globalAssignBorrowOrigin_.clear();
         globalAssignBorrowedAddress_.clear();

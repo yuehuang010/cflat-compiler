@@ -1,9 +1,18 @@
 import cpp "cpp_interop_poly.h";
+import cpp "cpp_t98_macro_constant.hpp";
 
 expect_error("does not override 'cpppoly.Shape.area'") {
     struct Bad : cpppoly.Shape
     {
         override int area(int value) { return value; }
+    };
+}
+
+// An unnamed enum parameter spells its alias, never the mangled enum key.
+expect_error("expected int(cpi_t98.T98EmptyEnumAlias)") {
+    struct BadEmptyEnum : cpi_t98.T98EmptyEnumBase
+    {
+        override int ev(int value) { return value; }
     };
 }
 

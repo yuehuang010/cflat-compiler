@@ -1,0 +1,18 @@
+import cpp "cpp_interop_cxxconv.hpp";
+
+extern int main()
+{
+    // `operator T&()` plus `operator T() const` into a move-assignable T: clang reports the operator= ambiguous.
+    expect_error("from 'cxxconv6.RefAndValue' is ambiguous between") {
+        cxxconv6.T c = cxxconv6.T(1);
+        cxxconv6.RefAndValue h = cxxconv6.RefAndValue(5);
+        c = h;
+    }
+    // `operator T&()` plus `operator T&&()`: the same pick between copy and move assignment.
+    expect_error("from 'cxxconv6.RefAndRvalue' is ambiguous between") {
+        cxxconv6.T c = cxxconv6.T(1);
+        cxxconv6.RefAndRvalue h = cxxconv6.RefAndRvalue(5);
+        c = h;
+    }
+    return 0;
+}

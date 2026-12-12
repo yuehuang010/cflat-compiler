@@ -45,6 +45,7 @@
 #include <functional>
 #include <map>
 #include <set>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -2032,17 +2033,18 @@ LLVMBackend::StructData LLVMBackend::GetDataStructure(llvm::StructType* structTy
         return {};
     }
 
-void LLVMBackend::ApplyAbiCallAttributes(llvm::CallBase* ci, const AbiRecipe& recipe)
+void LLVMBackend::ApplyAbiCallAttributes(llvm::CallBase* ci, const AbiRecipe& recipe,
+                                        unsigned paramOffset, bool includeReturn)
 {
-        unsigned attrIdx = 0;
-        if (recipe.retSlot.kind == AbiSlot::SRetReturn)
+        unsigned attrIdx = paramOffset;
+        if (includeReturn && recipe.retSlot.kind == AbiSlot::SRetReturn)
         {
-            const unsigned sretIdx = SRetArgIndex(recipe);
+            const unsigned sretIdx = paramOffset + SRetArgIndex(recipe);
             ci->addParamAttr(sretIdx, llvm::Attribute::getWithStructRetType(*context, recipe.retSlot.structTy));
             ci->addParamAttr(sretIdx, llvm::Attribute::NoAlias);
             if (recipe.retSlot.align > 0)
                 ci->addParamAttr(sretIdx, llvm::Attribute::getWithAlignment(*context, llvm::Align(recipe.retSlot.align)));
-            if (sretIdx == 0) ++attrIdx;
+            if (SRetArgIndex(recipe) == 0) ++attrIdx;
         }
         for (size_t i = 0; i < recipe.paramSlots.size(); ++i)
         {
@@ -3216,7 +3218,7 @@ llvm::Value* LLVMBackend::MarkCastQualification(llvm::Value* pointer, const Type
         inst->setMetadata("cflat.pointee.mutable", nullptr);
         inst->setMetadata("cflat.const.cast", llvm::MDNode::get(*context,
             { llvm::MDString::get(*context, text),
-              llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(llvm::Type::getInt8Ty(*context), levels)) }));
+              llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(llvm::Type::getInt32Ty(*context), levels)) }));
         return pointer;
 }
 
@@ -4379,6 +4381,8 @@ bool LLVMBackend::DeferExpectationVerdict()
                             [&](const auto& e) { return e.Owner == scope && e.Refuse; })
             && std::none_of(deferredFunctionPointerTargetCalls_.begin(),
                             deferredFunctionPointerTargetCalls_.end(),
+                            [&](const auto& e) { return e.Owner == scope; })
+            && std::none_of(deferredPtrDiffElements_.begin(), deferredPtrDiffElements_.end(),
                             [&](const auto& e) { return e.Owner == scope; })))
         return false;
     deferredExpectations_.push_back(activeExpectPosition_);
@@ -4403,7 +4407,7 @@ void LLVMBackend::ResolveDeferredExpectationVerdicts(bool aborted)
     std::unordered_set<size_t> deferredScopes;
     for (const auto& expectation : expectations) deferredScopes.insert(expectation.Scope);
 
-    enum class Kind { ConstReceiver, Helper, Closure, RawStore, FunctionPointer };
+    enum class Kind { ConstReceiver, Helper, Closure, RawStore, FunctionPointer, PtrDiff };
     struct Candidate
     {
         Kind Type;
@@ -4433,9 +4437,11 @@ void LLVMBackend::ResolveDeferredExpectationVerdicts(bool aborted)
         RestoreFileScopeExpectedError();
     };
 
+    bool deferredPtrDiffFailures = false;
     for (const auto& expectation : expectations)
     {
         std::vector<Candidate> candidates;
+        std::set<std::tuple<std::string, size_t, size_t>> ptrDiffSites;
         for (size_t i = 0; i < constCalls.size(); ++i)
             if (constCalls[i].Owner == expectation.Scope)
                 candidates.push_back({ Kind::ConstReceiver, i, constCalls[i].File,
@@ -4462,6 +4468,14 @@ void LLVMBackend::ResolveDeferredExpectationVerdicts(bool aborted)
             if (entry.Owner == expectation.Scope && entry.Refuse)
                 candidates.push_back({ Kind::FunctionPointer, i, entry.File, entry.Line, entry.Column });
         }
+        if (!aborted)
+            for (size_t i = 0; i < deferredPtrDiffElements_.size(); ++i)
+            {
+                const auto& entry = deferredPtrDiffElements_[i];
+                if (entry.Owner == expectation.Scope && DeferredPtrDiffElementHasNoSize(entry)
+                    && ptrDiffSites.emplace(entry.File, entry.Line, entry.Column).second)
+                    candidates.push_back({ Kind::PtrDiff, i, entry.File, entry.Line, entry.Column });
+            }
         std::stable_sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b)
         {
             if (a.File != b.File) return a.File < b.File;
@@ -4474,6 +4488,38 @@ void LLVMBackend::ResolveDeferredExpectationVerdicts(bool aborted)
         bool undecided = false;
         for (const auto& candidate : candidates)
         {
+            if (candidate.Type == Kind::PtrDiff)
+            {
+                const auto& entry = deferredPtrDiffElements_[candidate.Index];
+                const bool previousBatchMode = batchMode_;
+                const bool previousSuppressFileScopeMatch = suppressFileScopeExpectationMatch_;
+                batchMode_ = true;
+                suppressFileScopeExpectationMatch_ = true;
+                try
+                {
+                    reportExpected(expectation.Expected, entry.File, entry.Line, entry.Column, [&]()
+                    {
+                        LogError("pointer difference: the element type has no size, "
+                                 "so there is no element count to divide by. Cast both "
+                                 "pointers to a typed pointer first.");
+                    });
+                }
+                catch (const CompilerAbortException&)
+                {
+                    deferredPtrDiffFailures = true;
+                }
+                catch (...)
+                {
+                    batchMode_ = previousBatchMode;
+                    suppressFileScopeExpectationMatch_ = previousSuppressFileScopeMatch;
+                    throw;
+                }
+                batchMode_ = previousBatchMode;
+                suppressFileScopeExpectationMatch_ = previousSuppressFileScopeMatch;
+                answered = true;
+                continue;
+            }
+            if (answered) continue;
             if (candidate.Type == Kind::ConstReceiver)
             {
                 const auto& entry = constCalls[candidate.Index];
@@ -4535,7 +4581,6 @@ void LLVMBackend::ResolveDeferredExpectationVerdicts(bool aborted)
                 });
                 answered = true;
             }
-            if (answered) break;
         }
         if (answered) continue;
 
@@ -4550,6 +4595,8 @@ void LLVMBackend::ResolveDeferredExpectationVerdicts(bool aborted)
     }
 
     if (aborted) return;
+    std::erase_if(deferredPtrDiffElements_,
+                  [&](const auto& e) { return deferredScopes.contains(e.Owner); });
     for (auto& entry : constCalls)
         if (!deferredScopes.contains(entry.Owner)) pendingConstReceiverCalls_.push_back(std::move(entry));
     for (auto& entry : helperCalls)
@@ -4561,6 +4608,8 @@ void LLVMBackend::ResolveDeferredExpectationVerdicts(bool aborted)
     for (const auto& entry : functionPointerCalls)
         if (deferredScopes.count(entry.Owner) == 0)
             deferredFunctionPointerTargetCalls_.push_back(entry);
+    if (deferredPtrDiffFailures)
+        FailCompilation("pointer difference: the element type has no size");
 }
 
 // `aborted`: an expected error ended the walk early. Only the deferred expectations are settled

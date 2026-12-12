@@ -420,6 +420,26 @@ import "list.cb";
     override int takeMv(ovm.Mv r) { return 5; }
 };
 
+// OVRDBL: a callee-destroyed (trivial_abi) parameter reached through C++ dispatch is bound,
+// not forwarded; the body's entry for the wrapper leaves its destroy to C++.
+[cpp] struct OvrDblTa : ovm.Base { override int takeTa(ovm.Ta r) { return r.v + 1; } };
+[cpp] struct OvrDblRead : ovm.TbBase
+{
+    override int take(ovm.Tb r) { return r.v + 1; }
+    override int take2(ovm.Tb a, ovm.Tb b) { return a.v + b.v; }
+    override int takeThrow(ovm.Tb r) { return ovm.tb_throw_if_positive(r.v); }
+};
+[cpp] struct OvrDblIgnore : ovm.TbBase { override int take(ovm.Tb r) { return 5; } };
+[cpp] struct OvrDblLocal : ovm.TbBase
+{
+    override int take(ovm.Tb r) { ovm.Tb t = move r; return t.v + 2; }
+};
+[cpp] struct OvrDblField : ovm.TbBase
+{
+    ovm.Tb keep = default;
+    override int take(ovm.Tb r) { keep = move r; return keep.v + 4; }
+};
+
 [cpp] struct OvrMoveGen<T> : ovm.GBase<T>
 {
     override T take(ovm.Mv r) { T result = r.v + 1; return result; }
@@ -8447,6 +8467,30 @@ extern int main(int argc, char** argv)
         ovm.reset();
         ovrmove_check("OM cpp generic", ovm.call_generic(&generic, 7), 108, 1, 0, 2);
     }
+    {
+        // OVRDBL (clang counts): one move into the C++ parameter, one destroy of it.
+        OvrDblTa ta = default;
+        ovm.reset();
+        ovrmove_check("OD cpp trivial_abi", ovm.call_ta_xvalue(&ta, 7), 108, 1, 0, 2);
+        ovm.Ta x = ovm.Ta(7);
+        ovm.reset();
+        int direct = ta.takeTa(move x);
+        ovrmove_check("OD direct trivial_abi", direct, 108, 1, 0, 1);
+        OvrDblRead read = default;
+        ovm.reset();
+        ovrmove_check("OD cpp read", ovm.call_tb(&read, 7), 108, 1, 0, 2);
+        ovrmove_check("OD cpp two params", ovm.call_tb2(&read, 7), 221, 2, 0, 4);
+        ovrmove_check("OD cpp throw", ovm.catch_tb(&read, 7), -107, 1, 0, 2);
+        OvrDblIgnore ignore = default;
+        ovm.reset();
+        ovrmove_check("OD cpp ignored", ovm.call_tb(&ignore, 7), 5, 1, 0, 2);
+        OvrDblLocal local = default;
+        ovm.reset();
+        ovrmove_check("OD cpp move into local", ovm.call_tb(&local, 7), 209, 2, 0, 3);
+        OvrDblField field = default;
+        ovm.reset();
+        ovrmove_check("OD cpp move into field", ovm.call_tb(&field, 7), 211, 2, 0, 2);
+    }
     if (bridge_passed - bridgeOmStartPassed != bridge_checks - bridgeOmStartChecks)
         return 3660;
 
@@ -9185,7 +9229,7 @@ extern int main(int argc, char** argv)
         if (bridge_passed - bridgeRankStartPassed != bridge_checks - bridgeRankStartChecks)
             return 3624;
     }
-    // Same-rank tie-breakers, [over.ics.rank] (legs 3625-3630; ambiguous cells in the err file).
+    // Same-rank tie-breakers, [over.ics.rank] (legs 3625-3631; ambiguous cells in the err file).
     {
         int qx = 1;
         int* qptr = &qx;
@@ -9210,6 +9254,10 @@ extern int main(int argc, char** argv)
                      cpppa.rk_vp(&pw) * 10000 + cpppa.rk_vp(&qx) * 100 + cpppa.rk_vp(pwp), 212121);
         if (bridge_passed - bridgeRankStartPassed != bridge_checks - bridgeRankStartChecks)
             return 3628;
+        bridge_check("per-arg rank explicit const void cast",
+                     cpppa.rk_vp((const void*)pwp), 22);
+        if (bridge_passed - bridgeRankStartPassed != bridge_checks - bridgeRankStartChecks)
+            return 3631;
         // Derived-to-base keeps the qualification tie-break: Base* over const Base* (was 51) ...
         cpppa.RkMid pm = cpppa.RkMid();
         bridge_check("per-arg rank derived to base pointer over const", cpppa.rk_bc(&pm), 50);

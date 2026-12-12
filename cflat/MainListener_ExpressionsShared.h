@@ -237,6 +237,7 @@ inline LLVMBackend::TypedValue NamedArithOperand(const LLVMBackend::NamedVariabl
         out.sourceTypeName = named.TypeAndValue.TypeName;
         out.hasSourceType = !named.TypeAndValue.TypeName.empty();
         out.arithNarrowWidth = named.ArithNarrowWidth;
+        out.cxxBraceSignedOverflow = named.CxxBraceSignedOverflow;
         return out;
 }
 // A floating scalar operator result keeps its name: long double and double share one LLVM type.
@@ -274,7 +275,8 @@ inline std::string ScalarArithmeticResultName(LLVMBackend* compiler,
     };
     auto nameOf = [](const Arith& a) -> std::string {
         static const char* const sNames[] = { "", "", "", "", "int", "long", "i64" };
-        static const char* const uNames[] = { "", "", "", "", "uint", "ulong", "u64" };
+        // `u32`, not `uint`: the name becomes a TypeName, and only `u32` reads unsigned there.
+        static const char* const uNames[] = { "", "", "", "", "u32", "ulong", "u64" };
         if (a.floating) return a.rank == 7 ? "float" : a.rank == 8 ? "double" : "longdouble";
         return a.isUnsigned ? uNames[a.rank] : sNames[a.rank];
     };

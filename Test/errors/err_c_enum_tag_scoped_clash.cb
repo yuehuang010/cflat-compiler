@@ -1,0 +1,6 @@
+// One C enum tag, then a scoped C++ enum of the same name and values: a scoped enum is not the C enum, refused.
+import "c_tag_enum_clash.h";
+expect_error("is defined differently in");
+import cpp "c_tag_enum_scoped.hpp";
+
+extern int main() { return 0; }

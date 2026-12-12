@@ -1,0 +1,19 @@
+import cpp "cpp_interop_cxxconv.hpp";
+struct Pair { int first; int second; };
+struct One { double z; };
+extern int main()
+{
+    expect_error("cannot brace-initialize scalar field") {
+        Pair p = { first = 37, second = 52 };
+        cxxconv.ScalarAgg value = { scalar = p };
+    }
+    expect_error("cannot brace-initialize scalar field") {
+        Pair p = { first = 37, second = 52 };
+        cxxconv.DoubleAgg value = { scalar = p };
+    }
+    expect_error("cannot brace-initialize scalar field") {
+        One one = { z = 2.5 };
+        cxxconv.DoubleAgg value = { scalar = one };
+    }
+    return 0;
+}

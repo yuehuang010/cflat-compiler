@@ -1,0 +1,18 @@
+// CXXCRASH: a C++ class with no implicit conversion to a CFlat scalar or pointer field cannot
+// brace-initialize it, as `double d = c;` and `int* p = c;` cannot. Pre-fix the class bytes were
+// stored raw into the field.
+import cpp "cpp_t105_conversion_operators.hpp";
+
+struct NoConvSink { double d; int* p; };
+
+extern int main()
+{
+    t123.C plain = default;
+    expect_error("cannot brace-initialize field 'NoConvSink.d' of type 'double' with a value of C++ class 't123.C': no implicit conversion applies") {
+        NoConvSink toScalar = { d = plain };
+    }
+    expect_error("cannot brace-initialize field 'NoConvSink.p' of type 'int*' with a value of C++ class 't123.C': no implicit conversion applies") {
+        NoConvSink toPointer = { p = plain };
+    }
+    return 0;
+}

@@ -1,0 +1,5 @@
+// One C struct tag defined twice, identically, in one grouped import (one TU): clang rejects it, relayed.
+expect_error("redefinition of 'CTagSame'");
+import { "c_tag_same_a.h", "c_tag_same_b.h" };
+
+extern int main() { return 0; }

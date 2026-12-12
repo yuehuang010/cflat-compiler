@@ -1,0 +1,14 @@
+expect_error("pointer difference: the element type has no size") {
+    extern int defrefScoped(Empty* p, Empty* q) { return p - q; }
+}
+
+expect_error("pointer difference: the element type has no size") {
+    extern int defrefTwoSites(Empty* p, Empty* q)
+    {
+        return (p - q)
+             + (q - p);
+    }
+}
+
+struct Empty { };
+int main() { return 0; }

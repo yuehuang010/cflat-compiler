@@ -1,0 +1,7 @@
+// One C struct tag with two layouts: the second definition is refused, naming both headers.
+// Two headers on separate import lines, so the refusal comes from the second import.
+import "c_tag_clash_a.h";
+expect_error("is defined differently in");
+import "c_tag_clash_b.h";
+
+extern int main() { return 0; }

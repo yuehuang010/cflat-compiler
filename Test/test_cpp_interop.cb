@@ -22,6 +22,8 @@
 //   `new T(args)` on trivially-copyable imported C++ classes - ordinary, template,
 //     constrained-template, enable_if, explicit-exact and default constructors, plus
 //     a class-typed member. Deleted and narrowing constructors are pinned in err_cpp tests.
+//   Forward-declared C++ pointees - pointer depth, const, namespace, declared-only template
+//     specialization, overload identity, plus complete-later and std::string controls.
 //   HEADER-ONLY C++ - inline free functions (including one that calls another, and one with
 //     a static local), an all-inline nontrivial class, inline static data members as
 //     lifetime counters, and an all-inline VIRTUAL hierarchy with no key function. Nothing
@@ -269,7 +271,7 @@ import cpp "library/cpp_hdrglob_r3_order_y.hpp";
 import cpp "library/cpp_hdrglob_r3_order_x.hpp";
 import cpp {"library/cpp_t497_compound.hpp", "library/t414_fnmove.hpp", "library/cpp_t322_constretcv.hpp", "library/cpp_t337_constretcv_umbrella.hpp", "library/cpp_t217_mutable.hpp", "library/cpp_t450_round2.hpp"};
 import "library/cpp_t103_nullctor_c.h";
-import cpp {"library/cpp_t103_nullctor.hpp", "library/cpp_t110_varlink.hpp", "library/cpp_interop_t74.h", "library/cpp_dtorord.hpp", "library/t70_xvalue_overloads.h", "library/cpp_t105_conversion_operators.hpp", "library/cpp_ucv_user_conversions.hpp", "library/cpp_t97_fieldctor.h", "library/cpp_t68_intptr.hpp", "library/cpp_t62_static_auto.hpp", "library/cpp_t93_static_init.hpp", "library/cpp_t226_static_init.hpp", "library/cpp_u8_literal.hpp", "library/cpp_t43_char_types.hpp", "library/cpp_immovable.hpp", "library/cpp_t89_char_pointer.hpp", "library/cpp_t102_assign_routes.hpp", "library/cpp_t43_ref_ops.hpp", "library/cpp_mix15_ref_result.hpp", "library/cpp_t85_pointee.hpp", "library/cpp_t94_anon_typedef.hpp", "library/cpp_t95_deref.hpp", "library/t38_offsetof.hpp"};
+import cpp {"library/cpp_t103_nullctor.hpp", "library/cpp_t110_varlink.hpp", "library/cpp_interop_t74.h", "library/cpp_dtorord.hpp", "library/t70_xvalue_overloads.h", "library/cpp_t105_conversion_operators.hpp", "library/cpp_ucv_user_conversions.hpp", "library/cpp_t97_fieldctor.h", "library/cpp_t68_intptr.hpp", "library/cpp_t62_static_auto.hpp", "library/cpp_t93_static_init.hpp", "library/cpp_t226_static_init.hpp", "library/cpp_u8_literal.hpp", "library/cpp_t43_char_types.hpp", "library/cpp_immovable.hpp", "library/cpp_t89_char_pointer.hpp", "library/cpp_t102_assign_routes.hpp", "library/cpp_t43_ref_ops.hpp", "library/cpp_mix15_ref_result.hpp", "library/cpp_t85_pointee.hpp", "library/cpp_t94_anon_typedef.hpp", "library/cpp_t95_deref.hpp", "library/t38_offsetof.hpp", "library/cpp_interop_cxxconv.hpp"};
 import cpp "library/cpp_interop_scoped_enum_collide.h";
 import cpp "library/cppcopy5_deleted_trivial.h";
 import cpp {"library/t20_abi_records.hpp", "library/cpp_interop_cwrapper_macros.hpp", "functional", "compare"};
@@ -282,6 +284,8 @@ struct TSpaceshipWeakOuter
 
 struct T74Wrap { cflat_t74.Track track; int z = 5; };
 struct T131PtrSlot { int* p; };
+// CXXCRASH: CFlat scalar and pointer fields brace-initialized from C++ classes with conversion operators.
+struct CxxCrashBraceSink { double d; i64 l; bool b; int* p; };
 struct T74Nested { T74Wrap item; };
 cflat_t74.Probe[2] t74Direct;  // direct C++ array: exactly one ctor per element (clang: 2)
 int t74StaticLocalArray()
@@ -297,6 +301,12 @@ import cpp "library/cpp_const_join.hpp";
 import cpp "library/cpp_const_join_nested.hpp";
 import cpp "library/cpp_ovdepth.h";
 import cpp "library/cpp_interop_basic.cpp";
+import cpp "library/cpp_interop_opaque_fwd.hpp";
+import cpp "library/cpp_interop_opaque_fwd.cpp";
+import cpp "library/cpp_interop_opaque_late_fwd.hpp";
+import cpp "library/cpp_interop_opaque_late_def.hpp";
+import cpp "library/cpp_opaqueptr_never.hpp";
+import cpp "library/cpp_opaqueptr_never.cpp";
 import cpp {"library/cpp_interop_member_shadow.h", "library/cpp_interop_twin.h", "library/cpp_t24_argconv.hpp", "library/cpp_t35_ownerexpr.hpp", "library/cpp_t42_convref.hpp", "library/cpp_t48_nullptr.hpp", "library/cpp_t52_refnull.hpp", "library/cpp_t111_nullptr_t.hpp", "library/cpp_t98_macro_constant.hpp", "library/cpp_t98_macro_ref.hpp", "library/cpp_t28_fwdref.hpp", "library/cpp_t525_fnwrap_r3.hpp", "library/t84_conversion.hpp", "library/cpp_t27_ptrdiff.hpp", "library/cpp_interop_lastuse.h", "library/cpp_interop_refdef.hpp"};
 import cpp "library/cpp_interop_demand_fail.h";
 // Inheritance and virtual dispatch. Definitions are out-of-line on purpose - every
@@ -491,7 +501,8 @@ import cpp {"sstream", "fstream", "iostream", "iomanip"};
 import cpp {"library/cpp_interop_stream.h", "library/cpp_interop_list.h"};
 import cpp "library/cpp_ostream_base.hpp";
 // Assignment into a live object from a temporary: instrumented, header-only.
-import cpp {"library/cpp_interop_assign.h", "library/cpp_t231_byvalue.hpp", "library/cpp_t480_ternleft4.hpp", "library/cpp_t239_ternary_byvalue.hpp", "library/cpp_t331_override.hpp", "library/cpp_interop_proxy_assign.h", "library/t29_valarray_subscript.hpp", "library/cpp_interop_refbinding.h", "library/cpp_interop_opaque_return.hpp", "library/cpp_t34_traits_static.hpp", "library/t17_empty_return.hpp", "memory", "library/cpp_t46_smartdot.hpp", "library/cpp_interop_uniqueptr.h", "library/cpp_t492_fieldmove.hpp", "library/cpp_objoin.hpp"};
+import cpp {"library/cpp_interop_assign.h", "library/cpp_t231_byvalue.hpp", "library/cpp_t480_ternleft4.hpp", "library/cpp_t239_ternary_byvalue.hpp", "library/cpp_t331_override.hpp", "library/cpp_interop_proxy_assign.h", "library/t29_valarray_subscript.hpp", "library/cpp_interop_refbinding.h", "library/cpp_interop_opaque_return.hpp", "library/cpp_t34_traits_static.hpp", "library/t17_empty_return.hpp", "memory", "library/cpp_t46_smartdot.hpp", "library/cpp_interop_uniqueptr.h", "library/cpp_t492_fieldmove.hpp", "library/cpp_objoin.hpp", "library/cpp_interop_lamconv.h"};
+import cpp "library/cpp_tupjoin_order.hpp";
 
 using NestCastSxAlias = cppne.Sx;
 namespace NestCastAliasNs { using SA = cppne.Sx; }
@@ -6788,8 +6799,1812 @@ int CppStructMoveAssignLegs()
     return 0;
 }
 
+double cxxconvReturnRRef()
+{
+    cxxconv.RRef x = cxxconv.RRef(41);
+    return move x;
+}
+
+double cxxconvReturnRValue()
+{
+    cxxconv.RValue x = cxxconv.RValue(43);
+    return move x;
+}
+
+double cxxconvReturnLRef()
+{
+    cxxconv.LRef x = cxxconv.LRef(31);
+    return x;
+}
+
+// C++ member / conversion calls returning T&, const T&, T&&: values and copy counts match clang++ -std=c++20.
+int cxxrefIntTake(int v) { return v; }
+int cxxrefOv(int v) { return 1; }
+int cxxrefOv(cxxconv.CxrTracked t) { return 2; }
+int cxxrefRet(cxxconv.CxrHolder* h) { return h.ref(); }
+cxxconv.CxrTracked cxxrefGetT(cxxconv.CxrHolder* h) { return h.tref(); }
+alias int cxxrefAliasInt(cxxconv.CxrHolder* h) { return h.ref(); }
+alias cxxconv.CxrTracked cxxrefAliasT(cxxconv.CxrHolder* h) { return h.tref(); }
+int cxxrefTakeTracked(cxxconv.CxrTracked t) { return t.x; }
+
+int cxxrefC1()
+{
+    cxxconv.CxrHolder h = cxxconv.CxrHolder(5);
+    if (h.ref() != 5) return 19711;
+    h.ref() = 6;
+    if (h.value != 6) return 19712;
+    if (cxxrefIntTake(h.ref()) != 6) return 19713;
+    auto a = h.ref();
+    h.value = 9;
+    if (a != 6) return 19714;
+    if (h.ref() != 9) return 19715;
+    int t = h.value > 0 ? h.ref() : 0;
+    if (t != 9) return 19716;
+    if (cxxrefRet(&h) != 9) return 19717;
+    return 0;
+}
+
+int cxxrefC2()
+{
+    cxxconv.CxrHolder h = cxxconv.CxrHolder(5);
+    if (h.cref() != 5) return 19721;
+    if (cxxrefIntTake(h.cref()) != 5) return 19722;
+    auto a = h.cref();
+    h.value = 9;
+    if (a != 5) return 19723;
+    if (h.cref() != 9) return 19724;
+    int t = h.value > 0 ? h.cref() : 0;
+    if (t != 9) return 19725;
+    int q = h.rref();
+    if (q != 9) return 19726;
+    if (cxxrefIntTake(h.rref()) != 9) return 19727;
+    return 0;
+}
+
+int cxxrefC3()
+{
+    cxxconv.CxrHolder h = cxxconv.CxrHolder(5);
+    cxxconv.CxrTracked c = h.tref();
+    if (c.x != 50) return 19731;
+    h.tref().x = 77;
+    if (h.item.x != 77) return 19732;
+    if (cxxrefTakeTracked(h.tref()) != 77) return 19733;
+    auto t = h.tref();
+    if (t.x != 77) return 19734;
+    return 0;
+}
+
+int cxxrefC4()
+{
+    cxxconv.CxrHolder h = cxxconv.CxrHolder(5);
+    cxxconv.CxrTracked c = h.ctref();
+    if (c.x != 50) return 19741;
+    if (cxxrefTakeTracked(h.ctref()) != 50) return 19742;
+    auto t = h.ctref();
+    if (t.x != 50) return 19743;
+    return 0;
+}
+
+int cxxrefC5()
+{
+    cxxconv.CxrHolder h = cxxconv.CxrHolder(5);
+    cxxconv.CxrTracked r = cxxrefGetT(&h);
+    if (r.x != 50) return 19751;
+    cxxconv.CxrTracked t2 = h.item.x > 0 ? h.tref() : h.tref();
+    if (t2.x != 50) return 19752;
+    return 0;
+}
+
+int cxxrefD1()
+{
+    cxxconv.CxrHolder h = cxxconv.CxrHolder(5);
+    if (h.ref() + 1 != 6) return 19761;
+    if (-h.ref() != -5) return 19762;
+    h.ref()++;
+    if (h.value != 6) return 19763;
+    h.ref() += 2;
+    if (h.value != 8) return 19764;
+    if ((int)h.ref() != 8) return 19765;
+    if ((!h.ref()) != 0) return 19766;
+    if (h.ref() * h.cref() != 64) return 19767;
+    if (h.ref() != 8) return 19768;
+    return 0;
+}
+
+int cxxrefD2()
+{
+    cxxconv.CxrHolder h = cxxconv.CxrHolder(5);
+    if (h.tref() + 1 != 51) return 19771;
+    if (h.ctref() + 2 != 52) return 19772;
+    if (h.tref().get() != 50) return 19773;
+    if (h.ctref().get() != 50) return 19774;
+    h.tref() = cxxconv.CxrTracked(3);
+    if (h.item.x != 3) return 19775;
+    return 0;
+}
+
+int cxxrefD3()
+{
+    cxxconv.CxrHolder h = cxxconv.CxrHolder(5);
+    if (cxxrefOv(h.ref()) != 1) return 19781;
+    if (cxxrefOv(h.tref()) != 2) return 19782;
+    if (cxxrefOv(h.cref()) != 1) return 19783;
+    return 0;
+}
+
+int cxxrefD4()
+{
+    cxxconv.CxrHolder h = cxxconv.CxrHolder(5);
+    alias int r = cxxrefAliasInt(&h);
+    r = 12;
+    if (h.value != 12) return 19791;
+    if (cxxrefAliasInt(&h) != 12) return 19792;
+    alias cxxconv.CxrTracked t = cxxrefAliasT(&h);
+    t.x = 41;
+    if (h.item.x != 41) return 19793;
+    cxxconv.CxrTracked c = cxxrefAliasT(&h);
+    if (c.x != 41) return 19794;
+    return 0;
+}
+
+int cxxrefD5()
+{
+    cxxconv.CxrHolder h = cxxconv.CxrHolder(5);
+    cxxconv.CxrTracked a = h.item.x > 0 ? h.tref() : h.tref();
+    if (a.x != 50) return 19801;
+    return 0;
+}
+
+int cxxrefE1()
+{
+    cxxconv.CxrDerived d = cxxconv.CxrDerived(5);
+    d.ref() = 7;
+    if (d.value != 7) return 19811;
+    int x = d.ref();
+    if (x != 7) return 19812;
+    if (d.tref().get() != 50) return 19813;
+    cxxconv.CxrTracked c = d.tref();
+    if (c.x != 50) return 19814;
+    return 0;
+}
+
+int cxxrefE2()
+{
+    cxxconv.CxrVDer vd = cxxconv.CxrVDer(5);
+    cxxconv.CxrVBase* p = &vd;
+    p.vref() = 8;
+    if (vd.v != 8) return 19821;
+    int x = p.vref();
+    if (x != 8) return 19822;
+    if (p.vref() != 8) return 19823;
+    return 0;
+}
+
+int cxxrefE3()
+{
+    cxxconv.CxrArr a = cxxconv.CxrArr();
+    a[1] = 5;
+    if (a.data[1] != 5) return 19831;
+    int x = a[1] + 1;
+    if (x != 6) return 19832;
+    return 0;
+}
+
+int cxxrefE4()
+{
+    cxxconv.CxrRow s = cxxconv.CxrRow();
+    s.data[0] = 4;
+    cxxconv.CxrWalk it = s.begin();
+    *it = 9;
+    if (s.data[0] != 9) return 19841;
+    int y = *it;
+    if (y != 9) return 19842;
+    return 0;
+}
+
+int cxxrefG1()
+{
+    cxxconv.CxrRow r = cxxconv.CxrRow();
+    r.data[0] = 1; r.data[1] = 2; r.data[2] = 3;
+    int sum = 0;
+    for (int v in r) sum += v;
+    if (sum != 6) return 19851;
+    for (alias int v in r) v += 1;
+    if (r.data[0] != 2 || r.data[1] != 3 || r.data[2] != 4) return 19852;
+    return 0;
+}
+
+int cxxrefF1()
+{
+    cxxconv.CxrIntConv ir = cxxconv.CxrIntConv(5);
+    if (ir + 1 != 6) return 19861;
+    int b = ir;
+    if (b != 5) return 19862;
+    if (!(ir == 5)) return 19863;
+    int t = true ? ir : 0;
+    if (t != 5) return 19864;
+    if (cxxrefIntTake(ir) != 5) return 19865;
+    ir.value = 8;
+    if (ir.value != 8) return 19866;
+    int m = ir * 2;
+    if (m != 16) return 19867;
+    return 0;
+}
+
+int cxxrefF2()
+{
+    cxxconv.CxrCIntConv cir = cxxconv.CxrCIntConv(5);
+    if (cir + 1 != 6) return 19871;
+    int b = cir;
+    if (b != 5) return 19872;
+    if (cxxrefIntTake(cir) != 5) return 19873;
+    int t = false ? cir : 3;
+    if (t != 3) return 19874;
+    return 0;
+}
+
+// Leg groups: each runs in its own frame, so its locals are destroyed before the copy counters are read.
+int cxxrefLegs()
+{
+    int code = 0;
+    cxxconv.reset();
+    code = cxxrefC1(); if (code != 0) return code;
+    code = cxxrefC2(); if (code != 0) return code;
+    cxxconv.reset();
+    code = cxxrefC3(); if (code != 0) return code;
+    if (cxxconv.copies != 3 || cxxconv.moves != 0 || cxxconv.dtors != 4) return 19730;
+    cxxconv.reset();
+    code = cxxrefC4(); if (code != 0) return code;
+    if (cxxconv.copies != 3 || cxxconv.moves != 0 || cxxconv.dtors != 4) return 19740;
+    cxxconv.reset();
+    code = cxxrefC5(); if (code != 0) return code;
+    if (cxxconv.copies != 2 || cxxconv.moves != 0 || cxxconv.dtors != 3) return 19750;
+    cxxconv.reset();
+    code = cxxrefD1(); if (code != 0) return code;
+    cxxconv.reset();
+    code = cxxrefD2(); if (code != 0) return code;
+    if (cxxconv.copies != 0 || cxxconv.moves != 0) return 19770;
+    cxxconv.reset();
+    code = cxxrefD3(); if (code != 0) return code;
+    if (cxxconv.copies != 1 || cxxconv.moves != 0) return 19780;
+    cxxconv.reset();
+    code = cxxrefD4(); if (code != 0) return code;
+    if (cxxconv.copies != 1 || cxxconv.moves != 0) return 19790;
+    cxxconv.reset();
+    code = cxxrefD5(); if (code != 0) return code;
+    if (cxxconv.copies != 1 || cxxconv.moves != 0) return 19800;
+    cxxconv.reset();
+    code = cxxrefE1(); if (code != 0) return code;
+    if (cxxconv.copies != 1 || cxxconv.moves != 0 || cxxconv.dtors != 2) return 19810;
+    code = cxxrefE2(); if (code != 0) return code;
+    code = cxxrefE3(); if (code != 0) return code;
+    code = cxxrefE4(); if (code != 0) return code;
+    code = cxxrefG1(); if (code != 0) return code;
+    code = cxxrefF1(); if (code != 0) return code;
+    code = cxxrefF2(); if (code != 0) return code;
+    return 0;
+}
+
+int CxxIncOpaquePointerLegs()
+{
+    CxxIncOpaque* p = cxxinc_make();
+    if (p == nullptr) return 298301;
+    int result = 0;
+    CxxIncOpaque* echoed = cxxinc_echo(p);
+    if (echoed != p || cxxinc_pick(echoed) != 7) result = 298302;
+    cxxinc_touch(echoed);
+    if (cxxinc_read(echoed) != 12 || cxxinc_pick(echoed) != 12) result = 298303;
+    const CxxIncOpaque* cp = cxxinc_const_echo(echoed);
+    if (cp == nullptr || cxxinc_read(cp) != 12 || cxxinc_pick(cp) != 12)
+        result = 298304;
+
+    CxxIncOpaque** pp = cxxinc_make_pp();
+    if (pp == nullptr || *pp == nullptr) result = 298305;
+    else
+    {
+        cxxinc_touch_pp(pp);
+        if (cxxinc_read(*pp) != 25 || cxxinc_pick(pp) != 25) result = 298306;
+    }
+
+    cxxinc_ns.CxxIncNamespaced* np = cxxinc_ns.make();
+    if (np == nullptr) result = 298307;
+    else
+    {
+        cxxinc_ns.touch(np);
+        if (cxxinc_ns.pick(np) != 35) result = 298308;
+    }
+
+    CxxIncDeclared<int>* tp = cxxinc_template_make();
+    if (tp == nullptr) result = 298309;
+    else
+    {
+        cxxinc_template_touch(tp);
+        if (cxxinc_template_read(tp) != 44 || cxxinc_pick(tp) != 44)
+            result = 298310;
+    }
+
+    CxxIncComplete* complete = cxxinc_complete_make();
+    if (complete == nullptr || complete->value != 53
+        || (int)sizeof(CxxIncComplete) != 4 || cxxinc_pick(complete) != 53)
+        result = 298311;
+    if (cxxinc_std_size(cxxinc_std_make()) != 8
+        || cxxinc_pick(cxxinc_std_make()) != 8)
+        result = 298312;
+
+    cxxinc_drop(p);
+    if (pp != nullptr && *pp != nullptr) cxxinc_drop(*pp);
+    if (np != nullptr) cxxinc_ns.drop(np);
+    return result;
+}
+
+// A pointee no import completes: the forms clang accepts on an incomplete class keep compiling and
+// running (identity, null, passing back, address of the deref, cast, bool/ternary/relational use).
+int OpaquePointeeAcceptLegs()
+{
+    OpqNeverDefined* p = opq_never_make();
+    if (p == nullptr) return 298401;
+    int result = 0;
+    if (p == opq_never_null()) result = 298402;
+    if (opq_never_pick(p) != 5) result = 298403;
+    OpqNeverDefined* r = &*p;
+    if (r != p) result = 298404;
+    if (opq_never_pick(&*p) != 5) result = 298405;
+    int* ip = (int*)p;
+    if (*ip != 5) result = 298406;
+    bool b = p;
+    if (!b) result = 298407;
+    int t = p ? 1 : 0;
+    if (t != 1) result = 298408;
+    if (p < opq_never_null()) result = 298409;
+    OpqNeverDefined* q = p;
+    p = nullptr;
+    if (p != nullptr || q == nullptr) result = 298410;
+    return result;
+}
+
+// A non-const or const lvalue reference, or an rvalue reference, binds a pointee of an incomplete
+// class: no copy is made, so clang accepts each form (the reference names the same bytes).
+int CxxIncRefLegs()
+{
+    CxxIncRef* p = cxxinc_ref_make();
+    if (p == nullptr) return 298501;
+    int result = 0;
+    if (cxxinc_ref_read(*p) != 6) result = 298502;
+    if (cxxinc_ref_cread(*p) != 7) result = 298503;
+    if (cxxinc_ref_rread(move *p) != 8) result = 298504;
+    if (cxxinc_ref_read(cxxinc_ref_lref()) != 6) result = 298505;
+    return result;
+}
+
+// IOSFWD: std::wostream / std::wistream are only declared by <iosfwd> in the fixture's group, so a
+// signature through them binds an opaque shell; std.wcout from the <iostream> group is the same type.
+int CxxIosfwdOpaqueLegs()
+{
+    if (cxxinc_wout_probe(nullptr) != 41) return 298601;
+    std.wostream* w = cxxinc_wout_make();
+    if (w == nullptr || cxxinc_wout_probe(w) != 42) return 298602;
+    if (cxxinc_win_probe(nullptr) != 44) return 298603;
+    std.wostream* wc = &std.wcout;
+    if (cxxinc_wout_probe(wc) != 42) return 298604;
+    return 0;
+}
+
+int CxxIncLateImportLegs()
+{
+    CxxIncLate value;
+    value.value = 17;
+    CxxIncLate* heap = new CxxIncLate();
+    if (heap == nullptr) return 298313;
+    heap->value = 23;
+    int result = 0;
+    if (value.value != 17 || heap->value != 23 || (int)sizeof(CxxIncLate) != 4)
+        result = 298314;
+    delete heap;
+
+    return result;
+}
+
+int cxxconv3InitRef() { cxxconv.CxcHRef h = cxxconv.CxcHRef(5); cxxconv.CxcTracked c = h; return c.x; }
+int cxxconv3InitCRef() { cxxconv.CxcHCRef h = cxxconv.CxcHCRef(5); cxxconv.CxcTracked c = h; return c.x; }
+int cxxconv3InitRRef() { cxxconv.CxcHRRef h = cxxconv.CxcHRRef(5); cxxconv.CxcTracked c = h; return c.x; }
+int cxxconv3InitBoth() { cxxconv.CxcHBoth h = cxxconv.CxcHBoth(5); cxxconv.CxcTracked c = h; return c.x; }
+int cxxconv3InitVal() { cxxconv.CxcHVal h = cxxconv.CxcHVal(5); cxxconv.CxcTracked c = h; return c.x; }
+int cxxconv3InitDer() { cxxconv.CxcDerHRef h = cxxconv.CxcDerHRef(5); cxxconv.CxcTracked c = h; return c.x; }
+int cxxconv3AssignRef()
+{
+    cxxconv.CxcHRef h = cxxconv.CxcHRef(5);
+    cxxconv.CxcTracked c = cxxconv.CxcTracked(1);
+    c = h;
+    return c.x;
+}
+int cxxconv3AssignCRef()
+{
+    cxxconv.CxcHCRef h = cxxconv.CxcHCRef(5);
+    cxxconv.CxcTracked c = cxxconv.CxcTracked(1);
+    c = h;
+    return c.x;
+}
+int cxxconv3AssignVal()
+{
+    cxxconv.CxcHVal h = cxxconv.CxcHVal(5);
+    cxxconv.CxcTracked c = cxxconv.CxcTracked(1);
+    c = h;
+    return c.x;
+}
+int cxxconv3AssignDer()
+{
+    cxxconv.CxcDerHRef h = cxxconv.CxcDerHRef(5);
+    cxxconv.CxcTracked c = cxxconv.CxcTracked(1);
+    c = h;
+    return c.x;
+}
+
+// CXXCONV3 legs: value, then copies / moves / dtors as clang++ -std=c++20 counts them.
+int cxxconv3Legs()
+{
+    cxxconv.reset(); if (cxxconv3InitRef() != 5) return 19900;
+    if (cxxconv.copies != 1 || cxxconv.moves != 0 || cxxconv.dtors != 2) return 19901;
+    cxxconv.reset(); if (cxxconv3InitCRef() != 5) return 19902;
+    if (cxxconv.copies != 1 || cxxconv.moves != 0 || cxxconv.dtors != 2) return 19903;
+    cxxconv.reset(); if (cxxconv3InitRRef() != 5) return 19904;
+    if (cxxconv.copies != 0 || cxxconv.moves != 1 || cxxconv.dtors != 2) return 19905;
+    cxxconv.reset(); if (cxxconv3InitBoth() != 5) return 19906;
+    if (cxxconv.copies != 1 || cxxconv.moves != 0 || cxxconv.dtors != 2) return 19907;
+    cxxconv.reset(); if (cxxconv3InitVal() != 5) return 19908;
+    if (cxxconv.copies != 1 || cxxconv.moves != 0 || cxxconv.dtors != 2) return 19909;
+    cxxconv.reset(); if (cxxconv3InitDer() != 5) return 19910;
+    if (cxxconv.copies != 1 || cxxconv.moves != 0 || cxxconv.dtors != 2) return 19911;
+    cxxconv.reset(); if (cxxconv3AssignRef() != 5) return 19912;
+    if (cxxconv.copies != 0 || cxxconv.moves != 0 || cxxconv.dtors != 2) return 19913;
+    cxxconv.reset(); if (cxxconv3AssignCRef() != 5) return 19914;
+    if (cxxconv.copies != 0 || cxxconv.moves != 0 || cxxconv.dtors != 2) return 19915;
+    cxxconv.reset(); if (cxxconv3AssignVal() != 5) return 19916;
+    if (cxxconv.copies != 1 || cxxconv.moves != 0 || cxxconv.dtors != 3) return 19917;
+    cxxconv.reset(); if (cxxconv3AssignDer() != 5) return 19918;
+    if (cxxconv.copies != 0 || cxxconv.moves != 0 || cxxconv.dtors != 2) return 19919;
+    return 0;
+}
+
+// CXXCONV5: a C++ class reaching a CFlat by-value C++ class parameter only through its
+// conversion operator copy-initializes the parameter as clang does (C++ callees: pins).
+int cxxconv5Take(cxxconv.CxcTracked t) { return t.x; }
+struct Cxxconv5Sink
+{
+    int bias = 1;
+    int take(cxxconv.CxcTracked t) { return t.x + bias; }
+};
+struct Cxxconv5Other
+{
+    int x = 0;
+    Cxxconv5Other(cxxconv.CxcTracked t) { x = t.x; }
+};
+int cxxconv5Val() { cxxconv.CxcHVal h = cxxconv.CxcHVal(5); return cxxconv5Take(h); }
+int cxxconv5ValNC() { cxxconv.CxcHValNC h = cxxconv.CxcHValNC(5); return cxxconv5Take(h); }
+int cxxconv5ValC() { cxxconv.CxcHValC h = cxxconv.CxcHValC(5); return cxxconv5Take(h); }
+int cxxconv5Ref() { cxxconv.CxcHRef h = cxxconv.CxcHRef(5); return cxxconv5Take(h); }
+int cxxconv5CRef() { cxxconv.CxcHCRef h = cxxconv.CxcHCRef(5); return cxxconv5Take(h); }
+int cxxconv5RRef() { cxxconv.CxcHRRef h = cxxconv.CxcHRRef(5); return cxxconv5Take(h); }
+int cxxconv5Both() { cxxconv.CxcHBoth h = cxxconv.CxcHBoth(5); return cxxconv5Take(h); }
+int cxxconv5Der() { cxxconv.CxcDerHRef h = cxxconv.CxcDerHRef(5); return cxxconv5Take(h); }
+int cxxconv5DerRes() { cxxconv.CxcHDer h = cxxconv.CxcHDer(5); return cxxconv5Take(h); }
+int cxxconv5Tmp() { return cxxconv5Take(cxxconv.CxcHVal(5)); }
+int cxxconv5Member() { cxxconv.CxcHVal h = cxxconv.CxcHVal(5); Cxxconv5Sink s = default; return s.take(h); }
+int cxxconv5MemberRef() { cxxconv.CxcHRef h = cxxconv.CxcHRef(5); Cxxconv5Sink s = default; return s.take(h); }
+int cxxconv5Ctor() { cxxconv.CxcHVal h = cxxconv.CxcHVal(5); Cxxconv5Other o = Cxxconv5Other(h); return o.x; }
+int cxxconv5CtorRef() { cxxconv.CxcHRef h = cxxconv.CxcHRef(5); Cxxconv5Other o = Cxxconv5Other(h); return o.x; }
+interface Cxxconv5Iface { int take(cxxconv.CxcTracked t); };
+class Cxxconv5Impl : Cxxconv5Iface
+{
+    int take(cxxconv.CxcTracked t) { return t.x + 2; }
+};
+int cxxconv5Iface()
+{
+    cxxconv.CxcHRef h = cxxconv.CxcHRef(5);
+    Cxxconv5Impl impl = default;
+    Cxxconv5Iface i = impl;
+    return i.take(h);
+}
+// One conversion function reaching both overloads: the exact result class beats its base.
+int cxxconv5PickDer(cxxconv.CxcTracked t) { return 1; }
+int cxxconv5PickDer(cxxconv.CxcTrackedDer t) { return 2; }
+int cxxconv5DerPick() { cxxconv.CxcHDer h = cxxconv.CxcHDer(5); return cxxconv5PickDer(h); }
+int cxxconv5DerCRefPick() { cxxconv.CxcHDerCRef h = cxxconv.CxcHDerCRef(5); return cxxconv5PickDer(h); }
+int cxxconv5CxxVal() { cxxconv.CxcHVal h = cxxconv.CxcHVal(5); return cxxconv.cxcTake(h); }
+int cxxconv5CxxRRef() { cxxconv.CxcHRRef h = cxxconv.CxcHRRef(5); return cxxconv.cxcTake(h); }
+int cxxconv5CxxMember() { cxxconv.CxcHRef h = cxxconv.CxcHRef(5); cxxconv.CxcSink s = default; return s.take(h); }
+int cxxconv5CxxCtor() { cxxconv.CxcHVal h = cxxconv.CxcHVal(5); cxxconv.CxcOther o = cxxconv.CxcOther(h); return o.x; }
+
+// Value, then copies / moves / dtors as clang++ -std=c++20 counts them.
+int cxxconv5Check(int got, int want, int c, int m, int d, int code)
+{
+    if (got != want) return code;
+    if (cxxconv.copies != c || cxxconv.moves != m || cxxconv.dtors != d) return code + 1;
+    return 0;
+}
+int cxxconv5Legs()
+{
+    int r = 0;
+    cxxconv.reset(); r = cxxconv5Check(cxxconv5Val(), 5, 1, 0, 2, 19920); if (r != 0) return r;
+    cxxconv.reset(); r = cxxconv5Check(cxxconv5ValNC(), 5, 1, 0, 2, 19922); if (r != 0) return r;
+    cxxconv.reset(); r = cxxconv5Check(cxxconv5ValC(), 5, 1, 0, 2, 19924); if (r != 0) return r;
+    cxxconv.reset(); r = cxxconv5Check(cxxconv5Ref(), 5, 1, 0, 2, 19926); if (r != 0) return r;
+    cxxconv.reset(); r = cxxconv5Check(cxxconv5CRef(), 5, 1, 0, 2, 19928); if (r != 0) return r;
+    cxxconv.reset(); r = cxxconv5Check(cxxconv5RRef(), 5, 0, 1, 2, 19930); if (r != 0) return r;
+    cxxconv.reset(); r = cxxconv5Check(cxxconv5Both(), 5, 1, 0, 2, 19932); if (r != 0) return r;
+    cxxconv.reset(); r = cxxconv5Check(cxxconv5Der(), 5, 1, 0, 2, 19934); if (r != 0) return r;
+    cxxconv.reset(); r = cxxconv5Check(cxxconv5DerRes(), 5, 0, 1, 2, 19936); if (r != 0) return r;
+    cxxconv.reset(); r = cxxconv5Check(cxxconv5Tmp(), 5, 1, 0, 2, 19938); if (r != 0) return r;
+    cxxconv.reset(); r = cxxconv5Check(cxxconv5Member(), 6, 1, 0, 2, 19940); if (r != 0) return r;
+    cxxconv.reset(); r = cxxconv5Check(cxxconv5MemberRef(), 6, 1, 0, 2, 19942); if (r != 0) return r;
+    cxxconv.reset(); r = cxxconv5Check(cxxconv5Ctor(), 5, 1, 0, 2, 19944); if (r != 0) return r;
+    cxxconv.reset(); r = cxxconv5Check(cxxconv5CtorRef(), 5, 1, 0, 2, 19946); if (r != 0) return r;
+    cxxconv.reset(); r = cxxconv5Check(cxxconv5Iface(), 7, 1, 0, 2, 19956); if (r != 0) return r;
+    cxxconv.reset(); r = cxxconv5Check(cxxconv5DerPick(), 2, 0, 0, 1, 19958); if (r != 0) return r;
+    cxxconv.reset(); r = cxxconv5Check(cxxconv5DerCRefPick(), 2, 1, 0, 2, 19960); if (r != 0) return r;
+    cxxconv.reset(); r = cxxconv5Check(cxxconv5CxxVal(), 5, 1, 0, 2, 19948); if (r != 0) return r;
+    cxxconv.reset(); r = cxxconv5Check(cxxconv5CxxRRef(), 5, 0, 1, 2, 19950); if (r != 0) return r;
+    cxxconv.reset(); r = cxxconv5Check(cxxconv5CxxMember(), 6, 1, 0, 2, 19952); if (r != 0) return r;
+    cxxconv.reset(); r = cxxconv5Check(cxxconv5CxxCtor(), 5, 1, 0, 2, 19954); if (r != 0) return r;
+    return 0;
+}
+
+// CXXCONV6 legs: ref-qualified and rvalue-only conversion operators on assignment; value and
+// copy/move/assign/dtor/hit counts as clang++ -std=c++20 counts them.
+int cxxconv6AssignRRefOnly()
+{
+    cxxconv6.RRefOnly h = cxxconv6.RRefOnly(5);
+    cxxconv6.T c = cxxconv6.T(1);
+    c = h;
+    return c.x;
+}
+int cxxconv6AssignRRefOnlyCopy()
+{
+    cxxconv6.RRefOnly2 h = cxxconv6.RRefOnly2(5);
+    cxxconv6.T2 c = cxxconv6.T2(1);
+    c = h;
+    return c.x;
+}
+int cxxconv6AssignRRefQLvalue()
+{
+    cxxconv6.RRefQLvalue h = cxxconv6.RRefQLvalue(5);
+    cxxconv6.T c = cxxconv6.T(1);
+    c = h;
+    return c.x;
+}
+int cxxconv6AssignRefQLvalue()
+{
+    cxxconv6.RefQPair h = cxxconv6.RefQPair(5);
+    cxxconv6.T c = cxxconv6.T(1);
+    c = h;
+    return c.x;
+}
+int cxxconv6AssignRefQPrvalue()
+{
+    cxxconv6.T c = cxxconv6.T(1);
+    c = cxxconv6.RefQPair(5);
+    return c.x;
+}
+int cxxconv6AssignRefQValueLvalue()
+{
+    cxxconv6.RefQValue h = cxxconv6.RefQValue(5);
+    cxxconv6.T c = cxxconv6.T(1);
+    c = h;
+    return c.x;
+}
+int cxxconv6AssignRefQValuePrvalue()
+{
+    cxxconv6.T c = cxxconv6.T(1);
+    c = cxxconv6.RefQValue(5);
+    return c.x;
+}
+int cxxconv6Legs()
+{
+    cxxconv6.reset(); if (cxxconv6AssignRRefOnly() != 5) return 19970;
+    if (cxxconv6.copies != 0 || cxxconv6.moves != 0 || cxxconv6.dtors != 2
+        || cxxconv6.casg != 0 || cxxconv6.masg != 1 || cxxconv6.hits != 10) return 19971;
+    cxxconv6.reset(); if (cxxconv6AssignRRefOnlyCopy() != 5) return 19972;
+    if (cxxconv6.copies != 0 || cxxconv6.moves != 0 || cxxconv6.dtors != 2
+        || cxxconv6.casg != 1 || cxxconv6.hits != 10) return 19973;
+    cxxconv6.reset(); if (cxxconv6AssignRRefQLvalue() != 5) return 19974;
+    if (cxxconv6.copies != 0 || cxxconv6.moves != 0 || cxxconv6.dtors != 2
+        || cxxconv6.casg != 0 || cxxconv6.masg != 1 || cxxconv6.hits != 10) return 19975;
+    cxxconv6.reset(); if (cxxconv6AssignRefQLvalue() != 5) return 19976;
+    if (cxxconv6.copies != 0 || cxxconv6.moves != 0 || cxxconv6.dtors != 2
+        || cxxconv6.casg != 1 || cxxconv6.masg != 0 || cxxconv6.hits != 1) return 19977;
+    cxxconv6.reset(); if (cxxconv6AssignRefQPrvalue() != 5) return 19978;
+    if (cxxconv6.copies != 0 || cxxconv6.moves != 0 || cxxconv6.dtors != 2
+        || cxxconv6.casg != 0 || cxxconv6.masg != 1 || cxxconv6.hits != 10) return 19979;
+    cxxconv6.reset(); if (cxxconv6AssignRefQValueLvalue() != 5) return 19980;
+    if (cxxconv6.copies != 0 || cxxconv6.moves != 0 || cxxconv6.dtors != 2
+        || cxxconv6.casg != 1 || cxxconv6.masg != 0 || cxxconv6.hits != 1) return 19981;
+    cxxconv6.reset(); if (cxxconv6AssignRefQValuePrvalue() != 5) return 19982;
+    if (cxxconv6.copies != 1 || cxxconv6.moves != 0 || cxxconv6.dtors != 3
+        || cxxconv6.casg != 0 || cxxconv6.masg != 1 || cxxconv6.hits != 100) return 19983;
+    return 0;
+}
+int cxxconv4TakeInt(int value) { return value; }
+i8 cxxconv4ReturnI8(cxxconv.TernI8* value) { return *value; }
+int cxxconv4ReturnWchar(cxxconv.ToWchar* value) { return *value; }
+int cxxconv4ReturnC16(cxxconv.ToC16* value) { return *value; }
+int cxxconv4ReturnC32(cxxconv.ToC32* value) { return *value; }
+// TUPJOIN helper matrix: by-value B/E copies, moves, dtors, order, and chosen callee.
+struct TupJHT { tupjoin.B b = tupjoin.B(0); tupjoin.E e = tupjoin.E(0); };
+struct TupJSnapshot {
+    int value = 0; int selected = 0; int order = 0; int factories = 0;
+    int bCtors = 0; int bCopies = 0; int bMoves = 0; int bDtors = 0;
+    int eCtors = 0; int eCopies = 0; int eCopyAttempts = 0; int eMoves = 0; int eDtors = 0;
+    int bCopyAssigns = 0; int bMoveAssigns = 0; int eCopyAssigns = 0; int eMoveAssigns = 0;
+};
+int TupJTake2(TupJHT a, TupJHT b) { tupjoin.Select(1); return a.b.v * 10 + b.b.v; }
+TupJHT TupJMake(TupJHT* p) { tupjoin.Factory(); p->b.v = 5; TupJHT h; h.b.v = 9; return h; }
+interface ITupJ { int Take(TupJHT a, TupJHT b); };
+class TupJImpl : ITupJ { int Take(TupJHT a, TupJHT b) { tupjoin.Select(3); return a.b.v * 10 + b.b.v; } };
+interface ITupJG<T> { int Take(T a, T b); };
+class TupJImplG : ITupJG<TupJHT> { int Take(TupJHT a, TupJHT b) { tupjoin.Select(4); return a.b.v * 10 + b.b.v; } };
+int TupJBody(int q)
+{
+    int form = q / 16;
+    bool k = (q & 1) != 0;
+    bool bad = (q & 2) != 0;
+    bool plain = (q & 4) != 0;
+    TupJHT h1; TupJHT h2;
+    h1.b.v = 1; h2.b.v = 2;
+    if (bad) h2.e.v = -2000;
+    TupJImpl impl = TupJImpl(); ITupJ iface = impl;
+    TupJImplG implG = TupJImplG(); ITupJG<TupJHT> ifaceG = implG;
+    function<int(TupJHT, TupJHT)> fp = TupJTake2;
+    Lambda<int(TupJHT, TupJHT)> lambdaValue = (TupJHT a, TupJHT b) => {
+        tupjoin.Select(5); return a.b.v * 10 + b.b.v;
+    };
+    int bias = 0;
+    Lambda<int(TupJHT, TupJHT)> closure = (TupJHT a, TupJHT b) => {
+        tupjoin.Select(6); return a.b.v * 10 + b.b.v + bias;
+    };
+    tupjoin.Reset(); tupjoin.ResetCounts();
+    if (form == 0) { if (plain) return TupJTake2(h2, TupJMake(&h2)); return TupJTake2(h2, k ? TupJMake(&h2) : move h1); }
+    if (form == 1) { if (plain) return iface.Take(h2, TupJMake(&h2)); return iface.Take(h2, k ? TupJMake(&h2) : move h1); }
+    if (form == 2) { if (plain) return ifaceG.Take(h2, TupJMake(&h2)); return ifaceG.Take(h2, k ? TupJMake(&h2) : move h1); }
+    if (form == 3) { if (plain) return fp(h2, TupJMake(&h2)); return fp(h2, k ? TupJMake(&h2) : move h1); }
+    if (form == 4) { if (plain) return lambdaValue(h2, TupJMake(&h2)); return lambdaValue(h2, k ? TupJMake(&h2) : move h1); }
+    if (plain) return closure(h2, TupJMake(&h2));
+    return closure(h2, k ? TupJMake(&h2) : move h1);
+}
+TupJSnapshot TupJRun(int form, int q)
+{
+    int value = cppbv.guardInt(TupJBody, form * 16 + q);
+    TupJSnapshot result;
+    result.value = value; result.selected = tupjoin.Selected(); result.order = tupjoin.Order();
+    result.factories = tupjoin.Factories();
+    result.bCtors = tupjoin.BCtors(); result.bCopies = tupjoin.BCopies();
+    result.bMoves = tupjoin.BMoves(); result.bDtors = tupjoin.BDtors();
+    result.eCtors = tupjoin.ECtors(); result.eCopies = tupjoin.ECopies();
+    result.eCopyAttempts = tupjoin.ECopyAttempts(); result.eMoves = tupjoin.EMoves();
+    result.eDtors = tupjoin.EDtors();
+    return result;
+}
+bool TupJMatches(TupJSnapshot got, int form, int q)
+{
+    if ((q & 2) != 0)
+        return got.value == -7 && got.selected == 0 && got.order == 12 && got.factories == 0
+            && got.bCtors == 0 && got.bCopies == 1 && got.bMoves == 0 && got.bDtors == 3
+            && got.eCtors == 0 && got.eCopies == 0 && got.eCopyAttempts == 1
+            && got.eMoves == 0 && got.eDtors == 2;
+    int selected = form == 1 ? 3 : form == 2 ? 4 : form == 4 ? 5 : form == 5 ? 6 : 1;
+    bool make = (q & 4) != 0 || (q & 1) != 0;
+    bool moved = (q & 4) == 0 && (q & 1) == 0;
+    return got.value == (moved ? 21 : 29) && got.selected == selected
+        && got.order == (moved ? 1234 : 125) && got.factories == (make ? 1 : 0)
+        && got.bCtors == (make ? 1 : 0) && got.bCopies == 1
+        && got.bMoves == (moved ? 1 : 0) && got.bDtors == 4
+        && got.eCtors == (make ? 1 : 0) && got.eCopies == 1 && got.eCopyAttempts == 1
+        && got.eMoves == (moved ? 1 : 0) && got.eDtors == 4;
+}
+struct TupJHolder { TupJHT h; };
+struct TupJHolder2 { TupJHolder w; };
+TupJHolder TupJMakeHolder(TupJHT* p)
+{
+    tupjoin.Factory(); p->b.v = 5;
+    TupJHolder result; result.h.b.v = 9; return result;
+}
+TupJHolder2 TupJMakeHolder2(TupJHT* p)
+{
+    tupjoin.Factory(); p->b.v = 5;
+    TupJHolder2 result; result.w.h.b.v = 9; return result;
+}
+int TupJMemberTake2(TupJHT a, TupJHT b)
+{ tupjoin.Select(1); return a.b.v * 10 + b.b.v; }
+interface ITupJMember { int Take(TupJHT a, TupJHT b); };
+class TupJMemberImpl : ITupJMember
+{ int Take(TupJHT a, TupJHT b) { tupjoin.Select(3); return a.b.v * 10 + b.b.v; } };
+int TupJMemberBody(int form, int shape)
+{
+    TupJHT first; first.b.v = 1;
+    TupJHolder local; local.h.b.v = 2;
+    TupJMemberImpl impl = TupJMemberImpl(); ITupJMember iface = impl;
+    function<int(TupJHT, TupJHT)> fp = TupJMemberTake2;
+    Lambda<int(TupJHT, TupJHT)> lambdaValue = (TupJHT a, TupJHT b) => {
+        tupjoin.Select(5); return a.b.v * 10 + b.b.v;
+    };
+    tupjoin.Reset(); tupjoin.ResetCounts();
+    if (shape == 2)
+    {
+        if (form == 0) return TupJMemberTake2(first, local.h);
+        if (form == 1) return iface.Take(first, local.h);
+        if (form == 3) return fp(first, local.h);
+        return lambdaValue(first, local.h);
+    }
+    if (shape == 0)
+    {
+        if (form == 0) return TupJMemberTake2(first, TupJMakeHolder(&first).h);
+        if (form == 1) return iface.Take(first, TupJMakeHolder(&first).h);
+        if (form == 3) return fp(first, TupJMakeHolder(&first).h);
+        return lambdaValue(first, TupJMakeHolder(&first).h);
+    }
+    if (form == 0) return TupJMemberTake2(first, TupJMakeHolder2(&first).w.h);
+    if (form == 1) return iface.Take(first, TupJMakeHolder2(&first).w.h);
+    if (form == 3) return fp(first, TupJMakeHolder2(&first).w.h);
+    return lambdaValue(first, TupJMakeHolder2(&first).w.h);
+}
+TupJSnapshot TupJMemberRun(int form, int shape)
+{
+    TupJSnapshot result;
+    result.value = TupJMemberBody(form, shape); result.selected = tupjoin.Selected();
+    result.order = tupjoin.Order(); result.factories = tupjoin.Factories();
+    result.bCtors = tupjoin.BCtors(); result.bCopies = tupjoin.BCopies();
+    result.bMoves = tupjoin.BMoves(); result.bDtors = tupjoin.BDtors();
+    result.eCtors = tupjoin.ECtors(); result.eCopies = tupjoin.ECopies();
+    result.eCopyAttempts = tupjoin.ECopyAttempts(); result.eMoves = tupjoin.EMoves();
+    result.eDtors = tupjoin.EDtors();
+    return result;
+}
+bool TupJMemberMatches(TupJSnapshot got, int form, int shape)
+{
+    int selected = form == 1 ? 3 : form == 4 ? 5 : 1;
+    if (shape == 2)
+        return got.value == 12 && got.selected == selected && got.order == 1212
+            && got.factories == 0 && got.bCtors == 0 && got.bCopies == 2
+            && got.bMoves == 0 && got.bDtors == 4 && got.eCtors == 0
+            && got.eCopies == 2 && got.eCopyAttempts == 2 && got.eMoves == 0 && got.eDtors == 4;
+    return got.value == 19 && got.selected == selected && got.order == 12534
+        && got.factories == 1 && got.bCtors == 1 && got.bCopies == 1
+        && got.bMoves == 1 && got.bDtors == 5 && got.eCtors == 1
+        && got.eCopies == 1 && got.eCopyAttempts == 1 && got.eMoves == 1 && got.eDtors == 5;
+}
+TupJHT TupJReturnMemberOne(TupJHT* p) { return TupJMakeHolder(p).h; }
+TupJHT TupJReturnMemberTwo(TupJHT* p) { return TupJMakeHolder2(p).w.h; }
+TupJHT TupJReturnMemberLvalue(TupJHolder* p) { return p->h; }
+TupJHT TupJReturnWhole(TupJHT* p) { return TupJMake(p); }
+struct TupJPrvOuter { TupJHT h; };
+struct TupJPrvArrayHolder { TupJHT a[2]; };
+struct TupJPrvBArray { tupjoin.B a[2]; };
+TupJPrvBArray TupJPrvMakeBArray()
+{
+    tupjoin.Factory(); TupJPrvBArray result; result.a[1].v = 9; return result;
+}
+TupJPrvArrayHolder TupJPrvMakeArray()
+{
+    tupjoin.Factory(); TupJPrvArrayHolder result; result.a[1].b.v = 9; return result;
+}
+TupJHT TupJPrvReturnArray() { return TupJPrvMakeArray().a[1]; }
+int TupJPrvTakeArray(TupJHT value) { return value.b.v; }
+int TupJPrvArrayBody(int caseId)
+{
+    tupjoin.Reset(); tupjoin.ResetCounts();
+    if (caseId == 23) { TupJHT x = TupJPrvMakeArray().a[1]; return x.b.v; }
+    if (caseId == 24) { TupJHT x = TupJPrvReturnArray(); return x.b.v; }
+    if (caseId == 25) { int i = 1; TupJHT x = TupJPrvMakeArray().a[i]; return x.b.v; }
+    if (caseId == 26) { tupjoin.B x = TupJPrvMakeArray().a[1].b; return x.v; }
+    if (caseId == 27)
+    {
+        TupJPrvArrayHolder w; w.a[1].b.v = 9; TupJHT x = w.a[1]; return x.b.v;
+    }
+    if (caseId == 28) { TupJHT x; x = TupJPrvMakeArray().a[1]; return x.b.v; }
+    if (caseId == 29) { TupJPrvOuter x = { h = TupJPrvMakeArray().a[1] }; return x.h.b.v; }
+    if (caseId == 31) { tupjoin.B x = TupJPrvMakeBArray().a[1]; return x.v; }
+    return TupJPrvTakeArray(TupJPrvMakeArray().a[1]);
+}
+int TupJPrvBody(int caseId)
+{
+    if (caseId >= 23 && caseId <= 31) return TupJPrvArrayBody(caseId);
+    TupJHT h2; h2.b.v = 2;
+    TupJHolder w; w.h.b.v = 7;
+    TupJHolder w2; w2.h.b.v = 8;
+    TupJHT y; y.b.v = 3;
+    bool t = true;
+    int shape = caseId % 4;
+    if (caseId < 4)
+    {
+        tupjoin.Reset(); tupjoin.ResetCounts();
+        if (shape == 0) { TupJHT x = TupJMakeHolder(&h2).h; return x.b.v; }
+        if (shape == 1) { TupJHT x = TupJMakeHolder2(&h2).w.h; return x.b.v; }
+        if (shape == 2) { TupJHT x = w.h; return x.b.v; }
+        TupJHT x = TupJMake(&h2); return x.b.v;
+    }
+    if (caseId < 8)
+    {
+        tupjoin.Reset(); tupjoin.ResetCounts();
+        if (shape == 0) { TupJHT x = TupJReturnMemberOne(&h2); return x.b.v; }
+        if (shape == 1) { TupJHT x = TupJReturnMemberTwo(&h2); return x.b.v; }
+        if (shape == 2) { TupJHT x = TupJReturnMemberLvalue(&w); return x.b.v; }
+        TupJHT x = TupJReturnWhole(&h2); return x.b.v;
+    }
+    if (caseId < 12)
+    {
+        TupJHT x;
+        tupjoin.Reset(); tupjoin.ResetCounts();
+        if (shape == 0) { x = TupJMakeHolder(&h2).h; return x.b.v; }
+        if (shape == 1) { x = TupJMakeHolder2(&h2).w.h; return x.b.v; }
+        if (shape == 2) { x = w.h; return x.b.v; }
+        x = TupJMake(&h2); return x.b.v;
+    }
+    if (caseId < 16)
+    {
+        tupjoin.Reset(); tupjoin.ResetCounts();
+        if (shape == 0) { TupJPrvOuter x = { h = TupJMakeHolder(&h2).h }; return x.h.b.v; }
+        if (shape == 1) { TupJPrvOuter x = { h = TupJMakeHolder2(&h2).w.h }; return x.h.b.v; }
+        if (shape == 2) { TupJPrvOuter x = { h = w.h }; return x.h.b.v; }
+        TupJPrvOuter x = { h = TupJMake(&h2) }; return x.h.b.v;
+    }
+    if (caseId < 20)
+    {
+        tupjoin.Reset(); tupjoin.ResetCounts();
+        if (shape == 0) { auto x = TupJMakeHolder(&h2).h; return x.b.v; }
+        if (shape == 1) { auto x = TupJMakeHolder2(&h2).w.h; return x.b.v; }
+        if (shape == 2) { auto x = w.h; return x.b.v; }
+        auto x = TupJMake(&h2); return x.b.v;
+    }
+    tupjoin.Reset(); tupjoin.ResetCounts();
+    if (shape == 0) { TupJHT x = t ? TupJMakeHolder(&h2).h : y; return x.b.v; }
+    if (shape == 1) { TupJHT x = t ? TupJMakeHolder2(&h2).w.h : y; return x.b.v; }
+    TupJHT x = t ? w.h : w2.h; return x.b.v;
+}
+TupJSnapshot TupJPrvRun(int caseId)
+{
+    TupJSnapshot result;
+    result.value = cppbv.guardInt(TupJPrvBody, caseId);
+    result.selected = tupjoin.Selected(); result.order = tupjoin.Order();
+    result.factories = tupjoin.Factories();
+    result.bCtors = tupjoin.BCtors(); result.bCopies = tupjoin.BCopies();
+    result.bMoves = tupjoin.BMoves(); result.bDtors = tupjoin.BDtors();
+    result.eCtors = tupjoin.ECtors(); result.eCopies = tupjoin.ECopies();
+    result.eCopyAttempts = tupjoin.ECopyAttempts(); result.eMoves = tupjoin.EMoves();
+    result.eDtors = tupjoin.EDtors();
+    result.bCopyAssigns = tupjoin.BCopyAssigns(); result.bMoveAssigns = tupjoin.BMoveAssigns();
+    result.eCopyAssigns = tupjoin.ECopyAssigns(); result.eMoveAssigns = tupjoin.EMoveAssigns();
+    return result;
+}
+// Expected counts are clang++ -std=c++20 -O0 values for the same bodies, per case id.
+bool TupJPrvIs(TupJSnapshot got, int value, int order, int factories,
+    int bCtors, int bCopies, int bMoves, int bDtors,
+    int eCtors, int eCopies, int eCopyAttempts, int eMoves, int eDtors,
+    int bCopyAssigns, int bMoveAssigns, int eCopyAssigns, int eMoveAssigns)
+{
+    return got.value == value && got.selected == 0 && got.order == order && got.factories == factories
+        && got.bCtors == bCtors && got.bCopies == bCopies && got.bMoves == bMoves && got.bDtors == bDtors
+        && got.eCtors == eCtors && got.eCopies == eCopies && got.eCopyAttempts == eCopyAttempts
+        && got.eMoves == eMoves && got.eDtors == eDtors
+        && got.bCopyAssigns == bCopyAssigns && got.bMoveAssigns == bMoveAssigns
+        && got.eCopyAssigns == eCopyAssigns && got.eMoveAssigns == eMoveAssigns;
+}
+int TupJPrvDeclLegs()
+{
+    if (!TupJPrvIs(TupJPrvRun(0), 9, 534, 1, 1, 0, 1, 6, 1, 0, 0, 1, 6, 0, 0, 0, 0)) return 93249;
+    if (!TupJPrvIs(TupJPrvRun(1), 9, 534, 1, 1, 0, 1, 6, 1, 0, 0, 1, 6, 0, 0, 0, 0)) return 93250;
+    if (!TupJPrvIs(TupJPrvRun(2), 7, 12, 0, 0, 1, 0, 5, 0, 1, 1, 0, 5, 0, 0, 0, 0)) return 93251;
+    if (!TupJPrvIs(TupJPrvRun(3), 9, 5, 1, 1, 0, 0, 5, 1, 0, 0, 0, 5, 0, 0, 0, 0)) return 93252;
+    if (!TupJPrvIs(TupJPrvRun(4), 9, 534, 1, 1, 0, 1, 6, 1, 0, 0, 1, 6, 0, 0, 0, 0)) return 93253;
+    if (!TupJPrvIs(TupJPrvRun(5), 9, 534, 1, 1, 0, 1, 6, 1, 0, 0, 1, 6, 0, 0, 0, 0)) return 93254;
+    if (!TupJPrvIs(TupJPrvRun(6), 7, 12, 0, 0, 1, 0, 5, 0, 1, 1, 0, 5, 0, 0, 0, 0)) return 93255;
+    if (!TupJPrvIs(TupJPrvRun(7), 9, 5, 1, 1, 0, 0, 5, 1, 0, 0, 0, 5, 0, 0, 0, 0)) return 93256;
+    if (!TupJPrvIs(TupJPrvRun(8), 9, 534, 1, 1, 0, 0, 6, 1, 0, 0, 0, 6, 0, 1, 0, 1)) return 93257;
+    if (!TupJPrvIs(TupJPrvRun(9), 9, 534, 1, 1, 0, 0, 6, 1, 0, 0, 0, 6, 0, 1, 0, 1)) return 93258;
+    if (!TupJPrvIs(TupJPrvRun(10), 7, 12, 0, 0, 0, 0, 5, 0, 0, 1, 0, 5, 1, 0, 1, 0)) return 93259;
+    if (!TupJPrvIs(TupJPrvRun(11), 9, 534, 1, 1, 0, 0, 6, 1, 0, 0, 0, 6, 0, 1, 0, 1)) return 93260;
+    if (!TupJPrvIs(TupJPrvRun(12), 9, 534, 1, 1, 0, 1, 6, 1, 0, 0, 1, 6, 0, 0, 0, 0)) return 93261;
+    if (!TupJPrvIs(TupJPrvRun(13), 9, 534, 1, 1, 0, 1, 6, 1, 0, 0, 1, 6, 0, 0, 0, 0)) return 93262;
+    if (!TupJPrvIs(TupJPrvRun(14), 7, 12, 0, 0, 1, 0, 5, 0, 1, 1, 0, 5, 0, 0, 0, 0)) return 93263;
+    if (!TupJPrvIs(TupJPrvRun(15), 9, 5, 1, 1, 0, 0, 5, 1, 0, 0, 0, 5, 0, 0, 0, 0)) return 93264;
+    if (!TupJPrvIs(TupJPrvRun(16), 9, 534, 1, 1, 0, 1, 6, 1, 0, 0, 1, 6, 0, 0, 0, 0)) return 93265;
+    if (!TupJPrvIs(TupJPrvRun(17), 9, 534, 1, 1, 0, 1, 6, 1, 0, 0, 1, 6, 0, 0, 0, 0)) return 93266;
+    if (!TupJPrvIs(TupJPrvRun(18), 7, 12, 0, 0, 1, 0, 5, 0, 1, 1, 0, 5, 0, 0, 0, 0)) return 93267;
+    if (!TupJPrvIs(TupJPrvRun(19), 9, 5, 1, 1, 0, 0, 5, 1, 0, 0, 0, 5, 0, 0, 0, 0)) return 93268;
+    if (!TupJPrvIs(TupJPrvRun(20), 9, 534, 1, 1, 0, 1, 6, 1, 0, 0, 1, 6, 0, 0, 0, 0)) return 93269;
+    if (!TupJPrvIs(TupJPrvRun(21), 9, 534, 1, 1, 0, 1, 6, 1, 0, 0, 1, 6, 0, 0, 0, 0)) return 93270;
+    if (!TupJPrvIs(TupJPrvRun(22), 7, 12, 0, 0, 1, 0, 5, 0, 1, 1, 0, 5, 0, 0, 0, 0)) return 93271;
+    if (!TupJPrvIs(TupJPrvRun(23), 9, 534, 1, 2, 0, 1, 3, 2, 0, 0, 1, 3, 0, 0, 0, 0)) return 93272;
+    if (!TupJPrvIs(TupJPrvRun(24), 9, 534, 1, 2, 0, 1, 3, 2, 0, 0, 1, 3, 0, 0, 0, 0)) return 93273;
+    if (!TupJPrvIs(TupJPrvRun(25), 9, 534, 1, 2, 0, 1, 3, 2, 0, 0, 1, 3, 0, 0, 0, 0)) return 93274;
+    if (!TupJPrvIs(TupJPrvRun(26), 9, 53, 1, 2, 0, 1, 3, 2, 0, 0, 0, 2, 0, 0, 0, 0)) return 93275;
+    if (!TupJPrvIs(TupJPrvRun(27), 9, 12, 0, 2, 1, 0, 3, 2, 1, 1, 0, 3, 0, 0, 0, 0)) return 93276;
+    if (!TupJPrvIs(TupJPrvRun(28), 9, 534, 1, 3, 0, 0, 3, 3, 0, 0, 0, 3, 0, 1, 0, 1)) return 93277;
+    if (!TupJPrvIs(TupJPrvRun(29), 9, 534, 1, 2, 0, 1, 3, 2, 0, 0, 1, 3, 0, 0, 0, 0)) return 93278;
+    if (!TupJPrvIs(TupJPrvRun(30), 9, 534, 1, 2, 0, 1, 3, 2, 0, 0, 1, 3, 0, 0, 0, 0)) return 93279;
+    if (!TupJPrvIs(TupJPrvRun(31), 9, 53, 1, 2, 0, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0)) return 93280;
+    {
+        // `move` of a C++ holder prvalue's array element is legal (clang std::move).
+        tupjoin.B x = move tupjoin.MkCA(9).a[1];
+        if (x.v != 9) return 93281;
+    }
+    {
+        // `move` of an element through a `?:` join of two CFlat holder temps stays legal (master, clang).
+        int pick = 1;
+        tupjoin.B y = move (pick == 1 ? TupJPrvMakeBArray() : TupJPrvMakeBArray()).a[1];
+        if (y.v != 9) return 93282;
+    }
+    return 0;
+}
+int TupJForeignTake2(tupjoin.B a, tupjoin.B b)
+{ tupjoin.Select(1); return a.v * 10 + b.v; }
+interface ITupJForeign { int Take(tupjoin.B a, tupjoin.B b); };
+class TupJForeignImpl : ITupJForeign
+{ int Take(tupjoin.B a, tupjoin.B b) { tupjoin.Select(3); return a.v * 10 + b.v; } };
+int TupJForeignBody(int form, int nested)
+{
+    TupJHT first; first.b.v = 1;
+    TupJForeignImpl impl = TupJForeignImpl(); ITupJForeign iface = impl;
+    function<int(tupjoin.B, tupjoin.B)> fp = TupJForeignTake2;
+    Lambda<int(tupjoin.B, tupjoin.B)> lambdaValue = (tupjoin.B a, tupjoin.B b) => {
+        tupjoin.Select(5); return a.v * 10 + b.v;
+    };
+    tupjoin.Reset(); tupjoin.ResetCounts();
+    if (nested)
+    {
+        if (form == 0) return TupJForeignTake2(first.b, tupjoin.MkNestedHolder(7).inner.b);
+        if (form == 1) return iface.Take(first.b, tupjoin.MkNestedHolder(7).inner.b);
+        if (form == 3) return fp(first.b, tupjoin.MkNestedHolder(7).inner.b);
+        return lambdaValue(first.b, tupjoin.MkNestedHolder(7).inner.b);
+    }
+    if (form == 0) return TupJForeignTake2(first.b, tupjoin.MkHolder(7).b);
+    if (form == 1) return iface.Take(first.b, tupjoin.MkHolder(7).b);
+    if (form == 3) return fp(first.b, tupjoin.MkHolder(7).b);
+    return lambdaValue(first.b, tupjoin.MkHolder(7).b);
+}
+TupJSnapshot TupJForeignRun(int form, int nested)
+{
+    TupJSnapshot result;
+    result.value = TupJForeignBody(form, nested); result.selected = tupjoin.Selected();
+    result.order = tupjoin.Order(); result.factories = tupjoin.Factories();
+    result.bCtors = tupjoin.BCtors(); result.bCopies = tupjoin.BCopies();
+    result.bMoves = tupjoin.BMoves(); result.bDtors = tupjoin.BDtors();
+    result.eCtors = tupjoin.ECtors(); result.eCopies = tupjoin.ECopies();
+    result.eCopyAttempts = tupjoin.ECopyAttempts(); result.eMoves = tupjoin.EMoves();
+    result.eDtors = tupjoin.EDtors();
+    return result;
+}
+bool TupJForeignMatches(TupJSnapshot got, int form)
+{
+    int selected = form == 1 ? 3 : form == 4 ? 5 : 1;
+    return got.value == 17 && got.selected == selected && got.order == 153
+        && got.factories == 1 && got.bCtors == 1 && got.bCopies == 1
+        && got.bMoves == 1 && got.bDtors == 4 && got.eCtors == 1
+        && got.eCopies == 0 && got.eCopyAttempts == 0 && got.eMoves == 0 && got.eDtors == 2;
+}
+
+// A conversion operator's standard tail ranks promotions ahead of conversions.
+int cxxconvScalarPick0(int v) { return 10000 + v; }
+int cxxconvScalarPick0(double v) { return 20000 + (int)(v * 10); }
+int cxxconvScalarPick1(long v) { return 10000 + (int)v; }
+int cxxconvScalarPick1(double v) { return 20000 + (int)(v * 10); }
+int cxxconvScalarPick2(int v) { return 10000 + v; }
+int cxxconvScalarPick2(long v) { return 20000 + (int)(v * 10); }
+int cxxconvScalarPick3(float v) { return 10000 + (int)v; }
+int cxxconvScalarPick3(double v) { return 20000 + (int)(v * 10); }
+int cxxconvScalarPick4(int v) { return 10000 + v; }
+int cxxconvScalarPick4(unsigned v) { return 20000 + (int)(v * 10); }
+int cxxconvScalarPick5(short v) { return 10000 + (int)v; }
+int cxxconvScalarPick5(int v) { return 20000 + (int)(v * 10); }
+int cxxconvScalarRankLegs()
+{
+    cxxconv.CxcScalarRankBool b = default;
+    cxxconv.CxcScalarRankChar c = default;
+    cxxconv.CxcScalarRankI8 vI8 = default;
+    cxxconv.CxcScalarRankU8 vU8 = default;
+    cxxconv.CxcScalarRankShort s = default;
+    cxxconv.CxcScalarRankUShort us = default;
+    cxxconv.CxcScalarRankInt i = default;
+    cxxconv.CxcScalarRankUnsigned u = default;
+    cxxconv.CxcScalarRankLong l = default;
+    cxxconv.CxcScalarRankFloat f = default;
+    cxxconv.CxcScalarRankDouble d = default;
+    cxxconv.CxcScalarRankEnum e = default;
+    if (cxxconvScalarPick0(b) != 10001) return 20470;
+    if (cxxconvScalarPick0(c) != 10065) return 20471;
+    if (cxxconvScalarPick0(vI8) != 10007) return 20472;
+    if (cxxconvScalarPick0(vU8) != 10007) return 20473;
+    if (cxxconvScalarPick0(s) != 10007) return 20474;
+    if (cxxconvScalarPick0(us) != 10007) return 20475;
+    if (cxxconvScalarPick0(i) != 10007) return 20476;
+    if (cxxconvScalarPick0(f) != 20072) return 20477;
+    if (cxxconvScalarPick0(d) != 20072) return 20478;
+    if (cxxconvScalarPick0(e) != 10007) return 20479;
+    if (cxxconvScalarPick1(l) != 10007) return 20480;
+    if (cxxconvScalarPick1(f) != 20072) return 20481;
+    if (cxxconvScalarPick1(d) != 20072) return 20482;
+    if (cxxconvScalarPick2(b) != 10001) return 20483;
+    if (cxxconvScalarPick2(c) != 10065) return 20484;
+    if (cxxconvScalarPick2(vI8) != 10007) return 20485;
+    if (cxxconvScalarPick2(vU8) != 10007) return 20486;
+    if (cxxconvScalarPick2(s) != 10007) return 20487;
+    if (cxxconvScalarPick2(us) != 10007) return 20488;
+    if (cxxconvScalarPick2(i) != 10007) return 20489;
+    if (cxxconvScalarPick2(l) != 20070) return 20490;
+    if (cxxconvScalarPick2(e) != 10007) return 20491;
+    if (cxxconvScalarPick3(f) != 10007) return 20492;
+    if (cxxconvScalarPick3(d) != 20072) return 20493;
+    if (cxxconvScalarPick4(b) != 10001) return 20494;
+    if (cxxconvScalarPick4(c) != 10065) return 20495;
+    if (cxxconvScalarPick4(vI8) != 10007) return 20496;
+    if (cxxconvScalarPick4(vU8) != 10007) return 20497;
+    if (cxxconvScalarPick4(s) != 10007) return 20498;
+    if (cxxconvScalarPick4(us) != 10007) return 20499;
+    if (cxxconvScalarPick4(i) != 10007) return 20500;
+    if (cxxconvScalarPick4(u) != 20070) return 20501;
+    if (cxxconvScalarPick4(e) != 10007) return 20502;
+    if (cxxconvScalarPick5(b) != 20010) return 20503;
+    if (cxxconvScalarPick5(c) != 20650) return 20504;
+    if (cxxconvScalarPick5(vI8) != 20070) return 20505;
+    if (cxxconvScalarPick5(vU8) != 20070) return 20506;
+    if (cxxconvScalarPick5(s) != 10007) return 20507;
+    if (cxxconvScalarPick5(us) != 20070) return 20508;
+    if (cxxconvScalarPick5(i) != 20070) return 20509;
+    if (cxxconvScalarPick5(e) != 10007) return 20510;
+    cxxconv.CxcScalarRankShort cxxShort = default;
+    if (cxxconv.cxcScalarCppShort(cxxShort) != 10007) return 20511;
+    return 0;
+}
+
+// TERNOVL: CFlat overloads for the enum/class ternary leg in main (clang: value 1 for an int arm).
+int tovlCs(int x) { return 1; }
+int tovlCs(short x) { return 7; }
+int tovlCs(long x) { return 5; }
+
+// ANONOVR: [cpp] overrides of an unnamed-enum parameter, result and pointer, plus a named enum.
+[cpp] struct T98OvDer : cpi_t98.T98OvBase
+{
+    override int ov(cpi_t98.T98AnonB x) { return 94; }
+    override cpi_t98.T98OvEnum rt(int k) { return cpi_t98.T98_OV_Y; }
+    override int qp(cpi_t98.T98AnonB* x) { return 95; }
+    override int nm(T98NamedEnum x) { return 96; }
+};
+// EMPTYENUM: a CFlat override takes the enum-with-no-enumerators alias as its parameter.
+[cpp] struct T98EmptyOver : cpi_t98.T98EmptyEnumBase
+{
+    override int ev(cpi_t98.T98EmptyEnumAlias e) { return 61; }
+};
+
+// REFQOP: a ref-qualified conversion binds only its receiver's category; enum results rank by promotion.
+int cxxconvRefqPick0(int v) { return 10000 + v; }
+int cxxconvRefqPick0(double v) { return 20000 + (int)(v * 10); }
+int cxxconvRefqSingle(int v) { return 30000 + v; }
+int cxxconvRefqBool(bool v) { return 60000 + (v ? 1 : 0); }
+int cxxconvRefqFlat(int a, double b) { return 100 + a + (int)b; }
+int cxxconvRefqFlat(double a, int b) { return 200 + (int)a + b; }
+int cxxconvRefqEnumPick0(int v) { return 80000 + v; }
+int cxxconvRefqEnumPick0(long v) { return 90000 + (int)v; }
+int cxxconvRefqLegs()
+{
+    cxxconv.CxxRefqRefQ q = default;
+    if (cxxconvRefqPick0(q) != 10010) return 99888;
+    if (cxxconvRefqPick0(cxxconv.CxxRefqRefQ()) != 20200) return 99889;
+    if (cxxconvRefqSingle(q) != 30010) return 99890;
+    cxxconv.CxxRefqExplicitBool e = default;
+    if (cxxconvRefqBool(e) != 60001) return 99891;
+    cxxconv.CxxRefqOnlyInt a = default;
+    cxxconv.CxxRefqIntDbl b = default;
+    cxxconv.CxxRefqDblLong c = default;
+    if (cxxconvRefqFlat(a, b) != 115) return 99892;
+    if (cxxconvRefqFlat(b, a) != 215) return 99893;
+    if (cxxconvRefqFlat(c, a) != 215) return 99894;
+    cxxconv.CxxRefqEnumOp en = default;
+    if (cxxconv.cxxRefqPickE(en) != 10007) return 99895;
+    if (cxxconvRefqEnumPick0(en) != 80007) return 99896;
+    // Round 2: a member with no ref-qualifier ranks by cv against an rvalue `&&` one, and C++ callees see the receiver.
+    if (cxxconvRefqPick0(cxxconv.CxxRefqR1()) != 20025) return 99897;
+    if (cxxconv.cxxRefqHi(cxxconv.CxxRefqR2()) != 30003) return 99898;
+    int zr = cxxconv.CxxRefqR2();
+    if (zr != 3) return 99899;
+    if (cxxconv.cxxRefqPi(q) != 10010) return 99900;
+    if (cxxconv.cxxRefqPi(cxxconv.CxxRefqRefQ()) != 20200) return 99901;
+    if (cxxconv.cxxRefqHl(q) != 40010) return 99902;
+    // Round 3: a `&&` member that cannot reach the target does not penalise an `&` member on an rvalue.
+    if (cxxconv.cxxRefqHi(cxxconv.CxxRefqR9()) != 30091) return 99903;
+    int z9 = cxxconv.CxxRefqR9();
+    if (z9 != 91) return 99904;
+    // Round 4: an explicit `&&` conversion is no implicit competitor (clang 111).
+    if (cxxconv.cxxRefqHi(cxxconv.CxxRefqR11()) != 30111) return 99905;
+    int z11 = cxxconv.CxxRefqR11();
+    if (z11 != 111) return 99906;
+    // Round 5: in a cast the explicit `long() &&` yields no int, so `int() const&` wins (clang 111).
+    if ((int)cxxconv.CxxRefqR11() != 111) return 99907;
+    return 0;
+}
+
+cxxconv.CxcTracked cxxrefReturnRef()
+{
+    cxxconv.CxcHRef h = cxxconv.CxcHRef(5);
+    return h;
+}
+int cxxrefFlatTake(cxxconv.CxcTracked t) { return t.x; }
+int cxxrefClassValueLegs()
+{
+    cxxconv.reset();
+    {
+        cxxconv.CxcHRef h = cxxconv.CxcHRef(5);
+        if (cxxconv.cxcTake(h) != 5) return 99908;
+    }
+    if (cxxconv.copies != 1 || cxxconv.moves != 0 || cxxconv.dtors != 2) return 99909;
+    cxxconv.reset();
+    {
+        cxxconv.CxcHRef h = cxxconv.CxcHRef(5);
+        if (cxxrefFlatTake(h) != 5) return 99910;
+    }
+    if (cxxconv.copies != 1 || cxxconv.moves != 0 || cxxconv.dtors != 2) return 99911;
+    cxxconv.reset();
+    {
+        cxxconv.CxcHRef h = cxxconv.CxcHRef(5);
+        if (cxxconv.cxcTakeRef(h) != 5) return 99912;
+    }
+    if (cxxconv.copies != 0 || cxxconv.moves != 0 || cxxconv.dtors != 1) return 99913;
+    cxxconv.reset();
+    {
+        const cxxconv.CxcHCRef h = cxxconv.CxcHCRef(5);
+        cxxconv.CxcTracked c = h;
+        if (c.x != 5) return 99924;
+    }
+    if (cxxconv.copies != 1 || cxxconv.moves != 0 || cxxconv.dtors != 2) return 99925;
+    cxxconv.reset();
+    {
+        cxxconv.CxcTracked c = cxxrefReturnRef();
+        if (c.x != 5) return 99914;
+    }
+    if (cxxconv.copies != 1 || cxxconv.moves != 0 || cxxconv.dtors != 2) return 99915;
+    cxxconv.reset();
+    {
+        cxxconv.CxcHRef h = cxxconv.CxcHRef(5);
+        cxxconv.CxcRefWrap w = { h };
+        if (w.item.x != 5) return 99916;
+    }
+    if (cxxconv.copies != 1 || cxxconv.moves != 0 || cxxconv.dtors != 2) return 99917;
+    cxxconv.reset();
+    {
+        cxxconv.CxcTracked c = cxxconv.CxcHRef(5);
+        if (c.x != 5) return 99918;
+    }
+    if (cxxconv.copies != 1 || cxxconv.moves != 0 || cxxconv.dtors != 2) return 99919;
+    cxxconv.reset();
+    {
+        cxxconv.CxcHExplicitRef h = cxxconv.CxcHExplicitRef(5);
+        cxxconv.CxcTracked c = (cxxconv.CxcTracked)h;
+        if (c.x != 5) return 99920;
+    }
+    if (cxxconv.copies != 1 || cxxconv.moves != 0 || cxxconv.dtors != 2) return 99921;
+    cxxconv.reset();
+    {
+        cxxconv.CxcHRef h = cxxconv.CxcHRef(5);
+        if (cxxconv.cxcPick(h) != 1) return 99922;
+    }
+    if (cxxconv.copies != 1 || cxxconv.moves != 0 || cxxconv.dtors != 2) return 99923;
+    return 0;
+}
+
+// ENUMOPCL: an enum-operator class ranks its promoted enum like clang (C++ and CFlat callees alike).
+int enumOpCflatPick1(int v) { return 10000 + v; }
+int enumOpCflatPick1(long v) { return 20000 + (int)(v * 10); }
+int enumOpCflatPick2(int v) { return 10000 + v; }
+int enumOpCflatPick2(double v) { return 20000 + (int)(v * 10); }
+int enumOpCflatPick3(long v) { return 10000 + (int)v; }
+int enumOpCflatPick3(double v) { return 20000 + (int)(v * 10); }
+int enumOpCflatPick5(unsigned v) { return 10000 + (int)v; }
+int enumOpCflatPick5(long v) { return 20000 + (int)(v * 10); }
+int enumOpLegs()
+{
+    cxxconv.CxcEnumOpPlainC pc = default;
+    cxxconv.CxcEnumOpU8C uc = default;
+    cxxconv.CxcEnumOpLongC lc = default;
+    cxxconv.CxcEnumOpShortC sc = default;
+    if (cxxconv.cxcEnumOpPick1(pc) != 10007) return 20600;
+    if (cxxconv.cxcEnumOpPick1(uc) != 10007) return 20601;
+    if (cxxconv.cxcEnumOpPick1(lc) != 20070) return 20602;
+    if (cxxconv.cxcEnumOpPick1(sc) != 10007) return 20603;
+    if (cxxconv.cxcEnumOpPick2(pc) != 10007) return 20604;
+    if (cxxconv.cxcEnumOpPick2(uc) != 10007) return 20605;
+    if (cxxconv.cxcEnumOpPick2(sc) != 10007) return 20606;
+    if (cxxconv.cxcEnumOpPick3(lc) != 10007) return 20607;
+    if (cxxconv.cxcEnumOpPick5(lc) != 20070) return 20608;
+    if (enumOpCflatPick1(pc) != 10007) return 20609;
+    if (enumOpCflatPick1(uc) != 10007) return 20610;
+    if (enumOpCflatPick1(lc) != 20070) return 20611;
+    if (enumOpCflatPick1(sc) != 10007) return 20612;
+    if (enumOpCflatPick2(pc) != 10007) return 20613;
+    if (enumOpCflatPick2(sc) != 10007) return 20614;
+    if (enumOpCflatPick3(lc) != 10007) return 20615;
+    if (enumOpCflatPick5(lc) != 20070) return 20616;
+    return 0;
+}
+
+// LAMCONV: a C++ class into a scalar slot of a function value converts through its conversion
+// operator, as a direct call does. Tied operators are refused in err_cpp_proxy_conversion.cb.
+int lamconvThinLong(long v) { return (int)v; }
+struct LamCflatStruct { long v; };
+int lamconvThinStruct(LamCflatStruct s) { return (int)s.v; }
+int lamconvFunctionValueLegs()
+{
+    Lambda<int(long)> lamFn = (long v) => { return (int)v; };
+    function<int(long)> thinFn = lamconvThinLong;
+    function cal = lamconvThinLong;
+    LamIl il = default;
+    if (lamFn(il) != 2) return 20512;
+    if (thinFn(il) != 2) return 20513;
+    if (cal(il) != 2) return 20514;
+    LamIntLike intLike = default;
+    if (lamFn(intLike) != 17) return 20515;
+    LamUnsignedLong ul = default;
+    if (lamFn(ul) != 21) return 20516;
+    LamTemplate tp = default;
+    if (thinFn(tp) != 14) return 20517;
+    if (lamFn(5) != 5) return 20518;
+    LamCflatStruct st = default;
+    st.v = 7;
+    function<int(LamCflatStruct)> structFn = lamconvThinStruct;
+    if (structFn(st) != 7) return 20519;
+    return 0;
+}
+
 extern int main()
 {
+    int refLegCode = cxxrefLegs();
+    if (refLegCode != 0) return refLegCode;
+    int cxxIncResult = CxxIncOpaquePointerLegs();
+    if (cxxIncResult != 0) return cxxIncResult;
+    cxxIncResult = OpaquePointeeAcceptLegs();
+    if (cxxIncResult != 0) return cxxIncResult;
+    cxxIncResult = CxxIncLateImportLegs();
+    if (cxxIncResult != 0) return cxxIncResult;
+    cxxIncResult = CxxIncRefLegs();
+    if (cxxIncResult != 0) return cxxIncResult;
+    cxxIncResult = CxxIosfwdOpaqueLegs();
+    if (cxxIncResult != 0) return cxxIncResult;
+    int cxxconv3Code = cxxconv3Legs();
+    if (cxxconv3Code != 0) return cxxconv3Code;
+    int cxxconv5Code = cxxconv5Legs();
+    if (cxxconv5Code != 0) return cxxconv5Code;
+    int cxxconv6Code = cxxconv6Legs();
+    if (cxxconv6Code != 0) return cxxconv6Code;
+    int scalarRankCode = cxxconvScalarRankLegs();
+    if (scalarRankCode != 0) return scalarRankCode;
+    int enumOpCode = enumOpLegs();
+    if (enumOpCode != 0) return enumOpCode;
+    int refqCode = cxxconvRefqLegs();
+    if (refqCode != 0) return refqCode;
+    int trkrefCode = cxxrefClassValueLegs();
+    if (trkrefCode != 0) return trkrefCode;
+    int lamconvCode = lamconvFunctionValueLegs();
+    if (lamconvCode != 0) return lamconvCode;
+    cxxconv.reset();
+    {
+        cxxconv.RRef x = cxxconv.RRef(41);
+        double result = 0.0;
+        result = move x;
+        if (result != 41.0) return 19001;
+    }
+    if (cxxconv.hitsRRef != 1 || cxxconv.copies != 0 || cxxconv.moves != 0
+        || cxxconv.dtors != 1) return 19002;
+    cxxconv.reset();
+    {
+        cxxconv.RRef x = cxxconv.RRef(41);
+        double* result = new double(move x);
+        if (*result != 41.0) return 19003;
+        delete result;
+    }
+    if (cxxconv.hitsRRef != 1 || cxxconv.copies != 0 || cxxconv.moves != 0
+        || cxxconv.dtors != 1) return 19004;
+    cxxconv.reset();
+    {
+        cxxconv.RRef x = cxxconv.RRef(41);
+        bool result = move x ? true : false;
+        if (!result) return 19005;
+    }
+    if (cxxconv.hitsRRef != 1 || cxxconv.copies != 0 || cxxconv.moves != 0
+        || cxxconv.dtors != 1) return 19006;
+    cxxconv.reset();
+    if (cxxconvReturnRRef() != 41.0 || cxxconv.hitsRRef != 1
+        || cxxconv.copies != 0 || cxxconv.moves != 0 || cxxconv.dtors != 1) return 19007;
+    cxxconv.reset();
+    if (cxxconvReturnLRef() != 31.0 || cxxconv.hitsLRef != 1
+        || cxxconv.copies != 0 || cxxconv.moves != 0 || cxxconv.dtors != 1) return 19008;
+    cxxconv.reset();
+    {
+        cxxconv.RValue x = cxxconv.RValue(43);
+        double result = 0.0;
+        result = move x;
+        if (result != 43.0) return 19009;
+    }
+    if (cxxconv.hitsRValue != 1 || cxxconv.copies != 0 || cxxconv.moves != 0
+        || cxxconv.dtors != 1) return 19010;
+    cxxconv.reset();
+    if (cxxconvReturnRValue() != 43.0 || cxxconv.hitsRValue != 1
+        || cxxconv.copies != 0 || cxxconv.moves != 0 || cxxconv.dtors != 1) return 19022;
+    cxxconv.reset();
+    {
+        cxxconv.RValue x = cxxconv.RValue(43);
+        double* result = new double(move x);
+        if (*result != 43.0) return 19023;
+        delete result;
+    }
+    if (cxxconv.hitsRValue != 1 || cxxconv.copies != 0 || cxxconv.moves != 0
+        || cxxconv.dtors != 1) return 19024;
+    cxxconv.reset();
+    {
+        cxxconv.RValue x = cxxconv.RValue(43);
+        bool result = move x ? true : false;
+        if (!result) return 19025;
+    }
+    if (cxxconv.hitsRValue != 1 || cxxconv.copies != 0 || cxxconv.moves != 0
+        || cxxconv.dtors != 1) return 19026;
+    cxxconv.reset();
+    {
+        cxxconv.TernInt ci = cxxconv.TernInt(321);
+        bool k = true;
+        int value = k ? ci : 1;
+        if (value != 321) return 19011;
+    }
+    if (cxxconv.hitsInt != 1 || cxxconv.copies != 0 || cxxconv.moves != 0
+        || cxxconv.dtors != 1) return 19012;
+    cxxconv.reset();
+    {
+        cxxconv.TernInt ci = cxxconv.TernInt(321);
+        bool k = false;
+        int value = k ? 1 : ci;
+        if (value != 321) return 19013;
+    }
+    if (cxxconv.hitsInt != 1 || cxxconv.copies != 0 || cxxconv.moves != 0
+        || cxxconv.dtors != 1) return 19014;
+    cxxconv.reset();
+    {
+        cxxconv.TernInt ci = cxxconv.TernInt(321);
+        bool k = true;
+        double value = k ? ci : (double)1.5;
+        if (value != 321.0) return 19015;
+    }
+    if (cxxconv.hitsInt != 1 || cxxconv.copies != 0 || cxxconv.moves != 0
+        || cxxconv.dtors != 1) return 19016;
+    cxxconv.reset();
+    {
+        cxxconv.TernInt ci = cxxconv.TernInt(321);
+        bool k = false;
+        double value = k ? (double)1.5 : ci;
+        if (value != 321.0) return 19017;
+    }
+    if (cxxconv.hitsInt != 1 || cxxconv.copies != 0 || cxxconv.moves != 0
+        || cxxconv.dtors != 1) return 19018;
+    // CXXCONV2: preserve clang's exact scalar result type and operator-int choice in both arm orders.
+    cxxconv.reset();
+    {
+        cxxconv.TernInt ci = cxxconv.TernInt(37);
+        char v1 = true ? ci : 'A'; char v2 = false ? ci : 'A';
+        char v3 = true ? 'A' : ci; char v4 = false ? 'A' : ci;
+        if (v1 != 37 || v2 != 65 || v3 != 65 || v4 != 37) return 19027;
+    }
+    if (cxxconv.hitsInt != 2 || cxxconv.copies != 0 || cxxconv.moves != 0
+        || cxxconv.dtors != 1) return 19028;
+    cxxconv.reset();
+    {
+        cxxconv.TernInt ci = cxxconv.TernInt(37); i8 arm = 66;
+        i8 v1 = true ? ci : arm; i8 v2 = false ? ci : arm;
+        i8 v3 = true ? arm : ci; i8 v4 = false ? arm : ci;
+        if (v1 != 37 || v2 != 66 || v3 != 66 || v4 != 37) return 19029;
+    }
+    if (cxxconv.hitsInt != 2 || cxxconv.copies != 0 || cxxconv.moves != 0
+        || cxxconv.dtors != 1) return 19030;
+    cxxconv.reset();
+    {
+        cxxconv.TernInt ci = cxxconv.TernInt(37); u8 arm = 67;
+        u8 v1 = true ? ci : arm; u8 v2 = false ? ci : arm;
+        u8 v3 = true ? arm : ci; u8 v4 = false ? arm : ci;
+        if (v1 != 37 || v2 != 67 || v3 != 67 || v4 != 37) return 19031;
+    }
+    if (cxxconv.hitsInt != 2 || cxxconv.copies != 0 || cxxconv.moves != 0
+        || cxxconv.dtors != 1) return 19032;
+    cxxconv.reset();
+    {
+        cxxconv.TernInt ci = cxxconv.TernInt(37); short arm = 68;
+        short v1 = true ? ci : arm; short v2 = false ? ci : arm;
+        short v3 = true ? arm : ci; short v4 = false ? arm : ci;
+        if (v1 != 37 || v2 != 68 || v3 != 68 || v4 != 37) return 19033;
+    }
+    if (cxxconv.hitsInt != 2 || cxxconv.copies != 0 || cxxconv.moves != 0
+        || cxxconv.dtors != 1) return 19034;
+    cxxconv.reset();
+    {
+        cxxconv.TernInt ci = cxxconv.TernInt(37); u16 arm = 69;
+        u16 v1 = true ? ci : arm; u16 v2 = false ? ci : arm;
+        u16 v3 = true ? arm : ci; u16 v4 = false ? arm : ci;
+        if (v1 != 37 || v2 != 69 || v3 != 69 || v4 != 37) return 19035;
+    }
+    if (cxxconv.hitsInt != 2 || cxxconv.copies != 0 || cxxconv.moves != 0
+        || cxxconv.dtors != 1) return 19036;
+    cxxconv.reset();
+    {
+        cxxconv.TernInt ci = cxxconv.TernInt(37); uint arm = 71;
+        uint v1 = true ? ci : arm; uint v2 = false ? ci : arm;
+        uint v3 = true ? arm : ci; uint v4 = false ? arm : ci;
+        if (v1 != 37 || v2 != 71 || v3 != 71 || v4 != 37) return 19037;
+    }
+    if (cxxconv.hitsInt != 2 || cxxconv.copies != 0 || cxxconv.moves != 0
+        || cxxconv.dtors != 1) return 19038;
+    cxxconv.reset();
+    {
+        cxxconv.TernInt ci = cxxconv.TernInt(37); long arm = 72;
+        long v1 = true ? ci : arm; long v2 = false ? ci : arm;
+        long v3 = true ? arm : ci; long v4 = false ? arm : ci;
+        if (v1 != 37 || v2 != 72 || v3 != 72 || v4 != 37) return 19039;
+    }
+    if (cxxconv.hitsInt != 2 || cxxconv.copies != 0 || cxxconv.moves != 0
+        || cxxconv.dtors != 1) return 19040;
+    cxxconv.reset();
+    {
+        cxxconv.TernInt ci = cxxconv.TernInt(37); ulong arm = 73;
+        ulong v1 = true ? ci : arm; ulong v2 = false ? ci : arm;
+        ulong v3 = true ? arm : ci; ulong v4 = false ? arm : ci;
+        if (v1 != 37 || v2 != 73 || v3 != 73 || v4 != 37) return 19041;
+    }
+    if (cxxconv.hitsInt != 2 || cxxconv.copies != 0 || cxxconv.moves != 0
+        || cxxconv.dtors != 1) return 19042;
+    cxxconv.reset();
+    {
+        cxxconv.TernInt ci = cxxconv.TernInt(37); i64 arm = 74;
+        i64 v1 = true ? ci : arm; i64 v2 = false ? ci : arm;
+        i64 v3 = true ? arm : ci; i64 v4 = false ? arm : ci;
+        if (v1 != 37 || v2 != 74 || v3 != 74 || v4 != 37) return 19043;
+    }
+    if (cxxconv.hitsInt != 2 || cxxconv.copies != 0 || cxxconv.moves != 0
+        || cxxconv.dtors != 1) return 19044;
+    cxxconv.reset();
+    {
+        cxxconv.TernInt ci = cxxconv.TernInt(37); u64 arm = 75;
+        u64 v1 = true ? ci : arm; u64 v2 = false ? ci : arm;
+        u64 v3 = true ? arm : ci; u64 v4 = false ? arm : ci;
+        if (v1 != 37 || v2 != 75 || v3 != 75 || v4 != 37) return 19045;
+    }
+    if (cxxconv.hitsInt != 2 || cxxconv.copies != 0 || cxxconv.moves != 0
+        || cxxconv.dtors != 1) return 19046;
+    cxxconv.reset();
+    {
+        cxxconv.TernInt ci = cxxconv.TernInt(0);
+        bool v1 = true ? ci : true; bool v2 = false ? ci : true;
+        bool v3 = true ? true : ci; bool v4 = false ? true : ci;
+        if (v1 || !v2 || !v3 || v4) return 19047;
+    }
+    if (cxxconv.hitsInt != 2 || cxxconv.copies != 0 || cxxconv.moves != 0
+        || cxxconv.dtors != 1) return 19048;
+    cxxconv.reset();
+    {
+        cxxconv.TernInt ci = cxxconv.TernInt(37); int arm = 70;
+        int v1 = true ? ci : arm; int v2 = false ? ci : arm;
+        int v3 = true ? arm : ci; int v4 = false ? arm : ci;
+        if (v1 != 37 || v2 != 70 || v3 != 70 || v4 != 37) return 19049;
+    }
+    if (cxxconv.hitsInt != 2 || cxxconv.copies != 0 || cxxconv.moves != 0
+        || cxxconv.dtors != 1) return 19050;
+    cxxconv.reset();
+    {
+        cxxconv.TernInt ci = cxxconv.TernInt(37); double arm = 12.5;
+        double v1 = true ? ci : arm; double v2 = false ? ci : arm;
+        double v3 = true ? arm : ci; double v4 = false ? arm : ci;
+        if (v1 != 37.0 || v2 != 12.5 || v3 != 12.5 || v4 != 37.0) return 19051;
+    }
+    if (cxxconv.hitsInt != 2 || cxxconv.copies != 0 || cxxconv.moves != 0
+        || cxxconv.dtors != 1) return 19052;
+    {
+        cxxconv.TernI8 ci = cxxconv.TernI8(300); i8 arm = 66;
+        i8 init = ci;
+        if (init != 44 || cxxconv.takeI8(ci) != 44 || cxxconv4ReturnI8(&ci) != 44)
+            return 19060;
+        int v1 = true ? ci : arm; int v2 = false ? ci : arm;
+        int v3 = true ? arm : ci; int v4 = false ? arm : ci;
+        if (v1 != 44 || v2 != 66 || v3 != 66 || v4 != 44
+            || sizeof(true ? ci : arm) != 1 || sizeof(false ? ci : arm) != 1
+            || sizeof(true ? arm : ci) != 1 || sizeof(false ? arm : ci) != 1
+            || cxxconv.pickI8(true ? ci : arm) != 1
+            || cxxconv.pickI8(true ? arm : ci) != 1) return 19061;
+        int lit1a = true ? ci : 1; int lit1b = false ? ci : 1;
+        int lit128a = true ? ci : 128; int lit128b = false ? ci : 128;
+        int lit40000a = true ? ci : 40000; int lit40000b = false ? ci : 40000;
+        if (lit1a != 300 || lit1b != 1 || lit128a != 300 || lit128b != 128
+            || lit40000a != 300 || lit40000b != 40000
+            || sizeof(true ? ci : 1) != 4 || sizeof(true ? ci : 128) != 4
+            || sizeof(true ? ci : 40000) != 4 || cxxconv.pickI8(true ? ci : 1) != 2
+            || cxxconv.pickI8(true ? ci : 128) != 2
+            || cxxconv.pickI8(true ? ci : 40000) != 2) return 19062;
+        cxxconv.ScalarAgg scalar = { scalar = ci };
+        if (scalar.scalar != 300) return 19063;
+    }
+    {
+        cxxconv.ToWchar value = cxxconv.ToWchar(-5);
+        int d = value;
+        if (d != cxxconv.wcharAsInt() || cxxconv4TakeInt(value) != cxxconv.wcharAsInt()
+            || cxxconv4ReturnWchar(&value) != cxxconv.wcharAsInt()) return 19064;
+        int v1 = true ? value : 17; int v2 = false ? value : 17;
+        int v3 = true ? 17 : value; int v4 = false ? 17 : value;
+        if (v1 != cxxconv.wcharAsInt() || v2 != 17 || v3 != 17
+            || v4 != cxxconv.wcharAsInt() || sizeof(true ? value : 17) != 4
+            || sizeof(true ? 17 : value) != 4
+            || cxxconv.selectScalar(true ? value : 17) != 101
+            || cxxconv.selectScalar(true ? 17 : value) != 101) return 19065;
+    }
+    {
+        cxxconv.ToC16 value = cxxconv.ToC16(65535);
+        int d = value;
+        if (d != cxxconv.char16AsInt() || cxxconv4TakeInt(value) != cxxconv.char16AsInt()
+            || cxxconv4ReturnC16(&value) != cxxconv.char16AsInt()) return 19066;
+        int v1 = true ? value : 17; int v2 = false ? value : 17;
+        int v3 = true ? 17 : value; int v4 = false ? 17 : value;
+        if (v1 != cxxconv.char16AsInt() || v2 != 17 || v3 != 17
+            || v4 != cxxconv.char16AsInt() || sizeof(true ? value : 17) != 4
+            || sizeof(true ? 17 : value) != 4
+            || cxxconv.selectScalar(true ? value : 17) != 101
+            || cxxconv.selectScalar(true ? 17 : value) != 101) return 19067;
+    }
+    {
+        cxxconv.ToC32 value = cxxconv.ToC32(-1);
+        int d = value;
+        if (d != cxxconv.char32AsInt() || cxxconv4TakeInt(value) != cxxconv.char32AsInt()
+            || cxxconv4ReturnC32(&value) != cxxconv.char32AsInt()) return 19068;
+        int v1 = true ? value : 17; int v2 = false ? value : 17;
+        int v3 = true ? 17 : value; int v4 = false ? 17 : value;
+        if (v1 != cxxconv.char32AsInt() || v2 != 17 || v3 != 17
+            || v4 != cxxconv.char32AsInt() || sizeof(true ? value : 17) != 4
+            || sizeof(true ? 17 : value) != 4
+            || cxxconv.selectScalar(true ? value : 17) != 101
+            || cxxconv.selectScalar(true ? 17 : value) != 101) return 19069;
+    }
+    {
+        const long signedFit = 3; const ulong unsignedFit = 3;
+        cxxconv.ScalarAgg a = { .scalar = signedFit };
+        cxxconv.ScalarAgg b = { scalar = signedFit };
+        cxxconv.ScalarAgg c = { scalar = { signedFit } };
+        cxxconv.ScalarAgg d = { .scalar = unsignedFit };
+        cxxconv.ScalarAgg e = { scalar = unsignedFit };
+        cxxconv.ScalarAgg f = { scalar = { unsignedFit } };
+        if (a.scalar != 3 || b.scalar != 3 || c.scalar != 3
+            || d.scalar != 3 || e.scalar != 3 || f.scalar != 3) return 19070;
+    }
+    {
+        cxxconv.ScalarAgg w1 = { .scalar = cxxconv.WideEnumFour };
+        cxxconv.ScalarAgg w2 = { scalar = cxxconv.WideEnumFour };
+        cxxconv.ScalarAgg w3 = { .scalar = CXXCONV_WIDE_MACRO };
+        cxxconv.ScalarAgg w4 = { scalar = CXXCONV_WIDE_MACRO };
+        if (w1.scalar != 4 || w2.scalar != 4 || w3.scalar != 6 || w4.scalar != 6) return 19071;
+    }
+    {
+        cxxconv.ToWchar mw = cxxconv.ToWchar(-5);
+        cxxconv.ToC16 m16 = cxxconv.ToC16(65535);
+        cxxconv.ToC32 m32 = cxxconv.ToC32(-1);
+        if (cxxconv.pickMixed(mw) != 2 || cxxconv.pickMixed(m16) != 3 || cxxconv.pickMixed(m32) != 4) return 19072;
+    }
+    {
+        const long kc = 3;
+        cxxconv.ScalarAgg ea1 = { .scalar = cxxconv.WideEnumFour + 1 };
+        cxxconv.ScalarAgg ma1 = { scalar = CXXCONV_WIDE_MACRO + 1 };
+        cxxconv.ScalarAgg kc1 = { .scalar = kc + 1 };
+        if (ea1.scalar != 5 || ma1.scalar != 7 || kc1.scalar != 4) return 19073;
+    }
+    {
+        cxxconv.ScalarAgg ter1 = { .scalar = true ? cxxconv.WideEnumFour : 2L };
+        cxxconv.ScalarAgg ter2 = { .scalar = cxxconv.WideEnumFour > 2 ? CXXCONV_WIDE_MACRO : cxxconv.WideEnumFour };
+        if (ter1.scalar != 4 || ter2.scalar != 6) return 19074;
+    }
+    {
+        cxxconv.ScalarAgg andK = { .scalar = (true && false) ? cxxconv.WideEnumFour : 2L };
+        if (andK.scalar != 2) return 19075;
+    }
+    {
+        long rtV = 1;
+        cxxconv.ScalarAgg tA = { .scalar = (true && true) ? cxxconv.WideEnumFour : rtV };
+        cxxconv.ScalarAgg tB = { .scalar = (false || true) ? cxxconv.WideEnumFour : rtV };
+        if (tA.scalar != 4 || tB.scalar != 4) return 19076;
+    }
+    {
+        cxxconv.LongSrc lcl = cxxconv.LongSrc(5);
+        bool rtOn = true;
+        cxxconv.ScalarAgg c1 = { .scalar = true ? cxxconv.WideEnumFour : lcl };
+        cxxconv.ScalarAgg c2 = { .scalar = true ? 4L : lcl };
+        cxxconv.ScalarAgg w1 = { .scalar = cxxconv.ShortSrc(-3) };
+        long j1 = rtOn ? cxxconv.WideEnumFour : lcl;
+        long j2 = !rtOn ? lcl : cxxconv.WideEnumFour;
+        long j3 = !rtOn ? cxxconv.WideEnumFour : lcl;
+        if (c1.scalar != 4 || c2.scalar != 4 || w1.scalar != -3) return 19077;
+        if (j1 != 4 || j2 != 4 || j3 != 5) return 19078;
+    }
+    {
+        bool tovlOn = true;
+        if (cxxconv.tovlSel(tovlOn ? cxxconv.TOVL_U1 : cxxconv.TovlToInt(3)) != 1) return 19079;
+        if (cxxconv.tovlSel(tovlOn ? cxxconv.TOVL_U1 : cxxconv.TovlToLong(3)) != 5) return 19080;
+        if (cxxconv.tovlSel(!tovlOn ? cxxconv.TovlToShort(3) : cxxconv.TOVL_U1) != 1) return 19081;
+        if (cxxconv.tovlSel(tovlOn ? cxxconv.TOVL_S1 : cxxconv.TovlToShort(3)) != 1) return 19082;
+        if (cxxconv.tovlOne(tovlOn ? cxxconv.TOVL_U1 : cxxconv.TovlToInt(3)) != 4) return 19083;
+        if (tovlCs(tovlOn ? cxxconv.TOVL_U1 : cxxconv.TovlToInt(3)) != 1) return 19084;
+    }
+    {
+        bool tovlOff = false;
+        if (cxxconv.tovlWide(tovlOff ? cxxconv.TOVL_U1 : cxxconv.TovlToCRL(5000000000LL)) != 5000000000LL) return 19085;
+        if (cxxconv.tovlSel(tovlOff ? cxxconv.TOVL_U1 : cxxconv.TovlToCRLong(3)) != 5) return 19086;
+        if (cxxconv.tovlWide(tovlOff ? cxxconv.TOVL_U1 : cxxconv.TovlToLRef(5000000000LL)) != 5000000000LL) return 19087;
+        if (cxxconv.tovlWide(tovlOff ? cxxconv.TOVL_U1 : cxxconv.TovlToRRef(5000000000LL)) != 5000000000LL) return 19088;
+    }
+    {
+        // FIELDNARROW: constants that fit a bool / unsigned / float / double field stay accepted (clang).
+        const long kOne = 1; const long kThree = 3;
+        cxxconv.FnBoolAgg b1 = { .flag = 1 };
+        cxxconv.FnBoolAgg b2 = { flag = true };
+        cxxconv.FnBoolAgg b3 = { .flag = kOne };
+        cxxconv.FnUnsAgg u1 = { .u = 5 };
+        cxxconv.FnUnsAgg u2 = { u = kThree };
+        cxxconv.FnFltAgg f1 = { .f = 3 };
+        cxxconv.FnFltAgg f2 = { .f = 0.1 };
+        cxxconv.FnFltAgg f3 = { f = 2.5 };
+        cxxconv.DoubleAgg d1 = { .scalar = 3 };
+        cxxconv.DoubleAgg d2 = { .scalar = kThree + 1 };
+        cxxconv.DoubleAgg d3 = { .scalar = cxxconv.WideEnumFour };
+        cxxconv.DoubleAgg d4 = { .scalar = 5000000000L };
+        cxxconv.DoubleAgg d6 = { .scalar = 2.5 };
+        if (!b1.flag || !b2.flag || !b3.flag || u1.u != 5 || u2.u != 3) return 19089;
+        if (f1.f != 3.0 || f3.f != 2.5 || d1.scalar != 3.0 || d2.scalar != 4.0 || d3.scalar != 4.0) return 19090;
+        if (d4.scalar != 5000000000.0 || d6.scalar != 2.5) return 19091;
+        if (f2.f < 0.09 || f2.f > 0.11) return 19092;
+    }
+    {
+        // FIELDNARROW round 2: constexpr and macro doubles are constants; their value decides (clang).
+        cxxconv.FnFltAgg k1 = { .f = cxxconv.FnKD };
+        cxxconv.FnFltAgg k2 = { f = cxxconv.FnKD };
+        cxxconv.FnFltAgg k3 = { .f = cxxconv.FnKD * 2 };
+        cxxconv.FnFltAgg k4 = { .f = FN_FD };
+        cxxconv.FnFltAgg k5 = { .f = cxxconv.FnKB };
+        cxxconv.FnBoolFltAgg k6 = { .flag = true, .f = cxxconv.FnKD };
+        if (k1.f != 2.5 || k2.f != 2.5 || k3.f != 5.0 || k4.f != 2.5) return 19093;
+        if (k5.f < 0.09 || k5.f > 0.11 || k6.f != 2.5 || !k6.flag) return 19094;
+        cxxconv.FnFltAgg k7 = { .f = -cxxconv.FnKD };
+        if (k7.f != -2.5) return 19095;
+        // CONSTOVF: unsigned wrap remains a constant with its C++ overload type.
+        cxxconv.FnUnsAgg uAdd = { .u = CXXCONV_OVF_U32_MAX + 2U };
+        cxxconv.FnUnsAgg uSub = { .u = 0U - CXXCONV_OVF_U32_MAX };
+        cxxconv.FnUnsAgg uMul = { .u = CXXCONV_OVF_U32_MAX * CXXCONV_OVF_U32_MAX };
+        if (uAdd.u != 1U || uSub.u != 1U || uMul.u != 1U) return 19099;
+        if (cxxconv.covfPick(CXXCONV_OVF_U32_MAX + 2U) != 3
+            || cxxconv.covfPick(0U - CXXCONV_OVF_U32_MAX) != 3
+            || cxxconv.covfPick(CXXCONV_OVF_U32_MAX * CXXCONV_OVF_U32_MAX) != 3)
+            return 19100;
+        if (cxxconv.covfPick(CXXCONV_OVF_U64_MAX + 2ULL) != 5) return 19101;
+        // Non-brace CFlat arithmetic keeps its existing signed-wrap and unsigned-wrap results.
+        int signed32Wrap = 2147483647 + 2147483647 + 2;
+        i64 signed64Wrap = 9223372036854775807LL + 9223372036854775807LL + 2LL;
+        u32 unsigned32Wrap = 4294967295U + 2U;
+        if (signed32Wrap != 0 || signed64Wrap != 0 || unsigned32Wrap != 1U) return 19102;
+        cxxconv.ScalarAgg shift31 = { .scalar = 1 << 31 };
+        if (shift31.scalar != -2147483648) return 19103;
+        // CONSTOVF round 2: overflow only narrows when the destination type is narrower.
+        cxxconv.ScalarAgg sameIntLiteral = { .scalar = 2147483647 + 1 };
+        cxxconv.ScalarAgg sameIntConstexpr = { .scalar = cxxconv.CxxOvfI32Max + 1 };
+        cxxconv.ScalarAgg sameIntPositional = { 2147483647 + 1 };
+        if (sameIntLiteral.scalar != -2147483647 - 1
+            || sameIntConstexpr.scalar != -2147483647 - 1
+            || sameIntPositional.scalar != -2147483647 - 1)
+            return 19104;
+        cxxconv.CxxOvfLongLongAgg sameLong = { .value = cxxconv.CxxOvfI64Max + 1LL };
+        cxxconv.CxxOvfLongLongAgg widenedLong = { .value = 2147483647 + 1 };
+        cxxconv.CxxOvfLongCtor widenedCtor { 2147483647 + 1 };
+        if (sameLong.value != -9223372036854775807LL - 1LL
+            || widenedLong.value != -2147483647 - 1
+            || widenedCtor.value != -2147483647 - 1)
+            return 19105;
+        // TERNSCOPE: unscoped enum and int arms join as int; a wide call result keeps its width.
+        bool tsOn = true;
+        bool tsOff = false;
+        long long tsA = tsOn ? cxxconv.TOVL_U1 : 9;
+        long long tsB = tsOff ? cxxconv.TOVL_U1 : 9;
+        if (tsA != 4 || tsB != 9) return 19096;
+        long long tsC = tsOff ? 3 : cxxconv.tovlWide(5000000000LL);
+        long long tsD = tsOn ? 3 : cxxconv.tovlWide(5000000000LL);
+        if (tsC != 5000000000LL || tsD != 3) return 19097;
+        // clang joins an int arm with a class arm as int (class -> int is the only viable direction): truncates.
+        long long tsE = tsOff ? 3 : cxxconv.TovlToCRL(5000000000LL);
+        if (tsE != 705032704LL) return 19098;
+    }
+    cxxconv.ScalarAgg namedNested = { scalar = {1} };
+    if (namedNested.scalar != 1) return 19053;
+    cxxconv.ScalarAgg positionalNested = { {1} };
+    if (positionalNested.scalar != 1) return 19054;
+    expect_error("nested named brace initializer requires a struct or container field") {
+        cxxconv.ScalarAgg tooMany = { scalar = {1, 2} };
+    }
+    cxxconv.AmbigAll cxxAmbig = cxxconv.AmbigAll(77);
+    expect_error("conditional expression is ambiguous") { char x = true ? cxxAmbig : 'A'; }
+    expect_error("conditional expression is ambiguous") { char x = true ? 'A' : cxxAmbig; }
+    expect_error("conditional expression is ambiguous") { i8 x = true ? cxxAmbig : (i8)66; }
+    expect_error("conditional expression is ambiguous") { i8 x = true ? (i8)66 : cxxAmbig; }
+    expect_error("conditional expression is ambiguous") { u8 x = true ? cxxAmbig : (u8)67; }
+    expect_error("conditional expression is ambiguous") { u8 x = true ? (u8)67 : cxxAmbig; }
+    expect_error("conditional expression is ambiguous") { short x = true ? cxxAmbig : (short)68; }
+    expect_error("conditional expression is ambiguous") { short x = true ? (short)68 : cxxAmbig; }
+    expect_error("conditional expression is ambiguous") { u16 x = true ? cxxAmbig : (u16)69; }
+    expect_error("conditional expression is ambiguous") { u16 x = true ? (u16)69 : cxxAmbig; }
+    expect_error("conditional expression is ambiguous") { int x = true ? cxxAmbig : 70; }
+    expect_error("conditional expression is ambiguous") { int x = true ? 70 : cxxAmbig; }
+    expect_error("conditional expression is ambiguous") { uint x = true ? cxxAmbig : (uint)71; }
+    expect_error("conditional expression is ambiguous") { uint x = true ? (uint)71 : cxxAmbig; }
+    expect_error("conditional expression is ambiguous") { long x = true ? cxxAmbig : (long)72; }
+    expect_error("conditional expression is ambiguous") { long x = true ? (long)72 : cxxAmbig; }
+    expect_error("conditional expression is ambiguous") { ulong x = true ? cxxAmbig : (ulong)73; }
+    expect_error("conditional expression is ambiguous") { ulong x = true ? (ulong)73 : cxxAmbig; }
+    expect_error("conditional expression is ambiguous") { i64 x = true ? cxxAmbig : (i64)74; }
+    expect_error("conditional expression is ambiguous") { i64 x = true ? (i64)74 : cxxAmbig; }
+    expect_error("conditional expression is ambiguous") { u64 x = true ? cxxAmbig : (u64)75; }
+    expect_error("conditional expression is ambiguous") { u64 x = true ? (u64)75 : cxxAmbig; }
+    expect_error("conditional expression is ambiguous") { bool x = true ? cxxAmbig : true; }
+    expect_error("conditional expression is ambiguous") { bool x = true ? true : cxxAmbig; }
+    expect_error("conditional expression is ambiguous") { double x = true ? cxxAmbig : 12.5; }
+    expect_error("conditional expression is ambiguous") { double x = true ? 12.5 : cxxAmbig; }
+    cxxconv.reset();
+    {
+        cxxconv.ScalarAgg direct = { scalar = 47 };
+        if (direct.scalar != 47) return 19019;
+    }
+    cxxconv.reset();
+    {
+        cxxconv.TernInt ci = cxxconv.TernInt(53);
+        cxxconv.ScalarAgg converted = { scalar = ci };
+        if (converted.scalar != 53) return 19020;
+    }
+    if (cxxconv.hitsInt != 1 || cxxconv.copies != 0 || cxxconv.moves != 0
+        || cxxconv.dtors != 1) return 19021;
+    cxxconv.reset();
+    {
+        cxxconv.TernInt ci = cxxconv.TernInt(70000);
+        auto a = true ? ci : 255;
+        auto b = false ? 255 : ci;
+        auto c = true ? ci : 256;
+        auto d = false ? 32767 : ci;
+        if (a != 70000 || b != 70000 || c != 70000 || d != 70000) return 19501;
+        if (sizeof(a) != 4 || sizeof(b) != 4 || sizeof(c) != 4 || sizeof(d) != 4) return 19502;
+    }
+    if (cxxconv.hitsInt != 4 || cxxconv.copies != 0 || cxxconv.moves != 0
+        || cxxconv.dtors != 1) return 19503;
+    cxxconv.reset();
+    {
+        cxxconv.TernUns cu = cxxconv.TernUns(4294967295u);
+        i64 a = 5;
+        auto x = true ? cu : a;
+        auto y = false ? a : cu;
+        if (x != 4294967295 || y != 4294967295) return 19504;
+        if (sizeof(x) != 8 || sizeof(y) != 8) return 19505;
+    }
+    {
+        cxxconv.TernUns cu = cxxconv.TernUns(4294967295u);
+        double a = 5.0;
+        auto x = true ? cu : a;
+        auto y = false ? a : cu;
+        if (x != 4294967295.0 || y != 4294967295.0) return 19506;
+    }
+    expect_error("incompatible") {
+        cxxconv.TernExplicit ci = cxxconv.TernExplicit(321);
+        bool k = true;
+        int value = k ? ci : 1;
+    }
+    expect_error("incompatible") {
+        cxxconv.TernExplicit ci = cxxconv.TernExplicit(321);
+        bool k = true;
+        int value = k ? 1 : ci;
+    }
+    expect_error("incompatible") {
+        cxxconv.TernExplicit ci = cxxconv.TernExplicit(321);
+        bool k = true;
+        double value = k ? ci : (double)1.5;
+    }
+    expect_error("incompatible") {
+        cxxconv.TernExplicit ci = cxxconv.TernExplicit(321);
+        bool k = true;
+        double value = k ? (double)1.5 : ci;
+    }
     int ntvarStatus = NTVarInteropRegression();
     if (ntvarStatus != 0) return ntvarStatus;
     int arrBoundCppRc = arrBoundCppAccept();
@@ -7824,6 +9639,13 @@ extern int main()
     if (+t123Ref != 41 || +t123.atomicRef() != 37) return 12305;
     t123.PointerOnly t123PointerOnly = default;
     if ((+t123PointerOnly) != &t123.pointerValue) return 12306;
+    // CXXCRASH: a C++ class brace-initializing a CFlat scalar or pointer field converts through its
+    // conversion operator, as `=` does (clang `=`: 41, 31, true, &pointerValue); pre-fix the bytes were stored raw.
+    {
+        CxxCrashBraceSink cxxCrashSink = { d = t123Ref, l = t123Inherited, b = t123Ref, p = t123PointerOnly };
+        if (cxxCrashSink.d != 41.0 || cxxCrashSink.l != 31 || !cxxCrashSink.b) return 260090;
+        if (cxxCrashSink.p != &t123.pointerValue) return 260091;
+    }
     // UCV: a user conversion to a base pointer reaches the base subobject at its offset (clang: 42),
     // identity beats the qualification-adding overload (clang: 1), and a const pointer picks const (clang: 2).
     {
@@ -10647,6 +12469,129 @@ extern int main()
     if (t98AnonBraceEnum.n != 71) return 99321;
     cpi_t98.NsAnonPick t98NsAnonBrace{cpi_t98.NsAnonValue};
     if (t98NsAnonBrace.n != 31) return 99322;
+    {
+        T98AnonEnum t98AnonLocal = T98_ANON_VALUE;
+        const T98AnonEnum t98AnonConst = T98_ANON_VALUE;
+        auto t98AnonAuto = T98_ANON_VALUE;
+        auto t98AnonMacroAuto = T98_ANON_MACRO;
+        if (cpi_t98.macroAnonCvFwd(t98AnonLocal) != 21
+            || cpi_t98.macroAnonRef(t98AnonLocal) != 11) return 99530;
+        if (cpi_t98.macroAnonCvFwd(t98AnonConst) != 23
+            || cpi_t98.macroAnonRef(t98AnonConst) != 12) return 99531;
+        if (cpi_t98.macroAnonCvFwd(t98AnonAuto) != 21
+            || cpi_t98.macroAnonRef(t98AnonAuto) != 11
+            || cpi_t98.macroAnonCvFwd(t98AnonMacroAuto) != 21
+            || cpi_t98.macroAnonRef(t98AnonMacroAuto) != 11) return 99532;
+        cpi_t98.MacroAnonRefCtor t98AnonRefCtor{t98AnonLocal};
+        cpi_t98.MacroAnonRefCtor t98AnonConstCtor{t98AnonConst};
+        cpi_t98.MacroAnonRefCtor t98AnonAutoCtor{t98AnonAuto};
+        cpi_t98.MacroAnonRefCtor t98AnonMacroAutoCtor{t98AnonMacroAuto};
+        if (t98AnonRefCtor.n != 51 || t98AnonConstCtor.n != 52
+            || t98AnonAutoCtor.n != 51 || t98AnonMacroAutoCtor.n != 51) return 99533;
+        if (cpi_t98.macroTypePick(T98_ANON_VALUE) != 81
+            || cpi_t98.macroTypePick(T98_ANON_MACRO) != 81
+            || cpi_t98.macroTypePick(t98AnonLocal) != 81
+            || cpi_t98.macroTypePick(t98AnonAuto) != 81) return 99534;
+        cpi_t98.NsAnonEnum t98NsAnonLocal = cpi_t98.NsAnonValue;
+        const cpi_t98.NsAnonEnum t98NsAnonConst = cpi_t98.NsAnonValue;
+        auto t98NsAnonAuto = cpi_t98.NsAnonValue;
+        if (cpi_t98.nsMacroAnonCvFwd(t98NsAnonLocal) != 21
+            || cpi_t98.nsMacroAnonRef(t98NsAnonLocal) != 11) return 99535;
+        if (cpi_t98.nsMacroAnonCvFwd(t98NsAnonConst) != 23
+            || cpi_t98.nsMacroAnonRef(t98NsAnonConst) != 12) return 99536;
+        if (cpi_t98.nsMacroAnonCvFwd(t98NsAnonAuto) != 21
+            || cpi_t98.nsMacroAnonRef(t98NsAnonAuto) != 11) return 99537;
+        cpi_t98.NsAnonRefCtor t98NsAnonCtor{t98NsAnonLocal};
+        cpi_t98.NsAnonRefCtor t98NsAnonConstCtor{t98NsAnonConst};
+        cpi_t98.NsAnonRefCtor t98NsAnonAutoCtor{t98NsAnonAuto};
+        if (t98NsAnonCtor.n != 51 || t98NsAnonConstCtor.n != 52
+            || t98NsAnonAutoCtor.n != 51) return 99538;
+        T98AnonEnum* t98AnonPtr = &t98AnonLocal;
+        auto t98AnonPtrCopy = t98AnonPtr;
+        if (cpi_t98.macroAnonCvFwd(*t98AnonPtr) != 21
+            || cpi_t98.macroAnonCvFwd(*t98AnonPtrCopy) != 21
+            || cpi_t98.macroAnonRef(*t98AnonPtrCopy) != 11) return 99539;
+        cpi_t98.MacroAnonValueCtor t98DerefCtor{*t98AnonPtr};
+        cpi_t98.MacroAnonValueCtor t98DerefCopyCtor{*t98AnonPtrCopy};
+        if (t98DerefCtor.n != 61 || t98DerefCopyCtor.n != 61) return 99540;
+        cpi_t98.MacroAnonHolder t98AnonHolder{T98_ANON_VALUE};
+        cpi_t98.MacroAnonHolder* t98AnonHolderPtr = &t98AnonHolder;
+        if (cpi_t98.macroAnonCvFwd(t98AnonHolder.a) != 21
+            || cpi_t98.macroAnonCvFwd(t98AnonHolderPtr->a) != 21
+            || cpi_t98.macroAnonRef(t98AnonHolder.a) != 11
+            || cpi_t98.macroAnonRef(t98AnonHolderPtr->a) != 11) return 99541;
+        cpi_t98.MacroAnonValueCtor t98FieldCtor{t98AnonHolder.a};
+        cpi_t98.MacroAnonValueCtor t98ArrowFieldCtor{t98AnonHolderPtr->a};
+        if (t98FieldCtor.n != 61 || t98ArrowFieldCtor.n != 61) return 99542;
+        int t98OrdinaryInt = 17;
+        cpi_t98.MacroAnonValueCtor t98OrdinaryCtor{t98OrdinaryInt};
+        if (cpi_t98.macroAnonCvFwd(t98OrdinaryInt) != 29
+            || cpi_t98.macroAnonRef(t98OrdinaryInt) != 19
+            || t98OrdinaryCtor.n != 69) return 99543;
+        cpi_t98.T98AnonB t98AnonB = cpi_t98.T98_AE_B;
+        auto t98AnonC = cpi_t98.T98_AE_C;
+        if (cpi_t98.nsMacroTypePick(t98NsAnonAuto) != 81
+            || cpi_t98.nsMacroTypePick(cpi_t98.NsAnonValue) != 81
+            || cpi_t98.nsMacroTypePick(t98OrdinaryInt) != 85) return 99544;
+        if (cpi_t98.anonPick(t98AnonLocal) != 1 || cpi_t98.anonPick(t98AnonB) != 2
+            || cpi_t98.anonPick(t98OrdinaryInt) != 3 || cpi_t98.anonPick(T98_ANON_VALUE) != 1
+            || cpi_t98.anonPick(cpi_t98.T98_AE_B) != 2) return 99545;
+        if (cpi_t98.anonPc(t98AnonC) != 41 || cpi_t98.anonPc(cpi_t98.T98_AE_C) != 41) return 99546;
+        // ANONINT: an int, short or literal argument picks the int overload (clang 42), cold cache too.
+        short t98AiShort = 3;
+        if (cpi_t98.anonPc(t98OrdinaryInt) != 42 || cpi_t98.anonPc(t98AiShort) != 42
+            || cpi_t98.anonPc(3) != 42) return 99314;
+        if (cpi_t98.anonPr(t98OrdinaryInt) != 42 || cpi_t98.anonPr(cpi_t98.T98_AI_R) != 41
+            || cpi_t98.ai.pn(t98OrdinaryInt) != 42 || cpi_t98.ai.pn(cpi_t98.ai.T98_AI_N) != 41) return 99315;
+        cpi_t98.T98AnonMeth t98AnonMeth{};
+        cpi_t98.T98AnonOnly t98AnonOnly{};
+        if (t98AnonMeth.m(t98AnonLocal) != 1 || t98AnonMeth.m(t98AnonB) != 2
+            || t98AnonMeth.m(t98OrdinaryInt) != 3 || cpi_t98.T98AnonMeth.sm(t98AnonB) != 7
+            || cpi_t98.T98AnonMeth.sm(t98OrdinaryInt) != 8) return 99547;
+        if (t98AnonOnly.only(t98AnonB) != 9 || cpi_t98.T98AnonOnly.sonly(t98AnonB) != 10) return 99548;
+        cpi_t98.T98AnonTmpl<int> t98AnonTmpl{};
+        if (t98AnonTmpl.m(t98AnonLocal) != 1 || t98AnonTmpl.m(t98AnonB) != 2
+            || t98AnonTmpl.m(t98OrdinaryInt) != 3) return 99549;
+        // ANONVIRT: virtual picks keep the enum identity; a derived override wins through a base pointer.
+        cpi_t98.T98AnonVBase t98VBase{};
+        cpi_t98.T98AnonVDer t98VDer{};
+        cpi_t98.T98AnonVBase* t98VPtr = &t98VDer;
+        cpi_t98.T98AnonVHold t98VHold{};
+        t98VHold.a = T98_ANON_VALUE;
+        T98AnonEnum t98VLocal = T98_ANON_VALUE;
+        const T98AnonEnum t98VConst = T98_ANON_VALUE;
+        T98AnonEnum* t98VLocalPtr = &t98VLocal;
+        int t98VInt = 0;
+        if (t98VBase.vm(T98_ANON_VALUE) != 8 || t98VBase.vm(cpi_t98.T98_AE_B) != 9
+            || t98VBase.vm(t98VLocal) != 8 || t98VBase.vm(t98VConst) != 8
+            || t98VBase.vm(t98VHold.a) != 8 || t98VBase.vm(*t98VLocalPtr) != 8) return 99550;
+        if (t98VPtr->vm(t98VLocal) != 18 || t98VPtr->vm(cpi_t98.T98_AE_B) != 19
+            || t98VDer.vm(t98VLocal) != 18 || t98VDer.vm(cpi_t98.T98_AE_B) != 19) return 99551;
+        if (t98VBase.vi(t98VLocal) != 2 || t98VBase.vi(t98VInt) != 1 || t98VPtr->vi(t98VLocal) != 2) return 99552;
+        // ANONVIRT round 2: a pure virtual pair dispatches by enum type through the base pointer.
+        cpi_t98.T98AnonAbsImpl t98AbsImpl{};
+        cpi_t98.T98AnonAbs* t98AbsPtr = &t98AbsImpl;
+        if (t98AbsPtr->pv(t98VLocal) != 11 || t98AbsPtr->pv(cpi_t98.T98_AE_B) != 12
+            || t98AbsImpl.pv(t98VLocal) != 11 || t98AbsImpl.pv(cpi_t98.T98_AE_B) != 12) return 99553;
+        // PURECOMBO: the template-vtable request must not demand a pure base body.
+        cpi_t98.T98AnonVTemplateDer t98VTemplateDer{};
+        cpi_t98.T98AnonVTemplate<int>* t98VTemplatePtr = &t98VTemplateDer;
+        if (t98VTemplatePtr->tv(t98VLocal) != 23
+            || t98VTemplatePtr->tv(cpi_t98.T98_AE_B) != 22) return 99554;
+        // ANONOVR: [cpp] overrides of an unnamed-enum parameter and result dispatch by enum type.
+        T98OvDer t98Ov{};
+        cpi_t98.T98OvBase* t98OvPtr = &t98Ov;
+        if (t98OvPtr->ov(cpi_t98.T98_AE_B) != 94 || t98Ov.ov(cpi_t98.T98_AE_B) != 94
+            || t98OvPtr->ov(5) != 93 || t98OvPtr->rt(0) != cpi_t98.T98_OV_Y) return 99556;
+        if (t98OvPtr->nm(T98_NAMED_VALUE) != 96 || t98Ov.nm(T98_NAMED_VALUE) != 96) return 99557;
+        // EMPTYENUM: a no-enumerator enum through decltype, and a template member enum through a typedef.
+        T98EmptyOver t98EmptyOver{};
+        cpi_t98.T98EmptyEnumBase t98EmptyBase{};
+        cpi_t98.T98EmptyEnumAlias t98EmptyE = cpi_t98.t98EmptyEnumValue();
+        if (cpi_t98.t98CallEmpty(t98EmptyBase) != 60 || cpi_t98.t98CallEmpty(t98EmptyOver) != 61
+            || t98EmptyBase.ev(t98EmptyE) != 60) return 99558;
+        if (cpi_t98.t98EmptyTmplCall(cpi_t98.t98EmptyTmplValue()) != 105) return 99559;
+    }
     if (T98_DEREF != 40) return 98916;
     T98_DEREF = 42;
     if (T98_DEREF != 42 || &T98_DEREF != &cpi_t98.derefCell) return 98917;
@@ -14530,6 +16475,13 @@ extern int main()
     if (thunk.second() != 2044)                    return 1003;   // non-primary vfptr
     if (thunk.second_add(3, 4) != 78)              return 1004;   // 44 + 3*10 + 4
     if (thunk.second_pure() != 3044)               return 1005;   // pure virtual, overridden
+    // CXXCRASH: an `alias` local of an ABSTRACT class (Second) binds the object in place, no copy
+    // (clang `Second& a = *base;`: 3044); only a by-value local of it is refused.
+    {
+        cpppoly.Second* thunkSecond = thunk;
+        alias cpppoly.Second thunkAlias = *thunkSecond;
+        if (thunkAlias.second_pure() != 3044)      return 1098;
+    }
 
     // GUARD: a by-value class argument costs exactly one copy on BOTH vfptrs. A thunk in this
     // position would add a forwarding move and its destruction, and these counts would change.
@@ -26747,6 +28699,54 @@ extern int main()
         // Two members deep (`.h.a`) under a `const T&&` leaf: still copied.
         if (TTern4Cnt(16, true, true) != 430020200 || TTern4Cnt(16, true, false) != 60110200
             || TTern4Cnt(16, false, true) != 430020200 || TTern4Cnt(16, false, false) != 60110200) return 93237;
+        // TUPJOIN: interface/function-value by-value arguments materialize in clang order.
+        if (!TupJMatches(TupJRun(0, 0), 0, 0) || !TupJMatches(TupJRun(0, 1), 0, 1)
+            || !TupJMatches(TupJRun(0, 4), 0, 4) || !TupJMatches(TupJRun(0, 2), 0, 2)
+            || !TupJMatches(TupJRun(0, 3), 0, 3)
+            || !TupJMatches(TupJRun(0, 6), 0, 6)) return 93238;
+        if (!TupJMatches(TupJRun(1, 0), 1, 0) || !TupJMatches(TupJRun(1, 1), 1, 1)
+            || !TupJMatches(TupJRun(1, 4), 1, 4) || !TupJMatches(TupJRun(1, 2), 1, 2)
+            || !TupJMatches(TupJRun(1, 3), 1, 3)
+            || !TupJMatches(TupJRun(1, 6), 1, 6)) return 93239;
+        if (!TupJMatches(TupJRun(2, 0), 2, 0) || !TupJMatches(TupJRun(2, 1), 2, 1)
+            || !TupJMatches(TupJRun(2, 4), 2, 4) || !TupJMatches(TupJRun(2, 2), 2, 2)
+            || !TupJMatches(TupJRun(2, 3), 2, 3)
+            || !TupJMatches(TupJRun(2, 6), 2, 6)) return 93240;
+        if (!TupJMatches(TupJRun(3, 0), 3, 0) || !TupJMatches(TupJRun(3, 1), 3, 1)
+            || !TupJMatches(TupJRun(3, 4), 3, 4) || !TupJMatches(TupJRun(3, 2), 3, 2)
+            || !TupJMatches(TupJRun(3, 3), 3, 3)
+            || !TupJMatches(TupJRun(3, 6), 3, 6)) return 93241;
+        if (!TupJMatches(TupJRun(4, 0), 4, 0) || !TupJMatches(TupJRun(4, 1), 4, 1)
+            || !TupJMatches(TupJRun(4, 4), 4, 4) || !TupJMatches(TupJRun(4, 2), 4, 2)
+            || !TupJMatches(TupJRun(4, 3), 4, 3)
+            || !TupJMatches(TupJRun(4, 6), 4, 6)) return 93242;
+        if (!TupJMatches(TupJRun(5, 0), 5, 0) || !TupJMatches(TupJRun(5, 1), 5, 1)
+            || !TupJMatches(TupJRun(5, 4), 5, 4) || !TupJMatches(TupJRun(5, 2), 5, 2)
+            || !TupJMatches(TupJRun(5, 3), 5, 3)
+            || !TupJMatches(TupJRun(5, 6), 5, 6)) return 93243;
+        // Prvalue CFlat holders move foreign class fields; lvalue fields remain copies.
+        if (!TupJMemberMatches(TupJMemberRun(0, 0), 0, 0)
+            || !TupJMemberMatches(TupJMemberRun(1, 0), 1, 0)
+            || !TupJMemberMatches(TupJMemberRun(3, 0), 3, 0)
+            || !TupJMemberMatches(TupJMemberRun(4, 0), 4, 0)) return 93244;
+        if (!TupJMemberMatches(TupJMemberRun(0, 1), 0, 1)
+            || !TupJMemberMatches(TupJMemberRun(1, 1), 1, 1)
+            || !TupJMemberMatches(TupJMemberRun(3, 1), 3, 1)
+            || !TupJMemberMatches(TupJMemberRun(4, 1), 4, 1)) return 93245;
+        if (!TupJMemberMatches(TupJMemberRun(0, 2), 0, 2)
+            || !TupJMemberMatches(TupJMemberRun(1, 2), 1, 2)
+            || !TupJMemberMatches(TupJMemberRun(3, 2), 3, 2)
+            || !TupJMemberMatches(TupJMemberRun(4, 2), 4, 2)) return 93246;
+        if (!TupJForeignMatches(TupJForeignRun(0, 0), 0)
+            || !TupJForeignMatches(TupJForeignRun(1, 0), 1)
+            || !TupJForeignMatches(TupJForeignRun(3, 0), 3)
+            || !TupJForeignMatches(TupJForeignRun(4, 0), 4)) return 93247;
+        if (!TupJForeignMatches(TupJForeignRun(0, 1), 0)
+            || !TupJForeignMatches(TupJForeignRun(1, 1), 1)
+            || !TupJForeignMatches(TupJForeignRun(3, 1), 3)
+            || !TupJForeignMatches(TupJForeignRun(4, 1), 4)) return 93248;
+        int prvdeclFailure = TupJPrvDeclLegs();
+        if (prvdeclFailure != 0) return prvdeclFailure;
         // TERNARY: typed tuple literal C++ class elements are built in place (clang aggregate counts).
         if (TTernTup(0, true) != 2122002114 || TTernTup(0, false) != 2122002114) return 93141;
         if (TTernTup(1, true) != 21002013 || TTernTup(1, false) != 21002013) return 93142;
@@ -31000,6 +33000,30 @@ extern int main()
     auto carrX = carrCxxPArr[0];
     *carrX = *carrX + 1;
     if (carrReadDataN() != 10) return 82353;
+    int cuaCode = CuaUnsignedArithArgLegs();
+    if (cuaCode != 0) return cuaCode;
+    return 0;
+}
+
+// Legs 17030-17038 (CPPENUMU): an unsigned int arithmetic result passed to a 64-bit C++ parameter
+// is zero-extended (clang++ -std=c++20 values); master sign-extended every one of them.
+int CuaUnsignedArithArgLegs()
+{
+    unsigned int u = 1;
+    int i = 1;
+    bool f = true;
+    if (cuaPassLL(u - 2) != 4294967295)              return 17030;  // u32 subtraction
+    if (cuaPassLL(u * 0xffffffffu) != 4294967295)    return 17031;  // u32 multiplication
+    if (cuaPassULL(u - 2) != 4294967295)             return 17032;  // to unsigned long long
+    if (cuaPassLL((f ? u : 0u) - 2) != 4294967295)   return 17033;  // ternary operand
+    if (cuaPassLL(f ? u - 2 : 0u) != 4294967295)     return 17034;  // ternary arm
+    if (cuaPassLL(CUA_EU1 - 2) != 4294967295)        return 17035;  // enum : unsigned int
+    if (cuaPassLL((u - 2) / 2) != 2147483647)        return 17036;  // unsigned division
+    if (cuaPassLL(u - i - 1) != 4294967295 || cuaPassLL((u & 3u) - 2) != 4294967295) return 17037;
+    // An enum past INT_MAX is unsigned; MSVC gives it an int backing, so CUA_BG1 reads signed there.
+    i64 cuaBgWant = 4294967295;
+    if const (__WINDOWS__) { cuaBgWant = -1; }
+    if (cuaPassLL(CUA_BG1 - 2) != cuaBgWant)         return 17038;
     return 0;
 }
 
@@ -32991,6 +35015,174 @@ bool CxxcallSame(int* want, int n)
         if (cxxcall.events[i] != want[i]) return false;
     return true;
 }
+int CxxCtorAggRefValue = 6;
+int CxxCtorAggTake(cxxcall.CtorAgg a) { a.ref += 2; return a.ref; }
+cxxcall.CtorAgg CxxCtorAggReturn() { return { CxxCtorAggRefValue }; }
+struct CxxCtorAggHolder { cxxcall.CtorAgg a; };
+[cpp] struct CxxCtorAggCppHolder { cxxcall.CtorAgg a = { ref = CxxCtorAggRefValue }; };
+struct CxxCtorAggDefaultHolder { cxxcall.CtorAgg a = { ref = CxxCtorAggRefValue }; };
+int CxxCtorAggForms()
+{
+    int c = 6;
+    cxxcall.CtorAgg a = { c };
+    a.ref += 2;
+    if (c != 8) return 1;
+    c = 6;
+    cxxcall.CtorAgg b { c };
+    b.ref += 2;
+    if (c != 8) return 2;
+    c = 6;
+    cxxcall.CtorAgg[1] array = { { c } };
+    array[0].ref += 2;
+    if (c != 8) return 3;
+    c = 6;
+    CxxCtorAggHolder nested = { a = { ref = c } };
+    nested.a.ref += 2;
+    if (c != 8) return 4;
+    c = 6;
+    if (CxxCtorAggTake({ ref = c }) != 8 || c != 8) return 5;
+    CxxCtorAggRefValue = 6;
+    cxxcall.CtorAgg returned = CxxCtorAggReturn();
+    returned.ref += 2;
+    if (CxxCtorAggRefValue != 8) return 6;
+    CxxCtorAggRefValue = 6;
+    CxxCtorAggCppHolder cppMember = default;
+    cppMember.a.ref += 2;
+    if (CxxCtorAggRefValue != 8) return 7;
+    CxxCtorAggRefValue = 6;
+    CxxCtorAggDefaultHolder defaultMember = default;
+    defaultMember.a.ref += 2;
+    if (CxxCtorAggRefValue != 8) return 8;
+    return 0;
+}
+int CxxCtorConstForms(alias (const int) source)
+{
+    cxxcall.CtorConstRef a = { source };
+    cxxcall.CtorConstRef b { source };
+    cxxcall.CtorConstRef c = cxxcall.CtorConstRef(source);
+    cxxcall.CtorConstRef* d = new cxxcall.CtorConstRef(source);
+    cxxcall.CtorConstRef* e = new cxxcall.CtorConstRef{ source };
+    cxxcall.CtorConstRef f = source;
+    int sum = a.value + b.value + c.value + d.value + e.value + f.value;
+    delete d;
+    delete e;
+    cxxcall.CtorValue g = { source };
+    cxxcall.CtorValue h { source };
+    cxxcall.CtorValue i = cxxcall.CtorValue(source);
+    cxxcall.CtorValue* j = new cxxcall.CtorValue(source);
+    cxxcall.CtorValue* k = new cxxcall.CtorValue{ source };
+    cxxcall.CtorValue l = source;
+    sum += g.value + h.value + i.value + j.value + k.value + l.value;
+    delete j;
+    delete k;
+    cxxcall.CtorForward m = { source };
+    cxxcall.CtorForward n { source };
+    sum += m.value + n.value;
+    cxxcall.CtorOver u = cxxcall.CtorOver(source);
+    cxxcall.CtorOver* v = new cxxcall.CtorOver(source);
+    cxxcall.CtorOver* w = new cxxcall.CtorOver{ source };
+    sum += u.value + v.value + w.value;
+    delete v;
+    delete w;
+    return sum == 390 + 17 * source ? 0 : 1;
+}
+int CxxCtorMutableForms(alias int source)
+{
+    cxxcall.CtorMut a = { source };
+    cxxcall.CtorMut b { source };
+    cxxcall.CtorMut c = cxxcall.CtorMut(source);
+    cxxcall.CtorMut* d = new cxxcall.CtorMut(source);
+    cxxcall.CtorMut* e = new cxxcall.CtorMut{ source };
+    cxxcall.CtorMut f = source;
+    const int byValueConst = 4;
+    cxxcall.CtorMut2 g { 1, source };
+    cxxcall.CtorMut2 h = { 1, source };
+    cxxcall.CtorMut2 i { byValueConst, source };
+    int sum = a.value + b.value + c.value + d.value + e.value + f.value + g.value + h.value + i.value;
+    delete d;
+    delete e;
+    return sum == 60 ? 0 : 1;
+}
+int CxxCtorOverMutableForms(alias int source)
+{
+    cxxcall.CtorOver a = { source };
+    cxxcall.CtorOver b { source };
+    cxxcall.CtorOver c = cxxcall.CtorOver(source);
+    cxxcall.CtorOver* d = new cxxcall.CtorOver(source);
+    cxxcall.CtorOver* e = new cxxcall.CtorOver{ source };
+    cxxcall.CtorOver f = source;
+    int sum = a.value + b.value + c.value + d.value + e.value + f.value;
+    delete d;
+    delete e;
+    return sum == 276 ? 0 : 1;
+}
+int CxxCtorMutableFieldForms()
+{
+    cxxcall.gmut7r().m = 2;
+    cxxcall.CtorMut a = { cxxcall.gmut7().m };
+    cxxcall.CtorMut b { cxxcall.gmut7().m };
+    cxxcall.CtorMut c = cxxcall.CtorMut(cxxcall.gmut7().m);
+    cxxcall.CtorMut* d = new cxxcall.CtorMut(cxxcall.gmut7().m);
+    cxxcall.CtorMut* e = new cxxcall.CtorMut{ cxxcall.gmut7().m };
+    cxxcall.CtorMut f = cxxcall.gmut7().m;
+    int sum = a.value + b.value + c.value + d.value + e.value + f.value;
+    delete d;
+    delete e;
+    return sum == 12 ? 0 : 1;
+}
+int CxxCtorClassConstForms(alias (const cxxcall.CtorClassObj) source)
+{
+    cxxcall.CtorClassConstRef a = { source };
+    cxxcall.CtorClassConstRef b { source };
+    cxxcall.CtorClassConstRef c = cxxcall.CtorClassConstRef(source);
+    cxxcall.CtorClassConstRef* d = new cxxcall.CtorClassConstRef(source);
+    cxxcall.CtorClassConstRef* e = new cxxcall.CtorClassConstRef{ source };
+    cxxcall.CtorClassConstRef f = source;
+    int sum = a.value + b.value + c.value + d.value + e.value + f.value;
+    delete d;
+    delete e;
+    cxxcall.CtorClassOver g = { source };
+    cxxcall.CtorClassOver h { source };
+    cxxcall.CtorClassOver i = cxxcall.CtorClassOver(source);
+    cxxcall.CtorClassOver* j = new cxxcall.CtorClassOver(source);
+    cxxcall.CtorClassOver* k = new cxxcall.CtorClassOver{ source };
+    cxxcall.CtorClassOver l = source;
+    sum += g.value + h.value + i.value + j.value + k.value + l.value;
+    delete j;
+    delete k;
+    cxxcall.CtorClassForward m = { source };
+    cxxcall.CtorClassForward n { source };
+    cxxcall.CtorClassForward o = cxxcall.CtorClassForward(source);
+    cxxcall.CtorClassForward* p = new cxxcall.CtorClassForward(source);
+    cxxcall.CtorClassForward* q = new cxxcall.CtorClassForward{ source };
+    cxxcall.CtorClassForward r = source;
+    sum += m.value + n.value + o.value + p.value + q.value + r.value;
+    delete p;
+    delete q;
+    return sum == 1848 ? 0 : 1;
+}
+int CxxCtorClassMutableForms(alias cxxcall.CtorClassObj source)
+{
+    cxxcall.CtorClassMut a = { source };
+    cxxcall.CtorClassMut b { source };
+    cxxcall.CtorClassMut c = cxxcall.CtorClassMut(source);
+    cxxcall.CtorClassMut* d = new cxxcall.CtorClassMut(source);
+    cxxcall.CtorClassMut* e = new cxxcall.CtorClassMut{ source };
+    cxxcall.CtorClassMut f = source;
+    int sum = a.value + b.value + c.value + d.value + e.value + f.value;
+    delete d;
+    delete e;
+    cxxcall.CtorClassOver g = { source };
+    cxxcall.CtorClassOver h { source };
+    cxxcall.CtorClassOver i = cxxcall.CtorClassOver(source);
+    cxxcall.CtorClassOver* j = new cxxcall.CtorClassOver(source);
+    cxxcall.CtorClassOver* k = new cxxcall.CtorClassOver{ source };
+    cxxcall.CtorClassOver l = source;
+    sum += g.value + h.value + i.value + j.value + k.value + l.value;
+    delete j;
+    delete k;
+    return sum == 612 ? 0 : 1;
+}
 // CXXCALL6 r1: a CFlat-declared enum, which (unlike a C++ enum) takes int implicitly.
 enum CxxcallCfEnum : int { CxxcallCfA = 0, CxxcallCfB = 1, CxxcallCfC = 2, CxxcallCfD = 3 };
 int CxxcallTakeCfEnum(CxxcallCfEnum x) { return (int)x; }
@@ -33320,6 +35512,16 @@ int CxxcallLegs()
     r = cxxcall.ovr7(cxxcall.gmut7().m) * 1000 + cxxcall.ovr7(cxxcall.gmut7().s.x) * 100
         + cxxcall.ovr7(cxxcall.gmut7().a[1]) * 10 + cxxcall.ovr7(cxxcall.gmut7().s.k);
     if (r != 1112) return 57285;
+    const int ctorConstLocal = 6;
+    int ctorMutableLocal = 6;
+    if (CxxCtorConstForms(ctorConstLocal) != 0) return 57286;
+    if (CxxCtorConstForms(cxxcall.gci7()) != 0) return 57287;
+    if (CxxCtorMutableForms(ctorMutableLocal) != 0) return 57288;
+    if (CxxCtorOverMutableForms(ctorMutableLocal) != 0) return 57289;
+    if (CxxCtorMutableFieldForms() != 0) return 57290;
+    if (CxxCtorClassConstForms(cxxcall.ctorConstObject()) != 0) return 57291;
+    if (CxxCtorClassMutableForms(cxxcall.ctorMutableObject()) != 0) return 57292;
+    if (CxxCtorAggForms() != 0) return 57293;
     return 0;
 }
 // REFTERN: the reference-member temp must live through the aggregate's scope use.
@@ -36715,11 +38917,10 @@ int LoweredUserDtorAssignLegs(int argc)
         if (readBack != 10 || cppon.dtors() != 1 || cppon.live() != 0) return 17317;
     }
     // T331: an override receives its by-value C++ parameter (clang counts). OVRMOVE: the wrapper
-    // binds its own parameter (no move, one dtor); MS ABI still forwards (p3 callee-destroyed).
+    // binds its own parameter (no move, one dtor); OVRDBL: the MS ABI callee-destroyed path too.
     {
         int t331Moves = 0;
         int t331Dtors = 1;
-        if const (__WINDOWS__) { t331Moves = 1; t331Dtors = 2; }
         T331Override object = default;
         t331OverrideCalls = 0;
         cppt331.Counted.reset();
@@ -36770,12 +38971,11 @@ int LoweredUserDtorAssignLegs(int argc)
             || cppt331.Immovable.live != 0) return 34002;
     }
     // T340: immovable and movable by-value parameters keep independent construction paths.
-    // OVRMOVE: the wrapper binds its own Counted parameter (clang: no move, one dtor); the MS ABI
-    // still forwards a callee-destroyed copy (p3 cpp-override-callee-destroyed-byvalue-param).
+    // OVRMOVE: the wrapper binds its own Counted parameter (clang: no move, one dtor); OVRDBL: the
+    // MS ABI callee-destroyed parameter runs the non-destroying body entry, same counts.
     {
         int t340CountedMoves = 0;
         int t340CountedDtors = 1;
-        if const (__WINDOWS__) { t340CountedMoves = 1; t340CountedDtors = 2; }
         T340MixedOverride object = default;
         cppt331.Immovable.reset();
         cppt331.MixedBase.reset();
@@ -38635,8 +40835,8 @@ int TTernCntArg(int form, bool k)
     }
     return r * 10000 + cppbv.TernaryCnt.ctors * 1000 + cppbv.TernaryCnt.copies * 100 + cppbv.TernaryCnt.moves * 10 + cppbv.TernaryCnt.dtors;
 }
-// TERNARY2 helpers (legs 93180-93194): `?:` joins into a `T&&` parameter, a `?:` as a parenthesized
-// call base, and by-value lvalue arguments copied before later arguments run (clang counts and order).
+// TERNARY2 helpers (legs 93180-93194) and TUPJOIN legs 93238-93243: `?:` joins and by-value arguments.
+// TUPJOIN records B/E counts, event order, chosen callee, and the clang++ -std=c++20 virtual/function-value twin.
 int TTern2Cnt(int form, bool k)
 {
     cppbv.TernaryCnt.reset();

@@ -3378,6 +3378,7 @@ bool LLVMBackend::Compile(const ArgParser& args, const std::string& inputOverrid
             // The RETURN half of the same deferral: the escape SITE, not the callee question.
             // After the store half, matching the eager order within a statement.
             ResolveDeferredTempUniqueFieldEscapes();
+            ResolveDeferredPtrDiffElements();
         }
 
         // Every generic instantiation has been drained by now, so interfaceTable is COMPLETE:
@@ -3450,15 +3451,23 @@ bool LLVMBackend::Compile(const ArgParser& args, const std::string& inputOverrid
 
     // C++ definitions Clang emitted for imported headers join the module BEFORE verification and
     // optimization, so they are optimized (and inlined) with the rest of the program.
-    if (!LinkCInlineDemandBodies()) return false;
-    RouteCxxThreadLocalAccesses();
-    if (!LinkCxxCompanionModules()) return false;
-    // The companions hold every C++ body the program uses: nothing requests C++ past this point.
-    ReleaseCxxIncrementalGroups();
-    // The C++ bodies are in the module now: answer the `this`-escape gates left false.
-    ResolveCxxThisEscapeGates();
-    // Every callee body is linked now, so the return-keep leaves can be answered too.
-    ResolveDeferredReturnKeepGates();
+    // --check keeps the core lazy, but a C inline body request still emits its clang diagnostics.
+    if (!checkOnly || !cInlineBodyRequests_.empty())
+    {
+        if (checkOnly) MaterializeCoreIfLazy();
+        if (!LinkCInlineDemandBodies()) return false;
+    }
+    if (!checkOnly)
+    {
+        RouteCxxThreadLocalAccesses();
+        if (!LinkCxxCompanionModules()) return false;
+        // The companions hold every C++ body the program uses: nothing requests C++ past this point.
+        ReleaseCxxIncrementalGroups();
+        // The C++ bodies are in the module now: answer the `this`-escape gates left false.
+        ResolveCxxThisEscapeGates();
+        // Every callee body is linked now, so the return-keep leaves can be answered too.
+        ResolveDeferredReturnKeepGates();
+    }
 
     // Clang's own initializers are in llvm.global_ctors only after the link above, so the
     // single-driver rewrite that fixes construction order has to run here, not earlier.
@@ -5864,6 +5873,7 @@ void LLVMBackend::ResetForReanalysis()
     deferredFunctionPointerTargetCalls_.clear();
     deferredExpectations_.clear();
     expectErrorStack_.clear();
+    suppressFileScopeExpectationMatch_ = false;
     activeExpectScope_ = 0;
     fallbackOwnerGates_.clear();
     fallbackDeletedRoots_.clear();
@@ -5992,6 +6002,7 @@ void LLVMBackend::ResetForReanalysis()
     cppStructRecordMoves_.clear();
     cxxBraceSelectorSources_.clear();
     cppStructNames_.clear();
+    cflatStructNames_.clear();
     cppStructBases_.clear();
     cppStructOverrideNames_.clear();
     cxxForeignDefinitions_.clear();
@@ -6118,6 +6129,9 @@ void LLVMBackend::ResetForReanalysis()
     // pass a record by value on the strength of a registration that no longer exists.
     cxxRecords_.clear();
     cRecords_.clear();
+    cRecordLayoutDefs_.clear();
+    cEnumDefs_.clear();
+    cOpaqueForwardRecordNames_.clear();
     cxxAnonLayoutRefusals_.clear();
     cxxBindingRefusals_.clear();
     cxxByValueRefusedNames_.clear();
@@ -6248,6 +6262,8 @@ void LLVMBackend::ResetForReanalysis()
     importedEnumeratorGlobals_.clear();
     cxxUnnamedEnumExpressions_.clear();
     cxxUnnamedEnumAliases_.clear();
+    cxxUnnamedEnumAliasByType_.clear();
+    cxxUnnamedEnumDecltypeByType_.clear();
     cxxUnnamedEnumMacros_.clear();
     sameClassCopyRequests_.clear();
     enumPromotedTypes_.clear();
@@ -6314,6 +6330,7 @@ void LLVMBackend::ResetForReanalysis()
     expectedErrorScopeDepth = SIZE_MAX;
     expectedErrorScopeFunction_ = nullptr;
     expectErrorStack_.clear();
+    suppressFileScopeExpectationMatch_ = false;
     fileScopeExpectedError_.clear();
     fileScopeExpectationFrames_.clear();
     currentFunction = nullptr;
@@ -6420,6 +6437,7 @@ void LLVMBackend::ResetForReanalysis()
     tempUniqueFieldArgs_.clear();
     coreUniqueGetterSource_.clear();
     deferredTempUniqueFieldEscapes_.clear();
+    deferredPtrDiffElements_.clear();
     deferredRawPointerCalleeStores_.clear();
     tempUniqueFieldGates_.clear();
     lastAllocAlignment = 0;
@@ -9624,6 +9642,8 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
     importedEnumeratorGlobals_.clear();
     cxxUnnamedEnumExpressions_.clear();
     cxxUnnamedEnumAliases_.clear();
+    cxxUnnamedEnumAliasByType_.clear();
+    cxxUnnamedEnumDecltypeByType_.clear();
     cxxUnnamedEnumMacros_.clear();
     sameClassCopyRequests_.clear();
     enumPromotedTypes_.clear();

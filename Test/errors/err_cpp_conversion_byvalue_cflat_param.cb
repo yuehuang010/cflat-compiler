@@ -1,0 +1,96 @@
+// A C++ class reaching a CFlat by-value C++ class parameter only through a conversion operator
+// copy-initializes as clang does; an explicit operator never converts, and an `operator int` next
+// to `operator T` makes `f(T)` / `f(int)` ambiguous (clang: "call to 'f' is ambiguous").
+import cpp "cpp_interop_cxxconv.hpp";
+
+int cxxconv5ErrTake(cxxconv.CxcTracked t) { return t.x; }
+int cxxconv5ErrPick(cxxconv.CxcTracked t) { return 1; }
+int cxxconv5ErrPick(int v) { return 2; }
+int cxxconv5ErrPickD(cxxconv.CxcTracked t) { return 1; }
+int cxxconv5ErrPickD(double v) { return 2; }
+int cxxconv5ErrPickF(cxxconv.CxcTracked t) { return 1; }
+int cxxconv5ErrPickF(float v) { return 2; }
+int cxxconv5ErrPickL(cxxconv.CxcTracked t) { return 1; }
+int cxxconv5ErrPickL(i64 v) { return 2; }
+
+int cxxconvScalarPick0(int v) { return 1; }
+int cxxconvScalarPick0(double v) { return 2; }
+int cxxconvScalarPick1(long v) { return 1; }
+int cxxconvScalarPick1(double v) { return 2; }
+int cxxconvScalarPick2(int v) { return 1; }
+int cxxconvScalarPick2(long v) { return 2; }
+int cxxconvScalarPick3(float v) { return 1; }
+int cxxconvScalarPick3(double v) { return 2; }
+int cxxconvScalarPick4(int v) { return 1; }
+int cxxconvScalarPick4(unsigned v) { return 2; }
+int cxxconvScalarPick5(short v) { return 1; }
+int cxxconvScalarPick5(int v) { return 2; }
+
+extern int main()
+{
+    expect_error("no overload of 'cxxconv5ErrTake' matches the given arguments") {
+        cxxconv.CxcHExpl h = cxxconv.CxcHExpl(5);
+        int v = cxxconv5ErrTake(h);
+    }
+    expect_error("ambiguous call to 'cxxconv5ErrPick': no candidate ranks better than the others") {
+        cxxconv.CxcHTwo h = cxxconv.CxcHTwo(5);
+        int v = cxxconv5ErrPick(h);
+    }
+    // A standard tail after `operator int` (int -> double / float / i64) never breaks the tie.
+    expect_error("ambiguous call to 'cxxconv5ErrPickD': no candidate ranks better than the others") {
+        cxxconv.CxcHTwo h = cxxconv.CxcHTwo(5);
+        int v = cxxconv5ErrPickD(h);
+    }
+    expect_error("ambiguous call to 'cxxconv5ErrPickF': no candidate ranks better than the others") {
+        cxxconv.CxcHTwo h = cxxconv.CxcHTwo(5);
+        int v = cxxconv5ErrPickF(h);
+    }
+    expect_error("ambiguous call to 'cxxconv5ErrPickL': no candidate ranks better than the others") {
+        cxxconv.CxcHTwo h = cxxconv.CxcHTwo(5);
+        int v = cxxconv5ErrPickL(h);
+    }
+    expect_error("ambiguous call to 'cxxconvScalarPick0': no candidate ranks better than the others") { cxxconv.CxcScalarRankUnsigned h = default; int v = cxxconvScalarPick0(h); }
+    expect_error("ambiguous call to 'cxxconvScalarPick0': no candidate ranks better than the others") { cxxconv.CxcScalarRankLong h = default; int v = cxxconvScalarPick0(h); }
+    expect_error("ambiguous call to 'cxxconvScalarPick1': no candidate ranks better than the others") { cxxconv.CxcScalarRankBool h = default; int v = cxxconvScalarPick1(h); }
+    expect_error("ambiguous call to 'cxxconvScalarPick1': no candidate ranks better than the others") { cxxconv.CxcScalarRankChar h = default; int v = cxxconvScalarPick1(h); }
+    expect_error("ambiguous call to 'cxxconvScalarPick1': no candidate ranks better than the others") { cxxconv.CxcScalarRankI8 h = default; int v = cxxconvScalarPick1(h); }
+    expect_error("ambiguous call to 'cxxconvScalarPick1': no candidate ranks better than the others") { cxxconv.CxcScalarRankU8 h = default; int v = cxxconvScalarPick1(h); }
+    expect_error("ambiguous call to 'cxxconvScalarPick1': no candidate ranks better than the others") { cxxconv.CxcScalarRankShort h = default; int v = cxxconvScalarPick1(h); }
+    expect_error("ambiguous call to 'cxxconvScalarPick1': no candidate ranks better than the others") { cxxconv.CxcScalarRankUShort h = default; int v = cxxconvScalarPick1(h); }
+    expect_error("ambiguous call to 'cxxconvScalarPick1': no candidate ranks better than the others") { cxxconv.CxcScalarRankInt h = default; int v = cxxconvScalarPick1(h); }
+    expect_error("ambiguous call to 'cxxconvScalarPick1': no candidate ranks better than the others") { cxxconv.CxcScalarRankUnsigned h = default; int v = cxxconvScalarPick1(h); }
+    expect_error("ambiguous call to 'cxxconvScalarPick1': no candidate ranks better than the others") { cxxconv.CxcScalarRankEnum h = default; int v = cxxconvScalarPick1(h); }
+    expect_error("ambiguous call to 'cxxconvScalarPick2': no candidate ranks better than the others") { cxxconv.CxcScalarRankUnsigned h = default; int v = cxxconvScalarPick2(h); }
+    expect_error("ambiguous call to 'cxxconvScalarPick2': no candidate ranks better than the others") { cxxconv.CxcScalarRankFloat h = default; int v = cxxconvScalarPick2(h); }
+    expect_error("ambiguous call to 'cxxconvScalarPick2': no candidate ranks better than the others") { cxxconv.CxcScalarRankDouble h = default; int v = cxxconvScalarPick2(h); }
+    expect_error("ambiguous call to 'cxxconvScalarPick3': no candidate ranks better than the others") { cxxconv.CxcScalarRankBool h = default; int v = cxxconvScalarPick3(h); }
+    expect_error("ambiguous call to 'cxxconvScalarPick3': no candidate ranks better than the others") { cxxconv.CxcScalarRankChar h = default; int v = cxxconvScalarPick3(h); }
+    expect_error("ambiguous call to 'cxxconvScalarPick3': no candidate ranks better than the others") { cxxconv.CxcScalarRankI8 h = default; int v = cxxconvScalarPick3(h); }
+    expect_error("ambiguous call to 'cxxconvScalarPick3': no candidate ranks better than the others") { cxxconv.CxcScalarRankU8 h = default; int v = cxxconvScalarPick3(h); }
+    expect_error("ambiguous call to 'cxxconvScalarPick3': no candidate ranks better than the others") { cxxconv.CxcScalarRankShort h = default; int v = cxxconvScalarPick3(h); }
+    expect_error("ambiguous call to 'cxxconvScalarPick3': no candidate ranks better than the others") { cxxconv.CxcScalarRankUShort h = default; int v = cxxconvScalarPick3(h); }
+    expect_error("ambiguous call to 'cxxconvScalarPick3': no candidate ranks better than the others") { cxxconv.CxcScalarRankInt h = default; int v = cxxconvScalarPick3(h); }
+    expect_error("ambiguous call to 'cxxconvScalarPick3': no candidate ranks better than the others") { cxxconv.CxcScalarRankUnsigned h = default; int v = cxxconvScalarPick3(h); }
+    expect_error("ambiguous call to 'cxxconvScalarPick3': no candidate ranks better than the others") { cxxconv.CxcScalarRankLong h = default; int v = cxxconvScalarPick3(h); }
+    expect_error("ambiguous call to 'cxxconvScalarPick3': no candidate ranks better than the others") { cxxconv.CxcScalarRankEnum h = default; int v = cxxconvScalarPick3(h); }
+    expect_error("ambiguous call to 'cxxconvScalarPick4': no candidate ranks better than the others") { cxxconv.CxcScalarRankLong h = default; int v = cxxconvScalarPick4(h); }
+    expect_error("ambiguous call to 'cxxconvScalarPick4': no candidate ranks better than the others") { cxxconv.CxcScalarRankFloat h = default; int v = cxxconvScalarPick4(h); }
+    expect_error("ambiguous call to 'cxxconvScalarPick4': no candidate ranks better than the others") { cxxconv.CxcScalarRankDouble h = default; int v = cxxconvScalarPick4(h); }
+    expect_error("ambiguous call to 'cxxconvScalarPick5': no candidate ranks better than the others") { cxxconv.CxcScalarRankUnsigned h = default; int v = cxxconvScalarPick5(h); }
+    expect_error("ambiguous call to 'cxxconvScalarPick5': no candidate ranks better than the others") { cxxconv.CxcScalarRankLong h = default; int v = cxxconvScalarPick5(h); }
+    expect_error("ambiguous call to 'cxxconvScalarPick5': no candidate ranks better than the others") { cxxconv.CxcScalarRankFloat h = default; int v = cxxconvScalarPick5(h); }
+    expect_error("ambiguous call to 'cxxconvScalarPick5': no candidate ranks better than the others") { cxxconv.CxcScalarRankDouble h = default; int v = cxxconvScalarPick5(h); }
+    expect_error("ambiguous call to 'cxxconv.cxcScalarCppLong': no candidate ranks better than the others") {
+        cxxconv.CxcScalarRankInt h = default;
+        int v = cxxconv.cxcScalarCppLong(h);
+    }
+    expect_error("ambiguous call to 'cxxconv.cxcEnumOpPick3': no candidate ranks better than the others") {
+        cxxconv.CxcEnumOpPlainC h = default;
+        int v = cxxconv.cxcEnumOpPick3(h);
+    }
+    expect_error("no overload of 'cxxconv.cxcEnumOpPick1' matches the given arguments") {
+        cxxconv.CxcEnumOpScopedC h = default;
+        int v = cxxconv.cxcEnumOpPick1(h);
+    }
+    return 0;
+}
