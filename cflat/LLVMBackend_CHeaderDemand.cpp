@@ -312,7 +312,13 @@ bool LLVMBackend::ExtractCHeaderClang(const std::vector<std::string>& headerPath
             }
         }
         else
+        {
+            // NOINC2: the incremental harvest defers broken inline bodies to their demand; the
+            // one-shot fallback refuses only the functions whose bodies fail.
+            req.tolerateBodyErrors = cxxMode && activeCxxRequestGroup_ != nullptr
+                && !UseCxxIncrementalRequests();
             extracted = cflat_cinterop::ExtractCInterop(req, raw, err);
+        }
         if (!extracted)
         {
             if (verbose) std::cout << std::format("[verbose]   C header extraction failed: {}\n", err);
@@ -1019,6 +1025,42 @@ void LLVMBackend::RememberGeneratedCxxRecords(CxxIncrementalGroup& incremental,
                 incremental.RememberPrefixSource(selector);
 }
 
+std::string LLVMBackend::MissingGeneratedCxxRecordDefinitions(const std::string& source) const
+{
+        // Whole-identifier match: a longer generated name (nested component) is another record.
+        auto names = [](const std::string& text, const std::string& cxxName) {
+            for (size_t at = text.find(cxxName); at != std::string::npos;
+                 at = text.find(cxxName, at + 1))
+            {
+                const size_t end = at + cxxName.size();
+                if (end >= text.size()) return true;
+                const char next = text[end];
+                if (!std::isalnum(static_cast<unsigned char>(next)) && next != '_') return true;
+            }
+            return false;
+        };
+        std::vector<std::string> ordered;
+        ordered.reserve(generatedCxxRecords_.size());
+        for (const auto& entry : generatedCxxRecords_) ordered.push_back(entry.first);
+        std::sort(ordered.begin(), ordered.end());
+        std::string out;
+        std::unordered_set<std::string> visited;
+        std::function<void(const std::string&)> visit = [&](const std::string& type) {
+            if (!visited.insert(type).second) return;
+            const GeneratedCxxRecord& record = generatedCxxRecords_.at(type);
+            const std::string definition = record.source + '\n';
+            if (record.source.empty() || source.find(definition) != std::string::npos) return;
+            for (const std::string& other : ordered)
+                if (other != type
+                    && names(record.source, cflat_cinterop::GeneratedCflatStructCxxName(other)))
+                    visit(other);
+            out += definition;
+        };
+        for (const std::string& type : ordered)
+            if (names(source, cflat_cinterop::GeneratedCflatStructCxxName(type))) visit(type);
+        return out;
+}
+
 void LLVMBackend::GeneratedCxxDefinitionsFor(
         const std::vector<std::string>& cflatTypeNames, std::string& outSource,
         std::set<size_t>& outDependencyGroups,
@@ -1209,8 +1251,11 @@ std::vector<std::string> LLVMBackend::BuildCxxRequestClangArgs(
                 comma == std::string::npos ? std::string::npos : comma - featureStart);
             if (!feature.empty())
             {
+                // cc1 takes -target-feature as a separate argument, not -target-feature=<f>.
                 args.push_back("-Xclang");
-                args.push_back("-target-feature=" + feature);
+                args.push_back("-target-feature");
+                args.push_back("-Xclang");
+                args.push_back(feature);
             }
             if (comma == std::string::npos) break;
             featureStart = comma + 1;
@@ -1393,6 +1438,75 @@ std::string LLVMBackend::CxxIncrementalGroupKey(const CxxRequestGroup& group) co
         return key;
 }
 
+void LLVMBackend::NoteCxxFailedInstantiations(const std::vector<std::string>& keys)
+{
+        cxxFailedInstantiations_.insert(keys.begin(), keys.end());
+}
+
+void LLVMBackend::DrainServedBodyFailures(const std::string& groupKey)
+{
+        auto pendingFor = [&](const auto& item) { return item.first == groupKey; };
+        if (servedFailureDrain_ || cxxDemandReplayInProgress_
+            || std::none_of(pendingServedBodyFailures_.begin(), pendingServedBodyFailures_.end(),
+                            pendingFor))
+                return;
+        // The served chunks of this group sit before the failing check in a cold TU: replay them
+        // first (a nested replay defers to the outer one). No live TU: the checks wait for it.
+        servedFailureDrain_ = true;
+        auto demandIt = cxxDemandGroups_.find(groupKey);
+        if (demandIt != cxxDemandGroups_.end() && demandIt->second.served
+            && !demandIt->second.replayChunks.empty() && !cxxDemandBypass_)
+        {
+                std::string replayError;
+                if (!ReplayCxxDemandChunks(groupKey, replayError) && !cxxDemandLinks_)
+                        LogError("clang: " + replayError);
+        }
+        servedFailureDrain_ = false;
+        auto live = cxxIncrementalGroups_.find(groupKey);
+        if (live == cxxIncrementalGroups_.end()) return;
+        // Silent: the served verdict already printed; only the TU's instantiation state matters.
+        for (auto it = pendingServedBodyFailures_.begin(); it != pendingServedBodyFailures_.end();)
+        {
+                if (!pendingFor(*it))
+                {
+                        ++it;
+                        continue;
+                }
+                const std::string symbol = std::move(it->second);
+                it = pendingServedBodyFailures_.erase(it);
+                std::string ignored;
+                live->second->CheckDemand(symbol, ignored);
+                live->second->TakeLookupTaintedBodyKeys();
+        }
+}
+
+void LLVMBackend::DropKnownCxxInstantiationFailures(
+        const std::vector<CxxIncrementalGroup::DiagnosticGroup>& groups, std::string& diagnostics,
+        std::string& firstError, std::string& resultFirstError, bool& noViableAtRequest) const
+{
+        if (groups.size() < 2 || cxxFailedInstantiations_.empty()) return;
+        std::vector<const CxxIncrementalGroup::DiagnosticGroup*> kept;
+        for (const auto& group : groups)
+        {
+            // Only the group's own error: the instantiation it was reported in, at its location.
+            if (group.key.empty() || !cxxFailedInstantiations_.contains(group.key))
+                kept.push_back(&group);
+        }
+        // Nothing known, or nothing else to report (a cold TU would not have failed at all).
+        if (kept.empty() || kept.size() == groups.size()) return;
+        diagnostics.clear();
+        for (const auto* group : kept)
+            diagnostics += (diagnostics.empty() ? "" : "\n") + group->text;
+        if (kept.front() == &groups.front()) return;
+        const std::string_view dropped = std::string_view(groups.front().text)
+            .substr(0, groups.front().text.find('\n'));
+        const std::string first = kept.front()->text.substr(0, kept.front()->text.find('\n'));
+        if (firstError == dropped) firstError = first;
+        if (resultFirstError == dropped) resultFirstError = first;
+        // The first kept error is what a cold TU reported first, so its flag is the cold one.
+        noViableAtRequest = kept.front()->noViableAtRequest;
+}
+
 std::string LLVMBackend::CheckCxxDemand(const std::string& symbol)
 {
         if (symbol.empty()) return {};
@@ -1438,10 +1552,50 @@ std::string LLVMBackend::CheckCxxDemand(const std::string& symbol)
         };
         std::vector<VerdictEntry> entries;
         const std::string cacheDir = noCache_ ? std::string{} : GetCHeaderCacheDir();
+        /*
+         * A verdict checked after failures of this compile lives under the symbol and their digest
+         * (priorDigest): an earlier failure can drop an overload and change what the body selects.
+         * Only a failure-free "ok" or refusal lives under the bare symbol.
+         */
+        auto priorDigest = [&]() -> std::string {
+            if (cxxFailedInstantiations_.empty()) return {};
+            std::vector<std::string> sorted(cxxFailedInstantiations_.begin(),
+                                            cxxFailedInstantiations_.end());
+            std::sort(sorted.begin(), sorted.end());
+            std::string joined;
+            for (const std::string& key : sorted) joined += key + '\x1f';
+            return "|P" + std::to_string(HashWrapperKey(joined));
+        };
+        auto adopt = [&](const CxxVerdictFile& file, const std::string& slot,
+                         const std::string& verdict) {
+            cxxBodyChecks_[symbol] = verdict;
+            cxxBodyCheckKeys_.erase(symbol);
+            if (verdict == "ok") return;
+            if (auto keys = file.knownKeys.find(slot); keys != file.knownKeys.end())
+            {
+                // A served failure's instantiations never reached this group's TU: a later live
+                // request on it must see them, as the cold compile's TU did.
+                NoteCxxFailedInstantiations(keys->second);
+                cxxBodyCheckKeys_[symbol] = keys->second;
+            }
+        };
         auto known = [&](const CxxVerdictFile& file) {
-            auto found = file.known.find(symbol);
+            if (auto found = file.known.find(symbol);
+                found != file.known.end() && !found->second.empty())
+            {
+                // A failure-free verdict, "ok" or refusal, holds only while this compile has no
+                // failure either: a dropped overload can flip a requires-clause either way.
+                if (cxxFailedInstantiations_.empty())
+                {
+                    adopt(file, symbol, found->second);
+                    return true;
+                }
+            }
+            const std::string digest = priorDigest();
+            if (digest.empty()) return false;
+            auto found = file.known.find(symbol + digest);
             if (found == file.known.end() || found->second.empty()) return false;
-            cxxBodyChecks_[symbol] = found->second;
+            adopt(file, symbol + digest, found->second);
             return true;
         };
         for (const auto& [key, use] : cxxDemandGroups_)
@@ -1457,6 +1611,10 @@ std::string LLVMBackend::CheckCxxDemand(const std::string& symbol)
                     cxxDemandGroups_[key].noDeferBodyKeys.push_back(bodyKey);
             if (known(*file))
             {
+                // A served failure's instantiations never reached this group's TU: a later live
+                // request on it must see them, as the cold compile's TU did.
+                if (cxxBodyChecks_[symbol] != "ok")
+                    pendingServedBodyFailures_.emplace_back(key, symbol);
                 const std::string& verdict = cxxBodyChecks_[symbol];
                 return verdict == "ok" ? std::string{} : verdict;
             }
@@ -1470,12 +1628,16 @@ std::string LLVMBackend::CheckCxxDemand(const std::string& symbol)
             const std::string& verdict = cxxBodyChecks_[symbol];
             return verdict == "ok" ? std::string{} : verdict;
         }
-        const bool persist = !cacheDir.empty() && !runMode_ && symbolSink_ == nullptr && !batchMode_;
+        const bool persist = !cacheDir.empty() && !runMode_ && symbolSink_ == nullptr;
         // One file per group and one for the cohort hold every verdict of the compile; they are
         // written together by FlushCxxDemandVerdicts, not once per symbol.
-        auto storeVerdict = [&](CxxVerdictFile* file, const std::string& verdict) {
+        auto storeVerdict = [&](CxxVerdictFile* file, const std::string& verdict,
+                                const std::vector<std::string>& keys, const std::string& digest) {
             if (file == nullptr || !persist) return;
-            file->known[symbol] = verdict;
+            const std::string slot = symbol + digest;
+            file->known[slot] = verdict;
+            if (keys.empty()) file->knownKeys.erase(slot);
+            else file->knownKeys[slot] = keys;
             file->dirty = true;
         };
         for (const auto& entry : entries)
@@ -1487,15 +1649,28 @@ std::string LLVMBackend::CheckCxxDemand(const std::string& symbol)
                 std::string replayError;
                 if (!ReplayCxxDemandChunks(entry.groupKey, replayError))
                 {
-                    // Reported once here; the use reads "ok" so its caller does not report again.
-                    LogError("clang: " + replayError);
+                    // A linking compile retries with the caches bypassed, as the companion step
+                    // does; otherwise reported once here. Either way the use reads "ok".
                     cxxBodyChecks_[symbol] = "ok";
+                    if (!batchMode_ && !cxxDemandBypass_)
+                    {
+                        if (verbose)
+                            std::cout << std::format("[verbose] C++ demand replay failed ({}); "
+                                                     "retrying with C++ caches bypassed\n", replayError);
+                        cxxDemandRetry_ = true;
+                        return {};
+                    }
+                    LogError("clang: " + replayError);
                     return {};
                 }
                 live = cxxIncrementalGroups_.find(entry.groupKey);
             }
             if (live == cxxIncrementalGroups_.end()) continue;
             std::string error;
+            DrainServedBodyFailures(entry.groupKey);
+            live = cxxIncrementalGroups_.find(entry.groupKey);
+            if (live == cxxIncrementalGroups_.end()) continue;
+            const std::string liveDigest = priorDigest();
             const int result = live->second->CheckDemand(symbol, error);
             std::vector<std::string> tainted = live->second->TakeLookupTaintedBodyKeys();
             if (!tainted.empty())
@@ -1510,11 +1685,16 @@ std::string LLVMBackend::CheckCxxDemand(const std::string& symbol)
             if (result == 0) continue;
             const std::string verdict = result < 0 ? error : "ok";
             cxxBodyChecks_[symbol] = verdict;
-            storeVerdict(cohortFile, verdict);
-            storeVerdict(entry.file, verdict);
+            const std::vector<std::string> keys = result < 0 ? live->second->LastCheckKeys()
+                                                             : std::vector<std::string>{};
+            NoteCxxFailedInstantiations(keys);
+            if (keys.empty()) cxxBodyCheckKeys_.erase(symbol);
+            else cxxBodyCheckKeys_[symbol] = keys;
+            storeVerdict(cohortFile, verdict, keys, liveDigest);
+            storeVerdict(entry.file, verdict, keys, liveDigest);
             return result < 0 ? error : std::string{};
         }
-        storeVerdict(cohortFile, "ok");
+        storeVerdict(cohortFile, "ok", {}, {});
         cxxBodyChecks_[symbol] = "ok";
         return {};
 }
@@ -1593,7 +1773,7 @@ LLVMBackend::CxxVerdictFile* LLVMBackend::GetCxxVerdictFile(const CxxRequestGrou
         else if (CxxGroupHeaderStamp(group, stamp))
         {
             const std::string requestKey = CxxTypeRequestCacheKey(group,
-                "|demand-verdicts-v4-bodyless-poison-preserved",
+                "|demand-verdicts-v5-failure-keys",
                 cohortFile ? cohortSource : generatedSource, BuildCxxRequestClangArgs(group), false)
                 + (cohortFile ? "|BODY_COHORT_SET" : "|BODY_SET");
             auto [slot, fresh] = cxxVerdictFiles_.try_emplace(requestKey);
@@ -1611,6 +1791,7 @@ LLVMBackend::CxxVerdictFile* LLVMBackend::GetCxxVerdictFile(const CxxRequestGrou
                 {
                     for (const auto& [checked, verdict] : cached.cxxBodyChecks)
                         if (!verdict.empty()) result->known.emplace(checked, verdict);
+                    result->knownKeys = cached.cxxBodyCheckKeys;
                     result->lookupTaintedBodies = cached.cxxLookupTaintedBodies;
                 }
             }
@@ -1636,7 +1817,10 @@ void LLVMBackend::FlushCxxDemandVerdicts()
                     [&] { return file.hash; }, onDisk, file.requestKey, false))
             {
                 for (const auto& [checked, verdict] : onDisk.cxxBodyChecks)
-                    if (!verdict.empty()) file.known.emplace(checked, verdict);
+                    if (!verdict.empty() && file.known.emplace(checked, verdict).second)
+                        if (auto keys = onDisk.cxxBodyCheckKeys.find(checked);
+                            keys != onDisk.cxxBodyCheckKeys.end())
+                            file.knownKeys[checked] = keys->second;
                 for (const auto& bodyKey : onDisk.cxxLookupTaintedBodies)
                     if (std::find(file.lookupTaintedBodies.begin(), file.lookupTaintedBodies.end(),
                                   bodyKey) == file.lookupTaintedBodies.end())
@@ -1644,7 +1828,11 @@ void LLVMBackend::FlushCxxDemandVerdicts()
             }
             CFileSigCacheEntry cached;
             for (const auto& [symbol, verdict] : file.known)
+            {
                 cached.cxxBodyChecks.emplace_back(symbol, verdict);
+                if (auto keys = file.knownKeys.find(symbol); keys != file.knownKeys.end())
+                    cached.cxxBodyCheckKeys.emplace(symbol, keys->second);
+            }
             cached.cxxLookupTaintedBodies = file.lookupTaintedBodies;
             ScheduleCHeaderDiskCacheWrite(cacheDir, file.diskKey, file.stamp, file.hash,
                 std::move(cached), file.requestKey, &file.group);
@@ -1669,8 +1857,15 @@ void LLVMBackend::ValidateCxxStaticMemberDemandAtUseSite(const std::string& symb
 }
 
 std::string LLVMBackend::CxxBodyRefusedWrapperError(const CxxRequestGroup& group,
-                                                     const std::string& cacheTag)
+                                                     const std::string& cacheTag,
+                                                     std::vector<std::string>* keys)
 {
+        if (keys != nullptr) keys->clear();
+        auto keysOf = [&](const std::string& symbol) {
+            if (keys == nullptr) return;
+            if (auto found = cxxBodyCheckKeys_.find(symbol); found != cxxBodyCheckKeys_.end())
+                *keys = found->second;
+        };
         // Only a constructor call's own wrapper carries the "clang: " refusal as its error; every
         // other wrapper's caller wraps the raw clang text itself.
         if (cacheTag != "VARIADIC_CTOR") return {};
@@ -1686,9 +1881,15 @@ std::string LLVMBackend::CxxBodyRefusedWrapperError(const CxxRequestGroup& group
                     RefuseCxxDemandMember(symbol, bodyError);
             if (auto found = cxxConstructorBodyRefusals_.find(symbol);
                 found != cxxConstructorBodyRefusals_.end())
+            {
+                keysOf(symbol);
                 return found->second;
+            }
             if (!bodyError.empty())
+            {
+                keysOf(symbol);
                 return bodyError.starts_with("clang: ") ? bodyError : "clang: " + bodyError;
+            }
         }
         return {};
 }
@@ -1957,6 +2158,14 @@ bool LLVMBackend::RecoverCxxLookupTaint(const std::string& groupKey,
 
 bool LLVMBackend::ReplayCxxDemandChunks(const std::string& groupKey, std::string& error)
 {
+        const bool replayed = ReplayCxxDemandChunksOnce(groupKey, error);
+        // Served failing checks wait for the whole chunk sequence: a nested replay keeps them.
+        if (replayed && !cxxDemandReplayInProgress_) DrainServedBodyFailures(groupKey);
+        return replayed;
+}
+
+bool LLVMBackend::ReplayCxxDemandChunksOnce(const std::string& groupKey, std::string& error)
+{
         const auto replayStart = std::chrono::steady_clock::now();
         auto groupIt = cxxDemandRequestGroups_.find(groupKey);
         auto useIt = cxxDemandGroups_.find(groupKey);
@@ -2012,10 +2221,11 @@ bool LLVMBackend::ReplayCxxDemandChunks(const std::string& groupKey, std::string
                 if (digits) cxxDemandUsedChunkNumbers_.insert(number);
             }
         };
+        bool replayRefused = false;
         auto replayOne = [&](const cflat_cinterop::ExtractResult::DemandReplayChunk& chunk,
                              std::string& error) -> bool {
             const auto chunkStart = std::chrono::steady_clock::now();
-            incremental->RestorePoisonedBodies(chunk.poisonedBodies);
+            incremental->RestorePoisonedBodies(chunk.poisonedBodies, chunk.poisonedBodyKeys);
             if (chunk.headerHarvest && incremental->HasDemandHeaderHarvest()) return true;
             if (!chunk.headerHarvest && incremental->HasDemandChunkSource(chunk.source)) return true;
             cflat_cinterop::ExtractRequest req;
@@ -2076,6 +2286,21 @@ bool LLVMBackend::ReplayCxxDemandChunks(const std::string& groupKey, std::string
                 if (error.empty()) error = "replayed request did not record demand definitions";
                 return false;
             }
+            // Chunks of other compiles can precede it here: a wrapper must bind what it bound live.
+            for (const std::string& wrapper : chunk.headerHarvest ? std::vector<std::string>{}
+                                                                  : chunk.wrapperNames)
+                if (const std::vector<std::string> outside =
+                        incremental->UsesOutsideRequestIncludes(wrapper, chunk.source);
+                    !outside.empty())
+                {
+                    // The chunk stays parsed, so a late retry would pass: fail the whole replay.
+                    error = std::format("replayed C++ wrapper '{}' uses '{}', which the import "
+                                        "lines it was resolved against do not include",
+                                        wrapper, outside.front());
+                    replayRefused = true;
+                    return false;
+                }
+            if (!chunk.headerHarvest) incremental->NoteReplayedDemandOrder(chunk.order);
             // As the live paths do: a type request remembers its whole prefix, a generated
             // wrapper request only the generated records inside it.
             if (!chunk.headerHarvest && !chunk.prefixSource.empty())
@@ -2107,7 +2332,7 @@ bool LLVMBackend::ReplayCxxDemandChunks(const std::string& groupKey, std::string
         {
             std::string chunkError;
             if (replayOne(chunk, chunkError)) continue;
-            if (chunk.headerHarvest)
+            if (chunk.headerHarvest || replayRefused)
             {
                 error = chunkError;
                 return false;
@@ -2121,7 +2346,13 @@ bool LLVMBackend::ReplayCxxDemandChunks(const std::string& groupKey, std::string
             for (const auto* chunk : deferred)
             {
                 std::string chunkError;
-                if (!replayOne(*chunk, chunkError)) still.push_back(chunk);
+                if (replayOne(*chunk, chunkError)) continue;
+                if (replayRefused)
+                {
+                    error = chunkError;
+                    return false;
+                }
+                still.push_back(chunk);
             }
             if (still.size() == deferred.size())
             {
@@ -2188,7 +2419,9 @@ CxxIncrementalGroup* LLVMBackend::GetCxxIncrementalGroup(const CxxRequestGroup& 
         {
             found->second->SetDynamicInitializerOwners(&cxxDynamicInitializerOwners_,
                 importOrder);
-            return found->second.get();
+            DrainServedBodyFailures(key);
+            found = cxxIncrementalGroups_.find(key);
+            return found == cxxIncrementalGroups_.end() ? nullptr : found->second.get();
         }
 
         const std::string source = initialSource.empty()
@@ -2219,18 +2452,24 @@ CxxIncrementalGroup* LLVMBackend::GetCxxIncrementalGroup(const CxxRequestGroup& 
         result->SetDynamicInitializerOwners(&cxxDynamicInitializerOwners_,
             importOrder);
         result->RememberPrefixSource(BuildCxxRequestIncludes(group));
+        created->SetFailureScope(std::format("G{:016x}", HashWrapperKey(key)));
         cxxIncrementalGroups_.emplace(std::move(key), std::move(created));
         const std::string groupKey = CxxIncrementalGroupKey(group);
         auto demandIt = cxxDemandGroups_.find(groupKey);
         // A live header harvest (initialSource) comes first anyway; replay then runs at link.
-        if (cxxDemandLinks_ && initialSource.empty() && !cxxDemandReplayInProgress_
+        // A --check batch replays too: it reads the entries a check stored, and the live request
+        // must see the TU the cold compile had (headers an earlier request brought in).
+        const bool replaysServed = cxxDemandLinks_ || (batchMode_ && symbolSink_ == nullptr);
+        if (replaysServed && initialSource.empty() && !cxxDemandReplayInProgress_
             && !cxxDemandBypass_
             && demandIt != cxxDemandGroups_.end() && demandIt->second.served
             && !demandIt->second.replayChunks.empty())
         {
             std::string replayError;
             const bool replayed = ReplayCxxDemandChunks(groupKey, replayError);
-            if (!replayed)
+            if (!replayed && !cxxDemandLinks_)
+                LogError("clang: " + replayError);
+            else if (!replayed)
             {
                 cxxDemandRetry_ = true;
                 if (verbose)
@@ -2239,6 +2478,7 @@ CxxIncrementalGroup* LLVMBackend::GetCxxIncrementalGroup(const CxxRequestGroup& 
                         replayError);
             }
         }
+        DrainServedBodyFailures(groupKey);
         return result;
 }
 
@@ -2723,11 +2963,16 @@ bool LLVMBackend::RunCxxTypeRequests(const CxxRequestGroup& group,
         req.requireInScope = false;
         req.completeCxxSpecialMembers = completingCxxSpecialMembers_;
         req.verbose = verbose;
+        // NOINC2: like an incremental chunk, a fallback declaration request completes no
+        // specialization in place (one over a still-incomplete [cpp] struct cannot compile).
+        if (!UseCxxIncrementalRequests()) req.autoInstantiateCxxTypes = emitDefinitions;
+        req.tolerateBodyErrors = !UseCxxIncrementalRequests();
         if (variadicCallAbi != nullptr)
             req.variadicCallAbiRequest = *variadicCallAbi;
         AttachCxxHeaderParseGuard(req, group);
         for (const CxxRequestItem& item : items)
-            req.cxxTypeRequests.push_back({ item.cxxSpelling, item.cflatName });
+            req.cxxTypeRequests.push_back({ item.cxxSpelling,
+                                             cflat_cinterop::StripCxxImportCollisionKeys(item.cflatName) });
         req.args = BuildCxxRequestClangArgs(group);
         const bool incrementalRequests = UseCxxIncrementalRequests();
         const bool incrementalSpellingSafe = std::all_of(items.begin(), items.end(),
@@ -3098,7 +3343,7 @@ std::string LLVMBackend::CxxTypeRequestCacheKey(const CxxRequestGroup& group,
 {
         return CxxTypeRequestCacheKey(group, item.cxxSpelling, requestSource, clangArgs,
                                       emitDefinitions)
-             + "|F" + item.cflatName
+             + "|F" + cflat_cinterop::StripCxxImportCollisionKeys(item.cflatName)
              + (item.needDefinitions ? "|FULL" : "|LAYOUT")
              + (item.explicitInstantiation ? "|INST" : "|NOINST")
              + (item.instantiateMembers ? "|MEMBERS" : "");
@@ -3467,11 +3712,8 @@ void LLVMBackend::StoreCxxTypeRequestCache(const CxxRequestGroup& group,
             reportRefusal("run mode");
             return;
         }
-        if (batchMode_)
-        {
-            reportRefusal("batch mode");
-            return;
-        }
+        // A --check batch persists like a compile: entries are key-pure, so a check after a
+        // rebuild repopulates the cache an editor or the next check reads warm.
         if (symbolSink_ != nullptr)
         {
             reportRefusal("symbol lookup");
@@ -3649,7 +3891,7 @@ void LLVMBackend::PublishCxxGroupNames(size_t group, const std::vector<CRecordEn
             while ((pos = cxxName.find('.', pos)) != std::string::npos)
             { cxxName.replace(pos, 1, "::"); pos += 2; }
             g.publishedNames.insert(cxxName);
-            NoteCxxTypeOwner(record.name, group);
+            NoteCxxTypeOwner(CxxRegisteredRecordName(record), group);
     }
 }
 

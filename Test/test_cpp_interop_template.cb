@@ -172,6 +172,14 @@
 //     ref-qualified operator() templates, operator= templates on a partial specialization, a
 //     variadic constructor argument from another import, an unevaluated declval (2652, 2654-2659).
 
+// nslookup2: declared BEFORE the import of a same-named global C++ class (cpp_interop_crtp_field.h).
+[cpp] struct CrtpGlobalFirst : std.enable_shared_from_this<CrtpGlobalFirst>
+{
+    cppi_crtpf.Tick tick = default;
+    int pad = default;
+    int value = default;
+};
+
 import cpp "library/cpp_interop_basic.h";
 import cpp "library/cpp_t55_ternary.hpp";
 import cpp "library/cpp_interop_basic.cpp";
@@ -436,6 +444,20 @@ int crtp_peek_handle(cppi_crtp.WeakHandle<CrtpSelfHandles>* handle) { return han
 // class is 24 bytes with c at 20 (the 16-byte weak base); the same fields without a base are 8 with c at 4.
 [cpp] struct CrtpMacroAlign : cppi_crtpf.Base<CrtpMacroAlign> { int errno = default; char c = default; };
 [cpp] struct MacroAlignPlain { int errno = default; char c = default; };
+// nslookup2: named like a global C++ class of an import above. clang keeps `::CrtpGlobalSelf` and the
+// generated class apart, so does CFlat; the unique-name twin is the control.
+[cpp] struct CrtpGlobalSelf : std.enable_shared_from_this<CrtpGlobalSelf>
+{
+    cppi_crtpf.Tick tick = default;
+    int pad = default;
+    int value = default;
+};
+[cpp] struct CrtpUniqueSelf : std.enable_shared_from_this<CrtpUniqueSelf>
+{
+    cppi_crtpf.Tick tick = default;
+    int pad = default;
+    int value = default;
+};
 
 // A C++ alias template in a FILE-SCOPE CFlat signature: the parameter and return types are
 // resolved by the ForwardRefScanner copy of the declaration path, not by the codegen copy.
@@ -2877,6 +2899,41 @@ extern int main()
             plainAlign.errno = 6;
             if (cppi_crtpf.cxx_size_of<MacroAlignPlain>() != 8 || cppi_crtpf.cxx_c_offset<MacroAlignPlain>() != 4) return 2251;
             if (plainAlign.c != 45 || plainAlign.errno != 6)                 return 2252;
+        }
+        // nslookup2: [cpp] structs named like global C++ classes (declared after / before the import)
+        // own their layout, weak/shared counts and Tick dtor; the imported classes stay reachable.
+        {
+            int ticksBefore = cppi_crtpf.tick_count();
+            {
+                std.shared_ptr<CrtpGlobalSelf> gsOwner = std.make_shared<CrtpGlobalSelf>();
+                gsOwner->pad = 7;
+                gsOwner->value = 41;
+                std.weak_ptr<CrtpGlobalSelf> gsWeak = gsOwner->weak_from_this();
+                std.shared_ptr<CrtpGlobalSelf> gsAgain = gsOwner->shared_from_this();
+                if (gsAgain->value != 41 || gsAgain->pad != 7)                   return 2268;
+                if (gsOwner.use_count() != 2 || gsWeak.use_count() != 2 || gsWeak.expired()) return 2269;
+                std.shared_ptr<CrtpGlobalFirst> gfOwner = std.make_shared<CrtpGlobalFirst>();
+                gfOwner->value = 43;
+                std.weak_ptr<CrtpGlobalFirst> gfWeak = gfOwner->weak_from_this();
+                std.shared_ptr<CrtpGlobalFirst> gfLocked = gfWeak.lock();
+                if (gfLocked->value != 43 || gfOwner.use_count() != 2)          return 2270;
+                std.shared_ptr<CrtpUniqueSelf> uqOwner = std.make_shared<CrtpUniqueSelf>();
+                uqOwner->value = 45;
+                std.weak_ptr<CrtpUniqueSelf> uqWeak = uqOwner->weak_from_this();
+                std.shared_ptr<CrtpUniqueSelf> uqLocked = uqWeak.lock();
+                if (uqLocked->value != 45 || uqOwner.use_count() != 2)          return 2271;
+                auto importSelf = cppi_make_global_self(61);
+                auto importFirst = cppi_make_global_first(62);
+                if (importSelf.value != 61 || cppi_global_self_value(importSelf) != 61) return 2272;
+                if (importFirst.value != 62 || cppi_global_first_value(importFirst) != 62) return 2273;
+            }
+            if (cppi_crtpf.tick_count() - ticksBefore != 3)                  return 2274;
+            // The CFlat spelling names the generated class; the import's vector holds ::CrtpGlobalSelf.
+            std.vector<CrtpGlobalSelf, std.allocator<CrtpGlobalSelf>> mineVec = default;
+            if (mineVec.size() != 0)                                         return 2275;
+            auto importVec = cppi_global_self_vec(73);
+            if (importVec.size() != 2 || importVec[1].value != 74)          return 2276;
+            if (cppi_global_self_sum(importVec) != 147)                      return 2277;
         }
         std.weak_ptr<CrtpEsfOwned> esfWeak = default;
         {

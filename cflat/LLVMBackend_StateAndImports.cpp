@@ -2309,6 +2309,57 @@ static void PruneOldCHeaderVersions(const std::filesystem::path& cheadersRoot, c
     }
 }
 
+/*
+ * A served entry's file is re-dated when older than a day, so the age prune below reads last
+ * use, not last write. Throttled: a hit writes at most once a day per file.
+ */
+static void RefreshCacheAgeIfStale(const std::filesystem::path& path)
+{
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto now = fs::file_time_type::clock::now();
+    const auto written = fs::last_write_time(path, ec);
+    if (ec || now - written < std::chrono::hours(24)) return;
+    fs::last_write_time(path, now, ec);
+}
+
+/*
+ * Residue of the current version that no owner's prune reaches: an abandoned configuration's
+ * request entries, sigbase baselines and demand companions. Age since last use decides (a live
+ * entry re-stores on its next miss); a writer's fresh file is always inside the window.
+ */
+static void PruneAgedCxxCacheResidue(const std::filesystem::path& versionDir)
+{
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto now = fs::file_time_type::clock::now();
+    constexpr auto requestAge = std::chrono::hours(24 * 30);
+    fs::directory_iterator it(versionDir, ec), end;
+    if (ec) return;
+    for (; it != end; it.increment(ec))
+    {
+        if (ec) break;
+        const fs::path path = it->path();
+        const std::string name = path.filename().string();
+        const bool request = name.ends_with(".rq");
+        const bool sigbase = name.starts_with("sigbase.")
+            && (name.ends_with(".json") || name.ends_with(".ptr"));
+        const bool companion = name.ends_with(".cxxdemand.bc");
+        if (!request && !sigbase && !companion) continue;
+        std::error_code te;
+        if (!it->is_regular_file(te) || te) continue;
+        const auto written = fs::last_write_time(path, te);
+        if (te || now - written < requestAge) continue;
+        if (request)
+        {
+            auto jsonPath = path;
+            jsonPath.replace_extension(".json");
+            fs::remove(jsonPath, te); te.clear();
+        }
+        fs::remove(path, te);
+    }
+}
+
 std::string LLVMBackend::GetCHeaderCacheDir()
 {
         std::string base = GetCflatCacheDir();
@@ -2318,6 +2369,8 @@ std::string LLVMBackend::GetCHeaderCacheDir()
         std::call_once(pruneOnce, [&]() {
             PruneOldCHeaderVersions(std::filesystem::path(base) / "cheaders",
                                     "v" + std::to_string(kCHeaderCacheVersion));
+            PruneAgedCxxCacheResidue(std::filesystem::path(base) / "cheaders"
+                                     / ("v" + std::to_string(kCHeaderCacheVersion)));
         });
         // One folder per cache version: a version bump starts an empty folder, so no entry of
         // another version is ever opened or scanned. Forward slash: POSIX takes '\\' as a name char.
@@ -3930,8 +3983,13 @@ bool LLVMBackend::TryLoadCHeaderDiskCache(
             entry.cxxDemandGroupKey = j.value("cxxdemand", std::string{});
             if (j.contains("cxxbodies"))
                 for (const auto& body : j["cxxbodies"])
+                {
                     entry.cxxBodyChecks.emplace_back(body.value("symbol", std::string{}),
                                                      body.value("verdict", std::string{}));
+                    if (body.contains("locs"))
+                        entry.cxxBodyCheckKeys[entry.cxxBodyChecks.back().first] =
+                            body["locs"].to_string_vector();
+                }
             if (j.contains("cxxlookup"))
                 entry.cxxLookupTaintedBodies = j["cxxlookup"].to_string_vector();
             auto readReplayChunk = [](const SjVal& replay,
@@ -3941,8 +3999,13 @@ bool LLVMBackend::TryLoadCHeaderDiskCache(
                 chunk.prefixSource = replay.value("prefix", std::string{});
                 if (replay.contains("poisoned"))
                     for (const auto& body : replay["poisoned"])
+                    {
                         chunk.poisonedBodies.emplace_back(body.value("key", std::string{}),
                                                          body.value("verdict", std::string{}));
+                        if (body.contains("locs"))
+                            chunk.poisonedBodyKeys[chunk.poisonedBodies.back().first] =
+                                body["locs"].to_string_vector();
+                    }
                 if (replay.contains("noDefer"))
                     chunk.noDeferBodyKeys = replay["noDefer"].to_string_vector();
                 const int64_t prefixAt = replay.value("prefixat", int64_t{-1});
@@ -4059,6 +4122,7 @@ bool LLVMBackend::TryLoadCHeaderDiskCache(
             }
         }
         catch (...) { return cacheMiss("incompatible entry"); }
+        RefreshCacheAgeIfStale(cacheDir / std::format("{:016x}.rq", diskKey));
         out = std::move(entry);
         return true;
     }
@@ -4131,6 +4195,7 @@ std::shared_ptr<LLVMBackend::CSigBaseline> LLVMBackend::LoadSigBaseline(
                 }
             }
             if (built == nullptr) return nullptr;
+            RefreshCacheAgeIfStale(path);
             it = loaded.emplace(id, std::move(built)).first;
         }
         std::shared_ptr<CSigBaseline> found = it->second;
@@ -4546,7 +4611,13 @@ void LLVMBackend::WriteCHeaderDiskCache(
         {
             j["cxxbodies"] = nlohmann::json::array();
             for (const auto& [symbol, verdict] : entry.cxxBodyChecks)
-                j["cxxbodies"].push_back({{"symbol", symbol}, {"verdict", verdict}});
+            {
+                nlohmann::json body = {{"symbol", symbol}, {"verdict", verdict}};
+                if (auto keys = entry.cxxBodyCheckKeys.find(symbol);
+                    keys != entry.cxxBodyCheckKeys.end())
+                    body["locs"] = keys->second;
+                j["cxxbodies"].push_back(std::move(body));
+            }
         }
         if (!entry.cxxLookupTaintedBodies.empty())
             j["cxxlookup"] = entry.cxxLookupTaintedBodies;
@@ -4556,7 +4627,13 @@ void LLVMBackend::WriteCHeaderDiskCache(
             auto writeReplayChunk = [](const cflat_cinterop::ExtractResult::DemandReplayChunk& chunk) {
                 nlohmann::json poisoned = nlohmann::json::array();
                 for (const auto& [key, verdict] : chunk.poisonedBodies)
-                    poisoned.push_back({{"key", key}, {"verdict", verdict}});
+                {
+                    nlohmann::json body = {{"key", key}, {"verdict", verdict}};
+                    if (auto keys = chunk.poisonedBodyKeys.find(key);
+                        keys != chunk.poisonedBodyKeys.end())
+                        body["locs"] = keys->second;
+                    poisoned.push_back(std::move(body));
+                }
                 nlohmann::json noDefer = chunk.noDeferBodyKeys;
                 nlohmann::json types = nlohmann::json::array();
                 for (const auto& type : chunk.typeRequests)

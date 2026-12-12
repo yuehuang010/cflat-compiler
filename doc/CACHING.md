@@ -146,8 +146,8 @@ cflat --init-prune          # --init, then prune the resolved cache directory
 ```
 
 Runs the matching init, then deletes every folder the current build can never read:
-`cheaders/v<N>` of another cache version (`kCHeaderCacheVersion`) and `runtime/<hash>` of other
-core sources. Only those two name shapes are touched and symlinks are never followed. Entries
+`cheaders/v<N>` of another cache version (`kCHeaderCacheVersion`) and `runtime/<hash>` and
+`runtime/<hash>-macos<target>` of other core sources. Only those name shapes are touched and symlinks are never followed. Entries
 inside the current `cheaders/v<N>` are not judged - a request entry an older build wrote is kept
 (see the request-entry prune rule under C-header cache). `test.sh` and `test.bat` run
 `--init-local-prune` in place of `--init-local`.
@@ -341,7 +341,11 @@ populates it with:
   the dlopen'd `/usr/lib/libobjc.A.dylib` for libobjc), used by the link `-syslibroot` so
   linking is self-contained without Xcode / Command Line Tools.
 - `runtime/<hash>/core_macos.bc` - the core bitcode cache, same purpose and invalidation
-  rule as `core_win64.bc` on Windows (hash derived from core `.cb` file mtimes).
+  rule as `core_win64.bc` on Windows (hash derived from core `.cb` file mtimes). With
+  `MACOSX_DEPLOYMENT_TARGET` set, the folder is `runtime/<hash>-macos<target>` instead (raw env value; only when it
+  differs from the host default), so each explicit target has its own cache. Only `--init` writes it: run `--init` under the same value,
+  or a compile under that value re-parses core on every run (no error). `--init-prune` removes
+  these folders once their core hash is stale, like the plain ones; the current hash's are kept.
 
 There is no per-arch linker-path cache on macOS (the bundled `ld64.lld` is invoked directly,
 not discovered via a VS/SDK scan), so that section of the Windows cache does not apply.

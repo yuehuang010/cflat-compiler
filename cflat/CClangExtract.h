@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -806,6 +807,9 @@ namespace cflat_cinterop
         bool wantMacros = false;            // header-bind path harvests macros; .c path does not
         std::vector<CxxMacroProbe> cxxMacroProbes;
         bool requireInScope = false;        // keep only decls whose file is under inScopeDirs
+        // NOINC2: the fallback's one-shot import harvest - an in-scope error inside a function
+        // body does not refuse the header; the body-error scan refuses that function on use.
+        bool tolerateBodyErrors = false;
         // Request TU of the non-incremental fallback: tag the plain free functions its headers
         // declare (RawSig::declaredByRequestHeader) so the caller can drop them.
         bool tagRequestHeaderFunctions = false;
@@ -989,6 +993,8 @@ namespace cflat_cinterop
             std::vector<CxxMacroProbe> macroProbes;
             // Failed helper bodies from this request must keep their original replay verdict.
             std::vector<std::pair<std::string, std::string>> poisonedBodies;
+            // Per poisoned body key, the FailureKeys its verdict quotes (CxxIncrementalGroup).
+            std::map<std::string, std::vector<std::string>> poisonedBodyKeys;
             std::vector<std::string> noDeferBodyKeys;
             std::string scopeHeaderPath;
             bool headerHarvest = false;

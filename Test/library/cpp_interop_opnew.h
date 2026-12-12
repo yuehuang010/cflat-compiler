@@ -180,6 +180,25 @@ namespace cppon {
 template <class T> struct Later { int v = 7; };
 template <class T> struct LaterBox { typedef Later<T>* later_ptr; };
 }
+// TMPLHDR: pointer typedefs over class template specializations that no CFlat spelling publishes
+// (an inline body instantiating Later<T> does not count); the binding requests the pointee.
+namespace cppon {
+template <class T> struct LaterOuter { template <class U> struct Inner { int w = 9; }; };
+template <class T> struct LaterBox2
+{
+    typedef Later<T>* later_ptr;
+    typedef const Later<T>* later_cptr;
+    typedef Later<T>** later_pp;
+    typedef typename LaterOuter<T>::template Inner<T>* inner_ptr;
+    later_ptr mkl() { static Later<T> s; return &s; }
+    inner_ptr mki() { static typename LaterOuter<T>::template Inner<T> s; return &s; }
+};
+template <class T> struct LaterBox4 { typedef typename LaterBox2<T>::later_ptr lp2; };
+inline int useLaterL(Later<long>* l) { return l ? l->v : 0; }
+inline int useLaterS(Later<short>* l) { return l ? l->v + 100 : 100; }
+inline int useLaterInner(LaterOuter<long>::Inner<long>* p) { return p ? p->w : 0; }
+inline LaterOuter<int>::Inner<int>* mkLaterInner() { static LaterOuter<int>::Inner<int> s; s.w = 12; return &s; }
+}
 // C++17 elision (legs 4001-4002): `new T(mk())` builds the result in the block. The move
 // constructor is deleted, so any selected move would be a compile error in clang.
 namespace cppon {

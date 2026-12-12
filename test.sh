@@ -933,6 +933,309 @@ run_cxx_request_cache_consistency() {
         "$nm/b.bin"; [ $? -eq 2 ] || cc_fail="default compile after a standalone one ran wrong (leg 14)"
       fi
     fi
+    if [ -z "$cc_fail" ]; then
+      # (15) A C++ refusal served warm keeps the cold diagnostics: on one fresh cache, an -o
+      # compile, then a forced -o and a --check recompile print the same expect_error lines.
+      wm="$cc_dir/warmerr"
+      for wm_f in sink emplace; do
+        mkdir -p "$wm/$wm_f/cache"
+        [ -d "$cc_dir/cache/runtime" ] && cp -R "$cc_dir/cache/runtime" "$wm/$wm_f/cache/"
+        for wm_m in cold warm check; do
+          if [ "$wm_m" = check ]; then wm_mode=(--check); else wm_mode=(-B -o "$wm/$wm_f/a.bin"); fi
+          CFLAT_CACHE_DIR="$wm/$wm_f/cache" $TIMEOUT "$CFLAT" "$SRC/errors/err_cpp_struct_lvalue_$wm_f.cb" \
+            -i "$LIB" "${wm_mode[@]}" >"$wm/$wm_f/$wm_m.log" 2>&1 \
+            || cc_fail="(15) $wm_m compile of err_cpp_struct_lvalue_$wm_f.cb failed"
+          grep '^err_cpp_struct_lvalue_' "$wm/$wm_f/$wm_m.log" >"$wm/$wm_f/$wm_m.msg"
+          [ -n "$cc_fail" ] && break 2
+        done
+        if ! cmp -s "$wm/$wm_f/cold.msg" "$wm/$wm_f/warm.msg" \
+            || ! cmp -s "$wm/$wm_f/cold.msg" "$wm/$wm_f/check.msg"; then
+          cc_fail="(15) err_cpp_struct_lvalue_$wm_f.cb diagnostics differ between cold and warm"
+          break
+        fi
+      done
+    fi
+    if [ -z "$cc_fail" ]; then
+      # (15b) One program's stored refusal lends no key to another's: on one cache, put(int) of
+      # SharedHelperBox is refused, then a second program's put(long) (same clang text) and put3,
+      # whose own first error is the int overload's deleted copy, as a cold compile reports.
+      xp="$cc_dir/warmerr/xprog"
+      mkdir -p "$xp/cache"
+      [ -d "$cc_dir/cache/runtime" ] && cp -R "$cc_dir/cache/runtime" "$xp/cache/"
+      cat >"$xp/first.cb" <<'XPEOF'
+import cpp "cpp_interop_sink_cause.h";
+extern int main()
+{
+    expect_error("(clang: call to deleted constructor of 'OverloadSink')") {
+        SharedHelperBox<OverloadSink> box = default;
+        OverloadSink local = default;
+        box.put(local, 0);
+    }
+    return 0;
+}
+XPEOF
+      cat >"$xp/second.cb" <<'XPEOF'
+import cpp "cpp_interop_sink_cause.h";
+extern int main()
+{
+    expect_error("(clang: call to deleted constructor of 'OverloadSink')") {
+        SharedHelperBox<OverloadSink> box = default;
+        OverloadSink local = default;
+        box.put(local, 0L);
+    }
+    expect_error("into parameter 't' of 'put3': its copy constructor is deleted") {
+        SharedHelperLive live = default;
+        OverloadSink local = default;
+        live.put3(local);
+    }
+    return 0;
+}
+XPEOF
+      if ! CFLAT_CACHE_DIR="$xp/cache" $TIMEOUT "$CFLAT" "$xp/first.cb" -i "$LIB" -o "$xp/first.bin" \
+          >"$xp/first.log" 2>&1; then
+        cc_fail="(15b) first program of the cross-program pair failed"
+      elif ! CFLAT_CACHE_DIR="$xp/cache" $TIMEOUT "$CFLAT" "$xp/second.cb" -i "$LIB" -o "$xp/second.bin" \
+          >"$xp/second.log" 2>&1; then
+        cc_fail="(15b) second program after the first one's cache failed (-o)"
+      elif ! CFLAT_CACHE_DIR="$xp/cache" $TIMEOUT "$CFLAT" "$xp/second.cb" -i "$LIB" --check \
+          >"$xp/check.log" 2>&1; then
+        cc_fail="(15b) second program after the first one's cache failed (--check)"
+      fi
+    fi
+    if [ -z "$cc_fail" ]; then
+      # (15c) A second call that clang reports as "no matching function" only because an earlier
+      # call failed the same instantiation: the warm and --check compiles print the cold lines.
+      wp="$cc_dir/warmerr/prior"
+      mkdir -p "$wp/cache"
+      [ -d "$cc_dir/cache/runtime" ] && cp -R "$cc_dir/cache/runtime" "$wp/cache/"
+      cat >"$wp/cpp_interop_warm_prior.h" <<'WPEOF'
+#pragma once
+class WarmPriorValue
+{
+public:
+    int v = 0;
+};
+class WarmPriorSecond
+{
+public:
+    int v = 0;
+};
+namespace warmprior
+{
+template <typename T> void fail(const T& t) { t.nosuch(); }
+template <typename T> void other(const T& t) { t.alsonot(); }
+}
+template <typename T> class WarmPriorBox
+{
+public:
+    void put(const T& t) { warmprior::fail(t); }
+};
+class WarmPriorLive
+{
+public:
+    template <typename T> void put2(const T& t) { warmprior::fail(t); warmprior::other(t); }
+};
+WPEOF
+      cat >"$wp/warm_prior.cb" <<'WPEOF'
+import cpp "cpp_interop_warm_prior.h";
+extern int main()
+{
+    expect_error("nosuch") {
+        WarmPriorValue x = default;
+        warmprior.fail(x);
+    }
+    expect_error("no instantiation of C++ function template 'warmprior.fail'") {
+        WarmPriorValue x = default;
+        warmprior.fail(x);
+    }
+    expect_error("nosuch") {
+        WarmPriorBox<WarmPriorSecond> b = default;
+        WarmPriorSecond x = default;
+        b.put(x);
+    }
+    expect_error("no matching function for call to") {
+        WarmPriorLive b = default;
+        WarmPriorValue x = default;
+        b.put2(x);
+    }
+    return 0;
+}
+WPEOF
+      for wp_m in cold warm check; do
+        if [ "$wp_m" = check ]; then wp_mode=(--check); else wp_mode=(-B -o "$wp/a.bin"); fi
+        CFLAT_CACHE_DIR="$wp/cache" $TIMEOUT "$CFLAT" "$wp/warm_prior.cb" -i "$wp" "${wp_mode[@]}" \
+          >"$wp/$wp_m.log" 2>&1 || { cc_fail="(15c) $wp_m compile of warm_prior.cb failed"; break; }
+        grep '^warm_prior\.cb' "$wp/$wp_m.log" >"$wp/$wp_m.msg"
+      done
+      if [ -z "$cc_fail" ] && { ! cmp -s "$wp/cold.msg" "$wp/warm.msg" \
+          || ! cmp -s "$wp/cold.msg" "$wp/check.msg"; }; then
+        cc_fail="(15c) warm_prior.cb diagnostics differ between cold and warm"
+      fi
+      # (15d) A body whose refusal another body's failure changes ("no matching function") is
+      # not served across checking orders: each program's warm and --check lines equal its cold
+      # lines, with the other program checked first and with it checked second.
+      od="$cc_dir/warmerr/orders"
+      mkdir -p "$od"
+      cat >"$od/order_prior.h" <<'ODEOF'
+#pragma once
+class OrderValue
+{
+public:
+    int v = 0;
+};
+namespace orderprior
+{
+template <typename T> void fail(const T& t) { t.nosuch(); }
+template <typename T> void other(const T& t) { t.alsonot(); }
+}
+template <typename T> class OrderBox
+{
+public:
+    void put(const T& t) { orderprior::fail(t); }
+    void put2(const T& t) { orderprior::fail(t); orderprior::other(t); }
+};
+ODEOF
+      cat >"$od/order_both.cb" <<'ODEOF'
+import cpp "order_prior.h";
+extern int main()
+{
+    expect_error("nosuch") {
+        OrderBox<OrderValue> b = default;
+        OrderValue x = default;
+        b.put(x);
+    }
+    expect_error("no matching function for call to") {
+        OrderBox<OrderValue> b = default;
+        OrderValue x = default;
+        b.put2(x);
+    }
+    return 0;
+}
+ODEOF
+      cat >"$od/order_put2.cb" <<'ODEOF'
+import cpp "order_prior.h";
+extern int main()
+{
+    expect_error("nosuch") {
+        OrderBox<OrderValue> b = default;
+        OrderValue x = default;
+        b.put2(x);
+    }
+    return 0;
+}
+ODEOF
+      # od_step <cache dir> <program> <tag> [--check]: one compile on a cache that starts empty
+      # (runtime copied in as above); its diagnostic lines go to <tag>.msg.
+      od_step() {
+        mkdir -p "$1"
+        [ -d "$cc_dir/cache/runtime" ] && [ ! -d "$1/runtime" ] && cp -R "$cc_dir/cache/runtime" "$1/"
+        if [ "${4:-}" = "--check" ]; then od_mode=(--check); else od_mode=(-B -o "$od/$3.bin"); fi
+        CFLAT_CACHE_DIR="$1" $TIMEOUT "$CFLAT" "$od/$2.cb" -i "$od" "${od_mode[@]}" \
+          >"$od/$3.log" 2>&1 || return 1
+        grep '^order_' "$od/$3.log" >"$od/$3.msg" || true
+      }
+      for od_ref in put2 both; do
+        od_step "$od/cache_ref_$od_ref" "order_$od_ref" "ref_$od_ref" \
+          || { cc_fail="(15d) cold order_$od_ref compile failed"; break; }
+      done
+      for od_ord in a b; do
+        [ -z "$cc_fail" ] || break
+        if [ "$od_ord" = a ]; then od_first=put2; od_second=both; else od_first=both; od_second=put2; fi
+        od_c="$od/cache_$od_ord"
+        od_step "$od_c" "order_$od_first" "${od_ord}_first" \
+          || { cc_fail="(15d) order $od_ord: order_$od_first compile failed"; break; }
+        od_step "$od_c" "order_$od_second" "${od_ord}_second" \
+          || { cc_fail="(15d) order $od_ord: order_$od_second compile failed"; break; }
+        od_step "$od_c" "order_$od_second" "${od_ord}_check" --check \
+          || { cc_fail="(15d) order $od_ord: order_$od_second --check failed"; break; }
+        for od_pair in "${od_ord}_first:ref_$od_first" "${od_ord}_second:ref_$od_second" \
+            "${od_ord}_check:ref_$od_second"; do
+          if ! cmp -s "$od/${od_pair%%:*}.msg" "$od/${od_pair#*:}.msg"; then
+            cc_fail="(15d) order $od_ord: ${od_pair%%:*} diagnostics differ from cold"
+            break
+          fi
+        done
+      done
+      # (15e) An earlier failure drops an overload (fail(long)), so put2 is valid after put but
+      # refused alone (ambiguous call, overloaded address). Neither verdict is served to the other
+      # program, in both checking orders; clang one TU: only put's "nosuch" when both are used.
+      # req: the drop flips probe's requires-clause, so probe is refused only after put.
+      for oe_shape in ambig address req; do
+        [ -z "$cc_fail" ] || break
+        od="$cc_dir/warmerr/drop_$oe_shape"
+        mkdir -p "$od"
+        if [ "$oe_shape" = ambig ]; then
+          oe_body='fail(0);'
+          oe_alone='ambiguous'
+        elif [ "$oe_shape" = req ]; then
+          oe_body='fail(0);'
+          oe_alone_call='b.probe(x);'
+          oe_valid_call='expect_error("nosuch2") { b.probe(x); }'
+        else
+          oe_body='auto p = &OrderDrop::fail;'
+          oe_alone="incompatible initializer of type '<overloaded function type>'"
+        fi
+        if [ "$oe_shape" != req ]; then
+          oe_alone_call="expect_error(\"$oe_alone\") { b.put2(x); }"
+          oe_valid_call='b.put2(x);'
+        fi
+        cat >"$od/order_drop.h" <<OEEOF
+#pragma once
+struct OrderDropValue {};
+template <class T> struct OrderDrop
+{
+    void fail(long) { T t; t.nosuch(); }
+    void fail(double) {}
+    void put(const T&) { fail(0L); }
+    void put2(const T&) { $oe_body }
+    void probe(const T&) { if constexpr (requires (OrderDrop& b) { b.fail(0); }) { T t; t.nosuch2(); } }
+};
+OEEOF
+        cat >"$od/order_alone.cb" <<OEEOF
+import cpp "order_drop.h";
+extern int main()
+{
+    OrderDrop<OrderDropValue> b = default;
+    OrderDropValue x = default;
+    $oe_alone_call
+    return 0;
+}
+OEEOF
+        cat >"$od/order_valid.cb" <<OEEOF
+import cpp "order_drop.h";
+extern int main()
+{
+    OrderDrop<OrderDropValue> b = default;
+    OrderDropValue x = default;
+    expect_error("nosuch") { b.put(x); }
+    $oe_valid_call
+    return 0;
+}
+OEEOF
+        for od_ref in alone valid; do
+          od_step "$od/cache_ref_$od_ref" "order_$od_ref" "ref_$od_ref" \
+            || { cc_fail="(15e) $oe_shape: cold order_$od_ref compile failed"; break; }
+        done
+        for od_ord in a b; do
+          [ -z "$cc_fail" ] || break
+          if [ "$od_ord" = a ]; then od_first=alone; od_second=valid; else od_first=valid; od_second=alone; fi
+          od_c="$od/cache_$od_ord"
+          od_step "$od_c" "order_$od_first" "${od_ord}_first" \
+            || { cc_fail="(15e) $oe_shape order $od_ord: order_$od_first compile failed"; break; }
+          od_step "$od_c" "order_$od_second" "${od_ord}_second" \
+            || { cc_fail="(15e) $oe_shape order $od_ord: order_$od_second compile failed"; break; }
+          od_step "$od_c" "order_$od_second" "${od_ord}_check" --check \
+            || { cc_fail="(15e) $oe_shape order $od_ord: order_$od_second --check failed"; break; }
+          for od_pair in "${od_ord}_first:ref_$od_first" "${od_ord}_second:ref_$od_second" \
+              "${od_ord}_check:ref_$od_second"; do
+            if ! cmp -s "$od/${od_pair%%:*}.msg" "$od/${od_pair#*:}.msg"; then
+              cc_fail="(15e) $oe_shape order $od_ord: ${od_pair%%:*} diagnostics differ from cold"
+              break
+            fi
+          done
+        done
+      done
+    fi
   fi
   cat "$cc_dir"/*.log >"$cc_log" 2>/dev/null
   if [ -z "$cc_fail" ]; then

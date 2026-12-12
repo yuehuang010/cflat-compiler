@@ -3128,6 +3128,7 @@ bool LLVMBackend::RequestCxxVariadicConstructor(
         {
             // Re-entry cycle: report no cause so the outer request does not quote a stale one.
             lastCxxWrapperCause_.clear();
+            lastCxxWrapperCauseKeys_.clear();
             lastCxxWrapperNoViableAtRequest_ = false;
             return false;
         }
@@ -4633,8 +4634,19 @@ bool LLVMBackend::RequestCxxForeignType(const std::string& cflatName, const std:
                 || mapped.TypeName.empty() || (mapped.IsFunctionPointer && mapped.Pointer))
                 return fail(std::format("'{}' does not name a C++ class type in the imported headers",
                                         cxxSpelling));
-            // An unpublished class-template specialization pointee maps to an opaque void*; it is
-            // never bound as void* (a Later<T>* member typedef stays refused, as on master).
+            // A class pointee this request has not published yet (Later<T>* in Box<T>) maps to an
+            // opaque void*: request it by name, as a signature would, then map again.
+            cflat_cinterop::RawSig pointeeSig;
+            pointeeSig.isCxx = true;
+            pointeeSig.retType = spelling;
+            if (mapped.TypeName == "void" && mapped.Pointer && RequestCxxSignatureTypes(pointeeSig))
+            {
+                TypeAndValue published;
+                if (MapCTypeToTypeAndValue(spelling, published, /*cxxBoundary*/ true)
+                    && !published.TypeName.empty())
+                    mapped = published;
+            }
+            // A pointee that is still unpublished is never bound as void*: the typedef is refused.
             {
                 std::string pointee = spelling.substr(0, spelling.find_first_of("*&"));
                 while (!pointee.empty() && pointee.back() == ' ') pointee.pop_back();
@@ -4863,10 +4875,14 @@ bool LLVMBackend::RequestCxxForeignType(const std::string& cflatName, const std:
             }
         }
 
+        const bool generatedRequest = IsCppStructName(cflatName);
         auto findRequestedRecord = [&](const std::vector<cflat_cinterop::RawRecord>& list)
             -> const cflat_cinterop::RawRecord* {
+            // A same-named import carries the [cpp] struct's bare name too; clang spells it apart.
             for (const auto& r : list)
-                if (r.name == cflatName || r.qualifiedName == cflatName) return &r;
+                if ((r.name == cflatName || r.qualifiedName == cflatName)
+                    && (!generatedRequest || r.canonicalCtype.find("__cflat_user::") != std::string::npos))
+                    return &r;
             const std::string requestedIdentity =
                 CanonicalCxxForeignIdentity(cxxSpelling);
             for (const auto& r : list)
@@ -4879,8 +4895,11 @@ bool LLVMBackend::RequestCxxForeignType(const std::string& cflatName, const std:
         };
         auto findRegisteredRecord = [&](const std::vector<CRecordEntry>& list)
             -> const CRecordEntry* {
+            // A same-named import carries the [cpp] struct's bare name too; clang spells it apart.
             for (const auto& r : list)
-                if (r.name == cflatName || r.qualifiedName == cflatName) return &r;
+                if ((r.name == cflatName || r.qualifiedName == cflatName)
+                    && (!generatedRequest || r.canonicalCtype.find("__cflat_user::") != std::string::npos))
+                    return &r;
             const std::string requestedIdentity =
                 CanonicalCxxForeignIdentity(cxxSpelling);
             for (const auto& r : list)
@@ -5454,7 +5473,7 @@ bool LLVMBackend::RequestCxxForeignType(const std::string& cflatName, const std:
         {
             const CRecordEntry* refreshed = nullptr;
             for (const auto& candidate : records)
-                if (candidate.name == cflatName) { refreshed = &candidate; break; }
+                if (CxxRegisteredRecordName(candidate) == cflatName) { refreshed = &candidate; break; }
             if (refreshed != nullptr)
             {
                 StoreCxxRecordEntry(cflatName, *refreshed);
@@ -5527,13 +5546,27 @@ bool LLVMBackend::RequestCxxForeignType(const std::string& cflatName, const std:
         {
             const CRecordEntry* refreshed = nullptr;
             for (const auto& candidate : records)
-                if (candidate.name == cflatName) { refreshed = &candidate; break; }
+                if (CxxRegisteredRecordName(candidate) == cflatName) { refreshed = &candidate; break; }
             if (refreshed != nullptr)
             {
                 std::vector<std::string> rebind;
-                for (const auto& [name, refusal] : existing->second.refusedMembers)
+                for (auto& [name, refusal] : existing->second.refusedMembers)
                 {
                     if (!refusal.starts_with("has no definition cflat can reach:")) continue;
+                    // NOINC2: the one-shot body request found that body reaching a clang error;
+                    // its verdict replaces the missing-body refusal, as the demand check's does.
+                    if (!UseCxxIncrementalRequests() && cxxMemberBodyRequest_ == name)
+                        if (auto verdict = std::find_if(refreshed->members.begin(), refreshed->members.end(),
+                                [&](const auto& candidate) {
+                                    return candidate.name == name && !candidate.refusalCause.empty()
+                                        && candidate.bindRefusal.starts_with("cannot be instantiated");
+                                });
+                            verdict != refreshed->members.end())
+                        {
+                            refusal = verdict->bindRefusal + " (clang: "
+                                + CxxFirstDiagnosticLine(verdict->refusalCause) + ")";
+                            continue;
+                        }
                     auto member = std::find_if(refreshed->members.begin(), refreshed->members.end(),
                         [&](const auto& candidate) {
                             return candidate.name == name && candidate.bindRefusal.empty()

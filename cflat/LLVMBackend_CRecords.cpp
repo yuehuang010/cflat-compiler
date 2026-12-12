@@ -1428,7 +1428,7 @@ bool LLVMBackend::CxxTemplateDefineMismatch(const std::string& cxxBase,
                     return false;
                 auto found = std::find_if(raw.records.begin(), raw.records.end(),
                     [&](const cflat_cinterop::RawRecord& candidate) {
-                        return candidate.name == cflatName;
+                        return candidate.name == cflat_cinterop::StripCxxImportCollisionKeys(cflatName);
                     });
                 if (found == raw.records.end()) return false;
                 record = *found;
@@ -3538,7 +3538,7 @@ void LLVMBackend::CompleteCxxRecordSpecialMembers(const std::string& typeName)
             item.needDefinitions = true;
             item.explicitInstantiation = false;
             items.push_back(std::move(item));
-            batchLabel += "|" + name;
+            batchLabel += "|" + cflat_cinterop::StripCxxImportCollisionKeys(name);
         }
         const std::string requestSource = BuildCxxRequestIncludes(group)
             + BuildCxxRequestMarkers(items, /*instantiateAll*/ false) + "// " + batchLabel + "\n";
@@ -3571,8 +3571,8 @@ void LLVMBackend::CompleteCxxRecordSpecialMembers(const std::string& typeName)
             std::vector<CRecordEntry> mapped;
             MapRawRecords(raw, mapped);
             for (auto& record : mapped)
-                if (queued.count(record.name) != 0
-                    && std::find(batch.begin(), batch.end(), record.name) != batch.end())
+                if (const std::string key = CxxRegisteredRecordName(record); queued.count(key) != 0
+                    && std::find(batch.begin(), batch.end(), key) != batch.end())
                     completed.records.push_back(std::move(record));
             completed.cxxBitcode = raw.bitcode;
             if (raw.demandRecorded)
@@ -3632,14 +3632,56 @@ void LLVMBackend::EnsureCxxGateSpecialMembersProjected(const std::string& typeNa
 void LLVMBackend::RegisterCRecords(std::vector<CRecordEntry>& records, const std::string& fileForLsp)
 {
         if (records.empty()) return;
-        for (CRecordEntry& r : records)
-            if (r.isCxx)
+        /*
+         * A same-named import's key is this program's view only. The caller's vector is often a
+         * header / request cache entry, so it gets the program-independent names back on return.
+         */
+        struct UnkeyedNames
+        {
+            size_t index;
+            std::string name, qualifiedName;
+            std::vector<std::string> bases, virtualBases;
+        };
+        std::vector<UnkeyedNames> unkeyed;
+        struct RestoreUnkeyed
+        {
+            std::vector<CRecordEntry>& records;
+            std::vector<UnkeyedNames>& unkeyed;
+            ~RestoreUnkeyed()
             {
-                r.name = CanonicalGeneratedCxxIdentity(r.name);
-                r.qualifiedName = CanonicalGeneratedCxxIdentity(r.qualifiedName);
+                for (UnkeyedNames& u : unkeyed)
+                {
+                    CRecordEntry& r = records[u.index];
+                    r.name = std::move(u.name);
+                    r.qualifiedName = std::move(u.qualifiedName);
+                    for (size_t b = 0; b < r.bases.size(); ++b) r.bases[b].name = std::move(u.bases[b]);
+                    for (size_t b = 0; b < r.virtualBases.size(); ++b)
+                        r.virtualBases[b].name = std::move(u.virtualBases[b]);
+                }
+            }
+        } restoreUnkeyed{ records, unkeyed };
+        for (size_t i = 0; i < records.size(); ++i)
+            if (CRecordEntry& r = records[i]; r.isCxx)
+            {
+                // A record clang spells without a generated [cpp] struct is keyed apart from one.
+                const bool clangOnly = r.canonicalCtype.find("__cflat_user::") == std::string::npos;
+                UnkeyedNames u{ i, {}, {}, {}, {} };
+                bool keyed = false;
                 // Base names must match the canonical record names (MSVC STL members live in bases).
-                for (auto& b : r.bases) b.name = CanonicalGeneratedCxxIdentity(b.name);
-                for (auto& b : r.virtualBases) b.name = CanonicalGeneratedCxxIdentity(b.name);
+                auto canonical = [&](std::string& name, bool collision, std::string& unkeyedName) {
+                    unkeyedName = CanonicalGeneratedCxxIdentity(name);
+                    if (collision) name = CanonicalGeneratedCxxIdentity(CxxImportCollisionIdentity(name));
+                    else name = unkeyedName;
+                    keyed = keyed || name != unkeyedName;
+                };
+                canonical(r.name, clangOnly, u.name);
+                canonical(r.qualifiedName, clangOnly, u.qualifiedName);
+                u.bases.resize(r.bases.size());
+                u.virtualBases.resize(r.virtualBases.size());
+                for (size_t b = 0; b < r.bases.size(); ++b) canonical(r.bases[b].name, true, u.bases[b]);
+                for (size_t b = 0; b < r.virtualBases.size(); ++b)
+                    canonical(r.virtualBases[b].name, true, u.virtualBases[b]);
+                if (keyed) unkeyed.push_back(std::move(u));
             }
 
         if (!registeringCxxProjection_
@@ -5896,21 +5938,43 @@ bool LLVMBackend::RejectInaccessibleCxxMember(const std::string& typeName,
         if (protectedOnly) return false;
         if (auto m = info->refusedMembers.find(memberName); m != info->refusedMembers.end())
         {
-            const std::string refusal = m->second;
+            std::string refusal = m->second;
             if (TryBindRefusedCxxMember(typeName, memberName)) return false;
+            // NOINC2: a one-shot definitions retry may have replaced the missing-body refusal
+            // with the clang verdict on that body; report the verdict.
+            if (!UseCxxIncrementalRequests() && refusal.starts_with("has no definition cflat can reach:"))
+                if (const CxxClassInfo* now = GetCxxClassInfo(typeName); now != nullptr)
+                    if (auto verdict = now->refusedMembers.find(memberName);
+                        verdict != now->refusedMembers.end()
+                        && verdict->second.starts_with("cannot be instantiated"))
+                        refusal = verdict->second;
             /*
              * A refusal only speaks when NO overload of that name was bound. A libc++ class
              * commonly has one bindable overload and one cflat cannot express (`append(const
              * char*)` next to `append(initializer_list<char>)`); reporting the refused one would
              * make the callable overload unreachable.
              */
-            const CxxClassInfo* currentInfo = GetCxxClassInfo(typeName);
-            if (currentInfo != nullptr
-                && std::find(currentInfo->instanceMethodNames.begin(),
-                             currentInfo->instanceMethodNames.end(), memberName)
-                       != currentInfo->instanceMethodNames.end())
+            auto hasBoundMethod = [&](const std::string& name) {
+                auto functions = functionTable.find(name);
+                return functions != functionTable.end()
+                    && std::any_of(functions->second.begin(), functions->second.end(),
+                        [&](const FunctionSymbol& candidate) {
+                            return candidate.IsCxx && candidate.IsMethod
+                                && candidate.Function != nullptr
+                                && !candidate.Parameters.empty()
+                                && candidate.Parameters.front().TypeName == typeName;
+                        });
+            };
+            if (hasBoundMethod(memberName))
                 return false;
-            if (functionTable.count(typeName + "." + memberName) != 0) return false;   // static
+            auto staticFunctions = functionTable.find(typeName + "." + memberName);
+            if (staticFunctions != functionTable.end()
+                && std::any_of(staticFunctions->second.begin(), staticFunctions->second.end(),
+                    [](const FunctionSymbol& candidate) {
+                        return candidate.IsCxx && !candidate.IsMethod
+                            && candidate.Function != nullptr;
+                    }))
+                return false;   // static
             // The call site names the deleted element copy once it has seen the argument.
             if (deferElementCopySink && IsCxxElementCopySinkRefusal(typeName, memberName))
                 return false;
@@ -7875,6 +7939,28 @@ bool LLVMBackend::TryBindRefusedCxxMember(const std::string& typeName,
         }
         if (!instanceBound && !staticBound)
         {
+            /*
+             * NOINC2: the one-shot TU mapped the signature but emitted no body (the incremental
+             * executor demands it on use); request that body now, as the no-definition retry does.
+             */
+            const bool bodiless = std::any_of(reboundRecord.members.begin(),
+                                              reboundRecord.members.end(), [&](const auto& m) {
+                    return m.name == memberName && m.needsLocalDefinition && !m.isDeleted
+                        && m.bindRefusal.empty()
+                        && (m.kind == cflat_cinterop::RawCxxMember::Instance
+                            || m.kind == cflat_cinterop::RawCxxMember::StaticMethod);
+                });
+            const std::string retryKey = typeName + "." + memberName;
+            if (!UseCxxIncrementalRequests() && !lazyNested && bodiless
+                && cxxFallbackBodyRetryInFlight_.insert(retryKey).second)
+            {
+                updated->second.refusedMembers[memberName] = "has no definition cflat can reach: "
+                    "clang emitted no body for it (an implicit, defaulted or template member)";
+                const bool bodyBound = TryBindRefusedCxxMember(typeName, memberName,
+                                                               constructorArgumentCount);
+                cxxFallbackBodyRetryInFlight_.erase(retryKey);
+                if (bodyBound) return true;
+            }
             cxxClasses_[typeName] = previousInfo;
             StoreCxxRecordEntry(typeName, previousRecord);
             return false;
@@ -8164,14 +8250,57 @@ bool LLVMBackend::IsCppStructName(const std::string& structName) const
 }
 
 /*
+ * Clang spells the generated record of a [cpp] struct `__cflat_user::<encoded>`, so a bare C++
+ * record name equal to a [cpp] struct name is always a same-named import (`::GlobalSelf`). It gets
+ * its own CFlat key, and the [cpp] struct keeps the bare name, as two C++ classes coexist.
+ */
+std::string LLVMBackend::CxxImportCollisionKey(const std::string& name) const
+{
+        if (cppStructNames_.empty() || !IsCppStructName(name)) return {};
+        return std::string(cflat_cinterop::kCxxImportCollisionPrefix) + name;
+}
+
+std::string LLVMBackend::CxxRegisteredRecordName(const CRecordEntry& r) const
+{
+        if (!r.isCxx || r.canonicalCtype.find("__cflat_user::") != std::string::npos) return r.name;
+        return CxxImportCollisionIdentity(r.name);
+}
+
+// Only for an identity derived from a clang spelling with no generated record in it.
+std::string LLVMBackend::CxxImportCollisionIdentity(const std::string& identity) const
+{
+        if (cppStructNames_.empty() || identity.find("__cflat_user.") != std::string::npos)
+            return identity;
+        std::string out = identity;
+        for (size_t pos = 0; pos <= out.size(); )
+        {
+            size_t end = pos;
+            while (end < out.size() && (std::isalnum((unsigned char)out[end])
+                                        || out[end] == '_' || out[end] == '.'))
+                ++end;
+            const std::string key = CxxImportCollisionKey(out.substr(pos, end - pos));
+            if (!key.empty() && (pos == 0 || out[pos - 1] == '$'))
+            {
+                out.replace(pos, end - pos, key);
+                end = pos + key.size();
+            }
+            pos = end + 1;
+        }
+        return out;
+}
+
+/*
  * A C++ identity naming a [cpp] struct as a template argument spells it as clang sees it
  * (`std.weak_ptr$__cflat_user.<encoded ns.Self>`). Publish it under the CFlat spelling the program
  * writes (`std.weak_ptr$ns.Self`) so both name ONE registration. The struct's own record
  * (`__cflat_user.Self`, no '$' before it) is left alone.
  */
-std::string LLVMBackend::CanonicalCxxForeignIdentity(const std::string& spelling) const
+std::string LLVMBackend::CanonicalCxxForeignIdentity(const std::string& spelling,
+                                                     bool clangSpelling) const
 {
-        return CanonicalGeneratedCxxIdentity(cflat_cinterop::CxxForeignIdentity(spelling));
+        const std::string identity = cflat_cinterop::CxxForeignIdentity(spelling);
+        return CanonicalGeneratedCxxIdentity(clangSpelling ? CxxImportCollisionIdentity(identity)
+                                                           : identity);
 }
 
 std::string LLVMBackend::CanonicalGeneratedCxxIdentity(const std::string& identity) const

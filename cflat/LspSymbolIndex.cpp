@@ -1,4 +1,5 @@
 #include "LspSymbolIndex.h"
+#include "CppStructName.h"
 #include <algorithm>
 
 void LspSymbolIndex::Register(SymbolKind kind, const std::string& name, const std::string& file,
@@ -14,7 +15,8 @@ void LspSymbolIndex::Register(SymbolKind kind, const std::string& name, const st
     def.file = file;
     def.line = line;
     def.column = col;
-    def.signatureMarkdown = sig;
+    // An import keyed apart from a same-named [cpp] struct shows its C++ name, as diagnostics do.
+    def.signatureMarkdown = cflat_cinterop::ShowCxxImportCollisionKeys(sig);
     def.docComment = docComment;
     def.memberNames = members;
 
@@ -26,14 +28,14 @@ void LspSymbolIndex::Register(SymbolKind kind, const std::string& name, const st
     {
         SymbolDef& prev = it->second;
         def.overloadSignatures = std::move(prev.overloadSignatures);
-        if (!prev.signatureMarkdown.empty() && prev.signatureMarkdown != sig)
+        if (!prev.signatureMarkdown.empty() && prev.signatureMarkdown != def.signatureMarkdown)
         {
             auto& sigs = def.overloadSignatures;
             if (std::find(sigs.begin(), sigs.end(), prev.signatureMarkdown) == sigs.end())
                 sigs.push_back(prev.signatureMarkdown);
         }
         // The new primary may itself have been displaced earlier (re-registration).
-        std::erase(def.overloadSignatures, sig);
+        std::erase(def.overloadSignatures, def.signatureMarkdown);
         if (def.docComment.empty())
             def.docComment = prev.docComment;
     }
@@ -89,12 +91,19 @@ void LspSymbolIndex::RegisterResolvedCall(const std::string& file, int line, int
                                           int length, const std::string& targetName)
 {
     if (file.empty() || line <= 0 || column < 0 || length <= 0 || targetName.empty()) return;
-    auto existing = std::find_if(resolvedCalls_.begin(), resolvedCalls_.end(), [&](const auto& call) {
-        return call.file == file && call.line == line && call.column == column;
-    });
     ResolvedCallReference reference{file, line, column, length, targetName};
-    if (existing == resolvedCalls_.end()) resolvedCalls_.push_back(std::move(reference));
-    else *existing = std::move(reference);
+    const auto [slot, fresh] = resolvedCallAt_.try_emplace(
+        std::make_tuple(file, line, column), resolvedCalls_.size());
+    if (fresh) resolvedCalls_.push_back(std::move(reference));
+    else resolvedCalls_[slot->second] = std::move(reference);
+}
+
+void LspSymbolIndex::RebuildResolvedCallIndex()
+{
+    resolvedCallAt_.clear();
+    for (size_t i = 0; i < resolvedCalls_.size(); ++i)
+        resolvedCallAt_.emplace(std::make_tuple(resolvedCalls_[i].file, resolvedCalls_[i].line,
+                                                resolvedCalls_[i].column), i);
 }
 
 const SymbolDef* LspSymbolIndex::LookupResolvedCall(const std::string& file, int line,
@@ -104,6 +113,22 @@ const SymbolDef* LspSymbolIndex::LookupResolvedCall(const std::string& file, int
         if (it->file == file && it->line == line
             && column >= it->column && column < it->column + it->length)
             return Lookup(it->targetName);
+    return nullptr;
+}
+
+const SymbolDef* LspSymbolIndex::LookupResolvedCall(const std::string& file, int line,
+                                                    int column, const std::string& word) const
+{
+    // The short name is what RegisterResolvedCall matched against the token text.
+    for (auto it = resolvedCalls_.rbegin(); it != resolvedCalls_.rend(); ++it)
+    {
+        if (it->file != file || it->line != line
+            || column < it->column || column >= it->column + it->length)
+            continue;
+        const size_t dot = it->targetName.rfind('.');
+        if (it->targetName.substr(dot == std::string::npos ? 0 : dot + 1) == word)
+            return Lookup(it->targetName);
+    }
     return nullptr;
 }
 
@@ -120,6 +145,7 @@ void LspSymbolIndex::MergeFrom(const LspSymbolIndex& other)
             variables_.emplace(name, info);
     functionRanges_.insert(functionRanges_.end(), other.functionRanges_.begin(), other.functionRanges_.end());
     resolvedCalls_.insert(resolvedCalls_.end(), other.resolvedCalls_.begin(), other.resolvedCalls_.end());
+    RebuildResolvedCallIndex();
     candidates_.insert(candidates_.end(), other.candidates_.begin(), other.candidates_.end());
 }
 
@@ -169,6 +195,7 @@ void LspSymbolIndex::Clear()
     variableLocations_.clear();
     functionRanges_.clear();
     resolvedCalls_.clear();
+    resolvedCallAt_.clear();
     candidates_.clear();
 }
 
@@ -201,6 +228,14 @@ void LspSymbolIndex::RegisterCandidate(const UnusedCandidate& cand)
     candidates_.push_back(cand);
 }
 
+// The type name stays the lookup key; only the shown type spells a keyed import as C++.
+std::string LspSymbolIndex::DisplayTypeFor(const std::string& typeName, const std::string& displayTypeName)
+{
+    if (!displayTypeName.empty()) return cflat_cinterop::ShowCxxImportCollisionKeys(displayTypeName);
+    if (typeName.find(cflat_cinterop::kCxxImportCollisionPrefix) == std::string::npos) return {};
+    return cflat_cinterop::ShowCxxImportCollisionKeys(typeName);
+}
+
 void LspSymbolIndex::RegisterVariable(const std::string& varName, const std::string& typeName)
 {
     RegisterVariable(varName, typeName, {});
@@ -213,7 +248,8 @@ void LspSymbolIndex::RegisterVariable(const std::string& varName, const std::str
     // Preserve any previously-recorded location; only update the type.
     auto& info = variables_[varName];
     info.typeName = typeName;
-    if (!displayTypeName.empty()) info.displayTypeName = displayTypeName;
+    if (const std::string shown = DisplayTypeFor(typeName, displayTypeName); !shown.empty())
+        info.displayTypeName = shown;
 }
 
 void LspSymbolIndex::RegisterVariable(const std::string& varName, const std::string& typeName,
@@ -223,7 +259,8 @@ void LspSymbolIndex::RegisterVariable(const std::string& varName, const std::str
     if (varName.empty()) return;
     auto& info = variables_[varName];
     if (!typeName.empty()) info.typeName = typeName;
-    if (!displayTypeName.empty()) info.displayTypeName = displayTypeName;
+    if (const std::string shown = DisplayTypeFor(typeName, displayTypeName); !shown.empty())
+        info.displayTypeName = shown;
     info.file = file;
     info.line = line;
     info.column = column;
@@ -328,6 +365,7 @@ void LspSymbolIndex::RemapFile(const std::string& fromFile, const std::string& t
     for (auto& call : resolvedCalls_)
         if (call.file == fromFile)
             call.file = toFile;
+    RebuildResolvedCallIndex();
     for (auto& cand : candidates_)
         if (cand.file == fromFile)
             cand.file = toFile;

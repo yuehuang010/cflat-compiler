@@ -23,6 +23,7 @@
 #include "clang/Parse/Parser.h"
 #include "clang/Sema/Sema.h"
 #include "llvm/Support/Error.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/TimeProfiler.h"
 #include "llvm/IR/Module.h"
@@ -32,6 +33,7 @@
 #include "llvm/Linker/Linker.h"
 #include "llvm/Option/ArgList.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Path.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
@@ -278,6 +280,13 @@ namespace
                 onParseError();
             groupFunctions.clear();
             groupText.clear();
+            errorGroups.push_back({ std::string(), NoViableAtInput(info), std::string() });
+            {
+                llvm::SmallString<256> text;
+                info.FormatDiagnostic(text);
+                identities.push_back({ InnermostInstantiation(), ErrorLocation(info),
+                                       text.str().str(), false });
+            }
             AppendGroupLine(info);
             ++errors;
             {
@@ -303,19 +312,7 @@ namespace
                 if (firstError.empty())
                 {
                     firstError = std::move(message);
-                    if ((info.getID() == clang::diag::err_ovl_no_viable_function_in_call
-                         || info.getID() == clang::diag::err_ovl_no_viable_function_in_init
-                         || info.getID() == clang::diag::err_ovl_no_viable_oper
-                         || info.getID() == clang::diag::err_typecheck_invalid_operands)
-                        && info.getLocation().isValid() && info.hasSourceManager())
-                    {
-                        // Real buffer name, not a #line-presumed one: a header cannot pose as the request.
-                        const clang::PresumedLoc at = info.getSourceManager().getPresumedLoc(
-                            info.getSourceManager().getExpansionLoc(info.getLocation()),
-                            /*UseLineDirectives=*/false);
-                        firstErrorNoViableAtInput = at.isValid()
-                            && std::string_view(at.getFilename()).starts_with("input_line_");
-                    }
+                    firstErrorNoViableAtInput = errorGroups.back().noViableAtRequest;
                     if (info.getLocation().isValid() && info.hasSourceManager())
                     {
                         const clang::PresumedLoc presumed = info.getSourceManager().getPresumedLoc(
@@ -335,12 +332,167 @@ namespace
         // Every error with its notes, and per failed instantiation the lines of its own error
         // group, so a refusal can later be matched against the diagnostic that caused it.
         std::string allText;
+        // allText split per error (each error with its notes), in report order.
+        std::vector<CxxIncrementalGroup::DiagnosticGroup> errorGroups;
         std::unordered_map<const clang::FunctionDecl*, std::string>* causes = nullptr;
+        // The instantiation stack an error is reported in, and LazyBodies::declKeys: per failed
+        // instantiation, the FailureKeys of the error groups whose backtrace named it.
+        clang::Sema* sema = nullptr;
+        std::unordered_map<const clang::FunctionDecl*, std::vector<std::string>>* declKeys =
+            nullptr;
+        const std::string* failureScope = nullptr;
+
+        /*
+         * Fills errorGroups[i].key, and hands each group's key to the functions its backtrace
+         * named. Mangling can report a diagnostic of its own, so this runs after the error was
+         * handled, never inside HandleDiagnostic, and suppressed.
+         */
+        void FinalizeKeys()
+        {
+            for (size_t i = 0; i < identities.size() && i < errorGroups.size(); ++i)
+            {
+                Identity& identity = identities[i];
+                if (identity.done) continue;
+                identity.done = true;
+                if (identity.entity == nullptr || identity.location.empty()) continue;
+                const std::string mangled = MangledIdentity(identity.entity);
+                if (mangled.empty()) continue;
+                errorGroups[i].key = (failureScope != nullptr ? *failureScope : std::string())
+                    + "\n" + identity.location + "\n" + mangled + "\n" + identity.error;
+            }
+            for (; pendingDeclKeys < namedFunctions.size(); ++pendingDeclKeys)
+            {
+                const auto& [function, group] = namedFunctions[pendingDeclKeys];
+                if (declKeys == nullptr || group >= errorGroups.size()) continue;
+                const std::string& key = errorGroups[group].key;
+                if (key.empty()) continue;
+                std::vector<std::string>& keys = (*declKeys)[function];
+                if (std::find(keys.begin(), keys.end(), key) == keys.end()) keys.push_back(key);
+            }
+        }
+        // The FailureKeys of errorGroups[from, ...), finalizing them first.
+        std::vector<std::string> KeysSince(size_t from)
+        {
+            FinalizeKeys();
+            std::vector<std::string> keys;
+            for (size_t i = from; i < errorGroups.size(); ++i)
+                if (!errorGroups[i].key.empty()
+                    && std::find(keys.begin(), keys.end(), errorGroups[i].key) == keys.end())
+                    keys.push_back(errorGroups[i].key);
+            return keys;
+        }
 
     private:
         bool inErrorGroup = false;
+        // Per error group: the innermost instantiation it was reported in (Sema's stack, not the
+        // printed note), with the error's location and line; mangled by FinalizeKeys.
+        struct Identity
+        {
+            const clang::Decl* entity = nullptr;
+            std::string location;
+            std::string error;
+            bool done = false;
+        };
+        std::vector<Identity> identities;
+        // (function, error group) for each backtrace note naming a failed instantiation.
+        std::vector<std::pair<const clang::FunctionDecl*, size_t>> namedFunctions;
+        size_t pendingDeclKeys = 0;
+        std::unique_ptr<clang::MangleContext> mangler;
+
+        const clang::Decl* InnermostInstantiation() const
+        {
+            if (sema == nullptr || sema->CodeSynthesisContexts.empty()) return nullptr;
+            const auto& context = sema->CodeSynthesisContexts.back();
+            if (context.Kind != clang::Sema::CodeSynthesisContext::TemplateInstantiation)
+                return nullptr;
+            const clang::Decl* entity = context.Entity;
+            if (entity == nullptr || entity->isInvalidDecl()) return nullptr;
+            if (llvm::isa<clang::FunctionDecl>(entity) || llvm::isa<clang::CXXRecordDecl>(entity)
+                || llvm::isa<clang::VarDecl>(entity))
+                return entity;
+            return nullptr;
+        }
+
+        // Itanium name of the instantiation: local classes, closures and anonymous namespaces
+        // mangle with their context, so two specializations that print alike stay apart.
+        std::string MangledIdentity(const clang::Decl* entity)
+        {
+            if (const auto* context = llvm::dyn_cast<clang::DeclContext>(entity);
+                context != nullptr && context->isDependentContext())
+                return {};
+            clang::ASTContext& ast = entity->getASTContext();
+            if (mangler == nullptr) mangler.reset(ast.createMangleContext());
+            clang::DiagnosticsEngine& engine = ast.getDiagnostics();
+            const bool suppressed = engine.getSuppressAllDiagnostics();
+            engine.setSuppressAllDiagnostics(true);
+            std::string name;
+            llvm::raw_string_ostream out(name);
+            if (const auto* ctor = llvm::dyn_cast<clang::CXXConstructorDecl>(entity))
+                mangler->mangleName(clang::GlobalDecl(ctor, clang::Ctor_Complete), out);
+            else if (const auto* dtor = llvm::dyn_cast<clang::CXXDestructorDecl>(entity))
+                mangler->mangleName(clang::GlobalDecl(dtor, clang::Dtor_Complete), out);
+            else if (const auto* function = llvm::dyn_cast<clang::FunctionDecl>(entity))
+            {
+                if (mangler->shouldMangleDeclName(function))
+                    mangler->mangleName(clang::GlobalDecl(function), out);
+            }
+            else if (const auto* record = llvm::dyn_cast<clang::CXXRecordDecl>(entity))
+                mangler->mangleCXXRTTIName(ast.getCanonicalTagType(record), out);
+            else if (const auto* var = llvm::dyn_cast<clang::VarDecl>(entity))
+            {
+                if (mangler->shouldMangleDeclName(var))
+                    mangler->mangleName(clang::GlobalDecl(var), out);
+            }
+            out.flush();
+            engine.setSuppressAllDiagnostics(suppressed);
+            if (name.empty()) return {};
+            const char kind = llvm::isa<clang::FunctionDecl>(entity) ? 'F'
+                : llvm::isa<clang::CXXRecordDecl>(entity) ? 'R' : 'V';
+            return std::string(1, kind) + name;
+        }
+
+        // Real path of the error's file (an interpreter buffer keeps its name), line and column.
+        static std::string ErrorLocation(const clang::Diagnostic& info)
+        {
+            if (!info.getLocation().isValid() || !info.hasSourceManager()) return {};
+            const clang::SourceManager& sm = info.getSourceManager();
+            const clang::SourceLocation at = sm.getExpansionLoc(info.getLocation());
+            const clang::PresumedLoc presumed = sm.getPresumedLoc(at, /*UseLineDirectives=*/false);
+            if (presumed.isInvalid()) return {};
+            std::string file = presumed.getFilename();
+            if (auto entry = sm.getFileEntryRefForID(sm.getFileID(at)))
+            {
+                if (const llvm::StringRef real = entry->getFileEntry().tryGetRealPathName();
+                    !real.empty())
+                    file = real.str();
+                else
+                {
+                    llvm::SmallString<256> path(entry->getName());
+                    llvm::sys::fs::make_absolute(path);
+                    llvm::sys::path::remove_dots(path, /*remove_dot_dot=*/true);
+                    file = path.str().str();
+                }
+            }
+            return std::format("{}:{}:{}", file, presumed.getLine(), presumed.getColumn());
+        }
         std::string groupText;
         std::vector<const clang::FunctionDecl*> groupFunctions;
+
+        // A no-matching-call / no-viable-operator / invalid-operands error AT an input line.
+        static bool NoViableAtInput(const clang::Diagnostic& info)
+        {
+            if ((info.getID() != clang::diag::err_ovl_no_viable_function_in_call
+                 && info.getID() != clang::diag::err_ovl_no_viable_function_in_init
+                 && info.getID() != clang::diag::err_ovl_no_viable_oper
+                 && info.getID() != clang::diag::err_typecheck_invalid_operands)
+                || !info.getLocation().isValid() || !info.hasSourceManager())
+                return false;
+            // Real buffer name, not a #line-presumed one: a header cannot pose as the request.
+            const clang::PresumedLoc at = info.getSourceManager().getPresumedLoc(
+                info.getSourceManager().getExpansionLoc(info.getLocation()),
+                /*UseLineDirectives=*/false);
+            return at.isValid() && std::string_view(at.getFilename()).starts_with("input_line_");
+        }
 
         void AppendGroupLine(const clang::Diagnostic& info)
         {
@@ -349,7 +501,12 @@ namespace
             const std::string line = text.str().str();
             if (groupText.size() < 65536)
                 groupText += (groupText.empty() ? "" : "\n") + line;
-            if (allText.size() < 65536) allText += (allText.empty() ? "" : "\n") + line;
+            if (allText.size() < 65536)
+            {
+                allText += (allText.empty() ? "" : "\n") + line;
+                if (!errorGroups.empty())
+                    errorGroups.back().text += (errorGroups.back().text.empty() ? "" : "\n") + line;
+            }
             if (causes != nullptr)
                 for (const clang::FunctionDecl* function : groupFunctions)
                 {
@@ -376,6 +533,8 @@ namespace
                     {
                         failedFunctions.push_back(function);
                         groupFunctions.push_back(function);
+                        if (!errorGroups.empty())
+                            namedFunctions.emplace_back(function, errorGroups.size() - 1);
                         if (causes != nullptr)
                         {
                             std::string& cause = (*causes)[function];
@@ -463,6 +622,7 @@ namespace
 
         ~DiagnosticScope()
         {
+            consumer.FinalizeKeys();
             if (ownedPrevious != nullptr)
                 diagnostics.setClient(ownedPrevious.release(), /*ShouldOwnClient*/ true);
             else
@@ -942,6 +1102,25 @@ namespace
             clang::FPOptions fpo;
         };
         std::unordered_map<std::string, std::string> replayedPoison;
+        // FailureKeys of each restored or late-parsed poison verdict (by body key), and per
+        // failed instantiation the keys of the error groups whose backtrace named it.
+        std::unordered_map<std::string, std::vector<std::string>> replayedPoisonKeys;
+        std::unordered_map<const clang::FunctionDecl*, std::vector<std::string>> declKeys;
+        const clang::FunctionDecl* poisonSource = nullptr;  // whose verdict poisonDiagnostic is
+        std::vector<std::string> KeysOf(const clang::FunctionDecl* function) const
+        {
+            std::vector<std::string> keys;
+            if (function == nullptr) return keys;
+            auto add = [&](const std::vector<std::string>& more) {
+                for (const auto& key : more)
+                    if (std::find(keys.begin(), keys.end(), key) == keys.end()) keys.push_back(key);
+            };
+            if (auto found = declKeys.find(function); found != declKeys.end()) add(found->second);
+            if (auto found = replayedPoisonKeys.find(BodyVerdictKey(function));
+                found != replayedPoisonKeys.end())
+                add(found->second);
+            return keys;
+        }
         bool active = false;                 // only during the group's header Parse
         clang::Parser* parser = nullptr;
         clang::Sema* sema = nullptr;
@@ -1403,6 +1582,7 @@ namespace
             auto* counting = dynamic_cast<CountingDiagnosticConsumer*>(
                 sema->getDiagnostics().getClient());
             const size_t textBefore = counting != nullptr ? counting->allText.size() : 0;
+            const size_t groupsBefore = counting != nullptr ? counting->errorGroups.size() : 0;
             fd->setHasSkippedBody(false);
             fd->setLateTemplateParsed(true);
             // A namespace-scope body was skipped after ActOnStartOfFunctionDef added the params to
@@ -1446,6 +1626,11 @@ namespace
                 : "failed to instantiate '" + fd->getQualifiedNameAsString() + "'";
             replayedPoison.try_emplace(BodyVerdictKey(fd), verdict);
             if (poisoned != nullptr) poisoned->try_emplace(fd, verdict);
+            if (counting != nullptr)
+                for (const auto& key : counting->KeysSince(groupsBefore))
+                    if (auto& keys = declKeys[fd];
+                        std::find(keys.begin(), keys.end(), key) == keys.end())
+                        keys.push_back(key);
             if (failure.empty()) failure = fd->getQualifiedNameAsString();
             return false;
         }
@@ -1461,6 +1646,7 @@ namespace
         {
             unsigned parsed = 0;
             poisonDiagnostic.clear();
+            poisonSource = nullptr;
             vtableDeleteDiagnostic.clear();
             poisonedDecl = nullptr;
             // Bodies this walk reaches before failing: forgotten, so a later walk through
@@ -1516,19 +1702,22 @@ namespace
                                 && !final.Method->isPureVirtual())
                                 work.push_back(final.Method);
             };
+            // The callee whose recorded verdict failedCalleeDiagnostic returned.
+            const clang::FunctionDecl* calleeSource = nullptr;
             auto failedCalleeDiagnostic = [&](const clang::FunctionDecl* function) {
+                calleeSource = nullptr;
                 if (function == nullptr) return std::string{};
                 auto recorded = [&](const clang::FunctionDecl* callee) {
                     if (callee == nullptr) return std::string{};
                     if (auto bad = replayedPoison.find(BodyVerdictKey(callee));
                         bad != replayedPoison.end())
-                        return bad->second;
+                        { calleeSource = callee; return bad->second; }
                     if (poisoned != nullptr)
                         if (auto bad = poisoned->find(callee); bad != poisoned->end())
-                            return bad->second;
+                            { calleeSource = callee; return bad->second; }
                     if (causes != nullptr)
                         if (auto cause = causes->find(callee); cause != causes->end())
-                            return cause->second;
+                            { calleeSource = callee; return cause->second; }
                     return std::string{};
                 };
                 if (function->getBody() != nullptr)
@@ -1566,7 +1755,11 @@ namespace
                 if (auto bad = replayedPoison.find(BodyVerdictKey(next)); bad != replayedPoison.end())
                 {
                     if (failure.empty()) failure = next->getQualifiedNameAsString();
-                    if (poisonDiagnostic.empty()) poisonDiagnostic = bad->second;
+                    if (poisonDiagnostic.empty())
+                    {
+                        poisonDiagnostic = bad->second;
+                        poisonSource = next;
+                    }
                     if (poisonedDecl == nullptr) poisonedDecl = next;
                     continue;
                 }
@@ -1574,7 +1767,11 @@ namespace
                     if (auto bad = poisoned->find(next); bad != poisoned->end())
                     {
                         if (failure.empty()) failure = next->getQualifiedNameAsString();
-                        if (poisonDiagnostic.empty()) poisonDiagnostic = bad->second;
+                        if (poisonDiagnostic.empty())
+                        {
+                            poisonDiagnostic = bad->second;
+                            poisonSource = next;
+                        }
                         if (poisonedDecl == nullptr) poisonedDecl = next;
                         continue;
                     }
@@ -1585,7 +1782,10 @@ namespace
                 if (trap.hasErrorOccurred())
                 {
                     if (poisonDiagnostic.empty())
+                    {
                         poisonDiagnostic = failedCalleeDiagnostic(next);
+                        poisonSource = calleeSource;
+                    }
                     if (failure.empty()) failure = next->getQualifiedNameAsString();
                     continue;
                 }
@@ -1595,12 +1795,15 @@ namespace
                     if (failure.empty()) failure = next->getQualifiedNameAsString();
                     if (poisonDiagnostic.empty() && poisoned != nullptr)
                         if (auto bad = poisoned->find(next); bad != poisoned->end())
-                            poisonDiagnostic = bad->second;
+                            { poisonDiagnostic = bad->second; poisonSource = next; }
                     if (poisonDiagnostic.empty() && causes != nullptr)
                         if (auto cause = causes->find(next); cause != causes->end())
-                            poisonDiagnostic = cause->second;
+                            { poisonDiagnostic = cause->second; poisonSource = next; }
                     if (poisonDiagnostic.empty())
+                    {
                         poisonDiagnostic = failedCalleeDiagnostic(next);
+                        poisonSource = calleeSource;
+                    }
                     continue;
                 }
                 if (!next->isDefined(definition)) continue;
@@ -1618,10 +1821,10 @@ namespace
                         if (failure.empty()) failure = target->getQualifiedNameAsString();
                         if (poisonDiagnostic.empty() && poisoned != nullptr)
                             if (auto bad = poisoned->find(target); bad != poisoned->end())
-                                poisonDiagnostic = bad->second;
+                                { poisonDiagnostic = bad->second; poisonSource = target; }
                         if (poisonDiagnostic.empty() && causes != nullptr)
                             if (auto cause = causes->find(target); cause != causes->end())
-                                poisonDiagnostic = cause->second;
+                                { poisonDiagnostic = cause->second; poisonSource = target; }
                         continue;
                     }
                     work.insert(work.end(), walk.found.begin(), walk.found.end());
@@ -1651,7 +1854,7 @@ namespace
                             failure = target->getQualifiedNameAsString();
                         if (inits.recovery && poisonDiagnostic.empty() && causes != nullptr)
                             if (auto cause = causes->find(target); cause != causes->end())
-                                poisonDiagnostic = cause->second;
+                                { poisonDiagnostic = cause->second; poisonSource = target; }
                     }
                     addRecord(ctor->getParent(), true);
                     // A constructor's EH cleanups destroy the subobjects it already built, and
@@ -2102,11 +2305,7 @@ namespace
                 ++i;
                 continue;
             }
-            if (args[i] == "-Xclang" && i + 1 < args.size())
-            {
-                result.push_back(args[++i]);
-                continue;
-            }
+            // -Xclang pairs stay: the driver forwards them to cc1, where cc1-only flags belong.
             result.push_back(args[i]);
         }
         return result;
@@ -2197,9 +2396,19 @@ struct CxxIncrementalGroup::Impl
     std::unordered_map<const clang::FunctionDecl*, std::string> poisoned;
     // Per failed instantiation, the clang error group (error plus notes) that named it.
     std::unordered_map<const clang::FunctionDecl*, std::string> causes;
+    // FailureKeys of the newest CheckDemand's refusal: its own error groups, or the stored keys
+    // of the poisoned body it reached.
+    std::vector<std::string> lastCheckKeys;
+    std::string failureScope;
     std::unordered_map<const clang::VarDecl*, std::string> failedStaticInitializers;
     // Every error and note the newest ParseRequest reported, across its recovery attempts.
     std::string lastDiagnostics;
+    // lastDiagnostics split per error group (an error with its notes), same order.
+    std::vector<CxxIncrementalGroup::DiagnosticGroup> lastDiagnosticGroups;
+    void AppendDiagnosticGroups(const std::vector<CxxIncrementalGroup::DiagnosticGroup>& groups)
+    {
+        lastDiagnosticGroups.insert(lastDiagnosticGroups.end(), groups.begin(), groups.end());
+    }
     std::set<std::pair<std::string, unsigned>> lastErrorInputLocations;
     std::unordered_map<std::string, unsigned> lastInputBufferLineCounts;
     bool lastErrorsAllInInput = false;
@@ -2246,6 +2455,8 @@ struct CxxIncrementalGroup::Impl
     // Everything a definitions harvest would have handed CodeGen, for the one demand pass.
     cflat_cinterop::CxxDemandPlan plan;
     std::vector<std::string> demandChunkSources;
+    // Highest stored order replayed into this interpreter (NoteReplayedDemandOrder).
+    uint64_t demandChunkHighestOrder = 0;
     bool demandHeaderHarvested = false;
     // Free-operator candidates per header TU root (ExtractRequest::operatorIndex).
     std::unordered_map<const clang::Decl*, std::vector<clang::Decl*>> operatorIndex;
@@ -2681,6 +2892,9 @@ bool CxxIncrementalGroup::HarvestHeader(const cflat_cinterop::ExtractRequest& re
     }
     DiagnosticScope diagnostics(impl_->interpreter->getCompilerInstance()->getDiagnostics());
     diagnostics.consumer.causes = &impl_->causes;
+    diagnostics.consumer.sema = &impl_->interpreter->getCompilerInstance()->getSema();
+    diagnostics.consumer.declKeys = &impl_->lazy.declKeys;
+    diagnostics.consumer.failureScope = &impl_->failureScope;
     cflat_cinterop::ExtractRequest effective = req;
     if (effective.RecordsDefinitionDemand()) effective.demandPlan = &impl_->plan;
     effective.operatorIndex = &impl_->operatorIndex;
@@ -2793,6 +3007,11 @@ bool CxxIncrementalGroup::HasDemandChunkSource(const std::string& source) const
         != impl_->demandChunkSources.end();
 }
 
+void CxxIncrementalGroup::NoteReplayedDemandOrder(uint64_t order)
+{
+    impl_->demandChunkHighestOrder = std::max(impl_->demandChunkHighestOrder, order);
+}
+
 bool CxxIncrementalGroup::HasDemandHeaderHarvest() const
 {
     return impl_->demandHeaderHarvested;
@@ -2825,6 +3044,7 @@ bool CxxIncrementalGroup::ParseRequest(const cflat_cinterop::ExtractRequest& req
                                        std::string& error)
 {
     impl_->lastDiagnostics.clear();
+    impl_->lastDiagnosticGroups.clear();
     impl_->lastErrorInputLocations.clear();
     impl_->lastInputBufferLineCounts.clear();
     impl_->lastErrorsAllInInput = true;
@@ -3036,6 +3256,9 @@ bool CxxIncrementalGroup::ParseRequest(const cflat_cinterop::ExtractRequest& req
     {
         DiagnosticScope diagnostics(impl_->interpreter->getCompilerInstance()->getDiagnostics());
         diagnostics.consumer.causes = &impl_->causes;
+        diagnostics.consumer.sema = &impl_->interpreter->getCompilerInstance()->getSema();
+        diagnostics.consumer.declKeys = &impl_->lazy.declKeys;
+        diagnostics.consumer.failureScope = &impl_->failureScope;
         out.firstErrorNoViableAtRequest = false;
         // A retry chunk has its explicit instantiations removed (PrepareRetryChunk).
         const bool explicitInstantiation = chunk.starts_with("template class ")
@@ -3069,6 +3292,7 @@ bool CxxIncrementalGroup::ParseRequest(const cflat_cinterop::ExtractRequest& req
                 {
                     error = cause;
                     impl_->lastDiagnostics += (impl_->lastDiagnostics.empty() ? "" : "\n") + cause;
+                    impl_->lastDiagnosticGroups.push_back({ cause, false });
                     return false;
                 }
         if (impl_->verbose && impl_->announcer != nullptr)
@@ -3085,6 +3309,8 @@ bool CxxIncrementalGroup::ParseRequest(const cflat_cinterop::ExtractRequest& req
                 error = diagnostics.consumer.incompleteRecordError;
                 impl_->lastDiagnostics += (impl_->lastDiagnostics.empty() ? "" : "\n")
                     + diagnostics.consumer.allText;
+                diagnostics.consumer.FinalizeKeys();
+                impl_->AppendDiagnosticGroups(diagnostics.consumer.errorGroups);
                 return false;
             }
             parsed = &*ptu;
@@ -3098,6 +3324,8 @@ bool CxxIncrementalGroup::ParseRequest(const cflat_cinterop::ExtractRequest& req
         if (error.empty()) error = parseError;
         impl_->lastDiagnostics += (impl_->lastDiagnostics.empty() ? "" : "\n")
             + diagnostics.consumer.allText;
+        diagnostics.consumer.FinalizeKeys();
+        impl_->AppendDiagnosticGroups(diagnostics.consumer.errorGroups);
         /*
          * An earlier chunk already defines a generated wrapper this chunk repeats (a batch that
          * emitted it while its member was refused). Parse the repeat under a fresh name.
@@ -3235,7 +3463,9 @@ bool CxxIncrementalGroup::ParseRequest(const cflat_cinterop::ExtractRequest& req
     if (harvested && out.demandRecorded)
     {
         auto& replay = out.demandReplayChunk;
-        replay.order = impl_->demandChunkSources.size() + 1;
+        // Above every chunk replayed here, so a stored dependency never sorts after a new chunk.
+        replay.order = std::max<uint64_t>(impl_->demandChunkSources.size(),
+                                          impl_->demandChunkHighestOrder) + 1;
         replay.source = source;
         replay.prefixSource = req.demandPrefixSource;
         // Store the whole prefix, not this group's unseen part of it: a replay re-strips it
@@ -3268,9 +3498,14 @@ bool CxxIncrementalGroup::ParseRequest(const cflat_cinterop::ExtractRequest& req
          */
         for (const auto& [function, verdict] : impl_->poisoned)
             if (!poisonedBefore.contains(function))
+            {
                 replay.poisonedBodies.emplace_back(BodyVerdictKey(function), verdict);
+                if (std::vector<std::string> keys = impl_->lazy.KeysOf(function); !keys.empty())
+                    replay.poisonedBodyKeys[BodyVerdictKey(function)] = std::move(keys);
+            }
         std::sort(replay.poisonedBodies.begin(), replay.poisonedBodies.end());
         impl_->demandChunkSources.push_back(replay.source);
+        impl_->demandChunkHighestOrder = std::max(impl_->demandChunkHighestOrder, replay.order);
     }
     if (harvested && out.firstError.empty())
         out.firstError = !recoveredError.empty() ? recoveredError
@@ -3405,6 +3640,12 @@ const std::string& CxxIncrementalGroup::LastRequestDiagnostics() const
     return impl_->lastDiagnostics;
 }
 
+const std::vector<CxxIncrementalGroup::DiagnosticGroup>&
+CxxIncrementalGroup::LastRequestDiagnosticGroups() const
+{
+    return impl_->lastDiagnosticGroups;
+}
+
 bool CxxIncrementalGroup::LastRequestErrorsInsideSourceRange(std::string_view source,
                                                               std::string_view range) const
 {
@@ -3444,14 +3685,31 @@ std::vector<std::string> CxxIncrementalGroup::TakeLookupTaintedBodyKeys()
 }
 
 void CxxIncrementalGroup::RestorePoisonedBodies(
-    const std::vector<std::pair<std::string, std::string>>& verdicts)
+    const std::vector<std::pair<std::string, std::string>>& verdicts,
+    const std::map<std::string, std::vector<std::string>>& keys)
 {
-    for (const auto& [key, verdict] : verdicts) impl_->lazy.replayedPoison.emplace(key, verdict);
+    for (const auto& [key, verdict] : verdicts)
+    {
+        impl_->lazy.replayedPoison.emplace(key, verdict);
+        if (auto found = keys.find(key); found != keys.end())
+            impl_->lazy.replayedPoisonKeys.emplace(key, found->second);
+    }
+}
+
+const std::vector<std::string>& CxxIncrementalGroup::LastCheckKeys() const
+{
+    return impl_->lastCheckKeys;
+}
+
+void CxxIncrementalGroup::SetFailureScope(std::string scope)
+{
+    impl_->failureScope = std::move(scope);
 }
 
 int CxxIncrementalGroup::CheckDemand(const std::string& symbol, std::string& error)
 {
     impl_->refusedConstructors.clear();
+    impl_->lastCheckKeys.clear();
     std::string name = symbol;
     if (auto it = impl_->plan.renamed.find(name); it != impl_->plan.renamed.end())
         name = it->second;
@@ -3474,10 +3732,14 @@ int CxxIncrementalGroup::CheckDemand(const std::string& symbol, std::string& err
         auto cause = impl_->causes.find(fd);
         error = "clang: " + (cause == impl_->causes.end() || cause->second.empty()
             ? poisoned->second : cause->second);
+        impl_->lastCheckKeys = impl_->lazy.KeysOf(fd);
         return -1;
     }
     DiagnosticScope diagnostics(impl_->interpreter->getCompilerInstance()->getDiagnostics());
     diagnostics.consumer.causes = &impl_->causes;
+    diagnostics.consumer.sema = &impl_->interpreter->getCompilerInstance()->getSema();
+    diagnostics.consumer.declKeys = &impl_->lazy.declKeys;
+    diagnostics.consumer.failureScope = &impl_->failureScope;
     llvm::TimeTraceScope scope("CxxDemandCheck", name);
     std::string failure;
     impl_->lazy.plan = &impl_->plan;
@@ -3520,12 +3782,22 @@ int CxxIncrementalGroup::CheckDemand(const std::string& symbol, std::string& err
                 original != impl_->lazy.replayedPoison.end())
             {
                 impl_->lazy.poisonDiagnostic = original->second;
+                impl_->lazy.poisonSource = failed;
                 break;
             }
     error = "clang: " + (diagnostics.consumer.allText.empty()
         ? (!impl_->lazy.poisonDiagnostic.empty() ? impl_->lazy.poisonDiagnostic
                                                 : "failed to instantiate '" + failure + "'")
         : diagnostics.consumer.allText);
+    // Only this check's own error groups, or the stored keys of the verdict it quotes.
+    impl_->lastCheckKeys = !diagnostics.consumer.allText.empty()
+        ? diagnostics.consumer.KeysSince(0)
+        : !impl_->lazy.poisonDiagnostic.empty() ? impl_->lazy.KeysOf(impl_->lazy.poisonSource)
+                                                : std::vector<std::string>{};
+    for (const auto& key : impl_->lastCheckKeys)
+        if (auto& keys = impl_->lazy.declKeys[fd];
+            std::find(keys.begin(), keys.end(), key) == keys.end())
+            keys.push_back(key);
     for (const auto* failed : diagnostics.consumer.failedFunctions)
     {
         const auto cause = impl_->causes.find(failed);
@@ -3649,6 +3921,174 @@ std::unordered_set<std::string> CxxIncrementalGroup::UnreachableFiles(
         if (ref && impl_->includeGraph.targets.count(&ref->getFileEntry()) != 0
             && reached.count(&ref->getFileEntry()) == 0)
             result.insert(file);
+    }
+    return result;
+}
+
+std::vector<std::string> CxxIncrementalGroup::UsesOutsideRequestIncludes(
+    const std::string& name, const std::string& source, bool* unbindable) const
+{
+    std::vector<std::string> result;
+    if (unbindable != nullptr) *unbindable = false;
+    clang::CompilerInstance& ci = *impl_->interpreter->getCompilerInstance();
+    clang::Preprocessor& pp = ci.getPreprocessor();
+    clang::SourceManager& sm = ci.getSourceManager();
+    clang::ASTContext& context = ci.getASTContext();
+    std::vector<std::string> roots;
+    for (size_t pos = 0; pos < source.size();)
+    {
+        size_t end = source.find('\n', pos);
+        if (end == std::string::npos) end = source.size();
+        if (auto file = ResolveIncludeLine(pp, std::string_view(source.data() + pos, end - pos)))
+            roots.push_back(file->getName().str());
+        pos = end + 1;
+    }
+    if (roots.empty()) return result;
+    std::string key;
+    for (const std::string& root : roots) key += root + '\n';
+    Impl::Reach& memo = impl_->reachMemo[key];
+    if (memo.version != impl_->includeGraph.version || impl_->includeGraph.version == 0)
+    {
+        memo.reached.clear();
+        memo.ok = ReachFromRoots(impl_->includeGraph, ci.getFileManager(), roots, memo.reached);
+        memo.version = impl_->includeGraph.version;
+    }
+    // A root that is no header of this TU proves nothing: accept.
+    if (!memo.ok) return result;
+    // Every declaration the walked function names: callees, members, constructed and named types.
+    struct UseWalk : clang::RecursiveASTVisitor<UseWalk>
+    {
+        std::vector<const clang::Decl*> uses;
+        std::unordered_set<const clang::Decl*> adlFound;  // callees of calls that use ADL
+        bool shouldVisitImplicitCode() const { return true; }
+        bool shouldVisitTemplateInstantiations() const { return true; }
+        void Note(const clang::Decl* decl) { if (decl != nullptr) uses.push_back(decl); }
+        bool VisitDeclRefExpr(clang::DeclRefExpr* e)
+        {
+            Note(e->getDecl());
+            Note(e->getFoundDecl());
+            return true;
+        }
+        bool VisitCallExpr(clang::CallExpr* e)
+        {
+            if (!e->usesADL()) return true;
+            if (auto* ref = llvm::dyn_cast<clang::DeclRefExpr>(e->getCallee()->IgnoreParenImpCasts()))
+            {
+                adlFound.insert(ref->getDecl());
+                adlFound.insert(ref->getFoundDecl());
+            }
+            return true;
+        }
+        bool VisitMemberExpr(clang::MemberExpr* e)
+        {
+            Note(e->getMemberDecl());
+            Note(e->getFoundDecl().getDecl());
+            return true;
+        }
+        bool VisitCXXConstructExpr(clang::CXXConstructExpr* e)
+        {
+            Note(e->getConstructor());
+            return true;
+        }
+        bool VisitTypeLoc(clang::TypeLoc loc)
+        {
+            const clang::Type* type = loc.getTypePtr();
+            if (auto* typedefType = llvm::dyn_cast<clang::TypedefType>(type))
+                Note(typedefType->getDecl());
+            else if (auto* tag = type->getAsTagDecl())
+                Note(tag);
+            return true;
+        }
+    };
+    // The header a declaration is written in; null for chunk text, predefines and builtins.
+    auto headerOf = [&](const clang::Decl* decl) -> const clang::FileEntry* {
+        const clang::SourceLocation loc = decl->getLocation();
+        if (loc.isInvalid()) return nullptr;
+        auto file = sm.getFileEntryRefForID(sm.getFileID(sm.getExpansionLoc(loc)));
+        if (!file || impl_->includeGraph.targets.count(&file->getFileEntry()) == 0) return nullptr;
+        return &file->getFileEntry();
+    };
+    /*
+     * A use is the request's own when ANY redeclaration of what it names - of the template it
+     * instantiates, if it is an implicit instantiation - is chunk text or a reached header: a
+     * forward declaration the request's headers make is enough for its TU to compile the use.
+     */
+    auto AnyDeclarationReached = [&](const clang::Decl* use) {
+        const clang::Decl* written = use;
+        if (auto* function = llvm::dyn_cast<clang::FunctionDecl>(use))
+        {
+            if (const clang::FunctionTemplateDecl* primary = function->getPrimaryTemplate())
+                written = primary;
+            else if (const clang::FunctionDecl* member = function->getInstantiatedFromMemberFunction())
+                written = member;
+        }
+        else if (auto* spec = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(use);
+                 spec != nullptr && !spec->isExplicitSpecialization())
+            written = spec->getSpecializedTemplate();
+        else if (auto* record = llvm::dyn_cast<clang::CXXRecordDecl>(use))
+        {
+            if (const clang::CXXRecordDecl* member = record->getInstantiatedFromMemberClass())
+                written = member;
+        }
+        else if (auto* var = llvm::dyn_cast<clang::VarDecl>(use))
+        {
+            if (const clang::VarDecl* member = var->getInstantiatedFromStaticDataMember())
+                written = member;
+        }
+        for (const clang::Decl* redecl : written->redecls())
+        {
+            const clang::FileEntry* header = headerOf(redecl);
+            if (header == nullptr || memo.reached.count(header) != 0) return true;
+        }
+        return false;
+    };
+    std::vector<const clang::FunctionDecl*> work;
+    std::unordered_set<const clang::Decl*> seen;
+    for (clang::NamedDecl* found : context.getTranslationUnitDecl()->lookup(
+             clang::DeclarationName(&context.Idents.get(name))))
+        if (auto* function = llvm::dyn_cast<clang::FunctionDecl>(found);
+            function != nullptr && headerOf(function) == nullptr && seen.insert(function).second)
+            work.push_back(function);
+    std::unordered_set<std::string> reported;
+    while (!work.empty())
+    {
+        const clang::FunctionDecl* function = work.back();
+        work.pop_back();
+        UseWalk walk;
+        walk.TraverseDecl(const_cast<clang::FunctionDecl*>(function));
+        // A `<wrapper>_adl` scope helper calls through argument-dependent lookup only.
+        const auto* scope = llvm::dyn_cast<clang::NamespaceDecl>(function->getEnclosingNamespaceContext());
+        const bool adlHelper = scope != nullptr && scope->getName().ends_with("_adl");
+        for (const clang::Decl* use : walk.uses)
+        {
+            const clang::FileEntry* header = headerOf(use);
+            if (header == nullptr)
+            {
+                // A chunk-text helper (an ADL scope's call, a probe template) is the request's too.
+                if (auto* helper = llvm::dyn_cast<clang::FunctionDecl>(use);
+                    helper != nullptr && seen.insert(helper).second)
+                    work.push_back(helper);
+                continue;
+            }
+            if (AnyDeclarationReached(use)) continue;
+            const auto* named = llvm::dyn_cast<clang::NamedDecl>(use);
+            // No reached declaration of that name in its scope: the request's own TU cannot bind
+            // it either. ADL results are exempt: another associated namespace may declare one.
+            if (unbindable != nullptr && named != nullptr && !*unbindable && !adlHelper
+                && named->getDeclName().isIdentifier() && walk.adlFound.count(use) == 0)
+            {
+                bool alternative = false;
+                for (const clang::NamedDecl* other :
+                     named->getDeclContext()->getRedeclContext()->lookup(named->getDeclName()))
+                    if (AnyDeclarationReached(other)) { alternative = true; break; }
+                *unbindable = !alternative;
+            }
+            std::string line = std::format(
+                "{} ({})", named != nullptr ? named->getQualifiedNameAsString() : std::string("?"),
+                llvm::sys::path::filename(sm.getFilename(sm.getExpansionLoc(use->getLocation())))
+                    .str());
+            if (reported.insert(line).second) result.push_back(std::move(line));
+        }
     }
     return result;
 }

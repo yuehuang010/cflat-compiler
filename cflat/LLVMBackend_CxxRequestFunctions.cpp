@@ -89,42 +89,89 @@ bool LLVMBackend::RequestGeneratedCxxWrapper(const CxxRequestGroup& group,
                 withClosurePreamble += CxxClosureStringWrapperPreamble();
             withClosurePreamble += requestedSource;
         }
-        const std::string& wrapperSource = withClosurePreamble.empty() ? requestedSource
-                                                                       : withClosurePreamble;
+        // NOINC2: a one-shot TU holds no earlier chunk, so it carries the [cpp] structs it names.
+        std::string fallbackSource;
+        if (!(UseCxxIncrementalRequests() && allowIncremental))
+        {
+            const std::string& named = withClosurePreamble.empty() ? requestedSource
+                                                                   : withClosurePreamble;
+            if (std::string missing = MissingGeneratedCxxRecordDefinitions(named); !missing.empty())
+                fallbackSource = std::move(missing) + named;
+        }
+        const std::string& wrapperSource = !fallbackSource.empty() ? fallbackSource
+            : withClosurePreamble.empty() ? requestedSource : withClosurePreamble;
         const bool emitDefinitions = symbolSink_ == nullptr;
         const std::string negativeSource = BuildCxxRequestPrologue(group, {}, false) + wrapperSource;
         const std::vector<std::string> negativeArgs = BuildCxxRequestClangArgs(group);
-        const std::string negativeKey = CxxTypeRequestCacheKey(
-            group, wrapperName, negativeSource, negativeArgs, emitDefinitions)
-            // NEG2 leaves pre-fix text-only refusals unreadable: they carry no location proof.
-            + "|" + cacheTag + "|NEG2";
+        // Once this compile holds failures, a refusal can read differently (an earlier failure drops
+        // an overload): the key names the whole failure set, so only the same context reuses it.
+        std::string priorFailures;
+        if (!cxxFailedInstantiations_.empty())
         {
-            CFileSigCacheEntry negative;
+            std::vector<std::string> sorted(cxxFailedInstantiations_.begin(),
+                                            cxxFailedInstantiations_.end());
+            std::sort(sorted.begin(), sorted.end());
+            std::string joined;
+            for (const std::string& key : sorted) joined += key + '\x1f';
+            priorFailures = "|P" + std::to_string(HashWrapperKey(joined));
+        }
+        auto negativeKeyFor = [&](bool withDefinitions, const std::string& suffix) {
+            return CxxTypeRequestCacheKey(group, wrapperName, negativeSource, negativeArgs,
+                                          withDefinitions)
+                // NEG2 leaves pre-fix text-only refusals unreadable: they carry no location proof.
+                // Header cache v361 adds the FailureKeys segment; a v360 entry is never read.
+                + "|" + cacheTag + "|NEG2" + suffix;
+        };
+        const std::string negativeKey = negativeKeyFor(emitDefinitions, priorFailures);
+        // Stored as "error 0x1e cause 0x1e FailureKeys (0x1f separated)".
+        auto storedFailureKeys = [](const std::string& stored) {
+            std::vector<std::string> keys;
+            const size_t keysAt = stored.find('\x1e', stored.find('\x1e') + 1);
+            for (size_t at = keysAt + 1; at < stored.size();)
+            {
+                size_t end = stored.find('\x1f', at);
+                if (end == std::string::npos) end = stored.size();
+                if (end > at) keys.push_back(stored.substr(at, end - at));
+                at = end + 1;
+            }
+            return keys;
+        };
+        auto loadNegative = [&](const std::string& suffix, CFileSigCacheEntry& out) {
             std::string missReason;
             // LSP analysis also answers from a compile's remembered failure (see the positive key).
-            if ((TryLoadCxxTypeRequestCache(group, negativeKey, /*emitDefinitions*/ false,
-                                            negative, missReason, /*allowDisk*/ true)
-                 || (!emitDefinitions
-                     && TryLoadCxxTypeRequestCache(
-                            group, CxxTypeRequestCacheKey(group, wrapperName, negativeSource,
-                                                          negativeArgs, /*emitDefinitions*/ true)
-                                       + "|" + cacheTag + "|NEG2",
-                            /*emitDefinitions*/ false, negative, missReason, /*allowDisk*/ true)))
-                && negative.macros.size() == 1
-                && negative.macros.front().name == kNegativeCxxRequestMarker)
+            const bool loaded = TryLoadCxxTypeRequestCache(group, negativeKeyFor(emitDefinitions, suffix),
+                                                           /*emitDefinitions*/ false, out, missReason,
+                                                           /*allowDisk*/ true)
+                || (!emitDefinitions
+                    && TryLoadCxxTypeRequestCache(group, negativeKeyFor(true, suffix),
+                                                  /*emitDefinitions*/ false, out, missReason,
+                                                  /*allowDisk*/ true));
+            return loaded && out.macros.size() == 1
+                && out.macros.front().name == kNegativeCxxRequestMarker
+                && std::count(out.macros.front().file.begin(), out.macros.front().file.end(),
+                              '\x1e') == 2;
+        };
+        {
+            CFileSigCacheEntry negative;
+            const bool hit = loadNegative(priorFailures, negative);
+            if (hit)
             {
-                // A remembered failure carries its clang diagnostic after a 0x1e separator.
                 const std::string& stored = negative.macros.front().file;
                 const size_t split = stored.find('\x1e');
+                const size_t keysAt = stored.find('\x1e', split + 1);
                 error = stored.substr(0, split);
                 lastCxxWrapperNoViableAtRequest_ = negative.macros.front().value == 1;
-                lastCxxWrapperCause_ = split == std::string::npos ? std::string()
-                                                                   : stored.substr(split + 1);
+                lastCxxWrapperCause_ = stored.substr(split + 1, keysAt - split - 1);
+                std::vector<std::string> keys = storedFailureKeys(stored);
+                NoteCxxFailedInstantiations(keys);
+                lastCxxWrapperCauseKeys_ = std::move(keys);
                 return false;
             }
         }
         lastCxxWrapperCause_.clear();
         pendingCxxWrapperCause_.clear();
+        lastCxxWrapperCauseKeys_.clear();
+        pendingCxxWrapperCauseKeys_.clear();
         lastCxxWrapperNoViableAtRequest_ = false;
         pendingCxxWrapperNoViableAtRequest_ = false;
         const unsigned parsesBefore = group.primary < cxxImportGroups_.size()
@@ -136,8 +183,10 @@ bool LLVMBackend::RequestGeneratedCxxWrapper(const CxxRequestGroup& group,
             CMacroEntry marker;
             marker.name = kNegativeCxxRequestMarker;
             marker.value = lastCxxWrapperNoViableAtRequest_ ? 1 : 0;
-            marker.file = lastCxxWrapperCause_.empty() ? error
-                                                       : error + '\x1e' + lastCxxWrapperCause_;
+            std::string keys;
+            for (const auto& key : lastCxxWrapperCauseKeys_)
+                keys += (keys.empty() ? "" : "\x1f") + key;
+            marker.file = error + '\x1e' + lastCxxWrapperCause_ + '\x1e' + keys;
             negative.macros.push_back(std::move(marker));
             StoreCxxTypeRequestCache(group, negativeKey, /*emitDefinitions*/ false,
                                      std::move(negative), /*allowDisk*/ true, nullptr);
@@ -150,6 +199,8 @@ bool LLVMBackend::RequestGeneratedCxxWrapper(const CxxRequestGroup& group,
             const std::string demand = emitDefinitions ? CheckCxxDemand(wrapperName) : std::string();
             if (demand.empty()) return true;
             lastCxxWrapperCause_ = demand.starts_with("clang: ") ? demand.substr(7) : demand;
+            if (auto keys = cxxBodyCheckKeys_.find(wrapperName); keys != cxxBodyCheckKeys_.end())
+                lastCxxWrapperCauseKeys_ = keys->second;
             error = lastCxxWrapperCause_;
             // The wrapper's harvest is on disk: remember the refusal too, or a warm compile would
             // reach the verdict without the group and lose the "clang: " form.
@@ -164,14 +215,19 @@ bool LLVMBackend::RequestGeneratedCxxWrapper(const CxxRequestGroup& group,
         }
         lastCxxWrapperCause_ = std::move(pendingCxxWrapperCause_);
         pendingCxxWrapperCause_.clear();
+        lastCxxWrapperCauseKeys_ = std::move(pendingCxxWrapperCauseKeys_);
+        pendingCxxWrapperCauseKeys_.clear();
         lastCxxWrapperNoViableAtRequest_ = pendingCxxWrapperNoViableAtRequest_;
+        NoteCxxFailedInstantiations(lastCxxWrapperCauseKeys_);
         // The selected constructor's stored refusal is the error, so the remembered failure
         // (and every target's diagnostic wording) replays as the same "clang: ..." text.
-        if (const std::string refusal = CxxBodyRefusedWrapperError(group, cacheTag);
+        std::vector<std::string> refusalKeys;
+        if (const std::string refusal = CxxBodyRefusedWrapperError(group, cacheTag, &refusalKeys);
             !refusal.empty())
         {
             error = refusal;
             lastCxxWrapperCause_ = refusal.substr(7);
+            lastCxxWrapperCauseKeys_ = std::move(refusalKeys);
             failureIsBodyRefusal = true;
         }
         // A budget refusal is about this compile, not the wrapper; never remember it.
@@ -238,15 +294,24 @@ bool LLVMBackend::RequestGeneratedCxxWrapperUncached(const CxxRequestGroup& grou
         if (!cached)
         {
             std::string requestDiagnostics;
+            std::vector<std::string> requestKeys;   // FailureKeys of the request's own groups
             std::string failedSource;
             std::string failedSourcePath;
             std::string failedDiagnostics;
             bool incrementalLocationChecked = false;
             bool incrementalErrorsInsideWrapper = false;
+            // Every error sits in a template instantiation (a callee body), none in a header's own
+            // code.
+            bool incrementalErrorsInInstantiations = false;
+            // The TU answered with what an earlier request's headers declared; remembered as a
+            // negative only when the request's own headers declare nothing of that name.
+            bool outsideRequestIncludes = false;
+            bool outsideUnbindable = false;
             auto runRequest = [&](bool emit, cflat_cinterop::ExtractResult& out,
                                   std::string& runError) {
                 incrementalLocationChecked = false;
                 incrementalErrorsInsideWrapper = false;
+                incrementalErrorsInInstantiations = false;
                 cflat_cinterop::ExtractRequest req;
                 req.mainFileName = (std::filesystem::absolute("scratch")
                                     / (wrapperName + ".cpp")).string();
@@ -271,6 +336,19 @@ bool LLVMBackend::RequestGeneratedCxxWrapperUncached(const CxxRequestGroup& grou
                     out = cflat_cinterop::ExtractResult();
                     const bool parsed = incremental->ParseRequest(req, req.source, out, runError);
                     requestDiagnostics = incremental->LastRequestDiagnostics();
+                    requestKeys.clear();
+                    incrementalErrorsInInstantiations =
+                        !incremental->LastRequestDiagnosticGroups().empty();
+                    for (const auto& reported : incremental->LastRequestDiagnosticGroups())
+                    {
+                        if (reported.key.empty()) incrementalErrorsInInstantiations = false;
+                        else if (std::find(requestKeys.begin(), requestKeys.end(), reported.key)
+                                 == requestKeys.end())
+                            requestKeys.push_back(reported.key);
+                    }
+                    DropKnownCxxInstantiationFailures(incremental->LastRequestDiagnosticGroups(),
+                                                      requestDiagnostics, runError, out.firstError,
+                                                      out.firstErrorNoViableAtRequest);
                     incrementalLocationChecked = true;
                     incrementalErrorsInsideWrapper = incremental->LastRequestErrorsInsideSourceRange(
                         req.source, req.source);
@@ -278,6 +356,24 @@ bool LLVMBackend::RequestGeneratedCxxWrapperUncached(const CxxRequestGroup& grou
                     failedSourcePath = req.mainFileName;
                     failedDiagnostics = requestDiagnostics.empty() ? runError : requestDiagnostics;
                     if (!parsed) return false;
+                    // The TU keeps headers earlier requests brought in, the result is keyed on this
+                    // request's: refuse a wrapper bound through them, as a cold compile would.
+                    if (const std::vector<std::string> outside = incremental->UsesOutsideRequestIncludes(
+                            wrapperName, req.source, &outsideUnbindable);
+                        !outside.empty())
+                    {
+                        if (verbose)
+                            for (const std::string& use : outside)
+                                std::cout << std::format("[verbose] C++ wrapper '{}' in '{}' uses '{}', "
+                                                         "which its request's includes do not reach\n",
+                                                         wrapperName, group.label, use);
+                        outsideRequestIncludes = true;
+                        incrementalErrorsInsideWrapper = false;
+                        runError = std::format("the C++ call uses '{}', which the import lines it "
+                                               "is resolved against do not include", outside.front());
+                        failedDiagnostics = runError;
+                        return false;
+                    }
                     if (req.source.find(kCxxWrapperPidDecl) != std::string::npos)
                         incremental->RememberPrefixSource(kCxxWrapperPidDecl);
                     if (req.source.find(CxxClosureWrapperPreamble()) != std::string::npos)
@@ -287,6 +383,8 @@ bool LLVMBackend::RequestGeneratedCxxWrapperUncached(const CxxRequestGroup& grou
                     RememberGeneratedCxxRecords(*incremental, wrapperSource);
                     return true;
                 }
+                // NOINC2: the headers' own body errors are an earlier chunk's in incremental mode.
+                req.tolerateBodyErrors = true;
                 const std::string pch = EnsureCxxRequestPch(group, req.args);
                 if (!pch.empty())
                 {
@@ -303,6 +401,9 @@ bool LLVMBackend::RequestGeneratedCxxWrapperUncached(const CxxRequestGroup& grou
                 failedSource = req.source;
                 failedSourcePath = req.mainFileName;
                 failedDiagnostics = runError;
+                // NOINC2: the one-shot TU's clang text is the cause, as a chunk's diagnostics are.
+                requestDiagnostics = ran ? out.firstError : runError;
+                requestKeys.clear();
                 if (ran && (pch.empty() || wrapperFound())) return ran;
                 if (pch.empty()) return false;
                 // See RunCxxTypeRequests: a PCH may be recovered into an AST that harvests
@@ -316,6 +417,7 @@ bool LLVMBackend::RequestGeneratedCxxWrapperUncached(const CxxRequestGroup& grou
                 failedSource = full.source;
                 failedSourcePath = full.mainFileName;
                 failedDiagnostics = runError;
+                requestDiagnostics = retryRan ? out.firstError : runError;
                 if (retryRan && (!ran || wrapperFound()))
                     DropCxxRequestPch(pch);
                 return retryRan;
@@ -327,6 +429,7 @@ bool LLVMBackend::RequestGeneratedCxxWrapperUncached(const CxxRequestGroup& grou
             {
                 error = FirstCxxErrorLine(probeError);
                 pendingCxxWrapperCause_ = requestDiagnostics;
+                pendingCxxWrapperCauseKeys_ = requestKeys;
                 pendingCxxWrapperNoViableAtRequest_ = probe.firstErrorNoViableAtRequest;
                 if (failureInsideWrapper != nullptr)
                 {
@@ -340,6 +443,12 @@ bool LLVMBackend::RequestGeneratedCxxWrapperUncached(const CxxRequestGroup& grou
                     if (!*failureInsideWrapper && wrapperName.starts_with("__cflat_ctor_")
                         && !requestDiagnostics.empty())
                         *failureInsideWrapper = true;
+                    // A conversion operator template wrapper is as closed (one receiver, one target):
+                    // its instantiated body's refusal is remembered under this compile's failures.
+                    if (cacheTag == "CONVERSION_OPERATOR_TEMPLATE" && incrementalLocationChecked
+                        && incrementalErrorsInInstantiations)
+                        *failureInsideWrapper = true;
+                    if (outsideRequestIncludes) *failureInsideWrapper = outsideUnbindable;
                 }
                 return false;
             }
@@ -357,6 +466,7 @@ bool LLVMBackend::RequestGeneratedCxxWrapperUncached(const CxxRequestGroup& grou
                     : probeSig != nullptr && !probeSig->bindRefusal.empty()
                         ? probeSig->bindRefusal : probeError);
                 pendingCxxWrapperCause_ = requestDiagnostics;
+                pendingCxxWrapperCauseKeys_ = requestKeys;
                 pendingCxxWrapperNoViableAtRequest_ = !probe.firstError.empty()
                     && probe.firstErrorNoViableAtRequest;
                 if (failureInsideWrapper != nullptr)
@@ -368,6 +478,11 @@ bool LLVMBackend::RequestGeneratedCxxWrapperUncached(const CxxRequestGroup& grou
                             failedSourcePath, failedSource, wrapperSource);
                     if (!*failureInsideWrapper && wrapperName.starts_with("__cflat_ctor_")
                         && !requestDiagnostics.empty())
+                        *failureInsideWrapper = true;
+                    // A conversion operator template wrapper is as closed (one receiver, one target):
+                    // its instantiated body's refusal is remembered under this compile's failures.
+                    if (cacheTag == "CONVERSION_OPERATOR_TEMPLATE" && incrementalLocationChecked
+                        && incrementalErrorsInInstantiations)
                         *failureInsideWrapper = true;
                     // A default initializer whose re-read binds differently: remember the verdict.
                     if (wrapperName.starts_with("__cflat_dfi_") && probeSig != nullptr
@@ -410,6 +525,14 @@ bool LLVMBackend::RequestGeneratedCxxWrapperUncached(const CxxRequestGroup& grou
                 {
                     error = FirstCxxErrorLine(emitted.firstError.empty()
                         ? emittedError : emitted.firstError);
+                    // NOINC2: a tolerated header body error leaves no first error; the refused
+                    // wrapper names it.
+                    if (error.empty() && emittedSig != nullptr && !UseCxxIncrementalRequests())
+                    {
+                        error = FirstCxxErrorLine(emittedSig->bindRefusal);
+                        pendingCxxWrapperCause_ = emittedSig->refusalCause;
+                        pendingCxxWrapperCauseKeys_.clear();
+                    }
                     return false;
                 }
                 raw = std::move(emitted);
@@ -3863,6 +3986,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
         {
             const std::string originalWrapperError = wrapperError;
             const std::string originalWrapperCause = lastCxxWrapperCause_;
+            const std::vector<std::string> originalWrapperCauseKeys = lastCxxWrapperCauseKeys_;
             const std::string causeLine = CxxFirstDiagnosticLine(originalWrapperCause);
             const bool constructorRefusal = causeLine.find("deleted constructor") != std::string::npos
                 || causeLine.find("private constructor") != std::string::npos;
@@ -3938,6 +4062,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                     {
                         wrapperError = originalWrapperError;
                         lastCxxWrapperCause_ = originalWrapperCause;
+                        lastCxxWrapperCauseKeys_ = originalWrapperCauseKeys;
                     }
                 }
             }
@@ -4158,6 +4283,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                 return true;
             }
             const std::string forwardedCause = lastCxxWrapperCause_;
+            const std::vector<std::string> forwardedCauseKeys = lastCxxWrapperCauseKeys_;
             CSigEntry literalBound;
             std::string literalError;
             if (RequestGeneratedCxxWrapper(group, makeWrapperInput(literalName, literalCalls),
@@ -4173,7 +4299,11 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
             else if (wrapperError.find("consteval") != std::string::npos
                      && literalError.find("unavailable") != std::string::npos)
                 wrapperError = std::move(literalError);
-            else lastCxxWrapperCause_ = forwardedCause;
+            else
+            {
+                lastCxxWrapperCause_ = forwardedCause;
+                lastCxxWrapperCauseKeys_ = forwardedCauseKeys;
+            }
         }
         if (!wrapped)
         {

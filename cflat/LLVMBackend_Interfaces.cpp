@@ -64,7 +64,10 @@ void LLVMBackend::CreateInterfaceDefinition(const std::string& name, const std::
                 && !expectedError.empty() && messageIt->second.find(expectedError) != std::string::npos)
             {
                 if (!diagnosticSink_)
+                {
+                    NotePrintedDiagnostic("PASS: expected error received");
                     std::cout << "PASS: expected error received\n";
+                }
                 throw ExpectedErrorReceived{};
             }
             return;

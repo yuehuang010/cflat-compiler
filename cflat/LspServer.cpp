@@ -1065,7 +1065,7 @@ private:
         std::string word = extractWordAt(text, line, character);
         auto index = GetCurrentIndex();
         std::string receiver;
-        const SymbolDef* def = index->LookupResolvedCall(filePath, line + 1, character);
+        const SymbolDef* def = index->LookupResolvedCall(filePath, line + 1, character, word);
         if (!def)
             def = ResolveQualifiedSymbol(index.get(), text, line, character, word, receiver);
 
@@ -1409,7 +1409,7 @@ private:
         // lookup. An unqualified Lookup(word) on a method name like "get" could
         // otherwise hijack the answer with a same-named top-level function.
         std::string receiver;
-        const SymbolDef* def = index->LookupResolvedCall(filePath, line + 1, character);
+        const SymbolDef* def = index->LookupResolvedCall(filePath, line + 1, character, word);
         if (!def)
             def = ResolveQualifiedSymbol(index.get(), text, line, character, word, receiver);
 

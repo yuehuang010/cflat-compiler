@@ -43,7 +43,9 @@ import sys
 
 CALL_NAMES = ("LogErrorMessage", "LocalizeMessage", "localizeMessage_")
 LEGACY_NAME = "LogError"
-GUARD_CALL_NAMES = CALL_NAMES + ("LogErrorContext", LEGACY_NAME)
+# Positionless variant of LogError (environment errors); counted as legacy too.
+LEGACY_NAMES = (LEGACY_NAME, "LogErrorNoPosition")
+GUARD_CALL_NAMES = CALL_NAMES + ("LogErrorContext",) + LEGACY_NAMES
 FORBIDDEN_FORMAT_ARGUMENT_RE = re.compile(
     r"^(?:(?:[A-Za-z_][A-Za-z0-9_]*\.)+TypeName|mangled[A-Za-z0-9_]*)$")
 
@@ -360,7 +362,7 @@ def scan_file(path, problems):
             })
 
     legacy = []
-    for call_name in ("LogErrorContext", LEGACY_NAME):
+    for call_name in ("LogErrorContext",) + LEGACY_NAMES:
         for start in find_call_starts(text, code_positions, call_name):
             paren = next_code_char(text, start + len(call_name), code_set)
             if paren < 0 or text[paren] != '(':
@@ -374,7 +376,7 @@ def scan_file(path, problems):
                 continue
             site = "%s:%d" % (name, line_of(text, start))
             check_forbidden_format_arguments(argument_text, site, problems)
-            if call_name == LEGACY_NAME:
+            if call_name in LEGACY_NAMES:
                 legacy.append(site)
 
     return entries, legacy

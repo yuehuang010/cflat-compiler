@@ -1,0 +1,17 @@
+// cpp-wrapper-request-group-omits-type-dependencies: `wreach.pick(leaf)` is requested in the
+// group of cpp_wrapreach_a.hpp with cpp_wrapreach_b.hpp as a dependency, so b's header stays in
+// that group's TU (live, or replayed from the cache on a warm run). `wreach.pick(1.5)` is keyed
+// on a's header alone; pre-fix it bound b's constrained overload there (100) and cached that
+// under a's key, where a compile in the other order binds a's template (1).
+import cpp "cpp_wrapreach_a.hpp";
+import cpp "cpp_wrapreach_b.hpp";
+
+extern int main()
+{
+    wreachq.Leaf leaf = wreachq.Leaf(4);
+    int first = wreach.pick(leaf);
+    expect_error("which the import lines it is resolved against do not include") {
+        int second = wreach.pick(1.5);
+    }
+    return first;
+}

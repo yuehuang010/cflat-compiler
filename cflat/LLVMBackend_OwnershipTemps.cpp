@@ -1582,6 +1582,11 @@ void LLVMBackend::LogRawError(const std::string& message) const
         EmitError(cflat_cinterop::DemangleGeneratedCflatStructNames(message));
 }
 
+void LLVMBackend::LogErrorNoPosition(const std::string& message) const
+{
+        EmitError(cflat_cinterop::DemangleGeneratedCflatStructNames(message), {}, /*positioned*/ false);
+}
+
 bool LLVMBackend::ReportArrayViewInstantiationFailure(const std::string& formedType) const
 {
         const auto& origin = gts.activeInstantiationOrigin;
@@ -1600,7 +1605,7 @@ bool LLVMBackend::ReportArrayViewInstantiationFailure(const std::string& formedT
         return true;
     }
 
-void LLVMBackend::EmitError(std::string message, const std::string& sourceMessage) const
+void LLVMBackend::EmitError(std::string message, const std::string& sourceMessage, bool positioned) const
 {
         ++emitErrorCount_;
         // Speculative compile-time evaluation: swallow the diagnostic and unwind. The construct
@@ -1634,11 +1639,14 @@ void LLVMBackend::EmitError(std::string message, const std::string& sourceMessag
             diagnosticSink_(sourceFileName, currentLine, currentColumn, message, 1);
             throw CompilerAbortException{ message, sourceFileName, currentLine, currentColumn };
         }
-        std::cout << std::format("{}({},{}): {}\n", sourceFileName, currentLine, currentColumn, message);
+        NotePrintedDiagnostic(positioned ? std::format("{}({},{}): {}", sourceFileName, currentLine,
+                                                       currentColumn, message) : message);
+        std::cout << printedDiagnostics_.back() << "\n";
         if (!expectedError.empty())
         {
             if (isExpectedMatch)
             {
+                NotePrintedDiagnostic("PASS: expected error received");
                 std::cout << "PASS: expected error received\n";
                 throw ExpectedErrorReceived{};
             }
@@ -1654,6 +1662,7 @@ void LLVMBackend::EmitError(std::string message, const std::string& sourceMessag
             throw CompilerAbortException{ message, sourceFileName, currentLine, currentColumn };
         // exit() skips ~LLVMBackend; a disk-cache worker must not outlive static teardown.
         const_cast<LLVMBackend*>(this)->JoinCHeaderDiskCacheWriters();
+        if (cxxDemandRetryFail_) std::exchange(const_cast<LLVMBackend*>(this)->cxxDemandRetryFail_, nullptr)();
         exit(1);
     }
 

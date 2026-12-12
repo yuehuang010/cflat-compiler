@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <vector>
 #include <string>
+#include <unordered_map>
 #include <cstring>
 #include <algorithm>
 #include <cctype>
@@ -757,6 +758,8 @@ int main(int argc, char* argv[])
          * stderr captured up to its companions: shown only if the retry fails before them. The
          * time trace restarts so it describes the compile that produced the output.
          */
+        std::unordered_map<std::string, int> alreadyShown;
+        for (const std::string& line : compilerHolder->PrintedDiagnostics()) ++alreadyShown[line];
         compilerHolder = std::make_unique<LLVMBackend>();
         if (int rc = configureCompiler(*compilerHolder); rc >= 0) return rc;
         compilerHolder->SetCxxDemandCacheBypass(true);
@@ -786,24 +789,35 @@ int main(int argc, char* argv[])
             CFLAT_DUP2(savedOut, 1);
             CFLAT_DUP2(savedErr, 2);
         };
+        // Shows the retry's captured output minus the diagnostics the first attempt printed.
+        auto showCaptured = [&]() {
+            if (!captured || resumed) return;
+            resume();
+            std::rewind(capture);
+            std::string text;
+            char buffer[4096];
+            size_t n = 0;
+            while ((n = std::fread(buffer, 1, sizeof(buffer), capture)) > 0) text.append(buffer, n);
+            for (size_t pos = 0; pos < text.size();)
+            {
+                size_t end = text.find('\n', pos);
+                if (end == std::string::npos) end = text.size();
+                auto shown = alreadyShown.find(text.substr(pos, end - pos));
+                if (shown != alreadyShown.end() && shown->second > 0) --shown->second;
+                else std::fwrite(text.data() + pos, 1, std::min(end + 1, text.size()) - pos, stdout);
+                pos = end + 1;
+            }
+            std::fflush(stdout);
+        };
         // Past the companions the retry reports new things (linking), so show them live.
         compilerHolder->SetCxxDemandRetryResume(resume);
+        // An error the cached attempt did not hit exits before the companions: show it.
+        compilerHolder->SetCxxDemandRetryFailure(showCaptured);
         ok = compilerHolder->Compile(args);
         compilerHolder->SetCxxDemandRetryResume(nullptr);
-        const bool replay = captured && !resumed;
+        compilerHolder->SetCxxDemandRetryFailure(nullptr);
+        if (!ok) showCaptured();
         resume();
-        if (replay)
-        {
-            if (!ok)
-            {
-                std::rewind(capture);
-                char buffer[4096];
-                size_t n = 0;
-                while ((n = std::fread(buffer, 1, sizeof(buffer), capture)) > 0)
-                    std::fwrite(buffer, 1, n, stdout);
-                std::fflush(stdout);
-            }
-        }
         if (savedOut >= 0) CFLAT_CLOSE(savedOut);
         if (savedErr >= 0) CFLAT_CLOSE(savedErr);
         if (capture != nullptr) std::fclose(capture);

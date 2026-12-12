@@ -1,6 +1,7 @@
 import cpp "vector";
 import cpp "cpp_interop_lvalue_sink.h";
 import cpp "cpp_interop_sink_cause.h";
+import cpp "cpp_interop_cachewarm.h";
 
 [cpp] struct SinkCheck : cplv.Module
 {
@@ -54,6 +55,71 @@ extern int main()
         OtherSink local = default;
         OtherSink* pointer = &local;
         values.add(pointer);
+    }
+    // put2's own first error is 'nosuch', though put already failed in a same-named overload.
+    expect_error("into parameter 't' of 'put': its copy constructor is deleted") {
+        OverloadBox box = default;
+        OverloadSink local = default;
+        box.put(local);
+    }
+    expect_error("(clang: no member named 'nosuch' in 'OverloadSink')") {
+        OverloadBox box = default;
+        OverloadSink local = default;
+        box.put2(local);
+    }
+    // Same error text and innermost note in both helper overloads: put2 keeps its own copy error.
+    expect_error("into parameter 't' of 'put': its copy constructor is deleted") {
+        SameTextBox box = default;
+        OverloadSink local = default;
+        box.put(local);
+    }
+    expect_error("into parameter 't' of 'put2': its copy constructor is deleted") {
+        SameTextBox box = default;
+        OverloadSink local = default;
+        box.put2(local);
+    }
+    // A body verdict the cache serves warm, then a live request failing at another location.
+    expect_error("(clang: call to deleted constructor of 'OtherSink')") {
+        SameTextVerdictBox<OtherSink> box = default;
+        OtherSink local = default;
+        box.put(local);
+    }
+    expect_error("into parameter 't' of 'put2': its copy constructor is deleted") {
+        SameTextLiveBox box = default;
+        OtherSink local = default;
+        box.put2(local);
+    }
+    // Two local classes named L: put2's own failure in cpsink3::f<L> is not put's.
+    expect_error("put' accepts these argument types (LocalTypeBox, OverloadSink) (clang: no member named 'nosuch' in 'L')") {
+        LocalTypeBox box = default;
+        OverloadSink local = default;
+        box.put(local);
+    }
+    expect_error("put2' accepts these argument types (LocalTypeBox, OverloadSink) (clang: no member named 'nosuch' in 'L')") {
+        LocalTypeBox box = default;
+        OverloadSink local = default;
+        box.put2(local);
+    }
+    // Refusing one put overload leaves the sibling available for the next call.
+    expect_error("(clang: call to deleted constructor of 'OverloadSink')") {
+        SharedHelperBox<OverloadSink> box = default;
+        OverloadSink local = default;
+        box.put(local, 0);
+    }
+    expect_error("(clang: call to deleted constructor of 'OverloadSink')") {
+        SharedHelperBox<OverloadSink> box = default;
+        OverloadSink local = default;
+        box.put(local, 0L);
+    }
+    expect_error("(clang: call to deleted constructor of 'OverloadSink')") {
+        CacheWarmPlainBox box = default;
+        OverloadSink local = default;
+        box.put(local, 0);
+    }
+    expect_error("(clang: call to deleted constructor of 'OverloadSink')") {
+        CacheWarmPlainBox box = default;
+        OverloadSink local = default;
+        box.put(local, 0L);
     }
     return 0;
 }

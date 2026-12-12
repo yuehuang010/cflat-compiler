@@ -519,6 +519,10 @@ struct NewTempBox<T> { T value; };
 struct CppListHolder { cpplist.Plain item = default; int tag = 0; };
 // A struct field holding a std::unique_ptr: move-assigned from a prvalue, destroyed implicitly.
 struct UniquePtrFieldHolder { std.unique_ptr<cppon.Cls> p = default; };
+// TMPLHDR: a field and a parameter / return typed by a pointer typedef over an unpublished
+// class template specialization (test 39903).
+struct TmplhdrLaterHolder { cppon.LaterBox2<long>.later_ptr p = nullptr; };
+cppon.LaterBox2<long>.later_ptr TmplhdrLaterPass(cppon.LaterBox2<long>.later_ptr p) { return p; }
 struct T304NativeFoo { int value = 3; };
 int t255CppDtor = 0;
 struct T255CppLeaf { int value = 0; };
@@ -26766,6 +26770,29 @@ extern int main()
             cppon.Later<cppon.Cls> seen = default;
             cppon.LaterBox<cppon.Cls>.later_ptr later = &seen;
             if (later->v != 7) return 3662;
+        }
+        // A pointer typedef over a specialization no CFlat spelling published binds that
+        // specialization (requested by name), not void*; master refused every typedef here.
+        {
+            cppon.LaterBox2<long> q = default;
+            cppon.LaterBox2<long>.later_ptr later = q.mkl();
+            cppon.LaterBox2<long>.later_cptr readOnly = later;
+            cppon.LaterBox2<long>.later_pp slot = &later;
+            cppon.LaterBox4<long>.lp2 chained = later;
+            cppon.LaterBox2<short>.later_ptr none = nullptr;
+            cppon.LaterBox2<i64>.later_ptr never = nullptr;
+            if (later->v != 7 || readOnly->v != 7 || (*slot)->v != 7 || chained->v != 7
+                || cppon.useLaterL(later) != 7 || cppon.useLaterS(none) != 100 || never != nullptr)
+                return 39902;
+            // Field, parameter / return, std container element, nested member template.
+            TmplhdrLaterHolder holder = default;
+            holder.p = TmplhdrLaterPass(later);
+            std.vector<cppon.LaterBox2<long>.later_ptr> laters;
+            laters.push_back(holder.p);
+            cppon.LaterBox2<long>.inner_ptr inner = q.mki();
+            if (holder.p->v != 7 || laters[0]->v != 7 || inner->w != 9
+                || cppon.useLaterInner(inner) != 9 || cppon.mkLaterInner()->w != 12)
+                return 39903;
         }
     }
     {

@@ -22,8 +22,9 @@ struct OnHolderCounted
 
 extern int main()
 {
-    // A pointer typedef over an unpublished class template specialization is refused, not void*.
-    expect_error("named 'later_ptr'") {
+    // A pointer typedef over an unpublished class template specialization binds that specialization,
+    // not void*: converting it to an unrelated class pointer is refused, as in clang.
+    expect_error("cannot convert 'cppon.Later<cppon.Cls>*' to 'cppon.Cls*' implicitly") {
         cppon.LaterBox<cppon.Cls>.later_ptr later = nullptr;
         cppon.Cls* c = later;
     }

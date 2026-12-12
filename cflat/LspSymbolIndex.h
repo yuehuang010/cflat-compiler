@@ -1,6 +1,8 @@
 #pragma once
 #include <string>
 #include <vector>
+#include <map>
+#include <tuple>
 #include <unordered_map>
 
 enum class SymbolKind { Function, Struct, Interface, Namespace, TypeAlias, Field, Variable };
@@ -78,6 +80,9 @@ public:
                               int length, const std::string& targetName);
     const SymbolDef* LookupResolvedCall(const std::string& file, int line,
                                         int column) const;
+    // Only a covering entry whose target's short name is `word` (the identifier at the cursor).
+    const SymbolDef* LookupResolvedCall(const std::string& file, int line, int column,
+                                        const std::string& word) const;
     void MergeFrom(const LspSymbolIndex& other);
     void MergeVariablesFrom(const LspSymbolIndex& other);
     const SymbolDef* Lookup(const std::string& name) const;
@@ -117,6 +122,7 @@ public:
     std::vector<const FunctionRange*> FunctionsIn(const std::string& file) const;
 
 private:
+    static std::string DisplayTypeFor(const std::string& typeName, const std::string& displayTypeName);
     // Records `def` under its displayName for Lookup's fallback; entries are re-checked on use,
     // so an overwrite or erase in symbols_ needs no bookkeeping here.
     void NoteDisplayName(const SymbolDef& def);
@@ -124,6 +130,9 @@ private:
     std::unordered_map<std::string, std::vector<std::string>> displayNameKeys_;
     std::vector<FunctionRange> functionRanges_;
     std::vector<ResolvedCallReference> resolvedCalls_;
+    // (file, line, column) -> index into resolvedCalls_; first entry wins, as a linear scan would.
+    std::map<std::tuple<std::string, int, int>, size_t> resolvedCallAt_;
+    void RebuildResolvedCallIndex();
     std::unordered_map<std::string, VariableInfo> variables_;
     std::unordered_map<std::string, std::vector<VariableInfo>> variableLocations_;
     std::vector<UnusedCandidate> candidates_;

@@ -4481,7 +4481,10 @@ private:
 
     void LogError(const std::string& message) const;
     void LogRawError(const std::string& message) const;
-    void EmitError(std::string message, const std::string& sourceMessage = {}) const;
+    // Command-environment error (bad MACOSX_DEPLOYMENT_TARGET): printed without a source position.
+    void LogErrorNoPosition(const std::string& message) const;
+    void EmitError(std::string message, const std::string& sourceMessage = {},
+                   bool positioned = true) const;
     mutable size_t emitErrorCount_ = 0;  // every EmitError; a memoized cleanup region must add none
     void LogErrorMessage(const std::string& englishTemplate,
                          const std::vector<std::string>& arguments = {}) const;
@@ -5165,6 +5168,7 @@ private:
     void PersistCxxLookupTaint(const std::string& groupKey,
                               const std::vector<std::string>& bodyKeys);
     bool ReplayCxxDemandChunks(const std::string& groupKey, std::string& error);
+    bool ReplayCxxDemandChunksOnce(const std::string& groupKey, std::string& error);
     /*
      * Lazy-body lookup taint (a replayed body bound a declaration written after it): persist
      * the no-defer keys, discard the group and re-parse it once with bodies in place. Fails
@@ -5942,6 +5946,8 @@ private:
         std::string cxxDemandGroupKey;
         cflat_cinterop::ExtractResult::DemandReplayChunk cxxDemandReplayChunk;
         std::vector<std::pair<std::string, std::string>> cxxBodyChecks;
+        // Per checked symbol with a failed verdict, the FailureKeys the verdict quotes.
+        std::map<std::string, std::vector<std::string>> cxxBodyCheckKeys;
         std::vector<std::string> cxxLookupTaintedBodies;
         uint64_t lastUse = 0;  // cFileSigCacheClock_ stamp of the last hit or insert
         size_t rows = 0;       // summed size of every vector above, for the row budget
@@ -6238,6 +6244,10 @@ private:
     std::unordered_map<std::string, CoreJsonCacheEntry> coreMetaJsonCache_;
     std::unordered_map<std::string, CoreJsonCacheEntry> coreSymbolsJsonCache_;
     // isCore selects the process-wide shared cache; a user import is cached per backend.
+    // [cpp] struct names of `tu` and its .cb import closure, before any `import cpp` registers.
+    void PreRegisterCppStructNamesInImportClosure(const std::string& path,
+                                                  CFlatParser::TranslationUnitContext* tu,
+                                                  std::unordered_set<std::string>& seen);
     CachedParseTree* GetOrParseFile(const std::string& canonicalPath, const std::string& displayName,
                                     bool isCore);
     bool CheckParseNestingDepth(antlr4::CommonTokenStream& tokens, const std::string& fileName);
@@ -8027,6 +8037,25 @@ private:
     void ValidateCxxStaticMemberDemandAtUseSite(const std::string& symbol);
     void RefuseCxxDemandMember(const std::string& symbol, const std::string& error);
     std::unordered_map<std::string, std::string> cxxBodyChecks_;
+    /*
+     * The FailureKey (CxxIncrementalGroup::DiagnosticGroup::key) of each error an earlier failed
+     * C++ request or body verdict of this compile reported inside an instantiation, whether clang
+     * ran or the cache served the failure. Clang instantiates a specialization once per TU, so a
+     * later request in a cold TU never reports it again; DropKnownCxxInstantiationFailures hides
+     * it the same way when warm. cxxBodyCheckKeys_: the keys of each cxxBodyChecks_ refusal.
+     */
+    std::unordered_set<std::string> cxxFailedInstantiations_;
+    // (group key, body symbol) of served failing body checks the group's live TU has not seen yet.
+    std::vector<std::pair<std::string, std::string>> pendingServedBodyFailures_;
+    void DrainServedBodyFailures(const std::string& groupKey);
+    bool servedFailureDrain_ = false;
+    std::unordered_map<std::string, std::vector<std::string>> cxxBodyCheckKeys_;
+    void NoteCxxFailedInstantiations(const std::vector<std::string>& keys);
+    // Drops the error groups whose own failure is a known one (never all of them) from
+    // `diagnostics`, re-pointing `firstError` / `noViableAtRequest` at the first kept group.
+    void DropKnownCxxInstantiationFailures(
+        const std::vector<CxxIncrementalGroup::DiagnosticGroup>& groups, std::string& diagnostics,
+        std::string& firstError, std::string& resultFirstError, bool& noViableAtRequest) const;
     std::unordered_set<std::string> cxxStaticMemberSymbols_;
     // Body verdicts persisted per request group and per import cohort. One file each holds every
     // verdict of a compile (keys carry no symbol) and is written once by FlushCxxDemandVerdicts.
@@ -8038,6 +8067,7 @@ private:
         std::filesystem::file_time_type stamp{};
         CxxRequestGroup group;
         std::map<std::string, std::string> known;   // loaded from disk plus this compile's
+        std::map<std::string, std::vector<std::string>> knownKeys;  // FailureKeys per symbol
         std::vector<std::string> lookupTaintedBodies;
         bool dirty = false;
     };
@@ -8659,6 +8689,9 @@ private:
     // After a successful incremental parse: remember each generated record definition in
     // `source`, so a later prefix combining that record differently skips it.
     void RememberGeneratedCxxRecords(CxxIncrementalGroup& incremental, const std::string& source) const;
+    // Fallback (one-shot) TU: the generated [cpp] struct definitions `source` names but does not
+    // hold, dependencies first - what an incremental TU already has from an earlier chunk.
+    std::string MissingGeneratedCxxRecordDefinitions(const std::string& source) const;
     void GeneratedCxxDefinitionsFor(const std::vector<std::string>& cflatTypeNames,
                                     std::string& outSource,
                                     std::set<size_t>& outDependencyGroups,
@@ -11884,8 +11917,14 @@ public:
     void RecordCppStructBase(const std::string& structName, const std::string& baseName);
     void RegisterCppStructName(const std::string& structName);
     bool IsCppStructName(const std::string& structName) const;
+    // A C++ import record named like a [cpp] struct is keyed `__cflat_import.<name>` ("" = no collision).
+    std::string CxxImportCollisionKey(const std::string& name) const;
+    std::string CxxImportCollisionIdentity(const std::string& identity) const;
+    // The CFlat key RegisterCRecords gives `r` (its vector keeps the program-independent name).
+    std::string CxxRegisteredRecordName(const CRecordEntry& r) const;
     std::string CanonicalGeneratedCxxIdentity(const std::string& identity) const;
-    std::string CanonicalCxxForeignIdentity(const std::string& spelling) const;
+    // clangSpelling: a bare [cpp] struct name in `spelling` is the same-named import.
+    std::string CanonicalCxxForeignIdentity(const std::string& spelling, bool clangSpelling = false) const;
     void RegisterCppStructProtectedBaseMembers(const std::string& structName);
     bool GetCppStructBase(const std::string& structName, std::string& baseName) const;
     bool GetCxxTypeOwnerGroup(const std::string& typeName, size_t& group) const;
@@ -12786,8 +12825,10 @@ public:
     void ValidateCxxDemandAtUseSite(const std::string& symbol);
     // The stored body refusal ("clang: ...") of a constructor the newest wrapper request of
     // `group` selected, recording it first; empty when no body-refused constructor was selected.
+    // `keys` (optional) receives the FailureKeys stored with that refusal.
     std::string CxxBodyRefusedWrapperError(const CxxRequestGroup& group,
-                                           const std::string& cacheTag);
+                                           const std::string& cacheTag,
+                                           std::vector<std::string>* keys = nullptr);
     std::string CxxConstructorBodyRefusalError(
         const CxxClassInfo::Structor* selected) const;
     std::string CxxConstructorCopySinkError(
@@ -13025,6 +13066,8 @@ public:
     bool IsCxxGlobalClassTemplateSpecializationSpelling(const std::string& spelling) const;
     // Re-entry guard for retrying a specialization's refused signature after registration.
     std::set<std::string> cxxRefusedMemberRebindInFlight_;
+    // NOINC2: "type.member" whose fallback body retry is running (a mapped-but-bodiless member).
+    std::set<std::string> cxxFallbackBodyRetryInFlight_;
     // Re-entry guard for the inherited-member rebind above (a diamond can reach one base twice).
     std::set<std::string> cxxInheritedRebindInFlight_;
     // Re-entry guard for the one refused-member retry after overload resolution fails.
@@ -13278,6 +13321,10 @@ public:
     // The clang errors and notes behind the newest failed RequestGeneratedCxxWrapper.
     std::string lastCxxWrapperCause_;
     std::string pendingCxxWrapperCause_;
+    // FailureKeys of those causes: the request's own error groups, or the keys a served entry
+    // or body verdict stored (never derived from the cause text).
+    std::vector<std::string> lastCxxWrapperCauseKeys_;
+    std::vector<std::string> pendingCxxWrapperCauseKeys_;
     // The newest failed RequestGeneratedCxxWrapper's first error is "no viable operator" /
     // "invalid operands" at the wrapper's own expression (round-trips in the NEG request cache).
     bool lastCxxWrapperNoViableAtRequest_ = false;
@@ -15745,6 +15792,11 @@ public:
     bool CxxDemandRetryRequested() const { return cxxDemandRetry_; }
     // Called once the retry's companions are in: output from there on is new, not a repeat.
     void SetCxxDemandRetryResume(std::function<void()> resume) { cxxDemandResume_ = std::move(resume); }
+    // Called when the retry fails with exit(1) before its companions: shows its captured output.
+    void SetCxxDemandRetryFailure(std::function<void()> fail) { cxxDemandRetryFail_ = std::move(fail); }
+    // Diagnostic and PASS lines this compile printed, so the retry shows only new ones.
+    const std::vector<std::string>& PrintedDiagnostics() const { return printedDiagnostics_; }
+    void NotePrintedDiagnostic(std::string line) const { printedDiagnostics_.push_back(std::move(line)); }
     // Cached demand chunks were replayed into a group this compile. The only failure that can
     // cost is at link (a symbol the cold compile would have defined), so the link output is held
     // back and a failing link requests the cold retry (RunLinkerProcess).
@@ -15758,6 +15810,8 @@ public:
                                      std::string& error, llvm::StringRef driverName = {});
     static void RelayLinkerStderr(llvm::StringRef text, llvm::StringRef driverName = {});
     std::function<void()> cxxDemandResume_;
+    std::function<void()> cxxDemandRetryFail_;
+    mutable std::vector<std::string> printedDiagnostics_;
     bool LoadIsolatedPolicy(const std::string& path);
     void SetIsolatedPolicy(const IsolatedPolicy& policy);
     std::optional<IsolatedPolicy> GetIsolatedPolicy() const;
@@ -16062,7 +16116,8 @@ public:
     // 358: C++ function-pointer reference-to-pointer params record their referent depth ("crd").
     // 359: a `T** const* &`-style fn-ptr param masks every referent level's const.
     // 360: a flagged `T**&` fn-ptr param keeps IsCxxRefToPointer ("crp").
-    static constexpr int kCHeaderCacheVersion = 360;
+    // 361: failed C++ body verdicts ("locs") and NEG2 refusals carry their FailureKeys.
+    static constexpr int kCHeaderCacheVersion = 361;
     static std::string CompilerBuildStamp();
     static std::string EffectiveBuildStamp();
     // THE switch for "the compiler build is part of cache entry validity": header/request

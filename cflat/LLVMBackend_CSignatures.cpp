@@ -1650,7 +1650,7 @@ int LLVMBackend::ClassifyCxxSignatureSpelling(const std::string& spelling,
             if (globalTemplateOpen == std::string::npos
                 || !HasCxxClassTemplate(named.substr(0, globalTemplateOpen)))
                 return 0;
-            identity = CanonicalCxxForeignIdentity(named);
+            identity = CanonicalCxxForeignIdentity(named, /*clangSpelling*/ true);
             return identity.empty() ? 3 : 2;
         }
         if (named.find('<') == std::string::npos)
@@ -1667,7 +1667,7 @@ int LLVMBackend::ClassifyCxxSignatureSpelling(const std::string& spelling,
             bool mappedForeign = false;
             if (TryMapCxxForeignSpelling(foreignLookupSpelling, mapped, mappedForeign)
                 && mappedForeign) return 0;
-            identity = CanonicalCxxForeignIdentity(named);
+            identity = CanonicalCxxForeignIdentity(named, /*clangSpelling*/ true);
             if (identity.empty()) return 0;
             if (IsDataStructure(identity) || !ResolveEnumTypeName(identity).empty()
                 || (localEnums != nullptr && localEnums->count(identity) != 0))
@@ -1682,7 +1682,13 @@ int LLVMBackend::ClassifyCxxSignatureSpelling(const std::string& spelling,
             if (named[i] == '<') ++depth;
             else if (named[i] == '>' && --depth == 0) { close = i; break; }
         }
-        if (close != std::string::npos) named.erase(close + 1);
+        // A member template of a specialization (Outer<T>::Inner<U>) is its own record: the
+        // owner's request does not publish it, so keep the whole nested name.
+        if (close != std::string::npos
+            && !(named.compare(close + 1, 2, "::") == 0
+                 && named.find('<', close + 1) != std::string::npos
+                 && named.back() == '>'))
+            named.erase(close + 1);
         TypeAndValue mapped;
         bool mappedForeign = false;
         if (TryMapCxxForeignSpelling(foreignLookupSpelling, mapped, mappedForeign)
@@ -1691,7 +1697,7 @@ int LLVMBackend::ClassifyCxxSignatureSpelling(const std::string& spelling,
             identity = mapped.TypeName;
             return 2;
         }
-        identity = CanonicalCxxForeignIdentity(named);
+        identity = CanonicalCxxForeignIdentity(named, /*clangSpelling*/ true);
         return identity.empty() ? 3 : 2;
 }
 

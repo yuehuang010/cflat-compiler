@@ -2409,8 +2409,38 @@ namespace cflat_cinterop
                 std::string file;
                 unsigned line = 0;
                 bool inMainFile = false;   // raised in the in-memory stub, not a header
+                // NOINC2 (tolerateBodyErrors): the raw location, valid while the CompilerInstance
+                // lives; whether Sema was instantiating; the first-error facts; set by the scan.
+                SourceLocation location;
+                bool inInstantiation = false;
+                bool noViableAtRequest = false;
+                bool prereq = false;
+                std::string prereqText;
+                bool tolerated = false;
             };
             std::vector<ErrorNote> errors;
+            CompilerInstance* ci = nullptr;   // NOINC2: reads Sema's instantiation state
+
+            // NOINC2: recompute the first-error facts without the tolerated header-body errors.
+            void DropToleratedErrors()
+            {
+                firstError.clear();
+                firstErrorNoViableAtRequest = false;
+                prereqErrors = 0;
+                firstPrereqError.clear();
+                for (const ErrorNote& note : errors)
+                {
+                    if (note.tolerated) continue;
+                    if (firstError.empty())
+                    {
+                        firstError = note.message;
+                        firstErrorNoViableAtRequest = note.noViableAtRequest;
+                    }
+                    if (!note.prereq) continue;
+                    ++prereqErrors;
+                    if (firstPrereqError.empty()) firstPrereqError = note.prereqText;
+                }
+            }
 
             void HandleDiagnostic(DiagnosticsEngine::Level level, const Diagnostic& info) override
             {
@@ -2434,7 +2464,8 @@ namespace cflat_cinterop
                         && info.getSourceManager().isInMainFile(
                                info.getSourceManager().getExpansionLoc(info.getLocation()));
                 }
-                if (errors.size() < 64)
+                const bool pushed = errors.size() < 64;
+                if (pushed)
                 {
                     ErrorNote note{ msg.str().str(), std::string(), 0, false };
                     if (info.hasSourceManager() && info.getLocation().isValid())
@@ -2443,7 +2474,17 @@ namespace cflat_cinterop
                         PresumedLoc pl = sm.getPresumedLoc(info.getLocation());
                         if (pl.isValid()) { note.file = pl.getFilename(); note.line = pl.getLine(); }
                         note.inMainFile = sm.isInMainFile(info.getLocation());
+                        note.location = info.getLocation();
                     }
+                    note.inInstantiation = ci != nullptr && ci->hasSema()
+                        && ci->getSema().inTemplateInstantiation();
+                    note.noViableAtRequest = (info.getID() == diag::err_ovl_no_viable_function_in_call
+                            || info.getID() == diag::err_ovl_no_viable_function_in_init
+                            || info.getID() == diag::err_ovl_no_viable_oper
+                            || info.getID() == diag::err_typecheck_invalid_operands)
+                        && info.hasSourceManager() && info.getLocation().isValid()
+                        && info.getSourceManager().isInMainFile(
+                               info.getSourceManager().getExpansionLoc(info.getLocation()));
                     errors.push_back(std::move(note));
                 }
                 if (msg.str().find("unknown type name") == llvm::StringRef::npos) return;
@@ -2468,6 +2509,17 @@ namespace cflat_cinterop
                             firstPrereqError += std::format(" at {}:{}", pl.getFilename(), pl.getLine());
                     }
                 }
+                if (pushed)
+                {
+                    errors.back().prereq = true;
+                    errors.back().prereqText = msg.str().str();
+                    if (info.hasSourceManager() && info.getLocation().isValid())
+                    {
+                        PresumedLoc pl = info.getSourceManager().getPresumedLoc(info.getLocation());
+                        if (pl.isValid())
+                            errors.back().prereqText += std::format(" at {}:{}", pl.getFilename(), pl.getLine());
+                    }
+                }
             }
         };
 
@@ -2483,6 +2535,8 @@ namespace cflat_cinterop
             std::unordered_set<const RecordDecl*> emittedDefinedRecords;
             std::unordered_set<std::string> emittedRequestedRecords;
             std::vector<std::string> normDirs; // req.inScopeDirs normalized once (NormPath + trailing-/ stripped)
+            // NOINC2: header bodies holding a tolerated error (tolerateBodyErrors), with the error.
+            std::unordered_map<const FunctionDecl*, std::string> toleratedBodyErrorFunctions;
             // PathInScope is a pure function of the path (normDirs is fixed once the state is built),
             // and a header walk asks about the same few files once per declaration.
             struct PathHash
@@ -7544,6 +7598,71 @@ namespace cflat_cinterop
                 scopePath.empty() ? std::string() : std::format(" at {}", scopePath));
         }
 
+        /*
+         * NOINC2 (tolerateBodyErrors): the one-shot fallback TU re-parses its headers, so an error
+         * inside a header function body (constructor initializers included) that the incremental
+         * TU took in an earlier chunk is not this parse's verdict: mark it tolerated and drop it
+         * from the first-error facts. The body-error scan still refuses every function reaching
+         * it. A request keeps an error Sema raised while instantiating - that one is its own.
+         */
+        void MarkToleratedBodyErrors(ExtractState& st, bool includeInstantiations)
+        {
+            if (!st.req.tolerateBodyErrors || st.ci == nullptr || !st.ci->hasASTContext()) return;
+            auto* diags = dynamic_cast<PrereqDiagConsumer*>(st.ci->getDiagnostics().getClient());
+            // A capped error list may have dropped an error outside every body.
+            if (diags == nullptr || diags->errors.empty() || diags->errors.size() >= 64) return;
+            const SourceManager& sm = st.ci->getSourceManager();
+            bool candidate = false;
+            for (const auto& e : diags->errors)
+                if (!e.inMainFile && e.location.isValid()
+                    && (includeInstantiations || !e.inInstantiation))
+                    candidate = true;
+            if (!candidate) return;
+            struct BodyVisitor : RecursiveASTVisitor<BodyVisitor>
+            {
+                const SourceManager& sm;
+                std::vector<std::pair<SourceRange, const FunctionDecl*>> out;
+                explicit BodyVisitor(const SourceManager& m) : sm(m) {}
+                bool shouldVisitTemplateInstantiations() const { return false; }
+                bool VisitFunctionDecl(FunctionDecl* fd)
+                {
+                    const Stmt* body = fd->doesThisDeclarationHaveABody() ? fd->getBody() : nullptr;
+                    if (body == nullptr) return true;
+                    SourceLocation begin = sm.getExpansionLoc(body->getBeginLoc());
+                    if (const auto* ctor = llvm::dyn_cast<CXXConstructorDecl>(fd))
+                        for (const CXXCtorInitializer* init : ctor->inits())
+                            if (init->isWritten() && init->getSourceLocation().isValid())
+                            {
+                                const SourceLocation at = sm.getExpansionLoc(init->getSourceLocation());
+                                if (sm.isBeforeInTranslationUnit(at, begin)) begin = at;
+                            }
+                    const SourceLocation end = sm.getExpansionLoc(body->getEndLoc());
+                    if (begin.isValid() && end.isValid() && !sm.isInMainFile(begin))
+                        out.push_back({ SourceRange(begin, end), fd });
+                    return true;
+                }
+            };
+            BodyVisitor visitor(sm);
+            visitor.TraverseDecl(st.ci->getASTContext().getTranslationUnitDecl());
+            bool changed = false;
+            for (auto& e : diags->errors)
+            {
+                if (e.inMainFile || e.location.isInvalid()
+                    || (!includeInstantiations && e.inInstantiation))
+                    continue;
+                const SourceLocation at = sm.getExpansionLoc(e.location);
+                // Every enclosing body is refused: a lambda's error dooms its enclosing function too.
+                for (const auto& [range, function] : visitor.out)
+                    if (sm.isPointWithin(at, range.getBegin(), range.getEnd()))
+                    {
+                        e.tolerated = true;
+                        changed = true;
+                        st.toleratedBodyErrorFunctions.try_emplace(function, e.message);
+                    }
+            }
+            if (changed) diags->DropToleratedErrors();
+        }
+
         void RecordInScopeHeaderErrors(ExtractState& st)
         {
             st.out.headerErrors = 0;
@@ -7561,6 +7680,7 @@ namespace cflat_cinterop
                 // not a reason to refuse the header.
                 if (e.inMainFile) continue;
                 if (e.file.empty() || !st.InScope(e.file)) continue;
+                if (e.tolerated) continue;
                 ++st.out.headerErrors;
                 if (st.out.firstHeaderError.empty())
                     st.out.firstHeaderError =
@@ -8195,6 +8315,9 @@ namespace cflat_cinterop
                 // Walk constructor and in-class member initializers: one-shot eager harvests only (the
                 // live Interpreter refuses these through clang's own text on the request path).
                 bool walkDefaultInits = false;
+                // NOINC2: a dynamic class's constructor also reaches its final overriders (the
+                // vtable it installs), for the tolerated header body errors of a one-shot TU only.
+                bool walkVtables = false;
                 // A live Interpreter's bodies emptied by an earlier chunk (see ExtractRequest).
                 const std::unordered_map<const FunctionDecl*, std::string>* poisoned = nullptr;
 
@@ -8356,7 +8479,41 @@ namespace cflat_cinterop
                         {
                             return found || !walkDefaultInits || TraverseStmt(init->getExpr());
                         }
+                        /*
+                         * NOINC2 (tolerated bodies only): an unevaluated operand calls nothing, so
+                         * its callees are not collected. The node itself is still visited: an
+                         * error inside the operand marks the enclosing expression too.
+                         */
+                        bool skipUnevaluated = false;
+                        using Base = RecursiveASTVisitor<BodyVisitor>;
+                        bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr* e)
+                        {
+                            return skipUnevaluated ? WalkUpFromUnaryExprOrTypeTraitExpr(e)
+                                                   : Base::TraverseUnaryExprOrTypeTraitExpr(e);
+                        }
+                        bool TraverseCXXNoexceptExpr(CXXNoexceptExpr* e)
+                        {
+                            return skipUnevaluated ? WalkUpFromCXXNoexceptExpr(e) : Base::TraverseCXXNoexceptExpr(e);
+                        }
+                        bool TraverseCXXTypeidExpr(CXXTypeidExpr* e)
+                        {
+                            return skipUnevaluated && !e->isPotentiallyEvaluated() ? WalkUpFromCXXTypeidExpr(e)
+                                                                                   : Base::TraverseCXXTypeidExpr(e);
+                        }
+                        bool TraverseRequiresExpr(RequiresExpr* e)
+                        {
+                            return skipUnevaluated ? WalkUpFromRequiresExpr(e) : Base::TraverseRequiresExpr(e);
+                        }
+                        bool TraverseDecltypeTypeLoc(DecltypeTypeLoc tl, bool traverseQualifier)
+                        {
+                            return skipUnevaluated || Base::TraverseDecltypeTypeLoc(tl, traverseQualifier);
+                        }
+                        bool TraverseDecltypeType(DecltypeType* t, bool traverseQualifier)
+                        {
+                            return skipUnevaluated || Base::TraverseDecltypeType(t, traverseQualifier);
+                        }
                     } visitor;
+                    visitor.skipUnevaluated = walkVtables;
                     if (def->isInvalidDecl() || IsPoisoned(def))
                     {
                         memo[def] = true;
@@ -8369,6 +8526,17 @@ namespace cflat_cinterop
                         ForEachCtorInit(def, [&](Stmt* init) { visitor.TraverseStmt(init); });
                     bool bad = visitor.found;
                     if (bad) causeMemo[def] = OwnCause(def);
+                    if (const auto* ctor = llvm::dyn_cast<CXXConstructorDecl>(def); walkVtables && ctor != nullptr)
+                        if (const CXXRecordDecl* rd = ctor->getParent()->getDefinition();
+                            rd != nullptr && rd->isDynamicClass() && !rd->isDependentContext())
+                        {
+                            CXXFinalOverriderMap overriders;
+                            rd->getFinalOverriders(overriders);
+                            for (const auto& [method, bySubobject] : overriders)
+                                for (const auto& [subobject, list] : bySubobject)
+                                    for (const UniqueVirtualMethod& overrider : list)
+                                        visitor.callees.push_back(overrider.Method);
+                        }
                     for (const FunctionDecl* callee : visitor.callees)
                     {
                         if (bad) break;
@@ -8381,12 +8549,36 @@ namespace cflat_cinterop
                 }
             };
             auto errorReach = std::make_shared<ErrorReachScan>();
-            errorReach->poisoned = st.req.poisonedFunctions;
+            errorReach->poisoned = st.req.poisonedFunctions != nullptr ? st.req.poisonedFunctions
+                : st.toleratedBodyErrorFunctions.empty() ? nullptr : &st.toleratedBodyErrorFunctions;
             errorReach->causes = st.req.errorCauses;
             // Only a one-shot eager harvest (no live Interpreter) hands such a body to CodeGen.
             errorReach->walkDefaultInits = !st.req.demandOnlyDefinitions && st.req.poisonedFunctions == nullptr;
             errorReach->active = sawParseErrors
-                || (st.req.poisonedFunctions != nullptr && !st.req.poisonedFunctions->empty());
+                || (errorReach->poisoned != nullptr && !errorReach->poisoned->empty());
+            /*
+             * NOINC2: a free function reaching a tolerated header body error is refused with
+             * clang's text, the verdict an incremental TU's demand check gives at the use site.
+             * Its emptied body must never be called. Requested wrappers keep their own refusal.
+             */
+            if (errorReach->poisoned == &st.toleratedBodyErrorFunctions)
+            {
+                errorReach->walkVtables = true;
+                for (const auto& [idx, fd] : st.abiWork)
+                {
+                    if (idx >= st.out.sigs.size() || fd == nullptr) continue;
+                    RawSig& sig = st.out.sigs[idx];
+                    if (!sig.bindRefusal.empty()
+                        || std::find(st.req.cxxFunctionWrapperNames.begin(), st.req.cxxFunctionWrapperNames.end(),
+                                     fd->getNameAsString()) != st.req.cxxFunctionWrapperNames.end()
+                        || !errorReach->Reaches(fd))
+                        continue;
+                    std::string cause = errorReach->CauseOf(fd);
+                    if (cause.empty()) cause = errorReach->poisonReason;
+                    sig.bindRefusal = "clang: " + cause.substr(0, cause.find('\n'));
+                    sig.refusalCause = cause;
+                }
+            }
             auto declHasErrors = [errorReach](const Decl* d) {
                 if (d == nullptr || d->isInvalidDecl()) return true;
                 if (const auto* fd = llvm::dyn_cast<FunctionDecl>(d))
@@ -8606,6 +8798,13 @@ namespace cflat_cinterop
                         if (st.req.poisonedFunctions != nullptr)
                             st.req.poisonedFunctions->emplace(fd, "clang reported an error inside the "
                                 "body it generated for '" + fd->getQualifiedNameAsString() + "'");
+                    }
+                    // NOINC2: a tolerated header body may hold no error node CodeGen could survive.
+                    for (const auto& [tolerated, cause] : st.toleratedBodyErrorFunctions)
+                    {
+                        auto* fd = const_cast<FunctionDecl*>(tolerated);
+                        fd->setBody(CompoundStmt::CreateEmpty(ctx, /*NumStmts*/ 0, /*HasFPFeatures*/ false));
+                        if (auto* ctor = llvm::dyn_cast<CXXConstructorDecl>(fd)) ctor->setNumCtorInitializers(0);
                     }
                 }
             }
@@ -9288,6 +9487,8 @@ namespace cflat_cinterop
                                      TranslationUnitDecl* root, bool checkHeader,
                                      bool runAbi = true)
         {
+            // The import harvest (in-scope bind) takes the header's own instantiations too.
+            MarkToleratedBodyErrors(st, /*includeInstantiations*/ checkHeader && st.req.requireInScope);
             if (checkHeader)
             {
                 RecordInScopeHeaderErrors(st);
@@ -9525,6 +9726,7 @@ namespace cflat_cinterop
             // Own the consumer via the engine, but keep a raw pointer so the prereq tally can be
             // read back after the parse (the engine, hence the consumer, outlives this scope).
             PrereqDiagConsumer* prereqConsumer = new PrereqDiagConsumer();
+            prereqConsumer->ci = ci.get();
             ci->createDiagnostics(prereqConsumer, /*own*/ true);
 
             if (!source.empty())

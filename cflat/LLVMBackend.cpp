@@ -2387,8 +2387,9 @@ class SourceOrderedImportCursor
 public:
     SourceOrderedImportCursor(
         LLVMBackend* compiler,
-        const std::vector<CFlatParser::ExternalDeclarationContext*>& declarations)
-        : compiler_(compiler)
+        const std::vector<CFlatParser::ExternalDeclarationContext*>& declarations,
+        bool yieldSelectedIfConstSources = false)
+        : compiler_(compiler), yieldSelectedIfConstSources_(yieldSelectedIfConstSources)
     {
         frames_.push_back({ declarations, 0, false, false, compiler_->GetCurrentNamespace() });
     }
@@ -2408,8 +2409,11 @@ public:
             if (auto* import = external->importDeclaration())
             {
                 // Plain namespace imports retain their existing late-processing path.
+                // The [cpp] name prescan also reads root-level .cb imports of a selected branch.
                 if ((!frame.inNamespace && !frame.inSelectedIfConst)
-                    || (frame.inSelectedIfConst && IsCppImport(import)))
+                    || (frame.inSelectedIfConst && IsCppImport(import))
+                    || (frame.inSelectedIfConst && !frame.inNamespace
+                        && yieldSelectedIfConstSources_))
                     return SourceOrderedImport{ import, frame.namespaceName };
                 continue;
             }
@@ -2515,6 +2519,7 @@ private:
     }
 
     LLVMBackend* compiler_ = nullptr;
+    bool yieldSelectedIfConstSources_ = false;
     std::vector<Frame> frames_;
     std::unordered_set<std::string> priorRootNames_;
 };
@@ -2723,7 +2728,7 @@ bool LLVMBackend::Compile(const ArgParser& args, const std::string& inputOverrid
     targetMacOS_ = (platformOption == "macos" || platformOption == "macos-arm64");
     targetArm64_ = targetMacOS_;
     if (targetMacOS_ && !cflat::platform::MacDeploymentInfo().error.empty())
-        LogError(cflat::platform::MacDeploymentInfo().error);
+        LogErrorNoPosition(cflat::platform::MacDeploymentInfo().error);
     // `long` follows the target's C ABI: 32-bit on Windows (LLP64) / win32, 64-bit on LP64.
     SetTargetLongWidth(targetWindows_, platformValue, targetArm64_, targetMacOS_);
     if (verbose) std::cout << std::format("[verbose] __PLATFORM__ = {}, __WINDOWS__ = {}, __MACOS__ = {}, arm64 = {}\n",
@@ -2998,7 +3003,10 @@ bool LLVMBackend::Compile(const ArgParser& args, const std::string& inputOverrid
             if (parserExpectationsMatch)
             {
                 for (size_t i = 0; i < parserExpectedErrors.size(); ++i)
+                {
+                    NotePrintedDiagnostic("PASS: expected error received");
                     std::cout << "PASS: expected error received\n";
+                }
                 return true;
             }
             ReportParseErrors(errorListener.getDiagnostics(), sourceLines);
@@ -3104,6 +3112,10 @@ bool LLVMBackend::Compile(const ArgParser& args, const std::string& inputOverrid
                 ForwardRefScanner scanner(this);
                 scanner.SetTokens(&tokens);
                 scanner.CollectGlobalArrayViewNonInitializerStores(tu, true);
+                // [cpp] struct names of the whole .cb closure (selected `if const` imports too)
+                // before the imports: a same-named C++ import record is keyed apart.
+                std::unordered_set<std::string> prescanned;
+                PreRegisterCppStructNamesInImportClosure(filename, tu, prescanned);
             }
             for (const ImportedViewTree& imported : importedTrees)
             {
@@ -4473,6 +4485,7 @@ bool LLVMBackend::CompileImportedFile(const std::string& importingFilePath, cons
         ForwardRefScanner scanner(this);
         scanner.SetTokens(tokensPtr);
         scanner.CollectGlobalArrayViewNonInitializerStores(tu, true);
+        scanner.PreRegisterCppStructNames(tu);
     }
 
     // Recursively process nested imports before scanning this file's declarations
@@ -5358,6 +5371,29 @@ void LLVMBackend::AgeOutNonCoreParseTrees()
     }
 }
 
+void LLVMBackend::PreRegisterCppStructNamesInImportClosure(const std::string& path,
+                                                          CFlatParser::TranslationUnitContext* tu,
+                                                          std::unordered_set<std::string>& seen)
+{
+        if (tu == nullptr) return;
+        ForwardRefScanner(this).PreRegisterCppStructNames(tu);
+        SourceOrderedImportCursor imports(this, tu->externalDeclaration(), true);
+        while (auto importSite = imports.Next())
+            for (const std::string& importFilename : ImportFilenames(importSite->declaration))
+            {
+                std::string canonicalPath;
+                if (LowerExtension(importFilename) != ".cb"
+                    || !ResolveImportPath(path, importFilename, canonicalPath, true)
+                    || !seen.insert(canonicalPath).second)
+                    continue;
+                CachedParseTree* tree = GetOrParseFile(canonicalPath, importFilename,
+                                                       IsCoreSourcePath(canonicalPath));
+                if (tree != nullptr && tree->unit != nullptr)
+                    PreRegisterCppStructNamesInImportClosure(canonicalPath,
+                                                             tree->unit->translationUnit(), seen);
+            }
+}
+
 bool LLVMBackend::Analyze(const std::string& filePath,
                               const std::vector<std::string>& importDirs,
                               const std::string& runtimeDirPath)
@@ -5403,7 +5439,7 @@ bool LLVMBackend::Analyze(const std::string& filePath,
     targetMacOS_ = (platformOption == "macos" || platformOption == "macos-arm64");
     targetArm64_ = targetMacOS_;
     if (targetMacOS_ && !cflat::platform::MacDeploymentInfo().error.empty())
-        LogError(cflat::platform::MacDeploymentInfo().error);
+        LogErrorNoPosition(cflat::platform::MacDeploymentInfo().error);
     SetTargetLongWidth(targetWindows_, platformValue, targetArm64_, targetMacOS_);
 
     // A core file analyzed as the ROOT document (LSP open / --check on core/*.cb) must
@@ -5513,7 +5549,12 @@ bool LLVMBackend::Analyze(const std::string& filePath,
             return false;
         }
 
-        // Process top-level imports before scanning
+        // Process top-level imports before scanning; [cpp] struct names first (see Compile).
+        if (auto* tu = computeUnit->translationUnit())
+        {
+            std::unordered_set<std::string> seen;
+            PreRegisterCppStructNamesInImportClosure(filePath, tu, seen);
+        }
         if (auto* tu = computeUnit->translationUnit()) {
             llvm::TimeTraceScope importsScope("ProcessImports", sourceFileName);
             for (auto* decl : tu->externalDeclaration()) {
@@ -5760,6 +5801,7 @@ void LLVMBackend::ReleaseCxxIncrementalGroups()
 
 void LLVMBackend::ResetForReanalysis()
 {
+    printedDiagnostics_.clear();
     movedStateMergeStack_.reset();
     nativeConvertingCtorArgs_ = false;
     cflatDefaultArgumentContexts.clear();
@@ -5855,6 +5897,11 @@ void LLVMBackend::ResetForReanalysis()
     cxxDemandGroups_.clear();
     cxxDynamicInitializerOwners_.clear();
     cxxBodyChecks_.clear();
+    cxxFailedInstantiations_.clear();
+    pendingServedBodyFailures_.clear();
+    cxxBodyCheckKeys_.clear();
+    lastCxxWrapperCauseKeys_.clear();
+    pendingCxxWrapperCauseKeys_.clear();
     cxxConstructorBodyRefusals_.clear();
     cxxVerdictFileMemo_.clear();
     cxxVerdictFiles_.clear();
@@ -8161,9 +8208,12 @@ bool LLVMBackend::PruneCacheDir(const std::string& root, const std::string& runt
         return name.size() > 1 && name[0] == 'v' && isDigits(name, 1) && name != headerVersion;
     });
     // An unreadable core dir yields no hash; then no runtime folder can be judged stale.
+    // A keyed folder "<hex16>-macos<target>" is judged by its hex prefix, like the plain one.
     if (!coreHash.empty())
         collect(fs::path(root) / "runtime", [&](const std::string& name) {
-            return isHex16(name) && name != coreHash;
+            const std::string hash = name.substr(0, 16);
+            if (!isHex16(hash) || hash == coreHash) return false;
+            return name.size() == 16 || name.compare(16, 6, "-macos") == 0;
         });
 
     std::cout << std::format("{} cache: {}\n", label, root);
@@ -8204,6 +8254,13 @@ std::string LLVMBackend::GetRuntimeBitcodeDir(const std::string& runtimeDir) con
     if (base.empty()) return {};
     std::string hash = ComputeCoreHash(runtimeDir);
     if (hash.empty()) return {};
+    // An explicit MACOSX_DEPLOYMENT_TARGET that differs from the host default gets its own core
+    // cache, so the two targets do not evict each other. Running --init under that value fills
+    // it; a normal compile only reads it. The raw env string keys it (13.3 and 13.3.0 differ).
+    if (targetMacOS_)
+        if (const char* env = std::getenv("MACOSX_DEPLOYMENT_TARGET");
+            env != nullptr && *env && cflat::platform::MacDeploymentVersion() != cflat::platform::MacHostDefaultVersion())
+            hash += std::string("-macos") + env;
     return (std::filesystem::path(base) / "runtime" / hash).string();
 }
 
@@ -8748,7 +8805,7 @@ bool LLVMBackend::CompileCoreOnly(const std::string& platform)
     targetMacOS_ = (platform == "macos" || platform == "macos-arm64");
     targetArm64_ = targetMacOS_;
     if (targetMacOS_ && !cflat::platform::MacDeploymentInfo().error.empty())
-        LogError(cflat::platform::MacDeploymentInfo().error);
+        LogErrorNoPosition(cflat::platform::MacDeploymentInfo().error);
     // Core bitcode is per-platform (core_<platform>.bc), so `long` must use this target's width.
     SetTargetLongWidth(targetWindows_, platformValue, targetArm64_, targetMacOS_);
 

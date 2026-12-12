@@ -85,8 +85,39 @@ inline bool DecodeGeneratedCflatStructIdentifier(std::string_view identifier,
     return false;
 }
 
+// CFlat key prefix of a C++ import record named like a [cpp] struct (`__cflat_import.GlobalSelf`).
+inline constexpr std::string_view kCxxImportCollisionPrefix = "__cflat_import.";
+
+// The key prefix removed: what clang and every cache see, independent of the program.
+inline std::string StripCxxImportCollisionKeys(std::string text)
+{
+    for (std::size_t at; (at = text.find(kCxxImportCollisionPrefix)) != std::string::npos; )
+        text.erase(at, kCxxImportCollisionPrefix.size());
+    return text;
+}
+
+// A keyed import reads as its C++ name from the global scope (`::a::S`).
+inline std::string ShowCxxImportCollisionKeys(std::string text)
+{
+    for (std::size_t at; (at = text.find(kCxxImportCollisionPrefix)) != std::string::npos; )
+    {
+        text.replace(at, kCxxImportCollisionPrefix.size(), "::");
+        for (std::size_t pos = at + 2; pos < text.size(); ++pos)
+        {
+            const char c = text[pos];
+            if (c == '.') { text.replace(pos, 1, "::"); ++pos; }
+            else if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                       || c == '_'))
+                break;
+        }
+    }
+    return text;
+}
+
 inline std::string DemangleGeneratedCflatStructNames(std::string_view text)
 {
+    if (text.find(kCxxImportCollisionPrefix) != std::string_view::npos)
+        return DemangleGeneratedCflatStructNames(ShowCxxImportCollisionKeys(std::string(text)));
     static constexpr std::string_view prefix = "__cflat_user::";
     if (text.find(prefix) == std::string_view::npos) return std::string(text);
     std::string out;
