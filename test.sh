@@ -1235,6 +1235,266 @@ OEEOF
           done
         done
       done
+      # (15f) A cross-group refusal must replay the cold verdict; editing its failing header
+      # invalidates only that contributor. Compare diagnostics, never a particular refusal text.
+      if [ -z "$cc_fail" ]; then
+        xg="$cc_dir/warmerr/cross_group_negative"
+        mkdir -p "$xg/cache"
+        [ -d "$cc_dir/cache/runtime" ] && cp -R "$cc_dir/cache/runtime" "$xg/cache/"
+        xg_step() {
+          local tag="$1" cache="$2" source="$3" mode="$4" expected_rc="$5" expected_value="$6"
+          local rc=0 out="" log="$xg/$tag.log" bin="$xg/$tag.bin"
+          if [ "$mode" = check ]; then
+            CFLAT_CACHE_DIR="$cache" $TIMEOUT "$CFLAT" "$source" \
+              -i "$(dirname "$source")" -i "$LIB" --check >"$log" 2>&1 || rc=$?
+          else
+            CFLAT_CACHE_DIR="$cache" $TIMEOUT "$CFLAT" "$source" \
+              -i "$(dirname "$source")" -i "$LIB" -B -o "$bin" >"$log" 2>&1 || rc=$?
+            if [ "$rc" -eq 0 ]; then out="$("$bin" 2>&1 | tr -d '\r\n')"; fi
+          fi
+          if [ "$rc" -ne "$expected_rc" ]; then
+            cc_fail="(15f) $tag rc=$rc, expected $expected_rc"
+            return 1
+          fi
+          if [ "$mode" != check ] && [ "$rc" -eq 0 ] && [ "$out" != "$expected_value" ]; then
+            cc_fail="(15f) $tag value '$out', expected '$expected_value'"
+            return 1
+          fi
+          grep -F "$(basename "$source")(" "$log" >"$xg/$tag.msg" || true
+        }
+        xg_same() {
+          if ! cmp -s "$xg/$1.msg" "$xg/$2.msg"; then
+            cc_fail="(15f) $1 and $2 diagnostics differ"
+            return 1
+          fi
+        }
+        write_xg_header() {
+          cat >"$xg/cross_group_type.h" <<XGEOF
+#pragma once
+namespace $1 {
+struct PickNC { PickNC() = default; PickNC(const PickNC&) = delete; };
+namespace detail {
+template<class T> void helper(const T& value, int) { T copy(value); (void)copy; }
+}
+struct MemberTie {
+    void q(const PickNC& value, int) { detail::helper(value, 0); }
+    template<class U> int q(U, long) { return 3; }
+};
+template<class T> struct MemberTieT {
+    int q(const T& value, int) { T copy(value); (void)copy; return 1; }
+    template<class U> int q(U, long) { return 3; }
+    static int sq(const T& value, int) { T copy(value); (void)copy; return 51; }
+    template<class U> static int sq(U, long) { return 52; }
+};
+}
+XGEOF
+        }
+        write_xg_source() {
+          cat >"$xg/cross_group_negative.cb" <<XGEOF
+import cpp "cpp_interop_cxxpick.hpp";
+import cpp "cross_group_type.h";
+enum XgrpNegColor : int { XgrpNegRed = 3 };
+extern int main() {
+    $1.MemberTieT<$1.PickNC> t = default;
+    printf("%d\\n", cpppick.tl(XgrpNegColor.XgrpNegRed));
+    return 0;
+}
+XGEOF
+        }
+        write_xg_header cpppick
+        write_xg_source cpppick
+        xg_step first_cold "$xg/cache" "$xg/cross_group_negative.cb" cold 1 "" || true
+        if [ -z "$cc_fail" ]; then
+          xg_step first_warm "$xg/cache" "$xg/cross_group_negative.cb" warm 1 "" || true
+          xg_step first_check "$xg/cache" "$xg/cross_group_negative.cb" check 1 "" || true
+        fi
+        if [ -z "$cc_fail" ]; then
+          xg_same first_cold first_warm || true
+          xg_same first_cold first_check || true
+        fi
+        if [ -z "$cc_fail" ]; then
+          write_xg_header cpppickq
+          write_xg_source cpppickq
+          mkdir -p "$xg/fresh_cache"
+          [ -d "$cc_dir/cache/runtime" ] && cp -R "$cc_dir/cache/runtime" "$xg/fresh_cache/"
+          xg_step edit_cold "$xg/fresh_cache" "$xg/cross_group_negative.cb" cold 0 1 || true
+          if [ -z "$cc_fail" ]; then
+            xg_step edit_fresh_check "$xg/fresh_cache" "$xg/cross_group_negative.cb" check 0 "" || true
+            xg_step edit_warm "$xg/cache" "$xg/cross_group_negative.cb" warm 0 1 || true
+            xg_step edit_check "$xg/cache" "$xg/cross_group_negative.cb" check 0 "" || true
+          fi
+          if [ -z "$cc_fail" ]; then
+            xg_same edit_cold edit_fresh_check || true
+            xg_same edit_cold edit_warm || true
+            xg_same edit_cold edit_check || true
+          fi
+        fi
+
+        # X4/Xr/Y vary unrelated groups or order; Xns/XnsU add a same-namespace sibling.
+        # Their warm verdicts after X must match cold compiles, including --check diagnostics.
+        if [ -z "$cc_fail" ]; then
+          xm="$xg/multi"
+          mkdir -p "$xm/cache"
+          [ -d "$cc_dir/cache/runtime" ] && cp -R "$cc_dir/cache/runtime" "$xm/cache/"
+          write_xg_header cpppick
+          cp "$xg/cross_group_type.h" "$xm/b.hpp"
+          for u in u1 u2 u3; do
+            printf '#pragma once\nnamespace %s { inline int one() { return 1; } }\n' "$u" >"$xm/$u.hpp"
+          done
+          printf '#pragma once\nnamespace cpppick { struct Zz { int v; }; }\n' >"$xm/u5ns.hpp"
+          write_multi_source() {
+            local name="$1" use="$2"; shift 2
+            {
+              for header in "$@"; do echo "import cpp \"$header\";"; done
+              echo 'enum XgrpNegColor : int { XgrpNegRed = 3 };'
+              printf 'extern int main() { cpppick.MemberTieT<cpppick.PickNC> t = default; %s printf("%%d\\n", cpppick.tl(XgrpNegColor.XgrpNegRed)); return 0; }\n' "$use"
+            } >"$xm/$name.cb"
+          }
+          write_multi_source X "" cpp_interop_cxxpick.hpp b.hpp u1.hpp
+          xg_step multi_X_cold "$xm/cache" "$xm/X.cb" cold 1 "" || true
+          if [ -z "$cc_fail" ]; then
+            xg_step multi_X_warm "$xm/cache" "$xm/X.cb" warm 1 "" || true
+            xg_step multi_X_check "$xm/cache" "$xm/X.cb" check 1 "" || true
+            xg_same multi_X_cold multi_X_warm || true
+            xg_same multi_X_cold multi_X_check || true
+          fi
+          for variant in X4 Xr Y Xns XnsU; do
+            [ -z "$cc_fail" ] || break
+            if [ "$variant" = X4 ]; then
+              write_multi_source X4 "" cpp_interop_cxxpick.hpp b.hpp u1.hpp u3.hpp
+            elif [ "$variant" = Xr ]; then
+              write_multi_source Xr "" u1.hpp cpp_interop_cxxpick.hpp b.hpp
+            elif [ "$variant" = Y ]; then
+              write_multi_source Y "" cpp_interop_cxxpick.hpp b.hpp u2.hpp
+            elif [ "$variant" = Xns ]; then
+              write_multi_source Xns "" cpp_interop_cxxpick.hpp b.hpp u1.hpp u5ns.hpp
+            else
+              write_multi_source XnsU 'cpppick.Zz z = default;' cpp_interop_cxxpick.hpp b.hpp u1.hpp u5ns.hpp
+            fi
+            mkdir -p "$xm/fresh_$variant"
+            [ -d "$cc_dir/cache/runtime" ] && cp -R "$cc_dir/cache/runtime" "$xm/fresh_$variant/"
+            xg_step "multi_${variant}_cold" "$xm/fresh_$variant" "$xm/$variant.cb" cold 1 "" || break
+            xg_step "multi_${variant}_warm" "$xm/cache" "$xm/$variant.cb" warm 1 "" || break
+            xg_step "multi_${variant}_check" "$xm/cache" "$xm/$variant.cb" check 1 "" || break
+            xg_step "multi_${variant}_fresh_check" "$xm/fresh_$variant" "$xm/$variant.cb" check 1 "" || break
+            xg_same "multi_${variant}_cold" "multi_${variant}_warm" || break
+            xg_same "multi_${variant}_cold" "multi_${variant}_check" || break
+            xg_same "multi_${variant}_cold" "multi_${variant}_fresh_check" || break
+          done
+        fi
+
+        # The type-request NEG entry has the same dependency: editing B must expose A2's Wrap.
+        if [ -z "$cc_fail" ]; then
+          tp="$xg/typepath"
+          mkdir -p "$tp/cache"
+          [ -d "$cc_dir/cache/runtime" ] && cp -R "$cc_dir/cache/runtime" "$tp/cache/"
+          cat >"$tp/a2.hpp" <<'TPEOF'
+#pragma once
+namespace cpppick { template<class T> struct Wrap { T v; int get() { return 5; } }; }
+TPEOF
+          write_xg_header cpppick
+          cp "$xg/cross_group_type.h" "$tp/b.hpp"
+          write_type_source() {
+            cat >"$tp/t.cb" <<TPEOF
+import cpp "a2.hpp";
+import cpp "b.hpp";
+extern int main() {
+    $1.MemberTieT<$1.PickNC> t = default;
+    cpppick.Wrap<int> w = default;
+    printf("%d\\n", w.get());
+    return 0;
+}
+TPEOF
+          }
+          write_type_source cpppick
+          xg_step type_first_cold "$tp/cache" "$tp/t.cb" cold 1 "" || true
+          if [ -z "$cc_fail" ]; then
+            xg_step type_first_warm "$tp/cache" "$tp/t.cb" warm 1 "" || true
+            xg_step type_first_check "$tp/cache" "$tp/t.cb" check 1 "" || true
+            xg_same type_first_cold type_first_warm || true
+            xg_same type_first_cold type_first_check || true
+          fi
+          if [ -z "$cc_fail" ]; then
+            sed 's/namespace cpppick {/namespace cpppickq {/' \
+              "$xg/cross_group_type.h" >"$tp/b.hpp"
+            write_type_source cpppickq
+            mkdir -p "$tp/fresh_cache"
+            [ -d "$cc_dir/cache/runtime" ] && cp -R "$cc_dir/cache/runtime" "$tp/fresh_cache/"
+            xg_step type_edit_cold "$tp/fresh_cache" "$tp/t.cb" cold 0 5 || true
+            if [ -z "$cc_fail" ]; then
+              xg_step type_edit_fresh_check "$tp/fresh_cache" "$tp/t.cb" check 0 "" || true
+              xg_step type_edit_warm "$tp/cache" "$tp/t.cb" warm 0 5 || true
+              xg_step type_edit_check "$tp/cache" "$tp/t.cb" check 0 "" || true
+              xg_same type_edit_cold type_edit_fresh_check || true
+              xg_same type_edit_cold type_edit_warm || true
+              xg_same type_edit_cold type_edit_check || true
+            fi
+          fi
+        fi
+        # A successful request between the seeded refusals (MemberTieT<int>) must not split the
+        # seeded refusal's key: warm -o and --check after X match a fresh-cache compile.
+        if [ -z "$cc_fail" ]; then
+          xi="$xg/intervening"
+          mkdir -p "$xi/cache" "$xi/fresh_cache"
+          for xi_c in cache fresh_cache; do
+            [ -d "$cc_dir/cache/runtime" ] && cp -R "$cc_dir/cache/runtime" "$xi/$xi_c/"
+          done
+          write_xg_header cpppick
+          cp "$xg/cross_group_type.h" "$xi/cross_group_type.h"
+          for xi_p in seed pair; do
+            xi_extra=""
+            [ "$xi_p" = pair ] && xi_extra="cpppick.MemberTieT<int> z = default;"
+            cat >"$xi/xi_$xi_p.cb" <<XIEOF
+import cpp "cpp_interop_cxxpick.hpp";
+import cpp "cross_group_type.h";
+enum XgrpNegColor : int { XgrpNegRed = 3 };
+extern int main() {
+    cpppick.MemberTieT<cpppick.PickNC> t = default;
+    $xi_extra
+    printf("%d\\n", cpppick.tl(XgrpNegColor.XgrpNegRed));
+    return 0;
+}
+XIEOF
+          done
+          xg_step int_fresh "$xi/fresh_cache" "$xi/xi_pair.cb" cold 1 "" || true
+          if [ -z "$cc_fail" ]; then
+            xg_step int_seed "$xi/cache" "$xi/xi_seed.cb" cold 1 "" || true
+            xg_step int_warm "$xi/cache" "$xi/xi_pair.cb" warm 1 "" || true
+            xg_step int_check "$xi/cache" "$xi/xi_pair.cb" check 1 "" || true
+            xg_same int_fresh int_warm || true
+            xg_same int_fresh int_check || true
+          fi
+        fi
+        # A refused owner probe served warm (seed: probe then Wrap) must leave Wrap's TU as cold
+        # had it when the pair asks Wrap<int> first: warm -o and --check match a fresh cache.
+        if [ -z "$cc_fail" ]; then
+          xr="$xg/served_probe"
+          mkdir -p "$xr/cache" "$xr/fresh_cache"
+          for xr_c in cache fresh_cache; do
+            [ -d "$cc_dir/cache/runtime" ] && cp -R "$cc_dir/cache/runtime" "$xr/$xr_c/"
+          done
+          cat >"$xr/a2.hpp" <<'XREOF'
+#pragma once
+namespace cpppick { template<class T> struct Wrap { T v; int get() { return 5; } }; }
+XREOF
+          write_xg_header cpppick
+          cp "$xg/cross_group_type.h" "$xr/b.hpp"
+          xr_bad='cpppick.MemberTieT<cpppick.PickNC> t = default;'
+          xr_use='cpppick.Wrap<int> w = default; printf("%d\n", w.get());'
+          printf 'import cpp "a2.hpp";\nimport cpp "b.hpp";\nextern int main() { %s %s return 0; }\n' \
+            "$xr_bad" "$xr_use" >"$xr/xr_seed.cb"
+          printf 'import cpp "a2.hpp";\nimport cpp "b.hpp";\nextern int main() { %s %s return 0; }\n' \
+            "$xr_use" "$xr_bad" >"$xr/xr_rev.cb"
+          xg_step rev_fresh "$xr/fresh_cache" "$xr/xr_rev.cb" cold 1 "" || true
+          if [ -z "$cc_fail" ]; then
+            xg_step rev_seed "$xr/cache" "$xr/xr_seed.cb" cold 1 "" || true
+            xg_step rev_warm "$xr/cache" "$xr/xr_rev.cb" warm 1 "" || true
+            xg_step rev_check "$xr/cache" "$xr/xr_rev.cb" check 1 "" || true
+            xg_same rev_fresh rev_warm || true
+            xg_same rev_fresh rev_check || true
+          fi
+        fi
+      fi
     fi
   fi
   cat "$cc_dir"/*.log >"$cc_log" 2>/dev/null

@@ -5898,7 +5898,10 @@ void LLVMBackend::ResetForReanalysis()
     cxxDynamicInitializerOwners_.clear();
     cxxBodyChecks_.clear();
     cxxFailedInstantiations_.clear();
+    cxxRejectedOwnerProbes_.clear();
     pendingServedBodyFailures_.clear();
+    pendingServedOwnerProbes_.clear();
+    servedOwnerProbeKeys_.clear();
     cxxBodyCheckKeys_.clear();
     lastCxxWrapperCauseKeys_.clear();
     pendingCxxWrapperCauseKeys_.clear();

@@ -4627,7 +4627,10 @@ bool LLVMBackend::RequestCxxForeignType(const std::string& cflatName, const std:
          * compile) is as deterministic as a success, so its reason is cached too; a warm compile
          * then answers it without parsing the header.
          */
-        const std::string negativeKey = probeKey + "|NEG";
+        const std::string negativeKey = probeKey + "|NEG"
+            + CxxFailureGroupsContentKey()
+            + CxxRequestGroupsContentKey(group, "TCG", cxxSpelling)
+            + CxxRejectedOwnerProbesKey(group);
         const std::string scalarKey = probeKey + "|TYPEDEF";
         auto bindScalarTypedef = [&](const std::string& spelling) {
             TypeAndValue mapped;
@@ -4831,6 +4834,13 @@ bool LLVMBackend::RequestCxxForeignType(const std::string& cflatName, const std:
                                                  needDefinitions, explicitInstantiation, tentative,
                                                  extraSource, prefixSource, persistOnSuccess,
                                                  ownershipProbe);
+                // A refused owner probe served from disk never put its failing chunk into this
+                // group's TU; the TU's next live request replays it first (DrainServedOwnerProbes).
+                if (ownershipProbe && incrementalRequests && incrementalSpellingSafe
+                    && !cxxDemandLiveKeys_.contains(negativeKey)
+                    && servedOwnerProbeKeys_.insert(negativeKey).second)
+                    pendingServedOwnerProbes_.push_back(
+                        { CxxIncrementalGroupKey(group), group, item, effectivePrefixSource });
                 return fail(negative.macros.front().file);
             }
         }

@@ -1765,6 +1765,7 @@ bool LLVMBackend::RequestCxxTypeInOwningGroup(const std::string& cxxBase,
                 return true;
             }
             tried.push_back(group.label);
+            cxxRejectedOwnerProbes_[order[k]].insert(spelling);
             if (verbose)
                 std::cout << std::format("[verbose] C++ owner candidate '{}' rejected for {}: {}\n",
                                          group.label, spelling, localError);

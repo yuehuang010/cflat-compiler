@@ -115,9 +115,13 @@ bool LLVMBackend::RequestGeneratedCxxWrapper(const CxxRequestGroup& group,
             for (const std::string& key : sorted) joined += key + '\x1f';
             priorFailures = "|P" + std::to_string(HashWrapperKey(joined));
         }
+        // An owner probe refused in this TU earlier (a failed chunk) can change this refusal.
+        const std::string failureGroupsContentKey = CxxFailureGroupsContentKey()
+            + CxxRequestGroupsContentKey(group, "RG", {}) + CxxRejectedOwnerProbesKey(group);
         auto negativeKeyFor = [&](bool withDefinitions, const std::string& suffix) {
             return CxxTypeRequestCacheKey(group, wrapperName, negativeSource, negativeArgs,
                                           withDefinitions)
+                + failureGroupsContentKey
                 // NEG2 leaves pre-fix text-only refusals unreadable: they carry no location proof.
                 // Header cache v361 adds the FailureKeys segment; a v360 entry is never read.
                 + "|" + cacheTag + "|NEG2" + suffix;

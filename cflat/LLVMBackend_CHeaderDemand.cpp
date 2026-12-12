@@ -1443,8 +1443,43 @@ void LLVMBackend::NoteCxxFailedInstantiations(const std::vector<std::string>& ke
         cxxFailedInstantiations_.insert(keys.begin(), keys.end());
 }
 
+void LLVMBackend::DrainServedOwnerProbes(const std::string& groupKey)
+{
+        if (servedOwnerProbeDrain_ || cxxDemandReplayInProgress_
+            || !cxxIncrementalGroups_.contains(groupKey))
+                return;
+        servedOwnerProbeDrain_ = true;
+        // The replay re-registers the probe's request group under this key: the caller's stays.
+        auto savedGroup = cxxDemandRequestGroups_.find(groupKey);
+        std::optional<CxxRequestGroup> callerGroup;
+        if (savedGroup != cxxDemandRequestGroups_.end()) callerGroup = savedGroup->second;
+        for (size_t i = 0; i < pendingServedOwnerProbes_.size();)
+        {
+                if (pendingServedOwnerProbes_[i].groupKey != groupKey)
+                {
+                        ++i;
+                        continue;
+                }
+                PendingServedOwnerProbe probe = std::move(pendingServedOwnerProbes_[i]);
+                pendingServedOwnerProbes_.erase(pendingServedOwnerProbes_.begin() + i);
+                // Silent: the served refusal already answered; only the TU's state matters.
+                CxxRequestGroupScope guard(*this, &probe.group);
+                cflat_cinterop::ExtractResult ignoredRaw;
+                std::string ignored;
+                RunCxxTypeRequests(probe.group, { probe.item }, /*extraSource*/ {},
+                                   /*emitDefinitions*/ false, ignoredRaw, ignored, probe.prefixSource);
+                if (verbose)
+                    std::cout << std::format(
+                        "[verbose] C++ served owner probe '{}' replayed into its live TU\n",
+                        probe.item.cxxSpelling);
+        }
+        if (callerGroup) cxxDemandRequestGroups_[groupKey] = std::move(*callerGroup);
+        servedOwnerProbeDrain_ = false;
+}
+
 void LLVMBackend::DrainServedBodyFailures(const std::string& groupKey)
 {
+        DrainServedOwnerProbes(groupKey);
         auto pendingFor = [&](const auto& item) { return item.first == groupKey; };
         if (servedFailureDrain_ || cxxDemandReplayInProgress_
             || std::none_of(pendingServedBodyFailures_.begin(), pendingServedBodyFailures_.end(),
@@ -3457,6 +3492,132 @@ uint64_t LLVMBackend::CxxGroupHeaderHash(const CxxRequestGroup& group) const
         }
         combined ^= CxxGroupClosureHash(group); combined *= 1099511628211ULL;
         return combined;
+    }
+
+std::string LLVMBackend::CxxFailureGroupsContentKey() const
+{
+        if (cxxFailedInstantiations_.empty()) return {};
+        std::set<size_t> contributingGroups;
+        auto failureLocationFile = [](const std::string& failureKey) {
+            const size_t scopeEnd = failureKey.find('\n');
+            if (scopeEnd == std::string::npos) return std::string();
+            const size_t locationEnd = failureKey.find('\n', scopeEnd + 1);
+            if (locationEnd == std::string::npos || locationEnd == scopeEnd + 1)
+                return std::string();
+            const std::string location = failureKey.substr(
+                scopeEnd + 1, locationEnd - scopeEnd - 1);
+            const size_t column = location.rfind(':');
+            if (column == std::string::npos || column == 0) return std::string();
+            const size_t line = location.rfind(':', column - 1);
+            if (line == std::string::npos || line == 0) return std::string();
+            return NormalizeCxxOwnershipPath(location.substr(0, line));
+        };
+        for (const std::string& failureKey : cxxFailedInstantiations_)
+        {
+            const size_t scopeEnd = failureKey.find('\n');
+            if (scopeEnd == std::string::npos) continue;
+            const std::string scope = failureKey.substr(0, scopeEnd);
+            const std::string location = failureLocationFile(failureKey);
+            for (size_t index = 0; index < cxxImportGroups_.size(); ++index)
+            {
+                const CxxRequestGroup imported = MakeCxxRequestGroup(index, {});
+                const std::string groupKey = CxxIncrementalGroupKey(imported);
+                if (scope == std::format("G{:016x}", HashWrapperKey(groupKey)))
+                    contributingGroups.insert(index);
+                if (location.empty()) continue;
+                const CxxImportGroup& candidate = cxxImportGroups_[index];
+                if (candidate.reachableFiles.contains(location)
+                    || std::any_of(candidate.headers.begin(), candidate.headers.end(),
+                        [&](const std::string& header) {
+                            return NormalizeCxxOwnershipPath(header) == location;
+                        }))
+                    contributingGroups.insert(index);
+            }
+        }
+        if (contributingGroups.empty()) return {};
+        std::vector<std::pair<std::string, uint64_t>> contents;
+        contents.reserve(contributingGroups.size());
+        for (size_t index : contributingGroups)
+        {
+            const CxxRequestGroup imported = MakeCxxRequestGroup(index, {});
+            contents.emplace_back(CxxIncrementalGroupKey(imported),
+                                  CxxGroupHeaderHash(imported));
+        }
+        std::sort(contents.begin(), contents.end(), [](const auto& a, const auto& b) {
+            return a.first < b.first;
+        });
+        std::string joined;
+        for (const auto& [groupKey, headerHash] : contents)
+            joined += std::to_string(groupKey.size()) + ":" + groupKey + ":"
+                + std::format("{:016x}", headerHash) + '\x1f';
+        return std::format("|CG{:016x}", HashWrapperKey(joined));
+    }
+
+// Negative keys use request groups and exact type owners; failure contributors are separate.
+std::string LLVMBackend::CxxRequestGroupsContentKey(
+    const CxxRequestGroup& group, const char* keyTag,
+    const std::string& cxxSpelling) const
+{
+        std::set<size_t> requestGroups;
+        auto add = [&](size_t index) {
+            if (index < cxxImportGroups_.size()) requestGroups.insert(index);
+        };
+        add(group.primary);
+        for (size_t dependency : group.dependencyGroups) add(dependency);
+        for (size_t specialization : group.specializationGroups) add(specialization);
+        if (!cxxSpelling.empty())
+        {
+            std::string base = cxxSpelling.substr(0, cxxSpelling.find('<'));
+            for (const char* prefix : { "const ", "volatile ", "struct ", "class ",
+                                         "enum ", "union " })
+                while (base.starts_with(prefix))
+                    base.erase(0, std::char_traits<char>::length(prefix));
+            while (!base.empty() && std::isspace(static_cast<unsigned char>(base.front())) != 0)
+                base.erase(base.begin());
+            while (!base.empty() && std::isspace(static_cast<unsigned char>(base.back())) != 0)
+                base.pop_back();
+            while (base.starts_with("::")) base.erase(0, 2);
+            if (auto owner = cxxTemplateOwnerGroup_.find(base);
+                owner != cxxTemplateOwnerGroup_.end())
+                add(owner->second);
+            for (size_t index = 0; index < cxxImportGroups_.size(); ++index)
+                if (cxxImportGroups_[index].publishedNames.contains(base)) add(index);
+        }
+        if (requestGroups.empty()) return {};
+        std::vector<std::pair<std::string, uint64_t>> contents;
+        contents.reserve(requestGroups.size());
+        for (size_t index : requestGroups)
+        {
+            const CxxRequestGroup imported = MakeCxxRequestGroup(index, {});
+            contents.emplace_back(CxxIncrementalGroupKey(imported),
+                                  CxxGroupHeaderHash(imported));
+        }
+        std::sort(contents.begin(), contents.end(), [](const auto& a, const auto& b) {
+            return a.first < b.first;
+        });
+        std::string joined;
+        for (const auto& [groupKey, headerHash] : contents)
+            joined += std::to_string(groupKey.size()) + ":" + groupKey + ":"
+                + std::format("{:016x}", headerHash) + '\x1f';
+        return std::format("|{}{:016x}", keyTag, HashWrapperKey(joined));
+    }
+
+// Spellings refused as owner probes in the request's TU groups: each left a failed chunk there.
+std::string LLVMBackend::CxxRejectedOwnerProbesKey(const CxxRequestGroup& group) const
+{
+        std::set<std::string> rejected;
+        auto add = [&](size_t index) {
+            if (auto found = cxxRejectedOwnerProbes_.find(index);
+                found != cxxRejectedOwnerProbes_.end())
+                rejected.insert(found->second.begin(), found->second.end());
+        };
+        add(group.primary);
+        for (size_t dependency : group.dependencyGroups) add(dependency);
+        for (size_t specialization : group.specializationGroups) add(specialization);
+        if (rejected.empty()) return {};
+        std::string joined;
+        for (const std::string& spelling : rejected) joined += spelling + '\x1f';
+        return std::format("|OR{:016x}", HashWrapperKey(joined));
     }
 
  cflat_cinterop::RawRecord LLVMBackend::RawRecordFromCxxCache(const CRecordEntry& cached)

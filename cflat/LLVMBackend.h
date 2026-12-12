@@ -8047,6 +8047,8 @@ private:
      * it the same way when warm. cxxBodyCheckKeys_: the keys of each cxxBodyChecks_ refusal.
      */
     std::unordered_set<std::string> cxxFailedInstantiations_;
+    // Spellings each import group's TU refused as an owner candidate (a failed chunk there).
+    std::map<size_t, std::set<std::string>> cxxRejectedOwnerProbes_;
     // (group key, body symbol) of served failing body checks the group's live TU has not seen yet.
     std::vector<std::pair<std::string, std::string>> pendingServedBodyFailures_;
     void DrainServedBodyFailures(const std::string& groupKey);
@@ -8242,6 +8244,19 @@ private:
         // Request member instantiation to check incomplete arguments when C++ requires it.
         bool instantiateMembers = false;
     };
+    // Owner probes whose refusal was served from disk: their failing chunk is replayed into the
+    // group's live TU before its next live request, as the cold TU had it.
+    struct PendingServedOwnerProbe
+    {
+        std::string groupKey;
+        CxxRequestGroup group;
+        CxxRequestItem item;
+        std::string prefixSource;
+    };
+    std::vector<PendingServedOwnerProbe> pendingServedOwnerProbes_;
+    std::unordered_set<std::string> servedOwnerProbeKeys_;
+    void DrainServedOwnerProbes(const std::string& groupKey);
+    bool servedOwnerProbeDrain_ = false;
     // Spelling of the specialization RequestCxxType is requesting over an incomplete argument.
     std::string cxxIncompleteArgumentSpelling_;
     std::string cxxMemberBodyRequest_;
@@ -8717,6 +8732,11 @@ private:
     bool CxxGroupHeaderStamp(const CxxRequestGroup& group,
                              std::filesystem::file_time_type& newest) const;
     uint64_t CxxGroupHeaderHash(const CxxRequestGroup& group) const;
+    std::string CxxFailureGroupsContentKey() const;
+    std::string CxxRequestGroupsContentKey(const CxxRequestGroup& group,
+                                          const char* keyTag,
+                                          const std::string& cxxSpelling) const;
+    std::string CxxRejectedOwnerProbesKey(const CxxRequestGroup& group) const;
     static cflat_cinterop::RawRecord RawRecordFromCxxCache(const CRecordEntry& cached);
     bool RequestGeneratedCxxWrapper(const CxxRequestGroup& group,
                                     const std::string& wrapperSource,
