@@ -4391,3 +4391,84 @@ namespace w13b
     template<class T> inline int variadic_template(T, ...) { return 1; }
     inline int variadic_template(long, ...) { return 2; }
 }
+
+// MBMETH: inherited C++ method lookup ambiguity (err_cpp_ambiguous_inherited_member, test_cpp_interop).
+namespace cppi_mbmeth {
+struct M1 { int r(int) { return 10; } };
+struct M2 { int r(double) { return 20; } };
+struct DM : M1, M2 {};
+struct S1 { int same(int) { return 11; } };
+struct S2 { int same(int) { return 22; } };
+struct Same : S1, S2 {};
+struct FM1 { int r(int) { return 31; } };
+struct FM2 { int r; };
+struct MethodField : FM1, FM2 {};
+struct DB { int r(int) { return 41; } };
+struct DNL : DB {};
+struct DNR : DB {};
+struct DiamondNV : DNL, DNR {};
+struct WithUsing : M1, M2 { using M1::r; };
+struct Own : M1, M2 { int r(long) { return 51; } };
+struct StaticRoot { static int s() { return 61; } };
+struct StaticL : StaticRoot {};
+struct StaticR : StaticRoot {};
+struct StaticSame : StaticL, StaticR {};
+struct StaticA { static int s() { return 71; } };
+struct StaticB { static int s() { return 72; } };
+struct StaticDiff : StaticA, StaticB {};
+struct P1 { static int s(int) { return 1; } };
+struct P2 { int s(double) { return 2; } };
+struct PD : P1, P2 {};
+struct SMRoot { static int s(int) { return 1; } int s(double) { return 2; } };
+struct SML : SMRoot {};
+struct SMR : SMRoot {};
+struct SM : SML, SMR {};
+struct Native : DM {};
+
+struct OperatorBaseL {
+    int operator()(int) { return 1; }
+    int operator[](int) { return 2; }
+    bool operator==(const OperatorBaseL&) const { return true; }
+};
+struct OperatorBaseR {
+    int operator()(double) { return 5; }
+    int operator[](double) { return 6; }
+    bool operator==(const OperatorBaseR&) const { return false; }
+};
+struct OperatorAmbiguous : OperatorBaseL, OperatorBaseR {};
+struct OperatorOwn : OperatorBaseL, OperatorBaseR {
+    int operator()(int) { return 7; }
+    int operator[](int) { return 7; }
+};
+struct OperatorEqOwn : OperatorBaseL, OperatorBaseR {
+    bool operator==(const OperatorEqOwn&) const { return true; }
+};
+struct AssignBaseL {
+    int left = 0;
+    AssignBaseL& operator=(const AssignBaseL& other) { left = other.left + 1; return *this; }
+};
+struct AssignBaseR {
+    int right = 0;
+    AssignBaseR& operator=(const AssignBaseR& other) { right = other.right + 2; return *this; }
+};
+struct AssignBoth : AssignBaseL, AssignBaseR {};
+
+struct FieldStaticRoot { inline static int v = 17; };
+struct FieldStaticLeft : FieldStaticRoot {};
+struct FieldStaticRight : FieldStaticRoot {};
+struct FieldStaticSame : FieldStaticLeft, FieldStaticRight {};
+}
+
+// MBFIELD: ambiguous callable fields reached by a bare call (err_cpp_ambiguous_inherited_member).
+namespace cppi_mbfield_callable {
+inline int fpTarget(int value) { return 7 + value; }
+
+struct FpLeft { int (*fp)(int) = &fpTarget; };
+struct FpRight { int (*fp)(int) = &fpTarget; };
+struct FpBoth : FpLeft, FpRight {};
+
+struct Functor { int operator()(int value) { return 3 + value; } };
+struct FunctorLeft { Functor c; };
+struct FunctorRight { Functor c; };
+struct FunctorBoth : FunctorLeft, FunctorRight {};
+}

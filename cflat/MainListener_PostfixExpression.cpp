@@ -5625,6 +5625,12 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             // protected field is laid out (the record's size depends on it) but
                             // must not be nameable, and a member cflat refused to bind reports WHY
                             // rather than surfacing as an unknown identifier.
+                            if (!IsFollowedByCall(ctx, terminal)
+                                && !structVar.TypeAndValue.TypeName.empty()
+                                && Compiler(ctx)->IsCxxRecord(structVar.TypeAndValue.TypeName)
+                                && Compiler(ctx)->RejectAmbiguousCxxMemberLookup(
+                                    structVar.TypeAndValue.TypeName, primaryIdentifier))
+                                return {};
                             if (!structVar.TypeAndValue.TypeName.empty()
                                 && !(IsFollowedByCall(ctx, terminal)
                                      && HasCFlatMemberMethod(
@@ -13391,8 +13397,11 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                             *Compiler(ctx), expression)
                                                         && IsSimpleCxxBraceEvaluation(
                                                             *Compiler(ctx), expression);
+                                                    // A member call's brace wrapper takes each class element as a built
+                                                    // value, so its elements are not deferred (only prepared slots are).
                                                     const bool safeConstruction =
-                                                        IsSimpleCxxClassConstruction(
+                                                        structVar.BaseType == nullptr
+                                                        && IsSimpleCxxClassConstruction(
                                                             *Compiler(ctx), expression)
                                                         && IsSimpleCxxBraceEvaluation(*Compiler(ctx), expression)
                                                         && quietTail
@@ -16514,6 +16523,14 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 std::string templateError;
                                 std::string registeredName;
                                 bool requested = false;
+                                decltype(arguments) memberBraceFallbackArguments;
+                                decltype(cxxBraceArguments) memberBraceFallbackBraces;
+                                if (isTemplate && !owner.empty() && cxxExplicitTemplateArgs.empty()
+                                    && !cxxBraceArguments.empty())
+                                {
+                                    memberBraceFallbackArguments = arguments;
+                                    memberBraceFallbackBraces = cxxBraceArguments;
+                                }
                                 // Clang itself rejected the call, not a CFlat-side refusal.
                                 bool clangRejected = false;
                                 bool clangNoViableAtRequest = false;
@@ -16572,13 +16589,34 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         else if (compiler->LastCxxBraceLifetimeRefused())
                                             templateError = braceError;  // the specific reason wins
                                     }
+                                    // Clang's instantiation error (a selected template) is not retried.
+                                    if (!requested && (clangNoViableAtRequest || !clangRejected)
+                                        && cxxExplicitTemplateArgs.empty()
+                                        && !memberBraceFallbackArguments.empty())
+                                    {
+                                        const std::string templateFailure = templateError;
+                                        std::string braceError;
+                                        if (compiler->RequestCxxBraceFunction(
+                                                functionName, owner, memberName,
+                                                memberBraceFallbackArguments, memberBraceFallbackBraces,
+                                                braceError))
+                                        {
+                                            requested = true;
+                                            arguments = std::move(memberBraceFallbackArguments);
+                                            cxxBraceArguments = std::move(memberBraceFallbackBraces);
+                                            templateError.clear();
+                                        }
+                                        else templateError = templateFailure;
+                                    }
                                 }
                                 else
                                 {
                                     if (cxxExplicitTemplateArgs.empty())
+                                    {
                                         requested = compiler->RequestCxxBraceFunction(
                                             functionName, owner, memberName, arguments,
                                             cxxBraceArguments, templateError);
+                                    }
                                     if (!requested && freeBraceCall && templateError.empty())
                                     {
                                         requested = compiler->RequestCxxFreeBraceCall(
@@ -22032,6 +22070,14 @@ LLVMBackend::NamedVariable MainListener::ParseIdentifier(antlr4::tree::TerminalN
         }
 
         auto memberVar = compiler->GetMemberVariable(name);
+        if (memberVar.Storage != nullptr || memberVar.BitfieldStorage != nullptr)
+        {
+            const auto thisVar = compiler->GetThisPointer();
+            const std::string& thisType = thisVar.TypeAndValue.TypeName;
+            if (!thisType.empty() && compiler->IsCxxRecord(thisType)
+                && compiler->RejectAmbiguousCxxMemberLookup(thisType, name))
+                return {};
+        }
         if (memberVar.Storage == nullptr && memberVar.BitfieldStorage == nullptr)
         {
             auto thisVar = compiler->GetThisPointer();

@@ -227,8 +227,11 @@
 //   C++ class pointers keep pointer semantics through generic storage (3602-3605): borrowed
 //     list/dictionary values are not destroyed, unique list values are, and Box<T> stores T*.
 
+import cpp "library/cpp_interop_cxxpick.hpp";
+import cpp "library/cpp_interop_cxxpick_mtpl.hpp";
+import cpp "library/cpp_interop_cxxpick_fr.hpp";
 import cpp {"library/cpp_interop_basic.h", "library/cpp_constrec_accept.hpp", "library/cpp_rangeadl.hpp", "library/cpp_raw_string_base.hpp", "library/cpp_arrbound.hpp", "library/cpp_bracefold_base.hpp"};
-import cpp {"library/cpp_braceback.hpp", "vector"};
+import cpp {"library/cpp_braceback.hpp", "vector", "library/cpp_brlist_overloads.hpp"};
 import cpp "library/cpp_ilist_named.hpp";
 import "application.cb";
 import cpp {"library/cpp_defarg_trace.hpp", "library/cpp_cdefarg.hpp", "library/cpp_mixs2.hpp", "library/cpp_defcls.hpp", "library/cpp_braceprv.hpp", "library/cpp_interop_mixcond3.h", "library/cpp_copycount.hpp"};
@@ -2186,6 +2189,8 @@ namespace MemberShadowTests
     struct Generic<T> { T value = default; T get() { return value; } };
     struct Caller { int get(cppms.Value value) { return value.get(); } };
     [cpp] struct Native { int value = 386; int get() { return value; } };
+    [cpp] struct HideFldNativeField : cppms.hidefld.MethodBase { int q = 17; };
+    [cpp] struct HideFldNativeMethod : cppms.hidefld.FieldBase { int q(int a) { return 800 + a; } };
     struct NativeCaller { int get(Native* value) { return value->get(); } };
 
     int get(cppms.Value value) { return value.get(); }
@@ -6566,6 +6571,39 @@ int NTVarInteropRegression()
     if (value != 122 || ntvar_test.copy_count() != 0 || ntvar_test.move_count() != 0
         || ntvar_test.dtor_count() != 1) return 91011;
 
+    // Value 11 selects the int overload; sides verifies one evaluation of its omitted default.
+    ntvar_test.reset();
+    value = ntvar_test.free_var_default(1);
+    if (value != 11 || ntvar_test.sides != 1) return 91015;
+
+    // Side returns 1 then 2, so this also detects a cached or repeated default evaluation.
+    ntvar_test.reset();
+    value = ntvar_test.free_var_default(1) + ntvar_test.free_var_default(1);
+    if (value != 23 || ntvar_test.sides != 2) return 91016;
+
+    {
+        ntvar_test.Host host = default;
+        ntvar_test.reset();
+        // 111 selects the int overload and counts the member default once.
+        value = host.member_var_default(1);
+        if (value != 111 || ntvar_test.sides != 1) return 91017;
+    }
+
+    ntvar_test.reset();
+    // 211 selects the static int overload and counts the default once.
+    value = ntvar_test.Host.stat_var_default(1);
+    if (value != 211 || ntvar_test.sides != 1) return 91018;
+
+    ntvar_test.reset();
+    // 117: a class-type dynamic default on a variadic, evaluated once (linked no helper before).
+    value = ntvar_test.class_var_default(1);
+    if (value != 117 || ntvar_test.sides != 1) return 91961;
+
+    ntvar_test.reset();
+    // 11: an extern "C" variadic with a dynamic default, evaluated once (linked no helper before).
+    value = ntvar_test.ntvar_ecd_var(1);
+    if (value != 11 || ntvar_test.sides != 1) return 91962;
+
     expect_error("cannot pass non-trivial C++ class 'ntvar_test.Event'") {
         ntvar_test.free_tail(2, ntvar_test.Event(7));
     }
@@ -6573,6 +6611,38 @@ int NTVarInteropRegression()
 }
 
 using IlNamedIntList = std.initializer_list<int>;
+enum CxxPickColor : int { CxxPickRed = 3 };
+namespace CxxPickScope { enum Color : int { Red = 3 }; }
+struct CxxPickEnumField { CxxPickColor value = default; };
+
+[cpp] struct MbfieldLocalV : cppi_usingdecl.AmbiguousPublic {
+    int go() { int v = 19; return v; }
+};
+[cpp] struct MbfieldParamV : cppi_usingdecl.AmbiguousPublic {
+    int go(int v) { return v; }
+};
+[cpp] struct MbfieldLocalR : cppi_mbmeth.MethodField {
+    int go() { int r = 31; return r; }
+};
+[cpp] struct MbfieldParamR : cppi_mbmeth.MethodField {
+    int go(int r) { return r; }
+};
+[cpp] struct MbfieldUsingV : cppi_usingdecl.PublicUsing {
+    int go() { return v; }
+};
+[cpp] struct MbfieldOwnV : cppi_usingdecl.AmbiguousPublic {
+    int v = 19;
+    int go() { return v; }
+};
+[cpp] struct MbfieldSingleV : cppi_usingdecl.Single {
+    int go() { return v; }
+};
+[cpp] struct MbfieldLambdaLocalV : cppi_usingdecl.AmbiguousPublic {
+    int go() { int v = 19; Lambda<int()> f = () => { return v; }; return f(); }
+};
+[cpp] struct MbfieldLambdaParamV : cppi_usingdecl.AmbiguousPublic {
+    int go(int v) { Lambda<int(int)> f = (int v) => { return v; }; return f(29); }
+};
 
 extern int main()
 {
@@ -10768,6 +10838,67 @@ extern int main()
     // T49: a signed unscoped C++ enum, an implicitly backed one and a CFlat enum never bind a
     // different scoped enum parameter (clang: the int overload runs); scoped -> same scoped stays.
     {
+        t49.Neg rankEnumLocal = t49.Neg.N;
+        t49.ShortFixed rankFixedLocal = t49.ShortFixed.ShortFixedVal;
+        char rankChar = 2;
+        short rankShort = 2;
+        bool rankBool = true;
+        if (t49.rankRrefLong(rankEnumLocal) != 1) return 49020;
+        if (t49.rankRrefLref(rankEnumLocal) != 7) return 49021;
+        if (t49.rankRrefLong(rankBool) != 1) return 49022;
+        int rankMultiFirst = 2;
+        int rankMultiSecond = 1;
+        if (t49.n7(rankMultiFirst, rankMultiSecond) != 2) return 49031;
+        if (t49.n9(rankMultiSecond, rankMultiFirst) != 2) return 49032;
+        t49.Mu rankMultiMember = default;
+        if (rankMultiMember.m(rankMultiFirst, rankMultiSecond) != 2) return 49033;
+        t49.RankMember rankMember = default;
+        if (rankMember.pick(rankEnumLocal) != 13) return 49023;
+        if (t49.rankRrefLong(t49.Neg.N) != 1 || t49.rankRrefLong(t49.negValue()) != 1
+            || t49.rankRrefLong(rankFixedLocal) != 1 || t49.rankRrefLong(rankChar) != 1
+            || t49.rankRrefLong(rankShort) != 1) return 49024;
+        if (t49.rankConstRefLong(rankEnumLocal) != 3
+            || t49.rankConstRefLong(t49.Neg.N) != 3
+            || t49.rankConstRefLong(t49.negValue()) != 3
+            || t49.rankConstRefLong(rankFixedLocal) != 3
+            || t49.rankConstRefLong(rankChar) != 3 || t49.rankConstRefLong(rankShort) != 3
+            || t49.rankConstRefLong(rankBool) != 3) return 49025;
+        if (t49.rankValueLong(rankEnumLocal) != 5 || t49.rankValueLong(t49.Neg.N) != 5
+            || t49.rankValueLong(t49.negValue()) != 5 || t49.rankValueLong(rankFixedLocal) != 5
+            || t49.rankValueLong(rankChar) != 5 || t49.rankValueLong(rankShort) != 5
+            || t49.rankValueLong(rankBool) != 5) return 49026;
+        if (t49.rankRrefLref(t49.Neg.N) != 7 || t49.rankRrefLref(t49.negValue()) != 7
+            || t49.rankRrefLref(rankChar) != 7 || t49.rankRrefLref(rankShort) != 7
+            || t49.rankRrefLref(rankBool) != 7) return 49027;
+        if (t49.rankRrefLref(rankFixedLocal) != 7) return 49028;
+        if (rankMember.pick(t49.Neg.N) != 13 || rankMember.pick(t49.negValue()) != 13)
+            return 49029;
+        t49.RankCtor rankCtorLocal = t49.RankCtor(rankEnumLocal);
+        t49.RankCtor rankCtorConstant = t49.RankCtor(t49.Neg.N);
+        t49.RankCtor rankCtorResult = t49.RankCtor(t49.negValue());
+        if (rankCtorLocal.value != 15 || rankCtorConstant.value != 15
+            || rankCtorResult.value != 15) return 49030;
+        expect_error("ambiguous call to 't49.rankUnsignedLong': no candidate ranks better") {
+            int rankAmbiguousEnum = t49.rankUnsignedLong(rankEnumLocal);
+        }
+        expect_error("ambiguous call to 't49.rankUnsignedLong': no candidate ranks better") {
+            int rankAmbiguousEnumConstant = t49.rankUnsignedLong(t49.Neg.N);
+        }
+        expect_error("ambiguous call to 't49.rankUnsignedLong': no candidate ranks better") {
+            int rankAmbiguousEnumResult = t49.rankUnsignedLong(t49.negValue());
+        }
+        expect_error("ambiguous call to 't49.rankUnsignedLong': no candidate ranks better") {
+            int rankAmbiguousFixed = t49.rankUnsignedLong(rankFixedLocal);
+        }
+        expect_error("ambiguous call to 't49.rankUnsignedLong': no candidate ranks better") {
+            int rankAmbiguousChar = t49.rankUnsignedLong(rankChar);
+        }
+        expect_error("ambiguous call to 't49.rankUnsignedLong': no candidate ranks better") {
+            int rankAmbiguousShort = t49.rankUnsignedLong(rankShort);
+        }
+        expect_error("ambiguous call to 't49.rankUnsignedLong': no candidate ranks better") {
+            int rankAmbiguousBool = t49.rankUnsignedLong(rankBool);
+        }
         if (t49.choose(t49.Signed.SignedVal) != 10 || t49.choose(t49.Neg.N) != 10
             || t49.choose(T49Own.T49V) != 10 || t49.choose(t49.UnsignedE.UV) != 10
             || t49.choose(t49.S.Scoped) != 11) return 49001;
@@ -14074,6 +14205,49 @@ extern int main()
     if (virtBp.r() != 2044)                        return 452;
     if (virtBp.l() != 1033)                        return 453;
     if (virtBp.both_only() != 77)                  return 454;
+
+    // MBMETH accept-set, measured against clang before the base-member ambiguity guard.
+    cppi_mbmeth.WithUsing mbmethUsing = default;
+    if (mbmethUsing.r(1) != 10) return 26111;
+    cppi_mbmeth.WithUsing* mbmethUsingPointer = &mbmethUsing;
+    if (mbmethUsingPointer.r(1) != 10) return 26112;
+    cppi_mbmeth.Own mbmethOwn = default;
+    if (mbmethOwn.r(1) != 51) return 26113;
+    cppi_mbmeth.StaticSame mbmethStatic = default;
+    if (mbmethStatic.s() != 61) return 26114;
+    cppi_mbmeth.OperatorOwn mbmethOwnCall = default;
+    if (mbmethOwnCall(1) != 7) return 26115;
+    if (mbmethOwnCall[1] != 7) return 26116;
+    cppi_mbmeth.OperatorEqOwn mbmethOwnEq = default;
+    cppi_mbmeth.OperatorEqOwn mbmethOtherEq = default;
+    if (!(mbmethOwnEq == mbmethOtherEq)) return 26117;
+    cppi_mbmeth.AssignBoth mbmethAssign = default;
+    cppi_mbmeth.AssignBoth mbmethAssignSource = default;
+    mbmethAssignSource.left = 1;
+    mbmethAssignSource.right = 5;
+    mbmethAssign = mbmethAssignSource;
+    if (mbmethAssign.left != 2 || mbmethAssign.right != 7) return 26118;
+
+    MbfieldLocalV fieldLocalV = default;
+    if (fieldLocalV.go() != 19) return 26119;
+    MbfieldParamV fieldParamV = default;
+    if (fieldParamV.go(23) != 23) return 26120;
+    MbfieldLocalR fieldLocalR = default;
+    if (fieldLocalR.go() != 31) return 26121;
+    MbfieldParamR fieldParamR = default;
+    if (fieldParamR.go(37) != 37) return 26122;
+    MbfieldUsingV fieldUsingV = default;
+    if (fieldUsingV.go() * 100 + fieldUsingV.v != 707) return 26123;
+    MbfieldOwnV fieldOwnV = default;
+    if (fieldOwnV.go() * 100 + fieldOwnV.v != 1919) return 26124;
+    MbfieldSingleV fieldSingleBare = default;
+    if (fieldSingleBare.go() * 100 + fieldSingleBare.v != 707) return 26125;
+    cppi_mbmeth.FieldStaticSame fieldStaticSame = default;
+    if (fieldStaticSame.v != 17) return 26126;
+    MbfieldLambdaLocalV fieldLambdaLocal = default;
+    if (fieldLambdaLocal.go() != 19) return 26127;
+    MbfieldLambdaParamV fieldLambdaParam = default;
+    if (fieldLambdaParam.go(23) != 29) return 26128;
 
     // USINGDECL accept-set, measured before the ambiguous-field lookup guard.
     cppi_usingdecl.Single usingSingle = cppi_usingdecl.Single();
@@ -19006,6 +19180,15 @@ extern int main()
     brcOrderValue = braceback.ordered_read(braceback.keep(
         {braceback.OrderedElement(1), braceback.OrderedElement(2)}));
     if (brcOrderValue != 12 || braceback.ordered_events() != 1265)         return 7388;
+    // BRACESLICE: a class prvalue element in a member brace call; both list overloads return
+    // count*10 + first kind (clang: 21, 21, 11, 22, 21, 31).
+    braceback.Indexer brsIdx = braceback.Indexer();
+    if (brsIdx.index({braceback.Span(), 1}) != 21)                          return 7389;
+    if (brsIdx.index({braceback.Span(), braceback.Span()}) != 21)           return 7390;
+    if (brsIdx.index({braceback.Span()}) != 11)                             return 7391;
+    if (brsIdx.index({1, braceback.Span()}) != 22)                          return 7392;
+    if (brsIdx.index({braceback.Span(3, 4), 1}) != 21)                      return 7393;
+    if (brsIdx.index({braceback.Span(), braceback.Span(), 1}) != 31)       return 7394;
     if (cppcr.BrcPack<long>({2, 3}, 5).which != 2)                         return 7225;
     if (cppcr.BrcPackView<long>({2, 3}, 5).probe() != 25
         || cppcr.BrcPackCopy<long>({2, 3}, 5).probe() != 23
@@ -24072,6 +24255,47 @@ extern int main()
     if (MemberShadowTests.get<cppms.Value>(shadowValue) != 371) return 3497;
     if (MemberShadowTests.get(shadowValue, true) != 371) return 3498;
     if (MemberShadowTests.sizeFallback(cppms.Plain(400)) != 405) return 3499;
+
+    // HIDEFLD accept-set: preserve the master-correct field, method, overload, and using values.
+    cppms.hidefld.FieldBase hideFldBase = default;
+    cppms.hidefld.MethodBase hideMethodBase = default;
+    cppms.hidefld.FieldDerived hideField = default;
+    cppms.hidefld.OverloadDerived hideOverload = default;
+    cppms.hidefld.UsingDerived hideUsing = default;
+    cppms.hidefld.StaticDataDerived hideStaticData = default;
+    if (hideFldBase.q != 9 || hideMethodBase.q(3) != 103 || hideField.q != 11)
+        return 96020;
+    if (hideOverload.q(1) != 310) return 96021;
+    if (hideUsing.q(1) != 101 || hideUsing.q(1.0) != 210 || hideUsing.q(1L) != 401)
+        return 96022;
+    if (hideStaticData.q != 33) return 96023;
+
+    // HIDEFLD regressions: the most-derived declaration wins across every receiver form.
+    cppms.hidefld.MethodDerived hideMethod = default;
+    cppms.hidefld.MethodDerived2 hideMethodTwoLevels = default;
+    cppms.hidefld.StaticDerived hideStaticMethod = default;
+    cppms.hidefld.ConstDerived hideConstMethod = default;
+    cppms.hidefld.MethodDerived* hideMethodPointer = &hideMethod;
+    if (hideMethod.q(5, 0) != 305 || hideMethodTwoLevels.q(5, 0) != 305)
+        return 96024;
+    if (hideStaticMethod.q(5) != 505 || hideMethodPointer->q(2, 0) != 302)
+        return 96025;
+    const cppms.hidefld.ConstDerived hideConst = default;
+    if (hideConst.q(5, 0) != 505) return 96026;
+    MemberShadowTests.HideFldNativeField hideNativeField = default;
+    MemberShadowTests.HideFldNativeMethod hideNativeMethod = default;
+    if (hideNativeField.q != 17 || hideNativeMethod.q(3) != 803) return 96027;
+
+    cppms.hidefld.UnrelatedNC hideUnrelatedValue = default;
+    cppms.hidefld.MT hideUnrelatedMethod = default;
+    int hideFldCombined = hideUnrelatedMethod.q(hideUnrelatedValue, 0)
+        + hideMethod.q(5, 0);
+    if (hideFldCombined != 409) return 96028;
+
+    cppms.hidefld.NestedDerived hideNestedType = default;
+    expect_error("did you mean to call it") {
+        int hiddenBaseField = hideNestedType.q;
+    }
 
     int longDoubleResult = testLongDoubleNativeInterop();
     if (longDoubleResult != 0) return longDoubleResult;
@@ -30283,6 +30507,118 @@ extern int main()
         return 79507;
     if (cppas.AssignRouteNontrivial.dtors != 1)
         return 79507;
+
+    CxxPickColor localEnum = CxxPickColor.CxxPickRed;
+    const CxxPickColor constEnum = CxxPickColor.CxxPickRed;
+    CxxPickEnumField enumField = default;
+    enumField.value = CxxPickColor.CxxPickRed;
+    if (cpppick.tl(CxxPickColor.CxxPickRed) != 1) return 80101;
+    if (cpppick.tl(CxxPickScope.Color.Red) != 1) return 80102;
+    if (cpppick.tl(constEnum) != 2) return 80103;
+    if (cpppick.tl(localEnum) != 2) return 80104;
+    if (cpppick.tl(enumField.value) != 2) return 80105;
+    if (cpppick.tl(cpppick.Ce.CRed) != 1) return 80106;
+    if (cpppick.enum_ref(CxxPickColor.CxxPickRed) != 1) return 80107;
+    if (cppcr.BrcPackLRef<long>({2, 3}, CxxPickColor.CxxPickRed).which != 1)
+        return 80109;
+
+    cpppick.NonBrace nonBrace = default;
+    cpppick.UsingDerived usingDerived = default;
+    cpppick.WorseDerived worseDerived = default;
+    cpppick.TwoBases twoBases = default;
+    cpppick.TemplateDerived templateDerived = default;
+    cpppick.MemberRank memberRank = default;
+    cpppick.V copyableClass = cpppick.V(7);
+    if (nonBrace.m(1, 8) != 1009) return 80201;
+    if (usingDerived.m({1, 2}, 5) != 105) return 80202;
+    if (worseDerived.m({1, 2}, 5) != 525) return 80203;
+    if (twoBases.m({1, 2}, 5) != 625) return 80204;
+    if (templateDerived.m({1, 2}, 5) != 905) return 80205;
+
+    if (memberRank.equal(1, 2) != 107) return 80301;
+    if (memberRank.template_better(1, 2) != 407) return 80302;
+    if (memberRank.non_template_better(1, 2) != 507) return 80303;
+    if (memberRank.class_tie(copyableClass, 1) != 703) return 80309;
+    if (memberRank.equal<int>(1, 2) != 207) return 80304;
+    if (cpppick.free_equal(1, 2) != 1007) return 80305;
+    if (cpppick.free_template_better(1, 2) != 1307) return 80306;
+    if (cpppick.free_non_template_better(1, 2) != 1407) return 80307;
+    if (cpppick.free_equal<int>(1, 2) != 1107) return 80308;
+    expect_error("clang: call to deleted constructor of 'cpppick::PickNC'") {
+        cpppick.PickNC pickNc = default;
+        cpppick.MemberTie memberTie = default;
+        memberTie.q(pickNc, 0);
+    }
+    // Class-template member (H<NC>.q), its static sibling, and a free-function tie: same relay.
+    expect_error("clang: call to deleted constructor of 'cpppickfr::PickNC'") {
+        cpppickfr.PickNC tplNc = default;
+        cpppickfr.MemberTieT<cpppickfr.PickNC> tieT = default;
+        tieT.q(tplNc, 0);
+    }
+    expect_error("clang: call to deleted constructor of 'cpppickfr::PickNC'") {
+        cpppickfr.PickNC staticNc = default;
+        cpppickfr.MemberTieT<cpppickfr.PickNC>.sq(staticNc, 0);
+    }
+    expect_error("clang: call to deleted constructor of 'cpppickfr::PickNC'") {
+        cpppickfr.PickNC freeNc = default;
+        cpppickfr.fq(freeNc, 0);
+    }
+    // BRLIST accept-set: keep clang's overload and element value across the edited ranking path.
+    brlist.S brl = default;
+    brlist.V brlV1 = brlist.V(1);
+    brlist.V brlV2 = brlist.V(2);
+    if (brl.m({brlist.V(1), brlist.V(2)}, 0) != 1003) return 82300;
+    if (brlist.fm({brlist.V(1), brlist.V(2)}, 0) != 1003) return 82301;
+    if (brl.m({1, 2}, 0) != 2003) return 82302;
+    if (brlist.fm({1, 2}, 0) != 2003) return 82303;
+    if (brl.m({brlV1, 2}, 0) != 1003) return 82304;
+    if (brlist.fm({brlV1, 2}, 0) != 1003) return 82305;
+    if (brl.n({brlist.V(1), brlist.V(2)}) != 3003) return 82306;
+    if (brlist.fn({brlist.V(1), brlist.V(2)}) != 3003) return 82307;
+    if (brl.n({1, 2}) != 4003) return 82308;
+    if (brlist.fn({1, 2}) != 4003) return 82309;
+    if (brl.n({brlV1, 2}) != 3003) return 82310;
+    if (brlist.fn({brlV1, 2}) != 3003) return 82311;
+    if (brl.p({nullptr, nullptr}, 0) != 5002) return 82312;
+    if (brlist.fp({nullptr, nullptr}, 0) != 5002) return 82313;
+    if (brl.r({brlist.V(1), brlist.V(2)}, 0) != 8003) return 82314;
+    if (brlist.fr({brlist.V(1), brlist.V(2)}, 0) != 8003) return 82315;
+    if (brl.t({brlV1, brlV2}, 0) != 10003) return 82316;
+    if (brl.t({brlist.V(1), brlist.V(2)}, 0) != 10003) return 82317;
+    if (brl.t({1, 2}, 0) != 9002) return 82318;
+    if (brl.t({brlV1}, 0) != 10001) return 82319;
+    if (brl.t({}, 0) != 10000) return 82320;
+    // BRLIST regressions: class-list viability follows each element conversion and clang's pick.
+    if (brl.m({brlV1, brlV2}, 0) != 1003) return 82321;
+    if (brlist.fm({brlV1, brlV2}, 0) != 1003) return 82322;
+    if (brl.m({brlV1}, 0) != 1001) return 82323;
+    if (brlist.fm({brlV1}, 0) != 1001) return 82324;
+    if (brl.n({brlV1, brlV2}) != 3003) return 82325;
+    if (brlist.fn({brlV1, brlV2}) != 3003) return 82326;
+    if (brl.n({brlV1}) != 3001) return 82327;
+    if (brlist.fn({brlV1}) != 3001) return 82328;
+    if (brl.p({brlV1, brlV2}, 0) != 6003) return 82329;
+    if (brlist.fp({brlV1, brlV2}, 0) != 6003) return 82330;
+    if (brl.p({brlist.V(1), brlist.V(2)}, 0) != 6003) return 82331;
+    if (brlist.fp({brlist.V(1), brlist.V(2)}, 0) != 6003) return 82332;
+    if (brl.p({1, 2}, 0) != 6003) return 82333;
+    if (brlist.fp({1, 2}, 0) != 6003) return 82334;
+    if (brl.p({brlV1, 2}, 0) != 6003) return 82335;
+    if (brlist.fp({brlV1, 2}, 0) != 6003) return 82336;
+    if (brl.p({brlV1}, 0) != 6001) return 82337;
+    if (brlist.fp({brlV1}, 0) != 6001) return 82338;
+    if (brl.r({brlV1, brlV2}, 0) != 8003) return 82339;
+    if (brlist.fr({brlV1, brlV2}, 0) != 8003) return 82340;
+    if (brl.r({brlV1}, 0) != 8001) return 82341;
+    if (brlist.fr({brlV1}, 0) != 8001) return 82342;
+    if (brl.r({1, 2}, 0) != 8003) return 82343;
+    if (brlist.fr({1, 2}, 0) != 8003) return 82344;
+    if (brl.r({brlV1, 2}, 0) != 8003) return 82345;
+    if (brlist.fr({brlV1, 2}, 0) != 8003) return 82346;
+    if (brl.t({brlV1, 2}, 0) != 10003) return 82347;
+    if (brlist.e({1, 2}) != 2) return 82348;
+    if (brlist.l({1, 2}) != 3) return 82349;
+    if (brlist.en({1, 2}) != 2) return 82350;
     return 0;
 }
 
@@ -35656,6 +35992,8 @@ int copycountLegs()
     int v = 0;
     bool t = true;
     bool f = false;
+    expect_error("by value") { copycount2.cross_h_lref(copycount.H(5)); }
+    expect_error("by value") { copycount2.cross_h_cref(copycount.H(5)); }
     copycount.St.reset();
     // Member set: the non-template member clang picks on a tie takes its prvalue argument in place.
     { copycount.Host h = default; copycount.C x = copycount.C(7); copycount.St.reset(); v = h.mix(f ? default : x); }
@@ -35725,6 +36063,92 @@ int copycountLegs()
     if (!copycountIs(v, 5, 1001, 0)) return 13656;
     { copycount.Holder h{ copycount.mkc(5) }; v = h.c.v; }
     if (!copycountIs(v, 5, 1001, 0)) return 13657;
+    // A nontrivial by-value class can live outside the free function's namespace.
+    { v = copycount2.cross_h_default(copycount.H(5)); }
+    if (!copycountIs(v, 50006, 2000, 0)) return 13658;
+    { v = copycount2.cross_h_two(copycount.H(5), copycount.H(6)); }
+    if (!copycountIs(v, 5006, 2000, 0)) return 13659;
+    { v = copycount2.in.nested_h_default(copycount.H(5)); }
+    if (!copycountIs(v, 50002, 2000, 0)) return 13660;
+    { v = copycount2.in.nested_h_two(copycount.H(5), copycount.H(6)); }
+    if (!copycountIs(v, 5006, 2000, 0)) return 13661;
+    { v = copycount2.using_h_default(copycount.H(5)); }
+    if (!copycountIs(v, 50006, 2000, 0)) return 13662;
+    { v = copycount2.using_h_two(copycount.H(5), copycount.H(6)); }
+    if (!copycountIs(v, 5006, 2000, 0)) return 13663;
+    { v = copycount2.cross_h_cref_temp(copycount.H(5)); }
+    if (!copycountIs(v, 50008, 2000, 0)) return 13664;
+    { v = copycount2.cross_h_rref_temp(copycount.H(5)); }
+    if (!copycountIs(v, 50009, 2000, 0)) return 13665;
+    { v = hadl(copycount.H(5)); }
+    if (!copycountIs(v, 50002, 2000, 0)) return 13666;
+    copycount.hreset();
+    { copycount.hsl(copycount.H(5)); }
+    if (copycount.hget() != 9) return 13667;
+    copycount.St.reset();
+    copycount.hreset();
+    { v = copycount.hsc(copycount.H(5)); }
+    if (v % 10000 != 1) return 13668;
+    copycount.St.reset();
+    // Inline namespace reference default: accept clang and the master's extra move value.
+    { v = copycount_inline.ti1(copycount_inline.HI(5)); }
+    if (v != 50001 && v != 150001) return 13669;
+    copycount.St.reset();
+    // Template reference default: accept clang and the master's extra move value.
+    { v = copycount_template.u10(copycount.H(5)); }
+    if (v != 50001 && v != 150001) return 13670;
+    // COPYNS r4: identity, dtor-class write-through, and member glvalue defaults.
+    if (copynsR4.h_identity(5) != 50001) return 13671;
+    copynsR4.C.reset();
+    copynsR4.cglobal.v = 7;
+    int copynsR4Write = copynsR4Caller.c_write(copynsR4.C(5));
+    // The callee writes the global through r (clang); move/copy counts are not pinned.
+    if (copynsR4Write % 10000 != 9 || copynsR4.cglobal.v != 9) return 13672;
+    copynsR4.Member copynsR4Member = default;
+    if (copynsR4Member.m3(5) != 50001) return 13673;
+    // TDEF: template defaults and same-type reference arguments must match clang's in-place construction.
+    copycount.St.reset();
+    { v = tdef.t9(copycount.H(5)); }
+    if (!copycountIs(v, 50008, 2000, 0)) return 13674;
+    copycount.St.reset();
+    { v = tdef.t9nd(copycount.H(5)); }
+    if (!copycountIs(v, 50008, 2000, 0)) return 13675;
+    copycount.St.reset();
+    { v = tdef.t9v(copycount.H(5)); }
+    if (!copycountIs(v, 50008, 2000, 0)) return 13676;
+    copycount.St.reset();
+    { v = tdef.t9rr(copycount.H(5)); }
+    if (!copycountIs(v, 50008, 2000, 0)) return 13677;
+    { tdef.M m = default; copycount.St.reset(); v = m.m9(copycount.H(5)); }
+    if (!copycountIs(v, 50008, 2000, 0)) return 13678;
+    copycount.St.reset();
+    { copycount.H h = copycount.H(5); v = tdef.t9(h); }
+    if (!copycountIs(v, 1050008, 2100, 0)) return 13679;
+    copycount.St.reset();
+    { v = tdef.t9(copycount.H(5), copycount.H(6)); }
+    if (!copycountIs(v, 50006, 2000, 0)) return 13680;
+    copycount.St.reset();
+    { v = tdef.t9v(copycount.H(5), copycount.H(6)); }
+    if (!copycountIs(v, 50006, 2000, 0)) return 13681;
+    { copycount.H h = copycount.H(6); copycount.St.reset(); v = tdef.t9(copycount.H(5), h); }
+    if (!copycountIs(v, 50006, 1000, 0)) return 13682;
+    { tdef.M m = default; copycount.St.reset(); v = m.m9(copycount.H(5), copycount.H(6)); }
+    if (!copycountIs(v, 50006, 2000, 0)) return 13683;
+    copycount.St.reset();
+    { v = tdef.t9i(tdef.OH(5), tdef.later()); }
+    if (!copycountIs(v, 50002, 1001, 12)) return 13684;
+    copycount.St.reset();
+    { v = tdef.td(tdef.Del(5), 6); }
+    if (!copycountIs(v, 50006, 1001, 0)) return 13685;
+    copycount.St.reset();
+    { v = tdef.t9<copycount.H>(copycount.H(5)); }
+    if (!copycountIs(v, 50008, 2000, 0)) return 13686;
+    copycount.St.reset();
+    { v = tdef.t9c(tdef.Stable(5), tdef.SD(6)); }
+    if (!copycountIs(v, 50006, 2010, 0)) return 13687;
+    copycount.St.reset();
+    { v = tdef.t9d(tdef.BD(5)); }
+    if (!copycountIs(v, 50008, 2000, 0)) return 13688;
     return 0;
 }
 

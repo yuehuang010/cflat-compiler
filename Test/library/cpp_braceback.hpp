@@ -1,5 +1,7 @@
 #pragma once
+#include <cstdint>
 #include <initializer_list>
+#include <optional>
 #include <vector>
 
 namespace braceback {
@@ -74,6 +76,38 @@ using Vec = std::vector<Element>;
 inline int vector_read(const Vec& values) {
     return 400 + values[0].value * 10 + values[1].value;
 }
+
+// BRACESLICE: a class prvalue element (Span()) beside an int in a member brace call; both list
+// overloads return the same count-and-kind value, so the legs check the element binding.
+struct Span {
+    int lo, hi, step;
+    Span(std::optional<int> l = std::nullopt, std::optional<int> h = std::nullopt,
+         std::optional<int> s = std::nullopt)
+        : lo(l.value_or(0)), hi(h.value_or(-1)), step(s.value_or(1)) {}
+};
+struct Index {
+    int kind;
+    int v;
+    Index(const Span& s) : kind(1), v(s.lo) {}
+    Index(int64_t i) : kind(2), v(static_cast<int>(i)) {}
+};
+template <class T>
+struct ArrayRefLike {
+    const T* data;
+    size_t n;
+    ArrayRefLike(const std::initializer_list<T>& il) : data(il.begin()), n(il.size()) {}
+    ArrayRefLike(const T* d, size_t len) : data(d), n(len) {}
+    ArrayRefLike(const T& one) : data(&one), n(1) {}
+};
+struct Other {
+    int z;
+};
+struct Indexer {
+    int index(ArrayRefLike<Index> items) const { return int(items.n) * 10 + items.data[0].kind; }
+    int index(std::initializer_list<Index> items) const
+    { return int(items.size()) * 10 + items.begin()[0].kind; }
+    int index(const Other& o) const { return 3000 + o.z; }
+};
 
 inline int made() { return Element::made; }
 inline int gone() { return Element::gone; }

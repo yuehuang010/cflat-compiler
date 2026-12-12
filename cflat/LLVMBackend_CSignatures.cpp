@@ -117,7 +117,8 @@ void LLVMBackend::RegisterCSignatures(const std::vector<CSigEntry>& sigs, const 
                 if (activeCxxRequestGroup_ != nullptr)
                     cxxFunctionOwnerGroup_.emplace(e.name, activeCxxRequestGroup_->primary);
             }
-            if (e.isCxx && !e.variadic && !e.linkageName.empty()
+            // A forwarding wrapper suits a variadic too: no tail argument follows an omitted parameter.
+            if (e.isCxx && !e.linkageName.empty()
                 && e.defaultArgs.size() == e.paramSpellings.size())
                 for (size_t n = 0; n < e.defaultArgs.size(); ++n)
                     if (e.defaultArgs[n].kind != "unsupported"
@@ -677,6 +678,7 @@ bool LLVMBackend::MapRawSig(const cflat_cinterop::RawSig& r, CSigEntry& e)
         e.selectedCalleeTemplateArgs = r.selectedCalleeTemplateArgs;
         e.selectedCalleeDefaults = r.selectedCalleeDefaults;
         e.selectedCalleeSymbol = r.selectedCalleeSymbol;
+        e.selectedBodyCalleeSymbol = r.selectedBodyCalleeSymbol;
         e.selectedCalleeOperator = r.selectedCalleeOperator;
         e.retSpelling = r.retType;
         e.defaultArgs = r.defaultArgs;
@@ -956,6 +958,7 @@ void LLVMBackend::RebindCxxCachedSignatures(std::vector<CSigEntry>& sigs)
             raw.selectedCalleeTemplateArgs = cached.selectedCalleeTemplateArgs;
             raw.selectedCalleeDefaults = cached.selectedCalleeDefaults;
             raw.selectedCalleeSymbol = cached.selectedCalleeSymbol;
+            raw.selectedBodyCalleeSymbol = cached.selectedBodyCalleeSymbol;
             raw.selectedCalleeOperator = cached.selectedCalleeOperator;
             raw.paramNames = cached.paramNames;
             raw.defaultArgs = cached.defaultArgs;
@@ -1090,12 +1093,12 @@ static std::string BuildCxxDefaultWrappers(
         };
         std::unordered_map<std::string, std::vector<const cflat_cinterop::RawSig*>> freeOverloads;
         for (const auto& sig : sigs)
-            if (sig.isCxx && !sig.variadic)
+            if (sig.isCxx)
                 freeOverloads[sig.qualifiedName.empty() ? sig.name : sig.qualifiedName]
                     .push_back(&sig);
         for (const auto& sig : sigs)
         {
-            if (!sig.isCxx || sig.variadic || sig.linkageName.empty()
+            if (!sig.isCxx || sig.linkageName.empty()
                 || sig.defaultArgs.size() != sig.paramTypes.size())
                 continue;
             const std::string target = CxxNameFromCflat(
@@ -1291,7 +1294,7 @@ void LLVMBackend::PrepareCxxDefaultCandidates(std::vector<FunctionSymbol>& candi
         // Requests can register signature types, so callers pass a stable candidate snapshot.
         for (auto& candidate : candidates)
         {
-            if (!candidate.IsCxx || candidate.Variadic) continue;
+            if (!candidate.IsCxx) continue;
             const bool wrapper = candidate.UniqueName.starts_with("__cflat_dflt_");
             if (wrapper ? candidate.Parameters.size() != arity
                         : candidate.Parameters.size() <= arity)
@@ -1600,7 +1603,7 @@ void LLVMBackend::SwitchCxxDefaultWrapperToDirect(FunctionSymbol& candidate,
 
 void LLVMBackend::RejectFailedCxxDefaultCandidate(const FunctionSymbol& candidate, size_t arity)
 {
-        if (!candidate.IsCxx || candidate.Variadic) return;
+        if (!candidate.IsCxx) return;
         const bool wrapper = candidate.UniqueName.starts_with("__cflat_dflt_");
         if (!wrapper && candidate.Parameters.size() <= arity) return;
         const std::string name = wrapper ? candidate.UniqueName
@@ -2522,6 +2525,7 @@ void LLVMBackend::MapRawRecords(const cflat_cinterop::ExtractResult& raw, std::v
             rec.isTriviallyCopyable = r.isTriviallyCopyable;
             rec.isTriviallyRelocatable = r.isTriviallyRelocatable;
             rec.scopeNames = r.scopeNames;
+            rec.declaredMemberNames = r.declaredMemberNames;
             rec.sizeBytes = r.sizeBytes; rec.alignBytes = r.alignBytes;
             rec.isTrivial = r.isTrivial;
             rec.line = r.line ? r.line : 1; rec.col = r.col < 0 ? 0 : r.col;

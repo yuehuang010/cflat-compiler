@@ -2969,10 +2969,18 @@ bool LLVMBackend::IsCxxConvertingTemporaryForRvalueRef(const NamedVariable& arg,
         TypeAndValue scalarReferent = param;
         scalarReferent.Pointer = scalarReferent.IsAlias = scalarReferent.IsRvalueRef = false;
         scalarReferent.PointerDepth = 0;
-        if (!argType.Pointer && scalarReferent.IsPrimitive() && argType.IsPrimitive()
-            && ClassifyScalarArgConversion(arg, scalarReferent) == ScalarArgConversion::Widen
-            && IsProvenCxxScalarLvalue(arg))
-            return true; // standard conversion creates the rvalue; it does not move the source
+        if (!argType.Pointer && scalarReferent.IsPrimitive() && IsProvenCxxScalarLvalue(arg))
+        {
+            if (argType.IsPrimitive()
+                && ClassifyScalarArgConversion(arg, scalarReferent) == ScalarArgConversion::Widen)
+                return true; // standard conversion creates the rvalue; it does not move the source
+            const std::string enumType = ResolveEnumTypeName(argType.TypeName.empty()
+                ? arg.InferSourceTypeName : argType.TypeName);
+            if (scalarReferent.IsInteger() != -1 && !enumType.empty() && !IsScopedEnumTypeName(enumType)
+                && enumPromotedTypes_.count(enumType) != 0
+                && ResolveEnumTypeName(scalarReferent.TypeName).empty())
+                return true; // an unscoped enum conversion materializes the scalar referent
+        }
         if (!IsCxxRecord(param.TypeName)) return false;
         // A reference-related lvalue (same class or a derived one) binds directly or not at all.
         if (!argType.Pointer && !argType.TypeName.empty()

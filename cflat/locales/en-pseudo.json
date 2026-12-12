@@ -1114,6 +1114,11 @@
       "missing"
     ],
     "longdoubleisonlyusab...mentusedoubleincflat12f0254a32d5afe4": [],
+    "memberarg0isambiguou...rqualifythroughabase458d8d6e5140d478": [
+      "r",
+      "ImplicitThis",
+      "ImplicitThis"
+    ],
     "memberarg0ofcclassarg1isarg2": [
       "operator-",
       "mixacc.M",
@@ -2543,6 +2548,7 @@
     "ismarkedoverridebutarg0arg1isnotvirtual": "is marked override but '{0}.{1}' is not virtual",
     "ismarkedoverridebutb...rtualmethodnamedarg1c72e2c34c8bba5bc": "is marked override but base '{0}' has no virtual method named {1}",
     "longdoubleisonlyusab...mentusedoubleincflat12f0254a32d5afe4": "'long double' is only usable as a C++ template argument; use 'double' in CFlat",
+    "memberarg0isambiguou...rqualifythroughabase458d8d6e5140d478": "member '{0}' is ambiguous in C++ class '{1}': found in more than one base class (add a 'using' declaration in '{2}' or qualify through a base)",
     "memberarg0ofcclassarg1isarg2": "member '{0}' of C++ class '{1}' is {2}",
     "memberarg0ofcclassarg1isprotected": "member '{0}' of C++ class '{1}' is protected",
     "mismatchedinputarg0expectingarg1": "mismatched input {0} expecting {1}",

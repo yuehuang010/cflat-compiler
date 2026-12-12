@@ -3473,6 +3473,7 @@ uint64_t LLVMBackend::CxxGroupHeaderHash(const CxxRequestGroup& group) const
         raw.isTriviallyCopyable = cached.isTriviallyCopyable;
         raw.isTriviallyRelocatable = cached.isTriviallyRelocatable;
         raw.scopeNames = cached.scopeNames;
+        raw.declaredMemberNames = cached.declaredMemberNames;
         raw.isPolymorphic = cached.isPolymorphic;
         raw.vtableDeleteVerdict = cached.vtableDeleteVerdict;
         raw.hasClassDelete = cached.hasClassDelete;

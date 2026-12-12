@@ -203,6 +203,7 @@ namespace cflat_cinterop
     {
         std::string kind;  // int, bool, enum, float, double, nullptr, nonconst, nonconst_scalar
         std::string value;
+        bool crossNamespaceGlvalueReference = false;
     };
 
     // Ref-qualifier on a non-static C++ member function. The integer values are kept in the
@@ -273,6 +274,8 @@ namespace cflat_cinterop
         std::string selectedCalleeTemplateArgs;
         std::vector<RawDefaultArg> selectedCalleeDefaults;
         std::string selectedCalleeSymbol;  // Itanium/MSVC symbol of the selected callee, external linkage only
+        // Failure relay only: the non-template class-template member or static method Clang called.
+        std::string selectedBodyCalleeSymbol;
         std::string selectedCalleeOperator;  // operator spelling ("<<") when the selected callee is one
         bool variadic = false;
         bool isCxx = false;
@@ -600,6 +603,8 @@ namespace cflat_cinterop
         // Every class-scope name of the class and its bases (enumerators, nested types,
         // typedefs, using-decls, private members): [stmt.ranged] member lookup, presence only.
         std::vector<std::string> scopeNames;
+        // Direct declarations only; using-declarations are excluded because they re-expose bases.
+        std::vector<std::string> declaredMemberNames;
         std::string qualifiedName;
         /*
          * cxxMode: Clang's CANONICAL spelling of the record's own type

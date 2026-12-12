@@ -796,6 +796,10 @@ bool LLVMBackend::IsCxxRvalueReferenceArgument(const NamedVariable& arg) const
         if (arg.IsCxxMacroGlobal || arg.IsCxxMacroJoin) return true;
         if (arg.IsExplicitMove) return true;
         if (IsCxxRvalueRefClassResult(arg)) return true;
+        llvm::Value* storage = arg.Storage;
+        if (storage == nullptr && !arg.CallerName.empty())
+            storage = FindVariableStorage(arg.CallerName).Storage;
+        if (IsCxxEnumeratorPrvalueStorage(storage)) return true;
         if (arg.IsRvalue && arg.TypeAndValue.Pointer) return true;
         if (arg.IsRvalue && arg.TypeAndValue.IsRvalueRef) return true;
         if (arg.IsRvalue && IsConsumableTemporary(arg)) return true;
@@ -808,11 +812,7 @@ bool LLVMBackend::IsCxxRvalueReferenceArgument(const NamedVariable& arg) const
         }
         if (IsRvalueReferenceArgument(arg)) return true;
         if (arg.TypeAndValue.IsAlias) return false;   // a reference-returning call result
-        llvm::Value* storage = arg.Storage;
-        if (storage == nullptr && !arg.CallerName.empty())
-            storage = FindVariableStorage(arg.CallerName).Storage;
         if (storage == nullptr) return true;          // nothing addressable behind it
-        if (IsImportedEnumeratorStorage(storage)) return true;   // an enumerator is a prvalue
         // Storage alone is not enough: a conversion keeps the SOURCE variable's slot while its
         // value is a temporary. An lvalue's value is read from that very slot.
         if (llvm::isa<llvm::PHINode>(storage)) return false;   // a '?:' join of addresses
@@ -851,7 +851,7 @@ bool LLVMBackend::IsProvenCxxScalarLvalue(const NamedVariable& arg, bool thinFnP
         if (arg.TypeAndValue.IsAlias) return true;
         if (arg.Storage == nullptr) return false;
         // An imported enumerator is a prvalue in C++ ([expr.prim.id.unqual]); its global is no object.
-        if (IsImportedEnumeratorStorage(arg.Storage)) return false;
+        if (IsCxxEnumeratorPrvalueStorage(arg.Storage)) return false;
         if (llvm::isa<llvm::PHINode>(arg.Storage)) return true;   // a '?:' join of addresses
         auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(arg.Primary);
         return load != nullptr && load->getPointerOperand() == arg.Storage;

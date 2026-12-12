@@ -1,0 +1,28 @@
+import cpp "cpp_brlist_overloads.hpp";
+
+expect_error("no overload of 'brlist.e1' matches the given arguments") {
+    int BrlistExplicitScalarNoMatch() { return brlist.e1({1, 2}); }
+}
+
+expect_error("clang: static assertion failed due to requirement 'sizeof(int) == 0': boom") {
+    int BrlistWStaticAssert() {
+        brlist.S instance = default;
+        return instance.w({1, 2}, 0);
+    }
+}
+
+expect_error("no overload of 'e1' matches the given arguments") {
+    int BrlistMemberExplicitScalarNoMatch() {
+        brlist.S instance = default;
+        return instance.e1({1, 2});
+    }
+}
+
+extern int main() { return 0; }
+
+expect_error("clang: static assertion failed due to requirement 'sizeof(int) == 0': boom") {
+    int BrlistWStaticAssertExplicit() {
+        brlist.S instance = default;
+        return instance.w<int>({1, 2}, 0);
+    }
+}

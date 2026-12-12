@@ -1,11 +1,51 @@
 // Public inherited fields with ambiguous C++ name lookup must keep that reason through flattening.
 import cpp "cpp_interop_basic.h";
 
+expect_error("member 'r' is ambiguous in C++ class 'ImplicitThis': found in more than one base class") {
+    [cpp] struct ImplicitThis : cppi_mbmeth.DM { int go() { return r(1); } };
+    int compileImplicitThis() { ImplicitThis x = default; return x.go(); }
+}
+
+expect_error("member 's' is ambiguous in C++ class 'ImplicitThisStatic': found in more than one base class") {
+    [cpp] struct ImplicitThisStatic : cppi_mbmeth.PD { int go() { return s(1); } };
+    int compileImplicitThisStatic() { ImplicitThisStatic x = default; return x.go(); }
+}
+
+expect_error("member 'v' is ambiguous in C++ class 'ImplicitFieldV': found in more than one base class") {
+    [cpp] struct ImplicitFieldV : cppi_usingdecl.AmbiguousPublic { int go() { return v; } };
+    int compileImplicitFieldV() { ImplicitFieldV x = default; return x.go(); }
+}
+
+expect_error("member 'r' is ambiguous in C++ class 'ImplicitFieldR': found in more than one base class") {
+    [cpp] struct ImplicitFieldR : cppi_mbmeth.MethodField { int go() { return r; } };
+    int compileImplicitFieldR() { ImplicitFieldR x = default; return x.go(); }
+}
+
+int v = 55;
+expect_error("member 'v' is ambiguous in C++ class 'ImplicitFieldVGlobal': found in more than one base class") {
+    [cpp] struct ImplicitFieldVGlobal : cppi_usingdecl.AmbiguousPublic { int go() { return v; } };
+    int compileImplicitFieldVGlobal() { ImplicitFieldVGlobal x = default; return x.go(); }
+}
+
+expect_error("member 'fp' is ambiguous in C++ class 'ImplicitFieldFp': found in more than one base class") {
+    [cpp] struct ImplicitFieldFp : cppi_mbfield_callable.FpBoth { int go() { return fp(1); } };
+    int compileImplicitFieldFp() { ImplicitFieldFp x = default; return x.go(); }
+}
+
+expect_error("member 'c' is ambiguous in C++ class 'ImplicitFieldFunctor': found in more than one base class") {
+    [cpp] struct ImplicitFieldFunctor : cppi_mbfield_callable.FunctorBoth { int go() { return c(1); } };
+    int compileImplicitFieldFunctor() { ImplicitFieldFunctor x = default; return x.go(); }
+}
+
 extern int main()
 {
     expect_error("member 'v' is ambiguous in C++ class 'cppi_usingdecl.Diamond': found in more than one base class") {
         cppi_usingdecl.Diamond d = cppi_usingdecl.Diamond();
         int value = d.v;
+    }
+    expect_error("member 'v' is ambiguous in C++ class 'cppi_usingdecl.AmbiguousPublic': found in more than one base class") {
+        cppi_usingdecl.AmbiguousPublic d = default;
+        d.v = 3;
     }
     expect_error("member 'v' is ambiguous in C++ class 'cppi_usingdecl.ShA': found in more than one base class") {
         cppi_usingdecl.ShA d = cppi_usingdecl.ShA();
@@ -14,6 +54,59 @@ extern int main()
     expect_error("member 'v' is ambiguous in C++ class 'cppi_usingdecl.DSelA': found in more than one base class") {
         cppi_usingdecl.DSelA d = cppi_usingdecl.DSelA();
         int value = d.v;
+    }
+    expect_error("member 'r' is ambiguous in C++ class 'cppi_mbmeth.DM': found in more than one base class") {
+        cppi_mbmeth.DM d = default;
+        int rejected = d.r(1);
+    }
+    expect_error("member 'r' is ambiguous in C++ class 'cppi_mbmeth.MethodField': found in more than one base class") {
+        cppi_mbmeth.MethodField d = default;
+        int rejected = d.r;
+    }
+    expect_error("member 'r' is ambiguous in C++ class 'cppi_mbmeth.MethodField': found in more than one base class") {
+        cppi_mbmeth.MethodField d = default;
+        cppi_mbmeth.MethodField* p = &d;
+        int rejected = p.r;
+    }
+    expect_error("member 'r' is ambiguous in C++ class 'cppi_mbmeth.MethodField': found in more than one base class") {
+        cppi_mbmeth.MethodField d = default;
+        int* p = &d.r;
+    }
+    expect_error("member 'r' is ambiguous in C++ class 'cppi_mbmeth.MethodField': found in more than one base class") {
+        cppi_mbmeth.MethodField d = default;
+        d.r = 3;
+    }
+    expect_error("member 'same' is ambiguous in C++ class 'cppi_mbmeth.Same': found in more than one base class") {
+        cppi_mbmeth.Same d = default;
+        int rejected = d.same(1);
+    }
+    expect_error("member 'r' is ambiguous in C++ class 'cppi_mbmeth.DM': found in more than one base class") {
+        cppi_mbmeth.DM d = default;
+        cppi_mbmeth.DM* p = &d;
+        int rejected = p.r(1);
+    }
+    expect_error("member 'r' is ambiguous in C++ class 'cppi_mbmeth.Native': found in more than one base class") {
+        cppi_mbmeth.Native d = default;
+        int rejected = d.r(1);
+    }
+    expect_error("member 's' is ambiguous in C++ class 'cppi_mbmeth.PD': found in more than one base class") {
+        cppi_mbmeth.PD d = default;
+        int rejected = d.s(1);
+    }
+    expect_error("member 's' is ambiguous in C++ class 'cppi_mbmeth.SM': found in more than one base class") {
+        cppi_mbmeth.SM d = default;
+        int rejected = d.s(1);
+    }
+    expect_error("member 's' is ambiguous in C++ class 'cppi_mbmeth.PD': found in more than one base class") {
+        int rejected = cppi_mbmeth.PD.s(1);
+    }
+    expect_error("member 'operator()' is ambiguous in C++ class 'cppi_mbmeth.OperatorAmbiguous': found in more than one base class") {
+        cppi_mbmeth.OperatorAmbiguous d = default;
+        int rejected = d(1);
+    }
+    expect_error("member 'operator[]' is ambiguous in C++ class 'cppi_mbmeth.OperatorAmbiguous': found in more than one base class") {
+        cppi_mbmeth.OperatorAmbiguous d = default;
+        int rejected = d[1];
     }
     return 0;
 }

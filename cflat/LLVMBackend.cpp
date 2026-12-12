@@ -8695,7 +8695,8 @@ static llvm::json::Object SerializeFuncSym(const std::string& key, const FS& s)
     {
         llvm::json::Array da;
         for (const auto& d : s.DefaultArguments)
-            da.push_back(llvm::json::Object{{"k", d.kind}, {"v", d.value}});
+            da.push_back(llvm::json::Object{{"k", d.kind}, {"v", d.value},
+                                             {"xg", d.crossNamespaceGlvalueReference}});
         o["defaults"] = std::move(da);
     }
     if (s.Variadic)     o["va"] = true;
@@ -9698,6 +9699,7 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
                         cflat_cinterop::RawDefaultArg arg;
                         if (auto v = d->getString("k")) arg.kind = v->str();
                         if (auto v = d->getString("v")) arg.value = v->str();
+                        if (auto v = d->getBoolean("xg")) arg.crossNamespaceGlvalueReference = *v;
                         sym.DefaultArguments.push_back(std::move(arg));
                     }
             if (auto v = fo->getBoolean("va")) sym.Variadic = *v;

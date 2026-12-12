@@ -7,11 +7,40 @@ namespace t49 {
 enum class S { Scoped = 5 };
 enum Signed : int { SignedVal = -3 };
 enum Neg { N = -6 };
+enum ShortFixed : short { ShortFixedVal = 2 };
 enum UnsignedE : unsigned { UV = 4 };
 inline int only(S v) { return (int)v; }
 inline int onlyref(const S& v) { return (int)v; }
 inline int choose(S) { return 11; }
 inline int choose(int) { return 10; }
+inline Neg negValue() { return N; }
+inline int rankRrefLong(int&&) { return 1; }
+inline int rankRrefLong(long) { return 2; }
+inline int rankConstRefLong(const int&) { return 3; }
+inline int rankConstRefLong(long) { return 4; }
+inline int rankValueLong(int) { return 5; }
+inline int rankValueLong(long) { return 6; }
+inline int rankRrefLref(int&&) { return 7; }
+inline int rankRrefLref(int&) { return 8; }
+inline int rankUnsignedLong(unsigned&&) { return 9; }
+inline int rankUnsignedLong(long) { return 10; }
+struct RankMember {
+    int pick(int&&) const { return 13; }
+    int pick(long) const { return 14; }
+};
+struct RankCtor {
+    int value;
+    RankCtor(int&&) : value(15) {}
+    RankCtor(long) : value(16) {}
+};
+inline int n7(unsigned&&, int) { return 1; }
+inline int n7(long, long) { return 2; }
+inline int n9(int, unsigned&&) { return 1; }
+inline int n9(long, long) { return 2; }
+struct Mu {
+    int m(unsigned&&, int) const { return 1; }
+    int m(long, long) const { return 2; }
+};
 
 template <class T> int deduceEnum(T) { return std::is_enum_v<T> ? 7 : 9; }
 template <class T> int deduceEnumRef(T&) { return std::is_enum_v<T> ? 8 : 10; }

@@ -2458,6 +2458,13 @@ std::vector<LLVMBackend::CxxConversionRank> LLVMBackend::RankCxxConversionSequen
                 return "";
             return arg.BaseType->isFloatTy() ? "float" : "double";
         };
+        auto enumArgumentType = [&](const NamedVariable& arg) {
+            std::string name = ResolveEnumTypeName(arg.TypeAndValue.TypeName);
+            if (name.empty()) name = ResolveEnumTypeName(arg.InferSourceTypeName);
+            if (name.empty() && arg.HasOriginalArgumentType)
+                name = ResolveEnumTypeName(arg.OriginalArgumentType.TypeName);
+            return name;
+        };
         auto arithmeticRank = [&](const std::string& from, const std::string& to) {
             if (from == to) return 0;
             if (from == "float" && to == "double") return 1;
@@ -3564,22 +3571,44 @@ std::vector<LLVMBackend::CxxConversionRank> LLVMBackend::RankCxxConversionSequen
                 continue;
             }
 
-            if (reference && !constReference)
-                continue;
-            // A `const T&` scalar binds a converted temporary of its referent: judged as that
-            // referent (no integer identity exists for it). bool keeps its own table.
+            // A scalar reference conversion is judged against the referent, not the pointer-shaped alias.
             std::string to = arithmeticName(
                 CxxIntegerParameterIdentity(candidate, i, param));
-            if (to.empty() && constReference && ScalarArgumentReferent(param).TypeName != "bool")
-                to = arithmeticName(ScalarArgumentReferent(param).TypeName);
+            const TypeAndValue scalarReferent = ScalarArgumentReferent(param);
+            const std::string sourceEnum = enumArgumentType(arg);
+            if (to.empty() && scalarReferent.TypeName != "bool")
+            {
+                const std::string referentType = arithmeticName(scalarReferent.TypeName);
+                if (constReference)
+                    to = referentType;
+                else if (reference && !param.IsRvalueRef && !sourceEnum.empty()
+                    && !at.IsScopedEnum)
+                    to = referentType;
+                else if (param.IsRvalueRef && !referentType.empty())
+                {
+                    const std::string sourceType = argumentIdentity(arg);
+                    if ((!sourceType.empty() && sourceType != referentType
+                            && ClassifyScalarArgConversion(arg, scalarReferent) == ScalarArgConversion::Widen)
+                        || (!sourceEnum.empty() && !at.IsScopedEnum))
+                        to = referentType;
+                }
+            }
             // An unscoped enum promotes to its promotion type; every other arithmetic target is a
             // conversion. A fixed underlying type narrower than int is a better promotion (4.2),
             // ranked 0 here since no other candidate can match an enum argument exactly.
-            if (auto promoted = enumPromotedTypes_.find(at.TypeName);
-                !at.Pointer && !to.empty() && promoted != enumPromotedTypes_.end())
+            if (auto promoted = enumPromotedTypes_.find(sourceEnum);
+                !at.Pointer && !sourceEnum.empty() && !at.IsScopedEnum && !to.empty()
+                && promoted != enumPromotedTypes_.end())
             {
+                if (reference && !constReference && !param.IsRvalueRef)
+                {
+                    out.rank = kCxxNonViableRank;
+                    out.cxxViable = false;
+                    out.from = at.TypeName;
+                    continue;
+                }
                 const std::string promotedName = arithmeticName(promoted->second);
-                const auto backing = enumBackingTypes.find(at.TypeName);
+                const auto backing = enumBackingTypes.find(sourceEnum);
                 const std::string backingName = backing != enumBackingTypes.end()
                     ? arithmeticName(backing->second) : std::string();
                 // bool is narrower than int too: clang ranks `enum : bool` to bool over int.
@@ -3589,9 +3618,17 @@ std::vector<LLVMBackend::CxxConversionRank> LLVMBackend::RankCxxConversionSequen
                 out.rank = narrowFixed && to == backingName ? 0
                     : !promotedName.empty() && to == promotedName ? 1 : 2;
                 out.cxxViable = true;
-                out.from = at.TypeName;
+                out.from = sourceEnum;
+                if (reference)
+                {
+                    out.cvBase = to;
+                    out.refTarget = to;
+                    out.refBind = param.IsRvalueRef ? 1 : constReference ? 2 : 0;
+                }
                 continue;
             }
+            if (reference && !constReference && !param.IsRvalueRef)
+                continue;
             // Pointer -> integer is not a standard conversion (ruling: an explicit cast is needed), so
             // a pointer or function value is non-viable at a non-bool arithmetic parameter.
             if (candidate.IsCxx && !to.empty() && to != "bool" && !at.IsAlias && !at.IsRvalueRef
@@ -3608,6 +3645,13 @@ std::vector<LLVMBackend::CxxConversionRank> LLVMBackend::RankCxxConversionSequen
             out.rank = arithmeticRank(from, to);
             out.cxxViable = true;
             out.from = from;
+            if (reference)
+            {
+                out.cvBase = to;
+                out.cv = referenceCv;
+                out.refTarget = to;
+                out.refBind = param.IsRvalueRef ? 1 : constReference ? 2 : 0;
+            }
             out.constRefTemporary = out.rank > 0 && CxxConstScalarBindsTemporary(candidate, i, param, arg);
         }
         return ranks;
@@ -6150,14 +6194,8 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                 }
                 return true;
             };
-            /*
-             * clang ([over.ics.rank] 3.2.3 / 3.2.6 order two reference bindings only): a by-value
-             * class parameter and a reference parameter binding the same argument at the same rank tie.
-             * Identity class binds (rank 0) and derived-to-base binds to one base (rank 2) on both sides
-             * are such ties, so clang finds no best viable function for an lvalue, const lvalue, prvalue
-             * or `move` argument. Scalar sequences keep the tiers below; so do user-defined sequences
-             * through different conversions.
-             */
+            // Equal-rank class reference/value bindings and distinct scalar rvalue-ref/value conversions tie.
+            // User-defined sequences through different conversions still use the tiers below.
             auto sameClassIdentityMix = [this](const std::vector<CxxConversionRank>& rx,
                                                const std::vector<CxxConversionRank>& ry,
                                                const FunctionSymbol& x, const FunctionSymbol& y) {
@@ -6185,6 +6223,38 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                     if (!identity && !sameBase) return false;
                 }
                 return true;
+            };
+            auto sameScalarConversionReferenceMix = [this](const std::vector<CxxConversionRank>& rx,
+                                                            const std::vector<CxxConversionRank>& ry,
+                                                            const FunctionSymbol& x,
+                                                            const FunctionSymbol& y) {
+                bool sawRvalueRefMix = false;
+                for (size_t k = 0; k < rx.size() && k < ry.size() && k < x.Parameters.size()
+                                    && k < y.Parameters.size(); ++k)
+                {
+                    const auto& xp = x.Parameters[k];
+                    const auto& yp = y.Parameters[k];
+                    const bool xReference = xp.IsAlias || xp.IsRvalueRef;
+                    const bool yReference = yp.IsAlias || yp.IsRvalueRef;
+                    if (xReference == yReference) continue;
+                    if (!(xp.IsRvalueRef && !yp.IsAlias && !yp.IsRvalueRef)
+                        && !(yp.IsRvalueRef && !xp.IsAlias && !xp.IsRvalueRef))
+                        return false;
+                    sawRvalueRefMix = true;
+                    const TypeAndValue xTarget = ScalarArgumentReferent(xp);
+                    const TypeAndValue yTarget = ScalarArgumentReferent(yp);
+                    if (xTarget.IsInteger() == -1 || yTarget.IsInteger() == -1
+                        || rx[k].rank != 2 || ry[k].rank != 2
+                        || rx[k].from.empty() || rx[k].from != ry[k].from
+                        || !rx[k].toClass.empty() || !ry[k].toClass.empty()
+                        || !rx[k].userFunction.empty() || !ry[k].userFunction.empty()
+                        || !rx[k].ambiguousOperators.empty() || !ry[k].ambiguousOperators.empty())
+                        return false;
+                    const std::string xType = CxxIntegerParameterIdentity(x, k, xTarget);
+                    const std::string yType = CxxIntegerParameterIdentity(y, k, yTarget);
+                    if (xType.empty() || yType.empty() || xType == yType) return false;
+                }
+                return sawRvalueRefMix;
             };
             bool indistinguishable = !anyCrossing && survivors.size() > 1;
             auto differentClassConstructorConversions = [this](
@@ -6234,7 +6304,10 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                             || sameClassIdentityMix(cxxRanks[survivors[i]->pair],
                                                     cxxRanks[survivors[j]->pair],
                                                     survivors[i]->pair->second,
-                                                    survivors[j]->pair->second));
+                                                    survivors[j]->pair->second)
+                            || sameScalarConversionReferenceMix(
+                                cxxRanks[survivors[i]->pair], cxxRanks[survivors[j]->pair],
+                                survivors[i]->pair->second, survivors[j]->pair->second));
                 }
             }
             if (indistinguishable)
@@ -9143,31 +9216,61 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
             return nullptr;
         }
 
-        if (candidate.IsCxx && candidate.Function != nullptr && !arguments.empty())
+        if (candidate.IsCxx && candidate.Function != nullptr)
         {
             const size_t sourceDot = candidate.SourceName.rfind('.');
             const std::string memberName = candidate.SourceName.substr(
                 sourceDot == std::string::npos ? 0 : sourceDot + 1);
+            auto rejectAmbiguousMember = [&](const std::string& receiverType) {
+                return RejectAmbiguousCxxMemberLookup(receiverType, memberName);
+            };
             // Access is the SELECTED overload's: a public sibling in a mixed-access set must not
             // launder a protected or private overload the call actually binds (clang's rule).
-            if (candidate.IsMethod && IsCxxRecord(arguments.front().TypeAndValue.TypeName))
+            if (candidate.IsMethod)
             {
-                const auto& receiver = arguments.front();
-                const std::string receiverType = receiver.TypeAndValue.TypeName;
-                std::set<std::string> visited;
-                const int selectedAccess = CxxSelectedMethodAccess(receiverType, candidate.UniqueName, visited);
-                if (selectedAccess == cflat_cinterop::AccessPrivate
-                    || (selectedAccess == cflat_cinterop::AccessProtected
-                        && !CxxProtectedAccessAllowed(receiverType,
-                            receiver.CallerName == "this" && receiver.FieldName.empty())))
-                {
-                    LogErrorMessage("member '{}' of C++ class '{}' is {}",
-                        { memberName, DisplayCxxClassName(receiverType),
-                          selectedAccess == cflat_cinterop::AccessPrivate ? "private" : "protected" });
+                const NamedVariable* receiver = implicitReceiver;
+                if (receiver == nullptr && !arguments.empty()) receiver = &arguments.front();
+                std::string receiverType = receiver == nullptr
+                    ? std::string() : receiver->TypeAndValue.TypeName;
+                if (receiverType.empty() && !candidate.Parameters.empty())
+                    receiverType = candidate.Parameters.front().TypeName;
+                if (IsCxxRecord(receiverType) && rejectAmbiguousMember(receiverType))
                     return nullptr;
+
+                if (!arguments.empty()
+                    && IsCxxRecord(arguments.front().TypeAndValue.TypeName))
+                {
+                    const auto& accessReceiver = arguments.front();
+                    const std::string accessReceiverType = accessReceiver.TypeAndValue.TypeName;
+                    std::set<std::string> visited;
+                    const int selectedAccess = CxxSelectedMethodAccess(
+                        accessReceiverType, candidate.UniqueName, visited);
+                    if (selectedAccess == cflat_cinterop::AccessPrivate
+                        || (selectedAccess == cflat_cinterop::AccessProtected
+                            && !CxxProtectedAccessAllowed(accessReceiverType,
+                                accessReceiver.CallerName == "this" && accessReceiver.FieldName.empty())))
+                    {
+                        LogErrorMessage("member '{}' of C++ class '{}' is {}",
+                            { memberName, DisplayCxxClassName(accessReceiverType),
+                              selectedAccess == cflat_cinterop::AccessPrivate ? "private" : "protected" });
+                        return nullptr;
+                    }
                 }
             }
-            if (memberName.starts_with("operator"))
+            else
+            {
+                // Static selections re-enter as Owner.member after the object argument is dropped;
+                // a bare call inside a [cpp] struct method looks up in the enclosing record.
+                const size_t callDot = functionNameIn.rfind('.');
+                std::string staticOwner = callDot == std::string::npos
+                    ? std::string() : functionNameIn.substr(0, callDot);
+                if (!IsCxxRecord(staticOwner) && implicitReceiver != nullptr)
+                    staticOwner = implicitReceiver->TypeAndValue.TypeName;
+                if (IsCxxRecord(staticOwner) && IsCxxStaticMethod(staticOwner, memberName)
+                    && rejectAmbiguousMember(staticOwner))
+                    return nullptr;
+            }
+            if (memberName.starts_with("operator") && !arguments.empty())
             {
                 bool instanceTemplateWrapper = false;
                 if (!candidate.IsMethod)
@@ -9913,7 +10016,9 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
             for (const auto& c : candidates) shownCandidates.push_back(&c);
             if (!arguments.empty() && !candidates.empty()
                 && !candidates.front().Parameters.empty()
-                && candidates.front().Parameters.front().VariableName.ends_with("__"))
+                && (candidates.front().Parameters.front().VariableName.ends_with("__")
+                    || (candidates.front().IsCxx && candidates.front().IsMethod
+                        && candidates.front().Parameters.front().VariableName == "this")))
             {
                 std::string receiverName = arguments.front().TypeAndValue.TypeName;
                 if (receiverName.empty() && arguments.front().BaseType)

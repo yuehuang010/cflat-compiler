@@ -1648,21 +1648,64 @@ namespace cflat_cinterop
             bool ok = true;
             // The result object itself may be bound/materialized; nothing below it.
             std::unordered_set<const Stmt*> resultChain;
+            // Defaults that are direct arguments of a constructor call (visited before them).
+            std::unordered_set<const Stmt*> ctorDefaultArgs;
+            bool inCtorDefault = false;
 
             bool VisitStmt(Stmt* s)
             {
                 if (s->getBeginLoc().isMacroID() || s->getEndLoc().isMacroID()) ok = false;
                 return ok;
             }
-            bool VisitMaterializeTemporaryExpr(MaterializeTemporaryExpr* e) { return refuseUnlessResult(e); }
+            bool VisitMaterializeTemporaryExpr(MaterializeTemporaryExpr* e)
+            {
+                if (resultChain.count(e) != 0) return ok;
+                const auto* lambda = llvm::dyn_cast<LambdaExpr>(e->getSubExpr()->IgnoreParenImpCasts());
+                return ok = lambda != nullptr && IsReReadableLambda(lambda);
+            }
             bool VisitCXXBindTemporaryExpr(CXXBindTemporaryExpr* e) { return refuseUnlessResult(e); }
-            bool VisitCXXDefaultArgExpr(CXXDefaultArgExpr*) { return ok = false; }
+            // A constructor's own default argument: its expression must pass this gate too.
+            bool VisitCXXConstructExpr(CXXConstructExpr* e)
+            {
+                for (const Expr* arg : e->arguments())
+                    if (llvm::isa<CXXDefaultArgExpr>(arg)) ctorDefaultArgs.insert(arg);
+                return ok;
+            }
+            bool VisitCXXDefaultArgExpr(CXXDefaultArgExpr* e)
+            {
+                if (ctorDefaultArgs.count(e) == 0 || e->getExpr() == nullptr) return ok = false;
+                DefaultReReadGate nested(from_);
+                nested.inCtorDefault = true;
+                nested.TraverseStmt(const_cast<Expr*>(e->getExpr()));
+                return ok = nested.ok;
+            }
             bool VisitCXXDefaultInitExpr(CXXDefaultInitExpr*) { return ok = false; }
-            bool VisitLambdaExpr(LambdaExpr*) { return ok = false; }
-            bool VisitCXXOperatorCallExpr(CXXOperatorCallExpr*) { return ok = false; }
+            // __builtin_LINE() and friends in a ctor's own default would re-evaluate at the helper.
+            bool VisitSourceLocExpr(SourceLocExpr*) { if (inCtorDefault) ok = false; return ok; }
+            bool VisitLambdaExpr(LambdaExpr* e)
+            {
+                return ok = IsReReadableLambda(e);
+            }
+            bool TraverseLambdaExpr(LambdaExpr* e)
+            {
+                if (!WalkUpFromLambdaExpr(e)) return false;
+                if (!ok) return false;
+                return TraverseStmt(e->getBody());
+            }
+            static bool IsLambdaCall(const CallExpr* call)
+            {
+                const auto* method = llvm::dyn_cast_or_null<CXXMethodDecl>(call->getDirectCallee());
+                return method != nullptr && method->getParent()->isLambda()
+                    && method->getOverloadedOperator() == OO_Call;
+            }
+            bool VisitCXXOperatorCallExpr(CXXOperatorCallExpr* call)
+            {
+                return ok = IsLambdaCall(call);
+            }
             bool VisitUnresolvedLookupExpr(UnresolvedLookupExpr*) { return ok = false; }
             bool VisitCallExpr(CallExpr* call)
             {
+                if (IsLambdaCall(call)) return ok;
                 // ADL looks in the arguments' namespaces, where a later overload may appear.
                 if (call->usesADL())
                     for (const Expr* arg : call->arguments())
@@ -1676,6 +1719,10 @@ namespace cflat_cinterop
             {
                 const ValueDecl* d = ref->getDecl();
                 if (llvm::isa<ParmVarDecl>(d) || isPrivateMember(d)) return ok = false;
+                if (const auto* method = llvm::dyn_cast<CXXMethodDecl>(d);
+                    method != nullptr && method->getParent()->isLambda()
+                    && method->getOverloadedOperator() == OO_Call)
+                    return ok;
                 if (const auto* var = llvm::dyn_cast<VarDecl>(d); var != nullptr && var->isLocalVarDeclOrParm())
                     return ok = false;
                 if (!ref->hasQualifier() && !nameStable(ref->getFoundDecl())) ok = false;
@@ -1689,6 +1736,9 @@ namespace cflat_cinterop
                 bool qualified = false;
                 if (const auto* tag = llvm::dyn_cast<TagType>(t))
                 {
+                    if (const auto* record = llvm::dyn_cast<CXXRecordDecl>(tag->getDecl());
+                        record != nullptr && record->isLambda())
+                        return ok;
                     named = tag->getDecl();
                     qualified = bool(tag->getQualifier());
                 }
@@ -1702,11 +1752,20 @@ namespace cflat_cinterop
                     named = spec->getTemplateName().getAsTemplateDecl();
                     qualified = spec->getTemplateName().getAsQualifiedTemplateName() != nullptr;
                 }
-                else if (llvm::isa<UsingType>(t))
-                    return ok = false;
+                else if (const auto* usingType = llvm::dyn_cast<UsingType>(t))
+                {
+                    named = usingType->getDecl();
+                    qualified = bool(usingType->getQualifier());
+                }
                 if (named != nullptr && (isPrivateMember(named) || (!qualified && !nameStable(named))))
                     ok = false;
                 return ok;
+            }
+
+            static bool IsReReadableLambda(const LambdaExpr* e)
+            {
+                return e->getCaptureDefault() == LCD_None && e->capture_size() == 0
+                    && !e->hasExplicitParameters() && !e->hasExplicitResultType() && !e->isGenericLambda();
             }
 
         private:
@@ -1771,7 +1830,8 @@ namespace cflat_cinterop
          * namespace, or for a member of a final or nested class (the initializer derives from it).
          */
         std::string ClassDefaultInitializerText(const ParmVarDecl* p, ASTContext& ctx,
-                                               bool allowAnonymousNamespace = false)
+                                               bool allowAnonymousNamespace = false,
+                                               bool useInstantiatedExpression = false)
         {
             const auto* fd = llvm::dyn_cast_or_null<FunctionDecl>(p->getDeclContext());
             if (fd == nullptr) return {};
@@ -1799,9 +1859,16 @@ namespace cflat_cinterop
                 }
                 scope = ns->getNameAsString() + (scope.empty() ? "" : "::" + scope);
             }
-            if (p->hasUninstantiatedDefaultArg() || p->getDefaultArg() == nullptr) return {};
+            // getDefaultArg() asserts on an uninstantiated default: read only an instantiated one.
+            if (p->hasUninstantiatedDefaultArg()) return {};
+            const Expr* defaultArg = p->getDefaultArg();
+            if (defaultArg == nullptr) return {};
+            const auto* defaultFunction = llvm::dyn_cast<FunctionDecl>(p->getDeclContext());
+            const bool printInstantiated = useInstantiatedExpression && defaultFunction != nullptr
+                && defaultFunction->getPrimaryTemplate() != nullptr
+                && !defaultArg->isInstantiationDependent();
             DefaultReReadGate gate(fd->getDeclContext());
-            for (const Stmt* e = p->getDefaultArg(); e != nullptr;)
+            for (const Stmt* e = defaultArg; e != nullptr;)
             {
                 gate.resultChain.insert(e);
                 if (const auto* full = llvm::dyn_cast<ExprWithCleanups>(e)) e = full->getSubExpr();
@@ -1812,14 +1879,27 @@ namespace cflat_cinterop
                 else if (const auto* constant = llvm::dyn_cast<ConstantExpr>(e)) e = constant->getSubExpr();
                 else break;
             }
-            gate.TraverseStmt(const_cast<Expr*>(p->getDefaultArg()));
+            gate.TraverseStmt(const_cast<Expr*>(defaultArg));
             if (!gate.ok) return {};
             const SourceRange range = p->getDefaultArgRange();
             if (range.isInvalid() || !range.getBegin().isFileID() || !range.getEnd().isFileID())
                 return {};
             const SourceManager& sm = ctx.getSourceManager();
-            std::string text = clang::Lexer::getSourceText(
-                CharSourceRange::getTokenRange(range), sm, ctx.getLangOpts()).str();
+            std::string text;
+            if (printInstantiated)
+            {
+                PrintingPolicy policy(ctx.getLangOpts());
+                policy.FullyQualifiedName = true;
+                policy.SuppressScope = false;
+                policy.SuppressUnwrittenScope = true;
+                policy.PrintAsCanonical = true;
+                llvm::raw_string_ostream os(text);
+                defaultArg->printPretty(os, nullptr, policy);
+                os.flush();
+            }
+            else
+                text = clang::Lexer::getSourceText(
+                    CharSourceRange::getTokenRange(range), sm, ctx.getLangOpts()).str();
             // A copy-initialized default's range can begin at its '=' token.
             size_t first = 0;
             while (first < text.size() && (std::isspace((unsigned char)text[first]) || text[first] == '='))
@@ -1830,15 +1910,52 @@ namespace cflat_cinterop
             return scope + '\x1f' + text;
         }
 
+        const NamespaceDecl* EnclosingNamespace(const DeclContext* context)
+        {
+            for (const DeclContext* dc = context; dc != nullptr; dc = dc->getParent())
+                if (const auto* ns = llvm::dyn_cast<NamespaceDecl>(dc); ns != nullptr && !ns->isInline())
+                    return ns->getCanonicalDecl();
+            return nullptr;
+        }
+
+        bool IsMaterializedPrvalueDefault(const ParmVarDecl* p)
+        {
+            if (p == nullptr) return false;
+            const Expr* defaultArg = p->hasUninstantiatedDefaultArg()
+                ? p->getUninstantiatedDefaultArg() : p->getDefaultArg();
+            if (defaultArg == nullptr) return false;
+            for (const Stmt* e = defaultArg; e != nullptr;)
+            {
+                if (const auto* full = llvm::dyn_cast<ExprWithCleanups>(e)) e = full->getSubExpr();
+                else if (const auto* bind = llvm::dyn_cast<CXXBindTemporaryExpr>(e)) e = bind->getSubExpr();
+                else if (const auto* mat = llvm::dyn_cast<MaterializeTemporaryExpr>(e))
+                    return mat->getSubExpr()->isPRValue();
+                else if (const auto* cast = llvm::dyn_cast<CastExpr>(e)) e = cast->getSubExpr();
+                else if (const auto* paren = llvm::dyn_cast<ParenExpr>(e)) e = paren->getSubExpr();
+                else if (const auto* constant = llvm::dyn_cast<ConstantExpr>(e)) e = constant->getSubExpr();
+                else break;
+            }
+            return false;
+        }
+
         RawDefaultArg DefaultArgumentOf(const ParmVarDecl* p, ASTContext& ctx,
-                                        bool captureScalarExpression = false)
+                                        bool captureScalarExpression = false,
+                                        bool useInstantiatedTemplateDefault = false)
         {
             RawDefaultArg result;
             if (p == nullptr || !p->hasDefaultArg()) return result;
             // A template member default stays uninstantiated until some call uses it. Read the
             // pattern so the answer does not depend on whether this TU happened to use it.
-            const Expr* init = p->hasUninstantiatedDefaultArg()
-                ? p->getUninstantiatedDefaultArg() : p->getDefaultArg();
+            const Expr* pattern = p->hasUninstantiatedDefaultArg()
+                ? p->getUninstantiatedDefaultArg() : nullptr;
+            const Expr* instantiated = pattern != nullptr ? nullptr : p->getDefaultArg();
+            const auto* defaultFunction = llvm::dyn_cast<FunctionDecl>(p->getDeclContext());
+            const bool useInstantiated = useInstantiatedTemplateDefault && defaultFunction != nullptr
+                && defaultFunction->getPrimaryTemplate() != nullptr && instantiated != nullptr
+                && !instantiated->isInstantiationDependent()
+                && p->getType().getNonReferenceType()->isRecordType();
+            const Expr* init = useInstantiated ? instantiated
+                : pattern != nullptr ? pattern : instantiated;
             if (init == nullptr || init->containsErrors() || init->isInstantiationDependent())
             {
                 result.kind = "nonconst";
@@ -1878,11 +1995,22 @@ namespace cflat_cinterop
                 }
                 return result;
             }
-            if (p->getType()->isRecordType())
+            if (p->getType().getNonReferenceType()->isRecordType())
             {
-                result.kind = "nonconst";
-                result.value = ClassDefaultInitializerText(p, ctx);
-                return result;
+                if (p->getType()->isReferenceType() && !IsMaterializedPrvalueDefault(p))
+                {
+                    const CXXRecordDecl* record =
+                        p->getType().getNonReferenceType()->getAsCXXRecordDecl();
+                    result.crossNamespaceGlvalueReference = record != nullptr
+                        && EnclosingNamespace(p->getDeclContext())
+                            != EnclosingNamespace(record->getDeclContext());
+                }
+                else
+                {
+                    result.kind = "nonconst";
+                    result.value = ClassDefaultInitializerText(p, ctx, false, useInstantiated);
+                    return result;
+                }
             }
             Expr::EvalResult ev;
             if (!valueInit->EvaluateAsRValue(ev, ctx))
@@ -3835,8 +3963,8 @@ namespace cflat_cinterop
                 {
                     sig.paramTypes.push_back(CanonicalSpelling(ctx, p->getType()));
                     sig.paramNames.push_back(p->getNameAsString());
-                    // Only free C++ non-variadic declarations have the scalar default-init route.
-                    const bool scalarDefaultRoute = sig.isCxx && !fd->isExternC() && !fd->isVariadic();
+                    // C++ variadic calls can use the same captured scalar default route.
+                    const bool scalarDefaultRoute = sig.isCxx && !fd->isExternC();
                     RawDefaultArg defaultArg = DefaultArgumentOf(p, ctx, scalarDefaultRoute);
                     if (scalarDefaultRoute && defaultArg.kind == "nonconst_scalar")
                         defaultArg.kind = "nonconst_scalar_wrapper";
@@ -3908,6 +4036,7 @@ namespace cflat_cinterop
                             objectType = objectType->getPointeeType();
                         const CXXRecordDecl* objectRecord = objectType.isNull()
                             ? nullptr : objectType->getAsCXXRecordDecl();
+                        const FunctionDecl* directCallee = callee;
                         if (const auto* method = llvm::dyn_cast_or_null<CXXMethodDecl>(callee))
                             if (memberCall == nullptr || objectRecord == nullptr
                                 || (objectRecord->getCanonicalDecl() != method->getParent()->getCanonicalDecl()
@@ -3920,6 +4049,16 @@ namespace cflat_cinterop
                                 || (ctx.getTargetInfo().getCXXABI().isMicrosoft()
                                     && method->getReturnType()->isRecordType()))
                                 callee = nullptr;
+                        /*
+                         * Failure relay only: a non-template member of a class template, or a static
+                         * method, that Clang called. The gate above drops it from selectedCalleeSymbol.
+                         */
+                        if (callee == nullptr)
+                            if (const auto* method = llvm::dyn_cast_or_null<CXXMethodDecl>(directCallee);
+                                method != nullptr && method->getPrimaryTemplate() == nullptr
+                                && !method->isVirtual() && !method->isOverloadedOperator()
+                                && method->hasExternalFormalLinkage())
+                                sig.selectedBodyCalleeSymbol = CxxLinkageName(ctx, method);
                         if (callee != nullptr && callee->getBuiltinID() == 0)
                         {
                             /*
@@ -4011,7 +4150,7 @@ namespace cflat_cinterop
                                 sig.selectedCalleeTemplateArgs = spelled;
                             }
                             for (const ParmVarDecl* p : callee->parameters())
-                                sig.selectedCalleeDefaults.push_back(DefaultArgumentOf(p, ctx, true));
+                                sig.selectedCalleeDefaults.push_back(DefaultArgumentOf(p, ctx, true, true));
                             if (callee->hasExternalFormalLinkage())
                                 sig.selectedCalleeSymbol = CxxLinkageName(ctx, callee);
                             if (callee->isOverloadedOperator())
@@ -5194,27 +5333,34 @@ namespace cflat_cinterop
                 // A static data member of a PUBLIC base is nameable on the derived class in C++
                 // (`ios_base::failbit` lives in MSVC's `_Iosb<int>` base), so the base chain
                 // contributes every member the class itself does not shadow.
+                const std::set<std::string> directMemberNames = CxxDeclaredMemberNames(cxx);
+                rec.declaredMemberNames.assign(directMemberNames.begin(), directMemberNames.end());
                 std::vector<const VarDecl*> staticDataMembers;
                 std::set<std::string> staticDataMemberNames;
-                auto collectStaticDataMembers = [&](const CXXRecordDecl* rd, auto&& self) -> void {
+                auto collectStaticDataMembers = [&](const CXXRecordDecl* rd, auto&& self,
+                                                    const std::set<std::string>& hidden) -> void {
                     for (const Decl* d : rd->decls())
                     {
                         const auto* vd = llvm::dyn_cast<VarDecl>(d);
                         if (vd == nullptr || !vd->isStaticDataMember()
                             || vd->getIdentifier() == nullptr)
                             continue;
-                        if (staticDataMemberNames.insert(vd->getNameAsString()).second)
+                        const std::string name = vd->getNameAsString();
+                        if (!hidden.count(name) && staticDataMemberNames.insert(name).second)
                             staticDataMembers.push_back(vd);
                     }
+                    std::set<std::string> nextHidden = hidden;
+                    const std::set<std::string> directNames = CxxDeclaredMemberNames(rd);
+                    nextHidden.insert(directNames.begin(), directNames.end());
                     for (const CXXBaseSpecifier& base : rd->bases())
                     {
                         if (base.getAccessSpecifier() != clang::AS_public) continue;
                         const CXXRecordDecl* baseDecl = base.getType()->getAsCXXRecordDecl();
                         if (baseDecl == nullptr || baseDecl->getDefinition() == nullptr) continue;
-                        self(baseDecl->getDefinition(), self);
+                        self(baseDecl->getDefinition(), self, nextHidden);
                     }
                 };
-                collectStaticDataMembers(cxx, collectStaticDataMembers);
+                collectStaticDataMembers(cxx, collectStaticDataMembers, {});
 
                 // [stmt.ranged] needs clang's complete class-scope lookup: every named decl of
                 // the class and its bases, plus UNSCOPED enumerators (they live in the class).
@@ -5368,6 +5514,26 @@ namespace cflat_cinterop
                 }
             }
 
+            // Names the record declares itself (using-declarations excluded: they re-expose bases).
+            std::set<std::string> CxxDeclaredMemberNames(const CXXRecordDecl* cxx)
+            {
+                std::set<std::string> names;
+                for (const Decl* d : cxx->decls())
+                {
+                    if (isa<UsingDecl>(d) || isa<UsingShadowDecl>(d) || isa<FriendDecl>(d)
+                        || isa<CXXConstructorDecl>(d) || isa<CXXDestructorDecl>(d))
+                        continue;
+                    if (const auto* named = dyn_cast<NamedDecl>(d);
+                        named != nullptr && named->getIdentifier() != nullptr)
+                        names.insert(named->getNameAsString());
+                    if (const auto* enumeration = dyn_cast<EnumDecl>(d);
+                        enumeration != nullptr && !enumeration->isScoped())
+                        for (const EnumConstantDecl* value : enumeration->enumerators())
+                            names.insert(value->getNameAsString());
+                }
+                return names;
+            }
+
             /*
              * M6 - flatten one C++ subobject's storage into rec.fields at ABSOLUTE offsets.
              *
@@ -5378,13 +5544,14 @@ namespace cflat_cinterop
              * plain C struct - the existing padding insertion and layout verification both work
              * unchanged - and inherited fields become directly nameable on the derived type.
              *
-             * A field that must not be nameable (inherited through a non-public base, or shadowed
-             * by a more derived field of the same name) keeps its storage but loses its name; the
+             * A field that must not be nameable (inherited through a non-public base, or hidden
+             * by a more derived member of the same name) keeps its storage but loses its name; the
              * backend already treats a nameless field as padding.
              *
              * Returns false when the layout cannot be flattened, in which case the caller records
              * a refusal and leaves the record opaque.
              */
+
             bool FlattenCxxLayout(const CXXRecordDecl* cxx, uint64_t baseOff, bool nameable,
                                   const std::set<std::string>& hidingNames, bool isOutermost,
                                   std::map<std::string, size_t>& taken, int& synth,
@@ -5393,9 +5560,7 @@ namespace cflat_cinterop
                 if (cxx->getNumVBases() > 0) return false;
                 const size_t firstField = rec.fields.size();
                 const ASTRecordLayout& layout = ctx.getASTRecordLayout(cxx);
-                std::set<std::string> declaredHere;
-                for (const FieldDecl* f : cxx->fields())
-                    if (!f->getDeclName().isEmpty()) declaredHere.insert(f->getNameAsString());
+                std::set<std::string> declaredHere = CxxDeclaredMemberNames(cxx);
                 std::set<std::string> hidingForBases = hidingNames;
                 hidingForBases.insert(declaredHere.begin(), declaredHere.end());
                 if (layout.hasOwnVFPtr())
@@ -9257,14 +9422,8 @@ namespace cflat_cinterop
                     RawCxxMember& m = rec.members[w.memberIdx];
                     if (w.md != nullptr && errorReach->Reaches(w.md))
                     {
-                        if (m.bindRefusal.empty())
-                        {
-                            m.bindRefusal = "cannot be instantiated for these template arguments "
-                                            "(clang reported an error inside the body it generated)";
-                            m.refusalCause = errorReach->CauseOf(w.md);
-                        }
-                        m.linkageName.clear();
-                        m.abi = RawAbi{};
+                        m.refusalCause = errorReach->CauseOf(w.md);
+                        m.needsLocalDefinition = false;
                         continue;
                     }
                     if (!m.needsLocalDefinition) continue;
@@ -9368,14 +9527,8 @@ namespace cflat_cinterop
                  */
                 if (w.md != nullptr && errorReach->Reaches(w.md))
                 {
-                    if (m.bindRefusal.empty())
-                    {
-                        m.bindRefusal = "cannot be instantiated for these template arguments "
-                                        "(clang reported an error inside the body it generated)";
-                        m.refusalCause = errorReach->CauseOf(w.md);
-                    }
-                    m.linkageName.clear();
-                    m.abi = RawAbi{};
+                    m.refusalCause = errorReach->CauseOf(w.md);
+                    m.needsLocalDefinition = false;
                     continue;
                 }
                 if (!m.needsLocalDefinition) continue;

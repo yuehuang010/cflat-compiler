@@ -2756,9 +2756,11 @@ nlohmann::json LLVMBackend::SigToJson(const CSigEntry& e, CCachePathTable* files
             if (!e.selectedCalleeSymbol.empty()) j["scs"] = e.selectedCalleeSymbol;
             if (!e.selectedCalleeOperator.empty()) j["scop"] = e.selectedCalleeOperator;
             nlohmann::json scd = nlohmann::json::array();
-            for (const auto& d : e.selectedCalleeDefaults) scd.push_back({{"k", d.kind}, {"v", d.value}});
+            for (const auto& d : e.selectedCalleeDefaults)
+                scd.push_back({{"k", d.kind}, {"v", d.value}, {"xg", d.crossNamespaceGlvalueReference}});
             j["scd"] = std::move(scd);
         }
+        if (!e.selectedBodyCalleeSymbol.empty()) j["sbs"] = e.selectedBodyCalleeSymbol;
         // paramNames repeats the names already serialized into "ps" for almost every C signature.
         // Compare against the SERIALIZED slot, so "pnq" means exactly what the reader rebuilds.
         bool namesMatchSlots = !e.paramNames.empty() && e.paramNames.size() == ps.size();
@@ -2784,6 +2786,7 @@ nlohmann::json LLVMBackend::SigToJson(const CSigEntry& e, CCachePathTable* files
                     nlohmann::json one = nlohmann::json::object();
                     if (!d.kind.empty())  one["k"] = d.kind;
                     if (!d.value.empty()) one["v"] = d.value;
+                    if (d.crossNamespaceGlvalueReference) one["xg"] = true;
                     da.push_back(std::move(one));
                 }
                 j["defaults"] = da;
@@ -2829,9 +2832,11 @@ LLVMBackend::CSigEntry LLVMBackend::SigFromJson(const SjVal& j, const CCachePath
         e.selectedCalleeTemplateArgs = j.value("scta", std::string());
         e.selectedCalleeSymbol = j.value("scs", std::string());
         e.selectedCalleeOperator = j.value("scop", std::string());
+        e.selectedBodyCalleeSymbol = j.value("sbs", std::string());
         if (j.contains("scd"))
             for (const auto& d : j["scd"])
-                e.selectedCalleeDefaults.push_back({ d.value("k", std::string{}), d.value("v", std::string{}) });
+                e.selectedCalleeDefaults.push_back({ d.value("k", std::string{}), d.value("v", std::string{}),
+                                                      d.value("xg", false) });
         if (j.value("pnq", false))
         {
             if (j.contains("ps"))
@@ -2841,7 +2846,8 @@ LLVMBackend::CSigEntry LLVMBackend::SigFromJson(const SjVal& j, const CCachePath
         e.retSpelling = j.value("rspell", std::string{});
         if (j.contains("defaults"))
             for (const auto& d : j["defaults"])
-                e.defaultArgs.push_back({ d.value("k", std::string{}), d.value("v", std::string{}) });
+                e.defaultArgs.push_back({ d.value("k", std::string{}), d.value("v", std::string{}),
+                                          d.value("xg", false) });
         else
             e.defaultArgs.resize((size_t)j.value("nd", (uint64_t)0));
         return e;
@@ -3089,7 +3095,8 @@ nlohmann::json LLVMBackend::CxxMemberToJson(
         if (!m.defaultArgs.empty())
         {
             nlohmann::json da = nlohmann::json::array();
-            for (const auto& d : m.defaultArgs) da.push_back({{"k", d.kind}, {"v", d.value}});
+            for (const auto& d : m.defaultArgs)
+                da.push_back({{"k", d.kind}, {"v", d.value}, {"xg", d.crossNamespaceGlvalueReference}});
             j["defaults"] = da;
         }
         return j;
@@ -3145,7 +3152,8 @@ cflat_cinterop::RawCxxMember LLVMBackend::CxxMemberFromJson(
         if (j.contains("abi")) m.abi = AbiFromJson(j["abi"]);
         if (j.contains("defaults"))
             for (const auto& d : j["defaults"])
-                m.defaultArgs.push_back({ d.value("k", std::string{}), d.value("v", std::string{}) });
+                m.defaultArgs.push_back({ d.value("k", std::string{}), d.value("v", std::string{}),
+                                          d.value("xg", false) });
         return m;
     }
 
@@ -3218,6 +3226,11 @@ nlohmann::json LLVMBackend::RecordToJson(const CRecordEntry& r, CCachePathTable*
         if (!r.scopeNames.empty()) j["sn"] = [&] {
             std::string packed;
             for (const std::string& s : r.scopeNames) packed += s + "\n";
+            return packed;
+        }();
+        if (!r.declaredMemberNames.empty()) j["dm"] = [&] {
+            std::string packed;
+            for (const std::string& s : r.declaredMemberNames) packed += s + "\n";
             return packed;
         }();
         if (r.specialMembersPending) j["smp"] = true;
@@ -3355,6 +3368,16 @@ LLVMBackend::CRecordEntry LLVMBackend::RecordFromJson(const SjVal& j, const CCac
                 size_t end = packed.find('\n', start);
                 if (end == std::string::npos) end = packed.size();
                 r.scopeNames.push_back(packed.substr(start, end - start));
+                start = end + 1;
+            }
+        }
+        {
+            const std::string packed = j.value("dm", std::string{});
+            for (size_t start = 0; start < packed.size();)
+            {
+                size_t end = packed.find('\n', start);
+                if (end == std::string::npos) end = packed.size();
+                r.declaredMemberNames.push_back(packed.substr(start, end - start));
                 start = end + 1;
             }
         }
@@ -3851,6 +3874,7 @@ bool LLVMBackend::TryLoadCHeaderDiskCache(
         // v111 records namespace-scope class templates for the same check.
         // v129 stamps every entry with the compiler build that wrote it ("cstamp").
         // v233 records const on a C++ reference to an array field so indexed writes are refused.
+        // v363 carries direct C++ member names so base fields and methods respect hiding.
         if (version != kCHeaderCacheVersion) return cacheMiss("cache version");
         // Under CacheBuildStampEnabled() an entry is the output of the build that wrote it. The
         // disk key leaves the stamp out so a rebuild overwrites entries in place.

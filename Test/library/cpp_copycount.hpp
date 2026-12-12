@@ -46,5 +46,117 @@ inline int hone(H a) { return a.v; }
 inline int hmix2(H a, H b) { return a.v * 1000 + b.v; }
 inline int hord(H a, int b = St::note(5)) { return a.v * 10 + b; }
 inline int hdef3(H a, int k = 2, H b = H(1)) { return a.v * 10000 + k * 1000 + b.v; }
+inline int hhelper() { return 1; }
+inline int hkk = 1;
+inline H hobj{7};
+inline void hreset() { hobj.v = 7; }
+inline int hget() { return hobj.v; }
+inline int hsl(H a, H& r = hobj) { r.v = 9; return a.v * 10000 + r.v; }
+inline int hsc(H a, const H& r = hobj) { return a.v * 10000 + (&r == &hobj ? 1 : 0); }
+inline int hadl(H a, H b = H(hhelper() + hkk)) { return a.v * 10000 + b.v; }
 struct Holder { C c; };
+}
+
+namespace copycount2 {
+inline int secret() { return 6; }
+inline int cross_default(copycount::C a, copycount::C b = copycount::C(secret())) { return a.v * 10000 + b.v; }
+inline int cross_two(copycount::C a, copycount::C b) { return a.v * 1000 + b.v; }
+namespace in {
+inline int kk = 2;
+inline int nested_default(copycount::C a, copycount::C b = copycount::C(kk)) { return a.v * 10000 + b.v; }
+inline int nested_two(copycount::C a, copycount::C b) { return a.v * 1000 + b.v; }
+inline int nested_h_default(copycount::H a, copycount::H b = copycount::H(kk)) { return a.v * 10000 + b.v; }
+inline int nested_h_two(copycount::H a, copycount::H b) { return a.v * 1000 + b.v; }
+}
+using copycount::C;
+using copycount::H;
+inline int using_default(C a, C b = C(secret())) { return a.v * 10000 + b.v; }
+inline int using_two(C a, C b) { return a.v * 1000 + b.v; }
+inline int using_h_default(H a, H b = H(secret())) { return a.v * 10000 + b.v; }
+inline int using_h_two(H a, H b) { return a.v * 1000 + b.v; }
+inline int cross_h_default(copycount::H a, copycount::H b = copycount::H(secret())) { return a.v * 10000 + b.v; }
+inline int cross_h_two(copycount::H a, copycount::H b) { return a.v * 1000 + b.v; }
+inline int cross_h_lref(copycount::H a, copycount::H& r = copycount::hobj) { r.v = 9; return a.v * 10000 + r.v; }
+inline int cross_h_cref(copycount::H a, const copycount::H& r = copycount::hobj) { return a.v * 10000 + (&r == &copycount::hobj ? 1 : 0); }
+inline int cross_h_cref_temp(copycount::H a, const copycount::H& b = copycount::H(8)) { return a.v * 10000 + b.v; }
+inline int cross_h_rref_temp(copycount::H a, copycount::H&& b = copycount::H(9)) { return a.v * 10000 + b.v; }
+}
+
+namespace copycount_inline {
+inline namespace v1 {
+struct HI {
+    int v;
+    HI(int x) : v(x) { ++copycount::St::ctor; }
+    HI(const HI& o) : v(o.v + 100) { ++copycount::St::copy; }
+    HI(HI&& o) : v(o.v + 10) { ++copycount::St::move; }
+};
+inline HI hig{7};
+}
+inline int ti1(HI a, const HI& r = hig) { return a.v * 10000 + (&r == &hig ? 1 : 0); }
+}
+
+namespace copycount_template {
+inline copycount::H hobj{7};
+template <class T>
+inline int u10(T a, const copycount::H& r = hobj) { return a.v * 10000 + (&r == &hobj ? 1 : 0); }
+}
+// COPYNS: reference-parameter defaults bound to globals (identity, write-through, member).
+namespace copynsR4 {
+struct H { int v; H(int x) : v(x) {} };
+inline H hglobal{7};
+inline int h_identity(int a, const H& r = hglobal)
+{
+    return a * 10000 + (&r == &hglobal ? 1 : 0);
+}
+struct C {
+    int v;
+    inline static int ctor = 0, copy = 0, move = 0, dtor = 0;
+    C(int x) : v(x) { ++ctor; }
+    C(const C& other) : v(other.v + 100) { ++copy; }
+    C(C&& other) : v(other.v + 10) { ++move; }
+    ~C() { ++dtor; }
+    static void reset() { ctor = copy = move = dtor = 0; }
+    static int sig() { return ctor * 1000 + copy * 100 + move * 10 + dtor; }
+};
+inline C cglobal{7};
+struct Member
+{
+    int m3(int a, const C& r = cglobal) { return a * 10000 + (&r == &cglobal ? 1 : 0); }
+};
+}
+namespace copynsR4Caller {
+inline int c_write(copynsR4::C a, copynsR4::C& r = copynsR4::cglobal)
+{
+    r.v = 9;
+    return a.v * 10000 + r.v;
+}
+}
+
+namespace tdef {
+using copycount::H;
+template <class T> inline int t9(T a, const T& r = T(8)) { return a.v * 10000 + r.v; }
+template <class T> inline int t9nd(T a, const H& r = H(8)) { return a.v * 10000 + r.v; }
+template <class T> inline int t9v(T a, T r = T(8)) { return a.v * 10000 + r.v; }
+template <class T> inline int t9rr(T a, T&& r = T(8)) { return a.v * 10000 + r.v; }
+template <class T> inline int t9i(T a, int n) { return a.v * 10000 + n; }
+struct M { template <class T> int m9(T a, const T& r = T(8)) { return a.v * 10000 + r.v; } };
+struct Del { int v; Del(int x) : v(x) { ++copycount::St::ctor; }
+    Del(const Del&) = delete; Del(Del&&) = delete; ~Del() { ++copycount::St::dtor; } };
+struct OH { int v;
+    OH(int x) : v(x) { ++copycount::St::ctor; copycount::St::note(1); }
+    OH(const OH& o) : v(o.v + 100) { ++copycount::St::copy; copycount::St::note(3); }
+    OH(OH&& o) : v(o.v + 10) { ++copycount::St::move; copycount::St::note(4); }
+    ~OH() { ++copycount::St::dtor; }
+};
+inline int later() { return copycount::St::note(2); }
+template <class T> inline int td(T a, int n) { return a.v * 10000 + n; }
+struct Stable { int v; Stable(int x) : v(x) { ++copycount::St::ctor; }
+    Stable(const Stable& o) : v(o.v) { ++copycount::St::copy; }
+    Stable(Stable&& o) : v(o.v) { ++copycount::St::move; } };
+struct SD : Stable { SD(int x) : Stable(x) {} };
+struct BD { int v; BD(int n = 8) : v(n) { ++copycount::St::ctor; }
+    BD(const BD& o) : v(o.v + 100) { ++copycount::St::copy; }
+    BD(BD&& o) : v(o.v + 10) { ++copycount::St::move; } };
+template <class T> inline int t9d(T a, const T& r = T{}) { return a.v * 10000 + r.v; }
+template <class T> inline int t9c(T a, const Stable& r) { return a.v * 10000 + r.v; }
 }

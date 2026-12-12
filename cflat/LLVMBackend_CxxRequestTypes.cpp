@@ -4157,6 +4157,7 @@ bool LLVMBackend::TryBindCxxFunction(const std::string& functionName)
             raw.selectedCalleeTemplateArgs = stored.selectedCalleeTemplateArgs;
             raw.selectedCalleeDefaults = stored.selectedCalleeDefaults;
             raw.selectedCalleeSymbol = stored.selectedCalleeSymbol;
+            raw.selectedBodyCalleeSymbol = stored.selectedBodyCalleeSymbol;
             raw.selectedCalleeOperator = stored.selectedCalleeOperator;
             for (const TypeAndValue& param : stored.params)
                 raw.paramNames.push_back(param.VariableName);

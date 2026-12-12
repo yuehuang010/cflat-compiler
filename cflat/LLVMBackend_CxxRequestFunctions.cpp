@@ -123,14 +123,15 @@ bool LLVMBackend::RequestGeneratedCxxWrapper(const CxxRequestGroup& group,
                 + "|" + cacheTag + "|NEG2" + suffix;
         };
         const std::string negativeKey = negativeKeyFor(emitDefinitions, priorFailures);
-        // Stored as "error 0x1e cause 0x1e FailureKeys (0x1f separated)".
+        // Stored as "error 0x1e cause 0x1e FailureKeys (0x1f separated) 0x1e callee symbol".
         auto storedFailureKeys = [](const std::string& stored) {
             std::vector<std::string> keys;
             const size_t keysAt = stored.find('\x1e', stored.find('\x1e') + 1);
-            for (size_t at = keysAt + 1; at < stored.size();)
+            const size_t symbolAt = std::min(stored.find('\x1e', keysAt + 1), stored.size());
+            for (size_t at = keysAt + 1; at < symbolAt;)
             {
                 size_t end = stored.find('\x1f', at);
-                if (end == std::string::npos) end = stored.size();
+                if (end == std::string::npos || end > symbolAt) end = symbolAt;
                 if (end > at) keys.push_back(stored.substr(at, end - at));
                 at = end + 1;
             }
@@ -149,19 +150,22 @@ bool LLVMBackend::RequestGeneratedCxxWrapper(const CxxRequestGroup& group,
             return loaded && out.macros.size() == 1
                 && out.macros.front().name == kNegativeCxxRequestMarker
                 && std::count(out.macros.front().file.begin(), out.macros.front().file.end(),
-                              '\x1e') == 2;
+                              '\x1e') == 3;
         };
         {
             CFileSigCacheEntry negative;
             const bool hit = loadNegative(priorFailures, negative);
             if (hit)
             {
+                // error 0x1e clang diagnostic 0x1e FailureKeys (0x1f separated) 0x1e callee symbol.
                 const std::string& stored = negative.macros.front().file;
                 const size_t split = stored.find('\x1e');
                 const size_t keysAt = stored.find('\x1e', split + 1);
+                const size_t symbolAt = stored.find('\x1e', keysAt + 1);
                 error = stored.substr(0, split);
                 lastCxxWrapperNoViableAtRequest_ = negative.macros.front().value == 1;
                 lastCxxWrapperCause_ = stored.substr(split + 1, keysAt - split - 1);
+                lastCxxWrapperSelectedSymbol_ = stored.substr(symbolAt + 1);
                 std::vector<std::string> keys = storedFailureKeys(stored);
                 NoteCxxFailedInstantiations(keys);
                 lastCxxWrapperCauseKeys_ = std::move(keys);
@@ -170,6 +174,8 @@ bool LLVMBackend::RequestGeneratedCxxWrapper(const CxxRequestGroup& group,
         }
         lastCxxWrapperCause_.clear();
         pendingCxxWrapperCause_.clear();
+        lastCxxWrapperSelectedSymbol_.clear();
+        pendingCxxWrapperSelectedSymbol_.clear();
         lastCxxWrapperCauseKeys_.clear();
         pendingCxxWrapperCauseKeys_.clear();
         lastCxxWrapperNoViableAtRequest_ = false;
@@ -186,7 +192,8 @@ bool LLVMBackend::RequestGeneratedCxxWrapper(const CxxRequestGroup& group,
             std::string keys;
             for (const auto& key : lastCxxWrapperCauseKeys_)
                 keys += (keys.empty() ? "" : "\x1f") + key;
-            marker.file = error + '\x1e' + lastCxxWrapperCause_ + '\x1e' + keys;
+            marker.file = error + '\x1e' + lastCxxWrapperCause_ + '\x1e' + keys + '\x1e'
+                + lastCxxWrapperSelectedSymbol_;
             negative.macros.push_back(std::move(marker));
             StoreCxxTypeRequestCache(group, negativeKey, /*emitDefinitions*/ false,
                                      std::move(negative), /*allowDisk*/ true, nullptr);
@@ -215,6 +222,8 @@ bool LLVMBackend::RequestGeneratedCxxWrapper(const CxxRequestGroup& group,
         }
         lastCxxWrapperCause_ = std::move(pendingCxxWrapperCause_);
         pendingCxxWrapperCause_.clear();
+        lastCxxWrapperSelectedSymbol_ = std::move(pendingCxxWrapperSelectedSymbol_);
+        pendingCxxWrapperSelectedSymbol_.clear();
         lastCxxWrapperCauseKeys_ = std::move(pendingCxxWrapperCauseKeys_);
         pendingCxxWrapperCauseKeys_.clear();
         lastCxxWrapperNoViableAtRequest_ = pendingCxxWrapperNoViableAtRequest_;
@@ -465,6 +474,9 @@ bool LLVMBackend::RequestGeneratedCxxWrapperUncached(const CxxRequestGroup& grou
                 error = FirstCxxErrorLine(!probe.firstError.empty() ? probe.firstError
                     : probeSig != nullptr && !probeSig->bindRefusal.empty()
                         ? probeSig->bindRefusal : probeError);
+                if (probeSig != nullptr)
+                    pendingCxxWrapperSelectedSymbol_ = probeSig->selectedBodyCalleeSymbol.empty()
+                        ? probeSig->selectedCalleeSymbol : probeSig->selectedBodyCalleeSymbol;
                 pendingCxxWrapperCause_ = requestDiagnostics;
                 pendingCxxWrapperCauseKeys_ = requestKeys;
                 pendingCxxWrapperNoViableAtRequest_ = !probe.firstError.empty()
@@ -523,6 +535,9 @@ bool LLVMBackend::RequestGeneratedCxxWrapperUncached(const CxxRequestGroup& grou
                 const auto* emittedSig = findWrapper(emitted);
                 if (emittedSig == nullptr || (emitted.bitcode.empty() && !emitted.demandRecorded))
                 {
+                    if (emittedSig != nullptr)
+                        pendingCxxWrapperSelectedSymbol_ = emittedSig->selectedBodyCalleeSymbol.empty()
+                            ? emittedSig->selectedCalleeSymbol : emittedSig->selectedBodyCalleeSymbol;
                     error = FirstCxxErrorLine(emitted.firstError.empty()
                         ? emittedError : emitted.firstError);
                     // NOINC2: a tolerated header body error leaves no first error; the refused
@@ -552,6 +567,8 @@ bool LLVMBackend::RequestGeneratedCxxWrapperUncached(const CxxRequestGroup& grou
             CSigEntry mapped;
             if (!MapRawSig(*finalSig, mapped) || !mapped.bindRefusal.empty())
             {
+                pendingCxxWrapperSelectedSymbol_ = finalSig->selectedBodyCalleeSymbol.empty()
+                    ? finalSig->selectedCalleeSymbol : finalSig->selectedBodyCalleeSymbol;
                 error = FirstCxxErrorLine(raw.firstError.empty() ? mapped.bindRefusal : raw.firstError);
                 return false;
             }
@@ -3888,6 +3905,33 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
             if (argumentCount > params.size()) return false;
             for (const std::string& param : params)
                 if (param.find("...") != std::string::npos) return false;
+            const auto sameClassReferenceBinding = [&](const NamedVariable& argument,
+                                                       const std::string& sourceSpelling,
+                                                       const std::string& param) {
+                // The comma split leaves a leading space; only MarkCxxReferenceField marks a C++ reference.
+                const std::string spelled = param.substr(param.find_first_not_of(' '));
+                TypeAndValue target;
+                if (!MapCTypeToTypeAndValue(spelled, target, true)) return false;
+                MarkCxxReferenceField(spelled, target, true);
+                if ((!target.IsCxxRef() && !target.IsRvalueRef)
+                    || target.IsCxxRefToPointer || target.IsFunctionPointer)
+                    return false;
+                if (target.IsRvalueRef && !argument.IsRvalue) return false;
+                if (target.IsCxxRef() && !target.IsRvalueRef && !target.CxxConstRef()
+                    && (argument.IsRvalue || argument.TypeAndValue.IsConstObject()))
+                    return false;
+                if (!target.CxxConstRef() && argument.TypeAndValue.IsConstObject()) return false;
+                TypeAndValue source;
+                if (!MapCTypeToTypeAndValue(sourceSpelling, source, true)) return false;
+                target.DropCxxRef();
+                target.Pointer = false;
+                target.ElemPointer = false;
+                target.PointerDepth = 0;
+                if (source.Pointer || source.IsCxxRef() || source.IsRvalueRef
+                    || !IsCxxRecord(source.TypeName) || !IsCxxRecord(target.TypeName))
+                    return false;
+                return ResolveTypeAlias(source.TypeName) == ResolveTypeAlias(target.TypeName);
+            };
             for (size_t i = 0; i < argumentCount; ++i)
             {
                 const NamedVariable& argument = arguments[i + argumentOffset];
@@ -3897,6 +3941,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                 if (type.empty() || !cxxTemplateArgumentSpelling(type, spelling)) return false;
                 if (SqueezeCxxSpelling(spelling) != SqueezeCxxSpelling(params[i]))
                 {
+                    if (sameClassReferenceBinding(argument, spelling, params[i])) continue;
                     bool sourceUnsigned = false;
                     const int conversion = directConversion(argument, params[i], i + 1 == argumentCount,
                                                             sig.isInstanceTemplateWrapper, sourceUnsigned);
@@ -4355,6 +4400,46 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                         }
             }
             /*
+             * Clang selected a callee (free, static, or non-template member of a class template)
+             * that takes the argument by const reference: no copy happens at the call, so the
+             * copy clang blames is in its body. Relay that body diagnostic, not the argument copy.
+             */
+            const std::string selectedSymbol = !bound.selectedCalleeSymbol.empty()
+                ? bound.selectedCalleeSymbol
+                : !bound.selectedBodyCalleeSymbol.empty() ? bound.selectedBodyCalleeSymbol
+                : lastCxxWrapperSelectedSymbol_;
+            auto calleeTakesConstRefAt = [&](size_t index, const std::string& typeName,
+                                             const std::string& spelling) {
+                for (const auto& [name, symbols] : functionTable)
+                    for (const FunctionSymbol& symbol : symbols)
+                        if (symbol.IsCxx && symbol.UniqueName == selectedSymbol
+                            && symbol.Parameters.size() == arguments.size()
+                            && symbol.Parameters[index].CxxConstRef()
+                            && symbol.Parameters[index].TypeName == typeName)
+                            return true;
+                for (const auto& [recordName, record] : cxxRecordEntries_)
+                    for (const auto& member : record.members)
+                        if (member.linkageName == selectedSymbol
+                            && member.paramTypes.size() == arguments.size()
+                            && member.paramTypes[index] == "const " + spelling + " &")
+                            return true;
+                return false;
+            };
+            if (!selectedSymbol.empty() && !lastCxxWrapperCauseKeys_.empty())
+                for (size_t i = instance ? 1u : 0u; i < arguments.size(); ++i)
+                {
+                    std::string spelling;
+                    if (!IsCopyDeletedCxxLvalue(arguments[i])
+                        || !CxxSpellingForCflatType(arguments[i].TypeAndValue.TypeName, spelling)
+                        || !CxxDiagnosticBlamesCopyOf(wrapperCause, spelling)
+                        || !calleeTakesConstRefAt(i, arguments[i].TypeAndValue.TypeName, spelling))
+                        continue;
+                    const std::string causeLine = CxxFirstDiagnosticLine(
+                        lastCxxWrapperCause_.empty() ? wrapperError : lastCxxWrapperCause_);
+                    error = causeLine.starts_with("clang: ") ? causeLine : "clang: " + causeLine;
+                    return false;
+                }
+            /*
              * A forwarding pack binds an lvalue as T&. Blame its copy only when clang's own
              * diagnostic names the copy constructor of that argument's class.
              */
@@ -4691,6 +4776,7 @@ bool LLVMBackend::RequestCxxFreeFunction(const std::string& functionName,
             && arguments.back().IsUnboundCxxTypeDefault;
         if (typeDefaultTrailing) arguments.pop_back();
         bool selectedCalleeIsTemplate = false;
+        bool hasNontrivialCxxByValueArgument = false;
         // The retry keeps the flag set through the post-processing below, like the wrapper it bound.
         MacroIdentityRestore restore(cxxMacroIdentitySuppressed_);
         const bool macroRetryable = !cxxMacroIdentitySuppressed_
@@ -4700,7 +4786,7 @@ bool LLVMBackend::RequestCxxFreeFunction(const std::string& functionName,
         if (!RequestCxxFreeFunctionImpl(functionName, explicitArgs, arguments, registeredName, error,
                                         infixOperator, infixLhsName, infixRhsName, adlCall,
                                         braceGroups, memberOwnerType, typeDefaultTrailing,
-                                        selectedCalleeIsTemplate))
+                                        selectedCalleeIsTemplate, hasNontrivialCxxByValueArgument))
         {
             if (!macroRetryable) return false;
             arguments = std::move(pristine);
@@ -4708,7 +4794,7 @@ bool LLVMBackend::RequestCxxFreeFunction(const std::string& functionName,
             if (!RequestCxxFreeFunctionImpl(functionName, explicitArgs, arguments, registeredName, error,
                                             infixOperator, infixLhsName, infixRhsName, adlCall,
                                             braceGroups, memberOwnerType, typeDefaultTrailing,
-                                            selectedCalleeIsTemplate))
+                                            selectedCalleeIsTemplate, hasNontrivialCxxByValueArgument))
                 return false;
         }
         if (typeDefaultTrailing)
@@ -4722,7 +4808,30 @@ bool LLVMBackend::RequestCxxFreeFunction(const std::string& functionName,
         if (!infixOperator.empty() || !braceGroups.empty() || !memberOwnerType.empty())
             return true;
         return SwitchCxxDirectByValueCall(functionName, arguments, registeredName, error,
-                                          typeDefaultTrailing, nullptr, adlCall);
+                                          typeDefaultTrailing, nullptr, adlCall, nullptr,
+                                          hasNontrivialCxxByValueArgument);
+}
+
+bool LLVMBackend::HasNontrivialCxxByValueArgument(const std::string& functionName,
+                                                  const std::vector<NamedVariable>& arguments) const
+{
+    auto signatures = cxxFunctionSignatures_.find(functionName);
+    if (signatures == cxxFunctionSignatures_.end()) return false;
+    for (const CSigEntry& signature : signatures->second)
+        for (size_t i = 0; i < arguments.size() && i < signature.params.size(); ++i)
+        {
+            const TypeAndValue& parameter = signature.params[i];
+            const TypeAndValue& argument = arguments[i].TypeAndValue;
+            if (parameter.Pointer || parameter.IsAlias || parameter.IsRvalueRef || parameter.IsCxxRef()
+                || argument.Pointer || argument.IsAlias || argument.IsRvalueRef || argument.IsCxxRef())
+                continue;
+            const std::string parameterType = ResolveTypeAlias(parameter.TypeName);
+            const std::string argumentType = ResolveTypeAlias(argument.TypeName);
+            if (parameterType == argumentType && IsCxxRecord(parameterType)
+                && IsForeignNontrivialCxxClass(parameterType))
+                return true;
+        }
+    return false;
 }
 
 /*
@@ -4739,7 +4848,8 @@ bool LLVMBackend::SwitchCxxDirectByValueCall(const std::string& functionName,
                                              bool typeDefaultTrailing,
                                              const std::vector<size_t>* knownByValueArguments,
                                              bool adlCall,
-                                             const std::vector<std::pair<size_t, bool>>* convertedArguments)
+                                             const std::vector<std::pair<size_t, bool>>* convertedArguments,
+                                             bool hasNontrivialCxxByValueArgument)
 {
         auto isConverted = [&](size_t i) {
             return convertedArguments != nullptr
@@ -4928,6 +5038,14 @@ bool LLVMBackend::SwitchCxxDirectByValueCall(const std::string& functionName,
         {
             if (typeDefaultTrailing && k == explicitArgumentCount) continue;
             const auto& def = calleeDefaults[k];
+            if (hasNontrivialCxxByValueArgument && def.crossNamespaceGlvalueReference)
+            {
+                error = std::format("C++ function '{}' has a cross-namespace glvalue reference default; "
+                                    "cflat cannot pass its nontrivial class argument by value",
+                                    functionName);
+                clearMarkers();
+                return false;
+            }
             const bool canReadScalarDefault = (hasRequiredNontrivialEarlyCopyByValue
                 || hasHeuristicEarlyCopyByValue || hasElidedPrvalueByValue)
                 && def.kind == "nonconst_scalar"
@@ -5388,10 +5506,24 @@ bool LLVMBackend::SwitchCxxDirectByValueCall(const std::string& functionName,
                 std::string expression;
                 if (plan.record)
                 {
+                    const bool classReference = (plan.parameter.IsCxxRef() || plan.parameter.IsRvalueRef)
+                        && plan.parameter.Pointer && !plan.parameter.IsCxxRefToPointer;
+                    TypeAndValue objectType = plan.parameter;
+                    objectType.VariableName.clear();
+                    objectType.IsAlias = false;
+                    objectType.IsRvalueRef = false;
+                    objectType.IsCxxRefToPointer = false;
+                    objectType.DropCxxRef();
+                    if (classReference)
+                    {
+                        objectType.Pointer = false;
+                        objectType.PointerDepth = 0;
+                        objectType.ElemPointer = false;
+                    }
                     expression = def.value.substr(first + 1);
-                    if (plan.parameter.Pointer || plan.parameter.IsCxxRef() || plan.parameter.IsRvalueRef
-                        || !IsCxxRecord(plan.parameter.TypeName)
-                        || !CxxSpellingForCflatType(plan.parameter.TypeName, type))
+                    if ((plan.parameter.Pointer && !classReference) || objectType.Pointer
+                        || !IsCxxRecord(objectType.TypeName)
+                        || !CxxSpellingForCflatType(objectType.TypeName, type))
                         return refuse("a selected class default cannot be built at the call site");
                 }
                 else
@@ -5498,13 +5630,28 @@ bool LLVMBackend::SwitchCxxDirectByValueCall(const std::string& functionName,
                     plan.helper->Function, {}, !plan.helper->IsNoexcept, "cxx.byval.default");
             else
             {
-                llvm::Type* objectType = GetType(plan.parameter);
+                const bool classReference = (plan.parameter.IsCxxRef() || plan.parameter.IsRvalueRef)
+                    && plan.parameter.Pointer && !plan.parameter.IsCxxRefToPointer;
+                TypeAndValue defaultObjectType = plan.parameter;
+                defaultObjectType.VariableName.clear();
+                defaultObjectType.IsAlias = false;
+                defaultObjectType.IsRvalueRef = false;
+                defaultObjectType.IsCxxRefToPointer = false;
+                defaultObjectType.DropCxxRef();
+                if (classReference)
+                {
+                    defaultObjectType.Pointer = false;
+                    defaultObjectType.PointerDepth = 0;
+                    defaultObjectType.ElemPointer = false;
+                }
+                llvm::Type* objectType = GetType(defaultObjectType);
                 llvm::AllocaInst* slot = AllocaAtEntry(objectType, nullptr, "cxx.byval.default.object");
                 CreateCallOrInvoke(plan.helper->Function->getFunctionType(), plan.helper->Function,
                                    { slot }, !plan.helper->IsNoexcept, "");
-                RegisterOwnedStructTemp(slot, plan.parameter.TypeName);
+                RegisterOwnedStructTemp(slot, defaultObjectType.TypeName);
                 argument.Storage = slot;
-                argument.Primary = builder->CreateLoad(objectType, slot, "cxx.byval.default.value");
+                argument.Primary = classReference ? static_cast<llvm::Value*>(slot)
+                    : builder->CreateLoad(objectType, slot, "cxx.byval.default.value");
                 argument.IsCxxPrvalueTemp = true;
             }
             argument.BaseType = argument.Primary->getType();
@@ -5577,9 +5724,11 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                                              const std::vector<std::pair<size_t, size_t>>& braceGroups,
                                              const std::string& memberOwnerType,
                                              bool typeDefaultTrailing,
-                                             bool& selectedCalleeIsTemplate)
+                                             bool& selectedCalleeIsTemplate,
+                                             bool& hasNontrivialCxxByValueArgument)
 {
         selectedCalleeIsTemplate = false;
+        hasNontrivialCxxByValueArgument = false;
         static constexpr std::string_view kArrayReferenceParameterMarker =
             "(&cflat_array_argument_marker)";
         const bool memberCall = !memberOwnerType.empty();
@@ -5691,7 +5840,9 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
             arguments.begin(), arguments.end(), [](const auto& argument) {
                 return argument.IsCxxDirectConstruction;
             });
-        if (!memberCall && !functionName.starts_with("std.") && !adlCall)
+        hasNontrivialCxxByValueArgument = HasNontrivialCxxByValueArgument(functionName, arguments);
+        if (!memberCall && !functionName.starts_with("std.") && !adlCall
+            && !hasNontrivialCxxByValueArgument)
             if (std::string refusal = GetCxxBindingRefusal(functionName); !refusal.empty())
             {
                 auto fit = functionTable.find(functionName);
@@ -7952,14 +8103,6 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
             return !CxxSpellingForCflatType(brace.cxxElementType, source)
                 || source != target;
         };
-        auto hasClassPrvalueElement = [&](const CxxBraceArgument& brace) {
-            return std::any_of(brace.elements.begin(), brace.elements.end(), [&](const auto& element) {
-                return element.IsCxxDirectConstruction
-                    || (element.IsRvalue && !element.TypeAndValue.Pointer
-                        && !element.TypeAndValue.ElemPointer
-                        && IsCxxRecord(element.TypeAndValue.TypeName));
-            });
-        };
         auto nonBraceArgumentsFit = [&](const std::vector<std::string>& params,
                                         bool instance) {
             const size_t first = instance ? 1u : 0u;
@@ -8016,9 +8159,18 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
             return IsCxxScalarOrBoolBraceElement(element) && CxxBraceElementsAllScalar(brace)
                 ? element : std::string();
         };
+        auto hasClassPrvalueElement = [&](const CxxBraceArgument& brace) {
+            return std::any_of(brace.elements.begin(), brace.elements.end(), [&](const auto& element) {
+                return element.IsCxxDirectConstruction
+                    || (element.IsRvalue && !element.TypeAndValue.Pointer
+                        && !element.TypeAndValue.ElemPointer
+                        && IsCxxRecord(element.TypeAndValue.TypeName));
+            });
+        };
         std::string initializerListRefusal;
         auto bracePriorityFor = [&](const std::vector<std::string>& params,
-                                    const std::vector<std::string>& names) -> std::optional<int> {
+                                    const std::vector<std::string>& names,
+                                    bool hasOverloadSet) -> std::optional<int> {
             int priority = 0;
             for (const auto& brace : braceArguments)
             {
@@ -8069,7 +8221,7 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
                         && !classElementsNeedConversion(brace, targetParameter)
                         && (CxxBraceContainerKindOf(targetParameter)
                                 != CxxBraceContainerKind::InitializerList
-                            || !hasClassPrvalueElement(brace)))
+                            || (!hasClassPrvalueElement(brace) && !hasOverloadSet)))
                     {
                         if (initializerListRefusal.empty())
                         {
@@ -8119,6 +8271,86 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
             return name == "bool" || name == "float" || name == "double" || name == "longdouble"
                 || name == "long double" || integerBitsOf(name) > 0;
         };
+        constexpr size_t kPlainArgumentNotViable = 1000;
+        bool explicitListCtorConversionRejected = false;
+        auto isPrimitiveBraceElement = [](const NamedVariable& source) {
+            llvm::Type* type = source.Primary != nullptr ? source.Primary->getType()
+                                                          : source.BaseType;
+            return source.TypeAndValue.IsPrimitive()
+                || (type != nullptr && (type->isIntegerTy() || type->isFloatingPointTy()));
+        };
+        // A class that provably converts to no scalar: its record and every base are known and
+        // declare no conversion function (template or not). Anything unknown is not proof.
+        auto classHasNoConversion = [&](const std::string& type) { return CxxClassHasNoConversion(type); };
+        auto scalarClassCtorViable = [&](const std::string& target, const NamedVariable& source,
+                                         bool& certain) {
+            const CxxClassInfo* info = GetCxxClassInfoWithConstructors(target);
+            if (info == nullptr || info->hasCtorTemplate || source.TypeAndValue.IsScopedEnum)
+            {
+                certain = false;
+                return false;
+            }
+            size_t matches = 0;
+            bool unknown = false;
+            bool explicitScalarCtorMatch = false;
+            for (const auto& ctor : info->constructors)
+            {
+                if (ctor.isDeleted || ctor.access != cflat_cinterop::AccessPublic
+                    || ctor.isCopyCtor || ctor.isMoveCtor || ctor.params.size() < 2)
+                    continue;
+                bool defaults = true;
+                for (size_t i = 2; i < ctor.params.size(); ++i)
+                    if (i >= ctor.defaultArgs.size() || ctor.defaultArgs[i].kind.empty())
+                        defaults = false;
+                if (!defaults) continue;
+                const TypeAndValue& parameter = ctor.params[1];
+                if (ctor.isExplicit)
+                {
+                    if (!parameter.Pointer && !parameter.ElemPointer
+                        && ResolveEnumTypeName(parameter.TypeName).empty()
+                        && parameter.IsPrimitive() && isPrimitiveBraceElement(source))
+                        explicitScalarCtorMatch = true;
+                    continue;
+                }
+                // C++ record references are represented as pointers in the bridge metadata.
+                if (IsCxxRecord(parameter.TypeName)) continue;
+                if (parameter.Pointer || parameter.ElemPointer)
+                {
+                    unknown = true;
+                    continue;
+                }
+                const std::string parameterEnum = ResolveEnumTypeName(parameter.TypeName);
+                if (!parameterEnum.empty())
+                {
+                    const std::string sourceEnum = source.TypeAndValue.Pointer
+                            || source.TypeAndValue.ElemPointer
+                        ? std::string()
+                        : ResolveEnumTypeName(source.TypeAndValue.TypeName);
+                    if (sourceEnum != parameterEnum) continue;
+                    ++matches;
+                    continue;
+                }
+                if (!parameter.IsPrimitive() || parameter.IsScopedEnum)
+                {
+                    unknown = true;
+                    continue;
+                }
+                if (parameter.IsCxxRef() && !parameter.CxxConstRef() && source.IsRvalue) continue;
+                if (parameter.IsCxxRef() && !parameter.CxxConstRef() && source.TypeAndValue.IsConstObject())
+                    continue;
+                if (parameter.IsRvalueRef && !source.IsRvalue) continue;
+                ++matches;
+            }
+            if (matches != 0)
+            {
+                certain = matches == 1;
+                return true;
+            }
+            certain = !unknown;
+            if (certain && explicitScalarCtorMatch)
+                explicitListCtorConversionRejected = true;
+            return false;
+        };
         auto elementRank = [&](const NamedVariable& e, const std::string& to, bool& certain) -> size_t {
             const TypeAndValue& tv = e.TypeAndValue;
             const bool importedEnumValue = IsImportedEnumeratorStorage(e.Storage);
@@ -8129,6 +8361,64 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
             const std::string targetEnum = ResolveEnumTypeName(
                 targetMapped ? mappedTarget.TypeName : to);
             if (!key.empty() && !targetEnum.empty() && key == targetEnum) return 0;
+            if (targetMapped && (mappedTarget.Pointer || mappedTarget.ElemPointer))
+            {
+                if (IsCxxNullTypedArgument(e)) return 2;
+                if (tv.Pointer || tv.ElemPointer)
+                {
+                    const CxxPointerArgumentFit fit = ClassifyCxxPointerArgument(e, to);
+                    if (fit.kind == CxxPointerArgumentFit::Kind::NotViable)
+                        return kPlainArgumentNotViable;
+                    if (fit.kind == CxxPointerArgumentFit::Kind::Viable) return fit.rank;
+                    certain = false;
+                    return 2;
+                }
+                if (!tv.Pointer && !tv.ElemPointer && IsCxxRecord(tv.TypeName))
+                {
+                    if (classHasNoConversion(tv.TypeName)) return kPlainArgumentNotViable;
+                    certain = false;
+                    return 3;
+                }
+                llvm::Type* sourceType = e.Primary != nullptr ? e.Primary->getType() : e.BaseType;
+                if (tv.IsInteger() > 0 || (sourceType != nullptr && sourceType->isIntegerTy()))
+                {
+                    if (auto* integer = llvm::dyn_cast_or_null<llvm::ConstantInt>(e.Primary);
+                        integer != nullptr && !integer->isZero())
+                        return kPlainArgumentNotViable;
+                    certain = false;
+                    return 2;
+                }
+                if (tv.IsPrimitive()) return kPlainArgumentNotViable;
+                certain = false;
+                return 2;
+            }
+            if (targetMapped && !mappedTarget.Pointer && !mappedTarget.ElemPointer
+                && IsCxxRecord(mappedTarget.TypeName))
+            {
+                if (!tv.Pointer && !tv.ElemPointer && IsCxxRecord(tv.TypeName)
+                    && ResolveTypeAlias(tv.TypeName) == ResolveTypeAlias(mappedTarget.TypeName))
+                    return 0;
+                const std::string source = ResolveTypeAlias(CxxBraceElementIdentity(e));
+                bool explicitOnly = false;
+                if (!IsCxxNullTypedArgument(e) && !source.empty())
+                {
+                    if (FindUniqueByValueConvertingCtor(mappedTarget.TypeName, source, true, &explicitOnly))
+                        return 3;
+                    explicitListCtorConversionRejected |= explicitOnly;
+                }
+                if (!IsCxxNullTypedArgument(e) && !source.empty() && isPrimitiveBraceElement(e))
+                {
+                    bool ctorCertain = true;
+                    if (scalarClassCtorViable(mappedTarget.TypeName, e, ctorCertain))
+                    {
+                        if (!ctorCertain) certain = false;
+                        return 3;
+                    }
+                    if (ctorCertain) return kPlainArgumentNotViable;
+                }
+                certain = false;
+                return 3;
+            }
             const std::string target = primitiveOf(to);
             if (!isArithmeticName(target)) certain = false;
             auto promoted = enumPromotedTypes_.find(key);
@@ -8154,10 +8444,6 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
             if (target == "double" && identity == "float") return 1;
             return 2;
         };
-        constexpr size_t kPlainArgumentNotViable = 1000;
-        // A class that provably converts to no scalar: its record and every base are known and
-        // declare no conversion function (template or not). Anything unknown is not proof.
-        auto classHasNoConversion = [&](const std::string& type) { return CxxClassHasNoConversion(type); };
         // Per element of a class / nested list ([over.ics.list]): same class 0, into a class 3,
         // nested `{x}` into a scalar is x's rank, a class without conversion never reaches a scalar.
         auto classBraceRankOf = [&](const CxxBraceArgument& brace, const std::string& target,
@@ -8169,11 +8455,57 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
             else if (!CxxArrayReferenceParameter(target, element, extent))
                 element.clear();
             TypeAndValue mapped;
-            if (element.empty() || !MapCTypeToTypeAndValue(element, mapped, true) || mapped.Pointer
-                || mapped.ElemPointer)
+            if (element.empty() || !MapCTypeToTypeAndValue(element, mapped, true))
             {
                 certain = false;
                 return 0;
+            }
+            if (mapped.Pointer || mapped.ElemPointer)
+            {
+                size_t worst = 0;
+                for (const auto& e : brace.elements)
+                {
+                    const TypeAndValue& tv = e.TypeAndValue;
+                    if (IsCxxNullTypedArgument(e))
+                    {
+                        worst = std::max(worst, size_t{ 2 });
+                        continue;
+                    }
+                    if (!tv.Pointer && !tv.ElemPointer && IsCxxRecord(tv.TypeName))
+                    {
+                        if (classHasNoConversion(tv.TypeName)) return kPlainArgumentNotViable;
+                        certain = false;
+                        worst = std::max(worst, size_t{ 3 });
+                        continue;
+                    }
+                    if (tv.Pointer || tv.ElemPointer)
+                    {
+                        const CxxPointerArgumentFit fit = ClassifyCxxPointerArgument(e, element);
+                        if (fit.kind == CxxPointerArgumentFit::Kind::NotViable)
+                            return kPlainArgumentNotViable;
+                        if (fit.kind == CxxPointerArgumentFit::Kind::Viable)
+                            worst = std::max(worst, static_cast<size_t>(fit.rank));
+                        else
+                        {
+                            certain = false;
+                            worst = std::max(worst, size_t{ 2 });
+                        }
+                        continue;
+                    }
+                    if (tv.IsInteger() > 0)
+                    {
+                        if (auto* integer = llvm::dyn_cast_or_null<llvm::ConstantInt>(e.Primary);
+                            integer != nullptr && !integer->isZero())
+                            return kPlainArgumentNotViable;
+                        certain = false;
+                        worst = std::max(worst, size_t{ 2 });
+                        continue;
+                    }
+                    if (tv.IsPrimitive()) return kPlainArgumentNotViable;
+                    certain = false;
+                    worst = std::max(worst, size_t{ 2 });
+                }
+                return worst;
             }
             const bool classTarget = IsCxxRecord(mapped.TypeName);
             const bool scalarTarget = !classTarget && mapped.IsPrimitive();
@@ -8193,8 +8525,44 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
                 size_t rank = 2;
                 if (classTarget)
                 {
-                    if (classElement && tv.TypeName == mapped.TypeName) rank = 0;
-                    else { rank = 3; certain = false; }
+                    if (classElement && ResolveTypeAlias(tv.TypeName)
+                        == ResolveTypeAlias(mapped.TypeName))
+                        rank = 0;
+                    else if (nested)
+                    {
+                        rank = 3;
+                        certain = false;
+                    }
+                    else
+                    {
+                        const std::string source = ResolveTypeAlias(CxxBraceElementIdentity(e));
+                        bool explicitOnly = false;
+                        if (!IsCxxNullTypedArgument(e) && !source.empty()
+                            && FindUniqueByValueConvertingCtor(mapped.TypeName, source, true, &explicitOnly))
+                            rank = 3;
+                        else if (!classElement && isPrimitiveBraceElement(e))
+                        {
+                            explicitListCtorConversionRejected |= explicitOnly;
+                            bool ctorCertain = true;
+                            if (scalarClassCtorViable(mapped.TypeName, e, ctorCertain))
+                            {
+                                if (!ctorCertain) certain = false;
+                                rank = 3;
+                            }
+                            else if (ctorCertain) rank = kPlainArgumentNotViable;
+                            else
+                            {
+                                rank = 3;
+                                certain = false;
+                            }
+                        }
+                        else
+                        {
+                            rank = 3;
+                            certain = false;
+                        }
+                    }
+                    if (rank == kPlainArgumentNotViable) return rank;
                 }
                 else if (nested)
                 {
@@ -8290,7 +8658,7 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
                     const bool constRef = mappedParameter.CxxConstRef();
                     const bool lvalueArg = !arguments[k].IsRvalue && arguments[k].CxxLvalueKind != 0
                         && arguments[k].CxxLvalueKind != 3
-                        && !IsImportedEnumeratorStorage(arguments[k].Storage);
+                        && !IsCxxEnumeratorPrvalueStorage(arguments[k].Storage);
                     bool referentCertain = true;
                     const size_t referentRank = elementRank(arguments[k], spelling, referentCertain);
                     certain = false;
@@ -8586,7 +8954,8 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
                 if (sig.paramTypes.size() < arguments.size()
                     || !fitsBraces(sig.paramTypes)
                     || !nonBraceArgumentsFit(sig.paramTypes, false)) continue;
-                const auto bracePriority = bracePriorityFor(sig.paramTypes, sig.paramNames);
+                const auto bracePriority = bracePriorityFor(
+                    sig.paramTypes, sig.paramNames, candidates.size() > 1);
                 if (!bracePriority) continue;
                 // CVAMB: defaulted parameters are not ranked (clang ties a default-argument overload on its
                 // arguments alone); braced and plain arguments rank per argument.
@@ -8665,6 +9034,17 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
                 selectedShownParams = sig.paramTypes;
                 tiedCandidates = {displayCandidate(functionName, sig.paramTypes)};
             }
+            // An explicit-only element converts to nothing here: a non-viable pick leaves the set, so no
+            // tie is diagnosed and the call takes the no-match path (clang: no matching function).
+            if (selected.found && explicitListCtorConversionRejected && isNotViable(selectedRanks))
+            {
+                selected.found = false;
+                bracesTied = false;
+                tiedCandidates.clear();
+                if (initializerListRefusal.empty())
+                    initializerListRefusal = std::format(
+                        "no overload of '{}' matches the given arguments.", functionName);
+            }
             if (selected.found)
                 noteRivalsOfPick(seenCandidates, selectedBracePriority, selectedRanks, selectedCertain,
                                  selected.isTemplate,
@@ -8691,6 +9071,12 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
         {
             auto record = cxxRecordEntries_.find(ownerType);
             if (record == cxxRecordEntries_.end()) return false;
+            const bool hasOverloadSet = std::count_if(
+                record->second.members.begin(), record->second.members.end(), [&](const auto& member) {
+                    return member.name == memberName
+                        && (member.kind == cflat_cinterop::RawCxxMember::Instance
+                            || member.kind == cflat_cinterop::RawCxxMember::StaticMethod);
+                }) > 1;
             const cflat_cinterop::RawCxxMember* fallback = nullptr;
             int fallbackBracePriority = 100;
             std::vector<size_t> fallbackRanks;
@@ -8739,7 +9125,8 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
                 const bool receiverLooksPresent = !arguments.empty()
                     && arguments.front().TypeAndValue.TypeName == ownerType;
                 if (instance != receiverLooksPresent) continue;
-                const auto bracePriority = bracePriorityFor(member.paramTypes, member.paramNames);
+                const auto bracePriority = bracePriorityFor(
+                    member.paramTypes, member.paramNames, hasOverloadSet);
                 if (!bracePriority) continue;
                 // CVAMB: the receiver ranks first ([over.ics.rank] 3.2.6, see receiverAddedCv), then the arguments.
                 bool certain = true;
@@ -8781,6 +9168,13 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
                 fallbackRanks = ranks;
                 fallbackExtraParameters = extraParameters;
                 fallbackCertain = certain;
+            }
+            // Same as the free-function path: a non-viable explicit-only pick leaves the set.
+            if (fallback != nullptr && explicitListCtorConversionRejected && isNotViable(fallbackRanks))
+            {
+                fallback = nullptr;
+                bracesTied = false;
+                tiedCandidates.clear();
             }
             if (fallback != nullptr)
                 noteRivalsOfPick(seenCandidates, fallbackBracePriority, fallbackRanks, fallbackCertain,
@@ -8984,6 +9378,60 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
             {
                 const std::string targetParameter = i < selected.paramTypes.size()
                     ? selected.paramTypes[i] : std::string();
+                if (!brace->hasCxxClassElements && !brace->elements.empty()
+                    && !brace->hasNestedBraceElements
+                    && CxxBraceContainerKindOf(targetParameter)
+                        == CxxBraceContainerKind::InitializerList)
+                {
+                    const std::string elementType = targetElementSpelling(targetParameter);
+                    TypeAndValue mappedElement;
+                    if (!elementType.empty()
+                        && MapCTypeToTypeAndValue(elementType, mappedElement, true)
+                        && !mappedElement.Pointer && IsCxxRecord(mappedElement.TypeName))
+                    {
+                        const size_t dataIndex = flatParameterIndex++;
+                        parameterSpellings.push_back(elementType + " *");
+                        convertedClassBackedParams[brace->argumentIndex] = {
+                            dataIndex, elementType };
+                        wrapperNeedsPlacementNew = true;
+                        for (size_t element = 0; element < brace->elements.size(); ++element)
+                        {
+                            const auto& source = brace->elements[element];
+                            const std::string sourceParameter = braceElementParameterSpelling(source);
+                            if (sourceParameter.empty())
+                            {
+                                error = "a C++ brace-list element has no C++ spelling";
+                                return false;
+                            }
+                            const size_t parameterIndex = flatParameterIndex++;
+                            parameterSpellings.push_back(sourceParameter);
+                            std::string expression = "p" + std::to_string(parameterIndex);
+                            if (!source.TypeAndValue.Pointer && IsCxxRecord(cflatTypeOf(source)))
+                            {
+                                std::string sourceType;
+                                if (!CxxSpellingForCflatType(cflatTypeOf(source), sourceType))
+                                {
+                                    error = "a C++ brace-list class element has no C++ spelling";
+                                    return false;
+                                }
+                                if (source.IsRvalue)
+                                    expression = "static_cast<" + sourceType + " &&>(" + expression + ")";
+                            }
+                            wrapperBodyPrefix += "::new (p" + std::to_string(dataIndex) + " + "
+                                + std::to_string(element) + ") " + elementType + "([&]() -> "
+                                + elementType + " { return " + expression + "; }()); ";
+                        }
+                        const std::string listType = StripCxxRefAndCv(targetParameter);
+                        const std::string il = "__cflat_converted_il_"
+                            + std::to_string(brace->argumentIndex);
+                        wrapperNeedsInitializerList = true;
+                        wrapperBodyPrefix += CxxInitializerListOverStorage(
+                            listType, il, "p" + std::to_string(dataIndex),
+                            std::to_string(brace->elements.size()));
+                        callArguments.push_back(listType + "(" + il + ")");
+                        continue;
+                    }
+                }
                 if (brace->hasCxxClassElements)
                 {
                     const CxxBraceContainerKind kind = CxxBraceContainerKindOf(targetParameter);

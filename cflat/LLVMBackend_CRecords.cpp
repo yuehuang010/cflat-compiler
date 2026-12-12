@@ -5891,6 +5891,148 @@ std::string LLVMBackend::DisplayCxxClassName(const std::string& typeName) const
         return SpellType(*this, probe);
     }
 
+bool LLVMBackend::CxxMemberLookupAmbiguous(const std::string& typeName,
+                                            const std::string& memberName) const
+{
+        struct Candidate
+        {
+            std::string declaration;
+            std::string subobject;
+            bool isStatic = false;
+        };
+        struct Lookup
+        {
+            std::vector<Candidate> candidates;
+            bool ambiguous = false;
+        };
+
+        std::function<Lookup(const std::string&, const std::string&,
+                             std::unordered_set<std::string>)> find =
+            [&](const std::string& owner, const std::string& subobject,
+                std::unordered_set<std::string> active) -> Lookup {
+            if (!active.insert(owner).second) return {};
+            const auto record = cxxRecordEntries_.find(owner);
+            const auto info = cxxClasses_.find(owner);
+            if (record == cxxRecordEntries_.end() || info == cxxClasses_.end()) return {};
+
+            Lookup direct;
+            const bool directMethod = std::any_of(record->second.members.begin(),
+                record->second.members.end(), [&](const auto& method) {
+                    return method.name == memberName && !method.isUsingShadow;
+                });
+            // A field selected by using is flattened as direct, but excluded from declaredMemberNames.
+            const bool directField = std::any_of(record->second.fields.begin(),
+                record->second.fields.end(), [&](const auto& field) {
+                    return !field.inherited && field.name == memberName;
+                });
+            const bool declared = directMethod || directField
+                || std::find(record->second.declaredMemberNames.begin(),
+                             record->second.declaredMemberNames.end(), memberName)
+                   != record->second.declaredMemberNames.end();
+            bool hasUsing = false;
+            auto add = [&](const std::string& identity, bool isStatic) {
+                direct.candidates.push_back({ identity, subobject, isStatic });
+            };
+            for (const auto& method : record->second.members)
+            {
+                if (method.name != memberName
+                    || (method.kind != cflat_cinterop::RawCxxMember::Instance
+                        && method.kind != cflat_cinterop::RawCxxMember::StaticMethod))
+                    continue;
+                const bool isStatic = method.kind == cflat_cinterop::RawCxxMember::StaticMethod;
+                std::string identity = method.linkageName;
+                if (identity.empty())
+                {
+                    identity = owner + ":" + method.name + ":" + method.retType;
+                    for (const auto& param : method.paramTypes) identity += ":" + param;
+                }
+                add((isStatic ? "static:" : "method:") + identity, isStatic);
+                hasUsing = hasUsing || method.isUsingShadow;
+            }
+            for (const auto& field : record->second.fields)
+                if (!field.inherited && field.name == memberName)
+                    add("field:" + owner + ":" + memberName, false);
+            for (const auto& variable : record->second.staticVars)
+                if (variable.name == memberName)
+                    add("static-data:" + (variable.linkageName.empty()
+                        ? owner + ":" + memberName : variable.linkageName), true);
+
+            if (declared || hasUsing)
+            {
+                if (direct.candidates.empty())
+                    add("decl:" + owner + ":" + memberName, false);
+                return direct;
+            }
+
+            std::vector<std::vector<Candidate>> branches;
+            for (const auto& base : info->second.bases)
+            {
+                const std::string baseName = ResolveCxxBaseIdentity(base);
+                if (baseName.empty()) continue;
+                const std::string nextSubobject = base.isVirtual
+                    ? "virtual:" + baseName
+                    : subobject + "/" + owner + "->" + baseName;
+                Lookup inherited = find(baseName, nextSubobject, active);
+                if (inherited.ambiguous) return inherited;
+                if (!inherited.candidates.empty())
+                    branches.push_back(std::move(inherited.candidates));
+            }
+            if (branches.empty()) return {};
+
+            auto sameLookup = [](const std::vector<Candidate>& left,
+                                 const std::vector<Candidate>& right) {
+                std::map<std::string, std::set<std::string>> leftSet, rightSet;
+                std::map<std::string, bool> staticByName;
+                for (const Candidate& candidate : left)
+                {
+                    leftSet[candidate.declaration].insert(candidate.subobject);
+                    staticByName[candidate.declaration] = candidate.isStatic;
+                }
+                for (const Candidate& candidate : right)
+                {
+                    rightSet[candidate.declaration].insert(candidate.subobject);
+                    auto [it, inserted] = staticByName.emplace(
+                        candidate.declaration, candidate.isStatic);
+                    if (!inserted && it->second != candidate.isStatic) return false;
+                }
+                if (leftSet.size() != rightSet.size()) return false;
+                for (const auto& [declaration, subobjects] : leftSet)
+                {
+                    auto it = rightSet.find(declaration);
+                    if (it == rightSet.end()) return false;
+                    if (!staticByName[declaration] && subobjects != it->second) return false;
+                }
+                return true;
+            };
+            for (size_t i = 0; i < branches.size(); ++i)
+                for (size_t j = i + 1; j < branches.size(); ++j)
+                    if (!sameLookup(branches[i], branches[j])) return { {}, true };
+            Lookup merged;
+            for (const auto& branch : branches)
+                for (const Candidate& candidate : branch)
+                    if (std::none_of(merged.candidates.begin(), merged.candidates.end(),
+                        [&](const Candidate& existing) {
+                            return existing.declaration == candidate.declaration
+                                && existing.subobject == candidate.subobject;
+                        }))
+                        merged.candidates.push_back(candidate);
+            return merged;
+        };
+
+        return find(typeName, "object:" + typeName, {}).ambiguous;
+}
+
+bool LLVMBackend::RejectAmbiguousCxxMemberLookup(const std::string& typeName,
+                                                  const std::string& memberName)
+{
+        if (!CxxMemberLookupAmbiguous(typeName, memberName)) return false;
+        const std::string className = DisplayCxxClassName(typeName);
+        LogErrorMessage("member '{}' is ambiguous in C++ class '{}': found in more than one base class "
+                        "(add a 'using' declaration in '{}' or qualify through a base)",
+                        { memberName, className, className });
+        return true;
+}
+
 bool LLVMBackend::RejectInaccessibleCxxMember(const std::string& typeName,
                                               const std::string& memberName,
                                               bool accessedThroughCurrentObject,
@@ -5905,17 +6047,17 @@ bool LLVMBackend::RejectInaccessibleCxxMember(const std::string& typeName,
         if (!info->layoutRefusal.empty()
             && (info->fieldAccess.count(memberName) != 0 || info->memberAccess.count(memberName) != 0))
             return RejectUnsupportedCxxLayout(typeName);
+        if (info->ambiguousFieldNames.count(memberName) != 0)
+        {
+            const std::string className = DisplayCxxClassName(typeName);
+            LogError(std::format(
+                "member '{}' is ambiguous in C++ class '{}': found in more than one base class "
+                "(add a 'using' declaration in '{}' or qualify through a base)",
+                memberName, className, className));
+            return true;
+        }
         if (auto f = info->fieldAccess.find(memberName); f != info->fieldAccess.end())
         {
-            if (info->ambiguousFieldNames.count(memberName) != 0)
-            {
-                const std::string className = DisplayCxxClassName(typeName);
-                LogError(std::format(
-                    "member '{}' is ambiguous in C++ class '{}': found in more than one base class "
-                    "(add a 'using' declaration in '{}' or qualify through a base)",
-                    memberName, className, className));
-                return true;
-            }
             if (f->second == cflat_cinterop::AccessPublic) return false;
             if (f->second == cflat_cinterop::AccessProtected
                 && CxxProtectedAccessAllowed(typeName, accessedThroughCurrentObject)) return false;
@@ -7025,7 +7167,7 @@ void LLVMBackend::RegisterCxxClassMembers(const CRecordEntry& r, const std::stri
             const auto registerDefaultArityWrapper = [&](const std::vector<TypeAndValue>& prefix,
                                                          size_t n, bool forTwin) -> bool
             {
-                if (m.variadic || m.linkageName.empty()
+                if (m.linkageName.empty()
                     || m.defaultArgs.size() != m.paramTypes.size()) return false;
                 if (m.kind != Member::Instance && m.kind != Member::StaticMethod) return false;
                 const bool fullArity = n == m.paramTypes.size();
@@ -8713,7 +8855,8 @@ bool LLVMBackend::RegisterCxxInheritedMembers(const CRecordEntry& r)
 
         // [class.member.lookup]: a name this class declares hides every base member of that name;
         // a using-declaration lists the base overloads among the class's own members.
-        std::set<std::string> declaredNames;
+        std::set<std::string> declaredNames(r.declaredMemberNames.begin(),
+                                            r.declaredMemberNames.end());
         // name -> base linkage -> access of the using-declaration naming it. A using-declaration
         // brings in only the base overloads it names; other overloads of that name stay hidden.
         std::map<std::string, std::map<std::string, int>> usingShadows;

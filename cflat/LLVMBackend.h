@@ -5589,6 +5589,7 @@ private:
         std::string selectedCalleeTemplateArgs;
         std::vector<cflat_cinterop::RawDefaultArg> selectedCalleeDefaults;
         std::string selectedCalleeSymbol;
+        std::string selectedBodyCalleeSymbol;
         std::string selectedCalleeOperator;
         std::string name;
         std::string linkageName; // C++ ABI symbol; empty for C
@@ -5851,6 +5852,7 @@ private:
         std::vector<cflat_cinterop::RawCxxMember> members;
         std::vector<cflat_cinterop::RawCxxStaticVar> staticVars;
         std::vector<std::string> scopeNames;   // class-scope names incl. bases (see RawCxxRecord)
+        std::vector<std::string> declaredMemberNames; // direct C++ declarations; using-decls excluded
         std::vector<CRecordFieldEntry> fields;
         int line = 1;
         int col = 0;
@@ -8466,7 +8468,10 @@ private:
                                     const std::vector<std::pair<size_t, size_t>>& braceGroups,
                                     const std::string& memberOwnerType,
                                     bool typeDefaultTrailing,
-                                    bool& selectedCalleeIsTemplate);
+                                    bool& selectedCalleeIsTemplate,
+                                    bool& hasNontrivialCxxByValueArgument);
+    bool HasNontrivialCxxByValueArgument(const std::string& functionName,
+                                         const std::vector<NamedVariable>& arguments) const;
     // T518: after a free wrapper binds, call clang's selected callee by address when it takes an
     // early-copied class argument by value (see the definition).
     bool SwitchCxxDirectByValueCall(const std::string& functionName,
@@ -8475,7 +8480,8 @@ private:
                                     bool typeDefaultTrailing = false,
                                     const std::vector<size_t>* knownByValueArguments = nullptr,
                                     bool adlCall = false,
-                                    const std::vector<std::pair<size_t, bool>>* convertedArguments = nullptr);
+                                    const std::vector<std::pair<size_t, bool>>* convertedArguments = nullptr,
+                                    bool hasNontrivialCxxByValueArgument = false);
     // Operator form: the infix wrapper bound under registeredName (free or template).
     bool SwitchCxxOperatorDirectByValueCall(const std::string& functionName,
                                             std::vector<NamedVariable>& arguments,
@@ -11858,12 +11864,16 @@ public:
         return GetCxxClassInfo(typeName);
     }
     bool FindUniqueByValueConvertingCtor(const std::string& resultName,
-                                         const std::string& sourceName) const
+                                         const std::string& sourceName,
+                                         bool copyInitializationOnly = false,
+                                         bool* explicitOnly = nullptr) const
     {
+        if (explicitOnly != nullptr) *explicitOnly = false;
         if (sourceName.empty() || sourceName == resultName) return false;
         const auto* info = GetCxxClassInfoWithConstructors(resultName);
         if (info == nullptr || info->hasCtorTemplate) return false;
         const CxxClassInfo::Structor* matchingCtor = nullptr;
+        bool explicitMatch = false;
         for (const auto& ctor : info->constructors)
         {
             if (ctor.isDeleted || ctor.access != cflat_cinterop::AccessPublic
@@ -11877,9 +11887,15 @@ public:
                 if (i >= ctor.defaultArgs.size() || ctor.defaultArgs[i].kind.empty())
                     defaults = false;
             if (!defaults) continue;
+            if (copyInitializationOnly && ctor.isExplicit)
+            {
+                explicitMatch = true;
+                continue;
+            }
             if (matchingCtor != nullptr) return false;
             matchingCtor = &ctor;
         }
+        if (explicitOnly != nullptr) *explicitOnly = matchingCtor == nullptr && explicitMatch;
         return matchingCtor != nullptr;
     }
     // Every member name CFlat saw on a C++ class or its bases - bound, refused or inaccessible.
@@ -12231,6 +12247,10 @@ public:
                                              const std::string& memberName);
     std::string CxxMemberThroughNonPublicBaseNote(const std::string& typeName,
                                                   const std::string& memberName);
+    bool CxxMemberLookupAmbiguous(const std::string& typeName,
+                                  const std::string& memberName) const;
+    bool RejectAmbiguousCxxMemberLookup(const std::string& typeName,
+                                        const std::string& memberName);
     bool RejectInaccessibleCxxMember(const std::string& typeName, const std::string& memberName,
                                      bool accessedThroughCurrentObject = false,
                                      bool deferElementCopySink = false,
@@ -12478,8 +12498,8 @@ public:
             return param.CxxConstRef() || param.IsRvalueRef;
         return !param.Pointer;
     }
-    // A non-rvalue argument of a type NOT reference-related to the `X&&` parameter's class that
-    // converts through a non-explicit converting ctor: the bound temporary is the rvalue.
+    // A non-rvalue argument that converts to the `T` in `T&&` binds through a temporary.
+    // Covers standard scalar conversions and class converting constructors.
     bool IsCxxConvertingTemporaryForRvalueRef(const NamedVariable& arg, const TypeAndValue& param,
                                               bool allowTemplateClassConversion);
     std::string CxxRvalueRefBindKey(const NamedVariable& arg, const TypeAndValue& param,
@@ -13321,6 +13341,9 @@ public:
     // The clang errors and notes behind the newest failed RequestGeneratedCxxWrapper.
     std::string lastCxxWrapperCause_;
     std::string pendingCxxWrapperCause_;
+    // The callee a failed wrapper selected (failure relay); persisted with the negative wrapper cache.
+    std::string lastCxxWrapperSelectedSymbol_;
+    std::string pendingCxxWrapperSelectedSymbol_;
     // FailureKeys of those causes: the request's own error groups, or the keys a served entry
     // or body verdict stored (never derived from the cause text).
     std::vector<std::string> lastCxxWrapperCauseKeys_;
@@ -15512,6 +15535,10 @@ public:
         auto* gv = llvm::dyn_cast_or_null<llvm::GlobalVariable>(storage);
         return gv != nullptr && importedEnumeratorGlobals_.count(std::string(gv->getName())) != 0;
     }
+    bool IsCxxEnumeratorPrvalueStorage(const llvm::Value* storage) const
+    {
+        return IsEnumMemberStorage(storage);
+    }
     const std::string* CxxUnnamedEnumExpression(const llvm::Value* storage) const
     {
         auto* gv = llvm::dyn_cast_or_null<llvm::GlobalVariable>(storage);
@@ -16117,7 +16144,7 @@ public:
     // 359: a `T** const* &`-style fn-ptr param masks every referent level's const.
     // 360: a flagged `T**&` fn-ptr param keeps IsCxxRefToPointer ("crp").
     // 361: failed C++ body verdicts ("locs") and NEG2 refusals carry their FailureKeys.
-    static constexpr int kCHeaderCacheVersion = 361;
+    static constexpr int kCHeaderCacheVersion = 365;
     static std::string CompilerBuildStamp();
     static std::string EffectiveBuildStamp();
     // THE switch for "the compiler build is part of cache entry validity": header/request
