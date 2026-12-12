@@ -308,7 +308,16 @@ run_err_warm() {
   fi
 }
 
-export -f run_cb cb_extra_args cb_twin_args load_err_flags check_err_result err_mode_args run_err run_err_warm \
+# One pool for the positive tests and the cold negative pass: the negatives fill the cores the
+# short positive tests free while the C++ interop fixtures (queued first) are still compiling.
+run_cb_or_err() {
+  case "$1" in
+    */errors/*) run_err "$1" ;;
+    *) run_cb "$1" ;;
+  esac
+}
+
+export -f run_cb_or_err run_cb cb_extra_args cb_twin_args load_err_flags check_err_result err_mode_args run_err run_err_warm \
   is_cpp_interop_test cpp_budget_enabled is_skipped \
   now_ms write_result
 export CFLAT LIB LOCALE_DIR RES TIMEOUT RUN_MODE TIMEOUT_SECS HEAVY_TIMEOUT_SECS HEAVY_TESTS
@@ -426,89 +435,8 @@ run_leg_lint() {
     cp "$RES/_lint_$phase.log" "$RES/lint_${phase}_crashed.log"
   fi
 }
-# Static checks 2-5 read sources only: launched before the workers, in the background (~10 s of
-# python), and waited for before check 1 runs.
-run_leg_lint static &
-leg_lint_pid=$!
-
-# C++ interop fixtures go first so the longest tests start first. One run each under the shared
-# header cache: --error-on-cpp-reparse still fails any second parse of a header.
-printf '%s%s' "$cpp_list" "$cb_list" | grep -v '^$' | xargs -P "$JOBS" -I{} bash -c 'run_cb "$@"' _ {}
-if [ "$RUN_MODE" -eq 0 ]; then
-  printf '%s' "$err_list" | grep -v '^$' | xargs -P "$JOBS" -I{} bash -c 'run_err "$@"' _ {}
-fi
-
-# The opt-in JIT smoke set also checks the deliberate prebuilt-library rejection. The fixture
-# mixes an imported C source with a prebuilt package library; the latter must be diagnosed before
-# JIT materialization rather than producing an unresolved-symbol list.
-if [ "$RUN_MODE" -eq 1 ]; then
-  rejected_name="run_prebuilt_c_rejected"
-  rejected_log="$RES/$rejected_name.log"
-  rejected_t0=$(now_ms)
-  if $TIMEOUT "$CFLAT" "$SRC/test_c_interop.cb" -i "$LIB" --locale-dir "$LOCALE_DIR" \
-      --run --nologo >"$rejected_log" 2>&1; then
-    write_result "$rejected_name" "FAIL: prebuilt C library was accepted by --run" "$rejected_t0"
-  elif grep -Fq "does not support prebuilt C libraries" "$rejected_log"; then
-    write_result "$rejected_name" "PASS" "$rejected_t0"
-  else
-    write_result "$rejected_name" "FAIL: --run prebuilt-library diagnostic missing" "$rejected_t0"
-  fi
-fi
-
-# Warm-cache pass: populate the local bitcode cache (--init-local-prune = --init-local
-# plus deleting cache generations this build cannot read), then re-run the negative
-# tests against it. This exercises the serializer round-trip that test.bat covers
-# on Windows but test.sh previously never did. See
-# internal/issue/init-cache-state-drop-invisible-on-posix.md.
-# --init-local (not --init) so the cache lands in <exe dir>/.cflat: two worktrees or a
-# Debug/Release pair testing concurrently then cannot collide on one ~/.cflat, and the
-# suite never overwrites the developer's own per-user cache.
-if [ "$RUN_MODE" -eq 0 ]; then
-  if "$CFLAT" --init-local-prune >"$RES/_init.log" 2>&1; then
-    printf '%s' "$err_list" | grep -v '^$' | xargs -P "$JOBS" -I{} bash -c 'run_err_warm "$@"' _ {}
-  else
-    echo "FAIL: cflat --init-local-prune crashed (warm-cache pass could not run)"
-    echo "FAIL" >"$RES/_init.result"
-    tail -n 8 "$RES/_init.log" 2>/dev/null
-  fi
-fi
-# Check 1 (bare-leg count) reads the per-fixture err logs the cold and warm passes just wrote.
-wait "$leg_lint_pid"
-if [ "$RUN_MODE" -eq 0 ]; then
-  run_leg_lint outputs
-fi
-
-# Warm/cold parity of global default-construction folding. A core constructor arrives LAZY from
-# the bitcode cache, so a fold that reads its body must materialize it; when it does not, a global
-# silently drops to zero-init and warns only under a warm cache. Compare the warning count of the
-# same file compiled cold (an empty CFLAT_CACHE_DIR) and warm (the --init-local cache above).
-if [ "$RUN_MODE" -eq 0 ]; then
-  fold_name="global_default_fold_warm_parity"
-  fold_log="$RES/$fold_name.log"
-  fold_cold_cache="$RES/$fold_name.coldcache"
-  fold_t0=$(now_ms)
-  rm -rf "$fold_cold_cache"
-  mkdir -p "$fold_cold_cache"
-  CFLAT_CACHE_DIR="$fold_cold_cache" $TIMEOUT "$CFLAT" "$SRC/test_move.cb" -i "$LIB" \
-    --check -v --locale en --locale-dir "$LOCALE_DIR" >"$fold_log" 2>&1
-  fold_cold=$(grep -c "zero-initialized" "$fold_log")
-  fold_warm_log="$RES/$fold_name.warm.log"
-  CFLAT_CACHE_DIR="$(dirname "$CFLAT")/.cflat" $TIMEOUT "$CFLAT" "$SRC/test_move.cb" -i "$LIB" \
-    --check -v --locale en --locale-dir "$LOCALE_DIR" >"$fold_warm_log" 2>&1
-  fold_warm=$(grep -c "zero-initialized" "$fold_warm_log")
-  rm -rf "$fold_cold_cache"
-  if ! grep -q "core bitcode cache: miss" "$fold_log"; then
-    write_result "$fold_name" "FAIL: cold leg reused a bitcode cache" "$fold_t0"
-  elif ! grep -q "core bitcode cache: hit" "$fold_warm_log"; then
-    write_result "$fold_name" "FAIL: warm leg did not hit the bitcode cache" "$fold_t0"
-  elif [ "$fold_cold" = "$fold_warm" ]; then
-    write_result "$fold_name" "PASS" "$fold_t0"
-  else
-    write_result "$fold_name" \
-      "FAIL: zero-init warnings cold=$fold_cold warm=$fold_warm" "$fold_t0"
-  fi
-fi
-
+# Runs in the background beside the test pool (private cache dir, own result file): it is a
+# ~50 s chain of serial compiles that used to add straight onto the suite wall time.
 # C++ request cache consistency across compiles sharing one cache. (1) A store for program b
 # must not prune program a's still-valid entries once their markers are past the prune grace
 # (the prune used to delete by age alone, under concurrent readers). (2) An entry stamped by
@@ -521,7 +449,7 @@ fi
 # and a touch-only change still hits. (8) a same-stamp primary-header edit invalidates the
 # demand companion even when no type request independently hashes the header. (9) a poisoned
 # body verdict from one program does not leak into another through a shared request entry.
-if [ "$RUN_MODE" -eq 0 ]; then
+run_cxx_request_cache_consistency() {
   cc_name="cxx_request_cache_consistency"
   cc_dir="$RES/$cc_name.d"
   cc_log="$RES/$cc_name.log"
@@ -1013,6 +941,100 @@ if [ "$RUN_MODE" -eq 0 ]; then
   else
     write_result "$cc_name" "FAIL: $cc_fail" "$cc_t0"
   fi
+}
+
+if [ "$RUN_MODE" -eq 0 ]; then
+  run_cxx_request_cache_consistency >"$RES/_cc_consistency.out" 2>&1 &
+  cc_pid=$!
+fi
+
+# Static checks 2-5 read sources only: launched before the workers, in the background (~10 s of
+# python), and waited for before check 1 runs.
+run_leg_lint static &
+leg_lint_pid=$!
+
+# C++ interop fixtures go first so the longest tests start first. One run each under the shared
+# header cache: --error-on-cpp-reparse still fails any second parse of a header.
+pool_err_list=""
+[ "$RUN_MODE" -eq 0 ] && pool_err_list="$err_list"
+printf '%s%s%s' "$cpp_list" "$cb_list" "$pool_err_list" | grep -v '^$' \
+  | xargs -P "$JOBS" -I{} bash -c 'run_cb_or_err "$@"' _ {}
+
+# The opt-in JIT smoke set also checks the deliberate prebuilt-library rejection. The fixture
+# mixes an imported C source with a prebuilt package library; the latter must be diagnosed before
+# JIT materialization rather than producing an unresolved-symbol list.
+if [ "$RUN_MODE" -eq 1 ]; then
+  rejected_name="run_prebuilt_c_rejected"
+  rejected_log="$RES/$rejected_name.log"
+  rejected_t0=$(now_ms)
+  if $TIMEOUT "$CFLAT" "$SRC/test_c_interop.cb" -i "$LIB" --locale-dir "$LOCALE_DIR" \
+      --run --nologo >"$rejected_log" 2>&1; then
+    write_result "$rejected_name" "FAIL: prebuilt C library was accepted by --run" "$rejected_t0"
+  elif grep -Fq "does not support prebuilt C libraries" "$rejected_log"; then
+    write_result "$rejected_name" "PASS" "$rejected_t0"
+  else
+    write_result "$rejected_name" "FAIL: --run prebuilt-library diagnostic missing" "$rejected_t0"
+  fi
+fi
+
+# Warm/cold parity of global default-construction folding. A core constructor arrives LAZY from
+# the bitcode cache, so a fold that reads its body must materialize it; when it does not, a global
+# silently drops to zero-init and warns only under a warm cache. Compare the warning count of the
+# same file compiled cold (an empty CFLAT_CACHE_DIR) and warm (the --init-local-prune cache).
+# Runs beside the warm negative pass (it only needs the --init-local cache that pass reads).
+run_fold_parity() {
+  fold_name="global_default_fold_warm_parity"
+  fold_log="$RES/$fold_name.log"
+  fold_cold_cache="$RES/$fold_name.coldcache"
+  fold_t0=$(now_ms)
+  rm -rf "$fold_cold_cache"
+  mkdir -p "$fold_cold_cache"
+  CFLAT_CACHE_DIR="$fold_cold_cache" $TIMEOUT "$CFLAT" "$SRC/test_move.cb" -i "$LIB" \
+    --check -v --locale en --locale-dir "$LOCALE_DIR" >"$fold_log" 2>&1
+  fold_cold=$(grep -c "zero-initialized" "$fold_log")
+  fold_warm_log="$RES/$fold_name.warm.log"
+  CFLAT_CACHE_DIR="$(dirname "$CFLAT")/.cflat" $TIMEOUT "$CFLAT" "$SRC/test_move.cb" -i "$LIB" \
+    --check -v --locale en --locale-dir "$LOCALE_DIR" >"$fold_warm_log" 2>&1
+  fold_warm=$(grep -c "zero-initialized" "$fold_warm_log")
+  rm -rf "$fold_cold_cache"
+  if ! grep -q "core bitcode cache: miss" "$fold_log"; then
+    write_result "$fold_name" "FAIL: cold leg reused a bitcode cache" "$fold_t0"
+  elif ! grep -q "core bitcode cache: hit" "$fold_warm_log"; then
+    write_result "$fold_name" "FAIL: warm leg did not hit the bitcode cache" "$fold_t0"
+  elif [ "$fold_cold" = "$fold_warm" ]; then
+    write_result "$fold_name" "PASS" "$fold_t0"
+  else
+    write_result "$fold_name" \
+      "FAIL: zero-init warnings cold=$fold_cold warm=$fold_warm" "$fold_t0"
+  fi
+}
+
+# Warm-cache pass: populate the local bitcode cache (--init-local-prune = --init-local
+# plus deleting cache generations this build cannot read), then re-run the negative
+# tests against it. This exercises the serializer round-trip that test.bat covers
+# on Windows but test.sh previously never did. See
+# internal/issue/init-cache-state-drop-invisible-on-posix.md.
+# --init-local (not --init) so the cache lands in <exe dir>/.cflat: two worktrees or a
+# Debug/Release pair testing concurrently then cannot collide on one ~/.cflat, and the
+# suite never overwrites the developer's own per-user cache.
+if [ "$RUN_MODE" -eq 0 ]; then
+  if "$CFLAT" --init-local-prune >"$RES/_init.log" 2>&1; then
+    run_fold_parity &
+    fold_pid=$!
+    printf '%s' "$err_list" | grep -v '^$' | xargs -P "$JOBS" -I{} bash -c 'run_err_warm "$@"' _ {}
+  else
+    echo "FAIL: cflat --init-local-prune crashed (warm-cache pass could not run)"
+    echo "FAIL" >"$RES/_init.result"
+    tail -n 8 "$RES/_init.log" 2>/dev/null
+    run_fold_parity &
+    fold_pid=$!
+  fi
+  wait "$fold_pid"
+fi
+# Check 1 (bare-leg count) reads the per-fixture err logs the cold and warm passes just wrote.
+wait "$leg_lint_pid"
+if [ "$RUN_MODE" -eq 0 ]; then
+  run_leg_lint outputs
 fi
 
 # Tooling regression: compile the existing function-pointer fixture with the ownership
@@ -1316,6 +1338,12 @@ fi
 
 # Collect. Matches test.bat's per-test output: "PASSED: <name>  [<elapsed>]".
 pass=0; fail=0; failed_names=""
+# The request-cache consistency check started beside the pool; collect it before counting.
+if [ -n "${cc_pid:-}" ]; then
+  wait "$cc_pid"
+  cat "$RES/_cc_consistency.out"
+fi
+
 for r in "$RES"/*.result; do
   n="$(basename "$r" .result)"
   read -r status <"$r"
