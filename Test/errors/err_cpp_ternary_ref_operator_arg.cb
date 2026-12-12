@@ -30,7 +30,7 @@ extern int main()
     expect_error("cannot bind its right operand because the CFlat expression is an rvalue") {
         int r = f * (t ? a : (int)b);
     }
-    expect_error("cannot store a single scalar value into struct storage") {
+    expect_error("cannot bind its right operand because the CFlat expression is an rvalue") {
         x = (t ? a : (int)b);
     }
     expect_error("is a non-const lvalue reference and cannot bind an rvalue") {

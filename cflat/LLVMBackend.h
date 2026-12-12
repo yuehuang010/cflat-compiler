@@ -1149,6 +1149,10 @@ public:
         bool IsCxxConstValueReturn = false;
         // C++ receiver whose innermost pointee or referent is volatile.
         bool IsCxxPointeeVolatile = false;
+        // Top-level volatile on the lvalue object itself, such as `int* volatile p`.
+        bool CxxTopLevelVolatile = false;
+        // Volatile on outer pointee levels (`int* volatile*`); bit j = level j+1 from outside.
+        uint32_t CxxVolatileMask = 0;
         // The imported spelling names volatile or restrict at some declarator level.
         bool CxxSpelledCvrQualifier = false;
         // Declared std::nullptr_t (CFlat spells it void*): only such a value, a nullptr literal
@@ -1799,6 +1803,9 @@ public:
         int8_t CxxRefLevel = -1;
         bool IsCxxConstValueReturn = false;
         bool IsCxxPointeeVolatile = false;
+        bool CxxTopLevelVolatile = false;
+        // Volatile on outer pointee levels (`int* volatile*`); bit j = level j+1 from outside.
+        uint32_t CxxVolatileMask = 0;
         bool CxxSpelledCvrQualifier = false;
         bool IsCxxNullptrT = false;
         bool IsCxxMutableField = false;
@@ -1892,6 +1899,8 @@ public:
             s.CxxRefLevel = t.CxxRefLevel;
             s.IsCxxConstValueReturn = t.IsCxxConstValueReturn;
             s.IsCxxPointeeVolatile = t.IsCxxPointeeVolatile;
+            s.CxxTopLevelVolatile = t.CxxTopLevelVolatile;
+            s.CxxVolatileMask = t.CxxVolatileMask;
             s.CxxSpelledCvrQualifier = t.CxxSpelledCvrQualifier;
             s.IsCxxNullptrT = t.IsCxxNullptrT;
             s.IsCxxMutableField = t.IsCxxMutableField;
@@ -1988,6 +1997,8 @@ public:
             t.CxxRefLevel = CxxRefLevel;
             t.IsCxxConstValueReturn = IsCxxConstValueReturn;
             t.IsCxxPointeeVolatile = IsCxxPointeeVolatile;
+            t.CxxTopLevelVolatile = CxxTopLevelVolatile;
+            t.CxxVolatileMask = CxxVolatileMask;
             t.CxxSpelledCvrQualifier = CxxSpelledCvrQualifier;
             t.IsCxxNullptrT = IsCxxNullptrT;
             t.IsCxxMutableField = IsCxxMutableField;
@@ -5484,9 +5495,14 @@ private:
     bool IsCxxConstScalarSource(const NamedVariable& arg) const;
     LLVM_ATTRIBUTE_NOINLINE bool CxxScalarReferenceDropsConst(
         const FunctionSymbol& candidate, size_t index, const NamedVariable& arg) const;
+    // LREFOP: a non-const scalar `T&` of a C++ candidate cannot bind a scalar lvalue of another type.
+    LLVM_ATTRIBUTE_NOINLINE bool CxxScalarReferenceNeedsTemporary(const FunctionSymbol& candidate,
+        size_t index, const NamedVariable& arg, std::string* fromOut = nullptr) const;
     // CONSTMV: an explicit `move` of a scalar loaded from its own storage (an xvalue of that object).
     bool IsCxxMovedScalarObject(const NamedVariable& arg) const;
     bool IsCxxFoldedConstObject(const NamedVariable& arg) const;
+    std::string CxxFoldedConstLvalueText(const NamedVariable& arg, const std::string& spelling,
+                                         std::string constant) const;
     llvm::GlobalVariable* CxxFoldedObjectStorage(llvm::GlobalVariable* shadow);
     llvm::GlobalVariable* CxxFoldedJoinShadow(const llvm::Value* storage) const;
     bool SameCxxFoldedObjectType(llvm::GlobalVariable* a, llvm::GlobalVariable* b) const;
@@ -5837,6 +5853,7 @@ private:
         std::string selectedStaticCalleeType;  // RawSig field of the same name (cached)
         bool selectedStaticCalleeIsTemplate = false;
         std::string selectedCalleeDeducedParams;  // RawSig field of the same name (cached)
+        std::string selectedCalleeWrittenLevels;  // RawSig field of the same name (cached)
         std::string selectedCalleeOperator;
         std::string name;
         std::string linkageName; // C++ ABI symbol; empty for C
@@ -6033,6 +6050,7 @@ private:
         bool isAnonymousMember = false;
         bool isZeroSize = false;
         bool isConst = false;
+        bool isTopLevelVolatile = false;
         bool isMutable = false;
         bool inherited = false;    // C++: flattened from a base subobject, not declared by this record
         unsigned bitWidth = 0;
@@ -8982,6 +9000,7 @@ private:
     bool CxxClassHasNoConversion(const std::string& type);
     // The C++ type a braced scalar element is ranked as (literal/declared type, enum promotion).
     std::string CxxBraceElementIdentity(const NamedVariable& element) const;
+    bool CxxRecordHasForwardingCtorTemplate(const std::string& typeName) const;
     std::string CxxBraceSelectorElement(const NamedVariable& element,
                                         const std::vector<std::string>& candidateElements);
     bool RequestCxxBraceConstructor(const std::string& typeName,
@@ -9010,7 +9029,9 @@ private:
                                           bool allowIncremental = true,
                                           std::vector<size_t>* forwardedElementIndices = nullptr,
                                           const std::vector<std::string>* elementTargetTypes = nullptr,
-                                          std::vector<std::vector<NamedVariable>>* deferredArguments = nullptr);
+                                          std::vector<std::vector<NamedVariable>>* deferredArguments = nullptr,
+                                          const std::vector<size_t>* elementParameterIndices = nullptr,
+                                          size_t sourceArgumentCount = 0);
     bool CxxBraceDeferredParameterSpelling(const TypeAndValue& type,
                                            std::string& spelling) const;
     bool SpellCxxBraceDeferredConstruction(const NamedVariable& construction, size_t& nextParameter,
@@ -9261,6 +9282,9 @@ private:
     std::string StdFunctionSpecializationForSpelling(const std::string& spelling,
                                                      std::string* requestError = nullptr);
     bool CxxSpellingForCflatType(const std::string& cflatType, std::string& out) const;
+    // C++ text of a template-instance owner key (NESTCALL): arguments spelled as C++.
+    std::string CxxSpellTypeSpelling(const TypeSpelling& spelling) const;
+    std::string CxxSpellOwnerKey(std::string_view key) const;
     bool CxxTemplateArgSpellingForCflatType(const std::string& cflatType,
                                              std::string& out) const;
     bool IsCxxTopLevelConstTypeAlias(const std::string& name) const;
@@ -10190,6 +10214,9 @@ public:
      * (`Box$int`, `t37.vec$int`). Returns the resolved type spelling, or "" with `result` saying why.
      */
     enum class MemberTypeResult { Found, NotFound, NotAType, NotARecord };
+    // NESTDATA: request a nested class of a C++ class-template instance ('tp.TT$int.In') below
+    // its registered instance prefix; true when the key names a registered record afterwards.
+    bool EnsureCxxNestedInstanceRecord(const std::string& key);
     std::string ResolveMemberType(const std::string& owner, const std::string& member,
                                   MemberTypeResult& result);
     // The diagnostic for a failed ResolveMemberType; `ownerDisplay` is the owner as written.
@@ -13133,7 +13160,11 @@ public:
                                         bool* derivedResult = nullptr,
                                         bool allowTemplateRequest = true,
                                         bool allowNonzeroDerivedOffset = true,
-                                        int* standardConversionRank = nullptr) const;
+                                        int* standardConversionRank = nullptr,
+                                        std::string* selectedIdentity = nullptr,
+                                        // Ranking only: admit operator U*() then U* -> void*, and a
+                                        // class's operator to its own class pointer (T70 xvalue).
+                                        bool allowPointerToVoidStandardConversion = false) const;
     const cflat_cinterop::RawCxxConversionSelection* CxxConversionTemplateSelectionFor(
         const NamedVariable& receiver, const TypeAndValue& dest, bool allowExplicit) const;
     std::string ScoreCxxConversionOperatorArgument(const NamedVariable& arg,
@@ -13152,7 +13183,8 @@ public:
     bool ApplyCxxConversionOperator(NamedVariable& nv, const TypeAndValue& dest,
                                     bool allowExplicit, bool bindScalarReference = false,
                                     const std::string& provenOperator = {},
-                                    TypeAndValue* intermediate = nullptr);
+                                    TypeAndValue* intermediate = nullptr,
+                                    bool allowPointerToVoidStandardConversion = false);
     llvm::Value* StorageOfLoadedCxxObject(llvm::Value* value) const;
     llvm::Value* ConvertViaImplicitConversionOperator(llvm::Value* value,
                                                       const TypeAndValue& dest,
@@ -13977,6 +14009,10 @@ public:
     // The declaration a generated `__cflat_dflt_*` wrapper forwards to; other names unchanged.
     static std::string CxxDeclarationLinkageName(std::string name);
     std::string CxxReferenceParameterSpelling(const FunctionSymbol& candidate, size_t index) const;
+    bool CxxVolatileDropExempt(const FunctionSymbol& candidate, size_t index) const;
+    // Deduced wrapper parameter: exempt flag, and the written pointer levels above its U when recorded.
+    struct DeducedVolatileDrop { bool exempt = false; bool known = false; int k = 0; uint32_t mask = 0; };
+    DeducedVolatileDrop CxxDeducedVolatileDrop(const FunctionSymbol& candidate, size_t index) const;
     struct CxxPointerReferenceInfo { bool IsReference = false; bool IsConstReference = false; };
     LLVM_ATTRIBUTE_NOINLINE CxxPointerReferenceInfo CxxPointerReferenceProperties(
         const FunctionSymbol& candidate, size_t index, const TypeAndValue& param) const;
@@ -16005,6 +16041,8 @@ public:
     {
         return candidate.IsCInteropDeclaration && !candidate.IsCxx && param.ConstMask != 0;
     }
+    bool ConversionDiscardsVolatile(const TypeAndValue& source, const TypeAndValue& target,
+        std::string& sourceSpelled, std::string& targetSpelled) const;
     bool ConversionDiscardsConst(const llvm::Value* value, const TypeAndValue& source,
                                  const TypeAndValue& target, std::string& sourceSpelled,
                                  std::string& targetSpelled, bool exactTargetLevels = false,
@@ -16942,7 +16980,9 @@ public:
     // 381: function templates record an unnamed-namespace declaration ("an").
     // 382: C++ conversion-template selections include scalar, void and int** pointer targets.
     // 383: class static members of anonymous-namespace classes reached by two import groups are refused.
-    static constexpr int kCHeaderCacheVersion = 383;
+    // 386: preserve top-level volatile on imported C++ pointer objects.
+    // 387: C++ type-alias const masks retain multi-level pointee qualifiers (LIVECAST r2).
+    static constexpr int kCHeaderCacheVersion = 387;
     static std::string CompilerBuildStamp();
     static std::string EffectiveBuildStamp();
     // THE switch for "the compiler build is part of cache entry validity": header/request

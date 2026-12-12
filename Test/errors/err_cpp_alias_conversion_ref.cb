@@ -1,0 +1,28 @@
+// ALIASCONV: a class argument at a native non-const `alias T` parameter converts only through an exact
+// `operator T&()` result. A by-value `operator T()`, a `const T&` result, a const object, or a different
+// scalar referent (`int&` for `alias long`) leaves the candidate out (clang: no matching overload).
+import cpp "cpp_convref.hpp";
+
+int aliasconvRefInt(alias int r) { r = 9; return 1; }
+int aliasconvRefLong(alias long r) { r = 9; return 1; }
+
+extern int main()
+{
+    convref.IV v = default;
+    expect_error("no overload of 'aliasconvRefInt' matches") {
+        aliasconvRefInt(v);
+    }
+    convref.IK k = default;
+    expect_error("no overload of 'aliasconvRefInt' matches") {
+        aliasconvRefInt(k);
+    }
+    const convref.IN c = default;
+    expect_error("no overload of 'aliasconvRefInt' matches") {
+        aliasconvRefInt(c);
+    }
+    convref.IN n = default;
+    expect_error("no overload of 'aliasconvRefLong' matches") {
+        aliasconvRefLong(n);
+    }
+    return 0;
+}

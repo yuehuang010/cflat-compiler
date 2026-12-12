@@ -19,6 +19,7 @@ import "array.cb";
 import "dictionary.cb";
 import "function.cb";
 import "test_helper.cb";
+import cpp "library/cpp_krseg.hpp";
 
 // Seed struct for the empty-brace legs below. Its fields default to NON-ZERO values on purpose:
 // that is what distinguishes a real default-construction from a zero-fill or an undef read.
@@ -259,10 +260,83 @@ double bnSum(BnD x) { return x.a + x.b; }
 // variables, fields and rows, stay legal in one brace list.
 struct SameVarFx { int f; int g; };
 
+int krsegGlobal = 7;
+int krsegWriteGlobal()
+{
+    cpp_krseg.KrsegRef kg = cpp_krseg.KrsegRef(krsegGlobal, {1, 2});
+    return krsegGlobal;
+}
+cpp_krseg.KrsegEnum krsegEnumGlobal = cpp_krseg.KrsegEnum.KE7;
+int krsegWriteEnumGlobal()
+{
+    cpp_krseg.KrsegEnumRef kg{krsegEnumGlobal, {1, 2}};
+    return (int)krsegEnumGlobal;
+}
+// NEWBRACE: `new` with a braced sub-list in the paren list binds the lvalue as the declaration does.
+int nbGlobal = 7;
+int nbNewGlobal()
+{
+    cpp_krseg.KrsegRef* p = new cpp_krseg.KrsegRef(nbGlobal, {1, 2});
+    delete p;
+    return nbGlobal;
+}
+int nbNewReturn(alias int x)
+{
+    return (new cpp_krseg.KrsegRef(x, {1, 2}))->v;
+}
+struct KrsegEnumHolder { cpp_krseg.KrsegEnum f; };
+struct PztHold { cpp_krseg.KrsegE1 f; };
+cpp_krseg.KrsegE1 pztGlobalE1 = cpp_krseg.KrsegE1.KA7;
+int pztTake(int x) { return x; }
+
+int DeclbrSeven() { return 7; }
+
+int TestDeclBraceScalarLvalues()
+{
+    int passed = 0;
+    int x = 1;
+    cpp_krseg.KrsegRef empty{ x, {} };
+    passed += Test("declbr direct empty writes lvalue", x, 6);
+    passed += Test("declbr direct empty value", empty.v, 6);
+    x = 1;
+    cpp_krseg.KrsegRef nonempty{ x, {1, 2} };
+    passed += Test("declbr direct nonempty writes lvalue", x, 6);
+    passed += Test("declbr direct nonempty value", nonempty.v, 8);
+    x = 1;
+    cpp_krseg.KrsegReverse reverseEmpty{ {}, x };
+    passed += Test("declbr reverse empty writes lvalue", x, 6);
+    passed += Test("declbr reverse empty value", reverseEmpty.v, 6);
+    x = 1;
+    cpp_krseg.KrsegReverse reverseNonempty{ {1, 2}, x };
+    passed += Test("declbr reverse nonempty writes lvalue", x, 6);
+    passed += Test("declbr reverse nonempty value", reverseNonempty.v, 8);
+    x = 1;
+    cpp_krseg.KrsegRef* newEmpty = new cpp_krseg.KrsegRef{ x, {} };
+    passed += Test("declbr new empty writes lvalue", x, 6);
+    passed += Test("declbr new empty value", newEmpty->v, 6);
+    delete newEmpty;
+    x = 1;
+    cpp_krseg.KrsegRef* newNonempty = new cpp_krseg.KrsegRef{ x, {1, 2} };
+    passed += Test("declbr new nonempty writes lvalue", x, 6);
+    passed += Test("declbr new nonempty value", newNonempty->v, 8);
+    delete newNonempty;
+    x = 1;
+    cpp_krseg.KrsegVal byValue{ x, {} };
+    passed += Test("declbr by-value keeps lvalue", x, 1);
+    passed += Test("declbr by-value value", byValue.v, 1);
+    cpp_krseg.KrsegRV temporary{ 7, {} };
+    passed += Test("declbr temporary selects by-value", temporary.v, 107);
+    cpp_krseg.KrsegVal callTemporary{ DeclbrSeven(), {} };
+    passed += Test("declbr call temporary by-value", callTemporary.v, 7);
+    return passed;
+}
+
 extern int main()
 {
     int passed = 0;
     int total = 0;
+    total += 16;
+    passed += TestDeclBraceScalarLvalues();
 
     // An interface field initialized by a concrete heap implementation must be boxed by the
     // synthesized default constructor, so dispatch sees a real vtable rather than null.
@@ -1131,6 +1205,184 @@ extern int main()
         int c = 1; int q = 5;
         int[2] tern = {c ? q++ : q++, 0};
         total++; passed += Test("same-variable accept: ternary arms in a brace", tern[0] == 5 && q == 6, true);
+    }
+    // KRSEG: a non-const scalar lvalue binds a braced-list constructor's `T&` by address, in every
+    // spelling (clang: lc 6, value 8).
+    {
+        int lc = 7;
+        cpp_krseg.KrsegRef k = cpp_krseg.KrsegRef(lc, {1, 2});
+        total++; passed += Test("krseg paren form writes the lvalue", lc, 6);
+        total++; passed += Test("krseg paren form value", k.v, 8);
+        int ld = 7;
+        cpp_krseg.KrsegRef kd{ld, {1, 2}};
+        total++; passed += Test("krseg direct-list form writes the lvalue", ld, 6);
+        total++; passed += Test("krseg direct-list form value", kd.v, 8);
+        total++; passed += Test("krseg global binds by address", krsegWriteGlobal(), 6);
+        int lp = 7;
+        int* kp = &lp;
+        cpp_krseg.KrsegRef kq = cpp_krseg.KrsegRef(*kp, {1, 2});
+        total++; passed += Test("krseg deref binds by address", lp, 6);
+        cpp_krseg.KrsegField t = default;
+        t.f = 7;
+        cpp_krseg.KrsegRef kt = cpp_krseg.KrsegRef(t.f, {1, 2});
+        total++; passed += Test("krseg field binds by address", t.f, 6);
+        int cc = 7;
+        cpp_krseg.KrsegConst kc = cpp_krseg.KrsegConst(cc, {1, 2});
+        total++; passed += Test("krseg const reference unchanged", kc.v, 9);
+        int lm = 7;
+        cpp_krseg.KrsegMulti km{lm, {1, 2}};
+        total++; passed += Test("krseg overload set writes the lvalue", lm, 6);
+        total++; passed += Test("krseg overload set value", km.v, 2);
+        int ln = 7;
+        cpp_krseg.KrsegMulti kn{ln, 1, 2};
+        total++; passed += Test("krseg by-value overload copies the lvalue", ln, 7);
+        total++; passed += Test("krseg by-value overload value", kn.v, 10);
+        cpp_krseg.KrsegEnum ke = cpp_krseg.KrsegEnum.KE7;
+        cpp_krseg.KrsegEnumRef kke{ke, {1, 2}};
+        total++; passed += Test("krseg enum direct-list writes the lvalue", (int)ke, 0);
+        total++; passed += Test("krseg enum direct-list value", kke.v, 2);
+        cpp_krseg.KrsegEnum ep = cpp_krseg.KrsegEnum.KE7;
+        cpp_krseg.KrsegEnumRef kep = cpp_krseg.KrsegEnumRef(ep, {1, 2});
+        total++; passed += Test("krseg enum paren form writes the lvalue", (int)ep, 0);
+        total++; passed += Test("krseg enum global binds by address", krsegWriteEnumGlobal(), 0);
+        KrsegEnumHolder eh = default;
+        eh.f = cpp_krseg.KrsegEnum.KE7;
+        cpp_krseg.KrsegEnumRef ekf{eh.f, {1, 2}};
+        total++; passed += Test("krseg enum field binds by address", (int)eh.f, 0);
+        cpp_krseg.KrsegScoped sc = cpp_krseg.KrsegScoped.C7;
+        cpp_krseg.KrsegScopedRef scr{sc, {1, 2}};
+        total++; passed += Test("krseg scoped enum direct-list writes the lvalue", (int)sc, 0);
+        total++; passed += Test("krseg scoped enum direct-list value", scr.v, 2);
+        // KRNEW: two enums with one backing type, each with its own E& ctor: the lvalue's enum picks its ctor.
+        cpp_krseg.KrsegE1 e1 = cpp_krseg.KrsegE1.KA7;
+        cpp_krseg.KrsegP pe{e1, {1, 2}};
+        total++; passed += Test("krnew E1 direct-list picks E1& and writes the lvalue", (int)e1, 0);
+        total++; passed += Test("krnew E1 direct-list value", pe.v, 1);
+        cpp_krseg.KrsegE2 e2 = cpp_krseg.KrsegE2.KB7;
+        cpp_krseg.KrsegP pf{e2, {1, 2}};
+        total++; passed += Test("krnew E2 direct-list picks E2& and writes the lvalue", (int)e2, 0);
+        total++; passed += Test("krnew E2 direct-list value", pf.v, 2);
+        // A constructor with only (int, initializer_list) takes the lvalue by value.
+        int kvl = 7;
+        cpp_krseg.KrsegVal kv{kvl, {1, 2}};
+        total++; passed += Test("krnew by-value constructor leaves the lvalue", kvl, 7);
+        total++; passed += Test("krnew by-value constructor value", kv.v, 9);
+        // NEWBRACE: `new T(..., {..})` takes the same path as the declaration (clang: values below).
+        int nl = 7;
+        cpp_krseg.KrsegRef* np = new cpp_krseg.KrsegRef(nl, {1, 2});
+        total++; passed += Test("newbrace local writes the lvalue", nl, 6);
+        total++; passed += Test("newbrace local value", np->v, 8);
+        delete np;
+        total++; passed += Test("newbrace global binds by address", nbNewGlobal(), 6);
+        cpp_krseg.KrsegField nt = default;
+        nt.f = 7;
+        cpp_krseg.KrsegRef* nf = new cpp_krseg.KrsegRef(nt.f, {1, 2});
+        total++; passed += Test("newbrace field binds by address", nt.f, 6);
+        delete nf;
+        int nc = 7;
+        cpp_krseg.KrsegVal* nv = new cpp_krseg.KrsegVal(nc, {1, 2});
+        total++; passed += Test("newbrace by-value constructor leaves the lvalue", nc, 7);
+        total++; passed += Test("newbrace by-value constructor value", nv->v, 9);
+        delete nv;
+        cpp_krseg.KrsegVal* nr = new cpp_krseg.KrsegVal(7, {1, 2, 3});
+        total++; passed += Test("newbrace rvalue argument value", nr->v, 10);
+        delete nr;
+        cpp_krseg.KrsegNest* nn = new cpp_krseg.KrsegNest({1, 2}, {3});
+        total++; passed += Test("newbrace nested braces value", nn->v, 21);
+        delete nn;
+        int nm = 7;
+        cpp_krseg.KrsegMulti* nmp = new cpp_krseg.KrsegMulti(nm, {1, 2});
+        total++; passed += Test("newbrace overload set writes the lvalue", nm, 6);
+        total++; passed += Test("newbrace overload set value", nmp->v, 2);
+        delete nmp;
+        cpp_krseg.KrsegEnum ne = cpp_krseg.KrsegEnum.KE7;
+        cpp_krseg.KrsegEnumRef* nep = new cpp_krseg.KrsegEnumRef(ne, {1, 2});
+        total++; passed += Test("newbrace enum writes the lvalue", (int)ne, 0);
+        total++; passed += Test("newbrace enum value", nep->v, 2);
+        delete nep;
+        int nret = 7;
+        int nrv = nbNewReturn(nret);
+        total++; passed += Test("newbrace in a return writes the lvalue", nret, 6);
+        total++; passed += Test("newbrace in a return value", nrv, 8);
+        int nld = 7;
+        cpp_krseg.KrsegDtor* pd = new cpp_krseg.KrsegDtor(nld, {1, 2});
+        total++; passed += Test("newbrace dtor ctor writes the lvalue", nld, 6);
+        total++; passed += Test("newbrace dtor value", pd->v, 8);
+        delete pd;
+        total++; passed += Test("newbrace delete runs the dtor once", nld, 106);
+        cpp_krseg.KrsegE1 pze1 = cpp_krseg.KrsegE1.KA7;
+        cpp_krseg.KrsegP pzk1 = cpp_krseg.KrsegP(pze1, {1, 2});
+        total++; passed += Test("paren enum E1 selects its ctor", pzk1.v, 1);
+        total++; passed += Test("paren enum E1 writes the lvalue", (int)pze1, 0);
+        cpp_krseg.KrsegE2 pze2 = cpp_krseg.KrsegE2.KB7;
+        cpp_krseg.KrsegP pzk2 = cpp_krseg.KrsegP(pze2, {1, 2});
+        total++; passed += Test("paren enum E2 selects its ctor", pzk2.v, 2);
+        total++; passed += Test("paren enum E2 writes the lvalue", (int)pze2, 0);
+        cpp_krseg.KrsegE2 pze3 = cpp_krseg.KrsegE2.KB7;
+        cpp_krseg.KrsegP* pzp = new cpp_krseg.KrsegP(pze3, {1, 2});
+        total++; passed += Test("paren new enum E2 selects its ctor", pzp->v, 2);
+        total++; passed += Test("paren new enum E2 writes the lvalue", (int)pze3, 0);
+        delete pzp;
+        cpp_krseg.KrsegE1 pze4 = cpp_krseg.KrsegE1.KA7;
+        cpp_krseg.KrsegRL2 pzr = cpp_krseg.KrsegRL2(pze4, {1, 2});
+        total++; passed += Test("paren enum E1 beats the int ctor", pzr.v, 1);
+        cpp_krseg.KrsegRL2 pzq = cpp_krseg.KrsegRL2(cpp_krseg.KrsegE1.KA7, {1, 2});
+        total++; passed += Test("paren qualified enumerator beside int ctor", pzq.v, 2);
+        cpp_krseg.KrsegRL2 pzu = cpp_krseg.KrsegRL2(KA7, {1, 2});
+        total++; passed += Test("paren unqualified enumerator beside int ctor", pzu.v, 2);
+        // PZTEMP: a temporary `T(e, {..}).v` takes the same enum-selected ctor and writes the lvalue (clang twin).
+        cpp_krseg.KrsegE1 pzt1 = cpp_krseg.KrsegE1.KA7;
+        int pzt1v = cpp_krseg.KrsegP(pzt1, {1, 2}).v;
+        total++; passed += Test("paren temporary E1 selects its ctor", pzt1v, 1);
+        total++; passed += Test("paren temporary E1 writes the lvalue", (int)pzt1, 0);
+        cpp_krseg.KrsegE2 pzt2 = cpp_krseg.KrsegE2.KB7;
+        int pzt2v = cpp_krseg.KrsegP(pzt2, {1, 2}).v;
+        total++; passed += Test("paren temporary E2 selects its ctor", pzt2v, 2);
+        total++; passed += Test("paren temporary E2 writes the lvalue", (int)pzt2, 0);
+        int pzt3v = cpp_krseg.KrsegP(pztGlobalE1, {1, 2}).v;
+        total++; passed += Test("paren temporary global E1 selects its ctor", pzt3v, 1);
+        total++; passed += Test("paren temporary global E1 writes the lvalue", (int)pztGlobalE1, 0);
+        PztHold pzth = default;
+        pzth.f = cpp_krseg.KrsegE1.KA7;
+        int pzt4v = cpp_krseg.KrsegP(pzth.f, {1, 2}).v;
+        total++; passed += Test("paren temporary field E1 selects its ctor", pzt4v, 1);
+        total++; passed += Test("paren temporary field E1 writes the lvalue", (int)pzth.f, 0);
+        cpp_krseg.KrsegE1 pzt5 = cpp_krseg.KrsegE1.KA7;
+        int pzt5v = pztTake(cpp_krseg.KrsegP(pzt5, {1, 2}).v);
+        total++; passed += Test("paren temporary call argument value", pzt5v, 1);
+        total++; passed += Test("paren temporary call argument writes the lvalue", (int)pzt5, 0);
+        cpp_krseg.KrsegE1 pzt6 = cpp_krseg.KrsegE1.KA7;
+        int pzt6v = cpp_krseg.KrsegRL2(pzt6, {1, 2}).v;
+        total++; passed += Test("paren temporary beside int ctor selects E1", pzt6v, 1);
+        total++; passed += Test("paren temporary beside int ctor writes the lvalue", (int)pzt6, 0);
+        int pzt7v = cpp_krseg.KrsegRL2(cpp_krseg.KrsegE1.KA7, {1, 2}).v;
+        total++; passed += Test("paren temporary enumerator beside int ctor", pzt7v, 2);
+        int pzt8v = cpp_krseg.KrsegVal(7, {1, 2}).v;
+        total++; passed += Test("paren temporary int-only ctor unchanged", pzt8v, 9);
+    }
+    {
+        // EMPTYBR: an empty braced sub-list is an empty initializer_list<int> (clang: values below).
+        int el = 1;
+        cpp_krseg.KrsegRef emptyRef = cpp_krseg.KrsegRef(el, {});
+        total++; passed += Test("emptybr copy-init writes the lvalue", el, 6);
+        total++; passed += Test("emptybr copy-init value", emptyRef.v, 6);
+        int eb = 1;
+        cpp_krseg.KrsegRef emptyBr{eb, {}};
+        total++; passed += Test("emptybr brace-init value", emptyBr.v, 6);
+        int en = 1;
+        cpp_krseg.KrsegRef* emptyNew = new cpp_krseg.KrsegRef(en, {});
+        total++; passed += Test("emptybr paren new writes the lvalue", en, 6);
+        total++; passed += Test("emptybr paren new value", emptyNew->v, 6);
+        delete emptyNew;
+        int ev = 1;
+        cpp_krseg.KrsegVal emptyVal = cpp_krseg.KrsegVal(ev, {});
+        total++; passed += Test("emptybr by-value value", emptyVal.v, 1);
+        cpp_krseg.KrsegNest emptyNest = cpp_krseg.KrsegNest({}, {});
+        total++; passed += Test("emptybr nested both empty", emptyNest.v, 0);
+        cpp_krseg.KrsegNest emptyFirst = cpp_krseg.KrsegNest({}, {1, 2});
+        total++; passed += Test("emptybr nested first empty", emptyFirst.v, 2);
+        cpp_krseg.KrsegNest emptyBrace{{}, {}};
+        total++; passed += Test("emptybr nested brace-init", emptyBrace.v, 0);
     }
     if (passed == total)
     {

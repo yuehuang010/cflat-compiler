@@ -5410,7 +5410,8 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
         const LLVMBackend::NamedVariable* lhsSourceNV,
         antlr4::ParserRuleContext* rhsOperandRule, llvm::Value* rhsBitfieldStorage,
         antlr4::ParserRuleContext* enumCompoundRefusalCtx,
-        const std::string& enumCompoundOperator, bool* cxxFreeOperatorSelected) {
+        const std::string& enumCompoundOperator, bool* cxxFreeOperatorSelected,
+        const std::string& writtenOperatorForDiagnostic) {
         auto* compiler = Compiler(ctx);
         if (cxxFreeOperatorSelected != nullptr) *cxxFreeOperatorSelected = false;
         if (!lvalue) return nullptr;
@@ -5953,7 +5954,9 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                                                         {}, {}, false, {}, {}, false, {}, {}, rhsCxxPointeeConst, lhsArithIdentity, rhsArithIdentity, rhsExplicitMove, lhsExplicitMove,
                                                         lhsCxxNullptrT, rhsCxxNullptrT,
                                                         lhsMaterializedPrvalue, lhsCxxPointeeConst,
-                                                        lhsObjectCv, rhsObjectCv);
+                                                        lhsObjectCv, rhsObjectCv,
+                                                        false, false, nullptr, nullptr, nullptr, nullptr,
+                                                        std::string(), nullptr, "!=");
             if (eq == nullptr || !eq->getType()->isIntegerTy()) return nullptr;
             if (eq->getType()->isIntegerTy(1)) return compiler->builder->CreateNot(eq);
             return compiler->builder->CreateICmpEQ(eq,
@@ -6053,6 +6056,15 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
         std::string adlClangRefusal;
         // True when that refusal is clang's "is ambiguous" diagnostic: refused, never a fallback.
         bool adlClangAmbiguous = false;
+        auto logAdlClangRefusal = [&](antlr4::ParserRuleContext* diagnosticCtx) {
+            // A rewritten '!=' names the operator the user wrote; clang's relayed '==' text stays verbatim.
+            if (adlClangAmbiguous && !writtenOperatorForDiagnostic.empty())
+                LogErrorContext(diagnosticCtx, std::format(
+                    "use of overloaded operator '{}' is ambiguous (C++20 rewritten '{}' candidates); {}",
+                    writtenOperatorForDiagnostic, op, adlClangRefusal));
+            else
+                LogErrorContext(diagnosticCtx, adlClangRefusal);
+        };
         // clangDecides: the ADL form asks clang even for a class hiding nothing (T85 template rank).
         const auto& operands = operandRules;
         // The rhs operand's C++ value category (CxxArgumentLvalueKind), read from this one place.
@@ -6157,7 +6169,8 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                                             bool offerCandidate = false,
                                             std::string* offeredLinkage = nullptr,
                                             bool* beyondModelOut = nullptr,
-                                            bool constPointees = false) -> llvm::Value* {
+                                            bool constPointees = false,
+                                            bool allowGlobalOperatorAdl = false) -> llvm::Value* {
                 if (lvalue == nullptr || rvalue == nullptr) return nullptr;
                 if (!adlInfix && !compiler->HasCxxFunctionTemplate(sourceName)) return nullptr;
                 auto templateArgument = [&](llvm::Value* value, llvm::Value* storage,
@@ -6520,7 +6533,8 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                     adlClangRefusal.clear();
                     adlClangAmbiguous = false;
                     if (!compiler->RequestCxxFreeFunction(sourceName, {}, templateArgs,
-                                                          registeredName, templateError, op)
+                                                          registeredName, templateError, op,
+                                                          {}, {}, allowGlobalOperatorAdl)
                         || registeredName.empty())
                     {
                         if (ReportCxxConstPointerOperatorFailure(
@@ -6803,7 +6817,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                             "ambiguous C++ binary operator '{}': a member and a free overload are both viable and rank equally",
                             opName));
                     else
-                        LogErrorContext(ctx, adlClangRefusal);
+                        logAdlClangRefusal(ctx);
                 }
                 return adlResult;
             }
@@ -6916,7 +6930,8 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                     referenceParam.SetCxxConstRef(true);
                     return compiler->CanImplicitlyConstructCxxClass(argument, referenceParam);
                 };
-                auto hasBuiltinScalarConversion = [&](const std::string& sourceType) {
+                auto hasBuiltinScalarConversion = [&](const std::string& sourceType,
+                                                       bool contextualBool) {
                     if (sourceType.empty() || !compiler->IsCxxRecord(sourceType)) return false;
                     std::function<bool(const std::string&, std::set<std::string>, int)> hasInClass;
                     hasInClass = [&](const std::string& typeName,
@@ -6935,7 +6950,10 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                             if (!method.raw.name.empty())
                                 hiddenConversions.insert(method.raw.name);
                             // A deleted conversion still ranks (clang); its use is refused after selection.
-                            if (!hidden && method.spellable && !method.raw.isExplicit
+                            const bool explicitContextBool = contextualBool
+                                && compiler->ResolveTypeAlias(method.ret.TypeName) == "bool";
+                            if (!hidden && method.spellable
+                                && (!method.raw.isExplicit || explicitContextBool)
                                 && method.raw.bindRefusal.empty()
                                 && method.ret.IsPrimitive() && !method.ret.Pointer)
                                 return true;
@@ -6950,9 +6968,24 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                     };
                     return hasInClass(sourceType, {}, 0);
                 };
+                auto scalarToClassCtorCandidate = [&](const LLVMBackend::TypeAndValue& param,
+                                                      llvm::Value* value,
+                                                      const std::string& sourceType,
+                                                      const std::string& peerType) {
+                    if (!sourceType.empty() || value == nullptr
+                        || peerType.empty() || !compiler->IsCxxRecord(peerType)
+                        || (!value->getType()->isIntegerTy()
+                            && !value->getType()->isFloatingPointTy())
+                        || !compiler->IsCxxRecord(param.TypeName)
+                        || param.ElemPointer || param.IsCxxRefToPointer
+                        || (param.Pointer && !param.IsAlias && !param.IsRvalueRef))
+                        return false;
+                    return compiler->HasCxxImplicitConvertingCtor(param.TypeName);
+                };
 
                 bool candidateFound = false;
                 bool hasClassConversionCandidate = false;
+                bool hasScalarToClassCtorCandidate = false;
                 bool rightTypedPointer = false;
                 bool leftReference = false;
                 bool rightReference = false;
@@ -7002,11 +7035,18 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                         if (!implicitClassOperandBinds(candidate, 1, rightInfo.second, rvalue,
                                                        freeRhsStorage, rhsIsRvalue))
                             continue;
+                        const bool leftScalarToClassCtor = scalarToClassCtorCandidate(
+                            candidate.Parameters[0], lvalue, leftInfo.second, rightInfo.second);
+                        const bool rightScalarToClassCtor = scalarToClassCtorCandidate(
+                            candidate.Parameters[1], rvalue, rightInfo.second, leftInfo.second);
+                        hasScalarToClassCtorCandidate = hasScalarToClassCtorCandidate
+                            || leftScalarToClassCtor || rightScalarToClassCtor;
                         hasClassConversionCandidate = hasClassConversionCandidate
                             || (!leftInfo.second.empty()
                                 && candidate.Parameters[0].TypeName != leftInfo.second)
                             || (!rightInfo.second.empty()
-                                && candidate.Parameters[1].TypeName != rightInfo.second);
+                                && candidate.Parameters[1].TypeName != rightInfo.second)
+                            || leftScalarToClassCtor || rightScalarToClassCtor;
                         // A `nullptr` operand cannot bind this candidate's class reference:
                         // leave it to the function template set (the nullptr_t overload).
                         if ((nullOperand(lvalue, lhsPointerDepth)
@@ -7082,7 +7122,10 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                 {
                     adlClangRefusal.clear();
                     adlClangAmbiguous = false;
-                    if (llvm::Value* decided = callOperatorTemplate(sourceName, true))
+                    // A global operator reached only via an int -> class ctor needs the ADL request.
+                    if (llvm::Value* decided = callOperatorTemplate(
+                            sourceName, true, false, nullptr, nullptr, false,
+                            ns.empty() && hasScalarToClassCtorCandidate))
                         return decided;
                     if (ctx != nullptr && !adlClangRefusal.empty())
                     {
@@ -7093,10 +7136,11 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                 }
                 if (candidateFound && (hasClassConversionCandidate || hasLogicalBuiltinCandidate))
                 {
+                    const bool contextualBool = op == "&&" || op == "||";
                     const bool leftScalarConversion =
-                        hasBuiltinScalarConversion(leftInfo.second);
+                        hasBuiltinScalarConversion(leftInfo.second, contextualBool);
                     const bool rightScalarConversion =
-                        hasBuiltinScalarConversion(rightInfo.second);
+                        hasBuiltinScalarConversion(rightInfo.second, contextualBool);
                     const bool hasBuiltinOperandPair =
                         (leftScalarConversion
                             && ((rvalue != nullptr && (rvalue->getType()->isIntegerTy()
@@ -7108,7 +7152,9 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                         || hasLogicalBuiltinCandidate;
                     if (hasBuiltinOperandPair)
                     {
-                        if (llvm::Value* ranked = callOperatorTemplate(sourceName, true))
+                        if (llvm::Value* ranked = callOperatorTemplate(
+                                sourceName, true, false, nullptr, nullptr, false,
+                                ns.empty() && hasScalarToClassCtorCandidate))
                             return ranked;
                         if (adlClangAmbiguous && ctx != nullptr)
                         {
@@ -7446,6 +7492,52 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                             return candidate.UniqueName == offeredTemplateLinkage;
                         });
                 };
+                /*
+                 * C++20: a class with operator int and an explicit-only ctor cannot pass the
+                 * scalar operand to any free candidate; clang takes the built-in through the
+                 * conversion. Skip CFlat's call (it would log) only when every candidate is
+                 * definitely not viable for one operand, and no template could be viable.
+                 */
+                auto notViable = [&](const LLVMBackend::FunctionSymbol& candidate, size_t classIdx,
+                                     size_t scalarIdx, const std::string& classType) {
+                    if (candidate.Parameters.size() != 2) return false;
+                    const auto& classParam = candidate.Parameters[classIdx].TypeName;
+                    const auto& scalarParam = candidate.Parameters[scalarIdx].TypeName;
+                    // A converting ctor of the parameter class takes the operand only through a
+                    // second user conversion, so it cannot make the candidate viable here.
+                    const bool classBlocked = compiler->IsCxxRecord(classParam)
+                        && classParam != classType && !compiler->IsCxxBaseOf(classParam, classType);
+                    const bool scalarBlocked = compiler->IsCxxRecord(scalarParam)
+                        && !compiler->HasCxxImplicitConvertingCtor(scalarParam);
+                    return classBlocked || scalarBlocked;
+                };
+                auto isScalarValue = [](llvm::Value* value) {
+                    return value != nullptr
+                        && (value->getType()->isIntegerTy() || value->getType()->isFloatingPointTy());
+                };
+                auto isClassValue = [](llvm::Value* value) {
+                    return value != nullptr && value->getType()->isStructTy();
+                };
+                const bool noTemplate = !compiler->HasCxxFunctionTemplate(sourceName)
+                    && !compiler->HasCxxFunctionTemplateMemberName(opName);
+                const bool leftScalarBlocked = noTemplate && isClassValue(lvalue) && isScalarValue(rvalue)
+                    && compiler->IsCxxRecord(lhsTypeName)
+                    && compiler->HasImplicitScalarConversionOperator(lhsTypeName)
+                    && !table->second.empty() && std::all_of(
+                        table->second.begin(), table->second.end(),
+                        [&](const LLVMBackend::FunctionSymbol& c) { return notViable(c, 0, 1, lhsTypeName); });
+                const bool rightScalarBlocked = noTemplate && isScalarValue(lvalue) && isClassValue(rvalue)
+                    && compiler->IsCxxRecord(rhsTypeName)
+                    && compiler->HasImplicitScalarConversionOperator(rhsTypeName)
+                    && !table->second.empty() && std::all_of(
+                        table->second.begin(), table->second.end(),
+                        [&](const LLVMBackend::FunctionSymbol& c) { return notViable(c, 1, 0, rhsTypeName); });
+                if (leftScalarBlocked || rightScalarBlocked)
+                {
+                    removeOfferedTemplate();
+                    restoreConstCandidates();
+                    return nullptr;
+                }
                 llvm::Value* result = nullptr;
                 try
                 {
@@ -8716,6 +8808,10 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                 // A scalar lvalue keeps its storage, so a reference parameter binds it as an lvalue.
                 rightNV.Storage = rhsStorage;
             }
+            // `c op= (g ? p : q)`: a pointer `?:` join's parallel storage names the selected slot (`T*&`).
+            if (rvalue && rvalue->getType()->isPointerTy() && rhsStorage != nullptr && !rhsIsRvalue
+                && rhsIsAlias && isCxxRecordValue(lvalue) && isParallelStorageJoin(rvalue, rhsStorage))
+                rightNV.Storage = rhsStorage;
             // An enum operand is its enum type, never the `int` it lowers to; without one the
             // unnamed integer cannot bind a C++ enum parameter (CxxEnumParameterRefusesArgument).
             if (rvalue && rvalue->getType()->isIntegerTy() && rightNV.TypeAndValue.TypeName.empty())
@@ -8801,6 +8897,8 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
         // Compound assignments rank their inherited member and free candidates as one set.
         const bool plainBinaryOperator = op == "==" || op == "!=" || op == "<=" || op == ">="
             || (op != "=" && (op.back() != '=' || op.size() == 1));
+        // Set when a member of the operator was found but none is viable (explicit ctor, etc.).
+        bool memberNoViable = false;
         if ((plainBinaryOperator || isCxxCompoundOperator(op)) && compiler->IsCxxRecord(typeName)
             && cxxOperatorRewriteDepth_ == 0)
         {
@@ -8955,6 +9053,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                         if (objectOk && rhsOk && rankOk(0))
                             viable.push_back({ candidate.UniqueName, ranks, isMemberCandidate(candidate) });
                     }
+            memberNoViable = hasMember && viable.empty();
             if (isCxxCompoundOperator(op) && viable.empty())
             {
                 if (llvm::Value* freeResult = tryFreeOperator()) return freeResult;
@@ -9014,6 +9113,37 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                 }
                 if (winnerFree && !winnerMember) return tryFreeOperator();
                 for (const auto* w : winners) cxxPinnedMembers.push_back(w->uniqueName);
+            }
+        }
+        // C++20: a member that takes the scalar operand through an implicit class ctor ties the
+        // receiver's built-in conversion candidate (clang: ambiguous). With no viable member, the
+        // built-in candidate through the conversion operator is the one clang picks. Clang decides.
+        if (compiler->IsCxxRecord(typeName) && cxxOperatorRewriteDepth_ == 0 && rvalue != nullptr
+            && (rvalue->getType()->isIntegerTy() || rvalue->getType()->isFloatingPointTy())
+            && compiler->HasImplicitScalarConversionOperator(typeName))
+        {
+            bool scalarCtorMember = false;
+            compiler->EnsureCxxMemberProjected(typeName, opName);
+            if (auto it = compiler->functionTable.find(opName); it != compiler->functionTable.end())
+                for (const auto& candidate : it->second)
+                    if (candidate.IsCxx && isMemberCandidate(candidate)
+                        && candidate.Parameters.size() == 2
+                        && candidate.Parameters[0].TypeName == typeName
+                        && !candidate.Parameters[1].Pointer
+                        && compiler->IsCxxRecord(candidate.Parameters[1].TypeName)
+                        && compiler->HasCxxImplicitConvertingCtor(candidate.Parameters[1].TypeName))
+                        scalarCtorMember = true;
+            if (scalarCtorMember || memberNoViable)
+            {
+                adlClangRefusal.clear();
+                adlClangAmbiguous = false;
+                if (llvm::Value* ranked = tryFreeOperator(true, true)) return ranked;
+                if (!adlClangRefusal.empty())
+                {
+                    if (adlClangAmbiguous && ctx != nullptr) cxxAdlAmbiguousCtx_ = ctx;
+                    logAdlClangRefusal(ctx);
+                    return nullptr;
+                }
             }
         }
         // T85: a member dropped for an unrelated pointee may leave a member operator template (not

@@ -1,0 +1,22 @@
+// CONVREF: a by-value `operator T()` result cannot bind a non-const `T&` parameter (clang: temporary to
+// non-const reference), and an `operator const T&()` result cannot bind it either (drops const). A member
+// call and a compound operator with a by-value source are refused; no other overload is viable here.
+import cpp "cpp_convref.hpp";
+
+extern int main()
+{
+    convref.T t;
+    convref.CV v;
+    expect_error("no overload of 'op' matches") {
+        t.op(v);
+    }
+    expect_error("no overload of 'operator-=' matches") {
+        t -= v;
+    }
+    convref.IH h = default;
+    convref.CRI c = default;
+    expect_error("no overload of 'setr' matches") {
+        h.setr(c);
+    }
+    return 0;
+}

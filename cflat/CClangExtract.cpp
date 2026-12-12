@@ -2725,7 +2725,18 @@ namespace cflat_cinterop
          * pattern: "P" a pack or pack element, "-" names no template parameter in a deduced context,
          * else the highest such template-parameter index. Empty when the mapping is not one-to-one.
          */
-        static std::string SelectedCalleeDeducedParameters(const FunctionDecl* callee)
+        // Template arguments the wrapper's call writes: `f<int>(p0)` fixes them, `f(p0)` leaves all deduced.
+        static unsigned WrittenTemplateArgCount(const CallExpr* call)
+        {
+            const Expr* fn = call != nullptr ? call->getCallee()->IgnoreParenImpCasts() : nullptr;
+            if (const auto* ref = llvm::dyn_cast_or_null<DeclRefExpr>(fn))
+                return ref->hasExplicitTemplateArgs() ? ref->getNumTemplateArgs() : 0;
+            if (const auto* member = llvm::dyn_cast_or_null<MemberExpr>(fn))
+                return member->hasExplicitTemplateArgs() ? member->getNumTemplateArgs() : 0;
+            return 0;
+        }
+
+        static std::string SelectedCalleeDeducedParameters(const FunctionDecl* callee, unsigned explicitCount)
         {
             const FunctionTemplateDecl* primary = callee != nullptr ? callee->getPrimaryTemplate() : nullptr;
             const FunctionDecl* pattern = primary != nullptr ? primary->getTemplatedDecl() : nullptr;
@@ -2743,6 +2754,8 @@ namespace cflat_cinterop
             {
                 int best = -1;
                 DeducedTemplateParameterIndex(p->getType(), depth, best);
+                // An explicit template argument fixes its parameter ([temp.arg.explicit]): not deduced.
+                if (best >= 0 && (unsigned)best < explicitCount) best = -1;
                 const std::string one = p->isParameterPack() || best == -2 ? "P"
                     : best < 0 ? "-" : std::to_string(best);
                 /*
@@ -2765,6 +2778,55 @@ namespace cflat_cinterop
                         + (pack != nullptr ? "P" + std::to_string(pack->getIndex()) + "/" + std::to_string(n) : one);
             }
             return bits;
+        }
+
+        /*
+         * Per pattern parameter, the pointer levels written above its deduced template parameter ("k/mask":
+         * k pointers wrap U, bit j = pointee of the (j+1)-th pointer carries volatile); "-" when not deduced.
+         */
+        static std::string SelectedCalleeWrittenLevels(const FunctionDecl* callee, unsigned explicitCount)
+        {
+            const FunctionTemplateDecl* primary = callee != nullptr ? callee->getPrimaryTemplate() : nullptr;
+            const FunctionDecl* pattern = primary != nullptr ? primary->getTemplatedDecl() : nullptr;
+            if (pattern == nullptr) return {};
+            const unsigned depth = primary->getTemplateParameters()->getDepth();
+            const unsigned patternCount = pattern->getNumParams();
+            const unsigned packs = (unsigned)std::count_if(pattern->param_begin(), pattern->param_end(),
+                [](const ParmVarDecl* p) { return p->isParameterPack(); });
+            if (packs > 1 || (packs == 0 && patternCount != callee->getNumParams())
+                || (packs == 1 && callee->getNumParams() + 1 < patternCount))
+                return {};
+            // A pack parameter expands once per argument it takes, each element with the pattern's levels.
+            const unsigned packLength = packs == 1 ? callee->getNumParams() + 1 - patternCount : 0;
+            std::string out;
+            for (const ParmVarDecl* p : pattern->parameters())
+            {
+                int best = -1;
+                DeducedTemplateParameterIndex(p->getType(), depth, best);
+                if (best >= 0 && (unsigned)best < explicitCount) best = -1;
+                std::string one = "-";
+                if (best >= 0 || p->isParameterPack())
+                {
+                    unsigned k = 0;
+                    uint32_t mask = 0;
+                    QualType cur = p->getType().getCanonicalType();
+                    if (p->isParameterPack())
+                        if (const auto* expansion = llvm::dyn_cast<PackExpansionType>(cur.getTypePtr()))
+                            cur = expansion->getPattern().getCanonicalType();
+                    while (cur->isPointerType())
+                    {
+                        const QualType pointee = cur->getPointeeType();
+                        if (pointee.isVolatileQualified() && k < 32) mask |= uint32_t{ 1 } << k;
+                        cur = pointee;
+                        ++k;
+                    }
+                    one = std::to_string(k) + "/" + std::to_string(mask);
+                }
+                const unsigned count = p->isParameterPack() ? packLength : 1;
+                for (unsigned n = 0; n < count; ++n)
+                    out += (out.empty() ? "" : ",") + one;
+            }
+            return out;
         }
 
         /*
@@ -4696,7 +4758,10 @@ namespace cflat_cinterop
                                     sig.selectedStaticCalleeType
                                         = method->getType().getCanonicalType().getAsString(policy);
                                     sig.selectedStaticCalleeIsTemplate = method->getPrimaryTemplate() != nullptr;
-                                    sig.selectedCalleeDeducedParams = SelectedCalleeDeducedParameters(method);
+                                    sig.selectedCalleeDeducedParams = SelectedCalleeDeducedParameters(method,
+                                        WrittenTemplateArgCount(outer));
+                                    sig.selectedCalleeWrittenLevels = SelectedCalleeWrittenLevels(method,
+                                        WrittenTemplateArgCount(outer));
                                 }
                             }
                         if (callee != nullptr && callee->getBuiltinID() == 0)
@@ -4777,7 +4842,10 @@ namespace cflat_cinterop
                                 os << ">";
                                 os.flush();
                                 sig.selectedCalleeTemplateArgs = spelled;
-                                sig.selectedCalleeDeducedParams = SelectedCalleeDeducedParameters(callee);
+                                sig.selectedCalleeDeducedParams = SelectedCalleeDeducedParameters(callee,
+                                    WrittenTemplateArgCount(outer));
+                                sig.selectedCalleeWrittenLevels = SelectedCalleeWrittenLevels(callee,
+                                    WrittenTemplateArgCount(outer));
                             }
                             for (const ParmVarDecl* p : callee->parameters())
                                 sig.selectedCalleeDefaults.push_back(DefaultArgumentOf(p, ctx, true, true));
@@ -5386,6 +5454,7 @@ namespace cflat_cinterop
                     rf.name = f->getNameAsString();
                     rf.access = MapAccess(f->getAccess());
                     rf.isConst = f->getType().isConstQualified();
+                    rf.isTopLevelVolatile = f->getType().isVolatileQualified();
                     rf.isMutable = f->isMutable();
                     // A zero-length or flexible array occupies no bytes; cflat has no 0-extent
                     // array, so it must ride the zero-size layout path.
@@ -6414,6 +6483,7 @@ namespace cflat_cinterop
                     rf.ctype = CanonicalSpelling(ctx, named->getType());
                     rf.isZeroSize = named->isZeroSize(ctx);
                     rf.isConst = named->getType().isConstQualified();
+                    rf.isTopLevelVolatile = named->getType().isVolatileQualified();
                     rf.isMutable = named->isMutable();
                     rf.offsetBytes = baseOff + layout.getFieldOffset(idx) / 8;
                     RecordRawFieldLayout(named->getType(), rf);
@@ -7927,6 +7997,7 @@ namespace cflat_cinterop
                 RawGlobalVar g;
                 g.name = requestedSpecialization ? requestedName : vd->getNameAsString();
                 g.qualifiedName = qualified;
+                g.isTopLevelVolatile = vd->getType().isVolatileQualified();
                 g.ctype = CanonicalSpelling(ctx, vd->getType().getUnqualifiedType());
                 // An anonymous-namespace class object publishes its record with this header.
                 if (vd->isInAnonymousNamespace()) EmitAnonymousSignatureRecord(vd->getType());

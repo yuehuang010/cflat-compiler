@@ -5789,10 +5789,18 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             {
                                                 // The owner may be a C++ class-template
                                                 // specialization; name it in source spelling.
-                                                LogErrorContext(ctx, std::format(
-                                                    "'{}' is not a member of namespace '{}'.",
-                                                    memberName, SpellType(*Compiler(ctx),
-                                                        LLVMBackend::TypeAndValue{ .TypeName = namespaceName })));
+                                                const std::string owner = SpellNestedOwnerKey(*Compiler(ctx), namespaceName);
+                                                if (Compiler(ctx)->IsCxxRecord(namespaceName)
+                                                    && Compiler(ctx)->CxxClassHasMemberNamed(namespaceName, memberName))
+                                                    LogErrorContext(ctx, std::format(
+                                                        "'{}' is a non-static member of class '{}'; access it through an object",
+                                                        memberName, owner));
+                                                else if (Compiler(ctx)->IsDataStructure(namespaceName))
+                                                    LogErrorContext(ctx, std::format(
+                                                        "'{}' is not a member of class '{}'", memberName, owner));
+                                                else
+                                                    LogErrorContext(ctx, std::format(
+                                                        "'{}' is not a member of namespace '{}'.", memberName, owner));
                                             }
                                         }
                                     }
@@ -8394,6 +8402,13 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 ComposeMovableTempField(ctx, namedVar, namedVar, arrTy, rvalue);
                             namedVar.Storage = elemPtr;
                             namedVar.BaseType = arrTy->getElementType();
+                            // A pointer element's own volatile is the array mask's bit 0: move it to the top level.
+                            if (!llvm::isa<llvm::ArrayType>(arrTy->getElementType()))
+                            {
+                                namedVar.TypeAndValue.CxxTopLevelVolatile =
+                                    (namedVar.TypeAndValue.CxxVolatileMask & 1u) != 0;
+                                namedVar.TypeAndValue.CxxVolatileMask >>= 1;
+                            }
                             const bool consumesInnerDimension =
                                 namedVar.TypeAndValue.ConstArraySize == 0;
                             namedVar.TypeAndValue.ConstArraySize = 0;
@@ -8479,6 +8494,10 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 elementTypeAndValue.PointerDepth = elementPointerDepth;
                                 elementTypeAndValue.Pointer = elementPointerDepth > 0;
                                 elementTypeAndValue.ElemPointer = elementPointerDepth >= 2;
+                                // The element is one level down: outer volatile levels move up (as for `*p`).
+                                elementTypeAndValue.CxxTopLevelVolatile =
+                                    (elementTypeAndValue.CxxVolatileMask & 1u) != 0;
+                                elementTypeAndValue.CxxVolatileMask >>= 1;
                                 if (!elementTypeAndValue.Pointer)
                                     elementTypeAndValue.IsInterfacePointer = false;
                                 auto elementType = Compiler(ctx)->GetType(elementTypeAndValue);
@@ -16360,8 +16379,11 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     argVar.TypeAndValue.PointerDepth = argNV.TypeAndValue.PointerDepth;
                                     argVar.TypeAndValue.CxxSpelledCvrQualifier =
                                         argNV.TypeAndValue.CxxSpelledCvrQualifier;
+                                    argVar.TypeAndValue.CxxTopLevelVolatile =
+                                        argNV.TypeAndValue.CxxTopLevelVolatile;
                                     // A C++ `volatile T*` result keeps its volatile pointee: [conv.qual] judges it.
                                     argVar.TypeAndValue.IsCxxPointeeVolatile = argNV.TypeAndValue.IsCxxPointeeVolatile;
+                                    argVar.TypeAndValue.CxxVolatileMask = argNV.TypeAndValue.CxxVolatileMask;
                                     if (argNV.IsCxxAddressOfPointerValue)
                                     {
                                         argVar.TypeAndValue.TypeName = argNV.TypeAndValue.TypeName;
@@ -19285,9 +19307,26 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                     LogErrorContext(ctx, refusal);
                 else
                 {
-                    LogErrorContext(ctx, std::format(
-                        "'{}' does not name a value here. If it is a method, call it: '{}()'.",
-                        danglingMemberName, danglingMemberName));
+                    auto* compiler = Compiler(ctx);
+                    std::string owner = danglingMemberQualifier;
+                    if (!compiler->IsDataStructure(owner))
+                        owner = compiler->ResolveTypeAlias(owner);
+                    if (compiler->IsCxxRecord(owner)
+                        && compiler->CxxClassHasMemberNamed(owner, danglingMemberName))
+                        LogErrorContext(ctx, std::format(
+                            "'{}' is a non-static member of class '{}'; access it through an object",
+                            danglingMemberName,
+                            SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName = owner })));
+                    else if (compiler->IsCxxRecord(owner)
+                        || (compiler->IsDataStructure(owner)
+                            && !compiler->IsNonStaticMember(owner, danglingMemberName)))
+                        LogErrorContext(ctx, std::format(
+                            "'{}' is not a member of class '{}'", danglingMemberName,
+                            SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName = owner })));
+                    else
+                        LogErrorContext(ctx, std::format(
+                            "'{}' does not name a value here. If it is a method, call it: '{}()'.",
+                            danglingMemberName, danglingMemberName));
                 }
             }
 

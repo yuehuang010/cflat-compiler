@@ -1,0 +1,48 @@
+import cpp "cpp_memword.hpp";
+
+expect_error("cannot return a value of type 'this expression'") {
+    int memwordAnonStaticMethod() { return TS.f; }
+}
+
+expect_error("cannot return a value of type 'this expression'") {
+    int memwordNamedStaticMethod() { return nm.TS.f; }
+}
+
+struct MemwordNativeStatic { static int f() { return 2; } };
+
+extern int main()
+{
+    expect_error("'nope' is not a member of class 'TS'") {
+        int missingAnonymous = TS.nope;
+    }
+    expect_error("'g' is a method of 'TS'; did you mean to call it? Write 'g()'.") {
+        TS value = default;
+        int missingParens = value.g;
+    }
+    expect_error("'g' is a non-static member of class 'TS'; access it through an object") {
+        int nonStaticMethod = TS.g;
+    }
+    expect_error("'fld' is a non-static member of class 'TS'; access it through an object") {
+        int nonStaticField = TS.fld;
+    }
+    expect_error("'nope' is not a member of class 'nm.TS'") {
+        int missingNamed = nm.TS.nope;
+    }
+    expect_error("'g' is a non-static member of class 'nm.TS'; access it through an object") {
+        int nonStaticNamed = nm.TS.g;
+    }
+    expect_error("'g' is a method of 'nm.TS'; did you mean to call it? Write 'g()'.") {
+        nm.TS value = default;
+        int missingParens = value.g;
+    }
+    expect_error("'nope' is not a member of class 'nm.TS.In'") {
+        int missingNested = nm.TS.In.nope;
+    }
+    expect_error("'nope' is not a member of namespace 'nm'.") {
+        int missingNamespace = nm.nope;
+    }
+    expect_error("'nope' is not a member of class 'MemwordNativeStatic'") {
+        int missingNative = MemwordNativeStatic.nope;
+    }
+    return 0;
+}

@@ -1140,30 +1140,40 @@ std::string MainListener::TryInferAndInstantiateFromArgsCandidate(const std::str
                 auto* ts = ds->typeSpecifier();
                 if (!ts || !ts->genericIdentifier()) continue;
                 auto* gid = ts->genericIdentifier();
-                if (gid->Identifier())
+                if (!gid->Identifier()) continue;
+                if (gid->genericTypeParameters() == nullptr)
                 {
-                    if (gid->genericTypeParameters() == nullptr)
-                        paramTypeName = gid->Identifier()->getText();
-                    else if (auto* genericParams = GenericSpecOf(ts, nestedGenericBase);
-                             genericParams != nullptr
-                             && genericParams->typeParameterList()->typeParameterEntry().size() == 1)
-                    {
-                        auto* entry = genericParams->typeParameterList()->typeParameterEntry().front();
-                        auto* nestedType = entry->typeSpecifier();
-                        auto* nestedId = nestedType != nullptr ? nestedType->genericIdentifier() : nullptr;
-                        if (nestedId != nullptr && nestedId->Identifier() != nullptr
-                            && nestedId->genericTypeParameters() == nullptr
-                            && entry->pointer() == nullptr && entry->arrayTypeSuffix() == nullptr
-                            && entry->Identifier() == nullptr && entry->Const() == nullptr
-                            && entry->Ellipsis() == nullptr)
-                            nestedParamTypeName = nestedId->Identifier()->getText();
-                    }
-                    // The parameter's OWN decoration ('T[] v', 'T*[] v', 'T* p') is not part of
-                    // the binding: it is stripped off the argument's spelling below.
-                    paramStars = PointerDepthOf(ds->pointer());
-                    paramView = IsArrayViewArg(ds);
-                    break;
+                    const std::string candidateTypeName = gid->Identifier()->getText();
+                    if (std::find(typeParams.begin(), typeParams.end(), candidateTypeName)
+                        == typeParams.end())
+                        continue;
+                    paramTypeName = candidateTypeName;
                 }
+                else if (auto* genericParams = GenericSpecOf(ts, nestedGenericBase);
+                         genericParams != nullptr
+                         && genericParams->typeParameterList()->typeParameterEntry().size() == 1)
+                {
+                    auto* entry = genericParams->typeParameterList()->typeParameterEntry().front();
+                    auto* nestedType = entry->typeSpecifier();
+                    auto* nestedId = nestedType != nullptr ? nestedType->genericIdentifier() : nullptr;
+                    if (nestedId != nullptr && nestedId->Identifier() != nullptr
+                        && nestedId->genericTypeParameters() == nullptr
+                        && entry->pointer() == nullptr && entry->arrayTypeSuffix() == nullptr
+                        && entry->Identifier() == nullptr && entry->Const() == nullptr
+                        && entry->Ellipsis() == nullptr)
+                    {
+                        const std::string candidateTypeName = nestedId->Identifier()->getText();
+                        if (std::find(typeParams.begin(), typeParams.end(), candidateTypeName)
+                            != typeParams.end())
+                            nestedParamTypeName = candidateTypeName;
+                    }
+                }
+                if (paramTypeName.empty() && nestedParamTypeName.empty()) continue;
+                // The parameter's OWN decoration ('T[] v', 'T*[] v', 'T* p') is not part of
+                // the binding: it is stripped off the argument's spelling below.
+                paramStars = PointerDepthOf(ds->pointer());
+                paramView = IsArrayViewArg(ds);
+                break;
             }
             for (const auto& tp : typeParams)
             {
@@ -1826,6 +1836,11 @@ std::string MainListener::TryInferAndInstantiateFromArgs(const std::string& func
                         && compilerLLVM->ResolveTypeAlias(sourceType)
                             == compilerLLVM->ResolveTypeAlias(targetType) ? 0 : 2;
                 }
+                const auto& parameter = rankCandidate.Parameters[i];
+                // Generic ranking must keep the native alias-versus-value rvalue preference.
+                if (parameter.IsAlias && !parameter.Pointer && !parameter.IsRvalueRef
+                    && (args[i].IsRvalue || args[i].IsExplicitMove))
+                    rank.rank = std::max(rank.rank, 1);
                 rank.cxxViable = true;
             }
             if (!conversionViable) continue;

@@ -4172,6 +4172,12 @@ std::vector<std::string> CxxIncrementalGroup::UsesOutsideRequestIncludes(
      */
     auto AnyDeclarationReached = [&](const clang::Decl* use) {
         const clang::Decl* written = use;
+        // KMPAREN: a builtin (`__builtin_memcpy`) needs no header; clang places its implicit
+        // declaration at the first use, which can be a header another request brought in.
+        if (auto* function = llvm::dyn_cast<clang::FunctionDecl>(use);
+            function != nullptr && function->isImplicit() && function->getBuiltinID() != 0
+            && !context.BuiltinInfo.isPredefinedLibFunction(function->getBuiltinID()))
+            return true;
         if (auto* function = llvm::dyn_cast<clang::FunctionDecl>(use))
         {
             if (const clang::FunctionTemplateDecl* primary = function->getPrimaryTemplate())

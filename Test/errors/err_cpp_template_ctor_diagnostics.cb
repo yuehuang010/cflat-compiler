@@ -16,10 +16,10 @@ extern int main()
     }
     // A misspelled member on a class-template specialization names the OWNER in source
     // spelling: the mangled identity `cppt.TplStatics$int` must never reach the user.
-    expect_error("'rannk' is not a member of namespace 'cppt.TplStatics<int>'.") {
+    expect_error("'rannk' is not a member of class 'cppt.TplStatics<int>'") {
         int typoMethod = cppt.TplStatics<int>.rannk();
     }
-    expect_error("'countr' is not a member of namespace 'cppt.TplStatics<int>'.") {
+    expect_error("'countr' is not a member of class 'cppt.TplStatics<int>'") {
         int typoData = cppt.TplStatics<int>.countr;
     }
     int x = 5;

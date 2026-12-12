@@ -1,0 +1,22 @@
+import cpp "cpp_spaceq.hpp";
+
+extern int main()
+{
+    expect_error("use of overloaded operator '==' is ambiguous") {
+        spaceq.RS x = 5;
+        if (x == spaceq.se(5)) { int value = 1; }
+    }
+    expect_error("use of overloaded operator '==' is ambiguous") {
+        spaceq.RS x = 5;
+        if (x != spaceq.se(4)) { int value = 1; }
+    }
+    expect_error("use of overloaded operator '==' is ambiguous") {
+        spaceq.RSU x = 5;
+        if (x == spaceq.se(5)) { int value = 1; }
+    }
+    expect_error("no overload of 'operator=='") {
+        spaceq.RSX x = spaceq.RSX(5);
+        if (x == spaceq.se(5)) { int value = 1; }
+    }
+    return 0;
+}

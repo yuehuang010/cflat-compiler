@@ -29,7 +29,7 @@ extern int main()
     }
 
     // The remaining shapes currently use CFlat's own lookup diagnostics rather than clang text.
-    expect_error("'nosuch' is not a member of namespace 'rv.C'") {
+    expect_error("'nosuch' is not a member of class 'rv.C'") {
         int value = rv.C.nosuch(1);
     }
     expect_error("C++ class 'rv.C' has no member 'nosuch'") {

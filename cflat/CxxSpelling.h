@@ -33,6 +33,8 @@ std::string CxxClosureReferenceResultRefusal(const std::string& callee);
 bool CxxParamIsConstLvalueReference(const std::string& spelling);
 bool CxxRvalueReferenceIsConst(const std::string& spelling);
 bool CxxSpellingHasVolatileTarget(const std::string& spelling);
+// Top-relative volatile pointee levels of a spelling: bit j = pointee of the (j+1)-th pointer from outside.
+uint32_t CxxSpellingVolatileMask(const std::string& spelling);
 bool CxxParamIsConstRefToPointer(const std::string& spelling);
 uint32_t CSpellingPointeeConstMask(const std::string& spelling, int depth);
 bool CxxSpellingHasConstPointee(const std::string& spelling);

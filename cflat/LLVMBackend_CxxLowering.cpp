@@ -7789,14 +7789,20 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
                                                  bool* derivedResult,
                                                  bool allowTemplateRequest,
                                                  bool allowNonzeroDerivedOffset,
-                                                 int* standardConversionRank) const
+                                                 int* standardConversionRank,
+                                                 std::string* selectedIdentity,
+                                                 bool allowPointerToVoidStandardConversion) const
 {
         if (needsStandardConversion != nullptr) *needsStandardConversion = false;
         if (ambiguous != nullptr) *ambiguous = false;
         if (derivedResult != nullptr) *derivedResult = false;
         if (standardConversionRank != nullptr) *standardConversionRank = 0;
+        if (selectedIdentity != nullptr) selectedIdentity->clear();
         if (sourceTypeName.empty() || dest.TypeName.empty()) return {};
-        if (sourceTypeName == dest.TypeName) return {};
+        // A ranking caller may ask for `operator C*()` (or `operator D*()`, D derived from C) to C*.
+        if (sourceTypeName == dest.TypeName
+            && !(allowPointerToVoidStandardConversion && (dest.Pointer || dest.ElemPointer)))
+            return {};
         const auto* selectedTemplate = receiver != nullptr
             ? CxxConversionTemplateSelectionFor(*receiver, dest, allowExplicit) : nullptr;
         if (selectedTemplate != nullptr
@@ -7812,7 +7818,148 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
                          + DisplayCxxClassName(sourceTypeName)
                          + "' is inaccessible (clang selected it for this conversion)");
         }
-        if (dest.TypeName == "void") return {};
+        const bool rvalueReceiver = receiver != nullptr && IsCxxObjectRvalue(*receiver);
+        const bool constReceiver = receiver != nullptr
+            && (receiver->TypeAndValue.IsConstObject() || receiver->TypeAndValue.CxxConstRef());
+        auto conversionMemberRank = [&](const cflat_cinterop::RawCxxMember& member) {
+            if (constReceiver && !member.isConst) return -1;
+            if (!rvalueReceiver && member.refQualifier == cflat_cinterop::CxxRefQualifierRValue) return -1;
+            if (rvalueReceiver && member.refQualifier == cflat_cinterop::CxxRefQualifierLValue
+                && !(member.isConst && !member.isVolatile)) return -1;
+            if (!rvalueReceiver) return member.isConst ? 1 : 0;
+            return (member.refQualifier == cflat_cinterop::CxxRefQualifierRValue ? 0 : 1)
+                + (member.isConst ? 2 : 0);
+        };
+        auto pointerConversionRank = [&](const TypeAndValue& from, const TypeAndValue& to,
+                                         bool* derivedResult) {
+            if (derivedResult != nullptr) *derivedResult = false;
+            const int fromDepth = from.ValuePointerDepth();
+            const int toDepth = to.ValuePointerDepth();
+            if ((!from.Pointer && !from.ElemPointer) || (!to.Pointer && !to.ElemPointer)
+                || fromDepth <= 0 || toDepth <= 0 || from.IsArrayView || to.IsArrayView
+                || from.IsFunctionPointer || to.IsFunctionPointer
+                || from.IsInterfacePointer || to.IsInterfacePointer
+                || (from.IsCxxPointeeVolatile && !to.IsCxxPointeeVolatile))
+                return -1;
+            const uint32_t fromCv = from.PointeeConstMask();
+            const uint32_t toCv = to.PointeeConstMask();
+            auto qualificationRank = [&](int depth) {
+                if ((fromCv & ~toCv) != 0) return -1;
+                const uint32_t added = toCv & ~fromCv;
+                for (int level = 0; level < depth; ++level)
+                    if ((added & TypeAndValue::ConstBitAt(level)) != 0)
+                    {
+                        const uint32_t higher = TypeAndValue::ConstBitsBelow(depth)
+                            & ~TypeAndValue::ConstBitsThrough(level);
+                        if ((toCv & higher) != higher) return -1;
+                    }
+                return added == 0 ? 0 : 1;
+            };
+            const auto canonical = [this](const std::string& name) {
+                return CanonicalPrimitiveTypeName(ResolveTypeAlias(name));
+            };
+            if (fromDepth == toDepth && canonical(from.TypeName) == canonical(to.TypeName))
+                return qualificationRank(fromDepth);
+            if (toDepth == 1 && canonical(to.TypeName) == "void")
+            {
+                const bool sourcePointeeConst =
+                    (fromCv & TypeAndValue::ConstBitAt(fromDepth - 1)) != 0;
+                const bool targetPointeeConst = (toCv & TypeAndValue::ConstBitAt(0)) != 0;
+                if (sourcePointeeConst && !targetPointeeConst) return -1;
+                return 2;
+            }
+            if (fromDepth == 1 && toDepth == 1
+                && IsCxxRecord(from.TypeName) && IsCxxRecord(to.TypeName)
+                && IsCxxBaseOf(to.TypeName, from.TypeName))
+            {
+                if (qualificationRank(1) < 0) return -1;
+                if (!allowNonzeroDerivedOffset)
+                {
+                    uint64_t baseOffset = 0;
+                    bool inaccessible = false;
+                    if (!FindCxxBaseOffset(from.TypeName, to.TypeName, baseOffset, inaccessible)
+                        || inaccessible || baseOffset != 0)
+                        return -1;
+                }
+                if (derivedResult != nullptr) *derivedResult = true;
+                return 2;
+            }
+            return -1;
+        };
+        auto deletedConversionChosen = [&](const std::vector<cflat_cinterop::RawCxxMember>& members,
+                                           const cflat_cinterop::RawCxxMember& deleted) {
+            if (receiver == nullptr) return true;
+            const int deletedRank = conversionMemberRank(deleted);
+            if (deletedRank < 0) return false;
+            for (const auto& m : members)
+                if (!m.isDeleted && m.isConversion && m.name == deleted.name)
+                {
+                    const int r = conversionMemberRank(m);
+                    if (r >= 0 && r < deletedRank) return false;
+                }
+            return true;
+        };
+        // Diagnose deleted pointer conversions before live overload selection.
+        if (allowExplicit && selectedTemplate == nullptr && receiver != nullptr
+            && IsCxxRecord(sourceTypeName)
+            && (dest.ElemPointer || (dest.TypeName == "void" && dest.ValuePointerDepth() > 0))
+            && !dest.IsArrayView && !dest.IsFunctionPointer && !dest.IsInterfacePointer
+            && !dest.IsCxxRefToPointer && !dest.IsAlias && !dest.IsCxxRef())
+            if (auto record = cxxRecordEntries_.find(sourceTypeName);
+                record != cxxRecordEntries_.end())
+            {
+                auto samePointerTarget = [&](const TypeAndValue& returned) {
+                    return returned.ValuePointerDepth() > 0
+                        && returned.ValuePointerDepth() == dest.ValuePointerDepth()
+                        && !returned.IsArrayView && !returned.IsFunctionPointer
+                        && !returned.IsInterfacePointer && !returned.IsCxxRefToPointer
+                        && !returned.IsAlias && !returned.IsCxxRef()
+                        && CanonicalPrimitiveTypeName(ResolveTypeAlias(returned.TypeName))
+                            == CanonicalPrimitiveTypeName(ResolveTypeAlias(dest.TypeName));
+                };
+                auto* selfForDeletedPointer = const_cast<LLVMBackend*>(this);
+                for (const auto& member : record->second.members)
+                {
+                    if (!member.isConversion || !member.isDeleted
+                        || member.access != cflat_cinterop::AccessPublic)
+                        continue;
+                    TypeAndValue returned;
+                    if (!selfForDeletedPointer->MapCTypeToTypeAndValue(member.retType, returned, true)
+                        || !samePointerTarget(returned)
+                        || !deletedConversionChosen(record->second.members, member))
+                        continue;
+                    const int deletedRank = conversionMemberRank(member);
+                    const bool liveEquivalent = std::any_of(record->second.members.begin(),
+                        record->second.members.end(), [&](const auto& candidate) {
+                            if (!candidate.isConversion || candidate.isDeleted
+                                || candidate.access != cflat_cinterop::AccessPublic)
+                                return false;
+                            const int liveRank = conversionMemberRank(candidate);
+                            if (liveRank < 0 || liveRank > deletedRank) return false;
+                            TypeAndValue liveReturn;
+                            return selfForDeletedPointer->MapCTypeToTypeAndValue(
+                                       candidate.retType, liveReturn, true)
+                                && samePointerTarget(liveReturn)
+                                && CxxSpellingPointeeConstMask(candidate.retType,
+                                                               liveReturn.ValuePointerDepth())
+                                    == CxxSpellingPointeeConstMask(member.retType,
+                                                                  returned.ValuePointerDepth());
+                        });
+                    if (liveEquivalent) continue;
+                    TypeAndValue displayTarget = dest;
+                    displayTarget.ConstMask = 0;
+                    displayTarget.IsCxxPointeeVolatile = false;
+                    const std::string targetSpelling = SpellType(*this, displayTarget);
+                    std::string sourceSpelling;
+                    if (!CxxSpellingForCflatType(sourceTypeName, sourceSpelling))
+                        sourceSpelling = DisplayCxxClassName(sourceTypeName);
+                    LogError("member 'operator " + targetSpelling + "' of C++ class '"
+                             + DisplayCxxClassName(sourceTypeName) + "' is deleted (clang: "
+                             + "static_cast from '" + sourceSpelling + "' to '"
+                             + targetSpelling + "' uses deleted function)");
+                }
+            }
+        if (dest.TypeName == "void" && !dest.Pointer && !dest.ElemPointer) return {};
         auto hasConversionTemplate = [&](auto&& self, const std::string& type) -> bool {
             auto record = cxxRecordEntries_.find(type);
             if (record == cxxRecordEntries_.end()) return false;
@@ -7903,11 +8050,16 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
             return {};
         const bool classValueTarget = !dest.Pointer && !dest.IsAlias
             && IsCxxRecord(dest.TypeName);
-        if (dest.ElemPointer
+        const bool ordinaryPointerTarget = (dest.Pointer || dest.ElemPointer)
+            && !dest.IsArrayView && !dest.IsFunctionPointer && !dest.IsInterface
+            && !dest.IsInterfacePointer && !dest.IsCxxRefToPointer
+            && !dest.IsAlias && !dest.IsCxxRef() && !classReferenceTarget;
+        if ((dest.ElemPointer && !ordinaryPointerTarget)
             || dest.IsArrayView || dest.IsInterface
             || dest.IsFunctionPointer)
             return {};
-        if (!dest.IsPrimitive() && !dest.Pointer && !classReferenceTarget && !classValueTarget)
+        if (!dest.IsPrimitive() && !ordinaryPointerTarget && !dest.Pointer
+            && !classReferenceTarget && !classValueTarget)
             return {};
         if (IsPrimitiveTypeName(sourceTypeName)) return {};
         // A CFlat-native `operator T` is EXPLICIT-only by ruling (Test/errors/err_operator_
@@ -7918,33 +8070,7 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
         auto* self = const_cast<LLVMBackend*>(this);
         self->EnsureCxxConversionOperatorsProjected(sourceTypeName);
         const CxxClassInfo* info = GetCxxClassInfo(sourceTypeName);
-        // A deleted conversion errors only when overload resolution chooses it for the receiver:
-        // a viable non-deleted member that ranks better ([over.match.funcs]) wins instead.
-        auto deletedConversionChosen = [&](const std::vector<cflat_cinterop::RawCxxMember>& members,
-                                           const cflat_cinterop::RawCxxMember& deleted) {
-            if (receiver == nullptr) return true;
-            const bool rvalueReceiver = IsCxxObjectRvalue(*receiver);
-            const bool constReceiver = receiver->TypeAndValue.IsConstObject() || receiver->TypeAndValue.CxxConstRef();
-            // Rank 0 is best; -1 means the member is not viable for this receiver.
-            auto rank = [&](const cflat_cinterop::RawCxxMember& m) {
-                if (constReceiver && !m.isConst) return -1;
-                if (!rvalueReceiver && m.refQualifier == cflat_cinterop::CxxRefQualifierRValue) return -1;
-                if (rvalueReceiver && m.refQualifier == cflat_cinterop::CxxRefQualifierLValue
-                    && !(m.isConst && !m.isVolatile)) return -1;
-                if (!rvalueReceiver) return m.isConst ? 1 : 0;
-                return (m.refQualifier == cflat_cinterop::CxxRefQualifierRValue ? 0 : 1) + (m.isConst ? 2 : 0);
-            };
-            const int deletedRank = rank(deleted);
-            if (deletedRank < 0) return false;
-            for (const auto& m : members)
-                if (!m.isDeleted && m.isConversion && m.name == deleted.name)
-                {
-                    const int r = rank(m);
-                    if (r >= 0 && r < deletedRank) return false;
-                }
-            return true;
-        };
-        const bool boolTarget = dest.IsPrimitive() && !dest.Pointer
+        const bool boolTarget = dest.IsPrimitive() && !ordinaryPointerTarget
             && CanonicalPrimitiveTypeName(ResolveTypeAlias(dest.TypeName)) == "bool";
         const bool deletedCheckReceiverConst = receiver != nullptr
             && (receiver->TypeAndValue.IsConstObject() || receiver->TypeAndValue.CxxConstRef());
@@ -8040,17 +8166,21 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
             }
             TypeAndValue targetType;
             targetType.TypeName = spelling;
-            targetType.Pointer = dest.Pointer;
-            const std::string cflatSpelling = dest.Pointer
+            targetType.Pointer = dest.Pointer || dest.ElemPointer;
+            targetType.ElemPointer = dest.ElemPointer;
+            targetType.PointerDepth = dest.PointerDepth;
+            targetType.ConstMask = dest.ConstMask;
+            targetType.IsCxxPointeeVolatile = dest.IsCxxPointeeVolatile;
+            const std::string cflatSpelling = ordinaryPointerTarget
                 ? SpellType(*this, targetType)
                 : CanonicalPrimitiveTypeName(ResolveTypeAlias(spelling));
             std::vector<std::string> result{ "operator " + cflatSpelling,
                                              sourceTypeName + ".operator " + cflatSpelling };
             // A cast reaches an explicit operator registered apart from its implicit twin first.
-            if (allowExplicit && dest.Pointer)
+            if (allowExplicit && ordinaryPointerTarget)
                 result.insert(result.begin(), { "__cflat_explicit_operator " + cflatSpelling,
                     sourceTypeName + ".__cflat_explicit_operator " + cflatSpelling });
-            if (!dest.Pointer && !classReferenceTarget)
+            if (!dest.Pointer && !dest.ElemPointer && !classReferenceTarget)
             {
                 TypeAndValue refTarget = targetType;
                 refTarget.Pointer = true;
@@ -8066,20 +8196,34 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
                     if (!member.isConversion) continue;
                     TypeAndValue ret;
                     if (!self->MapCTypeToTypeAndValue(member.retType, ret, true)) continue;
-                    // `operator D*()` also serves a `P*` parameter when D derives from P.
-                    const bool derivedPointerReturn = dest.Pointer && ret.Pointer
+                    const bool derivedPointerReturn = ordinaryPointerTarget
+                        && (ret.Pointer || ret.ElemPointer)
                         && IsCxxRecord(sourceTypeName) && IsCxxRecord(ret.TypeName)
-                        && IsCxxRecord(spelling)
-                        && ret.TypeName != spelling && IsCxxBaseOf(spelling, ret.TypeName);
-                    if (!derivedPointerReturn
+                        && ret.ValuePointerDepth() == 1
+                        && dest.ValuePointerDepth() == 1
+                        && IsCxxRecord(dest.TypeName)
+                        && ret.TypeName != dest.TypeName
+                        && IsCxxBaseOf(dest.TypeName, ret.TypeName);
+                    const bool standardPointerReturn = ordinaryPointerTarget
+                        && pointerConversionRank(ret, dest, nullptr) >= 0;
+                    if (!standardPointerReturn && !derivedPointerReturn
                         && CanonicalPrimitiveTypeName(ResolveTypeAlias(ret.TypeName))
                             != CanonicalPrimitiveTypeName(ResolveTypeAlias(spelling))) continue;
                     const bool referenceResult = member.retType.find('&') != std::string::npos;
                     const bool shapeMatches = classReferenceTarget
-                        ? ret.Pointer && referenceResult
+                        ? (ret.Pointer || ret.ElemPointer) && referenceResult
+                        : ordinaryPointerTarget ? (ret.Pointer || ret.ElemPointer) && !referenceResult
                         : dest.Pointer ? ret.Pointer && !referenceResult
                         : !ret.Pointer || referenceResult;
                     if (!shapeMatches) continue;
+                    if (standardPointerReturn && allowPointerToVoidStandardConversion
+                        && CanonicalPrimitiveTypeName(ResolveTypeAlias(spelling)) == "void"
+                        && dest.ValuePointerDepth() == 1)
+                    {
+                        const std::string pointerSpelling = SpellType(*this, ret);
+                        result.push_back("operator " + pointerSpelling);
+                        result.push_back(sourceTypeName + ".operator " + pointerSpelling);
+                    }
                     if (derivedPointerReturn)
                     {
                         const std::string derivedSpelling = SpellType(*this,
@@ -8137,7 +8281,8 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
         // CXXCALL4: set only by the enum / pointer result scan of the standard-conversion fallback.
         bool enumOrPointerResultScan = false;
         // One candidate's return type; false when its shape cannot reach dest.
-        auto fits = [&](const auto& candidate, std::string& returnTypeName) {
+        auto fits = [&](const auto& candidate, std::string& returnTypeName, int* pointerRank) {
+                if (pointerRank != nullptr) *pointerRank = 0;
                 if (candidate.Parameters.size() != 1) return false;
                 const auto& p = candidate.Parameters[0];
                 // A C++ member conversion carries a 'this' receiver, so a registered C++ record
@@ -8200,6 +8345,14 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
                         return true;
                     }
                     return false;
+                }
+                if (ordinaryPointerTarget)
+                {
+                    const int rank = pointerConversionRank(ret, dest, nullptr);
+                    if (rank < 0) return false;
+                    returnTypeName = ret.TypeName;
+                    if (pointerRank != nullptr) *pointerRank = rank;
+                    return true;
                 }
                 bool referenceResult = ret.IsAlias;
                 if (candidate.IsCxx)
@@ -8280,19 +8433,20 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
                     // (fits() admits a narrowing cast, `long() &&` for `(int)`).
                     if (explicitConversion)
                     {
-                        if (fits(candidate, ignored) && !candidate.ReturnType.Pointer && !dest.Pointer
+                        if (fits(candidate, ignored, nullptr) && !candidate.ReturnType.Pointer && !dest.Pointer
                             && CanonicalPrimitiveTypeName(ResolveTypeAlias(candidate.ReturnType.TypeName))
                                 == CanonicalPrimitiveTypeName(ResolveTypeAlias(dest.TypeName)))
                             return true;
                         continue;
                     }
-                    if (fits(candidate, ignored) || scalarToDest(candidate.ReturnType)) return true;
+                    if (fits(candidate, ignored, nullptr) || scalarToDest(candidate.ReturnType)) return true;
                 }
             }
             return false;
         };
         auto usable = [&](const std::string& opName, std::string& returnTypeName,
-                          int* receiverRank = nullptr, bool* addsConst = nullptr) {
+                          int* receiverRank, bool* addsConst, int* pointerRank,
+                          std::string* candidateIdentity) {
             // "<Type>.operator <spelling>" keeps its spelling, which may hold dots ("t104.X").
             const size_t qualifier = opName.find(".operator ");
             if (info != nullptr && !allowExplicit
@@ -8303,11 +8457,14 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
             if (it == functionTable.end()) return false;
             bool found = false;
             int bestRank = 2;
+            int bestPointerRank = std::numeric_limits<int>::max();
             bool bestAddsConst = false;
+            std::string bestIdentity;
             for (const auto& candidate : it->second)
             {
                 std::string name;
-                if (!fits(candidate, name)) continue;
+                int candidatePointerRank = 0;
+                if (!fits(candidate, name, &candidatePointerRank)) continue;
                 int rank = 0;
                 if (receiverKnown)
                 {
@@ -8322,20 +8479,25 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
                         && rvalueMemberViable())
                         rank += 2;
                 }
-                if (!found || rank < bestRank)
+                if (!found || rank < bestRank
+                    || (rank == bestRank && candidatePointerRank < bestPointerRank))
                 {
                     found = true;
                     bestRank = rank;
+                    bestPointerRank = candidatePointerRank;
                     returnTypeName = name;
+                    bestIdentity = candidate.UniqueName.empty() ? opName : candidate.UniqueName;
                     // The result's const-adding qualification is the second standard conversion.
                     bestAddsConst = dest.Pointer && IsCxxRecord(sourceTypeName)
                         && CxxRecordPointeeConstRelation(candidate.ReturnType, dest)
                             == CxxPointeeConstRelation::Adds;
                 }
-                if (bestRank == 0) break;
+                if (bestRank == 0 && bestPointerRank == 0) break;
             }
             if (found && receiverRank != nullptr) *receiverRank = bestRank;
             if (found && addsConst != nullptr) *addsConst = bestAddsConst;
+            if (found && pointerRank != nullptr) *pointerRank = bestPointerRank;
+            if (found && candidateIdentity != nullptr) *candidateIdentity = bestIdentity;
             return found;
         };
 
@@ -8352,6 +8514,16 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
         std::vector<std::pair<std::string, std::string>> derivedCandidates;
         std::vector<int> derivedReceiverRanks;
         bool exactAddsConst = false;
+        struct PointerCandidate
+        {
+            std::string identity;
+            std::string name;
+            std::string returnTypeName;
+            int receiverRank;
+            int pointerRank;
+            bool derived;
+        };
+        std::vector<PointerCandidate> pointerCandidates;
         // A cast is direct-initialization ([expr.cast] 4): an explicit conversion competes beside its
         // implicit twin. Registration spells the explicit one "__cflat_explicit_<name>" (CRecords), so
         // list it last; a tie keeps the implicit name.
@@ -8366,8 +8538,28 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
         {
             bool addsConst = false;
             int receiverRankOfName = 0;
-            if (usable(name, returnTypeName, &receiverRankOfName, &addsConst))
+            int pointerRankOfName = 0;
+            std::string candidateIdentity;
+            if (usable(name, returnTypeName, &receiverRankOfName, &addsConst,
+                       &pointerRankOfName, &candidateIdentity))
             {
+                if (ordinaryPointerTarget)
+                {
+                    const bool derived = pointerRankOfName == 2
+                        && IsCxxRecord(returnTypeName) && IsCxxRecord(dest.TypeName)
+                        && IsCxxBaseOf(dest.TypeName, returnTypeName);
+                    const auto found = std::find_if(pointerCandidates.begin(), pointerCandidates.end(),
+                        [&](const auto& candidate) { return candidate.identity == candidateIdentity; });
+                    if (found == pointerCandidates.end())
+                        pointerCandidates.push_back({ candidateIdentity, name, returnTypeName,
+                            receiverRankOfName, pointerRankOfName, derived });
+                    else if (receiverRankOfName < found->receiverRank
+                             || (receiverRankOfName == found->receiverRank
+                                 && pointerRankOfName < found->pointerRank))
+                        *found = { candidateIdentity, name, returnTypeName,
+                            receiverRankOfName, pointerRankOfName, derived };
+                    continue;
+                }
                 if (classReferenceTarget && canonical(returnTypeName) == resolvedDestType)
                     return name;
                 if (canonical(returnTypeName) == resolvedDestType)
@@ -8405,6 +8597,55 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
                     derivedReceiverRanks.push_back(receiverRankOfName);
                 }
             }
+        }
+        if (!pointerCandidates.empty())
+        {
+            const int bestReceiver = std::min_element(pointerCandidates.begin(), pointerCandidates.end(),
+                [](const auto& a, const auto& b) { return a.receiverRank < b.receiverRank; })->receiverRank;
+            std::erase_if(pointerCandidates, [bestReceiver](const auto& candidate) {
+                return candidate.receiverRank != bestReceiver;
+            });
+            const int bestPointerRank = std::min_element(pointerCandidates.begin(), pointerCandidates.end(),
+                [](const auto& a, const auto& b) { return a.pointerRank < b.pointerRank; })->pointerRank;
+            std::erase_if(pointerCandidates, [bestPointerRank](const auto& candidate) {
+                return candidate.pointerRank != bestPointerRank;
+            });
+            if (pointerCandidates.size() > 1
+                && std::all_of(pointerCandidates.begin(), pointerCandidates.end(),
+                    [](const auto& candidate) { return candidate.derived; }))
+            {
+                const auto baseMost = std::find_if(pointerCandidates.begin(), pointerCandidates.end(),
+                    [&](const auto& candidate) {
+                        return std::all_of(pointerCandidates.begin(), pointerCandidates.end(),
+                            [&](const auto& other) {
+                                return other.returnTypeName == candidate.returnTypeName
+                                    || IsCxxBaseOf(candidate.returnTypeName, other.returnTypeName);
+                            });
+                    });
+                if (baseMost != pointerCandidates.end())
+                {
+                    PointerCandidate selected = *baseMost;
+                    pointerCandidates.assign(1, std::move(selected));
+                }
+            }
+            if (pointerCandidates.size() > 1)
+            {
+                if (ambiguous != nullptr) *ambiguous = true;
+                if (ambiguousCandidates != nullptr)
+                    for (const auto& candidate : pointerCandidates)
+                        ambiguousCandidates->push_back(candidate.name);
+                return {};
+            }
+            const auto& chosen = pointerCandidates.front();
+            if (selectedIdentity != nullptr) *selectedIdentity = chosen.identity;
+            if (chosen.pointerRank > 0)
+            {
+                if (needsStandardConversion != nullptr) *needsStandardConversion = true;
+                if (standardConversionRank != nullptr)
+                    *standardConversionRank = chosen.pointerRank;
+            }
+            if (derivedResult != nullptr) *derivedResult = chosen.derived;
+            return chosen.name;
         }
         // CVTIE: the implicit object ranks before the result's conversion ([over.match.best] 2.1 then 2.2).
         int bestDerivedReceiver = std::numeric_limits<int>::max();
@@ -8473,7 +8714,7 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
         }
         // Pointer conversions are exact here. Their standard pointer conversions need a richer
         // ranking than the scalar conversion table below, so do not treat them as scalar casts.
-        if (dest.Pointer) return {};
+        if (ordinaryPointerTarget) return {};
 
         /*
          * No exact operator: ONE standard conversion may sit on top of the user-defined one.
@@ -8492,7 +8733,8 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
             {
                 if (!tried.insert(name).second) continue;
                 int candidateReceiverRank = 0;
-                if (!usable(name, returnTypeName, &candidateReceiverRank)) continue;
+                if (!usable(name, returnTypeName, &candidateReceiverRank,
+                            nullptr, nullptr, nullptr)) continue;
                 // Explicit conversion functions cannot supply an intermediate scalar for a cast.
                 const size_t qualifier = name.find(".operator ");
                 if (info->explicitConversions.count(qualifier == std::string::npos
@@ -8524,7 +8766,8 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
                 {
                     if (!resultTried.insert(name).second) continue;
                     int candidateReceiverRank = 0;
-                    if (!usable(name, returnTypeName, &candidateReceiverRank)) continue;
+                    if (!usable(name, returnTypeName, &candidateReceiverRank,
+                                nullptr, nullptr, nullptr)) continue;
                     if (info->explicitConversions.count(name) != 0 || member.isExplicit) break;
                     // [over.ics.rank] 4.1: a conversion of a pointer to bool ranks below every other.
                     const auto promoted = enumPromotedTypes_.find(returnTypeName);
@@ -8633,7 +8876,8 @@ void LLVMBackend::ReportAmbiguousCxxConversion(const std::string& sourceTypeName
 bool LLVMBackend::ApplyCxxConversionOperator(NamedVariable& nv, const TypeAndValue& dest,
                                              bool allowExplicit, bool bindScalarReference,
                                              const std::string& provenOperator,
-                                             TypeAndValue* intermediate)
+                                             TypeAndValue* intermediate,
+                                             bool allowPointerToVoidStandardConversion)
 {
         if (nv.Primary == nullptr && nv.Storage == nullptr) return false;
         const std::string sourceTypeName = nv.TypeAndValue.TypeName;
@@ -8680,9 +8924,11 @@ bool LLVMBackend::ApplyCxxConversionOperator(NamedVariable& nv, const TypeAndVal
         bool needsStandard = false;
         bool ambiguous = false;
         std::vector<std::string> ambiguousCandidates;
+        std::string selectedIdentity;
         const std::string opName = !provenOperator.empty() ? provenOperator
             : CxxConversionOperatorTo(sourceTypeName, dest, allowExplicit, &needsStandard, &ambiguous,
-                                      &ambiguousCandidates, &nv);
+                                      &ambiguousCandidates, &nv, nullptr, true, true, nullptr,
+                                      &selectedIdentity, allowPointerToVoidStandardConversion);
         // A materialization site is the one place the ambiguity can be reported; the ranking
         // predicate shares this lookup and must stay silent (LogError throws).
         if (ambiguous) ReportAmbiguousCxxConversion(sourceTypeName, dest, ambiguousCandidates);
@@ -8694,7 +8940,8 @@ bool LLVMBackend::ApplyCxxConversionOperator(NamedVariable& nv, const TypeAndVal
          * CXXCALL7: a temporary receiver binds no `T& p0`; C++ converts the prvalue in place and it lives
          * to the end of the full-expression, so call the rvalue-receiver twin (clang decides viability).
          */
-        std::string calledName = opName;
+        std::string calledName = selectedIdentity.empty() ? opName
+            : "__cflat_conversion_candidate$" + selectedIdentity;
         if (auto request = cxxConversionTemplateRequests_.find(opName);
             request != cxxConversionTemplateRequests_.end() && IsCxxRvalueReferenceArgument(argNV))
         {
@@ -8979,7 +9226,9 @@ std::string LLVMBackend::ScoreCxxConversionOperatorArgument(const NamedVariable&
                                                            false, &needsStandardConversion,
                                                            &ambiguous, &ambiguousCandidates,
                                                            &arg, &derived, true,
-                                                           !preserveAmbiguous, &standardConversionRank);
+                                                           !preserveAmbiguous, &standardConversionRank,
+                                                           nullptr,
+                                                           !preserveAmbiguous && param.TypeName == "void");
         if (ambiguous)
         {
             if (!preserveAmbiguous) return {};

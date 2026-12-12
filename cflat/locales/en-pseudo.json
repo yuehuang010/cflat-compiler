@@ -145,6 +145,14 @@
       "cxxcall.E5",
       "cxxcall.E5"
     ],
+    "argumentarg0ofarg1th...itepassaarg5variable5b935f9c6ee9b528": [
+      "1",
+      "op2",
+      "int",
+      "r",
+      "long",
+      "long"
+    ],
     "argumentarg0ofarg1th...samutablearg5oracopydb18ffb556e03a17": [
       "1",
       "srf_takerr",
@@ -180,6 +188,10 @@
     ],
     "arraysizearg0mustbea...ysarenotsupportedyetcac92900177e8458": [
       "n"
+    ],
+    "auserdefinedconversi...ueorbyconstreferenced365cc3f3dd90b71": [
+      "long",
+      "long"
     ],
     "basearg0ofstructarg1isnotacclass": [
       "LocalIface",
@@ -822,6 +834,14 @@
       "abvPass",
       "w",
       "abvPass"
+    ],
+    "carg0cannotbinditsar...itepassaarg5variablec1ef2e7e007be222": [
+      "operator-=",
+      "right",
+      "int",
+      "r",
+      "long",
+      "long"
     ],
     "caselabelarg0doesnot...witchoperandtypearg173c0ac994b6f333f": [
       "300",
@@ -2380,6 +2400,7 @@
     "argument1ofovlnsovha...bypointerorreference4abe823f0927fd79": "argument 1 of 'ovl_ns.ov' has incomplete C++ class type 'IS' (declared but never defined in the header); pass it by pointer or reference",
     "argument2ofovl2hasin...bypointerorreferenceb249a1dbb60bbb94": "argument 2 of 'ovl2' has incomplete C++ class type 'IS' (declared but never defined in the header); pass it by pointer or reference",
     "argumentarg0ofarg1cc...aluetoarg7explicitly98ebb3bb2faff57c": "argument {0} of '{1}': C++ class '{2}' converts through '{3}' to '{4}', and no implicit conversion reaches the enum parameter '{5}' of type '{6}' (clang: no viable conversion); cast the converted value to '{7}' explicitly.",
+    "argumentarg0ofarg1th...itepassaarg5variable5b935f9c6ee9b528": "argument {0} of '{1}': the '{2}' lvalue cannot bind the non-const reference parameter '{3}' of type '{4}&' (clang: a non-const lvalue reference binds only an lvalue of exactly its type; a converted temporary would lose the callee's write); pass a '{5}' variable.",
     "argumentarg0ofarg1th...samutablearg5oracopydb18ffb556e03a17": "argument {0} of '{1}': the moved const '{2}' value cannot bind the non-const rvalue reference parameter '{3}' of type '{4}&&' (clang: binding drops 'const' qualifier); pass a mutable '{5}' or a copy.",
     "argumentarg0ofarg1th...samutablearg5oracopyf0ddf38adf36f0c7": "argument {0} of '{1}': the const '{2}' value cannot bind the non-const reference parameter '{3}' of type '{4}&' (clang: binding drops 'const' qualifier); pass a mutable '{5}' or a copy.",
     "argumentforinterface...hasnoresolvedstorage7ebcdaffd59e5355": "argument for interface parameter '{0}' of {1} has no resolved storage",
@@ -2388,6 +2409,7 @@
     "armsdifferintypearg0...armtotheargumenttyped6a6000d02c21947": "'?:' arms differ in type: '{0}' is a '{1}', but 'default' builds the argument type '{2}'. Convert that arm to the argument type.",
     "armsdifferintypedefa...armtotheargumenttypea4be80217395fe9c": "'?:' arms differ in type: 'default' builds the argument type '{0}', but '{1}' is not that type. Convert that arm to the argument type.",
     "arraysizearg0mustbea...ysarenotsupportedyetcac92900177e8458": "array size '{0}' must be a compile-time constant (runtime-sized arrays are not supported yet)",
+    "auserdefinedconversi...ueorbyconstreferenced365cc3f3dd90b71": "a user-defined conversion cannot bind to the non-const reference parameter '{0}&'; pass a named {1} lvalue, or take the parameter by value or by const reference",
     "basearg0ofstructarg1isnotacclass": "base '{0}' of struct '{1}' is not a C++ class",
     "baseinitializerargum...parametersorliterals4e1fed190568eb69": "base initializer arguments must be constructor parameters or literals",
     "baseinitializerisonlyvalidinacppstruct": "base initializer is only valid in a [cpp] struct",
@@ -2526,6 +2548,7 @@
     "cannotuseadefaultoft...ereconstructitasarg3f975aa470331f4c1": "cannot use a default of type '{0}' for parameter {1} of type '{2}': no implicit conversion applies here - construct it as '{3}(...)'",
     "cannotuseadefaultoft...situnderthecallrules456166ed0bcf2044": "cannot use a default of type '{0}' for parameter {1} of type '{2}': no constructor of '{3}' takes it under the call rules",
     "cannotusearg0asafunc...vesotheresultisownedc2a66f1a67947cad": "cannot use '{0}' as a function value: its 'alias' result can be its by-value parameter '{1}', which only a direct call passes correctly. Call '{2}' directly, or declare the parameter 'move' so the result is owned.",
+    "carg0cannotbinditsar...itepassaarg5variablec1ef2e7e007be222": "C++ '{0}' cannot bind its {1} operand: the '{2}' lvalue cannot bind the non-const reference parameter '{3}' of type '{4}&' (clang: a non-const lvalue reference binds only an lvalue of exactly its type; a converted temporary would lose the operator's write); pass a '{5}' variable.",
     "caselabelarg0doesnot...witchoperandtypearg173c0ac994b6f333f": "case label '{0}' does not fit the switch operand type '{1}'",
     "cclassarg0hasnodefau...ctorcflatcancallarg1c2e882f7cd471d85": "C++ class '{0}' has no default constructor cflat can call{1}",
     "cclassarg0hasnodefau...structorcflatcancall132fe1d487ee5686": "C++ class '{0}' has no default constructor cflat can call",

@@ -9400,11 +9400,13 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                 && compiler->IsCxxRecord(namedVar.TypeAndValue.TypeName))
             {
                 auto* rhsScalar = rightNV.Primary;
-                const bool scalarRvalue = rightNV.IsRvalue && !rightNV.TypeAndValue.Pointer
-                    && rhsScalar != nullptr && (rhsScalar->getType()->isIntegerTy()
-                        || rhsScalar->getType()->isFloatingPointTy())
-                    && !(llvm::isa<llvm::Constant>(rhsScalar)
-                        && llvm::cast<llvm::Constant>(rhsScalar)->isNullValue());
+                // A zero or nullptr rvalue binds no non-const reference either: clang refuses.
+                const bool scalarRvalue = rightNV.IsRvalue
+                    && (rightNV.TypeAndValue.IsCxxNullptrT
+                        || (rhsScalar != nullptr && llvm::isa<llvm::ConstantPointerNull>(rhsScalar))
+                        || (!rightNV.TypeAndValue.Pointer && rhsScalar != nullptr
+                            && (rhsScalar->getType()->isIntegerTy()
+                                || rhsScalar->getType()->isFloatingPointTy())));
                 // Every declared operator= must be a non-const lvalue-ref taker (and one must
                 // exist); any other overload, such as a converting const T&, may still accept.
                 const auto* cxxInfo = compiler->GetCxxClassInfo(namedVar.TypeAndValue.TypeName);

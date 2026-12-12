@@ -1,0 +1,35 @@
+// VOLPTR depth 2: a C++ `volatile int**` (or `volatile int***`) result does not convert to a pointer
+// whose innermost pointee drops volatile ([conv.qual]; clang: "no matching function"). A `volatile int[N]`
+// global decays to `volatile int*` and does not convert to `const void*`.
+import cpp "cpp_volptr.hpp";
+
+extern int main()
+{
+    expect_error("discard the volatile qualifier of its pointee") {
+        int a = volptr.d2int(volptr.getvv());
+    }
+    expect_error("discard the volatile qualifier of its pointee") {
+        int b = volptr.d3int(volptr.getvvv());
+    }
+    expect_error("discard the volatile qualifier of its pointee") {
+        int c = volptr.takeConst(volptr.dvarr);
+    }
+    // Non-dependent int** / int* parameters refuse; explicit template arguments fix U, so no deduction exemption.
+    expect_error("discard the volatile qualifier of its pointee") {
+        int d = volptr.nd2(1, volptr.getvv());
+    }
+    expect_error("discard the volatile qualifier of its pointee") {
+        int e = volptr.nd1(1, volptr.dvarr);
+    }
+    expect_error("discard the volatile qualifier of its pointee") {
+        int f = volptr.dtpp<int>(volptr.getvv());
+    }
+    expect_error("discard the volatile qualifier of its pointee") {
+        int g = volptr.dtp<int>(volptr.dvarr);
+    }
+    expect_error("discard the volatile qualifier of its pointee") {
+        volptr.VW w;
+        int h = w.mnd(1, volptr.getvv());
+    }
+    return 0;
+}

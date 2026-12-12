@@ -233,7 +233,9 @@ import cpp "library/cpp_interop_cxxpick.hpp";
 import cpp "library/cpp_interop_cxxpick_mtpl.hpp";
 import cpp "library/cpp_interop_cxxpick_fr.hpp";
 import cpp "library/cpp_hreftern.hpp";
+import cpp "library/cpp_hrefptr.hpp";
 import cpp "library/cpp_cgrref.hpp";
+import cpp "library/cpp_livecast.hpp";
 import cpp {"library/cpp_interop_basic.h", "library/cpp_constrec_accept.hpp", "library/cpp_rangeadl.hpp", "library/cpp_raw_string_base.hpp", "library/cpp_arrbound.hpp", "library/cpp_bracefold_base.hpp"};
 import cpp {"library/cpp_braceback.hpp", "vector", "library/cpp_brlist_overloads.hpp", "library/cpp_anonsm.hpp", "library/cpp_anonsmamb_one.hpp"};
 import cpp "library/cpp_ilist_named.hpp";
@@ -277,6 +279,8 @@ import cpp {"library/cpp_t103_nullctor.hpp", "library/cpp_t110_varlink.hpp", "li
 import cpp "library/cpp_interop_scoped_enum_collide.h";
 import cpp "library/cppcopy5_deleted_trivial.h";
 import cpp {"library/t20_abi_records.hpp", "library/cpp_interop_cwrapper_macros.hpp", "functional", "compare"};
+import cpp "library/cpp_interop_booland.hpp";
+import cpp "library/cpp_spaceq.hpp";
 
 struct TSpaceshipWeakOuter
 {
@@ -2928,6 +2932,10 @@ import cpp "library/cpp_anontpl.hpp";
 // VOLPTR: a C++ `volatile T*` result keeps volatile across the call argument ([conv.qual]).
 import cpp "library/cpp_volptr.hpp";
 import cpp "library/cpp_logamb.hpp";
+import cpp "library/cpp_logdtor.hpp";
+import cpp "library/cpp_lrefop.hpp";
+import cpp "library/cpp_kfwd_ctor.hpp";
+import cpp "library/cpp_convref.hpp";
 // Same simple name as the C++ pickname members: must not join their overload set.
 struct PicknameBox { int o = 0; int pickAlias(bool c) { return 9; } };
 struct ParenAssignCppHolder { cppcp.CV value = cppcp.CV(0); };
@@ -9848,6 +9856,84 @@ int CgrrefAcceptLegs()
     return 0;
 }
 
+// Rewritten and defaulted comparisons that stay accepted beside a scalar-convertible class.
+int SpaceqRewrittenAcceptLegs()
+{
+    spaceq.RS x = 5;
+    spaceq.RS y = 5;
+    if (!(x == y)) return 300500;
+    if (x != y) return 300501;
+    spaceq.RSN n = 5;
+    if (!(n == spaceq.se(5))) return 300502;
+    if (n < spaceq.se(4)) return 300503;
+    if (n == spaceq.se(4)) return 300504;
+    spaceq.RSE e = spaceq.RSE(5);
+    if (e < spaceq.se(4)) return 300505;
+    spaceq.RSF f = 5;
+    spaceq.RSF g = 5;
+    if (!(f == g)) return 300506;
+    if (f != g) return 300507;
+    return 0;
+}
+
+// Explicit-ctor operands: no viable member, so the built-in through operator int/long (clang agrees).
+int SpaceqExplicitCtorBuiltinLegs()
+{
+    spaceq.RSE x = spaceq.RSE(5);
+    if (!(x == spaceq.se(5))) return 300600;
+    if (!(x != spaceq.se(4))) return 300601;
+    if (!(x < spaceq.se(6))) return 300602;
+    if (!(spaceq.se(5) == x)) return 300603;
+    if (!((x + 1) == 6)) return 300604;
+    if (!((x - 1) == 4)) return 300605;
+    if (!(x == spaceq.RSE(5))) return 300606;
+    if (x == spaceq.se(6)) return 300607;
+    if ((x + 1) == 5) return 300618;
+    spaceq.RSL l = spaceq.RSL(5);
+    if (!(l == spaceq.se(5))) return 300608;
+    if (!(l < spaceq.se(6))) return 300609;
+    if (l < spaceq.se(5)) return 300617;
+    spaceq.RSM m = 5;
+    if (!(m == spaceq.se(5))) return 300610;
+    if (!(m != spaceq.se(4))) return 300611;
+    if (!(spaceq.se(5) == m)) return 300612;
+    if (!((m - 1) == 4)) return 300613;
+    if (!(m == spaceq.RSE(5))) return 300614;
+    if (m != spaceq.se(5)) return 300615;
+    if (m == spaceq.se(6)) return 300619;
+    spaceq.RS s = 5;
+    if (!((s - 1) == 4)) return 300616;
+    return 0;
+}
+
+// The explicit RE ctor leaves mixed relational operators to the built-in via operator int.
+int SpaceqExplicitConversionBuiltinRelLegs()
+{
+    spaceq.RE x = spaceq.RE(1);
+    if (!(x < spaceq.se(5))) return 300620;
+    if (!(spaceq.se(0) < spaceq.RE(5))) return 300621;
+    if (!(x <= spaceq.se(1))) return 300622;
+    if (!(spaceq.se(5) > x)) return 300623;
+    if (x >= spaceq.se(2)) return 300624;
+    spaceq.RE y = spaceq.RE(2);
+    if (x < y) return 300625;
+    return 0;
+}
+
+// A viable free operator template keeps the mixed < away from the built-in.
+int SpaceqRelationalTemplateLegs()
+{
+    spaceqt.RT a = spaceqt.RT(3);
+    if (a < 5) return 300630;
+    // An unrelated class's operator< in the same namespace is no reason to skip the call.
+    spaceqc.RE r = spaceqc.RE(1);
+    if (!(r < 5)) return 300631;
+    if (5 < r) return 300632;
+    int k = 5;
+    if (!(r < k)) return 300633;
+    return 0;
+}
+
 extern int main()
 {
     int cgrrefLegCode = CgrrefAcceptLegs();
@@ -9895,6 +9981,8 @@ extern int main()
     cxxIncResult = CxxUtShadowLegs();
     if (cxxIncResult != 0) return cxxIncResult;
     cxxIncResult = CxxHrefternLegs();
+    if (cxxIncResult != 0) return cxxIncResult;
+    cxxIncResult = CxxHrefptrLegs();
     if (cxxIncResult != 0) return cxxIncResult;
     int cxxconv3Code = cxxconv3Legs();
     if (cxxconv3Code != 0) return cxxconv3Code;
@@ -35601,6 +35689,76 @@ extern int main()
     if (volptrCode != 0) return volptrCode;
     int logambCode = logambPositiveLegs();
     if (logambCode != 0) return logambCode;
+    int logdtorCode = logdtorPositiveLegs();
+    if (logdtorCode != 0) return logdtorCode;
+    int lrefopCode = LrefopRefParamExactLegs();
+    if (lrefopCode != 0) return lrefopCode;
+    int kfwdCode = KfwdFoldedGlobalCtorLegs();
+    if (kfwdCode != 0) return kfwdCode;
+    int kfoldCode = KfoldBraceIdentityLegs();
+    if (kfoldCode != 0) return kfoldCode;
+    int bglCode = BracegGlBraceLvalueLegs();
+    if (bglCode != 0) return bglCode;
+    int bglFwdCode = BracegGlForwardingWriteLegs();
+    if (bglFwdCode != 0) return bglFwdCode;
+    int boolAndCode = CppBoolAndAcceptLegs();
+    if (boolAndCode != 0) return boolAndCode;
+    int volptrDepth2Code = VolptrDepth2Legs();
+    if (volptrDepth2Code != 0) return volptrDepth2Code;
+    int volOuterCode = VolOuterAcceptLegs();
+    if (volOuterCode != 0) return volOuterCode;
+    int kmpCode = KmparenParenCategoryLegs();
+    if (kmpCode != 0) return kmpCode;
+    int convrefCode = ConvrefBindLegs();
+    if (convrefCode != 0) return convrefCode;
+    int aliasconvCode = AliasConvLegs();
+    if (aliasconvCode != 0) return aliasconvCode;
+    int spaceqCode = SpaceqRewrittenAcceptLegs();
+    if (spaceqCode != 0) return spaceqCode;
+    int spaceqExplicitCode = SpaceqExplicitCtorBuiltinLegs();
+    if (spaceqExplicitCode != 0) return spaceqExplicitCode;
+    int spaceqExplicitRelCode = SpaceqExplicitConversionBuiltinRelLegs();
+    if (spaceqExplicitRelCode != 0) return spaceqExplicitRelCode;
+    int spaceqRelTemplateCode = SpaceqRelationalTemplateLegs();
+    if (spaceqRelTemplateCode != 0) return spaceqRelTemplateCode;
+    int gidAliasCode = GidAliasLegs();
+    if (gidAliasCode != 0) return gidAliasCode;
+    int nestcallCode = NestcallLegs();
+    if (nestcallCode != 0) return nestcallCode;
+    int nestdataCode = NestdataLegs();
+    if (nestdataCode != 0) return nestdataCode;
+    int livecastCode = LivecastPointerConversionLegs();
+    if (livecastCode != 0) return livecastCode;
+    return 0;
+}
+
+// Legs 298821-298826 (LREFOP): a non-const scalar `T&` binds an lvalue of exactly T in place (the
+// write is visible); `const T&` and a derived-to-base class `Base&` stay accepted (clang++ -std=c++20).
+int LrefopRefParamExactLegs()
+{
+    lrefop.LM m;
+    long la = 3;
+    m -= la;
+    if (la != 9 || m.v != -3) return 298821;
+    long lb = 4;
+    m.op2(lb);
+    m << lb;
+    if (lb != 9) return 298822;
+    lrefop.LCC c;
+    int ia = 3;
+    c -= ia;
+    if (ia != 3 || c.v != -3) return 298823;
+    long lc = 4;
+    c -= lc;
+    if (lc != 4 || c.v != -7) return 298824;
+    lrefop.LBB bb;
+    lrefop.LDer dd;
+    bb -= dd;
+    if (dd.v != 9) return 298825;
+    lrefop.LDD d;
+    double dv = 1.0;
+    d += dv;
+    if (dv != 9.0) return 298826;
     return 0;
 }
 
@@ -45641,6 +45799,8 @@ int deepPtrLegs()
     if (mvcglbN != 3) return 12806;
     MvcglbBox mvcglbB = move mvcglb_nbox;
     if (mvcglbB.v != 4) return 12807;
+    int asgwordCode = cxxAsgwordLegs();
+    if (asgwordCode != 0) return asgwordCode;
     return 0;
 }
 
@@ -46033,6 +46193,47 @@ int CxxHrefternLegs()
     return 0;
 }
 
+// HREFPTR: a same-type pointer lvalue `?:` operand binds a C++ `int*&` / `const int*&` operand to the
+// SELECTED slot (clang); the operator's write to the reference lands in that pointer.
+int CxxHrefptrLegs()
+{
+    hrefptr.PM m;
+    hrefptr.PM m2;
+    hrefptr.PF f;
+    hrefptr.PS s;
+    hrefptr.PC c;
+    int a = 3;
+    int b = 5;
+    bool t = true;
+    bool g = false;
+    int* x = &a;
+    int* y = &b;
+    m += (t ? x : y);
+    if (m.v != 3 || x != nullptr || y == nullptr) return 298831;
+    int* x2 = &a;
+    int* y2 = &b;
+    m2 += (g ? x2 : y2);
+    if (m2.v != 5 || x2 == nullptr || y2 != nullptr) return 298832;
+    int* x3 = &a;
+    int* y3 = &b;
+    f += (g ? x3 : y3);
+    if (f.v != 5 || x3 == nullptr || y3 != nullptr) return 298833;
+    int* x4 = &a;
+    int* y4 = &b;
+    s = (t ? x4 : y4);
+    if (s.p != &a || x4 != nullptr || y4 == nullptr) return 298834;
+    hrefptr.PM m5;
+    int* x5 = &a;
+    int* y5 = &b;
+    m5 += (t ? x5 : (g ? y5 : x5));
+    if (m5.v != 3 || x5 != nullptr || y5 == nullptr) return 298835;
+    const int* qa = &a;
+    const int* qb = &b;
+    c += (g ? qa : qb);
+    if (c.v != 5) return 298836;
+    return 0;
+}
+
 // VOLPTR: a `volatile int*` binds only pointers whose pointee keeps volatile; overload resolution
 // drops the `const void*` arm like clang. Pre-fix pickV was ambiguous and pickB chose `const void*`.
 int VolptrLegs()
@@ -46116,5 +46317,593 @@ int logambPositiveLegs()
         bool value = a && t;
         if (!value || logamb.pick != 0) return 299010;
     }
+    return 0;
+}
+
+// LOGDTOR: nontrivial C++ logical results initialize and destroy their value exactly once.
+int logdtorPositiveLegs()
+{
+    int valueX = 0;
+    cpp_logdtor.reset();
+    {
+        cpp_logdtor.RI value = cpp_logdtor.mkRI(0) || cpp_logdtor.mkRI(3);
+        valueX = value.x;
+    }
+    if (valueX != 5 || cpp_logdtor.side != 2 || cpp_logdtor.ctors != 3
+        || cpp_logdtor.dtors != 3 || cpp_logdtor.copies != 0 || cpp_logdtor.moves != 0
+        || cpp_logdtor.orCalls != 1 || cpp_logdtor.andCalls != 0) return 299730;
+
+    cpp_logdtor.reset();
+    {
+        cpp_logdtor.RI value = cpp_logdtor.mkRI(2) && cpp_logdtor.mkRI(3);
+        valueX = value.x;
+    }
+    if (valueX != 7 || cpp_logdtor.side != 2 || cpp_logdtor.ctors != 3
+        || cpp_logdtor.dtors != 3 || cpp_logdtor.copies != 0 || cpp_logdtor.moves != 0
+        || cpp_logdtor.orCalls != 0 || cpp_logdtor.andCalls != 1) return 299731;
+
+    cpp_logdtor.reset();
+    {
+        cpp_logdtor.RI value = (cpp_logdtor.mkRI(0) || cpp_logdtor.mkRI(3))
+            && cpp_logdtor.mkRI(4);
+        valueX = value.x;
+    }
+    if (valueX != 21 || cpp_logdtor.side != 3 || cpp_logdtor.ctors != 5
+        || cpp_logdtor.dtors != 5 || cpp_logdtor.copies != 0 || cpp_logdtor.moves != 0
+        || cpp_logdtor.orCalls != 1 || cpp_logdtor.andCalls != 1) return 299732;
+
+    bool value = false;
+    cpp_logdtor.reset();
+    value = cpp_logdtor.mkBool(0) || cpp_logdtor.mkBool(3);
+    if (!value || cpp_logdtor.side != 2 || cpp_logdtor.ctors != 2
+        || cpp_logdtor.dtors != 2 || cpp_logdtor.copies != 0 || cpp_logdtor.moves != 0)
+        return 299733;
+
+    cpp_logdtor.reset();
+    value = cpp_logdtor.mkBool(1) || cpp_logdtor.mkBool(3);
+    if (!value || cpp_logdtor.side != 1 || cpp_logdtor.ctors != 1
+        || cpp_logdtor.dtors != 1 || cpp_logdtor.copies != 0 || cpp_logdtor.moves != 0)
+        return 299734;
+
+    cpp_logdtor.reset();
+    value = cpp_logdtor.mkBool(0) && cpp_logdtor.mkBool(3);
+    if (value || cpp_logdtor.side != 1 || cpp_logdtor.ctors != 1
+        || cpp_logdtor.dtors != 1 || cpp_logdtor.copies != 0 || cpp_logdtor.moves != 0)
+        return 299735;
+
+    cpp_logdtor.reset();
+    value = cpp_logdtor.mkBool(1) && cpp_logdtor.mkBool(3);
+    if (!value || cpp_logdtor.side != 2 || cpp_logdtor.ctors != 2
+        || cpp_logdtor.dtors != 2 || cpp_logdtor.copies != 0 || cpp_logdtor.moves != 0)
+        return 299736;
+    return 0;
+}
+
+// ASGWORD / REFBASG: a scalar assigned into a C++ class binds an operator= whose parameter is
+// a class reached through a converting constructor (clang: BC(7) temporary). Values as clang.
+import cpp "library/cpp_asgword.hpp";
+int cxxAsgwordLegs()
+{
+    cpp_asgword.RefB rb = default;
+    rb = 7;
+    if (rb.v != 207) return 13817;
+    int k = 7;
+    cpp_asgword.RefB rk = default;
+    rk = k;
+    if (rk.v != 7) return 13818;
+    cpp_asgword.RefB rc = default;
+    rc = 'c';
+    if (rc.v != 299) return 13819;
+    cpp_asgword.RefB rz = default;
+    rz = 0;
+    if (rz.v != 200) return 13820;
+    cpp_asgword.CO co = default;
+    co = 7;
+    if (co.v != 207) return 13821;
+    cpp_asgword.BYV by = default;
+    by = 7;
+    if (by.v != 407) return 13822;
+    return 0;
+}
+
+// KFWD: a folded header const global into a forwarding constructor binds as `const int&` (clang:
+// the non-template `const int&` wins a tie, `T&&` deduces `const int&`, `int&&` refuses it).
+// BRACEGL: a mutable scalar lvalue brace element (global, local, field, `*p`) binds as an lvalue.
+// Clang twin values: KE 61 (63 for prvalues), KQ address identity 92, KT 81, KV copies, KW writes 9.
+int bglGlobal = 7;
+struct BglField { int f; };
+int BracegGlBraceLvalueLegs()
+{
+    int lc = 7;
+    const int cl = 7;
+    BglField sf; sf.f = 7;
+    int* p = &lc;
+    bgl.KE ke1{bglGlobal};
+    bgl.KE ke2{lc};
+    bgl.KE ke3{sf.f};
+    bgl.KE ke4{*p};
+    bgl.KE ke5{cl};
+    bgl.KE ke6{7};
+    bgl.KE ke7{bglGlobal + 1};
+    if (ke1.v != 61 || ke2.v != 61 || ke3.v != 61 || ke4.v != 61) return 98405;
+    if (ke5.v != 61 || ke6.v != 63 || ke7.v != 63) return 98406;
+    bgl.KQ kq{bglGlobal};
+    bgl.KQ kh{bgl.hobj};
+    if (kq.v != 93 || kh.v != 92) return 98407;
+    bgl.KT<int> kt{bglGlobal};
+    if (kt.v != 81) return 98408;
+    bgl.KV kv{bglGlobal};
+    bglGlobal = 9;
+    if (kv.v != 7) return 98409;
+    bgl.KW kwl{lc};
+    if (lc != 9) return 98410;
+    bgl.KW kwg{bglGlobal};
+    if (bglGlobal != 9 || kwg.v != 0) return 98411;
+    bgl.KE ke8{bglGlobal};
+    bglGlobal = 11;
+    if (ke8.v != 61) return 98412;
+    return 0;
+}
+
+// BRACEGL r2: a forwarding template ctor writes through a scalar lvalue in the declaration brace forms.
+int BracegGlForwardingWriteLegs()
+{
+    int li = 5;
+    bgl.KF kf1{li};
+    if (li != 15) return 98421;
+    bgl.KF kf2 = {li};
+    if (li != 25) return 98422;
+    bglGlobal = 5;
+    bgl.KF kf3{bglGlobal};
+    if (bglGlobal != 15) return 98423;
+    short sh = 3;
+    bgl.KFS kfs1{sh};
+    bgl.KFS kfs2 = {sh};
+    if (kfs1.v != 60 || kfs2.v != 60) return 98424;
+    int li2 = 3;
+    bgl.KFS kfs3{li2};
+    if (kfs3.v != 61) return 98425;
+    return 0;
+}
+
+// KMPAREN: the paren forms `KM(x, {1,2})` / `KM(x, {1,2}).v` rank the forwarding `T&&` template by x's
+// category, as clang++ -std=c++20 does (mutable lvalue and prvalue 40, const lvalue 41); master gave 41.
+int kmpGlobal = 7;
+const int kmpConstGlobal = 7;
+
+int KmparenParenCategoryLegs()
+{
+    int lc = 7;
+    const int cl = 7;
+    int* p = &lc;
+    short sh = 7;
+    double d = 7.0;
+    kmp.KMS s{0, 7};
+    kmp.KM pg = kmp.KM(kmpGlobal, {1, 2});
+    kmp.KM pl = kmp.KM(lc, {1, 2});
+    if (pg.v != 40 || pl.v != 40) return 98413;
+    kmp.KM pc = kmp.KM(cl, {1, 2});
+    kmp.KM pcg = kmp.KM(kmpConstGlobal, {1, 2});
+    if (pc.v != 41 || pcg.v != 41) return 98414;
+    kmp.KM pt = kmp.KM(7, {1, 2});
+    kmp.KM ps = kmp.KM(lc + 1, {1, 2});
+    kmp.KM ph = kmp.KM(kmp.hobj, {1, 2});
+    if (pt.v != 40 || ps.v != 40 || ph.v != 40) return 98415;
+    kmp.KM pd = kmp.KM(*p, {1, 2});
+    kmp.KM pf = kmp.KM(s.f, {1, 2});
+    if (pd.v != 40 || pf.v != 40) return 98416;
+    int tv = kmp.KM(kmpGlobal, {1, 2}).v * 1000 + kmp.KM(lc, {1, 2}).v * 10
+        + kmp.KM(7, {1, 2}).v - kmp.KM(cl, {1, 2}).v;
+    if (tv != 40000 + 400 + 40 - 41) return 98417;
+    kmpGlobal = 7;
+    kmp.KMW wg = kmp.KMW(kmpGlobal, {1, 2});
+    kmp.KMW wl = kmp.KMW(lc, {1, 2});
+    if (wg.v != 40 || kmpGlobal != 5 || wl.v != 40 || lc != 5) return 98418;
+    lc = 7;
+    int wv = kmp.KMW(*p, {1, 2}).v;
+    if (wv != 40 || lc != 5) return 98419;
+    kmp.KM psh = kmp.KM(sh, {1, 2});
+    int dv = kmp.KM(d, {1, 2}).v;
+    if (psh.v != 40 || dv != 40) return 98420;
+    return 0;
+}
+
+int KfwdFoldedGlobalCtorLegs()
+{
+    kfwd.KA ka1{kfwd.pgci};
+    kfwd.KA ka2 = {kfwd.pgci};
+    kfwd.KA ka3 = kfwd.KA(kfwd.pgci);
+    if (ka1.v != 61 || ka2.v != 61 || ka3.v != 61) return 98400;
+    kfwd.KA* kap = new kfwd.KA(kfwd.pgci);
+    kfwd.KA* kaq = new kfwd.KA{kfwd.pgci};
+    int kav = kap->v * 100 + kaq->v;
+    delete kap;
+    delete kaq;
+    if (kav != 6161) return 98401;
+    kfwd.KB kb1 = kfwd.KB(kfwd.pgci);
+    kfwd.KB* kbp = new kfwd.KB(kfwd.pgci);
+    int kbv = kbp->v;
+    delete kbp;
+    if (kb1.v != 60 || kbv != 60) return 98402;
+    kfwd.KE ke{kfwd.pgci};
+    kfwd.KT<int> kt{kfwd.pgci};
+    if (ke.v != 61 || kt.v != 81) return 98403;
+    // The forwarded reference is the header object itself; the folded constant still narrows as a constant.
+    kfwd.KP kp = kfwd.KP(kfwd.pgci);
+    kfwd.KN kn{kfwd.pgci};
+    if (kp.v != 90 || kn.v != 70) return 98404;
+    return 0;
+}
+
+// KFOLD: a folded header const global in a brace temporary is the header object itself (`&t` is its
+// address, clang: 90); the constant still narrows as a constant (KN{pgci} stays 70 above).
+int KfoldBraceIdentityLegs()
+{
+    kfwd.KP kp1 = {kfwd.pgci};
+    kfwd.KP* kpn = new kfwd.KP{kfwd.pgci};
+    int kpv = kp1.v * 100 + kpn->v;
+    delete kpn;
+    if (kpv != 9090) return 98430;
+    return 0;
+}
+
+int CppBoolAndAcceptLegs()
+{
+    cppbooland.CppBoolAndExactAnd andExact = 1;
+    if (!(andExact && cppbooland.se(0))) return 51001;
+
+    cppbooland.CppBoolAndExactOr orExact = 0;
+    if (orExact || cppbooland.se(1)) return 51002;
+
+    cppbooland.CppBoolAndBoolOnly boolOnly = default;
+    if (!(boolOnly && cppbooland.se(1))) return 51003;
+    if (!(boolOnly || cppbooland.se(0))) return 51004;
+
+    cppbooland.CppBoolAndExplicitOnly explicitOnly = default;
+    if (!(explicitOnly && cppbooland.se(1))) return 51005;
+    if (!(explicitOnly || cppbooland.se(0))) return 51006;
+
+    cppbooland.CppBoolAndLessExact lessExact = 5;
+    if (!(lessExact < cppbooland.se(0))) return 51007;
+
+    cppbooland.CppBoolAndEqualExact equalExact = 5;
+    if (!(equalExact == cppbooland.se(0))) return 51008;
+
+    cppbooland.CppBoolAndPlusExact plusExact = 5;
+    if (plusExact + cppbooland.se(0) != 77) return 51009;
+
+    cppbooland.CppBoolAndNumOnly numOnly = 5;
+    if (numOnly + cppbooland.se(2) != 7) return 51010;
+    return 0;
+}
+
+// VOLPTR depth 2: a `volatile int**` result overloads to the `const void*` arm (clang); a volatile array
+// keeps volatile at `volatile void*`.
+int VolptrDepth2Legs()
+{
+    if (volptr.d2vint(volptr.getvv()) != 3) return 299600;
+    if (volptr.d2ov(volptr.getvv()) != 2) return 299601;
+    if (volptr.dvVoid(volptr.dvarr) != 6) return 299602;
+    // Deduced U = volatile int: the template instantiation keeps volatile (clang 21 / 32 / 44).
+    if (volptr.dtpp(volptr.getvv()) != 21) return 299603;
+    if (volptr.dtp(volptr.dvarr) != 32) return 299604;
+    if (volptr.dtarr(volptr.dvarr) != 44) return 299605;
+    // Accept set (clang agrees): a deduced U*/U** keeps volatile; a non-dependent int** takes a non-volatile one.
+    volptr.VW w;
+    if (w.m2(volptr.getvv()) != 61) return 299606;
+    if (w.m1(volptr.dvarr) != 62) return 299607;
+    if (volptr.nd2(1, volptr.getpp()) != 2) return 299608;
+    if (volptr.d2ov(volptr.getvv()) != 2) return 299609;
+    return 0;
+}
+
+// Legs 300200-300204 (VOLOUT): an outer-level volatile that the same-depth parameter keeps is accepted
+// (clang accepts each); a `volatile int[N]` argument at a volatile-keeping pointer is accepted.
+int VolOuterAcceptLegs()
+{
+    if (volptr.c_vpp(volptr.getov()) != 2) return 300200;
+    if (volptr.c_cvv(volptr.getov()) != 9) return 300201;
+    if (volptr.c_vpp(volptr.getoarr()) != 2) return 300202;
+    if (volptr.c_vpp(volptr.oarr) != 2) return 300203;
+    if (volptr.c_vip(volptr.vdarr) != 8) return 300204;
+    // Deduced U absorbs the levels at or below it (clang accepts both); the deref result drops the top-level volatile.
+    if (volptr.t_p(volptr.getov()) != 11) return 300205;
+    if (volptr.t_vpp(volptr.getov()) != 12) return 300206;
+    int* dq = *volptr.getov();
+    if (dq != nullptr) return 300207;
+    auto ag = volptr.getov();
+    if (volptr.c_vpp(ag) != 2) return 300208;
+    // Member template: the receiver is not a template argument slot (clang accepts both).
+    volptr.MT ms;
+    if (ms.m(volptr.getov()) != 13) return 300209;
+    if (volptr.t_var(volptr.getov()) != 14) return 300210;
+    // VOLRES positive companions: preserve qualifiers through address and pointer joins.
+    if (volptr.c_vpp(&*volptr.getov()) != 2) return 300211;
+    if (volptr.c_vpp(true ? volptr.getov() : volptr.getov()) != 2) return 300212;
+    if (volptr.c_vpp(&volptr.v2ovp) != 2) return 300213;
+    if (volptr.c_vpp(&volptr.getov()[0]) != 2) return 300214;
+    if (volptr.c_vpp(true ? volptr.getov() : volptr.getpp()) != 2) return 300215;
+    if (volptr.c_vpp(true ? volptr.getpp() : volptr.getov()) != 2) return 300216;
+    int* iq = volptr.getov()[0];
+    if (iq != nullptr) return 300217;
+    // VOLRES r2: `&` of an element / class field keeps its own top-level volatile at level 1.
+    if (volptr.c_vpp(&volptr.garr[1]) != 2) return 300218;
+    if (volptr.c_vpp(&volptr.hv.f) != 2) return 300219;
+    if (volptr.c_vpp(&volptr.hva.fa[1]) != 2) return 300220;
+    volptr.HVA h = default;
+    if (volptr.c_vpp(&h.fa[0]) != 2) return 300221;
+    if (volptr.c_pp(&volptr.hvplain.ga[0]) != 1) return 300222;
+    int* q = volptr.hva.fa[1];
+    if (q != nullptr) return 300223;
+    return 0;
+}
+
+// Legs 299700-299710 (CONVREF; 299710: a by-value operator int() ranks out of int&, so ov(long) wins): a class argument at a non-const scalar `T&` binds the `operator T&()` result,
+// so the callee's write lands in the object (free, member, compound, derived, const object). A const `T&`
+// and a by-value conversion keep their copy (clang++ -std=c++20).
+int ConvrefBindLegs()
+{
+    convref.CN s;
+    if (convref.ffRef(s) != 1 || s.x != 9) return 299700;
+    convref.T t = default;
+    convref.CN m;
+    t.op(m);
+    if (m.x != 9) return 299701;
+    convref.CN c;
+    t -= c;
+    if (c.x != 9) return 299702;
+    convref.CC mc;
+    convref.ffRef(mc);
+    if (mc.x != 9) return 299703;
+    const convref.CC kc{};
+    if (convref.ffRef(kc) != 1 || kc.x != 9) return 299704;
+    convref.CD d;
+    convref.ffRef(d);
+    if (d.x != 9) return 299705;
+    convref.CB b;
+    convref.ffRef(b);
+    if (b.x != 9) return 299706;
+    convref.CN r;
+    if (convref.ffConst(r) != 3 || r.x != 3) return 299707;
+    convref.CV v;
+    if (t.opc(v) != 3) return 299708;
+    convref.CK k;
+    if (convref.ffConst(k) != 3) return 299709;
+    convref.IH h = default;
+    convref.CI ci = default;
+    if (h.ov(ci) != 2) return 299710;
+    return 0;
+}
+
+// Native `alias T` callees; the legs below pass C++ class objects to them.
+int aliasconvSetInt(alias int r) { r = 9; return 1; }
+int aliasconvSetLong(alias long r) { r = 9; return 1; }
+int aliasconvOvInt(alias int r) { r = 9; return 1; }
+int aliasconvOvInt(long v) { return 2; }
+
+// Legs 299800-299806 (ALIASCONV): a class argument at a native non-const `alias T` binds the
+// `operator T&()` result, so the write lands in the object; a by-value `operator T()` picks `long`.
+int AliasConvLegs()
+{
+    convref.IN x = default;
+    if (aliasconvSetInt(x) != 1 || x.store != 9) return 299800;
+    convref.CN y = default;
+    if (aliasconvSetLong(y) != 1 || y.x != 9) return 299801;
+    convref.IC c = default;
+    if (aliasconvSetInt(c) != 1 || c.store != 9) return 299802;
+    convref.IN o = default;
+    if (aliasconvOvInt(o) != 1 || o.store != 9) return 299803;
+    convref.IV v = default;
+    if (aliasconvOvInt(v) != 2) return 299804;
+    convref.CN w = default;
+    if (aliasconvOvInt(w) != 2) return 299805;
+    int lc = 3;
+    if (aliasconvSetInt(lc) != 1 || lc != 9) return 299806;
+    return 0;
+}
+
+struct GidAliasNative { int value = 3; };
+
+T gidAliasMember<T>(alias T x) { x.value = 7; return x; }
+T gidAliasScalar<T>(alias T x) { x = x + 1; return x; }
+T gidAliasTwo<T>(alias T x, T y) { x.value = x.value + y.value; return x; }
+T gidAliasTwoScalar<T>(alias T x, T y) { x = x + y; return x; }
+int gidAliasPick<T>(alias T x) { return 1; }
+int gidAliasPick<T>(T x) { return 2; }
+int gidAliasPickPlain(alias int x) { return 1; }
+int gidAliasPickPlain(int x) { return 2; }
+
+// GIDALIAS: deduction through `alias T` keeps the argument's actual class or scalar type.
+int GidAliasLegs()
+{
+    convref.GidR r = default;
+    convref.GidR rResult = gidAliasMember(r);
+    if (r.value != 7 || rResult.value != 7) return 300400;
+
+    convref.GidBox<int> box = default;
+    convref.GidBox<int> boxResult = gidAliasMember(box);
+    if (box.value != 7 || boxResult.value != 7) return 300401;
+
+    GidAliasNative native = default;
+    GidAliasNative nativeResult = gidAliasMember(native);
+    if (native.value != 7 || nativeResult.value != 7) return 300402;
+
+    int scalar = 3;
+    int scalarResult = gidAliasScalar(scalar);
+    if (scalar != 4 || scalarResult != 4) return 300403;
+
+    convref.GidR explicitR = default;
+    convref.GidR explicitRResult = gidAliasMember<convref.GidR>(explicitR);
+    if (explicitR.value != 7 || explicitRResult.value != 7) return 300404;
+
+    convref.GidBox<int> explicitBox = default;
+    convref.GidBox<int> explicitBoxResult = gidAliasMember<convref.GidBox<int>>(explicitBox);
+    if (explicitBox.value != 7 || explicitBoxResult.value != 7) return 300405;
+
+    GidAliasNative explicitNative = default;
+    GidAliasNative explicitNativeResult = gidAliasMember<GidAliasNative>(explicitNative);
+    if (explicitNative.value != 7 || explicitNativeResult.value != 7) return 300406;
+
+    int explicitScalar = 3;
+    int explicitScalarResult = gidAliasScalar<int>(explicitScalar);
+    if (explicitScalar != 4 || explicitScalarResult != 4) return 300407;
+
+    convref.GidR twoR = default;
+    convref.GidR twoRArg = default;
+    twoRArg.value = 4;
+    convref.GidR twoRResult = gidAliasTwo(twoR, twoRArg);
+    if (twoR.value != 7 || twoRResult.value != 7) return 300408;
+
+    convref.GidBox<int> twoBox = default;
+    convref.GidBox<int> twoBoxArg = default;
+    twoBoxArg.value = 5;
+    convref.GidBox<int> twoBoxResult = gidAliasTwo(twoBox, twoBoxArg);
+    if (twoBox.value != 9 || twoBoxResult.value != 9) return 300409;
+
+    GidAliasNative twoNative = default;
+    GidAliasNative twoNativeArg = default;
+    twoNativeArg.value = 4;
+    GidAliasNative twoNativeResult = gidAliasTwo(twoNative, twoNativeArg);
+    if (twoNative.value != 7 || twoNativeResult.value != 7) return 300410;
+
+    int twoScalar = 3;
+    int twoScalarArg = 4;
+    int twoScalarResult = gidAliasTwoScalar(twoScalar, twoScalarArg);
+    if (twoScalar != 7 || twoScalarResult != 7) return 300411;
+
+    // Generic alias/value overloads follow the native lvalue/rvalue ranking rule.
+    int rankValue = 3;
+    if (gidAliasPick(3) != 2) return 300412;
+    if (gidAliasPick<int>(3) != 2) return 300413;
+    if (gidAliasPick(rankValue) != 1) return 300414;
+    if (gidAliasPick<int>(rankValue) != 1) return 300415;
+    if (gidAliasPick(rankValue + 1) != 2) return 300416;
+    if (gidAliasPick<int>(rankValue + 1) != 2) return 300417;
+    if (gidAliasPickPlain(3) != 2) return 300418;
+    if (gidAliasPickPlain(rankValue) != 1) return 300419;
+    return 0;
+}
+
+// Legs 300700-300707 (NESTCALL): a static member function of a nested class inside a C++ class
+// template instance is called by its CFlat spelling ('tp.TT<int>.In.h()'); values per clang++ -std=c++20.
+import cpp "library/cpp_tpl_member_wording.h";
+int NestcallLegs()
+{
+    if (tp.TT<int>.In.h() != 8) return 300700;
+    if (tp.TT2<int, double>.In.Deep.z() != 20) return 300701;
+    if (tp.TT<ns.X>.In.h() != 8) return 300702;
+    if (tp.TT<tp.TT<int>>.In.h() != 8) return 300703;
+    if (tp.TT2<int, double>.In.h() != 18) return 300704;
+    if (tp.TT<int>.In.o(1) != 31) return 300705;
+    if (tp.TT<int>.In.o(1.0) != 32) return 300706;
+    if (ns.A.B.h() != 41) return 300707;
+    if (tp.TT<i64>.In.h() != 8) return 300708;
+    if (tp.TT<u8>.In.h() != 8) return 300709;
+    if (tp.TT<float>.In.h() != 8) return 300710;
+    return 0;
+}
+
+// Legs 300720-300731 (NESTDATA): static data, a nested-class return and a function address of a
+// nested class inside a C++ class-template instance bind like clang++ -std=c++20.
+int NestdataLegs()
+{
+    if (tp.TT<int>.In.d != 9) return 300720;
+    tp.TT<int>.In.d = 5;
+    if (tp.TT<int>.In.d != 5) return 300721;
+    if (tp.TT<i64>.In.d != 9) return 300722;
+    if (tp.TT<ns.X>.In.d != 9) return 300723;
+    if (tp.TT2<int, double>.In.d != 19) return 300724;
+    if (tpd.TD<int>.In.cd != 52) return 300725;
+    if (tpd.TD<int>.In.ce != 53) return 300726;
+    int* p = &tpd.TD<int>.In.d;
+    *p = 7;
+    if (tpd.TD<int>.In.d != 7) return 300727;
+    auto r = tpd.TD<int>.In.mk();
+    if (r.v != 54) return 300728;
+    auto fp = &tp.TT<int>.In.h;
+    if (fp() != 8) return 300729;
+    auto fq = &tpd.TD<int>.In.h;
+    if (fq() != 50) return 300730;
+    if (tp.TT<tp.TT<int>>.In.d != 9) return 300731;
+    return 0;
+}
+
+// LIVECAST 300300-300319: live C++ pointer conversions work for casts, initialization and call arguments.
+int LivecastPointerConversionLegs()
+{
+    livecast.LivePP pp = default;
+    int** ppCast = (int**)pp;
+    if (livecast.takeIntPP(ppCast) != 401) return 300300;
+    int** ppAssigned = pp;
+    if (livecast.takeIntPP(ppAssigned) != 401) return 300301;
+    if (livecast.takeIntPP(pp) != 401) return 300302;
+
+    livecast.LiveConstPP cpp = default;
+    livecast.ConstPP cppCast = (livecast.ConstPP)cpp;
+    if (cppCast != &livecast.constPPslot) return 300303;
+    livecast.ConstPP cppAssigned = cpp;
+    if (cppAssigned != &livecast.constPPslot) return 300304;
+    if (livecast.takeConstIntPP(cpp) != 403) return 300305;
+
+    livecast.LiveMid mid = default;
+    livecast.Mid midCast = (livecast.Mid)mid;
+    if (livecast.takeMid(midCast) != 404) return 300306;
+    livecast.Mid midAssigned = mid;
+    if (livecast.takeMid(midAssigned) != 404) return 300307;
+    if (livecast.takeMid(mid) != 404) return 300308;
+
+    livecast.LiveVoid v = default;
+    void* voidCast = (void*)v;
+    if (livecast.takeVoid(voidCast) != 405) return 300309;
+    void* voidAssigned = v;
+    if (livecast.takeVoid(voidAssigned) != 405) return 300310;
+    if (livecast.takeVoid(v) != 405) return 300311;
+
+    livecast.LiveVoidPP vpp = default;
+    void** voidPPCast = (void**)vpp;
+    if (livecast.takeVoidPP(voidPPCast) != 406) return 300312;
+    void** voidPPAssigned = vpp;
+    if (livecast.takeVoidPP(voidPPAssigned) != 406) return 300313;
+    if (livecast.takeVoidPP(vpp) != 406) return 300314;
+
+    livecast.RefBoth refs = default;
+    int** refLvalue = (int**)refs;
+    if (livecast.takeIntPP(refLvalue) != 401) return 300315;
+    int** refRvalue = (int**)livecast.makeRefBoth();
+    if (livecast.takeIntPP(refRvalue) != 402) return 300316;
+
+    livecast.LiveMid mix = default;
+    livecast.Mid mixCast = (livecast.Mid)mix;
+    if (livecast.takeMid(mixCast) != 404) return 300317;
+    livecast.Mid mixAssigned = mix;
+    if (livecast.takeMid(mixAssigned) != 404 || livecast.takeMid(mix) != 404) return 300317;
+
+    livecast.BothVoidPP both = default;
+    int** bothPPCast = (int**)both;
+    if (livecast.takeIntPP(bothPPCast) != 401) return 300318;
+    int** bothPPAssigned = both;
+    if (livecast.takeIntPP(bothPPAssigned) != 401 || livecast.takeIntPP(both) != 401) return 300318;
+    livecast.ExplicitPP explicitPP = default;
+    int** explicitCast = (int**)explicitPP;
+    if (livecast.takeIntPP(explicitCast) != 401) return 300318;
+    void* bothVoidCast = (void*)both;
+    if (livecast.takeVoid(bothVoidCast) != 405) return 300319;
+    void* bothVoidAssigned = both;
+    if (livecast.takeVoid(bothVoidAssigned) != 405 || livecast.takeVoid(both) != 405) return 300319;
+
+    // LIVECAST r2: the same void* parameter accepts object pointers returned by live operators.
+    livecast.LivePP voidPP = default;
+    if (livecast.takeVoidFromPP(voidPP) != 413) return 300320;
+    livecast.LiveConstPP voidConstPP = default;
+    if (livecast.takeVoidFromConstPP(voidConstPP) != 414) return 300321;
+    livecast.LiveCP constP = default;
+    expect_error("no overload") { livecast.takeVoid(constP); }
+    // LIVECAST r4: operator C*() reaching void* never outranks the same operator's C* sibling
+    // (clang: identity tail beats to-void*; derived-to-base beats to-void* by 4.4).
+    cppi.T70Conv ownLvalue = cppi.T70Conv();
+    if (cppi.t70_conv_pick(ownLvalue) != 31) return 300322;
+    if (cppi.t70_conv_pick(std.move(ownLvalue)) != 31) return 300323;
+    cppi.T70Der ownDerived = cppi.T70Der();
+    if (cppi.t70_der_pick(std.move(ownDerived)) != 1) return 300324;
     return 0;
 }

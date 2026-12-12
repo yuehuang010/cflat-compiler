@@ -3747,7 +3747,7 @@ static void CarryCommonFunctionSignature(LLVMBackend* compiler, LLVMBackend::Typ
 void MainListener::JoinTernaryPointerShape(LLVMBackend::TypedValue& result,
                                            const LLVMBackend::TypedValue& trueArm,
                                            const LLVMBackend::TypedValue& falseArm,
-                                           bool inCallArgument) {
+                                           bool inCallArgument, bool preserveVolatileMask) {
         auto armDepth = [](const LLVMBackend::TypedValue& arm) {
             if (arm.hasSourceType && arm.sourceType.Pointer)
                 return arm.sourceType.ValuePointerDepth();
@@ -3858,6 +3858,30 @@ void MainListener::JoinTernaryPointerShape(LLVMBackend::TypedValue& result,
         result.pointerDepth = trueArm.pointerDepth;
         result.elemPointer = trueArm.elemPointer;
         result.sourceTypeName = trueArm.sourceTypeName;
+        if (preserveVolatileMask && trueArm.hasSourceType && falseArm.hasSourceType
+            && trueArm.sourceType.Pointer && falseArm.sourceType.Pointer
+            && trueArm.sourceType.TypeName == falseArm.sourceType.TypeName
+            && trueArm.sourceType.ValuePointerDepth() == falseArm.sourceType.ValuePointerDepth())
+        {
+            const uint32_t volatileMask = trueArm.sourceType.CxxVolatileMask
+                | falseArm.sourceType.CxxVolatileMask;
+            if (volatileMask != 0 || trueArm.sourceType.IsCxxPointeeVolatile
+                || falseArm.sourceType.IsCxxPointeeVolatile)
+            {
+                auto sourceType = trueArm.sourceType;
+                sourceType.CxxVolatileMask = volatileMask;
+                sourceType.CxxTopLevelVolatile = false;
+                sourceType.IsCxxPointeeVolatile = trueArm.sourceType.IsCxxPointeeVolatile
+                    || falseArm.sourceType.IsCxxPointeeVolatile;
+                sourceType.CxxSpelledCvrQualifier = trueArm.sourceType.CxxSpelledCvrQualifier
+                    || falseArm.sourceType.CxxSpelledCvrQualifier;
+                const uint32_t pointeeBits = LLVMBackend::TypeAndValue::ConstBitsBelow(resultDepth);
+                sourceType.ConstMask = (sourceType.ConstMask & ~pointeeBits)
+                    | result.cxxPointeeConstMask;
+                result.sourceType = std::move(sourceType);
+                result.hasSourceType = true;
+            }
+        }
     }
 
 /*
@@ -8005,7 +8029,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             result.arithNarrowWidth = (trueBr != nullptr ? trueShape : falseShape).arithNarrowWidth;
             JoinTernaryPointerShape(result, trueBr != nullptr ? trueShape : falseShape,
                                     trueBr != nullptr ? trueShape : falseShape,
-                                    inCallArgument_ || inCxxCallArgument_);
+                                    inCallArgument_ || inCxxCallArgument_, true);
             JoinTernaryClassPointee(result, trueBr != nullptr ? trueShape : falseShape,
                                     trueBr != nullptr ? trueShape : falseShape);
             const auto& onlyShape = trueBr != nullptr ? trueShape : falseShape;
@@ -8361,6 +8385,9 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             if (auto* cast = llvm::dyn_cast<llvm::CastInst>(arm)) return cast->getSrcTy();
             return arm->getType();
         };
+        // Scalar arms of different types (width or signedness) join through a conversion: a prvalue (clang).
+        const bool scalarArmTypesDiffer = trueValue != nullptr && falseValue != nullptr
+            && (armSourceType(trueValue) != armSourceType(falseValue) || trueUnsigned != falseUnsigned);
         if (addressOperand && trueValue != nullptr && falseValue != nullptr
             && !trueValue->getType()->isPointerTy() && !falseValue->getType()->isPointerTy())
         {
@@ -8740,7 +8767,8 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
         const bool scalarLvalueJoin = !cxxRecordJoin && trueValue != nullptr
             && (trueValue->getType()->isIntegerTy() || trueValue->getType()->isFloatingPointTy())
             && (trueShape.isExplicitMove || !trueSlotRewritten)
-            && (falseShape.isExplicitMove || !falseSlotRewritten);
+            && (falseShape.isExplicitMove || !falseSlotRewritten)
+            && !scalarArmTypesDiffer;
         const bool collapseSinkJoin = collapseLvalueSink && isOwningRecordValue(trueValue)
             && isOwningRecordValue(falseValue)
             && isAddressableLvalue(trueValue, trueStorage)
@@ -8838,6 +8866,20 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             && truePointerArmType.TypeName == falsePointerArmType.TypeName
             && truePointerArmType.PointerDepth == falsePointerArmType.PointerDepth
             && samePointeeConst;
+        // `c op= (g ? p : q)` with same-type pointer lvalue arms: the C++ `T*&` operand binds the selected
+        // slot (clang). Prvalue arms (nullptr, `p + 1`, a cast) and owning arms keep their refusal / join.
+        const bool compoundPointerOperandJoin = compoundOperand && trueValue != nullptr && falseValue != nullptr
+            && trueValue->getType()->isPointerTy() && falseValue->getType()->isPointerTy()
+            && trueStorage != nullptr && falseStorage != nullptr
+            && !trueArmIsRvalue && !falseArmIsRvalue
+            && !trueShape.isExplicitMove && !falseShape.isExplicitMove
+            && !trueAlias && !falseAlias && !trueTempField && !falseTempField
+            && !isBorrowedTernaryArm(trueStorage) && !isBorrowedTernaryArm(falseStorage)
+            && pointerSlotArm(trueStorage) && pointerSlotArm(falseStorage)
+            && !trueSlotRewritten && !falseSlotRewritten
+            && truePointerArmType.TypeName == falsePointerArmType.TypeName
+            && truePointerArmType.PointerDepth == falsePointerArmType.PointerDepth
+            && samePointeeConst;
         // A moved arm of a record (CFlat or C++) zeroes its source here; a consumer reading the
         // storage join (construct, or a conversion operator) restores the selected source first.
         const bool zeroedMoveArms = cxxRecordJoin && !cxxTernaryDecl && loweredJoinTemp == nullptr
@@ -8909,7 +8951,8 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
         // T197: an owned closure join is a fresh value, not an lvalue; a storage PHI here made
         // a nested callee load through an untyped pointer (null-callee ICE).
         else if (!closureJoinOwnsArms
-            && (cxxRecordJoin || scalarLvalueJoin || valueLvalueJoin || pointerSlotJoin)
+            && (cxxRecordJoin || scalarLvalueJoin || valueLvalueJoin || pointerSlotJoin
+                || compoundPointerOperandJoin)
             && trueStorage != nullptr && falseStorage != nullptr)
         {
             auto* cxxStoragePhi = compiler->builder->CreatePHI(
@@ -9172,9 +9215,17 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                 && !trueShape.isExplicitMove && !falseShape.isExplicitMove)
             || (compoundOperand && (isExplicitValueCastArm(expressionTrueCtx)
                 || isExplicitValueCastArm(expressionFalseCtx)));
+        // A scalar join with a prvalue arm, a cast arm or differing arm types is a prvalue ([expr.cond]):
+        // only `c ? a : b` over two same-type lvalues names a slot. C++ operator operands keep their verdict above.
+        if (!compoundOperand && !assignmentTarget && resultValue != nullptr && !resultValue->getType()->isPointerTy()
+            && (resultValue->getType()->isIntegerTy() || resultValue->getType()->isFloatingPointTy())
+            && (trueArmIsRvalue || falseArmIsRvalue || scalarArmTypesDiffer
+                || isExplicitValueCastArm(expressionTrueCtx) || isExplicitValueCastArm(expressionFalseCtx)))
+            result.isRvalue = true;
         // r3: a `?:` of narrow int arms keeps the wider arm mark (both arms narrow, one runtime).
         result.arithNarrowWidth = LLVMBackend::ArithResultNarrowWidth(trueShape, falseShape);
-        JoinTernaryPointerShape(result, trueShape, falseShape, inCallArgument_ || inCxxCallArgument_);
+        JoinTernaryPointerShape(result, trueShape, falseShape,
+                                inCallArgument_ || inCxxCallArgument_, true);
         JoinTernaryClassPointee(result, trueShape, falseShape);
         if (!referenceJoinClass.empty() && result.value != nullptr
             && result.value->getType()->isPointerTy())
@@ -10846,7 +10897,8 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
             JoinElementBorrow(compiler, result, lhsTv, rhsShape);
             JoinConditionalViewFieldBorrow(result, lhsTv, rhsShape);
             // Both arms named one raw pointer shape: the '??' join carries it like a '?:' join.
-            JoinTernaryPointerShape(result, lhsTv, rhsShape, inCallArgument_ || inCxxCallArgument_);
+            JoinTernaryPointerShape(result, lhsTv, rhsShape,
+                                    inCallArgument_ || inCxxCallArgument_, false);
             JoinTernaryClassPointee(result, lhsTv, rhsShape);
             bool joinedIsCoreUniqueStruct = false;
             if (joined != nullptr)
@@ -11339,7 +11391,8 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
                 selectValue = CloneTernaryClosureValue(selectValue, ctx);
                 LLVMBackend::TypedValue result{ selectValue, joinUnsigned };
                 result.isAlias = compiler->IsAliasValue(selectValue);
-                JoinTernaryPointerShape(result, trueShape, falseShape, inCallArgument_ || inCxxCallArgument_);
+                JoinTernaryPointerShape(result, trueShape, falseShape,
+                                        inCallArgument_ || inCxxCallArgument_, true);
                 JoinTernaryClassPointee(result, trueShape, falseShape);
                 JoinConditionalStackCharBufferBorrow(result, trueShape, falseShape);
                 JoinConditionalViewFieldBorrow(result, trueShape, falseShape);

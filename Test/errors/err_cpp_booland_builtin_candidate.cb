@@ -1,0 +1,43 @@
+import cpp "cpp_interop_booland.hpp";
+import cpp "cpp_interop_booland_global.hpp";
+
+extern int main()
+{
+    expect_error("use of overloaded operator '&&' is ambiguous") {
+        CppBoolAndGlobalRI a = 1;
+        if (a && cppBoolAndGlobalSe(0)) { int value = 1; }
+    }
+    expect_error("use of overloaded operator '||' is ambiguous") {
+        CppBoolAndGlobalRI a = 0;
+        if (a || cppBoolAndGlobalSe(1)) { int value = 1; }
+    }
+    expect_error("use of overloaded operator '&&' is ambiguous") {
+        cppbooland.CppBoolAndRI a = 1;
+        if (a && cppbooland.se(0)) { int value = 1; }
+    }
+    expect_error("use of overloaded operator '||' is ambiguous") {
+        cppbooland.CppBoolAndRI a = 0;
+        if (a || cppbooland.se(1)) { int value = 1; }
+    }
+    expect_error("use of overloaded operator '&&' is ambiguous") {
+        cppbooland.CppBoolAndExplicitRI a = 1;
+        if (a && cppbooland.se(0)) { int value = 1; }
+    }
+    expect_error("use of overloaded operator '||' is ambiguous") {
+        cppbooland.CppBoolAndExplicitRI a = 0;
+        if (a || cppbooland.se(1)) { int value = 1; }
+    }
+    expect_error("use of overloaded operator '<' is ambiguous") {
+        cppbooland.CppBoolAndRINum a = 5;
+        bool value = a < cppbooland.se(0);
+    }
+    expect_error("use of overloaded operator '==' is ambiguous") {
+        cppbooland.CppBoolAndRINum a = 5;
+        bool value = a == cppbooland.se(0);
+    }
+    expect_error("use of overloaded operator '+' is ambiguous") {
+        cppbooland.CppBoolAndRINum a = 5;
+        int value = a + cppbooland.se(0);
+    }
+    return 0;
+}

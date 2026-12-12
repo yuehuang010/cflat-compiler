@@ -1,0 +1,33 @@
+// A pointer `?:` whose arms are not same-type lvalues is a prvalue: a C++ `int*&` operand refuses it (clang).
+import cpp "cpp_hrefptr.hpp";
+
+extern int main()
+{
+    hrefptr.PM m;
+    hrefptr.PF f;
+    hrefptr.PC c;
+    int a = 3;
+    int b = 5;
+    bool t = true;
+    int* pa = &a;
+    int* pb = &b;
+    const int* qb = &b;
+    expect_error("cannot bind an rvalue") {
+        m += (t ? pa : nullptr);
+    }
+    expect_error("cannot bind a pointer rvalue") {
+        m += (t ? pa : pb + 1);
+    }
+    expect_error("cannot bind an rvalue") {
+        m += (t ? pa : (int*)pb);
+    }
+    expect_error("cannot bind an rvalue") {
+        m += (t ? pa : qb);
+    }
+    expect_error("cannot bind its right operand") {
+        f += (t ? pa : nullptr);
+    }
+    expect_error("pointee const would need to be added") {
+        c += (t ? pa : pb);
+    }
+}

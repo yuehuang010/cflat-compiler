@@ -305,6 +305,38 @@ bool CxxSpellingHasVolatileTarget(const std::string& spelling)
         }
         return false;
 }
+uint32_t CxxSpellingVolatileMask(const std::string& spelling)
+{
+        if (spelling.find('(') != std::string::npos) return 0;
+        // Only the declarator before a reference marker is a pointer chain.
+        const std::string s = spelling.substr(0, spelling.find('&'));
+        int stars = 0;
+        int depth = 0;
+        for (char c : s)
+        {
+            if (c == '<') ++depth;
+            else if (c == '>') --depth;
+            else if (depth == 0 && c == '*') ++stars;
+        }
+        uint32_t mask = 0;
+        int seen = 0;
+        depth = 0;
+        for (size_t i = 0; i < s.size(); ++i)
+        {
+            const char c = s[i];
+            if (c == '<') ++depth;
+            else if (c == '>') --depth;
+            else if (depth == 0 && c == '*') ++seen;
+            else if (depth == 0 && s.compare(i, 8, "volatile") == 0)
+            {
+                const bool leftOk = i == 0 || !(std::isalnum((unsigned char)s[i - 1]) || s[i - 1] == '_');
+                const bool rightOk = i + 8 >= s.size() || !(std::isalnum((unsigned char)s[i + 8]) || s[i + 8] == '_');
+                // A volatile after every star qualifies the pointer object itself: not a pointee level.
+                if (leftOk && rightOk && seen < stars) mask |= 1u << (stars - seen - 1);
+            }
+        }
+        return mask;
+}
 bool CxxParamIsConstRefToPointer(const std::string& spelling)
 {
         std::string s = spelling;

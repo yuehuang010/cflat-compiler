@@ -1,0 +1,12 @@
+import cpp "cpp_convref.hpp";
+
+expect_error("cannot take a mutable pointer to 'x': it is declared const") {
+    T gidAliasConst<T>(alias T x) { x.value = 7; return x; }
+    extern int main() {
+        const convref.GidR x = default;
+        convref.GidR result = gidAliasConst(x);
+        return result.value;
+    }
+}
+
+extern int main() { return 0; }

@@ -5363,6 +5363,10 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                 right, returnNV.TypeAndValue, constCheckReturnTV, from, to))
             LogErrorContext(errCtx, std::format("cannot return '{}' as '{}': the conversion discards const",
                 from, to));
+        else if (std::string vfrom, vto; right != nullptr && !retFunctionSlot
+            && compiler->ConversionDiscardsVolatile(returnNV.TypeAndValue, constCheckReturnTV, vfrom, vto))
+            LogErrorContext(errCtx, std::format("cannot return '{}' as '{}': the conversion discards volatile "
+                "qualifier of its pointee", vfrom, vto));
         // Coerce the returned value to the function-pointer return type (thin vs
         // fat): a named function, a thin function<> value, or a fat closure value.
         if (right && returnFnPtrTV.IsFunctionPointer && !encodedAliasReturnSlot)

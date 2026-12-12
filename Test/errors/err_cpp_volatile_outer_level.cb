@@ -1,0 +1,92 @@
+// VOLOUT: volatile on an OUTER pointer level (`int* volatile*`) and a `volatile int[N]` decaying to `int*`
+// drop volatile at a call argument, an assignment or declaration init, and a return (clang refuses each).
+import cpp "cpp_volptr.hpp";
+
+expect_error("discards volatile qualifier of its pointee") {
+    int** rf() { return volptr.getov(); }
+}
+
+extern int main()
+{
+    expect_error("discard the volatile qualifier of its pointee") {
+        int a = volptr.c_pp(volptr.getov());
+    }
+    expect_error("discard the volatile qualifier of its pointee") {
+        int b = volptr.c_cvoid(volptr.getov());
+    }
+    expect_error("discard the volatile qualifier of its pointee") {
+        int c = volptr.t_pp(volptr.getov());
+    }
+    expect_error("discards volatile qualifier of its pointee") {
+        int** d = volptr.getov();
+    }
+    expect_error("discards volatile qualifier of its pointee") {
+        int** e = volptr.getoarr();
+    }
+    expect_error("discard the volatile qualifier of its pointee") {
+        int f = volptr.c_pp(volptr.oarr);
+    }
+    expect_error("discards volatile qualifier of its pointee") {
+        int* g = volptr.vdarr;
+    }
+    // A pack of `Us**` keeps the written pattern's levels: the outer volatile is refused (clang refuses).
+    expect_error("discard the volatile qualifier of its pointee") {
+        int ev = volptr.t_varpp(volptr.getov());
+    }
+    // The outer level survives an auto local (clang refuses both).
+    expect_error("discard the volatile qualifier of its pointee") {
+        auto ea = volptr.getov();
+        int ec = volptr.c_pp(ea);
+    }
+    expect_error("discards volatile qualifier of its pointee") {
+        auto eb = volptr.getov();
+        int** ed = eb;
+    }
+    expect_error("discards volatile qualifier of its pointee") {
+        int** va = &*volptr.getov();
+    }
+    expect_error("discards volatile qualifier of its pointee") {
+        int** vb = true ? volptr.getov() : volptr.getov();
+    }
+    expect_error("discard the volatile qualifier of its pointee") {
+        int vc = volptr.c_pp(true ? volptr.getov() : volptr.getov());
+    }
+    expect_error("discards volatile qualifier of its pointee") {
+        int** vd = &volptr.v2ovp;
+    }
+    expect_error("discards volatile qualifier of its pointee") {
+        int** ve = &volptr.getov()[0];
+    }
+    expect_error("discards volatile qualifier of its pointee") {
+        int** vf = true ? volptr.getov() : volptr.getpp();
+    }
+    expect_error("discards volatile qualifier of its pointee") {
+        int** vg = true ? volptr.getpp() : volptr.getov();
+    }
+    expect_error("discard the volatile qualifier of its pointee") {
+        int vh = volptr.c_pp(true ? volptr.getov() : volptr.getpp());
+    }
+    expect_error("discard the volatile qualifier of its pointee") {
+        int vi = volptr.c_pp(true ? volptr.getpp() : volptr.getov());
+    }
+    expect_error("discards volatile qualifier of its pointee") {
+        int** vj = &volptr.garr[0];
+    }
+    expect_error("discard the volatile qualifier of its pointee") {
+        int vk = volptr.c_pp(&volptr.garr[1]);
+    }
+    expect_error("discards volatile qualifier of its pointee") {
+        int** vl = &volptr.hv.f;
+    }
+    expect_error("discards volatile qualifier of its pointee") {
+        int** vm = &volptr.hva.fa[1];
+    }
+    expect_error("discard the volatile qualifier of its pointee") {
+        int vn = volptr.c_pp(&volptr.hva.fa[1]);
+    }
+    expect_error("discards volatile qualifier of its pointee") {
+        volptr.HVA h = default;
+        int** vo = &h.fa[0];
+    }
+    return 0;
+}

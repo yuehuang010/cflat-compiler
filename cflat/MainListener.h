@@ -5273,6 +5273,12 @@ public:
                                    const LLVMBackend::DeclTypeAndValue& declType,
                                    const std::string& name, size_t line,
                                    std::vector<std::pair<std::string, llvm::AllocaInst*>>& allocList);
+    // Builds the paren constructor arguments of a C++ class into slotValue (a declaration local or a
+    // new block). The declaration path and `new T(args)` with a braced sub-list share it.
+    bool EmitCxxParenConstructorArgs(const std::string& typeName, llvm::Value* slotValue,
+                                     CFlatParser::ArgumentExpressionListContext* ctorArgs,
+                                     antlr4::ParserRuleContext* direct, size_t line,
+                                     bool hasNonemptyDeclarationBrace);
     /*
      * `auto x = C(...)` deduces C: the resolved name of the C++ class the spelled call builds, or
      * empty when the call is not a plain class construction (shadowed by a function or template).
@@ -6745,7 +6751,7 @@ public:
     static void JoinTernaryPointerShape(LLVMBackend::TypedValue& result,
                                         const LLVMBackend::TypedValue& trueArm,
                                         const LLVMBackend::TypedValue& falseArm,
-                                        bool inCallArgument);
+                                        bool inCallArgument, bool preserveVolatileMask);
     // Appends a raw owning LOCAL pointer arm of a '?:' / '??' join as a conditional move source.
     // Returns false (nothing appended) for every other shape, which keeps the existing path.
     bool CollectOwningLocalPointerArm(const LLVMBackend::TypedValue& shape, llvm::Value* value,
@@ -7354,7 +7360,8 @@ public:
         llvm::Value* rhsBitfieldStorage = nullptr,
         antlr4::ParserRuleContext* enumCompoundRefusalCtx = nullptr,
         const std::string& enumCompoundOperator = std::string(),
-        bool* cxxFreeOperatorSelected = nullptr);
+        bool* cxxFreeOperatorSelected = nullptr,
+        const std::string& writtenOperatorForDiagnostic = std::string());
 
     LLVMBackend::TypedValue ParseMultiplicativeExpression(CFlatParser::MultiplicativeExpressionContext* ctx,
                                                            ResultUse use = ResultUse::Value);

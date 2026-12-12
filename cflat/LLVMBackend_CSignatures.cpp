@@ -1224,6 +1224,7 @@ bool LLVMBackend::MapRawSig(const cflat_cinterop::RawSig& r, CSigEntry& e)
         e.selectedStaticCalleeType = r.selectedStaticCalleeType;
         e.selectedStaticCalleeIsTemplate = r.selectedStaticCalleeIsTemplate;
         e.selectedCalleeDeducedParams = r.selectedCalleeDeducedParams;
+        e.selectedCalleeWrittenLevels = r.selectedCalleeWrittenLevels;
         e.selectedCalleeOperator = r.selectedCalleeOperator;
         e.retSpelling = r.retType;
         e.defaultArgs = r.defaultArgs;
@@ -1353,6 +1354,7 @@ bool LLVMBackend::MapRawSig(const cflat_cinterop::RawSig& r, CSigEntry& e)
                 e.ret.ConstMask = mask;
         if (r.isCxx && CxxSpellingHasVolatileTarget(r.retType))
             e.ret.IsCxxPointeeVolatile = true;
+        if (r.isCxx) e.ret.CxxVolatileMask = CxxSpellingVolatileMask(r.retType);
         e.ret.RecordSpelledSinglePointerDepth();
         for (size_t i = 0; i < r.paramTypes.size(); ++i)
         {
@@ -1507,6 +1509,7 @@ void LLVMBackend::RebindCxxCachedSignatures(std::vector<CSigEntry>& sigs)
             raw.selectedStaticCalleeType = cached.selectedStaticCalleeType;
             raw.selectedStaticCalleeIsTemplate = cached.selectedStaticCalleeIsTemplate;
             raw.selectedCalleeDeducedParams = cached.selectedCalleeDeducedParams;
+            raw.selectedCalleeWrittenLevels = cached.selectedCalleeWrittenLevels;
             raw.selectedCalleeOperator = cached.selectedCalleeOperator;
             raw.paramNames = cached.paramNames;
             raw.defaultArgs = cached.defaultArgs;
@@ -2465,6 +2468,12 @@ bool LLVMBackend::MapRawGlobal(const cflat_cinterop::RawGlobalVar& r, CGlobalEnt
         // A C++ reference global (`int &g`, static member `int &S::r`) is a slot holding the referent's
         // address: an lvalue of the referent, marked like a reference field (not a plain pointer).
         if (cxxBoundary && !isArray) MarkCxxReferenceField(r.ctype, e.type, true);
+        if (cxxBoundary && !isArray)
+            e.type.CxxTopLevelVolatile = r.isTopLevelVolatile;
+        // A C++ `volatile T name[N]` global: its element is volatile, decays to a `volatile T*`.
+        if (cxxBoundary && isArray && CxxSpellingHasVolatileTarget(r.ctype)) e.type.IsCxxPointeeVolatile = true;
+        // Outer volatile levels: an array decays to a pointer to its element, one level deeper.
+        if (cxxBoundary) e.type.CxxVolatileMask = CxxSpellingVolatileMask(isArray ? r.ctype + "*" : r.ctype);
         // A C global carries its exact spelled levels (an array's mask is its element's); a mask
         // no CFlat spelling covers (`int *const *`) stays exact and shallow, like a C++ one (R11).
         if (!cxxBoundary && !e.type.IsFunctionPointer && !e.type.IsArrayView)
@@ -2948,8 +2957,9 @@ bool LLVMBackend::MaterializeCxxGlobalTypedef(const std::string& name)
         else if (mapped.ElemPointer) spelled += "*";
         if (spelled == name) return false;
         typeAliases[name] = spelled;
-        if (mapped.Pointer && !mapped.ElemPointer && CxxSpellingHasConstPointee(target))
-            typeAliasConstMasks[name] = 1;
+        const uint32_t pointeeConstMask = mapped.PointeeConstMask();
+        if (pointeeConstMask != 0)
+            typeAliasConstMasks[name] = pointeeConstMask;
         if (mapped.IsCxxNullptrT) cxxNullptrTAliases_.insert(name);
         return true;
     }
@@ -3190,6 +3200,7 @@ void LLVMBackend::MapRawRecords(const cflat_cinterop::ExtractResult& raw, std::v
                 fe.isAnonymousMember = f.isAnonymousMember;
                 fe.isZeroSize = f.isZeroSize;
                 fe.isConst = f.isConst;
+                fe.isTopLevelVolatile = f.isTopLevelVolatile;
                 fe.isMutable = f.isMutable;
                 fe.inherited = f.inherited;
                 fe.offsetBytes = f.offsetBytes;

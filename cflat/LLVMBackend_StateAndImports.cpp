@@ -2484,6 +2484,8 @@ nlohmann::json LLVMBackend::TvToJson(const TypeAndValue& tv)
         if (s.IsCxxRefToPointer) j["crp"] = true;
         if (s.CxxRefLevel >= 0) j["cxr"] = static_cast<int>(s.CxxRefLevel);
         if (s.IsCxxPointeeVolatile) j["cpv"] = true;
+        if (s.CxxTopLevelVolatile) j["ctv"] = true;
+        if (s.CxxVolatileMask) j["cvm"] = static_cast<int64_t>(s.CxxVolatileMask);
         if (s.CxxSpelledCvrQualifier) j["cscq"] = true;
         if (s.ConstMask) j["cm"] = static_cast<int64_t>(s.ConstMask);
         if (s.IsCxxNullptrT) j["cnt"] = true;
@@ -2574,6 +2576,8 @@ LLVMBackend::TypeAndValue LLVMBackend::TvFromJson(const SjVal& j)
         s.IsCxxRefToPointer = j.value("crp", false);
         s.CxxRefLevel = static_cast<int8_t>(j.value("cxr", -1));
         s.IsCxxPointeeVolatile = j.value("cpv", false);
+        s.CxxTopLevelVolatile = j.value("ctv", false);
+        s.CxxVolatileMask = static_cast<uint32_t>(j.value("cvm", 0));
         s.CxxSpelledCvrQualifier = j.value("cscq", false);
         s.ConstMask = static_cast<uint32_t>(j.value("cm", 0));
         s.IsCxxNullptrT = j.value("cnt", false);
@@ -2767,6 +2771,7 @@ nlohmann::json LLVMBackend::SigToJson(const CSigEntry& e, CCachePathTable* files
         if (!e.selectedStaticCalleeType.empty()) j["ssct"] = e.selectedStaticCalleeType;
         if (e.selectedStaticCalleeIsTemplate) j["sscti"] = true;
         if (!e.selectedCalleeDeducedParams.empty()) j["scdp"] = e.selectedCalleeDeducedParams;
+        if (!e.selectedCalleeWrittenLevels.empty()) j["scwl"] = e.selectedCalleeWrittenLevels;
         // paramNames repeats the names already serialized into "ps" for almost every C signature.
         // Compare against the SERIALIZED slot, so "pnq" means exactly what the reader rebuilds.
         bool namesMatchSlots = !e.paramNames.empty() && e.paramNames.size() == ps.size();
@@ -2842,6 +2847,7 @@ LLVMBackend::CSigEntry LLVMBackend::SigFromJson(const SjVal& j, const CCachePath
         e.selectedStaticCalleeType = j.value("ssct", std::string());
         e.selectedStaticCalleeIsTemplate = j.value("sscti", false);
         e.selectedCalleeDeducedParams = j.value("scdp", std::string());
+        e.selectedCalleeWrittenLevels = j.value("scwl", std::string());
         if (j.contains("scd"))
             for (const auto& d : j["scd"])
                 e.selectedCalleeDefaults.push_back({ d.value("k", std::string{}), d.value("v", std::string{}),
@@ -3019,6 +3025,7 @@ nlohmann::json LLVMBackend::FieldToJson(const CRecordFieldEntry& f)
         if (f.isAnonymousMember) j["am"] = true;
         if (f.isZeroSize) j["zs"] = true;
         if (f.isConst) j["c"] = true;
+        if (f.isTopLevelVolatile) j["ctv"] = true;
         if (f.isMutable) j["mu"] = true;
         if (f.inherited) j["inh"] = true;
         if (f.offsetBytes != 0) j["ob"] = f.offsetBytes;
@@ -3039,6 +3046,7 @@ LLVMBackend::CRecordFieldEntry LLVMBackend::FieldFromJson(const SjVal& j)
         f.isAnonymousMember = j.value("am", false);
         f.isZeroSize = j.value("zs", false);
         f.isConst = j.value("c", false);
+        f.isTopLevelVolatile = j.value("ctv", false);
         f.isMutable = j.value("mu", false);
         f.inherited = j.value("inh", false);
         f.bitWidth   = j.value("bw", 0u);

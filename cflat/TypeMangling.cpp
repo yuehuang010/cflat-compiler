@@ -1024,6 +1024,27 @@ void RememberMangledArity(const LLVMBackend& compiler, std::string_view mangled,
     TypeManglingAccess::RememberArity(compiler, mangled, arity);
 }
 
+std::string SpellNestedOwnerKey(const LLVMBackend& compiler, std::string_view key)
+{
+    // A '$'-free leaf is peeled only when its prefix is a registered C++ record that
+    // demangles: a dotted template argument ('tp.TT$ns.X') must stay whole.
+    size_t dot = key.rfind('.');
+    while (dot != std::string_view::npos && dot > 0)
+    {
+        const std::string prefix(key.substr(0, dot));
+        if (key.substr(dot).find('$') == std::string_view::npos && compiler.IsCxxRecord(prefix))
+        {
+            TypeSpelling prefixSpelling;
+            if (DemangleType(compiler, prefix, prefixSpelling))
+                return SpellNestedOwnerKey(compiler, prefix) + std::string(key.substr(dot));
+        }
+        dot = key.rfind('.', dot - 1);
+    }
+    TypeSpelling spelling;
+    if (DemangleType(compiler, key, spelling)) return PrintTypeSpelling(compiler, spelling);
+    return std::string(key);
+}
+
 std::string SpellType(const LLVMBackend& compiler,
                       const LLVMBackend::TypeAndValue& type)
 {
@@ -1225,6 +1246,38 @@ std::string SpellFunctionSymbol(const LLVMBackend& compiler, std::string_view sy
         result += PrintTypeSpelling(compiler, spelling.parameters[i]);
     }
     return result + ")";
+}
+
+// A C++ class-template static member is keyed `Owner$args.member`: the owner goes through
+// SpellType and the member is appended, so the brackets stay around the template arguments.
+std::string SpellQualifiedFunctionName(const LLVMBackend& compiler, std::string_view symbol)
+{
+    // A static member of a nested class in a C++ template instance ('tp.TT$int.In.h'): the
+    // owner is spelled record by record, never as one arity-driven key ('tp.TT<int.In>').
+    if (const size_t split = symbol.rfind('.'); split != std::string_view::npos && split > 0)
+    {
+        const std::string owner(symbol.substr(0, split));
+        const std::string_view member = symbol.substr(split + 1);
+        const size_t lastArg = owner.rfind('$');
+        if (lastArg != std::string::npos && owner.find('.', lastArg) != std::string::npos
+            && !member.empty() && member.find_first_of("$<>*[]()") == std::string_view::npos
+            && compiler.IsCxxRecord(owner))
+            return SpellNestedOwnerKey(compiler, owner) + "." + std::string(member);
+    }
+    FunctionSymbolSpelling function;
+    if (DemangleFunctionSymbol(compiler, symbol, function))
+        return SpellFunctionSymbol(compiler, symbol);
+    const size_t split = symbol.rfind('.');
+    if (split != std::string_view::npos && split > 0 && split + 1 < symbol.size())
+    {
+        const std::string_view member = symbol.substr(split + 1);
+        if (member.find_first_of("$<>.*[]()") == std::string_view::npos)
+            return SpellType(compiler, LLVMBackend::TypeAndValue{ .TypeName = std::string(symbol.substr(0, split)) })
+                + "." + std::string(member);
+    }
+    std::string spelled = SpellFunctionSymbol(compiler, symbol);
+    if (spelled != symbol) return spelled;
+    return SpellType(compiler, LLVMBackend::TypeAndValue{ .TypeName = std::string(symbol) });
 }
 
 std::string LLVMBackend::TypeAndValue::ToUniqueString(const LLVMBackend& compiler) const

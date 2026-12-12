@@ -25,10 +25,18 @@ extern int main()
         cpp_asgword.RefAndB x = default;
         x = 7;
     }
-    // Clang accepts x = 7 here via converting BC(int) into const BC&; CFlat refuses (pre-existing) and
-    // must keep the storage wording, not the bind reason.
+    // Zero and nullptr bind no non-const reference either: refused like x = 7 (clang refuses).
+    expect_error("C++ 'operator=' cannot bind its right operand because the CFlat expression is an rvalue and the parameter is a non-const reference.") {
+        cpp_asgword.RefAssign x = default;
+        x = 0;
+    }
+    expect_error("C++ 'operator=' cannot bind its right operand because the CFlat expression is an rvalue and the parameter is a non-const reference.") {
+        cpp_asgword.RefAssign x = default;
+        x = nullptr;
+    }
+    // Explicit converting constructor: not a candidate for `=`, so the storage wording stays.
     expect_error("cannot store a single scalar value into struct storage") {
-        cpp_asgword.RefB x = default;
+        cpp_asgword.EXA x = default;
         x = 7;
     }
     // No operator= at all: the storage wording is unchanged.

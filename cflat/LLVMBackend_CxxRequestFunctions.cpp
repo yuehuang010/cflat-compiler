@@ -6273,6 +6273,54 @@ bool LLVMBackend::SwitchCxxOperatorDirectByValueCall(const std::string& function
         return SwitchCxxDirectByValueCall(functionName, arguments, registeredName, error);
 }
 
+// C++ text of a demangled type: template arguments spelled per the C++ rules (i64 -> long long).
+// Empty when a leaf has no C++ spelling.
+std::string LLVMBackend::CxxSpellTypeSpelling(const TypeSpelling& spelling) const
+{
+    std::string text;
+    if (spelling.args.empty())
+    {
+        if (!CxxSpellingForCflatType(
+                spelling.base + std::string(spelling.pointerDepth, '*'), text))
+            return {};
+        return text;
+    }
+    text = spelling.base;
+    for (size_t pos = 0; (pos = text.find('.', pos)) != std::string::npos; pos += 2)
+        text.replace(pos, 1, "::");
+    text += "<";
+    for (size_t i = 0; i < spelling.args.size(); ++i)
+    {
+        std::string arg = CxxSpellTypeSpelling(spelling.args[i]);
+        if (arg.empty()) return {};
+        text += (i == 0 ? "" : ", ") + arg;
+    }
+    text += ">";
+    for (int i = 0; i < spelling.pointerDepth; ++i) text += " *";
+    return text;
+}
+
+// C++ text of a template-instance owner key ('tp.TT$i64.In' -> 'tp::TT<long long>.In'); the
+// nested leaf after a registered instance is peeled first. Empty when it cannot be spelled.
+std::string LLVMBackend::CxxSpellOwnerKey(std::string_view key) const
+{
+    // A '$'-free leaf is peeled first: a dotted template argument ('ns.X') must stay whole.
+    for (size_t dot = key.rfind('.'); dot != std::string_view::npos && dot > 0;
+         dot = key.rfind('.', dot - 1))
+    {
+        const std::string_view tail = key.substr(dot);
+        const std::string prefix(key.substr(0, dot));
+        if (tail.find('$') != std::string_view::npos || !IsCxxRecord(prefix)) continue;
+        if (std::string head = CxxSpellOwnerKey(prefix); !head.empty())
+            return head + std::string(tail);
+    }
+    TypeSpelling spelling;
+    if (DemangleType(*this, key, spelling))
+        if (std::string text = CxxSpellTypeSpelling(spelling); !text.empty())
+            return text;
+    return {};
+}
+
 bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                                              const std::vector<std::string>& explicitArgs,
                                              std::vector<NamedVariable>& arguments,
@@ -6298,6 +6346,21 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
             ? functionName.substr(functionName.rfind('.') == std::string::npos
                 ? 0 : functionName.rfind('.') + 1)
             : std::string();
+        // A template-instance owner ('tp.TT$i64.In.h') is spelled in C++ ('tp::TT<long long>::In::h')
+        // for the request source; clang has no 'TT$i64' name. Diagnostics keep the CFlat spelling.
+        const std::string cxxFunctionName = [&] {
+            const size_t dot = functionName.rfind('.');
+            if (dot == std::string::npos || functionName.substr(0, dot).find('$') == std::string::npos)
+                return functionName;
+            std::string owner = CxxSpellOwnerKey(functionName.substr(0, dot));
+            return owner.empty() ? functionName : owner + functionName.substr(dot);
+        }();
+        const std::string shownFunctionName = [&] {
+            const size_t dot = functionName.rfind('.');
+            if (dot == std::string::npos || functionName.substr(0, dot).find('$') == std::string::npos)
+                return functionName;
+            return SpellNestedOwnerKey(*this, functionName.substr(0, dot)) + functionName.substr(dot);
+        }();
         lastCxxRequestClangRejected_ = false;
         lastCxxRequestNoViableAtRequest_ = false;
         /*
@@ -6364,7 +6427,7 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                 return false;
             }
             const std::string functionPointer = "__cflat_unbound_default_function";
-            const std::string functionTarget = CxxNameFromCflat(functionName);
+            const std::string functionTarget = CxxNameFromCflat(cxxFunctionName);
             const std::string functionAddress = functionTarget.starts_with("::")
                 ? "&" + functionTarget : "&::" + functionTarget;
             std::string pickTemplate = "template<class R";
@@ -7315,7 +7378,7 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
             // namespaces and hidden friends, as a range-for's free begin/end lookup does.
             std::string target = adlCall ? functionName.substr(functionName.rfind('.') + 1)
                 : functionMacro ? functionName   // `::assert(...)` would not expand the macro
-                                : CxxNameFromCflat(functionName);
+                                : CxxNameFromCflat(cxxFunctionName);
             if (infix)
                 target = (infixLhsName.empty() ? calls[0] : CxxNameFromCflat(infixLhsName))
                     + " " + infixOperator + " "
@@ -7398,7 +7461,7 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
         const std::string cxxBase = [&] {
             if (memberCall)
                 return CxxNameFromCflat(memberOwnerType) + "::" + memberName;
-            std::string result = functionName;
+            std::string result = cxxFunctionName;
             for (size_t pos = 0; (pos = result.find('.', pos)) != std::string::npos; pos += 2)
                 result.replace(pos, 1, "::");
             return result;
@@ -8141,15 +8204,15 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
         if (!lastError.empty() && !lastError.starts_with("no member named "))
         {
             error = std::format("C++ free function '{}' could not be bound (clang: {})",
-                                functionName, lastError);
+                                shownFunctionName, lastError);
             return false;
         }
         const size_t missingDot = functionName.rfind('.');
         const std::string missingMember = functionName.substr(missingDot + 1);
-        const std::string missingNamespace = memberCall ? memberOwnerType
-            : functionName.substr(0, missingDot);
+        const std::string missingNamespace = SpellNestedOwnerKey(*this, memberCall ? memberOwnerType
+            : functionName.substr(0, missingDot));
         error = std::format("'{}' is not a member of namespace '{}' (C++ free function '{}' "
-                            "could not be bound", missingMember, missingNamespace, functionName);
+                            "could not be bound", missingMember, missingNamespace, shownFunctionName);
         if (!lastError.empty()) error += " (clang: " + lastError + ")";
         error += ")";
         return false;

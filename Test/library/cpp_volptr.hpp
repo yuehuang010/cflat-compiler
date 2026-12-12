@@ -33,3 +33,93 @@ struct W
     int mv(const volatile void*) { return 4; }
 };
 }
+
+// VOLPTR depth 2: `volatile int**` drops volatile at `int**`; `volatile int[N]` decays to a `volatile int*`.
+namespace volptr {
+inline volatile int* dvp = &vi;
+inline volatile int** dvpp = &dvp;
+inline volatile int dvarr[4] = {1, 2, 3, 4};
+inline volatile int** getvv() { return &dvp; }
+inline volatile int*** getvvv() { return &dvpp; }
+inline int d2int(int**) { return 1; }
+inline int d2vint(volatile int**) { return 3; }
+inline int d2ov(int**) { return 1; }
+inline int d2ov(const void*) { return 2; }
+inline int d3int(int***) { return 1; }
+inline int dvVoid(volatile void*) { return 6; }
+}
+
+// VOLPTR depth 2, deduced: clang deduces U = volatile int and accepts (the instantiation keeps volatile).
+namespace volptr {
+template <class U> int dtpp(U** p) { return (int)**p + 20; }
+template <class U> int dtp(U* p) { return (int)p[1] + 30; }
+template <class T, int N> int dtarr(T (&a)[N]) { return N + 40; }
+}
+
+// VOLPTR depth 2, residue: a non-dependent `int**` / `int*` parameter does not take volatile (clang refuses);
+// `U**` / `U*` parameters deduced from the argument keep it (clang accepts).
+namespace volptr {
+inline int gpi = 7;
+inline int* gpp = &gpi;
+inline int** getpp() { return &gpp; }
+template <class U> int nd2(U, int**) { return 2; }
+template <class U> int nd1(U, int*) { return 3; }
+struct VW
+{
+    template <class U> int mnd(U, int**) { return 5; }
+    template <class U> int m2(U**) { return 61; }
+    template <class U> int m1(U*) { return 62; }
+};
+}
+
+// VOLOUT: volatile on an OUTER pointer level (`int* volatile*`) drops at level 1 for `int**`, and
+// `volatile int[N]` decays to `volatile int*` in an assignment or declaration (clang refuses both).
+namespace volptr {
+inline int* volatile ovp = nullptr;
+inline int* volatile* ovpp = &ovp;
+inline int* volatile oarr[2] = {nullptr, nullptr};
+inline volatile int vdarr[3] = {7, 8, 9};
+inline int* volatile* getov() { return ovpp; }
+inline int* volatile* getoarr() { return oarr; }
+inline int c_pp(int**) { return 1; }
+inline int c_vpp(int* volatile*) { return 2; }
+inline int c_vvoid(void**) { return 3; }
+inline int c_cvoid(const void*) { return 4; }
+template <class U> int t_pp(U**) { return 5; }
+inline int c_ip(int*) { return 6; }
+inline int c_cip(const int*) { return 7; }
+inline int c_vip(volatile int*) { return 8; }
+inline int c_cvv(const volatile void*) { return 9; }
+}
+
+// VOLOUT r2: deduced U absorbs the levels at or below it; a volatile written above U is still judged.
+namespace volptr {
+template <class U> int t_p(U*) { return 11; }
+template <class U> int t_vpp(U* volatile*) { return 12; }
+}
+
+// VOLOUT r3: a member template and a variadic pack of pointer templates judge the written pattern per argument.
+namespace volptr {
+struct MT { template <class U> int m(U*) { return 13; } };
+template <class... Us> int t_var(Us*...) { return 14; }
+template <class... Us> int t_varpp(Us**...) { return 15; }
+}
+
+// VOLRES: object-level volatile is retained when taking the address of a global pointer.
+namespace volptr {
+inline int* volatile v2ovp = nullptr;
+}
+
+// VOLRES r2: an element of a volatile-pointer array and a `int* volatile` class field keep their own volatile.
+namespace volptr {
+inline int* volatile garr[2] = {nullptr, nullptr};
+struct HV { int* volatile f = nullptr; int* g = nullptr; };
+inline HV hv;
+}
+
+namespace volptr {
+struct HVA { int* volatile fa[2] = {nullptr, nullptr}; };
+struct HVAPlain { int* ga[2] = {nullptr, nullptr}; };
+inline HVA hva;
+inline HVAPlain hvplain;
+}

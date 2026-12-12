@@ -1,0 +1,29 @@
+// A `?:` whose scalar arms differ in type (width or signedness) is a converted prvalue (clang):
+// a C++ non-const `T&` parameter refuses it instead of binding the selected arm's narrower/wider slot.
+import cpp "cpp_ternmix.hpp";
+
+extern int main()
+{
+    ternmix.M m;
+    int a = 3;
+    short s = 2;
+    uint u = 4;
+    long l = 9;
+    bool t = true;
+    expect_error("is a non-const lvalue reference and cannot bind an rvalue") {
+        m += (t ? a : s);
+    }
+    expect_error("is a non-const lvalue reference and cannot bind an rvalue") {
+        m += (t ? a : u);
+    }
+    expect_error("is a non-const lvalue reference and cannot bind an rvalue") {
+        int r = ternmix.fi(t ? a : s);
+    }
+    expect_error("is a non-const lvalue reference and cannot bind an rvalue") {
+        int r = ternmix.fi(t ? a : u);
+    }
+    expect_error("is a non-const lvalue reference and cannot bind an rvalue") {
+        long r = ternmix.fl(t ? a : l);
+    }
+    return 0;
+}

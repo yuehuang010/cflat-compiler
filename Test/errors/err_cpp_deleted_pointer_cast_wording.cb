@@ -1,0 +1,52 @@
+// A cast of a C++ class to a pointer type through a deleted conversion is refused, and the
+// diagnostic names the deleted member with its pointer spelling ("operator int*"), like the
+// scalar-target wording. The accept set (live int* beside a deleted template) is unchanged.
+import cpp "cpp_deleted_pointer_cast.hpp";
+
+extern int main()
+{
+    expect_error("member 'operator int*' of C++ class 'DpNonTplPtr' is deleted") {
+        DpNonTplPtr nonTplPtr = default;
+        int* nonTplPtrValue = (int*)nonTplPtr;
+    }
+    expect_error("member 'operator int*' of C++ class 'DpConstIntPtr' is deleted") {
+        DpConstIntPtr constIntPtr = default;
+        const int* constIntPtrValue = (const int*)constIntPtr;
+    }
+    expect_error("member 'operator int**' of C++ class 'DpIntPtrPtr' is deleted") {
+        DpIntPtrPtr intPtrPtr = default;
+        int** intPtrPtrValue = (int**)intPtrPtr;
+    }
+    expect_error("member 'operator char**' of C++ class 'DpConstCharPtrConstPtr' is deleted") {
+        DpConstCharPtrConstPtr constCharPtrConstPtr = default;
+        char** constCharPtrConstPtrValue = (char**)constCharPtrConstPtr;
+    }
+    expect_error("member 'operator void*' of C++ class 'DpVoidPtr' is deleted") {
+        DpVoidPtr voidPtr = default;
+        void* voidPtrValue = (void*)voidPtr;
+    }
+    expect_error("member conversion function template of C++ class 'DpTplPtr' is deleted") {
+        DpTplPtr tplPtr = default;
+        int* tplPtrValue = (int*)tplPtr;
+    }
+    expect_error("member conversion function template of C++ class 'DpTplPlain' is deleted") {
+        DpTplPlain tplPlain = default;
+        void* tplPlainValue = (void*)tplPlain;
+    }
+    DpLivePtrBeside livePtrBeside = default;
+    int* livePtrBesideValue = (int*)livePtrBeside;
+
+    expect_error("member 'operator int**' of C++ class 'DpDeletedIntPtrPtrWithConstLive' is deleted") {
+        DpDeletedIntPtrPtrWithConstLive constLive = default;
+        int** constLiveValue = (int**)constLive;
+    }
+    expect_error("member 'operator int**' of C++ class 'DpDeletedLvalueIntPtrPtrWithRvalueLive' is deleted") {
+        DpDeletedLvalueIntPtrPtrWithRvalueLive refQualified = default;
+        int** refQualifiedValue = (int**)refQualified;
+    }
+    expect_error("member 'operator int**' of C++ class 'DpDeletedIntPtrPtrWithConstPointeeLive' is deleted") {
+        DpDeletedIntPtrPtrWithConstPointeeLive constPointeeLive = default;
+        int** constPointeeValue = (int**)constPointeeLive;
+    }
+    return 0;
+}

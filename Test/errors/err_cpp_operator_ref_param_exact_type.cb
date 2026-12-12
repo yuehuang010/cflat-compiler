@@ -1,0 +1,44 @@
+import cpp "cpp_lrefop.hpp";
+
+// LREFOP: a non-const scalar `T&` parameter binds only an lvalue of exactly T (clang refuses every
+// row below); binding a converted temporary would silently drop the callee's write.
+extern int main()
+{
+    expect_error("C++ 'operator-=' cannot bind its right operand: the 'int' lvalue") {
+        lrefop.LM m;
+        int a = 3;
+        m -= a;
+    }
+    expect_error("C++ 'operator-=' cannot bind its right operand: the 'short' lvalue") {
+        lrefop.LM m;
+        short a = 3;
+        m -= a;
+    }
+    expect_error("C++ 'operator<<' cannot bind its right operand: the 'int' lvalue") {
+        lrefop.LM m;
+        int a = 3;
+        m << a;
+    }
+    expect_error("argument 1 of 'op2': the 'int' lvalue cannot bind the non-const reference parameter 'r' of type 'long&'") {
+        lrefop.LM m;
+        int a = 3;
+        m.op2(a);
+    }
+    expect_error("C++ 'operator+=' cannot bind its right operand: the 'float' lvalue") {
+        lrefop.LDD d;
+        float f = 1.0;
+        d += f;
+    }
+    expect_error("C++ 'operator-=' cannot bind its right operand: the 'lrefop.LE' lvalue") {
+        lrefop.LEH h;
+        lrefop.LE e = lrefop.LE_one;
+        h -= e;
+    }
+    // A free operator's `long&` already failed the CFlat match: the generic diagnostic stays.
+    expect_error("no overload of 'lrefop.operator-=' matches the given arguments") {
+        lrefop.LFM m;
+        int a = 3;
+        m -= a;
+    }
+    return 0;
+}

@@ -1,0 +1,39 @@
+import cpp "cpp_krseg.hpp";
+
+// KRSEG: a const scalar lvalue never binds a braced-list constructor's non-const `T&`; an
+// lvalue of another scalar type never binds by address (clang: int& cannot bind short).
+extern int main()
+{
+    expect_error("binding drops 'const' qualifier for reference type 'int&'") {
+        const int cl = 7;
+        cpp_krseg.KrsegRef k = cpp_krseg.KrsegRef(cl, {1, 2});
+    }
+    expect_error("cannot bind 'short' lvalue to non-const reference type 'int&'") {
+        short sh = 7;
+        cpp_krseg.KrsegRef k = cpp_krseg.KrsegRef(sh, {1, 2});
+    }
+    expect_error("cannot bind 'long' lvalue to non-const reference type 'int&'") {
+        long lg = 7;
+        cpp_krseg.KrsegRef k = cpp_krseg.KrsegRef(lg, {1, 2});
+    }
+    expect_error("cannot bind 'float' lvalue to non-const reference type 'double&'") {
+        float fl = 7.0;
+        cpp_krseg.KrsegDouble k = cpp_krseg.KrsegDouble(fl, {1, 2});
+    }
+    expect_error("C++ brace constructor call 'cpp_krseg.KrsegEnumInt' does not match") {
+        cpp_krseg.KrsegEnum ie = cpp_krseg.KrsegEnum.KE7;
+        cpp_krseg.KrsegEnumInt k{ie, {1, 2}};
+    }
+    expect_error("binding drops 'const' qualifier for reference type 'int&'") {
+        const int nc = 7;
+        cpp_krseg.KrsegRef* p = new cpp_krseg.KrsegRef(nc, {1, 2});
+    }
+    expect_error("cannot bind 'short' lvalue to non-const reference type 'int&'") {
+        short ns = 7;
+        cpp_krseg.KrsegRef* p = new cpp_krseg.KrsegRef(ns, {1, 2});
+    }
+    expect_error("C++ brace constructor call 'cpp_krseg.KrsegRLC' does not match") {
+        cpp_krseg.KrsegRLC ec = cpp_krseg.KrsegRLC(cpp_krseg.KrsegEC8.KC7, {1, 2});
+    }
+    return 0;
+}

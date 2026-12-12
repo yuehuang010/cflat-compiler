@@ -1,0 +1,34 @@
+// A C++ class-template static member function used as a value (no call) is named in source
+// spelling: 'tp.TT<int>.f', with the brackets around the template arguments only.
+import cpp "cpp_tpl_member_wording.h";
+extern int main()
+{
+    expect_error("'tp.TT<int>.f' is a function used as a value") {
+        int x = tp.TT<int>.f;
+    }
+    expect_error("'tp.TT<int>.In.h' is a function used as a value") {
+        int x = tp.TT<int>.In.h;
+    }
+    expect_error("'tp.TT<int>.In.Deep.z' is a function used as a value") {
+        int x = tp.TT<int>.In.Deep.z;
+    }
+    expect_error("'tp.TT2<int, double>.In.h' is a function used as a value") {
+        int x = tp.TT2<int, double>.In.h;
+    }
+    expect_error("'tp.TT2<int, double>.In.Deep.z' is a function used as a value") {
+        int x = tp.TT2<int, double>.In.Deep.z;
+    }
+    expect_error("'tp.TT<tp.TT<int>>.In.h' is a function used as a value") {
+        int x = tp.TT<tp.TT<int>>.In.h;
+    }
+    expect_error("'tp.TT<tp.TT<int>>.In.Deep.z' is a function used as a value") {
+        int x = tp.TT<tp.TT<int>>.In.Deep.z;
+    }
+    expect_error("'tp.TT<ns.X>.In.h' is a function used as a value") {
+        int x = tp.TT<ns.X>.In.h;
+    }
+    expect_error("'tp.TT2<ns.X, ns.Y>.In.h' is a function used as a value") {
+        int x = tp.TT2<ns.X, ns.Y>.In.h;
+    }
+    return 0;
+}

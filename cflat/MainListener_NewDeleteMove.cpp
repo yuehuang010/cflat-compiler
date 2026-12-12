@@ -292,6 +292,28 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
             LLVMBackend::UnwindPartialScope newBlockScope(*compiler);
             compiler->NoteUnwindPartial(LLVMBackend::UnwindPartialEntry::Kind::CxxHeap, newBlock,
                                         newCxxClassType);
+            // NEWBRACE: a braced sub-list in the paren list builds the object as the declaration
+            // paren path does: the shared helper binds scalar lvalues and runs the wrapper.
+            bool parenBraceArgument = false;
+            if (!braceCxxArgs && ctx->argumentExpressionList() != nullptr)
+                for (auto* named : ctx->argumentExpressionList()->argumentNamedExpression())
+                    parenBraceArgument = parenBraceArgument || named->assignmentExpression() == nullptr;
+            if (parenBraceArgument)
+            {
+                EmitCxxParenConstructorArgs(newCxxClassType, newBlock, ctx->argumentExpressionList(),
+                    ctx, static_cast<size_t>(ctx->getStart()->getLine()), false);
+                newCallPostfix.Flush();
+                newBlockScope.Release();
+                LLVMBackend::NamedVariable result;
+                result.TypeAndValue = LLVMBackend::TypeAndValue{ .TypeName = typeName, .Pointer = true };
+                result.TypeAndValue.NewAllocAlignment =
+                    compiler->GetEffectiveAlignmentForType(typeName, elemType);
+                result.Primary = newBlock;
+                result.BaseType = newBlock->getType();
+                compiler->lastOwningResult = true;
+                compiler->RegisterOwnedNewTemp(newBlock, typeName, 0);
+                return result;
+            }
             std::vector<llvm::Value*> ctorArgs;
             std::vector<LLVMBackend::NamedVariable> ctorArgVars;
             std::vector<LLVMBackend::TypeAndValue> ctorArgTypes;

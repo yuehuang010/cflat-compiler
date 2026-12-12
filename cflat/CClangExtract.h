@@ -302,6 +302,8 @@ namespace cflat_cinterop
         // CXXCALL5: per picked-specialization parameter, the deduced template parameter it names
         // ("P" pack, "-" none, else the highest index), comma-separated; empty when unknown.
         std::string selectedCalleeDeducedParams;
+        // Per pattern parameter "k/mask": pointer levels above the deduced U and their written volatile bits (or "-").
+        std::string selectedCalleeWrittenLevels;
         std::string selectedCalleeOperator;  // operator spelling ("<<") when the selected callee is one
         bool variadic = false;
         bool isCxx = false;
@@ -406,6 +408,7 @@ namespace cflat_cinterop
         bool isAnonymousMember = false;
         bool isZeroSize = false;     // C++ [[no_unique_address]] field has no storage in this record
         bool isConst = false;        // the field itself is const-qualified
+        bool isTopLevelVolatile = false; // the field object itself is volatile (`int* volatile f`)
         bool isMutable = false;      // C++ mutable field; ignores constness of its parent
         unsigned bitWidth = 0;
         uint64_t offsetBytes = 0;
@@ -781,6 +784,7 @@ namespace cflat_cinterop
         // name that finds a namespace-scope object in the library or companion module.
         std::string linkageName;
         std::string ctype;
+        bool isTopLevelVolatile = false;
         bool isConst = false;
         bool isCompileTimeConstant = false;
         int64_t constantValue = 0;

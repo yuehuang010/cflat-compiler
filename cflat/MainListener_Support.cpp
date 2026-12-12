@@ -714,9 +714,7 @@ bool IsGenericFunctionScalarDestination(LLVMBackend* compiler,
 std::string GenericFunctionScalarValueDiagnostic(LLVMBackend* compiler,
                                                         const std::string& functionName)
 {
-    std::string spelling = SpellFunctionSymbol(*compiler, functionName);
-    if (spelling == functionName)
-        spelling = SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName = functionName });
+    const std::string spelling = SpellQualifiedFunctionName(*compiler, functionName);
     return std::format(
         "'{}' is a function used as a value - did you mean '{}()'? (a bare function name is only valid as a function<T> value)",
         spelling, spelling);

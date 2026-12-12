@@ -682,7 +682,7 @@ llvm::Value* MainListener::TryDirectCxxAssignOperator(
         };
         // The direct candidates, by kind: declared non-templates, or template instantiations.
         // Copies: offering a subset rebuilds the table, so pointers into it would dangle.
-        auto collect = [&](bool templates) {
+        auto collect = [&](bool templates, bool convertingToo = false) {
             std::vector<LLVMBackend::FunctionSymbol> found;
             std::set<std::string> declaredLinkages;
             if (auto record = compiler->cxxRecordEntries_.find(typeName);
@@ -707,7 +707,7 @@ llvm::Value* MainListener::TryDirectCxxAssignOperator(
                     || (!isTemplate && declaredLinkages.count(candidate.UniqueName) == 0
                         && !(candidate.IsDeleted && arithmetic(candidate.Parameters[1])))
                     || compiler->ResolveTypeAlias(candidate.Parameters[1].TypeName) == resolved
-                    || (classParameter(candidate.Parameters[1])
+                    || (!convertingToo && classParameter(candidate.Parameters[1])
                         && !exactParameter(candidate.Parameters[1])))
                     continue;
                 found.push_back(candidate);
@@ -749,27 +749,31 @@ llvm::Value* MainListener::TryDirectCxxAssignOperator(
                 throw;
             }
         };
-        auto emitCall = [&]() -> llvm::Value* {
+        // The `=` call for one argument value: the scalar itself, or a converted temporary.
+        auto emitCallArg = [&](const LLVMBackend::NamedVariable& arg,
+                               llvm::Value* argValue) -> llvm::Value* {
             auto* left = compiler->CreateLoad(destination.BaseType, destination.Storage);
             return CxxAssignSretScope::EmitOperatorCall(compiler, [&]() {
                 return TryBinaryOperatorOverload(
-                    left, "=", right, ctx, destination.BaseType,
-                    rhsNV.TypeAndValue.DepthIsAboutThisValue() ? rhsNV.TypeAndValue.PointerDepth : 0,
-                    rhsNV.TypeAndValue.ElemPointer, destination.Storage, rhsNV.Storage,
+                    left, "=", argValue, ctx, destination.BaseType,
+                    arg.TypeAndValue.DepthIsAboutThisValue() ? arg.TypeAndValue.PointerDepth : 0,
+                    arg.TypeAndValue.ElemPointer, destination.Storage, arg.Storage,
                     /*reportMissing*/ false, /*allowReversed*/ false, /*lhsIsRvalue*/ false,
-                    rhsNV.IsRvalue, typeName, rhsNV.TypeAndValue.TypeName,
-                    0, false, {}, {}, false, {}, {}, false, {}, {}, false, {}, rhsNV.CxxArithIdentity, rhsNV.IsExplicitMove,
+                    arg.IsRvalue, typeName, arg.TypeAndValue.TypeName,
+                    0, false, {}, {}, false, {}, {}, false, {}, {}, false, {}, arg.CxxArithIdentity, arg.IsExplicitMove,
                     false, destination.TypeAndValue.IsCxxNullptrT,
-                    rhsNV.TypeAndValue.IsCxxNullptrT, false, false,
-                    compiler->CxxOperandObjectCv(destination), compiler->CxxOperandObjectCv(rhsNV));
+                    arg.TypeAndValue.IsCxxNullptrT, false, false,
+                    compiler->CxxOperandObjectCv(destination), compiler->CxxOperandObjectCv(arg));
             });
         };
+        auto emitCall = [&]() -> llvm::Value* { return emitCallArg(rhsNV, right); };
         /*
          * The real call, run once under suppressed diagnostics into a detached block. Success
          * keeps it: the block is spliced in at the insertion point (or branched to when the call
          * split it). Failure deletes every block it created, so probe and call never diverge.
          */
-        auto speculate = [&](const std::set<std::string>& offered) -> llvm::Value* {
+        auto speculateWith = [&](const std::set<std::string>& offered, auto&& emitOne)
+            -> llvm::Value* {
             auto savedIP = compiler->builder->saveIP();
             auto savedDebugLoc = compiler->builder->getCurrentDebugLocation();
             auto* savedRetTemp = compiler->lastCxxRetTemp_;
@@ -810,7 +814,7 @@ llvm::Value* MainListener::TryDirectCxxAssignOperator(
             llvm::Value* result = nullptr;
             try
             {
-                result = withOffered(offered, emitCall);
+                result = withOffered(offered, emitOne);
             }
             catch (const SpeculativeEvalAbort&) { result = nullptr; }
             catch (...)
@@ -851,7 +855,10 @@ llvm::Value* MainListener::TryDirectCxxAssignOperator(
                 return result;
             }
             discard();
-            return withOffered(offered, emitCall);
+            return withOffered(offered, emitOne);
+        };
+        auto speculate = [&](const std::set<std::string>& offered) -> llvm::Value* {
+            return speculateWith(offered, emitCall);
         };
         auto names = [](const std::vector<LLVMBackend::FunctionSymbol>& symbols) {
             std::set<std::string> out;
@@ -967,6 +974,48 @@ llvm::Value* MainListener::TryDirectCxxAssignOperator(
         }
         if (!nonTemplates.empty())
             if (auto* result = speculate(names(nonTemplates))) return result;
+
+        // Clang's converting-constructor route: `x = 7` binds `operator=(const BC&)` to `BC(7)`.
+        // A mutable-reference arithmetic parameter cannot take the rvalue, so it does not block it.
+        if (!templateInstantiated && arithmetic(sourceType))
+        {
+            bool arithmeticViable = false;
+            bool singleTarget = true;
+            std::string targetType;
+            std::set<std::string> viaCtor;
+            for (const auto& candidate : collect(/*templates*/ false, /*convertingToo*/ true))
+            {
+                const auto& p = candidate.Parameters[1];
+                if (arithmetic(p))
+                {
+                    const std::string spelling = compiler->CxxReferenceParameterSpelling(candidate, 1);
+                    if (!(p.IsRvalueRef || p.IsCxxRefToPointer
+                          || (p.IsAlias && !p.CxxConstRef() && !spelling.starts_with("const "))))
+                        arithmeticViable = true;
+                }
+                if (!classParameter(p)
+                    || !compiler->CanImplicitlyConstructCxxClass(probeArg, p, !p.Pointer, false))
+                    continue;
+                const std::string target = compiler->ResolveTypeAlias(p.TypeName);
+                if (targetType.empty()) targetType = target;
+                else if (targetType != target) singleTarget = false;
+                viaCtor.insert(candidate.UniqueName);
+            }
+            if (!arithmeticViable && singleTarget && !viaCtor.empty())
+            {
+                auto emitConverted = [&]() -> llvm::Value* {
+                    LLVMBackend::NamedVariable converted = rhsNV;
+                    converted.Primary = right;
+                    std::string ctorRefusal;
+                    if (compiler->ConvertThroughCxxConvertingCtor(converted, targetType, nullptr,
+                            ctorRefusal) != LLVMBackend::CxxConvertingCtorResult::Converted)
+                        return nullptr;
+                    converted.IsRvalue = true;
+                    return emitCallArg(converted, converted.Primary);
+                };
+                if (auto* result = speculateWith(viaCtor, emitConverted)) return result;
+            }
+        }
 
         // C++ would call an arithmetic `operator=(U)` for an arithmetic source (a standard
         // conversion) that CFlat's call rules refuse: say so rather than reroute through T(u).
@@ -3167,11 +3216,19 @@ bool MainListener::RejectConstDiscardingConversion(
     antlr4::ParserRuleContext* ctx, const LLVMBackend::NamedVariable& source, llvm::Value* value,
     const LLVMBackend::TypeAndValue& target) {
         std::string from, to;
-        if (!Compiler(ctx)->ConversionDiscardsConst(value, source.TypeAndValue, target, from, to))
-            return false;
-        LogErrorContext(ctx, std::format("cannot convert '{}' to '{}': the conversion discards const. "
-            "Use an explicit cast if the object is really writable", from, to));
-        return true;
+        if (Compiler(ctx)->ConversionDiscardsConst(value, source.TypeAndValue, target, from, to))
+        {
+            LogErrorContext(ctx, std::format("cannot convert '{}' to '{}': the conversion discards const. "
+                "Use an explicit cast if the object is really writable", from, to));
+            return true;
+        }
+        if (Compiler(ctx)->ConversionDiscardsVolatile(source.TypeAndValue, target, from, to))
+        {
+            LogErrorContext(ctx, std::format("cannot convert '{}' to '{}': the conversion discards volatile "
+                "qualifier of its pointee", from, to));
+            return true;
+        }
+        return false;
     }
 
 bool MainListener::RejectImplicitPointerToNumber(

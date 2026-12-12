@@ -8659,12 +8659,24 @@ void MainListener::PrepareCxxBraceElement(LLVMBackend::NamedVariable& element,
     }
     else if (element.TypeAndValue.Pointer && !targetIsReference)
         element.CxxImportedLiteral = compiler->CxxImportedConstantLiteral(element);
-    else if (!compiler->IsCxxRecord(element.TypeAndValue.TypeName) && !targetIsReference)
+    // A non-const scalar lvalue keeps its address: the chosen constructor may take it as `T&`.
+    else if (!compiler->IsCxxRecord(element.TypeAndValue.TypeName) && !targetIsReference
+        && !(element.Storage != nullptr && !element.IsRvalue && !element.IsExplicitMove
+            && !compiler->IsCxxConstScalarSource(element)
+            && compiler->IsProvenCxxScalarLvalue(element)))
     {
         element.CxxImportedLiteral = compiler->CxxImportedConstantLiteral(element);
-        compiler->RecordCxxConstantBraceElement(element, value);
-        element.Storage = nullptr;
-        element.IsRvalue = true;
+        // BRACEGL: a mutable scalar lvalue (name, field, `*p`) stays an lvalue, as on the paren path.
+        const bool mutableLvalue = element.CxxLvalueKind == 1 && element.Storage != nullptr
+            && !element.TypeAndValue.Pointer && !element.TypeAndValue.IsConstObject()
+            && element.CxxImportedLiteral.empty() && value != nullptr
+            && !llvm::isa<llvm::Constant>(value);
+        if (!mutableLvalue)
+        {
+            compiler->RecordCxxConstantBraceElement(element, value);
+            element.Storage = nullptr;
+            element.IsRvalue = true;
+        }
     }
     if (targetIsReference && !deferredDefault
         && compiler->IsCxxRecord(element.TypeAndValue.TypeName))
@@ -8804,6 +8816,8 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
         {
             BranchPostfixScope braceElementPostfix(this);
             std::vector<LLVMBackend::NamedVariable> braceElements;
+            // Nested list leaves flatten for the wrapper, so preserve their outer source slots.
+            std::vector<size_t> braceElementParameterIndices;
             std::vector<LLVMBackend::NamedVariable> cvCheckConstructorArguments;
             bool cvCheckBraceShapeOk = true;
             std::vector<std::string> braceElementTargetTypes;
@@ -10305,7 +10319,7 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                 return consumed;
             };
             using BraceFields = std::vector<CFlatParser::FieldInitContext*>;
-            std::function<void(const BraceFields&, std::string&, bool, const std::string&)>
+            std::function<void(const BraceFields&, std::string&, bool, const std::string&, size_t)>
                 appendFields;
             std::function<size_t(const BraceFields&, size_t,
                 const LLVMBackend::DeclTypeAndValue&, std::string&)> appendCxxArray;
@@ -10360,7 +10374,7 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                             levelOut += "{";
                             if (element->initializerList() != nullptr)
                                 appendFields(element->initializerList()->fieldInit(), levelOut,
-                                    false, arrayField.TypeName);
+                                    false, arrayField.TypeName, 0);
                             levelOut += "}";
                             ++sourceIndex;
                             continue;
@@ -10380,7 +10394,7 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                             levelFields.begin() + static_cast<std::ptrdiff_t>(sourceIndex),
                             levelFields.begin() + static_cast<std::ptrdiff_t>(sourceIndex + elementCount));
                         levelOut += "{";
-                        appendFields(elementFields, levelOut, false, arrayField.TypeName);
+                        appendFields(elementFields, levelOut, false, arrayField.TypeName, 0);
                         levelOut += "}";
                         sourceIndex += elementCount;
                     }
@@ -10390,7 +10404,7 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                 return appendArrayLevel(fields, firstElement, 0, out);
             };
             appendFields = [&](const BraceFields& fields, std::string& out, bool topLevel,
-                               const std::string& ownerTypeName) -> void {
+                               const std::string& ownerTypeName, size_t sourceParameterIndex) -> void {
                 if (!topLevel)
                 {
                     auto unsupported = std::find_if(fields.begin(), fields.end(),
@@ -10415,6 +10429,7 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                 for (size_t i = 0; i < fields.size() && valid; ++i)
                 {
                     auto* element = fields[i];
+                    const size_t elementParameterIndex = topLevel ? i : sourceParameterIndex;
                     if (i != 0) out += ", ";
                     const LLVMBackend::DeclTypeAndValue* targetField = nullptr;
                     std::string targetBaseType;
@@ -10509,7 +10524,8 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                                         std::vector<CFlatParser::FieldInitContext*> nestedFields(
                                             fields.begin() + static_cast<std::ptrdiff_t>(i),
                                             fields.begin() + static_cast<std::ptrdiff_t>(i + elidedCount));
-                                        appendFields(nestedFields, out, false, fieldType);
+                                        appendFields(nestedFields, out, false, fieldType,
+                                            elementParameterIndex);
                                         i += elidedCount - 1;
                                         continue;
                                     }
@@ -10541,7 +10557,7 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                                 ? targetBaseType : targetField != nullptr
                                     ? targetField->TypeName : std::string();
                             appendFields(element->initializerList()->fieldInit(), out, false,
-                                nestedType);
+                                nestedType, elementParameterIndex);
                             out += "}";
                         }
                         continue;
@@ -10908,14 +10924,16 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                         cvCheckConstructorArguments.push_back(std::move(cvArgument));
                     }
                     out += "__cflat_arg_" + std::to_string(braceElements.size()) + "__";
+                    elementNV.CxxLvalueKind = CxxArgumentLvalueKind(expression);
                     PrepareCxxBraceElement(elementNV, elementValue, deferredDefault,
                         targetIsReference, targetSpelling, braceElementTargetTypes);
                     braceElements.push_back(std::move(elementNV));
+                    braceElementParameterIndices.push_back(elementParameterIndex);
                     ProcessPlusPlus();
                 }
             };
             const size_t braceReferenceTempMark = compiler->MarkAliasDeclTemps();
-            appendFields(fields, braceExpression, true, typeName);
+            appendFields(fields, braceExpression, true, typeName, 0);
             braceExpression += "}";
             if (!valid) return true;
             if (cvCheckBraceShapeOk && !cvCheckConstructorArguments.empty()
@@ -10938,7 +10956,8 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                     typeName, braceElements, braceExpression,
                     copyListInit,
                     wrapperName, constructorError, true, &forwardedBraceElements,
-                    &braceElementTargetTypes, &deferredBraceArguments))
+                    &braceElementTargetTypes, &deferredBraceArguments,
+                    &braceElementParameterIndices, fields.size()))
             {
                 if (constructorError.empty())
                     constructorError = std::format(
@@ -11603,6 +11622,929 @@ bool MainListener::TryEmitNamedCxxInitializerListLocal(const std::string& typeNa
         return true;
 }
 
+bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
+                                                    llvm::Value* slotValue,
+                                                    CFlatParser::ArgumentExpressionListContext* ctorArgs,
+                                                    antlr4::ParserRuleContext* direct, size_t line,
+                                                    bool hasNonemptyDeclarationBrace)
+{
+    auto* compiler = Compiler(direct);
+        DiagnoseAssignmentArguments(ctorArgs);
+        // A direct local C++ constructor initializes the declaration slot without passing
+        // through postfix-call dispatch; isolate and flush only its argument postfix work.
+        BranchPostfixScope ctorArgumentPostfix(this);
+        if (auto sole = ctorArgs->argumentNamedExpression();
+            sole.size() == 1 && sole.front()->Identifier() == nullptr
+            && sole.front()->assignmentExpression() != nullptr)
+        {
+            auto beforeCall = [&] {
+                compiler->SetCurrentDebugLocation(line);
+                ctorArgumentPostfix.Flush();
+            };
+            if (TryEmitCxxCtorConvertedSoleCall(typeName, sole.front()->assignmentExpression(),
+                    slotValue, direct, beforeCall) != 0
+                || TryEmitCxxCtorMixedTernary(typeName, sole.front()->assignmentExpression(),
+                    slotValue, direct, beforeCall, false, false, true) != 0)
+                return true;
+        }
+        std::vector<llvm::Value*> argValues;
+        std::vector<LLVMBackend::TypeAndValue> argTypes;
+        std::vector<LLVMBackend::NamedVariable> ctorArguments;
+        // Address-carrying twins of ctorArguments (which deliberately drop Storage). A
+        // nontrivial C++ class parameter passed BY VALUE must be copy- or move-constructed
+        // into the caller-owned temp, so the constructor call needs each argument's address.
+        std::vector<LLVMBackend::NamedVariable> ctorArgumentAddresses;
+        std::vector<LLVMBackend::CxxBraceArgument> braceArguments;
+        auto isIntegerLiteral = [](const std::string& text) {
+            if (text.empty()) return false;
+            size_t i = text[0] == '-' ? 1 : 0;
+            if (i == text.size()) return false;
+            for (; i < text.size(); ++i)
+                if (!std::isdigit((unsigned char)text[i])) return false;
+            return true;
+        };
+        for (auto* named : ctorArgs->argumentNamedExpression())
+        {
+            auto* argAssign = UnwrapInitializerParens(named->assignmentExpression());
+            const std::string braceText = named->getText();
+            const bool emptyBrace = braceText == "{}"
+                || (named->Identifier() != nullptr
+                    && braceText == named->Identifier()->getText() + ":{}");
+            if (named->initializerList() != nullptr || emptyBrace)
+            {
+                LLVMBackend::CxxBraceArgument brace;
+                brace.argumentIndex = ctorArguments.size();
+                brace.parameterIndex = brace.argumentIndex;
+                brace.allIntegerLiterals = true;
+                auto* list = named->initializerList();
+                // A class-element list every fitting constructor takes as initializer_list<E>:
+                // built in a caller array in source order, as C++ does.
+                std::string preparedElementType;
+                if (list != nullptr && named->Identifier() == nullptr)
+                {
+                    const auto fields = list->fieldInit();
+                    std::string stuckClass;
+                    bool flat = !fields.empty();
+                    for (auto* field : fields)
+                    {
+                        if (field->initializerList() != nullptr || field->Identifier() != nullptr
+                            || field->Colon() != nullptr || field->assignmentExpression().size() != 1)
+                        {
+                            flat = false;
+                            break;
+                        }
+                        const std::string type = CxxSimpleConstructionClassOf(field->assignmentExpression(0));
+                        if (stuckClass.empty() && !type.empty() && compiler->IsCxxRecord(type)
+                            && compiler->CxxClassHasNoConversion(type))
+                            stuckClass = type;
+                    }
+                    if (!flat || !compiler->GetUniqueCxxBraceConstructorClassElementType(typeName,
+                            brace.parameterIndex, ctorArgs->argumentNamedExpression().size(),
+                            fields.size(), stuckClass, preparedElementType))
+                        preparedElementType.clear();
+                    const bool nontrivialElement = !preparedElementType.empty()
+                        && compiler->IsForeignNontrivialCxxClass(preparedElementType);
+                    for (auto* field : fields)
+                    {
+                        if (preparedElementType.empty()) break;
+                        auto* expression = field->assignmentExpression(0);
+                        if (CxxSimpleConstructionClassOf(expression)
+                                == compiler->ResolveTypeAlias(preparedElementType)
+                            || IsCxxSimpleBraceCopyElement(expression)
+                            || (nontrivialElement && SoleTernaryExpression(expression) != nullptr))
+                            continue;
+                        preparedElementType.clear();
+                    }
+                    LLVMBackend::TypeAndValue elementTv;
+                    elementTv.TypeName = preparedElementType;
+                    llvm::Type* elementTy = preparedElementType.empty() ? nullptr
+                        : compiler->GetType(elementTv);
+                    if (elementTy != nullptr && elementTy->isSized())
+                    {
+                        auto* arrayTy = llvm::ArrayType::get(elementTy, fields.size());
+                        auto* array = compiler->AllocaAtEntry(arrayTy, nullptr, "cxx.brace.early.array",
+                            compiler->GetEffectiveAlignmentForType(preparedElementType, elementTy));
+                        if (!EmitCxxClassBraceElementsToArray(fields, preparedElementType, arrayTy, array,
+                                                              false, &brace.elements))
+                            return true;
+                        ctorArgumentPostfix.Flush();
+                        brace.allIntegerLiterals = false;
+                        brace.hasCxxClassElements = true;
+                        brace.cxxElementType = preparedElementType;
+                        brace.hasPreconstructedClassBacking = true;
+                        brace.preconstructedClassElementType = preparedElementType;
+                        brace.preconstructedClassData = compiler->builder->CreateInBoundsGEP(arrayTy, array,
+                            { compiler->builder->getInt64(0), compiler->builder->getInt64(0) },
+                            "cxx.brace.early.data");
+                        LLVMBackend::NamedVariable placeholder;
+                        placeholder.TypeAndValue.TypeName = "__cflat_brace_arg";
+                        ctorArgumentAddresses.push_back(placeholder);
+                        ctorArguments.push_back(std::move(placeholder));
+                        braceArguments.push_back(std::move(brace));
+                        continue;
+                    }
+                }
+                bool valid = true;
+                if (list != nullptr)
+                    for (auto* element : list->fieldInit())
+                    {
+                        if (element->initializerList() != nullptr
+                            || element->Identifier() != nullptr
+                            || element->Colon() != nullptr
+                            || element->assignmentExpression().size() != 1)
+                        {
+                            LogErrorContext(element,
+                                "nested brace lists cannot be passed to C++ yet");
+                            valid = false;
+                            break;
+                        }
+                        auto* expression = element->assignmentExpression(0);
+                        brace.allIntegerLiterals = brace.allIntegerLiterals
+                            && isIntegerLiteral(expression->getText());
+                        CxxCallArgumentScope cxxBraceArgumentScope(inCxxCallArgument_, true);
+                        auto elementNV = ParseAssignmentExpressionNamed(expression);
+                        llvm::Value* elementValue = elementNV.Primary
+                            ? elementNV.Primary : LoadNamedVariable(elementNV);
+                        if (elementValue == nullptr)
+                        {
+                            valid = false;
+                            break;
+                        }
+                        LLVMBackend::NamedVariable elementVar = elementNV;
+                        elementVar.Primary = elementValue;
+                        elementVar.CxxImportedLiteral =
+                            compiler->CxxImportedConstantLiteral(elementNV);
+                        elementVar.TypeAndValue.VariableName.clear();  // positional, see below
+                        elementVar.Storage = nullptr;
+                        elementVar.BaseType = elementValue->getType();
+                        elementVar.IsRvalue = true;
+                        brace.elements.push_back(std::move(elementVar));
+                        ctorArgumentPostfix.Flush();
+                    }
+                if (!valid) return true;
+                if (ctorArgs->argumentNamedExpression().size() == 1
+                    && brace.argumentIndex == 0)
+                {
+                    std::vector<llvm::Value*> braceValues;
+                    braceValues.reserve(brace.elements.size());
+                    for (const auto& element : brace.elements)
+                        braceValues.push_back(element.Primary);
+                    compiler->RejectLiteralZeroCxxConstructorFunctionSlotArgs(
+                        typeName, brace.elements, braceValues);
+                }
+                LLVMBackend::NamedVariable placeholder;
+                placeholder.TypeAndValue.TypeName = "__cflat_brace_arg";
+                ctorArgumentAddresses.push_back(placeholder);
+                ctorArguments.push_back(std::move(placeholder));
+                braceArguments.push_back(std::move(brace));
+                continue;
+            }
+            if (argAssign == nullptr)
+            {
+                LogErrorContext(named, std::format(
+                    "a constructor argument for C++ class '{}' must be a plain expression",
+                    compiler->DisplayCxxClassName(typeName)));
+                return true;
+            }
+            compiler->lastCxxRetTemp_ = nullptr;
+            LLVMBackend::TypeAndValue ctorArgExpected;
+            auto* genericArgIdentifier = GenericFunctionValueIdentifier(argAssign);
+            const std::string genericBase = genericArgIdentifier != nullptr
+                ? compiler->ResolveGenericFunctionBase(genericArgIdentifier->getText()) : std::string();
+            const bool genericFunctionArgument = genericArgIdentifier != nullptr
+                && !NamesVisibleVariable(compiler, genericArgIdentifier->getText())
+                && genericFunctionTemplates.count(genericBase) != 0;
+            bool ctorArgExpectedConflict = false;
+            bool genericCtorDestinationResolved = false;
+            std::vector<LLVMBackend::TypeAndValue> ctorArgCallbackCandidates;
+            if (genericFunctionArgument)
+                if (const auto* info = compiler->GetCxxClassInfo(typeName))
+            {
+                const size_t parameterIndex = ctorArguments.size() + 1;
+                for (const auto& candidate : info->constructors)
+                {
+                    if (parameterIndex >= candidate.params.size()) continue;
+                    const auto& parameter = candidate.params[parameterIndex];
+                    if (parameter.FuncPtrReturnTypeName.empty()) continue;
+                    ctorArgCallbackCandidates.push_back(parameter);
+                    if (ctorArgExpected.FuncPtrReturnTypeName.empty())
+                        ctorArgExpected = parameter;
+                    else if (ctorArgExpected.IsThinFnPtr() != parameter.IsThinFnPtr()
+                        || compiler->FuncPtrSpellingOf(ctorArgExpected)
+                            != compiler->FuncPtrSpellingOf(parameter))
+                        ctorArgExpectedConflict = true;
+                }
+            }
+            auto logGenericCtorNoMatch = [&]() {
+                auto failedArguments = argTypes;
+                LLVMBackend::TypeAndValue unresolvedGeneric;
+                unresolvedGeneric.TypeName = std::format("generic function {}", genericBase);
+                failedArguments.push_back(std::move(unresolvedGeneric));
+                const std::string noMatch = compiler->CxxCtorNoMatchReason(failedArguments);
+                LogErrorContext(direct, std::format("C++ class '{}' {}",
+                    compiler->DisplayCxxClassName(typeName), noMatch));
+            };
+            if (ctorArgExpectedConflict)
+            {
+                const auto deducedCandidateIndices = DeduceGenericFunctionCallbackCandidates(
+                    genericBase, ctorArgCallbackCandidates);
+                std::vector<std::string> candidateNames;
+                for (size_t candidateIndex : deducedCandidateIndices)
+                {
+                    const auto& callbackSignature = ctorArgCallbackCandidates[candidateIndex];
+                    candidateNames.push_back(std::format(
+                        "'{}' constructor candidate {} with callback signature '{}'",
+                        compiler->DisplayCxxClassName(typeName), candidateIndex + 1,
+                        compiler->FuncPtrSpellingOf(callbackSignature)));
+                }
+
+                if (deducedCandidateIndices.size() > 1)
+                {
+                    std::string candidates;
+                    for (size_t i = 0; i < candidateNames.size(); ++i)
+                    {
+                        if (i != 0) candidates += "; ";
+                        candidates += candidateNames[i];
+                    }
+                    LogErrorContext(argAssign, std::format(
+                        "ambiguous generic function '{}' for C++ constructor: {}",
+                        genericBase, candidates));
+                    return true;
+                }
+                if (deducedCandidateIndices.size() == 1)
+                {
+                    ctorArgExpected = ctorArgCallbackCandidates[deducedCandidateIndices.front()];
+                    genericCtorDestinationResolved = true;
+                }
+                else
+                {
+                    logGenericCtorNoMatch();
+                    return true;
+                }
+            }
+            if (genericFunctionArgument && !genericCtorDestinationResolved
+                && (ctorArgExpected.FuncPtrReturnTypeName.empty()
+                    || DeduceGenericFunctionCallbackCandidates(
+                        genericBase, { ctorArgExpected }).empty()))
+            {
+                logGenericCtorNoMatch();
+                return true;
+            }
+            std::optional<DeclExpectedTypeScope> ctorArgExpectedScope;
+            if (!ctorArgExpected.FuncPtrReturnTypeName.empty())
+                ctorArgExpectedScope.emplace(&declExpectedType, ctorArgExpected, true);
+            // A C++ constructor argument is a C++ call argument: `?:` arms use the usual
+            // arithmetic conversions (T55), so `rv.C(k ? 5 : 6)` deduces int like clang.
+            CxxCallArgumentScope cxxCtorArgumentScope(inCxxCallArgument_, true);
+            LLVMBackend::TypeAndValue ctorVoidPointerDest;
+            auto* ctorConditional = argAssign != nullptr
+                ? argAssign->conditionalExpression() : nullptr;
+            const bool ctorVoidPointerTernary = ctorArgExpected.TypeName.empty()
+                && ctorConditional != nullptr
+                && (ctorConditional->Question() != nullptr
+                    || ctorConditional->QuestionQuestion() != nullptr)
+                && !HasAssignmentOperator(argAssign)
+                && compiler->GetUniqueCxxConstructorParameter(
+                    typeName, ctorArguments.size(),
+                    ctorArgs->argumentNamedExpression().size(), ctorVoidPointerDest)
+                && ctorVoidPointerDest.Pointer && !ctorVoidPointerDest.IsFunctionPointer
+                && !ctorVoidPointerDest.IsArrayView && !ctorVoidPointerDest.IsInterface
+                && !ctorVoidPointerDest.IsInterfacePointer && !ctorVoidPointerDest.IsSimd
+                && ctorVoidPointerDest.ValuePointerDepth() == 1
+                && !ctorVoidPointerDest.ElemPointer
+                && compiler->ResolveTypeAlias(ctorVoidPointerDest.TypeName) == "void";
+            std::optional<CallArgumentScope> ctorVoidCallArgumentScope;
+            std::optional<DeclExpectedTypeScope> ctorVoidExpectedScope;
+            std::optional<CxxCallArgumentExpectedTypeScope> ctorVoidCxxExpectedScope;
+            if (ctorVoidPointerTernary)
+            {
+                ctorVoidCallArgumentScope.emplace(inCallArgument_, ternaryCallArgumentDepth_,
+                    callArgDestinationUnique_, true);
+                ctorVoidExpectedScope.emplace(&declExpectedType, ctorVoidPointerDest, true);
+                ctorVoidCxxExpectedScope.emplace(
+                    cxxCallArgumentExpectedType_, ctorVoidPointerDest);
+            }
+            // A by-value class parameter can consume a default ternary in its argument slot.
+            // Supplying the expected type lets the ternary build each arm there, avoiding a
+            // copy from its selected storage phi into the constructor's ABI argument temp.
+            LLVMBackend::TypeAndValue ctorValueDest;
+            std::string ctorValuePlaceType;
+            const bool ctorValueTernary = ctorArgExpected.TypeName.empty()
+                && IsCxxDeferrableDefaultTernary(argAssign, ctorValuePlaceType)
+                && compiler->GetUniqueCxxConstructorValueParameter(
+                    typeName, ctorArguments.size(), ctorArgs->argumentNamedExpression().size(),
+                    ctorValueDest, /*constRef*/ false)
+                && ctorValuePlaceType == ctorValueDest.TypeName
+                && compiler->IsForeignNontrivialCxxClass(ctorValueDest.TypeName);
+            std::optional<CallArgumentScope> ctorValueCallArgumentScope;
+            std::optional<DeclExpectedTypeScope> ctorValueExpectedScope;
+            std::optional<CxxCallArgumentExpectedTypeScope> ctorValueCxxExpectedScope;
+            if (ctorValueTernary)
+            {
+                ctorValueCallArgumentScope.emplace(inCallArgument_, ternaryCallArgumentDepth_, callArgDestinationUnique_, false);
+                ctorValueExpectedScope.emplace(&declExpectedType, ctorValueDest, true);
+                ctorValueCxxExpectedScope.emplace(cxxCallArgumentExpectedType_, ctorValueDest);
+            }
+            LLVMBackend::TypeAndValue ctorMixedClassDest;
+            const bool ctorMixedClassTernary = ctorArgExpected.TypeName.empty()
+                && !HasDefaultOnlyTernaryArm(argAssign)
+                && ctorConditional != nullptr && ctorConditional->Question() != nullptr
+                && !HasAssignmentOperator(argAssign) && !ctorVoidPointerTernary
+                && !ctorValueTernary
+                && compiler->GetUniqueCxxConstructorValueParameter(
+                    typeName, ctorArguments.size(), ctorArgs->argumentNamedExpression().size(),
+                    ctorMixedClassDest, /*constRef*/ false)
+                && !ctorMixedClassDest.Pointer && ctorMixedClassDest.PointerDepth == 0
+                && !ctorMixedClassDest.IsAlias && !ctorMixedClassDest.IsRvalueRef
+                && compiler->IsForeignNontrivialCxxClass(ctorMixedClassDest.TypeName);
+            std::optional<CallArgumentScope> ctorMixedClassCallArgumentScope;
+            std::optional<DeclExpectedTypeScope> ctorMixedClassExpectedScope;
+            std::optional<CxxCallArgumentExpectedTypeScope> ctorMixedClassCxxExpectedScope;
+            if (ctorMixedClassTernary)
+            {
+                ctorMixedClassCallArgumentScope.emplace(
+                    inCallArgument_, ternaryCallArgumentDepth_, callArgDestinationUnique_, false);
+                ctorMixedClassExpectedScope.emplace(&declExpectedType, ctorMixedClassDest, true);
+                ctorMixedClassCxxExpectedScope.emplace(
+                    cxxCallArgumentExpectedType_, ctorMixedClassDest);
+            }
+            // Without a unique class parameter (overloads, `const T&`) the `?:` joins to its own
+            // C++ type as a call argument and overload resolution follows, as in `new`.
+            auto ctorTemplateTakesArity = [&](size_t arity) {
+                auto record = compiler->cxxRecordEntries_.find(typeName);
+                if (record == compiler->cxxRecordEntries_.end()) return false;
+                for (const auto& candidate : record->second.ctorTemplates)
+                {
+                    if (candidate.isDeleted) continue;
+                    size_t required = 0;
+                    for (size_t i = 0; i < candidate.paramTypes.size(); ++i)
+                        if (i >= candidate.defaulted.size() || candidate.defaulted[i] == 0)
+                            ++required;
+                    if (arity >= required && (arity <= candidate.paramTypes.size()
+                            || candidate.hasParameterPack || candidate.variadic))
+                        return true;
+                }
+                return false;
+            };
+            // `T((C)(k ? a : b))`: the cast names the argument type of the `?:` under it.
+            auto castWrappedTernary = [&]() -> CFlatParser::ConditionalExpressionContext* {
+                antlr4::tree::ParseTree* node = ctorConditional;
+                while (node != nullptr && node->children.size() == 1
+                    && dynamic_cast<CFlatParser::CastExpressionContext*>(node) == nullptr)
+                    node = node->children[0];
+                auto* cast = dynamic_cast<CFlatParser::CastExpressionContext*>(node);
+                return cast != nullptr && cast->castTypeName() != nullptr
+                    && cast->castExpression() != nullptr
+                    ? SoleTernaryExpression(cast->castExpression()) : nullptr;
+            };
+            auto* ctorOverloadJoin = ctorArgExpected.TypeName.empty()
+                && !ctorMixedClassTernary && !ctorValueTernary && !ctorVoidPointerTernary
+                && !HasDefaultOnlyTernaryArm(argAssign) && ctorConditional != nullptr
+                && !HasAssignmentOperator(argAssign)
+                ? (ctorConditional->Question() != nullptr ? ctorConditional
+                    : castWrappedTernary()) : nullptr;
+            // Only a mixed-class join (typed unevaluated) takes this path; others stay legacy.
+            const bool ctorOverloadTernary = ctorOverloadJoin != nullptr
+                && !ctorTemplateTakesArity(ctorArgs->argumentNamedExpression().size())
+                && !UnevaluatedMixedCxxJoinClass(ctorOverloadJoin).empty();
+            std::optional<CallArgumentScope> ctorOverloadCallArgumentScope;
+            if (ctorOverloadTernary)
+                ctorOverloadCallArgumentScope.emplace(
+                    inCallArgument_, ternaryCallArgumentDepth_, callArgDestinationUnique_, false);
+            // T459: a `?:` with a `default` arm into a `const T&` parameter joins a temporary of the class.
+            LLVMBackend::TypeAndValue ctorRefDest;
+            // Keep overload selection on the declared parameter before materializing the arm class.
+            std::string ctorRefPlaceType;
+            const bool ctorRefTernary = IsCxxDeferrableDefaultTernary(argAssign, ctorRefPlaceType)
+                && compiler->GetUniqueCxxConstructorValueParameter(
+                    typeName, ctorArguments.size(), ctorArgs->argumentNamedExpression().size(),
+                    ctorRefDest, /*constRef*/ true);
+            // `Sx s = Sx(Sx(x))`: a sole same-class cast argument builds straight into the
+            // declared slot, so the outer copy is elided (C++17), as the `new` path does.
+            auto* elidableCast = ctorArgs->argumentNamedExpression().size() == 1
+                ? SolePostfixExpressionShape(argAssign) : nullptr;
+            const std::string elidableCallee = DirectPostfixTypeCallName(elidableCast);
+            const std::string qualifiedElidableCallee =
+                compiler->ResolveQualifiedName(elidableCallee);
+            const bool elidableHasFunctionTemplate =
+                compiler->HasCxxFunctionTemplate(elidableCallee)
+                || compiler->HasCxxFunctionTemplate(qualifiedElidableCallee)
+                || genericFunctionTemplates.count(
+                    compiler->ResolveGenericFunctionBase(elidableCallee)) != 0
+                || genericFunctionTemplates.count(
+                    compiler->ResolveGenericFunctionBase(qualifiedElidableCallee)) != 0;
+            const bool elideCastArgument = !ctorRefTernary && elidableCast != nullptr
+                && elidableCast->argumentExpressionList().size() == 1
+                && PostfixExpressionEndsInCall(elidableCast)
+                && IsSameClassFunctionalCast(compiler, elidableCast, typeName,
+                    elidableHasFunctionTemplate);
+            struct SlotElisionScope
+            {
+                MainListener* listener;
+                CFlatParser::PostfixExpressionContext* savedCandidate;
+                bool savedNested;
+                llvm::Value* savedDest;
+                std::string savedType;
+                bool savedConsumed;
+                SlotElisionScope(MainListener* listener, bool active,
+                    CFlatParser::PostfixExpressionContext* candidate,
+                    llvm::Value* dest, const std::string& type)
+                    : listener(listener),
+                      savedCandidate(listener->newCxxFunctionalElisionCandidate_),
+                      savedNested(listener->newCxxFunctionalElisionCandidateNested_),
+                      savedDest(listener->newCxxFunctionalElisionDest_),
+                      savedType(listener->newCxxFunctionalElisionType_),
+                      savedConsumed(listener->newCxxFunctionalElisionConsumed_)
+                {
+                    if (!active) return;
+                    listener->newCxxFunctionalElisionCandidate_ = candidate;
+                    listener->newCxxFunctionalElisionCandidateNested_ = false;
+                    listener->newCxxFunctionalElisionDest_ = dest;
+                    listener->newCxxFunctionalElisionType_ = type;
+                    listener->newCxxFunctionalElisionConsumed_ = false;
+                }
+                ~SlotElisionScope()
+                {
+                    listener->newCxxFunctionalElisionCandidate_ = savedCandidate;
+                    listener->newCxxFunctionalElisionCandidateNested_ = savedNested;
+                    listener->newCxxFunctionalElisionDest_ = savedDest;
+                    listener->newCxxFunctionalElisionType_ = std::move(savedType);
+                    listener->newCxxFunctionalElisionConsumed_ = savedConsumed;
+                }
+            } slotElision(this, elideCastArgument, elidableCast, slotValue, typeName);
+            const void* resultCallSite = ctorArgs->argumentNamedExpression().size() == 1
+                ? CxxSretResultCallSite(compiler, argAssign, typeName) : nullptr;
+            CxxSretResultSlotScope resultSret(compiler,
+                resultCallSite != nullptr
+                    && compiler->IsForeignNontrivialCxxClass(typeName)
+                    && compiler->ReturnsViaCxxSret(typeName),
+                resultCallSite, slotValue, typeName);
+            auto nv = ctorRefTernary
+                ? ParseCxxConstRefTernaryTemp(argAssign,
+                    LLVMBackend::TypeAndValue{ .TypeName = ctorRefPlaceType })
+                : ParseAssignmentExpressionNamed(argAssign);
+            // The cast built into the slot: nothing left for the copy constructor to do.
+            if (elideCastArgument && newCxxFunctionalElisionConsumed_
+                && nv.Storage == slotValue && nv.IsRvalue)
+            {
+                compiler->SetCurrentDebugLocation(line);
+                ctorArgumentPostfix.Flush();
+                return true;
+            }
+            auto* sretResultLoad = llvm::dyn_cast_or_null<llvm::LoadInst>(nv.Primary);
+            // A call result already built in the armed slot is the slot itself (no storage).
+            const bool sretResultFromSlot = nv.Storage == slotValue || nv.Primary == slotValue
+                || (sretResultLoad != nullptr
+                    && sretResultLoad->getPointerOperand() == slotValue);
+            const bool sretCallBuiltInSlot = resultSret.Consumed()
+                || (resultCallSite != nullptr && sretResultFromSlot && nv.IsRvalue
+                    && !nv.TypeAndValue.Pointer
+                    && compiler->ResolveTypeAlias(nv.TypeAndValue.TypeName)
+                        == compiler->ResolveTypeAlias(typeName));
+            if (sretCallBuiltInSlot)
+            {
+                compiler->SetCurrentDebugLocation(line);
+                ctorArgumentPostfix.Flush();
+                return true;
+            }
+            NormalizeCxxRvalueReferenceArgument(argAssign, nv);
+            compiler->LowerNonCapturingClosureForCxx(
+                nv, compiler->StdFunctionClosureSignature(typeName));
+            if (std::string refusal = compiler->CxxClosureArgumentRefusal(
+                    nv, compiler->DisplayCxxClassName(typeName),
+                    compiler->StdFunctionClosureSignature(typeName));
+                !refusal.empty())
+            {
+                LogErrorContext(argAssign, refusal);
+                return true;
+            }
+            // A wrapped closure is no overload candidate (its void* marker could bind the copy
+            // ctor): build the class through its converting ctor, then rank that temporary.
+            if (!nv.CxxClosureSignature.empty())
+            {
+                // The sole argument: construct the declared object in place (no temp to copy).
+                const bool soleArgument = ctorArgs->argumentNamedExpression().size() == 1;
+                if (soleArgument)
+                {
+                    compiler->SetCurrentDebugLocation(line);
+                    ctorArgumentPostfix.Flush();
+                }
+                std::string conversionRefusal;
+                if (compiler->ConvertThroughCxxConvertingCtor(nv, typeName,
+                                                              soleArgument ? slotValue : nullptr,
+                                                              conversionRefusal)
+                    != LLVMBackend::CxxConvertingCtorResult::Converted)
+                {
+                    // No clang text: a capturing closure met a function-pointer parameter (a
+                    // thin target), which takes no capture.
+                    if (conversionRefusal.empty() && !nv.ClosureEnvKnownFree)
+                        conversionRefusal = std::format(
+                            "a capturing closure cannot be passed to C++ '{}': a "
+                            "function-pointer parameter cannot hold a capture",
+                            compiler->DisplayCxxClassName(typeName));
+                    LogErrorContext(argAssign, std::format(
+                        "cannot construct C++ '{}' from this closure{}",
+                        compiler->DisplayCxxClassName(typeName),
+                        conversionRefusal.empty() ? std::string() : "; " + conversionRefusal));
+                    return true;
+                }
+                if (soleArgument) return true;
+            }
+            // DIRORD: a by-value class lvalue with a later sibling that may have an effect is
+            // copied at its position (clang's order). The selected constructor decides the copy
+            // at the call below; an unselected or by-reference parameter never runs it.
+            const auto& namedArgs = ctorArgs->argumentNamedExpression();
+            const auto namedPos = std::find(namedArgs.begin(), namedArgs.end(), named);
+            // REFPARAM: `move x` of a named non-trivial object is moved at its position instead.
+            const bool earlyMove = nv.IsExplicitMove && !nv.IsCxxPrvalueTemp
+                && !nv.IsTempSpillStorage && nv.Storage != nullptr
+                && nv.Storage != compiler->lastCxxRetTemp_
+                && compiler->IsForeignNontrivialCxxReturnClass(
+                    compiler->ResolveTypeAlias(nv.TypeAndValue.TypeName));
+            if (!ctorRefTernary && !elideCastArgument
+                && ((!nv.IsRvalue && !nv.IsExplicitMove) || earlyMove) && nv.Storage != nullptr
+                && !nv.IsCxxDirectConstruction && nv.CxxClosureSignature.empty()
+                && !nv.TypeAndValue.Pointer && nv.TypeAndValue.PointerDepth == 0
+                && !nv.TypeAndValue.IsInterface && compiler->IsCxxRecord(nv.TypeAndValue.TypeName)
+                && std::none_of(namedArgs.begin(), namedArgs.end(),
+                                [](auto* na) { return na->Identifier() != nullptr; })
+                && namedPos != namedArgs.end()
+                && std::any_of(std::next(namedPos), namedArgs.end(), [&](auto* later) {
+                    return !IsCxxInertCallArgument(later->assignmentExpression())
+                        && BareIdentifierInExpression(later->assignmentExpression()) == nullptr;
+                }))
+            {
+                if (!compiler->EmitCxxEarlyArgumentCopy(nv, nv.TypeAndValue.TypeName,
+                                                        /*earlyCopyRequired*/ true,
+                                                        /*earlyCopyHeuristic*/ false, earlyMove))
+                    return true;
+            }
+            // Same literal identity the call-argument builder records (integer -> enum refusal).
+            bool suffixedLiteral = false;
+            if (nv.LiteralIdentity.empty())
+                nv.LiteralIdentity = LLVMBackend::LiteralIdentityForOverload(
+                    argAssign->getText(), &suffixedLiteral);
+            // A nontrivial C++ result was constructed into a caller-owned sret temp whose
+            // address only lives here; the NamedVariable itself carries the loaded struct.
+            llvm::Value* cxxRetTemp = compiler->lastCxxRetTemp_;
+            // A bare lvalue comes back unloaded (Storage set, Primary null); LoadNamedVariable
+            // is the one path that materializes every binding shape.
+            llvm::Value* argValue = LoadNamedVariable(nv);
+            argValues.push_back(argValue);
+            argTypes.push_back(nv.TypeAndValue);
+            TypeUntypedCtorArg(argTypes.back(), argValue,
+                               suffixedLiteral ? nv.LiteralIdentity : std::string(),
+                               &nv.TypeAndValue);
+            if (nv.TypeAndValue.TypeName.empty() && !nv.TypeAndValue.Pointer
+                && compiler->IsCxxRecord(argTypes.back().TypeName))
+                nv.TypeAndValue.TypeName = argTypes.back().TypeName;
+            LLVMBackend::NamedVariable addressVar = nv;
+            // Keep the loaded value and its type on this address/category twin so ranking
+            // sees the literal identity carried by nv.
+            addressVar.Primary = argValue;
+            addressVar.BaseType = argValue ? argValue->getType() : nullptr;
+            addressVar.SourceExpressionContext = argAssign;
+            // Only an address-less constant is provably a temporary here; a nameless
+            // expression with storage (ternary, reference-returning call) stays an lvalue.
+            if (llvm::isa_and_nonnull<llvm::Constant>(argValue) && nv.Storage == nullptr
+                && !nv.TypeAndValue.IsAlias)
+                addressVar.IsRvalue = true;
+            if (addressVar.Storage == nullptr && cxxRetTemp != nullptr)
+            {
+                // A prvalue temp: MOVE out of it. It stays on the end-of-statement owned-temp
+                // list and is destroyed once, in its moved-from state.
+                addressVar.Storage = cxxRetTemp;
+                addressVar.IsExplicitMove = true;
+            }
+            ctorArgumentAddresses.push_back(std::move(addressVar));
+            LLVMBackend::NamedVariable argVar = nv;
+            argVar.Primary = argValue;
+            argVar.Storage = nullptr;
+            argVar.BaseType = argValue ? argValue->getType() : nullptr;
+            argVar.IsRvalue = nv.IsRvalue;
+            argVar.CxxLvalueKind = CxxArgumentLvalueKind(argAssign);
+            // A positional argument keeps its source variable's name here; the wrapper call
+            // would read it as a named argument (`T(l1, l2)` -> "named argument 'l1'").
+            argVar.TypeAndValue.VariableName.clear();
+            ctorArguments.push_back(std::move(argVar));
+        }
+        if (!braceArguments.empty())
+        {
+            std::string wrapperName;
+            std::string constructorError;
+            compiler->RejectLiteralZeroCxxConstructorFunctionSlotArgs(
+                typeName, ctorArgumentAddresses, argValues);
+            // KMPAREN: a forwarding ctor template binds a scalar lvalue's object, as the paren
+            // expression path does (the wrapper takes it as `T &` / `const T &`).
+            if (compiler->CxxRecordHasForwardingCtorTemplate(typeName))
+                for (size_t ai = 0; ai < ctorArguments.size() && ai < ctorArgumentAddresses.size(); ++ai)
+                    if (!ctorArguments[ai].TypeAndValue.Pointer
+                        && !compiler->IsCxxRecord(ctorArguments[ai].TypeAndValue.TypeName)
+                        && compiler->IsProvenCxxScalarLvalue(ctorArgumentAddresses[ai]))
+                        ctorArguments[ai].Storage = ctorArgumentAddresses[ai].Storage;
+            if (!compiler->RequestCxxBraceConstructor(
+                    typeName, ctorArguments, braceArguments,
+                    wrapperName, constructorError))
+            {
+                if (constructorError.empty())
+                    constructorError = std::format(
+                        "C++ class '{}' has no constructor accepting this brace list",
+                        compiler->DisplayCxxClassName(typeName));
+                LogErrorContext(direct, constructorError);
+            }
+            LLVMBackend::NamedVariable self;
+            self.Primary = slotValue;
+            self.BaseType = slotValue->getType();
+            self.TypeAndValue.TypeName = typeName;
+            self.TypeAndValue.Pointer = true;
+            self.IsRvalue = true;
+            std::vector<LLVMBackend::NamedVariable> wrapperArguments;
+            wrapperArguments.reserve(ctorArguments.size() + 1);
+            wrapperArguments.push_back(self);
+            wrapperArguments.insert(wrapperArguments.end(), ctorArguments.begin(), ctorArguments.end());
+            compiler->SetCurrentDebugLocation(line);
+            ctorArgumentPostfix.Flush();
+            // The by-value copy drops an lvalue scalar's address; a C++ `T&` scalar
+            // parameter of the wrapper binds that address, as a plain call does.
+            // A const scalar lvalue never binds a non-const `T&` (clang: drops 'const').
+            // An empty brace expands to no argument, so each address maps to its expanded slot.
+            std::vector<size_t> expandedSlot(ctorArgumentAddresses.size(), 0);
+            std::vector<bool> isBraceSlot(ctorArgumentAddresses.size(), false);
+            size_t expandedCount = 0;
+            for (size_t j = 0; j < ctorArgumentAddresses.size(); ++j)
+            {
+                size_t width = 1;
+                for (const auto& brace : braceArguments)
+                    if (brace.argumentIndex == j)
+                    {
+                        isBraceSlot[j] = true;
+                        width = brace.wrapperArguments.empty() ? brace.elements.size()
+                            : brace.wrapperArguments.size();
+                    }
+                expandedSlot[j] = expandedCount;
+                expandedCount += width;
+            }
+            if (auto wrapperIt = compiler->functionTable.find(wrapperName);
+                wrapperIt != compiler->functionTable.end() && wrapperIt->second.size() == 1
+                && expandedCount == ctorArguments.size())
+            {
+                const auto& params = wrapperIt->second.front().Parameters;
+                for (size_t j = 0; j < ctorArgumentAddresses.size(); ++j)
+                {
+                    if (isBraceSlot[j]) continue;
+                    const size_t i = expandedSlot[j];
+                    if (i >= ctorArguments.size() || i + 1 >= params.size()) continue;
+                    const auto& address = ctorArgumentAddresses[j];
+                    const auto& param = params[i + 1];
+                    auto& arg = wrapperArguments[i + 1];
+                    if (!param.IsAlias || !param.Pointer || param.ElemPointer
+                        || param.IsRvalueRef || param.CxxConstRef())
+                        continue;
+                    if (compiler->IsCxxConstScalarSource(address)
+                        && compiler->IsProvenCxxScalarLvalue(address))
+                        LogErrorContext(direct, std::format(
+                            "argument {} of C++ constructor '{}': binding drops 'const' qualifier "
+                            "for reference type '{}&'", i + 1,
+                            compiler->DisplayCxxClassName(typeName), param.TypeName));
+                    if (address.Storage == nullptr || address.IsRvalue || address.IsExplicitMove
+                        || address.TypeAndValue.Pointer || arg.IsRvalue
+                        || (arg.CxxLvalueKind != 1 && arg.CxxLvalueKind != 2))
+                        continue;
+                    if (address.Primary == nullptr
+                        || !(address.Primary->getType()->isIntegerTy()
+                             || address.Primary->getType()->isFloatingPointTy()))
+                        continue;
+                    // Only an exact referent type binds by address (clang: int& cannot bind short).
+                    const std::string sourceType = compiler->ResolveTypeAlias(address.TypeAndValue.TypeName);
+                    const std::string referentType = compiler->ResolveTypeAlias(param.TypeName);
+                    if (CanonicalPrimitiveTypeName(sourceType) != CanonicalPrimitiveTypeName(referentType))
+                    {
+                        LogErrorContext(direct, std::format(
+                            "argument {} of C++ constructor '{}': cannot bind '{}' lvalue "
+                            "to non-const reference type '{}&'", i + 1,
+                            compiler->DisplayCxxClassName(typeName), sourceType, referentType));
+                        continue;
+                    }
+                    arg.Storage = address.Storage;
+                }
+            }
+            compiler->CreateOverloadedFunctionCall(wrapperName, wrapperArguments);
+            return true;
+        }
+        if (const std::string cvError = compiler->CxxCtorConstScalarReferenceError(
+                typeName, ctorArgumentAddresses, /*allowExplicit*/ true,
+                /*listInit*/ hasNonemptyDeclarationBrace);
+            !cvError.empty())
+            LogErrorContext(direct, cvError);
+        std::string why;
+        compiler->TryBindRefusedCxxMember(typeName, "__ctor", argTypes.size());
+        const bool scalarReferenceSet = compiler->CxxCtorSetRankedByCflat(
+            typeName, argTypes, &ctorArgumentAddresses);
+        const bool forwardsScalarRef = compiler->CxxCtorForwardsScalarReference(typeName, argTypes);
+        const auto* ctor = compiler->SelectCxxConstructor(typeName, argTypes, why, scalarReferenceSet,
+                                                         &ctorArgumentAddresses);
+        bool hardReferenceRejection = !forwardsScalarRef
+            && (why.starts_with("constructor '") || why.starts_with("no overload of '"));
+        if (ctor == nullptr && !hardReferenceRejection)
+        {
+            compiler->TryBindRefusedCxxMember(typeName, "__ctor", argTypes.size());
+            ctor = compiler->SelectCxxConstructor(typeName, argTypes, why, scalarReferenceSet,
+                                                  &ctorArgumentAddresses);
+            hardReferenceRejection = !forwardsScalarRef
+                && (why.starts_with("constructor '") || why.starts_with("no overload of '"));
+        }
+        // A constructor template can outrank the listed pick (or the listed refusal): let
+        // clang resolve `T(args)` over every constructor, and keep the listed pick otherwise.
+        bool nullPointerCandidate = false;
+        bool clangResolves =
+            compiler->CxxConstructorNeedsClangResolution(
+                typeName, ctor, argTypes, &ctorArgumentAddresses, /*allowExplicit*/ true,
+                &nullPointerCandidate, /*rankScalarReferenceSet*/ scalarReferenceSet);
+        if (ctor == nullptr && !clangResolves
+            && !why.starts_with("matches more than one constructor overload"))
+        {
+            bool slotBound = false;
+            for (size_t i = 0; i < ctorArgumentAddresses.size(); ++i)
+            {
+                auto& arg = ctorArgumentAddresses[i];
+                BindCxxCtorPointerSlotAddress(arg.SourceExpressionContext, arg, typeName, i,
+                                              ctorArgumentAddresses.size());
+                if (arg.Storage == nullptr || !arg.IsCxxAddressOfPointerValue) continue;
+                argTypes[i] = arg.TypeAndValue;
+                argValues[i] = LoadNamedVariable(arg);
+                slotBound = true;
+            }
+            if (slotBound)
+            {
+                why.clear();
+                ctor = compiler->SelectCxxConstructor(typeName, argTypes, why, scalarReferenceSet,
+                                                      &ctorArgumentAddresses);
+                nullPointerCandidate = false;
+                clangResolves = compiler->CxxConstructorNeedsClangResolution(
+                    typeName, ctor, argTypes, &ctorArgumentAddresses, /*allowExplicit*/ true,
+                        &nullPointerCandidate, /*rankScalarReferenceSet*/ scalarReferenceSet);
+            }
+        }
+        compiler->RejectLiteralZeroCxxConstructorFunctionSlotArgs(
+            typeName, ctorArgumentAddresses, argValues);
+        const bool clangOnlyConstructorSet = (forwardsScalarRef && !scalarReferenceSet)
+            || nullPointerCandidate;
+        hardReferenceRejection = !clangOnlyConstructorSet
+            && (why.starts_with("constructor '") || why.starts_with("no overload of '"));
+        // The copy-sink verdict refuses NAMED copy-deleted lvalues only: a reference-returning
+        // call (`generic_category()`) binds a const& parameter without a copy.
+        std::vector<LLVMBackend::NamedVariable> sinkArguments = ctorArguments;
+        for (auto& sinkArgument : sinkArguments) sinkArgument.IsRvalue = true;
+        if (const std::string sink =
+                compiler->CxxConstructorCopySinkError(ctor, sinkArguments);
+            !sink.empty())
+            LogErrorContext(direct, sink);
+        const bool narrowingRefused
+            = compiler->CxxCtorSetRequiresNarrowing(typeName, &ctorArguments);
+        if (narrowingRefused
+            && compiler->CxxCtorSetRequiresFloatToInteger(typeName, argTypes))
+        {
+            std::string floatNarrowing
+                = compiler->CxxCtorSelectedNarrowingError(typeName, ctorArguments, true);
+            if (floatNarrowing.empty())
+                floatNarrowing = "all viable constructors require a floating-to-integer conversion "
+                    "(no implicit narrowing at a call); cast it explicitly";
+            LogErrorContext(direct, std::format("C++ class '{}' {}; {}",
+                compiler->DisplayCxxClassName(typeName),
+                compiler->CxxCtorNoMatchReason(argTypes), floatNarrowing));
+            return true;
+        }
+        // Scalar table (ruling 2026-10-09): clang must not take a narrowing or other-enum argument.
+        // The set keeps a non-narrowing candidate: the one C++ selects must not narrow either.
+        if (!narrowingRefused && ((ctor == nullptr && !hardReferenceRejection) || clangResolves))
+            if (const std::string narrowing
+                    = compiler->CxxCtorSelectedNarrowingError(typeName, ctorArguments);
+                !narrowing.empty())
+            {
+                LogErrorContext(direct, std::format("C++ class '{}' {}",
+                    compiler->DisplayCxxClassName(typeName), narrowing));
+                return true;
+            }
+        if (!narrowingRefused && ((ctor == nullptr && !hardReferenceRejection) || clangResolves))
+        {
+            std::string wrapperName;
+            std::string wrapperError;
+            // The wrapper takes class arguments by value, and a by-value C++ class must be
+            // addressable for its copy/move constructor: restore each argument's address
+            // (and prvalue move marker) from its twin. The thunk spells value categories
+            // from the same twins, so a nameless lvalue (`?:`, element, field) keeps its slot.
+            std::vector<LLVMBackend::NamedVariable> thunkArguments;
+            thunkArguments.reserve(ctorArguments.size());
+            for (size_t ai = 0; ai < ctorArguments.size(); ++ai)
+            {
+                LLVMBackend::NamedVariable argVar = ctorArguments[ai];
+                if (ai < ctorArgumentAddresses.size())
+                {
+                    argVar.Storage = ctorArgumentAddresses[ai].Storage;
+                    argVar.IsExplicitMove = ctorArgumentAddresses[ai].IsExplicitMove;
+                    argVar.IsRvalue = ctorArgumentAddresses[ai].IsRvalue;
+                    argVar.IsTopLevelConst = ctorArgumentAddresses[ai].IsTopLevelConst;
+                    // A slot-bound `&p` is the lvalue p itself, so it takes the T* slot shape.
+                    if (argVar.Storage != nullptr && ctorArgumentAddresses[ai].IsCxxAddressOfPointerValue)
+                    {
+                        argVar.IsCxxAddressOfPointerValue = false;
+                        argVar.TypeAndValue.ElemPointer = false;
+                        argVar.TypeAndValue.PointerDepth = 1;
+                        argVar.BaseType = ctorArgumentAddresses[ai].BaseType;
+                    }
+                }
+                thunkArguments.push_back(std::move(argVar));
+            }
+            if (compiler->RequestCxxVariadicConstructor(
+                    typeName, thunkArguments, wrapperName, wrapperError))
+            {
+                LLVMBackend::NamedVariable self;
+                self.Primary = slotValue;
+                self.BaseType = slotValue->getType();
+                self.TypeAndValue.TypeName = typeName;
+                self.TypeAndValue.Pointer = true;
+                self.IsRvalue = true;
+                std::vector<LLVMBackend::NamedVariable> wrapperArguments;
+                wrapperArguments.reserve(thunkArguments.size() + 1);
+                wrapperArguments.push_back(self);
+                wrapperArguments.insert(wrapperArguments.end(),
+                                        thunkArguments.begin(), thunkArguments.end());
+                compiler->SetCurrentDebugLocation(line);
+                ctorArgumentPostfix.Flush();
+                compiler->ConvertCxxCtorThunkArguments(wrapperName, wrapperArguments);
+                compiler->CreateOverloadedFunctionCall(wrapperName, wrapperArguments, false,
+                                                      compiler->DisplayCxxClassName(typeName));
+                return true;
+            }
+            // The copy-sink verdict names the parameter and the remedy: it outranks the
+            // body refusal of the constructor clang selected (MSVC's fill constructor).
+            if (wrapperError.starts_with("clang: ") && why.starts_with("cannot copy C++ class"))
+                wrapperError.clear();
+            // Clang refusing its own wrapper (a deleted or ambiguous pick) stands over the
+            // listed constructor the CFlat side would otherwise call.
+            const bool clangRefusedWrapper = ctor != nullptr && !wrapperError.empty()
+                && compiler->lastCxxVariadicCtorClangRefused_;
+            if (wrapperError.starts_with("clang: ") || clangRefusedWrapper)
+            {
+                LogErrorContext(direct, wrapperError);
+                return true;
+            }
+            if (ctor == nullptr || clangOnlyConstructorSet)
+            {
+                // The listed refusal names the parameter; clang's line stands otherwise.
+                if (!wrapperError.empty() && !why.starts_with("constructor '"))
+                    why = why.starts_with("matches more than one constructor overload")
+                        ? why + "; " + wrapperError : wrapperError;
+                LogErrorContext(direct, why.starts_with("no overload of '")
+                    ? why : std::format("C++ class '{}' {}",
+                        compiler->DisplayCxxClassName(typeName), why));
+                return true;
+            }
+        }
+        // A scalar-reference set has no listed fallback: when every constructor narrows it is
+        // refused like the `T(args)` and `new T(args)` forms.
+        if (ctor == nullptr || (narrowingRefused && clangOnlyConstructorSet))
+        {
+            if (why.empty()) why = compiler->CxxCtorNoMatchReason(argTypes);
+            LogErrorContext(direct, why.starts_with("no overload of '")
+                ? why : std::format("C++ class '{}' {}",
+                    compiler->DisplayCxxClassName(typeName), why));
+            return true;
+        }
+        // The listed pick is called directly: a body clang failed to instantiate is refused.
+        if (const std::string refusal = compiler->CxxConstructorBodyRefusalError(ctor);
+            !refusal.empty())
+        {
+            LogErrorContext(direct, refusal);
+            return true;
+        }
+        // DIRORD: the selected constructor's by-value class parameters take their early copy
+        // (copied at position above); a by-reference or unselected candidate keeps its lvalue.
+        std::vector<bool> earlyCopyCandidate(ctorArgumentAddresses.size(), false);
+        std::vector<bool> selectedByValue(ctorArgumentAddresses.size(), false);
+        for (size_t i = 0; i < ctorArgumentAddresses.size(); ++i)
+        {
+            earlyCopyCandidate[i] = ctorArgumentAddresses[i].CxxEarlyCopyDecision != nullptr;
+            if (i + 1 >= ctor->params.size()) continue;
+            const auto& parameter = ctor->params[i + 1];
+            selectedByValue[i] = earlyCopyCandidate[i] && !parameter.Pointer && !parameter.IsAlias
+                && !parameter.IsRvalueRef && !parameter.IsInterface
+                && compiler->IsCxxRecord(parameter.TypeName)
+                && compiler->ResolveTypeAlias(parameter.TypeName)
+                    == compiler->ResolveTypeAlias(ctorArgumentAddresses[i].TypeAndValue.TypeName);
+        }
+        compiler->FinalizeCxxEarlyCopyArguments(ctorArgumentAddresses, selectedByValue);
+        for (size_t i = 0; i < argValues.size() && i < selectedByValue.size(); ++i)
+            if (selectedByValue[i])
+                argValues[i] = LoadNamedVariable(ctorArgumentAddresses[i]);
+        compiler->SetCurrentDebugLocation(line);
+        ctorArgumentPostfix.Flush();
+        compiler->EmitCxxStructorCall(typeName, *ctor, slotValue, argValues,
+                                      &ctorArgumentAddresses);
+        compiler->FlushCxxEarlyMovedSources();
+        return true;
+}
+
 bool MainListener::TryDeclareForeignCxxLocal(CFlatParser::InitDeclaratorContext* initDeclarator,
                                              CFlatParser::DirectDeclaratorContext* direct,
                                              const LLVMBackend::DeclTypeAndValue& declType,
@@ -12199,850 +13141,8 @@ cxx_dtor_ready:
 
         // ---- `T(args)`: pick the constructor overload from the argument types ---------------
         if (ctorArgs != nullptr)
-        {
-            DiagnoseAssignmentArguments(ctorArgs);
-            // A direct local C++ constructor initializes the declaration slot without passing
-            // through postfix-call dispatch; isolate and flush only its argument postfix work.
-            BranchPostfixScope ctorArgumentPostfix(this);
-            if (auto sole = ctorArgs->argumentNamedExpression();
-                sole.size() == 1 && sole.front()->Identifier() == nullptr
-                && sole.front()->assignmentExpression() != nullptr)
-            {
-                auto beforeCall = [&] {
-                    compiler->SetCurrentDebugLocation(line);
-                    ctorArgumentPostfix.Flush();
-                };
-                if (TryEmitCxxCtorConvertedSoleCall(typeName, sole.front()->assignmentExpression(),
-                        slotValue, direct, beforeCall) != 0
-                    || TryEmitCxxCtorMixedTernary(typeName, sole.front()->assignmentExpression(),
-                        slotValue, direct, beforeCall, false, false, true) != 0)
-                    return true;
-            }
-            std::vector<llvm::Value*> argValues;
-            std::vector<LLVMBackend::TypeAndValue> argTypes;
-            std::vector<LLVMBackend::NamedVariable> ctorArguments;
-            // Address-carrying twins of ctorArguments (which deliberately drop Storage). A
-            // nontrivial C++ class parameter passed BY VALUE must be copy- or move-constructed
-            // into the caller-owned temp, so the constructor call needs each argument's address.
-            std::vector<LLVMBackend::NamedVariable> ctorArgumentAddresses;
-            std::vector<LLVMBackend::CxxBraceArgument> braceArguments;
-            auto isIntegerLiteral = [](const std::string& text) {
-                if (text.empty()) return false;
-                size_t i = text[0] == '-' ? 1 : 0;
-                if (i == text.size()) return false;
-                for (; i < text.size(); ++i)
-                    if (!std::isdigit((unsigned char)text[i])) return false;
-                return true;
-            };
-            for (auto* named : ctorArgs->argumentNamedExpression())
-            {
-                auto* argAssign = UnwrapInitializerParens(named->assignmentExpression());
-                const std::string braceText = named->getText();
-                const bool emptyBrace = braceText == "{}"
-                    || (named->Identifier() != nullptr
-                        && braceText == named->Identifier()->getText() + ":{}");
-                if (named->initializerList() != nullptr || emptyBrace)
-                {
-                    LLVMBackend::CxxBraceArgument brace;
-                    brace.argumentIndex = ctorArguments.size();
-                    brace.parameterIndex = brace.argumentIndex;
-                    brace.allIntegerLiterals = true;
-                    auto* list = named->initializerList();
-                    // A class-element list every fitting constructor takes as initializer_list<E>:
-                    // built in a caller array in source order, as C++ does.
-                    std::string preparedElementType;
-                    if (list != nullptr && named->Identifier() == nullptr)
-                    {
-                        const auto fields = list->fieldInit();
-                        std::string stuckClass;
-                        bool flat = !fields.empty();
-                        for (auto* field : fields)
-                        {
-                            if (field->initializerList() != nullptr || field->Identifier() != nullptr
-                                || field->Colon() != nullptr || field->assignmentExpression().size() != 1)
-                            {
-                                flat = false;
-                                break;
-                            }
-                            const std::string type = CxxSimpleConstructionClassOf(field->assignmentExpression(0));
-                            if (stuckClass.empty() && !type.empty() && compiler->IsCxxRecord(type)
-                                && compiler->CxxClassHasNoConversion(type))
-                                stuckClass = type;
-                        }
-                        if (!flat || !compiler->GetUniqueCxxBraceConstructorClassElementType(typeName,
-                                brace.parameterIndex, ctorArgs->argumentNamedExpression().size(),
-                                fields.size(), stuckClass, preparedElementType))
-                            preparedElementType.clear();
-                        const bool nontrivialElement = !preparedElementType.empty()
-                            && compiler->IsForeignNontrivialCxxClass(preparedElementType);
-                        for (auto* field : fields)
-                        {
-                            if (preparedElementType.empty()) break;
-                            auto* expression = field->assignmentExpression(0);
-                            if (CxxSimpleConstructionClassOf(expression)
-                                    == compiler->ResolveTypeAlias(preparedElementType)
-                                || IsCxxSimpleBraceCopyElement(expression)
-                                || (nontrivialElement && SoleTernaryExpression(expression) != nullptr))
-                                continue;
-                            preparedElementType.clear();
-                        }
-                        LLVMBackend::TypeAndValue elementTv;
-                        elementTv.TypeName = preparedElementType;
-                        llvm::Type* elementTy = preparedElementType.empty() ? nullptr
-                            : compiler->GetType(elementTv);
-                        if (elementTy != nullptr && elementTy->isSized())
-                        {
-                            auto* arrayTy = llvm::ArrayType::get(elementTy, fields.size());
-                            auto* array = compiler->AllocaAtEntry(arrayTy, nullptr, "cxx.brace.early.array",
-                                compiler->GetEffectiveAlignmentForType(preparedElementType, elementTy));
-                            if (!EmitCxxClassBraceElementsToArray(fields, preparedElementType, arrayTy, array,
-                                                                  false, &brace.elements))
-                                return true;
-                            ctorArgumentPostfix.Flush();
-                            brace.allIntegerLiterals = false;
-                            brace.hasCxxClassElements = true;
-                            brace.cxxElementType = preparedElementType;
-                            brace.hasPreconstructedClassBacking = true;
-                            brace.preconstructedClassElementType = preparedElementType;
-                            brace.preconstructedClassData = compiler->builder->CreateInBoundsGEP(arrayTy, array,
-                                { compiler->builder->getInt64(0), compiler->builder->getInt64(0) },
-                                "cxx.brace.early.data");
-                            LLVMBackend::NamedVariable placeholder;
-                            placeholder.TypeAndValue.TypeName = "__cflat_brace_arg";
-                            ctorArgumentAddresses.push_back(placeholder);
-                            ctorArguments.push_back(std::move(placeholder));
-                            braceArguments.push_back(std::move(brace));
-                            continue;
-                        }
-                    }
-                    bool valid = true;
-                    if (list != nullptr)
-                        for (auto* element : list->fieldInit())
-                        {
-                            if (element->initializerList() != nullptr
-                                || element->Identifier() != nullptr
-                                || element->Colon() != nullptr
-                                || element->assignmentExpression().size() != 1)
-                            {
-                                LogErrorContext(element,
-                                    "nested brace lists cannot be passed to C++ yet");
-                                valid = false;
-                                break;
-                            }
-                            auto* expression = element->assignmentExpression(0);
-                            brace.allIntegerLiterals = brace.allIntegerLiterals
-                                && isIntegerLiteral(expression->getText());
-                            CxxCallArgumentScope cxxBraceArgumentScope(inCxxCallArgument_, true);
-                            auto elementNV = ParseAssignmentExpressionNamed(expression);
-                            llvm::Value* elementValue = elementNV.Primary
-                                ? elementNV.Primary : LoadNamedVariable(elementNV);
-                            if (elementValue == nullptr)
-                            {
-                                valid = false;
-                                break;
-                            }
-                            LLVMBackend::NamedVariable elementVar = elementNV;
-                            elementVar.Primary = elementValue;
-                            elementVar.CxxImportedLiteral =
-                                compiler->CxxImportedConstantLiteral(elementNV);
-                            elementVar.TypeAndValue.VariableName.clear();  // positional, see below
-                            elementVar.Storage = nullptr;
-                            elementVar.BaseType = elementValue->getType();
-                            elementVar.IsRvalue = true;
-                            brace.elements.push_back(std::move(elementVar));
-                            ctorArgumentPostfix.Flush();
-                        }
-                    if (!valid) return true;
-                    if (ctorArgs->argumentNamedExpression().size() == 1
-                        && brace.argumentIndex == 0)
-                    {
-                        std::vector<llvm::Value*> braceValues;
-                        braceValues.reserve(brace.elements.size());
-                        for (const auto& element : brace.elements)
-                            braceValues.push_back(element.Primary);
-                        compiler->RejectLiteralZeroCxxConstructorFunctionSlotArgs(
-                            typeName, brace.elements, braceValues);
-                    }
-                    LLVMBackend::NamedVariable placeholder;
-                    placeholder.TypeAndValue.TypeName = "__cflat_brace_arg";
-                    ctorArgumentAddresses.push_back(placeholder);
-                    ctorArguments.push_back(std::move(placeholder));
-                    braceArguments.push_back(std::move(brace));
-                    continue;
-                }
-                if (argAssign == nullptr)
-                {
-                    LogErrorContext(named, std::format(
-                        "a constructor argument for C++ class '{}' must be a plain expression",
-                        compiler->DisplayCxxClassName(typeName)));
-                    return true;
-                }
-                compiler->lastCxxRetTemp_ = nullptr;
-                LLVMBackend::TypeAndValue ctorArgExpected;
-                auto* genericArgIdentifier = GenericFunctionValueIdentifier(argAssign);
-                const std::string genericBase = genericArgIdentifier != nullptr
-                    ? compiler->ResolveGenericFunctionBase(genericArgIdentifier->getText()) : std::string();
-                const bool genericFunctionArgument = genericArgIdentifier != nullptr
-                    && !NamesVisibleVariable(compiler, genericArgIdentifier->getText())
-                    && genericFunctionTemplates.count(genericBase) != 0;
-                bool ctorArgExpectedConflict = false;
-                bool genericCtorDestinationResolved = false;
-                std::vector<LLVMBackend::TypeAndValue> ctorArgCallbackCandidates;
-                if (genericFunctionArgument)
-                    if (const auto* info = compiler->GetCxxClassInfo(typeName))
-                {
-                    const size_t parameterIndex = ctorArguments.size() + 1;
-                    for (const auto& candidate : info->constructors)
-                    {
-                        if (parameterIndex >= candidate.params.size()) continue;
-                        const auto& parameter = candidate.params[parameterIndex];
-                        if (parameter.FuncPtrReturnTypeName.empty()) continue;
-                        ctorArgCallbackCandidates.push_back(parameter);
-                        if (ctorArgExpected.FuncPtrReturnTypeName.empty())
-                            ctorArgExpected = parameter;
-                        else if (ctorArgExpected.IsThinFnPtr() != parameter.IsThinFnPtr()
-                            || compiler->FuncPtrSpellingOf(ctorArgExpected)
-                                != compiler->FuncPtrSpellingOf(parameter))
-                            ctorArgExpectedConflict = true;
-                    }
-                }
-                auto logGenericCtorNoMatch = [&]() {
-                    auto failedArguments = argTypes;
-                    LLVMBackend::TypeAndValue unresolvedGeneric;
-                    unresolvedGeneric.TypeName = std::format("generic function {}", genericBase);
-                    failedArguments.push_back(std::move(unresolvedGeneric));
-                    const std::string noMatch = compiler->CxxCtorNoMatchReason(failedArguments);
-                    LogErrorContext(direct, std::format("C++ class '{}' {}",
-                        compiler->DisplayCxxClassName(typeName), noMatch));
-                };
-                if (ctorArgExpectedConflict)
-                {
-                    const auto deducedCandidateIndices = DeduceGenericFunctionCallbackCandidates(
-                        genericBase, ctorArgCallbackCandidates);
-                    std::vector<std::string> candidateNames;
-                    for (size_t candidateIndex : deducedCandidateIndices)
-                    {
-                        const auto& callbackSignature = ctorArgCallbackCandidates[candidateIndex];
-                        candidateNames.push_back(std::format(
-                            "'{}' constructor candidate {} with callback signature '{}'",
-                            compiler->DisplayCxxClassName(typeName), candidateIndex + 1,
-                            compiler->FuncPtrSpellingOf(callbackSignature)));
-                    }
-
-                    if (deducedCandidateIndices.size() > 1)
-                    {
-                        std::string candidates;
-                        for (size_t i = 0; i < candidateNames.size(); ++i)
-                        {
-                            if (i != 0) candidates += "; ";
-                            candidates += candidateNames[i];
-                        }
-                        LogErrorContext(argAssign, std::format(
-                            "ambiguous generic function '{}' for C++ constructor: {}",
-                            genericBase, candidates));
-                        return true;
-                    }
-                    if (deducedCandidateIndices.size() == 1)
-                    {
-                        ctorArgExpected = ctorArgCallbackCandidates[deducedCandidateIndices.front()];
-                        genericCtorDestinationResolved = true;
-                    }
-                    else
-                    {
-                        logGenericCtorNoMatch();
-                        return true;
-                    }
-                }
-                if (genericFunctionArgument && !genericCtorDestinationResolved
-                    && (ctorArgExpected.FuncPtrReturnTypeName.empty()
-                        || DeduceGenericFunctionCallbackCandidates(
-                            genericBase, { ctorArgExpected }).empty()))
-                {
-                    logGenericCtorNoMatch();
-                    return true;
-                }
-                std::optional<DeclExpectedTypeScope> ctorArgExpectedScope;
-                if (!ctorArgExpected.FuncPtrReturnTypeName.empty())
-                    ctorArgExpectedScope.emplace(&declExpectedType, ctorArgExpected, true);
-                // A C++ constructor argument is a C++ call argument: `?:` arms use the usual
-                // arithmetic conversions (T55), so `rv.C(k ? 5 : 6)` deduces int like clang.
-                CxxCallArgumentScope cxxCtorArgumentScope(inCxxCallArgument_, true);
-                LLVMBackend::TypeAndValue ctorVoidPointerDest;
-                auto* ctorConditional = argAssign != nullptr
-                    ? argAssign->conditionalExpression() : nullptr;
-                const bool ctorVoidPointerTernary = ctorArgExpected.TypeName.empty()
-                    && ctorConditional != nullptr
-                    && (ctorConditional->Question() != nullptr
-                        || ctorConditional->QuestionQuestion() != nullptr)
-                    && !HasAssignmentOperator(argAssign)
-                    && compiler->GetUniqueCxxConstructorParameter(
-                        typeName, ctorArguments.size(),
-                        ctorArgs->argumentNamedExpression().size(), ctorVoidPointerDest)
-                    && ctorVoidPointerDest.Pointer && !ctorVoidPointerDest.IsFunctionPointer
-                    && !ctorVoidPointerDest.IsArrayView && !ctorVoidPointerDest.IsInterface
-                    && !ctorVoidPointerDest.IsInterfacePointer && !ctorVoidPointerDest.IsSimd
-                    && ctorVoidPointerDest.ValuePointerDepth() == 1
-                    && !ctorVoidPointerDest.ElemPointer
-                    && compiler->ResolveTypeAlias(ctorVoidPointerDest.TypeName) == "void";
-                std::optional<CallArgumentScope> ctorVoidCallArgumentScope;
-                std::optional<DeclExpectedTypeScope> ctorVoidExpectedScope;
-                std::optional<CxxCallArgumentExpectedTypeScope> ctorVoidCxxExpectedScope;
-                if (ctorVoidPointerTernary)
-                {
-                    ctorVoidCallArgumentScope.emplace(inCallArgument_, ternaryCallArgumentDepth_,
-                        callArgDestinationUnique_, true);
-                    ctorVoidExpectedScope.emplace(&declExpectedType, ctorVoidPointerDest, true);
-                    ctorVoidCxxExpectedScope.emplace(
-                        cxxCallArgumentExpectedType_, ctorVoidPointerDest);
-                }
-                // A by-value class parameter can consume a default ternary in its argument slot.
-                // Supplying the expected type lets the ternary build each arm there, avoiding a
-                // copy from its selected storage phi into the constructor's ABI argument temp.
-                LLVMBackend::TypeAndValue ctorValueDest;
-                std::string ctorValuePlaceType;
-                const bool ctorValueTernary = ctorArgExpected.TypeName.empty()
-                    && IsCxxDeferrableDefaultTernary(argAssign, ctorValuePlaceType)
-                    && compiler->GetUniqueCxxConstructorValueParameter(
-                        typeName, ctorArguments.size(), ctorArgs->argumentNamedExpression().size(),
-                        ctorValueDest, /*constRef*/ false)
-                    && ctorValuePlaceType == ctorValueDest.TypeName
-                    && compiler->IsForeignNontrivialCxxClass(ctorValueDest.TypeName);
-                std::optional<CallArgumentScope> ctorValueCallArgumentScope;
-                std::optional<DeclExpectedTypeScope> ctorValueExpectedScope;
-                std::optional<CxxCallArgumentExpectedTypeScope> ctorValueCxxExpectedScope;
-                if (ctorValueTernary)
-                {
-                    ctorValueCallArgumentScope.emplace(inCallArgument_, ternaryCallArgumentDepth_, callArgDestinationUnique_, false);
-                    ctorValueExpectedScope.emplace(&declExpectedType, ctorValueDest, true);
-                    ctorValueCxxExpectedScope.emplace(cxxCallArgumentExpectedType_, ctorValueDest);
-                }
-                LLVMBackend::TypeAndValue ctorMixedClassDest;
-                const bool ctorMixedClassTernary = ctorArgExpected.TypeName.empty()
-                    && !HasDefaultOnlyTernaryArm(argAssign)
-                    && ctorConditional != nullptr && ctorConditional->Question() != nullptr
-                    && !HasAssignmentOperator(argAssign) && !ctorVoidPointerTernary
-                    && !ctorValueTernary
-                    && compiler->GetUniqueCxxConstructorValueParameter(
-                        typeName, ctorArguments.size(), ctorArgs->argumentNamedExpression().size(),
-                        ctorMixedClassDest, /*constRef*/ false)
-                    && !ctorMixedClassDest.Pointer && ctorMixedClassDest.PointerDepth == 0
-                    && !ctorMixedClassDest.IsAlias && !ctorMixedClassDest.IsRvalueRef
-                    && compiler->IsForeignNontrivialCxxClass(ctorMixedClassDest.TypeName);
-                std::optional<CallArgumentScope> ctorMixedClassCallArgumentScope;
-                std::optional<DeclExpectedTypeScope> ctorMixedClassExpectedScope;
-                std::optional<CxxCallArgumentExpectedTypeScope> ctorMixedClassCxxExpectedScope;
-                if (ctorMixedClassTernary)
-                {
-                    ctorMixedClassCallArgumentScope.emplace(
-                        inCallArgument_, ternaryCallArgumentDepth_, callArgDestinationUnique_, false);
-                    ctorMixedClassExpectedScope.emplace(&declExpectedType, ctorMixedClassDest, true);
-                    ctorMixedClassCxxExpectedScope.emplace(
-                        cxxCallArgumentExpectedType_, ctorMixedClassDest);
-                }
-                // Without a unique class parameter (overloads, `const T&`) the `?:` joins to its own
-                // C++ type as a call argument and overload resolution follows, as in `new`.
-                auto ctorTemplateTakesArity = [&](size_t arity) {
-                    auto record = compiler->cxxRecordEntries_.find(typeName);
-                    if (record == compiler->cxxRecordEntries_.end()) return false;
-                    for (const auto& candidate : record->second.ctorTemplates)
-                    {
-                        if (candidate.isDeleted) continue;
-                        size_t required = 0;
-                        for (size_t i = 0; i < candidate.paramTypes.size(); ++i)
-                            if (i >= candidate.defaulted.size() || candidate.defaulted[i] == 0)
-                                ++required;
-                        if (arity >= required && (arity <= candidate.paramTypes.size()
-                                || candidate.hasParameterPack || candidate.variadic))
-                            return true;
-                    }
-                    return false;
-                };
-                // `T((C)(k ? a : b))`: the cast names the argument type of the `?:` under it.
-                auto castWrappedTernary = [&]() -> CFlatParser::ConditionalExpressionContext* {
-                    antlr4::tree::ParseTree* node = ctorConditional;
-                    while (node != nullptr && node->children.size() == 1
-                        && dynamic_cast<CFlatParser::CastExpressionContext*>(node) == nullptr)
-                        node = node->children[0];
-                    auto* cast = dynamic_cast<CFlatParser::CastExpressionContext*>(node);
-                    return cast != nullptr && cast->castTypeName() != nullptr
-                        && cast->castExpression() != nullptr
-                        ? SoleTernaryExpression(cast->castExpression()) : nullptr;
-                };
-                auto* ctorOverloadJoin = ctorArgExpected.TypeName.empty()
-                    && !ctorMixedClassTernary && !ctorValueTernary && !ctorVoidPointerTernary
-                    && !HasDefaultOnlyTernaryArm(argAssign) && ctorConditional != nullptr
-                    && !HasAssignmentOperator(argAssign)
-                    ? (ctorConditional->Question() != nullptr ? ctorConditional
-                        : castWrappedTernary()) : nullptr;
-                // Only a mixed-class join (typed unevaluated) takes this path; others stay legacy.
-                const bool ctorOverloadTernary = ctorOverloadJoin != nullptr
-                    && !ctorTemplateTakesArity(ctorArgs->argumentNamedExpression().size())
-                    && !UnevaluatedMixedCxxJoinClass(ctorOverloadJoin).empty();
-                std::optional<CallArgumentScope> ctorOverloadCallArgumentScope;
-                if (ctorOverloadTernary)
-                    ctorOverloadCallArgumentScope.emplace(
-                        inCallArgument_, ternaryCallArgumentDepth_, callArgDestinationUnique_, false);
-                // T459: a `?:` with a `default` arm into a `const T&` parameter joins a temporary of the class.
-                LLVMBackend::TypeAndValue ctorRefDest;
-                // Keep overload selection on the declared parameter before materializing the arm class.
-                std::string ctorRefPlaceType;
-                const bool ctorRefTernary = IsCxxDeferrableDefaultTernary(argAssign, ctorRefPlaceType)
-                    && compiler->GetUniqueCxxConstructorValueParameter(
-                        typeName, ctorArguments.size(), ctorArgs->argumentNamedExpression().size(),
-                        ctorRefDest, /*constRef*/ true);
-                // `Sx s = Sx(Sx(x))`: a sole same-class cast argument builds straight into the
-                // declared slot, so the outer copy is elided (C++17), as the `new` path does.
-                auto* elidableCast = ctorArgs->argumentNamedExpression().size() == 1
-                    ? SolePostfixExpressionShape(argAssign) : nullptr;
-                const std::string elidableCallee = DirectPostfixTypeCallName(elidableCast);
-                const std::string qualifiedElidableCallee =
-                    compiler->ResolveQualifiedName(elidableCallee);
-                const bool elidableHasFunctionTemplate =
-                    compiler->HasCxxFunctionTemplate(elidableCallee)
-                    || compiler->HasCxxFunctionTemplate(qualifiedElidableCallee)
-                    || genericFunctionTemplates.count(
-                        compiler->ResolveGenericFunctionBase(elidableCallee)) != 0
-                    || genericFunctionTemplates.count(
-                        compiler->ResolveGenericFunctionBase(qualifiedElidableCallee)) != 0;
-                const bool elideCastArgument = !ctorRefTernary && elidableCast != nullptr
-                    && elidableCast->argumentExpressionList().size() == 1
-                    && PostfixExpressionEndsInCall(elidableCast)
-                    && IsSameClassFunctionalCast(compiler, elidableCast, typeName,
-                        elidableHasFunctionTemplate);
-                struct SlotElisionScope
-                {
-                    MainListener* listener;
-                    CFlatParser::PostfixExpressionContext* savedCandidate;
-                    bool savedNested;
-                    llvm::Value* savedDest;
-                    std::string savedType;
-                    bool savedConsumed;
-                    SlotElisionScope(MainListener* listener, bool active,
-                        CFlatParser::PostfixExpressionContext* candidate,
-                        llvm::Value* dest, const std::string& type)
-                        : listener(listener),
-                          savedCandidate(listener->newCxxFunctionalElisionCandidate_),
-                          savedNested(listener->newCxxFunctionalElisionCandidateNested_),
-                          savedDest(listener->newCxxFunctionalElisionDest_),
-                          savedType(listener->newCxxFunctionalElisionType_),
-                          savedConsumed(listener->newCxxFunctionalElisionConsumed_)
-                    {
-                        if (!active) return;
-                        listener->newCxxFunctionalElisionCandidate_ = candidate;
-                        listener->newCxxFunctionalElisionCandidateNested_ = false;
-                        listener->newCxxFunctionalElisionDest_ = dest;
-                        listener->newCxxFunctionalElisionType_ = type;
-                        listener->newCxxFunctionalElisionConsumed_ = false;
-                    }
-                    ~SlotElisionScope()
-                    {
-                        listener->newCxxFunctionalElisionCandidate_ = savedCandidate;
-                        listener->newCxxFunctionalElisionCandidateNested_ = savedNested;
-                        listener->newCxxFunctionalElisionDest_ = savedDest;
-                        listener->newCxxFunctionalElisionType_ = std::move(savedType);
-                        listener->newCxxFunctionalElisionConsumed_ = savedConsumed;
-                    }
-                } slotElision(this, elideCastArgument, elidableCast, slotValue, typeName);
-                const void* resultCallSite = ctorArgs->argumentNamedExpression().size() == 1
-                    ? CxxSretResultCallSite(compiler, argAssign, typeName) : nullptr;
-                CxxSretResultSlotScope resultSret(compiler,
-                    resultCallSite != nullptr
-                        && compiler->IsForeignNontrivialCxxClass(typeName)
-                        && compiler->ReturnsViaCxxSret(typeName),
-                    resultCallSite, slotValue, typeName);
-                auto nv = ctorRefTernary
-                    ? ParseCxxConstRefTernaryTemp(argAssign,
-                        LLVMBackend::TypeAndValue{ .TypeName = ctorRefPlaceType })
-                    : ParseAssignmentExpressionNamed(argAssign);
-                // The cast built into the slot: nothing left for the copy constructor to do.
-                if (elideCastArgument && newCxxFunctionalElisionConsumed_
-                    && nv.Storage == slotValue && nv.IsRvalue)
-                {
-                    compiler->SetCurrentDebugLocation(line);
-                    ctorArgumentPostfix.Flush();
-                    return true;
-                }
-                auto* sretResultLoad = llvm::dyn_cast_or_null<llvm::LoadInst>(nv.Primary);
-                // A call result already built in the armed slot is the slot itself (no storage).
-                const bool sretResultFromSlot = nv.Storage == slotValue || nv.Primary == slotValue
-                    || (sretResultLoad != nullptr
-                        && sretResultLoad->getPointerOperand() == slotValue);
-                const bool sretCallBuiltInSlot = resultSret.Consumed()
-                    || (resultCallSite != nullptr && sretResultFromSlot && nv.IsRvalue
-                        && !nv.TypeAndValue.Pointer
-                        && compiler->ResolveTypeAlias(nv.TypeAndValue.TypeName)
-                            == compiler->ResolveTypeAlias(typeName));
-                if (sretCallBuiltInSlot)
-                {
-                    compiler->SetCurrentDebugLocation(line);
-                    ctorArgumentPostfix.Flush();
-                    return true;
-                }
-                NormalizeCxxRvalueReferenceArgument(argAssign, nv);
-                compiler->LowerNonCapturingClosureForCxx(
-                    nv, compiler->StdFunctionClosureSignature(typeName));
-                if (std::string refusal = compiler->CxxClosureArgumentRefusal(
-                        nv, compiler->DisplayCxxClassName(typeName),
-                        compiler->StdFunctionClosureSignature(typeName));
-                    !refusal.empty())
-                {
-                    LogErrorContext(argAssign, refusal);
-                    return true;
-                }
-                // A wrapped closure is no overload candidate (its void* marker could bind the copy
-                // ctor): build the class through its converting ctor, then rank that temporary.
-                if (!nv.CxxClosureSignature.empty())
-                {
-                    // The sole argument: construct the declared object in place (no temp to copy).
-                    const bool soleArgument = ctorArgs->argumentNamedExpression().size() == 1;
-                    if (soleArgument)
-                    {
-                        compiler->SetCurrentDebugLocation(line);
-                        ctorArgumentPostfix.Flush();
-                    }
-                    std::string conversionRefusal;
-                    if (compiler->ConvertThroughCxxConvertingCtor(nv, typeName,
-                                                                  soleArgument ? slotValue : nullptr,
-                                                                  conversionRefusal)
-                        != LLVMBackend::CxxConvertingCtorResult::Converted)
-                    {
-                        // No clang text: a capturing closure met a function-pointer parameter (a
-                        // thin target), which takes no capture.
-                        if (conversionRefusal.empty() && !nv.ClosureEnvKnownFree)
-                            conversionRefusal = std::format(
-                                "a capturing closure cannot be passed to C++ '{}': a "
-                                "function-pointer parameter cannot hold a capture",
-                                compiler->DisplayCxxClassName(typeName));
-                        LogErrorContext(argAssign, std::format(
-                            "cannot construct C++ '{}' from this closure{}",
-                            compiler->DisplayCxxClassName(typeName),
-                            conversionRefusal.empty() ? std::string() : "; " + conversionRefusal));
-                        return true;
-                    }
-                    if (soleArgument) return true;
-                }
-                // DIRORD: a by-value class lvalue with a later sibling that may have an effect is
-                // copied at its position (clang's order). The selected constructor decides the copy
-                // at the call below; an unselected or by-reference parameter never runs it.
-                const auto& namedArgs = ctorArgs->argumentNamedExpression();
-                const auto namedPos = std::find(namedArgs.begin(), namedArgs.end(), named);
-                // REFPARAM: `move x` of a named non-trivial object is moved at its position instead.
-                const bool earlyMove = nv.IsExplicitMove && !nv.IsCxxPrvalueTemp
-                    && !nv.IsTempSpillStorage && nv.Storage != nullptr
-                    && nv.Storage != compiler->lastCxxRetTemp_
-                    && compiler->IsForeignNontrivialCxxReturnClass(
-                        compiler->ResolveTypeAlias(nv.TypeAndValue.TypeName));
-                if (!ctorRefTernary && !elideCastArgument
-                    && ((!nv.IsRvalue && !nv.IsExplicitMove) || earlyMove) && nv.Storage != nullptr
-                    && !nv.IsCxxDirectConstruction && nv.CxxClosureSignature.empty()
-                    && !nv.TypeAndValue.Pointer && nv.TypeAndValue.PointerDepth == 0
-                    && !nv.TypeAndValue.IsInterface && compiler->IsCxxRecord(nv.TypeAndValue.TypeName)
-                    && std::none_of(namedArgs.begin(), namedArgs.end(),
-                                    [](auto* na) { return na->Identifier() != nullptr; })
-                    && namedPos != namedArgs.end()
-                    && std::any_of(std::next(namedPos), namedArgs.end(), [&](auto* later) {
-                        return !IsCxxInertCallArgument(later->assignmentExpression())
-                            && BareIdentifierInExpression(later->assignmentExpression()) == nullptr;
-                    }))
-                {
-                    if (!compiler->EmitCxxEarlyArgumentCopy(nv, nv.TypeAndValue.TypeName,
-                                                            /*earlyCopyRequired*/ true,
-                                                            /*earlyCopyHeuristic*/ false, earlyMove))
-                        return true;
-                }
-                // Same literal identity the call-argument builder records (integer -> enum refusal).
-                bool suffixedLiteral = false;
-                if (nv.LiteralIdentity.empty())
-                    nv.LiteralIdentity = LLVMBackend::LiteralIdentityForOverload(
-                        argAssign->getText(), &suffixedLiteral);
-                // A nontrivial C++ result was constructed into a caller-owned sret temp whose
-                // address only lives here; the NamedVariable itself carries the loaded struct.
-                llvm::Value* cxxRetTemp = compiler->lastCxxRetTemp_;
-                // A bare lvalue comes back unloaded (Storage set, Primary null); LoadNamedVariable
-                // is the one path that materializes every binding shape.
-                llvm::Value* argValue = LoadNamedVariable(nv);
-                argValues.push_back(argValue);
-                argTypes.push_back(nv.TypeAndValue);
-                TypeUntypedCtorArg(argTypes.back(), argValue,
-                                   suffixedLiteral ? nv.LiteralIdentity : std::string(),
-                                   &nv.TypeAndValue);
-                if (nv.TypeAndValue.TypeName.empty() && !nv.TypeAndValue.Pointer
-                    && compiler->IsCxxRecord(argTypes.back().TypeName))
-                    nv.TypeAndValue.TypeName = argTypes.back().TypeName;
-                LLVMBackend::NamedVariable addressVar = nv;
-                // Keep the loaded value and its type on this address/category twin so ranking
-                // sees the literal identity carried by nv.
-                addressVar.Primary = argValue;
-                addressVar.BaseType = argValue ? argValue->getType() : nullptr;
-                addressVar.SourceExpressionContext = argAssign;
-                // Only an address-less constant is provably a temporary here; a nameless
-                // expression with storage (ternary, reference-returning call) stays an lvalue.
-                if (llvm::isa_and_nonnull<llvm::Constant>(argValue) && nv.Storage == nullptr
-                    && !nv.TypeAndValue.IsAlias)
-                    addressVar.IsRvalue = true;
-                if (addressVar.Storage == nullptr && cxxRetTemp != nullptr)
-                {
-                    // A prvalue temp: MOVE out of it. It stays on the end-of-statement owned-temp
-                    // list and is destroyed once, in its moved-from state.
-                    addressVar.Storage = cxxRetTemp;
-                    addressVar.IsExplicitMove = true;
-                }
-                ctorArgumentAddresses.push_back(std::move(addressVar));
-                LLVMBackend::NamedVariable argVar = nv;
-                argVar.Primary = argValue;
-                argVar.Storage = nullptr;
-                argVar.BaseType = argValue ? argValue->getType() : nullptr;
-                argVar.IsRvalue = nv.IsRvalue;
-                argVar.CxxLvalueKind = CxxArgumentLvalueKind(argAssign);
-                // A positional argument keeps its source variable's name here; the wrapper call
-                // would read it as a named argument (`T(l1, l2)` -> "named argument 'l1'").
-                argVar.TypeAndValue.VariableName.clear();
-                ctorArguments.push_back(std::move(argVar));
-            }
-            if (!braceArguments.empty())
-            {
-                std::string wrapperName;
-                std::string constructorError;
-                compiler->RejectLiteralZeroCxxConstructorFunctionSlotArgs(
-                    typeName, ctorArgumentAddresses, argValues);
-                if (!compiler->RequestCxxBraceConstructor(
-                        typeName, ctorArguments, braceArguments,
-                        wrapperName, constructorError))
-                {
-                    if (constructorError.empty())
-                        constructorError = std::format(
-                            "C++ class '{}' has no constructor accepting this brace list",
-                            compiler->DisplayCxxClassName(typeName));
-                    LogErrorContext(direct, constructorError);
-                }
-                LLVMBackend::NamedVariable self;
-                self.Primary = slotValue;
-                self.BaseType = slotValue->getType();
-                self.TypeAndValue.TypeName = typeName;
-                self.TypeAndValue.Pointer = true;
-                self.IsRvalue = true;
-                std::vector<LLVMBackend::NamedVariable> wrapperArguments;
-                wrapperArguments.reserve(ctorArguments.size() + 1);
-                wrapperArguments.push_back(self);
-                wrapperArguments.insert(wrapperArguments.end(), ctorArguments.begin(), ctorArguments.end());
-                compiler->SetCurrentDebugLocation(line);
-                ctorArgumentPostfix.Flush();
-                compiler->CreateOverloadedFunctionCall(wrapperName, wrapperArguments);
-                return true;
-            }
-            if (const std::string cvError = compiler->CxxCtorConstScalarReferenceError(
-                    typeName, ctorArgumentAddresses, /*allowExplicit*/ true,
-                    /*listInit*/ hasNonemptyDeclarationBrace);
-                !cvError.empty())
-                LogErrorContext(direct, cvError);
-            std::string why;
-            compiler->TryBindRefusedCxxMember(typeName, "__ctor", argTypes.size());
-            const bool scalarReferenceSet = compiler->CxxCtorSetRankedByCflat(
-                typeName, argTypes, &ctorArgumentAddresses);
-            const bool forwardsScalarRef = compiler->CxxCtorForwardsScalarReference(typeName, argTypes);
-            const auto* ctor = compiler->SelectCxxConstructor(typeName, argTypes, why, scalarReferenceSet,
-                                                             &ctorArgumentAddresses);
-            bool hardReferenceRejection = !forwardsScalarRef
-                && (why.starts_with("constructor '") || why.starts_with("no overload of '"));
-            if (ctor == nullptr && !hardReferenceRejection)
-            {
-                compiler->TryBindRefusedCxxMember(typeName, "__ctor", argTypes.size());
-                ctor = compiler->SelectCxxConstructor(typeName, argTypes, why, scalarReferenceSet,
-                                                      &ctorArgumentAddresses);
-                hardReferenceRejection = !forwardsScalarRef
-                    && (why.starts_with("constructor '") || why.starts_with("no overload of '"));
-            }
-            // A constructor template can outrank the listed pick (or the listed refusal): let
-            // clang resolve `T(args)` over every constructor, and keep the listed pick otherwise.
-            bool nullPointerCandidate = false;
-            bool clangResolves =
-                compiler->CxxConstructorNeedsClangResolution(
-                    typeName, ctor, argTypes, &ctorArgumentAddresses, /*allowExplicit*/ true,
-                    &nullPointerCandidate, /*rankScalarReferenceSet*/ scalarReferenceSet);
-            if (ctor == nullptr && !clangResolves
-                && !why.starts_with("matches more than one constructor overload"))
-            {
-                bool slotBound = false;
-                for (size_t i = 0; i < ctorArgumentAddresses.size(); ++i)
-                {
-                    auto& arg = ctorArgumentAddresses[i];
-                    BindCxxCtorPointerSlotAddress(arg.SourceExpressionContext, arg, typeName, i,
-                                                  ctorArgumentAddresses.size());
-                    if (arg.Storage == nullptr || !arg.IsCxxAddressOfPointerValue) continue;
-                    argTypes[i] = arg.TypeAndValue;
-                    argValues[i] = LoadNamedVariable(arg);
-                    slotBound = true;
-                }
-                if (slotBound)
-                {
-                    why.clear();
-                    ctor = compiler->SelectCxxConstructor(typeName, argTypes, why, scalarReferenceSet,
-                                                          &ctorArgumentAddresses);
-                    nullPointerCandidate = false;
-                    clangResolves = compiler->CxxConstructorNeedsClangResolution(
-                        typeName, ctor, argTypes, &ctorArgumentAddresses, /*allowExplicit*/ true,
-                            &nullPointerCandidate, /*rankScalarReferenceSet*/ scalarReferenceSet);
-                }
-            }
-            compiler->RejectLiteralZeroCxxConstructorFunctionSlotArgs(
-                typeName, ctorArgumentAddresses, argValues);
-            const bool clangOnlyConstructorSet = (forwardsScalarRef && !scalarReferenceSet)
-                || nullPointerCandidate;
-            hardReferenceRejection = !clangOnlyConstructorSet
-                && (why.starts_with("constructor '") || why.starts_with("no overload of '"));
-            // The copy-sink verdict refuses NAMED copy-deleted lvalues only: a reference-returning
-            // call (`generic_category()`) binds a const& parameter without a copy.
-            std::vector<LLVMBackend::NamedVariable> sinkArguments = ctorArguments;
-            for (auto& sinkArgument : sinkArguments) sinkArgument.IsRvalue = true;
-            if (const std::string sink =
-                    compiler->CxxConstructorCopySinkError(ctor, sinkArguments);
-                !sink.empty())
-                LogErrorContext(direct, sink);
-            const bool narrowingRefused
-                = compiler->CxxCtorSetRequiresNarrowing(typeName, &ctorArguments);
-            if (narrowingRefused
-                && compiler->CxxCtorSetRequiresFloatToInteger(typeName, argTypes))
-            {
-                std::string floatNarrowing
-                    = compiler->CxxCtorSelectedNarrowingError(typeName, ctorArguments, true);
-                if (floatNarrowing.empty())
-                    floatNarrowing = "all viable constructors require a floating-to-integer conversion "
-                        "(no implicit narrowing at a call); cast it explicitly";
-                LogErrorContext(direct, std::format("C++ class '{}' {}; {}",
-                    compiler->DisplayCxxClassName(typeName),
-                    compiler->CxxCtorNoMatchReason(argTypes), floatNarrowing));
-                return true;
-            }
-            // Scalar table (ruling 2026-10-09): clang must not take a narrowing or other-enum argument.
-            // The set keeps a non-narrowing candidate: the one C++ selects must not narrow either.
-            if (!narrowingRefused && ((ctor == nullptr && !hardReferenceRejection) || clangResolves))
-                if (const std::string narrowing
-                        = compiler->CxxCtorSelectedNarrowingError(typeName, ctorArguments);
-                    !narrowing.empty())
-                {
-                    LogErrorContext(direct, std::format("C++ class '{}' {}",
-                        compiler->DisplayCxxClassName(typeName), narrowing));
-                    return true;
-                }
-            if (!narrowingRefused && ((ctor == nullptr && !hardReferenceRejection) || clangResolves))
-            {
-                std::string wrapperName;
-                std::string wrapperError;
-                // The wrapper takes class arguments by value, and a by-value C++ class must be
-                // addressable for its copy/move constructor: restore each argument's address
-                // (and prvalue move marker) from its twin. The thunk spells value categories
-                // from the same twins, so a nameless lvalue (`?:`, element, field) keeps its slot.
-                std::vector<LLVMBackend::NamedVariable> thunkArguments;
-                thunkArguments.reserve(ctorArguments.size());
-                for (size_t ai = 0; ai < ctorArguments.size(); ++ai)
-                {
-                    LLVMBackend::NamedVariable argVar = ctorArguments[ai];
-                    if (ai < ctorArgumentAddresses.size())
-                    {
-                        argVar.Storage = ctorArgumentAddresses[ai].Storage;
-                        argVar.IsExplicitMove = ctorArgumentAddresses[ai].IsExplicitMove;
-                        argVar.IsRvalue = ctorArgumentAddresses[ai].IsRvalue;
-                        argVar.IsTopLevelConst = ctorArgumentAddresses[ai].IsTopLevelConst;
-                        // A slot-bound `&p` is the lvalue p itself, so it takes the T* slot shape.
-                        if (argVar.Storage != nullptr && ctorArgumentAddresses[ai].IsCxxAddressOfPointerValue)
-                        {
-                            argVar.IsCxxAddressOfPointerValue = false;
-                            argVar.TypeAndValue.ElemPointer = false;
-                            argVar.TypeAndValue.PointerDepth = 1;
-                            argVar.BaseType = ctorArgumentAddresses[ai].BaseType;
-                        }
-                    }
-                    thunkArguments.push_back(std::move(argVar));
-                }
-                if (compiler->RequestCxxVariadicConstructor(
-                        typeName, thunkArguments, wrapperName, wrapperError))
-                {
-                    LLVMBackend::NamedVariable self;
-                    self.Primary = slotValue;
-                    self.BaseType = slotValue->getType();
-                    self.TypeAndValue.TypeName = typeName;
-                    self.TypeAndValue.Pointer = true;
-                    self.IsRvalue = true;
-                    std::vector<LLVMBackend::NamedVariable> wrapperArguments;
-                    wrapperArguments.reserve(thunkArguments.size() + 1);
-                    wrapperArguments.push_back(self);
-                    wrapperArguments.insert(wrapperArguments.end(),
-                                            thunkArguments.begin(), thunkArguments.end());
-                    compiler->SetCurrentDebugLocation(line);
-                    ctorArgumentPostfix.Flush();
-                    compiler->ConvertCxxCtorThunkArguments(wrapperName, wrapperArguments);
-                    compiler->CreateOverloadedFunctionCall(wrapperName, wrapperArguments, false,
-                                                          compiler->DisplayCxxClassName(typeName));
-                    return true;
-                }
-                // The copy-sink verdict names the parameter and the remedy: it outranks the
-                // body refusal of the constructor clang selected (MSVC's fill constructor).
-                if (wrapperError.starts_with("clang: ") && why.starts_with("cannot copy C++ class"))
-                    wrapperError.clear();
-                // Clang refusing its own wrapper (a deleted or ambiguous pick) stands over the
-                // listed constructor the CFlat side would otherwise call.
-                const bool clangRefusedWrapper = ctor != nullptr && !wrapperError.empty()
-                    && compiler->lastCxxVariadicCtorClangRefused_;
-                if (wrapperError.starts_with("clang: ") || clangRefusedWrapper)
-                {
-                    LogErrorContext(direct, wrapperError);
-                    return true;
-                }
-                if (ctor == nullptr || clangOnlyConstructorSet)
-                {
-                    // The listed refusal names the parameter; clang's line stands otherwise.
-                    if (!wrapperError.empty() && !why.starts_with("constructor '"))
-                        why = why.starts_with("matches more than one constructor overload")
-                            ? why + "; " + wrapperError : wrapperError;
-                    LogErrorContext(direct, why.starts_with("no overload of '")
-                        ? why : std::format("C++ class '{}' {}",
-                            compiler->DisplayCxxClassName(typeName), why));
-                    return true;
-                }
-            }
-            // A scalar-reference set has no listed fallback: when every constructor narrows it is
-            // refused like the `T(args)` and `new T(args)` forms.
-            if (ctor == nullptr || (narrowingRefused && clangOnlyConstructorSet))
-            {
-                if (why.empty()) why = compiler->CxxCtorNoMatchReason(argTypes);
-                LogErrorContext(direct, why.starts_with("no overload of '")
-                    ? why : std::format("C++ class '{}' {}",
-                        compiler->DisplayCxxClassName(typeName), why));
-                return true;
-            }
-            // The listed pick is called directly: a body clang failed to instantiate is refused.
-            if (const std::string refusal = compiler->CxxConstructorBodyRefusalError(ctor);
-                !refusal.empty())
-            {
-                LogErrorContext(direct, refusal);
-                return true;
-            }
-            // DIRORD: the selected constructor's by-value class parameters take their early copy
-            // (copied at position above); a by-reference or unselected candidate keeps its lvalue.
-            std::vector<bool> earlyCopyCandidate(ctorArgumentAddresses.size(), false);
-            std::vector<bool> selectedByValue(ctorArgumentAddresses.size(), false);
-            for (size_t i = 0; i < ctorArgumentAddresses.size(); ++i)
-            {
-                earlyCopyCandidate[i] = ctorArgumentAddresses[i].CxxEarlyCopyDecision != nullptr;
-                if (i + 1 >= ctor->params.size()) continue;
-                const auto& parameter = ctor->params[i + 1];
-                selectedByValue[i] = earlyCopyCandidate[i] && !parameter.Pointer && !parameter.IsAlias
-                    && !parameter.IsRvalueRef && !parameter.IsInterface
-                    && compiler->IsCxxRecord(parameter.TypeName)
-                    && compiler->ResolveTypeAlias(parameter.TypeName)
-                        == compiler->ResolveTypeAlias(ctorArgumentAddresses[i].TypeAndValue.TypeName);
-            }
-            compiler->FinalizeCxxEarlyCopyArguments(ctorArgumentAddresses, selectedByValue);
-            for (size_t i = 0; i < argValues.size() && i < selectedByValue.size(); ++i)
-                if (selectedByValue[i])
-                    argValues[i] = LoadNamedVariable(ctorArgumentAddresses[i]);
-            compiler->SetCurrentDebugLocation(line);
-            ctorArgumentPostfix.Flush();
-            compiler->EmitCxxStructorCall(typeName, *ctor, slotValue, argValues,
-                                          &ctorArgumentAddresses);
-            compiler->FlushCxxEarlyMovedSources();
-            return true;
-        }
+            return EmitCxxParenConstructorArgs(typeName, slotValue, ctorArgs, direct, line,
+                                               hasNonemptyDeclarationBrace);
 
         // ---- `move <lvalue>`: move construction, source consumed ---------------------------
         if (moveExpr != nullptr)
@@ -13709,6 +13809,22 @@ cxx_dtor_ready:
             compiler->pendingCxxSretTypeName_ = typeName;
         }
         auto rightNV = parseInitializerOnce();
+        if (armedOperator && IsSoleOperatorExpression(assign)
+            && compiler->IsForeignNontrivialCxxClass(typeName)
+            && !rightNV.TypeAndValue.Pointer
+            && compiler->ResolveTypeAlias(rightNV.TypeAndValue.TypeName)
+                == compiler->ResolveTypeAlias(typeName)
+            && rightNV.IsRvalue && rightNV.Storage != nullptr
+            && rightNV.Storage == compiler->lastCxxRetTemp_ && rightNV.Storage != slot)
+        {
+            // The operator join has its own sret slot; adopt it into the declared local.
+            auto* sourceTemp = rightNV.Storage;
+            sourceTemp->replaceAllUsesWith(slot);
+            compiler->UnregisterOwnedStructTemp(sourceTemp);
+            compiler->lastCxxRetTemp_ = nullptr;
+            compiler->lastCxxRetValue_ = nullptr;
+            return true;
+        }
         const bool consumed = armedOperator && compiler->pendingCxxSretDest_ == nullptr;
         const bool ternaryConsumed = ternaryInit && compiler->pendingCxxTernaryDeclConsumed_;
         const bool ternaryFailed = ternaryInit && compiler->pendingCxxTernaryDeclFailed_;
@@ -15308,6 +15424,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                 int srcInferredPointerDepth = 0;
                 uint32_t srcInferredConstMask = 0;
                 bool srcInferredCvrQualifier = false;
+                uint32_t srcInferredVolatileMask = 0;
                 // Thin function-pointer initializer (`auto p = signal(...)`): its signature.
                 std::optional<LLVMBackend::TypeAndValue> srcThinFnPtr;
                 // Closure initializer (`auto f = lam;`): its Lambda<> signature. The fat value
@@ -17056,6 +17173,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 srcInferredPointerDepth = rightNV.TypeAndValue.ValuePointerDepth();
                                 srcInferredConstMask = rightNV.TypeAndValue.ConstMask;
                                 srcInferredCvrQualifier = rightNV.TypeAndValue.CxxSpelledCvrQualifier;
+                                srcInferredVolatileMask = rightNV.TypeAndValue.CxxVolatileMask;
                                 if (rightNV.TypeAndValue.IsFunctionPointer
                                     && rightNV.TypeAndValue.TypeName != "__closure_fat_ptr"
                                     && !rightNV.TypeAndValue.FuncPtrReturnTypeName.empty())
@@ -18160,6 +18278,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                         // C++ deduction: the initializer's top-level const is dropped, pointee const is kept.
                         const bool declaredConst = typeAndValue.IsConstObject();
                         typeAndValue.CxxSpelledCvrQualifier = srcInferredCvrQualifier;
+                        typeAndValue.CxxVolatileMask = srcInferredVolatileMask;
                         typeAndValue.ConstMask = srcInferredConstMask
                             & LLVMBackend::TypeAndValue::ConstBitsBelow(typeAndValue.ValuePointerDepth());
                         // Keep every level `T q = e` refuses to drop (const reached through a const holder).

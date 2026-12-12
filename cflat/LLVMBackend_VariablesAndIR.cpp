@@ -2653,9 +2653,7 @@ std::string LLVMBackend::FindFunctionSourceName(const llvm::Function* fn) const
 std::string LLVMBackend::BareFunctionValueDiagnostic(const llvm::Function* fn) const
 {
         const std::string sourceName = FindFunctionSourceName(fn);
-        std::string name = SpellFunctionSymbol(*this, sourceName);
-        if (name == sourceName)
-            name = SpellType(*this, TypeAndValue{ .TypeName = sourceName });
+        const std::string name = SpellQualifiedFunctionName(*this, sourceName);
         return std::format(
             "'{}' is a function used as a value - did you mean '{}()'? (a bare function name is only valid as a function<T> value)",
             name, name);

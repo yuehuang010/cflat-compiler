@@ -1061,6 +1061,7 @@ LLVMBackend::NamedVariable MainListener::ParseCastExpressionImpl(CFlatParser::Ca
                 namedVar.CallerName.clear();
                 namedVar.LiteralIdentity.clear();
                 namedVar.CxxLvalueKind = 0;
+                namedVar.IsRvalue = true;
             }
             return namedVar;
         }
@@ -2678,6 +2679,9 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                     && namedVar.TypeAndValue.DepthIsAboutThisValue() && !namedVar.TypeAndValue.IsCxxRefToPointer;
                 const int addressedDepth = namedVar.TypeAndValue.Pointer
                     ? namedVar.TypeAndValue.ValuePointerDepth() + 1 : 0;
+                namedVar.TypeAndValue.CxxVolatileMask = (namedVar.TypeAndValue.CxxVolatileMask << 1)
+                    | (namedVar.TypeAndValue.CxxTopLevelVolatile ? 1u : 0u);
+                namedVar.TypeAndValue.CxxTopLevelVolatile = false;
                 namedVar.TypeAndValue.PointerDepth = addressedDepth;
                 if (addressOfUniqueSlot) namedVar.TypeAndValue.PointerDepth = 1;
                 // The operand's storage moved to Primary above: judge the object at that address.
@@ -3043,6 +3047,10 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                 namedVar.TypeAndValue.PointerDepth = pointeeDepth;
                 namedVar.TypeAndValue.Pointer = pointeeDepth > 0;
                 namedVar.TypeAndValue.ElemPointer = pointeeDepth >= 2;
+                // Outer volatile levels move up one: the old level-1 pointer's own volatile is now top-level.
+                namedVar.TypeAndValue.CxxTopLevelVolatile =
+                    (namedVar.TypeAndValue.CxxVolatileMask & 1u) != 0;
+                namedVar.TypeAndValue.CxxVolatileMask >>= 1;
                 if (!namedVar.TypeAndValue.Pointer)
                     namedVar.TypeAndValue.IsInterfacePointer = false;
                 // A by-value pointee load needs its layout: complete a deferred C++ pointee first.

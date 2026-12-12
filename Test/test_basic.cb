@@ -10782,6 +10782,9 @@ extern int main()
 
     int passed = 0;
     int total  = 0;
+    total++; passed += testNovrvAliasRvalueRank() ? 1 : 0;
+    total++; passed += testAliasWideRvalueRank() ? 1 : 0;
+    total++; passed += testAliasWideCastTernaryRank() ? 1 : 0;
     total++; passed += testT118ConstFloatingDims() ? 1 : 0;
     total++; passed += testArrBoundAccept() ? 1 : 0;
     total++; passed += testPointerToIntegerAccepts() ? 1 : 0;
@@ -16849,6 +16852,70 @@ bool testCountofSemantics()
         (pcsFirst == pcsArr ? 1000 : 0) + (pcsArr != nullptr ? 100 : 0) + (pcsVoidSecond == pcsArr ? 0 : 10)
             + (pcsIntSecond > pcsInts ? 1 : 0), 1111);
     return result;
+}
+
+// NOVRV: an rvalue cannot bind a mutable native alias; the by-value overload wins (clang T& vs T).
+int novrvPick(alias int x) { return 1; }
+int novrvPick(int x) { return 2; }
+int novrvSingle(alias int x) { return 1; }
+int novrvRet5() { return 5; }
+struct NovrvS { int v; };
+int novrvSPick(alias NovrvS s) { return 1; }
+int novrvSPick(NovrvS s) { return 2; }
+NovrvS novrvMakeS() { NovrvS s = NovrvS(); s.v = 3; return s; }
+
+bool testNovrvAliasRvalueRank()
+{
+    int a = 4;
+    int n = 3;
+    int result = 1;
+    result &= Test("novrv_literal_by_value", novrvPick(5), 2) != 0;
+    result &= Test("novrv_expr_by_value", novrvPick(a + 1), 2) != 0;
+    result &= Test("novrv_call_by_value", novrvPick(novrvRet5()), 2) != 0;
+    result &= Test("novrv_move_by_value", novrvPick(move n), 2) != 0;
+    result &= Test("novrv_lvalue_alias", novrvPick(a), 1) != 0;
+    result &= Test("novrv_single_alias_rvalue", novrvSingle(a + 1), 1) != 0;
+    result &= Test("novrv_struct_call_by_value", novrvSPick(novrvMakeS()), 2) != 0;
+    return result != 0;
+}
+
+// ALIASWIDE: an rvalue cannot bind `alias int` beside a widening by-value overload (clang: int& vs long long).
+int awPick(alias int x) { return 1; }
+int awPick(i64 x) { return 2; }
+struct AwM { int m(alias int x) { return 1; } int m(i64 x) { return 2; } };
+
+bool testAliasWideRvalueRank()
+{
+    int a = 4;
+    int n = 3;
+    AwM awm = AwM();
+    int result = 1;
+    result &= Test("aliaswide_lvalue_alias", awPick(a), 1) != 0;
+    result &= Test("aliaswide_expr_widen", awPick(a + 1), 2) != 0;
+    result &= Test("aliaswide_call_widen", awPick(novrvRet5()), 2) != 0;
+    result &= Test("aliaswide_move_widen", awPick(move n), 2) != 0;
+    result &= Test("aliaswide_literal_widen", awPick(5), 2) != 0;
+    result &= Test("aliaswide_method_expr_widen", awm.m(a + 1), 2) != 0;
+    return result != 0;
+}
+
+// ALIASWIDE r2: a scalar cast and a `?:` with a prvalue arm are prvalues; two lvalue arms stay a slot.
+bool testAliasWideCastTernaryRank()
+{
+    int a = 4;
+    int b = 6;
+    bool c = true;
+    AwM awm = AwM();
+    int result = 1;
+    result &= Test("aliaswide_cast_by_value", novrvPick((int)a), 2) != 0;
+    result &= Test("aliaswide_ternary_literal_by_value", novrvPick(c ? a : 3), 2) != 0;
+    result &= Test("aliaswide_cast_widen", awPick((int)a), 2) != 0;
+    result &= Test("aliaswide_ternary_literal_widen", awPick(c ? 3 : a), 2) != 0;
+    result &= Test("aliaswide_ternary_lvalues_alias", awPick(c ? a : b), 1) != 0;
+    result &= Test("aliaswide_method_ternary_literal_widen", awm.m(c ? a : 3), 2) != 0;
+    result &= Test("aliaswide_method_cast_widen", awm.m((int)a), 2) != 0;
+    result &= Test("aliaswide_method_ternary_lvalues_alias", awm.m(c ? a : b), 1) != 0;
+    return result != 0;
 }
 
 import "test_helper.cb" as R3ImportAlias;

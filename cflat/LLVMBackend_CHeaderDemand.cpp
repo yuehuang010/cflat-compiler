@@ -3867,6 +3867,7 @@ std::string LLVMBackend::CxxRejectedOwnerProbesKey(const CxxRequestGroup& group)
             rawField.isAnonymousMember = field.isAnonymousMember;
             rawField.isZeroSize = field.isZeroSize;
             rawField.isConst = field.isConst;
+            rawField.isTopLevelVolatile = field.isTopLevelVolatile;
             rawField.isMutable = field.isMutable;
             rawField.inherited = field.inherited;
             rawField.bitWidth = field.bitWidth;

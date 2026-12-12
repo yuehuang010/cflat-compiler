@@ -303,6 +303,34 @@ uint32_t LLVMBackend::ResolveTypeAliasConstMask(const std::string& name) const
         return 0;
     }
 
+bool LLVMBackend::EnsureCxxNestedInstanceRecord(const std::string& key)
+{
+        if (IsCxxForeignTypeRegistered(key)) return true;
+        if (!HasCxxImportGroup() || key.find('$') == std::string::npos) return false;
+        // The longest registered prefix whose '$'-free tail is a chain of nested type names.
+        for (size_t dot = key.rfind('.'); dot != std::string::npos && dot > 0;
+             dot = key.rfind('.', dot - 1))
+        {
+            const std::string tail = key.substr(dot + 1);
+            std::string owner = key.substr(0, dot);
+            if (tail.find('$') != std::string::npos || !IsCxxForeignTypeRegistered(owner)) continue;
+            for (size_t begin = 0; begin <= tail.size();)
+            {
+                const size_t end = std::min(tail.find('.', begin), tail.size());
+                const std::string next = owner + "." + tail.substr(begin, end - begin);
+                std::string error;
+                // The canonical owner spelling: the instance key itself is no C++ name.
+                if (!IsCxxForeignTypeRegistered(next)
+                    && !TryRequestCxxMemberTemplateType(owner, tail.substr(begin, end - begin), {}, next, error))
+                    return false;
+                owner = ResolveTypeAlias(next);
+                begin = end + 1;
+            }
+            return IsCxxForeignTypeRegistered(key);
+        }
+        return false;
+}
+
 std::string LLVMBackend::ResolveMemberType(const std::string& owner, const std::string& member,
                                            MemberTypeResult& result)
 {

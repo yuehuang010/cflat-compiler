@@ -8362,6 +8362,8 @@ static llvm::json::Object SerializeTav(const TAV& t)
     if (s.CxxRefLevel >= 0)       o["cxr"] = static_cast<int64_t>(s.CxxRefLevel);
     if (s.IsCxxConstValueReturn)  o["ccv"] = true;
     if (s.IsCxxPointeeVolatile)   o["cpv"] = true;
+    if (s.CxxTopLevelVolatile)    o["ctv"] = true;
+    if (s.CxxVolatileMask)        o["cvm"] = static_cast<int64_t>(s.CxxVolatileMask);
     if (s.CxxSpelledCvrQualifier) o["cscq"] = true;
     if (s.IsCxxNullptrT)          o["cnt"] = true;
     if (s.IsCxxMutableField)      o["cmf"] = true;
@@ -8480,6 +8482,8 @@ static TAV DeserializeTav(const llvm::json::Object& o)
     if (auto v = o.getInteger("cxr")) s.CxxRefLevel = static_cast<int8_t>(*v);
     if (auto v = o.getBoolean("ccv")) s.IsCxxConstValueReturn = *v;
     if (auto v = o.getBoolean("cpv")) s.IsCxxPointeeVolatile = *v;
+    if (auto v = o.getBoolean("ctv")) s.CxxTopLevelVolatile = *v;
+    if (auto v = o.getInteger("cvm")) s.CxxVolatileMask = static_cast<uint32_t>(*v);
     if (auto v = o.getBoolean("cscq")) s.CxxSpelledCvrQualifier = *v;
     if (auto v = o.getBoolean("cnt")) s.IsCxxNullptrT = *v;
     if (auto v = o.getBoolean("cmf")) s.IsCxxMutableField = *v;

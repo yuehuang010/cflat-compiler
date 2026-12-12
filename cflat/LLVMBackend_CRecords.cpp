@@ -435,6 +435,11 @@ bool LLVMBackend::TryRequestCxxType(const std::string& baseName,
             }
         if (typeArgs.empty() && GetGlobalVariableNV(cflatName).Storage != nullptr)
             return false;
+        // A nested class of a C++ class-template instance ('tp.TT$int.In'): a '$' key is no C++
+        // name, so the nested leaf is requested under its registered instance owner.
+        if (typeArgs.empty() && baseName == cflatName && cflatName.find('$') != std::string::npos
+            && !IsCxxForeignTypeRegistered(cflatName) && EnsureCxxNestedInstanceRecord(cflatName))
+            return true;
         if (!typeArgs.empty() && activeCxxRequestGroup_ == nullptr)
         {
             std::string cxxBase = baseName;
@@ -4389,6 +4394,10 @@ void LLVMBackend::RegisterCRecords(std::vector<CRecordEntry>& records, const std
                             && !tv.IsFunctionPointer && !tv.IsCxxRef())
                             tv.PointerDepth = 1;
                         MarkCxxDeclaredConstField(tv, r.isCxx && f.isConst && !f.isMutable);
+                        // A C++ `int* volatile f` field: the object-level volatile `&` must shift into level 1.
+                        tv.CxxTopLevelVolatile = r.isCxx && f.isTopLevelVolatile;
+                        if (r.isCxx && !arrDims.empty())
+                            tv.CxxVolatileMask = CxxSpellingVolatileMask(f.ctype + "*");
                         static_cast<TypeAndValue&>(d) = tv;
                         d.VariableName = f.name;
                         d.IsAnonymousMember = f.isAnonymousMember;
@@ -4609,6 +4618,9 @@ void LLVMBackend::RegisterCRecords(std::vector<CRecordEntry>& records, const std
                     if (!tag.empty() && ptrLevels <= 2 && dataStructures.find(tag) != dataStructures.end())
                         tv.TypeName = tag;   // keep Pointer / ElemPointer as the mapper set them
                 }
+                tv.CxxTopLevelVolatile = r.isCxx && f.isTopLevelVolatile;
+                if (r.isCxx && !arrDims.empty())
+                    tv.CxxVolatileMask = CxxSpellingVolatileMask(f.ctype + "*");
                 DeclTypeAndValue d;
                 static_cast<TypeAndValue&>(d) = tv;
                 d.VariableName = f.name;
@@ -7970,6 +7982,24 @@ void LLVMBackend::RegisterCxxClassMembers(const CRecordEntry& r, const std::stri
             // A member whose lowering clang disagrees with is refused HERE, at registration: the
             // use site reports why, and importing the class stays clean.
             if (!abiMismatch.empty()) { refuse(abiMismatch); continue; }
+            if (m.isConversion)
+            {
+                const std::string callName = "__cflat_conversion_candidate$" + registrationLinkage;
+                auto& candidates = functionTable[callName];
+                if (std::none_of(candidates.begin(), candidates.end(), [&](const FunctionSymbol& sym) {
+                        return sym.UniqueName == registrationLinkage;
+                    }))
+                    for (const std::string& name : regNames)
+                        if (auto source = functionTable.find(name); source != functionTable.end())
+                            for (const FunctionSymbol& sym : source->second)
+                                if (sym.IsCInteropDeclaration && sym.UniqueName == registrationLinkage)
+                                {
+                                    FunctionSymbol alias = sym;
+                                    alias.IsCInteropAlias = true;
+                                    candidates.push_back(std::move(alias));
+                                    break;
+                                }
+            }
             // A member whose omitted suffix contains a non-constant default gets an exact-arity
             // receiver-prefixed overload backed by a C++ forwarding body. The generated body is
             // outside the class, so only public members are eligible and const receivers retain

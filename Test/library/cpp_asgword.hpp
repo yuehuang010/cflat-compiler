@@ -7,5 +7,9 @@ struct ByValue { int v = 0; ByValue& operator=(int r) { v = r; return *this; } }
 struct BC { int b = 0; BC(int x) : b(x) {} };
 struct RefB { int v = 0; RefB& operator=(int& r) { v = r; return *this; } RefB& operator=(const BC& b) { v = b.b + 200; return *this; } };
 struct NoAssign { int v = 0; };
+struct CO { int v = 0; CO& operator=(const BC& b) { v = b.b + 200; return *this; } };
+struct BYV { int v = 0; BYV& operator=(BC b) { v = b.b + 400; return *this; } };
+struct ExB { int b = 0; explicit ExB(int x) : b(x) {} };
+struct EXA { int v = 0; EXA& operator=(const ExB& b) { v = b.b + 300; return *this; } };
 inline int se(int x) { return x; }
 }

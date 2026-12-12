@@ -49,6 +49,8 @@ void RememberMangledArity(const LLVMBackend& compiler, std::string_view mangled,
 
 std::string SpellType(const LLVMBackend& compiler,
                       const LLVMBackend::TypeAndValue& type);
+// Source spelling of a nested owner key ("tp.TT$int.In" -> "tp.TT<int>.In").
+std::string SpellNestedOwnerKey(const LLVMBackend& compiler, std::string_view key);
 std::string SpellTypeForSymbolDump(const LLVMBackend& compiler,
                                    const LLVMBackend::TypeAndValue& type);
 std::string SpellDiagnosticType(const LLVMBackend& compiler,
@@ -75,6 +77,7 @@ std::string MangleFunctionSymbol(const LLVMBackend& compiler,
 bool DemangleFunctionSymbol(const LLVMBackend& compiler, std::string_view symbol,
                             FunctionSymbolSpelling& out);
 std::string SpellFunctionSymbol(const LLVMBackend& compiler, std::string_view symbol);
+std::string SpellQualifiedFunctionName(const LLVMBackend& compiler, std::string_view symbol);
 
 std::string MangleClosureType(const LLVMBackend& compiler, bool isThin,
                               const std::string& ret, int retDepth,
