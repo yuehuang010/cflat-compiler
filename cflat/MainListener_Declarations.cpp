@@ -6080,6 +6080,20 @@ void MainListener::ParseFunctionDefinition(CFlatParser::FunctionDefinitionContex
             returnType.IsNullable = false;
         }
 
+        // Pre-scan parameter types, return type, and function body to queue and emit any
+        // generic struct instantiations before the function's IR block is opened.
+        // At this point no basic block is active, so it is safe to emit new functions.
+        // Parameter types must be scanned so that e.g. list<string>* params instantiate
+        // list$string before the body references its methods. It runs before the 'alias'
+        // return inference below, which reads the fields of a generic instance (`G<T> f(G<T> w)`).
+        const auto& functionLocalEnumNames = FunctionLocalEnumNames(func);
+        ScanAndQueueGenericTypeUses(func->declarationSpecifiers(), true, &functionLocalEnumNames);
+        if (auto* paramTypeList = func->parameterTypeList())
+            ScanAndQueueGenericTypeUses(paramTypeList, true, &functionLocalEnumNames);
+        if (auto* blockItemList = func->compoundStatement()->blockItemList())
+            ScanAndQueueGenericTypeUses(blockItemList, true, &functionLocalEnumNames);
+        ProcessPendingInstantiations();
+
         // Struct fields are registered during this walk, not the forward-ref scan, so the
         // queued 'alias' return inference becomes evaluable only now.
         compiler->ResolvePendingAliasReturnInference();
@@ -6136,19 +6150,6 @@ void MainListener::ParseFunctionDefinition(CFlatParser::FunctionDefinitionContex
         }
 
         bool returnsOwned = ComputeReturnsOwned(returnType, func, allParams);
-
-        // Pre-scan parameter types, return type, and function body to queue and emit any
-        // generic struct instantiations before the function's IR block is opened.
-        // At this point no basic block is active, so it is safe to emit new functions.
-        // Parameter types must be scanned so that e.g. list<string>* params instantiate
-        // list$string before the body references its methods.
-        const auto& functionLocalEnumNames = FunctionLocalEnumNames(func);
-        ScanAndQueueGenericTypeUses(func->declarationSpecifiers(), true, &functionLocalEnumNames);
-        if (auto* paramTypeList = func->parameterTypeList())
-            ScanAndQueueGenericTypeUses(paramTypeList, true, &functionLocalEnumNames);
-        if (auto* blockItemList = func->compoundStatement()->blockItemList())
-            ScanAndQueueGenericTypeUses(blockItemList, true, &functionLocalEnumNames);
-        ProcessPendingInstantiations();
 
         /*
          * Returning a fixed array BY VALUE is unimplemented, not merely mis-lowered: every
@@ -8376,8 +8377,18 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
              * non-aggregate class defers a sole element or an initializer_list expansion.
              */
             std::unordered_set<CFlatParser::FieldInitContext*> deferrableBraceLeaves;
+            // A later leaf's captured CFlat call: its C++ class call arguments the wrapper runs.
+            std::unordered_map<CFlatParser::FieldInitContext*, std::vector<std::pair<
+                CFlatParser::AssignmentExpressionContext*, std::string>>> laterBuiltCallArguments;
+            // BRACEORD: a deferrable scalar call leaf and the scalar type it is captured as; a
+            // deferrable construction whose arguments are all such calls, with their types.
+            std::unordered_map<CFlatParser::FieldInitContext*, std::string> scalarCallLeafTypes;
+            std::unordered_map<CFlatParser::FieldInitContext*, std::vector<std::string>>
+                scalarCallConstructionLeaves;
             std::unordered_map<CFlatParser::FieldInitContext*, std::string> positionalConstructorTargets;
             std::unordered_set<CFlatParser::FieldInitContext*> referenceConstructorLeaves;
+            // A sole call element of a non-aggregate class: the by-value parameter class it builds.
+            std::string soleConstructorTarget;
             const bool soleElement = fields.size() == 1 && fields.front()->initializerList() == nullptr;
             bool hasInitializerListConstructor = false;
             if (const auto* info = compiler->GetCxxClassInfoWithConstructors(typeName))
@@ -8502,10 +8513,47 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                  * leaf every fitting constructor takes by reference is recorded for the eager rule.
                  */
                 std::unordered_set<CFlatParser::FieldInitContext*> byValueConstructorLeaves;
+                std::unordered_set<CFlatParser::FieldInitContext*> byValueScalarConstructorLeaves;
                 if (!positionalConstructorList)
                     collectTargetTypes(collectTargetTypes, fields, typeName);
-                else if (const auto* info = compiler->GetCxxClassInfoWithConstructors(typeName);
-                         info != nullptr && !info->hasCtorTemplate)
+                /*
+                 * `T t{ f() }` on a non-aggregate class: when every one-argument constructor other
+                 * than T's copy/move takes the same class P by value, a call returning P initializes
+                 * that parameter (guaranteed elision), so P - not T's first member - is the target.
+                 */
+                if (soleElement && !aggregateClass && !hasInitializerListConstructor && leaves.size() == 1
+                    && leaves.front()->assignmentExpression().size() == 1
+                    && simpleBraceCall(leaves.front()->assignmentExpression(0)) != nullptr)
+                    if (const auto* info = compiler->GetCxxClassInfoWithConstructors(typeName);
+                        info != nullptr && !info->hasCtorTemplate)
+                    {
+                        std::string shared;
+                        bool everyByValueClass = true;
+                        for (const auto& ctor : info->constructors)
+                        {
+                            if (ctor.isCopyCtor || ctor.isMoveCtor || ctor.params.size() < 2) continue;
+                            bool arityFits = true;
+                            for (size_t extra = 2; arityFits && extra < ctor.params.size(); ++extra)
+                                arityFits = extra < ctor.defaultArgs.size() && !ctor.defaultArgs[extra].kind.empty();
+                            if (!arityFits) continue;
+                            const auto& parameter = ctor.params[1];
+                            const std::string parameterType = compiler->ResolveTypeAlias(parameter.TypeName);
+                            if (parameter.IsAlias || parameter.IsRvalueRef || parameter.IsCxxRef()
+                                || parameter.Pointer || parameter.ElemPointer
+                                || !compiler->IsForeignNontrivialCxxClass(parameterType)
+                                || (!shared.empty() && shared != parameterType))
+                                everyByValueClass = false;
+                            shared = parameterType;
+                        }
+                        if (everyByValueClass && !shared.empty())
+                        {
+                            soleConstructorTarget = shared;
+                            leafTargetTypes[leaves.front()] = shared;
+                        }
+                    }
+                if (const auto* info = positionalConstructorList
+                        ? compiler->GetCxxClassInfoWithConstructors(typeName) : nullptr;
+                    info != nullptr && !info->hasCtorTemplate)
                 {
                     std::vector<const LLVMBackend::CxxClassInfo::Structor*> fitting;
                     for (const auto& ctor : info->constructors)
@@ -8520,6 +8568,7 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                         std::string shared;
                         bool everyByValueClass = true;
                         bool everyReference = true;
+                        bool everyByValueScalar = true;
                         for (const auto* ctor : fitting)
                         {
                             const auto& parameter = ctor->params[index + 1];
@@ -8527,6 +8576,9 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                             const bool reference = parameter.IsAlias || parameter.IsRvalueRef
                                 || parameter.CxxConstRef();
                             everyReference = everyReference && reference;
+                            everyByValueScalar = everyByValueScalar && !reference && !parameter.IsCxxRef()
+                                && !parameter.Pointer && !parameter.ElemPointer
+                                && compiler->IsCxxBraceScalarCallType(parameterType);
                             if (reference || parameter.Pointer || parameter.ElemPointer
                                 || !compiler->IsCxxRecord(parameterType)
                                 || (!shared.empty() && shared != parameterType))
@@ -8534,6 +8586,7 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                             shared = parameterType;
                         }
                         if (everyReference) referenceConstructorLeaves.insert(leaves[index]);
+                        if (everyByValueScalar) byValueScalarConstructorLeaves.insert(leaves[index]);
                         if (!everyByValueClass
                             || !compiler->IsCxxConstructorParameterByValue(typeName, index, leaves.size()))
                             continue;
@@ -8662,8 +8715,20 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                         return !parameter.IsAlias && !parameter.IsRvalueRef && !parameter.IsCxxRef();
                     });
                 };
-                auto unreachableLocalRead = [&](antlr4::tree::ParseTree* node, size_t index) -> bool {
+                auto unreachableLocalRead = [&](antlr4::tree::ParseTree* node, size_t index,
+                                                bool allowStep = false,
+                                                bool allowThinFunctionPointer = false) -> bool {
                     auto* identifier = bareIdentifier(node);
+                    // `x++` / `x--` on such a local: a write nothing deferred can observe either.
+                    if (auto* stepped = SolePostfixExpressionShape(node);
+                        identifier == nullptr && allowStep && stepped != nullptr
+                        && stepped->children.size() == 2 && stepped->primaryExpression() != nullptr
+                        && stepped->primaryExpression()->genericIdentifier() != nullptr
+                        && stepped->primaryExpression()->genericIdentifier()->genericTypeParameters() == nullptr)
+                        if (auto* op = dynamic_cast<antlr4::tree::TerminalNode*>(stepped->children[1]);
+                            op != nullptr && (op->getSymbol()->getType() == CFlatParser::PlusPlus
+                                || op->getSymbol()->getType() == CFlatParser::MinusMinus))
+                            identifier = stepped->primaryExpression()->genericIdentifier()->Identifier();
                     if (identifier == nullptr) return false;
                     const std::string name = identifier->getText();
                     const auto* local = compiler->FindLiveNamedVariable(name);
@@ -8674,11 +8739,22 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                         return false;
                     const auto& type = local->TypeAndValue;
                     llvm::Type* slotType = slot->getAllocatedType();
+                    // `allowThinFunctionPointer`: a thin function pointer local reads like a pointer.
+                    const bool thinFunctionPointer = allowThinFunctionPointer && type.IsFunctionPointer
+                        && type.IsThinFnPtr() && !type.Pointer && slotType->isPointerTy();
                     if (type.IsAlias || type.IsArrayView || type.IsUnique || type.ConstArraySize > 0
-                        || !type.ConstInnerDimensions.empty() || type.IsFunctionPointer
-                        || (type.Pointer ? !slotType->isPointerTy()
-                            : (!slotType->isIntegerTy() && !slotType->isFloatingPointTy())))
+                        || !type.ConstInnerDimensions.empty()
+                        || (type.IsFunctionPointer && !thinFunctionPointer)
+                        || (!thinFunctionPointer && (type.Pointer ? !slotType->isPointerTy()
+                            : (!slotType->isIntegerTy() && !slotType->isFloatingPointTy()))))
                         return false;
+                    auto lifetimeOrDebug = [](llvm::User* user) {
+                        auto* intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(user);
+                        return intrinsic != nullptr && (intrinsic->isLifetimeStartOrEnd()
+                            || llvm::isa<llvm::DbgInfoIntrinsic>(intrinsic));
+                    };
+                    // Locals a thin function pointer's address was stored into (`pp = &fp`).
+                    std::vector<llvm::StoreInst*> escapes;
                     for (auto* user : slot->users())
                     {
                         if (auto* load = llvm::dyn_cast<llvm::LoadInst>(user);
@@ -8688,11 +8764,43 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                             store != nullptr && store->getPointerOperand() == slot
                             && store->getValueOperand() != slot)
                             continue;
-                        if (auto* intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(user);
-                            intrinsic != nullptr && (intrinsic->isLifetimeStartOrEnd()
-                                || llvm::isa<llvm::DbgInfoIntrinsic>(intrinsic)))
+                        if (lifetimeOrDebug(user)) continue;
+                        if (auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+                            thinFunctionPointer && store != nullptr && store->getValueOperand() == slot
+                            && store->getPointerOperand() != slot && store->getParent() == block
+                            && llvm::isa<llvm::AllocaInst>(store->getPointerOperand()))
+                        {
+                            escapes.push_back(store);
                             continue;
+                        }
                         return false;
+                    }
+                    /*
+                     * An escaped thin function pointer still reads in place when nothing can write
+                     * through the address: no call or store other than into a local slot runs after
+                     * the escape, the holding slot is never read, and no earlier leaf names it.
+                     */
+                    std::set<llvm::Value*> escapeHolders;
+                    for (auto* escape : escapes)
+                    {
+                        auto* holder = escape->getPointerOperand();
+                        escapeHolders.insert(holder);
+                        for (auto* user : holder->users())
+                        {
+                            auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+                            if (!lifetimeOrDebug(user) && (store == nullptr
+                                    || store->getPointerOperand() != holder || store->getValueOperand() == holder))
+                                return false;
+                        }
+                        for (auto it = std::next(escape->getIterator()); it != block->end(); ++it)
+                        {
+                            if (llvm::isa<llvm::CallBase>(*it) && !lifetimeOrDebug(&*it)) return false;
+                            auto* store = llvm::dyn_cast<llvm::StoreInst>(&*it);
+                            if (it->mayWriteToMemory() && !lifetimeOrDebug(&*it)
+                                && (store == nullptr || !llvm::isa<llvm::AllocaInst>(
+                                        llvm::getUnderlyingObject(store->getPointerOperand()))))
+                                return false;
+                        }
                     }
                     // An `alias` sharing the slot adds no IR use: any other live name on it declines.
                     for (const auto& frame : compiler->stackNamedVariable)
@@ -8740,6 +8848,8 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                             const std::string spelling = terminal->getText();
                             const auto* resolved = spelling == name ? local
                                 : compiler->FindLiveNamedVariable(spelling);
+                            if (resolved != nullptr && escapeHolders.count(resolved->Storage) != 0)
+                                return false;
                             if (spelling != name && (resolved == nullptr || resolved->Storage != slot))
                                 continue;
                             auto* call = expression != nullptr ? simpleBraceCall(expression) : nullptr;
@@ -8772,56 +8882,681 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                     {
                         auto* value = argument->assignmentExpression();
                         if (argument->Identifier() != nullptr || value == nullptr
-                            || (!IsQuietCxxBraceElement(value) && !unreachableLocalRead(value, index)
+                            || (!IsQuietCxxBraceElement(value) && !unreachableLocalRead(value, index, true)
                                 && !self(self, value, index)))
                             return false;
                     }
                     return true;
                 };
-                // A C++ class variable named by a positional constructor leaf binds the wrapper's
-                // reference parameter: its copy runs inside the wrapper, after an earlier deferred one.
-                auto classLvalueRead = [&](antlr4::tree::ParseTree* node) {
-                    auto* identifier = bareIdentifier(node);
-                    const auto* variable = identifier != nullptr
-                        ? compiler->FindLiveNamedVariable(identifier->getText()) : nullptr;
-                    return variable != nullptr && !variable->TypeAndValue.Pointer
-                        && !variable->TypeAndValue.ElemPointer && !variable->TypeAndValue.IsArrayView
-                        && variable->TypeAndValue.ConstArraySize <= 0
-                        && variable->TypeAndValue.ConstInnerDimensions.empty()
-                        && compiler->IsCxxRecord(compiler->ResolveTypeAlias(variable->TypeAndValue.TypeName));
+                /*
+                 * REFCALL: a `.` path (no index, call or template) that is no live local - a C++ header
+                 * global, a static member - is decided from what the silent probe parse resolved it to:
+                 * the declared type when its address is a constant offset into a global object (a
+                 * by-value field path; a reference or pointer step loads), else empty.
+                 */
+                std::unordered_map<antlr4::tree::ParseTree*, std::string> globalPathTypes;
+                auto globalStoragePath = [&](antlr4::tree::ParseTree* node) -> std::string {
+                    auto* path = SolePostfixExpressionShape(node);
+                    auto* primary = path != nullptr ? path->primaryExpression() : nullptr;
+                    auto* root = primary != nullptr ? primary->genericIdentifier() : nullptr;
+                    if (root == nullptr || root->Identifier() == nullptr || root->genericTypeParameters() != nullptr
+                        || compiler->FindLiveNamedVariable(root->Identifier()->getText()) != nullptr)
+                        return {};
+                    for (size_t c = 1; c < path->children.size(); ++c)
+                    {
+                        auto* terminal = dynamic_cast<antlr4::tree::TerminalNode*>(path->children[c]);
+                        if ((terminal == nullptr || terminal->getSymbol()->getType() != CFlatParser::Dot)
+                            && dynamic_cast<CFlatParser::MemberNameTokenContext*>(path->children[c]) == nullptr)
+                            return {};
+                    }
+                    if (auto memo = globalPathTypes.find(path); memo != globalPathTypes.end()) return memo->second;
+                    bool globalObject = false;
+                    bool aborted = false;
+                    UnevaluatedOperandType operand;
+                    const bool savedSuppress = compiler->suppressErrors_;
+                    compiler->suppressErrors_ = true;
+                    try
+                    {
+                        operand = EvaluateOperandTypeOnly([&]() {
+                            auto value = ParsePostfixExpression(path);
+                            globalObject = value.Storage != nullptr && value.BitfieldStorage == nullptr
+                                && value.UnionFieldType == nullptr && !value.IsRvalue
+                                && llvm::isa<llvm::GlobalVariable>(value.Storage->stripInBoundsConstantOffsets());
+                            return value;
+                        });
+                    }
+                    catch (const SpeculativeEvalAbort&) { aborted = true; }
+                    catch (...)
+                    {
+                        compiler->suppressErrors_ = savedSuppress;
+                        throw;
+                    }
+                    compiler->suppressErrors_ = savedSuppress;
+                    const auto& type = operand.Type;
+                    const bool plainObject = !aborted && globalObject && !type.TypeName.empty()
+                        && !type.Pointer && !type.IsAlias && !type.IsCxxRef() && !type.ElemPointer
+                        && !type.IsArrayView && !type.IsFunctionPointer && type.ConstArraySize <= 0
+                        && type.ConstInnerDimensions.empty() && type.PointerDepth == 0;
+                    return globalPathTypes.emplace(path, plainObject
+                        ? compiler->ResolveTypeAlias(type.TypeName) : std::string()).first->second;
                 };
-                bool laterQuiet = true;
-                for (size_t i = leaves.size(); i-- > 0;)
+                /*
+                 * A C++ class variable, or a `.` member path on one, named by a constructor or
+                 * aggregate leaf binds the wrapper's reference parameter: its copy runs inside the
+                 * wrapper, after an earlier deferred one. Every step must be a by-value class.
+                 */
+                auto classLvalueRead = [&](antlr4::tree::ParseTree* node) {
+                    // `move path` of a non-trivial C++ class emits nothing here: the wrapper moves it.
+                    CFlatParser::MoveExpressionContext* moved = nullptr;
+                    for (auto* step = node; moved == nullptr && step != nullptr;)
+                    {
+                        moved = dynamic_cast<CFlatParser::MoveExpressionContext*>(step);
+                        auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(step);
+                        step = moved == nullptr && rule != nullptr && rule->children.size() == 1
+                            ? rule->children[0] : nullptr;
+                    }
+                    if (moved != nullptr) node = moved->unaryExpression();
+                    auto* path = SolePostfixExpressionShape(node);
+                    auto* primary = path != nullptr ? path->primaryExpression() : nullptr;
+                    auto* root = primary != nullptr ? primary->genericIdentifier() : nullptr;
+                    if (root == nullptr || root->Identifier() == nullptr
+                        || root->genericTypeParameters() != nullptr)
+                        return false;
+                    const auto* variable = compiler->FindLiveNamedVariable(root->Identifier()->getText());
+                    if (variable == nullptr)
+                    {
+                        // A global class object path is read in the wrapper in place like a local.
+                        const std::string global = globalStoragePath(node);
+                        return !global.empty() && compiler->IsCxxRecord(global)
+                            && (moved == nullptr || compiler->IsForeignNontrivialCxxReturnClass(global));
+                    }
+                    auto byValueClass = [&](const LLVMBackend::TypeAndValue& type) {
+                        return !type.Pointer && !type.ElemPointer && !type.IsArrayView
+                            && type.ConstArraySize <= 0 && type.ConstInnerDimensions.empty()
+                            && compiler->IsCxxRecord(compiler->ResolveTypeAlias(type.TypeName));
+                    };
+                    if (!byValueClass(variable->TypeAndValue)) return false;
+                    std::string owner = compiler->ResolveTypeAlias(variable->TypeAndValue.TypeName);
+                    for (size_t c = 1; c < path->children.size(); ++c)
+                    {
+                        if (auto* terminal = dynamic_cast<antlr4::tree::TerminalNode*>(path->children[c]);
+                            terminal != nullptr && terminal->getSymbol()->getType() == CFlatParser::Dot)
+                            continue;
+                        auto* member = dynamic_cast<CFlatParser::MemberNameTokenContext*>(path->children[c]);
+                        if (member == nullptr) return false;
+                        const auto data = compiler->GetDataStructure(owner);
+                        auto field = std::find_if(data.StructFields.begin(), data.StructFields.end(),
+                            [&](const auto& value) { return value.VariableName == member->getText(); });
+                        std::string spelling;
+                        bool isReference = true;
+                        if (field == data.StructFields.end() || !byValueClass(*field)
+                            || !compiler->CxxRecordFieldTypeSpelling(owner, member->getText(), spelling,
+                                                                     &isReference)
+                            || isReference)
+                            return false;
+                        owner = compiler->ResolveTypeAlias(field->TypeName);
+                    }
+                    return moved == nullptr || compiler->IsForeignNontrivialCxxReturnClass(owner);
+                };
+                /*
+                 * BRACEORD: braced elements run left to right ([dcl.init.list]/4). A class lvalue leaf
+                 * into a by-value class target is copied inside the wrapper, so it must not follow a
+                 * later scalar call run in the caller: such a call `f(args)` into a by-value scalar
+                 * target is captured into the wrapper too. Every overload returns one scalar type
+                 * by value; each argument is a literal or a variable bound to an lvalue reference
+                 * parameter (read in place, inside the wrapper).
+                 */
+                /*
+                 * REFCALL: `&path` is a fixed address when path is a live by-value local (or a global,
+                 * globalStoragePath) reached through by-value fields only. Passed to a captured call it
+                 * may write the object in the wrapper, so the object must hold no pointer or reference
+                 * a later caller-side path argument could have loaded first (no bases, no vptr).
+                 */
+                auto pointerFreeObject = [&](auto&& self, const std::string& typeName, int depth) -> bool {
+                    const std::string resolved = compiler->ResolveTypeAlias(typeName);
+                    if (!compiler->IsCxxRecord(resolved) && !compiler->IsDataStructure(resolved))
+                        return LLVMBackend::TypeAndValue{ .TypeName = resolved }.IsPrimitive();
+                    if (depth > 8) return false;
+                    const auto* info = compiler->GetCxxClassInfo(resolved);
+                    if (info != nullptr && (info->hasBases || info->isPolymorphic || info->hasVirtualBases))
+                        return false;
+                    const auto data = compiler->GetDataStructure(resolved);
+                    for (const auto& field : data.StructFields)
+                    {
+                        std::string spelling;
+                        bool isReference = false;
+                        if (field.Pointer || field.ElemPointer || field.IsAlias || field.IsCxxRef()
+                            || field.IsArrayView || field.IsFunctionPointer || field.IsInterface
+                            || (info != nullptr && (!compiler->CxxRecordFieldTypeSpelling(resolved,
+                                    field.VariableName, spelling, &isReference) || isReference))
+                            || !self(self, field.TypeName, depth + 1))
+                            return false;
+                    }
+                    return true;
+                };
+                auto fixedAddressOperand = [&](antlr4::tree::ParseTree* node) -> bool {
+                    while (auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node))
+                    {
+                        if (dynamic_cast<CFlatParser::UnaryExpressionContext*>(rule) != nullptr
+                            || rule->children.size() != 1)
+                            break;
+                        node = rule->children[0];
+                    }
+                    auto* unary = dynamic_cast<CFlatParser::UnaryExpressionContext*>(node);
+                    if (unary == nullptr || unary->unaryOperator() == nullptr
+                        || unary->unaryOperator()->And() == nullptr || unary->castExpression() == nullptr)
+                        return false;
+                    auto* operand = unary->castExpression();
+                    auto* path = SolePostfixExpressionShape(operand);
+                    auto* primary = path != nullptr ? path->primaryExpression() : nullptr;
+                    auto* root = primary != nullptr ? primary->genericIdentifier() : nullptr;
+                    if (root == nullptr || root->Identifier() == nullptr || root->genericTypeParameters() != nullptr)
+                        return false;
+                    const auto* variable = compiler->FindLiveNamedVariable(root->Identifier()->getText());
+                    if (variable == nullptr)
+                    {
+                        const std::string global = globalStoragePath(operand);
+                        return !global.empty() && pointerFreeObject(pointerFreeObject, global, 0);
+                    }
+                    auto byValue = [](const LLVMBackend::TypeAndValue& type) {
+                        return !type.Pointer && !type.ElemPointer && !type.IsAlias && !type.IsCxxRef()
+                            && !type.IsArrayView && !type.IsFunctionPointer && !type.IsInterface
+                            && type.ConstArraySize <= 0 && type.ConstInnerDimensions.empty();
+                    };
+                    if (!byValue(variable->TypeAndValue)
+                        || !llvm::isa_and_nonnull<llvm::AllocaInst>(variable->Storage))
+                        return false;
+                    std::string owner = compiler->ResolveTypeAlias(variable->TypeAndValue.TypeName);
+                    for (size_t c = 1; c < path->children.size(); ++c)
+                    {
+                        if (auto* terminal = dynamic_cast<antlr4::tree::TerminalNode*>(path->children[c]);
+                            terminal != nullptr && terminal->getSymbol()->getType() == CFlatParser::Dot)
+                            continue;
+                        auto* member = dynamic_cast<CFlatParser::MemberNameTokenContext*>(path->children[c]);
+                        if (member == nullptr || !compiler->IsCxxRecord(owner)) return false;
+                        const auto data = compiler->GetDataStructure(owner);
+                        auto field = std::find_if(data.StructFields.begin(), data.StructFields.end(),
+                            [&](const auto& value) { return value.VariableName == member->getText(); });
+                        std::string spelling;
+                        bool isReference = true;
+                        if (field == data.StructFields.end() || !byValue(*field)
+                            || !compiler->CxxRecordFieldTypeSpelling(owner, member->getText(), spelling,
+                                                                     &isReference)
+                            || isReference)
+                            return false;
+                        owner = compiler->ResolveTypeAlias(field->TypeName);
+                    }
+                    return pointerFreeObject(pointerFreeObject, owner, 0);
+                };
+                // A name (or `.` path) codegen resolves to a function: its code address, no side effect.
+                auto functionDesignator = [&](antlr4::tree::ParseTree* node) -> bool {
+                    auto* path = SolePostfixExpressionShape(node);
+                    auto* primary = path != nullptr ? path->primaryExpression() : nullptr;
+                    auto* root = primary != nullptr ? primary->genericIdentifier() : nullptr;
+                    if (root == nullptr || root->Identifier() == nullptr || root->genericTypeParameters() != nullptr
+                        || compiler->IsCFlatVariableBinding(root->Identifier()->getText()))
+                        return false;
+                    for (size_t c = 1; c < path->children.size(); ++c)
+                    {
+                        auto* terminal = dynamic_cast<antlr4::tree::TerminalNode*>(path->children[c]);
+                        if ((terminal == nullptr || terminal->getSymbol()->getType() != CFlatParser::Dot)
+                            && dynamic_cast<CFlatParser::MemberNameTokenContext*>(path->children[c]) == nullptr)
+                            return false;
+                    }
+                    bool function = false;
+                    const bool savedSuppress = compiler->suppressErrors_;
+                    compiler->suppressErrors_ = true;
+                    try
+                    {
+                        EvaluateOperandTypeOnly([&]() {
+                            auto value = ParsePostfixExpression(path);
+                            function = value.Storage == nullptr && value.Primary != nullptr
+                                && llvm::isa<llvm::Function>(value.Primary->stripPointerCasts());
+                            return value;
+                        });
+                    }
+                    catch (const SpeculativeEvalAbort&) { function = false; }
+                    catch (...)
+                    {
+                        compiler->suppressErrors_ = savedSuppress;
+                        throw;
+                    }
+                    compiler->suppressErrors_ = savedSuppress;
+                    return function;
+                };
+                // A free-function call or construction yielding a class prvalue: that class, else "".
+                auto classPrvalueShape = [&](CFlatParser::AssignmentExpressionContext* value) -> std::string {
+                    if (IsCxxBraceDeferrableConstruction(value))
+                        return compiler->ResolveTypeAlias(CxxBraceDeferrableConstructionClass(value));
+                    auto* call = simpleBraceCall(value);
+                    auto* root = call != nullptr ? call->primaryExpression()->genericIdentifier() : nullptr;
+                    if (root == nullptr || root->Identifier() == nullptr || root->genericTypeParameters() != nullptr
+                        || compiler->IsCFlatVariableBinding(root->Identifier()->getText()))
+                        return {};
+                    std::string callee = root->Identifier()->getText();
+                    for (auto* member : call->memberNameToken())
+                        callee += "." + member->getText();
+                    auto* candidates = compiler->FindCFlatCallCandidates(callee);
+                    if (candidates == nullptr || candidates->empty())
+                    {
+                        compiler->TryBindCxxFunction(callee);
+                        candidates = compiler->FindCFlatCallCandidates(callee);
+                    }
+                    if (candidates == nullptr || candidates->empty()) return {};
+                    const std::string type = compiler->ResolveTypeAlias(candidates->front().ReturnType.TypeName);
+                    return compiler->IsForeignNontrivialCxxClass(type)
+                        && std::all_of(candidates->begin(), candidates->end(), [&](const auto& symbol) {
+                               const auto& result = symbol.ReturnType;
+                               return !result.Pointer && result.PointerDepth == 0 && !result.IsAlias
+                                   && !result.IsRvalueRef && !result.IsCxxRef()
+                                   && compiler->ResolveTypeAlias(result.TypeName) == type;
+                           })
+                        ? type : std::string();
+                };
+                // A lambda literal that captures nothing: a code address, no side effect.
+                auto captureFreeLambda = [&](antlr4::tree::ParseTree* node) -> bool {
+                    auto* path = SolePostfixExpressionShape(node);
+                    auto* lambda = path != nullptr && path->children.size() == 1 && path->primaryExpression() != nullptr
+                        ? path->primaryExpression()->lambdaExpression() : nullptr;
+                    // A member use in a method body is a `this` capture: not capture-free.
+                    if (lambda == nullptr || lambda->lambdaBody() == nullptr)
+                        return false;
+                    std::set<std::string> parameterNames;
+                    if (auto* list = lambda->lambdaParamList())
+                        for (auto* parameter : list->lambdaParam())
+                            if (parameter->Identifier() != nullptr)
+                                parameterNames.insert(parameter->Identifier()->getText());
+                    return CollectLambdaCaptures(lambda->lambdaBody(), parameterNames, compiler).empty();
+                };
+                // `classResult`: a call returning a nontrivial C++ class instead (a construction argument).
+                // `firstEvaluated` has no earlier wrapper work, so its caller-built class temp is ordered.
+                // Later class constructors stay at the leaf; capturable C++ class calls run in the wrapper.
+                // A C++ free call over literals returning a class by value, capturable on its own: the
+                // wrapper can run it in place (`a3.nt(2)`). Its class, else "".
+                auto capturableCxxClassCall = [&](CFlatParser::AssignmentExpressionContext* value) -> std::string {
+                    auto* call = simpleBraceCall(value);
+                    auto* root = call != nullptr ? call->primaryExpression()->genericIdentifier() : nullptr;
+                    if (root == nullptr || root->Identifier() == nullptr || root->genericTypeParameters() != nullptr
+                        || compiler->IsCFlatVariableBinding(root->Identifier()->getText()))
+                        return {};
+                    for (auto* argument : call->argumentExpressionList().front()->argumentNamedExpression())
+                        if (argument->Identifier() != nullptr || argument->assignmentExpression() == nullptr
+                            || !IsQuietCxxBraceElement(argument->assignmentExpression())
+                            || IsCxxBraceDeferrableConstruction(argument->assignmentExpression()))
+                            return {};
+                    const std::string type = classPrvalueShape(value);
+                    std::string callee = root->Identifier()->getText();
+                    for (auto* member : call->memberNameToken())
+                        callee += "." + member->getText();
+                    auto* candidates = type.empty() ? nullptr : compiler->FindCFlatCallCandidates(callee);
+                    const size_t arity = call->argumentExpressionList().front()->argumentNamedExpression().size();
+                    if (candidates == nullptr || candidates->size() != 1 || !candidates->front().IsCxx
+                        || candidates->front().IsMethod)
+                        return {};
+                    LLVMBackend::TypeAndValue signature;
+                    return compiler->CxxBraceCallCaptureSignature(candidates->front(), arity, type, signature)
+                        ? type : std::string();
+                };
+                // `wrapperCalls`: with `laterBuilt`, a C++ class call argument of a CFlat callee is
+                // captured too (it runs in the wrapper); its expression and class are recorded here.
+                auto quietScalarCall = [&](CFlatParser::AssignmentExpressionContext* expression,
+                                           size_t index, bool classResult = false,
+                                           bool firstEvaluated = false,
+                                           bool laterBuilt = false,
+                                           std::vector<std::pair<CFlatParser::AssignmentExpressionContext*,
+                                               std::string>>* wrapperCalls = nullptr) -> std::string {
+                    auto* postfix = simpleBraceCall(expression);
+                    auto* primary = postfix != nullptr ? postfix->primaryExpression() : nullptr;
+                    auto* generic = primary != nullptr ? primary->genericIdentifier() : nullptr;
+                    if (generic == nullptr || generic->Identifier() == nullptr
+                        || generic->genericTypeParameters() != nullptr)
+                        return {};
+                    std::vector<LLVMBackend::FunctionSymbol> methodCandidates, freeCandidates;
+                    const std::vector<LLVMBackend::FunctionSymbol>* overloads = nullptr;
+                    bool interfaceCallee = false;
+                    if (compiler->IsCFlatVariableBinding(generic->Identifier()->getText()))
+                    {
+                        // `r.m(..)` on a CFlat struct or interface variable: the receiver is parameter 0,
+                        // read in the caller, so only where nothing runs in the wrapper first.
+                        if (!classResult || !firstEvaluated || postfix->memberNameToken().size() != 1
+                            || postfix->Dot().size() != 1
+                            || !postfix->Arrow().empty() || !postfix->QuestionDot().empty()
+                            || !postfix->LeftBracket().empty())
+                            return {};
+                        const auto receiver = VisibleVariableType(compiler, generic->Identifier()->getText());
+                        const std::string owner = compiler->ResolveTypeAlias(receiver.TypeName);
+                        const std::string method = postfix->memberNameToken(0)->getText();
+                        if (receiver.PointerDepth > 1 || receiver.IsArrayView || receiver.IsFunctionPointer
+                            || receiver.ConstArraySize > 0 || compiler->IsCxxRecord(owner))
+                            return {};
+                        if (compiler->IsInterfaceType(owner))
+                        {
+                            interfaceCallee = true;
+                            auto it = compiler->interfaceTable.find(owner);
+                            for (size_t m = 0; it != compiler->interfaceTable.end() && m < it->second.size(); ++m)
+                            {
+                                const auto& entry = it->second[m];
+                                if (entry.Name != method) continue;
+                                LLVMBackend::FunctionSymbol dispatch;
+                                dispatch.ReturnType = entry.ReturnType;
+                                dispatch.Parameters.push_back(LLVMBackend::TypeAndValue{
+                                    .TypeName = "void", .Pointer = true, .PointerDepth = 1 });
+                                dispatch.Parameters.insert(dispatch.Parameters.end(),
+                                    entry.Parameters.begin(), entry.Parameters.end());
+                                dispatch.IsMethod = true;
+                                if (std::any_of(entry.Parameters.begin(), entry.Parameters.end(),
+                                        [](const auto& parameter) { return parameter.IsInterfaceSink; }))
+                                    return {};
+                                methodCandidates.push_back(std::move(dispatch));
+                            }
+                        }
+                        else if (compiler->dataStructures.count(owner) != 0)
+                        {
+                            auto it = compiler->functionTable.find(method);
+                            if (it != compiler->functionTable.end())
+                                for (const auto& symbol : it->second)
+                                    if (symbol.IsMethod && !symbol.IsCxx && !symbol.Parameters.empty()
+                                        && symbol.Parameters.front().TypeName == owner)
+                                        methodCandidates.push_back(symbol);
+                        }
+                        overloads = &methodCandidates;
+                    }
+                    else
+                    {
+                        std::string calleeName = generic->Identifier()->getText();
+                        for (auto* member : postfix->memberNameToken())
+                            calleeName += "." + member->getText();
+                        overloads = compiler->FindCFlatCallCandidates(calleeName);
+                        if (overloads == nullptr || overloads->empty())
+                        {
+                            compiler->TryBindCxxFunction(calleeName);
+                            overloads = compiler->FindCFlatCallCandidates(calleeName);
+                        }
+                        // Same-name CFlat instance methods share the slot; outside their bodies no
+                        // implicit `this` can call them.
+                        const auto memberThis = postfix->memberNameToken().empty()
+                            ? compiler->GetCurrentMemberThis(calleeName) : LLVMBackend::NamedVariable{};
+                        if (memberThis.Storage != nullptr)
+                        {
+                            // An implicit `this` method call reads `this` in the caller, like `r.m(..)`.
+                            if (!classResult || !firstEvaluated) return {};
+                            const std::string owner = memberThis.TypeAndValue.TypeName;
+                            // Lookup may also find a C++ base method or the owner's static set: decline.
+                            if (compiler->functionTable.count(owner + "." + calleeName) != 0
+                                || std::any_of(overloads->begin(), overloads->end(),
+                                    [](const auto& symbol) { return symbol.IsMethod && symbol.IsCxx; }))
+                                return {};
+                            for (const auto& symbol : *overloads)
+                                if (symbol.IsMethod && !symbol.IsCxx && !symbol.Parameters.empty()
+                                    && symbol.Parameters.front().TypeName == owner
+                                    && symbol.Parameters.front().Pointer)
+                                    methodCandidates.push_back(symbol);
+                            overloads = &methodCandidates;
+                        }
+                        else if (overloads != nullptr && postfix->memberNameToken().empty())
+                        {
+                            for (const auto& symbol : *overloads)
+                                if (!(symbol.IsMethod && !symbol.IsCxx)) freeCandidates.push_back(symbol);
+                            overloads = &freeCandidates;
+                        }
+                    }
+                    if (overloads == nullptr || overloads->empty()) return {};
+                    const bool receiverCall = overloads == &methodCandidates;
+                    const size_t self = receiverCall ? 1 : 0;
+                    // An overload whose arity cannot take these arguments (no variadic, no defaults) is
+                    // never chosen; the rest must all capture.
+                    const size_t argumentCount =
+                        postfix->argumentExpressionList().front()->argumentNamedExpression().size() + self;
+                    std::vector<LLVMBackend::FunctionSymbol> arityCandidates;
+                    for (const auto& symbol : *overloads)
+                        if (symbol.Variadic || symbol.Parameters.size() == argumentCount
+                            || (symbol.Parameters.size() > argumentCount
+                                && std::any_of(symbol.DefaultArguments.begin(), symbol.DefaultArguments.end(),
+                                    [](const auto& value) { return !value.kind.empty(); })))
+                            arityCandidates.push_back(symbol);
+                    if (arityCandidates.empty()) return {};
+                    if (arityCandidates.size() != overloads->size())
+                    {
+                        if (receiverCall) methodCandidates = std::move(arityCandidates);
+                        else freeCandidates = std::move(arityCandidates);
+                        overloads = receiverCall ? &methodCandidates : &freeCandidates;
+                    }
+                    const std::string resultType =
+                        compiler->ResolveTypeAlias(overloads->front().ReturnType.TypeName);
+                    if (classResult ? !compiler->IsForeignNontrivialCxxClass(resultType)
+                                    : !compiler->IsCxxBraceScalarCallType(resultType))
+                        return {};
+                    const auto arguments =
+                        postfix->argumentExpressionList().front()->argumentNamedExpression();
+                    std::vector<bool> prvalueShapes(arguments.size() + self, false);
+                    for (size_t a = 0; (firstEvaluated || laterBuilt) && a < arguments.size(); ++a)
+                    {
+                        auto* value = arguments[a]->assignmentExpression();
+                        std::string shape = arguments[a]->Identifier() == nullptr && value != nullptr
+                            && firstEvaluated
+                            ? classPrvalueShape(value) : std::string();
+                        if (shape.empty() && laterBuilt && wrapperCalls != nullptr && !receiverCall
+                            && arguments[a]->Identifier() == nullptr && value != nullptr
+                            && std::all_of(overloads->begin(), overloads->end(),
+                                [](const auto& symbol) { return !symbol.IsCxx && !symbol.IsMethod; }))
+                        {
+                            shape = capturableCxxClassCall(value);
+                            if (!shape.empty()) wrapperCalls->emplace_back(value, shape);
+                        }
+                        // A class local a CFlat by-value parameter copies: the capture copies it into a temp.
+                        bool copiedLocal = false;
+                        if (shape.empty() && !laterBuilt && arguments[a]->Identifier() == nullptr && value != nullptr)
+                            if (auto* name = bareIdentifier(value))
+                                if (const auto* local = compiler->FindLiveNamedVariable(name->getText());
+                                    local != nullptr && local->Storage != nullptr
+                                    && !local->TypeAndValue.Pointer && !local->TypeAndValue.IsAlias
+                                    && !local->TypeAndValue.IsRvalueRef
+                                    && compiler->IsForeignNontrivialCxxClass(
+                                        compiler->ResolveTypeAlias(local->TypeAndValue.TypeName))
+                                    && compiler->IsCopyableType(
+                                        compiler->ResolveTypeAlias(local->TypeAndValue.TypeName)))
+                                {
+                                    shape = compiler->ResolveTypeAlias(local->TypeAndValue.TypeName);
+                                    copiedLocal = true;
+                                }
+                        prvalueShapes[a + self] = !shape.empty()
+                            && std::all_of(overloads->begin(), overloads->end(), [&](const auto& symbol) {
+                                   return symbol.Parameters.size() == arguments.size() + self
+                                       && (!copiedLocal || (!symbol.IsCxx && !symbol.Parameters[a + self].IsMove
+                                           && !symbol.Parameters[a + self].IsOwningSink
+                                           && !symbol.Parameters[a + self].IsConsumeInferredSink))
+                                       && compiler->ResolveTypeAlias(symbol.Parameters[a + self].TypeName) == shape;
+                               });
+                    }
+                    for (const auto& symbol : *overloads)
+                    {
+                        LLVMBackend::TypeAndValue signature;
+                        if ((symbol.IsMethod && !receiverCall)
+                            || compiler->ResolveTypeAlias(symbol.ReturnType.TypeName) != resultType
+                            || !compiler->CxxBraceCallCaptureSignature(symbol, arguments.size() + self,
+                                   resultType, signature, nullptr, interfaceCallee, &prvalueShapes))
+                            return {};
+                    }
+                    for (size_t a = 0; a < arguments.size(); ++a)
+                    {
+                        auto* value = arguments[a]->assignmentExpression();
+                        if (arguments[a]->Identifier() != nullptr || value == nullptr) return {};
+                        if (prvalueShapes[a + self]) continue;
+                        if (IsQuietCxxBraceElement(value) && !IsCxxBraceDeferrableConstruction(value))
+                            continue;
+                        // A by-value local read in the caller that nothing earlier can reach (BRACEPRV rule).
+                        if (unreachableLocalRead(value, index)
+                            && std::all_of(overloads->begin(), overloads->end(), [&](const auto& symbol) {
+                                   const auto& parameter = symbol.Parameters[a + self];
+                                   return !parameter.IsRvalueRef && !parameter.IsAlias && !parameter.IsCxxRef();
+                               }))
+                            continue;
+                        if (fixedAddressOperand(value)
+                            && std::all_of(overloads->begin(), overloads->end(), [&](const auto& symbol) {
+                                   const auto& parameter = symbol.Parameters[a + self];
+                                   return parameter.Pointer && !parameter.IsAlias && !parameter.IsRvalueRef
+                                       && !parameter.IsCxxRef() && !parameter.IsCxxRefToPointer;
+                               }))
+                            continue;
+                        if (std::all_of(overloads->begin(), overloads->end(), [&](const auto& symbol) {
+                                   const auto& parameter = symbol.Parameters[a + self];
+                                   return parameter.IsFunctionPointer && parameter.IsThinFnPtr()
+                                       && !parameter.Pointer && !parameter.IsAlias && !parameter.IsRvalueRef;
+                               })
+                            && (functionDesignator(value) || captureFreeLambda(value)
+                                || unreachableLocalRead(value, index, false, true)))
+                            continue;
+                        // A variable or a `.` member path on one: an lvalue the wrapper reads in place.
+                        auto* path = SolePostfixExpressionShape(value);
+                        auto* pathPrimary = path != nullptr ? path->primaryExpression() : nullptr;
+                        auto* pathRoot = pathPrimary != nullptr ? pathPrimary->genericIdentifier() : nullptr;
+                        auto* identifier = pathRoot != nullptr && pathRoot->genericTypeParameters() == nullptr
+                            ? pathRoot->Identifier() : nullptr;
+                        for (size_t c = 1; identifier != nullptr && c < path->children.size(); ++c)
+                        {
+                            auto* terminal = dynamic_cast<antlr4::tree::TerminalNode*>(path->children[c]);
+                            if ((terminal == nullptr || terminal->getSymbol()->getType() != CFlatParser::Dot)
+                                && dynamic_cast<CFlatParser::MemberNameTokenContext*>(path->children[c]) == nullptr)
+                                identifier = nullptr;
+                        }
+                        if (identifier == nullptr
+                            || (compiler->FindLiveNamedVariable(identifier->getText()) == nullptr
+                                && globalStoragePath(value).empty())
+                            || !std::all_of(overloads->begin(), overloads->end(), [&](const auto& symbol) {
+                                   const auto& parameter = symbol.Parameters[a + self];
+                                   return !parameter.IsRvalueRef
+                                       && (parameter.IsAlias || parameter.IsCxxRef());
+                               }))
+                            return {};
+                    }
+                    return resultType;
+                };
+                bool earlierWrapperWork = false;
+                // Leaves whose captured call takes a quiet construction built in the caller (not first).
+                std::unordered_set<CFlatParser::FieldInitContext*> laterBuiltLeaves;
+                for (size_t i = 0; i < leaves.size(); ++i)
                 {
                     auto* leaf = leaves[i];
-                    auto* expression = leaf->Colon() == nullptr
-                        && leaf->assignmentExpression().size() == 1
-                        ? leaf->assignmentExpression(0) : nullptr;
-                    const bool callTernary = quietCallTernaryByLeaf[i];
-                    const bool quietCall = laterQuiet && earlierPotentialDeferrable[i]
-                        && expression != nullptr && simpleBraceCall(expression) != nullptr
-                        && quietClassCall(expression, leafTargetTypes[leaf]);
-                    const bool deferredLeaf = laterQuiet && potentialDeferrableByLeaf[i];
-                    if (deferredLeaf)
-                        deferrableBraceLeaves.insert(leaf);
-                    // A leaf bound to a reference member is evaluated in the caller, before any deferred
-                    // leaf: it is quiet only when it builds nothing (a variable read).
-                    if (referenceMemberAggregate && valueMemberLeaves.count(leaf) == 0)
-                        laterQuiet = laterQuiet && expression != nullptr
-                            && (unreachableLocalRead(expression, i) || classLvalueRead(expression));
-                    // A positional leaf left in the caller runs before every deferred leaf: quiet only
-                    // when it constructs and calls nothing (a literal or a variable read).
-                    else if (positionalConstructorList && !deferredLeaf)
-                        laterQuiet = laterQuiet && expression != nullptr
-                            && ((IsQuietCxxBraceElement(expression)
-                                    && !IsCxxBraceDeferrableConstruction(expression))
-                                || unreachableLocalRead(expression, i) || classLvalueRead(expression));
-                    else
-                        laterQuiet = laterQuiet && expression != nullptr
-                            && (IsQuietCxxBraceElement(expression) || IsDefaultOnlyExpression(expression)
-                                || quietCall || callTernary || unreachableLocalRead(expression, i)
-                                || quietLocalConstruction(quietLocalConstruction, expression, i)
-                                || (positionalConstructorList && classLvalueRead(expression)));
+                    auto* expression = leafExpression(leaf);
+                    const auto target = leafTargetTypes.find(leaf);
+                    const bool scalarTarget = positionalConstructorList
+                        ? byValueScalarConstructorLeaves.count(leaf) != 0
+                        : (!referenceMemberAggregate || valueMemberLeaves.count(leaf) != 0)
+                            && target != leafTargetTypes.end()
+                            && compiler->IsCxxBraceScalarCallType(target->second);
+                    if (earlierWrapperWork && scalarTarget && expression != nullptr)
+                        if (std::string resultType = quietScalarCall(expression, i); !resultType.empty())
+                        {
+                            scalarCallLeafTypes[leaf] = std::move(resultType);
+                            potentialDeferrableByLeaf[i] = true;
+                        }
+                    // `C(f())`: each argument call is captured into the deferred construction. A call
+                    // returning a C++ class is captured in any position: the wrapper elides it (clang).
+                    auto* construction = potentialDeferrableByLeaf[i]
+                        && expression != nullptr && IsCxxBraceDeferrableConstruction(expression)
+                        ? SolePostfixExpressionShape(expression) : nullptr;
+                    if (construction != nullptr && construction->argumentExpressionList().size() == 1)
+                    {
+                        std::vector<std::string> argumentTypes;
+                        for (auto* argument :
+                             construction->argumentExpressionList().front()->argumentNamedExpression())
+                        {
+                            std::string resultType;
+                            if (argument->Identifier() == nullptr && earlierWrapperWork)
+                                resultType = quietScalarCall(argument->assignmentExpression(), i);
+                            const bool firstEvaluated = i == 0 && argumentTypes.empty() && !earlierWrapperWork;
+                            if (resultType.empty() && argument->Identifier() == nullptr)
+                                resultType = quietScalarCall(argument->assignmentExpression(), i, true,
+                                    firstEvaluated);
+                            if (resultType.empty() && argument->Identifier() == nullptr && !firstEvaluated
+                                && !positionalConstructorList)
+                            {
+                                std::vector<std::pair<CFlatParser::AssignmentExpressionContext*, std::string>> calls;
+                                resultType = quietScalarCall(argument->assignmentExpression(), i, true,
+                                    false, true, &calls);
+                                if (!resultType.empty())
+                                {
+                                    laterBuiltLeaves.insert(leaf);
+                                    auto& recorded = laterBuiltCallArguments[leaf];
+                                    recorded.insert(recorded.end(), calls.begin(), calls.end());
+                                }
+                            }
+                            if (resultType.empty())
+                            {
+                                argumentTypes.clear();
+                                break;
+                            }
+                            argumentTypes.push_back(std::move(resultType));
+                        }
+                        if (!argumentTypes.empty())
+                            scalarCallConstructionLeaves[leaf] = std::move(argumentTypes);
+                    }
+                    // A by-value class target filled from an lvalue is copied inside the wrapper.
+                    earlierWrapperWork = earlierWrapperWork
+                        || (expression != nullptr && target != leafTargetTypes.end()
+                            && compiler->IsCxxRecord(target->second)
+                            && !IsCxxBraceDeferrableConstruction(expression)
+                            && simpleBraceCall(expression) == nullptr
+                            && SoleTernaryExpression(expression) == nullptr);
+                }
+                auto planDeferrableLeaves = [&]() {
+                    deferrableBraceLeaves.clear();
+                    bool laterQuiet = true;
+                    for (size_t i = leaves.size(); i-- > 0;)
+                    {
+                        auto* leaf = leaves[i];
+                        auto* expression = leaf->Colon() == nullptr
+                            && leaf->assignmentExpression().size() == 1
+                            ? leaf->assignmentExpression(0) : nullptr;
+                        const bool callTernary = quietCallTernaryByLeaf[i];
+                        const bool quietCall = laterQuiet && earlierPotentialDeferrable[i]
+                            && expression != nullptr && simpleBraceCall(expression) != nullptr
+                            && quietClassCall(expression, leafTargetTypes[leaf]);
+                        const bool deferredLeaf = laterQuiet && potentialDeferrableByLeaf[i];
+                        if (deferredLeaf)
+                            deferrableBraceLeaves.insert(leaf);
+                        // A leaf bound to a reference member is evaluated in the caller, before any deferred
+                        // leaf: it is quiet only when it builds nothing (a variable read).
+                        if (referenceMemberAggregate && valueMemberLeaves.count(leaf) == 0)
+                            laterQuiet = laterQuiet && expression != nullptr
+                                && (unreachableLocalRead(expression, i) || classLvalueRead(expression));
+                        // A positional leaf left in the caller runs before every deferred leaf: quiet only
+                        // when it constructs and calls nothing (a literal or a variable read).
+                        else if (positionalConstructorList && !deferredLeaf)
+                            laterQuiet = laterQuiet && expression != nullptr
+                                && ((IsQuietCxxBraceElement(expression)
+                                        && !IsCxxBraceDeferrableConstruction(expression))
+                                    || unreachableLocalRead(expression, i) || classLvalueRead(expression));
+                        else
+                            laterQuiet = laterQuiet && expression != nullptr
+                                && (IsQuietCxxBraceElement(expression) || IsDefaultOnlyExpression(expression)
+                                    || quietCall || callTernary || unreachableLocalRead(expression, i)
+                                    || (deferredLeaf && (scalarCallLeafTypes.count(leaf) != 0
+                                        || scalarCallConstructionLeaves.count(leaf) != 0))
+                                    || quietLocalConstruction(quietLocalConstruction, expression, i)
+                                    || classLvalueRead(expression));
+                    }
+                };
+                planDeferrableLeaves();
+                // A later leaf builds its quiet construction in the caller only when every earlier
+                // element is built by the wrapper too (or is a literal); otherwise keep master's plan.
+                bool laterBuiltInOrder = true;
+                for (size_t i = 0; i < leaves.size() && laterBuiltInOrder; ++i)
+                {
+                    if (laterBuiltLeaves.count(leaves[i]) == 0 || deferrableBraceLeaves.count(leaves[i]) == 0)
+                        continue;
+                    for (size_t j = 0; j < i && laterBuiltInOrder; ++j)
+                        laterBuiltInOrder = deferrableBraceLeaves.count(leaves[j]) != 0
+                            || (leaves[j]->Colon() == nullptr && leaves[j]->assignmentExpression().size() == 1
+                                && IsQuietCxxBraceElement(leaves[j]->assignmentExpression(0))
+                                && !IsCxxBraceDeferrableConstruction(leaves[j]->assignmentExpression(0)));
+                }
+                if (!laterBuiltInOrder)
+                {
+                    for (auto* leaf : laterBuiltLeaves)
+                        scalarCallConstructionLeaves.erase(leaf);
+                    laterBuiltCallArguments.clear();
+                    planDeferrableLeaves();
                 }
                 // Nothing deferred: a positional list keeps master's element handling.
                 if (positionalConstructorList && deferrableBraceLeaves.empty())
@@ -8841,6 +9576,10 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                 // A reference parameter or member binds the temp itself: no moved-in copy can be
                 // destroyed twice.
                 if (referenceConstructorLeaves.count(element) != 0) return;
+                // `move s` of a named object hands its own storage over: its owner still destroys it.
+                if (parsed.IsExplicitMove && !parsed.IsCxxPrvalueTemp && !parsed.IsTempSpillStorage
+                    && parsed.Storage != nullptr && parsed.Storage != compiler->lastCxxRetTemp_)
+                    return;
                 if (!parsed.IsCxxDirectConstruction && !parsed.TypeAndValue.Pointer
                     && (parsed.IsRvalue || parsed.IsCxxPrvalueTemp)
                     && compiler->IsCxxRecord(compiler->ResolveTypeAlias(parsed.TypeAndValue.TypeName)))
@@ -9381,6 +10120,58 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                             break;
                         }
                     }
+                    else if (const auto nestedCalls = scalarCallConstructionLeaves.find(element);
+                             !constRefTernary && armBraceDeferral(element)
+                             && nestedCalls != scalarCallConstructionLeaves.end()
+                             && prefetchedBraceElements.count(element) == 0)
+                    {
+                        // BRACEORD: `C(f())` builds in the wrapper with each argument call captured,
+                        // so it runs there in order; an uncaptured call keeps its evaluated value.
+                        const std::string constructed = CxxBraceDeferrableConstructionClass(expression);
+                        auto* objectType = compiler->GetType(
+                            LLVMBackend::TypeAndValue{ .TypeName = constructed });
+                        elementNV.Primary = llvm::UndefValue::get(objectType);
+                        elementNV.BaseType = objectType;
+                        elementNV.TypeAndValue.TypeName = constructed;
+                        elementNV.IsRvalue = true;
+                        elementNV.IsCxxDirectConstruction = true;
+                        elementNV.CxxDirectConstructionType = constructed;
+                        const auto arguments = SolePostfixExpressionShape(expression)
+                            ->argumentExpressionList().front()->argumentNamedExpression();
+                        for (size_t a = 0; a < arguments.size(); ++a)
+                        {
+                            auto* call = arguments[a]->assignmentExpression();
+                            CallArgumentScope callArgumentScope(inCallArgument_, ternaryCallArgumentDepth_,
+                                callArgDestinationUnique_, false);
+                            CxxCallArgumentScope cxxBraceElementScope(inCxxCallArgument_, true);
+                            CxxCallArgumentParseStateScope argumentState(compiler);
+                            const size_t captureMark = compiler->cxxBraceCallCaptures_.size();
+                            const void* callSite = simpleBraceCall(call)->LeftParen().back();
+                            llvm::SaveAndRestore<const void*> pendingSite(
+                                compiler->pendingCxxBraceCallCaptureSite_, callSite);
+                            llvm::SaveAndRestore<std::string> pendingType(
+                                compiler->pendingCxxBraceCallCaptureType_, nestedCalls->second[a]);
+                            // Its C++ class call arguments are captured as they parse (AGGELIDE4).
+                            auto wrapperBuilt = laterBuiltCallArguments.find(element);
+                            if (wrapperBuilt != laterBuiltCallArguments.end())
+                                for (const auto& [argument, type] : wrapperBuilt->second)
+                                    cxxBraceWrapperBuiltArguments_[argument] = type;
+                            auto parsed = ParseAssignmentExpressionNamed(call);
+                            if (wrapperBuilt != laterBuiltCallArguments.end())
+                                for (const auto& recorded : wrapperBuilt->second)
+                                    cxxBraceWrapperBuiltArguments_.erase(recorded.first);
+                            if (compiler->cxxBraceCallCaptures_.size() == captureMark + 1
+                                && compiler->cxxBraceCallCaptures_.back().CallSite == callSite)
+                            {
+                                auto captured = std::move(compiler->cxxBraceCallCaptures_.back());
+                                compiler->cxxBraceCallCaptures_.resize(captureMark);
+                                parsed = makeDeferredBraceCall(std::move(captured), nestedCalls->second[a]);
+                            }
+                            elementNV.CxxDirectConstructionArguments.push_back(std::move(parsed));
+                        }
+                        RefuseDeferredCxxConstructionNarrowing(elementNV, element);
+                        capturedBraceCall = true;
+                    }
                     else
                     {
                         CallArgumentScope callArgumentScope(inCallArgument_, ternaryCallArgumentDepth_,
@@ -9397,16 +10188,21 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                             const size_t braceCallCaptureMark =
                                 compiler->cxxBraceCallCaptures_.size();
                             activeBraceCallCaptureMark = braceCallCaptureMark;
-                            const std::string braceCallTargetType = positionalConstructorList
+                            std::string braceCallTargetType = positionalConstructorList
                                 ? deferredTargetType(element, targetField)
+                                : !soleConstructorTarget.empty() ? soleConstructorTarget
                                 : targetField != nullptr
                                 && !targetField->Pointer && !targetField->ElemPointer
                                 ? compiler->ResolveTypeAlias(targetField->TypeName) : std::string();
                             auto* callPostfix = simpleBraceCall(expression);
+                            const auto scalarCall = scalarCallLeafTypes.find(element);
+                            const bool scalarBraceCall = scalarCall != scalarCallLeafTypes.end();
+                            if (scalarBraceCall) braceCallTargetType = scalarCall->second;
                             const bool captureBraceCall = !constRefTernary
                                 && armBraceDeferral(element) && callPostfix != nullptr
                                 && !braceCallTargetType.empty()
-                                && compiler->IsForeignNontrivialCxxClass(braceCallTargetType);
+                                && (scalarBraceCall
+                                    || compiler->IsForeignNontrivialCxxClass(braceCallTargetType));
                             const void* braceCallSite = captureBraceCall
                                 ? callPostfix->LeftParen().back() : nullptr;
                             llvm::SaveAndRestore<const void*> pendingBraceCallSite(
@@ -10388,9 +11184,10 @@ bool MainListener::TryDeclareForeignCxxLocal(CFlatParser::InitDeclaratorContext*
                     && callReturnsDeclaredClass(ternary->expression()->assignmentExpression())
                     && callReturnsDeclaredClass(ternary->conditionalExpression());
                 // A call that can only return another class initializes the aggregate's first member
-                // (never the aggregate itself): the aggregate path builds it in place, as clang does.
+                // or a constructor parameter (never the object itself): the brace path builds it in place.
                 auto callReturnsOtherClassOnly = [&](antlr4::tree::ParseTree* node) {
-                    if (!compiler->IsForeignCxxAggregateClass(typeName)) return false;
+                    if (!compiler->IsForeignNontrivialCxxClass(compiler->ResolveTypeAlias(typeName)))
+                        return false;
                     auto* postfix = SolePostfixExpression(node);
                     auto* primary = postfix != nullptr ? postfix->primaryExpression() : nullptr;
                     auto* generic = primary != nullptr ? primary->genericIdentifier() : nullptr;
@@ -10401,22 +11198,53 @@ bool MainListener::TryDeclareForeignCxxLocal(CFlatParser::InitDeclaratorContext*
                         || postfix->Dot().size() != postfix->memberNameToken().size())
                         return false;
                     const std::string rootName = generic->Identifier()->getText();
-                    if (NamesVisibleVariable(compiler, rootName)) return false;
-                    std::string calleeName = rootName;
-                    for (auto* member : postfix->memberNameToken())
-                        calleeName += "." + member->getText();
-                    auto* overloads = compiler->FindCFlatCallCandidates(calleeName);
-                    if (overloads == nullptr)
-                        overloads = compiler->FindCFlatCallCandidates(
-                            compiler->ResolveQualifiedName(calleeName));
+                    std::vector<LLVMBackend::TypeAndValue> results;
+                    if (NamesVisibleVariable(compiler, rootName))
+                    {
+                        // `r.m(..)` on a CFlat struct or interface variable: the method's return types.
+                        if (postfix->memberNameToken().size() != 1) return false;
+                        const auto receiver = VisibleVariableType(compiler, rootName);
+                        const std::string owner = compiler->ResolveTypeAlias(receiver.TypeName);
+                        const std::string method = postfix->memberNameToken(0)->getText();
+                        if (receiver.PointerDepth > 1 || receiver.IsArrayView || receiver.IsFunctionPointer
+                            || receiver.ConstArraySize > 0 || compiler->IsCxxRecord(owner))
+                            return false;
+                        if (compiler->IsInterfaceType(owner))
+                        {
+                            auto it = compiler->interfaceTable.find(owner);
+                            if (it != compiler->interfaceTable.end())
+                                for (const auto& entry : it->second)
+                                    if (entry.Name == method) results.push_back(entry.ReturnType);
+                        }
+                        else if (compiler->dataStructures.count(owner) != 0)
+                        {
+                            auto it = compiler->functionTable.find(method);
+                            if (it != compiler->functionTable.end())
+                                for (const auto& symbol : it->second)
+                                    if (symbol.IsMethod && !symbol.IsCxx && !symbol.Parameters.empty()
+                                        && symbol.Parameters.front().TypeName == owner)
+                                        results.push_back(symbol.ReturnType);
+                        }
+                    }
+                    else
+                    {
+                        std::string calleeName = rootName;
+                        for (auto* member : postfix->memberNameToken())
+                            calleeName += "." + member->getText();
+                        auto* overloads = compiler->FindCFlatCallCandidates(calleeName);
+                        if (overloads == nullptr)
+                            overloads = compiler->FindCFlatCallCandidates(
+                                compiler->ResolveQualifiedName(calleeName));
+                        if (overloads != nullptr)
+                            for (const auto& symbol : *overloads) results.push_back(symbol.ReturnType);
+                    }
                     const std::string declared = compiler->ResolveTypeAlias(typeName);
-                    return overloads != nullptr && !overloads->empty()
-                        && std::all_of(overloads->begin(), overloads->end(), [&](const auto& symbol) {
-                            const auto& result = symbol.ReturnType;
+                    return !results.empty()
+                        && std::all_of(results.begin(), results.end(), [&](const auto& result) {
                             const std::string resultType = compiler->ResolveTypeAlias(result.TypeName);
                             uint64_t offset = 0;
                             bool inaccessible = false;
-                            return symbol.IsCxx && !result.Pointer && result.PointerDepth == 0
+                            return !result.Pointer && result.PointerDepth == 0
                                 && !result.ElemPointer && !result.IsAlias && !result.IsRvalueRef
                                 && compiler->IsForeignNontrivialCxxClass(resultType)
                                 && resultType != declared
@@ -11268,8 +12096,14 @@ cxx_dtor_ready:
                 // at the call below; an unselected or by-reference parameter never runs it.
                 const auto& namedArgs = ctorArgs->argumentNamedExpression();
                 const auto namedPos = std::find(namedArgs.begin(), namedArgs.end(), named);
+                // REFPARAM: `move x` of a named non-trivial object is moved at its position instead.
+                const bool earlyMove = nv.IsExplicitMove && !nv.IsCxxPrvalueTemp
+                    && !nv.IsTempSpillStorage && nv.Storage != nullptr
+                    && nv.Storage != compiler->lastCxxRetTemp_
+                    && compiler->IsForeignNontrivialCxxReturnClass(
+                        compiler->ResolveTypeAlias(nv.TypeAndValue.TypeName));
                 if (!ctorRefTernary && !elideCastArgument
-                    && !nv.IsRvalue && !nv.IsExplicitMove && nv.Storage != nullptr
+                    && ((!nv.IsRvalue && !nv.IsExplicitMove) || earlyMove) && nv.Storage != nullptr
                     && !nv.IsCxxDirectConstruction && nv.CxxClosureSignature.empty()
                     && !nv.TypeAndValue.Pointer && nv.TypeAndValue.PointerDepth == 0
                     && !nv.TypeAndValue.IsInterface && compiler->IsCxxRecord(nv.TypeAndValue.TypeName)
@@ -11283,7 +12117,7 @@ cxx_dtor_ready:
                 {
                     if (!compiler->EmitCxxEarlyArgumentCopy(nv, nv.TypeAndValue.TypeName,
                                                             /*earlyCopyRequired*/ true,
-                                                            /*earlyCopyHeuristic*/ false))
+                                                            /*earlyCopyHeuristic*/ false, earlyMove))
                         return true;
                 }
                 // Same literal identity the call-argument builder records (integer -> enum refusal).
@@ -11570,6 +12404,7 @@ cxx_dtor_ready:
             ctorArgumentPostfix.Flush();
             compiler->EmitCxxStructorCall(typeName, *ctor, slotValue, argValues,
                                           &ctorArgumentAddresses);
+            compiler->FlushCxxEarlyMovedSources();
             return true;
         }
 
@@ -12256,7 +13091,13 @@ cxx_dtor_ready:
          * the copy constructor (a shared_ptr refcount never incremented, a string buffer aliased),
          * and the slot's scope-exit destructor then releases a resource it never acquired.
          */
-        if (compiler->lastCxxRetTemp_ == nullptr && rightNV.Storage != nullptr
+        // TERNARY4: a member of an owned temporary (`mk().a`, `((j ? mk() : ref())).a`) is an xvalue.
+        const bool temporarySubobject = rightNV.Storage != nullptr && !rightNV.TypeAndValue.Pointer
+            && !rightNV.TypeAndValue.IsRvalueRef && rightNV.TypeAndValue.TypeName == typeName
+            && compiler->IsFieldOfOwnedStructTemp(rightNV.Storage, rightNV.Primary)
+            && compiler->CxxConstReceiverKind(rightNV) == 0
+            && !(initializer != nullptr && MemberOfRvalueReferenceJoin(initializer));
+        if ((compiler->lastCxxRetTemp_ == nullptr || temporarySubobject) && rightNV.Storage != nullptr
             && !rightNV.TypeAndValue.Pointer
             && rightNV.TypeAndValue.TypeName == typeName
             && compiler->IsForeignNontrivialCxxClass(typeName))
@@ -12272,7 +13113,7 @@ cxx_dtor_ready:
                 return true;
             }
             compiler->EmitCxxCopyOrMoveConstruct(typeName, slot, rightNV.Storage,
-                                                 /*useMove*/ false,
+                                                 /*useMove*/ temporarySubobject,
                                                  std::format("into local '{}'", name).c_str(),
                                                  declType.DiagnosticTypeName,
                                                  compiler->CxxConstReceiverKind(rightNV) != 0);
@@ -12433,6 +13274,12 @@ bool MainListener::TryDeclareForeignCxxAutoLocal(CFlatParser::DirectDeclaratorCo
             && IsLastUseOfForeignCxxParam(compiler, assign, sourceNV);
         // A join of owned temporaries (`c ? T(1) : T(2)`) is an rvalue: move from it.
         const bool rvalueJoin = sourceNV.IsRvalue && llvm::isa<llvm::PHINode>(sourceNV.Storage);
+        // TERNARY4: a member of an owned temporary (`((j ? mk() : ref())).a`) is an xvalue.
+        const bool temporarySubobject = !explicitMove && sourceNV.Storage != nullptr
+            && !sourceNV.TypeAndValue.Pointer && !sourceNV.TypeAndValue.IsRvalueRef
+            && compiler->IsFieldOfOwnedStructTemp(sourceNV.Storage, sourceNV.Primary)
+            && compiler->CxxConstReceiverKind(sourceNV) == 0
+            && !(assign != nullptr && MemberOfRvalueReferenceJoin(assign));
         const bool onlyMovable = compiler->IsCxxRvalueReferenceArgument(sourceNV)
             && compiler->FindCxxCopyCtor(typeName) == nullptr
             && compiler->FindCxxMoveCtor(typeName) != nullptr;
@@ -12474,7 +13321,7 @@ bool MainListener::TryDeclareForeignCxxAutoLocal(CFlatParser::DirectDeclaratorCo
         else
             compiler->EmitCxxCopyOrMoveConstruct(typeName, slot, sourceNV.Storage,
                                                  explicitMove || implicitLastUse || onlyMovable
-                                                     || rvalueJoin,
+                                                     || rvalueJoin || temporarySubobject,
                                                  std::format("into local '{}'", name).c_str(), {},
                                                  compiler->CxxConstReceiverKind(sourceNV) != 0);
         if (explicitMove || implicitLastUse)
@@ -13744,6 +14591,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                 bool initializerDataNullCast = false;
                 // True when an `auto` local took the native initializer type (not the C++ identity).
                 bool autoNativeInitType = false;
+                bool autoRowView = false;
                 bool closureInitKnownFree = false;
                 bool closureInitAdapted = false;
                 bool srcIsUnsigned = false;
@@ -13798,6 +14646,9 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                 uint64_t srcConstArraySize = 0;
                 std::vector<uint64_t> srcConstInnerDimensions;
                 bool srcIsArrayView = false;
+                // A row of a 2-D fixed array (`pb[1]`): ConstArraySize decays to 0 and the row's
+                // extent stays in ConstInnerDimensions.
+                bool srcIsArrayRow = false;
                 bool srcIsSimd = false;
                 // Raw AST text of the initializer, used as the delete-guard's source name for a
                 // GLOBAL read: CallerName is unset there, and the LLVM symbol may carry a '.N' suffix.
@@ -13849,6 +14700,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                 bool coreUniqueImplicitDefault = false;
                 bool srcMovedFromSlot = false;
                 std::string srcCallerName;
+                std::string srcFieldName, srcFieldPathText; // spelling of a field-path initializer
                 std::vector<std::string> rhsLambdaCaptureNames;
                 std::vector<std::string> rhsLambdaReferenceCaptureNames;
                 // True when the initializer is (or transitively aliases) an owning string FIELD,
@@ -14881,7 +15733,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 haveInitializerSourceNV = true;
                                 if (global_scope)
                                     compiler->RejectImplicitPointeePointerStore(
-                                        rightNV.TypeAndValue, typeAndValue);
+                                        rightNV, typeAndValue);
                                 // `auto x = <C++ class lvalue>` copy-constructs like `T x = ...`.
                                 if (!global_scope && typeAndValue.TypeName == "auto"
                                     && TryDeclareForeignCxxAutoLocal(direct, assignmentExpression,
@@ -15501,6 +16353,9 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 srcConstArraySize = rightNV.TypeAndValue.ConstArraySize;
                                 srcConstInnerDimensions = rightNV.TypeAndValue.ConstInnerDimensions;
                                 srcIsArrayView = rightNV.TypeAndValue.IsArrayView;
+                                srcIsArrayRow = srcConstArraySize == 0 && srcConstInnerDimensions.size() == 1
+                                    && !srcIsArrayView
+                                    && llvm::isa_and_nonnull<llvm::ArrayType>(rightNV.BaseType);
                                 srcIsSimd = rightNV.TypeAndValue.IsSimd;
                                 srcIsArrayShaped = srcConstArraySize > 0 || srcIsArrayView;
                                 srcStorage = rightNV.Storage;
@@ -15562,6 +16417,8 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                     || compiler->IsAliasReturnResult(
                                         rightNV.Storage, &aliasReturnCallee);
                                 srcCallerName = rightNV.CallerName;
+                                srcFieldName = rightNV.FieldName;
+                                srcFieldPathText = rightNV.FieldPathText;
                                 // Taint a string local initialized from an owning string FIELD
                                 // (`string t = b.name`) or from another already-tainted borrow
                                 // (`string t2 = t`). A `.copy()` / `operator+` result (IsMove)
@@ -16448,18 +17305,25 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                 if (typeAndValue.TypeName == "auto" && right != nullptr && !global_scope
                     && !typeAndValue.Pointer && !typeAndValue.IsSimd
                     && typeAndValue.ConstArraySize == 0
-                    && srcConstArraySize > 0 && srcConstInnerDimensions.empty()
+                    && ((srcConstArraySize > 0 && srcConstInnerDimensions.empty()) || srcIsArrayRow)
                     && !srcIsArrayView && !srcIsSimd
                     && !srcInferredTypeName.empty() && srcInferredTypeName != "auto"
                     && right->getType()->isPointerTy())
                 {
+                    // `auto v = pb[1]` (a row) deduces the same view as `auto v = a` for a 1-D array.
+                    autoRowView = srcIsArrayRow;
                     typeAndValue.TypeName = srcInferredTypeName;
                     typeAndValue.Pointer = true;
                     typeAndValue.PointerDepth = srcInferredPointerDepth > 0
                         ? srcInferredPointerDepth : (srcInferredElemPointer ? 2 : 0);
-                    typeAndValue.ElemPointer = typeAndValue.PointerDepth >= 2;
+                    // A pointer element is the written star of a declared `T*[]` (ElemPointer), so the
+                    // view's own level stays above the element's: `int *const a[2]` -> `int*[]`.
+                    typeAndValue.ElemPointer = typeAndValue.PointerDepth >= 1;
                     typeAndValue.IsArrayView = true;
                     typeAndValue.IsInterface = compiler->IsInterfaceType(typeAndValue.TypeName);
+                    // The decayed view keeps the element const `T[] v = a;` refuses to drop.
+                    typeAndValue.ConstMask |=
+                        compiler->DeducedPointeeConstMask(right, typeAndValue, typeAndValue);
                 }
 
                 // Resolve an 'auto' declaration to the initializer's concrete type so the
@@ -16555,6 +17419,9 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                         typeAndValue.CxxSpelledCvrQualifier = srcInferredCvrQualifier;
                         typeAndValue.ConstMask = srcInferredConstMask
                             & LLVMBackend::TypeAndValue::ConstBitsBelow(typeAndValue.ValuePointerDepth());
+                        // Keep every level `T q = e` refuses to drop (const reached through a const holder).
+                        typeAndValue.ConstMask |=
+                            compiler->DeducedPointeeConstMask(right, typeAndValue, typeAndValue);
                         if (declaredConst) typeAndValue.ApplyWholeWordConst();
                     }
                 }
@@ -16787,6 +17654,15 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                         && (initializer->Default() != nullptr
                             || (initializer->LeftBrace() != nullptr
                                 && initializer->initializerList() == nullptr));
+                    // CXXCALL: a C++ thread_local is reached through a per-thread accessor call, which a
+                    // constant initializer cannot make.
+                    if (const std::string tls = compiler->CxxThreadLocalInConstant(constant); !tls.empty())
+                    {
+                        LogErrorContext(direct, std::format(
+                            "address of C++ thread_local '{}' cannot initialize global '{}'; take it inside a function",
+                            tls, name));
+                        constant = nullptr;
+                    }
                     auto* global = compiler->CreateGlobalVariable(typeAndValue, constant,
                         typeAndValue.threadLocal, typeAndValue.UserAlignValue, externDeclOnly,
                         srcIsUnsigned);
@@ -17185,6 +18061,30 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                             "outlives the frame, so '{}' would dangle once the first call returns. "
                             "Point it at a global, at another 'static' local, or at a heap "
                             "allocation ('new').", name));
+                    else if (isStaticLocal && right != nullptr && typeAndValue.IsArrayViewValue())
+                    {
+                        // A view copied from a local view, a row or a view field (`static int[] s = v;`).
+                        LLVMBackend::NamedVariable staticDest, staticSource;
+                        staticDest.IsStaticLocal = true;
+                        staticSource.CallerName = srcCallerName;
+                        staticSource.FieldName = srcFieldName;
+                        staticSource.FieldPathText = srcFieldPathText;
+                        RejectFrameViewEscape(staticDest, name, staticSource, right, direct);
+                    }
+                    else if (isStaticLocal && right != nullptr && !typeAndValue.Pointer
+                             && typeAndValue.ConstArraySize == 0
+                             && compiler->IsDataStructure(compiler->ResolveTypeAlias(typeAndValue.TypeName)))
+                    {
+                        // A local struct copied whole into a static: each of its view fields is checked.
+                        LLVMBackend::NamedVariable staticDest, staticSource;
+                        staticDest.IsStaticLocal = true;
+                        staticSource.CallerName = srcCallerName;
+                        staticSource.FieldName = srcFieldName;
+                        staticSource.FieldPathText = srcFieldPathText;
+                        staticSource.Primary = right;
+                        staticSource.TypeAndValue.TypeName = typeAndValue.TypeName;
+                        RejectFrameViewFieldEscape(staticDest, name, staticSource, direct);
+                    }
 
                     // A view bound directly from a fixed array's decayed storage (ConstArraySize
                     // proves it - 'new T[n]' and another 'T[]' both carry IsArrayView instead)
@@ -17194,6 +18094,11 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                     if (typeAndValue.IsArrayView)
                     {
                         bool boundFromFixedArray = srcConstArraySize > 0 && !srcIsArrayView;
+                        // A row view (explicit `int[] v = m[1]` or deduced `auto`) counts the row's
+                        // own extent (the 2-D inner dimension), not the outer dimension.
+                        const uint64_t boundExtent = srcIsArrayRow ? srcConstInnerDimensions.front()
+                            : srcConstArraySize;
+                        if (srcIsArrayRow) boundFromFixedArray = true;
                         // Name the source for the diagnostic: 'callerName[.field]' for a local
                         // or field read. A plain (or field-of-global) GLOBAL read never sets
                         // CallerName (GetGlobalVariableNV doesn't), so fall back to the RHS's own
@@ -17210,7 +18115,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                         if (boundFromFixedArray)
                         {
                             compiler->StoreRawArrayLength(
-                                viewNV, compiler->builder->getInt64(srcConstArraySize));
+                                viewNV, compiler->builder->getInt64(boundExtent));
                             compiler->SetRawArrayLengthStateForStorage(viewNV.Storage,
                                 LLVMBackend::RawArrayLengthState{ true, true, {} });
                         }
@@ -17877,7 +18782,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 RejectNewPointerSlotDepthMismatch(
                                     direct, initializerSourceNV, typeAndValue);
                                 compiler->RejectImplicitPointeePointerStore(
-                                    initializerSourceNV.TypeAndValue, typeAndValue);
+                                    initializerSourceNV, typeAndValue);
                             }
                             // `T t = src;` of a trivially copyable C++ class from an lvalue still needs
                             // a usable copy constructor (clang: deleted / private / implicitly deleted).
@@ -18083,6 +18988,20 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 nv.IsOwning = false;
                             }
                             RecordAliasBorrowDeclBlock(compiler, nv);
+                            // A run-time owner flag, false while the local borrows: a rebind on any
+                            // path sets it, so scope exit frees the new value and never the borrow.
+                            if (!adoptedAliasReturnTemp && nv.IsAliasReturnBorrow
+                                && nv.ConditionalDropFlag == nullptr)
+                            {
+                                nv.ConditionalDropFlag = compiler->AllocaAtEntry(
+                                    compiler->builder->getInt1Ty(), nullptr, "aliasret.local.rebound");
+                                compiler->builder->CreateStore(compiler->builder->getInt1(false),
+                                                               nv.ConditionalDropFlag);
+                            }
+                            LLVMBackend::NamedVariable originSource;
+                            originSource.Storage = srcStorage;
+                            originSource.Primary = right != nullptr ? right : srcPrimary;
+                            compiler->BindAliasOriginLocal(nv, name, originSource);
                         }
 
                         /*
@@ -20518,11 +21437,18 @@ bool MainListener::RejectAliasBorrowAdoption(
         auto* compiler = Compiler(ctx);
         if (right == nullptr || !BorrowAdoptionIsUnsound(compiler, rightNV)) return false;
 
-        LogErrorContext(ctx, std::format(
-            "cannot store an 'alias' value '{}' into {}; it borrows storage it does not own and "
-            "would dangle. Use '.copy()' for an independent owned copy.",
-            rightNV.CallerName.empty() ? SpellType(*compiler, rightNV.TypeAndValue) : rightNV.CallerName,
-            destKind));
+        const std::string aliasName = rightNV.CallerName.empty()
+            ? SpellType(*compiler, rightNV.TypeAndValue) : rightNV.CallerName;
+        // Steer to '.copy()' only when the type has one; otherwise to the owner.
+        if (compiler->IsCopyableType(compiler->ResolveTypeAlias(rightNV.TypeAndValue.TypeName)))
+            LogErrorContext(ctx, std::format(
+                "cannot store an 'alias' value '{}' into {}; it borrows storage it does not own and "
+                "would dangle. Use '.copy()' for an independent owned copy.", aliasName, destKind));
+        else
+            LogErrorContext(ctx, std::format(
+                "cannot store an 'alias' value '{}' into {}; it borrows storage it does not own and "
+                "would dangle. '{}' cannot be copied, so store the value it borrows from with 'move' "
+                "instead.", aliasName, destKind, SpellType(*compiler, rightNV.TypeAndValue)));
         return true;
     }
 
@@ -20574,10 +21500,17 @@ bool MainListener::RejectAliasStoreIntoField(
             return true;
         }
 
-        LogErrorContext(ctx, std::format(
-            "cannot store an 'alias' value '{}' into a field; it borrows storage it does not own "
-            "and would dangle. Use '.copy()' for an independent owned copy.",
-            rightNV.CallerName.empty() ? SpellType(*compiler, rightNV.TypeAndValue) : rightNV.CallerName));
+        const std::string aliasName = rightNV.CallerName.empty()
+            ? SpellType(*compiler, rightNV.TypeAndValue) : rightNV.CallerName;
+        if (compiler->IsCopyableType(compiler->ResolveTypeAlias(rightNV.TypeAndValue.TypeName)))
+            LogErrorContext(ctx, std::format(
+                "cannot store an 'alias' value '{}' into a field; it borrows storage it does not own "
+                "and would dangle. Use '.copy()' for an independent owned copy.", aliasName));
+        else
+            LogErrorContext(ctx, std::format(
+                "cannot store an 'alias' value '{}' into a field; it borrows storage it does not own "
+                "and would dangle. '{}' cannot be copied, so store the value it borrows from with "
+                "'move' instead.", aliasName, SpellType(*compiler, rightNV.TypeAndValue)));
         return true;
     }
 

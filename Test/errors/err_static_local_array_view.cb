@@ -23,6 +23,20 @@ expect_error("cannot store a lambda with a by-reference capture") {
     }
 }
 
+// NESC: a view rooted in this frame stored into a global, a static or memory behind a global
+// pointer dangles once the function returns - directly, through a view local, a row, a view
+// field, a relaying call, or as a view field of a local struct copied whole.
+int[] nescKeep;
+struct NescHolder { int[] v = default; };
+NescHolder nescHolder = default;
+NescHolder nescIdHolder(NescHolder x) { return x; }
+int[3] nescGlobalArr = default;
+int[] nescRelay(int[] p) { return p; }
+NescHolder* nescHolderPtr = nullptr;
+struct NescOuter { NescHolder inner = default; };
+struct NescArrHolder { NescHolder[2] hs = default; };
+NescOuter nescOuter = default;
+
 extern int main()
 {
     expect_error("a 'static' array view cannot be initialized from a brace list") {
@@ -51,6 +65,192 @@ extern int main()
     expect_error("may not hold the address of a non-static local") {
         int[3] la = {7, 8, 9};
         static int* pe = &la[1];
+    }
+    expect_error("cannot store a view of local 'm' (through 'v') into 'nescKeep'") {
+        int[2] m = default;
+        auto v = m;
+        nescKeep = v;
+    }
+    expect_error("cannot store a view of local 'm' (through 'v') into 'nescKeep'") {
+        int[2][2] m = default;
+        auto v = m[1];
+        nescKeep = v;
+    }
+    expect_error("cannot store a view of local 'm' into 'nescKeep'") {
+        int[2][2] m = default;
+        nescKeep = m[0];
+    }
+    expect_error("cannot store a view of local 'm' (through 'w') into 'nescKeep'") {
+        int[2] m = default;
+        int[] v = m;
+        int[] w = v;
+        nescKeep = w;
+    }
+    expect_error("cannot store a view of local 'm' (through 'h.v') into 'nescKeep'") {
+        int[2] m = default;
+        NescHolder h = default;
+        h.v = m;
+        nescKeep = h.v;
+    }
+    expect_error("cannot store a view of local 'm' (through 'nescRelay') into 'nescKeep'") {
+        int[2] m = default;
+        nescKeep = nescRelay(m);
+    }
+    expect_error("cannot store a view of local 'm' (through 'v') into 'nescHolder.v'") {
+        int[2] m = default;
+        auto v = m;
+        nescHolder.v = v;
+    }
+    expect_error("cannot store a view of local 'm' (through 'v') into 'nescKeep'") {
+        int[2] m = default;
+        auto v = nescGlobalArr;
+        if (nescKeep == nullptr) { v = m; }
+        nescKeep = v;
+    }
+    expect_error("cannot store a view of local 'm' (through 'v') into 'sv'") {
+        int[2] m = default;
+        auto v = m;
+        static int[] sv = default;
+        sv = v;
+    }
+    expect_error("cannot store a view of local 'm' (through 'v') into 'sv'") {
+        int[2] m = default;
+        auto v = m;
+        static int[] sv = v;
+    }
+    expect_error("cannot store a view of local 'm' into 'nescKeep'") {
+        int[2] m = default;
+        nescKeep = m;
+    }
+    expect_error("cannot store a view of local 'm' into 'nescHolder.v'") {
+        int[2] m = default;
+        nescHolder.v = m;
+    }
+    expect_error("cannot store a view of local 'm' into 'sv'") {
+        int[2] m = default;
+        static int[] sv = default;
+        sv = m;
+    }
+    expect_error("cannot store a view of local 'm' (through 'v') into 'nescOuter.inner.v'") {
+        int[2] m = default;
+        auto v = m;
+        nescOuter.inner.v = v;
+    }
+    expect_error("cannot store a view of local 'm' (through 'v') into 'nescHolderPtr.v'") {
+        int[2] m = default;
+        auto v = m;
+        nescHolderPtr->v = v;
+    }
+    expect_error("cannot store a view of local 'm' (through 'v') into 'q.v'") {
+        int[2] m = default;
+        auto v = m;
+        NescHolder* q = &nescHolder;
+        q->v = v;
+    }
+    expect_error("cannot store a view of local 'm' (through 'a.hs[1].v') into 'sa'") {
+        int[2] m = default;
+        NescArrHolder a = default;
+        a.hs[1].v = m;
+        static NescArrHolder sa = default;
+        sa = a;
+    }
+    expect_error("cannot store a view of local 'm' (through 'h.v') into 'nescHolder'") {
+        int[2] m = default;
+        NescHolder h = default;
+        h.v = m;
+        nescHolder = h;
+    }
+    expect_error("cannot store a view of local 'm' (through 'h.v') into 'sh'") {
+        int[2] m = default;
+        NescHolder h = default;
+        h.v = m;
+        static NescHolder sh = h;
+    }
+    expect_error("cannot store a view of local 'm' (through 'h.v') into 's'") {
+        int[2] m = default;
+        NescHolder h = default;
+        h.v = m;
+        static int[] s = h.v;
+    }
+    // VIEWESC2: a whole-struct copy and a store through `NescHolder* hp = &h;` are followed.
+    expect_error("cannot store a view of local 'm' (through 'h2.v') into 'nescKeep'") {
+        int[2] m = default;
+        NescHolder h = default;
+        h.v = m;
+        NescHolder h2 = h;
+        nescKeep = h2.v;
+    }
+    expect_error("cannot store a view of local 'm' (through 'h2.v') into 'nescKeep'") {
+        int[2] m = default;
+        NescHolder h = default;
+        h.v = m;
+        NescHolder h2 = default;
+        h2 = h;
+        nescKeep = h2.v;
+    }
+    expect_error("cannot store a view of local 'm' (through 'h2.v') into 'sv'") {
+        int[2] m = default;
+        NescHolder h = default;
+        h.v = m;
+        NescHolder h2 = h;
+        static int[] sv = default;
+        sv = h2.v;
+    }
+    expect_error("cannot store a view of local 'm' (through 'h2.v') into 'nescHolder'") {
+        int[2] m = default;
+        NescHolder h = default;
+        h.v = m;
+        NescHolder h2 = h;
+        nescHolder = h2;
+    }
+    expect_error("cannot store a view of local 'm' (through 'h.v') into 'nescKeep'") {
+        int[2] m = default;
+        NescHolder h = default;
+        NescHolder* hp = &h;
+        hp.v = m;
+        nescKeep = h.v;
+    }
+    expect_error("cannot store a view of local 'm' (through 'h.v') into 'nescHolder'") {
+        int[2] m = default;
+        NescHolder h = default;
+        NescHolder* hp = &h;
+        hp.v = m;
+        nescHolder = h;
+    }
+    // VIEWESC3: a struct returned by value carries its argument's frame view; a reassigned alias
+    // counts its last reaching value (master accepted both).
+    expect_error("cannot store a view of local 'm' (through 'h2.v') into 'nescKeep'") {
+        int[2] m = default;
+        NescHolder h = default;
+        h.v = m;
+        NescHolder h2 = nescIdHolder(h);
+        nescKeep = h2.v;
+    }
+    expect_error("cannot store a view of local 'm' (through 'h.v') into 'nescKeep'") {
+        int[2] m = default;
+        NescHolder h = default;
+        NescHolder h2 = default;
+        NescHolder* hp = &h2;
+        hp = &h;
+        hp.v = m;
+        nescKeep = h.v;
+    }
+    // A field read straight off the call result, and an alias holding `&h` on one path only.
+    expect_error("cannot store a view of local 'm' into 'nescKeep'") {
+        int[2] m = default;
+        NescHolder h = default;
+        h.v = m;
+        nescKeep = nescIdHolder(h).v;
+    }
+    expect_error("cannot store a view of local 'm' (through 'h.v') into 'nescKeep'") {
+        int[2] m = default;
+        NescHolder h = default;
+        NescHolder h2 = default;
+        NescHolder* hp = &h2;
+        int c = 0;
+        if (c == 0) { hp = &h; }
+        hp.v = m;
+        nescKeep = h.v;
     }
     return 0;
 }

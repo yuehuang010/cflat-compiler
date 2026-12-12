@@ -2373,6 +2373,48 @@ bool LLVMBackend::NoteCxxGroupStatic(const CGlobalEntry& e, bool folded, const s
         return true;
 }
 
+/*
+ * A complete C array declaration (`int a[3]`, from the .c defining it) completes an earlier
+ * `extern int a[]` of the same element type, as in one C translation unit: the declaration is
+ * replaced so its uses see the extent. False when `e` completes nothing.
+ */
+bool LLVMBackend::CompleteIncompleteCArrayGlobal(const CGlobalEntry& e)
+{
+        auto prior = globalNamedVariable.find(e.name);
+        auto known = globalVariableTypes.find(e.name);
+        if (prior == globalNamedVariable.end() || known == globalVariableTypes.end()
+            || !known->second.IsIncompleteArrayGlobal || !prior->second->isDeclaration()
+            || e.type.ConstArraySize == 0 || e.type.IsIncompleteArrayGlobal || e.isCxxConstexpr)
+            return false;
+        TypeAndValue tv = e.type;
+        tv.VariableName = e.name;
+        auto* array = llvm::dyn_cast_or_null<llvm::ArrayType>(GetType(tv));
+        auto* priorArray = llvm::dyn_cast<llvm::ArrayType>(prior->second->getValueType());
+        if (array == nullptr || priorArray == nullptr
+            || array->getElementType() != priorArray->getElementType()
+            || tv.ConstInnerDimensions != known->second.ConstInnerDimensions)
+            return false;
+        llvm::GlobalVariable* old = prior->second;
+        globalNamedVariable.erase(prior);
+        globalTypeCache_.erase(old);
+        const std::string symbol = old->getName().str();
+        old->setName("");
+        auto* fresh = CreateGlobalVariable(tv, nullptr, /*threadLocal*/ false, /*userAlign*/ 0,
+            /*externalDecl*/ true, /*srcIsUnsigned*/ false,
+            e.linkageName.empty() ? symbol : e.linkageName);
+        if (fresh == nullptr)
+        {
+            old->setName(symbol);
+            globalNamedVariable[e.name] = old;
+            return false;
+        }
+        if (old->getDLLStorageClass() != llvm::GlobalValue::DefaultStorageClass)
+            fresh->setDLLStorageClass(old->getDLLStorageClass());
+        old->replaceAllUsesWith(fresh);
+        old->eraseFromParent();
+        return true;
+}
+
 void LLVMBackend::RegisterCGlobals(const std::vector<CGlobalEntry>& globals, const std::string& fileForLsp)
 {
         for (const CGlobalEntry& e : globals)
@@ -2403,6 +2445,7 @@ void LLVMBackend::RegisterCGlobals(const std::vector<CGlobalEntry>& globals, con
             // groups define as two objects has no single referent: it is refused as ambiguous.
             const bool folded = e.isCxxConstexpr && e.isCompileTimeConstant && e.linkageName.empty();
             if (NoteCxxGroupStatic(e, folded, fileForLsp)) continue;
+            if (CompleteIncompleteCArrayGlobal(e)) continue;
             if (globalNamedVariable.count(e.name)) continue;  // first writer wins
 
             TypeAndValue tv = e.type;
@@ -4117,16 +4160,15 @@ void LLVMBackend::RegisterCRecords(std::vector<CRecordEntry>& records, const std
                     tv.ConstMask |= CxxSpellingPointeeConstMask(f.ctype, tv.ValuePointerDepth());
                 if (r.isCxx)
                     MarkCxxDeclaredConstField(tv, f.isConst && !f.isMutable);
-                // A C field keeps its spelled pointee const (`const char* p`, a `PCSTR`; ctype is
-                // canonical), and its own top-level const (an array's is its element's). Only a
-                // downward-closed mask is a CFlat spelling (R11).
+                // A C field keeps its exact spelled pointee const (`const char* p`, a `PCSTR`, `int
+                // *const *`; ctype is canonical), and its own top-level const (an array's is its element's).
                 if (!r.isCxx && !tv.IsFunctionPointer && !tv.IsArrayView)
                 {
                     const int depth = tv.ValuePointerDepth();
                     const uint32_t mask = CSpellingPointeeConstMask(elemSpelling, depth)
                         | (f.isConst && !f.isMutable
                             ? LLVMBackend::TypeAndValue::ConstBitAt(depth) : 0u);
-                    if (mask != 0 && (mask & (mask + 1u)) == 0) tv.ConstMask = mask;
+                    if (mask != 0) tv.ConstMask = mask;
                 }
                 if (r.isCxx && CxxSpellingHasVolatileTarget(f.ctype))
                     tv.IsCxxPointeeVolatile = true;
@@ -4414,6 +4456,7 @@ void LLVMBackend::RegisterCRecords(std::vector<CRecordEntry>& records, const std
             if (!tooDeepFields.empty())
                 if (auto it = dataStructures.find(r.name); it != dataStructures.end())
                     tooDeepOpaqueFields_[it->second.StructType] = tooDeepFields;
+            if (!r.isCxx) cRecords_.insert(r.name);
             if (r.isCxx)
             {
                 cxxRecords_.insert(r.name);
@@ -7373,31 +7416,42 @@ void LLVMBackend::RegisterCxxClassMembers(const CRecordEntry& r, const std::stri
                 ? twinForwarderLinkage
                 : m.linkageName.empty() && m.isDeleted
                 ? std::format("__cflat_deleted_{}_{}", r.name, i) : m.linkageName;
-            if (!twinForwarderBound)
+            // The const `data()` beside a non-const one also ranks as its cv twin, so a const
+            // receiver (`const std::vector<int*>&`) calls it as clang does.
+            std::vector<std::string> regNames{ regName };
+            if (registerConstViewData && constViewDataTwin)
+                if (auto kept = instanceBySig.find(cflatSigKey(m));
+                    kept != instanceBySig.end() && !r.members[kept->second].isConst)
+                    regNames.push_back(CxxConstTwinName(cflatName));
+            for (const std::string& name : regNames)
             {
-                CInteropDeclarationScope declaringFile(*this, m.file.empty() ? fileForLsp : m.file);
-                CxxAbiPlanScope abiPlan(*this, m.isDeleted ? nullptr : &m.abi, &abiMismatch);
-                CreateFunctionDeclaration(regName, ret, params, /*external=*/true, m.variadic,
-                                          /*returnsOwned=*/false,
-                                          /*isMethod=*/m.kind == Member::Instance,
-                                          CallingConv::Cdecl, registrationLinkage, /*isCxx=*/true,
-                                          m.isNoexcept, m.refQualifier, m.isDeleted);
+                if (!twinForwarderBound)
+                {
+                    CInteropDeclarationScope declaringFile(*this, m.file.empty() ? fileForLsp : m.file);
+                    CxxAbiPlanScope abiPlan(*this, m.isDeleted ? nullptr : &m.abi, &abiMismatch);
+                    CreateFunctionDeclaration(name, ret, params, /*external=*/true, m.variadic,
+                                              /*returnsOwned=*/false,
+                                              /*isMethod=*/m.kind == Member::Instance,
+                                              CallingConv::Cdecl, registrationLinkage, /*isCxx=*/true,
+                                              m.isNoexcept, m.refQualifier, m.isDeleted);
+                }
+                if (!abiMismatch.empty()) break;
+                if (auto fit = functionTable.find(name); fit != functionTable.end())
+                    for (FunctionSymbol& sym : fit->second)
+                        if (sym.External && sym.UniqueName == registrationLinkage)
+                        {
+                            sym.IsCInteropDeclaration = true;
+                            sym.IsCxxTemplateSpecialization = m.isTemplateSpecialization;
+                            if (twinForwarderBound) sym.DefaultArguments.clear();
+                            else sym.DefaultArguments = m.defaultArgs;
+                            sym.CxxRefQualifier = m.refQualifier;
+                            sym.CxxVolatile = m.isVolatile;
+                            sym.CxxConst = m.isConst;
+                        }
             }
             // A member whose lowering clang disagrees with is refused HERE, at registration: the
             // use site reports why, and importing the class stays clean.
             if (!abiMismatch.empty()) { refuse(abiMismatch); continue; }
-            if (auto fit = functionTable.find(regName); fit != functionTable.end())
-                for (FunctionSymbol& sym : fit->second)
-                    if (sym.External && sym.UniqueName == registrationLinkage)
-                    {
-                        sym.IsCInteropDeclaration = true;
-                        sym.IsCxxTemplateSpecialization = m.isTemplateSpecialization;
-                        if (twinForwarderBound) sym.DefaultArguments.clear();
-                        else sym.DefaultArguments = m.defaultArgs;
-                        sym.CxxRefQualifier = m.refQualifier;
-                        sym.CxxVolatile = m.isVolatile;
-                        sym.CxxConst = m.isConst;
-                    }
             // A member whose omitted suffix contains a non-constant default gets an exact-arity
             // receiver-prefixed overload backed by a C++ forwarding body. The generated body is
             // outside the class, so only public members are eligible and const receivers retain

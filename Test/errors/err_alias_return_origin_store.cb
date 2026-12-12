@@ -1,0 +1,226 @@
+// A local bound from an inferred 'alias' return of a by-value parameter (`AroT x = aroPass(a);`) is a
+// shallow copy that shares what its argument owns. An owning store into that argument (`a.u = ...`,
+// `a = ...`) frees memory the local still refers to, so a later read of the local is refused, with
+// the read located and the store named. A read before the store, a store into an unrelated owner, a
+// non-owning field store and a re-bound local stay legal (accept set in Test/test_move.cb,
+// testAliasReturnOriginAndRebind). The second half pins the alias steers for a type that cannot be
+// copied: they name the value the alias borrows from, never a '.copy()' that does not compile.
+struct AroR { int v = 0; };
+struct AroT { unique AroR* u = nullptr; int n = 0; };
+struct AroH { AroT t = default; AroT w = default; };
+AroT aroPass(AroT w) { return w; }
+AroT aroPick(bool c, AroT a, AroT b) { if (c) { return a; } return b; }
+TT aroGeneric<TT>(TT w) { return w; }
+AroT aroMk(int v) { AroT t = default; t.u = new AroR(); t.u->v = v; return t; }
+AroR* aroNew(int v) { AroR* r = new AroR(); r->v = v; return r; }
+int aroRead(AroT w) { return w.u->v; }
+void aroSink(move AroT w) { }
+struct AroBox { AroT v = default; };
+bool aroFlag() { return true; }
+
+expect_error("cannot read 'x' after 'a.u' was reassigned at line 23: 'x' shares what 'a' owns through the alias return of 'aroPass'") {
+    int aroFieldStore() { AroT a = aroMk(1); AroT x = aroPass(a);
+        a.u = aroNew(9);
+        return x.u->v; }
+}
+expect_error("cannot read 'x' after 'a' was reassigned") {
+    int aroWholeStore() { AroT a = aroMk(1); AroT x = aroPass(a); a = aroMk(9); return x.u->v; }
+}
+expect_error("cannot read 'x' after 'h.t.u' was reassigned") {
+    int aroFieldPathStore() { AroH h = default; h.t = aroMk(1); AroT x = aroPass(h.t); h.t.u = aroNew(9); return x.u->v; }
+}
+expect_error("cannot read 'x' after 'h' was reassigned") {
+    int aroHolderStore() { AroH h = default; h.t = aroMk(1); AroT x = aroPass(h.t); h = default; return x.u->v; }
+}
+expect_error("cannot read 'x' after 'a.u' was reassigned") {
+    int aroLoopCarried() { AroT a = aroMk(1); AroT x = aroPass(a); int k = 0;
+        for (int i = 0; i < 3; i++) { k = k + x.u->v; a.u = aroNew(i); } return k; }
+}
+expect_error("cannot read 'x' after 'a.u' was reassigned") {
+    int aroConditionalStore() { AroT a = aroMk(1); AroT x = aroPass(a); if (aroFlag()) { a.u = aroNew(9); } return x.u->v; }
+}
+expect_error("cannot read 'x' after 'a.u' was reassigned") {
+    int aroNullStore() { AroT a = aroMk(1); AroT x = aroPass(a); a.u = nullptr; return x.u == nullptr ? 0 : x.u->v; }
+}
+expect_error("through the alias return of 'aroPick'") {
+    int aroMixedCall() { AroT a = aroMk(1); AroT x = aroPick(true, a, aroMk(5)); a.u = aroNew(9); return x.u->v; }
+}
+expect_error("cannot read 'x' after 'b.u' was reassigned") {
+    int aroSecondArgument() { AroT a = aroMk(1); AroT b = aroMk(2); AroT x = aroPick(false, a, b); b.u = aroNew(9); return x.u->v; }
+}
+expect_error("cannot read 'y' after 'a.u' was reassigned") {
+    int aroChained() { AroT a = aroMk(1); AroT x = aroPass(a); AroT y = aroPass(x); a.u = aroNew(9); return y.u->v; }
+}
+expect_error("cannot read 'x' after 'a.u' was reassigned") {
+    int aroNested() { AroT a = aroMk(1); AroT x = aroPass(aroPass(a)); a.u = aroNew(9); return x.u->v; }
+}
+expect_error("cannot read 'x' after 'a.u' was reassigned") {
+    int aroCallArgument() { AroT a = aroMk(1); AroT x = aroPass(a); a.u = aroNew(9); return aroRead(x); }
+}
+expect_error("through the alias return of 'aroGeneric<AroT>'") {
+    int aroGenericCall() { AroT a = aroMk(1); AroT x = aroGeneric(a); a.u = aroNew(9); return x.u->v; }
+}
+expect_error("cannot read 'x' after 'a.u' was reassigned") {
+    int aroTernaryArgument() { AroT a = aroMk(1); AroT b = aroMk(2); bool c = aroFlag();
+        AroT x = aroPass(c ? a : b); a.u = aroNew(9); return x.u->v; }
+}
+
+// A field of the local passed by value to a call reads what it shares (struct and string fields).
+struct AroI { unique AroR* u = nullptr; int n = 0; };
+struct AroP { AroI inner = default; string s = default; int n = 0; };
+AroP aroPPass(AroP w) { return w; }
+AroP aroMkP() { AroP t = default; t.inner.u = aroNew(5); t.inner.n = 6; t.s = "ab"; t.s = t.s + "c"; return t; }
+int aroUseI(AroI i) { return i.n + i.u->v; }
+int aroSlen(string s) { return (int)s.length(); }
+expect_error("cannot read 'x' after 'a.inner.u' was reassigned") {
+    int aroFieldArgument() { AroP a = aroMkP(); AroP x = aroPPass(a); a.inner.u = aroNew(9); return aroUseI(x.inner); }
+}
+expect_error("cannot read 'x' after 'a' was reassigned") {
+    int aroFieldArgumentWholeStore() { AroP a = aroMkP(); AroP x = aroPPass(a); a = aroMkP(); return aroUseI(x.inner); }
+}
+expect_error("cannot read 'x' after 'a.s' was reassigned") {
+    int aroStringFieldArgument() { AroP a = aroMkP(); AroP x = aroPPass(a); a.s = "zz"; return aroSlen(x.s); }
+}
+
+// ALIASRET2: a generic struct instance returned by value is an alias return like its non-generic
+// twin (master: module verification failed).
+struct AroG<TT> { TT val = default; int n = 0; };
+AroG<AroT> aroGPass(AroG<AroT> w) { return w; }
+expect_error("cannot read 'x' after 'a.val.u' was reassigned") {
+    int aroGenericStruct() { AroG<AroT> a = default; a.val = aroMk(1); AroG<AroT> x = aroGPass(a); a.val.u = aroNew(9); return x.val.u->v; }
+}
+// Per-field kills: a read is refused when the store freed bytes it reads (accept set of the disjoint
+// reads in Test/test_move.cb). Same on master, which refused every read after any store.
+struct AroQ { AroI inner = default; AroR* p = nullptr; unique AroR* u = nullptr; };
+struct AroHQ { int k = 0; AroQ a = default; };
+AroQ aroQPass(AroQ w) { return w; }
+AroQ aroMkQ() { AroQ t = default; t.inner.u = aroNew(5); t.u = aroNew(1); return t; }
+expect_error("cannot read 'x' after 'a.inner.u' was reassigned") {
+    int aroFieldAddress() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); a.inner.u = aroNew(9); AroI* ip = &x.inner; return ip->u->v; }
+}
+expect_error("cannot read 'x' after 'a.inner.u' was reassigned") {
+    int aroSecondStoreOverlaps() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); a.u = aroNew(8); a.inner.u = aroNew(9); return aroUseI(x.inner); }
+}
+expect_error("cannot read 'x' after 'h.a.inner.u' was reassigned") {
+    int aroHolderOffset() { AroHQ h = default; h.a = aroMkQ(); AroQ x = aroQPass(h.a); h.a.inner.u = aroNew(9); return aroUseI(x.inner); }
+}
+expect_error("cannot read 'x' after 'a.inner.u' was reassigned") {
+    int aroFieldLoopCarried() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); int k = 0;
+        for (int i = 0; i < 2; i++) { k = k + aroUseI(x.inner); a.inner.u = aroNew(i); } return k; }
+}
+expect_error("cannot read 'x' after 'a.u' was reassigned") {
+    int aroWholeAfterFieldStore() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); a.u = aroNew(9); AroQ* qp = &x; return qp->inner.n; }
+}
+// A raw pointer field is readable after a store only when no destructor on its path deletes it.
+// Guards, same on master (which refused every read after any store).
+struct AroD { AroR* p = nullptr; unique AroR* u = nullptr; ~AroD() { if (p != nullptr) { delete p; } } };
+struct AroOwn { AroR* p = nullptr; ~AroOwn() { if (p != nullptr) { delete p; } } };
+struct AroHO { AroOwn o = default; unique AroR* u = nullptr; };
+AroD aroDPass(AroD w) { return w; }
+AroHO aroHOPass(AroHO w) { return w; }
+AroD aroMkD(int v) { AroD t = default; t.p = aroNew(v); t.u = aroNew(v + 1); return t; }
+AroOwn aroMkOwn(int v) { AroOwn t = default; t.p = aroNew(v); return t; }
+int aroUseR(AroR* r) { return r->v; }
+expect_error("cannot read 'x' after 'a' was reassigned") {
+    int aroDestructorRawWholeStore() { AroD a = aroMkD(5); AroD x = aroDPass(a); a = aroMkD(9); return aroUseR(x.p); }
+}
+expect_error("cannot read 'x' after 'a.o' was reassigned") {
+    int aroDestructorRawFieldStore() { AroHO a = default; a.o.p = aroNew(5); AroHO x = aroHOPass(a); a.o = aroMkOwn(9);
+        return aroUseR(x.o.p); }
+}
+// ALIASRET3: a store at a run-time index may free any element of that array field (master: no kill,
+// the read took freed memory); a pointer holding `&x` + offset reads those bytes of x, and a store
+// through a pointer holding `&a` is a store into a (master accepted both, reading freed memory).
+struct AroA { AroI arr[2]; unique AroR* w = nullptr; int n = 0; };
+struct AroUA { unique AroR* us[2]; int n = 0; };
+AroA aroAPass(AroA w) { return w; }
+AroUA aroUAPass(AroUA w) { return w; }
+AroI aroMkI(int v) { AroI t = default; t.u = aroNew(v); t.n = 6; return t; }
+AroA aroMkA() { AroA t = default; t.arr[0] = aroMkI(5); t.arr[1] = aroMkI(7); t.w = aroNew(8); return t; }
+AroUA aroMkUA() { AroUA t = default; t.us[0] = aroNew(5); t.us[1] = aroNew(7); return t; }
+int aroOne = 1;
+int aroUseIp(AroI* p) { return p->n + p->u->v; }
+AroI aroIPass(AroI w) { return w; }
+expect_error("cannot read 'x' after 'a.arr[i].u' was reassigned") {
+    int aroRuntimeIndexStore() { AroA a = aroMkA(); AroA x = aroAPass(a); int i = aroOne; a.arr[i].u = aroNew(9);
+        return aroUseR(x.arr[1].u); }
+}
+expect_error("cannot read 'x' after 'a.arr[i]' was reassigned") {
+    int aroRuntimeIndexElementStore() { AroA a = aroMkA(); AroA x = aroAPass(a); int i = aroOne; a.arr[i] = aroMkI(9);
+        return aroUseI(x.arr[1]); }
+}
+expect_error("cannot read 'x' after 'a.arr[k].u' was reassigned") {
+    int aroRuntimeIndexLoopStore() { AroA a = aroMkA(); AroA x = aroAPass(a);
+        for (int k = 0; k < 2; k++) { a.arr[k].u = aroNew(9); } return aroUseR(x.arr[1].u); }
+}
+expect_error("cannot read 'x' after 'a.us[i]' was reassigned") {
+    int aroRuntimeIndexUniqueArray() { AroUA a = aroMkUA(); AroUA x = aroUAPass(a); int i = aroOne; a.us[i] = aroNew(9);
+        return aroUseR(x.us[1]); }
+}
+expect_error("cannot read 'x' after 'a.inner.u' was reassigned") {
+    int aroPointerToAliasField() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); AroI* ip = &x.inner; a.inner.u = aroNew(9);
+        return aroUseR(ip->u); }
+}
+expect_error("cannot read 'x' after 'a.inner.u' was reassigned") {
+    int aroPointerToAliasDeref() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); AroI* ip = &x.inner; a.inner.u = aroNew(9);
+        return aroUseI(*ip); }
+}
+expect_error("cannot read 'x' after 'a.inner.u' was reassigned") {
+    int aroPointerToAliasDerefChain() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); AroI* ip = &x.inner; a.inner.u = aroNew(9);
+        return ip->u->v; }
+}
+expect_error("cannot read 'x' after 'a.inner.u' was reassigned") {
+    int aroPointerToAliasEscapes() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); AroI* ip = &x.inner; a.inner.u = aroNew(9);
+        return aroUseIp(ip); }
+}
+expect_error("cannot read 'x' after 'a.inner.u' was reassigned") {
+    int aroPointerToAliasCopied() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); AroI* ip = &x.inner; a.inner.u = aroNew(9);
+        AroI* jp = ip; return jp->u->v; }
+}
+expect_error("cannot read 'x' after 'a.u' was reassigned") {
+    int aroPointerToWholeAlias() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); AroQ* xp = &x; a.u = aroNew(9);
+        return aroUseR(xp->u); }
+}
+expect_error("cannot read 'x' after 'a' was reassigned") {
+    int aroPointerToAliasWholeStore() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); AroI* ip = &x.inner; a = aroMkQ();
+        return aroUseR(ip->u); }
+}
+expect_error("'x' shares what 'a' owns through the alias return of 'aroQPass', and that reassignment freed it; finish using 'x' before reassigning 'ap->inner.u'") {
+    int aroStoreThroughOriginPointer() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); AroQ* ap = &a; ap->inner.u = aroNew(9);
+        return aroUseR(x.inner.u); }
+}
+expect_error("cannot read 'x' after 'a.arr[1].u' was reassigned") {
+    int aroPointerArithmeticEscape() { AroA a = aroMkA(); AroA x = aroAPass(a); AroI* ip = &x.arr[0]; a.arr[1].u = aroNew(9);
+        AroI* jp = ip + 1; return aroUseR(jp->u); }
+}
+expect_error("cannot read 'x' after 'a.arr[1].u' was reassigned") {
+    int aroRuntimeIndexRoot() { AroA a = aroMkA(); int i = aroOne; AroI x = aroIPass(a.arr[i]); a.arr[1].u = aroNew(9);
+        return aroUseI(x); }
+}
+expect_error("cannot read 'x' after 'qs[1].inner.u' was reassigned") {
+    int aroRuntimeIndexLocalArrayRoot() { AroQ[2] qs = default; qs[0] = aroMkQ(); qs[1] = aroMkQ(); int i = aroOne;
+        AroQ x = aroQPass(qs[i]); qs[1].inner.u = aroNew(9); return aroUseI(x.inner); }
+}
+expect_error("'x' shares what 'a' owns through the alias return of 'aroQPass', and that reassignment freed it; finish using 'x' before reassigning '*ap'") {
+    int aroWholeStoreThroughOriginPointer() { AroQ a = aroMkQ(); AroQ x = aroQPass(a); AroQ* ap = &a; *ap = aroMkQ();
+        return aroUseR(x.inner.u); }
+}
+
+// Alias steers for a type with a 'unique' field: no '.copy()' exists, so name the owner instead.
+expect_error("would dangle. 'AroT' cannot be copied, so pass the value it borrows from with 'move' instead.") {
+    void aroSteerParam() { AroT a = aroMk(1); AroT r = aroPass(a); aroSink(r); }
+}
+expect_error("into a field; it borrows storage it does not own and would dangle. 'AroT' cannot be copied, so store the value it borrows from with 'move' instead.") {
+    void aroSteerField() { AroT a = aroMk(1); AroT r = aroPass(a); AroBox b = default; b.v = r; }
+}
+expect_error("into an owning array element; it borrows storage it does not own and would dangle. 'AroT' cannot be copied") {
+    void aroSteerElement() { AroT a = aroMk(1); AroT r = aroPass(a); AroT[2] arr = default; arr[0] = r; }
+}
+expect_error("Declare the function 'alias', or return the value it borrows from ('AroT' cannot be copied).") {
+    AroT aroSteerReturn(AroT a) { AroT r = aroPass(a); return r; }
+}
+expect_error("holds. 'AroT' cannot be copied, so 'move' the value it borrows from instead.") {
+    void aroSteerMove() { AroT a = aroMk(1); AroT r = aroPass(a); aroSink(move r); }
+}
+
+extern int main() { return 0; }

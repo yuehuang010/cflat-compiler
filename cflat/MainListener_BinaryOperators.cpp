@@ -545,8 +545,7 @@ LLVMBackend::TypedValue MainListener::ParseEqualityExpression(CFlatParser::Equal
             }
 
             // Distinct struct pointees compare only through a cast, like a store (C++: an error).
-            Compiler(ctx)->RejectImplicitPointeePointerStore(
-                InferTernaryArmType(lv), InferTernaryArmType(rv));
+            RejectPointeeCompare(lv, rv);
             Compiler(ctx)->RejectCxxClassPointerCompare(CxxCompareOperandType(lv),
                                                         CxxCompareOperandType(rv));
             Compiler(ctx)->AdjustCxxClassPointerCompare(CxxCompareOperandType(lv), lv.value,
@@ -715,6 +714,13 @@ LLVMBackend::TypedValue MainListener::TypedValueOfNamedOperand(LLVMBackend::Name
         result.stackCharBufferBorrow = namedVar.StackCharBufferBorrow;
         result.stackCharBufferSource = namedVar.StackCharBufferSource;
         result.stackCharBufferScopeDepth = namedVar.StackCharBufferScopeDepth;
+        // A borrowed view-field read (as `r = p->v` sees it) or a join already carrying one.
+        if (namedVar.TypeAndValue.IsArrayView && namedVar.IsBorrowed && !namedVar.FieldName.empty()
+            && !namedVar.OwningStructName.empty() && !namedVar.BorrowedOrigin.empty())
+            result.viewFieldBorrow = Compiler(ctx)->InternViewFieldBorrow(
+                namedVar.OwningStructName, namedVar.FieldName, namedVar.BorrowedOrigin);
+        else
+            result.viewFieldBorrow = namedVar.JoinViewFieldBorrow;
         result.sourceCallerName = namedVar.CallerName.empty()
             ? namedVar.TypeAndValue.VariableName : namedVar.CallerName;
         result.sourceFieldName = namedVar.FieldName.empty() && namedVar.RootIsBorrowedThisField
@@ -1509,8 +1515,7 @@ LLVMBackend::TypedValue MainListener::ParseRelationalExpression(CFlatParser::Rel
             }
 
             // Distinct struct pointees compare only through a cast, like a store (C++: an error).
-            Compiler(ctx)->RejectImplicitPointeePointerStore(
-                InferTernaryArmType(lv), InferTernaryArmType(rv));
+            RejectPointeeCompare(lv, rv);
             Compiler(ctx)->RejectCxxClassPointerCompare(CxxCompareOperandType(lv),
                                                         CxxCompareOperandType(rv));
             Compiler(ctx)->AdjustCxxClassPointerCompare(CxxCompareOperandType(lv), lv.value,
@@ -2402,6 +2407,8 @@ MainListener::ShiftPairResult MainListener::ParseShiftPair(
     const ShiftOperand& lhs, const ShiftOperand& rhs, const std::string& op,
     CFlatParser::ShiftExpressionContext* ctx, ResultUse use, bool moreOperands) {
         auto* compiler = Compiler(ctx);
+        // Every overloaded '<<' / '>>' spelling (native, C++, TryBinaryOperatorOverload) lowers below.
+        OperatorCallReinitScope reinitScope(compiler, ctx);
         const auto& lv = lhs.value;
         const auto& rv = rhs.value;
         const auto& lhsNV = lhs.named;
@@ -2732,6 +2739,33 @@ LLVMBackend::TypedValue MainListener::ParseShiftExpression(CFlatParser::ShiftExp
             lhs.literalType = literalTypeOf(nextCtxs[0], lhs.value);
             lhs.expr = nextCtxs[0];
         }
+        // CXXCALL: a `move x` left operand of a C++ class moves at its position, before the right
+        // operand runs; the operator call takes the slot only for a by-value parameter.
+        llvm::Value* earlyMoveStorage = nullptr;
+        if (lhs.cxxName.empty() && lhs.value.isExplicitMove
+            && !IsCxxInertCallArgument(nextCtxs[1]))
+        {
+            llvm::Value* storage = lhs.named.Storage != nullptr ? lhs.named.Storage : lhs.value.receiverStorage;
+            auto* structType = lhs.value.value != nullptr
+                ? llvm::dyn_cast<llvm::StructType>(lhs.value.value->getType()) : nullptr;
+            const std::string cls = !lhs.named.TypeAndValue.TypeName.empty() ? lhs.named.TypeAndValue.TypeName
+                : (structType != nullptr && structType->hasName() ? structType->getName().str() : std::string());
+            if (storage != nullptr && !cls.empty() && !lhs.named.TypeAndValue.Pointer
+                && compiler->IsCxxRecord(cls)
+                && compiler->IsForeignNontrivialCxxReturnClass(compiler->ResolveTypeAlias(cls)))
+            {
+                LLVMBackend::NamedVariable early;
+                early.Storage = storage;
+                early.IsExplicitMove = true;
+                early.TypeAndValue.TypeName = cls;
+                if (compiler->EmitCxxEarlyArgumentCopy(early, cls, true, false, true)
+                    && early.CxxEarlyCopySlot != nullptr)
+                {
+                    earlyMoveStorage = storage;
+                    compiler->cxxOperatorEarlyMoves_[storage] = early;
+                }
+            }
+        }
         for (size_t i = 1; i < nextCtxs.size(); ++i)
         {
             ShiftOperand rhs;
@@ -2750,6 +2784,8 @@ LLVMBackend::TypedValue MainListener::ParseShiftExpression(CFlatParser::ShiftExp
             auto pair = ParseShiftPair(lhs, rhs, operators[i - 1], ctx,
                                        i + 1 == nextCtxs.size() ? use : ResultUse::Value,
                                        i + 1 < nextCtxs.size());
+            if (earlyMoveStorage != nullptr) compiler->cxxOperatorEarlyMoves_.erase(earlyMoveStorage);
+            earlyMoveStorage = nullptr;
             if (pair.value.value == nullptr) return {};
             lhs.value = pair.value;
             lhs.named = pair.named;
@@ -3529,7 +3565,7 @@ LLVMBackend::NamedVariable MainListener::LowerSpanElementAccess(
 // A dereference or member use of a receiver is never exempt: `a[0]->next` reads through the moved value.
 void MainListener::CheckMovedReceiver(const LLVMBackend::NamedVariable& receiver)
 {
-        CheckMovedUse(receiver, nullptr, nullptr);
+        CheckMovedUse(receiver, nullptr, nullptr, true);
     }
 
 void MainListener::CheckMovedValueRead(const LLVMBackend::NamedVariable& nv, llvm::Value* readValue)
@@ -3538,8 +3574,9 @@ void MainListener::CheckMovedValueRead(const LLVMBackend::NamedVariable& nv, llv
     }
 
 void MainListener::CheckMovedUse(const LLVMBackend::NamedVariable& receiver,
-                                 std::vector<DeferredMovedRead>* deferred, llvm::Value* readValue)
+                                 std::vector<DeferredMovedRead>* deferred, llvm::Value* readValue, bool asReceiver)
 {
+        Compiler()->NoteAliasOriginRead(receiver, asReceiver, readValue);
         const std::string movePath = LLVMBackend::FieldMoveKey(receiver);
         if (receiver.IdentifierLine > 0
             && (!receiver.IsElementAccess || !LLVMBackend::FieldMoveKey(receiver).empty()))
@@ -3734,6 +3771,33 @@ llvm::Value* MainListener::LoadNamedVariableImpl(LLVMBackend::NamedVariable& nam
 // constant path below already folds it into the smallest fitting signed type.
 
 
+MainListener::OperatorCallReinitScope::OperatorCallReinitScope(LLVMBackend* backend,
+        antlr4::ParserRuleContext* ctx) : compiler(backend) {
+        if (compiler == nullptr || ctx == nullptr || !compiler->builder) return;
+        mark = compiler->ExpressionEntrySeq(ctx->getStart());
+        anchor = compiler->InsertAnchor();
+    }
+
+MainListener::OperatorCallReinitScope::~OperatorCallReinitScope() {
+        if (!mark || anchor.first == nullptr || std::uncaught_exceptions() > 0 || !compiler->builder
+            || !compiler->HasPendingIndirectNullSets()) return;
+        llvm::BasicBlock* current = compiler->builder->GetInsertBlock();
+        if (current == nullptr || current->getParent() != anchor.first->getParent()) return;
+        // Was a real call emitted since entry? Blocks after the anchor's are the operator's own.
+        bool emittedCall = false;
+        for (auto bi = anchor.first->getIterator(), be = current->getParent()->end(); bi != be; ++bi)
+        {
+            llvm::BasicBlock& block = *bi;
+            auto it = &block == anchor.first && anchor.second != nullptr
+                ? std::next(anchor.second->getIterator()) : block.begin();
+            for (; it != block.end() && !emittedCall; ++it)
+                if (auto* call = llvm::dyn_cast<llvm::CallBase>(&*it); call != nullptr && !llvm::isa<llvm::IntrinsicInst>(call))
+                    emittedCall = true;
+            if (emittedCall || &block == current) break;
+        }
+        if (emittedCall) compiler->DropIndirectNullSetsBefore(*mark, anchor);
+    }
+
 llvm::Value* MainListener::TryUnaryOperatorOverload(
         llvm::Value* operand, const std::string& op,
         antlr4::ParserRuleContext* ctx, llvm::Value* operandStorage,
@@ -3741,6 +3805,7 @@ llvm::Value* MainListener::TryUnaryOperatorOverload(
         if (!operand) return nullptr;
         const bool operandExplicitMove = operandSource != nullptr && operandSource->IsExplicitMove;
         auto* compiler = Compiler(ctx);
+        OperatorCallReinitScope reinitScope(compiler, ctx);
 
         static const std::set<std::string> enumUnaryOperators = { "~", "-", "+", "!" };
         if (nativeConstantFoldDepth_ == 0 && operandSource != nullptr
@@ -4247,6 +4312,7 @@ llvm::Value* MainListener::TryUnaryFreeOperatorOverload(
         bool operandIsConstPrvalue, bool operandIsVolatile, bool operandIsVolatileLvalue,
         bool operandIsLvalueRefResult, std::string importedEnumKey) {
         auto* compiler = Compiler(ctx);
+        OperatorCallReinitScope reinitScope(compiler, ctx);
         if (operand != nullptr && !importedEnumKey.empty()
             && compiler->importedEnumTypes_.count(importedEnumKey) != 0
             && operand->getType()->isIntegerTy()
@@ -5003,6 +5069,7 @@ llvm::Value* MainListener::TryPointerLhsOperatorOverload(
         llvm::Value* lvalue, const std::string& op, llvm::Value* rvalue,
         antlr4::ParserRuleContext* ctx, llvm::Type* lhsElemType) {
         auto* compiler = Compiler(ctx);
+        OperatorCallReinitScope reinitScope(compiler, ctx);
 
         // LOAD-BEARING: the RHS must NOT be pointer-typed. Both-pointer operands (including
         // `p == nullptr`) always stay on the builtin address comparison and never dispatch.
@@ -5121,6 +5188,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
         const std::string& enumCompoundOperator) {
         auto* compiler = Compiler(ctx);
         if (!lvalue) return nullptr;
+        OperatorCallReinitScope reinitScope(compiler, ctx);
         if (op == "<=>" && lvalue->getType()->isStructTy()
             && rvalue != nullptr && rvalue->getType() == lvalue->getType())
         {
@@ -5950,6 +6018,8 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                     templateArgs[1].IsExplicitMove = true;
                 if (lhsExplicitMove && templateArgs.size() == 2)
                     templateArgs[0].IsExplicitMove = true;
+                if (lhsExplicitMove && templateArgs.size() == 2)
+                    compiler->TakeCxxOperatorEarlyMove(templateArgs[0], lhsStorage);
                 // `a OP b` with exactly two operands: their syntax decides lvalue-ness.
                 if (operands.size() == 2)
                     for (size_t side = 0; side < 2; ++side)
@@ -6618,6 +6688,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                     leftArg.IsExplicitMove = true;
                     if (leftArg.CallerName.empty())
                         leftArg.CallerName = compiler->FindVariableNameByStorage(lhsStorage);
+                    compiler->TakeCxxOperatorEarlyMove(leftArg, lhsStorage);
                 }
                 if (rhsExplicitMove)
                 {

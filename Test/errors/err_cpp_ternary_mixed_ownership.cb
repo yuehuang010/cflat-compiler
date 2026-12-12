@@ -1,5 +1,6 @@
 import cpp "../library/cpp_interop_assign.h";
 import cpp "../library/cpp_interop_twin.h";
+import cpp "../library/cpp_t231_byvalue.hpp";
 
 struct TernaryOwnership
 {
@@ -85,4 +86,42 @@ expect_error("'?:' arms differ in type: 'default' builds the argument type 'cppt
     {
         return cppt306.Holder(c ? default : nullptr).value();
     }
+}
+
+// TERNARY4: a member of a join of `T&&` leaves only, or of a join with a `const T&&` leaf, is not moved
+// out of a temporary; a `new` argument with a later call keeps the refusal for `move` or an overload.
+struct TTern4EHT { cppbv.TernaryCnt c = cppbv.TernaryCnt(0); };
+int TTern4EMut(TTern4EHT* p) { p->c.v = 5; return 3; }
+int TTern4EMutC(cppbv.TernaryCnt* p) { p->v = 5; return 3; }
+int TTern4ETake(cppbv.TernaryCnt c) { return c.v; }
+struct TTern4EWC { int v = 0; TTern4EWC(TTern4EHT a, int x) { v = a.c.v * 10 + x; } };
+struct TTern4EWCC { int v = 0; TTern4EWCC(cppbv.TernaryCnt a, int x) { v = a.v * 10 + x; } };
+struct TTern4EWO { int v = 0; TTern4EWO(TTern4EHT a, int x) { v = a.c.v * 10 + x; } TTern4EWO(TTern4EHT a, float x) { v = 1; } };
+int TTern4ERefusals(bool j, bool k)
+{
+    int r = 0;
+    TTern4EHT h2;
+    cppbv.TernaryCnt c2 = cppbv.TernaryCnt(2);
+    expect_error("cannot initialize C++ class 'cppbv.TernaryCnt' from this expression") {
+        cppbv.TernaryCnt z = ((j ? cppbv.rrefTernaryHost() : cppbv.rrefTernaryHost())).a;
+    }
+    expect_error("cannot initialize C++ class 'cppbv.TernaryCnt' from this expression") {
+        cppbv.TernaryCnt z = ((j ? cppbv.rrefTernaryHostHost() : cppbv.rrefTernaryHostHost())).h.a;
+    }
+    expect_error("'?:' arms differ in ownership: 'cppbv.TernaryCnt(2)' is an owning value") {
+        r = TTern4ETake(k ? ((j ? cppbv.rrefTernaryHost() : cppbv.rrefTernaryHost())).a : cppbv.TernaryCnt(2));
+    }
+    expect_error("cannot initialize C++ class 'cppbv.TernaryCnt' from this expression") {
+        cppbv.TernaryCnt z = ((j ? cppbv.crrefTernaryHost() : cppbv.mkTernaryHostV(4))).a;
+    }
+    expect_error("cannot pass struct 'TTern4EHT' by value to parameter 'a' of 'TTern4EWO'") {
+        TTern4EWO* pw = new TTern4EWO(h2, TTern4EMut(&h2));
+    }
+    expect_error("cannot pass struct 'TTern4EHT' by value to parameter 'a' of 'TTern4EWC'") {
+        TTern4EWC* pw = new TTern4EWC(move h2, TTern4EMut(&h2));
+    }
+    expect_error("cannot pass C++ class 'cppbv.TernaryCnt' by value to parameter 'a' of 'TTern4EWCC'") {
+        TTern4EWCC* pw = new TTern4EWCC(move c2, TTern4EMutC(&c2));
+    }
+    return r;
 }

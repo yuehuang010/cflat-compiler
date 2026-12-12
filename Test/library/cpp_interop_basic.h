@@ -4472,3 +4472,14 @@ struct FunctorLeft { Functor c; };
 struct FunctorRight { Functor c; };
 struct FunctorBoth : FunctorLeft, FunctorRight {};
 }
+
+// CARR: data() on a const std::vector / std::array reference picks the const overload (clang):
+// `int* const*` for a vector of pointers, so the int behind an element stays writable.
+inline int carrDataN = 0;
+inline const std::vector<int*>& carrConstPtrVec() { static std::vector<int*> v{&carrDataN}; return v; }
+inline const std::vector<int>& carrConstIntVec() { static std::vector<int> v{5, 6}; return v; }
+inline const std::array<int*, 1>& carrConstPtrArr() { static std::array<int*, 1> a{&carrDataN}; return a; }
+inline std::vector<int*>& carrMutPtrVec() { static std::vector<int*> v{&carrDataN}; return v; }
+inline int carrReadDataN() { return carrDataN; }
+// CARR: a C++ array of const pointers is const at its element level only.
+inline int* const carrCxxPArr[2] = { &carrDataN, &carrDataN };

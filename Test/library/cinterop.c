@@ -23,6 +23,17 @@ const int* t183KCPtr = &t183KCMutable;
 int* const t183KCConstPtr = &t183KCMutable;
 int t183KCTakeMutable(int* p) { return *p; }
 int t183KCTakeConst(const int* p) { return *p; }
+int t348CN = 3;
+int* t348CP = &t348CN;
+int* const* t348CQ = &t348CP;
+int* const* const t348CQTop = &t348CP;
+int** const t348CQOuter = &t348CP;
+const int** t348CQLow = (const int**)&t348CP;
+struct T348CHold t348CH = { &t348CN, &t348CP };
+const struct T348CHold t348CCH = { &t348CN, &t348CP };
+int* const* t348CRet(void) { return &t348CP; }
+struct T348CConstField t348CF = { &t348CN, 2 };
+struct T348COut t348COut = { { &t348CN }, 5 };
 
 /* c10: const C globals, results and fields read back through CFlat. */
 static const int t10KSeven = 7;
@@ -332,3 +343,23 @@ static int *dp_g3_p = &dp_g3_value;
 static int **dp_g3_pp = &dp_g3_p;
 int ***dp_g3 = &dp_g3_pp;
 int *dp_g1 = &dp_g3_value;
+
+/* CARR: element-level const of an array of const pointers; arrays of unknown extent. */
+#ifdef __APPLE__
+#define CARR_SYM(name) "_" #name
+#else
+#define CARR_SYM(name) #name
+#endif
+int carrPN = 0;
+int* const carrPArr[2] = { &carrPN, &carrPN };
+const int* const carrCPArr[2] = { &carrPN, &carrPN };
+int carrReadPP(int* const* pp) { return **pp; }
+static char carrName0[] = "ab";
+static char carrName1[] = "cd";
+int carrIntsStorage[3] __asm__(CARR_SYM(carrIncInts)) = { 10, 20, 30 };
+char* carrNamesStorage[2] __asm__(CARR_SYM(carrIncNames)) = { carrName0, carrName1 };
+const char* const carrCNamesStorage[2] __asm__(CARR_SYM(carrIncCNames)) = { "xy", "zw" };
+int* const carrCPtrsStorage[2] __asm__(CARR_SYM(carrIncCPtrs)) = { &carrPN, &carrPN };
+int carrIncSum(int n) { int s = 0; for (int i = 0; i < n; i++) s += carrIntsStorage[i]; return s; }
+int carrIncDone[3] = { 1, 2, 3 };
+int carrReStorage[3] __asm__(CARR_SYM(carrIncRe)) = { 7, 8, 9 };

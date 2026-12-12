@@ -1494,6 +1494,46 @@ XREOF
             xg_same rev_fresh rev_check || true
           fi
         fi
+        # A served owner-probe refusal whose cold chunk only failed name lookup (b.hpp declares
+        # no Wrap) left no TU state: warm never replays it (-v count 0) and matches fresh. The
+        # served_probe refusal (a failed instantiation) is still replayed into its live TU.
+        if [ -z "$cc_fail" ]; then
+          xl="$xg/lookup_only"
+          mkdir -p "$xl/cache" "$xl/fresh_cache" "$xl/sp_cache"
+          for xl_c in cache fresh_cache sp_cache; do
+            [ -d "$cc_dir/cache/runtime" ] && cp -R "$cc_dir/cache/runtime" "$xl/$xl_c/"
+          done
+          cp "$xr/a2.hpp" "$xr/b.hpp" "$xr/xr_seed.cb" "$xr/xr_rev.cb" "$xl/"
+          xl_use='cpppick.Wrap<int> w = default; printf("%d\n", w.get());'
+          xl_more='cpppick.MemberTie m = default; printf("%d\n", m.q(7, 1L));'
+          printf 'import cpp "b.hpp";\nimport cpp "a2.hpp";\nextern int main() { %s return 0; }\n' \
+            "$xl_use" >"$xl/xl_seed.cb"
+          printf 'import cpp "b.hpp";\nimport cpp "a2.hpp";\nextern int main() { %s %s return 0; }\n' \
+            "$xl_use" "$xl_more" >"$xl/xl_pair.cb"
+          xl_verbose() {   # tag cache source expected_rc expected_value -> replay lines in $xl/$tag.replays
+            local rc=0 out=""
+            CFLAT_CACHE_DIR="$xl/$2" $TIMEOUT "$CFLAT" "$xl/$3" -i "$xl" -i "$LIB" -B \
+              -o "$xl/$1.bin" -v >"$xl/$1.log" 2>&1 || rc=$?
+            if [ "$rc" -eq 0 ]; then out="$("$xl/$1.bin" 2>&1 | tr -d '\r\n')"; fi
+            grep -F "replayed into its live TU" "$xl/$1.log" >"$xl/$1.replays" || true
+            if [ "$rc" -ne "$4" ] || { [ "$rc" -eq 0 ] && [ "$out" != "$5" ]; }; then
+              cc_fail="(15f) $1 rc=$rc value '$out', expected rc $4 value '$5'"
+              return 1
+            fi
+          }
+          xg_step lookup_fresh "$xl/fresh_cache" "$xl/xl_pair.cb" cold 0 "53" || true
+          [ -z "$cc_fail" ] && { xg_step lookup_seed "$xl/cache" "$xl/xl_seed.cb" cold 0 "5" || true; }
+          [ -z "$cc_fail" ] && { xl_verbose lookup_warm cache xl_pair.cb 0 "53" || true; }
+          if [ -z "$cc_fail" ] && [ -s "$xl/lookup_warm.replays" ]; then
+            cc_fail="(15f) lookup_warm replayed a lookup-only refusal: $(head -n 1 "$xl/lookup_warm.replays")"
+          fi
+          [ -z "$cc_fail" ] && { xg_step lookup_sp_seed "$xl/sp_cache" "$xl/xr_seed.cb" cold 1 "" || true; }
+          [ -z "$cc_fail" ] && { xl_verbose lookup_sp_warm sp_cache xr_rev.cb 1 "" || true; }
+          if [ -z "$cc_fail" ] && ! grep -qF "'cpppick::MemberTieT<cpppick::PickNC>' replayed" \
+              "$xl/lookup_sp_warm.replays"; then
+            cc_fail="(15f) lookup_sp_warm did not replay the served MemberTieT<PickNC> refusal"
+          fi
+        fi
       fi
     fi
   fi

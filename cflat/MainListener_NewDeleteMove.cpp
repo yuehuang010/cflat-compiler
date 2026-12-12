@@ -514,8 +514,14 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
                     // DIRORD: a by-value class lvalue with a later sibling that may have an effect is
                     // copied at its position (clang's order); the selected constructor decides at the call.
                     // `new K{...}` elements are positional by construction (braceCxxArgs).
+                    // REFPARAM: `move x` of a named non-trivial object is moved at its position instead.
+                    const bool earlyMove = nv.IsExplicitMove && !nv.IsCxxPrvalueTemp
+                        && !nv.IsTempSpillStorage && nv.Storage != nullptr
+                        && nv.Storage != compiler->lastCxxRetTemp_
+                        && compiler->IsForeignNontrivialCxxReturnClass(
+                            compiler->ResolveTypeAlias(nv.TypeAndValue.TypeName));
                     if (!ctorRefTernary && !ternaryElisionArm && !selfElisionArm
-                        && !nv.IsRvalue && !nv.IsExplicitMove && nv.Storage != nullptr
+                        && ((!nv.IsRvalue && !nv.IsExplicitMove) || earlyMove) && nv.Storage != nullptr
                         && !nv.IsCxxDirectConstruction && nv.CxxClosureSignature.empty()
                         && !nv.TypeAndValue.Pointer && nv.TypeAndValue.PointerDepth == 0
                         && !nv.TypeAndValue.IsInterface && compiler->IsCxxRecord(nv.TypeAndValue.TypeName)
@@ -535,7 +541,7 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
                     {
                         if (!compiler->EmitCxxEarlyArgumentCopy(nv, nv.TypeAndValue.TypeName,
                                                                 /*earlyCopyRequired*/ true,
-                                                                /*earlyCopyHeuristic*/ false))
+                                                                /*earlyCopyHeuristic*/ false, earlyMove))
                             return {};
                     }
                     NormalizeCxxRvalueReferenceArgument(argAssign, nv);
@@ -894,6 +900,7 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
                         ctorArgs[i] = LoadNamedVariable(ctorArgVars[i]);
                 compiler->EmitCxxStructorCall(typeName, *ctor, newBlock, ctorArgs, &ctorArgVars);
             }
+            compiler->FlushCxxEarlyMovedSources();
             newBlockScope.Release();
             LLVMBackend::NamedVariable result;
             result.TypeAndValue = LLVMBackend::TypeAndValue{ .TypeName = typeName, .Pointer = true };
@@ -1165,13 +1172,55 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
                     if (IsTupleLiteralArgumentTree(namedArg->assignmentExpression()))
                         tupleArgumentScope.emplace(inCallArgument_, ternaryCallArgumentDepth_, callArgDestinationUnique_, false);
                     auto argNV = ParseAssignmentExpressionNamed(namedArg->assignmentExpression());
+                    /*
+                     * TERNARY4: a by-value lvalue (or `move`) of a lowered holder or non-trivial C++ class
+                     * keeps its storage so the parameter copy / move can run, at its position before a
+                     * later argument's call when the sole constructor of this arity takes it by value.
+                     */
+                    const std::string argClass = compiler->ResolveTypeAlias(argNV.TypeAndValue.TypeName);
+                    const bool byValueObjectArg = !argNV.TypeAndValue.Pointer
+                        && argNV.TypeAndValue.PointerDepth == 0 && argNV.Storage != nullptr
+                        && (!argNV.IsRvalue || argNV.IsExplicitMove) && !argNV.IsCxxPrvalueTemp
+                        && (compiler->HasForeignNontrivialCxxField(argClass)
+                            || compiler->IsForeignNontrivialCxxClass(argClass));
+                    bool keepObjectStorage = byValueObjectArg;
+                    if (byValueObjectArg)
+                    {
+                        const auto args = argList->argumentNamedExpression();
+                        const auto candidates = compiler->functionTable.find(typeName);
+                        const LLVMBackend::FunctionSymbol* soleConstructor = nullptr;
+                        if (candidates != compiler->functionTable.end())
+                            for (const auto& candidate : candidates->second)
+                                if (!candidate.IsCxx && !candidate.Variadic
+                                    && candidate.Parameters.size() == args.size())
+                                    soleConstructor = soleConstructor == nullptr && SoleArityCandidate(
+                                        &candidate, &candidates->second, args.size()) ? &candidate : nullptr;
+                        const size_t argIndex = ctorArgs.size();
+                        // No early move and no overload-aware early copy here: with a later call argument
+                        // an explicit `move` or an unresolved overload keeps master's refusal.
+                        keepObjectStorage = !(LaterArgumentContainsCall(args, argIndex)
+                            && (soleConstructor == nullptr || argNV.IsExplicitMove));
+                        if (keepObjectStorage && soleConstructor != nullptr
+                            && argIndex < soleConstructor->Parameters.size())
+                        {
+                            const auto earlyShape = ClassifyByValueEarlyCopy(
+                                soleConstructor->Parameters[argIndex], argNV, true);
+                            const bool readsNonlocal = earlyShape.ClassCandidate
+                                && ByValueArgumentReadsNonlocalStorage(argNV);
+                            if (!ApplyByValueEarlyCopy(earlyShape, readsNonlocal, argNV, args, argIndex))
+                            {
+                                compiler->EndCastOccurrence(savedCastOcc);
+                                break;
+                            }
+                        }
+                    }
                     llvm::Value* argVal = argNV.Primary != nullptr
                         ? argNV.Primary : LoadNamedVariable(argNV);
                     compiler->EndCastOccurrence(savedCastOcc);
                     if (!argVal) break;
                     LLVMBackend::NamedVariable argVar;
-                    if (compiler->IsCoreUniqueType(argNV.TypeAndValue.TypeName)
-                        && !argNV.TypeAndValue.Pointer)
+                    if ((compiler->IsCoreUniqueType(argNV.TypeAndValue.TypeName)
+                        && !argNV.TypeAndValue.Pointer) || keepObjectStorage)
                         argVar = argNV;
                     else
                         argVar.TypeAndValue = argNV.TypeAndValue;
@@ -1298,7 +1347,7 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
                 if (argVal != nullptr)
                 {
                     compiler->RejectImplicitPointeePointerStore(
-                        argNV.TypeAndValue, slotType);
+                        argNV, slotType);
                     if (RejectImplicitPrimitiveToPointer(
                             namedArg, slotType, argNV, argVal, "initialize",
                             std::format("the slot of 'new {}'", spellNewType()))
@@ -2122,6 +2171,17 @@ LLVMBackend::NamedVariable MainListener::ParseDeleteExpression(CFlatParser::Dele
         // 2. Convert free base to void*
         auto* voidPtrTy = cflat_llvm::PointerTo(compiler->builder->getInt8Ty());
         llvm::Value* voidPtr = compiler->builder->CreateBitCast(freeBase, voidPtrTy, "freeptr");
+        // C++ [expr.delete]: a pointer to const is deleted like any other. operator delete gets an
+        // unqualified copy; the operand keeps its own qualification.
+        if (std::string constName; compiler->builder->GetInsertBlock() != nullptr
+            && compiler->PointerValuePointeeConst(voidPtr, constName))
+        {
+            auto* unqualified = llvm::GetElementPtrInst::Create(compiler->builder->getInt8Ty(), voidPtr,
+                llvm::ArrayRef<llvm::Value*>(compiler->builder->getInt64(0)), llvm::Twine("freeptr.unqual"));
+            compiler->builder->Insert(unqualified);
+            voidPtr = compiler->MarkCastQualification(unqualified,
+                LLVMBackend::TypeAndValue{ .TypeName = "void", .Pointer = true, .PointerDepth = 1 }, "delete");
+        }
 
         // 3. Call operator delete: class-specific -> global. When the static
         // type carries effective alignment > 16 (the default-new threshold),
@@ -2547,6 +2607,25 @@ bool MainListener::RejectImplicitConsumeOfOutlivingOwner(
         return true;
     }
 
+bool MainListener::RejectImplicitUniqueFieldConsumeOfGlobalRoot(
+        LLVMBackend* compiler, const LLVMBackend::NamedVariable& srcNV,
+        const llvm::Value* destination, antlr4::ParserRuleContext* ctx) {
+        if (srcNV.IsExplicitMove || srcNV.TypeAndValue.IsMove) return false;
+        // A field of a global moved into another global stays legal (test_move uim_global).
+        while (auto* gep = llvm::dyn_cast_or_null<llvm::GEPOperator>(destination))
+            destination = gep->getPointerOperand()->stripPointerCasts();
+        if (llvm::isa_and_nonnull<llvm::GlobalVariable>(destination)) return false;
+        // As for the sink form: a global root and any static-local path (static POINTER `sp->p` included)
+        // are refused; other pointer roots (`gps->p`, locals) keep their MOVESINK tracking.
+        LLVMBackend::NamedVariable root = srcNV;
+        root.FieldPathHasPointerDereference = false;
+        const std::string message = compiler->ImplicitOutlivingOwnerConsumeError(
+            root, false, srcNV.FieldPathHasPointerDereference);
+        if (message.empty()) return false;
+        LogErrorContext(ctx, message);
+        return true;
+    }
+
 bool MainListener::RejectImplicitThisFieldConsume(
         LLVMBackend* compiler, const LLVMBackend::NamedVariable& srcNV,
         bool srcIsMove, antlr4::ParserRuleContext* ctx) {
@@ -2739,13 +2818,97 @@ CFlatParser::TypeCheckExpressionContext* MainListener::SoleTypeCheckExpressionOf
         auto tcs = eqs[0]->typeCheckExpression();
         return tcs.size() == 1 ? tcs[0] : nullptr;
     }
+// Ruling 2026-11-23: `move p->v` (borrowed view field) is a plain COPY, not a transfer, when it is
+// the whole argument of a CFlat free function whose EVERY overload takes a non-move view there, or
+// the `=` RHS of a local view. Everything else keeps the master refusal. `prepassParams` is set by
+// the summary pre-pass, which has no scope yet: it then reads only the callee table and the names.
+static bool ViewMoveFeedsNonMoveArgument(LLVMBackend* compiler, antlr4::ParserRuleContext* ctx,
+        const std::vector<LLVMBackend::TypeAndValue>* prepassParams)
+{
+    antlr4::tree::ParseTree* node = ctx->parent;
+    while (node != nullptr && dynamic_cast<CFlatParser::ArgumentNamedExpressionContext*>(node) == nullptr)
+    {
+        auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node);
+        if (rule == nullptr || rule->children.size() != 1) return false;
+        node = rule->parent;
+    }
+    auto* argument = dynamic_cast<CFlatParser::ArgumentNamedExpressionContext*>(node);
+    if (argument == nullptr || argument->assignmentExpression() == nullptr) return false;
+    auto* list = dynamic_cast<CFlatParser::ArgumentExpressionListContext*>(argument->parent);
+    auto* call = list != nullptr ? dynamic_cast<CFlatParser::PostfixExpressionContext*>(list->parent) : nullptr;
+    if (call == nullptr || call->children.size() != 4 || call->children[2] != list
+        || call->children[1]->getText() != "(")
+        return false;
+    auto* primary = call->primaryExpression();
+    auto* generic = primary != nullptr && primary->children.size() == 1 ? primary->genericIdentifier() : nullptr;
+    if (generic == nullptr || generic->genericTypeParameters() != nullptr || generic->Identifier() == nullptr)
+        return false;
+    const std::string calleeName = generic->Identifier()->getText();
+    // A local, a global or a member of the same name makes the callee something other than the free function.
+    if (prepassParams == nullptr
+        && (compiler->GetScopedLocalOrArgument(calleeName).Storage != nullptr
+            || compiler->GetGlobalVariableNV(calleeName).Storage != nullptr
+            || compiler->HasMemberVariable(calleeName)))
+        return false;
+    const auto& arguments = list->argumentNamedExpression();
+    const auto position = std::find(arguments.begin(), arguments.end(), argument) - arguments.begin();
+    const std::string namedParameter = argument->Identifier() != nullptr
+        ? argument->Identifier()->getText() : std::string{};
+    const bool inMethod = prepassParams == nullptr
+        && compiler->GetFunctionArgument("this").GetValue() != nullptr;
+    return compiler->AllCFlatOverloadsTakeNonMoveView(calleeName, arguments.size(),
+        static_cast<size_t>(position), namedParameter, inMethod);
+}
+
+static bool ViewMoveFeedsLocalAssign(LLVMBackend* compiler, antlr4::ParserRuleContext* ctx,
+        const std::vector<LLVMBackend::TypeAndValue>* prepassParams)
+{
+    antlr4::tree::ParseTree* node = ctx->parent;
+    while (node != nullptr && dynamic_cast<CFlatParser::AssignmentExpressionContext*>(node) == nullptr)
+    {
+        auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node);
+        if (rule == nullptr || rule->children.size() != 1) return false;
+        node = rule->parent;
+    }
+    auto* rhs = dynamic_cast<CFlatParser::AssignmentExpressionContext*>(node);
+    auto* assign = rhs != nullptr
+        ? dynamic_cast<CFlatParser::AssignmentExpressionContext*>(rhs->parent) : nullptr;
+    if (assign == nullptr || assign->children.size() != 3 || assign->children[2] != rhs
+        || assign->children[1]->getText() != "=")
+        return false;
+    // Captured locals of a lambda body are not plain locals of the enclosing function.
+    for (auto* up = assign->parent; up != nullptr; up = up->parent)
+        if (dynamic_cast<CFlatParser::LambdaExpressionContext*>(up) != nullptr) return false;
+    const std::string target = SimpleIdentifierExpressionName(assign->children[0]);
+    if (target.empty()) return false;
+    if (prepassParams != nullptr)
+        return std::none_of(prepassParams->begin(), prepassParams->end(),
+            [&](const auto& param) { return param.VariableName == target; });
+    if (compiler->IsFunctionParameter(target)) return false;
+    const auto local = compiler->GetScopedLocalOrArgument(target);
+    return local.Storage != nullptr && !local.IsStaticLocal && local.TypeAndValue.IsArrayViewValue();
+}
+
+bool ViewMoveIsPlainCopy(LLVMBackend* compiler, antlr4::ParserRuleContext* ctx,
+        const std::vector<LLVMBackend::TypeAndValue>* prepassParams)
+{
+    return ViewMoveFeedsNonMoveArgument(compiler, ctx, prepassParams)
+        || ViewMoveFeedsLocalAssign(compiler, ctx, prepassParams);
+}
 
 LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
         CFlatParser::MoveExpressionContext* ctx, const std::string& cxxBaseTarget) {
         auto* compiler = Compiler(ctx);
         const auto operandLayers = DirectOperandPostfixes(ctx->unaryExpression());
         FlexibleArrayKeepScope keep(flexibleArrayKeep_, operandLayers);
+        // The operand's field read (if any) captures the view's owns bit before the escape disarm.
+        antlr4::ParserRuleContext* savedMoveOperand = moveOperand_;
+        moveOperand_ = ctx->unaryExpression();
+        movedFieldOwnsRead_ = {};
         auto argNV = ParseUnaryExpression(ctx->unaryExpression());
+        moveOperand_ = savedMoveOperand;
+        const LLVMBackend::NonLocalViewOwnsRead fieldOwnsRead = movedFieldOwnsRead_;
+        movedFieldOwnsRead_ = {};
         // An explicit move is an xvalue: a constructed temp's prvalue flag must not let it be elided.
         argNV.IsCxxPrvalueTemp = false;
         // A copied field is non-owning, not [immovable], and holds no C++ class beyond a trivially
@@ -2990,7 +3153,9 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
             && !argNV.FieldName.empty()
             && !argNV.IsElementAccess
             && !argNV.TypeAndValue.ElemPointer
-            && (!argNV.TypeAndValue.Pointer || viewCopy)
+            && (!argNV.TypeAndValue.Pointer || viewCopy
+                || (argNV.TypeAndValue.IsArrayViewValue()
+                    && ViewMoveIsPlainCopy(compiler, ctx, nullptr)))
             && copiesAsPlainValue(argNV))
         {
             argNV.TypeAndValue.IsMove = false;
@@ -3141,12 +3306,20 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
         if (argNV.FieldName.empty() && !argNV.IsElementAccess
             && BorrowAdoptionIsUnsound(compiler, argNV))
         {
-            LogErrorContext(ctx, std::format(
-                "cannot 'move' the 'alias' value '{}'; it borrows storage it does not own, so the "
-                "move transfers nothing and the receiver would free storage the real owner still "
-                "holds. Use '.copy()' for an independent owned copy.",
-                argNV.CallerName.empty() ? SpellType(*compiler, argNV.TypeAndValue)
-                                          : argNV.CallerName));
+            const std::string aliasName = argNV.CallerName.empty()
+                ? SpellType(*compiler, argNV.TypeAndValue) : argNV.CallerName;
+            // Steer to '.copy()' only when the type has one; otherwise to the owner.
+            if (compiler->IsCopyableType(compiler->ResolveTypeAlias(argNV.TypeAndValue.TypeName)))
+                LogErrorContext(ctx, std::format(
+                    "cannot 'move' the 'alias' value '{}'; it borrows storage it does not own, so the "
+                    "move transfers nothing and the receiver would free storage the real owner still "
+                    "holds. Use '.copy()' for an independent owned copy.", aliasName));
+            else
+                LogErrorContext(ctx, std::format(
+                    "cannot 'move' the 'alias' value '{}'; it borrows storage it does not own, so the "
+                    "move transfers nothing and the receiver would free storage the real owner still "
+                    "holds. '{}' cannot be copied, so 'move' the value it borrows from instead.",
+                    aliasName, SpellType(*compiler, argNV.TypeAndValue)));
             return {};
         }
 
@@ -3623,6 +3796,11 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
         if (moveSourceIsWholeBinding && argNV.TypeAndValue.IsArrayView)
             compiler->RegisterRawArrayResult(ptrVal, movedRawArrayLength,
                 argNV.AllocAlignment, movedViewGuaranteedOwns, movedViewOwns, true);
+        // A view field moved out of an aggregate hands over the owns bit the field held before the
+        // move's read cleared it, as a local view does: a stack-backed field stays non-owning.
+        if (!moveSourceIsWholeBinding && argNV.TypeAndValue.IsArrayView && fieldOwnsRead.Owns != nullptr)
+            compiler->RegisterRawArrayResult(ptrVal, fieldOwnsRead.Count,
+                argNV.AllocAlignment, false, fieldOwnsRead.Owns, true);
         // A 'move' of a BORROWED pointer parameter transfers nothing - the caller still owns the
         // pointee. Carry the provenance so a store into a `unique` field (a deferred delete, exactly
         // like the already-blocked `delete b`) is rejected, and so a PLAIN `T*` destination declines

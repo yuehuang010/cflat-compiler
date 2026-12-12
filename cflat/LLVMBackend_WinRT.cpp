@@ -2685,7 +2685,8 @@ bool LLVMBackend::SameNonLocalViewStorage(const llvm::Value* left,
 }
 
 void LLVMBackend::DisarmNonLocalViewFieldsForEscape(const llvm::Value* storage,
-                                                     bool includeDescendants)
+                                                     bool includeDescendants,
+                                                     NonLocalViewOwnsRead* captured)
 {
         if (storage == nullptr || builder == nullptr || !IsInsertBlockLive()) return;
         struct StoragePath
@@ -2742,6 +2743,15 @@ void LLVMBackend::DisarmNonLocalViewFieldsForEscape(const llvm::Value* storage,
                 }
             }
             if (!matches) continue;
+            // The first matching field state is the captured one; later states only disarm.
+            if (captured != nullptr && captured->Owns == nullptr && state.OwnFlag != nullptr)
+            {
+                captured->Owns = builder->CreateLoad(builder->getInt1Ty(), state.OwnFlag,
+                    "move.field.owns");
+                if (state.RawArrayLengthStorage != nullptr)
+                    captured->Count = builder->CreateLoad(builder->getInt64Ty(),
+                        state.RawArrayLengthStorage, "move.field.count");
+            }
             if (state.OwnFlag != nullptr)
                 builder->CreateStore(builder->getInt1(false), state.OwnFlag);
             if (state.RawArrayLengthStorage != nullptr)
@@ -3524,8 +3534,9 @@ void LLVMBackend::DiagnoseBorrowedViewFieldMoveArg(const std::string& functionNa
 }
 
 std::string LLVMBackend::ImplicitOutlivingOwnerConsumeError(const NamedVariable& srcNV,
-        bool srcIsMove) const
+        bool srcIsMove, bool throughPointer) const
 {
+        throughPointer = throughPointer || srcNV.FieldPathHasPointerDereference;
         if (srcIsMove || srcNV.TypeAndValue.IsMove || srcNV.IsExplicitMove
             || (srcNV.Storage == nullptr && !srcNV.IsStaticLocal
                 && !srcNV.FieldPathHasPointerDereference))
@@ -3564,6 +3575,8 @@ std::string LLVMBackend::ImplicitOutlivingOwnerConsumeError(const NamedVariable&
             spelling = !globalName.empty() ? globalName
                 : !srcNV.FieldPathRoot.empty() ? srcNV.FieldPathRoot : srcNV.FieldName;
         std::string movePath = FieldMoveKey(srcNV);
+        // A path that is the field alone (`sp->p`): the root itself is the pointer dereferenced.
+        const bool rootIsDereferenced = !movePath.empty() && movePath == srcNV.FieldName;
         if (movePath.empty() && !srcNV.FieldName.empty()) movePath = srcNV.FieldName;
         if (!movePath.empty())
             spelling += movePath.front() == '[' ? movePath : "." + movePath;
@@ -3573,6 +3586,25 @@ std::string LLVMBackend::ImplicitOutlivingOwnerConsumeError(const NamedVariable&
                 "the pointer target is not proven local to this frame, so the owning field may "
                 "still be responsible for cleanup when this function returns. Write 'move {}' to "
                 "take the value and re-initialize the storage, or give '{}' a 'copy()' method "
+                "and copy it.",
+                spelling, spelling, SpellType(*this, srcNV.TypeAndValue));
+        // Read through a pointer from static storage: the target is unknown, so no storage is named.
+        // Only a directly dereferenced static pointer (`sp->p`) is named; deeper paths stay pointer-agnostic.
+        const std::string& pointerRoot = srcNV.FieldPathRoot.empty() ? srcNV.CallerName : srcNV.FieldPathRoot;
+        if (throughPointer && srcNV.IsStaticLocal && !outlivingGlobal && rootIsDereferenced
+            && !pointerRoot.empty())
+            return std::format(
+                "cannot consume owning value '{}' through static pointer '{}' - the pointer may target a "
+                "global or 'static' local, which is never re-initialized between entries, so this store "
+                "empties it and the next execution reads an empty value. Write 'move {}' to take the value "
+                "and re-initialize the storage, or give '{}' a 'copy()' method and copy it.",
+                spelling, pointerRoot, spelling, SpellType(*this, srcNV.TypeAndValue));
+        if (throughPointer && srcNV.IsStaticLocal && !outlivingGlobal)
+            return std::format(
+                "cannot consume owning value '{}' reached through a pointer out of static storage - the "
+                "pointer may target a global or 'static' local, which is never re-initialized between "
+                "entries, so this store empties it and the next execution reads an empty value. Write "
+                "'move {}' to take the value and re-initialize the storage, or give '{}' a 'copy()' method "
                 "and copy it.",
                 spelling, spelling, SpellType(*this, srcNV.TypeAndValue));
         return std::format(
@@ -4179,7 +4211,13 @@ void LLVMBackend::ApplyMoveParamTransfer(const std::string& functionName,
                 markConditionalMoveSources(args[i]);
                 continue;
             }
-            if (params[i].IsRvalueRef && args[i].IsExplicitMove)
+            // CXXCALL2: a C++ member's implicit object binds the object itself, so a `move x`
+            // receiver moves nothing at run time; like a `T&&` bind it is only marked moved.
+            const NamedVariable* receiverObject = calleeIsCxx && calleeIsMethod && i == 0
+                && params[i].Pointer && !params[i].IsAlias && args[i].IsExplicitMove
+                ? FindVariableByStorage(args[i].Primary) : nullptr;
+            const bool cxxReceiverBind = receiverObject != nullptr && !receiverObject->TypeAndValue.Pointer;
+            if ((params[i].IsRvalueRef || cxxReceiverBind) && args[i].IsExplicitMove)
             {
                 // C++ move construction consumes the source only at compile time. The moved-from
                 // object remains alive, so do not zero its storage or retire its destructor.
@@ -6242,7 +6280,7 @@ int LLVMBackend::ResolveInterfaceMethodSlot(const std::string& ifaceName, const 
 llvm::Value* LLVMBackend::CallInterfaceMethod(llvm::Value* ifacePtr, const std::string& ifaceName,
         const std::string& methodName, const std::vector<NamedVariable>& extraArgNVs,
         const NullIfaceDispatchSite* site, const NamedVariable* userReceiver,
-        const std::vector<antlr4::ParserRuleContext*>* argumentContexts)
+        const std::vector<antlr4::ParserRuleContext*>* argumentContexts, const void* braceCallSite)
 {
         auto fatTy = GetFatPtrType();
         auto ptrTy = cflat_llvm::PointerTo(builder->getInt8Ty());
@@ -6381,6 +6419,23 @@ llvm::Value* LLVMBackend::CallInterfaceMethod(llvm::Value* ifacePtr, const std::
                 }
         }
 
+        // A C++ class `T*` parameter refuses a C++ const result (or a local that inherited its
+        // const), as the direct method call does.
+        for (size_t i = 0; i < methodInfo->Parameters.size() && i < callArgNVs.size(); i++)
+        {
+            const TypeAndValue& param = methodInfo->Parameters[i];
+            if (!param.Pointer || param.IsAlias || param.IsRvalueRef || !IsCxxRecord(param.TypeName))
+                continue;
+            const NamedVariable& arg = callArgNVs[i];
+            const TypeAndValue& source = arg.HasOriginalArgumentType
+                ? arg.OriginalArgumentType : arg.TypeAndValue;
+            std::string from, to;
+            if (ConversionDiscardsConst(ArgumentPointerValue(arg), source, param, from, to, false, true))
+                LogError(std::format(
+                    "cannot pass argument {} ('{}') to parameter '{}' ('{}'): the conversion "
+                    "discards const", i + 1, from, param.VariableName, to));
+        }
+
         std::vector<TypeAndValue> transferParams = methodInfo->Parameters;
         for (auto& param : transferParams)
         {
@@ -6428,6 +6483,7 @@ llvm::Value* LLVMBackend::CallInterfaceMethod(llvm::Value* ifacePtr, const std::
         AbiRecipe cxxSretRecipe = ComputeCxxReturnAbiRecipe(methodInfo->ReturnType,
                                                             interfaceRecipeParams);
         llvm::Value* cxxSretDest = nullptr;
+        bool cxxSretDestFromDeclaration = false;
         if (cxxSretReturn)
         {
             auto* structTy = GetType(methodInfo->ReturnType);
@@ -6437,6 +6493,7 @@ llvm::Value* LLVMBackend::CallInterfaceMethod(llvm::Value* ifacePtr, const std::
                 && pendingCxxSretTypeName_ == methodInfo->ReturnType.TypeName)
             {
                 cxxSretDest = pendingCxxSretDest_;
+                cxxSretDestFromDeclaration = true;
                 pendingCxxSretDest_ = nullptr;
                 pendingCxxSretTypeName_.clear();
             }
@@ -6815,6 +6872,98 @@ llvm::Value* LLVMBackend::CallInterfaceMethod(llvm::Value* ifacePtr, const std::
             callArgs.push_back(rawReturnCountSlot);
         }
 
+        /*
+         * An armed brace element capture defers the dispatch into the brace wrapper, as a direct
+         * CFlat method call does: the vtable slot is the callable, the receiver's data pointer its
+         * `void *` first argument, and a class prvalue temp crosses by address (caller destroys).
+         */
+        if (braceCallSite != nullptr && braceCallSite == pendingCxxBraceCallCaptureSite_
+            && !pendingCxxBraceCallCaptureType_.empty() && cxxSretReturn
+            && !cxxSretDestFromDeclaration && rawReturnCountSlot == nullptr
+            && paramCallArgIndexes.size() == methodInfo->Parameters.size()
+            && callArgNVs.size() == methodInfo->Parameters.size()
+            && callArgs.size() == methodInfo->Parameters.size() + 2)
+        {
+            FunctionSymbol dispatch;
+            dispatch.Function = nullptr;
+            dispatch.ReturnType = methodInfo->ReturnType;
+            dispatch.Parameters.push_back(receiver);
+            dispatch.Parameters.insert(dispatch.Parameters.end(), transferParams.begin(),
+                                       transferParams.end());
+            dispatch.IsMethod = true;
+            dispatch.Recipe = cxxSretRecipe;
+            std::vector<NamedVariable> dispatchArguments;
+            dispatchArguments.emplace_back();
+            dispatchArguments.insert(dispatchArguments.end(), callArgNVs.begin(), callArgNVs.end());
+            TypeAndValue signature;
+            // An interface-level sink (move / unique / non-copyable by type) keeps the dispatch eager.
+            bool capturable = std::none_of(transferParams.begin(), transferParams.end(),
+                    [](const TypeAndValue& param) { return param.IsInterfaceSink; })
+                && CxxBraceCallCaptureSignature(dispatch, dispatch.Parameters.size(),
+                    pendingCxxBraceCallCaptureType_, signature, &dispatchArguments, true);
+            // A class lvalue already sits in its copy temp above (caller-destroyed); any other
+            // argument must cross as its own temp.
+            for (size_t i = 0; capturable && i < methodInfo->Parameters.size(); ++i)
+                if (CxxBraceCallClassTempParameter(dispatch, i + 1, &dispatchArguments)
+                    && callArgs[paramCallArgIndexes[i]] != callArgNVs[i].Storage
+                    && (methodInfo->Parameters[i].IsMove || transferParams[i].IsInterfaceSink
+                        || !CxxBraceCallCopiedClassLvalue(callArgNVs[i],
+                            ResolveTypeAlias(methodInfo->Parameters[i].TypeName))))
+                    capturable = false;
+            if (capturable)
+            {
+                // The sret temp is never built here: the wrapper constructs the element in place.
+                UnregisterOwnedStructTemp(cxxSretDest);
+                lastCxxRetTemp_ = nullptr;
+                lastCxxRetValue_ = nullptr;
+                lastLoweredRetTemp_ = nullptr;
+                lastLoweredRetValue_ = nullptr;
+                DeferredCxxBraceCall deferred;
+                llvm::AllocaInst* callableSlot = AllocaAtEntry(
+                    builder->getPtrTy(), nullptr, "cxx.brace.callable");
+                builder->CreateStore(fnPtr, callableSlot);
+                deferred.Callable.Primary = builder->CreateLoad(
+                    builder->getPtrTy(), callableSlot, "cxx.brace.callable.value");
+                deferred.Callable.BaseType = builder->getPtrTy();
+                deferred.Callable.TypeAndValue = signature;
+                deferred.Callable.TypeAndValue.VariableName.clear();
+                deferred.Callable.IsRvalue = true;
+                deferred.ReturnType = methodInfo->ReturnType;
+                deferred.CallSite = braceCallSite;
+                for (size_t i = 0; i < dispatch.Parameters.size(); ++i)
+                {
+                    NamedVariable argument;
+                    argument.TypeAndValue = dispatch.Parameters[i];
+                    argument.TypeAndValue.VariableName.clear();
+                    argument.Primary = i == 0 ? dataPtr : callArgs[paramCallArgIndexes[i - 1]];
+                    if (i == 0 || CxxBraceCallClassTempParameter(dispatch, i, &dispatchArguments))
+                    {
+                        argument.TypeAndValue.TypeName = i == 0 ? "void" : argument.TypeAndValue.TypeName;
+                        argument.TypeAndValue.Pointer = true;
+                        argument.TypeAndValue.PointerDepth = 1;
+                        argument.TypeAndValue.ElemPointer = false;
+                        argument.TypeAndValue.IsAlias = false;
+                        argument.TypeAndValue.IsRvalueRef = false;
+                        argument.TypeAndValue.IsOwningSink = false;
+                        argument.TypeAndValue.IsConsumeInferredSink = false;
+                    }
+                    else if (argument.TypeAndValue.IsFunctionPointer && argument.Primary != nullptr
+                        && argument.Primary->getType()->isPointerTy())
+                    {
+                        // The code address the dispatch passes, never a named designator.
+                        llvm::AllocaInst* slot = AllocaAtEntry(builder->getPtrTy(), nullptr, "cxx.brace.fnptr");
+                        builder->CreateStore(argument.Primary, slot);
+                        argument.Primary = builder->CreateLoad(builder->getPtrTy(), slot, "cxx.brace.fnptr.value");
+                    }
+                    argument.BaseType = argument.Primary != nullptr ? argument.Primary->getType() : nullptr;
+                    argument.IsRvalue = true;
+                    deferred.Arguments.push_back(std::move(argument));
+                }
+                cxxBraceCallCaptures_.push_back(std::move(deferred));
+                lastCallReturnType = methodInfo->ReturnType;
+                return llvm::UndefValue::get(GetType(methodInfo->ReturnType));
+            }
+        }
         moveTransferConsumedTemps_.clear();
         ApplyMoveParamTransfer(ifaceName + "." + methodName, transferParams, callArgNVs,
             true, false, true);

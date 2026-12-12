@@ -137,6 +137,9 @@ struct CxxExtractionStageTimer
 
 
 inline const std::string kNegativeCxxRequestMarker = "__cflat_negative_request";
+// Negative marker `value`: the refused request's failed chunk left no state in its group's TU
+// (CxxIncrementalGroup::LastRequestLeftState), so a served copy needs no replay. 0: unknown.
+inline constexpr long long kNegativeCxxRequestLeftNoState = 1;
 // Negative-cache reason meaning "bare class template, every parameter defaulted: request `<>`".
 inline const std::string kCxxAllDefaultTemplateRetry = "__cflat_all_default_template_retry";
 inline const std::string kScalarCxxRequestMarker = "__cflat_scalar_typedef_request";

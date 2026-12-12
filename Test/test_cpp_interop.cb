@@ -234,7 +234,9 @@ import cpp {"library/cpp_interop_basic.h", "library/cpp_constrec_accept.hpp", "l
 import cpp {"library/cpp_braceback.hpp", "vector", "library/cpp_brlist_overloads.hpp"};
 import cpp "library/cpp_ilist_named.hpp";
 import "application.cb";
+import cpp "library/cpp_interop_struct_assign.h";
 import cpp {"library/cpp_defarg_trace.hpp", "library/cpp_cdefarg.hpp", "library/cpp_mixs2.hpp", "library/cpp_defcls.hpp", "library/cpp_braceprv.hpp", "library/cpp_interop_mixcond3.h", "library/cpp_copycount.hpp"};
+import cpp "library/cpp_aggelide4_quiet.hpp";
 import cpp {"library/cpp_hdrglob_a.hpp", "library/cpp_hdrglob_b.hpp"};
 import cpp "library/cpp_hdrglob_r3_a.hpp";
 import cpp "library/cpp_hdrglob_r3_b.hpp";
@@ -2300,9 +2302,16 @@ cppa.ItwResult itw_cflat_make(cppa.ItwArg arg)
 // Takes the re-exported spelling; 7604/7605 pass the original spelling to it.
 int CppuDeclTakesAliasEC(cppu_decl_a.EC e) { return (int)e; }
 
-// CFlat-spelled types carry no const: a const C++ result passed through these ranks as `T*`.
-cppi.MtConstObj* mtConstPass(cppi.MtConstObj* p) { return p; }
+// A const C++ result passes to a `const T*` CFlat parameter and keeps its const (PTRCONST: a
+// `T*` parameter refuses it, err_cpp_const_result_into_mutable_param); by value and mutable stay legal.
+const cppi.MtConstObj* mtConstPass(const cppi.MtConstObj* p) { return p; }
+int mtConstReadValue(cppi.MtConstObj o) { return o.v; }
+int mtConstReadMutable(cppi.MtConstObj* p) { return p->v + 1; }
 T mtConstIdent<T>(T value) { return value; }
+int mtConstReadPtr((const cppi.MtConstObj)* p) { return p->v; }
+interface MtConstReader { int read((const cppi.MtConstObj)* p); };
+class MtConstReaderImpl : MtConstReader { int k = 0; int read((const cppi.MtConstObj)* p) { return p->v + k; } };
+int mtConstGenRead<T>(T k, (const cppi.MtConstObj)* p) { return p->v; }
 int crCallGet(cppi.CrPair* p) { return p->get(); }
 const cppi.CrPair* crT324ConstParam(const cppi.CrPair* p) { return p; }
 const cppi.CrPair* crT324ConstReturn() { return &cppi.crConst; }
@@ -2728,6 +2737,26 @@ int TConstDerivedBase(bool c) { t226s.B g = c ? t226s.mkDCF(1).cd : t226s.D(2); 
 int TConstDerivedBaseRev(bool c) { t226s.B g = c ? t226s.D(2) : t226s.mkDCF(1).cd; return g.get(); }
 int TConstDerivedXvalueJoin(bool c) { t226s.B g = c ? t226s.mkH(1).d : t226s.mkDCF(2).cd; return g.get(); }
 int TConstDerivedExplicitMove(bool c) { t226s.B g = c ? move t226s.mkDCF(1).cd : t226s.D(2); return g.get(); }
+// TERNARY: a class-temporary subobject or `move` arm joined with a prvalue in a by-value call
+// argument builds each arm into the parameter (clang counts; master refused the join).
+int TTernTakeB(t226s.B b) { return b.get(); }
+int TTernTakeD(t226s.D d) { return d.get(); }
+int TTernArgElemB(bool c) { return TTernTakeB(c ? t226s.mkHA(1).a[0] : t226s.D(2)); }
+int TTernArgElemBRev(bool c) { return TTernTakeB(c ? t226s.D(2) : t226s.mkHA(1).a[0]); }
+int TTernArgElemD(bool c) { return TTernTakeD(c ? t226s.mkHA(1).a[0] : t226s.D(2)); }
+int TTernArgFieldB(bool c) { return TTernTakeB(c ? t226s.mkH(1).d : t226s.D(2)); }
+int TTernArgElemCxxB(bool c) { return t226s.ctakeB(c ? t226s.mkHA(1).a[0] : t226s.D(2)); }
+int TTernArgElemCxxD(bool c) { return t226s.ctakeD(c ? t226s.mkHA(1).a[0] : t226s.D(2)); }
+int TTernArgMoveB(bool c) { t226s.D d = t226s.D(7); t226s.reset(); return TTernTakeB(c ? move d : t226s.D(2)); }
+int TTernArgMoveCxxB(bool c) { t226s.D d = t226s.D(7); t226s.reset(); return t226s.ctakeB(c ? move d : t226s.D(2)); }
+// TERNARY r2: a parenthesized call base `(mk(1)).d` is the same class-temporary subobject arm.
+int TTernParenB(int form, bool c)
+{
+    t226s.reset();
+    int r = form == 0 ? TTernTakeB(c ? (t226s.mkH(1)).d : t226s.D(2))
+        : TTernTakeB(c ? ((t226s.mkHA(1)).a[0]) : t226s.D(2));
+    return r * 10000 + t226s.made * 1000 + t226s.copies * 100 + t226s.moves * 10 + t226s.dead;
+}
 int T226CallLvalueMove(bool c)
 {
     t226s.T a = t226s.T(1);
@@ -4446,6 +4475,13 @@ int T513M3FalseAConstRefProbe(bool k)
 }
 int T513MixresTakeBV(t513mix.BV value) { return value.v; }
 int T513MixresTakeTwo(t513mix.BV value, int extra) { return value.v + extra; }
+// TERNARY: a `move` arm (or plain `move`) into a by-value converting-ctor parameter move-constructs
+// it like clang (master relocated the source bitwise: no move, no parameter dtor).
+int T513TernMoveDecl(bool k) { t513mix.t513M3Reset(); t513mix.A a = t513mix.A(11); int v = 0; { t513mix.BV r = k ? move a : t513mix.mkBV(20); v = r.v; } return v; }
+int T513TernMoveArg(bool k) { t513mix.t513M3Reset(); t513mix.A a = t513mix.A(11); return t513mix.ctakeBV(k ? move a : t513mix.mkBV(20)); }
+int T513TernMoveArgPlain() { t513mix.t513M3Reset(); t513mix.A a = t513mix.A(11); return t513mix.ctakeBV(move a); }
+t513mix.BV T513TernMoveRetJoin(bool k, t513mix.A a) { return k ? move a : t513mix.mkBV(20); }
+int T513TernMoveRet(bool k) { t513mix.t513M3Reset(); t513mix.BV r = T513TernMoveRetJoin(k, t513mix.mkA(11)); return r.v; }
 // MIXRES: converting by-value parameter lvalue arms (S3), lvalue arms at C++ member callees,
 // and a mixed `?:` nested in a mixed `?:` call argument. Order checked against clang++ (Itanium).
 bool T513MixresTrace(int expected)
@@ -6644,6 +6680,114 @@ struct CxxPickEnumField { CxxPickColor value = default; };
     int go(int v) { Lambda<int(int)> f = (int v) => { return v; }; return f(29); }
 };
 
+// CPPASSIGN: a [cpp] struct `= move x` assigns member-wise as clang's implicit move assignment
+// does (C++ base and field operator= reached); `a = move b` on a copy-only C++ class copies.
+// Oracle: clang++ -std=c++20 twin of each leg (value and copy / move assignment counts).
+[cpp] struct CppsaHQ { int z = 0; };
+[cpp] struct CppsaDP : cppsa.Pub { int z = 0; };
+[cpp] struct CppsaDR : cppsa.Prot { int z = 0; };
+[cpp] struct CppsaHF { cppsa.Pub p = cppsa.Pub(); int z = 0; };
+[cpp] struct CppsaEB : cppsa.Empty { int x = 0; };
+[cpp] struct CppsaEB2 : cppsa.Empty { int x = 0; int y = 0; };
+int CppStructMoveAssignLegs()
+{
+    {
+        CppsaHQ h = CppsaHQ();
+        CppsaHQ g = CppsaHQ();
+        g.z = 3;
+        h = move g;
+        if (h.z != 3) return 91001;
+    }
+    {
+        CppsaDP h = CppsaDP();
+        CppsaDP g = CppsaDP();
+        g.v = 5;
+        cppsa.reset();
+        h = move g;
+        if (h.v != 105 || cppsa.copy_assign_count() != 1 || cppsa.move_assign_count() != 0) return 91002;
+    }
+    {
+        CppsaDR h = CppsaDR();
+        CppsaDR g = CppsaDR();
+        g.v = 4;
+        h = move g;
+        if (h.v != 104) return 91003;
+    }
+    {
+        CppsaHF h = CppsaHF();
+        CppsaHF g = CppsaHF();
+        g.p.v = 7;
+        cppsa.reset();
+        h = move g;
+        if (h.p.v != 107 || cppsa.copy_assign_count() != 1) return 91004;
+    }
+    {
+        cppsa.Pub a = cppsa.Pub();
+        cppsa.Pub b = cppsa.Pub();
+        b.v = 6;
+        cppsa.reset();
+        a = move b;
+        if (a.v != 106 || b.v != 6 || cppsa.copy_assign_count() != 1
+            || cppsa.move_assign_count() != 0 || cppsa.dtor_count() != 0) return 91005;
+    }
+    // SLICEPICK: copy-only operator= (with a destructor) takes `move d` as a const T& copy; d stays.
+    {
+        cppi_opcref.CO c = cppi_opcref.CO(1);
+        cppi_opcref.CO d = cppi_opcref.CO(4);
+        c = move d;
+        if (c.v != 4 || d.v != 4) return 91006;
+    }
+    // Copy-only classes (user copy operator= with a destructor, or implicit copy) take `move d`.
+    {
+        cppi_opcref.CI c = cppi_opcref.CI(1);
+        cppi_opcref.CI d = cppi_opcref.CI(4);
+        c = move d;
+        if (c.v != 4 || d.v != 4) return 91007;
+    }
+    {
+        cppi_opcref.CN c = cppi_opcref.CN(1);
+        cppi_opcref.CN d = cppi_opcref.CN(4);
+        c = move d;
+        if (c.v != 4 || d.v != 4) return 91008;
+    }
+    {
+        cppi_opcref.CR c = cppi_opcref.CR(1);
+        cppi_opcref.CR d = cppi_opcref.CR(4);
+        c = move d;
+        if (c.v != 4 || d.v != 4) return 91009;
+    }
+    {
+        cppi_opcref.CDc c = cppi_opcref.CDc(1);
+        cppi_opcref.CDc d = cppi_opcref.CDc(4);
+        c = move d;
+        if (c.v != 40 || d.v != 4) return 91010;
+    }
+    {
+        cppi_opcref.CDm c = cppi_opcref.CDm(1);
+        cppi_opcref.CDm d = cppi_opcref.CDm(4);
+        c = move d;
+        if (c.m.v != 40 || d.m.v != 4) return 91011;
+    }
+    {
+        CppsaEB h = CppsaEB();
+        CppsaEB g = CppsaEB();
+        g.x = 7;
+        cppsa.reset();
+        h = move g;
+        if (h.x != 7 || cppsa.copy_assign_count() != 1) return 91012;
+    }
+    {
+        CppsaEB2 h = CppsaEB2();
+        CppsaEB2 g = CppsaEB2();
+        g.x = 7;
+        g.y = 8;
+        cppsa.reset();
+        h = move g;
+        if (h.x != 7 || h.y != 8 || cppsa.copy_assign_count() != 1) return 91013;
+    }
+    return 0;
+}
+
 extern int main()
 {
     int ntvarStatus = NTVarInteropRegression();
@@ -6652,6 +6796,8 @@ extern int main()
     if (arrBoundCppRc != 0) return arrBoundCppRc;
     int cppopeqRc = CppopeqAccept();
     if (cppopeqRc != 0) return cppopeqRc;
+    int cppStructMoveAssignRc = CppStructMoveAssignLegs();
+    if (cppStructMoveAssignRc != 0) return cppStructMoveAssignRc;
     int nullmacfnValue = 7;
     int* nullmacfnPointer = &nullmacfnValue;
     if (cpp_nullmacfn.ptr(CFLAT_NULLMACFN_ID(0)) != 5) return 86201;
@@ -9697,6 +9843,14 @@ extern int main()
     if (T513MixresNestedLvalueProbe(true, true) != 103 || !T513MixresTrace(126744)) return 95314;
     if (T513MixresNestedLvalueProbe(true, false) != 2 || !T513MixresTrace(1574)) return 95315;
     if (T513MixresNestedLvalueProbe(false, false) != 103 || !T513MixresTrace(126744)) return 95316;
+    // TERNARY: `move` into a by-value converting-ctor parameter move-constructs it (clang order).
+    if (T513TernMoveDecl(true) != 111 || !T513MixresTrace(136474)) return 93164;
+    if (T513TernMoveDecl(false) != 20 || !T513MixresTrace(1574)) return 93165;
+    if (T513TernMoveArg(true) != 111 || !T513MixresTrace(136744)) return 93166;
+    if (T513TernMoveArg(false) != 20 || !T513MixresTrace(1574)) return 93167;
+    if (T513TernMoveRet(true) != 111 || !T513MixresTrace(136447)) return 93168;
+    if (T513TernMoveRet(false) != 20 || !T513MixresTrace(1547)) return 93169;
+    if (T513TernMoveArgPlain() != 111 || !T513MixresTrace(136744)) return 93170;
     if (T513Mixcond4CtorProbe(false) != 1103 || !T513MixresTrace(1674)) return 95317;
     if (T513Mixcond4CtorProbe(true) != 1009 || !T513MixresTrace(57)) return 95318;
     if (T513Mixcond4LvalueProbe(false) != 1020 || !T513MixresTrace(1574)) return 95319;
@@ -10126,6 +10280,41 @@ extern int main()
     if (TConstDerivedExplicitMove(true) != 1 || t226s.made != 1 || t226s.copies != 2 || t226s.moves != 0 || t226s.dead != 3) return 93115;
     t226s.reset();
     if (TConstDerivedExplicitMove(false) != 2 || t226s.made != 1 || t226s.copies != 1 || t226s.moves != 0 || t226s.dead != 2) return 93116;
+    t226s.reset();
+    if (TTernArgElemB(true) != 1 || t226s.made != 2 || t226s.copies != 0 || t226s.moves != 2 || t226s.dead != 4) return 93117;
+    t226s.reset();
+    if (TTernArgElemB(false) != 2 || t226s.made != 1 || t226s.copies != 0 || t226s.moves != 1 || t226s.dead != 2) return 93118;
+    t226s.reset();
+    if (TTernArgElemBRev(true) != 2 || t226s.made != 1 || t226s.copies != 0 || t226s.moves != 1 || t226s.dead != 2) return 93119;
+    t226s.reset();
+    if (TTernArgElemBRev(false) != 1 || t226s.made != 2 || t226s.copies != 0 || t226s.moves != 2 || t226s.dead != 4) return 93120;
+    t226s.reset();
+    if (TTernArgElemD(true) != 1 || t226s.made != 2 || t226s.copies != 0 || t226s.moves != 1 || t226s.dead != 3) return 93121;
+    t226s.reset();
+    if (TTernArgElemD(false) != 2 || t226s.made != 1 || t226s.copies != 0 || t226s.moves != 0 || t226s.dead != 1) return 93122;
+    t226s.reset();
+    if (TTernArgFieldB(true) != 1 || t226s.made != 1 || t226s.copies != 0 || t226s.moves != 2 || t226s.dead != 3) return 93123;
+    t226s.reset();
+    if (TTernArgFieldB(false) != 2 || t226s.made != 1 || t226s.copies != 0 || t226s.moves != 1 || t226s.dead != 2) return 93124;
+    t226s.reset();
+    if (TTernArgElemCxxB(true) != 1 || t226s.made != 2 || t226s.copies != 0 || t226s.moves != 2 || t226s.dead != 4) return 93125;
+    t226s.reset();
+    if (TTernArgElemCxxB(false) != 2 || t226s.made != 1 || t226s.copies != 0 || t226s.moves != 1 || t226s.dead != 2) return 93126;
+    t226s.reset();
+    if (TTernArgElemCxxD(true) != 1 || t226s.made != 2 || t226s.copies != 0 || t226s.moves != 1 || t226s.dead != 3) return 93127;
+    t226s.reset();
+    if (TTernArgElemCxxD(false) != 2 || t226s.made != 1 || t226s.copies != 0 || t226s.moves != 0 || t226s.dead != 1) return 93128;
+    t226s.reset();
+    if (TTernArgMoveB(true) != 7 || t226s.made != 0 || t226s.copies != 0 || t226s.moves != 2 || t226s.dead != 3) return 93129;
+    t226s.reset();
+    if (TTernArgMoveB(false) != 2 || t226s.made != 1 || t226s.copies != 0 || t226s.moves != 1 || t226s.dead != 3) return 93130;
+    t226s.reset();
+    if (TTernArgMoveCxxB(true) != 7 || t226s.made != 0 || t226s.copies != 0 || t226s.moves != 2 || t226s.dead != 3) return 93131;
+    t226s.reset();
+    if (TTernArgMoveCxxB(false) != 2 || t226s.made != 1 || t226s.copies != 0 || t226s.moves != 1 || t226s.dead != 3) return 93132;
+    // TERNARY r2: parenthesized call bases (clang counts; master refused).
+    if (TTernParenB(0, true) != 11023 || TTernParenB(0, false) != 21012) return 93175;
+    if (TTernParenB(1, true) != 12024 || TTernParenB(1, false) != 21012) return 93176;
     if (T62StaticAutoGlobalCopy() != 1) return 62010;
     cpp_t62.set_global_string("changed");
     if (T62StaticAutoGlobalCopy() != 1 || T62StaticAutoGlobalCopy() != 1) return 62011;
@@ -16592,6 +16781,22 @@ extern int main()
     if (reffnCppPos.call(4) != 1004 || reffnCppPos.v != 5) return 47807;
     cppref.FunctionRef reffnCppNamed = { f = cppref.ref_member_cpp_fn, v = 5 };
     if (reffnCppNamed.call(4) != 1004 || reffnCppNamed.v != 5) return 47808;
+    // REFPARAM: a static member template named through an object binds like its type-qualified spelling.
+    cppref.FunctionRef stObj = { cppref.static_tmpl_host.tf<int>, 5 };
+    if (stObj.call(4) != 4004 || stObj.v != 5) return 57160;
+    cppref.StaticTmplHost stLocal = default;
+    cppref.FunctionRef stLocalRef { stLocal.tf<int>, 5 };
+    if (stLocalRef.call(4) != 4004 || stLocalRef.v != 5) return 57161;
+    cppref.FunctionRef stTypeQual = { cppref.StaticTmplHost.tf<int>, 5 };
+    if (stTypeQual.call(4) != 4004 || stTypeQual.v != 5) return 57162;
+    // REFPARAM: `c ? f : g` over named functions is a function lvalue; it binds the reference member.
+    int reffnSelect = cppref.ref_member_cpp_fn(0) - 1000;
+    cppref.FunctionRef reffnTernaryCpp = { reffnSelect == 0 ? cppref.ref_member_cpp_fn : cppref.ref_member_c_fn, 5 };
+    if (reffnTernaryCpp.call(4) != 1004 || reffnTernaryCpp.v != 5) return 57174;
+    cppref.FunctionRef reffnTernaryC { reffnSelect != 0 ? cppref.ref_member_cpp_fn : cppref.ref_member_c_fn, 6 };
+    if (reffnTernaryC.call(4) != 2004 || reffnTernaryC.v != 6) return 57175;
+    cppref.FunctionRef reffnTernaryNamed = { f = reffnSelect == 0 ? RefFnCflat : cppref.ref_member_c_fn, v = 7 };
+    if (reffnTernaryNamed.call(4) != 3004 || reffnTernaryNamed.v != 7) return 57176;
     cppref.FunctionRef reffnCppDirect { cppref.ref_member_cpp_fn, 5 };
     if (reffnCppDirect.call(4) != 1004 || reffnCppDirect.v != 5) return 47809;
 
@@ -26427,6 +26632,157 @@ extern int main()
         if (tr[0] != -1 || tr[1] != 0 || tr[2] != 0 || tr[3] != 1 || tr[4] != 1 || tr[5] != 4 || tr[6] != 0 || tr[7] != 0) return 99703;
         TrFieldDiscard(5, tr);
         if (tr[0] != -1 || tr[1] != 0 || tr[2] != 0 || tr[3] != 1 || tr[4] != 1 || tr[5] != 4 || tr[6] != 0 || tr[7] != 0) return 99704;
+        // TERNARY: call-argument joins with a class-temporary member or `move` arm (clang counts).
+        if (TTernCntArg(0, true) != 313014 || TTernCntArg(0, false) != 53003) return 93133;
+        if (TTernCntArg(1, true) != 313014 || TTernCntArg(1, false) != 222103) return 93134;
+        if (TTernCntArg(2, true) != 313014 || TTernCntArg(2, false) != 53003) return 93135;
+        if (TTernCntArg(3, true) != 313014 || TTernCntArg(3, false) != 53003) return 93136;
+        if (TTernCntArg(4, true) != 313014 || TTernCntArg(4, false) != 222103) return 93137;
+        if (TTernCntArg(5, true) != 313014 || TTernCntArg(5, false) != 53003) return 93138;
+        if (TTernCntArg(6, true) != 21002013 || TTernCntArg(6, false) != 22222103) return 93139;
+        if (TTernCntArg(7, true) != 21002013 || TTernCntArg(7, false) != 5223003) return 93140;
+        if (TTernCntArg(8, true) != 313014 || TTernCntArg(8, false) != 53003) return 93177;
+        if (TTernCntArg(9, true) != 313014 || TTernCntArg(9, false) != 53003) return 93178;
+        if (TTernCntArg(10, true) != 31233014 || TTernCntArg(10, false) != 22002013) return 93179;
+        // TERNARY2: `T&&` parameter joins and `((j ? mk(3) : mk(4))).a` arms (clang counts; master refused).
+        if (TTern2Cnt(0, true) != 21002013 || TTern2Cnt(0, false) != 5223003) return 93180;
+        if (TTern2Cnt(1, true) != 313014 || TTern2Cnt(1, false) != 53003) return 93181;
+        if (TTern2Cnt(2, true) != 21002013 || TTern2Cnt(2, false) != 22222103) return 93182;
+        if (TTern2Cnt(3, true) != 43014 || TTern2Cnt(3, false) != 53003) return 93183;
+        if (TTern2Cnt(4, true) != 33014 || TTern2Cnt(4, false) != 222103) return 93184;
+        if (TTern2Cnt(5, true) != 33014 || TTern2Cnt(5, false) != 53003) return 93185;
+        if (TTern2Cnt(6, true) != 33014 || TTern2Cnt(6, false) != 53003) return 93186;
+        if (TTern2Cnt(7, true) != 63003 || TTern2Cnt(7, false) != 43014) return 93187;
+        // TERNARY2 r2: `move ((j ? ref() : ref2())).a` (reference leaves) binds `T&&` directly (clang).
+        if (TTern2Cnt(8, true) != 422013 || TTern2Cnt(8, false) != 53003) return 93194;
+        // TERNARY2: a by-value lvalue copies before a later argument runs or throws (clang order).
+        if (TTern2ArgOrder(0, 3) != 30105040 || TTern2ArgOrder(0, 2) != 30105040
+            || TTern2ArgOrder(0, 1) != 391106260 || TTern2ArgOrder(0, 0) != 310116260) return 93188;
+        if (TTern2ArgOrder(1, 3) != 30105040 || TTern2ArgOrder(1, 1) != 370105151) return 93189;
+        if (TTern2ArgOrder(2, 3) != 30105040 || TTern2ArgOrder(2, 2) != 30105040
+            || TTern2ArgOrder(2, 1) != 391106260 || TTern2ArgOrder(2, 0) != 310116260) return 93190;
+        if (TTern2ArgOrder(3, 2) != 30105040 || TTern2ArgOrder(3, 0) != 50105150) return 93191;
+        if (TTern2ArgOrder(4, 3) != 30105040 || TTern2ArgOrder(4, 1) != 470206261) return 93192;
+        if (TTern2ArgOrder(5, 3) != 30105040 || TTern2ArgOrder(5, 1) != 370105151) return 93193;
+        // TERNARY3: interface and function-value callees copy a by-value lvalue before a later argument runs.
+        if (TTern3ArgOrder(0, 0) != 330103130 || TTern3ArgOrder(0, 1) != 330103130
+            || TTern3ArgOrder(0, 2) != 30103020 || TTern3ArgOrder(0, 3) != 30103020) return 93195;
+        if (TTern3ArgOrder(1, 0) != 370103131 || TTern3ArgOrder(1, 1) != 370103131
+            || TTern3ArgOrder(1, 2) != 30103020 || TTern3ArgOrder(1, 3) != 30103020) return 93196;
+        if (TTern3ArgOrder(2, 0) != 330103130 || TTern3ArgOrder(2, 1) != 330103130
+            || TTern3ArgOrder(2, 2) != 30103020 || TTern3ArgOrder(2, 3) != 30103020) return 93197;
+        if (TTern3ArgOrder(3, 0) != 50103130 || TTern3ArgOrder(3, 1) != 300103130
+            || TTern3ArgOrder(3, 2) != 30103020 || TTern3ArgOrder(3, 3) != 30103020) return 93198;
+        if (TTern3ArgOrder(4, 0) != 330103130 || TTern3ArgOrder(4, 1) != 330103130
+            || TTern3ArgOrder(4, 2) != 30103020 || TTern3ArgOrder(4, 3) != 30103020) return 93199;
+        if (TTern3ArgOrder(5, 0) != 370103131 || TTern3ArgOrder(5, 1) != 370103131
+            || TTern3ArgOrder(5, 2) != 30103020 || TTern3ArgOrder(5, 3) != 30103020) return 93200;
+        if (TTern3ArgOrder(6, 0) != 330103130 || TTern3ArgOrder(6, 1) != 330103130
+            || TTern3ArgOrder(6, 2) != 30103020 || TTern3ArgOrder(6, 3) != 30103020) return 93201;
+        if (TTern3ArgOrder(7, 0) != 50103130 || TTern3ArgOrder(7, 1) != 300103130
+            || TTern3ArgOrder(7, 2) != 30103020 || TTern3ArgOrder(7, 3) != 30103020) return 93202;
+        // TERNARY3: a `((j ? mk() : ref())).a` arm (lvalue / place leaf) moves out of the materialized join (clang).
+        // 93203 / 93204 are the former err_cpp_ternary_ref_leaf_paren_base.cb guard shape (j = true / false).
+        if (TTern3Cnt(0, true) != 402013 || TTern3Cnt(0, false) != 202002) return 93203;
+        if (TTern3Cnt(1, true) != 4101113 || TTern3Cnt(1, false) != 202002) return 93204;
+        if (TTern3Cnt(2, true) != 4101113 || TTern3Cnt(2, false) != 202002) return 93205;
+        if (TTern3Cnt(3, true) != 402013 || TTern3Cnt(3, false) != 202002) return 93206;
+        if (TTern3Cnt(4, true) != 4101113 || TTern3Cnt(4, false) != 202002) return 93207;
+        if (TTern3Cnt(5, true) != 402013 || TTern3Cnt(5, false) != 202002) return 93208;
+        if (TTern3Cnt(6, true) != 4101113 || TTern3Cnt(6, false) != 202002) return 93209;
+        if (TTern3Cnt(7, true) != 202002 || TTern3Cnt(7, false) != 4201113) return 93210;
+        if (TTern3Cnt(8, true) != 4101113 || TTern3Cnt(8, false) != 2201102) return 93211;
+        if (TTern3Cnt(9, true) != 4101113 || TTern3Cnt(9, false) != 202002) return 93212;
+        // TERNARY4: a CFlat constructor, `new` and a generic callee copy a by-value lvalue before a later argument runs.
+        if (TTern4ArgOrder(0, 0) != 330103130 || TTern4ArgOrder(0, 1) != 330103130
+            || TTern4ArgOrder(0, 2) != 30103020 || TTern4ArgOrder(0, 3) != 30103020) return 93213;
+        if (TTern4ArgOrder(1, 0) != 330103130 || TTern4ArgOrder(1, 1) != 330103130
+            || TTern4ArgOrder(1, 2) != 30103020 || TTern4ArgOrder(1, 3) != 30103020) return 93214;
+        if (TTern4ArgOrder(2, 0) != 330103130 || TTern4ArgOrder(2, 1) != 330103130
+            || TTern4ArgOrder(2, 2) != 30103020 || TTern4ArgOrder(2, 3) != 30103020) return 93215;
+        if (TTern4ArgOrder(3, 0) != 50103130 || TTern4ArgOrder(3, 1) != 300103130
+            || TTern4ArgOrder(3, 2) != 30103020 || TTern4ArgOrder(3, 3) != 30103020) return 93216;
+        if (TTern4ArgOrder(4, 0) != 50103130 || TTern4ArgOrder(4, 1) != 300103130
+            || TTern4ArgOrder(4, 2) != 30103020 || TTern4ArgOrder(4, 3) != 30103020) return 93217;
+        if (TTern4ArgOrder(5, 0) != 370103131 || TTern4ArgOrder(5, 1) != 370103131
+            || TTern4ArgOrder(5, 2) != 30103020 || TTern4ArgOrder(5, 3) != 30103020) return 93218;
+        if (TTern4ArgOrder(6, 0) != 330103130 || TTern4ArgOrder(6, 1) != 330103130
+            || TTern4ArgOrder(6, 2) != 30103020 || TTern4ArgOrder(6, 3) != 30103020) return 93219;
+        if (TTern4ArgOrder(7, 0) != 330103130 || TTern4ArgOrder(7, 1) != 330103130
+            || TTern4ArgOrder(7, 2) != 30103020 || TTern4ArgOrder(7, 3) != 30103020) return 93220;
+        // TERNARY4: `T&&` / `mk().h` leaves of a paren `?:` base, and declaration / `auto` / assignment forms move (clang).
+        if (TTern4Cnt(0, true, true) != 411002200 || TTern4Cnt(0, true, false) != 40101200
+            || TTern4Cnt(0, false, true) != 20100100 || TTern4Cnt(0, false, false) != 20100100) return 93221;
+        if (TTern4Cnt(1, true, true) != 411002200 || TTern4Cnt(1, true, false) != 420011200
+            || TTern4Cnt(1, false, true) != 20100100 || TTern4Cnt(1, false, false) != 20100100) return 93222;
+        if (TTern4Cnt(2, true, true) != 60102300 || TTern4Cnt(2, true, false) != 410011200
+            || TTern4Cnt(2, false, true) != 20100100 || TTern4Cnt(2, false, false) != 20100100) return 93223;
+        if (TTern4Cnt(3, true, true) != 60102300 || TTern4Cnt(3, true, false) != 40101200
+            || TTern4Cnt(3, false, true) != 20100100 || TTern4Cnt(3, false, false) != 20100100) return 93224;
+        if (TTern4Cnt(4, true, true) != 60102300 || TTern4Cnt(4, true, false) != 410011200
+            || TTern4Cnt(4, false, true) != 60102300 || TTern4Cnt(4, false, false) != 410011200) return 93225;
+        if (TTern4Cnt(5, true, true) != 40101200 || TTern4Cnt(5, true, false) != 410011200
+            || TTern4Cnt(5, false, true) != 40101200 || TTern4Cnt(5, false, false) != 410011200) return 93226;
+        if (TTern4Cnt(6, true, true) != 410011200 || TTern4Cnt(6, true, false) != 40101200
+            || TTern4Cnt(6, false, true) != 410011200 || TTern4Cnt(6, false, false) != 40101200) return 93227;
+        if (TTern4Cnt(7, true, true) != 40101200 || TTern4Cnt(7, true, false) != 410011200
+            || TTern4Cnt(7, false, true) != 40101200 || TTern4Cnt(7, false, false) != 410011200) return 93228;
+        if (TTern4Cnt(8, true, true) != 40201301 || TTern4Cnt(8, true, false) != 410111301
+            || TTern4Cnt(8, false, true) != 20200201 || TTern4Cnt(8, false, false) != 20200201) return 93229;
+        if (TTern4Cnt(9, true, true) != 410111301 || TTern4Cnt(9, true, false) != 40201301
+            || TTern4Cnt(9, false, true) != 420110201 || TTern4Cnt(9, false, false) != 420110201) return 93230;
+        if (TTern4Cnt(10, true, true) != 40101200 || TTern4Cnt(10, true, false) != 40101200
+            || TTern4Cnt(10, false, true) != 40101200 || TTern4Cnt(10, false, false) != 40101200) return 93231;
+        if (TTern4Cnt(11, true, true) != 40101200 || TTern4Cnt(11, true, false) != 40101200
+            || TTern4Cnt(11, false, true) != 420010100 || TTern4Cnt(11, false, false) != 420010100) return 93232;
+        if (TTern4Cnt(12, true, true) != 40101200 || TTern4Cnt(12, true, false) != 40101200
+            || TTern4Cnt(12, false, true) != 420010100 || TTern4Cnt(12, false, false) != 420010100) return 93233;
+        if (TTern4Cnt(13, true, true) != 40201301 || TTern4Cnt(13, true, false) != 40201301
+            || TTern4Cnt(13, false, true) != 20200201 || TTern4Cnt(13, false, false) != 20200201) return 93234;
+        // A `const T&&` leaf makes the composite const: its member is copied, never moved.
+        if (TTern4Cnt(14, true, true) != 410020200 || TTern4Cnt(14, true, false) != 40110200
+            || TTern4Cnt(14, false, true) != 410020200 || TTern4Cnt(14, false, false) != 40110200) return 93235;
+        // A generic callee whose parameter nests the type parameter (`TTern4Box<T>`) still compiles.
+        if (TTern4Cnt(15, true, true) != 270110200 || TTern4Cnt(15, false, false) != 270110200) return 93236;
+        // Two members deep (`.h.a`) under a `const T&&` leaf: still copied.
+        if (TTern4Cnt(16, true, true) != 430020200 || TTern4Cnt(16, true, false) != 60110200
+            || TTern4Cnt(16, false, true) != 430020200 || TTern4Cnt(16, false, false) != 60110200) return 93237;
+        // TERNARY: typed tuple literal C++ class elements are built in place (clang aggregate counts).
+        if (TTernTup(0, true) != 2122002114 || TTernTup(0, false) != 2122002114) return 93141;
+        if (TTernTup(1, true) != 21002013 || TTernTup(1, false) != 21002013) return 93142;
+        if (TTernTup(2, true) != 9223003 || TTernTup(2, false) != 9223003) return 93143;
+        if (TTernTup(3, true) != 21222103 || TTernTup(3, false) != 22222103) return 93144;
+        if (TTernTup(4, true) != 7223003 || TTernTup(4, false) != 7223003) return 93145;
+        if (TTernTup(5, true) != 6223003 || TTernTup(5, false) != 6223003) return 93146;
+        if (TTernTup(6, true) != 21002114 || TTernTup(6, false) != 21002114) return 93147;
+        if (TTernTup(7, true) != 31223014 || TTernTup(7, false) != 5223003) return 93148;
+        if (TTernTup(8, true) != 25222103 || TTernTup(8, false) != 25222103) return 93149;
+        if (TTernTup(9, true) != 31223014 || TTernTup(9, false) != 31223014) return 93150;
+        if (TTernTup(10, true) != 24002013 || TTernTup(10, false) != 25222013) return 93151;
+        if (TTernTup(11, true) != 21002024 || TTernTup(11, false) != 21002024) return 93152;
+        if (TTernTup(12, true) != -776986 || TTernTup(12, false) != 21223014) return 93153;
+        if (TTernTup(13, true) != -776997 || TTernTup(13, false) != 9223003) return 93154;
+        if (TTernTup(14, true) != -775996 || TTernTup(14, false) != 9224004) return 93155;
+        if (TTernTup(15, true) != -776997 || TTernTup(15, false) != 1224004) return 93156;
+        if (TTernTup(16, true) != 3223013 || TTernTup(16, false) != 3223003) return 93157;
+        // TERNLEFT5 repro: tuple element joins move / copy exactly as the declaration join does.
+        TTernTupRepro(false, 0, tr);
+        if (tr[0] != 23 || tr[1] != 21 || tr[2] != 23 || tr[3] != 0 || tr[4] != 1 || tr[5] != 0 || tr[6] != 5) return 93158;
+        TTernTupRepro(true, 0, tr);
+        if (tr[0] != 21 || tr[1] != -1 || tr[2] != 23 || tr[3] != 0 || tr[4] != 0 || tr[5] != 1 || tr[6] != 5) return 93159;
+        TTernTupRepro(false, 1, tr);
+        if (tr[0] != 23 || tr[1] != 21 || tr[2] != 23 || tr[3] != 0 || tr[4] != 1 || tr[5] != 0 || tr[6] != 5) return 93160;
+        TTernTupRepro(true, 1, tr);
+        if (tr[0] != 22 || tr[1] != 21 || tr[2] != 23 || tr[3] != 0 || tr[4] != 1 || tr[5] != 0 || tr[6] != 5) return 93161;
+        TTernTupRepro(false, 2, tr);
+        if (tr[0] != 9 || tr[1] != 21 || tr[2] != 23 || tr[3] != 1 || tr[4] != 0 || tr[5] != 0 || tr[6] != 5) return 93162;
+        TTernTupRepro(true, 2, tr);
+        if (tr[0] != 24 || tr[1] != 21 || tr[2] != 23 || tr[3] != 0 || tr[4] != 1 || tr[5] != 0 || tr[6] != 5) return 93163;
+        // TERNARY pins: a const by-value parameter / const local `move`d by an arm copies (clang).
+        if (TTernConstParam(0, true) != 50512031 || TTernConstParam(0, false) != 60512031) return 93171;
+        if (TTernConstParam(1, true) != 50503030 || TTernConstParam(1, false) != 60503030) return 93172;
+        if (TTernConstParam(2, true) != 50502020 || TTernConstParam(2, false) != 50502020) return 93173;
+        if (TTernConstParam(3, true) != 50530031 || TTernConstParam(3, false) != 60530031) return 93174;
         // TERNLEFT3 A: only the nested join inherits the const leaf; the outer move still moves.
         TlConstNested(true, tr);
         if (tr[0] != 21 || tr[1] != -1 || tr[2] != 23 || tr[3] != 3 || tr[4] != 0 || tr[5] != 1 || tr[6] != 4) return 99789;
@@ -27994,8 +28350,19 @@ extern int main()
     if (mtcK.kind(mtcPick ? mtcH.cpv() : mtcH.mr()) != 2) return 7952;
     cppi.MtConstObj* mtcSpelled = mtcH.cpv();
     if (mtcK.kind(mtcSpelled) != 2 || mtcSpelled->g(mtShort) != 2) return 7953;
-    if (mtcK.kind(mtConstPass(mtcH.cpv())) != 1) return 7954;
+    if (mtcK.kind(mtConstPass(mtcH.cpv())) != 2 || mtcK.kind(mtConstPass(mtcSpelled)) != 2) return 7954;
     if (mtcK.kind(mtConstIdent(mtcH.cpv())) != 1) return 7955;
+    // PTRCONST ACCEPT SET (passes pre-fix too): const param, by value, mutable result.
+    if (mtConstPass(mtcH.cpv())->v * 100 + mtConstReadValue(*mtcH.cpv()) * 10
+            + mtConstReadMutable(mtcH.mp) != 778)
+        return 7959;
+    // Round 2 accept set: a const parameter through a function value, an interface and a generic.
+    function<int((const cppi.MtConstObj)*)> mtcFv = mtConstReadPtr;
+    MtConstReaderImpl mtcRi = default;
+    MtConstReader mtcIr = &mtcRi;
+    if (mtcFv(mtcH.cpv()) * 1000 + mtcFv(mtcSpelled) * 100 + mtcIr.read(mtcH.cpv()) * 10
+            + mtConstGenRead(1, mtcH.cpv()) != 7777)
+        return 79590;
     auto mtcCopy = *mtcAuto;
     if (mtcCopy.g(mtShort) != 102) return 7956;
     // Accept-set of the const-referent write refusal: every write here compiles on master
@@ -30619,6 +30986,20 @@ extern int main()
     if (brlist.e({1, 2}) != 2) return 82348;
     if (brlist.l({1, 2}) != 3) return 82349;
     if (brlist.en({1, 2}) != 2) return 82350;
+    // CARR: data() on a const vector / std::array reference binds the const overload (clang): the
+    // `int* const*` result writes the int behind an element; a mutable vector keeps data().
+    carrDataN = 0;
+    auto carrD = carrConstPtrVec().data();
+    **carrD = 6;
+    **carrConstPtrArr().data() += 1;
+    if (carrReadDataN() != 7 || *carrConstIntVec().data() != 5 || carrConstIntVec().data()[1] != 6) return 82351;
+    auto carrM = carrMutPtrVec().data();
+    *carrM = nullptr;
+    if (carrMutPtrVec()[0] != nullptr) return 82352;
+    *carrCxxPArr[1] = 9;
+    auto carrX = carrCxxPArr[0];
+    *carrX = *carrX + 1;
+    if (carrReadDataN() != 10) return 82353;
     return 0;
 }
 
@@ -32193,6 +32574,754 @@ int DirordRefAggregateLegs()
     if (r != -1 || !DirordSame(wantCopyThrow, 4) || dirord.live != 1) return 57024;
     return 0;
 }
+// BRACEORD: braced elements run left to right ([dcl.init.list]/4) - a class lvalue element is
+// copied before a later element's call runs (g 90, side 92, bump 94 writes the source first).
+int DirordOrderCall() { dirord.C s = dirord.C(1); dirord.T t = { s, dirord.C(dirord.g()) }; return 0; }
+int DirordOrderCallDirect() { dirord.C s = dirord.C(1); dirord.T t { s, dirord.C(dirord.g()) }; return 0; }
+int DirordOrderSide() { dirord.C s = dirord.C(1); dirord.T3 t = { s, dirord.side(), dirord.C(2) }; return t.sum; }
+int DirordOrderSideField() { dirord.Host h = default; dirord.T3 t { h.s, dirord.side(), dirord.C(2) }; return t.sum; }
+int DirordOrderSideGlobal() { dirord.T3 t = { dirord.global, dirord.side(), dirord.C(2) }; return t.sum; }
+int DirordOrderBump() { dirord.C s = dirord.C(1); dirord.T3 t = { s, dirord.bump(s), dirord.C(2) }; return t.sum; }
+int DirordOrderBumpParam(alias dirord.C s) { dirord.T3 t = { s, dirord.bump(s), dirord.C(2) }; return t.sum; }
+int DirordOrderBumpAlias() { dirord.C s = dirord.C(1); return DirordOrderBumpParam(s); }
+int DirordOrderAggregate()
+{
+    dirord.C s = dirord.C(1);
+    dirord.AC3 a = { s, dirord.bump(s), dirord.C(2) };
+    return a.a.v * 100 + a.x * 10 + a.b.v;
+}
+int DirordOrderAggregateFour()
+{
+    dirord.C s = dirord.C(1);
+    dirord.AC4 a = { s, dirord.bump(s), dirord.C(2), dirord.C(3) };
+    return a.a.v * 1000 + a.x * 100 + a.b.v * 10 + a.c.v;
+}
+int DirordOrderRefAggregate()
+{
+    dirord.C q = dirord.C(6);
+    dirord.C s = dirord.C(1);
+    dirord.ARV a = { q, s, dirord.side(), dirord.C(2) };
+    return a.r.v * 1000 + a.a.v * 100 + a.x * 10 + a.b.v;
+}
+int DirordBraceOrderLegs()
+{
+    int[9] wantCall = { 1, 11, 90, 2, 40, 32, 31, 41, 31 };
+    dirord.reset(0);
+    int r = dirord.guard(DirordOrderCall);
+    if (r != 0 || !DirordSame(wantCall, 9) || dirord.live != 1) return 57140;
+    int[5] wantCallThrow = { 1, 11, 90, 31, 31 };
+    dirord.reset(1);
+    r = dirord.guard(DirordOrderCall);
+    if (r != -1 || !DirordSame(wantCallThrow, 5) || dirord.live != 1) return 57141;
+    dirord.reset(0);
+    r = dirord.guard(DirordOrderCallDirect);
+    if (r != 0 || !DirordSame(wantCall, 9) || dirord.live != 1) return 57142;
+    int[9] wantSide = { 1, 11, 92, 2, 46, 32, 31, 47, 31 };
+    dirord.reset(0);
+    r = dirord.guard(DirordOrderSide);
+    if (r != 112 || !DirordSame(wantSide, 9) || dirord.live != 1) return 57143;
+    int[5] wantSideThrow = { 1, 11, 92, 31, 31 };
+    dirord.reset(1);
+    r = dirord.guard(DirordOrderSide);
+    if (r != -1 || !DirordSame(wantSideThrow, 5) || dirord.live != 1) return 57144;
+    dirord.reset(0);
+    r = dirord.guard(DirordOrderSideField);
+    if (r != 112 || !DirordSame(wantSide, 9) || dirord.live != 1) return 57145;
+    int[7] wantSideGlobal = { 11, 92, 2, 46, 32, 31, 47 };
+    dirord.reset(0);
+    r = dirord.guard(DirordOrderSideGlobal);
+    if (r != 112 || !DirordSame(wantSideGlobal, 7) || dirord.live != 1) return 57146;
+    // The copy of s is taken before bump(s) writes it: 102, not 402.
+    int[9] wantBump = { 1, 11, 94, 2, 46, 32, 31, 47, 34 };
+    dirord.reset(0);
+    r = dirord.guard(DirordOrderBump);
+    if (r != 102 || !DirordSame(wantBump, 9) || dirord.live != 1) return 57147;
+    int[5] wantBumpThrow = { 1, 11, 94, 31, 34 };
+    dirord.reset(1);
+    r = dirord.guard(DirordOrderBump);
+    if (r != -1 || !DirordSame(wantBumpThrow, 5) || dirord.live != 1) return 57148;
+    dirord.reset(0);
+    r = dirord.guard(DirordOrderBumpAlias);
+    if (r != 102 || !DirordSame(wantBump, 9) || dirord.live != 1) return 57149;
+    int[7] wantAggregate = { 1, 11, 94, 2, 32, 31, 34 };
+    dirord.reset(0);
+    r = dirord.guard(DirordOrderAggregate);
+    if (r != 102 || !DirordSame(wantAggregate, 7) || dirord.live != 1) return 57150;
+    dirord.reset(1);
+    r = dirord.guard(DirordOrderAggregate);
+    if (r != -1 || !DirordSame(wantBumpThrow, 5) || dirord.live != 1) return 57151;
+    int[9] wantFour = { 1, 11, 94, 2, 3, 33, 32, 31, 34 };
+    dirord.reset(0);
+    r = dirord.guard(DirordOrderAggregateFour);
+    if (r != 1023 || !DirordSame(wantFour, 9) || dirord.live != 1) return 57152;
+    int[9] wantRefAggregate = { 6, 1, 11, 92, 2, 32, 31, 31, 36 };
+    dirord.reset(0);
+    r = dirord.guard(DirordOrderRefAggregate);
+    if (r != 6112 || !DirordSame(wantRefAggregate, 9) || dirord.live != 1) return 57153;
+    return 0;
+}
+// REFPARAM: `move s` hands the wrapper s itself, a later class lvalue (or `.` path) of an
+// aggregate is copied in the wrapper, and `x++` on an unreachable local is quiet: all run in order.
+int RefparamMoveBump() { dirord.C s = dirord.C(1); dirord.T3 t = { move s, dirord.bump(s), dirord.C(2) }; return t.sum; }
+int RefparamMoveBumpField() { dirord.Host h = default; dirord.T3 t { move h.s, dirord.bump(h.s), dirord.C(2) }; return t.sum; }
+int RefparamMoveCall() { dirord.C s = dirord.C(1); dirord.T t = { move s, dirord.C(dirord.g()) }; return 0; }
+int RefparamAggregateLater()
+{
+    dirord.C s = dirord.C(1);
+    dirord.AC4 a = { s, dirord.bump(s), s, dirord.C(2) };
+    return a.a.v * 1000 + a.x * 100 + a.b.v * 10 + a.c.v;
+}
+int RefparamAggregateLaterField()
+{
+    dirord.Host h = default;
+    dirord.AC4 a = { h.s, dirord.bump(h.s), h.s, dirord.C(2) };
+    return a.a.v * 1000 + a.x * 100 + a.b.v * 10 + a.c.v;
+}
+int RefparamAggregatePrvalueLvalue()
+{
+    dirord.C s = dirord.C(1);
+    dirord.AC3 a = { dirord.C(5), 7, s };
+    return a.a.v * 100 + a.x * 10 + a.b.v;
+}
+int RefparamSideStep()
+{
+    dirord.C s = dirord.C(1);
+    int x = 2;
+    dirord.T3 t = { s, dirord.side(), dirord.C(x++) };
+    return t.sum * 10 + x;
+}
+int RefparamLaterMove()
+{
+    dirord.C s = dirord.C(1);
+    dirord.C u = dirord.C(4);
+    dirord.AC4 a = { s, dirord.bump(s), move u, dirord.C(2) };
+    return a.a.v * 1000 + a.x * 100 + a.b.v * 10 + a.c.v;
+}
+// `new K{move s, ...}` and `K(move s, ...)` move s into the parameter at its position.
+int RefparamNewMoveBump()
+{
+    dirord.C s = dirord.C(1);
+    dirord.T3* t = new dirord.T3 { move s, dirord.bump(s), dirord.C(2) };
+    int r = t->sum;
+    delete t;
+    return r;
+}
+int RefparamNewMoveCall()
+{
+    dirord.C s = dirord.C(1);
+    dirord.T* t = new dirord.T { move s, dirord.C(dirord.g()) };
+    delete t;
+    return 0;
+}
+int RefparamParenMoveBump() { dirord.C s = dirord.C(1); dirord.T3 t = dirord.T3(move s, dirord.bump(s), dirord.C(2)); return t.sum; }
+int RefparamNewCopyOnly()
+{
+    dirord.CO s = dirord.CO(1);
+    dirord.TCO* t = new dirord.TCO { move s, dirord.bumpCO(s), dirord.C(2) };
+    int r = t->sum;
+    delete t;
+    return r;
+}
+int RefparamParenCopyOnly() { dirord.CO s = dirord.CO(1); dirord.TCO t = dirord.TCO(move s, dirord.bumpCO(s), dirord.C(2)); return t.sum; }
+int RefparamNewDeletedMove()
+{
+    dirord.DMO s = dirord.DMO(1);
+    dirord.TDMO* t = new dirord.TDMO { move s, dirord.bumpDMO(s), dirord.C(2) };
+    int r = t->sum;
+    delete t;
+    return r;
+}
+int RefparamBraceOrderLegs()
+{
+    // 102: s is moved into the parameter before bump(s) writes it (master 402).
+    int[9] wantMove = { 1, 21, 94, 2, 46, 32, 31, 47, 34 };
+    dirord.reset(0);
+    int r = dirord.guard(RefparamMoveBump);
+    if (r != 102 || !DirordSame(wantMove, 9) || dirord.live != 1) return 57163;
+    int[5] wantMoveThrow = { 1, 21, 94, 31, 34 };
+    dirord.reset(1);
+    r = dirord.guard(RefparamMoveBump);
+    if (r != -1 || !DirordSame(wantMoveThrow, 5) || dirord.live != 1) return 57164;
+    dirord.reset(0);
+    r = dirord.guard(RefparamMoveBumpField);
+    if (r != 102 || !DirordSame(wantMove, 9) || dirord.live != 1) return 57165;
+    int[9] wantMoveCall = { 1, 21, 90, 2, 40, 32, 31, 41, 31 };
+    dirord.reset(0);
+    r = dirord.guard(RefparamMoveCall);
+    if (r != 0 || !DirordSame(wantMoveCall, 9) || dirord.live != 1) return 57166;
+    int[5] wantMoveCallThrow = { 1, 21, 90, 31, 31 };
+    dirord.reset(1);
+    r = dirord.guard(RefparamMoveCall);
+    if (r != -1 || !DirordSame(wantMoveCallThrow, 5) || dirord.live != 1) return 57167;
+    // 1042: the first copy of s precedes bump(s), the second follows it (master 4042).
+    int[9] wantLater = { 1, 11, 94, 14, 2, 32, 34, 31, 34 };
+    dirord.reset(0);
+    r = dirord.guard(RefparamAggregateLater);
+    if (r != 1042 || !DirordSame(wantLater, 9) || dirord.live != 1) return 57168;
+    int[7] wantLaterThrow = { 1, 11, 94, 14, 34, 31, 34 };
+    dirord.reset(1);
+    r = dirord.guard(RefparamAggregateLater);
+    if (r != -1 || !DirordSame(wantLaterThrow, 7) || dirord.live != 1) return 57169;
+    dirord.reset(0);
+    r = dirord.guard(RefparamAggregateLaterField);
+    if (r != 1042 || !DirordSame(wantLater, 9) || dirord.live != 1) return 57170;
+    // C(5) is built in place, not moved (master 5 25 11 35).
+    int[6] wantPrvalueLvalue = { 1, 5, 11, 31, 35, 31 };
+    dirord.reset(0);
+    r = dirord.guard(RefparamAggregatePrvalueLvalue);
+    if (r != 571 || !DirordSame(wantPrvalueLvalue, 6) || dirord.live != 1) return 57171;
+    int[9] wantStep = { 1, 11, 92, 2, 46, 32, 31, 47, 31 };
+    dirord.reset(0);
+    r = dirord.guard(RefparamSideStep);
+    if (r != 1123 || !DirordSame(wantStep, 9) || dirord.live != 1) return 57172;
+    int[5] wantStepThrow = { 1, 11, 92, 31, 31 };
+    dirord.reset(1);
+    r = dirord.guard(RefparamSideStep);
+    if (r != -1 || !DirordSame(wantStepThrow, 5) || dirord.live != 1) return 57173;
+    // A later `move u` is moved inside the wrapper, after the copy of s and bump(s): 1042.
+    int[11] wantLaterMove = { 1, 4, 11, 94, 24, 2, 32, 34, 31, 34, 34 };
+    dirord.reset(0);
+    r = dirord.guard(RefparamLaterMove);
+    if (r != 1042 || !DirordSame(wantLaterMove, 11) || dirord.live != 1) return 57177;
+    int[9] wantLaterMoveThrow = { 1, 4, 11, 94, 24, 34, 31, 34, 34 };
+    dirord.reset(1);
+    r = dirord.guard(RefparamLaterMove);
+    if (r != -1 || !DirordSame(wantLaterMoveThrow, 9) || dirord.live != 1) return 57178;
+    // 102: s is moved into the new object's parameter before bump(s) (master 402).
+    dirord.reset(0);
+    r = dirord.guard(RefparamNewMoveBump);
+    if (r != 102 || !DirordSame(wantMove, 9) || dirord.live != 1) return 57179;
+    dirord.reset(1);
+    r = dirord.guard(RefparamNewMoveBump);
+    if (r != -1 || !DirordSame(wantMoveThrow, 5) || dirord.live != 1) return 57180;
+    dirord.reset(0);
+    r = dirord.guard(RefparamNewMoveCall);
+    if (r != 0 || !DirordSame(wantMoveCall, 9) || dirord.live != 1
+        || dirord.allocations != 1 || dirord.frees != 1) return 57181;
+    dirord.reset(1);
+    r = dirord.guard(RefparamNewMoveCall);
+    if (r != -1 || !DirordSame(wantMoveCallThrow, 5) || dirord.live != 1
+        || dirord.allocations != 1 || dirord.frees != 1) return 57182;
+    dirord.reset(0);
+    r = dirord.guard(RefparamParenMoveBump);
+    if (r != 102 || !DirordSame(wantMove, 9) || dirord.live != 1) return 57183;
+    dirord.reset(1);
+    r = dirord.guard(RefparamParenMoveBump);
+    if (r != -1 || !DirordSame(wantMoveThrow, 5) || dirord.live != 1) return 57184;
+    // No move ctor: `move s` copies at its position, before bump (102, master 402).
+    int[9] wantCopyOnly = { 1, 11, 94, 2, 46, 32, 31, 47, 34 };
+    int[5] wantCopyOnlyThrow = { 1, 11, 94, 31, 34 };
+    dirord.reset(0);
+    r = dirord.guard(RefparamNewCopyOnly);
+    if (r != 102 || !DirordSame(wantCopyOnly, 9) || dirord.live != 1) return 57185;
+    dirord.reset(1);
+    r = dirord.guard(RefparamNewCopyOnly);
+    if (r != -1 || !DirordSame(wantCopyOnlyThrow, 5) || dirord.live != 1) return 57186;
+    dirord.reset(0);
+    r = dirord.guard(RefparamParenCopyOnly);
+    if (r != 102 || !DirordSame(wantCopyOnly, 9) || dirord.live != 1) return 57187;
+    dirord.reset(1);
+    r = dirord.guard(RefparamParenCopyOnly);
+    if (r != -1 || !DirordSame(wantCopyOnlyThrow, 5) || dirord.live != 1) return 57188;
+    // Pin, master value: clang refuses this case (call to deleted constructor); no copy fallback.
+    dirord.reset(0);
+    r = dirord.guard(RefparamNewDeletedMove);
+    if (r != 402) return 57189;
+    return 0;
+}
+// REFCALL: `move u` at a C++ call argument moves at its position (master moved it late, 702);
+// a C++ global (or a by-value field path on one) and `&h` of a local stay in order in a brace.
+int RefcallMoveBump() { refcall.C u = refcall.C(4); return refcall.take(move u, refcall.bump(u), refcall.C(2)); }
+int RefcallMoveSide() { refcall.C u = refcall.C(4); return refcall.take(move u, refcall.side(), refcall.C(2)); }
+int RefcallMoveCopyOnly() { refcall.CO u = refcall.CO(4); return refcall.takeCO(move u, refcall.bumpCO(u), refcall.C(2)); }
+int RefcallMoveMember() { refcall.C u = refcall.C(4); refcall.M m = default; return m.take(move u, refcall.bump(u), refcall.C(2)); }
+int RefcallMoveField() { refcall.Host h = default; return refcall.take(move h.s, refcall.bump(h.s), refcall.C(2)); }
+int RefcallMoveGlobal() { refcall.gs.v = 5; return refcall.take(move refcall.gs, refcall.bump(refcall.gs), refcall.C(2)); }
+int RefcallBraceGlobal()
+{
+    refcall.gs.v = 5;
+    refcall.AC4 a = { refcall.gs, refcall.bump(refcall.gs), refcall.gs, refcall.C(2) };
+    return a.a.v * 1000 + a.x * 100 + a.b.v * 10 + a.c.v;
+}
+int RefcallBraceGlobalMove() { refcall.gs.v = 5; refcall.T3 t = { move refcall.gs, refcall.bump(refcall.gs), refcall.C(2) }; return t.sum; }
+int RefcallBraceGlobalCopy() { refcall.gs.v = 5; refcall.T3 t = { refcall.gs, refcall.bump(refcall.gs), refcall.C(2) }; return t.sum; }
+int RefcallBraceGlobalField()
+{
+    refcall.gh.s.v = 1;
+    refcall.AC4 a = { refcall.gh.s, refcall.bump(refcall.gh.s), refcall.gh.s, refcall.C(2) };
+    return a.a.v * 1000 + a.x * 100 + a.b.v * 10 + a.c.v;
+}
+int RefcallBraceAddress() { refcall.Host h = default; refcall.T3 t { h.s, refcall.bumpHost(&h), refcall.C(2) }; return t.sum; }
+int RefcallBraceAddressAggregate()
+{
+    refcall.Host h = default;
+    refcall.AC4 a { h.s, refcall.bumpHost(&h), h.s, refcall.C(2) };
+    return a.a.v * 1000 + a.x * 100 + a.b.v * 10 + a.c.v;
+}
+bool RefcallSame(int* want, int n)
+{
+    if (refcall.count != n) return false;
+    for (int i = 0; i < n; i++)
+        if (refcall.events[i] != want[i]) return false;
+    return true;
+}
+int RefcallLegs()
+{
+    // 402: u is moved into the parameter before bump(u) writes it (master 702).
+    int[7] wantMove = { 4, 24, 94, 2, 32, 34, 37 };
+    refcall.reset(0);
+    int r = refcall.guard(RefcallMoveBump);
+    if (r != 402 || !RefcallSame(wantMove, 7) || refcall.live != 2) return 57190;
+    int[5] wantMoveThrow = { 4, 24, 94, 34, 37 };
+    refcall.reset(1);
+    r = refcall.guard(RefcallMoveBump);
+    if (r != -1 || !RefcallSame(wantMoveThrow, 5) || refcall.live != 2) return 57191;
+    int[7] wantSide = { 4, 24, 92, 2, 32, 34, 34 };
+    refcall.reset(0);
+    r = refcall.guard(RefcallMoveSide);
+    if (r != 412 || !RefcallSame(wantSide, 7) || refcall.live != 2) return 57192;
+    int[5] wantSideThrow = { 4, 24, 92, 34, 34 };
+    refcall.reset(1);
+    r = refcall.guard(RefcallMoveSide);
+    if (r != -1 || !RefcallSame(wantSideThrow, 5) || refcall.live != 2) return 57193;
+    // No move ctor: `move u` copies at its position (14).
+    int[7] wantCopyOnly = { 4, 14, 94, 2, 32, 34, 37 };
+    refcall.reset(0);
+    r = refcall.guard(RefcallMoveCopyOnly);
+    if (r != 402 || !RefcallSame(wantCopyOnly, 7) || refcall.live != 2) return 57194;
+    int[5] wantCopyOnlyThrow = { 4, 14, 94, 34, 37 };
+    refcall.reset(1);
+    r = refcall.guard(RefcallMoveCopyOnly);
+    if (r != -1 || !RefcallSame(wantCopyOnlyThrow, 5) || refcall.live != 2) return 57195;
+    refcall.reset(0);
+    r = refcall.guard(RefcallMoveMember);
+    if (r != 402 || !RefcallSame(wantMove, 7) || refcall.live != 2) return 57196;
+    int[7] wantField = { 1, 21, 94, 2, 32, 31, 34 };
+    refcall.reset(0);
+    r = refcall.guard(RefcallMoveField);
+    if (r != 102 || !RefcallSame(wantField, 7) || refcall.live != 2) return 57197;
+    int[5] wantGlobal = { 25, 94, 2, 32, 35 };
+    refcall.reset(0);
+    r = refcall.guard(RefcallMoveGlobal);
+    if (r != 502 || !RefcallSame(wantGlobal, 5) || refcall.live != 2) return 57198;
+    int[3] wantGlobalThrow = { 25, 94, 35 };
+    refcall.reset(1);
+    r = refcall.guard(RefcallMoveGlobal);
+    if (r != -1 || !RefcallSame(wantGlobalThrow, 3) || refcall.live != 2) return 57199;
+    // 5082: the first copy of the global precedes bump, the second follows it (master 8082).
+    int[7] wantBrace = { 15, 94, 18, 2, 32, 38, 35 };
+    refcall.reset(0);
+    r = refcall.guard(RefcallBraceGlobal);
+    if (r != 5082 || !RefcallSame(wantBrace, 7) || refcall.live != 2) return 57200;
+    int[5] wantBraceThrow = { 15, 94, 18, 38, 35 };
+    refcall.reset(1);
+    r = refcall.guard(RefcallBraceGlobal);
+    if (r != -1 || !RefcallSame(wantBraceThrow, 5) || refcall.live != 2) return 57201;
+    int[7] wantBraceMove = { 25, 94, 2, 46, 32, 35, 47 };
+    refcall.reset(0);
+    r = refcall.guard(RefcallBraceGlobalMove);
+    if (r != 502 || !RefcallSame(wantBraceMove, 7) || refcall.live != 2) return 57202;
+    int[7] wantBraceCopy = { 15, 94, 2, 46, 32, 35, 47 };
+    refcall.reset(0);
+    r = refcall.guard(RefcallBraceGlobalCopy);
+    if (r != 502 || !RefcallSame(wantBraceCopy, 7) || refcall.live != 2) return 57203;
+    int[7] wantBraceField = { 11, 94, 14, 2, 32, 34, 31 };
+    refcall.reset(0);
+    r = refcall.guard(RefcallBraceGlobalField);
+    if (r != 1042 || !RefcallSame(wantBraceField, 7) || refcall.live != 2) return 57204;
+    int[5] wantBraceFieldThrow = { 11, 94, 14, 34, 31 };
+    refcall.reset(1);
+    r = refcall.guard(RefcallBraceGlobalField);
+    if (r != -1 || !RefcallSame(wantBraceFieldThrow, 5) || refcall.live != 2) return 57205;
+    // 102: `bumpHost(&h)` is captured, so h.s is copied before it runs (master 402).
+    int[9] wantAddress = { 1, 11, 94, 2, 46, 32, 31, 47, 34 };
+    refcall.reset(0);
+    r = refcall.guard(RefcallBraceAddress);
+    if (r != 102 || !RefcallSame(wantAddress, 9) || refcall.live != 2) return 57206;
+    int[5] wantAddressThrow = { 1, 11, 94, 31, 34 };
+    refcall.reset(1);
+    r = refcall.guard(RefcallBraceAddress);
+    if (r != -1 || !RefcallSame(wantAddressThrow, 5) || refcall.live != 2) return 57207;
+    int[9] wantAddressAggregate = { 1, 11, 94, 14, 2, 32, 34, 31, 34 };
+    refcall.reset(0);
+    r = refcall.guard(RefcallBraceAddressAggregate);
+    if (r != 1042 || !RefcallSame(wantAddressAggregate, 9) || refcall.live != 2) return 57208;
+    int[7] wantAddressAggregateThrow = { 1, 11, 94, 14, 34, 31, 34 };
+    refcall.reset(1);
+    r = refcall.guard(RefcallBraceAddressAggregate);
+    if (r != -1 || !RefcallSame(wantAddressAggregateThrow, 7) || refcall.live != 2) return 57209;
+    refcall.gs.v = 5;
+    refcall.gh.s.v = 1;
+    return 0;
+}
+// CXXCALL: a C++ `thread_local` global is initialized on its first use (master read 0); `move u`
+// into a base-class, a converting-constructor or an operator<< by-value parameter moves at its position.
+int CxxcallTlsRead() { return cxxcall.tg.v; }
+int CxxcallTlsBrace() { cxxcall.T3 t { cxxcall.tg, cxxcall.bump(cxxcall.tg), cxxcall.C(2) }; return t.sum; }
+int CxxcallMoveDerived() { cxxcall.CD u = cxxcall.CD(4); return cxxcall.take(move u, cxxcall.bump(u), cxxcall.C(2)); }
+int CxxcallMoveDerivedCopyOnly() { cxxcall.COD u = cxxcall.COD(4); return cxxcall.takeCO(move u, cxxcall.bumpCO(u), cxxcall.C(2)); }
+int CxxcallMoveMemberDerived() { cxxcall.CD u = cxxcall.CD(4); cxxcall.M m = default; return m.take(move u, cxxcall.bump(u), cxxcall.C(2)); }
+int CxxcallMoveConvert() { cxxcall.C u = cxxcall.C(4); return cxxcall.takeW(move u, cxxcall.bump(u), cxxcall.C(2)); }
+int CxxcallMoveConvertCopyOnly() { cxxcall.C u = cxxcall.C(4); return cxxcall.takeWC(move u, cxxcall.bump(u), cxxcall.C(2)); }
+int CxxcallMoveConvertInert() { cxxcall.C u = cxxcall.C(4); return cxxcall.takeW(move u, 1, cxxcall.C(2)); }
+int CxxcallMoveConvertTrivial() { cxxcall.C u = cxxcall.C(4); return cxxcall.takeTT(move u, cxxcall.bump(u), cxxcall.C(2)); }
+int CxxcallMoveConvertTrivialDtor() { cxxcall.C u = cxxcall.C(4); return cxxcall.takeTTC(move u, cxxcall.bump(u), cxxcall.C(2)); }
+int CxxcallMoveConvertNoCopy() { cxxcall.C u = cxxcall.C(4); return cxxcall.takeTTD(move u, 1, cxxcall.C(2)); }
+int CxxcallMoveConvertNoCopyBump() { cxxcall.C u = cxxcall.C(4); return cxxcall.takeTTD(move u, cxxcall.bump(u), cxxcall.C(2)); }
+int CxxcallMoveShift() { cxxcall.C u = cxxcall.C(4); return (move u) << cxxcall.bump(u); }
+// CXXCALL2: takeO(WI, int, CI) is refused at registration beside takeO(int, int, int); clang ranks both.
+int CxxcallRefusedOverload() { cxxcall.CI u = cxxcall.CI(4); return cxxcall.takeO(move u, cxxcall.bumpCI(u), cxxcall.CI(2)); }
+int CxxcallMemberShift() { cxxcall.MO u = cxxcall.MO(4); return (move u) << cxxcall.bumpMO(u); }
+int CxxcallMemberShiftInert() { cxxcall.MO u = cxxcall.MO(4); return (move u) << 1; }
+int CxxcallMemberShiftConst() { cxxcall.MO u = cxxcall.MO(4); return (move u) >> cxxcall.bumpMO(u); }
+int CxxcallMoveTemplate() { cxxcall.C u = cxxcall.C(4); return cxxcall.tt(move u, cxxcall.bump(u), cxxcall.C(2)); }
+int CxxcallMoveTemplateConvert() { cxxcall.C u = cxxcall.C(4); return cxxcall.ttW(move u, cxxcall.bump(u), cxxcall.C(2)); }
+int CxxcallMoveConversionOperator() { cxxcall.CI u = cxxcall.CI(4); return cxxcall.takeI(move u, cxxcall.bumpCI(u), cxxcall.C(2)); }
+int CxxcallMoveTemplateConvertI() { cxxcall.CI u = cxxcall.CI(4); return cxxcall.ttWI(move u, cxxcall.bumpCI(u), cxxcall.C(2)); }
+int CxxcallRefConversionMove() { cxxcall.CR u = cxxcall.CR(4); return cxxcall.takeID(move u, cxxcall.bumpCR(u), cxxcall.C(2)); }
+int CxxcallRefConversionLvalue() { cxxcall.CR u = cxxcall.CR(4); return cxxcall.takeID(u, 1, cxxcall.C(2)); }
+int CxxcallRefConversionChar() { cxxcall.CR u = cxxcall.CR(4); return cxxcall.takeIC(u); }
+int CxxcallRefConversionLongLong() { cxxcall.CR u = cxxcall.CR(4); return cxxcall.takeIL(u); }
+int CxxcallRefConversionDecl() { cxxcall.CR u = cxxcall.CR(4); double d = u; return (int)(d * 10.0); }
+int CxxcallRefConversionCast() { cxxcall.CRD u = cxxcall.CRD(4.5); int i = (int)u; return cxxcall.takeIInt(i); }
+bool CxxcallSame(int* want, int n)
+{
+    if (cxxcall.count != n) return false;
+    for (int i = 0; i < n; i++)
+        if (cxxcall.events[i] != want[i]) return false;
+    return true;
+}
+// CXXCALL6 r1: a CFlat-declared enum, which (unlike a C++ enum) takes int implicitly.
+enum CxxcallCfEnum : int { CxxcallCfA = 0, CxxcallCfB = 1, CxxcallCfC = 2, CxxcallCfD = 3 };
+int CxxcallTakeCfEnum(CxxcallCfEnum x) { return (int)x; }
+int CxxcallLegs()
+{
+    // The first read runs tg's initializer (event 6); tg stays live (1) for every later leg.
+    int[1] wantTls = { 6 };
+    cxxcall.reset(0);
+    int r = cxxcall.guard(CxxcallTlsRead);
+    if (r != 6 || !CxxcallSame(wantTls, 1) || cxxcall.live != 1) return 57210;
+    int[7] wantTlsBrace = { 16, 94, 2, 46, 32, 36, 47 };
+    cxxcall.reset(0);
+    r = cxxcall.guard(CxxcallTlsBrace);
+    if (r != 602 || !CxxcallSame(wantTlsBrace, 7) || cxxcall.live != 1) return 57211;
+    int[3] wantTlsBraceThrow = { 19, 94, 39 };
+    cxxcall.reset(1);
+    r = cxxcall.guard(CxxcallTlsBrace);
+    if (r != -1 || !CxxcallSame(wantTlsBraceThrow, 3) || cxxcall.live != 1) return 57212;
+    // 402: the base subobject is moved (24) before bump(u) (master 702, moved late).
+    int[7] wantDerived = { 4, 24, 94, 2, 32, 34, 37 };
+    int[5] wantDerivedThrow = { 4, 24, 94, 34, 37 };
+    cxxcall.reset(0);
+    r = cxxcall.guard(CxxcallMoveDerived);
+    if (r != 402 || !CxxcallSame(wantDerived, 7) || cxxcall.live != 1) return 57213;
+    cxxcall.reset(1);
+    r = cxxcall.guard(CxxcallMoveDerived);
+    if (r != -1 || !CxxcallSame(wantDerivedThrow, 5) || cxxcall.live != 1) return 57214;
+    cxxcall.reset(0);
+    r = cxxcall.guard(CxxcallMoveMemberDerived);
+    if (r != 402 || !CxxcallSame(wantDerived, 7) || cxxcall.live != 1) return 57215;
+    cxxcall.reset(1);
+    r = cxxcall.guard(CxxcallMoveMemberDerived);
+    if (r != -1 || !CxxcallSame(wantDerivedThrow, 5) || cxxcall.live != 1) return 57216;
+    // A base with no move ctor copies its slice (14) at the argument's position.
+    int[7] wantDerivedCopyOnly = { 4, 14, 94, 2, 32, 34, 37 };
+    cxxcall.reset(0);
+    r = cxxcall.guard(CxxcallMoveDerivedCopyOnly);
+    if (r != 402 || !CxxcallSame(wantDerivedCopyOnly, 7) || cxxcall.live != 1) return 57217;
+    int[5] wantDerivedCopyOnlyThrow = { 4, 14, 94, 34, 37 };
+    cxxcall.reset(1);
+    r = cxxcall.guard(CxxcallMoveDerivedCopyOnly);
+    if (r != -1 || !CxxcallSame(wantDerivedCopyOnlyThrow, 5) || cxxcall.live != 1) return 57218;
+    // W(C&&) (90) builds the parameter first; W(const C&) (89) when that is the only converting ctor.
+    int[7] wantConvert = { 4, 90, 94, 2, 32, 88, 37 };
+    cxxcall.reset(0);
+    r = cxxcall.guard(CxxcallMoveConvert);
+    if (r != 402 || !CxxcallSame(wantConvert, 7) || cxxcall.live != 1) return 57219;
+    int[5] wantConvertThrow = { 4, 90, 94, 88, 37 };
+    cxxcall.reset(1);
+    r = cxxcall.guard(CxxcallMoveConvert);
+    if (r != -1 || !CxxcallSame(wantConvertThrow, 5) || cxxcall.live != 1) return 57220;
+    int[7] wantConvertCopyOnly = { 4, 89, 94, 2, 32, 88, 37 };
+    cxxcall.reset(0);
+    r = cxxcall.guard(CxxcallMoveConvertCopyOnly);
+    if (r != 402 || !CxxcallSame(wantConvertCopyOnly, 7) || cxxcall.live != 1) return 57221;
+    int[5] wantConvertCopyOnlyThrow = { 4, 89, 94, 88, 37 };
+    cxxcall.reset(1);
+    r = cxxcall.guard(CxxcallMoveConvertCopyOnly);
+    if (r != -1 || !CxxcallSame(wantConvertCopyOnlyThrow, 5) || cxxcall.live != 1) return 57222;
+    // W is built before C(2) even when the argument between them is a constant.
+    int[6] wantConvertInert = { 4, 90, 2, 32, 88, 34 };
+    cxxcall.reset(0);
+    r = cxxcall.guard(CxxcallMoveConvertInert);
+    if (r != 412 || !CxxcallSame(wantConvertInert, 6) || cxxcall.live != 1) return 57223;
+    int[4] wantConvertInertThrow = { 4, 90, 88, 34 };
+    cxxcall.reset(1);
+    r = cxxcall.guard(CxxcallMoveConvertInert);
+    if (r != -1 || !CxxcallSame(wantConvertInertThrow, 4) || cxxcall.live != 1) return 57224;
+    // 40: the by-value operator<< operand is moved before bump(u) (master 70).
+    int[5] wantShift = { 4, 24, 94, 34, 37 };
+    cxxcall.reset(0);
+    r = cxxcall.guard(CxxcallMoveShift);
+    if (r != 40 || !CxxcallSame(wantShift, 5) || cxxcall.live != 1) return 57225;
+    // A trivial TT(C&&) (92) also converts at its position (master 702, converted late).
+    int[6] wantConvertTrivial = { 4, 92, 94, 2, 32, 37 };
+    cxxcall.reset(0);
+    r = cxxcall.guard(CxxcallMoveConvertTrivial);
+    if (r != 402 || !CxxcallSame(wantConvertTrivial, 6) || cxxcall.live != 1) return 57226;
+    int[4] wantConvertTrivialThrow = { 4, 92, 94, 37 };
+    cxxcall.reset(1);
+    r = cxxcall.guard(CxxcallMoveConvertTrivial);
+    if (r != -1 || !CxxcallSame(wantConvertTrivialThrow, 4) || cxxcall.live != 1) return 57227;
+    // TTC has a trivial dtor but a user copy ctor: TTC(C&&) (97) still runs at its position, no copy (98).
+    int[6] wantConvertTrivialDtor = { 4, 97, 94, 2, 32, 37 };
+    cxxcall.reset(0);
+    r = cxxcall.guard(CxxcallMoveConvertTrivialDtor);
+    if (r != 402 || !CxxcallSame(wantConvertTrivialDtor, 6) || cxxcall.live != 1) return 57228;
+    int[4] wantConvertTrivialDtorThrow = { 4, 97, 94, 37 };
+    cxxcall.reset(1);
+    r = cxxcall.guard(CxxcallMoveConvertTrivialDtor);
+    if (r != -1 || !CxxcallSame(wantConvertTrivialDtorThrow, 4) || cxxcall.live != 1) return 57229;
+    // TTD is neither copyable nor movable: built in place by TTD(C&&) (96), never refused.
+    int[5] wantConvertNoCopy = { 4, 96, 2, 32, 34 };
+    cxxcall.reset(0);
+    r = cxxcall.guard(CxxcallMoveConvertNoCopy);
+    if (r != 412 || !CxxcallSame(wantConvertNoCopy, 5) || cxxcall.live != 1) return 57230;
+    int[3] wantConvertNoCopyThrow = { 4, 96, 34 };
+    cxxcall.reset(1);
+    r = cxxcall.guard(CxxcallMoveConvertNoCopy);
+    if (r != -1 || !CxxcallSame(wantConvertNoCopyThrow, 3) || cxxcall.live != 1) return 57231;
+    int[6] wantConvertNoCopyBump = { 4, 96, 94, 2, 32, 37 };
+    cxxcall.reset(0);
+    r = cxxcall.guard(CxxcallMoveConvertNoCopyBump);
+    if (r != 402 || !CxxcallSame(wantConvertNoCopyBump, 6) || cxxcall.live != 1) return 57232;
+    int[4] wantConvertNoCopyBumpThrow = { 4, 96, 94, 37 };
+    cxxcall.reset(1);
+    r = cxxcall.guard(CxxcallMoveConvertNoCopyBump);
+    if (r != -1 || !CxxcallSame(wantConvertNoCopyBumpThrow, 4) || cxxcall.live != 1) return 57233;
+    // CXXCALL2: clang picks takeO(WI, ...) through WI(CI&&) (90) at its position (master 7: the int overload).
+    int[7] wantRefusedOverload = { 4, 90, 94, 2, 32, 88, 37 };
+    cxxcall.reset(0);
+    r = cxxcall.guard(CxxcallRefusedOverload);
+    if (r != 402 || !CxxcallSame(wantRefusedOverload, 7) || cxxcall.live != 1) return 57234;
+    // A member operator binds `move u` as its object: nothing moves, bump(u) is seen (master 0 / 1 / 1000).
+    int[3] wantMemberShift = { 4, 94, 37 };
+    cxxcall.reset(0);
+    r = cxxcall.guard(CxxcallMemberShift);
+    if (r != 70 || !CxxcallSame(wantMemberShift, 3) || cxxcall.live != 1) return 57235;
+    int[2] wantMemberShiftInert = { 4, 34 };
+    cxxcall.reset(0);
+    r = cxxcall.guard(CxxcallMemberShiftInert);
+    if (r != 41 || !CxxcallSame(wantMemberShiftInert, 2) || cxxcall.live != 1) return 57236;
+    cxxcall.reset(0);
+    r = cxxcall.guard(CxxcallMemberShiftConst);
+    if (r != 1070 || !CxxcallSame(wantMemberShift, 3) || cxxcall.live != 1) return 57237;
+    // A deduced template's by-value parameter moves at its position (master 702, moved late).
+    int[7] wantMoveTemplate = { 4, 24, 94, 2, 32, 34, 37 };
+    cxxcall.reset(0);
+    r = cxxcall.guard(CxxcallMoveTemplate);
+    if (r != 402 || !CxxcallSame(wantMoveTemplate, 7) || cxxcall.live != 1) return 57238;
+    int[5] wantMoveTemplateThrow = { 4, 24, 94, 34, 37 };
+    cxxcall.reset(1);
+    r = cxxcall.guard(CxxcallMoveTemplate);
+    if (r != -1 || !CxxcallSame(wantMoveTemplateThrow, 5) || cxxcall.live != 1) return 57239;
+    int[7] wantMoveTemplateConvert = { 4, 90, 94, 2, 32, 88, 37 };
+    cxxcall.reset(0);
+    r = cxxcall.guard(CxxcallMoveTemplateConvert);
+    if (r != 402 || !CxxcallSame(wantMoveTemplateConvert, 7) || cxxcall.live != 1) return 57240;
+    int[5] wantMoveTemplateConvertThrow = { 4, 90, 94, 88, 37 };
+    cxxcall.reset(1);
+    r = cxxcall.guard(CxxcallMoveTemplateConvert);
+    if (r != -1 || !CxxcallSame(wantMoveTemplateConvertThrow, 5) || cxxcall.live != 1) return 57241;
+    // operator int (93) on `move u` into an int parameter runs at its position (master 702, late).
+    int[6] wantConversionOperator = { 4, 93, 94, 2, 32, 37 };
+    cxxcall.reset(0);
+    r = cxxcall.guard(CxxcallMoveConversionOperator);
+    if (r != 402 || !CxxcallSame(wantConversionOperator, 6) || cxxcall.live != 1) return 57242;
+    int[4] wantConversionOperatorThrow = { 4, 93, 94, 37 };
+    cxxcall.reset(1);
+    r = cxxcall.guard(CxxcallMoveConversionOperator);
+    if (r != -1 || !CxxcallSame(wantConversionOperatorThrow, 4) || cxxcall.live != 1) return 57243;
+    // A throwing conversion at the argument's position unwinds only what was built before it:
+    // never the later C(2) / CI(2) temp (once destroyed unbuilt, live 0).
+    int[3] wantConversionOperatorConvertThrow = { 4, 93, 34 };
+    cxxcall.reset(2);
+    r = cxxcall.guard(CxxcallMoveConversionOperator);
+    if (r != -1 || !CxxcallSame(wantConversionOperatorConvertThrow, 3) || cxxcall.live != 1) return 57244;
+    int[2] wantConvertCtorThrow = { 4, 34 };
+    cxxcall.reset(2);
+    r = cxxcall.guard(CxxcallRefusedOverload);
+    if (r != -1 || !CxxcallSame(wantConvertCtorThrow, 2) || cxxcall.live != 1) return 57245;
+    int[7] wantMoveTemplateConvertI = { 4, 90, 94, 2, 32, 88, 37 };
+    cxxcall.reset(0);
+    r = cxxcall.guard(CxxcallMoveTemplateConvertI);
+    if (r != 402 || !CxxcallSame(wantMoveTemplateConvertI, 7) || cxxcall.live != 1) return 57246;
+    cxxcall.reset(2);
+    r = cxxcall.guard(CxxcallMoveTemplateConvertI);
+    if (r != -1 || !CxxcallSame(wantConvertCtorThrow, 2) || cxxcall.live != 1) return 57247;
+    // CXXCALL3: operator const int& (93) into a double / char / long long parameter loads the int, then
+    // converts (master: module verify "Invalid bitcast", or the referent's address as the value).
+    int[6] wantRefConversion = { 4, 93, 94, 2, 32, 37 };
+    cxxcall.reset(0);
+    r = cxxcall.guard(CxxcallRefConversionMove);
+    if (r != 402 || !CxxcallSame(wantRefConversion, 6) || cxxcall.live != 1) return 57248;
+    cxxcall.reset(0);
+    r = cxxcall.guard(CxxcallRefConversionLvalue);
+    if (r != 412 || cxxcall.live != 1) return 57249;
+    cxxcall.reset(0);
+    r = cxxcall.guard(CxxcallRefConversionChar);
+    if (r != 40 || cxxcall.live != 1) return 57250;
+    cxxcall.reset(0);
+    r = cxxcall.guard(CxxcallRefConversionLongLong);
+    if (r != 40 || cxxcall.live != 1) return 57251;
+    cxxcall.reset(0);
+    r = cxxcall.guard(CxxcallRefConversionDecl);
+    if (r != 40 || cxxcall.live != 1) return 57252;
+    r = CxxcallRefConversionCast();
+    if (r != 40) return 57253;
+    // CXXCALL4 accept-set (master = clang): the pick check on a lone template, explicit template
+    // arguments and a static member sibling keeps exact deduction, int -> bool and widening.
+    r = cxxcall.lone1(2.5, 3);
+    if (r != 253) return 57254;
+    r = cxxcall.loneB(1, 5);
+    if (r != 101) return 57255;
+    r = cxxcall.loneX<double>(3);
+    if (r != 3003) return 57256;
+    r = cxxcall.KS.s(4, 3);
+    if (r != 430) return 57257;
+    cxxcall.KS ks = cxxcall.KS();
+    r = ks.mc(2.5, 3);
+    if (r != 253) return 57258;
+    cxxcall.C lv = cxxcall.C(4);
+    r = cxxcall.loneCR(lv);
+    if (r != 4004) return 57259;
+    // CXXCALL4: `operator const double&()` into a `const double&` parameter, `operator const E&()`
+    // into int / double, `operator int* const&()` into bool (master: "no overload matches").
+    cxxcall.CD4 dr = cxxcall.CD4(4.0);
+    r = cxxcall.takeDR(dr);
+    if (r != 40) return 57260;
+    cxxcall.CE4R er = cxxcall.CE4R(cxxcall.CE4A);
+    r = cxxcall.takeIInt(er) * 100 + cxxcall.takeDV(er);
+    if (r != 3030) return 57261;
+    int pointee = 1;
+    cxxcall.CP4 pn = cxxcall.CP4(nullptr);
+    cxxcall.CP4 pp = cxxcall.CP4(&pointee);
+    r = cxxcall.takeB4(pn) * 100 + cxxcall.takeB4(pp);
+    if (r != 2010) return 57262;
+    // Accept-set (master = clang): a non-pointer conversion to bool beats a pointer's ([over.ics.rank]
+    // 4.1), so `operator int()` wins over `operator int*()`.
+    cxxcall.CA4 ca = cxxcall.CA4(1);
+    r = cxxcall.takeB4(ca);
+    if (r != 10) return 57263;
+    // `operator const double&()` into a `const double&` binds the member itself: the callee's
+    // write through `c` shows through `r`, and the addresses match (clang 90 / 1).
+    cxxcall.CD4 da = cxxcall.CD4(4.0);
+    r = cxxcall.takeDRMut(da, da) * 10 + cxxcall.takeDRAddr(da, da);
+    if (r != 901) return 57264;
+    // CXXCALL5 accept-set (master = clang): the same-arity template pick keeps its values.
+    double sd = 1.0;
+    r = cxxcall.fs5(2.5, 3) * 100 + cxxcall.fs5(2.5, &sd) * 10 + cxxcall.fz5(2.5, 3.5);
+    if (r != 2877) return 57265;
+    cxxcall.MT5 mt = cxxcall.MT5();
+    r = mt.m(2.5, 3) * 1000 + cxxcall.MT5.st(2.5, 3);
+    if (r != 28128) return 57266;
+    // CXXCALL5: a pack before the last parameter takes no argument (master: "no instantiation").
+    r = cxxcall.fp5(2);
+    if (r != 2) return 57267;
+    // `operator const E&()` into a `const E&` binds the member: the write shows, addresses match.
+    cxxcall.CE5 ce = cxxcall.CE5(0);
+    r = cxxcall.takeER5(ce, ce);
+    if (r != 1) return 57268;
+    cxxcall.CSE5 cse = cxxcall.CSE5(0);
+    r = cxxcall.takeSE5(cse, cse);
+    if (r != 11) return 57269;
+    // `operator double&()` into a `double&`: the callee's write reaches the member (clang 75 / 1).
+    cxxcall.CDM5 dm = cxxcall.CDM5(4.0);
+    r = cxxcall.wr5(dm) * 1000;
+    r = r + (int)(dm.v * 10) * 10 + cxxcall.wrAddr5(dm, dm);
+    if (r != 1751) return 57270;
+    cxxcall.CEm5 cem = cxxcall.CEm5(0);
+    r = cxxcall.takeEmut5(cem, cem);
+    if (r != 5) return 57271;
+    // A non-const object calls the non-const `operator double&()` of a const / non-const pair.
+    cxxcall.CDMC5 dmc = cxxcall.CDMC5(4.0);
+    cxxcall.wr5(dmc);
+    r = (int)(dmc.v * 10) * 10 + cxxcall.ovc5(dm);
+    if (r != 752) return 57272;
+    // r1: a const C++ object binds neither `double&` overload (master = clang 1 / 1).
+    r = cxxcall.ovm5(cxxcall.gcmc5()) * 10 + cxxcall.ovcr5(cxxcall.gcmc5());
+    if (r != 11) return 57273;
+    // r1: a non-const object's `operator double&()` binds `double&` over `const double&` (clang 2 / 2, master 1 / 1).
+    cxxcall.CDM5 dm2 = cxxcall.CDM5(1.0);
+    cxxcall.CDMC5 dmc2 = cxxcall.CDMC5(1.0);
+    r = cxxcall.ovcr5(dm2) * 10 + cxxcall.ovcr5(dmc2);
+    if (r != 22) return 57274;
+    // CXXCALL6: a const double binds no `double&`, so ovm5(double) is the only candidate (clang 1 / 1, master 2 / 2).
+    const double cd6 = 1.0;
+    r = cxxcall.ovm5(cd6) * 10 + cxxcall.ovm5(cxxcall.gcd6());
+    if (r != 11) return 57275;
+    // CXXCALL6: template `operator T&()` deduces T = double and binds the member (clang 175 / 1, master refused).
+    cxxcall.CT6 ct6 = cxxcall.CT6(4.0);
+    r = cxxcall.wr5(ct6) * 1000;
+    r = r + (int)(ct6.v * 10) * 10 + cxxcall.ctAddr6(ct6, ct6);
+    if (r != 1751) return 57276;
+    // CXXCALL6 guard (master = clang): `operator E5()` reaches E5, `operator int()` picks the long sibling;
+    // explicit and deduced pack elements that need no narrowing still bind (102 / 201).
+    cxxcall.CEV6 cev6 = cxxcall.CEV6(0);
+    cxxcall.CIV5 civ6 = cxxcall.CIV5(3);
+    r = cxxcall.takeEV6(cev6) * 10 + cxxcall.takeEo6(civ6);
+    r = r * 1000 + cxxcall.fp6<int>(1, 2);
+    r = r * 1000 + cxxcall.ft6<int>(1, 2, 3.5);
+    if (r != 32102201) return 57277;
+    // CXXCALL6 r1 guard (master = fix 333): a CFlat enum keeps int -> enum, so `operator int()` still reaches it.
+    CxxcallCfEnum cfe6 = civ6;
+    r = CxxcallTakeCfEnum(civ6) * 100 + (int)cfe6 * 10 + (int)((CxxcallCfEnum)civ6);
+    if (r != 333) return 57278;
+    // CXXCALL7: `operator E5()` / `operator const E5&()` reach E5 by identity, which beats the same
+    // conversion's promotion to the int sibling (clang 1 1 1; master 2 2 2); `operator int()` guard 2.
+    cxxcall.CE7 ce7 = cxxcall.CE7(0);
+    cxxcall.M7 m7;
+    r = cxxcall.takeEi7(cev6) * 1000 + cxxcall.takeEi7(ce7) * 100 + m7.takeEm7(cev6) * 10 + cxxcall.takeEi7(civ6);
+    if (r != 1112) return 57279;
+    // CXXCALL7: assigning a class to a C++ enum takes only a conversion to that enum (clang 3; master
+    // called `operator int()`, 7); guard: `operator E5()` alone still assigns (master = clang 3).
+    cxxcall.CEI7 cei7 = cxxcall.CEI7(0);
+    cxxcall.E5 e7 = cxxcall.E5Zero;
+    e7 = cei7;
+    r = (int)e7 * 10;
+    e7 = cxxcall.E5Zero;
+    e7 = cev6;
+    r = r + (int)e7;
+    if (r != 33) return 57280;
+    // CXXCALL7: a temporary receiver converts through `operator T&()` for the full-expression (clang
+    // 1 / 40 / 40 / 40; master refused naming the internal conversion wrapper).
+    r = cxxcall.wr5(cxxcall.mkCT7()) * 1000 + cxxcall.crD7(cxxcall.mkCT7()) + cxxcall.byD7(cxxcall.mkCT7());
+    double x7 = cxxcall.mkCT7();
+    r = r + (int)(x7 * 10) * 100;
+    if (r != 5080) return 57281;
+    // CXXCALL7: the temporary dies at the end of its full-expression, once per use (clang 40102).
+    cxxcall.dtors7 = 0;
+    r = cxxcall.wr5(cxxcall.mkCTD7()) * 100 + cxxcall.dtors7 * 10;
+    double y7 = cxxcall.mkCTD7();
+    r = r + cxxcall.dtors7 + (int)(y7 * 10) * 1000;
+    if (r != 40102) return 57282;
+    // CXXCALL7 guard (master = fix = clang): a template `T&` deduces `const double` / `const int` from a
+    // const lvalue, and a mutable int lvalue binds `int&`.
+    const double cd7 = 1.0;
+    int i7 = 2;
+    r = cxxcall.tw7(cd7) * 1000 + cxxcall.tw7(cxxcall.gci7());
+    r = r * 100 + cxxcall.wri7(i7) * 10 + i7;
+    if (r != 10810419) return 57283;
+    // CXXCALL7 review: a `mutable` member and its subobjects of a const C++ object stay writable and pick
+    // `int&` (clang 111 / 1112; master picked `const int&`, 222, and the first cut refused the writes).
+    r = cxxcall.wri7(cxxcall.gmut7().m) * 100 + cxxcall.wri7(cxxcall.gmut7().s.x) * 10
+        + cxxcall.wri7(cxxcall.gmut7().a[1]);
+    if (r != 111 || cxxcall.gmut7().m != 9 || cxxcall.gmut7().s.x != 9 || cxxcall.gmut7().a[1] != 9) return 57284;
+    r = cxxcall.ovr7(cxxcall.gmut7().m) * 1000 + cxxcall.ovr7(cxxcall.gmut7().s.x) * 100
+        + cxxcall.ovr7(cxxcall.gmut7().a[1]) * 10 + cxxcall.ovr7(cxxcall.gmut7().s.k);
+    if (r != 1112) return 57285;
+    return 0;
+}
 // REFTERN: the reference-member temp must live through the aggregate's scope use.
 // Event 99 marks that use; the selected-arm dtor must follow it.
 int DirordRefTernaryAssign()
@@ -32374,6 +33503,14 @@ int DirordLegs()
     int r = DirordBraceLegs();
     if (r != 0) return r;
     r = DirordRefAggregateLegs();
+    if (r != 0) return r;
+    r = DirordBraceOrderLegs();
+    if (r != 0) return r;
+    r = RefparamBraceOrderLegs();
+    if (r != 0) return r;
+    r = RefcallLegs();
+    if (r != 0) return r;
+    r = CxxcallLegs();
     if (r != 0) return r;
     r = DirordRefTernaryLegs();
     if (r != 0) return r;
@@ -35975,8 +37112,63 @@ int LoweredUserDtorAssignLegs(int argc)
     if (deepPtrR != 0) return deepPtrR;
     int copycountR = copycountLegs();
     if (copycountR != 0) return copycountR;
+    int aliasret2R = aliasret2HolderLegs();
+    if (aliasret2R != 0) return aliasret2R;
     return 0;
 }
+
+// AGGELIDE helpers: CFlat callees and later-throwing aggregates for legs 13689-13695.
+int AggelideInc(int x) { return x + 1; }
+copycount.C AggelideMake(int x) { return copycount.C(x); }
+copycount.C AggelideRebuild(copycount.C a) { return copycount.C(a.v + 1); }
+int AggelideThrowFp(int t) { copycount.OuterT o = { copycount.mkfp(copycount.inc), copycount.Thr(t) }; return o.c.v; }
+int AggelideThrowRebuild(int t) { copycount.OuterT o = { AggelideRebuild(copycount.C(1)), copycount.Thr(t) }; return o.c.v; }
+int AggelideThrowNested(int t) { copycount.CHOuterT o = { copycount.CHolder(copycount.mk(5)), copycount.Thr(t) }; return o.ch.c.v; }
+// AGGELIDE2 helpers: an interface callee, a CFlat callee moving out of its parameter (legs 13697-13700).
+interface IAggelideRb { copycount.C rb(copycount.C a); copycount.C rbk(copycount.C a, int k); };
+class AggelideRb : IAggelideRb {
+    int k = 1;
+    copycount.C rb(copycount.C a) { return copycount.C(a.v + k); }
+    copycount.C rbk(copycount.C a, int k2) { return copycount.C(a.v + k2); }
+};
+copycount.C AggelideKeep(copycount.C a) { copycount.C b = move a; return copycount.C(b.v + 1); }
+int AggelideThrowIface(int t) { AggelideRb impl = default; IAggelideRb ip = impl; copycount.OuterT o = { ip.rb(copycount.C(1)), copycount.Thr(t) }; return o.c.v; }
+int AggelideThrowKeep(int t) { copycount.OuterT o = { AggelideKeep(copycount.C(1)), copycount.Thr(t) }; return o.c.v; }
+// AGGELIDE3 helpers: a struct method callee, nested captures, a throwing nested aggregate (legs 13701-13704).
+struct AggelideRb3 { int k = 1; copycount.C rb(copycount.C a) { return copycount.C(a.v + k); } };
+int AggelideSide() { copycount.St.note(9); return 1; }
+int AggelideThrowNestedRb(int t) { copycount.CHOuterT o = { copycount.CHolder(AggelideRebuild(copycount.C(1))), copycount.Thr(t) }; return o.ch.c.v; }
+int AggelideThrowNestedIface(int t) { AggelideRb impl = default; IAggelideRb ip = impl; copycount.CHOuterT o = { copycount.CHolder(ip.rb(copycount.C(1))), copycount.Thr(t) }; return o.ch.c.v; }
+int AggelideThrowNestedFp(int t) { copycount.Cb fp = copycount.inc; copycount.CHOuterT o = { copycount.CHolder(copycount.mkfp(fp)), copycount.Thr(t) }; return o.ch.c.v; }
+int AggelideNcThrowCallee(int t) { return copycount.ncv(copycount.mkncT(5, t)); }
+int AggelideNcThrowUse(int t) { if (t != 0) return copycount.ncvT(copycount.mknc(5), 1); return copycount.ncvT(copycount.mknc(5), 0); }
+// Legs 13707: an implicit `this` method callee (plain, generic, in a lambda), a capture-free
+// lambda in a method body, an arity-overloaded free callee.
+struct AggelideRb4 { int k = 100; copycount.C rb(copycount.C a) { return copycount.C(a.v + k); }
+    int t() { copycount.CHHolder h{ copycount.CHolder(rb(copycount.C(1))) }; return h.ch.c.v; }
+    int t3() { Lambda<int(int)> f = (int z) => { copycount.CHHolder h{ copycount.CHolder(rb(copycount.C(z))) }; return h.ch.c.v; }; return f(1); }
+    int t4() { copycount.CHHolder h{ copycount.CHolder(copycount.mkfp((int x) => x + 5)) }; return h.ch.c.v; } };
+struct AggelideG<T> { T k = default; copycount.C rb(copycount.C a) { return copycount.C(a.v + 200); }
+    int t() { copycount.CHHolder h{ copycount.CHolder(rb(copycount.C(1))) }; return h.ch.c.v; } };
+copycount.C AggelideRbo(copycount.C a) { return copycount.C(a.v + 1); }
+copycount.C AggelideRbo(copycount.C a, int k) { return copycount.C(a.v + k); }
+// AGGELIDE4 helpers (legs 13708-13710): a throwing call nested in a captured call, a throwing
+// aggregate after a captured class lvalue, a function pointer whose address was taken.
+int AggelideNestedPassThrow(int t) { return copycount.ncv(copycount.passnc(copycount.mkncNT(4, t))); }
+int AggelideLvThrow(int t) { copycount.C lv = copycount.C(1); copycount.CHOuterT o = { copycount.CHolder(AggelideRebuild(lv)), copycount.Thr(t) }; return o.ch.c.v; }
+int AggelideTwice(int x) { return x * 10; }
+// Leg 13711: later brace elements built by the wrapper in source order (a noting rebuild, the
+// second element's class call throwing or not).
+copycount.C AggelideRbn(copycount.C a) { copycount.St.note(a.v + 10); return copycount.C(a.v + 1); }
+copycount.C AggelideRbn2(copycount.C a, copycount.C b) { copycount.St.note(a.v + b.v); return copycount.C(a.v + b.v); }
+copycount.C AggelideF1Rbg(copycount.C a) { return copycount.C(a.v + aggelide4.gk); }
+copycount.C AggelideF1Rbz(aggelide4.Z a) { copycount.St.note(5); return copycount.C(a.v + 1); }
+copycount.C AggelideF1Rbz2(copycount.C a, aggelide4.Z b) { copycount.St.note(5); return copycount.C(a.v + b.v); }
+copycount.C AggelideF1Rbzg(aggelide4.ZG a) { return copycount.C(a.v + 1); }
+copycount.C AggelideF1Rbzd(aggelide4.ZD a) { copycount.St.note(5); return copycount.C(a.v); }
+copycount.C AggelideF1Rbzn(aggelide4.Z a) { copycount.St.note(5); return copycount.C(a.v); }
+int AggelideTwoThrow(int u) { copycount.CH2 o = { copycount.CHolder(AggelideRbn(copycount.ntc(1))), copycount.CHolder(AggelideRbn(copycount.nttc(2, 1))) }; return o.a.c.v * 10 + o.b.c.v; }
+int AggelideTwoNoThrow(int u) { copycount.CH2 o = { copycount.CHolder(AggelideRbn(copycount.ntc(1))), copycount.CHolder(AggelideRbn(copycount.nttc(2, 0))) }; return o.a.c.v * 10 + o.b.c.v; }
 
 // COPYCOUNT legs 13640-13657: by-value class arguments built in place, counted against clang++
 // -std=c++20 (value, St::sig() = ctor/copy/move/dtor digits, St::order evaluation trace).
@@ -36149,6 +37341,354 @@ int copycountLegs()
     copycount.St.reset();
     { v = tdef.t9d(tdef.BD(5)); }
     if (!copycountIs(v, 50008, 2000, 0)) return 13688;
+    // AGGELIDE: a callee taking a function pointer is captured; the callable crosses as `void *`.
+    { copycount.Outer o = { copycount.mkfp(copycount.inc), 1 }; v = o.c.v; }
+    if (!copycountIs(v, 2, 1001, 0)) return 13689;
+    { copycount.Outer o = { copycount.mkfp(AggelideInc), 1 }; v = o.c.v; }
+    if (!copycountIs(v, 2, 1001, 0)) return 13689;
+    { copycount.Holder h = { copycount.mkfp(copycount.inc) }; v = h.c.v; }
+    if (!copycountIs(v, 2, 1001, 0)) return 13689;
+    // A non-capturing lambda crosses as the code address the direct call passes.
+    { copycount.Outer o = { copycount.mkfp((int x) => x + 5), 1 }; v = o.c.v; }
+    if (!copycountIs(v, 6, 1001, 0)) return 13696;
+    { copycount.CHolder h{ copycount.mkfp((int x) => x + 5) }; v = h.c.v; }
+    if (!copycountIs(v, 16, 1012, 0)) return 13696;
+    // A CFlat callee's by-value class parameter fed a prvalue crosses as the temp's address.
+    { copycount.Outer o = { AggelideRebuild(copycount.C(1)), 1 }; v = o.c.v; }
+    if (!copycountIs(v, 2, 2002, 0)) return 13690;
+    { copycount.Outer o = { AggelideRebuild(copycount.mk(1)), 1 }; v = o.c.v; }
+    if (!copycountIs(v, 2, 2002, 0)) return 13690;
+    { copycount.Holder h = { AggelideRebuild(copycount.C(1)) }; v = h.c.v; }
+    if (!copycountIs(v, 2, 2002, 0)) return 13690;
+    { copycount.Holder h{ AggelideMake(5) }; v = h.c.v; }
+    if (!copycountIs(v, 5, 1001, 0)) return 13691;
+    // A constructor argument call returning the class is captured too (const result included).
+    { copycount.CHHolder h{ copycount.CHolder(copycount.mk(5)) }; v = h.ch.c.v; }
+    if (!copycountIs(v, 15, 1012, 0)) return 13692;
+    { copycount.CHHolder h = { copycount.CHolder(copycount.mk(5)) }; v = h.ch.c.v; }
+    if (!copycountIs(v, 15, 1012, 0)) return 13692;
+    { copycount.CHHolder h{ copycount.CHolder(copycount.mkc(5)) }; v = h.ch.c.v; }
+    if (!copycountIs(v, 15, 1012, 0)) return 13693;
+    // A constructor brace with a call returning the parameter class builds the parameter in place.
+    { copycount.CHolder h{ copycount.mk(5) }; v = h.c.v; }
+    if (!copycountIs(v, 15, 1012, 0)) return 13694;
+    { copycount.CHolder h{ copycount.mkc(5) }; v = h.c.v; }
+    if (!copycountIs(v, 15, 1012, 0)) return 13694;
+    // A later element that throws destroys only what was built (counts = clang).
+    v = copycount.guarded(AggelideThrowFp, 1);
+    if (!copycountIs(v, -1, 1001, 0)) return 13695;
+    v = copycount.guarded(AggelideThrowFp, 0);
+    if (!copycountIs(v, 2, 1001, 0)) return 13695;
+    v = copycount.guarded(AggelideThrowRebuild, 1);
+    if (!copycountIs(v, -1, 2002, 0)) return 13695;
+    v = copycount.guarded(AggelideThrowRebuild, 0);
+    if (!copycountIs(v, 2, 2002, 0)) return 13695;
+    v = copycount.guarded(AggelideThrowNested, 1);
+    if (!copycountIs(v, -1, 1012, 0)) return 13695;
+    v = copycount.guarded(AggelideThrowNested, 0);
+    if (!copycountIs(v, 15, 1012, 0)) return 13695;
+    // AGGELIDE2: an interface method element is captured like a direct CFlat method callee.
+    {
+        AggelideRb impl = default;
+        IAggelideRb ip = impl;
+        { copycount.Outer o = { ip.rb(copycount.C(1)), 1 }; v = o.c.v; }
+        if (!copycountIs(v, 2, 2002, 0)) return 13697;
+        { copycount.Outer o = { ip.rb(copycount.mk(1)), 1 }; v = o.c.v; }
+        if (!copycountIs(v, 2, 2002, 0)) return 13697;
+        { copycount.Outer o = { ip.rbk(copycount.C(1), 3), 1 }; v = o.c.v; }
+        if (!copycountIs(v, 4, 2002, 0)) return 13697;
+        { copycount.Outer o = { ip.rb(copycount.mkfp(copycount.inc)), 1 }; v = o.c.v; }
+        if (!copycountIs(v, 3, 2002, 0)) return 13697;
+    }
+    v = copycount.guarded(AggelideThrowIface, 1);
+    if (!copycountIs(v, -1, 2002, 0)) return 13697;
+    v = copycount.guarded(AggelideThrowIface, 0);
+    if (!copycountIs(v, 2, 2002, 0)) return 13697;
+    // A CFlat callee moving out of its by-value class parameter still borrows the caller's temp.
+    { copycount.Outer o = { AggelideKeep(copycount.C(1)), 1 }; v = o.c.v; }
+    if (!copycountIs(v, 12, 2013, 0)) return 13698;
+    { copycount.Holder h = { AggelideKeep(copycount.mk(1)) }; v = h.c.v; }
+    if (!copycountIs(v, 12, 2013, 0)) return 13698;
+    v = copycount.guarded(AggelideThrowKeep, 1);
+    if (!copycountIs(v, -1, 2013, 0)) return 13698;
+    v = copycount.guarded(AggelideThrowKeep, 0);
+    if (!copycountIs(v, 12, 2013, 0)) return 13698;
+    // A sole call element builds the constructor's by-value parameter in place (deleted copy/move).
+    { copycount.UNC u{ copycount.mknc(5) }; v = u.c.v; }
+    if (!copycountIs(v, 5, 2002, 0)) return 13699;
+    { copycount.UNC u = { copycount.mknc(5) }; v = u.c.v; }
+    if (!copycountIs(v, 5, 2002, 0)) return 13699;
+    { copycount.EXN u{ copycount.mknc(5) }; v = u.c.v; }
+    if (!copycountIs(v, 5, 2002, 0)) return 13699;
+    { copycount.UNM u{ copycount.mkm(5) }; v = u.c.v; }
+    if (!copycountIs(v, 5, 2002, 0)) return 13699;
+    { copycount.FLD u{ copycount.mk(5) }; v = u.c.v; }
+    if (!copycountIs(v, 15, 1012, 0)) return 13699;
+    // A function name argument inside a captured constructor argument call.
+    { copycount.CHHolder h{ copycount.CHolder(copycount.mkfp(copycount.inc)) }; v = h.ch.c.v; }
+    if (!copycountIs(v, 12, 1012, 0)) return 13700;
+    { copycount.CHHolder h = { copycount.CHolder(copycount.mkfp(AggelideInc)) }; v = h.ch.c.v; }
+    if (!copycountIs(v, 12, 1012, 0)) return 13700;
+    { copycount.CHHolder h{ copycount.CHolder(copycount.mkfp2(copycount.inc, 4)) }; v = h.ch.c.v; }
+    if (!copycountIs(v, 15, 1012, 0)) return 13700;
+    { copycount.CHOuterT o = { copycount.CHolder(copycount.mkfp(copycount.inc)), copycount.Thr(0) }; v = o.ch.c.v; }
+    if (!copycountIs(v, 12, 1012, 0)) return 13700;
+    // AGGELIDE3: a struct or interface method call as the sole element builds the member in place.
+    {
+        AggelideRb3 r3 = default;
+        AggelideRb3* p3 = &r3;
+        AggelideRb impl = default;
+        IAggelideRb ip = impl;
+        { copycount.Holder h = { r3.rb(copycount.C(1)) }; v = h.c.v; }
+        if (!copycountIs(v, 2, 2002, 0)) return 13701;
+        { copycount.Holder h{ r3.rb(copycount.C(1)) }; v = h.c.v; }
+        if (!copycountIs(v, 2, 2002, 0)) return 13701;
+        { copycount.Holder h{ p3.rb(copycount.mk(1)) }; v = h.c.v; }
+        if (!copycountIs(v, 2, 2002, 0)) return 13701;
+        { copycount.Holder h = { ip.rb(copycount.C(1)) }; v = h.c.v; }
+        if (!copycountIs(v, 2, 2002, 0)) return 13701;
+        { copycount.Holder h{ ip.rbk(copycount.C(1), 4) }; v = h.c.v; }
+        if (!copycountIs(v, 5, 2002, 0)) return 13701;
+        { copycount.CHolder h{ r3.rb(copycount.C(1)) }; v = h.c.v; }
+        if (!copycountIs(v, 12, 2013, 0)) return 13701;
+        // A CFlat or interface callee fed a class temp inside the first constructor argument.
+        { copycount.CHHolder h{ copycount.CHolder(AggelideRebuild(copycount.C(1))) }; v = h.ch.c.v; }
+        if (!copycountIs(v, 12, 2013, 0)) return 13702;
+        { copycount.CHHolder h = { copycount.CHolder(AggelideRebuild(copycount.mk(1))) }; v = h.ch.c.v; }
+        if (!copycountIs(v, 12, 2013, 0)) return 13702;
+        { copycount.CHHolder h{ copycount.CHolder(AggelideKeep(copycount.C(1))) }; v = h.ch.c.v; }
+        if (!copycountIs(v, 22, 2024, 0)) return 13702;
+        { copycount.CHHolder h{ copycount.CHolder(ip.rb(copycount.C(1))) }; v = h.ch.c.v; }
+        if (!copycountIs(v, 12, 2013, 0)) return 13702;
+        { copycount.CHHolder h{ copycount.CHolder(ip.rbk(copycount.C(1), 4)) }; v = h.ch.c.v; }
+        if (!copycountIs(v, 15, 2013, 0)) return 13702;
+        { copycount.CHHolder h{ copycount.CHolder(r3.rb(copycount.C(1))) }; v = h.ch.c.v; }
+        if (!copycountIs(v, 12, 2013, 0)) return 13702;
+    }
+    v = copycount.guarded(AggelideThrowNestedRb, 1);
+    if (!copycountIs(v, -1, 2013, 0)) return 13702;
+    v = copycount.guarded(AggelideThrowNestedRb, 0);
+    if (!copycountIs(v, 12, 2013, 0)) return 13702;
+    v = copycount.guarded(AggelideThrowNestedIface, 1);
+    if (!copycountIs(v, -1, 2013, 0)) return 13702;
+    v = copycount.guarded(AggelideThrowNestedIface, 0);
+    if (!copycountIs(v, 12, 2013, 0)) return 13702;
+    // A capture-free lambda or a function pointer local inside a captured constructor argument call.
+    {
+        copycount.Cb fp = copycount.inc;
+        copycount.Cb fq = AggelideInc;
+        { copycount.CHHolder h{ copycount.CHolder(copycount.mkfp((int x) => x + 5)) }; v = h.ch.c.v; }
+        if (!copycountIs(v, 16, 1012, 0)) return 13703;
+        { copycount.CHHolder h = { copycount.CHolder(copycount.mkfp2((int x) => x * 2, 4)) }; v = h.ch.c.v; }
+        if (!copycountIs(v, 18, 1012, 0)) return 13703;
+        { copycount.CHHolder h{ copycount.CHolder(copycount.mkfp(fp)) }; v = h.ch.c.v; }
+        if (!copycountIs(v, 12, 1012, 0)) return 13703;
+        { copycount.CHHolder h{ copycount.CHolder(copycount.mkfp(fq)) }; v = h.ch.c.v; }
+        if (!copycountIs(v, 12, 1012, 0)) return 13703;
+        { copycount.CHHolder h{ copycount.CHolder(copycount.mkfp2(fp, 6)) }; v = h.ch.c.v; }
+        if (!copycountIs(v, 17, 1012, 0)) return 13703;
+    }
+    v = copycount.guarded(AggelideThrowNestedFp, 1);
+    if (!copycountIs(v, -1, 1012, 0)) return 13703;
+    v = copycount.guarded(AggelideThrowNestedFp, 0);
+    if (!copycountIs(v, 12, 1012, 0)) return 13703;
+    // A plain call into a deleted copy/move by-value parameter: the wrapper makes the argument in place.
+    v = copycount.ncv(copycount.mknc(5));
+    if (!copycountIs(v, 5, 1001, 0)) return 13704;
+    v = copycount.ncv(copycount.NC(5));
+    if (!copycountIs(v, 5, 1001, 0)) return 13704;
+    v = copycount.ncv2(copycount.mknc(5), 2);
+    if (!copycountIs(v, 7, 1001, 0)) return 13704;
+    v = copycount.ncvk(AggelideSide(), copycount.mknc(5));
+    if (!copycountIs(v, 15, 1001, 9)) return 13704;
+    v = copycount.ncv(copycount.mknc(5)) + copycount.ncv(copycount.mknc(6));
+    if (!copycountIs(v, 11, 2002, 0)) return 13704;
+    v = copycount.guarded(AggelideNcThrowCallee, 1);
+    if (!copycountIs(v, -1, 0, 0)) return 13704;
+    v = copycount.guarded(AggelideNcThrowCallee, 0);
+    if (!copycountIs(v, 5, 1001, 0)) return 13704;
+    v = copycount.guarded(AggelideNcThrowUse, 1);
+    if (!copycountIs(v, -1, 1001, 0)) return 13704;
+    v = copycount.guarded(AggelideNcThrowUse, 0);
+    if (!copycountIs(v, 5, 1001, 0)) return 13704;
+    // A C++ callee's class temp, class lvalue (by value or `const C&`) argument stays in place.
+    {
+        copycount.C lv = copycount.C(1);
+        copycount.St.reset();
+        v = copycount.ncv(copycount.mkncC(lv));
+        if (!copycountIs(v, 111, 1102, 0)) return 13705;
+        v = copycount.ncv(copycount.mkncR(lv));
+        if (!copycountIs(v, 21, 1001, 0)) return 13705;
+        // A later plain variable read runs nothing in the caller, so the late copy is still exact.
+        int k = 3;
+        copycount.St.reset();
+        v = copycount.ncv(copycount.mkncCk(lv, k));
+        if (!copycountIs(v, 104, 1102, 0)) return 13705;
+    }
+    copycount.St.reset();
+    v = copycount.ncv(copycount.mkncC(copycount.C(2)));
+    if (!copycountIs(v, 12, 2002, 0)) return 13705;
+    // Immovable siblings are all built in the wrapper, in source order.
+    v = copycount.ncvv(copycount.NC(1), copycount.mknc(2));
+    if (!copycountIs(v, 12, 2002, 0)) return 13706;
+    v = copycount.ncvv(copycount.mknc(1), copycount.NC(2));
+    if (!copycountIs(v, 12, 2002, 0)) return 13706;
+    v = copycount.ncvv(copycount.mknc(3), copycount.mknc(4));
+    if (!copycountIs(v, 34, 2002, 0)) return 13706;
+    // Items 2/3 in method bodies and over an arity overload set.
+    {
+        AggelideRb4 r4 = default;
+        AggelideG<int> gg = default;
+        v = r4.t();
+        if (!copycountIs(v, 111, 2013, 0)) return 13707;
+        v = r4.t3();
+        if (!copycountIs(v, 111, 2013, 0)) return 13707;
+        v = r4.t4();
+        if (!copycountIs(v, 16, 1012, 0)) return 13707;
+        v = gg.t();
+        if (!copycountIs(v, 211, 2013, 0)) return 13707;
+        { copycount.CHHolder h{ copycount.CHolder(AggelideRbo(copycount.C(1))) }; v = h.ch.c.v; }
+        if (!copycountIs(v, 12, 2013, 0)) return 13707;
+        { copycount.CHHolder h{ copycount.CHolder(AggelideRbo(copycount.C(1), 7)) }; v = h.ch.c.v; }
+        if (!copycountIs(v, 18, 2013, 0)) return 13707;
+    }
+    // AGGELIDE4: a captured call nested in a captured call goes through its own free wrapper,
+    // which the outer wrapper calls in the argument position (clang++ -std=c++20 counts).
+    v = copycount.ncv(copycount.passnc(copycount.mkncN(4)));
+    if (!copycountIs(v, 5, 2002, 75)) return 13708;
+    v = copycount.ncv(copycount.passnc(copycount.NC(4)));
+    if (!copycountIs(v, 5, 2002, 5)) return 13708;
+    v = copycount.ncv(copycount.passnc(copycount.passnc(copycount.mkncN(4))));
+    if (!copycountIs(v, 6, 3003, 755)) return 13708;
+    v = copycount.ncv2(copycount.passnc(copycount.mkncN(4)), 3);
+    if (!copycountIs(v, 8, 2002, 75)) return 13708;
+    v = copycount.ncvv(copycount.passnc(copycount.mkncN(1)), copycount.mkncN(2));
+    if (!copycountIs(v, 22, 3003, 757)) return 13708;
+    v = copycount.ncv(copycount.passnc(copycount.mkncC(copycount.C(3))));
+    if (!copycountIs(v, 14, 3003, 5)) return 13708;
+    v = copycount.ncvk(AggelideSide(), copycount.passnc(copycount.mkncN(4)));
+    if (!copycountIs(v, 15, 2002, 975)) return 13708;
+    v = copycount.guarded(AggelideNestedPassThrow, 1);
+    if (!copycountIs(v, -1, 0, 0)) return 13708;
+    v = copycount.guarded(AggelideNestedPassThrow, 0);
+    if (!copycountIs(v, 5, 2002, 75)) return 13708;
+    // A class lvalue into a CFlat callee's by-value parameter is copied at the capture and the
+    // callee's result is built in place: one copy, no move.
+    {
+        copycount.C lv = copycount.C(1);
+        AggelideRb3 r3 = default;
+        AggelideRb impl = default;
+        IAggelideRb ip = impl;
+        copycount.St.reset();
+        { copycount.Holder h{ r3.rb(lv) }; v = h.c.v; }
+        if (!copycountIs(v, 102, 1102, 0)) return 13709;
+        { copycount.Holder h{ AggelideRebuild(lv) }; v = h.c.v; }
+        if (!copycountIs(v, 102, 1102, 0)) return 13709;
+        { copycount.Outer o = { AggelideRebuild(lv), 1 }; v = o.c.v; }
+        if (!copycountIs(v, 102, 1102, 0)) return 13709;
+        { copycount.Holder h{ ip.rb(lv) }; v = h.c.v; }
+        if (!copycountIs(v, 102, 1102, 0)) return 13709;
+        { copycount.CHHolder h{ copycount.CHolder(AggelideRebuild(lv)) }; v = h.ch.c.v; }
+        if (!copycountIs(v, 112, 1113, 0)) return 13709;
+    }
+    copycount.St.reset();
+    v = copycount.guarded(AggelideLvThrow, 1);
+    if (!copycountIs(v, -1, 2114, 0)) return 13709;
+    v = copycount.guarded(AggelideLvThrow, 0);
+    if (!copycountIs(v, 112, 2114, 0)) return 13709;
+    // A function pointer local whose address was stored in a local reads in place when nothing
+    // can write through that address before the brace.
+    {
+        copycount.Cb fp = copycount.inc;
+        copycount.Cb* pp = &fp;
+        { copycount.CHHolder h{ copycount.CHolder(copycount.mkfp(fp)) }; v = h.ch.c.v; }
+        if (!copycountIs(v, 12, 1012, 0)) return 13710;
+    }
+    {
+        copycount.Cb fp = copycount.inc;
+        copycount.Cb* pp = &fp;
+        fp = AggelideTwice;
+        { copycount.CHHolder h{ copycount.CHolder(copycount.mkfp(fp)) }; v = h.ch.c.v; }
+        if (!copycountIs(v, 20, 1012, 0)) return 13710;
+    }
+    {
+        // Guard (master-equal): a write through the address keeps the eager read; the value is that write's.
+        copycount.Cb fp = copycount.inc;
+        copycount.Cb* pp = &fp;
+        *pp = AggelideTwice;
+        { copycount.CHHolder h{ copycount.CHolder(copycount.mkfp(fp)) }; v = h.ch.c.v; }
+        if (!copycountIs(v, 30, 1023, 0)) return 13710;
+    }
+    // Later brace elements keep class constructors at their source element; captured C++ calls run in order.
+    copycount.St.reset();
+    { copycount.CH2 o = { copycount.CHolder(AggelideRbn(copycount.ntc(1))), copycount.CHolder(AggelideRbn(copycount.ntc(2))) }; v = o.a.c.v * 10 + o.b.c.v; }
+    if (!copycountIs(v, 133, 4026, 2132)) return 13711;
+    // GUARD (round 2, master-equal): later C++ class constructions remain at their source element.
+    { copycount.CH2 o = { copycount.CHolder(AggelideRbn(copycount.C(1))), copycount.CHolder(AggelideRbn(copycount.C(2))) }; v = o.a.c.v * 10 + o.b.c.v; }
+    if (!copycountIs(v, 243, 4048, 122)) return 13711;
+    // GUARD (round 2, master-equal): keep the later captured call's class argument at its element.
+    { copycount.CH2 o = { copycount.CHolder(copycount.C(3)), copycount.CHolder(AggelideRbn(copycount.C(2))) }; v = o.a.c.v * 10 + o.b.c.v; }
+    if (!copycountIs(v, 253, 3047, 12)) return 13711;
+    // GUARD (round 2, master-equal): the later direct constructor follows its earlier CFlat call.
+    { copycount.CH2 o = { copycount.CHolder(AggelideRbn(copycount.ntc(1))), copycount.CHolder(AggelideRbn2(copycount.ntc(2), copycount.C(3))) }; v = o.a.c.v * 10 + o.b.c.v; }
+    if (!copycountIs(v, 245, 5049, 2125)) return 13711;
+    { copycount.CH2 o = { copycount.CHolder(copycount.C(3)), copycount.CHolder(AggelideRbn(copycount.ntc(2))) }; v = o.a.c.v * 10 + o.b.c.v; }
+    if (!copycountIs(v, 143, 3025, 32)) return 13711;
+    v = copycount.guarded(AggelideTwoNoThrow, 0);
+    if (!copycountIs(v, 133, 4026, 2132)) return 13711;
+    // GUARD (master-equal): the wrapper's class call throws after the first element is built.
+    v = copycount.guarded(AggelideTwoThrow, 0);
+    if (!copycountIs(v, -1, 2013, 21)) return 13711;
+    // GUARD: a later ZG constructor must not run before the first captured call reads gk.
+    aggelide4.gk = 1;
+    { copycount.CH2 o = { copycount.CHolder(AggelideF1Rbg(copycount.ntc(1))), copycount.CHolder(AggelideF1Rbzg(aggelide4.ZG(2))) }; v = o.a.c.v * 100 + o.b.c.v; }
+    if (!copycountIs(v, 2223, 3048, 1)) return 13712;
+    // GUARD: the same ordering when the first captured call takes a quiet C prvalue.
+    aggelide4.gk = 1;
+    { copycount.CH2 o = { copycount.CHolder(AggelideF1Rbg(copycount.C(1))), copycount.CHolder(AggelideF1Rbzg(aggelide4.ZG(2))) }; v = o.a.c.v * 100 + o.b.c.v; }
+    if (!copycountIs(v, 2223, 3048, 0)) return 13712;
+    // GUARD: a noisy constructor in the later element follows the first wrapped call.
+    { copycount.CH2 o = { copycount.CHolder(AggelideRbn(copycount.C(1))), copycount.CHolder(AggelideF1Rbz(aggelide4.Z(2))) }; v = o.a.c.v * 10 + o.b.c.v; }
+    if (!copycountIs(v, 243, 3048, 1125)) return 13712;
+    // GUARD: a C++ nt call in the first element also stays ahead of the later constructor.
+    { copycount.CH2 o = { copycount.CHolder(AggelideRbn(copycount.ntc(1))), copycount.CHolder(AggelideF1Rbz(aggelide4.Z(2))) }; v = o.a.c.v * 10 + o.b.c.v; }
+    if (!copycountIs(v, 243, 3048, 2125)) return 13712;
+    // GUARD: a nested C++ class argument keeps its inner and outer construction in source order.
+    { copycount.CH2 o = { copycount.CHolder(AggelideRbn(copycount.ntc(1))), copycount.CHolder(AggelideF1Rbzn(aggelide4.Z(aggelide4.Z(2)))) }; v = o.a.c.v * 10 + o.b.c.v; }
+    if (!copycountIs(v, 342, 3149, 2125)) return 13712;
+    // GUARD: a default constructor argument with effects stays after the earlier element.
+    { copycount.CH2 o = { copycount.CHolder(AggelideRbn(copycount.ntc(1))), copycount.CHolder(AggelideF1Rbzd(aggelide4.ZD())) }; v = o.a.c.v * 10 + o.b.c.v; }
+    if (!copycountIs(v, 247, 3048, 21785)) return 13712;
+    // GUARD: all arguments of a later two-argument captured call keep their source order.
+    { copycount.CH2 o = { copycount.CHolder(AggelideRbn(copycount.ntc(1))), copycount.CHolder(AggelideF1Rbz2(copycount.ntc(2), aggelide4.Z(3))) }; v = o.a.c.v * 10 + o.b.c.v; }
+    if (!copycountIs(v, 245, 4049, 21235)) return 13712;
+    return 0;
+}
+
+// ALIASRET2: an inferred alias return of a CFlat struct holding a C++ class field (`ArcQ arcQPass(ArcQ w)
+// { return w; }`) borrows its argument like a CFlat-only struct: no copy of `c`, one destructor, the
+// clang twin `Q& qpass(Q& w)` counts the same (master: "module verification failed", the declaration
+// kept the sret plan made before the alias inference). By value into a holder parameter, which
+// moves the 'unique' field, the alias local is refused like any alias into an owning parameter.
+struct ArcR { int v = 0; };
+struct ArcQ { copycount.C c = default; unique ArcR* u = nullptr; };
+ArcQ arcQPass(ArcQ w) { return w; }
+int arcQUse(ArcQ q) { return q.c.v; }
+expect_error("cannot store an 'alias' value 'x' into an owning parameter; it borrows storage it does not own and would dangle. 'ArcQ' cannot be copied") {
+    int arcQAliasIntoHolderParam() { ArcQ a = default; a.u = new ArcR(); ArcQ x = arcQPass(a); return arcQUse(x); }
+}
+
+int aliasret2HolderLegs()
+{
+    int v = 0;
+    copycount.St.reset();
+    { ArcQ a = default; a.c.v = 5; a.u = new ArcR(); a.u->v = 1; ArcQ x = arcQPass(a); v = x.c.v * 10 + x.u->v; }
+    if (!copycountIs(v, 51, 1001, 0)) return 41201;
+    { ArcQ a = default; a.c.v = 6; ArcQ x = arcQPass(arcQPass(a)); v = x.c.v; }
+    if (!copycountIs(v, 6, 1001, 0)) return 41202;
+    // Per-field kill: the store frees `a.u` only, so `x.c` stays readable.
+    { ArcQ a = default; a.c.v = 7; a.u = new ArcR(); ArcQ x = arcQPass(a); a.u = new ArcR(); v = x.c.v; }
+    if (!copycountIs(v, 7, 1001, 0)) return 41203;
     return 0;
 }
 
@@ -37050,6 +38590,288 @@ void TlConstNested(bool k, int* o)
     o[0] = value; o[1] = h1v; o[2] = h3v;
     o[3] = cppbv.TernaryCnt.ctors; o[4] = cppbv.TernaryCnt.copies;
     o[5] = cppbv.TernaryCnt.moves; o[6] = cppbv.TernaryCnt.dtors;
+}
+// TERNARY pins: a const by-value class parameter (or const local) `move`d by a `?:` arm copies, as clang
+// does (the issue's "moves a" no longer reproduces); r*100000 + c/cp/mv/d/copy-assign digits.
+int TTernConstA(bool k, const cppbv.TernaryCnt a, cppbv.TernaryCnt b) { cppbv.TernaryCnt z = cppbv.TernaryCnt(0); z = k ? move a : move b; return z.v * 100 + a.v; }
+int TTernConstD(bool k, const cppbv.TernaryCnt a, cppbv.TernaryCnt b) { cppbv.TernaryCnt z = k ? move a : move b; return z.v * 100 + a.v; }
+int TTernConstM(const cppbv.TernaryCnt a) { cppbv.TernaryCnt z = move a; return z.v * 100 + 5; }
+int TTernConstL(bool k) { const cppbv.TernaryCnt a = cppbv.TernaryCnt(5); cppbv.TernaryCnt b = cppbv.TernaryCnt(6); cppbv.TernaryCnt z = cppbv.TernaryCnt(0); z = k ? move a : move b; return z.v * 100 + a.v; }
+int TTernConstParam(int form, bool k)
+{
+    cppbv.TernaryCnt a = cppbv.TernaryCnt(5);
+    cppbv.TernaryCnt b = cppbv.TernaryCnt(6);
+    cppbv.TernaryCnt.reset();
+    int r = 0;
+    if (form == 0) r = TTernConstA(k, a, b);
+    else if (form == 1) r = TTernConstD(k, a, b);
+    else if (form == 2) r = TTernConstM(a);
+    else r = TTernConstL(k);
+    if (b.v != 6 || cppbv.TernaryCnt.moveAssigns != 0) return -1;
+    return r * 100000 + cppbv.TernaryCnt.ctors * 10000 + cppbv.TernaryCnt.copies * 1000
+        + cppbv.TernaryCnt.moves * 100 + cppbv.TernaryCnt.dtors * 10 + cppbv.TernaryCnt.copyAssigns;
+}
+// TERNARY helpers (legs 93133-93163, 93177-93179): a class-temporary member or `move` arm joined in a call
+// argument, and C++ class elements of a typed tuple literal built in place; r*10000+c/cp/mv/d.
+int TTernTakeCnt(cppbv.TernaryCnt v) { return v.v; }
+int TTernCntArg(int form, bool k)
+{
+    cppbv.TernaryCnt.reset();
+    int r = 0;
+    {
+        cppbv.TernaryCnt h1 = cppbv.TernaryCnt(21);
+        cppbv.TernaryCnt h2 = cppbv.TernaryCnt(22);
+        if (form == 0) r = TTernTakeCnt(k ? cppbv.mkTernaryHost().a : cppbv.TernaryCnt(5));
+        else if (form == 1) r = TTernTakeCnt(k ? cppbv.mkTernaryHost().a : h2);
+        else if (form == 2) r = cppbv.takeTernaryCnt(k ? cppbv.mkTernaryHost().a : cppbv.TernaryCnt(5));
+        else if (form == 3) r = cppbv.crefTernaryCnt(k ? cppbv.mkTernaryHost().a : cppbv.TernaryCnt(5));
+        else if (form == 4) r = cppbv.crefTernaryCnt(k ? cppbv.mkTernaryHost().a : h2);
+        else if (form == 5) r = h2.takeV(k ? cppbv.mkTernaryHost().a : cppbv.TernaryCnt(5));
+        else if (form == 6) r = TTernTakeCnt(k ? move h1 : h2) * 100 + h1.v + 1;
+        else if (form == 7) r = cppbv.crefTernaryCnt(k ? move h1 : cppbv.TernaryCnt(5)) * 100 + h1.v + 1;
+        else if (form == 8) r = TTernTakeCnt(k ? (cppbv.mkTernaryHost()).a : cppbv.TernaryCnt(5));
+        else if (form == 9) r = cppbv.takeTernaryCnt(k ? ((cppbv.mkTernaryHost()).a) : cppbv.TernaryCnt(5));
+        else if (form == 10) r = cppbv.takeTernaryCnt(k ? move (cppbv.mkTernaryHost()).a : move h2) * 100 + h2.v + 1;
+    }
+    return r * 10000 + cppbv.TernaryCnt.ctors * 1000 + cppbv.TernaryCnt.copies * 100 + cppbv.TernaryCnt.moves * 10 + cppbv.TernaryCnt.dtors;
+}
+// TERNARY2 helpers (legs 93180-93194): `?:` joins into a `T&&` parameter, a `?:` as a parenthesized
+// call base, and by-value lvalue arguments copied before later arguments run (clang counts and order).
+int TTern2Cnt(int form, bool k)
+{
+    cppbv.TernaryCnt.reset();
+    int r = 0;
+    {
+        cppbv.TernaryCnt h1 = cppbv.TernaryCnt(21);
+        cppbv.TernaryCnt h2 = cppbv.TernaryCnt(22);
+        if (form == 0) r = cppbv.rrefTernaryCnt(k ? move h1 : cppbv.TernaryCnt(5)) * 100 + h1.v + 1;
+        else if (form == 1) r = cppbv.rrefTernaryCnt(k ? cppbv.mkTernaryHost().a : cppbv.mkTernaryCnt(5));
+        else if (form == 2) r = cppbv.rrefTernaryCnt(k ? move h1 : h2) * 100 + h1.v + 1;
+        else if (form == 3) r = TTernTakeCnt(k ? ((!k ? cppbv.mkTernaryHostV(3) : cppbv.mkTernaryHostV(4))).a : cppbv.TernaryCnt(5));
+        else if (form == 4) r = cppbv.takeTernaryCnt(k ? (k ? cppbv.mkTernaryHostV(3) : cppbv.mkTernaryHostV(4)).a : h2);
+        else if (form == 5) r = cppbv.crefTernaryCnt(k ? ((k ? cppbv.mkTernaryHostV(3) : cppbv.mkTernaryHostV(4))).a : cppbv.TernaryCnt(5));
+        else if (form == 6) r = cppbv.rrefTernaryCnt(k ? ((k ? cppbv.mkTernaryHostV(3) : cppbv.mkTernaryHostV(4))).a : cppbv.TernaryCnt(5));
+        else if (form == 7) r = h2.takeV(k ? cppbv.mkTernaryCnt(6) : ((k ? cppbv.mkTernaryHostV(3) : cppbv.mkTernaryHostV(4))).a);
+        else if (form == 8) r = cppbv.rrefTernaryCnt(k ? move ((!k ? cppbv.refTernaryHost() : cppbv.refTernaryHost2())).a : cppbv.TernaryCnt(5));
+    }
+    return r * 10000 + cppbv.TernaryCnt.ctors * 1000 + cppbv.TernaryCnt.copies * 100 + cppbv.TernaryCnt.moves * 10 + cppbv.TernaryCnt.dtors;
+}
+int TTern2Take2(T249HT a, T249HT b) { return a.c.v * 10 + b.c.v; }
+int TTern2Take2i(T249HT a, int x) { return a.c.v * 10 + x; }
+int TTern2Take2N(cppbv.TernaryHT a, cppbv.TernaryHT b) { return a.c.v * 10 + b.c.v; }
+int TTern2Take2Ni(cppbv.TernaryHT a, int x) { return a.c.v * 10 + x; }
+T249HT TTern2MkHT() { T249HT h; h.c.v = 9; return h; }
+int tern2Side = 0;
+int TTern2Side() { tern2Side++; return 7; }
+int TTern2ArgOrderBody(int q)
+{
+    bool k = (q & 1) != 0;
+    int form = q / 4;
+    T249HT h1; T249HT h2; cppbv.TernaryHT g1; cppbv.TernaryHT g2;
+    h1.c.v = 1; h2.c.v = 2; g1.c.v = 1; g2.c.v = 2;
+    if ((q & 2) != 0) { h2.t.v = -2000; g2.t.v = -2000; }
+    cppbv.resetTernaryHT();
+    tern2Side = 0;
+    if (form == 0) return TTern2Take2(h2, k ? TTern2MkHT() : move h1);
+    if (form == 1) return TTern2Take2i(h2, TTern2Side());
+    if (form == 2) return TTern2Take2N(g2, k ? cppbv.mkTernaryHT() : move g1);
+    if (form == 3) return TTern2Take2i(h2, cppbv.boomArg(k ? 0 : 5));
+    if (form == 4) { T249HT* ph = &h2; return TTern2Take2i(*ph, TTern2Take2i(h1, TTern2Side())); }
+    return TTern2Take2Ni(g2, TTern2Side());
+}
+// [r + 10, ctors, copies, moves, dtors, TCopy made, TCopy dt, side] as decimal digits.
+int TTern2ArgOrder(int form, int q)
+{
+    int r = cppbv.guardInt(TTern2ArgOrderBody, form * 4 + q);
+    return (r + 10) * 10000000 + cppbv.CntA.ctors * 1000000 + cppbv.CntA.copies * 100000
+        + cppbv.CntA.moves * 10000 + cppbv.CntA.dtors * 1000 + cppbv.TCopy.made * 100 + cppbv.TCopy.dt * 10 + tern2Side;
+}
+// TERNARY3 helpers (legs 93195-93202): an interface or function-value callee copies a by-value
+// lvalue argument before a later argument runs or throws (clang order and counts).
+interface ITern3Tk { int Tk(T249HT a, int x); int TkN(cppbv.TernaryHT a, int x); };
+class Tern3TkC : ITern3Tk
+{
+    int k = 0;
+    int Tk(T249HT a, int x) { return a.c.v * 10 + x; }
+    int TkN(cppbv.TernaryHT a, int x) { return a.c.v * 10 + x; }
+};
+int TTern3Mut(T249HT* p) { p->c.v = 5; return 3; }
+int TTern3MutN(cppbv.TernaryHT* p) { p->c.v = 5; return 3; }
+int TTern3ArgOrderBody(int q)
+{
+    bool k = (q & 1) != 0;
+    int form = q / 4;
+    Tern3TkC tc = Tern3TkC();
+    ITern3Tk i = tc;
+    function<int(T249HT, int)> fp = TTern2Take2i;
+    function<int(cppbv.TernaryHT, int)> fn = TTern2Take2Ni;
+    int bb = 0;
+    Lambda<int(T249HT, int)> fl = (T249HT a, int x) => { return a.c.v * 10 + x + bb; };
+    T249HT h2; cppbv.TernaryHT g2;
+    h2.c.v = 2; g2.c.v = 2;
+    if ((q & 2) != 0) { h2.t.v = -2000; g2.t.v = -2000; }
+    cppbv.resetTernaryHT();
+    tern2Side = 0;
+    if (form == 0) return i.Tk(h2, TTern3Mut(&h2));
+    if (form == 1) return i.Tk(h2, TTern2Side());
+    if (form == 2) return i.TkN(g2, TTern3MutN(&g2));
+    if (form == 3) return i.Tk(h2, cppbv.boomArg(k ? 0 : 5));
+    if (form == 4) { T249HT* ph = &h2; return fp(*ph, TTern3Mut(ph)); }
+    if (form == 5) return fp(h2, TTern2Side());
+    if (form == 6) return fn(g2, TTern3MutN(&g2));
+    return fl(h2, cppbv.boomArg(k ? 0 : 5));
+}
+// Same digits as TTern2ArgOrder: [r + 10, ctors, copies, moves, dtors, TCopy made, TCopy dt, side].
+int TTern3ArgOrder(int form, int q)
+{
+    int r = cppbv.guardInt(TTern3ArgOrderBody, form * 4 + q);
+    return (r + 10) * 10000000 + cppbv.CntA.ctors * 1000000 + cppbv.CntA.copies * 100000
+        + cppbv.CntA.moves * 10000 + cppbv.CntA.dtors * 1000 + cppbv.TCopy.made * 100 + cppbv.TCopy.dt * 10 + tern2Side;
+}
+// TERNARY3 helpers (legs 93203-93212): a parenthesized `?:` call base whose leaves mix a class prvalue
+// with a reference result or a place is a prvalue (the lvalue leaf copied), so its member moves.
+cppbv.TernaryHost* TTern3HostPtr() { return &cppbv.ternaryHostG; }
+int TTern3Cnt(int form, bool k)
+{
+    cppbv.TernaryCnt.reset();
+    cppbv.ternaryHostG.a.v = 41;
+    cppbv.ternaryHostG2.a.v = 42;
+    int r = 0;
+    {
+        bool j = form % 2 == 0;
+        cppbv.TernaryCnt h2 = cppbv.TernaryCnt(22);
+        if (form < 2) r = TTernTakeCnt(k ? ((j ? cppbv.mkTernaryHostV(4) : cppbv.refTernaryHost())).a : cppbv.TernaryCnt(2));
+        else if (form < 4) r = TTernTakeCnt(k ? ((j ? cppbv.refTernaryHost() : cppbv.mkTernaryHostV(4))).a : cppbv.TernaryCnt(2));
+        else if (form < 6) r = TTernTakeCnt(k ? ((j ? *TTern3HostPtr() : cppbv.mkTernaryHostV(4))).a : cppbv.TernaryCnt(2));
+        else if (form == 6) r = cppbv.crefTernaryCnt(k ? ((j ? cppbv.refTernaryHost() : cppbv.mkTernaryHostV(4))).a : cppbv.TernaryCnt(2));
+        else if (form == 7) r = cppbv.rrefTernaryCnt(k ? cppbv.TernaryCnt(2) : ((j ? cppbv.mkTernaryHostV(4) : cppbv.refTernaryHost2())).a);
+        else if (form == 8) r = cppbv.takeTernaryCnt(k ? ((j ? cppbv.refTernaryHost() : cppbv.mkTernaryHostV(4))).a : h2);
+        else if (form == 9) r = TTernTakeCnt(k ? ((!j ? cppbv.refTernaryHost() : (j ? cppbv.mkTernaryHostV(3) : cppbv.refTernaryHost2()))).a : cppbv.TernaryCnt(2));
+    }
+    // The reference leaves' globals stay intact (a copy, never a move, out of them).
+    r = r * 10 + (cppbv.ternaryHostG.a.v == 41 && cppbv.ternaryHostG2.a.v == 42 ? 0 : 1);
+    return r * 10000 + cppbv.TernaryCnt.ctors * 1000 + cppbv.TernaryCnt.copies * 100 + cppbv.TernaryCnt.moves * 10 + cppbv.TernaryCnt.dtors;
+}
+// TERNARY4 helpers (legs 93213-93220): a CFlat constructor, `new` and a generic callee copy a by-value
+// lvalue argument before a later argument runs or throws (clang order and counts).
+struct TTern4WC { int v = 0; TTern4WC(T249HT a, int x) { v = a.c.v * 10 + x; } };
+struct TTern4WCN { int v = 0; TTern4WCN(cppbv.TernaryHT a, int x) { v = a.c.v * 10 + x; } };
+T TTern4TakeG<T>(T249HT a, T x) { return a.c.v * 10 + x; }
+T TTern4TakeGN<T>(cppbv.TernaryHT a, T x) { return a.c.v * 10 + x; }
+struct TTern4Box<T> { cppbv.TernaryCnt c = cppbv.TernaryCnt(0); T t = default; };
+int TTern4TakeB<T>(TTern4Box<T> a, T x) { return a.c.v * 10 + x; }
+int TTern4ArgOrderBody(int q)
+{
+    bool k = (q & 1) != 0;
+    int form = q / 4;
+    T249HT h2; cppbv.TernaryHT g2;
+    h2.c.v = 2; g2.c.v = 2;
+    if ((q & 2) != 0) { h2.t.v = -2000; g2.t.v = -2000; }
+    cppbv.resetTernaryHT();
+    tern2Side = 0;
+    if (form == 0) { TTern4WC w = TTern4WC(h2, TTern3Mut(&h2)); return w.v; }
+    if (form == 1) return TTern4TakeG(h2, TTern3Mut(&h2));
+    if (form == 2) { TTern4WC* pw = new TTern4WC(h2, TTern3Mut(&h2)); int v = pw->v; delete pw; return v; }
+    if (form == 3) { TTern4WC w = TTern4WC(h2, cppbv.boomArg(k ? 0 : 5)); return w.v; }
+    if (form == 4) return TTern4TakeG(h2, cppbv.boomArg(k ? 0 : 5));
+    if (form == 5) { TTern4WC* pw = new TTern4WC(h2, TTern2Side()); int v = pw->v; delete pw; return v; }
+    if (form == 6) { TTern4WCN* pw = new TTern4WCN(g2, TTern3MutN(&g2)); int v = pw->v; delete pw; return v; }
+    return TTern4TakeGN(g2, TTern3MutN(&g2));
+}
+// Same digits as TTern2ArgOrder: [r + 10, ctors, copies, moves, dtors, TCopy made, TCopy dt, side].
+int TTern4ArgOrder(int form, int q)
+{
+    int r = cppbv.guardInt(TTern4ArgOrderBody, form * 4 + q);
+    return (r + 10) * 10000000 + cppbv.CntA.ctors * 1000000 + cppbv.CntA.copies * 100000
+        + cppbv.CntA.moves * 10000 + cppbv.CntA.dtors * 1000 + cppbv.TCopy.made * 100 + cppbv.TCopy.dt * 10 + tern2Side;
+}
+// TERNARY4 helpers (legs 93221-93237): `T&&` and `mk().h` xvalue leaves of a parenthesized `?:` base, the
+// declaration, `auto` and assignment forms of its member and of a member of a temporary move like clang.
+int TTern4Cnt(int form, bool k, bool j)
+{
+    cppbv.TernaryCnt.reset();
+    cppbv.ternaryHostG.a.v = 41;
+    cppbv.ternaryHostG2.a.v = 42;
+    int r = 0;
+    {
+        if (form == 0) r = TTernTakeCnt(k ? ((j ? cppbv.rrefTernaryHost() : cppbv.mkTernaryHostV(4))).a : cppbv.TernaryCnt(2));
+        else if (form == 1) r = TTernTakeCnt(k ? ((j ? cppbv.rrefTernaryHost() : cppbv.refTernaryHost2())).a : cppbv.TernaryCnt(2));
+        else if (form == 2) r = TTernTakeCnt(k ? ((j ? cppbv.mkTernaryHostHost(6).h : cppbv.refTernaryHost())).a : cppbv.TernaryCnt(2));
+        else if (form == 3) r = TTernTakeCnt(k ? ((j ? cppbv.mkTernaryHostHost(6).h : cppbv.mkTernaryHostV(4))).a : cppbv.TernaryCnt(2));
+        else if (form == 4) r = TTernTakeCnt(((j ? cppbv.mkTernaryHostHost(6).h : cppbv.refTernaryHost())).a);
+        else if (form == 5) { cppbv.TernaryCnt z = ((j ? cppbv.mkTernaryHostV(4) : cppbv.refTernaryHost())).a; r = z.v; }
+        else if (form == 6) { cppbv.TernaryCnt z = ((j ? cppbv.refTernaryHost() : cppbv.mkTernaryHostV(4))).a; r = z.v; }
+        else if (form == 7) { auto z = ((j ? cppbv.mkTernaryHostV(4) : cppbv.refTernaryHost())).a; r = z.v; }
+        else if (form == 8) { cppbv.TernaryCnt z = cppbv.TernaryCnt(0); z = k ? ((j ? cppbv.mkTernaryHostV(4) : cppbv.refTernaryHost())).a : cppbv.TernaryCnt(2); r = z.v; }
+        else if (form == 9) { cppbv.TernaryCnt z = cppbv.TernaryCnt(0); z = k ? ((j ? cppbv.refTernaryHost() : cppbv.mkTernaryHostV(4))).a : cppbv.ternaryHostG2.a; r = z.v; }
+        else if (form == 10) { cppbv.TernaryCnt z = cppbv.mkTernaryHostV(4).a; r = z.v; }
+        else if (form == 11) r = (k ? cppbv.mkTernaryHostV(4).a : cppbv.ternaryHostG2.a).v;
+        else if (form == 12) { auto z = k ? cppbv.mkTernaryHostV(4).a : cppbv.ternaryHostG2.a; r = z.v; }
+        else if (form == 13) { cppbv.TernaryCnt z = cppbv.TernaryCnt(0); z = k ? cppbv.mkTernaryHostV(4).a : cppbv.TernaryCnt(2); r = z.v; }
+        else if (form == 14) { auto z = ((j ? cppbv.crrefTernaryHost() : cppbv.mkTernaryHostV(4))).a; r = z.v; }
+        else if (form == 15) { TTern4Box<int> b; b.c.v = 2; r = TTern4TakeB(b, TTern2Side()); }
+        else if (form == 16) { auto z = ((j ? cppbv.crrefTernaryHostHost() : cppbv.mkTernaryHostHost(6))).h.a; r = z.v; }
+    }
+    // A `T&&` leaf moves ternaryHostG (digit 1); a reference leaf is copied, never moved from.
+    const int intact = (cppbv.ternaryHostG.a.v == 41 ? 0 : 1) + (cppbv.ternaryHostG2.a.v == 42 ? 0 : 2);
+    return (r * 10 + intact) * 1000000 + cppbv.TernaryCnt.ctors * 100000 + cppbv.TernaryCnt.copies * 10000
+        + cppbv.TernaryCnt.moves * 1000 + cppbv.TernaryCnt.dtors * 100 + cppbv.TernaryCnt.copyAssigns * 10
+        + cppbv.TernaryCnt.moveAssigns;
+}
+cppbv.TernaryCnt TTernTupMk(int v) { return cppbv.TernaryCnt(v); }
+int TTernTupUse((cppbv.TernaryCnt, int) t) { return t.item_0.v; }
+int TTernTupBoom(int v) { if (v > 0) return cppbv.boomArg(v); return v; }
+int TTernTupThrow1(int x) { cppbv.TernaryCnt h1 = cppbv.TernaryCnt(21); (cppbv.TernaryCnt, int) t = (move h1, TTernTupBoom(x)); return t.item_0.v; }
+int TTernTupThrow2(int x) { (cppbv.TernaryCnt, int) t = (cppbv.TernaryCnt(9), TTernTupBoom(x)); return t.item_0.v; }
+int TTernTupThrow3(int x) { cppbv.TernaryCnt h1 = cppbv.TernaryCnt(21); (cppbv.TernaryCnt, int) t = (x > 5 ? h1 : cppbv.TernaryCnt(9), TTernTupBoom(x)); return t.item_0.v; }
+int TTernTupThrow4(int x) { (cppbv.TernaryCnt, cppbv.TernaryCnt) t = (cppbv.TernaryCnt(1), cppbv.TernaryCnt(TTernTupBoom(x))); return t.item_0.v; }
+int TTernTupStatic(int x) { cppbv.TernaryCnt h1 = cppbv.TernaryCnt(x); static (cppbv.TernaryCnt, int) t = (move h1, 4); return t.item_0.v; }
+int TTernTup(int form, bool k)
+{
+    cppbv.TernaryCnt.reset();
+    int r = 0;
+    {
+        cppbv.TernaryCnt h1 = cppbv.TernaryCnt(21);
+        cppbv.TernaryCnt h2 = cppbv.TernaryCnt(22);
+        if (form == 0) { (cppbv.TernaryCnt, cppbv.TernaryCnt) t = (move h1, h2); r = t.item_0.v * 100 + t.item_1.v; }
+        else if (form == 1) { (cppbv.TernaryCnt, int) t = (move h1, 4); r = t.item_0.v; }
+        else if (form == 2) { tuple<cppbv.TernaryCnt, int> t = (cppbv.TernaryCnt(9), 4); r = t.item_0.v; }
+        else if (form == 3) { (cppbv.TernaryCnt, int) t = (k ? h1 : h2, 4); r = t.item_0.v; }
+        else if (form == 4) { (cppbv.TernaryCnt, int) t = (TTernTupMk(7), 4); r = t.item_0.v; }
+        else if (form == 5) { (cppbv.TernaryCnt, int) t = (cppbv.mkTernaryCnt(6), 4); r = t.item_0.v; }
+        else if (form == 6) { (cppbv.TernaryCnt, int) t = (move h1, 4); r = TTernTupUse(t); }
+        else if (form == 7) { (cppbv.TernaryCnt, int) t = (k ? cppbv.mkTernaryHost().a : cppbv.TernaryCnt(5), 4); r = t.item_0.v; }
+        else if (form == 8) { (cppbv.TernaryCnt, i64) t = (h1, 4); r = t.item_0.v + (int)t.item_1; }
+        else if (form == 9) { (cppbv.TernaryCnt, int) t = (cppbv.mkTernaryHost().a, 4); r = t.item_0.v; }
+        else if (form == 10) { (int, cppbv.TernaryCnt) t = (3, k ? move h1 : move h2); r = t.item_1.v + t.item_0; }
+        else if (form == 11) { (cppbv.TernaryCnt, int) t = (move h1, 4); (cppbv.TernaryCnt, int) u = move t; r = u.item_0.v; }
+        else if (form == 12) r = cppbv.guardInt(TTernTupThrow1, k ? 1 : 0);
+        else if (form == 13) r = cppbv.guardInt(TTernTupThrow2, k ? 1 : 0);
+        else if (form == 14) r = cppbv.guardInt(TTernTupThrow3, k ? 1 : 0);
+        else if (form == 15) r = cppbv.guardInt(TTernTupThrow4, k ? 1 : 0);
+        else if (form == 16) r = TTernTupStatic(k ? 3 : 4);
+        r = r * 100 + h1.v + 1;
+    }
+    return r * 10000 + cppbv.TernaryCnt.ctors * 1000 + cppbv.TernaryCnt.copies * 100 + cppbv.TernaryCnt.moves * 10 + cppbv.TernaryCnt.dtors;
+}
+// TERNLEFT5 repro: o = [v, h1, h3, ctors, copies, moves, dtors] after the inner reset.
+void TTernTupRepro(bool k, int form, int* o)
+{
+    for (int i = 0; i < 7; i++) o[i] = 0;
+    {
+        cppbv.TernaryCnt h1 = cppbv.TernaryCnt(21);
+        cppbv.TernaryCnt h2 = cppbv.TernaryCnt(22);
+        cppbv.TernaryCnt h3 = cppbv.TernaryCnt(23);
+        const cppbv.TernaryCnt* pc = &h2;
+        cppbv.TernaryCnt x = cppbv.TernaryCnt(24);
+        cppbv.TernaryCnt* px = &x;
+        cppbv.TernaryCnt.reset();
+        if (form == 0) { (cppbv.TernaryCnt, int) t = (k ? move h1 : (k ? *pc : move h3), 4); o[0] = t.item_0.v; }
+        else if (form == 1) { (cppbv.TernaryCnt, int) t = (k ? *pc : (k ? move h1 : move h3), 4); o[0] = t.item_0.v; }
+        else if (form == 2) { (cppbv.TernaryCnt, int) t = (k ? *px : cppbv.TernaryCnt(9), 4); o[0] = t.item_0.v; }
+        o[1] = h1.v; o[2] = h3.v;
+    }
+    o[3] = cppbv.TernaryCnt.ctors; o[4] = cppbv.TernaryCnt.copies; o[5] = cppbv.TernaryCnt.moves; o[6] = cppbv.TernaryCnt.dtors;
 }
 // TERNREST helpers (legs 99653-99704): o = [v0, v1, v2, ctors, copies, moves, dtors, lu], counted
 // after the setup. A discarded mixed join (any depth) moves or copies the selected leaf into one

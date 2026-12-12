@@ -62,6 +62,10 @@ llvm::GlobalVariable* LLVMBackend::CreateGlobalVariable(TypeAndValue typeValue, 
         if (!typeValue.Pointer)
             RecordInterfaceMaterialization(typeValue.TypeName, "the type of a global variable");
         llvm::Type* destinationType = GetType(typeValue);
+        // An incomplete C array declaration (`extern char *tzname[]`) has no extent: [0 x T], like clang.
+        if (auto* array = llvm::dyn_cast_or_null<llvm::ArrayType>(destinationType);
+            array != nullptr && externalDecl && typeValue.IsFlexibleArrayMember)
+            destinationType = llvm::ArrayType::get(array->getElementType(), 0);
         // A defined global of an unsized shell (or a fixed array of one) has no layout to store; a
         // refused C++ class names its own reason, anything else gets the local path's message.
         if (!externalDecl && !typeValue.Pointer && destinationType != nullptr && !destinationType->isSized())
@@ -371,6 +375,38 @@ void LLVMBackend::ClearOwnMoveOrigin(llvm::Value* storage)
         auto it = ownOriginSlots_.find(storage);
         if (it == ownOriginSlots_.end()) return;
         builder->CreateStore(builder->getInt64(0), it->second);
+    }
+
+void LLVMBackend::InitializeSkippedSwitchLocal(llvm::BasicBlock* dispatchBlock,
+                                                llvm::AllocaInst* storage,
+                                                llvm::Value* rawArrayLengthStorage,
+                                                llvm::AllocaInst* ownFlag,
+                                                llvm::Value* conditionalDropFlag)
+{
+        if (dispatchBlock == nullptr || storage == nullptr || storage->getParent() == nullptr
+            || storage->getFunction() != dispatchBlock->getParent()
+            || storage->getParent() != &storage->getFunction()->getEntryBlock())
+            return;
+
+        auto* terminator = dispatchBlock->getTerminator();
+        if (terminator == nullptr) return;
+
+        auto savedIP = builder->saveIP();
+        auto savedDebugLoc = builder->getCurrentDebugLocation();
+        builder->SetInsertPoint(terminator);
+        builder->SetCurrentDebugLocation(llvm::DebugLoc());
+        auto* storageType = storage->getAllocatedType();
+        if (storageType->isSized())
+            builder->CreateStore(llvm::Constant::getNullValue(storageType), storage);
+        if (rawArrayLengthStorage != nullptr)
+            builder->CreateStore(builder->getInt64(-1), rawArrayLengthStorage);
+        if (ownFlag != nullptr)
+            builder->CreateStore(llvm::ConstantInt::getFalse(ownFlag->getAllocatedType()), ownFlag);
+        if (conditionalDropFlag != nullptr)
+            builder->CreateStore(builder->getInt1(false), conditionalDropFlag);
+        ClearOwnMoveOrigin(storage);
+        builder->restoreIP(savedIP);
+        builder->SetCurrentDebugLocation(savedDebugLoc);
     }
 
 void LLVMBackend::EmitOwnDerefGuard(llvm::Value* storage, llvm::Value* loadedPtr, size_t useLine, size_t useCol)
@@ -940,8 +976,10 @@ int LLVMBackend::CxxConstReceiverKind(const NamedVariable& receiver) const
         return 0;
 }
 
-bool LLVMBackend::IsCConstObjectArgument(const NamedVariable& arg, std::string* objectName) const
+bool LLVMBackend::IsCConstObjectArgument(const NamedVariable& arg, std::string* objectName,
+                                         bool* storageAddress) const
 {
+        if (storageAddress != nullptr) *storageAddress = false;
         // The address of a const global (array decay, `&k`); a pointer loaded from a const pointer
         // global is not, its pointee is writable.
         if (arg.Primary != nullptr && arg.Primary->getType()->isPointerTy())
@@ -949,6 +987,7 @@ bool LLVMBackend::IsCConstObjectArgument(const NamedVariable& arg, std::string* 
                 IsConstHeaderGlobal(global))
             {
                 if (objectName != nullptr) *objectName = global->getName().str();
+                if (storageAddress != nullptr) *storageAddress = true;
                 return true;
             }
         if (!(arg.TypeAndValue.PointeeConstBit() && arg.TypeAndValue.Pointer)) return false;
@@ -2598,20 +2637,23 @@ std::string LLVMBackend::FindFunctionSourceName(const llvm::Function* fn) const
         return fn->getName().str();
     }
 
+std::string LLVMBackend::BareFunctionValueDiagnostic(const llvm::Function* fn) const
+{
+        const std::string sourceName = FindFunctionSourceName(fn);
+        std::string name = SpellFunctionSymbol(*this, sourceName);
+        if (name == sourceName)
+            name = SpellType(*this, TypeAndValue{ .TypeName = sourceName });
+        return std::format(
+            "'{}' is a function used as a value - did you mean '{}()'? (a bare function name is only valid as a function<T> value)",
+            name, name);
+    }
+
 void LLVMBackend::RejectBareFunctionValue(llvm::Value* value) const
 {
         if (value == nullptr)
             return;
         if (auto* fn = llvm::dyn_cast<llvm::Function>(value))
-        {
-            const std::string sourceName = FindFunctionSourceName(fn);
-            std::string name = SpellFunctionSymbol(*this, sourceName);
-            if (name == sourceName)
-                name = SpellType(*this, TypeAndValue{ .TypeName = sourceName });
-            LogError(std::format(
-                "'{}' is a function used as a value - did you mean '{}()'? (a bare function name is only valid as a function<T> value)",
-                name, name));
-        }
+            LogError(BareFunctionValueDiagnostic(fn));
     }
 
 bool LLVMBackend::IsPlainStructOperand(llvm::Value* v)

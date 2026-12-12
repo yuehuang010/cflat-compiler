@@ -1,10 +1,22 @@
 import cpp "cpp_interop_ref_member.h";
+import cpp "cpp_interop_fnref_join.h";
 
 extern int main()
 {
     expect_error("cannot bind a C++ function reference to a function pointer value") {
         function<int(int)> p = (int x) => { return x + 1; };
         cppref.FunctionRef value = { p, 5 };
+    }
+    // REFPARAM: a conditional with a function-pointer arm is a pointer value (clang refuses too).
+    expect_error("cannot bind a C++ function reference to a function pointer value") {
+        bool pick = cppref.ref_member_cpp_fn(0) == 1000;
+        function<int(int)> q = (int x) => { return x + 2; };
+        cppref.FunctionRef mixed = { pick ? cppref.ref_member_cpp_fn : q, 5 };
+    }
+    // DIAGLEAK: the arm is named in source form (MS and Itanium names both demangle to fnjoin::no_arg).
+    expect_error("fnjoin::no_arg") {
+        bool pick = fnjoin.one_arg(0) == 1;
+        fnjoin.FnRef f = { pick ? fnjoin.no_arg : fnjoin.one_arg, 5 };
     }
     return 0;
 }

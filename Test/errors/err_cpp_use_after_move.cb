@@ -120,3 +120,68 @@ extern int main()
     }
     return 0;
 }
+
+// REFPARAM: a `move s` moved into a by-value constructor parameter at its position still
+// consumes s (paren declaration, second move, `new T{..}`, `new T(..)`).
+expect_error("use of moved variable 's'") {
+    int earlyMoveParenRead()
+    {
+        dirord.C s = dirord.C(1);
+        dirord.T3 t = dirord.T3(move s, dirord.bump(s), dirord.C(2));
+        return s.v;
+    }
+}
+expect_error("use of moved variable 's'") {
+    int earlyMoveParenTwice()
+    {
+        dirord.C s = dirord.C(1);
+        dirord.T3 t = dirord.T3(move s, dirord.bump(s), dirord.C(2));
+        dirord.T3 u = dirord.T3(move s, 1, dirord.C(2));
+        return t.sum + u.sum;
+    }
+}
+expect_error("use of moved variable 's'") {
+    int earlyMoveNewBraceRead()
+    {
+        dirord.C s = dirord.C(1);
+        dirord.T3* t = new dirord.T3 { move s, dirord.bump(s), dirord.C(2) };
+        delete t;
+        return s.v;
+    }
+}
+expect_error("use of moved variable 's'") {
+    int earlyMoveNewParenRead()
+    {
+        dirord.C s = dirord.C(1);
+        dirord.T3* t = new dirord.T3(move s, dirord.bump(s), dirord.C(2));
+        delete t;
+        return s.v;
+    }
+}
+// REFCALL: a `move u` moved into a by-value C++ call parameter at its position still retires u
+// after the call: a later read and a second move are refused.
+expect_error("use of moved variable 'u'") {
+    int earlyMoveCallRead()
+    {
+        refcall.C u = refcall.C(4);
+        int r = refcall.take(move u, refcall.bump(u), refcall.C(2));
+        return r + u.v;
+    }
+}
+expect_error("use of moved variable 'u'") {
+    int earlyMoveCallTwice()
+    {
+        refcall.C u = refcall.C(4);
+        int r = refcall.take(move u, refcall.bump(u), refcall.C(2));
+        return r + refcall.take(move u, 0, refcall.C(3));
+    }
+}
+expect_error("use of moved variable 'u'") {
+    int earlyMoveMemberCallRead()
+    {
+        refcall.C u = refcall.C(4);
+        refcall.M m = default;
+        int r = m.take(move u, refcall.bump(u), refcall.C(2));
+        return r + u.v;
+    }
+}

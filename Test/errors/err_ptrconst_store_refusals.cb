@@ -1,0 +1,150 @@
+// PTRCONST: stores follow the call rule for `string*` / `unique<T>*` sources, an `&object` into a
+// deeper pointer slot, a pointer compared with an array of another pointee, and a data pointer
+// other than char* / const char* into a `string` value. Pre-fix every block below compiled (the
+// string ones read the pointee bytes as text). Accept set: test_basic "ptrconst ..." legs.
+
+struct PcNs { int a = 7; int b = 0; };
+struct PcNy { long z = 7; };
+struct PcHolder { char* text = nullptr; PcNs* ns = nullptr; int** pp = nullptr; int item = 0; string s = default; };
+string pcGlobalText = "abc";
+unique<PcNs> pcGlobalUnique = default;
+int pcGlobalInt = 7;
+int pcTakeString(string s) { return s.length(); }
+
+expect_error("cannot convert 'string*' to 'char*' implicitly: the pointee types differ") {
+    char* pcStringAddressReturn() { return &pcGlobalText; }
+}
+
+expect_error("cannot convert 'unique<PcNs>*' to 'PcNs*' implicitly: the pointee types differ") {
+    PcNs* pcUniqueAddressReturn() { return &pcGlobalUnique; }
+}
+
+expect_error("cannot convert 'int*' to 'int**' implicitly: the pointer depths differ") {
+    int** pcDepthReturn() { return &pcGlobalInt; }
+}
+
+expect_error("cannot convert 'int*' to 'string' implicitly: only a string literal, 'char*' or 'const char*' converts") {
+    string pcStringFromIntReturn(int* p) { return p; }
+}
+
+extern int main()
+{
+    string s = "abc";
+    PcHolder h = default;
+    expect_error("cannot convert 'string*' to 'char*' implicitly: the pointee types differ") {
+        char* q = &s;
+    }
+    expect_error("cannot convert 'string*' to 'char*' implicitly: the pointee types differ") {
+        char* q2 = nullptr;
+        q2 = &s;
+    }
+    expect_error("cannot convert 'string*' to 'char*' implicitly: the pointee types differ") {
+        h.text = &s;
+    }
+    expect_error("cannot convert 'string*' to 'char*' implicitly: the pointee types differ") {
+        PcHolder hb = { text = &s };
+    }
+    expect_error("cannot convert 'string*' to 'int*' implicitly: the pointee types differ") {
+        int* qi = &s;
+    }
+
+    unique<PcNs> u = new PcNs();
+    expect_error("cannot convert 'unique<PcNs>*' to 'PcNs*' implicitly: the pointee types differ") {
+        PcNs* r = &u;
+    }
+    expect_error("cannot convert 'unique<PcNs>*' to 'PcNs*' implicitly: the pointee types differ") {
+        PcNs* r2 = nullptr;
+        r2 = &u;
+    }
+    expect_error("cannot convert 'unique<PcNs>*' to 'PcNs*' implicitly: the pointee types differ") {
+        h.ns = &u;
+    }
+    unique<int> ui = new int(7);
+    expect_error("cannot convert 'unique<int>*' to 'int*' implicitly: the pointee types differ") {
+        int* ri = &ui;
+    }
+
+    PcNs[2] arr = default;
+    PcNy y = default;
+    PcNy* b = &y;
+    expect_error("cannot convert 'PcNs*' to 'PcNy*' implicitly: the pointee types differ") {
+        bool eq = b == arr;
+    }
+    expect_error("cannot convert 'PcNs*' to 'PcNy*' implicitly: the pointee types differ") {
+        bool lt = b < arr;
+    }
+    float[2] floats = default;
+    int iv = 0;
+    int* ip = &iv;
+    expect_error("cannot convert 'float*' to 'int*' implicitly: the pointee types differ") {
+        bool fe = ip == floats;
+    }
+
+    expect_error("cannot convert 'int*' to 'string' implicitly: only a string literal, 'char*' or 'const char*' converts") {
+        string si = ip;
+    }
+    expect_error("cannot convert 'int*' to 'string' implicitly: only a string literal, 'char*' or 'const char*' converts") {
+        string sa = &iv;
+    }
+    void* vp = &iv;
+    expect_error("cannot convert 'void*' to 'string' implicitly: only a string literal, 'char*' or 'const char*' converts") {
+        string sv = vp;
+    }
+    u8[4] bytes = default;
+    u8* up = &bytes[0];
+    expect_error("cannot convert 'u8*' to 'string' implicitly: only a string literal, 'char*' or 'const char*' converts") {
+        string su = up;
+    }
+    char[4] chars = default;
+    char* cp = &chars[0];
+    char** cpp = &cp;
+    expect_error("cannot convert 'char**' to 'string' implicitly: only a string literal, 'char*' or 'const char*' converts") {
+        string sc = cpp;
+    }
+    string* sp = &s;
+    expect_error("cannot convert 'string*' to 'string' implicitly: only a string literal, 'char*' or 'const char*' converts") {
+        string ss = sp;
+    }
+    expect_error("cannot convert 'int*' to 'string' implicitly: only a string literal, 'char*' or 'const char*' converts") {
+        string sx = "x";
+        sx = ip;
+    }
+    expect_error("cannot convert 'int*' to 'string' implicitly: only a string literal, 'char*' or 'const char*' converts") {
+        h.s = ip;
+    }
+    expect_error("cannot convert 'int*' to 'string' implicitly: only a string literal, 'char*' or 'const char*' converts") {
+        PcHolder hs = { s = ip };
+    }
+    expect_error("cannot convert 'int*' to 'string' implicitly: only a string literal, 'char*' or 'const char*' converts") {
+        int n = pcTakeString(ip);
+    }
+
+    // The `?:` arm store twin takes the same rule.
+    bool c = iv == 0;
+    expect_error("cannot convert 'string*' to 'char*' implicitly: the pointee types differ") {
+        char* qj = c ? &s : &s;
+    }
+    expect_error("cannot convert 'unique<PcNs>*' to 'PcNs*' implicitly: the pointee types differ") {
+        PcNs* rj = c ? &u : &u;
+    }
+    expect_error("cannot convert 'int*' to 'string' implicitly: only a string literal, 'char*' or 'const char*' converts") {
+        string sj = c ? ip : ip;
+    }
+
+    int i = 7;
+    expect_error("cannot convert 'int*' to 'int**' implicitly: the pointer depths differ") {
+        int** q = &i;
+    }
+    expect_error("cannot convert 'int*' to 'int**' implicitly: the pointer depths differ") {
+        int** q3 = nullptr;
+        q3 = &i;
+    }
+    expect_error("cannot convert 'int*' to 'int**' implicitly: the pointer depths differ") {
+        h.pp = &h.item;
+    }
+    PcNs n = default;
+    expect_error("cannot convert 'PcNs*' to 'PcNs**' implicitly: the pointer depths differ") {
+        PcNs** nq = &n;
+    }
+    return 0;
+}

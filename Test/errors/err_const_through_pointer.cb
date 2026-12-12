@@ -82,3 +82,75 @@ expect_error("cannot assign to 'u.p->n': it is reached through a pointer to cons
 expect_error("it is reached through a pointer to const ('((constC02Box*)((C02Box*)ps))')") {
     int c02Requalify(const C02Box* ps) { ((const C02Box*)((C02Box*)ps))->n = 1; return 0; }
 }
+
+// An `auto` copy keeps every const level the typed copy (`int* q = c->p;`) refuses to drop: the
+// pointee reached through a const holder stays read-only through the copy (T348).
+struct C348N { int* p = nullptr; int** pp = nullptr; int*[2] ps; int[] v; int k = 0; };
+struct C348O { C348N* n = nullptr; };
+struct C348G<T> { T* p = nullptr; };
+expect_error("cannot assign to '*q': it is reached through a pointer to const ('q')") {
+    int c348Arrow((const C348N)* c) { auto q = c->p; *q = 8; return 0; }
+}
+expect_error("cannot assign to '*q': it is reached through a pointer to const ('q')") {
+    int c348Paren((const C348N)* c) { auto q = (c->p); *q = 8; return 0; }
+}
+expect_error("cannot assign to '*q': it is reached through a pointer to const ('q')") {
+    int c348Local(int* n) { const C348N h = { p = n }; auto q = h.p; *q = 8; return 0; }
+}
+expect_error("cannot assign to '*q': it is reached through a pointer to const ('q')") {
+    struct C348M { int* p = nullptr; int get() const { auto q = p; *q = 8; return *q; } };
+}
+expect_error("cannot assign to '*q': it is reached through a pointer to const ('q')") {
+    struct C348MJ { int* p = nullptr; int* r = nullptr; int get(int f) const { auto q = f == 1 ? p : r; *q = 8; return 0; } };
+}
+expect_error("cannot assign to '*q': it is reached through a pointer to const ('q')") {
+    int c348Generic((const C348G<int>)* c) { auto q = c->p; *q = 8; return 0; }
+}
+expect_error("cannot assign to '*q': it is reached through a pointer to const ('q')") {
+    int c348Level1((const C348N)* c) { auto q = c->pp; *q = nullptr; return 0; }
+}
+expect_error("cannot assign to '**q': it is reached through a pointer to const ('q')") {
+    int c348Level2((const C348N)* c) { auto q = c->pp; **q = 8; return 0; }
+}
+expect_error("cannot assign to '*q': it is reached through a pointer to const ('q')") {
+    int c348Deref((const C348N)* c) { auto q = *c->pp; *q = 8; return 0; }
+}
+expect_error("cannot assign to '*q': it is reached through a pointer to const ('q')") {
+    int c348Element((const C348N)* c) { auto q = c->ps[0]; *q = 8; return 0; }
+}
+expect_error("cannot assign to '*q': it is reached through a pointer to const ('q')") {
+    int c348Ternary((const C348N)* c, int* m, int f) { auto q = f == 1 ? c->p : m; *q = 8; return 0; }
+}
+expect_error("cannot assign to '*q': it is reached through a pointer to const ('q')") {
+    int c348Arith((const C348N)* c) { auto q = c->p + 0; *q = 8; return 0; }
+}
+expect_error("cannot assign to 'q[0]': it is reached through a pointer to const ('q')") {
+    int c348Index((const C348N)* c) { auto q = c->p; q[0] = 8; return 0; }
+}
+expect_error("cannot assign to 'q[0]': it is reached through a pointer to const ('q')") {
+    int c348View((const C348N)* c) { auto q = c->v; q[0] = 8; return 0; }
+}
+expect_error("cannot assign to '*r': it is reached through a pointer to const ('r')") {
+    int c348Chain((const C348N)* c) { auto q = c->p; auto r = q; *r = 8; return 0; }
+}
+expect_error("cannot assign to 'q->k': it is reached through a pointer to const ('q')") {
+    int c348Nested((const C348O)* c) { auto q = c->n; q->k = 8; return 0; }
+}
+expect_error("cannot assign to '*q': it is reached through a pointer to const ('q')") {
+    int c348NestedField((const C348O)* c) { auto q = c->n->p; *q = 8; return 0; }
+}
+expect_error("cannot assign to '*q': it is reached through a pointer to const ('q')") {
+    int c348Static((const C348N)* c) { static auto q = c->p; *q = 8; return 0; }
+}
+void c348Sink(int* q) { *q = 8; }
+expect_error("cannot pass argument 1 ('(const int)*') to parameter 'q' ('int*'): the conversion discards const") {
+    int c348Pass((const C348N)* c) { auto q = c->p; c348Sink(q); return 0; }
+}
+// A fixed array decayed into an `auto` view keeps the const of the array it views.
+struct C348A { int[3] a; };
+expect_error("cannot assign to 'q[0]': it is reached through a pointer to const ('q')") {
+    int c348Decay((const C348A)* c) { auto q = c->a; q[0] = 8; return 0; }
+}
+expect_error("cannot assign to 'v[0]': it is reached through a pointer to const ('v')") {
+    int c348DecayLocal() { const int[3] a = { 1, 2, 3 }; auto v = a; v[0] = 8; return a[0]; }
+}

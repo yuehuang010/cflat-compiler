@@ -167,6 +167,14 @@ bool LLVMBackend::ArrayViewElementMismatch(const LLVMBackend::TypeAndValue& dest
         // its own byte/scalar reinterpret rules, and a simd value is not an element source.
         LLVMBackend::TypeAndValue shapedSrc = rawSrc;
         if (dest.IsArrayView) ReshapeFixedArrayAsView(shapedSrc);
+        // A 2-D row decays to the view of its element too, so `long[] v = m[1]` judges its element.
+        if (dest.IsArrayView && rawSrc.IsFixedArrayRow())
+        {
+            shapedSrc.ElemPointer = shapedSrc.ElemPointer || shapedSrc.Pointer;
+            shapedSrc.Pointer = false;
+            shapedSrc.IsArrayView = true;
+            shapedSrc.ConstArraySize = rawSrc.ConstInnerDimensions.front();
+        }
         const LLVMBackend::TypeAndValue& src = shapedSrc;
         if (!src.IsArrayView) return false;
         if (!dest.IsArrayView && !dest.Pointer) return false;

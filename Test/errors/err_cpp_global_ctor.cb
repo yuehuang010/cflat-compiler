@@ -1,11 +1,21 @@
 // A file-scope object of a C++ class is constructed from a module initializer before main
 // (RULING: no exit-time destruction). Two shapes cannot be served that way and are rejected.
 import cpp "cpp_interop_arrayelem.h";
+import cpp "cpp_interop_lastuse.h";
 
 // The module initializer runs on ONE thread, so a 'thread_local' object would be constructed in
 // the starting thread only. Immediate (raised at the declaration site), so a scoped block works.
 expect_error("its default constructor would run on the starting thread only") {
     thread_local cppa.Trk gerrTl = default;
+}
+
+// The address of a C++ thread_local is per thread, so it is no link-time constant: the module
+// initializer would capture the starting thread's object only. Refused at the declaration.
+expect_error("address of C++ thread_local 'cxxcall.tg' cannot initialize global") {
+    cxxcall.C* gerrTlsAddr = &cxxcall.tg;
+}
+expect_error("address of C++ thread_local 'cxxcall.tg' cannot initialize global 'gerrTlsArr'") {
+    cxxcall.C*[1] gerrTlsArr = { &cxxcall.tg };
 }
 
 // A DELETED default constructor: C++ has no default initialization for it either. The

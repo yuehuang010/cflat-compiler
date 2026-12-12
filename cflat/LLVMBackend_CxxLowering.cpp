@@ -148,12 +148,21 @@ bool LLVMBackend::RejectLiteralZeroCxxConstructorFunctionSlotArgs(
  * is set (FinalizeCxxEarlyCopyArguments). Returns false after LogError or a refused slot.
  */
 bool LLVMBackend::EmitCxxEarlyArgumentCopy(NamedVariable& argNV, const std::string& typeName,
-                                           bool earlyCopyRequired, bool earlyCopyHeuristic)
+                                           bool earlyCopyRequired, bool earlyCopyHeuristic,
+                                           bool earlyMove)
 {
         auto* backend = this;
+        if (earlyMove && backend->IsCxxTriviallyCopyableRecord(typeName)) return true;
         if (!backend->IsCxxTriviallyCopyableRecord(typeName))
                 {
-                    const auto* copyCtor = backend->FindCxxCopyCtor(typeName);
+                    // No move constructor declared: `std::move(x)` selects the copy constructor, as clang
+                    // does. A deleted `T(T&&)` still wins overload resolution, so it takes no early slot.
+                    const auto* moveCtor = earlyMove ? backend->FindCxxMoveCtor(typeName) : nullptr;
+                    if (earlyMove && moveCtor == nullptr)
+                        if (const auto* info = backend->GetCxxClassInfo(typeName); info != nullptr && info->hasDeletedMoveCtor)
+                            return true;
+                    const bool useMoveCtor = moveCtor != nullptr;
+                    const auto* copyCtor = useMoveCtor ? moveCtor : backend->FindCxxCopyCtor(typeName);
                     auto* builder = backend->builder.get();
                     auto* objectType = backend->GetType(LLVMBackend::TypeAndValue{ .TypeName = typeName });
                     if (copyCtor != nullptr && !copyCtor->isDeleted && objectType != nullptr)
@@ -173,15 +182,17 @@ bool LLVMBackend::EmitCxxEarlyArgumentCopy(NamedVariable& argNV, const std::stri
                             builder->SetInsertPoint(decide->getParent(), std::next(decide->getIterator()));
                             decision = builder->CreateStore(builder->getInt1(false), decide);
                         }
+                        llvm::BranchInst* copyBranch = nullptr;
                         // Copies `source` into the slot when the decision is set, then jumps to `resume`.
                         auto emitCopy = [&](llvm::Value* source, llvm::BasicBlock* resume) {
                             builder->CreateStore(builder->getInt1(false), live);
                             auto* copyBlock = backend->CreateBasicBlock("cxx.arg.early.copy.do");
-                            builder->CreateCondBr(
+                            copyBranch = builder->CreateCondBr(
                                 builder->CreateLoad(builder->getInt1Ty(), decide, "cxx.arg.early.copy.now"),
                                 copyBlock, resume);
                             backend->SwitchToBlock(copyBlock);
-                            if (!backend->EmitCxxCopyOrMoveConstruct(typeName, slot, source, false, "argument"))
+                            if (!backend->EmitCxxCopyOrMoveConstruct(typeName, slot, source, useMoveCtor,
+                                                                     "argument"))
                                 return false;
                             builder->CreateStore(builder->getInt1(true), live);
                             backend->CreateJump(resume);
@@ -268,6 +279,7 @@ bool LLVMBackend::EmitCxxEarlyArgumentCopy(NamedVariable& argNV, const std::stri
                                 return false;
                             }
                             backend->SwitchToBlock(resumeBlock);
+                            if (earlyMove) backend->cxxEarlyMoveBranches_[slot] = copyBranch;
                         }
                         backend->RegisterOwnedStructTemp(slot, typeName, live);
                         argNV.CxxEarlyCopyDecision = decision;
@@ -308,6 +320,224 @@ bool LLVMBackend::EmitCxxEarlyArgumentCopy(NamedVariable& argNV, const std::stri
 }
 
 /*
+ * CXXCALL: the early slot of `move x` was move-constructed as x's own class. When the selected
+ * parameter is a base of it or a class converting from it, C++ builds THAT object from the xvalue
+ * at the argument's position (`take(move d, bump(d))` moves the base subobject first). The decision
+ * branch is pointed at a fresh block that converts into the slot (retyped to the parameter class);
+ * the cleanups already emitted for the slot are switched to the parameter's destructor.
+ */
+bool LLVMBackend::RetargetCxxEarlyMoveSlot(NamedVariable& argument, const TypeAndValue& parameter,
+                                           bool allowTemplateClassConversion)
+{
+        llvm::AllocaInst* slot = argument.CxxEarlyCopySlot;
+        if (slot == nullptr || !argument.IsExplicitMove || argument.CxxEarlyCopyJoin != nullptr
+            || argument.Storage == nullptr || parameter.Pointer || parameter.IsAlias
+            || parameter.IsRvalueRef || !IsCxxRecord(parameter.TypeName))
+            return false;
+        auto site = cxxEarlyMoveBranches_.find(slot);
+        if (site == cxxEarlyMoveBranches_.end()) return false;
+        llvm::BranchInst* branch = site->second;
+        if (branch == nullptr || !branch->isConditional() || branch->getParent() == nullptr
+            || !branch->getSuccessor(1)->phis().empty())
+            return false;
+        const std::string sourceType = ResolveTypeAlias(argument.TypeAndValue.TypeName);
+        const std::string targetType = ResolveTypeAlias(parameter.TypeName);
+        // A target with a trivial dtor (user copy ctor or not) has no cleanup: the slot is no owned
+        // temp once the converting ctor built it.
+        const bool trivialTarget = HasTrivialCxxDtor(targetType);
+        if (sourceType == targetType || (!trivialTarget && !IsForeignNontrivialCxxClass(targetType)))
+            return false;
+        llvm::Type* objectType = GetType(TypeAndValue{ .TypeName = targetType });
+        llvm::Function* oldDtor = trivialTarget ? nullptr : GetOrCreateFullDestructor(sourceType);
+        llvm::Function* newDtor = trivialTarget ? nullptr : GetOrCreateFullDestructor(targetType);
+        if (objectType == nullptr || !objectType->isSized()
+            || (!trivialTarget && (oldDtor == nullptr || newDtor == nullptr
+                || oldDtor->getFunctionType() != newDtor->getFunctionType())))
+            return false;
+        auto temp = std::find_if(pendingOwnedStructTemps.begin(), pendingOwnedStructTemps.end(),
+            [&](const PendingOwnedStructTemp& t) { return t.Alloca == slot; });
+        if (temp == pendingOwnedStructTemps.end() || temp->LiveFlag == nullptr) return false;
+        llvm::Value* live = temp->LiveFlag;
+        llvm::Type* sourceObjectType = slot->getAllocatedType();
+        const llvm::Align sourceAlign = slot->getAlign();
+        llvm::BasicBlock* resume = branch->getSuccessor(1);
+        llvm::BasicBlock* copyBlock = branch->getSuccessor(0);
+        llvm::BasicBlock* convert = nullptr;
+        {
+            llvm::IRBuilderBase::InsertPointGuard guard(*builder);
+            convert = CreateBasicBlock("cxx.arg.early.convert", branch->getFunction());
+            // Linked first: an unwind pad in the block sees only the temps dominating the argument.
+            branch->setSuccessor(0, convert);
+            builder->SetInsertPoint(convert);
+            slot->setAllocatedType(objectType);
+            slot->setAlignment(std::max(sourceAlign, module->getDataLayout().getPrefTypeAlign(objectType)));
+            NamedVariable source = argument;
+            // The argument's own value was loaded after this point: the conversion reads the object.
+            source.Primary = nullptr;
+            source.CxxEarlyCopySlot = nullptr;
+            source.CxxEarlyCopyDecision = nullptr;
+            if (!MaterializeImplicitCxxClassArgument(source, parameter, slot, allowTemplateClassConversion))
+            {
+                if (IsInsertBlockLive()) builder->CreateUnreachable();
+                branch->setSuccessor(0, copyBlock);
+                slot->setAllocatedType(sourceObjectType);
+                slot->setAlignment(sourceAlign);
+                return false;
+            }
+            if (IsInsertBlockLive())
+            {
+                if (!trivialTarget) builder->CreateStore(builder->getInt1(true), live);
+                builder->CreateBr(resume);
+            }
+        }
+        // The original move block is unreachable now; its slot cleanups destroy the parameter class.
+        if (trivialTarget)
+        {
+            // Its live flag stays false (the emitted cleanups never run); the slot is the argument now.
+            // A class passed indirectly stays an owned temp, so the call elides into it (no copy).
+            if (!IsForeignNontrivialCxxClass(targetType)) UnregisterOwnedStructTemp(slot);
+            if (argument.CxxEarlyCopyDecision != nullptr)
+                argument.CxxEarlyCopyDecision->setOperand(0, builder->getInt1(true));
+            argument.Storage = slot;
+            argument.Primary = builder->CreateLoad(objectType, slot);
+            argument.IsRvalue = true;
+            argument.IsCxxPrvalueTemp = true;
+            argument.TypeAndValue.VariableName.clear();
+            argument.CxxEarlyCopySlot = nullptr;
+            argument.CxxEarlyCopyDecision = nullptr;
+            argument.CxxEarlyCopyRequiredByLaterWrite = false;
+            argument.CxxEarlyCopyHeuristicByLaterCall = false;
+        }
+        else
+        {
+            for (llvm::User* user : slot->users())
+                if (auto* call = llvm::dyn_cast<llvm::CallBase>(user);
+                    call != nullptr && call->getCalledFunction() == oldDtor && call->arg_size() == 1)
+                    call->setCalledFunction(newDtor);
+        }
+        for (PendingOwnedStructTemp& t : pendingOwnedStructTemps)
+            if (t.Alloca == slot) t.TypeName = targetType;
+        // A base with no move constructor copies the slice: the source is not consumed (as the late path).
+        if (IsCxxDerivedToBaseValue(TypeAndValue{ .TypeName = sourceType }, parameter, nullptr)
+            && !CxxSliceKeepsMove(targetType))
+        {
+            argument.IsExplicitMove = false;
+            argument.TypeAndValue.IsMove = false;
+        }
+        argument.TypeAndValue.TypeName = targetType;
+        argument.BaseType = objectType;
+        cxxEarlyMoveBranches_.erase(site);
+        cxxInPlaceConvertedSlots_.insert(slot);
+        return true;
+}
+
+/*
+ * CXXCALL2: an early-moved `move x` whose selected parameter is a scalar reached through x's
+ * conversion operator (`takeI(int)` from `move c`): C++ calls the operator on the xvalue at the
+ * argument's position, before the later arguments run. The decision branch is pointed at a block
+ * that converts into a scalar slot; the class slot is never built (its live flag stays false).
+ */
+bool LLVMBackend::RetargetCxxEarlyMoveSlotToScalar(NamedVariable& argument, const TypeAndValue& parameter)
+{
+        llvm::AllocaInst* slot = argument.CxxEarlyCopySlot;
+        if (slot == nullptr || !argument.IsExplicitMove || argument.CxxEarlyCopyJoin != nullptr
+            || argument.CxxEarlyCopyDecision == nullptr || argument.Storage == nullptr
+            || argument.TypeAndValue.Pointer || parameter.Pointer || parameter.IsAlias
+            || parameter.IsRvalueRef || parameter.IsCxxRef() || IsCxxRecord(parameter.TypeName))
+            return false;
+        auto site = cxxEarlyMoveBranches_.find(slot);
+        if (site == cxxEarlyMoveBranches_.end()) return false;
+        llvm::BranchInst* branch = site->second;
+        if (branch == nullptr || !branch->isConditional() || branch->getParent() == nullptr
+            || !branch->getSuccessor(1)->phis().empty())
+            return false;
+        llvm::Type* scalarType = GetType(const_cast<TypeAndValue&>(parameter));
+        if (scalarType == nullptr || !(scalarType->isIntegerTy() || scalarType->isFloatingPointTy()))
+            return false;
+        if (CxxConversionOperatorTo(argument.TypeAndValue.TypeName, parameter, false, nullptr, nullptr,
+                                    nullptr, &argument.TypeAndValue).empty())
+            return false;
+        llvm::BasicBlock* resume = branch->getSuccessor(1);
+        llvm::BasicBlock* copyBlock = branch->getSuccessor(0);
+        llvm::AllocaInst* scalarSlot = AllocaAtEntry(scalarType, nullptr, "cxx.arg.early.scalar");
+        llvm::BasicBlock* convert = nullptr;
+        NamedVariable source = argument;
+        {
+            llvm::IRBuilderBase::InsertPointGuard guard(*builder);
+            convert = CreateBasicBlock("cxx.arg.early.convert", branch->getFunction());
+            // Linked first: an unwind pad in the block sees only the temps dominating the argument.
+            branch->setSuccessor(0, convert);
+            builder->SetInsertPoint(convert);
+            // The argument's own value was loaded after this point: the operator reads the object.
+            source.Primary = builder->CreateLoad(slot->getAllocatedType(), argument.Storage);
+            source.CxxEarlyCopySlot = nullptr;
+            source.CxxEarlyCopyDecision = nullptr;
+            source.IsExplicitMove = false;
+            source.TypeAndValue.IsMove = false;
+            if (!ApplyCxxConversionOperator(source, parameter, false) || source.Primary == nullptr
+                || source.Primary->getType() != scalarType)
+            {
+                if (IsInsertBlockLive()) builder->CreateUnreachable();
+                branch->setSuccessor(0, copyBlock);
+                convert->eraseFromParent();
+                return false;
+            }
+            builder->CreateStore(source.Primary, scalarSlot);
+            if (IsInsertBlockLive()) builder->CreateBr(resume);
+        }
+        argument.CxxEarlyCopyDecision->setOperand(0, builder->getInt1(true));
+        UnregisterOwnedStructTemp(slot);
+        cxxEarlyMoveBranches_.erase(site);
+        // `move x` still retires x for CFlat's use-after-move rule, as the late conversion did.
+        MarkCxxEarlyMovedSource(argument);
+        argument.Primary = builder->CreateLoad(scalarType, scalarSlot);
+        argument.Storage = nullptr;
+        argument.TypeAndValue = source.TypeAndValue;
+        argument.TypeAndValue.VariableName.clear();
+        argument.CxxEarlyCopySlot = nullptr;
+        argument.CxxEarlyCopyDecision = nullptr;
+        argument.CxxEarlyCopyRequiredByLaterWrite = false;
+        argument.CxxEarlyCopyHeuristicByLaterCall = false;
+        return true;
+}
+
+// CXXCALL: the operator operand `move x` takes the early slot made for x before the other operand ran.
+void LLVMBackend::TakeCxxOperatorEarlyMove(NamedVariable& operand, llvm::Value* storage)
+{
+        auto early = storage != nullptr ? cxxOperatorEarlyMoves_.find(storage) : cxxOperatorEarlyMoves_.end();
+        if (early == cxxOperatorEarlyMoves_.end()) return;
+        operand.CxxEarlyCopySlot = early->second.CxxEarlyCopySlot;
+        operand.CxxEarlyCopyDecision = early->second.CxxEarlyCopyDecision;
+        operand.CxxEarlyCopyRequiredByLaterWrite = true;
+        cxxOperatorEarlyMoves_.erase(early);
+}
+
+void LLVMBackend::MarkCxxEarlyMovedSource(const NamedVariable& argument)
+{
+        for (const auto& source : argument.ConditionalMoveSources)
+        {
+            if (!source.IsExplicitMove || source.CallerName.empty()) continue;
+            if (!source.MovePathKey.empty())
+                MarkVariableFieldMoved(source.CallerName, source.MovePathKey);
+            else if (!source.IsElementAccess)
+                MarkVariableMoved(source.CallerName, source.PointeeMove);
+        }
+        if (!argument.ConditionalMoveSources.empty() || argument.IsElementAccess
+            || !argument.FieldName.empty() || !argument.OwningStructName.empty())
+            return;
+        const std::string sourceName = argument.CallerName.empty()
+            ? argument.TypeAndValue.VariableName : argument.CallerName;
+        if (!sourceName.empty()) MarkVariableMoved(sourceName, argument.PointeeMove);
+}
+
+void LLVMBackend::FlushCxxEarlyMovedSources()
+{
+        auto sources = std::move(cxxEarlyMovedSources_);
+        cxxEarlyMovedSources_.clear();
+        for (const auto& source : sources) MarkCxxEarlyMovedSource(source);
+}
+
+/*
  * DIRORD: once the selected callee's parameter categories are known, each early-copy candidate's
  * decision is set. A by-value selection makes its owned slot the argument (an owned prvalue the call
  * elides into); any other selection keeps the original lvalue and the copy never runs.
@@ -330,6 +560,12 @@ void LLVMBackend::FinalizeCxxEarlyCopyArguments(std::vector<NamedVariable>& argu
                 argument.Primary = builder->CreateLoad(slot->getAllocatedType(), argument.Storage);
                 argument.IsRvalue = true;
                 argument.IsCxxPrvalueTemp = true;
+                // An early-moved `move x` is now the moved-into slot itself, not an xvalue of x; x is
+                // retired after the call, as the call's move-param transfer would have done.
+                if (argument.IsExplicitMove)
+                    cxxEarlyMovedSources_.push_back(argument);
+                argument.IsExplicitMove = false;
+                argument.TypeAndValue.IsMove = false;
                 argument.TypeAndValue.VariableName.clear();
             }
             argument.CxxEarlyCopySlot = nullptr;
@@ -3884,7 +4120,7 @@ bool LLVMBackend::MaterializeImplicitCxxClassArgument(NamedVariable& arg,
         const bool byValueCxxParameterCopiesSource = ctor->params.size() > 1
             && !ctor->params[1].IsCxxRef()
             && IsForeignNontrivialCxxClass(ctor->params[1].TypeName)
-            && !source.IsRvalue;
+            && (!source.IsRvalue || (source.IsExplicitMove && source.Storage != nullptr));
         const std::vector<NamedVariable> ctorArgVars{ source };
         if (!EmitCxxStructorCall(param.TypeName, *ctor, slot, { value },
                                  (derivedPointerCtorArg || byValueCxxParameterCopiesSource)
@@ -4235,6 +4471,10 @@ bool LLVMBackend::LowerCxxTernaryArm(NamedVariable& arm, const TypeAndValue& tru
         {
             llvm::Value* sourceSlot = arm.Storage;
             NamedVariable converted = arm;
+            // TERNARY: an xvalue arm (`move a`) move-constructs a by-value converting-ctor
+            // parameter, as clang does; it is never relocated bitwise.
+            if (armCategory == CxxArmCategory::Xvalue && converted.Storage != nullptr)
+                converted.IsExplicitMove = true;
             std::string refusal;
             const size_t armParamTempMark = pendingOwnedStructTemps.size();
             if (ConvertThroughCxxConvertingCtor(converted, resultName, resultSlot, refusal)
@@ -6002,13 +6242,17 @@ bool LLVMBackend::EmitLoweredMemberwiseAssign(const std::string& typeName, llvm:
             }
             return EmitCxxStructorCall(cxxType, *op, dst, { from });
         };
-        if (IsForeignNontrivialCxxClass(typeName)) return cxxAssign(typeName, dest, src, "");
+        // A [cpp] struct is assigned member-wise: its generated operator= is not the clang pick.
+        if (IsForeignNontrivialCxxClass(typeName) && !IsCppStructName(typeName))
+            return cxxAssign(typeName, dest, src, "");
         auto* structType = llvm::dyn_cast<llvm::StructType>(valueType);
         auto data = dataStructures.find(typeName);
         if (structType == nullptr || data == dataStructures.end()) return false;
         const auto& sd = data->second;
 
-        bool rebuild = sd.Destructor != nullptr;
+        // A [cpp] struct assigns each field through its own operator=, never destroy + rebuild
+        // (a rebuild move-constructs C++ fields, which clang's implicit assignment does not).
+        bool rebuild = sd.Destructor != nullptr && !IsCppStructName(typeName);
         for (const auto& field : sd.StructFields)
             if (field.IsUnique && !field.IsAlias) rebuild = true;
         if (rebuild)
@@ -6031,6 +6275,9 @@ bool LLVMBackend::EmitLoweredMemberwiseAssign(const std::string& typeName, llvm:
         // One slot of a field: a scalar field, or one element of a fixed-array field.
         auto assignSlot = [&](const LLVMBackend::TypeAndValue& field, llvm::Type* slotType,
                               llvm::Value* dst, llvm::Value* from) -> bool {
+            if (IsCppStructName(field.TypeName) && IsDataStructure(field.TypeName))
+                return EmitLoweredMemberwiseAssign(field.TypeName, slotType, dst, from, useMove,
+                                                   context);
             if (IsForeignNontrivialCxxClass(field.TypeName))
                 return cxxAssign(field.TypeName, dst, from, field.VariableName);
             if (IsLoweredCFlatOnlyStruct(field.TypeName))
@@ -6063,8 +6310,62 @@ bool LLVMBackend::EmitLoweredMemberwiseAssign(const std::string& typeName, llvm:
             return true;
         };
 
+        // End of a base's own data: its named fields, anonymous members and unnamed bit-fields.
+        // Padding and the empty-class placeholder are no data, so an empty base gives 0 (not the
+        // LLVM alloc size 1, which would swallow the derived field at offset 0).
+        auto cxxBaseDataExtent = [&](const std::string& baseName) -> uint64_t {
+            EnsureCxxAssignmentProjected(baseName);
+            auto found = dataStructures.find(baseName);
+            if (found == dataStructures.end() || found->second.StructType == nullptr) return 0;
+            const auto& baseData = found->second;
+            const llvm::StructLayout* layout = module->getDataLayout().getStructLayout(baseData.StructType);
+            uint64_t extent = 0;
+            for (size_t i = 0; i < baseData.StructFields.size(); ++i)
+            {
+                const auto& baseField = baseData.StructFields[i];
+                // Unnamed storage that is no member (the empty-class placeholder, tail pads)
+                // is not data; anonymous members and unnamed bit-fields are.
+                if (baseField.IsPadding || baseField.IsAlias) continue;
+                if (baseField.VariableName.empty() && !baseField.IsAnonymousMember
+                    && !baseField.IsBitfield) continue;
+                const unsigned element = CxxFieldElementIndex(baseData, (unsigned)i);
+                if (element >= baseData.StructType->getNumElements()) continue;
+                extent = std::max<uint64_t>(extent, layout->getElementOffset(element)
+                    + module->getDataLayout().getTypeAllocSize(
+                        baseData.StructType->getElementType(element)));
+            }
+            return extent;
+        };
+        // A [cpp] struct's C++ base subobjects assign through the base's own operator= (clang's
+        // implicit assignment); their flattened fields are skipped by the loop below.
+        std::vector<std::pair<uint64_t, uint64_t>> baseRanges;
+        if (IsCppStructName(typeName))
+            if (const CxxClassInfo* classInfo = GetCxxClassInfo(typeName))
+                for (const auto& base : classInfo->bases)
+                {
+                    if (base.isVirtual) continue;
+                    auto* baseType = GetType(TypeAndValue{ .TypeName = base.name });
+                    if (baseType == nullptr || !baseType->isSized()) continue;
+                    baseRanges.emplace_back(base.offsetBytes,
+                        base.offsetBytes + cxxBaseDataExtent(base.name));
+                    if (!cxxAssign(base.name, EmitCxxBaseAdjust(dest, base.offsetBytes),
+                                   EmitCxxBaseAdjust(src, base.offsetBytes), ""))
+                        return false;
+                }
+
         for (size_t i = 0; i < sd.StructFields.size(); ++i)
         {
+            const unsigned fieldElement = CxxFieldElementIndex(sd, (unsigned)i);
+            if (!baseRanges.empty() && fieldElement < structType->getNumElements())
+            {
+                const uint64_t fieldOffset = module->getDataLayout().getStructLayout(structType)
+                    ->getElementOffset(fieldElement);
+                const bool inBase = std::any_of(baseRanges.begin(), baseRanges.end(),
+                    [&](const auto& range) {
+                        return fieldOffset >= range.first && fieldOffset < range.second;
+                    });
+                if (inBase) continue;
+            }
             const auto& field = sd.StructFields[i];
             const unsigned element = CxxFieldElementIndex(sd, (unsigned)i);
             if (element == std::numeric_limits<unsigned>::max()
@@ -6828,6 +7129,21 @@ const std::vector<std::string>& LLVMBackend::ScalarConversionSpellings()
  * whether the result still needs ONE standard conversion to reach `dest` (C++ allows exactly
  * one after a user-defined conversion).
  */
+namespace
+{
+// CXXCALL4: a C++ `const T&` parameter of a scalar T binds the converted value ([dcl.init.ref]
+// 5.4.1 for a non-class referent), so the conversion is judged against the referent. CXXCALL5:
+// an enum T too (`enumReferent`); `wantConst` false asks for a non-const lvalue `T&` instead.
+bool IsCxxScalarReferenceDest(const LLVMBackend::TypeAndValue& dest, bool enumReferent, bool wantConst)
+{
+        return dest.Pointer && dest.IsAlias && !dest.IsRvalueRef && dest.CxxConstRef() == wantConst
+            && (wantConst || dest.IsCxxRef())
+            && !dest.IsCxxRefToPointer && !dest.ElemPointer && !dest.IsArrayView
+            && !dest.IsFunctionPointer && !dest.IsInterface && dest.CxxReferentLevel() == 0
+            && dest.TypeName != "void" && (enumReferent || LLVMBackend::IsPrimitiveTypeName(dest.TypeName));
+}
+}
+
 std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeName,
                                                  const TypeAndValue& dest,
                                                  bool allowExplicit,
@@ -6844,6 +7160,83 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
         if (derivedResult != nullptr) *derivedResult = false;
         if (sourceTypeName.empty() || dest.TypeName.empty() || dest.TypeName == "void") return {};
         if (sourceTypeName == dest.TypeName) return {};
+        auto hasConversionTemplate = [&](auto&& self, const std::string& type) -> bool {
+            auto record = cxxRecordEntries_.find(type);
+            if (record == cxxRecordEntries_.end()) return false;
+            if (record->second.hasConversionTemplate) return true;
+            for (const auto& base : record->second.bases)
+                if (base.access == cflat_cinterop::AccessPublic)
+                {
+                    const std::string baseName = ResolveCxxBaseRecordName(base);
+                    if (!baseName.empty() && self(self, baseName)) return true;
+                }
+            return false;
+        };
+        const bool enumReferenceDest = enumBackingTypes.count(dest.TypeName) != 0;
+        /*
+         * CXXCALL5: every overload under a picked operator name returns `referent` itself - for a
+         * non-const `T&` ([dcl.init.ref] 5.1.2) as a mutable lvalue `T&`. No conversion reaches an
+         * enum but its own, so an enum referent is held to the same type.
+         */
+        const auto resultsAre = [&](const std::string& op, const TypeAndValue& referent, bool mutableReference) {
+            const auto overloads = op.empty() ? functionTable.end() : functionTable.find(op);
+            if (overloads == functionTable.end()) return false;
+            // A bare operator name is shared by every class: only this source's members count
+            // (`fits`), the receiver's rank first, as in `usable`.
+            const auto ownMember = [&](const auto& candidate) {
+                return candidate.Parameters.size() == 1 && !candidate.Parameters[0].ElemPointer
+                    && candidate.Parameters[0].TypeName == sourceTypeName;
+            };
+            const bool constObject = receiver != nullptr && (receiver->IsConstObject() || receiver->CxxConstRef());
+            const bool anyNonConst = std::any_of(overloads->second.begin(), overloads->second.end(),
+                                                 [&](const auto& candidate) { return ownMember(candidate) && !candidate.CxxConst; });
+            bool any = false;
+            return std::all_of(overloads->second.begin(), overloads->second.end(), [&](const auto& candidate) {
+                       if (!ownMember(candidate)
+                           || (constObject ? !candidate.CxxConst : anyNonConst && candidate.CxxConst))
+                           return true;
+                       any = true;
+                       const TypeAndValue& result = candidate.ReturnType;
+                       return (!mutableReference
+                               || (result.IsCxxRef() && result.IsAlias && !result.IsRvalueRef
+                                   && !result.CxxConstRef() && !result.IsCxxRefToPointer
+                                   && result.CxxReferentLevel() == 0))
+                           && !result.Pointer
+                           && CanonicalPrimitiveTypeName(ResolveTypeAlias(result.TypeName))
+                               == CanonicalPrimitiveTypeName(ResolveTypeAlias(referent.TypeName));
+                   }) && any;
+        };
+        const bool mutableScalarReference = IsCxxScalarReferenceDest(dest, enumReferenceDest, false);
+        if ((mutableScalarReference || IsCxxScalarReferenceDest(dest, enumReferenceDest, true))
+            && IsCxxRecord(sourceTypeName))
+            if (const TypeAndValue referent = ScalarArgumentReferent(dest); !referent.Pointer)
+            {
+                bool standard = false;
+                const std::string op = CxxConversionOperatorTo(sourceTypeName, referent, allowExplicit, &standard,
+                                                               ambiguous, ambiguousCandidates, receiver, derivedResult,
+                                                               allowTemplateRequest, allowNonzeroDerivedOffset);
+                if (needsStandardConversion != nullptr) *needsStandardConversion = standard;
+                if (!(mutableScalarReference || enumReferenceDest)) return op;
+                if (!standard && resultsAre(op, referent, mutableScalarReference)) return op;
+                // CXXCALL6: a conversion template deduces `operator T&()` from the referent; its
+                // by-value wrapper above cannot bind a non-const `T&`, so ask clang for the lvalue.
+                if (mutableScalarReference && allowTemplateRequest && receiver != nullptr
+                    && hasConversionTemplate(hasConversionTemplate, sourceTypeName))
+                {
+                    std::string wrapperName;
+                    std::string wrapperError;
+                    if (const_cast<LLVMBackend*>(this)->RequestCxxConversionOperatorTemplate(
+                            sourceTypeName, referent.TypeName,
+                            receiver->IsConstObject() || receiver->CxxConstRef(), allowExplicit,
+                            wrapperName, wrapperError, /*lvalueReference*/ true)
+                        && resultsAre(wrapperName, referent, true))
+                    {
+                        if (needsStandardConversion != nullptr) *needsStandardConversion = false;
+                        return wrapperName;
+                    }
+                }
+                return {};
+            }
         // `X&&` is pointer-shaped without IsAlias; it binds a reference result like `const X&`.
         const bool rvalueClassReferenceTarget = dest.IsRvalueRef && dest.Pointer && !dest.IsAlias
             && !dest.ElemPointer && !dest.IsCxxRefToPointer && IsCxxRecord(dest.TypeName);
@@ -7002,18 +7395,6 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
         const bool receiverKnown = receiver != nullptr && IsCxxRecord(sourceTypeName);
         const bool receiverConst = receiverKnown
             && (receiver->IsConstObject() || receiver->CxxConstRef());
-        auto hasConversionTemplate = [&](auto&& self, const std::string& type) -> bool {
-            auto record = cxxRecordEntries_.find(type);
-            if (record == cxxRecordEntries_.end()) return false;
-            if (record->second.hasConversionTemplate) return true;
-            for (const auto& base : record->second.bases)
-                if (base.access == cflat_cinterop::AccessPublic)
-                {
-                    const std::string baseName = ResolveCxxBaseRecordName(base);
-                    if (!baseName.empty() && self(self, baseName)) return true;
-                }
-            return false;
-        };
         // Class-by-value template conversions are resolved by clang on demand. Keep the older
         // non-template class-value conversion boundary unchanged.
         if (classValueTarget && !hasConversionTemplate(hasConversionTemplate, sourceTypeName))
@@ -7028,6 +7409,8 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
                 return wrapperName;
             return {};
         };
+        // CXXCALL4: set only by the enum / pointer result scan of the standard-conversion fallback.
+        bool enumOrPointerResultScan = false;
         // One candidate's return type; false when its shape cannot reach dest.
         auto fits = [&](const auto& candidate, std::string& returnTypeName) {
                 if (candidate.Parameters.size() != 1) return false;
@@ -7038,6 +7421,26 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
                     || p.TypeName != sourceTypeName)
                     return false;
                 const auto& ret = candidate.ReturnType;
+                if (enumOrPointerResultScan)
+                {
+                    if (dest.Pointer || ret.ElemPointer || ret.IsArrayView || ret.IsFunctionPointer)
+                        return false;
+                    // An unscoped enum (or `const E&`) result promotes / converts to an arithmetic
+                    // dest; an enum dest is not arithmetic (IsPrimitive holds through its backing).
+                    const bool enumResult = !ret.IsCxxRefToPointer && !ret.IsScopedEnum
+                        && (!ret.Pointer || ret.IsAlias || ret.IsCxxRef())
+                        && enumBackingTypes.count(ret.TypeName) != 0 && !IsScopedEnumTypeName(ret.TypeName)
+                        && dest.IsPrimitive() && dest.EnumBacking.empty()
+                        && enumBackingTypes.count(dest.TypeName) == 0
+                        && CanonicalPrimitiveTypeName(ResolveTypeAlias(dest.TypeName)) != "bool";
+                    // A data-pointer (or `T* const&`) result reaches bool by the boolean conversion.
+                    const bool pointerResult = (ret.IsCxxRefToPointer || (ret.Pointer && !ret.IsAlias
+                                                                         && !ret.IsCxxRef()))
+                        && CanonicalPrimitiveTypeName(ResolveTypeAlias(dest.TypeName)) == "bool";
+                    if (!enumResult && !pointerResult) return false;
+                    returnTypeName = enumResult ? ret.TypeName : SpellType(*this, ret);
+                    return true;
+                }
                 if (classReferenceTarget)
                 {
                     // A const referent (`operator const X&`) never binds a mutable X& or X&&.
@@ -7084,6 +7487,11 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
                         == CanonicalPrimitiveTypeName(ResolveTypeAlias(dest.TypeName));
                 if ((!scalarReference && ret.Pointer != dest.Pointer) || ret.ElemPointer
                     || ret.IsArrayView || (!dest.Pointer && !scalarReference && !ret.IsPrimitive()))
+                    return false;
+                // CXXCALL6: no implicit conversion reaches a C/C++ enum ([conv.integral] 1 needs a cast),
+                // so it takes only a result of that enum itself; a CFlat enum keeps int -> enum.
+                if (!dest.Pointer && importedEnumTypes_.count(dest.TypeName) != 0
+                    && ResolveEnumTypeName(ret.TypeName) != dest.TypeName)
                     return false;
                 const bool derivedPointerReturn = dest.Pointer && !ret.ElemPointer
                     && IsCxxRecord(sourceTypeName) && IsCxxRecord(ret.TypeName)
@@ -7304,6 +7712,39 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
                 break;   // the two spellings of ONE operator are the same candidate
             }
         }
+        // CXXCALL4: an unscoped enum result promotes (to its promotion type) or converts; a pointer
+        // result converts to bool. Each is one more equally ranked candidate, as clang ranks them.
+        if (auto record = cxxRecordEntries_.find(sourceTypeName); record != cxxRecordEntries_.end())
+        {
+            const auto members = record->second.members;   // usable() may project into the table
+            // A name the scalar loop tried was judged by the scalar shapes only; judge it again here.
+            std::set<std::string> resultTried;
+            for (const auto& candidate : viable) resultTried.insert(candidate.name);
+            enumOrPointerResultScan = true;
+            for (const auto& member : members)
+            {
+                TypeAndValue ret;
+                if (!member.isConversion || !self->MapCTypeToTypeAndValue(member.retType, ret, true)) continue;
+                const std::string spelling = ret.IsPrimitive() && !ret.Pointer
+                    ? CanonicalPrimitiveTypeName(ResolveTypeAlias(ret.TypeName)) : SpellType(*this, ret);
+                for (const std::string& name : { "operator " + spelling, sourceTypeName + ".operator " + spelling,
+                                                 member.name, CxxConstTwinName(member.name) })
+                {
+                    if (!resultTried.insert(name).second) continue;
+                    int candidateReceiverRank = 0;
+                    if (!usable(name, returnTypeName, &candidateReceiverRank)) continue;
+                    if (info->explicitConversions.count(name) != 0 || member.isExplicit) break;
+                    // [over.ics.rank] 4.1: a conversion of a pointer to bool ranks below every other.
+                    const auto promoted = enumPromotedTypes_.find(returnTypeName);
+                    const int rank = enumBackingTypes.count(returnTypeName) == 0 ? 3
+                        : promoted != enumPromotedTypes_.end()
+                            && canonical(promoted->second) == resolvedDestType ? 1 : 2;
+                    viable.push_back({ name, rank, candidateReceiverRank });
+                    break;
+                }
+            }
+            enumOrPointerResultScan = false;
+        }
         // Receiver binding ranks first (clang): a worse-binding candidate never competes with a
         // better-binding one, so a plain exact match (rank 0 receiver) is the only choice left.
         if (std::any_of(viable.begin(), viable.end(),
@@ -7353,17 +7794,41 @@ void LLVMBackend::ReportAmbiguousCxxConversion(const std::string& sourceTypeName
 }
 
 bool LLVMBackend::ApplyCxxConversionOperator(NamedVariable& nv, const TypeAndValue& dest,
-                                             bool allowExplicit)
+                                             bool allowExplicit, bool bindScalarReference,
+                                             const std::string& provenOperator)
 {
         if (nv.Primary == nullptr && nv.Storage == nullptr) return false;
         const std::string sourceTypeName = nv.TypeAndValue.TypeName;
         if (nv.TypeAndValue.Pointer || nv.TypeAndValue.ElemPointer) return false;
+        // CXXCALL4: judged against the referent; a `T&` result of exactly T binds its address,
+        // any other result converts to a value the call binds like a literal.
+        const bool enumReferenceDest = enumBackingTypes.count(dest.TypeName) != 0;
+        const bool mutableScalarReference = IsCxxScalarReferenceDest(dest, enumReferenceDest, false);
+        if ((mutableScalarReference || IsCxxScalarReferenceDest(dest, enumReferenceDest, true))
+            && IsCxxRecord(sourceTypeName))
+        {
+            // Copies: the lookups may project into functionTable, which can hold `dest`.
+            const TypeAndValue referenceDest = dest;
+            const TypeAndValue referent = ScalarArgumentReferent(referenceDest);
+            // CXXCALL5: a non-const `T&` binds only what the predicate proved, an exact `T&` result;
+            // CXXCALL6: that very conversion is called (a by-value lookup may find another one).
+            std::string proven;
+            if (mutableScalarReference)
+            {
+                proven = CxxConversionOperatorTo(sourceTypeName, referenceDest, allowExplicit, nullptr, nullptr,
+                                                 nullptr, &nv.TypeAndValue);
+                if (proven.empty()) return false;
+            }
+            if (!referent.Pointer)
+                return ApplyCxxConversionOperator(nv, referent, allowExplicit, /*bindScalarReference*/ true,
+                                                  proven);
+        }
         bool needsStandard = false;
         bool ambiguous = false;
         std::vector<std::string> ambiguousCandidates;
-        const std::string opName = CxxConversionOperatorTo(sourceTypeName, dest, allowExplicit,
-                                                           &needsStandard, &ambiguous,
-                                                           &ambiguousCandidates, &nv.TypeAndValue);
+        const std::string opName = !provenOperator.empty() ? provenOperator
+            : CxxConversionOperatorTo(sourceTypeName, dest, allowExplicit, &needsStandard, &ambiguous,
+                                      &ambiguousCandidates, &nv.TypeAndValue);
         // A materialization site is the one place the ambiguity can be reported; the ranking
         // predicate shares this lookup and must stay silent (LogError throws).
         if (ambiguous) ReportAmbiguousCxxConversion(sourceTypeName, dest, ambiguousCandidates);
@@ -7371,15 +7836,59 @@ bool LLVMBackend::ApplyCxxConversionOperator(NamedVariable& nv, const TypeAndVal
 
         auto argNV = nv;
         argNV.TypeAndValue.VariableName.clear();
+        /*
+         * CXXCALL7: a temporary receiver binds no `T& p0`; C++ converts the prvalue in place and it lives
+         * to the end of the full-expression, so call the rvalue-receiver twin (clang decides viability).
+         */
+        std::string calledName = opName;
+        if (auto request = cxxConversionTemplateRequests_.find(opName);
+            request != cxxConversionTemplateRequests_.end() && IsCxxRvalueReferenceArgument(argNV))
+        {
+            const CxxConversionTemplateRequest original = request->second;
+            std::string twinError;
+            if (!RequestCxxConversionOperatorTemplate(original.typeName, original.targetType, original.receiverConst,
+                                                      original.allowExplicit, calledName, twinError,
+                                                      original.lvalueReference, /*rvalueReceiver*/ true))
+            {
+                LogErrorMessage("the conversion template 'operator {}{}' of C++ class '{}' cannot convert a "
+                                "temporary: {}",
+                                { SpellType(*this, TypeAndValue{ .TypeName = original.targetType }),
+                                  original.lvalueReference ? "&" : "", DisplayCxxClassName(sourceTypeName),
+                                  CxxFirstDiagnosticLine(twinError) });
+                return false;
+            }
+        }
         auto savedReturnType = lastCallReturnType;
         bool savedReturnsOwned = lastCallReturnsOwned;
         bool savedOwningResult = lastOwningResult;
-        llvm::Value* result = CreateOverloadedFunctionCall(opName, { argNV });
+        llvm::Value* result = CreateOverloadedFunctionCall(calledName, { argNV });
         const TypeAndValue conversionReturnType = lastCallReturnType;
         lastCallReturnType = savedReturnType;
         lastCallReturnsOwned = savedReturnsOwned;
         lastOwningResult = savedOwningResult;
         if (result == nullptr) return false;
+
+        // CXXCALL4: a pointer (or `T* const&`) result into bool is its null test.
+        if (!dest.Pointer && CanonicalPrimitiveTypeName(ResolveTypeAlias(dest.TypeName)) == "bool"
+            && (conversionReturnType.IsCxxRefToPointer
+                || (conversionReturnType.Pointer && !conversionReturnType.IsAlias
+                    && !conversionReturnType.IsCxxRef()))
+            && result->getType()->isPointerTy())
+        {
+            if (conversionReturnType.IsCxxRefToPointer)
+                result = builder->CreateLoad(builder->getPtrTy(), result, "cxx.conversion.ptr");
+            result = builder->CreateICmpNE(result,
+                llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(result->getType())),
+                "cxx.conversion.bool");
+            llvm::Type* destLLVM = GetType(const_cast<TypeAndValue&>(dest));
+            if (destLLVM == nullptr) return false;
+            if (destLLVM != result->getType()) result = builder->CreateZExt(result, destLLVM);
+            nv.Primary = result;
+            nv.Storage = nullptr;
+            nv.TypeAndValue = dest;
+            nv.TypeAndValue.VariableName.clear();
+            return true;
+        }
 
         // A scalar `T&` return is an address too (MIX4: `operator const double&()`).
         const bool scalarRefReturn = conversionReturnType.IsCxxRef()
@@ -7392,6 +7901,27 @@ bool LLVMBackend::ApplyCxxConversionOperator(NamedVariable& nv, const TypeAndVal
         {
             llvm::Type* referentType = GetType(const_cast<TypeAndValue&>(dest));
             if (referentType == nullptr) return false;
+            if (bindScalarReference && scalarRefReturn && !needsStandard)
+            {
+                // The returned lvalue itself: the `const T&` parameter aliases the referent.
+                nv.Primary = nullptr;
+                nv.Storage = result;
+                nv.BaseType = referentType;
+                nv.TypeAndValue = dest;
+                nv.TypeAndValue.VariableName.clear();
+                return true;
+            }
+            result = builder->CreateLoad(referentType, result, "cxx.conversion.ref");
+        }
+        // CXXCALL3: a scalar `const int&` result into another scalar (double) loads the int, then
+        // converts like clang (lvalue-to-rvalue before the standard conversion).
+        else if (scalarRefReturn && !dest.Pointer && !dest.IsAlias && !dest.IsRvalueRef
+                 && !IsCxxRecord(dest.TypeName) && !IsCxxRecord(conversionReturnType.TypeName)
+                 && result->getType()->isPointerTy())
+        {
+            llvm::Type* referentType = GetType(TypeAndValue{ .TypeName = conversionReturnType.TypeName });
+            if (referentType == nullptr || referentType->isPointerTy() || referentType->isStructTy())
+                return false;
             result = builder->CreateLoad(referentType, result, "cxx.conversion.ref");
         }
 

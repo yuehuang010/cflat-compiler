@@ -2446,6 +2446,95 @@ namespace cflat_cinterop
         }
 
         /*
+         * CXXCALL5: the highest index of a template parameter at `depth` that `type` names in a
+         * deduced context ([temp.deduct.type] 5: never inside a nested-name-specifier or decltype).
+         * -1 none, -2 a parameter pack. Walks the canonical (dependent) type of a pattern parameter.
+         */
+        static void DeducedTemplateParameterIndex(QualType type, unsigned depth, int& best)
+        {
+            if (type.isNull() || best == -2) return;
+            const Type* t = type.getCanonicalType().getTypePtr();
+            if (const auto* parm = llvm::dyn_cast<TemplateTypeParmType>(t))
+            {
+                if (parm->getDepth() != depth) return;
+                if (parm->isParameterPack()) best = -2;
+                else best = std::max(best, (int)parm->getIndex());
+            }
+            else if (const auto* reference = llvm::dyn_cast<ReferenceType>(t))
+                DeducedTemplateParameterIndex(reference->getPointeeTypeAsWritten(), depth, best);
+            else if (const auto* pointer = llvm::dyn_cast<PointerType>(t))
+                DeducedTemplateParameterIndex(pointer->getPointeeType(), depth, best);
+            else if (const auto* memberPointer = llvm::dyn_cast<MemberPointerType>(t))
+                DeducedTemplateParameterIndex(memberPointer->getPointeeType(), depth, best);
+            else if (const auto* array = llvm::dyn_cast<ArrayType>(t))
+                DeducedTemplateParameterIndex(array->getElementType(), depth, best);
+            else if (const auto* expansion = llvm::dyn_cast<PackExpansionType>(t))
+                DeducedTemplateParameterIndex(expansion->getPattern(), depth, best);
+            else if (const auto* proto = llvm::dyn_cast<FunctionProtoType>(t))
+            {
+                DeducedTemplateParameterIndex(proto->getReturnType(), depth, best);
+                for (const QualType p : proto->getParamTypes()) DeducedTemplateParameterIndex(p, depth, best);
+            }
+            else if (const auto* specialization = llvm::dyn_cast<TemplateSpecializationType>(t))
+            {
+                const auto arguments = [&](llvm::ArrayRef<TemplateArgument> args, auto&& self) -> void {
+                    for (const TemplateArgument& arg : args)
+                        if (arg.getKind() == TemplateArgument::Type)
+                            DeducedTemplateParameterIndex(arg.getAsType(), depth, best);
+                        else if (arg.getKind() == TemplateArgument::Pack) self(arg.pack_elements(), self);
+                };
+                arguments(specialization->template_arguments(), arguments);
+            }
+        }
+
+        /*
+         * CXXCALL5: per parameter of the picked specialization `callee`, from its primary template's
+         * pattern: "P" a pack or pack element, "-" names no template parameter in a deduced context,
+         * else the highest such template-parameter index. Empty when the mapping is not one-to-one.
+         */
+        static std::string SelectedCalleeDeducedParameters(const FunctionDecl* callee)
+        {
+            const FunctionTemplateDecl* primary = callee != nullptr ? callee->getPrimaryTemplate() : nullptr;
+            const FunctionDecl* pattern = primary != nullptr ? primary->getTemplatedDecl() : nullptr;
+            if (pattern == nullptr) return {};
+            const unsigned depth = primary->getTemplateParameters()->getDepth();
+            const unsigned patternCount = pattern->getNumParams();
+            const unsigned packs = (unsigned)std::count_if(pattern->param_begin(), pattern->param_end(),
+                [](const ParmVarDecl* p) { return p->isParameterPack(); });
+            if (packs > 1 || (packs == 0 && patternCount != callee->getNumParams())
+                || (packs == 1 && callee->getNumParams() + 1 < patternCount))
+                return {};
+            const unsigned packLength = packs == 1 ? callee->getNumParams() + 1 - patternCount : 0;
+            std::string bits;
+            for (const ParmVarDecl* p : pattern->parameters())
+            {
+                int best = -1;
+                DeducedTemplateParameterIndex(p->getType(), depth, best);
+                const std::string one = p->isParameterPack() || best == -2 ? "P"
+                    : best < 0 ? "-" : std::to_string(best);
+                /*
+                 * CXXCALL6: a plain `Ts...` element records "P<k>/<j>" (pack template-parameter k,
+                 * element j): an explicit template argument may have fixed it ([temp.arg.explicit] 9).
+                 */
+                const TemplateTypeParmType* pack = nullptr;
+                if (const auto* expansion = p->isParameterPack()
+                        ? llvm::dyn_cast<PackExpansionType>(p->getType().getCanonicalType().getTypePtr()) : nullptr)
+                {
+                    QualType element = expansion->getPattern().getCanonicalType();
+                    if (const auto* reference = llvm::dyn_cast<ReferenceType>(element.getTypePtr()))
+                        element = reference->getPointeeTypeAsWritten().getCanonicalType();
+                    pack = llvm::dyn_cast<TemplateTypeParmType>(element.getUnqualifiedType().getTypePtr());
+                    if (pack != nullptr && (pack->getDepth() != depth || !pack->isParameterPack())) pack = nullptr;
+                }
+                const unsigned count = p->isParameterPack() ? packLength : 1;
+                for (unsigned n = 0; n < count; ++n)
+                    bits += (bits.empty() ? "" : ",")
+                        + (pack != nullptr ? "P" + std::to_string(pack->getIndex()) + "/" + std::to_string(n) : one);
+            }
+            return bits;
+        }
+
+        /*
          * The bound library owns a member's symbol in two cases, and Clang then deliberately
          * emits a reference rather than a body. An EXPLICIT INSTANTIATION DECLARATION
          * (`extern template class basic_string<char>;`) says so for a template member - but
@@ -3532,8 +3621,13 @@ namespace cflat_cinterop
                 const unsigned declaredArity = (unsigned)fd->getNumParams();
                 result.hasParameterPack = declaredArity > 0
                     && llvm::isa<PackExpansionType>(fd->getParamDecl(declaredArity - 1)->getType());
-                result.minArity = declaredArity - (result.hasParameterPack ? 1u : 0u);
-                result.maxArity = result.hasParameterPack || fd->isVariadic()
+                // CXXCALL5: a pack before the last parameter is a non-deduced context, empty unless
+                // explicit template arguments size it: it adds no minimum and lifts the maximum.
+                const bool interiorPack = declaredArity > 1
+                    && std::any_of(fd->param_begin(), fd->param_end() - 1,
+                                   [](const ParmVarDecl* p) { return p->isParameterPack(); });
+                result.minArity = declaredArity - (result.hasParameterPack || interiorPack ? 1u : 0u);
+                result.maxArity = result.hasParameterPack || interiorPack || fd->isVariadic()
                     ? std::numeric_limits<unsigned>::max() : result.minArity;
                 for (unsigned i = 0; i < declaredArity; ++i)
                 {
@@ -4053,25 +4147,36 @@ namespace cflat_cinterop
                          * Failure relay only: a non-template member of a class template, or a static
                          * method, that Clang called. The gate above drops it from selectedCalleeSymbol.
                          */
+                        /*
+                         * Source-valid C++ for the getter TU (which includes the same headers): an
+                         * anonymous namespace is an unwritten scope, so `edge6::Tag`, never the
+                         * diagnostic `edge6::(anonymous namespace)::Tag`.
+                         */
+                        PrintingPolicy policy(ctx.getLangOpts());
+                        policy.FullyQualifiedName = true;
+                        policy.SuppressScope = false;
+                        policy.SuppressUnwrittenScope = true;
+                        policy.AnonymousTagNameStyle = llvm::to_underlying(PrintingPolicy::AnonymousTagMode::Plain);
+                        policy.PrintAsCanonical = true;
                         if (callee == nullptr)
                             if (const auto* method = llvm::dyn_cast_or_null<CXXMethodDecl>(directCallee);
-                                method != nullptr && method->getPrimaryTemplate() == nullptr
-                                && !method->isVirtual() && !method->isOverloadedOperator()
-                                && method->hasExternalFormalLinkage())
-                                sig.selectedBodyCalleeSymbol = CxxLinkageName(ctx, method);
+                                method != nullptr)
+                            {
+                                if (method->getPrimaryTemplate() == nullptr
+                                    && !method->isVirtual() && !method->isOverloadedOperator()
+                                    && method->hasExternalFormalLinkage())
+                                    sig.selectedBodyCalleeSymbol = CxxLinkageName(ctx, method);
+                                // CXXCALL4: a static pick's parameters, for the CFlat call-rule check only.
+                                if (method->isStatic() && !method->isOverloadedOperator())
+                                {
+                                    sig.selectedStaticCalleeType
+                                        = method->getType().getCanonicalType().getAsString(policy);
+                                    sig.selectedStaticCalleeIsTemplate = method->getPrimaryTemplate() != nullptr;
+                                    sig.selectedCalleeDeducedParams = SelectedCalleeDeducedParameters(method);
+                                }
+                            }
                         if (callee != nullptr && callee->getBuiltinID() == 0)
                         {
-                            /*
-                             * Source-valid C++ for the getter TU (which includes the same headers): an
-                             * anonymous namespace is an unwritten scope, so `edge6::Tag`, never the
-                             * diagnostic `edge6::(anonymous namespace)::Tag`.
-                             */
-                            PrintingPolicy policy(ctx.getLangOpts());
-                            policy.FullyQualifiedName = true;
-                            policy.SuppressScope = false;
-                            policy.SuppressUnwrittenScope = true;
-                            policy.AnonymousTagNameStyle = llvm::to_underlying(PrintingPolicy::AnonymousTagMode::Plain);
-                            policy.PrintAsCanonical = true;
                             // A method keeps its cv/ref qualifiers: the getter's typed member pointer
                             // selects that exact overload.
                             sig.selectedCalleeType = callee->getType().getCanonicalType().getAsString(policy);
@@ -4148,6 +4253,7 @@ namespace cflat_cinterop
                                 os << ">";
                                 os.flush();
                                 sig.selectedCalleeTemplateArgs = spelled;
+                                sig.selectedCalleeDeducedParams = SelectedCalleeDeducedParameters(callee);
                             }
                             for (const ParmVarDecl* p : callee->parameters())
                                 sig.selectedCalleeDefaults.push_back(DefaultArgumentOf(p, ctx, true, true));
@@ -4157,6 +4263,25 @@ namespace cflat_cinterop
                                 sig.selectedCalleeOperator = getOperatorSpelling(callee->getOverloadedOperator());
                         }
                     }
+                    /*
+                     * A wrapper calling through a local pointer initialized with `&f` (a template value's
+                     * forwarder): record f's symbol, so the value binds f's own address.
+                     */
+                    if (sig.selectedCalleeSymbol.empty())
+                        if (const CallExpr* outer = firstCall(fd->getBody()))
+                            if (const auto* through = llvm::dyn_cast<DeclRefExpr>(
+                                    outer->getCallee()->IgnoreParenImpCasts()))
+                                if (const auto* local = llvm::dyn_cast<VarDecl>(through->getDecl());
+                                    local != nullptr && local->hasLocalStorage() && local->getInit() != nullptr)
+                                    if (const auto* address = llvm::dyn_cast<UnaryOperator>(
+                                            local->getInit()->IgnoreParenImpCasts());
+                                        address != nullptr && address->getOpcode() == UO_AddrOf)
+                                        if (const auto* named = llvm::dyn_cast<DeclRefExpr>(
+                                                address->getSubExpr()->IgnoreParens()))
+                                            if (const auto* addressed = llvm::dyn_cast<FunctionDecl>(named->getDecl());
+                                                addressed != nullptr && addressed->hasExternalFormalLinkage()
+                                                && !addressed->isConsteval())
+                                                sig.selectedCalleeSymbol = CxxLinkageName(ctx, addressed);
                 }
                 // An immediate ('consteval') function is evaluated by the C++ front end and gets
                 // no runtime symbol, so binding it would only fail at link time with a mangled name.
@@ -6229,6 +6354,9 @@ namespace cflat_cinterop
                 g.isConst = vd->getType().isConstQualified() || vd->isConstexpr();
                 g.isCxxClassObject = true;
                 g.isDllImport = def == nullptr && vd->hasAttr<DLLImportAttr>();
+                // An external C++ thread_local initializes lazily, per thread, inside its TLS wrapper.
+                g.isThreadLocal = vd->getTLSKind() == VarDecl::TLS_Dynamic
+                    && vd->hasExternalFormalLinkage() && vd->getStorageClass() != SC_Static;
                 LocOfRaw(vd, g.file, g.line, g.col);
                 const std::string originalLinkage = CxxLinkageName(ctx, vd);
                 g.linkageName = originalLinkage;
@@ -7126,9 +7254,14 @@ namespace cflat_cinterop
                 std::string name = vd->getNameAsString();
                 if (!st.emittedGlobals.insert(name).second) return true;  // already emitted
 
+                // `extern int x[]; extern int x[3];` - a later redeclaration completes the array.
+                QualType type = vd->getType();
+                if (type->isIncompleteArrayType())
+                    for (const VarDecl* redecl : vd->redecls())
+                        if (redecl->getType()->isConstantArrayType()) { type = redecl->getType(); break; }
                 RawGlobalVar g;
                 g.name = name;
-                g.ctype = CanonicalSpelling(ctx, vd->getType().getUnqualifiedType());
+                g.ctype = CanonicalSpelling(ctx, type.getUnqualifiedType());
                 // A const object (scalar, array, const pointer) is read-only storage in the
                 // defining .c; CFlat writes through it are refused like C++ const globals.
                 g.isConst = vd->getType().isConstQualified();

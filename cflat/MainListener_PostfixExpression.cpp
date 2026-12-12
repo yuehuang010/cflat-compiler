@@ -2952,6 +2952,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpression(CFlatParser::Pos
         const size_t arrowTempMark = arrowOwnedTemps_.size();
         const uint64_t indirectNullSetMark = Compiler(ctx)->IndirectNullSetSeq();
         const auto callAnchor = Compiler(ctx)->InsertAnchor();
+        Compiler(ctx)->NoteExpressionEntrySeq(ctx->getStart(), indirectNullSetMark);
         auto namedVar = ParsePostfixExpressionInner(ctx, lValue, dropTrailingChildren, use);
         // A call after a consume earlier in the statement may re-initialize the consumed field.
         if (!ctx->LeftParen().empty())
@@ -3020,7 +3021,13 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpression(CFlatParser::Pos
             if (namedVar.TypeAndValue.IsArrayView)
             {
                 if (ctx != directViewCallArgument_)
-                    Compiler(ctx)->DisarmNonLocalViewFieldsForEscape(namedVar.Storage, false);
+                {
+                    // A `move` operand's read captures the owns bit the escape disarm clears.
+                    const bool isMoveOperand = moveOperand_ != nullptr
+                        && ctx->getSourceInterval() == moveOperand_->getSourceInterval();
+                    Compiler(ctx)->DisarmNonLocalViewFieldsForEscape(namedVar.Storage, false,
+                        isMoveOperand ? &movedFieldOwnsRead_ : nullptr);
+                }
             }
             else if (!namedVar.TypeAndValue.Pointer
                 && Compiler(ctx)->IsDataStructure(namedVar.TypeAndValue.TypeName))
@@ -3201,13 +3208,24 @@ void MainListener::DecayFlexibleArrayMember(LLVMBackend::NamedVariable& namedVar
         auto& tv = namedVar.TypeAndValue;
         tv.IsFlexibleArrayMember = false;
         tv.IsZeroLengthArrayMember = false;
-        if (namedVar.Storage == nullptr) return;
-        // Held in a pointer slot like any `T*` local, so `*m`, `m[i]` and `auto` see a pointer.
+        if (namedVar.Storage == nullptr) { tv.IsIncompleteArrayGlobal = false; return; }
         auto* address = namedVar.Storage;
-        auto* slot = Compiler()->CreateAlloca(address->getType());
-        Compiler()->CreateAssignment(address, slot);
-        namedVar.Storage = slot;
-        namedVar.Primary = nullptr;
+        // A C global of unknown extent decays to its address constant, so a global initializer
+        // (`int* g = ib;`) sees a Constant; a member is held in a pointer slot like any `T*` local.
+        const bool incompleteGlobal = tv.IsIncompleteArrayGlobal && llvm::isa<llvm::GlobalVariable>(address);
+        tv.IsIncompleteArrayGlobal = false;
+        if (incompleteGlobal)
+        {
+            namedVar.Storage = nullptr;
+            namedVar.Primary = address;
+        }
+        else
+        {
+            auto* slot = Compiler()->CreateAlloca(address->getType());
+            Compiler()->CreateAssignment(address, slot);
+            namedVar.Storage = slot;
+            namedVar.Primary = nullptr;
+        }
         namedVar.BaseType = address->getType();
         namedVar.UnionFieldType = nullptr;
         tv.ConstArraySize = 0;
@@ -3815,6 +3833,214 @@ static bool MacroCallArgumentMayBeNullConstant(CFlatParser::PostfixExpressionCon
         return false;
 }
 
+// Whether an argument expression runs a call (a call, `new T(...)` or `delete`).
+static bool ArgumentExpressionContainsCall(antlr4::tree::ParseTree* node)
+{
+    if (node == nullptr) return false;
+    if (auto* postfix = dynamic_cast<CFlatParser::PostfixExpressionContext*>(node);
+        postfix != nullptr && !postfix->argumentExpressionList().empty())
+        return true;
+    if (auto* allocation = dynamic_cast<CFlatParser::NewExpressionContext*>(node);
+        allocation != nullptr && allocation->argumentExpressionList() != nullptr)
+        return true;
+    if (dynamic_cast<CFlatParser::DeleteExpressionContext*>(node) != nullptr)
+        return true;
+    for (auto* child : node->children)
+        if (ArgumentExpressionContainsCall(child)) return true;
+    return false;
+}
+
+/*
+ * TERNARY2 / TERNARY3: a by-value lvalue argument whose copy is observable (a non-trivial C++ class, or a
+ * copyable lowered CFlat struct with C++ fields) is copied at its position, before a later argument
+ * that runs a call. ClassCandidate: a C++ record lvalue into a same-type by-value parameter (also
+ * snapshot when it reads nonlocal storage). LocalCopy: the copy runs early for any storage; a sink
+ * parameter, a last-use move or an overload set (singleCandidate false) keeps the late copy.
+ */
+MainListener::ByValueEarlyCopyShape MainListener::ClassifyByValueEarlyCopy(
+    const LLVMBackend::TypeAndValue& parameter, const LLVMBackend::NamedVariable& argNV, bool singleCandidate)
+{
+    auto* backend = Compiler();
+    ByValueEarlyCopyShape shape;
+    if (parameter.Pointer || parameter.IsAlias || parameter.IsRvalueRef)
+        return shape;
+    const std::string parameterName = backend->ResolveTypeAlias(parameter.TypeName);
+    const bool sameType = parameterName == backend->ResolveTypeAlias(argNV.TypeAndValue.TypeName);
+    const bool lvalue = !argNV.IsRvalue && !argNV.IsExplicitMove && argNV.Storage != nullptr
+        && !argNV.TypeAndValue.Pointer;
+    shape.ClassCandidate = lvalue && sameType && backend->IsCxxRecord(parameter.TypeName)
+        && backend->IsCxxRecord(argNV.TypeAndValue.TypeName);
+    shape.LoweredCandidate = lvalue && sameType && !argNV.IsCxxPrvalueTemp
+        && !parameter.IsMove && !parameter.IsOwningSink
+        && !backend->IsCxxRecord(parameterName)
+        && !backend->IsForeignNontrivialCxxClass(parameterName)
+        && backend->HasForeignNontrivialCxxField(parameterName)
+        && backend->IsCopyableType(parameterName);
+    shape.LocalCopy = !parameter.IsMove && !parameter.IsOwningSink
+        && !argNV.CxxParamLastUse && !argNV.UncopyableStructLastUse && singleCandidate
+        && (shape.LoweredCandidate
+            || (shape.ClassCandidate && !backend->IsCxxTriviallyCopyableRecord(argNV.TypeAndValue.TypeName)));
+    return shape;
+}
+
+// A global, a `this` field or storage reached through a pointer (not a plain local slot).
+bool MainListener::ByValueArgumentReadsNonlocalStorage(const LLVMBackend::NamedVariable& argNV, bool* globalStorage)
+{
+    llvm::Value* storageRoot = argNV.Storage != nullptr ? llvm::getUnderlyingObject(argNV.Storage) : nullptr;
+    const bool global = llvm::isa_and_nonnull<llvm::GlobalVariable>(storageRoot);
+    const bool localStorage = llvm::isa_and_nonnull<llvm::AllocaInst>(storageRoot);
+    const auto* rootAlloca = llvm::dyn_cast_or_null<llvm::AllocaInst>(storageRoot);
+    const bool pointerRoot = rootAlloca != nullptr && rootAlloca->getAllocatedType()->isPointerTy();
+    const bool indirectStorage = storageRoot != nullptr && !global && (!localStorage || pointerRoot);
+    if (globalStorage != nullptr) *globalStorage = global;
+    return global || !argNV.ThisFieldPath.empty() || indirectStorage;
+}
+
+bool MainListener::LaterArgumentContainsCall(
+    const std::vector<CFlatParser::ArgumentNamedExpressionContext*>& args, size_t argIdx)
+{
+    return std::any_of(args.begin() + static_cast<std::ptrdiff_t>(std::min(argIdx + 1, args.size())),
+        args.end(), [&](auto* later) {
+            if (IsCxxInertCallArgument(later->assignmentExpression())
+                || BareIdentifierInExpression(later->assignmentExpression()) != nullptr)
+                return false;
+            return ArgumentExpressionContainsCall(later->assignmentExpression());
+        });
+}
+
+/*
+ * TERNARY4: `funcSym` is the only member of its family this call can bind - every other candidate has
+ * fewer parameters and no variadic tail (a struct's implicit `S()` beside `S(HT a, int x)`).
+ */
+bool MainListener::SoleArityCandidate(const LLVMBackend::FunctionSymbol* funcSym,
+    const std::vector<LLVMBackend::FunctionSymbol>* family, size_t argumentCount)
+{
+    if (funcSym == nullptr || family == nullptr) return false;
+    if (family->size() == 1) return true;
+    const size_t bound = argumentCount + (funcSym->IsMethod ? 1 : 0);
+    if (funcSym->Variadic || funcSym->Parameters.size() != bound) return false;
+    return std::all_of(family->begin(), family->end(), [&](const LLVMBackend::FunctionSymbol& candidate) {
+        return &candidate == funcSym || (!candidate.Variadic && candidate.Parameters.size() < bound);
+    });
+}
+
+/*
+ * TERNARY4: the declared by-value parameter `parameterIndex` of the sole CFlat generic template named by
+ * `functionName` when its type names no template parameter (`HT a` of `TakeG<T>(HT a, T x)`).
+ */
+bool MainListener::GenericTemplateConcreteParameter(const std::string& functionName, int64_t parameterIndex,
+    size_t argumentCount, LLVMBackend::TypeAndValue& parameter)
+{
+    auto* backend = Compiler();
+    if (parameterIndex < 0) return false;
+    const auto bound = backend->functionTable.find(functionName);
+    if (bound != backend->functionTable.end() && !bound->second.empty()) return false;
+    const std::string genericBase = backend->ResolveGenericFunctionBase(functionName);
+    const auto templates = genericFunctionTemplates.find(genericBase);
+    if (templates == genericFunctionTemplates.end() || templates->second.size() != 1) return false;
+    auto* parameterList = templates->second.front()->parameterTypeList();
+    if (parameterList == nullptr || parameterList->children.size() != 1) return false;
+    const auto typeParams = genericFunctionTypeParams.find(genericBase);
+    if (typeParams == genericFunctionTypeParams.end() || parameterList->parameterList() == nullptr) return false;
+    // Parsing the uninstantiated template logs on a nested type parameter (`BoxG<T> a`): bail first
+    // when a declaration names one beside any other identifier; a bare `T x` / `T* x` parses silently.
+    for (auto* declaration : parameterList->parameterList()->parameterDeclaration())
+    {
+        if (declaration->declarationSpecifiers() == nullptr) return false;
+        size_t identifiers = 0;
+        bool namesTypeParameter = false;
+        std::vector<antlr4::tree::ParseTree*> pending{ declaration->declarationSpecifiers() };
+        while (!pending.empty())
+        {
+            auto* node = pending.back();
+            pending.pop_back();
+            if (auto* terminal = dynamic_cast<antlr4::tree::TerminalNode*>(node))
+            {
+                if (terminal->getSymbol()->getType() != CFlatParser::Identifier) continue;
+                identifiers++;
+                namesTypeParameter = namesTypeParameter
+                    || std::find(typeParams->second.begin(), typeParams->second.end(), terminal->getText())
+                        != typeParams->second.end();
+                continue;
+            }
+            for (auto* child : node->children) pending.push_back(child);
+        }
+        if (namesTypeParameter && identifiers != 1) return false;
+    }
+    auto parameters = ParseParameterTypeList(parameterList);
+    if (parameters.size() != argumentCount || static_cast<size_t>(parameterIndex) >= parameters.size())
+        return false;
+    const auto& candidate = parameters[static_cast<size_t>(parameterIndex)];
+    if (candidate.TypeName.empty() || candidate.Pointer
+        || std::find(typeParams->second.begin(), typeParams->second.end(), candidate.TypeName)
+            != typeParams->second.end())
+        return false;
+    parameter = candidate;
+    return true;
+}
+
+/*
+ * Emits the early copy ClassifyByValueEarlyCopy asks for when a later argument runs a call: a lowered
+ * holder is constructed into an owned slot the parameter binds (CxxEarlyCopySlot), a trivially copyable
+ * class is snapshot bitwise, any other class is copy-constructed behind a live flag. The argument then
+ * names the slot as an owned prvalue. Returns false when the copy cannot be emitted (refuse the call).
+ */
+bool MainListener::ApplyByValueEarlyCopy(const ByValueEarlyCopyShape& shape, bool readsNonlocal,
+    LLVMBackend::NamedVariable& argNV, const std::vector<CFlatParser::ArgumentNamedExpressionContext*>& args,
+    size_t argIdx)
+{
+    if (!((shape.ClassCandidate && readsNonlocal) || shape.LocalCopy) || !LaterArgumentContainsCall(args, argIdx))
+        return true;
+    auto* backend = Compiler();
+    const std::string typeName = argNV.TypeAndValue.TypeName;
+    auto* objectType = backend->GetType(LLVMBackend::TypeAndValue{ .TypeName = typeName });
+    auto* slot = objectType != nullptr ? backend->AllocaAtEntry(objectType, nullptr, "cflat.arg.early.copy") : nullptr;
+    if (slot == nullptr)
+        return false;
+    auto armLiveFlag = [&]() -> llvm::AllocaInst* {
+        auto* live = backend->AllocaAtEntry(backend->builder->getInt1Ty(), nullptr, "cflat.arg.early.live");
+        if (live == nullptr) return nullptr;
+        llvm::IRBuilderBase::InsertPointGuard guard(*backend->builder);
+        backend->builder->SetInsertPoint(live->getParent(), std::next(live->getIterator()));
+        backend->builder->CreateStore(backend->builder->getInt1(false), live);
+        return live;
+    };
+    if (shape.LoweredCandidate)
+    {
+        auto* live = armLiveFlag();
+        if (live == nullptr
+            || !backend->EmitCxxByValueParamConstruct(typeName, slot, argNV.Storage, false, "into a by-value parameter"))
+            return false;
+        backend->builder->CreateStore(backend->builder->getInt1(true), live);
+        backend->RegisterOwnedStructTemp(slot, typeName, live);
+        // The lowered materialization binds this slot as the parameter.
+        argNV.CxxEarlyCopySlot = llvm::cast<llvm::AllocaInst>(slot);
+    }
+    else if (backend->IsCxxTriviallyCopyableRecord(typeName))
+    {
+        const llvm::DataLayout& layout = backend->module->getDataLayout();
+        backend->builder->CreateMemCpy(slot, layout.getABITypeAlign(objectType), argNV.Storage,
+            layout.getABITypeAlign(objectType), layout.getTypeAllocSize(objectType));
+    }
+    else
+    {
+        const auto* copyCtor = backend->FindCxxCopyCtor(typeName);
+        if (copyCtor == nullptr || copyCtor->isDeleted)
+            return false;
+        auto* live = armLiveFlag();
+        if (live == nullptr || !backend->EmitCxxCopyOrMoveConstruct(typeName, slot, argNV.Storage, false, "argument"))
+            return false;
+        backend->builder->CreateStore(backend->builder->getInt1(true), live);
+        backend->RegisterOwnedStructTemp(slot, typeName, live);
+    }
+    argNV.Storage = slot;
+    argNV.Primary = backend->builder->CreateLoad(objectType, slot, "cflat.arg.early.value");
+    argNV.IsRvalue = true;
+    argNV.IsCxxPrvalueTemp = true;
+    argNV.TypeAndValue.VariableName.clear();
+    return true;
+}
+
 LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser::PostfixExpressionContext* ctx, bool lValue,
                                                        size_t dropTrailingChildren, ResultUse use) {
         /*
@@ -4192,6 +4418,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                 }
                 directCallWhole = firstRightParen == childLimit - 1;
             }
+            // The slot the WHOLE chain lands in, for a final member that is a value (`ns.f<int>`).
+            const LLVMBackend::TypeAndValue postfixWholeExpectedType = declExpectedType;
             std::optional<DeclExpectedTypeScope> postfixBaseExpectedScope;
             if (childLimit > 1 && !directCallWhole)
                 postfixBaseExpectedScope.emplace(&declExpectedType, LLVMBackend::TypeAndValue{});
@@ -6802,11 +7030,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     break;
                                 }
                             }
-                            if (!isGenericFunc && !isGenericType && isFollowedByCall
-                                && Compiler(ctx)->HasCxxFunctionTemplate(baseName))
-                            {
-                                primaryIdentifier = baseName;
-                                cxxExplicitTemplateArgs.clear();
+                            // C++ explicit template arguments: a '#' tags a non-type argument.
+                            auto cxxExplicitArgsOfPrimary = [&]() {
+                                std::vector<std::string> explicitArgs;
                                 const auto entries = prevPrimary->genericIdentifier()->genericTypeParameters()
                                     ->typeParameterList()->typeParameterEntry();
                                 for (size_t i = 0; i < entries.size(); ++i)
@@ -6821,9 +7047,15 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         && Compiler(ctx)->IsCxxTopLevelConstTypeAlias(
                                             entry->typeSpecifier()->getText()))
                                         explicitArgument = entry->typeSpecifier()->getText();
-                                    cxxExplicitTemplateArgs.push_back(
-                                        (valueArg ? "#" : "") + explicitArgument);
+                                    explicitArgs.push_back((valueArg ? "#" : "") + explicitArgument);
                                 }
+                                return explicitArgs;
+                            };
+                            if (!isGenericFunc && !isGenericType && isFollowedByCall
+                                && Compiler(ctx)->HasCxxFunctionTemplate(baseName))
+                            {
+                                primaryIdentifier = baseName;
+                                cxxExplicitTemplateArgs = cxxExplicitArgsOfPrimary();
                                 namedVar = {};
                                 structVar = {};
                                 interfaceVar = {};
@@ -6867,9 +7099,24 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 if (Compiler(ctx)->HasCxxImportGroup())
                                 {
                                     if (Compiler(ctx)->HasCxxFunctionTemplate(baseName))
+                                    {
+                                        std::string boundValue;
+                                        if (methodTemplate.empty()
+                                            && TryBindCxxFunctionTemplateValue(prevPrimary, baseName,
+                                                   cxxExplicitArgsOfPrimary(), baseName, mangledName,
+                                                   boundValue))
+                                        {
+                                            // A plain function value, as a named function is.
+                                            primaryIdentifier = boundValue;
+                                            namedVar = {};
+                                            namedVar.Primary = Compiler(ctx)->GetFunctionForFuncPtr(boundValue);
+                                            namedVar.CallerName = boundValue;
+                                            break;
+                                        }
                                         LogErrorContext(prevPrimary, std::format(
                                             "C++ function template '{}' cannot be used as a function value; call it instead",
                                             baseName));
+                                    }
                                     LogErrorContext(prevPrimary, std::format(
                                         "unresolved generic function '{}' after C++ lookup found no declaration",
                                         baseName));
@@ -8540,11 +8787,6 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         const size_t cxxFunctionDot = cxxTemplateName.rfind('.');
                         const bool hasCxxFunctionTemplate =
                             Compiler(ctx)->HasCxxFunctionTemplate(cxxTemplateName);
-                        if (hasCxxFunctionTemplate && !IsFollowedByCall(ctx, genParams))
-                            LogErrorContext(genParams, std::format(
-                                "C++ function template '{}' cannot be used as a function value; call it instead",
-                                cxxTemplateName.substr(cxxTemplateName.rfind('.') == std::string::npos
-                                    ? 0 : cxxTemplateName.rfind('.') + 1)));
                         const bool unknownCxxFunctionTemplate = cxxFunctionDot != std::string::npos
                             && Compiler(ctx)->IsCxxNamespace(namespaceContext)
                             && !Compiler(ctx)->IsStdFunctionSpecialization(cxxTemplateName)
@@ -8594,6 +8836,34 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 cxxExplicitTemplateArgs.push_back(
                                     (valueArg ? "#" : "") + explicitArgument);
                             }
+                        }
+                        if (hasCxxFunctionTemplate && !IsFollowedByCall(ctx, genParams))
+                        {
+                            const std::string cxxDisplayName = cxxTemplateName.substr(
+                                cxxFunctionDot == std::string::npos ? 0 : cxxFunctionDot + 1);
+                            std::vector<std::string> spelledArgs;
+                            for (auto* entry : genParams->typeParameterList()->typeParameterEntry())
+                                spelledArgs.push_back(ResolveTypeArgEntry(entry));
+                            std::string boundValue;
+                            // A C++ object receiver (`q.tf<int>`) binds like its type-qualified
+                            // spelling; a non-static member template is refused by clang's bind.
+                            if (ctx->children.back() == genParams
+                                && TryBindCxxFunctionTemplateValue(genParams, cxxTemplateName,
+                                       cxxExplicitTemplateArgs, cxxDisplayName,
+                                       MangleGenericInstance(*Compiler(ctx), cxxTemplateName, spelledArgs),
+                                       boundValue, &postfixWholeExpectedType))
+                            {
+                                primaryIdentifier = boundValue;
+                                cxxExplicitTemplateArgs.clear();
+                                namedVar = {};
+                                namedVar.Primary = Compiler(ctx)->GetFunctionForFuncPtr(boundValue);
+                                namedVar.CallerName = boundValue;
+                                danglingMemberName.clear();
+                                break;
+                            }
+                            LogErrorContext(genParams, std::format(
+                                "C++ function template '{}' cannot be used as a function value; call it instead",
+                                cxxDisplayName));
                         }
                         if (!IsFollowedByCall(ctx, genParams)
                             && Compiler(ctx)->HasCxxImportGroup()
@@ -11353,6 +11623,20 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             Compiler(ctx)->LogError(
                                                 "cannot pass a holder containing a bonded closure to a function - the callee could stash it beyond the captured local's lifetime");
                                         backend->RejectCxxConstLvalueReferenceBinding(argExpectedDest, argNV);
+                                        // TERNARY3: an observable by-value copy runs before later arguments (direct-call rule).
+                                        if (argParamIndex < funcPtrTV.FuncPtrParams.size()
+                                            && namedArgument->assignmentExpression() != nullptr)
+                                        {
+                                            llvm::Value* sourceStorage = argNV.Storage;
+                                            const auto earlyShape = ClassifyByValueEarlyCopy(argExpectedDest, argNV, true);
+                                            const bool readsNonlocal = earlyShape.ClassCandidate
+                                                && ByValueArgumentReadsNonlocalStorage(argNV);
+                                            // A copy that cannot be emitted here is left to the late path, which reports it.
+                                            const size_t argPosition = static_cast<size_t>(&namedArgument - namedArgCtx.data());
+                                            if (ApplyByValueEarlyCopy(earlyShape, readsNonlocal, argNV, namedArgCtx, argPosition)
+                                                && argNV.Storage != sourceStorage && argNV.CxxEarlyCopySlot == nullptr)
+                                                argNV.CxxEarlyCopySlot = llvm::dyn_cast<llvm::AllocaInst>(argNV.Storage);
+                                        }
                                         auto argValue = argNV.Primary ? argNV.Primary : LoadNamedVariable(argNV);
                                         argValue = backend->CxxFunctionValueClassReferenceArg(
                                             argExpectedDest, argNV, argValue);
@@ -12138,6 +12422,22 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                         IsPointeeMoveUse(argNV) && moved == argNV.CallerName, true);
                                         }
                                     }
+                                    // TERNARY3: an observable by-value copy runs before later arguments (direct-call rule).
+                                    if (ifaceParams != nullptr && !ifaceDefaultArgument && declaredIdx[argIdx] >= 0
+                                        && declaredIdx[argIdx] < (int64_t)ifaceParams->size()
+                                        && namedArgument->assignmentExpression() != nullptr)
+                                    {
+                                        const auto* methods = Compiler(ctx)->FindInterface(interfaceVar.TypeAndValue.TypeName);
+                                        const bool singleMethod = methods != nullptr
+                                            && std::count_if(methods->begin(), methods->end(), [&](const auto& m) {
+                                                return m.Name == primaryIdentifier; }) == 1;
+                                        const auto earlyShape = ClassifyByValueEarlyCopy(
+                                            (*ifaceParams)[declaredIdx[argIdx]], argNV, singleMethod);
+                                        const bool readsNonlocal = earlyShape.ClassCandidate
+                                            && ByValueArgumentReadsNonlocalStorage(argNV);
+                                        // A copy that cannot be emitted here is left to the late path, which reports it.
+                                        ApplyByValueEarlyCopy(earlyShape, readsNonlocal, argNV, namedArgCtx, argIdx);
+                                    }
                                     auto argValue = argNV.Primary ? argNV.Primary : LoadNamedVariable(argNV);
                                     if (argNV.TypeAndValue.IsAlias && !argNV.TypeAndValue.Pointer
                                         && argNV.Primary != nullptr
@@ -12468,6 +12768,11 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
 
                                 callArgumentPostfix.Flush();
                                 ifaceBraceArgumentUnwind.Release();
+                                // A brace element capture needs a receiver that outlives the call
+                                // (no inline-owned temp) and an unguarded dispatch.
+                                const void* braceCallSite = !cleanupInlineOwnedReceiver
+                                    && !nullConditionalPending && ncIfacePtr == nullptr
+                                    ? static_cast<const void*>(callParen) : nullptr;
                                 namedVar.Primary = Compiler(ctx)->CallInterfaceMethod(
                                     ifacePtr,
                                     interfaceVar.TypeAndValue.TypeName,
@@ -12475,7 +12780,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     extraArgs,
                                     ncSitePtr,
                                     &interfaceVar,
-                                    &extraArgContexts
+                                    &extraArgContexts,
+                                    braceCallSite
                                 );
                                 RecordPendingCallResult(callParen, namedVar.Primary);
                                 if (cleanupInlineOwnedReceiver && ifacePtr != nullptr)
@@ -14533,9 +14839,6 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             break;
                                         }
                                     }
-                                    if (hasLaterConstructionSibling
-                                        && cxxDirectConstructionCallOrderSafe_ != nullptr)
-                                        *cxxDirectConstructionCallOrderSafe_ = false;
                                     std::string directConstructionTypeName;
                                     if (directClassConstructionArgument)
                                     {
@@ -14702,8 +15005,10 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     bool directConstructionHasNonSimpleArgument = false;
                                     bool directConstructionHasClassParameter = false;
                                     bool directConstructionHasScalarConstructor = false;
+                                    // Guaranteed elision: an immovable class builds in the wrapper's call (any wrapper).
                                     const bool directConstructionIsImmovableTemplateArgument =
-                                        cxxTemplateWrapper && directClassConstructionArgument
+                                        (cxxTemplateWrapper || cxxFreeWrapper || cxxNonTemplateMemberWrapper)
+                                        && directClassConstructionArgument
                                         && ((!argExpectedDest.TypeName.empty()
                                                 && Compiler(ctx)->IsImmovableType(argExpectedDest.TypeName))
                                             || (!directConstructionTypeName.empty()
@@ -14811,6 +15116,59 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             }
                                         }
                                     }
+                                    // An immovable argument may defer beside later siblings the wrapper also builds
+                                    // (immovable constructions or calls over quiet arguments) or quiet ones: source order.
+                                    auto quietArguments = [&](CFlatParser::PostfixExpressionContext* postfix) {
+                                        auto lists = postfix->argumentExpressionList();
+                                        if (lists.size() != 1) return false;
+                                        for (auto* argument : lists.front()->argumentNamedExpression())
+                                            if (argument->Identifier() != nullptr || argument->assignmentExpression() == nullptr
+                                                || !IsQuietCxxBraceElement(argument->assignmentExpression())
+                                                || IsCxxBraceDeferrableConstruction(argument->assignmentExpression()))
+                                                return false;
+                                        return true;
+                                    };
+                                    auto wrapperBuiltSibling = [&](size_t siblingIndex) {
+                                        auto* expression = namedArgCtx[siblingIndex]->assignmentExpression();
+                                        if (expression == nullptr || namedArgCtx[siblingIndex]->Identifier() != nullptr)
+                                            return false;
+                                        if (IsQuietCxxBraceElement(expression) && !IsCxxBraceDeferrableConstruction(expression))
+                                            return true;
+                                        auto* call = SolePostfixExpressionShape(expression);
+                                        auto* root = call != nullptr && call->primaryExpression() != nullptr
+                                            ? call->primaryExpression()->genericIdentifier() : nullptr;
+                                        if (!laterParameterIsByValue(siblingIndex) || root == nullptr
+                                            || root->Identifier() == nullptr || root->genericTypeParameters() != nullptr
+                                            || !PostfixExpressionEndsInCall(call) || call->LeftParen().size() != 1
+                                            || !call->Arrow().empty() || !call->QuestionDot().empty()
+                                            || !call->LeftBracket().empty()
+                                            || call->Dot().size() != call->memberNameToken().size()
+                                            || Compiler(ctx)->IsCFlatVariableBinding(root->Identifier()->getText())
+                                            || !quietArguments(call))
+                                            return false;
+                                        std::string name = root->Identifier()->getText();
+                                        for (auto* member : call->memberNameToken())
+                                            name += "." + member->getText();
+                                        if (IsCxxBraceDeferrableConstruction(expression))
+                                            return Compiler(ctx)->IsImmovableType(name);
+                                        auto* candidates = Compiler(ctx)->FindCFlatCallCandidates(name);
+                                        return candidates != nullptr && !candidates->empty()
+                                            && std::all_of(candidates->begin(), candidates->end(), [&](const auto& symbol) {
+                                                const auto& result = symbol.ReturnType;
+                                                return !symbol.IsMethod && !result.Pointer && !result.IsAlias
+                                                    && !result.IsRvalueRef && !result.IsCxxRef()
+                                                    && Compiler(ctx)->IsImmovableType(result.TypeName);
+                                            });
+                                    };
+                                    bool laterSiblingsWrapperBuilt = directConstructionIsImmovableTemplateArgument
+                                        && hasLaterConstructionSibling;
+                                    for (size_t later = argIdx + 1; laterSiblingsWrapperBuilt && later < namedArgCtx.size();
+                                         ++later)
+                                        laterSiblingsWrapperBuilt = wrapperBuiltSibling(later);
+                                    const bool laterEagerSibling = hasLaterConstructionSibling && !laterSiblingsWrapperBuilt;
+                                    if (laterEagerSibling && cxxDirectConstructionCallOrderSafe_ != nullptr)
+                                        *cxxDirectConstructionCallOrderSafe_ = false;
+                                    const bool enclosingConstructionCanDefer = cxxDirectConstructionCanDefer_;
                                     llvm::SaveAndRestore<bool> directConstructionPosition(
                                         cxxDirectConstructionCanDefer_,
                                         cxxDirectConstructionCanDefer_
@@ -14823,13 +15181,13 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                     && directConstructionHasClassParameter
                                                     && !directConstructionHasScalarConstructor)
                                                 || directConstructionIsImmovableTemplateArgument)
-                                            && !hasLaterConstructionSibling
+                                            && !laterEagerSibling
                                             && (cxxDirectConstructionCallOrderSafe_ == nullptr
                                                 || *cxxDirectConstructionCallOrderSafe_));
                                     llvm::SaveAndRestore<bool> directConstructionSiblingOrder(
                                         cxxDirectConstructionHasLaterSibling_,
                                         directClassConstructionArgument
-                                            ? hasLaterConstructionSibling
+                                            ? laterEagerSibling
                                             : cxxDirectConstructionHasLaterSibling_);
                                     llvm::SaveAndRestore<LLVMBackend::TypeAndValue>
                                         directConstructionTargetType(
@@ -15034,8 +15392,181 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             || Compiler(ctx)->cxxFreeWrapperGroups_.contains(
                                                 funcSym->UniqueName))
                                         && argExpectedDest.TypeName.empty();
+                                    // An immovable call result into a by-value parameter is captured and made in
+                                    // the wrapper's argument position; later arguments run first, so must be quiet.
+                                    const void* immovableCallSite = nullptr;
+                                    std::string immovableCallType;
+                                    std::vector<bool> immovableCallLaterQuiet;
+                                    if (cxxFreeWrapper && !cxxConstructorCall && cxxDirectConstructionSink
+                                        && !defaultOnlyArgument && deferredDefaultType.empty() && !ctorRefTernary
+                                        && castDefaultArgSlot == nullptr
+                                        && namedArgument->Identifier() == nullptr
+                                        && !IsCxxBraceDeferrableConstruction(namedArgument->assignmentExpression()))
+                                    {
+                                        auto* call = SolePostfixExpressionShape(namedArgument->assignmentExpression());
+                                        auto* root = call != nullptr && call->primaryExpression() != nullptr
+                                            ? call->primaryExpression()->genericIdentifier() : nullptr;
+                                        bool laterQuiet = true;
+                                        for (size_t later = argIdx + 1; later < namedArgCtx.size(); ++later)
+                                            laterQuiet = laterQuiet && wrapperBuiltSibling(later);
+                                        if (laterQuiet && root != nullptr && root->Identifier() != nullptr
+                                            && root->genericTypeParameters() == nullptr
+                                            && PostfixExpressionEndsInCall(call) && call->LeftParen().size() == 1
+                                            && call->argumentExpressionList().size() == 1
+                                            && call->Arrow().empty() && call->QuestionDot().empty()
+                                            && call->LeftBracket().empty()
+                                            && call->Dot().size() == call->memberNameToken().size()
+                                            && !Compiler(ctx)->IsCFlatVariableBinding(root->Identifier()->getText()))
+                                        {
+                                            std::string callee = root->Identifier()->getText();
+                                            for (auto* member : call->memberNameToken())
+                                                callee += "." + member->getText();
+                                            auto* candidates = Compiler(ctx)->FindCFlatCallCandidates(callee);
+                                            if (candidates == nullptr || candidates->empty())
+                                            {
+                                                Compiler(ctx)->TryBindCxxFunction(callee);
+                                                candidates = Compiler(ctx)->FindCFlatCallCandidates(callee);
+                                            }
+                                            // An immovable by-value parameter leaves the callee unbound: its C++
+                                            // declarations still give the result (the call goes through a free wrapper).
+                                            std::vector<LLVMBackend::FunctionSymbol> rawShapes;
+                                            if (candidates == nullptr || candidates->empty())
+                                            {
+                                                rawShapes = Compiler(ctx)->CxxRawFreeFunctionShapes(callee,
+                                                    call->argumentExpressionList().front()->argumentNamedExpression().size());
+                                                candidates = rawShapes.empty() ? candidates : &rawShapes;
+                                            }
+                                            const std::string type = candidates != nullptr && !candidates->empty()
+                                                ? Compiler(ctx)->ResolveTypeAlias(candidates->front().ReturnType.TypeName)
+                                                : std::string();
+                                            if (!type.empty() && Compiler(ctx)->IsImmovableType(type)
+                                                && std::all_of(candidates->begin(), candidates->end(),
+                                                    [&](const auto& symbol) {
+                                                        const auto& result = symbol.ReturnType;
+                                                        return !symbol.IsMethod && !result.Pointer
+                                                            && result.PointerDepth == 0 && !result.IsAlias
+                                                            && !result.IsRvalueRef && !result.IsCxxRef()
+                                                            && Compiler(ctx)->ResolveTypeAlias(result.TypeName) == type;
+                                                    }))
+                                            {
+                                                immovableCallSite = call->LeftParen().back();
+                                                immovableCallType = type;
+                                                // A later argument is quiet, a construction over quiet arguments, or a
+                                                // variable read (a class one only into that class, by value or `&`).
+                                                auto callArguments = call->argumentExpressionList().front()->argumentNamedExpression();
+                                                immovableCallLaterQuiet.assign(callArguments.size(), true);
+                                                auto variableRead = [&](antlr4::tree::ParseTree* value, size_t a) {
+                                                    auto* name = BareIdentifierInExpression(value);
+                                                    const auto* local = name != nullptr
+                                                        ? Compiler(ctx)->FindLiveNamedVariable(name->getText()) : nullptr;
+                                                    if (local == nullptr || local->Storage == nullptr) return false;
+                                                    const auto& type = local->TypeAndValue;
+                                                    const std::string typeName = Compiler(ctx)->ResolveTypeAlias(type.TypeName);
+                                                    if (type.Pointer || !Compiler(ctx)->IsCxxRecord(typeName))
+                                                        return !type.IsAlias && !Compiler(ctx)->dataStructures.contains(typeName);
+                                                    return std::all_of(candidates->begin(), candidates->end(), [&](const auto& symbol) {
+                                                        if (a >= symbol.Parameters.size()) return false;
+                                                        const auto& parameter = symbol.Parameters[a];
+                                                        return !parameter.IsRvalueRef && !parameter.IsFunctionPointer
+                                                            && (!parameter.Pointer || parameter.IsAlias || parameter.IsCxxRef())
+                                                            && Compiler(ctx)->ResolveTypeAlias(parameter.TypeName) == typeName;
+                                                    });
+                                                };
+                                                for (size_t a = callArguments.size(); a-- > 1; )
+                                                {
+                                                    auto* value = callArguments[a]->assignmentExpression();
+                                                    auto* construction = value != nullptr ? SoleCxxConstructionPostfix(value) : nullptr;
+                                                    const bool quiet = callArguments[a]->Identifier() == nullptr && value != nullptr
+                                                        && (IsCxxBraceDeferrableConstruction(value)
+                                                            ? construction != nullptr && quietArguments(construction)
+                                                            : IsQuietCxxBraceElement(value) || variableRead(value, a));
+                                                    immovableCallLaterQuiet[a - 1] = quiet && immovableCallLaterQuiet[a];
+                                                }
+                                            }
+                                        }
+                                    }
+                                    // AGGELIDE4: a C++ class call argument of a later brace element's captured
+                                    // CFlat call is captured the same way: the brace wrapper runs it in order.
+                                    if (auto wrapperBuilt = cxxBraceWrapperBuiltArguments_.find(
+                                            namedArgument->assignmentExpression());
+                                        immovableCallSite == nullptr && namedArgument->Identifier() == nullptr
+                                        && wrapperBuilt != cxxBraceWrapperBuiltArguments_.end())
+                                    {
+                                        auto* list = dynamic_cast<CFlatParser::ArgumentExpressionListContext*>(
+                                            namedArgument->parent);
+                                        auto* owner = list != nullptr
+                                            ? dynamic_cast<CFlatParser::PostfixExpressionContext*>(list->parent) : nullptr;
+                                        auto* call = SolePostfixExpressionShape(namedArgument->assignmentExpression());
+                                        if (owner != nullptr && !owner->LeftParen().empty() && call != nullptr
+                                            && !call->LeftParen().empty() && call->argumentExpressionList().size() == 1
+                                            && Compiler(ctx)->pendingCxxBraceCallCaptureSite_ == owner->LeftParen().back())
+                                        {
+                                            immovableCallSite = call->LeftParen().back();
+                                            immovableCallType = wrapperBuilt->second;
+                                            immovableCallLaterQuiet.assign(
+                                                call->argumentExpressionList().front()->argumentNamedExpression().size(), false);
+                                        }
+                                    }
                                     auto argNV = ParseCallArgument([&] {
                                         auto* backend = Compiler(ctx);
+                                        if (immovableCallSite != nullptr)
+                                        {
+                                            const size_t captureMark = backend->cxxBraceCallCaptures_.size();
+                                            llvm::SaveAndRestore<const void*> pendingSite(
+                                                backend->pendingCxxBraceCallCaptureSite_, immovableCallSite);
+                                            llvm::SaveAndRestore<std::string> pendingType(
+                                                backend->pendingCxxBraceCallCaptureType_, immovableCallType);
+                                            llvm::SaveAndRestore<const void*> pendingCxxClass(
+                                                backend->pendingCxxBraceCallCaptureCxxClassSite_, immovableCallSite);
+                                            llvm::SaveAndRestore<std::vector<bool>> pendingLaterQuiet(
+                                                backend->pendingCxxBraceCallCaptureLaterQuiet_, immovableCallLaterQuiet);
+                                            // The captured call runs in the wrapper's argument position: its own
+                                            // constructions defer into it as they would at the enclosing level.
+                                            llvm::SaveAndRestore<bool> capturedCallCanDefer(
+                                                cxxDirectConstructionCanDefer_, enclosingConstructionCanDefer);
+                                            auto parsed = this->ParseAssignmentExpressionNamed(
+                                                namedArgument->assignmentExpression());
+                                            if (backend->cxxBraceCallCaptures_.size() != captureMark + 1
+                                                || backend->cxxBraceCallCaptures_.back().CallSite != immovableCallSite)
+                                                return parsed;
+                                            auto captured = std::move(backend->cxxBraceCallCaptures_.back());
+                                            backend->cxxBraceCallCaptures_.resize(captureMark);
+                                            // The deferred-call shape the brace wrapper takes: selector, callable, arguments.
+                                            LLVMBackend::NamedVariable deferred;
+                                            auto* objectType = backend->GetType(
+                                                LLVMBackend::TypeAndValue{ .TypeName = immovableCallType });
+                                            deferred.Primary = llvm::UndefValue::get(objectType);
+                                            deferred.BaseType = objectType;
+                                            deferred.TypeAndValue.TypeName = immovableCallType;
+                                            deferred.IsRvalue = true;
+                                            deferred.IsCxxDirectConstruction = true;
+                                            deferred.CxxDirectConstructionType = immovableCallType;
+                                            deferred.CxxDeferredTernaryShape = "@F1";
+                                            for (size_t a = 0; a < captured.Dereferenced.size(); ++a)
+                                                if (captured.Dereferenced[a])
+                                                    deferred.CxxDeferredTernaryShape += "*" + std::to_string(a + 2);
+                                            LLVMBackend::NamedVariable selector;
+                                            selector.Primary = backend->builder->getInt32(0);
+                                            selector.BaseType = selector.Primary->getType();
+                                            selector.TypeAndValue.TypeName = "int";
+                                            selector.IsRvalue = true;
+                                            deferred.CxxDirectConstructionArguments.push_back(std::move(selector));
+                                            // A callee that is itself a free wrapper over a captured call takes a
+                                            // function pointer: the callable crosses as `void *`.
+                                            const auto& callableParams = captured.Callable.TypeAndValue.FuncPtrParams;
+                                            if (std::any_of(callableParams.begin(), callableParams.end(),
+                                                    [](const auto& p) { return p.FunctionTypeSignature != nullptr; }))
+                                            {
+                                                captured.Callable.CxxOpaqueCallableSignature =
+                                                    std::make_shared<LLVMBackend::TypeAndValue>(captured.Callable.TypeAndValue);
+                                                captured.Callable.TypeAndValue = LLVMBackend::TypeAndValue{
+                                                    .TypeName = "void", .Pointer = true, .PointerDepth = 1 };
+                                            }
+                                            deferred.CxxDirectConstructionArguments.push_back(std::move(captured.Callable));
+                                            for (auto& argument : captured.Arguments)
+                                                deferred.CxxDirectConstructionArguments.push_back(std::move(argument));
+                                            return deferred;
+                                        }
                                         if (unboundCxxTypeDefault)
                                         {
                                             LLVMBackend::NamedVariable typeDefault;
@@ -15181,40 +15712,38 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                      * T518: an unbound C++ wrapper or constructor copies a class lvalue
                                      * argument only after later arguments ran; materialize it before them.
                                      */
+                                    // CXXCALL2: a function template's by-value parameter is a by-value call too.
+                                    const bool cxxTemplateByValue = cxxTemplateWrapper && cxxDirectConstructionSink;
                                     const bool cxxByValueCall = cxxFreeWrapper || cxxNonTemplateMemberWrapper
-                                        || cxxConstructorCall || (funcSym != nullptr && funcSym->IsCxx);
-                                    auto expressionContainsCall = [&](auto&& self,
-                                        antlr4::tree::ParseTree* node) -> bool {
-                                        if (node == nullptr) return false;
-                                        if (auto* postfix = dynamic_cast<CFlatParser::PostfixExpressionContext*>(node);
-                                            postfix != nullptr && !postfix->argumentExpressionList().empty())
-                                            return true;
-                                        if (auto* allocation = dynamic_cast<CFlatParser::NewExpressionContext*>(node);
-                                            allocation != nullptr && allocation->argumentExpressionList() != nullptr)
-                                            return true;
-                                        if (dynamic_cast<CFlatParser::DeleteExpressionContext*>(node) != nullptr)
-                                            return true;
-                                        for (auto* child : node->children)
-                                            if (self(self, child)) return true;
-                                        return false;
-                                    };
-                                    bool nativeByValueCall = false;
+                                        || cxxConstructorCall || (funcSym != nullptr && funcSym->IsCxx)
+                                        || cxxTemplateByValue;
+                                    ByValueEarlyCopyShape earlyShape;
+                                    LLVMBackend::TypeAndValue genericEarlyParameter;
                                     if (funcSym != nullptr && !funcSym->IsCxx && funcSym->Function != nullptr
                                         && declaredIdx[argIdx] >= 0
                                         && static_cast<size_t>(declaredIdx[argIdx]) < funcSym->Parameters.size())
-                                    {
-                                        const auto& parameter = funcSym->Parameters[
-                                            static_cast<size_t>(declaredIdx[argIdx])];
-                                        nativeByValueCall = !parameter.Pointer && !parameter.IsAlias
-                                            && !parameter.IsRvalueRef
-                                            && Compiler(ctx)->ResolveTypeAlias(parameter.TypeName)
-                                                == Compiler(ctx)->ResolveTypeAlias(argNV.TypeAndValue.TypeName)
-                                            && Compiler(ctx)->IsCxxRecord(parameter.TypeName);
-                                    }
-                                    const bool cxxEarlySnapshotCandidate = cxxByValueCall && !cxxTemplateWrapper
+                                        earlyShape = ClassifyByValueEarlyCopy(
+                                            funcSym->Parameters[static_cast<size_t>(declaredIdx[argIdx])], argNV,
+                                            SoleArityCandidate(funcSym, funcSymFamily, namedArgCtx.size()));
+                                    else if (funcSym == nullptr && structVar.BaseType == nullptr
+                                        && !argNV.IsRvalue && !argNV.IsExplicitMove && argNV.Storage != nullptr
+                                        && !argNV.TypeAndValue.Pointer
+                                        && Compiler(ctx)->HasForeignNontrivialCxxField(argNV.TypeAndValue.TypeName)
+                                        && LaterArgumentContainsCall(namedArgCtx, argIdx)
+                                        && GenericTemplateConcreteParameter(functionName, declaredIdx[argIdx],
+                                            namedArgCtx.size(), genericEarlyParameter))
+                                        earlyShape = ClassifyByValueEarlyCopy(genericEarlyParameter, argNV, true);
+                                    // REFCALL: `move x` of a named non-trivial object moves at its position.
+                                    const bool cxxEarlyMove = argNV.IsExplicitMove && !argNV.IsCxxPrvalueTemp
+                                        && !argNV.IsTempSpillStorage && argNV.Storage != nullptr
+                                        && argNV.Storage != Compiler(ctx)->lastCxxRetTemp_
+                                        && Compiler(ctx)->IsForeignNontrivialCxxReturnClass(
+                                            Compiler(ctx)->ResolveTypeAlias(argNV.TypeAndValue.TypeName));
+                                    const bool cxxEarlySnapshotCandidate = cxxByValueCall
+                                        && (!cxxTemplateWrapper || cxxTemplateByValue)
                                         && (cxxConstructorCall || funcSym == nullptr || funcSym->IsCxx
                                             || funcSym->UniqueName.starts_with("__cflat_free_"))
-                                        && !argNV.IsRvalue && !argNV.IsExplicitMove
+                                        && ((!argNV.IsRvalue && !argNV.IsExplicitMove) || cxxEarlyMove)
                                         && argNV.Storage != nullptr
                                         && !argNV.IsCxxDirectConstruction && argNV.CxxClosureSignature.empty()
                                         && !argNV.TypeAndValue.Pointer && argNV.TypeAndValue.PointerDepth == 0
@@ -15222,24 +15751,12 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         && Compiler(ctx)->IsCxxRecord(argNV.TypeAndValue.TypeName)
                                         && std::none_of(namedArgCtx.begin(), namedArgCtx.end(),
                                             [](auto* na) { return na->Identifier() != nullptr; });
-                                    const bool nativeEarlySnapshotCandidate = nativeByValueCall
-                                        && !argNV.IsRvalue && !argNV.IsExplicitMove
-                                        && argNV.Storage != nullptr && !argNV.TypeAndValue.Pointer
-                                        && Compiler(ctx)->IsCxxRecord(argNV.TypeAndValue.TypeName);
+                                    const bool nativeEarlySnapshotCandidate = earlyShape.ClassCandidate;
                                     const bool needsNonlocalAnalysis = cxxEarlySnapshotCandidate
                                         || nativeEarlySnapshotCandidate;
-                                    llvm::Value* storageRoot = needsNonlocalAnalysis && argNV.Storage != nullptr
-                                        ? llvm::getUnderlyingObject(argNV.Storage) : nullptr;
-                                    const bool globalStorage = llvm::isa_and_nonnull<llvm::GlobalVariable>(storageRoot);
-                                    const bool localStorage = llvm::isa_and_nonnull<llvm::AllocaInst>(storageRoot);
-                                    const auto* rootAlloca = llvm::dyn_cast_or_null<llvm::AllocaInst>(storageRoot);
-                                    const bool pointerRoot = rootAlloca != nullptr
-                                        && rootAlloca->getAllocatedType()->isPointerTy();
-                                    const bool indirectStorage = storageRoot != nullptr
-                                        && !globalStorage && (!localStorage || pointerRoot);
+                                    bool globalStorage = false;
                                     const bool readsNonlocalStorage = needsNonlocalAnalysis
-                                        && (globalStorage || !argNV.ThisFieldPath.empty()
-                                            || indirectStorage);
+                                        && ByValueArgumentReadsNonlocalStorage(argNV, &globalStorage);
                                     if (cxxEarlySnapshotCandidate)
                                     {
                                         /*
@@ -15267,8 +15784,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                 namedArgCtx[later]->assignmentExpression(),
                                                 argNV.Storage, argNV.ThisFieldPath, &laterMayWrite,
                                                 namedArgCtx[argIdx]->assignmentExpression());
-                                            const bool laterHasCall = expressionContainsCall(
-                                                expressionContainsCall,
+                                            const bool laterHasCall = ArgumentExpressionContainsCall(
                                                 namedArgCtx[later]->assignmentExpression());
                                             copyRequiredByLaterWrite = namesEarlierStorageWrite || laterMayWrite;
                                             copyHeuristicByLaterCall = readsNonlocalStorage && laterHasCall;
@@ -15282,81 +15798,17 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         const bool earlyCopyHeuristic = copyHeuristicByLaterCall;
                                         const bool laterMayWrite = laterIndex != 0;
                                         if (laterMayWrite && !Compiler(ctx)->EmitCxxEarlyArgumentCopy(
-                                                argNV, argNV.TypeAndValue.TypeName, earlyCopyRequired, earlyCopyHeuristic))
+                                                argNV, argNV.TypeAndValue.TypeName, earlyCopyRequired, earlyCopyHeuristic,
+                                                cxxEarlyMove))
                                         {
                                             cxxCallRefused = true;
                                             return;
                                         }
                                     }
-                                    if (nativeEarlySnapshotCandidate && readsNonlocalStorage)
+                                    if (!ApplyByValueEarlyCopy(earlyShape, readsNonlocalStorage, argNV, namedArgCtx, argIdx))
                                     {
-                                        const bool laterHasCall = std::any_of(
-                                            namedArgCtx.begin() + static_cast<std::ptrdiff_t>(argIdx + 1),
-                                            namedArgCtx.end(), [&](auto* later) {
-                                                if (IsCxxInertCallArgument(later->assignmentExpression())
-                                                    || BareIdentifierInExpression(later->assignmentExpression()) != nullptr)
-                                                    return false;
-                                                return expressionContainsCall(expressionContainsCall,
-                                                    later->assignmentExpression());
-                                            });
-                                        if (laterHasCall)
-                                        {
-                                            auto* backend = Compiler(ctx);
-                                            const std::string typeName = argNV.TypeAndValue.TypeName;
-                                            auto* objectType = backend->GetType(
-                                                LLVMBackend::TypeAndValue{ .TypeName = typeName });
-                                            auto* slot = objectType != nullptr
-                                                ? backend->AllocaAtEntry(objectType, nullptr,
-                                                    "cflat.arg.early.copy") : nullptr;
-                                            if (slot == nullptr)
-                                            {
-                                                cxxCallRefused = true;
-                                                return;
-                                            }
-                                            if (backend->IsCxxTriviallyCopyableRecord(typeName))
-                                            {
-                                                const llvm::DataLayout& layout = backend->module->getDataLayout();
-                                                backend->builder->CreateMemCpy(slot,
-                                                    layout.getABITypeAlign(objectType), argNV.Storage,
-                                                    layout.getABITypeAlign(objectType),
-                                                    layout.getTypeAllocSize(objectType));
-                                            }
-                                            else
-                                            {
-                                                const auto* copyCtor = backend->FindCxxCopyCtor(typeName);
-                                                auto* live = backend->AllocaAtEntry(
-                                                    backend->builder->getInt1Ty(), nullptr,
-                                                    "cflat.arg.early.live");
-                                                if (copyCtor == nullptr || copyCtor->isDeleted || live == nullptr)
-                                                {
-                                                    cxxCallRefused = true;
-                                                    return;
-                                                }
-                                                {
-                                                    llvm::IRBuilderBase::InsertPointGuard guard(
-                                                        *backend->builder);
-                                                    backend->builder->SetInsertPoint(
-                                                        live->getParent(), std::next(live->getIterator()));
-                                                    backend->builder->CreateStore(
-                                                        backend->builder->getInt1(false), live);
-                                                }
-                                                if (!backend->EmitCxxCopyOrMoveConstruct(
-                                                        typeName, slot, argNV.Storage, false, "argument"))
-                                                {
-                                                    cxxCallRefused = true;
-                                                    return;
-                                                }
-                                                backend->builder->CreateStore(
-                                                    backend->builder->getInt1(true), live);
-                                                backend->RegisterOwnedStructTemp(slot, typeName, live);
-                                            }
-                                            argNV.Storage = slot;
-                                            argNV.Primary = backend->builder->CreateLoad(
-                                                objectType, slot, "cflat.arg.early.value");
-                                            argNV.IsRvalue = true;
-                                            argNV.IsCxxPrvalueTemp = true;
-                                            argNV.TypeAndValue.VariableName.clear();
-                                        }
+                                        cxxCallRefused = true;
+                                        return;
                                     }
                                     // A trivial by-value C++ argument normally crosses in registers,
                                     // so materialize only when clang selects a forwarding ctor.
@@ -16185,6 +16637,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 const bool adlCandidate = adlAssociated
                                     && (compiler->IsCxxFriendName(adlSimpleName) || adlNamespaceCandidate);
                                 bool needsEnumClassConversionWrapper = false;
+                                bool partialCxxOverloadSet = false;
                                 if (auto existing = compiler->functionTable.find(resolvedName);
                                     existing != compiler->functionTable.end()
                                     && cxxExplicitTemplateArgs.empty()
@@ -16304,13 +16757,49 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         arguments.begin(), arguments.end(), [](const auto& argument) {
                                             return argument.IsCxxDirectConstruction;
                                         }) || needsEnumClassConversionWrapper;
+                                    /*
+                                     * CXXCALL2: a sibling overload refused by the by-value gate is missing
+                                     * from the visible set. When some class argument binds no visible
+                                     * candidate as itself or a base (only a user-defined conversion
+                                     * would), the refused overload may rank better: clang ranks the set.
+                                     */
+                                    const auto classArgumentNeedsConversion = [&]() {
+                                        for (size_t i = 0; i < arguments.size(); ++i)
+                                        {
+                                            const auto& argumentType = arguments[i].TypeAndValue;
+                                            if (argumentType.Pointer || !compiler->IsCxxRecord(argumentType.TypeName))
+                                                continue;
+                                            const std::string from = compiler->ResolveTypeAlias(argumentType.TypeName);
+                                            const bool direct = std::any_of(existing->second.begin(),
+                                                existing->second.end(), [&](const auto& symbol) {
+                                                    if (symbol.IsMethod || i >= symbol.Parameters.size()
+                                                        || symbol.UniqueName.starts_with("__cflat_tpl_")
+                                                        || symbol.UniqueName.starts_with("__cflat_free_"))
+                                                        return false;
+                                                    const auto& parameter = symbol.Parameters[i];
+                                                    const std::string to = compiler->ResolveTypeAlias(parameter.TypeName);
+                                                    // A reference to the class or a base binds it directly too.
+                                                    const bool objectReference = parameter.Pointer
+                                                        && (parameter.IsAlias || parameter.IsRvalueRef || parameter.IsCxxRef())
+                                                        && parameter.CxxReferentLevel() == 0;
+                                                    return (!parameter.Pointer || objectReference)
+                                                        && (to == from || compiler->IsCxxBaseOf(to, from));
+                                                });
+                                            if (!direct) return true;
+                                        }
+                                        return false;
+                                    };
+                                    partialCxxOverloadSet = cxxFreeFunction && owner.empty()
+                                        && !isTemplate && compiler->HasCxxByValueRefusedOverload(functionName)
+                                        && classArgumentNeedsConversion();
                                     if (hasNonWrapper
                                         && (!cxxFreeFunction || !functionName.starts_with("std.")
                                             || hasExactNonWrapper)
                                         && !(hasForwardingReferenceTemplate
                                              && hasForwardingReferenceLvalue)
                                         && !templateBesideNonTemplate
-                                        && !needsDirectConstructionWrapper)
+                                        && !needsDirectConstructionWrapper
+                                        && !partialCxxOverloadSet)
                                     {
                                         // A hidden friend beside a visible overload of the same name is
                                         // found by ADL before the overload-mismatch diagnostic.
@@ -16441,7 +16930,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     {
                                         std::string freeError;
                                         std::vector<LLVMBackend::NamedVariable> originalArguments;
-                                        if (addressPointerValue) originalArguments = arguments;
+                                        if (addressPointerValue || partialCxxOverloadSet) originalArguments = arguments;
                                         if (!compiler->RequestCxxFreeFunction(
                                                 functionName, cxxExplicitTemplateArgs, arguments,
                                                 resolvedName, freeError))
@@ -16488,6 +16977,15 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         }
                                         else
                                         {
+                                            // CXXCALL2: clang ranked the set; its pick still obeys CFlat's argument rules.
+                                            if (partialCxxOverloadSet)
+                                                if (const std::string pickError = compiler->CxxFreeWrapperPickError(
+                                                        functionName, resolvedName, originalArguments);
+                                                    !pickError.empty())
+                                                {
+                                                    LogErrorContext(primaryCtx, pickError);
+                                                    return;
+                                                }
                                             flattenCxxDirectConstructionArguments(arguments);
                                             cxxExplicitTemplateArgs.clear();
                                             return;
@@ -16531,6 +17029,17 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     memberBraceFallbackArguments = arguments;
                                     memberBraceFallbackBraces = cxxBraceArguments;
                                 }
+                                // CXXCALL3/4: clang picks every template specialization (beside siblings, lone,
+                                // explicit arguments); keep the arguments as written for the CFlat pick check.
+                                const bool checkedTemplatePick = isTemplate && cxxBraceArguments.empty();
+                                decltype(arguments) templatePickArguments
+                                    = checkedTemplatePick ? arguments : decltype(arguments)();
+                                // A member's receiver is no parameter of the selected callee type.
+                                if (checkedTemplatePick && !owner.empty() && !templatePickArguments.empty()
+                                    && !structVar.TypeAndValue.TypeName.empty()
+                                    && templatePickArguments.front().TypeAndValue.TypeName
+                                        == structVar.TypeAndValue.TypeName)
+                                    templatePickArguments.erase(templatePickArguments.begin());
                                 // Clang itself rejected the call, not a CFlat-side refusal.
                                 bool clangRejected = false;
                                 bool clangNoViableAtRequest = false;
@@ -16734,6 +17243,17 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     cxxBraceArguments.clear();
                                     return;
                                 }
+                                if (checkedTemplatePick)
+                                    if (const std::string pickError = compiler->CxxFreeWrapperPickError(
+                                            functionName, registeredName, templatePickArguments,
+                                            /*templateRoute*/ true, owner,
+                                            memberName.empty() ? functionName : memberName,
+                                            cxxExplicitTemplateArgs.size());
+                                        !pickError.empty())
+                                    {
+                                        LogErrorContext(primaryCtx, pickError);
+                                        return;
+                                    }
                                 flattenCxxDirectConstructionArguments(arguments);
                                 // Literal-specialized template wrappers are registered by content key.
                                 if (isTemplate && !registeredName.empty()
@@ -20132,14 +20652,61 @@ LLVMBackend::NamedVariable MainListener::ParseTupleExpression(CFlatParser::Tuple
             }
         };
         std::vector<std::string> typeArgs;
+        // TERNARY: C++ class elements of a typed tuple declaration build in a stage it adopts, like a
+        // named brace init: prvalue / `?:` in place, `move x` moves, an lvalue copies (clang counts).
+        const std::string stageTupleName = expectedFields.empty() ? std::string()
+            : compiler->ResolveTypeAlias(declExpectedType.TypeName);
+        llvm::Value* inPlaceStage = nullptr;
+        std::vector<bool> inPlaceElement(entries.size(), false);
+        if (!expectedFields.empty() && tupleTargetUse == TupleLiteralTargetUse::Declaration
+            && compiler->currentFunction != nullptr
+            && compiler->GetDataStructure(stageTupleName).StructType != nullptr)
+        {
+            bool anyClass = false, eligible = true;
+            for (size_t i = 0; i < expectedFields.size() && eligible; ++i)
+            {
+                const auto& field = expectedFields[i];
+                const bool plainValue = !field.Pointer && !field.ElemPointer && !field.IsAlias
+                    && !field.IsArrayView && !field.IsUnique && field.ConstArraySize == 0
+                    && field.ConstInnerDimensions.empty() && !field.IsFunctionPointer;
+                if (plainValue && compiler->IsForeignNontrivialCxxClass(field.TypeName))
+                {
+                    inPlaceElement[i] = true;
+                    anyClass = true;
+                    continue;
+                }
+                auto* fieldType = compiler->GetType(field);
+                eligible = plainValue && fieldType != nullptr
+                    && (fieldType->isIntegerTy() || fieldType->isFloatingPointTy());
+            }
+            if (anyClass && eligible)
+                inPlaceStage = compiler->CreateAlloca(
+                    compiler->GetDataStructure(stageTupleName).StructType);
+            else
+                std::fill(inPlaceElement.begin(), inPlaceElement.end(), false);
+        }
+        std::optional<LLVMBackend::UnwindPartialScope> stageBuilding;
+        if (inPlaceStage != nullptr) stageBuilding.emplace(*compiler);
         for (size_t i = 0; i < entries.size(); ++i)
         {
             auto* entry = entries[i];
             // The expected tuple field is the context for this element; otherwise it is untyped.
             DeclExpectedTypeScope elementExpectedScope(&declExpectedType,
                 expectedFields.empty() ? LLVMBackend::TypeAndValue{} : expectedFields[i], true);
+            if (inPlaceElement[i])
+            {
+                if (!BuildTupleClassElementInPlace(inPlaceStage, stageTupleName, i, entry,
+                        expectedFields[i], tupleLiteralElements))
+                    return {};
+                elemValues.push_back(nullptr);
+                uniqueSourceTransfers.push_back(false);
+                typeArgs.push_back(expectedFields[i].TypeName);
+                tupleElementOwnerSlots.push_back(nullptr);
+                tupleElementOwnerTypes.push_back({});
+                continue;
+            }
             auto nv = ParseAssignmentExpressionNamed(entry->assignmentExpression());
-            if (expectedFields.empty() && tupleIsCallArgument
+            if (expectedFields.empty() && (tupleIsCallArgument || (inCallArgument_ && IsTernaryArmOfCallArgument(ctx)))
                 && nv.TypeAndValue.TypeName.empty()
                 && IsNullptrTypedExpressionTree(entry->assignmentExpression()))
             {
@@ -20525,10 +21092,20 @@ LLVMBackend::NamedVariable MainListener::ParseTupleExpression(CFlatParser::Tuple
         // Allocate the tuple struct and store each element into item_i field
         LLVMBackend::TypeAndValue tupleType{ .TypeName = mangledName };
         auto* structType = compiler->GetDataStructure(mangledName).StructType;
-        auto* alloca = compiler->CreateAlloca(structType);
+        stageBuilding.reset();
+        // The stage was laid out from the declared type; the literal must name that same tuple.
+        if (inPlaceStage != nullptr && mangledName != stageTupleName)
+        {
+            LogErrorContext(ctx, std::format("tuple literal of type '{}' cannot initialize '{}'",
+                SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName = mangledName }),
+                SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName = stageTupleName })));
+            return {};
+        }
+        auto* alloca = inPlaceStage != nullptr ? inPlaceStage : compiler->CreateAlloca(structType);
         const auto& structData = compiler->GetDataStructure(mangledName);
         for (size_t i = 0; i < elemValues.size(); i++)
         {
+            if (elemValues[i] == nullptr) continue;
             std::string fieldName = "item_" + std::to_string(i);
             unsigned fieldIdx = 0;
             for (const auto& f : structData.StructFields)
@@ -20571,6 +21148,17 @@ LLVMBackend::NamedVariable MainListener::ParseTupleExpression(CFlatParser::Tuple
         result.TypeAndValue = tupleType;
         result.IsTupleLiteral = true;
         result.TupleLiteralElements = std::move(tupleLiteralElements);
+        if (inPlaceStage != nullptr)
+        {
+            // Published like a lowered in-place call result: the declaration adopts the stage as
+            // its storage; anything else destroys it as an owned temporary.
+            compiler->RegisterOwnedStructTemp(inPlaceStage, mangledName);
+            compiler->lastLoweredRetTemp_ = inPlaceStage;
+            compiler->lastLoweredRetValue_ = result.Primary;
+            compiler->lastLoweredInPlaceRetTemp_ = inPlaceStage;
+            result.Storage = nullptr;
+            return result;
+        }
         if (tupleTargetUse == TupleLiteralTargetUse::Declaration
             || tupleTargetUse == TupleLiteralTargetUse::Assignment
             || tupleTargetUse == TupleLiteralTargetUse::Return)

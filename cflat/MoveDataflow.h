@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <string>
@@ -73,6 +74,23 @@ namespace movedf
         llvm::WeakVH movedAddress;
         // Clobber only: the tracked field keys (FieldKey) this instruction may re-initialize.
         std::vector<std::string> clobberKeys;
+        // Use only: no inline checker owns this path, so a straight-line divergence reports too.
+        bool reportLinear = false;
+        // Use only: a whole read of a pointer local into an alias local (`ip`), dropped when this
+        // load of it only feeds dereferences - each of those notes the bytes it reads itself.
+        llvm::WeakVH pointerRead;
+        // Alias-origin read or store through a pointer local, resolved once the body is complete
+        // (LLVMBackend::ResolveAliasOriginVias): [viaLo, viaHi) of the place `viaSlot` holds.
+        llvm::WeakVH viaSlot;
+        llvm::WeakVH viaPoint;
+        bool viaInclusive = false;
+        bool viaWhole = false;
+        int64_t viaLo = 0;
+        int64_t viaHi = 0;
+        std::string viaDisplay;
+        // Names of the binding's root locals (index-aligned with its Roots), taken while in scope.
+        std::vector<std::string> viaOrigins;
+        int viaLine = 0;
     };
 
     /*
@@ -563,11 +581,34 @@ namespace movedf
     inline std::string RevivedFieldKey(const std::string& name, const std::string& field)
     { return '!' + name + '\x1f' + field; }
 
+    // A byte-range field "@lo:hi" (alias-origin kills and reads, LLVMBackend::NoteAliasOriginRead)
+    // names bytes [lo, hi) of the binding; two ranges meet when they overlap.
+    inline bool ParseByteRangeField(const std::string& field, uint64_t& lo, uint64_t& hi)
+    {
+        if (field.size() < 4 || field[0] != '@') return false;
+        const size_t colon = field.find(':');
+        if (colon == std::string::npos) return false;
+        lo = std::strtoull(field.c_str() + 1, nullptr, 10);
+        hi = std::strtoull(field.c_str() + colon + 1, nullptr, 10);
+        return lo < hi;
+    }
+
     inline bool IsPathMoved(const FlowSet& s, const std::string& name, const std::string& field)
     {
         if (s.count(name)) return true;
         if (field.empty()) return false;
-        return s.count(FieldKey(name, field)) != 0;
+        if (s.count(FieldKey(name, field)) != 0) return true;
+        uint64_t lo = 0, hi = 0;
+        if (!ParseByteRangeField(field, lo, hi)) return false;
+        const std::string prefix = name + '\x1f';
+        for (const std::string& key : s)
+        {
+            uint64_t klo = 0, khi = 0;
+            if (key.compare(0, prefix.size(), prefix) == 0
+                && ParseByteRangeField(key.substr(prefix.size()), klo, khi) && klo < hi && lo < khi)
+                return true;
+        }
+        return false;
     }
 
     // Positive field keys union at joins. Re-init exemptions survive only if the path is live on
@@ -872,7 +913,7 @@ namespace movedf
                 {
                     bool movedFix = IsPathMoved(running, e->name, e->field);
                     bool movedLinear = IsPathMoved(acyclicRunning, e->name, e->field);
-                    if (movedFix && !movedLinear)
+                    if (movedFix && (!movedLinear || e->reportLinear))
                     {
                         std::string path = DisplayPath(e->name, e->field);
                         // One source site can be tapped by two USE sites (load + call-arg);

@@ -120,4 +120,76 @@ expect_error("cannot return 'm': its field 'p' holds the address of 'x'") {
     }
 }
 
+// RETVIEW: a VIEW field of a struct returned by value must not point into this frame either -
+// assigned (`h.v = m`), nested, relayed through a call, or returned with `move`.
+struct DSFViewHolder { int[3] a = default; int[] v = default; };
+struct DSFViewOuter { DSFViewHolder h = default; int[] w = default; };
+struct DSFPtrHolder { int[3] a = default; int* p = nullptr; };
+struct DSFPtrOuter { DSFPtrHolder h = default; int* w = nullptr; };
+int[3] dsfViewGlobal = default;
+int[] dsfIdv(int[] x) { return x; }
+DSFViewHolder dsfIdHolder(DSFViewHolder x) { return x; }
+
+expect_error("cannot return 'h': its field 'v' holds the address of 'm'") {
+    DSFViewHolder view_from_assignment() { int[3] m = default; DSFViewHolder h = default; h.v = m; return h; }
+}
+expect_error("cannot return 'o': its field 'h.v' holds the address of 'm'") {
+    DSFViewOuter view_nested() { int[3] m = default; DSFViewOuter o = default; o.h.v = m; return o; }
+}
+expect_error("cannot return 'h': its field 'v' holds the address of 'm'") {
+    DSFViewHolder view_through_call() { int[3] m = default; DSFViewHolder h = default; h.v = dsfIdv(m); return h; }
+}
+expect_error("cannot return 'h': its field 'v' holds the address of 'm'") {
+    DSFViewHolder view_move_return() { int[3] m = default; DSFViewHolder h = default; h.v = m; return move h; }
+}
+// A field nested at offset 0 is named by its byte offset, not the stripped GEP indices.
+expect_error("cannot return 'o': its field 'h.p' holds the address of 'x'") {
+    DSFPtrOuter pointer_nested_after_array() { int x = 1; DSFPtrOuter o = default; o.h.p = &x; return o; }
+}
+
+// VIEWESC2: a store through a pointer local whose every reaching value is `&h` is a store into h.
+expect_error("cannot return 'h': its field 'v' holds the address of 'm'") {
+    DSFViewHolder view_through_alias() { int[3] m = default; DSFViewHolder h = default; DSFViewHolder* hp = &h; hp.v = m; return h; }
+}
+expect_error("cannot return 'h': its field 'p' holds the address of 'x'") {
+    DSFPtrHolder pointer_through_alias() { int x = 1; DSFPtrHolder h = default; DSFPtrHolder* hp = &h; hp.p = &x; return h; }
+}
+expect_error("cannot return 'o': its field 'h.v' holds the address of 'm'") {
+    DSFViewOuter view_through_nested_alias() { int[3] m = default; DSFViewOuter o = default; DSFViewHolder* hp = &o.h; hp.v = m; return o; }
+}
+expect_error("cannot return 'h': its field 'v' holds the address of 'm'") {
+    DSFViewHolder view_through_checked_alias() { int[3] m = default; DSFViewHolder h = default; DSFViewHolder* hp = &h; if (hp != nullptr) { hp.v = m; } return h; }
+}
+expect_error("cannot return 'h2': its field 'v' holds the address of 'm'") {
+    DSFViewHolder view_alias_then_copy() { int[3] m = default; DSFViewHolder h = default; DSFViewHolder* hp = &h; hp.v = m; DSFViewHolder h2 = h; return h2; }
+}
+// VIEWESC3: a copy through a by-value call and a reassigned alias (master accepted both).
+expect_error("cannot return 'h2': its field 'v' holds the address of 'm'") {
+    DSFViewHolder view_by_value_call() { int[3] m = default; DSFViewHolder h = default; h.v = m; DSFViewHolder h2 = dsfIdHolder(h); return h2; }
+}
+expect_error("cannot return 'h': its field 'v' holds the address of 'm'") {
+    DSFViewHolder view_reassigned_alias() { int[3] m = default; DSFViewHolder h = default; DSFViewHolder h2 = default; DSFViewHolder* hp = &h2; hp = &h; hp.v = m; return h; }
+}
+// An alias rebound to a global field and an overwrite through the alias stay legal.
+DSFViewHolder accepts_view_alias_overwrite() { int[3] m = default; DSFViewHolder h = default; DSFViewHolder* hp = &h; hp.v = m; hp.v = dsfViewGlobal; return h; }
+DSFViewHolder accepts_view_alias_reset() { int[3] m = default; DSFViewHolder h = default; h.v = m; DSFViewHolder* hp = &h; hp.v = dsfViewGlobal; return h; }
+
+expect_error("cannot return 'DSFViewHolder': its field 'v' holds the address of 'm'") {
+    DSFViewHolder view_brace_return() { int[3] m = default; return { v = m }; }
+}
+
+DSFViewHolder accepts_view_brace_global() { return { v = dsfViewGlobal }; }
+DSFViewHolder accepts_view_global() { DSFViewHolder h = default; h.v = dsfViewGlobal; return h; }
+DSFViewHolder accepts_view_param(int[] p) { DSFViewHolder h = default; h.v = p; return h; }
+DSFViewHolder accepts_view_heap() { DSFViewHolder h = default; h.v = new int[3]; return h; }
+DSFViewHolder accepts_view_overwrite(int[] p) {
+    int[3] m = default;
+    DSFViewHolder h = default;
+    h.v = m;
+    h.v = p;
+    return h;
+}
+DSFViewOuter accepts_view_nested_global() { DSFViewOuter o = default; o.h.v = dsfViewGlobal; o.w = dsfViewGlobal; return o; }
+DSFViewHolder accepts_view_param_relay(int[] p) { DSFViewHolder h = default; h.v = dsfIdv(p); return h; }
+
 extern int main() { return 0; }

@@ -1692,8 +1692,21 @@ void LLVMBackend::ResolvePendingAliasReturnInference()
                 // its LLVM ABI in sync before the main pass attaches the body.
                 if (sym.Function != nullptr && !FunctionHasDefinition(sym.Function) && sym.Function->materialized_use_empty())
                 {
-                    auto* inferredType = GetFunctionType(sym.ReturnType, sym.Parameters,
-                                                         sym.Variadic, sym.External);
+                    // A C++-holder return planned as sret before the inference is an alias now: the
+                    // recipe is rebuilt the way CreateFunctionDefinition derives it for the body.
+                    AbiRecipe inferredRecipe;
+                    if (!sym.External)
+                    {
+                        inferredRecipe = ComputeCxxReturnAbiRecipe(sym.ReturnType, sym.Parameters);
+                        if (IsNativeValueConstructor(p.FunctionName, sym.ReturnType, sym.Parameters))
+                            inferredRecipe = NativeValueConstructorRecipe(sym.ReturnType, sym.Parameters.size());
+                    }
+                    const bool staleRecipe = !sym.External
+                        && (sym.Recipe.hasLowering || inferredRecipe.hasLowering);
+                    auto* inferredType = inferredRecipe.hasLowering
+                        ? BuildCFlatSRetFunctionType(ExternAbiReturnShape(sym.ReturnType, false),
+                                                     sym.Parameters, sym.Variadic, inferredRecipe)
+                        : GetFunctionType(sym.ReturnType, sym.Parameters, sym.Variadic, sym.External);
                     if (inferredType != sym.Function->getFunctionType())
                     {
                         auto* oldFunction = sym.Function;
@@ -1704,7 +1717,17 @@ void LLVMBackend::ResolvePendingAliasReturnInference()
                         auto* newFunction = llvm::Function::Create(
                             inferredType, oldFunction->getLinkage(), inferredName, *module);
                         newFunction->setCallingConv(oldFunction->getCallingConv());
-                        newFunction->setAttributes(oldFunction->getAttributes());
+                        if (staleRecipe)
+                        {
+                            // The old sret / by-value param attributes belong to the stale recipe.
+                            newFunction->setAttributes(llvm::AttributeList::get(*context,
+                                llvm::AttributeList::FunctionIndex, llvm::AttrBuilder(*context,
+                                    oldFunction->getAttributes().getFnAttrs())));
+                            if (inferredRecipe.hasLowering) ApplyAbiAttributes(newFunction, inferredRecipe);
+                            sym.Recipe = inferredRecipe;
+                        }
+                        else
+                            newFunction->setAttributes(oldFunction->getAttributes());
                         newFunction->addFnAttr(llvm::Attribute::NullPointerIsValid);
                         oldFunction->eraseFromParent();
                         sym.Function = newFunction;

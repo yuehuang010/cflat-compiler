@@ -116,6 +116,17 @@ static void CarryNestedTernaryBorrow(LLVMBackend* compiler, LLVMBackend::TypedVa
         tv.borrowedElementExternallyOwned = nested.borrowedElementExternallyOwned;
         tv.ownedElementContainer = nested.ownedElementContainer;
     }
+    if (tv.viewFieldBorrow == 0) tv.viewFieldBorrow = nested.viewFieldBorrow;
+}
+
+// A view join takes the borrowed-field provenance of ANY arm that has one (true arm first), so
+// a local assigned the join keeps it as `r = p->v` does (VIEWMOVE design record, 2026-11-27).
+static void JoinConditionalViewFieldBorrow(LLVMBackend::TypedValue& result,
+        const LLVMBackend::TypedValue& trueArm, const LLVMBackend::TypedValue& falseArm)
+{
+    if (result.value == nullptr || !result.value->getType()->isPointerTy()) return;
+    result.viewFieldBorrow = trueArm.viewFieldBorrow != 0 ? trueArm.viewFieldBorrow
+        : falseArm.viewFieldBorrow;
 }
 
 static void JoinConditionalStackCharBufferBorrow(LLVMBackend::TypedValue& result,
@@ -217,6 +228,147 @@ static bool IsParenTerminal(antlr4::tree::ParseTree* node, size_t tokenType)
 {
         auto* terminal = dynamic_cast<antlr4::tree::TerminalNode*>(node);
         return terminal != nullptr && terminal->getSymbol()->getType() == tokenType;
+}
+
+/*
+ * TERNARY: how a postfix expression roots in a call result: 0 not call-rooted (or reached through
+ * an arrow / `?.` after the call, a place), 1 ends in a call, 2 a member / element of a call result.
+ * A parenthesized base (`(mk(1)).a`) carries the kind of the expression inside the parentheses.
+ */
+// TERNARY2: proves a paren `?:` base is a class prvalue from its leaves' evaluated categories.
+using PrvalueJoinTest = std::function<bool(CFlatParser::ConditionalExpressionContext*)>;
+static int CallRootedPostfixKind(CFlatParser::PostfixExpressionContext* postfix,
+                                 const PrvalueJoinTest* prvalueJoin = nullptr);
+
+// TERNARY3: `*` of a postfix expression (`*ptrH()`), through single-child rules.
+static bool IsDerefPostfixShape(antlr4::tree::ParseTree* node)
+{
+        while (node != nullptr)
+        {
+            if (auto* unary = dynamic_cast<CFlatParser::UnaryExpressionContext*>(node);
+                unary != nullptr && unary->unaryOperator() != nullptr)
+                return unary->unaryOperator()->children.size() == 1
+                    && IsParenTerminal(unary->unaryOperator()->children[0], CFlatParser::Star)
+                    && SolePostfixExpressionShape(unary->castExpression()) != nullptr;
+            auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node);
+            if (rule == nullptr || rule->children.size() != 1) return false;
+            node = rule->children[0];
+        }
+        return false;
+}
+
+// TERNARY2 / TERNARY3: a `?:` whose leaves (nested too) are calls or places (`x`, `p->f`, `*p()`), at
+// least one ending in a call, by spelling; the leaves' evaluated categories decide prvalue-ness.
+static bool IsCallLeafTernary(CFlatParser::ConditionalExpressionContext* cond, bool* sawCall = nullptr)
+{
+        bool localCall = false;
+        bool& call = sawCall != nullptr ? *sawCall : localCall;
+        for (antlr4::tree::ParseTree* arm : { static_cast<antlr4::tree::ParseTree*>(cond->expression()),
+                 static_cast<antlr4::tree::ParseTree*>(cond->conditionalExpression()) })
+        {
+            if (auto* nested = ArmTernaryThroughParens(arm))
+            {
+                if (!IsCallLeafTernary(nested, &call)) return false;
+                continue;
+            }
+            if (auto* leaf = SolePostfixExpressionShape(arm))
+            {
+                const int kind = CallRootedPostfixKind(leaf);
+                call = call || kind == 1;
+                if (kind == 2) return false;
+            }
+            else if (!IsDerefPostfixShape(arm))
+                return false;
+        }
+        return sawCall != nullptr || call;
+}
+
+static int CallRootedPostfixKind(CFlatParser::PostfixExpressionContext* postfix,
+                                 const PrvalueJoinTest* prvalueJoin)
+{
+        bool sawCall = false, sawAccess = false;
+        if (auto* primary = postfix->primaryExpression();
+            primary != nullptr && primary->expression() != nullptr)
+        {
+            if (auto* inner = SolePostfixExpressionShape(primary->expression()))
+            {
+                const int innerKind = CallRootedPostfixKind(inner, prvalueJoin);
+                sawCall = innerKind != 0;
+                sawAccess = innerKind == 2;
+            }
+            // TERNARY2: `((j ? mk(3) : mk(4))).a` roots in the selected call result like `(mk(3)).a`
+            // only when every leaf is proven a prvalue (a reference-returning leaf is a place).
+            else if (primary->children.size() == 3 && prvalueJoin != nullptr
+                && IsParenTerminal(primary->children[0], CFlatParser::LeftParen))
+                if (auto* cond = ArmTernaryThroughParens(primary->expression());
+                    cond != nullptr && IsCallLeafTernary(cond) && (*prvalueJoin)(cond))
+                    sawCall = true;
+        }
+        for (size_t i = 1; i < postfix->children.size(); ++i)
+        {
+            auto* terminal = dynamic_cast<antlr4::tree::TerminalNode*>(postfix->children[i]);
+            if (terminal == nullptr) continue;
+            const auto type = terminal->getSymbol()->getType();
+            if (type == CFlatParser::LeftParen) { sawCall = true; sawAccess = false; }
+            else if (sawCall && (type == CFlatParser::Arrow || type == CFlatParser::QuestionDot))
+                return 0;
+            else if (sawCall && (type == CFlatParser::Dot || type == CFlatParser::LeftBracket))
+                sawAccess = true;
+        }
+        return !sawCall ? 0 : sawAccess ? 2 : 1;
+}
+
+/*
+ * TERNARY: a `?:` arm spelled as an xvalue of class type - `move x`, or a member / element of a
+ * call result (`mk(1).d`, `mkHA(1).a[0]`, `(mk(1)).d`) - through single-child rules and whole-arm
+ * parentheses. Returns 1 for that shape, -1 for `move` of a call-rooted operand (vetoes the pair),
+ * 0 otherwise.
+ */
+static int ClassXvalueArmShape(antlr4::tree::ParseTree* node, const PrvalueJoinTest* prvalueJoin = nullptr)
+{
+        while (node != nullptr)
+        {
+            // `move` of a place; `move mk().a` keeps the join path (the slot claim refuses it).
+            if (auto* moved = dynamic_cast<CFlatParser::MoveExpressionContext*>(node))
+            {
+                auto* operand = SolePostfixExpressionShape(moved->unaryExpression());
+                if (operand == nullptr) return 0;
+                for (size_t i = 1; i < operand->children.size(); ++i)
+                    if (IsParenTerminal(operand->children[i], CFlatParser::LeftParen)) return -1;
+                return CallRootedPostfixKind(operand, prvalueJoin) != 0 ? -1 : 1;
+            }
+            if (auto* postfix = dynamic_cast<CFlatParser::PostfixExpressionContext*>(node))
+            {
+                if (postfix->primaryExpression() != nullptr
+                    && postfix->primaryExpression()->expression() != nullptr
+                    && postfix->children.size() == 1)
+                {
+                    node = postfix->primaryExpression()->expression();
+                    continue;
+                }
+                return CallRootedPostfixKind(postfix, prvalueJoin) == 2 ? 1 : 0;
+            }
+            auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node);
+            if (rule == nullptr) return 0;
+            if (rule->children.size() == 1) { node = rule->children.front(); continue; }
+            if (rule->children.size() == 3
+                && IsParenTerminal(rule->children[0], CFlatParser::LeftParen)
+                && IsParenTerminal(rule->children[2], CFlatParser::RightParen))
+            {
+                node = rule->children[1];
+                continue;
+            }
+            return 0;
+        }
+        return 0;
+}
+
+// TERNARY: an arm pair with a class xvalue arm and no `move` of a call result on either side.
+static bool IsClassXvalueArmPair(antlr4::tree::ParseTree* first, antlr4::tree::ParseTree* second,
+                                 const PrvalueJoinTest* prvalueJoin = nullptr)
+{
+        const int a = ClassXvalueArmShape(first, prvalueJoin), b = ClassXvalueArmShape(second, prvalueJoin);
+        return (a > 0 || b > 0) && a >= 0 && b >= 0;
 }
 
 static bool IsJoinOperandOfExplicitCast(antlr4::ParserRuleContext* ctx)
@@ -1472,6 +1624,20 @@ LLVMBackend::TypeAndValue MainListener::InferTernaryArmType(
         return result;
     }
 
+void MainListener::RejectPointeeCompare(const LLVMBackend::TypedValue& lhs,
+                                        const LLVMBackend::TypedValue& rhs) {
+        const LLVMBackend::TypeAndValue left = InferTernaryArmType(lhs);
+        const LLVMBackend::TypeAndValue right = InferTernaryArmType(rhs);
+        // The predicate decays only its source: put a lone fixed-array operand there.
+        auto fixedArray = [](const LLVMBackend::TypeAndValue& t) {
+            return !t.IsArrayView && LLVMBackend::RowAsFixedArray(t).ConstArraySize > 0;
+        };
+        if (fixedArray(right) && !fixedArray(left))
+            compilerLLVM->RejectImplicitPointeePointerStore(right, left);
+        else
+            compilerLLVM->RejectImplicitPointeePointerStore(left, right);
+    }
+
 /*
  * The pointee of a pointer join whose element ledger is empty. A `??` names it from the arms that
  * have a pointee (a null arm is skipped). A `?:` (phi / select) needs every non-null arm to name
@@ -1912,7 +2078,8 @@ bool MainListener::UnifyTernaryArmTypes(CFlatParser::ConditionalExpressionContex
                 for (const auto& [named, value] : arms)
                 {
                     if (!isLiteral(value)
-                        && compiler->IsImplicitUnrelatedStructPointeeConversion(*named, *storeDestination))
+                        && compiler->IsImplicitUnrelatedStructPointeeConversion(
+                            *named, *storeDestination, false, /*ownerTypes*/ true))
                     {
                         LogErrorContext(ctx, compiler->ImplicitIntegerPointeeConversionText(
                             *named, *storeDestination));
@@ -2430,8 +2597,8 @@ bool MainListener::UnifyTernaryArmTypes(CFlatParser::ConditionalExpressionContex
             }
             LogErrorContext(ctx, std::format(
                 "ternary branches have incompatible types '{}' and '{}'",
-                trueStruct->hasName() ? trueStruct->getName().str() : std::string("struct"),
-                falseStruct->hasName() ? falseStruct->getName().str() : std::string("struct")));
+                SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName = trueStruct->hasName() ? trueStruct->getName().str() : std::string("struct") }),
+                SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName = falseStruct->hasName() ? falseStruct->getName().str() : std::string("struct") })));
             return false;
         }
         else
@@ -4364,13 +4531,17 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
         // A nested `?:` arm builds the argument slot in place, as in a declaration (MIXRES).
         const bool nestedTernaryArm = ArmTernaryThroughParens(expressionTrueCtx) != nullptr
             || ArmTernaryThroughParens(expressionFalseCtx) != nullptr;
+        const PrvalueJoinTest prvalueCallJoin = [this](CFlatParser::ConditionalExpressionContext* join) {
+            return CallLeafJoinIsPrvalue(join);
+        };
         const bool cxxByValueCallArgumentJoin = cxxTernaryDecl && inCallArgument_
             && ternaryDepth.IsOutermost()
             && (IsDefaultOnlyExpression(expressionTrueCtx)
                 || IsDefaultOnlyExpression(expressionFalseCtx)
                 || HasDefaultOnlyTernaryArm(expressionTrueCtx)
                 || HasDefaultOnlyTernaryArm(expressionFalseCtx)
-                || nestedTernaryArm)
+                || nestedTernaryArm
+                || IsClassXvalueArmPair(expressionTrueCtx, expressionFalseCtx, &prvalueCallJoin))
             && IsWholeCxxCallArgumentShape(ctx, outerExpected);
         const bool cxxCallArgumentJoin = cxxTernaryDecl && inCallArgument_
             && inCxxCallArgument_ && ternaryDepth.IsOutermost()
@@ -5335,6 +5506,13 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                 };
                 const bool trueTemp = isOwnedCxxTemp(trueValue, trueStorage);
                 const bool falseTemp = isOwnedCxxTemp(falseValue, falseStorage);
+                auto xvalueMemberArm = [&](bool trueArm, bool ownedTemp) {
+                    llvm::Value* storage = trueArm ? trueStorage : falseStorage;
+                    return !ownedTemp && llvm::isa_and_nonnull<llvm::GetElementPtrInst>(storage)
+                        && compiler->IsFieldOfOwnedStructTemp(storage, trueArm ? trueValue : falseValue)
+                        && !MemberOfRvalueReferenceJoin(trueArm ? static_cast<antlr4::tree::ParseTree*>(
+                            expressionTrueCtx) : static_cast<antlr4::tree::ParseTree*>(expressionFalseCtx));
+                };
                 const bool trueMoveLvalueJoin = trueShape.isExplicitMove
                     && !falseShape.isExplicitMove && !falseShape.isRvalue;
                 const bool falseMoveLvalueJoin = falseShape.isExplicitMove
@@ -5368,6 +5546,28 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                 else if (falseTemp && falseShape.isCxxSameTypeCastCopy && !trueTemp && !trueShape.isRvalue
                     && isAddressableLvalue(trueValue, trueStorage))
                     materializeArm(true, false);
+                /*
+                 * TERNARY4: a member of an owned class temporary (`mkHH(6).h`) is an xvalue. Beside a
+                 * prvalue or an unmoved place the join is a prvalue: the member moves into its own
+                 * temporary and the place arm is copied, as clang does.
+                 */
+                else if (compiler->IsForeignNontrivialCxxClass(typeName)
+                    && (xvalueMemberArm(true, trueTemp) || xvalueMemberArm(false, falseTemp))
+                    && !(xvalueMemberArm(true, trueTemp) && xvalueMemberArm(false, falseTemp))
+                    && !trueShape.isExplicitMove && !falseShape.isExplicitMove && !trueDefault && !falseDefault)
+                {
+                    const bool trueMember = xvalueMemberArm(true, trueTemp);
+                    const bool otherOwned = trueMember ? isOwnedCxxJoinTemp(falseValue, falseStorage)
+                        : isOwnedCxxJoinTemp(trueValue, trueStorage);
+                    const bool otherPlace = trueMember
+                        ? !falseShape.isRvalue && isAddressableLvalue(falseValue, falseStorage)
+                        : !trueShape.isRvalue && isAddressableLvalue(trueValue, trueStorage);
+                    if (otherOwned || otherPlace)
+                    {
+                        materializeArm(trueMember, true);
+                        if (otherPlace) materializePlaceArm(!trueMember);
+                    }
+                }
                 // Imported class prvalue arm beside an unmoved place: the join is a prvalue and the
                 // place arm is copied, as clang does; a const leaf makes it a const prvalue.
                 else if (compiler->IsForeignNontrivialCxxClass(typeName)
@@ -6299,7 +6499,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                     return false;
                 LogErrorContext(ctx, std::format(
                     "ternary branches have incompatible types '{}' and '{}'",
-                    trueName, falseName));
+                    SpellType(*compiler, trueType), SpellType(*compiler, falseType)));
                 return true;
             };
             const bool trueLive = trueEnd != nullptr
@@ -6677,6 +6877,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                                     trueBr != nullptr ? trueShape : falseShape);
             const auto& onlyShape = trueBr != nullptr ? trueShape : falseShape;
             JoinConditionalStackCharBufferBorrow(result, onlyShape, onlyShape);
+            JoinConditionalViewFieldBorrow(result, onlyShape, onlyShape);
             return result;
         }
 
@@ -7584,9 +7785,12 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                             && rawJoinData->FalseCount.Known, rawJoinData->TrueCount.SourceParams);
             }
             else if (rawJoinData->IsFixed)
+            {
                 compiler->RegisterRawArrayResult(phi, countPhi, 0, false, nullptr, false,
                     rawJoinData->TrueCount.Known && rawJoinData->FalseCount.Known,
                     rawJoinData->TrueCount.SourceParams);
+                compiler->MarkRawArrayResultFixedJoin(phi);
+            }
             else
                 compiler->RegisterRawArrayResult(phi, countPhi, commonAlign);
         }
@@ -7712,6 +7916,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
         // `new` arm does not make the join owning, so the element arm's fact is carried through.
         JoinElementBorrow(compiler, result, trueShape, falseShape);
         JoinConditionalStackCharBufferBorrow(result, trueShape, falseShape);
+        JoinConditionalViewFieldBorrow(result, trueShape, falseShape);
         result.isAlias = (trueAlias || falseAlias) && !cxxRefBorrowJoin;
         // A join is an explicit move only when every arm is one: `cond ? move a : b` stays a borrow.
         result.isExplicitMove = trueShape.isExplicitMove && falseShape.isExplicitMove;
@@ -8128,6 +8333,122 @@ LLVM_ATTRIBUTE_NOINLINE static bool LowerCxxReferenceJoinArmToPointer(
         shape.cxxRefValueType = nullptr;
         shape.cxxPointeeConst = sourcePointeeConst;
         return true;
+}
+
+/*
+ * TERNARY2 / TERNARY3: `join` (nested joins included) is a class prvalue by its leaves' categories,
+ * typed unevaluated: every leaf is a by-value class prvalue (a call returning by value) or an lvalue
+ * of the same class (a reference result, a place), and at least one is a prvalue - clang copies an
+ * lvalue leaf into the prvalue. All-lvalue (an lvalue join), unknown or mixed-class leaves answer false.
+ */
+bool MainListener::CallLeafJoinIsPrvalue(CFlatParser::ConditionalExpressionContext* join)
+{
+        std::string joinClass;
+        bool sawPrvalue = false;
+        return JoinLeavesArePrvalueOrLvalue(join, joinClass, sawPrvalue) && sawPrvalue;
+}
+
+bool MainListener::JoinLeavesArePrvalueOrLvalue(CFlatParser::ConditionalExpressionContext* join,
+    std::string& joinClass, bool& sawPrvalue, int* leafKinds)
+{
+        if (join == nullptr || join->expression() == nullptr || join->conditionalExpression() == nullptr)
+            return false;
+        for (antlr4::tree::ParseTree* arm : { static_cast<antlr4::tree::ParseTree*>(join->expression()),
+                 static_cast<antlr4::tree::ParseTree*>(join->conditionalExpression()) })
+        {
+            if (auto* nested = ArmTernaryThroughParens(arm))
+            {
+                if (!JoinLeavesArePrvalueOrLvalue(nested, joinClass, sawPrvalue, leafKinds))
+                    return false;
+                continue;
+            }
+            UnevaluatedOperandType operand;
+            if (auto* expression = dynamic_cast<CFlatParser::ExpressionContext*>(arm);
+                expression != nullptr && expression->assignmentExpression() != nullptr)
+                operand = EvaluateOperandTypeOnly([&]() {
+                    return ParseAssignmentExpressionNamed(expression->assignmentExpression());
+                });
+            else if (auto* conditional = dynamic_cast<CFlatParser::ConditionalExpressionContext*>(arm))
+                operand = EvaluateOperandTypeOnly([&]() {
+                    auto value = ParseConditionalExpression(conditional, ResultUse::Value);
+                    LLVMBackend::NamedVariable named;
+                    named.Primary = value.value;
+                    named.Storage = value.storage;
+                    named.TypeAndValue = value.hasSourceType ? value.sourceType
+                        : InferTernaryArmType(value.value);
+                    named.IsRvalue = value.isRvalue;
+                    return named;
+                });
+            else
+                return false;
+            // TERNARY4: a `T&&` result (`rrefH()`) is an xvalue leaf the join moves from; a `const T&&`
+            // referent cannot be moved from, so that leaf stays unclassified (master behaviour).
+            const bool rvalueReferenceShape = operand.HasValue && operand.Type.IsRvalueRef && operand.Type.Pointer
+                && (operand.Type.PointerDepth == 1 || operand.Type.IsCxxRef())
+                && operand.Type.CxxReferentLevel() == 0 && !operand.Type.ElemPointer && !operand.Type.IsAlias;
+            const bool constReferent = ((operand.Type.ConstMask >> operand.Type.CxxReferentLevel()) & 1u) != 0;
+            const bool rvalueReference = rvalueReferenceShape && !constReferent;
+            if (leafKinds != nullptr)
+                *leafKinds |= rvalueReference ? kJoinLeafRvalueRef
+                    : rvalueReferenceShape ? kJoinLeafConstRvalueRef : kJoinLeafOther;
+            if (!operand.HasValue || ((operand.Type.Pointer || operand.Type.IsRvalueRef
+                || operand.Type.PointerDepth != 0) && !rvalueReference))
+                return false;
+            const bool reference = operand.Type.IsAlias || operand.Type.IsCxxRef() || rvalueReference;
+            if (reference && (operand.Type.CxxReferentLevel() != 0 || operand.Type.ElemPointer))
+                return false;
+            const std::string leafClass = Compiler()->ResolveTypeAlias(operand.Type.TypeName);
+            if (leafClass.empty() || (!joinClass.empty() && leafClass != joinClass))
+                return false;
+            joinClass = leafClass;
+            sawPrvalue = sawPrvalue || (operand.IsRvalue && !reference);
+        }
+        return true;
+}
+
+/*
+ * TERNARY4: `node` is `(join).m...` (through parentheses) and the owned-temp member move does not apply:
+ * every leaf of `join` is a non-const `T&&` (clang's join is an xvalue naming the referent, no temp),
+ * or a leaf is a `const T&&` (clang's composite is const, its member is copied). The master path stays.
+ */
+bool MainListener::MemberOfRvalueReferenceJoin(antlr4::tree::ParseTree* node)
+{
+        while (auto* ctx = dynamic_cast<antlr4::ParserRuleContext*>(node))
+        {
+            if (auto* postfix = dynamic_cast<CFlatParser::PostfixExpressionContext*>(ctx);
+                postfix != nullptr && postfix->children.size() != 1)
+            {
+                // Only a `.m` chain of any length (`(join).h.a`): no call, index, `->`, `?.` or generic suffix.
+                const size_t suffixes = postfix->children.size() - 1;
+                if (postfix->primaryExpression() == nullptr || suffixes % 2 != 0
+                    || postfix->memberNameToken().size() != suffixes / 2)
+                    return false;
+                for (size_t i = 1; i < postfix->children.size(); i += 2)
+                {
+                    auto* op = dynamic_cast<antlr4::tree::TerminalNode*>(postfix->children[i]);
+                    if (op == nullptr || op->getSymbol()->getType() != CFlatParser::Dot
+                        || dynamic_cast<CFlatParser::MemberNameTokenContext*>(postfix->children[i + 1]) == nullptr)
+                        return false;
+                }
+                auto* join = ArmTernaryThroughParens(postfix->primaryExpression());
+                if (join == nullptr) return false;
+                std::string joinClass;
+                bool sawPrvalue = false;
+                int leafKinds = 0;
+                const bool classified = JoinLeavesArePrvalueOrLvalue(join, joinClass, sawPrvalue, &leafKinds);
+                return (leafKinds & kJoinLeafConstRvalueRef) != 0
+                    || (classified && leafKinds == kJoinLeafRvalueRef);
+            }
+            auto* primary = dynamic_cast<CFlatParser::PrimaryExpressionContext*>(ctx);
+            if (primary != nullptr && primary->expression() != nullptr && primary->children.size() == 3)
+            {
+                node = primary->expression();
+                continue;
+            }
+            if (ctx->children.size() != 1) return false;
+            node = ctx->children[0];
+        }
+        return false;
 }
 
 // The C++ class of a mixed-class `?:` (nested joins included) typed from its leaves unevaluated,
@@ -8984,7 +9305,8 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
                 {
                     for (const auto* operand : { &lhsSourceType, &rhsSourceType })
                     {
-                        if (compiler->IsImplicitUnrelatedStructPointeeConversion(*operand, outerExpected))
+                        if (compiler->IsImplicitUnrelatedStructPointeeConversion(
+                                *operand, outerExpected, false, /*ownerTypes*/ true))
                         {
                             LogErrorContext(ctx, compiler->ImplicitIntegerPointeeConversionText(
                                 *operand, outerExpected));
@@ -9158,6 +9480,7 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
             }
             LLVMBackend::TypedValue result{ joined, false };
             JoinElementBorrow(compiler, result, lhsTv, rhsShape);
+            JoinConditionalViewFieldBorrow(result, lhsTv, rhsShape);
             // Both arms named one raw pointer shape: the '??' join carries it like a '?:' join.
             JoinTernaryPointerShape(result, lhsTv, rhsShape, inCallArgument_ || inCxxCallArgument_);
             JoinTernaryClassPointee(result, lhsTv, rhsShape);
@@ -9270,8 +9593,21 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
         const bool nestedCallTernaryArm = claimsCxxTernaryDecl && inCallArgument_
             && (ArmTernaryThroughParens(ctx->expression()) != nullptr
                 || ArmTernaryThroughParens(ctx->conditionalExpression()) != nullptr);
-        const bool constRefNestedCallTernary = nestedCallTernaryArm && outerExpected.IsCxxRef()
-            && outerExpected.CxxConstRef() && !outerExpected.IsRvalueRef
+        // TERNARY: a `move` / class-temporary-subobject arm is an xvalue the parameter slot builds like a
+        // declaration; two xvalue arms bind a `const T&` directly, so only a mixed pair claims there.
+        const PrvalueJoinTest prvalueCallJoin = [this](CFlatParser::ConditionalExpressionContext* join) {
+            return CallLeafJoinIsPrvalue(join);
+        };
+        const bool xvalueClassArm = claimsCxxTernaryDecl && inCallArgument_
+            && IsClassXvalueArmPair(ctx->expression(), ctx->conditionalExpression(), &prvalueCallJoin);
+        const bool trueXvalueArm = xvalueClassArm
+            && ClassXvalueArmShape(ctx->expression(), &prvalueCallJoin) > 0;
+        const bool falseXvalueArm = xvalueClassArm
+            && ClassXvalueArmShape(ctx->conditionalExpression(), &prvalueCallJoin) > 0;
+        // TERNARY2: a `T&&` parameter binds the same prvalue join temp (`rref(k ? move a : mk(5))`).
+        const bool constRefNestedCallTernary = (nestedCallTernaryArm || trueXvalueArm != falseXvalueArm)
+            && ((outerExpected.IsCxxRef() && outerExpected.CxxConstRef() && !outerExpected.IsRvalueRef)
+                || (outerExpected.IsRvalueRef && outerExpected.Pointer && !outerExpected.IsAlias))
             && outerExpected.CxxReferentLevel() == 0
             && compiler->IsForeignNontrivialCxxClass(outerExpected.TypeName)
             && IsWholeCxxCallArgumentShape(ctx, outerExpected);
@@ -9294,7 +9630,7 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
                 || IsDefaultOnlyExpression(ctx->conditionalExpression())
                 || HasDefaultOnlyTernaryArm(ctx->expression())
                 || HasDefaultOnlyTernaryArm(ctx->conditionalExpression())
-                || nestedCallTernaryArm)
+                || nestedCallTernaryArm || xvalueClassArm)
             && (!nestedJoinClass.empty() || IsWholeCxxCallArgumentShape(ctx, outerExpected)));
         auto* cxxCallTernaryType = cxxCallDefaultTernary
             ? compiler->GetType(LLVMBackend::TypeAndValue{ .TypeName = cxxCallClaimType })
@@ -9544,6 +9880,7 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
                 JoinTernaryPointerShape(result, trueShape, falseShape, inCallArgument_ || inCxxCallArgument_);
                 JoinTernaryClassPointee(result, trueShape, falseShape);
                 JoinConditionalStackCharBufferBorrow(result, trueShape, falseShape);
+                JoinConditionalViewFieldBorrow(result, trueShape, falseShape);
                 carryCommonThinFunctionPointerType(result, trueShape, falseShape,
                                                     trueValue, falseValue);
                 CarryCommonFunctionSignature(compiler, result, trueShape, falseShape);

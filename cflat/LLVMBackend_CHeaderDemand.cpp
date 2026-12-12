@@ -2962,6 +2962,7 @@ bool LLVMBackend::RunCxxTypeRequests(const CxxRequestGroup& group,
                                      const cflat_cinterop::VariadicCallAbiRequest* variadicCallAbi)
 {
         llvm::TimeTraceScope scope("RunCxxTypeRequests", group.label);
+        lastCxxTypeRequestLeftState_ = true;
         cflat_cinterop::ExtractRequest req;
         std::string completionSource;
         if (!UseCxxIncrementalRequests())
@@ -3068,7 +3069,9 @@ bool LLVMBackend::RunCxxTypeRequests(const CxxRequestGroup& group,
             req.demandPrefixOffset = incrementalIncludes.size();
             raw = cflat_cinterop::ExtractResult();
             CxxExtractionStageTimer parseStage(verbose, "clang parse stage incremental");
-            if (incremental->ParseRequest(req, req.source, raw, error))
+            const bool parsed = incremental->ParseRequest(req, req.source, raw, error);
+            lastCxxTypeRequestLeftState_ = incremental->LastRequestLeftState();
+            if (parsed)
             {
                 if (raw.demandRecorded)
                     NoteCxxDemandReplayChunk(group, raw.demandReplayChunk);
@@ -3497,6 +3500,22 @@ uint64_t LLVMBackend::CxxGroupHeaderHash(const CxxRequestGroup& group) const
 std::string LLVMBackend::CxxFailureGroupsContentKey() const
 {
         if (cxxFailedInstantiations_.empty()) return {};
+        size_t reach = 0;
+        for (const CxxImportGroup& g : cxxImportGroups_) reach += g.reachableFiles.size();
+        const size_t closure = cxxClosureContentGeneration_;
+        CxxFailureGroupsKeyMemo& memo = cxxFailureGroupsKeyMemo_;
+        if (memo.valid && memo.failed == cxxFailedInstantiations_.size()
+            && memo.groups == cxxImportGroups_.size() && memo.reach == reach && memo.closure == closure)
+            return memo.key;
+        memo = { cxxFailedInstantiations_.size(), cxxImportGroups_.size(), reach, closure, true,
+                 ComputeCxxFailureGroupsContentKey() };
+        return memo.key;
+}
+
+// Uncached body of CxxFailureGroupsContentKey: the |CG key over every import group a failed
+// instantiation came from (its scope group or the group reaching its location file).
+std::string LLVMBackend::ComputeCxxFailureGroupsContentKey() const
+{
         std::set<size_t> contributingGroups;
         auto failureLocationFile = [](const std::string& failureKey) {
             const size_t scopeEnd = failureKey.find('\n');
@@ -4369,6 +4388,26 @@ bool LLVMBackend::IsCxxFreeFunctionParameterByValue(const std::string& functionN
                 return false;
         }
         return sawCandidate;
+}
+
+std::vector<LLVMBackend::FunctionSymbol> LLVMBackend::CxxRawFreeFunctionShapes(
+        const std::string& functionName, size_t arity) const
+{
+        std::vector<FunctionSymbol> shapes;
+        auto signatures = cxxFunctionSignatures_.find(functionName);
+        if (signatures == cxxFunctionSignatures_.end()) return shapes;
+        for (const auto& signature : signatures->second)
+        {
+            if (!signature.isCxx || signature.isDeleted || signature.variadic
+                || signature.params.size() != arity)
+                continue;
+            FunctionSymbol shape;
+            shape.ReturnType = signature.ret;
+            shape.Parameters = signature.params;
+            shape.IsCxx = true;
+            shapes.push_back(std::move(shape));
+        }
+        return shapes;
 }
 
 bool LLVMBackend::IsCxxFreeFunctionAnyParameterByValue(const std::string& functionName,

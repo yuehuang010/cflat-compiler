@@ -77,15 +77,6 @@ expect_error("transfers nothing") {
     }
 }
 expect_error("transfers nothing") {
-    int t79_assign_const_ref()
-    {
-        cppi_opcref.CO c = cppi_opcref.CO(1);
-        cppi_opcref.CO d = cppi_opcref.CO(4);
-        c = move d;
-        return c.v;
-    }
-}
-expect_error("transfers nothing") {
     int t79_left_free_binary()
     {
         cppi_opcref.CR c = cppi_opcref.CR(4);
@@ -151,48 +142,12 @@ expect_error("transfers nothing") {
     }
 }
 expect_error("transfers nothing") {
-    int t79_assign_with_int_overload()
-    {
-        cppi_opcref.CI c = cppi_opcref.CI(1);
-        cppi_opcref.CI d = cppi_opcref.CI(4);
-        c = move d;
-        return c.v;
-    }
-}
-expect_error("transfers nothing") {
-    int t79_assign_implicit_copy()
-    {
-        cppi_opcref.CN c = cppi_opcref.CN(1);
-        cppi_opcref.CN d = cppi_opcref.CN(4);
-        c = move d;
-        return c.v;
-    }
-}
-expect_error("transfers nothing") {
-    int t79_assign_deleted_ctor()
-    {
-        cppi_opcref.CDc c = cppi_opcref.CDc(1);
-        cppi_opcref.CDc d = cppi_opcref.CDc(4);
-        c = move d;
-        return c.v;
-    }
-}
-expect_error("transfers nothing") {
     int t79_assign_ref_qualified()
     {
         cppi_opcref.CQ c = cppi_opcref.CQ(1);
         cppi_opcref.CQ d = cppi_opcref.CQ(4);
         c = move d;
         return c.v;
-    }
-}
-expect_error("transfers nothing") {
-    int t79_assign_deleted_member_move()
-    {
-        cppi_opcref.CDm c = cppi_opcref.CDm(1);
-        cppi_opcref.CDm d = cppi_opcref.CDm(4);
-        c = move d;
-        return c.m.v;
     }
 }
 expect_error("transfers nothing") {

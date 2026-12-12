@@ -297,6 +297,27 @@ void LLVMBackend::DropIndirectNullSets(const llvm::Function* F)
 {
         std::erase_if(pendingIndirectNullSets_, [&](const auto& pending) { return pending.first == F; });
         std::erase_if(fieldMoveSites_, [&](const FieldMoveSite& site) { return site.function == F; });
+        expressionEntrySeqs_.erase(F);
+    }
+
+void LLVMBackend::NoteExpressionEntrySeq(const void* startToken, uint64_t seq)
+{
+        if (startToken == nullptr || !builder || !builder->GetInsertBlock()) return;
+        auto& seqs = expressionEntrySeqs_[builder->GetInsertBlock()->getParent()];
+        // The smallest wins: a re-parse of the same operand later in the statement must not
+        // move its start past a consume the operand itself performed.
+        auto [it, inserted] = seqs.try_emplace(startToken, seq);
+        if (!inserted) it->second = std::min(it->second, seq);
+    }
+
+std::optional<uint64_t> LLVMBackend::ExpressionEntrySeq(const void* startToken) const
+{
+        if (startToken == nullptr || !builder || !builder->GetInsertBlock()) return std::nullopt;
+        auto fn = expressionEntrySeqs_.find(builder->GetInsertBlock()->getParent());
+        if (fn == expressionEntrySeqs_.end()) return std::nullopt;
+        auto it = fn->second.find(startToken);
+        if (it == fn->second.end()) return std::nullopt;
+        return it->second;
     }
 
 void LLVMBackend::RecordNullSet(const std::string& name, bool pointeeMove, bool joinConsumed)
@@ -840,6 +861,109 @@ void LLVMBackend::RunDeferredEndOfBodyChecks(llvm::Function* F)
         RunNullDerefDataflow(F);
         RunInterfaceReturnDangleCheck(F);
         RunNullIfaceDispatchCheck(F);
+        RunAliasOriginCheck(F);
+}
+
+void LLVMBackend::RunAliasOriginCheck(llvm::Function* F)
+{
+        // Answer this body's alias-origin keys now, so the diagnostic lands inside its scope.
+        ResolveAliasOriginVias(F);
+        auto log = moveEventLog_.find(F);
+        if (log == moveEventLog_.end()) return;
+        std::unordered_set<std::string> keys;
+        for (const auto& binding : aliasOriginBindings_)
+            if (binding.Function == F)
+            {
+                // Kills are keyed per freed byte range: "<key>.@lo:hi".
+                auto kill = aliasOriginKills_.lower_bound(binding.Key + ".");
+                if (kill != aliasOriginKills_.end() && kill->first.starts_with(binding.Key + "."))
+                    keys.insert(binding.Key);
+            }
+        if (keys.empty()) return;
+        /*
+         * A whole read of a pointer local into an alias local (`ip`, holding `&x.inner`) takes only
+         * the bytes its load lets escape: a dereference (`ip->n`) notes its own read; a constant
+         * field address passed on (`_get(&ip->u)`) takes that field; the pointer itself, all of it.
+         */
+        const llvm::DataLayout& dl = module->getDataLayout();
+        std::vector<movedf::Event> events;
+        for (const auto& event : log->second)
+        {
+            if (keys.count(event.name) == 0) continue;
+            uint64_t at = 0, end = 0;
+            if (event.pointerRead == nullptr || !movedf::ParseByteRangeField(event.field, at, end))
+            {
+                events.push_back(event);
+                continue;
+            }
+            bool whole = false, any = false;
+            int64_t lo = 0, hi = 0;
+            std::function<void(const llvm::Value*, int64_t, bool, int)> scan =
+                [&](const llvm::Value* pointer, int64_t offset, bool known, int depth) {
+                    for (const llvm::User* user : pointer->users())
+                    {
+                        if (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(user);
+                            gep != nullptr && gep->getPointerOperand() == pointer && depth < 8)
+                        {
+                            llvm::APInt step(dl.getIndexTypeSizeInBits(gep->getType()), 0);
+                            const bool constant = known && gep->accumulateConstantOffset(dl, step);
+                            scan(gep, constant ? offset + step.getSExtValue() : 0, constant, depth + 1);
+                            continue;
+                        }
+                        if (const auto* load = llvm::dyn_cast<llvm::LoadInst>(user);
+                            load != nullptr && load->getPointerOperand() == pointer)
+                            continue;
+                        if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+                            store != nullptr && store->getPointerOperand() == pointer && store->getValueOperand() != pointer)
+                            continue;
+                        if (llvm::isa<llvm::ICmpInst>(user)) continue;
+                        const auto* field = llvm::dyn_cast<llvm::GEPOperator>(pointer);
+                        if (!known || field == nullptr || !field->getResultElementType()->isSized())
+                        {
+                            whole = true;
+                            continue;
+                        }
+                        const int64_t size = static_cast<int64_t>(dl.getTypeAllocSize(field->getResultElementType()));
+                        lo = any ? std::min(lo, offset) : offset;
+                        hi = any ? std::max(hi, offset + size) : offset + size;
+                        any = true;
+                    }
+                };
+            scan(event.pointerRead, 0, true, 0);
+            if (whole)
+            {
+                events.push_back(event);
+                continue;
+            }
+            // `ip + 1` may leave the pointee but stays inside the alias local: clamp to all of it.
+            uint64_t rootSize = end;
+            for (const auto& binding : aliasOriginBindings_)
+                if (binding.Function == F && binding.Key == event.name) rootSize = binding.RootSize;
+            const int64_t from = std::max<int64_t>(0, static_cast<int64_t>(at) + lo);
+            const int64_t to = std::min<int64_t>(static_cast<int64_t>(rootSize), static_cast<int64_t>(at) + hi);
+            if (!any || from >= to) continue;
+            movedf::Event narrowed = event;
+            narrowed.field = std::format("@{}:{}", from, to);
+            events.push_back(std::move(narrowed));
+        }
+        // The module-end pass must not answer these keys again: no kill is left for them there.
+        for (auto& event : log->second)
+            if (keys.count(event.name) != 0)
+            {
+                event.kind = movedf::EventKind::Use;
+                event.reportLinear = false;
+            }
+        std::vector<movedf::Divergence> diverged = movedf::AnalyzeFunction(F, events);
+        const movedf::Divergence* earliest = nullptr;
+        for (const auto& d : diverged)
+            if (d.line > 0 && (earliest == nullptr || d.line < earliest->line
+                               || (d.line == earliest->line && d.col < earliest->col)))
+                earliest = &d;
+        if (earliest == nullptr) return;
+        const std::string message = AliasOriginDivergenceMessage(earliest->path);
+        if (message.empty()) return;
+        SetSourceLocation(earliest->line, earliest->col);
+        LogError(message);
 }
 
 bool LLVMBackend::InterfaceSlotIsFrameLocal(const llvm::Value* slot) const
@@ -1304,6 +1428,7 @@ void LLVMBackend::RunMoveDataflow()
         nullEventLog_.clear();
         pendingIndirectNullSets_.clear();
         fieldMoveSites_.clear();
+        expressionEntrySeqs_.clear();
 
         // Leftover pending return-dangle checks belong to a function this pass never saw
         // consumed at end-of-body - by module end interfaceBoxRecords_ no longer describes
@@ -1322,7 +1447,15 @@ void LLVMBackend::RunMoveDataflow()
 
         // Escape hatch: skip the pass entirely without a rebuild if it ever misfires.
         const char* off = std::getenv("CFLAT_MOVE_DF_OFF");
-        if (off && off[0] != '\0') { moveEventLog_.clear(); return; }
+        if (off && off[0] != '\0')
+        {
+            moveEventLog_.clear();
+            aliasOriginCalls_.clear();
+            aliasOriginBindings_.clear();
+            aliasOriginFunctions_.clear();
+            aliasOriginKills_.clear();
+            return;
+        }
 
         const char* gate = std::getenv("CFLAT_MOVE_DF_VERIFY");
         bool verify = gate && gate[0] != '\0';
@@ -1358,12 +1491,21 @@ void LLVMBackend::RunMoveDataflow()
         // Clear BEFORE LogError - it throws, so this is the only reliable clear point on the
         // single-file CLI path (ResetForReanalysis also clears, but may not be reached here).
         moveEventLog_.clear();
+        const std::string aliasOriginMessage = haveEarliest
+            ? AliasOriginDivergenceMessage(earliest.path) : std::string();
+        aliasOriginCalls_.clear();
+        aliasOriginBindings_.clear();
+        aliasOriginFunctions_.clear();
+        aliasOriginKills_.clear();
 
         if (haveEarliest)
         {
             SetSourceLocation(earliest.line, earliest.col);
-            LogError(std::format(
-                "use of moved variable '{}' (moved on an earlier loop iteration)", earliest.path));
+            if (!aliasOriginMessage.empty())
+                LogError(aliasOriginMessage);
+            else
+                LogError(std::format(
+                    "use of moved variable '{}' (moved on an earlier loop iteration)", earliest.path));
         }
     }
 
@@ -2415,6 +2557,7 @@ LLVMBackend::ConstWriteCause LLVMBackend::FindConstWriteCause(const llvm::Value*
         if (address == nullptr) return {};
         if (auto it = query.Causes.find(address); it != query.Causes.end()) return it->second;
         if (!query.ActiveCauses.insert(address).second) return {};
+        ConstWriteCause shallowField;   // innermost C / C++ const field on the chain (shallow)
         auto compute = [&]() -> ConstWriteCause {
         ConstWriteCause cause;
         // A C++ mutable member is writable inside a const object.
@@ -2431,6 +2574,7 @@ LLVMBackend::ConstWriteCause LLVMBackend::FindConstWriteCause(const llvm::Value*
             const TypeAndValue* constField = nullptr;
             bool cxxField = false;
             bool cxxOwner = false;
+            bool cOwner = false;    // a C header record: its const field is shallow too
             if (const llvm::MDNode* md = llvm::isa<llvm::Instruction>(gep)
                     ? llvm::cast<llvm::Instruction>(gep)->getMetadata("cflat.cxx.field") : nullptr)
             {
@@ -2443,6 +2587,7 @@ LLVMBackend::ConstWriteCause LLVMBackend::FindConstWriteCause(const llvm::Value*
                     constField = field;
                     cxxOwner = IsCxxRecord(owner->getString().str());
                     cxxField = cxxOwner && IsCxxRecord(field->TypeName);
+                    cOwner = IsCRecord(owner->getString().str());
                 }
             }
             else
@@ -2463,6 +2608,7 @@ LLVMBackend::ConstWriteCause LLVMBackend::FindConstWriteCause(const llvm::Value*
                         constField = field;
                         cxxOwner = IsCxxRecord(structType->getName().str());
                         cxxField = cxxOwner && IsCxxRecord(field->TypeName);
+                        cOwner = IsCRecord(structType->getName().str());
                     }
                 }
             }
@@ -2471,8 +2617,12 @@ LLVMBackend::ConstWriteCause LLVMBackend::FindConstWriteCause(const llvm::Value*
                 cause.Kind = ConstWriteCause::CauseKind::Field;
                 cause.Name = constField->VariableName;
                 cause.CxxObject = cxxField;
-                cause.CxxShallow = cxxOwner;
-                return cause;
+                cause.CxxShallow = cxxOwner || cOwner;
+                if (!cause.CxxShallow) return cause;
+                // A shallow (C / C++) const field does not end the walk: native const above it still
+                // protects the field and what it reaches (`(const H)* c; *c->s->p`).
+                if (shallowField.Kind == ConstWriteCause::CauseKind::None) shallowField = cause;
+                cause = {};
             }
             base = gep->getPointerOperand();
         }
@@ -2562,6 +2712,8 @@ LLVMBackend::ConstWriteCause LLVMBackend::FindConstWriteCause(const llvm::Value*
         return cause;
         };
         ConstWriteCause cause = compute();
+        // Nothing above it: the shallow field's own storage stays read-only (`gcs2.p = nullptr`).
+        if (cause.Kind == ConstWriteCause::CauseKind::None) cause = shallowField;
         query.ActiveCauses.erase(address);
         query.Causes.emplace(address, cause);
         return cause;
@@ -2685,9 +2837,12 @@ uint32_t LLVMBackend::StoredConstLevels(const llvm::Value* address, std::string&
         if (auto cause = FindConstWriteCause(address); cause.Kind != ConstWriteCause::CauseKind::None)
         {
             name = cause.Kind == ConstWriteCause::CauseKind::Object ? cause.Root.Name : cause.Name;
-            // `*P` (no field step): exactly P's own levels, so `R* const*` leaves **P writable.
-            if (!cause.CxxShallow && cause.Kind == ConstWriteCause::CauseKind::ThroughPointer
-                && !llvm::isa<llvm::GEPOperator>(address))
+            // `*P` or `P[i]` (no field step): exactly P's own levels, so `R* const*` leaves **P writable.
+            bool fieldPath = false;
+            if (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(address))
+                for (auto it = llvm::gep_type_begin(gep), end = llvm::gep_type_end(gep); it != end; ++it)
+                    fieldPath = fieldPath || it.getStructTypeOrNull() != nullptr;
+            if (!cause.CxxShallow && cause.Kind == ConstWriteCause::CauseKind::ThroughPointer && !fieldPath)
                 return ValueConstLevels(address, name, depth + 1);
             if (!cause.CxxShallow) return ~uint32_t{ 0 };
             // Shallow C++ const: the slot itself, and what its own declaration spells below it.
@@ -2865,39 +3020,80 @@ bool LLVMBackend::QualificationDiscardsConst(uint32_t source, uint32_t target, i
 }
 
 /*
+ * The pointee depth an implicit conversion of `value` to `target` checks for const (#5-#7), or 0
+ * when the conversion is not a const-checked pointer conversion. Shared by the typed check and
+ * the `auto` deduction so both decide the same cells.
+ */
+int LLVMBackend::ConstCheckedConversionDepth(const llvm::Value* value, const TypeAndValue& source,
+    const TypeAndValue& target) const
+{
+        if (value == nullptr || !value->getType()->isPointerTy()
+            || llvm::isa<llvm::ConstantPointerNull>(value))
+            return 0;
+        // A view passes its element pointer; `alias T*` binds a copy of the pointer value.
+        if (!(target.Pointer || target.IsArrayView) || target.IsFunctionPointer || target.IsInterface
+            || (target.IsAlias && !target.Pointer) || target.IsRvalueRef || target.IsCxxRefToPointer
+            || target.CxxConstRef()
+            || (IsCxxRecord(source.TypeName) && !source.Pointer && source.ConstArraySize == 0))
+            return 0;
+        const int depth = target.IsArrayView ? target.ElementPointerDepth() + 1
+                                             : target.ValuePointerDepth();
+        if (depth <= 0) return 0;
+        // A literal (or a join of literals) into a pointer to another element type is a type
+        // mismatch, reported as one; `u8"x"` is a `c8` literal.
+        if (LiteralMismatchesPointee(value, source, target, depth)) return 0;
+        return depth;
+}
+
+// Top-relative pointee const levels of `value` (bit 0 = `*value`) a conversion must keep.
+uint32_t LLVMBackend::ConversionSourceConstLevels(const llvm::Value* value, const TypeAndValue& source,
+    std::string& name) const
+{
+        uint32_t from = StoredConstLevels(value, name);
+        // Joined pointer masks are the expression's composite type. Honor them for primitive and
+        // void pointers; C++ record-pointer compatibility keeps its separate established rules.
+        if (!IsCxxRecord(source.TypeName)) from |= DeclaredPointeeConstLevels(source);
+        return from;
+}
+
+/*
+ * The pointee ConstMask bits `auto q = value` deduces into `deduced`: exactly the levels the
+ * typed `T q = value` check requires (ConversionDiscardsConst), so the auto copy keeps every
+ * const a typed copy would refuse to drop - native transitive, C/C++ shallow, as decided there.
+ */
+uint32_t LLVMBackend::DeducedPointeeConstMask(const llvm::Value* value, const TypeAndValue& source,
+    const TypeAndValue& deduced) const
+{
+        const int depth = ConstCheckedConversionDepth(value, source, deduced);
+        if (depth <= 0) return 0;
+        std::string name;
+        const uint32_t from = ConversionSourceConstLevels(value, source, name);
+        uint32_t mask = 0;
+        for (int j = 0; j < depth && j < 32; ++j)
+            if (((from >> j) & 1u) != 0) mask |= uint32_t{ 1 } << (depth - 1 - j);
+        return mask;
+}
+
+/*
  * Whether the implicit conversion of pointer value `value` (expression type `source`) to the
  * declared pointer type `target` discards const (#5-#7). Fills both spellings for the message;
  * a value's own top-level const is not part of it. C++ const is shallow (CxxShallow causes).
  */
 bool LLVMBackend::ConversionDiscardsConst(const llvm::Value* value, const TypeAndValue& source,
     const TypeAndValue& target, std::string& sourceSpelled, std::string& targetSpelled,
-    bool exactTargetLevels) const
+    bool exactTargetLevels, bool cxxSameClassConst) const
 {
-        if (value == nullptr || !value->getType()->isPointerTy()
-            || llvm::isa<llvm::ConstantPointerNull>(value))
-            return false;
-        // A view passes its element pointer; `alias T*` binds a copy of the pointer value.
-        if (!(target.Pointer || target.IsArrayView) || target.IsFunctionPointer || target.IsInterface
-            || (target.IsAlias && !target.Pointer) || target.IsRvalueRef || target.IsCxxRefToPointer
-            || target.CxxConstRef()
-            || (IsCxxRecord(source.TypeName) && !source.Pointer && source.ConstArraySize == 0))
-            return false;
-        const int depth = target.IsArrayView ? target.ElementPointerDepth() + 1
-                                             : target.ValuePointerDepth();
+        const int depth = ConstCheckedConversionDepth(value, source, target);
         if (depth <= 0) return false;
-        // A literal (or a join of literals) into a pointer to another element type is a type
-        // mismatch, reported as one; `u8"x"` is a `c8` literal.
-        if (LiteralMismatchesPointee(value, source, target, depth)) return false;
         std::string name;
-        uint32_t from = StoredConstLevels(value, name);
-        // Joined pointer masks are the expression's composite type. Honor them for primitive and
-        // void pointers; C++ record-pointer compatibility keeps its separate established rules.
-        if (!IsCxxRecord(source.TypeName)) from |= DeclaredPointeeConstLevels(source);
-        // A C++ class pointer result (`const D* f()`) carries its pointee const on its type. The
-        // same class keeps it (no CFlat const spelling); a base-class pointer drops it, as in C++.
+        uint32_t from = ConversionSourceConstLevels(value, source, name);
+        // A C++ class pointer result (`const D* f()`) carries its pointee const on its type. A
+        // same-class local inherits it; a base-class pointer or (`cxxSameClassConst`) a CFlat
+        // `T*` parameter drops it, as in C++.
         if (depth == 1 && source.Pointer && source.ValuePointerDepth() == 1 && source.PointeeConstBit()
             && IsCxxRecord(source.TypeName) && IsCxxRecord(target.TypeName)
-            && ResolveTypeAlias(source.TypeName) != ResolveTypeAlias(target.TypeName))
+            && (cxxSameClassConst
+                || ResolveTypeAlias(source.TypeName) != ResolveTypeAlias(target.TypeName)))
             from |= 1u;
         uint32_t to = 0;
         if (exactTargetLevels)
@@ -2936,24 +3132,38 @@ bool LLVMBackend::ConversionDiscardsConst(const llvm::Value* value, const TypeAn
             for (int j = 0; j < depth; ++j)
                 if (((from >> j) & 1u) != 0) shown.ConstMask |= uint32_t{ 1 } << (depth - 1 - j);
         }
-        sourceSpelled = SpellTypeForSymbolDump(*this, shown);
-        TypeAndValue declared = target;
-        declared.DiagnosticTypeName.clear();
-        targetSpelled = SpellTypeForSymbolDump(*this, declared);
         // A C level set no CFlat spelling covers (`int *const *`): spell it the C way.
-        const uint32_t pointeeMask = target.ConstMask & TypeAndValue::ConstBitsBelow(depth);
-        if (exactTargetLevels && (pointeeMask & (pointeeMask + 1u)) != 0)
-        {
-            TypeAndValue base = target;
+        auto spellCWay = [&](const TypeAndValue& tv, uint32_t pointeeMask) {
+            TypeAndValue base = tv;
             base.DiagnosticTypeName.clear();
+            base.IsArrayView = false;
             base.Pointer = false;
             base.ElemPointer = false;
             base.PointerDepth = 0;
             base.ConstMask = 0;
-            targetSpelled = ((pointeeMask & 1u) != 0 ? "const " : "") + SpellTypeForSymbolDump(*this, base);
+            std::string spelled = ((pointeeMask & 1u) != 0 ? "const " : "") + SpellTypeForSymbolDump(*this, base);
             for (int k = 1; k <= depth; ++k)
-                targetSpelled += k < depth && ((pointeeMask >> k) & 1u) != 0 ? "* const" : "*";
+                spelled += k < depth && ((pointeeMask >> k) & 1u) != 0 ? "* const" : "*";
+            return spelled;
+        };
+        sourceSpelled = SpellTypeForSymbolDump(*this, shown);
+        if (const uint32_t shownMask = shown.ConstMask & TypeAndValue::ConstBitsBelow(depth);
+            (shownMask & (shownMask + 1u)) != 0)
+        {
+            sourceSpelled = spellCWay(shown, shownMask);
+            // A view of C const elements: `int* const[]` (the last level is the view).
+            if (target.IsArrayView)
+            {
+                sourceSpelled.pop_back();
+                sourceSpelled += "[]";
+            }
         }
+        TypeAndValue declared = target;
+        declared.DiagnosticTypeName.clear();
+        targetSpelled = SpellTypeForSymbolDump(*this, declared);
+        const uint32_t pointeeMask = target.ConstMask & TypeAndValue::ConstBitsBelow(depth);
+        if (exactTargetLevels && (pointeeMask & (pointeeMask + 1u)) != 0)
+            targetSpelled = spellCWay(target, pointeeMask);
         return true;
 }
 

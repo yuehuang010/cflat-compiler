@@ -969,6 +969,192 @@ expect_error("cannot return a local value as interface 'IThing'") {
     }
 }
 
+// NBORROW: a '?:' of class-pointer locals returned as an interface takes the verdict each arm gets
+// returned alone (the worst arm wins), whichever arm holds the frame or owner borrow.
+expect_error("cannot return local value 'Thing' as interface 'IThing'") {
+    IThing nbTernTwoFrameLocals(int k)
+    {
+        Thing x = default;
+        Thing y = default;
+        Thing* a = &x;
+        Thing* b = &y;
+        return k == 0 ? a : b;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing'") {
+    IThing nbTernFrameFalseArm(int k)
+    {
+        Thing x = default;
+        Thing* a = &x;
+        Thing* b = t522Global;
+        return k == 0 ? b : a;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing'") {
+    IThing nbTernNestedFrameArm(int k)
+    {
+        Thing x = default;
+        Thing* a = &x;
+        Thing* b = t522Global;
+        return k == 0 ? b : (k == 1 ? a : b);
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing'") {
+    IThing nbTernParamBesideFrame(int k, Thing* p)
+    {
+        Thing x = default;
+        Thing* a = &x;
+        return (k == 0 ? p : a);
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing'") {
+    IThing nbTernCallOfFrame(int k)
+    {
+        Thing x = default;
+        Thing* a = t522Idt(&x);
+        Thing* b = t522Global;
+        return k == 0 ? a : b;
+    }
+}
+
+expect_error("cannot return a borrow of a local owner as interface 'IThing'") {
+    IThing nbTernUniqueGetArm(int k)
+    {
+        unique<Thing> u = new Thing();
+        Thing* a = u.get();
+        Thing* b = t522Global;
+        return k == 0 ? a : b;
+    }
+}
+
+expect_error("cannot return a borrow of a local owner as interface 'IThing'") {
+    IThing nbTernOwnerThroughCall(int k)
+    {
+        Thing* t = new Thing();
+        Thing* a = t522Idt(t);
+        Thing* b = t522Global;
+        return k == 0 ? b : a;
+    }
+}
+
+expect_error("cannot return a borrow of a local owner as interface 'IThing'") {
+    IThing nbTernOwnerThroughLaterCall(int k)
+    {
+        Thing* t = new Thing();
+        Thing* a = t522ForwardLater(t);
+        Thing* b = t522Global;
+        return k == 0 ? a : b;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing'") {
+    IThing nbCoalesceFrameArm(int k)
+    {
+        Thing x = default;
+        Thing* a = k == 0 ? nullptr : t522Global;
+        Thing* b = &x;
+        return a ?? b;
+    }
+}
+
+expect_error("cannot return a borrow of a local owner as interface 'IThing'") {
+    IThing nbCoalesceUniqueGetArm(int k)
+    {
+        unique<Thing> u = new Thing();
+        Thing* a = k == 0 ? nullptr : t522Global;
+        Thing* b = u.get();
+        return a ?? b;
+    }
+}
+
+// NBORROW: a reassigned parameter returns what its reaching stores left in it, not the caller's
+// argument: as an interface (the T522 root walk) and as a raw pointer (the frame-address check).
+expect_error("cannot return local value 'Thing' as interface 'IThing'") {
+    IThing nbParamRebindToFrame(Thing* p)
+    {
+        Thing x = default;
+        p = &x;
+        return p;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing'") {
+    IThing nbParamRebindToFrameOnOnePath(Thing* p, int k)
+    {
+        Thing x = default;
+        if (k == 5) p = &x;
+        return p;
+    }
+}
+
+expect_error("cannot return a borrow of a local owner as interface 'IThing'") {
+    IThing nbParamRebindToOwner(Thing* p)
+    {
+        Thing* o = new Thing();
+        p = o;
+        return p;
+    }
+}
+
+expect_error("cannot return the address of a local through 'p'") {
+    Thing* nbRawParamRebindToFrame(Thing* p)
+    {
+        Thing x = default;
+        p = &x;
+        return p;
+    }
+}
+
+expect_error("cannot return the address of a local through 'p'") {
+    Thing* nbRawParamRebindOnOnePath(Thing* p)
+    {
+        Thing x = default;
+        if (p.n == 0) p = &x;
+        return p;
+    }
+}
+
+expect_error("cannot return the address of a local through 'p'") {
+    Thing* nbRawParamRebindThroughCall(Thing* p)
+    {
+        Thing x = default;
+        p = t522Idt(&x);
+        return p;
+    }
+}
+
+expect_error("cannot return the address of a local through 'p'") {
+    Thing* nbRawParamRebindThroughLocal(Thing* p)
+    {
+        Thing x = default;
+        Thing* q = &x;
+        p = q;
+        return p;
+    }
+}
+
+expect_error("cannot return the address of a local through 'q'") {
+    Thing* nbRawLocalAliasOfFrame(Thing* p)
+    {
+        Thing x = default;
+        Thing* q = &x;
+        return q;
+    }
+}
+
+expect_error("cannot return the address of a local through 'q'") {
+    Thing* nbRawLocalAliasOfUniqueGet()
+    {
+        unique<Thing> u = new Thing();
+        Thing* q = u.get();
+        return q;
+    }
+}
+
 extern int main()
 {
     return 0;

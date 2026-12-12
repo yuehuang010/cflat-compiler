@@ -56,6 +56,9 @@ expect_error("cannot return '(const cppi.CrPair)*' as 'cppi.CrPair*'") {
     cppi.CrPair* t324ReturnMutable() { return &cppi.crConst; }
 }
 
+// T348 r3: a C++ const field is shallow, but native const above it still protects what it reaches.
+struct T348XHold { amp2r3.H* s = nullptr; };
+
 extern int main()
 {
     cppi.CrReceiverValue value = default;
@@ -99,6 +102,11 @@ extern int main()
     amp2r3.H constSlot = amp2r3.make_h(&amp2Value);
     expect_error("cannot pass C++ const pointer argument 1") {
         amp2r3.free_const_pointer(&constSlot.fp);
+    }
+    expect_error("cannot assign to '*t348XC->s->fp': it is reached through a pointer to const ('t348XC')") {
+        T348XHold t348XHv = { s = &constSlot };
+        (const T348XHold)* t348XC = &t348XHv;
+        *t348XC->s->fp = 1;
     }
     int primitiveValue = 0;
     int* primitivePointer = &primitiveValue;

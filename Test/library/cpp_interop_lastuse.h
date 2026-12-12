@@ -710,6 +710,380 @@ namespace dirord
         return pick(static_cast<C&&>(value.r));
     }
     inline C global(1);
+    // BRACEORD: braced elements run left to right - a class lvalue element is copied before a
+    // later element's call runs (T3 46/47, g 90, side 92, bump 94 writes v += 3).
+    struct T3
+    {
+        int sum;
+        T3(C first, int x, C second) : sum(first.v * 100 + x * 10 + second.v) { record(46); }
+        ~T3() { record(47); }
+    };
+    struct AC3 { C a; int x; C b; };
+    struct AC4 { C a; int x; C b; C c; };
+    struct ARV { const C& r; C a; int x; C b; };
+    inline int g() { record(90); return 2; }
+    inline int side() { record(92); return 1; }
+    inline int bump(C& c) { c.v += 3; record(94); return 0; }
+    // REFPARAM: a copy-only class (no move ctor): `move s` copies at its position.
+    struct CO
+    {
+        int v;
+        explicit CO(int x) : v(x) { ++live; record(x); }
+        CO(const CO& other) : v(other.v) { ++live; record(10 + v); }
+        ~CO() { --live; record(30 + v); }
+    };
+    inline int bumpCO(CO& c) { c.v += 3; record(94); return 0; }
+    struct TCO
+    {
+        int sum;
+        TCO(CO first, int x, C second) : sum(first.v * 100 + x * 10 + second.v) { record(46); }
+        ~TCO() { record(47); }
+    };
+    // REFPARAM: a deleted move ctor still wins for `move s`: no copy fallback at its position.
+    struct DMO
+    {
+        int v;
+        explicit DMO(int x) : v(x) { ++live; record(x); }
+        DMO(const DMO& other) : v(other.v) { ++live; record(10 + v); }
+        DMO(DMO&&) = delete;
+        ~DMO() { --live; record(30 + v); }
+    };
+    inline int bumpDMO(DMO& c) { c.v += 3; record(94); return 0; }
+    struct TDMO
+    {
+        int sum;
+        TDMO(DMO first, int x, C second) : sum(first.v * 100 + x * 10 + second.v) { record(46); }
+        ~TDMO() { record(47); }
+    };
+    using Callback = int (*)();
+    inline int guard(Callback fn)
+    {
+        try { return fn(); } catch (...) { return -1; }
+    }
+}
+
+// REFCALL: a call argument `move u` moves at its position, a C++ global (or a by-value field
+// path on one) is read in a brace in order, and `&h` of a local is a fixed address for a captured
+// call (ctor v, copy 10+v, move 20+v, dtor 30+v, bump 94 writes v += 3, side 92).
+namespace refcall
+{
+    inline int events[32];
+    inline int count = 0;
+    inline int throwSecond = 0;
+    inline int live = 0;
+    inline void record(int v) { if (count < 32) events[count++] = v; }
+    inline void reset(int shouldThrow) { count = 0; throwSecond = shouldThrow; }
+    struct C
+    {
+        int v;
+        explicit C(int x) : v(x) { if (x == 2 && throwSecond) throw 2; ++live; record(x); }
+        C(const C& other) : v(other.v) { ++live; record(10 + v); }
+        C(C&& other) noexcept : v(other.v) { ++live; record(20 + v); }
+        ~C() { --live; record(30 + v); }
+    };
+    struct CO
+    {
+        int v;
+        explicit CO(int x) : v(x) { ++live; record(x); }
+        CO(const CO& other) : v(other.v) { ++live; record(10 + v); }
+        ~CO() { --live; record(30 + v); }
+    };
+    struct Host { C s; Host() : s(1) {} };
+    struct T3
+    {
+        int sum;
+        T3(C first, int x, C second) : sum(first.v * 100 + x * 10 + second.v) { record(46); }
+        ~T3() { record(47); }
+    };
+    struct AC4 { C a; int x; C b; C c; };
+    inline int side() { record(92); return 1; }
+    inline int bump(C& c) { c.v += 3; record(94); return 0; }
+    inline int bumpCO(CO& c) { c.v += 3; record(94); return 0; }
+    inline int bumpHost(Host* h) { h->s.v += 3; record(94); return 0; }
+    inline int take(C first, int x, C second) { return first.v * 100 + x * 10 + second.v; }
+    inline int takeCO(CO first, int x, C second) { return first.v * 100 + x * 10 + second.v; }
+    struct M { int k = 0; int take(C first, int x, C second) { return first.v * 100 + x * 10 + second.v + k; } };
+    inline C gs(5);
+    inline Host gh;
+    using Callback = int (*)();
+    inline int guard(Callback fn)
+    {
+        try { return fn(); } catch (...) { return -1; }
+    }
+}
+
+// CXXCALL: a thread_local C++ global initializes on first use; `move u` into a base-class, a
+// converting-constructor or an operator<< by-value parameter moves at its position.
+namespace cxxcall
+{
+    inline int events[32];
+    inline int count = 0;
+    inline int throwSecond = 0;
+    inline int live = 0;
+    inline void record(int v) { if (count < 32) events[count++] = v; }
+    inline void reset(int shouldThrow) { count = 0; throwSecond = shouldThrow; }
+    struct C
+    {
+        int v;
+        explicit C(int x) : v(x) { if (x == 2 && throwSecond) throw 2; ++live; record(x); }
+        C(const C& other) : v(other.v) { ++live; record(10 + v); }
+        C(C&& other) noexcept : v(other.v) { ++live; record(20 + v); }
+        ~C() { --live; record(30 + v); }
+    };
+    struct CO
+    {
+        int v;
+        explicit CO(int x) : v(x) { ++live; record(x); }
+        CO(const CO& other) : v(other.v) { ++live; record(10 + v); }
+        ~CO() { --live; record(30 + v); }
+    };
+    struct CD : C { explicit CD(int x) : C(x) {} };
+    struct COD : CO { explicit COD(int x) : CO(x) {} };
+    struct W
+    {
+        int v;
+        W(C&& c) : v(c.v) { ++live; record(90); }
+        W(const C& c) : v(c.v) { ++live; record(89); }
+        ~W() { --live; record(88); }
+    };
+    struct T3
+    {
+        int sum;
+        T3(C first, int x, C second) : sum(first.v * 100 + x * 10 + second.v) { record(46); }
+        ~T3() { record(47); }
+    };
+    struct WC
+    {
+        int v;
+        WC(const C& c) : v(c.v) { ++live; record(89); }
+        ~WC() { --live; record(88); }
+    };
+    struct TT { int v; TT(C&& c) : v(c.v) { record(92); } };
+    struct TTC { int v; TTC(C&& c) : v(c.v) { record(97); } TTC(const TTC& o) : v(o.v) { record(98); } };
+    struct TTD { int v; TTD(C&& c) : v(c.v) { record(96); } TTD(const TTD&) = delete; };
+    struct M { int take(C first, int x, C second) { return first.v * 100 + x * 10 + second.v; } };
+    inline int bump(C& c) { c.v += 3; record(94); return 0; }
+    inline int bumpCO(CO& c) { c.v += 3; record(94); return 0; }
+    inline int take(C first, int x, C second) { return first.v * 100 + x * 10 + second.v; }
+    inline int takeCO(CO first, int x, C second) { return first.v * 100 + x * 10 + second.v; }
+    inline int takeW(W first, int x, C second) { return first.v * 100 + x * 10 + second.v; }
+    inline int takeWC(WC first, int x, C second) { return first.v * 100 + x * 10 + second.v; }
+    inline int takeTT(TT first, int x, C second) { return first.v * 100 + x * 10 + second.v; }
+    inline int takeTTC(TTC first, int x, C second) { return first.v * 100 + x * 10 + second.v; }
+    inline int takeTTD(TTD first, int x, C second) { return first.v * 100 + x * 10 + second.v; }
+    inline int operator<<(C a, int x) { return a.v * 10 + x; }
+    // CXXCALL2: a class with operator int (93), a by-value converting target refused at
+    // registration beside an int overload, a member operator<<, and function templates.
+    struct CI
+    {
+        int v;
+        explicit CI(int x) : v(x) { ++live; record(x); }
+        CI(const CI& other) : v(other.v) { ++live; record(10 + v); }
+        CI(CI&& other) noexcept : v(other.v) { ++live; record(20 + v); }
+        ~CI() { --live; record(30 + v); }
+        operator int() const { record(93); if (throwSecond == 2) throw 7; return v; }
+    };
+    struct WI
+    {
+        int v;
+        WI(CI&& c) : v(c.v) { if (throwSecond == 2) throw 8; ++live; record(90); }
+        WI(const CI& c) : v(c.v) { ++live; record(89); }
+        ~WI() { --live; record(88); }
+    };
+    inline int bumpCI(CI& c) { c.v += 3; record(94); return 0; }
+    inline int takeO(WI first, int x, CI second) { return first.v * 100 + x * 10 + second.v; }
+    inline int takeO(int first, int x, int second) { return 7; }
+    inline int takeA(WI first, int x, int second) { return first.v * 100 + x * 10 + second; }
+    inline int takeA(int first, int x, int second) { return 7; }
+    inline int takeI(int first, int x, C second) { return first * 100 + x * 10 + second.v; }
+    inline int takeN(WI first, int* x) { return 1000; }
+    inline int takeN(int first, int x) { return first * 100 + x * 10; }
+    inline int takeF(WI first, int* x) { return 1000; }
+    inline int takeF(int first, float x) { return first * 100 + (int)x * 10; }
+    inline int takeR(WI first, int x) { return 1000 + first.v * 100 + x * 10; }
+    inline int takeR(const CI& first, int x) { return first.v * 100 + x * 10; }
+    template <class T> int ttWI(WI first, T x, C second) { return first.v * 100 + x * 10 + second.v; }
+    // CXXCALL3: a template beside a non-template sibling is ranked by clang; the pick obeys CFlat's call rules.
+    inline int takeK(int first, int x) { return first * 100 + x * 10; }
+    template <class T> int takeK(T* first, int x) { return 1; }
+    inline int takeKR(const C& first, int x) { return first.v * 100 + x * 10; }
+    template <class T> int takeKR(T* first, int x) { return 1; }
+    struct KM
+    {
+        int k(int first, int x) { return first * 100 + x * 10; }
+        template <class T> int k(T* first, int x) { return 1; }
+    };
+    // CXXCALL3: a conversion operator returning a scalar reference into another scalar type.
+    struct CR
+    {
+        int v;
+        explicit CR(int x) : v(x) { ++live; record(x); }
+        CR(const CR& other) : v(other.v) { ++live; record(10 + v); }
+        CR(CR&& other) noexcept : v(other.v) { ++live; record(20 + v); }
+        ~CR() { --live; record(30 + v); }
+        operator const int&() const { record(93); return v; }
+    };
+    struct CRD
+    {
+        double v;
+        explicit CRD(double x) : v(x) {}
+        operator const double&() const { return v; }
+    };
+    inline int bumpCR(CR& c) { c.v += 3; record(94); return 0; }
+    inline int takeID(double first, int x, C second) { return (int)first * 100 + x * 10 + second.v; }
+    inline int takeIC(char first) { return (int)first * 10; }
+    inline int takeIL(long long first) { return (int)first * 10; }
+    inline int takeIInt(int first) { return first * 10; }
+    // CXXCALL4: a lone function template, explicit template arguments, a static member template sibling.
+    template <class T> int lone1(T a, int x) { return (int)(a * 100) + x; }
+    template <class T> int loneB(T a, bool x) { return (int)a * 100 + (x ? 1 : 2); }
+    template <class T> int loneX(T x) { return (int)(x * 1000) + 3; }
+    inline int loneXS(int* p) { return 1; }
+    template <class T> int loneXS(T x) { return (int)(x * 1000) + 3; }
+    template <class T> int loneCR(const T& c) { return c.v * 1000 + 4; }
+    struct KS
+    {
+        static int s(int first, int x) { return first * 100 + x * 10; }
+        template <class T> static int s(T* first, int x) { return 1; }
+        template <class T> int mc(T a, int x) const { return (int)(a * 100) + x; }
+    };
+    // CXXCALL4: reference, enum and pointer conversion results into scalar parameters.
+    enum CE4 { CE4A = 3 };
+    struct CD4 { double v; explicit CD4(double x) : v(x) {} operator const double&() const { return v; } };
+    struct CE4R { CE4 v; explicit CE4R(CE4 x) : v(x) {} operator const CE4&() const { return v; } };
+    struct CP4 { int* p; explicit CP4(int* x) : p(x) {} operator int* const&() const { return p; } };
+    struct CA4
+    {
+        int v;
+        explicit CA4(int x) : v(x) {}
+        operator int() const { return v; }
+        operator int*() const { return nullptr; }
+    };
+    inline int takeDR(const double& x) { return (int)(x * 10); }
+    inline int takeDV(double x) { return (int)(x * 10); }
+    inline int takeB4(bool x) { return x ? 10 : 20; }
+    inline int takeQ(double x) { return 1; }
+    inline int takeQ(const double& x) { return 2; }
+    // CXXCALL4 r1: the `const double&` binds the operator's referent (clang: writes show through).
+    inline int takeDRMut(const double& r, CD4& c) { c.v = 9.0; return (int)(r * 10); }
+    inline int takeDRAddr(const double& r, const CD4& c) { return &r == &c.v ? 1 : 0; }
+    enum CE4B { CE4BA = 3 };
+    struct CE4V { explicit CE4V(int) {} operator CE4() const { return CE4A; } };
+    inline int takeE4B(CE4B x) { return (int)x; }
+    template <class T> struct Id4 { using type = T; };
+    template <class T> int ndc4(T a, typename Id4<T>::type b) { return (int)a * 10 + (int)b; }
+    template <class T> int ar4(T a, int b) { return (int)(a * 10) + b; }
+    template <class T, class U> int ar4(T a, U b, int c) { return 1; }
+    // CXXCALL5: same-arity templates; only the picked one's deduced parameters skip the narrowing check.
+    template <class T> int fs5(T a, int b) { return (int)(a * 10) + b; }
+    template <class T> int fs5(T a, T* b) { return 7; }
+    template <class T> int fz5(T a, int b) { return (int)(a * 10) + b; }
+    template <class T> int fz5(T a, T b) { return 7; }
+    struct MT5
+    {
+        template <class T> int m(T a, int b) { return (int)(a * 10) + b; }
+        template <class T> int m(T a, T* b) { return 7; }
+        template <class T> static int st(T a, int b) { return (int)(a * 10) + b + 100; }
+        template <class T> static int st(T a, T* b) { return 8; }
+    };
+    // CXXCALL5: a pack before the last parameter is non-deduced (empty without explicit arguments).
+    template <class... Ts> int fp5(Ts... a, int b) { return b + (int)sizeof...(Ts) * 100; }
+    // CXXCALL5: reference conversion results into `const E&` and into non-const `T&` parameters.
+    enum E5 { E5Zero = 0, E5Three = 3 };
+    enum class SE5 { A = 1, B = 4 };
+    struct CE5 { E5 e; explicit CE5(int) : e(E5Three) {} operator const E5&() const { return e; } };
+    struct CEm5 { E5 e; explicit CEm5(int) : e(E5Three) {} operator E5&() { return e; } };
+    struct CSE5 { SE5 s; explicit CSE5(int) : s(SE5::B) {} operator const SE5&() const { return s; } };
+    struct CDM5 { double v; explicit CDM5(double x) : v(x) {} operator double&() { return v; } };
+    struct CDC5 { double v; explicit CDC5(double x) : v(x) {} operator const double&() const { return v; } };
+    struct CDP5 { double v; explicit CDP5(double x) : v(x) {} operator double*() { return &v; } };
+    struct CDMC5
+    {
+        double v;
+        explicit CDMC5(double x) : v(x) {}
+        operator double&() { return v; }
+        operator const double&() const { return v; }
+    };
+    struct CIV5 { int v; explicit CIV5(int x) : v(x) {} operator int() const { return v; } };
+    inline int takeER5(const E5& r, CE5& c) { c.e = E5Zero; return (int)r * 10 + (&r == &c.e ? 1 : 0); }
+    inline int takeEmut5(E5& r, CEm5& c) { r = E5Zero; return c.e == E5Zero ? 5 : 6; }
+    inline int takeSE5(const SE5& r, CSE5& c) { c.s = SE5::A; return (int)r * 10 + (&r == &c.s ? 1 : 0); }
+    inline int crE5(const E5& r) { return (int)r; }
+    inline int wr5(double& d) { d = 7.5; return 1; }
+    inline int wrAddr5(double& d, CDM5& c) { return &d == &c.v ? 1 : 0; }
+    inline int ovm5(double) { return 1; }
+    inline int ovm5(double&) { return 2; }
+    inline int ovc5(int&) { return 1; }
+    inline int ovc5(double&) { return 2; }
+    // CXXCALL5 r1: a const object reaches only `operator const double&() const`; through one
+    // conversion function `double&` beats `const double&` (3.2.6).
+    inline const CDMC5& gcmc5() { static CDMC5 c(1.0); return c; }
+    inline int ovcr5(const double&) { return 1; }
+    inline int ovcr5(double&) { return 2; }
+    // CXXCALL6: a by-value enum takes only a conversion to that enum; explicitly specified pack
+    // elements are not deduced; `double` vs `double&` tie on a mutable lvalue; `operator T&()`.
+    struct CEV6 { E5 e; explicit CEV6(int) : e(E5Three) {} operator E5() const { return e; } };
+    struct CDV6 { double v; explicit CDV6(double x) : v(x) {} operator double() const { return v; } };
+    inline int takeEV6(E5 x) { return (int)x; }
+    inline int takeEo6(E5) { return 1; }
+    inline int takeEo6(long) { return 2; }
+    template <class... Ts> int fp6(Ts... a, int b) { return b + (int)sizeof...(Ts) * 100; }
+    template <class... Ts> int ft6(int b, Ts... a) { return b + (int)sizeof...(Ts) * 100; }
+    inline const double& gcd6() { static double d = 2.0; return d; }
+    struct CT6 { double v; explicit CT6(double x) : v(x) {} template <class T> operator T&() { return (T&)v; } };
+    inline int ctAddr6(double& d, CT6& c) { return &d == &c.v ? 1 : 0; }
+    // CXXCALL7: `operator E()` beats its own promotion to an `int` sibling; a temporary receiver converts
+    // through a conversion template; a const scalar binds no non-const reference.
+    inline int takeEi7(E5) { return 1; }
+    inline int takeEi7(int) { return 2; }
+    struct CE7 { E5 e; explicit CE7(int) : e(E5Three) {} operator const E5&() const { return e; } };
+    struct CEI7 { explicit CEI7(int) {} operator E5() const { return E5Three; } operator int() const { return 7; } };
+    struct M7
+    {
+        int takeEm7(E5) { return 1; }
+        int takeEm7(int) { return 2; }
+        int wrm7(double& x) { x = 7.5; return 3; }
+    };
+    inline int dtors7 = 0;
+    struct CTD7
+    {
+        double v;
+        explicit CTD7(double x) : v(x) {}
+        CTD7(const CTD7& o) : v(o.v) {}
+        ~CTD7() { ++dtors7; }
+        template <class T> operator T&() { return (T&)v; }
+    };
+    inline CTD7 mkCTD7() { return CTD7(4.0); }
+    inline CT6 mkCT7() { return CT6(4.0); }
+    struct CTL7 { double v; explicit CTL7(double x) : v(x) {} template <class T> operator T&() & { return (T&)v; } };
+    inline CTL7 mkCTL7() { return CTL7(4.0); }
+    inline int crD7(const double& d) { return (int)(d * 10); }
+    inline int byD7(double d) { return (int)(d * 10); }
+    inline int wri7(int& i) { i = 9; return 1; }
+    inline const int& gci7() { static int i = 2; return i; }
+    inline int wrE7(E5& e) { e = E5Three; return 1; }
+    inline const E5& gcE7() { static E5 e = E5Zero; return e; }
+    template <class T> int tw7(T& x) { return (int)sizeof(T) + 100; }
+    struct In7 { int x; const int k = 5; };
+    struct Mut7 { int v; mutable int m; mutable In7 s; mutable int a[2]; };
+    inline Mut7& gmut7r() { static Mut7 o{1, 2, {3}, {4, 5}}; return o; }
+    inline const Mut7& gmut7() { return gmut7r(); }
+    inline int ovr7(int&) { return 1; }
+    inline int ovr7(const int&) { return 2; }
+    struct MO
+    {
+        int v;
+        explicit MO(int x) : v(x) { ++live; record(x); }
+        MO(const MO& other) : v(other.v) { ++live; record(10 + v); }
+        MO(MO&& other) noexcept : v(other.v) { other.v = 0; ++live; record(20 + v); }
+        ~MO() { --live; record(30 + v); }
+        int operator<<(int x) { return v * 10 + x; }
+        int operator>>(int x) const { return v * 10 + x + 1000; }
+    };
+    inline int bumpMO(MO& c) { c.v += 3; record(94); return 0; }
+    template <class T> int tt(T first, int x, C second) { return first.v * 100 + x * 10 + second.v; }
+    template <class T> int ttW(W first, T x, C second) { return first.v * 100 + x * 10 + second.v; }
+    inline thread_local C tg(6);
     using Callback = int (*)();
     inline int guard(Callback fn)
     {

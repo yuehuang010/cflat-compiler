@@ -2548,6 +2548,7 @@ nlohmann::json LLVMBackend::TvToJson(const TypeAndValue& tv)
         if (s.IsArrayView) j["av"] = true;
         if (s.IsFlexibleArrayMember) j["fam"] = true;
         if (s.IsZeroLengthArrayMember) j["zfam"] = true;
+        if (s.IsIncompleteArrayGlobal) j["iag"] = true;
         if (s.AllocAlignValue > 0) j["aa"] = s.AllocAlignValue;
         return j;
     }
@@ -2637,6 +2638,7 @@ LLVMBackend::TypeAndValue LLVMBackend::TvFromJson(const SjVal& j)
         s.IsArrayView = j.value("av", false);
         s.IsFlexibleArrayMember = j.value("fam", false);
         s.IsZeroLengthArrayMember = j.value("zfam", false);
+        s.IsIncompleteArrayGlobal = j.value("iag", false);
         s.AllocAlignValue = j.value("aa", uint64_t{0});
         return s.ToTypeAndValue();
     }
@@ -2753,14 +2755,18 @@ nlohmann::json LLVMBackend::SigToJson(const CSigEntry& e, CCachePathTable* files
             if (!e.selectedCalleeOwner.empty()) j["scow"] = e.selectedCalleeOwner;
             if (e.selectedCalleeOwnerIsReceiver) j["scor"] = true;
             if (!e.selectedCalleeTemplateArgs.empty()) j["scta"] = e.selectedCalleeTemplateArgs;
-            if (!e.selectedCalleeSymbol.empty()) j["scs"] = e.selectedCalleeSymbol;
             if (!e.selectedCalleeOperator.empty()) j["scop"] = e.selectedCalleeOperator;
             nlohmann::json scd = nlohmann::json::array();
             for (const auto& d : e.selectedCalleeDefaults)
                 scd.push_back({{"k", d.kind}, {"v", d.value}, {"xg", d.crossNamespaceGlvalueReference}});
             j["scd"] = std::move(scd);
         }
+        // A template value's forwarder records its addressed function's symbol with no callee type.
+        if (!e.selectedCalleeSymbol.empty()) j["scs"] = e.selectedCalleeSymbol;
         if (!e.selectedBodyCalleeSymbol.empty()) j["sbs"] = e.selectedBodyCalleeSymbol;
+        if (!e.selectedStaticCalleeType.empty()) j["ssct"] = e.selectedStaticCalleeType;
+        if (e.selectedStaticCalleeIsTemplate) j["sscti"] = true;
+        if (!e.selectedCalleeDeducedParams.empty()) j["scdp"] = e.selectedCalleeDeducedParams;
         // paramNames repeats the names already serialized into "ps" for almost every C signature.
         // Compare against the SERIALIZED slot, so "pnq" means exactly what the reader rebuilds.
         bool namesMatchSlots = !e.paramNames.empty() && e.paramNames.size() == ps.size();
@@ -2833,6 +2839,9 @@ LLVMBackend::CSigEntry LLVMBackend::SigFromJson(const SjVal& j, const CCachePath
         e.selectedCalleeSymbol = j.value("scs", std::string());
         e.selectedCalleeOperator = j.value("scop", std::string());
         e.selectedBodyCalleeSymbol = j.value("sbs", std::string());
+        e.selectedStaticCalleeType = j.value("ssct", std::string());
+        e.selectedStaticCalleeIsTemplate = j.value("sscti", false);
+        e.selectedCalleeDeducedParams = j.value("scdp", std::string());
         if (j.contains("scd"))
             for (const auto& d : j["scd"])
                 e.selectedCalleeDefaults.push_back({ d.value("k", std::string{}), d.value("v", std::string{}),
@@ -2957,6 +2966,7 @@ nlohmann::json LLVMBackend::GlobalToJson(const CGlobalEntry& g)
         if (g.isInternalLinkage) j["il"] = true;
         if (g.constInitHash != 0) j["ci"] = g.constInitHash;
         if (g.isDllImport) j["dli"] = true;
+        if (g.isThreadLocal) j["tls"] = true;
         if (g.fromCxxHeader) j["cxh"] = true;
         return j;
 }
@@ -2984,6 +2994,7 @@ LLVMBackend::CGlobalEntry LLVMBackend::GlobalFromJson(const SjVal& j)
         g.isInternalLinkage = j.value("il", false);
         g.constInitHash = j.value("ci", uint64_t{0});
         g.isDllImport = j.value("dli", false);
+        g.isThreadLocal = j.value("tls", false);
         g.fromCxxHeader = j.value("cxh", false);
         g.line = j.value("ln", 1);
         g.col  = j.value("co", 0);

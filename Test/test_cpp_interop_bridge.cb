@@ -122,6 +122,7 @@ import cpp "library/cpp_mix6_fcast.hpp";
 import cpp "library/cpp_interop_assign.h";
 import cpp "library/cpp_interop_arrayelem.h";
 import cpp "library/cpp_interop_proxy_assign.h";
+import cpp "library/cpp_template_value.hpp";
 import cpp "library/cpp_interop_uniqueptr.h";
 import cpp "library/cpp_interop_own_method.h";
 import "unique.cb";
@@ -2827,6 +2828,12 @@ void bridge_check(const char* name, int actual, int expected)
     bridge_checks++;
     bridge_passed += Test(name, actual, expected);
 }
+
+// TVAL: a C++ function-template specialization named as a function value in argument and
+// return position (master refused both: "cannot be used as a function value").
+int bridgeTvalApply(function<int(int)> f, int v) { return f(v); }
+function<int(int)> bridgeTvalReturn() { return proxy_twice_tpl<int>; }
+struct BridgeTvalHolder { function<int(int)> f = default; };
 
 int sharedGlobal = 42;
 extern int strcmp(const char* a, const char* b);
@@ -9254,6 +9261,82 @@ extern int main(int argc, char** argv)
         if (bridge_passed - bridgeRankStartPassed != bridge_checks - bridgeRankStartChecks)
             return 3644;
     }
+    // TVAL: `f<args>` as a function value binds the specialization clang picks for the slot's
+    // exact type, like `int (*p)(int) = f<int>;` (clang++ -std=c++20 oracle on every leg;
+    // master refused each shape: "cannot be used as a function value; call it instead").
+    int bridgeTvalStartChecks = bridge_checks;
+    int bridgeTvalStartPassed = bridge_passed;
+    {
+        // Explicit arguments name the template, never the non-template rk_tp(long) (71).
+        function<int(int)> tvTwice = proxy_twice_tpl<int>;
+        function<int(int)> tvRk = cpppa.rk_tp<int>;
+        function<int(long)> tvRkLong = cpppa.rk_tp<long>;
+        bridge_check("tval init global, namespace and long specializations",
+                     tvTwice(21) * 10000 + tvRk(3) * 100 + tvRkLong(3), 427070);
+        function<int(int)> tvAssigned = proxy_twice_tpl<int>;
+        tvAssigned = cpppa.rk_tp<int>;
+        auto tvAuto = tval.neg<int>;
+        bool tvFirstArm = bridge_checks > 0;
+        function<int(int)> tvJoin = tvFirstArm ? proxy_twice_tpl<int> : cpppa.rk_tp<int>;
+        bridge_check("tval assignment, auto and ternary arm",
+                     tvAssigned(3) * 10000 + (tvAuto(7) + 50) * 100 + tvJoin(4), 704308);
+        bridge_check("tval argument and return",
+                     bridgeTvalApply(proxy_twice_tpl<int>, 6) * 100 + bridgeTvalReturn()(7), 1214);
+        bridge_check("tval into a C++ function-pointer parameter",
+                     cppi.default_fn_arg(5, tval.neg<int>, 1), -4);
+        // The slot type selects among overloaded templates, as a C++ pointer does.
+        int tvCell = 5;
+        function<int(int)> tvPickValue = tval.pick<int>;
+        function<int(int*)> tvPickPointer = tval.pick<int>;
+        bridge_check("tval slot type selects the overload",
+                     tvPickValue(1) * 10 + tvPickPointer(&tvCell), 12);
+        function<int*(int*)> tvFirst = tval.first<int>;
+        function<void(int*, int)> tvStore = tval.store<int>;
+        tvStore(&tvCell, 9);
+        function<long(int, char)> tvMix = tval.mix2<int, char>;
+        function<int(int)> tvAddN = tval.addn<3>;
+        tval.Pt tvPt = default;
+        tvPt.x = 4;
+        tvPt.y = 2;
+        function<int(tval.Pt)> tvSum = tval.sumxy<tval.Pt>;
+        bridge_check("tval pointer, void, two-argument, non-type and class by value",
+                     *tvFirst(&tvCell) * 100000 + (int)tvMix(4, 2) * 1000 + tvAddN(4) * 100
+                         + tvSum(tvPt), 942742);
+        function<double(double)> tvNeg = tval.neg<double>;
+        function<long(int)> tvStatic = cppt.Scaler.from<int>;
+        cpppa.RkTarget tvTarget = cpppa.RkTarget();
+        function<long(cpppa.RkTarget)> tvWidth = tval.width<cpppa.RkTarget>;
+        bridge_check("tval noexcept double, static member and cross-header class",
+                     (int)(tvNeg(2.5) * 2) * 10000 + (int)tvStatic(3) * 10
+                         + (int)tvWidth(tvTarget), -49696);
+        // A value and a call of one specialization are one function: they share its static.
+        int tvCalls = tval.count_calls<int>(1);
+        function<int(int)> tvCounter = tval.count_calls<int>;
+        bridge_check("tval value is the called specialization", tvCalls * 10 + tvCounter(1), 12);
+        function<int(long)> tvKindLong = tval.kind_of<long>;
+        function<int(i64)> tvKindI64 = tval.kind_of<i64>;
+        bridge_check("tval long and i64 keep their C++ identity",
+                     tvKindLong(1) * 10 + tvKindI64(1), 12);
+        // Field, brace-field, array-element, address-of and cast slots bind like a named function.
+        BridgeTvalHolder tvHolder = default;
+        tvHolder.f = proxy_twice_tpl<int>;
+        BridgeTvalHolder tvBraced = { f = cpppa.rk_tp<int> };
+        function<int(int)>[2] tvArray = { proxy_twice_tpl<int>, cpppa.rk_tp<int> };
+        function<int(int)> tvAddress = &proxy_twice_tpl<int>;
+        auto tvCast = (function<int(int)>)cpppa.rk_tp<int>;
+        bridge_check("tval field, brace field, array element, address-of and cast",
+                     tvHolder.f(2) * 1000000 + tvBraced.f(1) * 10000 + tvArray[0](4) * 1000
+                         + tvArray[1](4) * 10 + tvAddress(1) + tvCast(1) - 70, 4708702);
+        // The value is the specialization's own address, as C++ `&f<args>` (compared in C++).
+        function<int(int)> tvNegInt = tval.neg<int>;
+        auto tvNegAuto = tval.neg<int>;
+        bridge_check("tval value keeps C++ address identity",
+                     tval.is_mix2_ii(tval.mix2<int, int>) * 10000 + tval.is_neg_int(tvNegInt) * 1000
+                         + tval.is_neg_int(tvNegAuto) * 100 + tval.is_neg_int(tval.neg<int>) * 10
+                         + tval.is_neg_int(tval.addn<3>), 11110);
+    }
+    if (bridge_passed - bridgeTvalStartPassed != bridge_checks - bridgeTvalStartChecks)
+        return 3665;
     int bridgeUniqueDerivedStartChecks = bridge_checks;
     int bridgeUniqueDerivedStartPassed = bridge_passed;
     cpppoly.reset_poly_counts();

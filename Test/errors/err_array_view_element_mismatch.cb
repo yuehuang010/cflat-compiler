@@ -82,6 +82,7 @@ AvmU8Holder avmMakeU8Holder(u8[] b) { AvmU8Holder h = default; h.v = b; return h
 AvmU8Outer avmMakeU8Outer(u8[] b) { AvmU8Outer o = default; o.inner.v = b; return o; }
 
 int avmTakeInt(int[] d) { return d[1]; }
+int avmTakeLongRow(long[] d) { return (int)d[0]; }
 
 int fnvsIncrement(int x) { return x + 3; }
 int fnvsValueOnly(function<int(int)>[] values) { return values[0](1); }
@@ -423,6 +424,49 @@ extern int main()
     function<int(int[])> fnvsIntViewFn = avmTakeInt;
     expect_error("cannot bind an array view of 'int*' to a destination of 'int'") {
         fnvsIntViewFn(fnvsIntPointers);
+    }
+
+    // Range-for leg: the loop variable must name the element ('int*' here), as `T e = a[i];` does.
+    int*[2] avmForFixed = default;
+    expect_error("loop variable 'e' of type 'int' does not match the element type 'int*'") {
+        for (int e in avmForFixed) { }
+    }
+    int*[] avmForView = avmForFixed;
+    expect_error("loop variable 'e' of type 'int' does not match the element type 'int*'") {
+        for (int e in avmForView) { }
+    }
+    // A 2-D array's element is a row: 'int' does not bind it (as `int e = m[0];` refuses).
+    int[2][3] avmRows = default;
+    expect_error("does not match the element type 'int[3]' (a row)") {
+        for (int e in avmRows) { }
+    }
+    // A 3-D element is 'int[3][4]': neither 'int' nor an unsized 'int[]' view binds it.
+    int[2][3][4] avmBlocks = default;
+    expect_error("does not match the element type 'int[3][4]'") {
+        for (int e in avmBlocks) { }
+    }
+    expect_error("does not match the element type 'int[3][4]'") {
+        for (int[] r in avmBlocks) { }
+    }
+
+    // A row of a 2-D 'int' array is an 'int' view, so a 'long' destination reads it at the wrong stride.
+    expect_error("cannot bind an array view of 'int' to a destination of 'long'") {
+        int[2][3] avmRowGrid = default;
+        long[] avmRowWide = avmRowGrid[1];
+    }
+
+    // Reassignment of an existing 'long[]' view from a row.
+    expect_error("cannot bind an array view of 'int' to a destination of 'long'") {
+        int[2][3] avmRowGrid2 = default;
+        long[2] avmWideStore = default;
+        long[] avmRowWide2 = avmWideStore;
+        avmRowWide2 = avmRowGrid2[1];
+    }
+
+    // Call argument: a row passed to a 'long[]' parameter.
+    expect_error("cannot pass an array view of 'int' as parameter 'd' of 'avmTakeLongRow', whose element is 'long'") {
+        int[2][3] avmRowGrid3 = default;
+        int avmRowArgResult = avmTakeLongRow(avmRowGrid3[1]);
     }
 
     return 0;

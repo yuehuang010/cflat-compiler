@@ -396,6 +396,8 @@ struct GenericTemplateState
     std::unordered_map<std::string, std::vector<std::string>>                   genericFunctionValueParams;
     std::unordered_map<std::string, std::vector<std::string>>                   genericFunctionValueDefaults;
     std::unordered_set<std::string>                                             instantiatedGenericFunctions;
+    // Instance -> per template parameter '1' when its type names a type parameter, else '0'.
+    std::unordered_map<std::string, std::string>                                genericFunctionParamTypeParams;
     std::unordered_map<std::string, std::unordered_map<std::string, std::vector<std::string>>> genericFunctionConstraints;
     std::vector<PendingInstantiation>                                           pendingInstantiations;
     // Struct instantiations whose ParseStructDefinition is on the stack. A pointer-only record
@@ -1312,6 +1314,8 @@ public:
         bool IsFlexibleArrayMember = false;
         // C's `T field[0]` permits sizeof(field)==0; `T field[]` remains incomplete.
         bool IsZeroLengthArrayMember = false;
+        // With IsFlexibleArrayMember: a C global `T x[]` of unknown extent, not a record member.
+        bool IsIncompleteArrayGlobal = false;
         bool IsAnonymousMember = false;
         // Fields declared by inline aggregate syntax need their own default construction even
         // when the containing member has no written initializer.
@@ -1498,6 +1502,13 @@ public:
         {
             if (PointerDepth > 0) return PointerDepth;
             return ElemPointer ? 1 : 0;
+        }
+
+        // A row of a 2-D fixed array (`m[1]`): ConstArraySize decays to 0 and the row's extent
+        // stays in ConstInnerDimensions. Its view form takes that extent as the count.
+        bool IsFixedArrayRow() const
+        {
+            return !IsArrayView && !IsSimd && ConstArraySize == 0 && ConstInnerDimensions.size() == 1;
         }
 
         // A C or C++ result or global spelled with one '*' records depth 1, like a native `T*`;
@@ -1846,6 +1857,7 @@ public:
         bool IsArrayView = false;
         bool IsFlexibleArrayMember = false;
         bool IsZeroLengthArrayMember = false;
+        bool IsIncompleteArrayGlobal = false;
         bool IsAnonymousMember = false;
         bool IsInlineAggregateField = false;
         uint64_t AllocAlignValue = 0;
@@ -1941,6 +1953,7 @@ public:
             s.IsArrayView = t.IsArrayView;
             s.IsFlexibleArrayMember = t.IsFlexibleArrayMember;
             s.IsZeroLengthArrayMember = t.IsZeroLengthArrayMember;
+            s.IsIncompleteArrayGlobal = t.IsIncompleteArrayGlobal;
             s.IsAnonymousMember = t.IsAnonymousMember;
             s.IsInlineAggregateField = t.IsInlineAggregateField;
             s.AllocAlignValue = t.AllocAlignValue;
@@ -2036,6 +2049,7 @@ public:
             t.IsArrayView = IsArrayView;
             t.IsFlexibleArrayMember = IsFlexibleArrayMember;
             t.IsZeroLengthArrayMember = IsZeroLengthArrayMember;
+            t.IsIncompleteArrayGlobal = IsIncompleteArrayGlobal;
             t.IsAnonymousMember = IsAnonymousMember;
             t.IsInlineAggregateField = IsInlineAggregateField;
             t.AllocAlignValue = AllocAlignValue;
@@ -2318,6 +2332,9 @@ public:
         std::vector<NamedVariable> CxxDirectConstructionArguments;
         // A deferred C++ call or conditional shape spelled by a generated wrapper.
         std::string CxxDeferredTernaryShape;
+        // A captured callable typed `void *` here (its signature takes a function pointer, which no
+        // CFlat import spells): the wrapper casts it back to this signature.
+        std::shared_ptr<LLVMBackend::TypeAndValue> CxxOpaqueCallableSignature;
         // T518: a snapshot required to preserve this argument before a later write; the flag
         // makes an unavailable by-value dispatch a diagnostic instead of a stale wrapper fallback.
         llvm::StoreInst* CxxEarlyCopyDecision = nullptr;
@@ -2384,6 +2401,9 @@ public:
         bool StackCharBufferBorrow = false;
         std::string StackCharBufferSource;
         size_t StackCharBufferScopeDepth = 0;
+        // A `?:` / `??` view join with a borrowed view-field arm (`c ? p->v : mk()`): that arm's
+        // provenance id (LLVMBackend::InternViewFieldBorrow), 0 = none. Transient.
+        uint32_t JoinViewFieldBorrow = 0;
         // compile-time: the occurrence id (see currentCastOccurrence_) this argument's own value
         // was produced under, stamped when a call-argument's evaluation finishes. Lets a DEFERRED
         // gate (ArgumentIsCodeValue / ArgumentIsProvablyDataPointer, run after every sibling
@@ -2765,6 +2785,8 @@ public:
         bool         stackCharBufferBorrow = false;
         std::string  stackCharBufferSource;
         size_t       stackCharBufferScopeDepth = 0;
+        // Borrowed view-field provenance id of an arm or join (NamedVariable::JoinViewFieldBorrow).
+        uint32_t     viewFieldBorrow = 0;
         bool         isPointerArithmeticResult = false; // `p + n` / `p - n` pointer result
         // Narrow width (1, 8 or 16) an int arithmetic result was built from (r3 call-argument mark), else 0.
         // Set from operand TYPES where the operation is typed; read only by call-argument classification.
@@ -3111,9 +3133,17 @@ public:
         std::vector<NamedVariable> Arguments;
         TypeAndValue ReturnType;
         const void* CallSite = nullptr;
+        // Arguments crossing as a class lvalue's address the wrapper dereferences.
+        std::vector<bool> Dereferenced;
     };
     const void* pendingCxxBraceCallCaptureSite_ = nullptr;
     std::string pendingCxxBraceCallCaptureType_;
+    // Equal to the pending site when a C++ callee's class arguments may be captured too (an
+    // immovable result into a by-value parameter; the site alone keys it, nested sites do not).
+    const void* pendingCxxBraceCallCaptureCxxClassSite_ = nullptr;
+    // Per captured-call argument: no later argument runs code in the caller (a by-value lvalue
+    // copied in the wrapper must not see a later write).
+    std::vector<bool> pendingCxxBraceCallCaptureLaterQuiet_;
     std::vector<DeferredCxxBraceCall> cxxBraceCallCaptures_;
     // Result value of the LAST call when it returned an owning `unique` result, else null (see
     // IsUniqueOwningCallResult). Gates compare an RHS value against it, so methods are covered too.
@@ -3124,6 +3154,27 @@ public:
     int lastTernaryJoinArms = 0;
     // The whole last ?: join: a parenthesized ?: arm reads its element-borrow fact from it (by value).
     TypedValue lastTernaryJoinShape;
+    // Borrowed view-field provenance (owner struct, field, borrowed parameter) interned to a small id
+    // so expression values carry it cheaply; id - 1 indexes viewFieldBorrows_, 0 means none.
+    struct ViewFieldBorrow { std::string Struct; std::string Field; std::string Origin; };
+    std::vector<ViewFieldBorrow> viewFieldBorrows_;
+    std::unordered_map<std::string, uint32_t> viewFieldBorrowIds_;
+    uint32_t InternViewFieldBorrow(const std::string& owner, const std::string& field,
+                                   const std::string& origin)
+    {
+        std::string key = owner + '\n' + field + '\n' + origin;
+        auto [it, inserted] = viewFieldBorrowIds_.try_emplace(std::move(key), 0);
+        if (inserted)
+        {
+            viewFieldBorrows_.push_back({ owner, field, origin });
+            it->second = static_cast<uint32_t>(viewFieldBorrows_.size());
+        }
+        return it->second;
+    }
+    const ViewFieldBorrow* FindViewFieldBorrow(uint32_t id) const
+    {
+        return id == 0 || id > viewFieldBorrows_.size() ? nullptr : &viewFieldBorrows_[id - 1];
+    }
     std::function<void(antlr4::ParserRuleContext*, std::string)> contextualErrorReporter;
     bool lastCallReturnsOwned = false;       // set when the last call returned an owned heap string or pointer
     bool lastOwningResult = false;           // set by ParseNewExpression/ParseMoveExpression; consumed by ParseDeclaration
@@ -3213,6 +3264,8 @@ public:
         bool IsArrayView = false;
         bool CountKnown = true;
         std::vector<size_t> CountSourceParams;
+        // A `?:` of fixed arrays: storage of its arms, never a `new` allocation.
+        bool FixedArrayJoin = false;
     };
     std::vector<RawArrayResult> rawArrayResults_;
 
@@ -3429,6 +3482,9 @@ public:
         llvm::Value* Slot;
         std::vector<llvm::Value*> AncestorSlots;
         std::string Callee; // user-facing name of the alias-return call, for diagnostics
+        // Pending temp slots whose value may have flowed into Slot through nested alias calls, each
+        // with an i1 flag slot set iff it did on this run (a named inner source owns nothing).
+        std::vector<std::pair<llvm::Value*, llvm::Value*>> AncestorOwners;
     };
     std::vector<AliasReturnTempSlot> aliasReturnTempSlots_;
     std::vector<llvm::Value*> tempFieldValues_;
@@ -4514,8 +4570,16 @@ private:
                                      bool sourceKnownBorrowed = false,
                                      const NamedVariable* destination = nullptr,
                                      const NamedVariable* source = nullptr);
+    // Owns / raw count of a tracked `T[]` field, captured by DisarmNonLocalViewFieldsForEscape
+    // BEFORE it clears them (a `move` operand's read). Owns == nullptr when nothing was captured.
+    struct NonLocalViewOwnsRead
+    {
+        llvm::Value* Owns = nullptr;
+        llvm::Value* Count = nullptr;
+    };
     void DisarmNonLocalViewFieldsForEscape(const llvm::Value* storage,
-                                           bool includeDescendants = false);
+                                           bool includeDescendants = false,
+                                           NonLocalViewOwnsRead* captured = nullptr);
     llvm::Value* RecomputeNonLocalViewFieldStorage(const NonLocalViewOwnershipState& state);
     std::optional<bool> NonLocalViewMayBeBorrowed(const llvm::Value* storage,
                                                   const std::string& pathKey = {}) const;
@@ -4587,6 +4651,36 @@ public:
         }
         return matches;
     }
+    // True when every CFlat overload of a free-function name takes a non-move `T[]` view at the
+    // argument's position (or named parameter), with one arity. Methods of the same name are
+    // skipped unless `inMethod` (an unqualified call there may bind the implicit-this method).
+    bool AllCFlatOverloadsTakeNonMoveView(const std::string& sourceName, size_t arity,
+        size_t parameterIndex, const std::string& parameterName, bool inMethod) const
+    {
+        auto it = functionTable.find(sourceName);
+        if (it == functionTable.end() || it->second.empty()) return false;
+        for (const auto& candidate : it->second)
+        {
+            if (candidate.IsCxx) return false;
+            if (candidate.IsMethod)
+            {
+                if (inMethod) return false;
+                continue;
+            }
+            if (candidate.Parameters.size() != arity) return false;
+            size_t candidateIndex = parameterIndex;
+            if (!parameterName.empty())
+            {
+                auto named = std::find_if(candidate.Parameters.begin(), candidate.Parameters.end(),
+                    [&](const auto& param) { return param.VariableName == parameterName; });
+                if (named == candidate.Parameters.end()) return false;
+                candidateIndex = static_cast<size_t>(named - candidate.Parameters.begin());
+            }
+            const auto& param = candidate.Parameters[candidateIndex];
+            if (!param.IsArrayViewValue() || param.IsMove || param.IsAdopt) return false;
+        }
+        return true;
+    }
 
 private:
     std::unique_ptr<llvm::IRBuilder<>> builder;
@@ -4652,6 +4746,9 @@ private:
     };
     std::vector<PendingIndirectNullSet> pendingIndirectNullSets_;
     uint64_t indirectNullSetSeq_ = 0;
+    // Per function: the smallest indirectNullSetSeq_ seen when an expression starting at a token
+    // began (NoteExpressionEntrySeq). Dropped with the function's pending sets; cleared by ResetForReanalysis.
+    std::unordered_map<const llvm::Function*, std::unordered_map<const void*, uint64_t>> expressionEntrySeqs_;
     // A move-sink field mark (MovedFields) and its KillField in moveEventLog_: anchored at the end
     // of the consuming statement, then cleared by the IR clobber rule (FieldMoveClobbered).
     // Dropped with the function's pending null sets; cleared by ResetForReanalysis.
@@ -4796,6 +4893,8 @@ public:
     // __cflat_tpl_ wrappers RequestCxxFunctionTemplate made from deduced argument spellings (a
     // brace constructor / brace function bridge shares the prefix but keeps fixed parameters).
     std::unordered_set<std::string> cxxDeductionWrappers_;
+    // RequestCxxFunctionTemplateValueType: a specialization's own function type, per probe name.
+    std::unordered_map<std::string, TypeAndValue> cxxTemplateValueTypes_;
 private:
     // FILE-scope pure-rename `using` aliases (`using MyInt = int;`) - alias -> bare target name.
     // Written by ForwardRefScanner::PreRegisterRenameAliases before either pass walks the file, and
@@ -5240,8 +5339,10 @@ private:
      * through a C++ const reference or pointer result. 2 and 3 are read-only storage.
      */
     int CxxConstReceiverKind(const NamedVariable& receiver) const;
-    // True when a C argument points at read-only C storage (const pointee or const global address).
-    bool IsCConstObjectArgument(const NamedVariable& arg, std::string* objectName = nullptr) const;
+    // True when a C argument points at read-only C storage (const pointee or const global address);
+    // `storageAddress` is set for the address of the const global itself (its first pointee level).
+    bool IsCConstObjectArgument(const NamedVariable& arg, std::string* objectName = nullptr,
+                                bool* storageAddress = nullptr) const;
     // True when the object the argument addresses is a C-declared global (see cGlobalSymbols_).
     bool IsCConstGlobalObject(const NamedVariable& arg) const;
     int CxxReceiverCv(const NamedVariable& receiver) const;
@@ -5269,6 +5370,11 @@ private:
         const FunctionSymbol& candidate, size_t index, const NamedVariable& arg) const;
     LLVM_ATTRIBUTE_NOINLINE void RejectCxxConstLvalueReferenceBinding(
         const TypeAndValue& param, const NamedVariable& arg) const;
+    // CXXCALL7: a non-const arithmetic `T&` of a C++ candidate cannot bind a const T lvalue.
+    // A scalar argument that is a const lvalue to C++ (a `mutable` subobject is not).
+    bool IsCxxConstScalarSource(const NamedVariable& arg) const;
+    LLVM_ATTRIBUTE_NOINLINE bool CxxScalarReferenceDropsConst(
+        const FunctionSymbol& candidate, size_t index, const NamedVariable& arg) const;
     LLVM_ATTRIBUTE_NOINLINE llvm::Value* CxxFunctionValueClassReferenceArg(
         const TypeAndValue& param, const NamedVariable& arg, llvm::Value* value) const;
     // cv bits (const = 1, volatile = 2) of a C++ candidate's by-value return (0 for a pointer or
@@ -5387,6 +5493,17 @@ public:
     void FinalizeGlobalConstructorOrder();
     // Calls each per-thread lazy initializer before every use of its global.
     void InsertThreadLocalLazyInits();
+    /*
+     * CXXCALL: a C++ dynamic thread_local (symbol -> generated `__cflat_tls_*` accessor) runs its
+     * initializer lazily per thread in clang's TLS wrapper. Route replaces every CFlat use of the
+     * symbol by an accessor call before the companion link.
+     */
+    std::unordered_map<std::string, std::string> cxxThreadLocalAccessors_;
+    std::unordered_map<std::string, std::string> cxxThreadLocalNames_;  // symbol -> CFlat name
+    void RouteCxxThreadLocalAccesses();
+    // The CFlat name of a routed C++ thread_local `init` refers to (empty when none): a constant
+    // initializer cannot call its accessor.
+    std::string CxxThreadLocalInConstant(const llvm::Constant* init) const;
     // Ownership control-frame kinds (EnterOwnershipControlRegion / ReanchorOwnFlagJoinsOutOf).
     static constexpr uint8_t OwnFlagLoopFrame = 1;
     static constexpr uint8_t OwnFlagSwitchFrame = 2;
@@ -5590,6 +5707,9 @@ private:
         std::vector<cflat_cinterop::RawDefaultArg> selectedCalleeDefaults;
         std::string selectedCalleeSymbol;
         std::string selectedBodyCalleeSymbol;
+        std::string selectedStaticCalleeType;  // RawSig field of the same name (cached)
+        bool selectedStaticCalleeIsTemplate = false;
+        std::string selectedCalleeDeducedParams;  // RawSig field of the same name (cached)
         std::string selectedCalleeOperator;
         std::string name;
         std::string linkageName; // C++ ABI symbol; empty for C
@@ -5720,6 +5840,8 @@ private:
         uint64_t constInitHash = 0;
         // MS ABI dllimport data (MSVC's std::cout): the declaration is DLLImport.
         bool isDllImport = false;
+        // Itanium C++ dynamic thread_local: reached through its TLS wrapper, never its symbol.
+        bool isThreadLocal = false;
         // Declared in a C++ header (cxxMode import); a global without it is C-declared.
         bool fromCxxHeader = false;
         int line = 1;
@@ -6401,6 +6523,11 @@ private:
     // Set a named local's ownership flag (e.g. a `unique` interface local adopting a new owned
     // value on reassignment, so its scope-exit teardown frees the current pointee).
     void SetVariableOwning(const std::string& varName, bool value);
+    // A view local takes the field provenance (owner struct, field, borrow origin) of the value stored
+    // into it: a borrowed-field copy sets it, a dominating owned store clears it.
+    void SetVariableBorrowedFieldProvenance(const std::string& varName, const NamedVariable& source);
+    // The same from a `?:` / `??` join's interned borrowed-field arm (InternViewFieldBorrow id).
+    void SetVariableJoinFieldProvenance(const std::string& varName, uint32_t joinFieldBorrow);
     void SetVariableOwnsInterfaceBox(const std::string& varName, bool value);
     void SetVariableRawNewArray(const std::string& varName, bool value,
                                 llvm::Value* rawArrayLength = nullptr);
@@ -7197,6 +7324,7 @@ private:
                                 bool isArrayView = false, bool countKnown = true,
                                 std::vector<size_t> countSourceParams = {});
     const RawArrayResult* FindRawArrayResult(llvm::Value* value) const;
+    void MarkRawArrayResultFixedJoin(llvm::Value* value);
     bool IsRawArrayResult(llvm::Value* value) const;
     bool RawArrayResultOwns(llvm::Value* value) const;
     bool RawArrayResultMayOwn(llvm::Value* value) const;
@@ -7442,10 +7570,90 @@ private:
     }
 
     void RegisterAliasReturnTempSlot(llvm::Value* result, llvm::Value* slot,
-                                     std::vector<llvm::Value*> ancestors = {}, const std::string& callee = {});
+                                     std::vector<llvm::Value*> ancestors = {}, const std::string& callee = {},
+                                     std::vector<std::pair<llvm::Value*, llvm::Value*>> ancestorOwners = {});
     bool AdoptAliasReturnTemps(llvm::Value* aliasStorage, NamedVariable& owner);
     bool IsAliasReturnTempResult(llvm::Value* value, std::string* callee = nullptr) const;
     bool IsAliasReturnResult(llvm::Value* value, std::string* callee = nullptr) const;
+
+    /*
+     * Named-argument origins of an inferred alias return of a by-value param (`T x = f(a);`).
+     * The local is a shallow copy that shares what `a` owns, so a later owning store into `a`
+     * (`a.u = ...`, `a = ...`) frees memory the local still refers to. The store kills the
+     * local's key in the move dataflow and a later read of the local is refused.
+     */
+    struct AliasOriginCall
+    {
+        llvm::WeakVH Result;
+        llvm::Function* Function = nullptr;
+        std::vector<llvm::WeakVH> Roots;
+        std::string Callee;
+    };
+    struct AliasOriginBinding
+    {
+        llvm::WeakVH Storage;
+        llvm::Function* Function = nullptr;
+        std::string Name;
+        std::string Key;
+        std::string Callee;
+        std::vector<llvm::WeakVH> Roots;
+        uint64_t RootSize = 0;
+    };
+    struct AliasOriginKill
+    {
+        std::string Binding;
+        std::string Origin;
+        std::string Callee;
+        std::string Store;
+        int Line = 0;
+    };
+    std::vector<AliasOriginCall> aliasOriginCalls_;
+    std::vector<AliasOriginBinding> aliasOriginBindings_;
+    std::map<std::string, AliasOriginKill> aliasOriginKills_;   // ordered: "<key>." prefix lookup
+    size_t aliasOriginKeyCounter_ = 0;
+    // Functions holding an alias-origin binding; stores and reads elsewhere skip the analysis.
+    std::unordered_set<const llvm::Function*> aliasOriginFunctions_;
+    bool AliasOriginActiveHere() const;
+    std::vector<llvm::Value*> AliasOriginRootsOfArgument(const NamedVariable& arg) const;
+    void RegisterAliasOriginCall(llvm::Value* result, const std::vector<llvm::Value*>& roots,
+                                 const std::string& callee);
+    void BindAliasOriginLocal(const NamedVariable& nv, const std::string& name,
+                              const NamedVariable& source);
+    bool AliasOriginStoreFrees(const TypeAndValue& dest);
+    void NoteAliasOriginStore(llvm::Value* destination, bool frees,
+                              const std::function<std::string()>& display);
+    // `asReceiver`: the receiver of a member access or call, whose own field read is noted after.
+    void NoteAliasOriginRead(const NamedVariable& receiver, bool asReceiver = false,
+                             llvm::Value* readValue = nullptr);
+    bool AliasOriginPathMayFreeRawField(const llvm::Value* address, const llvm::Value* slot);
+    // A read or store through a pointer local (`ip->u`, `ap->u = ...`): bytes [Lo, Hi) of the place
+    // `Slot` holds at `Point` (null: the insert point), all of it when `Whole`. Resolved at body end.
+    struct AliasOriginVia
+    {
+        const llvm::Value* Slot = nullptr;
+        const llvm::Instruction* Point = nullptr;
+        bool Whole = false;
+        int64_t Lo = 0;
+        int64_t Hi = 0;
+    };
+    // `resolved`: the read provably lies in `slot`; `direct`: it loads the slot's own bytes (no
+    // pointer stored in the slot dereferenced, not a pointer into the slot read whole). With `via`,
+    // a read through a pointer local fills it instead (returns "").
+    std::string AliasOriginReadRange(const NamedVariable& receiver, const llvm::Value* slot,
+                                     uint64_t slotSize, bool* resolved = nullptr, bool* direct = nullptr,
+                                     AliasOriginVia* via = nullptr) const;
+    // True when every store reaching `before` (in `atBlock`; null = block end) into the pointer local
+    // `pointerSlot` is `slot` + one constant offset `at`; `size` = the pointee bytes from there (the
+    // rest of the slot if unknown). A null `slot` accepts any one local or parameter, put in `place`.
+    bool AliasOriginPointerTarget(const llvm::Value* pointerSlot, const llvm::Value* slot, uint64_t slotSize,
+                                  int64_t& at, int64_t& size, const llvm::Value** place,
+                                  llvm::BasicBlock* atBlock, llvm::Instruction* before) const;
+    // The "@lo:hi" bytes of `binding` a store of [destOffset, destEnd) of `destBase` frees, or "".
+    std::string AliasOriginKillRange(const AliasOriginBinding& binding, const llvm::Value* destBase,
+                                     int64_t destOffset, int64_t destEnd, size_t* rootIndex = nullptr) const;
+    // Resolves F's pointer-local reads and stores (movedf::Event::viaSlot) on the finished CFG.
+    void ResolveAliasOriginVias(llvm::Function* F);
+    std::string AliasOriginDivergenceMessage(const std::string& key) const;
 
     void UnregisterOwnedStructTemp(llvm::Value* value);
     // Drops the destruction obligation but leaves a null entry, so marks taken after it stay valid.
@@ -8285,6 +8493,8 @@ private:
                                                 const std::string& tagPrefix,
                                                 bool incrementalSource = false) const;
     std::string BuildCxxVirtualThunks(const std::vector<cflat_cinterop::RawRecord>& records) const;
+    // Whether the newest RunCxxTypeRequests left state in its group's live TU (true when unknown).
+    bool lastCxxTypeRequestLeftState_ = true;
     bool RunCxxTypeRequests(const CxxRequestGroup& group,
                             const std::vector<CxxRequestItem>& items,
                             const std::string& extraSource, bool emitDefinitions,
@@ -8382,6 +8592,9 @@ private:
                                               const std::string& placeType) const;
     bool IsCxxFreeFunctionParameterByValue(const std::string& functionName,
                                            size_t parameterIndex, size_t arity) const;
+    // Raw C++ declarations of a free function at this arity as call shapes (return + parameters);
+    // set even when the CFlat signature was refused (an immovable by-value parameter).
+    std::vector<FunctionSymbol> CxxRawFreeFunctionShapes(const std::string& functionName, size_t arity) const;
     // REFDEF: true when some C++ signature of this name takes the parameter by value (any overload).
     bool IsCxxFreeFunctionAnyParameterByValue(const std::string& functionName,
                                               size_t parameterIndex, size_t arity) const;
@@ -8420,6 +8633,24 @@ private:
                                                  const std::string& memberName) const;
     std::string ResolveCxxFunctionTemplateName(const std::string& owner,
                                                const std::string& memberName) const;
+    /*
+     * A free or static member C++ function template named with explicit arguments as a VALUE
+     * (`f<int>` into a `function<int(int)>` slot). One extern "C" forwarding wrapper per
+     * specialization and slot type; clang picks the specialization by the slot's exact type, as
+     * for `int (*p)(int) = f<int>;`. No slot type: RequestCxxFunctionTemplateValueType asks for
+     * the specialization's own type first. False with an empty `error`: a shape not spelled.
+     */
+    bool RequestCxxFunctionTemplateValue(const std::string& templateName,
+                                         const std::vector<std::string>& explicitArgs,
+                                         const TypeAndValue& functionType,
+                                         const std::string& sourceName,
+                                         std::string& registeredName, std::string& error);
+    bool RequestCxxFunctionTemplateValueType(const std::string& key, const std::string& ownerName,
+                                             const std::string& target,
+                                             const std::vector<size_t>& dependencyGroups,
+                                             const std::vector<std::string>& explicitArgs,
+                                             const std::string& sourceName,
+                                             std::string& registeredName, std::string& error);
     bool IsCxxFunctionDesignatorArgument(const NamedVariable& arg) const;
     bool CxxStringLiteralSpelling(const NamedVariable& arg, std::string& spelling) const;
     std::string CxxStringLiteralArrayLvalue(const NamedVariable& arg, size_t parameterIndex) const;
@@ -8651,9 +8882,23 @@ private:
                                        bool copyInit = false,
                                        bool* noViableCandidate = nullptr);
     bool RequestCxxOperatorArrow(const std::string& typeName, std::string& error);
+    // `lvalueReference`: the wrapper returns `targetType&` (a non-const `T&` binding, CXXCALL6).
+    // `rvalueReceiver` (CXXCALL7): the wrapper takes `T&& p0` and converts the xvalue, for a temporary.
     bool RequestCxxConversionOperatorTemplate(const std::string& typeName,
         const std::string& targetType, bool receiverConst, bool allowExplicit,
-        std::string& wrapperName, std::string& error);
+        std::string& wrapperName, std::string& error, bool lvalueReference = false,
+        bool rvalueReceiver = false);
+    // CXXCALL7: the request behind each lvalue-receiver conversion-template wrapper, to ask for its
+    // rvalue-receiver twin when the receiver is a temporary.
+    struct CxxConversionTemplateRequest
+    {
+        std::string typeName;
+        std::string targetType;
+        bool receiverConst = false;
+        bool allowExplicit = false;
+        bool lvalueReference = false;
+    };
+    std::unordered_map<std::string, CxxConversionTemplateRequest> cxxConversionTemplateRequests_;
     std::vector<size_t> CandidateCxxGroupsFor(const std::string& cxxBase);
     void CollectCxxTypeOwnerGroups(const std::string& cflatTypeName,
                                    std::vector<size_t>& groups,
@@ -8733,6 +8978,12 @@ private:
                              std::filesystem::file_time_type& newest) const;
     uint64_t CxxGroupHeaderHash(const CxxRequestGroup& group) const;
     std::string CxxFailureGroupsContentKey() const;
+    std::string ComputeCxxFailureGroupsContentKey() const;
+    // CxxFailureGroupsContentKey memo: failures, groups and reachable files only grow (sizes stamp them);
+    // closure hashes can be rewritten, so every RememberCxxGroupClosureContent bumps the generation.
+    struct CxxFailureGroupsKeyMemo { size_t failed = 0, groups = 0, reach = 0, closure = 0; bool valid = false; std::string key; };
+    size_t cxxClosureContentGeneration_ = 0;
+    mutable CxxFailureGroupsKeyMemo cxxFailureGroupsKeyMemo_;
     std::string CxxRequestGroupsContentKey(const CxxRequestGroup& group,
                                           const char* keyTag,
                                           const std::string& cxxSpelling) const;
@@ -8927,8 +9178,13 @@ private:
     const TypeAndValue* StdFunctionClosureSignature(const std::string& name) const;
     // `__typeof__(R (*)(A...))` for a thin CFlat function<> value, so a C++ wrapper can take it
     // as a parameter and a deduced template parameter sees a function pointer. False otherwise.
+    // True when `value` is a select / phi over named functions; `text` names the arms.
+    bool CxxConditionalFunctionArms(const llvm::Value* value, std::string& text) const;
+    // `nestedFunctionPointers` spells a function-pointer parameter as its own function type; CFlat
+    // cannot import such a spelling back, so only a `void *`-routed brace callable asks for it.
     bool CxxThinFunctionPointerSpelling(const TypeAndValue& type, std::string& out,
-                                        bool closureAbi = false) const;
+                                        bool closureAbi = false,
+                                        bool nestedFunctionPointers = false) const;
     // True when the projected result record can retain a reference to the generated closure.
     bool CxxRecordStoresForwardedClosureReference(const std::string& typeName,
                                                    bool closureProjectionInResult) const;
@@ -9102,6 +9358,23 @@ private:
     std::string CInteropLongDoubleRefusal() const;
     static bool IsLongDoubleSpelling(const std::string& spelling);
     std::string GetCxxBindingRefusal(const std::string& name) const;
+    // CXXCALL2: an overload of `name` was refused by the by-value gate, so the registered set is
+    // partial and only clang can rank the whole C++ overload set.
+    bool HasCxxByValueRefusedOverload(const std::string& name) const
+    {
+        return cxxByValueRefusedNames_.count(name) != 0;
+    }
+    // CXXCALL2: the CFlat argument rule the callee clang selected for the free wrapper bound under
+    // `registeredName` breaks (implicit scalar narrowing, `move x` into a reference), else "".
+    // CXXCALL3: `templateRoute` for a template-beside-siblings pick (free or member wrapper; the
+    // free-wrapper linkage is not this call's). Member arguments come without the receiver.
+    // CXXCALL4: a template pick names its template (owner + member, or the free name) and the count of
+    // explicit template arguments: a parameter of a DEDUCED template parameter cannot narrow.
+    std::string CxxFreeWrapperPickError(const std::string& functionName, const std::string& registeredName,
+                                        const std::vector<NamedVariable>& arguments,
+                                        bool templateRoute = false, const std::string& templateOwner = {},
+                                        const std::string& templateMember = {},
+                                        size_t explicitTemplateArgCount = 0) const;
     void RegisterCxxUsingDirectives(
         const std::vector<std::pair<std::string, std::string>>& directives);
     void RegisterCxxNamespaceAliases(
@@ -9303,6 +9576,7 @@ private:
     bool MakeOpaqueFieldBlob(const CRecordFieldEntry& f, DeclTypeAndValue& out) const;
 
     void RegisterCGlobals(const std::vector<CGlobalEntry>& globals, const std::string& fileForLsp);
+    bool CompleteIncompleteCArrayGlobal(const CGlobalEntry& e);
     bool NoteCxxGroupStatic(const CGlobalEntry& e, bool folded, const std::string& importHeader);
 
     void RegisterCRecords(std::vector<CRecordEntry>& records, const std::string& fileForLsp);
@@ -9421,8 +9695,34 @@ public:
     bool IsCFlatVariableBinding(const std::string& name);
     // Overload candidates CFlat holds under this (resolved) name, or null when there are none.
     const std::vector<FunctionSymbol>* FindCFlatCallCandidates(const std::string& name) const;
+    // `arguments` (the matched call arguments, capture site only) admits a CFlat callee's by-value
+    // C++ class parameter fed an owned prvalue temp: it crosses as the temp's address.
     bool CxxBraceCallCaptureSignature(const FunctionSymbol& candidate, size_t argumentCount,
-                                     const std::string& targetType, TypeAndValue& signature) const;
+                                     const std::string& targetType, TypeAndValue& signature,
+                                     const std::vector<NamedVariable>* arguments = nullptr,
+                                     bool indirectCallee = false,
+                                     const std::vector<bool>* prvalueShapes = nullptr) const;
+    // `prvalueShapes` (pre-pass, no `arguments`): the argument at an index is a class prvalue by
+    // parse shape; only the parameter side is checked, the capture site re-checks the temp.
+    bool CxxBraceCallClassTempParameter(const FunctionSymbol& candidate, size_t index,
+                                        const std::vector<NamedVariable>* arguments,
+                                        const std::vector<bool>* prvalueShapes = nullptr) const;
+    // A named class lvalue a CFlat callee's by-value parameter copies: the capture site copies it
+    // into an owned temp there (where the eager call copies it) and crosses that temp.
+    bool CxxBraceCallCopiedClassLvalue(const NamedVariable& argument, const std::string& type) const;
+    bool IsCxxBraceWrapperBuiltCall(const NamedVariable& argument) const;
+    // A C++ callee's class parameter (by value or lvalue reference) fed a class lvalue: it crosses
+    // as the lvalue's address and the wrapper dereferences it (copy or bind in clang's order).
+    bool CxxBraceCallClassLvalueParameter(const FunctionSymbol& candidate, size_t index,
+                                          const std::vector<NamedVariable>* arguments) const;
+    // Spells a captured call shape "@F1" (with "*<n>" per dereferenced child) over `names`.
+    static bool SpellCxxCapturedCallShape(const std::string& shape,
+                                          const std::vector<std::string>& names, std::string& expression);
+    // BRACEORD: a by-value integer, floating or bool type a brace element call may be captured as.
+    bool IsCxxBraceScalarCallType(const std::string& typeName) const;
+    // BRACEORD: the pointer a captured call's lvalue reference argument crosses the wrapper as
+    // (the callable's C++ reference parameter is spelled as that pointer too).
+    static TypeAndValue CxxBraceReferencePointerType(const TypeAndValue& parameter);
     // A parameter a null pointer constant could bind to (pointer-like, class, template or unknown).
     static bool ParameterMayTakeNullConstant(const TypeAndValue& parameter);
     bool IsImportedCxxFunctionMacroName(const std::string& name) const { return IsImportedCxxFunctionMacro(name); }
@@ -9664,11 +9964,22 @@ public:
     // DIFFERENT native struct or a primitive pointee, nor back. A C++ record pointee converts
     // only to itself or along a proven base route (PTRSAFE owns those); `cxxRecordArmOnly`
     // answers just the arms with a C++ record side.
+    // `ownerTypes` (stores): `string` and core `unique<T>` pointees count as native structs too.
     bool IsImplicitUnrelatedStructPointeeConversion(const TypeAndValue& from,
                                                     const TypeAndValue& to,
-                                                    bool cxxRecordArmOnly = false) const;
-    // A STORE of `from` into a `to` slot (init, assign, field / element, return): both rules above.
+                                                    bool cxxRecordArmOnly = false,
+                                                    bool ownerTypes = false) const;
+    // A pointer COMPARE of `from` with `to`: both rules above (string / unique pointees excluded).
     void RejectImplicitPointeePointerStore(const TypeAndValue& from, const TypeAndValue& to);
+    // A STORE of `from` into a `to` slot (init, assign, field / element, return): both rules above
+    // with string / unique pointees, `&object` into `T**`, and a non-char pointer into `string`.
+    void RejectImplicitPointeePointerStore(const NamedVariable& from, const TypeAndValue& to);
+    // A proven data pointer other than `char*` / `const char*` into a `string` value.
+    bool IsNonCharPointerIntoString(const TypeAndValue& from, const TypeAndValue& to) const;
+    // The same on a value (a string literal is exempt); `shown` gets the proven source type.
+    bool IsNonCharPointerValueIntoString(const NamedVariable& from, const TypeAndValue& to,
+                                         TypeAndValue* shown = nullptr) const;
+    std::string NonCharPointerIntoStringText(const TypeAndValue& from) const;
     static TypeAndValue DecayedPointeeSource(const TypeAndValue& from, const TypeAndValue& to);
     // A one-dimensional fixed array as the pointer it decays to (`D*[2]` -> `D**`, `D[2]` ->
     // `D*`); any other shape is returned as is.
@@ -10804,8 +11115,10 @@ public:
     // bare-pointer element slot transfers), and is passed only by the direct-call path.
     // beforeCall clears the caller's source storage; the second call keeps post-call temp cleanup
     // and compile-time moved marking in their existing order.
+    // `throughPointer`: the source path crosses a pointer even when the caller cleared the flag.
     std::string ImplicitOutlivingOwnerConsumeError(const NamedVariable& source,
-                                                   bool sourceIsMove) const;
+                                                   bool sourceIsMove,
+                                                   bool throughPointer = false) const;
     std::string ImplicitThisFieldConsumeError(const NamedVariable& source,
                                                bool sourceIsMove) const;
     bool IsFunctionValueType(const TypeAndValue& type) const;
@@ -11016,10 +11329,12 @@ public:
         const std::vector<antlr4::ParserRuleContext*>* argumentContexts = nullptr);
 
     // receiver: the user's receiver expression, judged for #8 (a const one needs a const method).
+    // braceCallSite: the call's '(' - an armed brace element capture defers the dispatch.
     llvm::Value* CallInterfaceMethod(llvm::Value* ifacePtr, const std::string& ifaceName,
         const std::string& methodName, const std::vector<NamedVariable>& extraArgNVs,
         const NullIfaceDispatchSite* site = nullptr, const NamedVariable* receiver = nullptr,
-        const std::vector<antlr4::ParserRuleContext*>* argumentContexts = nullptr);
+        const std::vector<antlr4::ParserRuleContext*>* argumentContexts = nullptr,
+        const void* braceCallSite = nullptr);
 
     // Helper for building string NamedVariables for reflection visitor calls.
     // Wraps a string literal pointer into a string struct value.
@@ -11096,6 +11411,11 @@ public:
     // --sanitize=ownership (M1): reset an origin slot to live (0) when a moved-from local is
     // reassigned (revive). No-op if untracked.
     void ClearOwnMoveOrigin(llvm::Value* storage);
+
+    // Seed a switch-local's default value and runtime ownership flags before dispatch.
+    void InitializeSkippedSwitchLocal(llvm::BasicBlock* dispatchBlock, llvm::AllocaInst* storage,
+                                      llvm::Value* rawArrayLengthStorage, llvm::AllocaInst* ownFlag,
+                                      llvm::Value* conditionalDropFlag);
 
     // --sanitize=ownership: guard a DEREFERENCE (p->f, *p, p[i]). A null pointer here is a
     // use-after-move / use-after-free by definition - `move` and `delete` both null the slot,
@@ -11369,6 +11689,8 @@ public:
     // Without this check the address either bitcasts into a garbage scalar or
     // trips an LLVM assert inside arithmetic codegen.
     void RejectBareFunctionValue(llvm::Value* value) const;
+    // The message RejectBareFunctionValue logs, for callers that locate it at an element.
+    std::string BareFunctionValueDiagnostic(const llvm::Function* fn) const;
 
     // True for a struct-typed operand that is NOT one of the fat-pointer carriers, which
     // have their own field-extract comparison against nullptr.
@@ -11682,12 +12004,15 @@ public:
     // set may still be used through a pointer; only by-value crossings consult it.
     std::set<std::string> cxxTriviallyCopyableRecords_;
     std::set<std::string> cxxRecords_;
+    // C (not C++) header records: their const fields are shallow, as in C.
+    std::set<std::string> cRecords_;
     // Simple names of every friend function of a stored C++ record: the ADL-only candidates.
     std::set<std::string> cxxFriendNames_;
     // Synthetic anonymous-member records whose clang-offset layout failed verification;
     // the enclosing C++ record refuses with the detail.
     std::map<std::string, std::string> cxxAnonLayoutRefusals_;
     std::map<std::string, std::string> cxxBindingRefusals_;
+    std::set<std::string> cxxByValueRefusedNames_;
     // Per-import-group C++ statics (folded or __cflat_sv_) bound by name: where the bound one is
     // declared and which import brought it. A second, different one makes the name ambiguous.
     struct CxxGroupStaticOrigin
@@ -11977,6 +12302,7 @@ public:
                                                 const std::string& methodName,
                                                 const std::vector<TypeAndValue>& params);
     bool IsCxxRecord(const std::string& typeName) const { return cxxRecords_.count(typeName) != 0; }
+    bool IsCRecord(const std::string& typeName) const { return cRecords_.count(typeName) != 0; }
     bool IsCxxImportedTypeAlias(const std::string& name) const
     {
         for (const auto& frame : std::ranges::reverse_view(aliasScopeStack_))
@@ -12499,8 +12825,11 @@ public:
     void ReportAmbiguousCxxConversion(const std::string& sourceTypeName,
                                       const TypeAndValue& dest,
                                       const std::vector<std::string>& candidates) const;
+    // bindScalarReference: the dest is a `const T&` referent; an exact `T&` result binds its address.
+    // `provenOperator`: the conversion a non-const scalar `T&` lookup proved; called instead of a lookup.
     bool ApplyCxxConversionOperator(NamedVariable& nv, const TypeAndValue& dest,
-                                    bool allowExplicit);
+                                    bool allowExplicit, bool bindScalarReference = false,
+                                    const std::string& provenOperator = {});
     llvm::Value* StorageOfLoadedCxxObject(llvm::Value* value) const;
     llvm::Value* ConvertViaImplicitConversionOperator(llvm::Value* value,
                                                       const TypeAndValue& dest);
@@ -12643,8 +12972,30 @@ public:
                                            AbiRecipe& recipeOut);
     // DIRORD: copy-at-position slot for a by-value C++ class lvalue argument (definition beside
     // EmitCxxStructorCall). Shared by the postfix call path and the direct constructor path.
+    // `earlyMove`: the source is an explicit `move x`, so the slot is move-constructed instead.
     bool EmitCxxEarlyArgumentCopy(NamedVariable& argNV, const std::string& typeName,
-                                  bool earlyCopyRequired, bool earlyCopyHeuristic);
+                                  bool earlyCopyRequired, bool earlyCopyHeuristic,
+                                  bool earlyMove = false);
+    /*
+     * CXXCALL: an early-moved `move x` whose selected parameter is another class (a base, or a class
+     * with a converting constructor) builds that parameter in the slot instead, still at the
+     * argument's position; false leaves the slot and the late conversion untouched.
+     */
+    bool RetargetCxxEarlyMoveSlot(NamedVariable& argument, const TypeAndValue& parameter,
+                                  bool allowTemplateClassConversion);
+    // CXXCALL2: the same for a scalar parameter reached through x's conversion operator.
+    bool RetargetCxxEarlyMoveSlotToScalar(NamedVariable& argument, const TypeAndValue& parameter);
+    std::unordered_map<llvm::AllocaInst*, llvm::BranchInst*> cxxEarlyMoveBranches_;
+    // CXXCALL: retargeted slots: the parameter object is built in place, no parameter copy/move runs.
+    std::unordered_set<llvm::Value*> cxxInPlaceConvertedSlots_;
+    // CXXCALL: the early slot of a `move x` shift operand (keyed by x's storage), taken by the operator call.
+    std::unordered_map<llvm::Value*, NamedVariable> cxxOperatorEarlyMoves_;
+    void TakeCxxOperatorEarlyMove(NamedVariable& operand, llvm::Value* storage);
+    // REFPARAM: retire the source of an early-moved `move x` (whole binding or conditional arms).
+    // Finalize queues the sources; the caller flushes after its structor call (argument uses first).
+    void MarkCxxEarlyMovedSource(const NamedVariable& argument);
+    void FlushCxxEarlyMovedSources();
+    std::vector<NamedVariable> cxxEarlyMovedSources_;
     // Sets each early-copy candidate's decision from the selected category; a selected by-value
     // argument becomes the owned prvalue slot the call elides into.
     void FinalizeCxxEarlyCopyArguments(std::vector<NamedVariable>& arguments,
@@ -13826,6 +14177,8 @@ public:
         // RULING: a C++ `const T&` scalar bound to a materialized temporary (argument type differs from
         // the referent). At the same rank a by-value bind beats it; two such temporaries still tie.
         bool constRefTemporary = false;
+        // CXXCALL6: ranked by the non-const scalar `T&` identity rule (unjudged before it).
+        bool scalarLvalueIdentity = false;
         // Same-rank tie-breakers ([over.ics.rank] 3.2.5 / 3.2.6 / 4.4): a reference or pointer
         // binding to `cvBase` itself, `cv` bit 1 const and bit 2 volatile; a derived-to-base (or
         // to `void*`) conversion from `from` to `toClass`; an implicit object's ref-qualifier.
@@ -14363,6 +14716,11 @@ public:
     // A pending move-sink field mark drops only when the IR emitted since `from` (InsertAnchor()
     // before the call) re-initializes it on every path.
     uint64_t IndirectNullSetSeq() const { return indirectNullSetSeq_; }
+    bool HasPendingIndirectNullSets() const { return !pendingIndirectNullSets_.empty() || !fieldMoveSites_.empty(); }
+    // An expression starting at `startToken` begins now with pending-set seq `seq`; an operator call
+    // over it asks ExpressionEntrySeq which consumes came before its operands.
+    void NoteExpressionEntrySeq(const void* startToken, uint64_t seq);
+    std::optional<uint64_t> ExpressionEntrySeq(const void* startToken) const;
     std::pair<llvm::BasicBlock*, const llvm::Instruction*> InsertAnchor() const;
     void DropIndirectNullSetsBefore(uint64_t seq,
                                     std::pair<llvm::BasicBlock*, const llvm::Instruction*> from = {});
@@ -14418,6 +14776,8 @@ public:
     // rejection cannot come from missing a case.
     void RunInterfaceReturnDangleCheck(llvm::Function* F);
     void RunDeferredEndOfBodyChecks(llvm::Function* F);
+    // Refuses a read of an alias-return local after an owning store into its origin (see AliasOriginCall).
+    void RunAliasOriginCheck(llvm::Function* F);
 
     /*
      * True when `slot`'s address provably never leaves the frame, so the only writes to it are
@@ -15246,6 +15606,19 @@ public:
     uint32_t DeclaredPointeeConstLevels(const TypeAndValue& tv) const;
     static bool QualificationDiscardsConst(uint32_t source, uint32_t target, int depth);
     llvm::Value* ArgumentPointerValue(const NamedVariable& arg) const;
+    // A monomorphized generic function's parameter spelled with a type parameter (`T`, `T*`): it
+    // keeps today's C++ const deduction. Flags are by declared position (omitted defaults are a suffix).
+    bool IsTypeParameterSpelledParameter(const FunctionSymbol& candidate, const TypeAndValue& param) const
+    {
+        if (gts.instantiatedGenericFunctions.count(candidate.SourceName) == 0) return false;
+        const auto it = gts.genericFunctionParamTypeParams.find(candidate.SourceName);
+        if (it == gts.genericFunctionParamTypeParams.end()) return false;
+        const size_t receiver = candidate.IsMethod ? 1 : 0;
+        for (size_t i = receiver; i < candidate.Parameters.size(); ++i)
+            if (&candidate.Parameters[i] == &param)
+                return i - receiver < it->second.size() ? it->second[i - receiver] != '0' : candidate.Variadic;
+        return candidate.Variadic;
+    }
     // A C header parameter's ConstMask holds its exact spelled levels (`int *const *`), not filled.
     static bool ParameterHasExactLevels(const FunctionSymbol& candidate, const TypeAndValue& param)
     {
@@ -15253,7 +15626,15 @@ public:
     }
     bool ConversionDiscardsConst(const llvm::Value* value, const TypeAndValue& source,
                                  const TypeAndValue& target, std::string& sourceSpelled,
-                                 std::string& targetSpelled, bool exactTargetLevels = false) const;
+                                 std::string& targetSpelled, bool exactTargetLevels = false,
+                                 bool cxxSameClassConst = false) const;
+    int ConstCheckedConversionDepth(const llvm::Value* value, const TypeAndValue& source,
+                                    const TypeAndValue& target) const;
+    uint32_t ConversionSourceConstLevels(const llvm::Value* value, const TypeAndValue& source,
+                                         std::string& name) const;
+    // Pointee ConstMask bits an `auto` copy of `value` deduces (the typed check's source levels).
+    uint32_t DeducedPointeeConstMask(const llvm::Value* value, const TypeAndValue& source,
+                                     const TypeAndValue& deduced) const;
     // Stamp the pointee qualification of the expression that produced `pointer` (a member-access
     // receiver), or the exact qualification an explicit cast gives it (R7 A).
     void MarkPointeeQualification(llvm::Value* pointer, const TypeAndValue& tv, const std::string& name);
@@ -16164,7 +16545,9 @@ public:
     // 359: a `T** const* &`-style fn-ptr param masks every referent level's const.
     // 360: a flagged `T**&` fn-ptr param keeps IsCxxRefToPointer ("crp").
     // 361: failed C++ body verdicts ("locs") and NEG2 refusals carry their FailureKeys.
-    static constexpr int kCHeaderCacheVersion = 365;
+    // 366: template picks carry per-parameter deduced bits ("scdp").
+    // 367: a pack element's deduced bit names its pack and element ("P<k>/<j>").
+    static constexpr int kCHeaderCacheVersion = 367;
     static std::string CompilerBuildStamp();
     static std::string EffectiveBuildStamp();
     // THE switch for "the compiler build is part of cache entry validity": header/request

@@ -101,4 +101,7 @@ struct HM {
 };
 inline const HM mkHM(int x) { return HM(x); }
 inline void reset() { made = copies = moves = dead = conv = 0; }
+// TERNARY: C++ by-value callees for call-argument joins of a class-temporary subobject.
+inline int ctakeB(B b) { return b.get(); }
+inline int ctakeD(D d) { return d.get(); }
 }

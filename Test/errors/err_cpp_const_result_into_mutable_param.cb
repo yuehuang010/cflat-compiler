@@ -1,0 +1,63 @@
+// PTRCONST: a C++ `const T*` call result passed DIRECTLY to a CFlat parameter spelled `T*` discards
+// const (clang++ refuses it), like the same result through a local (`F* r = getcf(&a); wf(r)`).
+// Pre-fix every block below compiled and wf wrote through the const object. A `const T*` parameter,
+// by value and a mutable result stay legal (test_cpp_interop leg 7959, 79590, 7954).
+import cpp "../library/cpp_const_result_param.h";
+
+int pcrWriteF(PcrF* p) { p->value = 1; return 2; }
+int pcrWriteD2(PcrD2* p) { p->z = 4; return 2; }
+struct PcrWriter { int k = 0; int write(PcrF* p) { p->value = 1; return 2; } };
+// Round 2: function values, interface methods and a generic's non-type-parameter `T*` parameter.
+interface PcrIW { int write(PcrF* p); };
+class PcrCW : PcrIW { int k = 0; int write(PcrF* p) { p->value = 1; return 2; } };
+int pcrMixed<T>(T k, PcrF* p) { p->value = 9; return 7; }
+int pcrDefaulted<T>(T k, PcrF* p, int z = 3) { p->value = 9; return 7; }
+int pcrDefaultLast<T>(PcrF* p, T k = 3) { p->value = 9; return 7; }
+
+extern int main(int argc, char** argv)
+{
+    PcrF a;
+    PcrD2 d2;
+    PcrWriter w = default;
+    expect_error("cannot pass argument 1 ('(const PcrF)*') to parameter 'p' ('PcrF*'): the conversion discards const") {
+        int r1 = pcrWriteF(pcr_getcf(&a));
+    }
+    expect_error("cannot pass argument 1 ('(const PcrD2)*') to parameter 'p' ('PcrD2*'): the conversion discards const") {
+        int r2 = pcrWriteD2(pcr_getcd(&d2));
+    }
+    expect_error("cannot pass argument 1 ('(const PcrF)*') to parameter 'p' ('PcrF*'): the conversion discards const") {
+        int r3 = w.write(pcr_getcf(&a));
+    }
+    bool c = argc > 0;
+    PcrF* fp = &a;
+    expect_error("cannot pass argument 1 ('(const PcrF)*') to parameter 'p' ('PcrF*'): the conversion discards const") {
+        int r4 = pcrWriteF(c ? pcr_getcf(&a) : fp);
+    }
+    function<int(PcrF*)> fv = pcrWriteF;
+    PcrCW cw = default;
+    PcrIW iw = &cw;
+    expect_error("cannot pass argument 1 ('(const PcrF)*') to parameter '1' ('PcrF*'): the conversion discards const") {
+        int r5 = fv(pcr_getcf(&a));
+    }
+    expect_error("cannot pass argument 1 ('(const PcrF)*') to parameter '1' ('PcrF*'): the conversion discards const") {
+        PcrF* l6 = pcr_getcf(&a);
+        int r6 = fv(l6);
+    }
+    expect_error("cannot pass argument 1 ('(const PcrF)*') to parameter 'p' ('PcrF*'): the conversion discards const") {
+        int r7 = iw.write(pcr_getcf(&a));
+    }
+    expect_error("cannot pass argument 1 ('(const PcrF)*') to parameter 'p' ('PcrF*'): the conversion discards const") {
+        PcrF* l8 = pcr_getcf(&a);
+        int r8 = iw.write(l8);
+    }
+    expect_error("cannot pass argument 2 ('(const PcrF)*') to parameter 'p' ('PcrF*'): the conversion discards const") {
+        int r9 = pcrMixed(1, pcr_getcf(&a));
+    }
+    expect_error("cannot pass argument 2 ('(const PcrF)*') to parameter 'p' ('PcrF*'): the conversion discards const") {
+        int r10 = pcrDefaulted(1, pcr_getcf(&a));
+    }
+    expect_error("cannot pass argument 1 ('(const PcrF)*') to parameter 'p' ('PcrF*'): the conversion discards const") {
+        int r11 = pcrDefaultLast<int>(pcr_getcf(&a));
+    }
+    return 0;
+}

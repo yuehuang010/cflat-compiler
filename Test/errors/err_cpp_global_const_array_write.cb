@@ -1,6 +1,11 @@
 import cpp "cpp_interop_basic.h";
 import "cinterop_global_arrays.h";
 
+// T348 r3: native const above a shallow C const field still protects the field and what it reaches.
+struct T348NHold { T348CConstField* s = nullptr; };
+struct T348NOutHold { T348COut* o = nullptr; };
+struct T348NGen<T> { T v; };
+
 extern int main()
 {
     expect_error("cannot assign to 't168KConstexprArray[0]': it is a const C++ object") {
@@ -177,6 +182,101 @@ extern int main()
     }
     expect_error("cannot convert 'function<int((const char)*)>' to 'function<int(char*)>': the conversion discards const") {
         function<int(char*)> c14Slot = c14Ops.take;
+    }
+    // T348 c-depth: `int *const *` keeps its exact middle level (clang: read-only variable), on a C
+    // global, a copy of one, a C result and a C field; the levels C leaves writable are value legs.
+    int t348M = 5;
+    expect_error("cannot assign to '*t348CQ': it is reached through a pointer to const ('t348CQ')") {
+        *t348CQ = &t348M;
+    }
+    expect_error("cannot assign to 't348CQ[0]': it is a const C object") {
+        t348CQ[0] = &t348M;
+    }
+    expect_error("cannot assign to '*t348X': it is reached through a pointer to const ('t348X')") {
+        auto t348X = t348CQ; *t348X = &t348M;
+    }
+    expect_error("cannot assign to '*t348XT': it is reached through a pointer to const ('t348XT')") {
+        auto t348XT = t348CQTop; *t348XT = &t348M;
+    }
+    expect_error("cannot convert 'int* const*' to 'int**': the conversion discards const") {
+        int** t348Y = t348CQ;
+    }
+    expect_error("cannot assign to '*t348CRet()': it is reached through a pointer to const ('t348CRet')") {
+        *t348CRet() = &t348M;
+    }
+    expect_error("cannot assign to '*t348XR': it is reached through a pointer to const ('t348XR')") {
+        auto t348XR = t348CRet(); *t348XR = &t348M;
+    }
+    expect_error("cannot assign to '*t348XF': it is reached through a pointer to const ('t348XF')") {
+        auto t348XF = t348CH.pc; *t348XF = &t348M;
+    }
+    // A C record's const field is shallow, but the field itself stays read-only (clang refuses).
+    expect_error("cannot assign to 't348CF.p': field 'p' is const and can only be set during construction") {
+        t348CF.p = nullptr;
+    }
+    expect_error("cannot assign to 't348COut.in.q': field 'in' is const") {
+        t348COut.in.q = nullptr;
+    }
+    expect_error("cannot assign to 't348COut.k': field 'k' is const") {
+        t348COut.k = 2;
+    }
+    T348NHold t348NHv = { s = &t348CF };
+    (const T348NHold)* t348NC = &t348NHv;
+    expect_error("cannot assign to '*t348NC->s->p': it is reached through a pointer to const ('t348NC')") {
+        *t348NC->s->p = 3;
+    }
+    expect_error("cannot convert '(const int)*' to 'int*': the conversion discards const") {
+        int* t348NQ = t348NC->s->p;
+    }
+    expect_error("cannot assign to '*t348NA': it is reached through a pointer to const ('t348NA')") {
+        auto t348NA = t348NC->s->p; *t348NA = 5;
+    }
+    expect_error("cannot assign to '*t348ND->p': it is reached through a pointer to const ('t348ND')") {
+        (const T348CConstField)* t348ND = &t348CF;
+        *t348ND->p = 6;
+    }
+    expect_error("cannot assign to '*t348NG->v.p': it is reached through a pointer to const ('t348NG')") {
+        T348NGen<T348CConstField> t348NGv = { v = t348CF };
+        (const T348NGen<T348CConstField>)* t348NG = &t348NGv;
+        *t348NG->v.p = 2;
+    }
+    expect_error("cannot assign to '*t348NO->o->in.q': it is reached through a pointer to const ('t348NO')") {
+        T348NOutHold t348NOv = { o = &t348COut };
+        (const T348NOutHold)* t348NO = &t348NOv;
+        *t348NO->o->in.q = 7;
+    }
+    // CARR: an array of const pointers keeps its element level const; its pointee is writable.
+    expect_error("cannot assign to 'carrPArr[0]': it is a const C object") {
+        carrPArr[0] = &carrPN;
+    }
+    expect_error("cannot assign to 'carrEV[1]': it is a const C object") {
+        auto carrEV = carrPArr; carrEV[1] = &carrPN;
+    }
+    expect_error("cannot convert 'int* const*' to 'int**': the conversion discards const") {
+        int** carrEPP = carrPArr;
+    }
+    expect_error("cannot convert 'int* const[]' to 'int*[]': the conversion discards const") {
+        int*[] carrEView = carrPArr;
+    }
+    expect_error("cannot assign to '*carrCPArr[0]': it is reached through a pointer to const ('carrCPArr')") {
+        *carrCPArr[0] = 1;
+    }
+    expect_error("cannot assign to 'carrCxxPArr[0]': it is a const C++ object") {
+        carrCxxPArr[0] = &carrDataN;
+    }
+    expect_error("cannot assign to '*carrED': it is reached through a pointer to const ('carrED')") {
+        auto carrED = carrConstPtrVec().data(); *carrED = nullptr;
+    }
+    // CARR: a C array of unknown extent binds without a length.
+    expect_error("cannot assign to 'carrIncCPtrs[0]': it is a const C object") {
+        carrIncCPtrs[0] = &carrPN;
+    }
+    expect_error("array 'carrIncInts' of unknown size has no known length") {
+        sizeof(carrIncInts);
+    }
+    expect_error("array 'carrIncInts' of unknown size is not assignable") {
+        int* carrIncP = nullptr;
+        carrIncInts = carrIncP;
     }
     return 0;
 }

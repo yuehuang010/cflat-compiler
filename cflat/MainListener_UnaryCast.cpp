@@ -1619,6 +1619,13 @@ LLVMBackend::NamedVariable MainListener::TrySizeofPostfixAsType(CFlatParser::Una
             {
                 typeValue = VisibleVariableType(compiler, postfixText);
                 visibleVariableType = true;
+                // A C global of unknown extent (`extern int a[]`) has no size (clang).
+                if (std::string error = FlexibleArrayMemberLengthError(typeValue);
+                    !error.empty() && rawArrayDims.empty())
+                {
+                    LogErrorContext(ctx, error);
+                    return {};
+                }
                 if (typeValue.TypeName == "auto" && rawArrayDims.empty())
                     return SizeOrAlignOfAutoVariable(postfixText, prefixSizeof);
             }
@@ -1898,6 +1905,8 @@ llvm::Type* MainListener::ResolveUnevaluatedOperandType(
 
 LLVMBackend::NamedVariable MainListener::ParseUnaryExpression(CFlatParser::UnaryExpressionContext* ctx,
                                                     ResultUse use) {
+        // A prefix operator over this operand starts here (OperatorCallReinitScope).
+        Compiler(ctx)->NoteExpressionEntrySeq(ctx->getStart(), Compiler(ctx)->IndirectNullSetSeq());
         return ParseUnaryExpressionImpl(ctx, use, ctx->Sizeof().size());
     }
 
@@ -3581,6 +3590,13 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                     : ParseTypeName(typeNameCtx, true, ctx);
                 if (bareName != nullptr && typeValue.TypeName == "auto")
                     return SizeOrAlignOfAutoVariable(bareName->getText(), isSizeof);
+                // A C global of unknown extent (`extern int a[]`) has no size (clang).
+                if (std::string error = FlexibleArrayMemberLengthError(typeValue);
+                    isSizeof && !error.empty())
+                {
+                    LogErrorContext(ctx, error);
+                    return {};
+                }
                 if (typeValue.TypeName.empty())
                 {
                     LogErrorContext(ctx, "sizeof/alignof: could not determine type");

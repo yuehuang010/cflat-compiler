@@ -195,6 +195,10 @@ inline int size_ref_holder()  { return (int)sizeof(RefHolder); }
 inline int size_ref_derived() { return (int)sizeof(RefDerived); }
 inline int size_tref_int()    { return (int)sizeof(TRef<int>); }
 
+// A static member template named through an object (`host.tf<int>`) is a plain function value.
+struct StaticTmplHost { template <class X> static int tf(int x) { return x + 4000; } };
+inline StaticTmplHost static_tmpl_host;
+
 }
 
 // REFESC: a C++ aggregate with a reference member, built and passed by C++ calls.

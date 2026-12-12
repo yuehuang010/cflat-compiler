@@ -31,17 +31,19 @@ expect_error("unresolved generic function 'nosuch'") {
     }
 }
 
-expect_error("C++ function template 'rk_tp' cannot be used as a function value") {
+// A C++ template instance binds as a value now (Test/test_cpp_interop_bridge.cb TVAL); a slot
+// whose type no specialization has is clang's refusal, as `long (*p)(long) = f<int>;` is.
+expect_error("C++ function template 'rk_tp' has no specialization of the function type it is bound to") {
     int useCppTemplateValue() {
-        function<int(int)> value = cpppa.rk_tp<int>;
+        function<int(int)> value = cpppa.rk_tp<long>;
         return value(3);
     }
 }
 
-expect_error("C++ function template 'proxy_twice_tpl' cannot be used as a function value") {
+expect_error("C++ function template 'proxy_twice_tpl' has no specialization of the function type it is bound to") {
     int useCppGlobalTemplateValue() {
-        function<int(int)> value = proxy_twice_tpl<int>;
-        return value(3);
+        function<long(long)> value = proxy_twice_tpl<int>;
+        return (int)value(3);
     }
 }
 

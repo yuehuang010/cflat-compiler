@@ -1,6 +1,7 @@
 #include "CxxIncrementalGroup.h"
 
 #include "clang/AST/ASTContext.h"
+#include "clang/AST/ASTMutationListener.h"
 #include "clang/AST/Attr.h"
 #include "clang/AST/CXXInheritance.h"
 #include "clang/AST/Mangle.h"
@@ -22,6 +23,7 @@
 #include "clang/Options/Options.h"
 #include "clang/Parse/Parser.h"
 #include "clang/Sema/Sema.h"
+#include "clang/Sema/TemplateInstCallback.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/TargetSelect.h"
@@ -2363,10 +2365,120 @@ namespace
         stream.flush();
         return result;
     }
+
+    /*
+     * TU state a parse leaves outside its own partial TU, which a failed Parse's CleanUpPTU does
+     * not take back: Sema instantiations and specializations, implicit members and definitions,
+     * used marks, declarations in a namespace or class, entered files and #define / #undef.
+     * Each counts one event; a parse with none left only TU-level decls of its own PTU.
+     */
+    struct TuStateEvents
+    {
+        uint64_t count = 0;
+        clang::ASTContext* context = nullptr;
+        // A TU-level declaration of the PTU being parsed: a failed Parse drops it again.
+        bool OwnTopLevel(const clang::Decl* decl) const
+        {
+            return decl != nullptr && context != nullptr
+                && decl->getDeclContext()->getRedeclContext()->isTranslationUnit()
+                && decl->getTranslationUnitDecl() == context->getTranslationUnitDecl();
+        }
+    };
+
+    // Sema's own hooks (CompletedImplicitDefinition, ...) go to the consumer's listener, not
+    // this one; the used mark that triggers each implicit definition still reaches it.
+    class TuStateListener : public clang::ASTMutationListener
+    {
+        TuStateEvents& events_;
+        void Bump() { ++events_.count; }
+    public:
+        explicit TuStateListener(TuStateEvents& events) : events_(events) {}
+        void CompletedTagDefinition(const clang::TagDecl* d) override
+        { if (!events_.OwnTopLevel(d)) Bump(); }
+        void AddedVisibleDecl(const clang::DeclContext* dc, const clang::Decl* d) override
+        { if (!dc->getRedeclContext()->isTranslationUnit() || !events_.OwnTopLevel(d)) Bump(); }
+        void AddedCXXImplicitMember(const clang::CXXRecordDecl*, const clang::Decl*) override { Bump(); }
+        void AddedCXXTemplateSpecialization(const clang::ClassTemplateDecl*,
+                                            const clang::ClassTemplateSpecializationDecl*) override
+        { Bump(); }
+        void AddedCXXTemplateSpecialization(const clang::VarTemplateDecl*,
+                                            const clang::VarTemplateSpecializationDecl*) override
+        { Bump(); }
+        void AddedCXXTemplateSpecialization(const clang::FunctionTemplateDecl*,
+                                            const clang::FunctionDecl*) override
+        { Bump(); }
+        void ResolvedExceptionSpec(const clang::FunctionDecl*) override { Bump(); }
+        void DeducedReturnType(const clang::FunctionDecl*, clang::QualType) override { Bump(); }
+        void ResolvedOperatorDelete(const clang::CXXDestructorDecl*, const clang::FunctionDecl*,
+                                    clang::Expr*) override { Bump(); }
+        void ResolvedOperatorGlobDelete(const clang::CXXDestructorDecl*,
+                                        const clang::FunctionDecl*) override { Bump(); }
+        void ResolvedOperatorArrayDelete(const clang::CXXDestructorDecl*,
+                                         const clang::FunctionDecl*) override { Bump(); }
+        void ResolvedOperatorGlobArrayDelete(const clang::CXXDestructorDecl*,
+                                             const clang::FunctionDecl*) override { Bump(); }
+        void CompletedImplicitDefinition(const clang::FunctionDecl*) override { Bump(); }
+        void InstantiationRequested(const clang::ValueDecl*) override { Bump(); }
+        void VariableDefinitionInstantiated(const clang::VarDecl*) override { Bump(); }
+        void FunctionDefinitionInstantiated(const clang::FunctionDecl*) override { Bump(); }
+        void DefaultArgumentInstantiated(const clang::ParmVarDecl*) override { Bump(); }
+        void DefaultMemberInitializerInstantiated(const clang::FieldDecl*) override { Bump(); }
+        void DeclarationMarkedUsed(const clang::Decl* d) override
+        { if (!events_.OwnTopLevel(d)) Bump(); }
+        void RedefinedHiddenDefinition(const clang::NamedDecl*, clang::Module*) override { Bump(); }
+        void AddedAttributeToRecord(const clang::Attr*, const clang::RecordDecl*) override { Bump(); }
+        void AddedManglingNumber(const clang::Decl*, unsigned) override { Bump(); }
+        void AddedStaticLocalNumbers(const clang::Decl*, unsigned) override { Bump(); }
+        void AddedAnonymousNamespace(const clang::TranslationUnitDecl*,
+                                     clang::NamespaceDecl*) override { Bump(); }
+    };
+
+    // Every code synthesis Sema starts (instantiation, deduction, constraint check) but the
+    // memoization of an already complete specialization.
+    class TuStateInstantiations : public clang::TemplateInstantiationCallback
+    {
+        TuStateEvents& events_;
+    public:
+        explicit TuStateInstantiations(TuStateEvents& events) : events_(events) {}
+        void initialize(const clang::Sema&) override {}
+        void finalize(const clang::Sema&) override {}
+        void atTemplateBegin(const clang::Sema&,
+                             const clang::Sema::CodeSynthesisContext& inst) override
+        {
+            if (inst.Kind != clang::Sema::CodeSynthesisContext::Memoization) ++events_.count;
+        }
+        void atTemplateEnd(const clang::Sema&, const clang::Sema::CodeSynthesisContext&) override {}
+    };
+
+    class TuStateDirectives : public clang::PPCallbacks
+    {
+        TuStateEvents& events_;
+        clang::SourceManager& sm_;
+    public:
+        TuStateDirectives(TuStateEvents& events, clang::SourceManager& sm)
+            : events_(events), sm_(sm) {}
+        // A header (not chunk text, input_line_N) entered: its guard or #pragma once now holds.
+        void FileChanged(clang::SourceLocation loc, FileChangeReason reason,
+                         clang::SrcMgr::CharacteristicKind, clang::FileID) override
+        {
+            if (reason == EnterFile && LocInHeaderFile(sm_, loc))
+                ++events_.count;
+        }
+        void MacroDefined(const clang::Token&, const clang::MacroDirective*) override
+        { ++events_.count; }
+        void MacroUndefined(const clang::Token&, const clang::MacroDefinition&,
+                            const clang::MacroDirective*) override
+        { ++events_.count; }
+    };
 }
 
 struct CxxIncrementalGroup::Impl
 {
+    // Before the interpreter: its Sema and Preprocessor hold callbacks that write here.
+    TuStateEvents stateEvents;
+    std::unique_ptr<TuStateListener> stateListener;
+    bool stateTracked = false;
+    bool lastRequestLeftState = true;
     std::unique_ptr<clang::Interpreter> interpreter;
     clang::TranslationUnitDecl* headerRoot = nullptr;
     llvm::Module* headerModule = nullptr;
@@ -2466,6 +2578,8 @@ struct CxxIncrementalGroup::Impl
 
     ~Impl()
     {
+        if (stateTracked && interpreter != nullptr)
+            interpreter->getCompilerInstance()->getASTContext().setASTMutationListener(nullptr);
         if (headerHadDiagnostics && interpreter != nullptr)
         {
             // Clang CodeGeneratorImpl asserts on deferred inline members after a failed header
@@ -2864,6 +2978,24 @@ std::unique_ptr<CxxIncrementalGroup> CxxIncrementalGroup::Create(
         impl->headerRoot = (*ptu).TUPart;
         impl->headerModule = (*ptu).TheModule.get();
     }
+    /*
+     * Tracked from here on: what a request chunk leaves in the TU (TuStateEvents). With a
+     * listener already in place the state is untracked and every request counts as leaving some.
+     */
+    {
+        clang::CompilerInstance& ci = *impl->interpreter->getCompilerInstance();
+        if (ci.getASTContext().getASTMutationListener() == nullptr)
+        {
+            impl->stateEvents.context = &ci.getASTContext();
+            impl->stateListener = std::make_unique<TuStateListener>(impl->stateEvents);
+            ci.getASTContext().setASTMutationListener(impl->stateListener.get());
+            ci.getSema().TemplateInstCallbacks.push_back(
+                std::make_unique<TuStateInstantiations>(impl->stateEvents));
+            ci.getPreprocessor().addPPCallbacks(
+                std::make_unique<TuStateDirectives>(impl->stateEvents, ci.getSourceManager()));
+            impl->stateTracked = true;
+        }
+    }
     return std::unique_ptr<CxxIncrementalGroup>(
         new CxxIncrementalGroup(std::move(impl)));
 }
@@ -3043,6 +3175,18 @@ bool CxxIncrementalGroup::ParseRequest(const cflat_cinterop::ExtractRequest& req
                                        cflat_cinterop::ExtractResult& out,
                                        std::string& error)
 {
+    // Decided on every return: did this request leave TU state (TuStateEvents, a kept PTU)?
+    struct LeftStateScope
+    {
+        Impl& impl;
+        const uint64_t before;
+        ~LeftStateScope()
+        {
+            impl.lastRequestLeftState = !impl.stateTracked || impl.stateEvents.count != before
+                || impl.interpreter->getCompilerInstance()->getASTContext().getASTMutationListener()
+                       != impl.stateListener.get();
+        }
+    } leftState{ *impl_, impl_->stateEvents.count };
     impl_->lastDiagnostics.clear();
     impl_->lastDiagnosticGroups.clear();
     impl_->lastErrorInputLocations.clear();
@@ -3236,6 +3380,7 @@ bool CxxIncrementalGroup::ParseRequest(const cflat_cinterop::ExtractRequest& req
                             if (error.empty()) error = parseError;
                             return false;
                         }
+                        ++impl_->stateEvents.count;   // a kept PTU
                         roots.push_back((*ptu).TUPart);
                     }
                 }
@@ -3313,6 +3458,7 @@ bool CxxIncrementalGroup::ParseRequest(const cflat_cinterop::ExtractRequest& req
                 impl_->AppendDiagnosticGroups(diagnostics.consumer.errorGroups);
                 return false;
             }
+            ++impl_->stateEvents.count;   // a kept PTU
             parsed = &*ptu;
             parsedAttempt = attempt;
             break;
@@ -3633,6 +3779,11 @@ bool CxxIncrementalGroup::ParseRequest(const cflat_cinterop::ExtractRequest& req
     }
     if (harvested && !wrapperName.empty()) impl_->wrapperResults.emplace(wrapperName, out);
     return harvested;
+}
+
+bool CxxIncrementalGroup::LastRequestLeftState() const
+{
+    return impl_->lastRequestLeftState;
 }
 
 const std::string& CxxIncrementalGroup::LastRequestDiagnostics() const

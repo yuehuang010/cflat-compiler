@@ -9693,6 +9693,13 @@ void pokeByteUnion(ByteInt* u)
     u->bytes[3] = (char)67;
 }
 
+enum VaEnum : int { VA_ONE = 1, VA_TWO = 2 };
+enum VaByte : u8 { VA_BYTE = 9 };
+
+// Row-view helpers: the count is what the view carries, so a wrong count fails here.
+int vaRowLenOf(int[] v) { int c = 0; for (int e in v) c++; return c; }
+int vaPtrRowLenOf(int*[] v) { int c = 0; for (int* e in v) c++; return c; }
+
 bool testFixedArrays()
 {
     bool result = true;
@@ -9884,6 +9891,112 @@ bool testFixedArrays()
     auto pcAutoView = pcSrc;
     result &= Test("ptr_element_view_explicit", *pcView[1], 5);
     result &= Test("ptr_element_view_auto", *pcAutoView[0], 5);
+    // for-in over a `T*[]` view yields the collection's `T*` elements, whatever the loop variable
+    // spells (it used to load the element as int and fail module verification).
+    int pvA = 3; int pvB = 4;
+    int*[2] pvSrc = default;
+    pvSrc[0] = &pvA; pvSrc[1] = &pvB;
+    int*[] pvView = pvSrc;
+    int pvSum = 0;
+    for (int* e in pvView) pvSum += *e;
+    result &= Test("ptr_element_view_forin_explicit", pvSum, 7);
+    auto pvAutoView = pvSrc;
+    int pvAutoSum = 0;
+    for (int* e in pvAutoView) pvAutoSum += *e;
+    result &= Test("ptr_element_view_forin_auto", pvAutoSum, 7);
+    // `auto` over a ROW of a 2-D array deduces the same view a 1-D array does (a `T*` row used
+    // to deduce a bare `int*` and refuse; an `int` row deduced an unresolved 'auto').
+    int*[2][2] pvGrid = default;
+    pvGrid[1][0] = &pvA; pvGrid[1][1] = &pvB;
+    auto pvRow = pvGrid[1];
+    result &= Test("ptr_row_auto_index", *pvRow[0] + *pvRow[1], 7);
+    int pvRowSum = 0;
+    for (int* e in pvRow) pvRowSum += *e;
+    result &= Test("ptr_row_auto_forin", pvRowSum, 7);
+    *pvRow[0] = 30;
+    result &= Test("ptr_row_auto_write", pvA, 30);
+    int[2][2] pvIntGrid = default;
+    pvIntGrid[1][0] = 3; pvIntGrid[1][1] = 4;
+    auto pvIntRow = pvIntGrid[1];
+    result &= Test("int_row_auto_index", pvIntRow[0] + pvIntRow[1], 7);
+    pvIntRow[0] = 5;
+    result &= Test("int_row_auto_write", pvIntGrid[1][0], 5);
+    // Explicit `T*[]` / `T[]` spellings of a ROW bind the view `auto` deduces: the row's own
+    // extent is the count (explicit `int[] v = m[1]` used to lose it), and `T*` elements bind.
+    // Rows are 3 long and the grid has 2 rows, so a count of the outer dimension (2) fails.
+    int*[2][3] prGrid = default;
+    int prA = 6; int prB = 8;
+    prGrid[1][0] = &prA; prGrid[1][1] = &prB;
+    int*[] prRow = prGrid[1];
+    result &= Test("ptr_row_explicit_index", *prRow[0] + *prRow[1], 14);
+    int prCount = 0;
+    for (int* e in prRow) prCount++;
+    result &= Test("ptr_row_explicit_count", prCount, 3);
+    int[2][3] prIntGrid = default;
+    prIntGrid[1][0] = 5; prIntGrid[1][1] = 6;
+    int[] prIntRow = prIntGrid[1];
+    int prIntCount = 0;
+    for (int e in prIntRow) prIntCount++;
+    result &= Test("int_row_explicit_count", prIntCount, 3);
+    result &= Test("int_row_explicit_index", prIntRow[1], 6);
+    // Range-for accepts what `T e = a[i];` accepts: an enum by its backing primitive, a `void*`
+    // loop variable over any pointer element, and an array-view loop variable over a 2-D row.
+    VaEnum[2] vaEnums = default;
+    vaEnums[0] = VaEnum.VA_ONE; vaEnums[1] = VaEnum.VA_TWO;
+    int vaEnumSum = 0;
+    for (int e in vaEnums) vaEnumSum += e;
+    result &= Test("forin_enum_backing_int", vaEnumSum, 3);
+    VaByte[2] vaBytes = default;
+    vaBytes[1] = VaByte.VA_BYTE;
+    int vaByteSum = 0;
+    for (u8 e in vaBytes) vaByteSum += e;
+    result &= Test("forin_enum_backing_u8", vaByteSum, 9);
+    int*[2] vaPtrs = default;
+    int vaVoidCount = 0;
+    for (void* e in vaPtrs) vaVoidCount++;
+    result &= Test("forin_void_ptr_over_ptr_elem", vaVoidCount, 2);
+    int[2][3] vaRows = default;
+    int vaRowCount = 0;
+    for (int[] r in vaRows) vaRowCount++;
+    result &= Test("forin_row_view_count", vaRowCount, 2);
+    // A row loop variable is a view of its row: it indexes, passes to a 'T[]' parameter, and its
+    // count is the row's extent (3), so a wrong count or stride fails these legs.
+    int[2][3] vaRows3 = default;
+    vaRows3[1][2] = 5;
+    int vaRowLen = 0; int vaRowSum = 0; int vaRowLast = 0;
+    for (int[] r in vaRows3) { vaRowLen += vaRowLenOf(r); vaRowLast += r[2]; for (int e in r) vaRowSum += e * 10; }
+    result &= Test("forin_row_view_param_count", vaRowLen, 6);
+    result &= Test("forin_row_view_index", vaRowLast, 5);
+    // Plain '=' through a row loop variable is an ordinary view store: an element store writes
+    // through, and a rebind points the local at another array for that iteration only.
+    int[2][3] vaStoreGrid = default;
+    for (int[] r in vaStoreGrid) { r[1] = 9; }
+    result &= Test("forin_row_view_store", vaStoreGrid[0][1] + vaStoreGrid[1][1], 18);
+    int[2][3] vaRebindGrid = default;
+    int[4] vaRebindOther = default;
+    int vaRebindSum = 0;
+    for (int[] r in vaRebindGrid) { vaRebindSum += vaRowLenOf(r); r = vaRebindOther; vaRebindSum += vaRowLenOf(r); }
+    result &= Test("forin_row_view_rebind", vaRebindSum, 14);
+    int*[2][3] vaPtrStoreGrid = default;
+    int vaPtrStoreK = 3;
+    for (int*[] pr in vaPtrStoreGrid) { pr[1] = &vaPtrStoreK; }
+    result &= Test("forin_ptr_row_view_store", *vaPtrStoreGrid[0][1] + *vaPtrStoreGrid[1][1], 6);
+    result &= Test("forin_row_view_elements", vaRowSum, 50);
+    int*[2][3] vaPtrGrid = default;
+    int vaPtrRowLen = 0;
+    for (int*[] pr in vaPtrGrid) vaPtrRowLen += vaPtrRowLenOf(pr);
+    result &= Test("forin_ptr_row_view_param_count", vaPtrRowLen, 6);
+    // Assigning a row to an existing view sets the view's count to the row's extent.
+    int[5] vaBig = default;
+    int[] vaAsView = vaBig;
+    vaAsView = vaRows3[1];
+    result &= Test("row_assign_view_count", vaRowLenOf(vaAsView), 3);
+    result &= Test("row_assign_view_reads", vaAsView[2], 5);
+    // A row view of a same-width element (int -> u32) is accepted, as the 1-D form is.
+    int[2][3] vaSameWidth = default;
+    vaSameWidth[1][1] = 7;
+    u32[] vaSameWidthView = vaSameWidth[1];
+    result &= Test("row_view_same_width_reads", vaSameWidthView[1], 7);
 
     // Multi-dimensional copy: extents must match on every dimension.
     int[2][3] mdSrc = default;
@@ -10553,6 +10666,12 @@ int jv2ReadAgg(Jv2Agg value) { return value.p != nullptr ? 4 : 0; }
 int jv2ReadAndDeleteAgg(move Jv2Agg* value) { int result = value->p != nullptr ? 4 : 0; delete value; return result; }
 int jv2Default(void* p, int n = 4) { return p != nullptr ? n : 0; }
 int jv2Generic<T>(T marker, void* p) { return p != nullptr ? (int)marker : 0; }
+// PTRCONST: string* / unique<T>* / depth-mismatch stores, pointer-vs-array compares and non-char
+// pointers into string are refused (err_ptrconst_store_refusals); these neighbours stay legal.
+struct PcsNs { int a = 7; int b = 0; };
+struct PcsHolder { int** pp = nullptr; int* p = nullptr; int v = 7; };
+string pcsFromChars(char* p) { return p; }
+int pcsStringLength(string s) { return s.length(); }
 // AUTOTERN: a `?:` / `??` join over one native struct pointee keeps it (auto, deref, `->`, methods).
 struct PsM { int v = 0; int twice() { return v * 2; } };
 T* psPickAuto<T>(int c, T* a, T* b) { auto q = c ? a : b; return q; }
@@ -10745,6 +10864,7 @@ extern int main()
     total++; passed += testConstObjects() ? 1 : 0;
     total++; passed += testConstFields() ? 1 : 0;
     total++; passed += testConstPointee() ? 1 : 0;
+    total++; passed += testConstAutoCopyLevels() ? 1 : 0;
     total++; passed += testConstReceivers() ? 1 : 0;
     total++; passed += testConstReceiversRound2() ? 1 : 0;
     total++; passed += testConstReceiversRound3() ? 1 : 0;
@@ -14214,6 +14334,69 @@ expect_error("it is reached through a pointer to const") {
     int c03BadFixedParam(C03FixedInts p) { p[0] = 1; return 0; }
 }
 
+// T348: an `auto` copy keeps the const levels the typed copy keeps (err_const_through_pointer.cb
+// pins the refused writes). Reads, reseats, casts and copies out of mutable holders stay legal,
+// and `delete` of a pointer to const frees it (C++ [expr.delete]).
+struct C348Holder { int* p = nullptr; int** pp = nullptr; int*[2] ps; int[3] fixed; int v = 0; };
+struct C348Trail { int* p = nullptr; int get() const { auto q = p; q++; q--; return *q; } };
+int c348DelCount = 0;
+struct C348Del { int k = 0; ~C348Del() { c348DelCount++; } };
+int c348ReadConst((const int)* p) { return *p; }
+
+bool testConstAutoCopyLevels()
+{
+    bool result = true;
+    int n = 3;
+    int m = 9;
+    int* pn = &n;
+    C348Holder x = { p = &n, pp = &pn, v = 2 };
+    x.ps[0] = &m;
+    x.fixed[1] = 6;
+    (const C348Holder)* c = &x;
+    auto q = c->p;
+    int first = *q;
+    q = &m;
+    result &= Test("c348_auto_reseat_read", first + *q, 12);
+    auto r = c->p;
+    result &= Test("c348_auto_pass_const", c348ReadConst(r) + c348ReadConst(c->p), 6);
+    int* w = (int*)c->p;
+    *w = 4;
+    result &= Test("c348_auto_cast_write", n, 4);
+    auto pp = c->pp;
+    pp = nullptr;
+    result &= Test("c348_auto_level0_reseat", pp == nullptr ? *c->ps[0] : 0, 9);
+    auto view = c->fixed;
+    result &= Test("c348_auto_view_read", view[1], 6);
+    auto v = c->v;
+    v = v + 5;
+    result &= Test("c348_auto_value_copy", v, 7);
+    C348Trail t = { p = &m };
+    result &= Test("c348_auto_trailing_read", t.get(), 9);
+    auto mq = x.p;
+    *mq = 5;
+    auto me = x.ps[0];
+    *me = 8;
+    auto mv = x.fixed;
+    mv[0] = 1;
+    result &= Test("c348_auto_mutable_holder", n * 100 + m * 10 + x.fixed[0], 581);
+
+    const C348Holder h = { p = new int(4) };
+    auto hq = h.p;
+    int hv = *hq;
+    delete hq;
+    result &= Test("c348_delete_auto_copy", hv, 4);
+    (const int)* cq = new int(7);
+    int cv = *cq;
+    delete cq;
+    result &= Test("c348_delete_const_pointee", cv, 7);
+    (const int)* ca = new int[3];
+    delete[] ca;
+    (const C348Del)* cd = new C348Del();
+    delete cd;
+    result &= Test("c348_delete_const_dtor_runs", c348DelCount, 1);
+    return result;
+}
+
 bool testConstPointee()
 {
     bool result = true;
@@ -16522,6 +16705,69 @@ bool testCountofSemantics()
     function<int(OvdNs*)> ovdFl = (OvdNs* p) => { return p->v + 1; };
     result &= Test("ovdepth indirect calls at matching depth",
         ovdFp(&ovdNs) * 100 + ovdFpp(&ovdNsP) * 10 + ovdFl(&ovdNs), 718);
+    // PTRCONST ACCEPT SET (passes pre-fix too): char* / const char* / literal / char[] into string.
+    char[8] pcsBuf = default;
+    pcsBuf[0] = 'a';
+    pcsBuf[1] = 'b';
+    char* pcsChars = &pcsBuf[0];
+    (const char)* pcsConstChars = "xyz";
+    string pcsFromPtr = pcsChars;
+    string pcsFromConst = pcsConstChars;
+    string pcsFromLit = "abcd";
+    string pcsFromArr = pcsBuf;
+    string pcsAssigned = "q";
+    pcsAssigned = pcsChars;
+    bool pcsPick = pcsBuf[0] == 'a';
+    string pcsJoin = pcsPick ? pcsChars : pcsChars;
+    result &= Test("ptrconst char pointers, literal and char array into string",
+        pcsFromPtr.length() * 100000 + pcsFromConst.length() * 10000 + pcsFromLit.length() * 1000
+            + pcsFromArr.length() * 100 + pcsAssigned.length() * 10 + pcsJoin.length(), 234222);
+    result &= Test("ptrconst char* string return and argument",
+        pcsFromChars(pcsChars).length() * 10 + pcsStringLength(pcsChars), 22);
+    // string* at its own depth, void*, an explicit cast and a bool test stay legal.
+    string* pcsSp = &pcsFromLit;
+    void* pcsSv = &pcsFromLit;
+    char* pcsSc = (char*)&pcsFromLit;
+    bool pcsSb = pcsSp;
+    string pcsOther = "de";
+    string* pcsSpJoin = pcsPick ? &pcsFromLit : &pcsOther;
+    char* pcsCharJoin = pcsPick ? pcsChars : &pcsBuf[1];
+    result &= Test("ptrconst same-pointee string* and char* joins",
+        pcsSpJoin.length() * 10 + (pcsCharJoin == pcsChars ? 1 : 0), 41);
+    result &= Test("ptrconst string* same depth, void*, cast and bool",
+        pcsSp.length() * 100 + ((void*)pcsSc == pcsSv ? 10 : 0) + (pcsSb ? 1 : 0), 411);
+    // unique<T>: the borrow, the slot spelled unique<T>* or T**, and a cast stay legal.
+    unique<PcsNs> pcsU = new PcsNs();
+    PcsNs* pcsBorrow = pcsU;
+    unique<PcsNs>* pcsSlot = &pcsU;
+    PcsNs** pcsSlotPP = &pcsU;
+    PcsNs* pcsSlotCast = (PcsNs*)&pcsU;
+    result &= Test("ptrconst unique borrow, slot spellings and cast",
+        pcsBorrow.a * 1000 + pcsSlot.a * 100 + (*pcsSlotPP).a * 10
+            + ((void*)pcsSlotCast == (void*)pcsSlotPP ? 1 : 0), 7771);
+    // Same-depth, cast, void* and bool pointer stores stay legal.
+    int pcsI = 7;
+    int* pcsIp = &pcsI;
+    int** pcsIpp = &pcsIp;
+    int** pcsCastPP = (int**)&pcsI;
+    void* pcsVoidI = &pcsI;
+    int** pcsFromVoid = pcsVoidI;
+    PcsHolder pcsH = default;
+    pcsH.p = &pcsH.v;
+    pcsH.pp = &pcsH.p;
+    bool pcsAddrBool = &pcsI;
+    result &= Test("ptrconst same-depth, cast, void* and bool address stores",
+        **pcsIpp * 1000 + **pcsH.pp * 100 + (pcsCastPP == pcsFromVoid ? 10 : 0) + (pcsAddrBool ? 1 : 0),
+        7711);
+    // Pointer-vs-array compares with the same pointee, void* or nullptr stay legal.
+    PcsNs[2] pcsArr = default;
+    PcsNs* pcsFirst = &pcsArr[0];
+    void* pcsVoidSecond = &pcsArr[1];
+    int[2] pcsInts = default;
+    int* pcsIntSecond = &pcsInts[1];
+    result &= Test("ptrconst same-pointee, void* and null array compares",
+        (pcsFirst == pcsArr ? 1000 : 0) + (pcsArr != nullptr ? 100 : 0) + (pcsVoidSecond == pcsArr ? 0 : 10)
+            + (pcsIntSecond > pcsInts ? 1 : 0), 1111);
     return result;
 }
 

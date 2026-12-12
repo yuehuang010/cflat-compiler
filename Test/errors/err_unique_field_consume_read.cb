@@ -947,3 +947,159 @@ expect_error("use of moved variable 'ps.p'") {
         return k;
     }
 }
+
+// NBORROW item 2: an implicit consume of a global's or static local's unique field into storage
+// outside globals gets the q11 refusal the sink form `mvP(g.p)` gets; `move` is the legal spelling.
+S nbGlobalS;
+S[2] nbGlobalArr;
+O nbGlobalO;
+expect_error("cannot consume owning value 'nbGlobalS.p' out of storage that outlives this function") {
+    int nbGlobalFieldIntoLocal()
+    {
+        S t = default;
+        t.p = nbGlobalS.p;
+        return t.p->v;
+    }
+}
+
+expect_error("cannot consume owning value 'nbGlobalArr[0].p' out of storage that outlives this function") {
+    int nbGlobalElementFieldIntoLocal()
+    {
+        S t = default;
+        t.p = nbGlobalArr[0].p;
+        return t.p->v;
+    }
+}
+
+expect_error("cannot consume owning value 'nbGlobalO.b.p' out of storage that outlives this function") {
+    int nbGlobalNestedFieldIntoLocal()
+    {
+        S t = default;
+        t.p = nbGlobalO.b.p;
+        return t.p->v;
+    }
+}
+
+expect_error("cannot consume owning value 's.p' out of storage that outlives this function") {
+    int nbStaticFieldIntoLocal()
+    {
+        static S s;
+        S t = default;
+        t.p = s.p;
+        return t.p->v;
+    }
+}
+
+expect_error("cannot consume owning value 'nbGlobalS.p' out of storage that outlives this function") {
+    int nbGlobalFieldThroughPointerDest()
+    {
+        S t = default;
+        S* pt = &t;
+        pt->p = nbGlobalS.p;
+        return t.p->v;
+    }
+}
+
+expect_error("cannot consume owning value 'nbGlobalS.p' out of storage that outlives this function") {
+    int nbGlobalFieldIntoHeapDest()
+    {
+        S* h = new S();
+        h->p = nbGlobalS.p;
+        int r = h->p->v;
+        delete h;
+        return r;
+    }
+}
+
+expect_error("cannot consume owning value 'nbGlobalS.p' out of storage that outlives this function") {
+    int nbGlobalFieldBraceInit()
+    {
+        S t = { p = nbGlobalS.p };
+        return t.p->v;
+    }
+}
+
+expect_error("cannot consume owning value 's.p' out of storage that outlives this function") {
+    int nbStaticFieldBraceInit()
+    {
+        static S s;
+        S t = { p = s.p };
+        return t.p->v;
+    }
+}
+
+// NBORROW item 4: an overloaded operator call drops the pending mark only for a consume earlier
+// in the statement than its operands, and only when its call may re-initialize the path.
+struct NbReinitOp { int n = 0; int operator+(S* q) { q->p = new P(); q->p->v = 5; return 5; } };
+struct NbPlainOp { int x = 0; int operator%(int k) { return x + k; } };
+expect_error("use of moved variable 'ps.p'") {
+    int nbOperatorBeforeConsume()
+    {
+        S s = default; S* ps = &s; ps->p = new P();
+        NbReinitOp r = default;
+        int k = (r + ps) + mvPCount(ps->p);
+        return ps->p->v + k;
+    }
+}
+
+expect_error("use of moved variable 'ps.p'") {
+    int nbOperatorNotHandedRoot()
+    {
+        S s = default; S* ps = &s; ps->p = new P();
+        NbPlainOp v = default;
+        int k = mvPCount(ps->p) + (v % 5);
+        return ps->p->v + k;
+    }
+}
+
+expect_error("use of moved variable 'ps.p'") {
+    int nbOperatorOnlyOnOnePath()
+    {
+        S s = default; S* ps = &s; ps->p = new P();
+        NbReinitOp r = default;
+        bool b = mvPCount(ps->p) == 1 && (r + ps) == 5;
+        return ps->p->v + (b ? 1 : 0);
+    }
+}
+
+struct NbStaticHolder { S* q = nullptr; };
+// DIAGLEAK: a static pointer dereferenced directly is named; a pointer reached through a static struct
+// or array is not (its target is unknown), so those paths name no pointer.
+expect_error("cannot consume owning value 'sp.p' through static pointer 'sp'") {
+    int nbStaticPointerToLocal()
+    {
+        S s = default; s.p = new P(); s.p->v = 3;
+        static S* sp = nullptr;
+        sp = &s;
+        S t = default;
+        t.p = sp->p;
+        sp = nullptr;
+        return t.p->v;
+    }
+}
+
+expect_error("cannot consume owning value 'h.q.p' reached through a pointer out of static storage") {
+    int nbStaticStructPointer()
+    {
+        S s = default; s.p = new P(); s.p->v = 3;
+        static NbStaticHolder h;
+        h.q = &s;
+        S t = default;
+        t.p = h.q->p;
+        h.q = nullptr;
+        return t.p->v;
+    }
+}
+
+expect_error("cannot consume owning value 'arr[0].p' reached through a pointer out of static storage") {
+    int nbStaticArrayPointer()
+    {
+        S s = default; s.p = new P(); s.p->v = 3;
+        static S* arr[2];
+        arr[0] = &s;
+        S t = default;
+        t.p = arr[0]->p;
+        arr[0] = nullptr;
+        return t.p->v;
+    }
+}

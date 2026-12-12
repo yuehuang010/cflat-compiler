@@ -3451,6 +3451,7 @@ bool LLVMBackend::Compile(const ArgParser& args, const std::string& inputOverrid
     // C++ definitions Clang emitted for imported headers join the module BEFORE verification and
     // optimization, so they are optimized (and inlined) with the rest of the program.
     if (!LinkCInlineDemandBodies()) return false;
+    RouteCxxThreadLocalAccesses();
     if (!LinkCxxCompanionModules()) return false;
     // The companions hold every C++ body the program uses: nothing requests C++ past this point.
     ReleaseCxxIncrementalGroups();
@@ -5802,6 +5803,8 @@ void LLVMBackend::ReleaseCxxIncrementalGroups()
 void LLVMBackend::ResetForReanalysis()
 {
     printedDiagnostics_.clear();
+    viewFieldBorrows_.clear();
+    viewFieldBorrowIds_.clear();
     movedStateMergeStack_.reset();
     nativeConvertingCtorArgs_ = false;
     cflatDefaultArgumentContexts.clear();
@@ -5898,6 +5901,7 @@ void LLVMBackend::ResetForReanalysis()
     cxxDynamicInitializerOwners_.clear();
     cxxBodyChecks_.clear();
     cxxFailedInstantiations_.clear();
+    cxxFailureGroupsKeyMemo_ = {};
     cxxRejectedOwnerProbes_.clear();
     pendingServedBodyFailures_.clear();
     pendingServedOwnerProbes_.clear();
@@ -5935,6 +5939,7 @@ void LLVMBackend::ResetForReanalysis()
     cxxTopLevelConstTypeAliases_.clear();
     cxxImportedTypeAliases_.clear();
     cxxDefaultWrapperRequests_.clear();
+    cxxConversionTemplateRequests_.clear();
     cxxDefaultInitHelpers_.clear();
     cxxVariadicCtorRequestsInProgress_.clear();
     cxxRvalueRefBindVerdicts_.clear();
@@ -5954,6 +5959,11 @@ void LLVMBackend::ResetForReanalysis()
     cxxForeignNamespaces_.clear();
     cxxNestedNamespaceNames_.clear();
     cxxHeaderGlobalSymbols_.clear();
+    cxxThreadLocalAccessors_.clear();
+    cxxThreadLocalNames_.clear();
+    cxxEarlyMoveBranches_.clear();
+    cxxInPlaceConvertedSlots_.clear();
+    cxxOperatorEarlyMoves_.clear();
     globalTypeCache_.clear();
     constRefReturnCache_.clear();
     cGlobalSymbols_.clear();
@@ -6107,8 +6117,10 @@ void LLVMBackend::ResetForReanalysis()
     // C++ record identity/triviality follows dataStructures: a survivor would let the next file
     // pass a record by value on the strength of a registration that no longer exists.
     cxxRecords_.clear();
+    cRecords_.clear();
     cxxAnonLayoutRefusals_.clear();
     cxxBindingRefusals_.clear();
+    cxxByValueRefusedNames_.clear();
     cxxGroupStatics_.clear();
     cxxImplicitConversionRefusal_.clear();
     cxxXvaluePointerConversions_.clear();
@@ -6163,6 +6175,8 @@ void LLVMBackend::ResetForReanalysis()
     pendingCxxTernaryDeclArmCat_ = 0;
     pendingCxxBraceCallCaptureSite_ = nullptr;
     pendingCxxBraceCallCaptureType_.clear();
+    pendingCxxBraceCallCaptureCxxClassSite_ = nullptr;
+    pendingCxxBraceCallCaptureLaterQuiet_.clear();
     cxxBraceCallCaptures_.clear();
     lastCxxRetTemp_ = nullptr;
     lastCxxRetValue_ = nullptr;
@@ -6244,6 +6258,7 @@ void LLVMBackend::ResetForReanalysis()
     cxxNullptrTAliases_.clear();
     cxxImportedTypeAliases_.clear();
     cxxDeductionWrappers_.clear();
+    cxxTemplateValueTypes_.clear();
     aliasScopeStack_.clear();
     aggregateAliasScopes_.clear();
     provisionalAggregateAliasScopes_.clear();
@@ -6389,6 +6404,10 @@ void LLVMBackend::ResetForReanalysis()
     aliasValues_.clear();
     aliasTransferResults_.clear();
     aliasReturnTempSlots_.clear();
+    aliasOriginCalls_.clear();
+    aliasOriginBindings_.clear();
+    aliasOriginFunctions_.clear();
+    aliasOriginKills_.clear();
     tempFieldValues_.clear();
     bondedValues_.clear();
     // Keyed by llvm::Function*, which a rebuilt module invalidates.
@@ -6407,6 +6426,7 @@ void LLVMBackend::ResetForReanalysis()
     pendingInitAllocAlign = 0;
     lastCallReturnsAllocAlign = 0;
     lastCallIsBonded = false;
+    cxxEarlyMovedSources_.clear();
     lastCxxRequestClangRejected_ = false;
     lastCxxVariadicCtorClangRefused_ = false;
     lastCxxBraceLifetimeRefused_ = false;
@@ -6419,6 +6439,7 @@ void LLVMBackend::ResetForReanalysis()
     indirectNullRoots_.clear();
     pendingIndirectNullSets_.clear();
     fieldMoveSites_.clear();
+    expressionEntrySeqs_.clear();
     // Same hazard as nullEventLog_: a pending check from an aborted compile keys off a slot
     // in the module being discarded and must not survive into the next file's analysis.
     pendingReturnDangleChecks_.clear();
@@ -8387,6 +8408,7 @@ static llvm::json::Object SerializeTav(const TAV& t)
     if (s.IsArrayView) o["av"] = true;
     if (s.IsFlexibleArrayMember) o["fam"] = true;
     if (s.IsZeroLengthArrayMember) o["zfam"] = true;
+    if (s.IsIncompleteArrayGlobal) o["iag"] = true;
     if (s.IsAnonymousMember) o["am"] = true;
     if (s.IsInlineAggregateField) o["iaf"] = true;
     if (s.AllocAlignValue > 0) o["aa"] = static_cast<int64_t>(s.AllocAlignValue);
@@ -8496,6 +8518,7 @@ static TAV DeserializeTav(const llvm::json::Object& o)
     if (auto v = o.getBoolean("av")) s.IsArrayView = *v;
     if (auto v = o.getBoolean("fam")) s.IsFlexibleArrayMember = *v;
     if (auto v = o.getBoolean("zfam")) s.IsZeroLengthArrayMember = *v;
+    if (auto v = o.getBoolean("iag")) s.IsIncompleteArrayGlobal = *v;
     if (auto v = o.getBoolean("am")) s.IsAnonymousMember = *v;
     if (auto v = o.getBoolean("iaf")) s.IsInlineAggregateField = *v;
     if (auto v = o.getInteger("aa")) s.AllocAlignValue = static_cast<uint64_t>(*v);
@@ -9402,6 +9425,11 @@ bool LLVMBackend::SaveCoreBitcode(const std::string& cacheDir, const std::string
         root["instantiated_generic_functions"] = std::move(arr);
     }
     {
+        llvm::json::Object obj;
+        for (auto& [name, flags] : gts.genericFunctionParamTypeParams) obj[name] = flags;
+        root["generic_function_param_type_params"] = std::move(obj);
+    }
+    {
         llvm::json::Array arr;
         for (const auto& [name, instance] : gts.genericAggregateInstances)
         {
@@ -10140,6 +10168,9 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
     if (auto* arr = root->getArray("instantiated_generic_functions"))
         for (auto& elem : *arr)
             if (auto v = elem.getAsString()) gts.instantiatedGenericFunctions.insert(v->str());
+    if (auto* obj = root->getObject("generic_function_param_type_params"))
+        for (auto& [name, flags] : *obj)
+            if (auto v = flags.getAsString()) gts.genericFunctionParamTypeParams[name.str()] = v->str();
     if (auto* arr = root->getArray("generic_aggregate_instances"))
         for (auto& elem : *arr)
             if (auto* record = elem.getAsObject())

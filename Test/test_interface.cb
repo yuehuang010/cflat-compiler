@@ -6105,6 +6105,24 @@ IShape t522FunctionWideHeldGlobal()
     function<IShape(T522Wide)> f = t522HoldWide;
     return f(local);
 }
+// NBORROW: a '?:' of class-pointer locals returned as an interface takes the verdict each arm gets
+// returned alone; arms rooted in globals, parameters or a narrowed call result stay accepted.
+IShape nbTernGlobalLocals(int k) { Square* a = &t91GArr[0]; Square* b = t522GlobalSquare; return k == 0 ? a : b; }
+IShape nbTernParams(int k, Square* p, Square* q) { return k == 0 ? p : q; }
+IShape nbTernParamAndGlobal(int k, Square* p) { Square* a = t522GlobalSquare; return k == 0 ? p : a; }
+IShape nbTernNestedNonFrame(int k, Square* p) { Square* a = &t91GArr[0]; Square* b = t522GlobalSquare; return k == 0 ? a : (k == 1 ? b : p); }
+IShape nbTernUniqueParam(int k, unique<Square>* u) { Square* a = u->get(); Square* b = t522GlobalSquare; return k == 0 ? a : b; }
+IShape nbTernNarrowedCall(int k) { Square loc = default; Square* a = t522GlobalOf(&loc); Square* b = &t91GArr[0]; return k == 0 ? a : b; }
+IShape nbTernNarrowedLaterCall(int k) { Square loc = default; Square* a = t522GlobalLater(&loc); Square* b = &t91GArr[0]; return k == 0 ? b : a; }
+IShape nbTernSlotGlobals(int k) { Square* a = &t91GArr[0]; Square* b = t522GlobalSquare; IShape r = k == 0 ? a : b; return r; }
+IShape nbCoalesceGlobals(int k) { Square* a = k == 0 ? nullptr : &t91GArr[0]; Square* b = t522GlobalSquare; return a ?? b; }
+// A reassigned parameter that ends on caller-owned or global storage stays accepted.
+IShape nbParamResetBeforeReturn(Square* p) { Square* keep = p; Square x = default; p = &x; p->s = 1; p = keep; return p; }
+IShape nbParamDefaulted(Square* p) { if (p == nullptr) p = t522GlobalSquare; return p; }
+Square* nbRawParamResetBeforeReturn(Square* p) { Square* keep = p; Square x = default; p = &x; p->s = 1; p = keep; return p; }
+Square* nbRawParamToGlobal(Square* p) { p = &t91GArr[0]; return p; }
+Square* nbRawLocalAliasOfParam(Square* p) { Square x = default; Square* q = &x; q->s = 2; q = p; return q; }
+
 bool testInterfaceReturnCallBorrowAcceptSet()
 {
     t91GArr[0].s = 5;
@@ -6145,7 +6163,20 @@ bool testInterfaceReturnCallBorrowAcceptSet()
         && t522ClosureCopyGlobal().area() == 16 && t522ClosureCopySourceReassignedGlobal().area() == 16
         && t522SretCoercedGlobal().area() == 16 && t522RelayChain12Global().area() == 16
         && t522FluentChain10Global().area() == 16 && t522FunctionWideStructGlobal().area() == 16
-        && t522FunctionWideHeldGlobal().area() == 16;
+        && t522FunctionWideHeldGlobal().area() == 16
+        && nbTernGlobalLocals(0).area() == 25 && nbTernGlobalLocals(1).area() == 16
+        && nbTernParams(0, &sq, up).area() == 9 && nbTernParams(1, &sq, up).area() == 36
+        && nbTernParamAndGlobal(0, up).area() == 36 && nbTernParamAndGlobal(1, up).area() == 16
+        && nbTernNestedNonFrame(0, &sq).area() == 25 && nbTernNestedNonFrame(1, &sq).area() == 16
+        && nbTernNestedNonFrame(2, &sq).area() == 9
+        && nbTernUniqueParam(0, &u).area() == 36 && nbTernUniqueParam(1, &u).area() == 16
+        && nbTernNarrowedCall(0).area() == 16 && nbTernNarrowedCall(1).area() == 25
+        && nbTernNarrowedLaterCall(0).area() == 25 && nbTernNarrowedLaterCall(1).area() == 16
+        && nbTernSlotGlobals(0).area() == 25 && nbTernSlotGlobals(1).area() == 16
+        && nbCoalesceGlobals(0).area() == 16 && nbCoalesceGlobals(1).area() == 25
+        && nbParamResetBeforeReturn(&sq).area() == 9 && nbParamDefaulted(nullptr).area() == 16
+        && nbParamDefaulted(up).area() == 36 && nbRawParamResetBeforeReturn(&sq)->s == 3
+        && nbRawParamToGlobal(&sq)->s == 5 && nbRawLocalAliasOfParam(up)->s == 6;
     printf("%s: interface return call-borrow accept set\n", ok ? "PASS" : "FAIL");
     return ok;
 }

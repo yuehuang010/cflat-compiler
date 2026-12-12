@@ -55,6 +55,45 @@ inline int hsl(H a, H& r = hobj) { r.v = 9; return a.v * 10000 + r.v; }
 inline int hsc(H a, const H& r = hobj) { return a.v * 10000 + (&r == &hobj ? 1 : 0); }
 inline int hadl(H a, H b = H(hhelper() + hkk)) { return a.v * 10000 + b.v; }
 struct Holder { C c; };
+// AGGELIDE: an element call or a constructor argument call is captured into the brace wrapper.
+inline int inc(int x) { return x + 1; }
+inline C mkfp(int (*f)(int)) { return C(f(1)); }
+struct Outer { C c; int x; };
+struct CHolder { explicit CHolder(C x) : c(static_cast<C&&>(x)) {} C c; };
+struct CHHolder { CHolder ch; };
+struct Thr { int v; Thr(int t) : v(t) { if (t) throw 1; } };
+struct OuterT { C c; Thr t; };
+struct CHOuterT { CHolder ch; Thr t; };
+typedef int (*Cb)(int);
+inline int guarded(Cb f, int x) { try { return f(x); } catch (int) { return -1; } }
+// AGGELIDE2: a sole brace element call builds the constructor's by-value parameter in place.
+struct NC { C c; NC(int x) : c(x) {} NC(const NC&) = delete; NC(NC&&) = delete; };
+inline NC mknc(int x) { return NC(x); }
+struct UNC { C c; UNC(NC n) : c(n.c.v) {} };
+struct EXN { C c; explicit EXN(NC n) : c(n.c.v) {} };
+struct M { C c; M(int x) : c(x) {} };
+inline M mkm(int x) { return M(x); }
+struct UNM { C c; UNM(M m) : c(m.c.v) {} };
+struct FLD { int pad; C c; FLD(C x) : pad(0), c(static_cast<C&&>(x)) {} };
+inline C mkfp2(int (*f)(int), int k) { return C(f(k)); }
+// AGGELIDE3: a call into a deleted copy/move by-value parameter is made in the wrapper's argument.
+inline int ncv(NC n) { return n.c.v; }
+inline int ncv2(NC n, int k) { return n.c.v + k; }
+inline int ncvk(int k, NC n) { return k * 10 + n.c.v; }
+inline NC mkncT(int x, int t) { if (t) throw 1; return NC(x); }
+inline int ncvT(NC n, int t) { if (t) throw 1; return n.c.v; }
+inline NC mkncC(C c) { return NC(c.v + 10); }
+inline NC mkncR(const C& c) { return NC(c.v + 20); }
+inline int ncvv(NC a, NC b) { return a.c.v * 10 + b.c.v; }
+inline NC mkncCk(C c, int k) { return NC(c.v + k); }
+// AGGELIDE4: a captured call nested in a captured call (the inner one through its own free wrapper).
+inline NC passnc(NC n) { St::note(5); return NC(n.c.v + 1); }
+inline NC mkncN(int x) { St::note(7); return NC(x); }
+inline NC mkncNT(int x, int t) { if (t) throw 1; St::note(7); return NC(x); }
+// AGGELIDE4: two holders a brace builds in order; a noting class call (and a throwing one).
+struct CH2 { CHolder a; CHolder b; };
+inline C ntc(int x) { St::note(x); return C(x); }
+inline C nttc(int x, int t) { if (t) throw 1; St::note(x); return C(x); }
 }
 
 namespace copycount2 {

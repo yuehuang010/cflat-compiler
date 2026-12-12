@@ -121,6 +121,8 @@ std::string FlexibleArrayMemberLengthError(const LLVMBackend::TypeAndValue& type
 {
     if (!type.IsFlexibleArrayMember) return {};
     const std::string member = type.VariableName.empty() ? "<unknown>" : type.VariableName;
+    if (type.IsIncompleteArrayGlobal)
+        return std::format("array '{}' of unknown size has no known length", member);
     return std::format("flexible array member '{}' has no known length", member);
 }
 std::vector<antlr4::ParserRuleContext*> DirectOperandPostfixes(antlr4::tree::ParseTree* node)
@@ -6285,7 +6287,9 @@ void InferViewFieldMovePaths(antlr4::tree::ParseTree* node,
         return;
     // A local-declaration move copies a view (no sink), so it names no sink path.
     if (auto* move = AsRuleCtx<CFlatParser::MoveExpressionContext>(node);
-        move != nullptr && !MoveIsLocalDeclInitializer(move))
+        move != nullptr && !MoveIsLocalDeclInitializer(move)
+        && !(compiler != nullptr && ViewMoveIsPlainCopy(const_cast<LLVMBackend*>(compiler),
+                move, &allParams)))
         for (auto& param : allParams)
         {
             const std::string path = ViewFieldMovePath(

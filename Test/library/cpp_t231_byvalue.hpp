@@ -201,8 +201,26 @@ inline TernaryCnt& ternaryGetLvalue() noexcept { return ternaryRefObject; }
 inline TernaryCnt&& ternaryGetRvalue() noexcept { return static_cast<TernaryCnt&&>(ternaryRefObject); }
 inline int takeTernaryCnt(TernaryCnt value) noexcept { return value.v; }
 inline int readTernaryCnt(const TernaryCnt* value) noexcept { return value->v; }
+// TERNARY: a const& callee and a by-value factory for call-argument and tuple-element joins.
+inline int crefTernaryCnt(const TernaryCnt& value) noexcept { return value.v; }
+inline TernaryCnt mkTernaryCnt(int x) noexcept { return TernaryCnt(x); }
 struct TernaryHost { TernaryCnt a; };
 inline TernaryHost mkTernaryHost() noexcept { return TernaryHost{TernaryCnt(31)}; }
+// TERNARY2: an rvalue-reference callee and a host built from a value (legs 93180-93199).
+inline int rrefTernaryCnt(TernaryCnt&& value) noexcept { return value.v; }
+inline TernaryHost mkTernaryHostV(int x) noexcept { return TernaryHost{TernaryCnt(x)}; }
+inline TernaryHost ternaryHostG{TernaryCnt(41)};
+inline TernaryHost ternaryHostG2{TernaryCnt(42)};
+inline TernaryHost& refTernaryHost() noexcept { return ternaryHostG; }
+inline TernaryHost& refTernaryHost2() noexcept { return ternaryHostG2; }
+// TERNARY4: a `T&&` host result and a host nested in a host (legs 93221-93237).
+inline TernaryHost&& rrefTernaryHost() noexcept { return static_cast<TernaryHost&&>(ternaryHostG); }
+inline const TernaryHost&& crrefTernaryHost() noexcept { return static_cast<const TernaryHost&&>(ternaryHostG); }
+struct TernaryHostHost { TernaryHost h; };
+inline TernaryHostHost mkTernaryHostHost(int x) noexcept { return TernaryHostHost{TernaryHost{TernaryCnt(x)}}; }
+inline TernaryHostHost ternaryHostHostG{TernaryHost{TernaryCnt(43)}};
+inline TernaryHostHost&& rrefTernaryHostHost() noexcept { return static_cast<TernaryHostHost&&>(ternaryHostHostG); }
+inline const TernaryHostHost&& crrefTernaryHostHost() noexcept { return static_cast<const TernaryHostHost&&>(ternaryHostHostG); }
 class TernaryDerived : public TernaryCnt
 {
 public:
@@ -223,4 +241,8 @@ public:
     inline ~TCopy() noexcept { ++dt; }
     int v;
 };
+// TERNARY2: a C++ class whose copy may throw, passed by value to native CFlat callees.
+struct TernaryHT { CntA c; TCopy t; };
+inline TernaryHT mkTernaryHT() { TernaryHT h; h.c.v = 9; return h; }
+inline void resetTernaryHT() noexcept { CntA::reset(); TCopy::made = 0; TCopy::dt = 0; }
 }

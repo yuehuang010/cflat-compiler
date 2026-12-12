@@ -132,6 +132,24 @@
       "Leaf",
       "Leaf"
     ],
+    "argumentarg0ofarg1cc...aluetoarg7explicitly98ebb3bb2faff57c": [
+      "1",
+      "cxxcall.takeEV6",
+      "cxxcall.CIV5",
+      "operator int",
+      "int",
+      "x",
+      "cxxcall.E5",
+      "cxxcall.E5"
+    ],
+    "argumentarg0ofarg1th...samutablearg5oracopyf0ddf38adf36f0c7": [
+      "1",
+      "cxxcall.wr5",
+      "double",
+      "d",
+      "double",
+      "double"
+    ],
     "armsdifferinownershi...dmakebotharmsborrows33877404c72b56a3": [
       "new PtrJoinNode()",
       "borrowed"
@@ -759,6 +777,10 @@
     "cannotstoreanaliasva...independentownedcopy84aef4fa68ee66af": [
       "aliasReturnProbePick"
     ],
+    "cannotstoreanaliasva...sfromwithmoveinsteadba4563396ffe0a0f": [
+      "aliasReturnProbePick",
+      "AliasReturnProbe"
+    ],
     "cannotstoreathatjoin...ndependentownedvalue71d560cf28a01507": [
       "JoinBox",
       "an owning variable",
@@ -1230,6 +1252,12 @@
       "T407Holder",
       "T407D",
       "T407Holder"
+    ],
+    "theconversiontemplat...onvertatemporaryarg3aa419408b90cb002": [
+      "double",
+      "&",
+      "cxxcall.CTL7",
+      "no viable conversion from returned value of type 'cxxcall::CTL7' to function return type 'double'"
     ],
     "unknowntypearg0": [
       "GiDeadOnly__i32"
@@ -2308,6 +2336,8 @@
     "arg0thecdefinitionse...moduleflagsorsymbolsf8f4cb84892a598d": "{0}: the C++ definitions emitted for an imported header could not be linked into this program (conflicting module flags or symbols).",
     "arg0thecdefinitionse...uldnotbereadbackarg11132800ef91716b3": "{0}: the C++ definitions emitted for an imported header could not be read back: {1}",
     "arg0wasrefusedearlie...inactemplateargument08a79c9c35f57ae4": "'{0}' was refused earlier in this compile because '{1}' was incomplete at that point; declare '{2}' before its first use in a C++ template argument",
+    "argumentarg0ofarg1cc...aluetoarg7explicitly98ebb3bb2faff57c": "argument {0} of '{1}': C++ class '{2}' converts through '{3}' to '{4}', and no implicit conversion reaches the enum parameter '{5}' of type '{6}' (clang: no viable conversion); cast the converted value to '{7}' explicitly.",
+    "argumentarg0ofarg1th...samutablearg5oracopyf0ddf38adf36f0c7": "argument {0} of '{1}': the const '{2}' value cannot bind the non-const reference parameter '{3}' of type '{4}&' (clang: binding drops 'const' qualifier); pass a mutable '{5}' or a copy.",
     "argumentforinterface...hasnoresolvedstorage7ebcdaffd59e5355": "argument for interface parameter '{0}' of {1} has no resolved storage",
     "armsdifferinownershi...dmakebotharmsborrows33877404c72b56a3": "'?:' arms differ in ownership: '{0}' allocates a value the join cannot own and '{1}' is a borrow of an existing value, so the allocating arm leaks whenever it is taken. Either 'move' the borrowed side into a fresh value so both arms own, or allocate into a named owner before the '?:' and make both arms borrows.",
     "armsdifferinownershi...rmakebotharmsborrows499fceef95c57fab": "'?:' arms differ in ownership: '{0}' is an owning value and '{1}' is a borrow of an existing value. Either 'move' the borrowed side into a fresh value so both arms own, or make both arms borrows.",
@@ -2445,6 +2475,7 @@
     "cannotreturnthisvalu...ecabireturnaggregateaeb4fb26a401f892": "cannot return this value from extern function: it does not match the C ABI return aggregate",
     "cannotreturnthisvalu...rntypeoffunctionarg0e2e1290e116bcbfc": "cannot return this value: its type does not match the declared return type of function '{0}'",
     "cannotstoreanaliasva...independentownedcopy84aef4fa68ee66af": "cannot store an 'alias' value '{0}' into an owning parameter; it borrows storage it does not own and would dangle. Use '.copy()' for an independent owned copy.",
+    "cannotstoreanaliasva...sfromwithmoveinsteadba4563396ffe0a0f": "cannot store an 'alias' value '{0}' into an owning parameter; it borrows storage it does not own and would dangle. '{1}' cannot be copied, so pass the value it borrows from with 'move' instead.",
     "cannotstoreathatjoin...ndependentownedvalue71d560cf28a01507": "cannot store a '?:' that joins two borrowed '{0}' arms into {1}; the destination's destructor would free a value its existing owner still frees. Assign each arm in its own branch, 'move' each arm into a fresh owned value, declare the function 'alias' to hand the borrow through, or write a 'copy()' method for '{2}' and copy the arm into an independent owned value.",
     "cannotstorenewarg0ni...heelementtypesdiffer50877848c28b7c8c": "cannot store 'new {0}[n]' into '{1}': the element types differ",
     "cannotuseadefaultoft...ereconstructitasarg3f975aa470331f4c1": "cannot use a default of type '{0}' for parameter {1} of type '{2}': no implicit conversion applies here - construct it as '{3}(...)'",
@@ -2589,6 +2620,7 @@
     "switchexpressionmustbeanintegertype": "switch expression must be an integer type",
     "thecclassarg0hasnode...rsocflatcannotcallitd92871eaa171e095": "the C++ class '{0}' has no default constructor, so cflat cannot call it",
     "theconstructorofarg0...oldthevaluebypointer5d5e6d6cb5138938": "the constructor of '{0}' returns the object by value, which would leave its stored closure pointing at the constructor's temporary ('this' captured in {1}'s constructor); declare a 'Lambda' field directly in '{2}' so it is built in place, or hold the value by pointer",
+    "theconversiontemplat...onvertatemporaryarg3aa419408b90cb002": "the conversion template 'operator {0}{1}' of C++ class '{2}' cannot convert a temporary: {3}",
     "unclosedcheckforamissingclosingbrace": "unclosed '{{' - check for a missing closing brace",
     "unexpectedcharacterarg0": "unexpected character: {0}",
     "unknownfunctionarg0": "unknown function '{0}'",

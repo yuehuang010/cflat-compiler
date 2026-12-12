@@ -49,6 +49,9 @@ public:
                       std::string& error);
     // Every clang error and note the newest ParseRequest reported (empty on a clean parse).
     const std::string& LastRequestDiagnostics() const;
+    // Whether the newest ParseRequest left state in this TU beyond its own top-level decls of a
+    // failed (cleaned up) chunk: a kept chunk, an instantiation, an entered file, a macro, ...
+    bool LastRequestLeftState() const;
     struct DiagnosticGroup
     {
         std::string text;                // the error line, then its notes

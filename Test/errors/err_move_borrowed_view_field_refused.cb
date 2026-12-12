@@ -1,0 +1,86 @@
+// A `move` of a borrowed view field stays refused wherever it is not a copy destination:
+// a move-sink argument, a global, a field, a return, a param, a method, a mixed overload set,
+// a static local, a ternary arm and a lambda body. Each block pins the master message.
+struct VfrH { int[] v = default; };
+struct VfrK { int[] w = default; };
+int[] vfrGlobal = default;
+int vfrTakeMove(move int[] v) { return v[0]; }
+int vfrTake(int[] v) { return v[0]; }
+int vfrTake(move int[] v) { return v[0] + 1; }
+struct VfrM { int m(int[] v) { return v[0]; } };
+
+expect_error("cannot 'move' field 'VfrH.v' through borrowed parameter 'p'") {
+    int vfrSink(VfrH* p) { return vfrTakeMove(move p->v); }
+}
+expect_error("cannot 'move' field 'VfrH.v' through borrowed parameter 'p'") {
+    void vfrGlobalStore(VfrH* p) { vfrGlobal = move p->v; }
+}
+expect_error("cannot 'move' field 'VfrH.v' through borrowed parameter 'p'") {
+    void vfrFieldStore(VfrH* p, VfrK* k) { k->w = move p->v; }
+}
+expect_error("cannot 'move' field 'VfrH.v' through borrowed parameter 'p'") {
+    int[] vfrReturn(VfrH* p) { return move p->v; }
+}
+expect_error("cannot 'move' field 'VfrH.v' through borrowed parameter 'p'") {
+    void vfrParamStore(VfrH* p, int[] q) { q = move p->v; }
+}
+expect_error("cannot 'move' field 'VfrH.v' through borrowed parameter 'p'") {
+    int vfrMethod(VfrH* p, VfrM* m) { return m->m(move p->v); }
+}
+expect_error("cannot 'move' field 'VfrH.v' through borrowed parameter 'p'") {
+    int vfrMixed(VfrH* p) { return vfrTake(move p->v); }
+}
+expect_error("cannot 'move' field 'VfrH.v' through borrowed parameter 'p'") {
+    int vfrStatic(VfrH* p) { static int[] r = default; r = move p->v; return r[0]; }
+}
+expect_error("cannot 'move' field 'VfrH.v' through borrowed parameter 'p'") {
+    int vfrTernary(VfrH* p, bool c) { int[3] s = {1, 2, 3}; int[] r = s; r = c ? move p->v : r; return r[0]; }
+}
+expect_error("cannot 'move' field 'VfrH.v' through borrowed parameter 'p'") {
+    void vfrLambda(VfrH* p) { int[] r = default; function<void()> l = () => { r = move p->v; }; l(); }
+}
+// Round 3: a borrowed view-field copy into a local carries the field provenance (decl and assign forms alike),
+// so a later sink of that local is refused with the same message.
+expect_error("cannot 'move' field 'VfrH.v' through borrowed parameter 'p'") {
+    int vfrDeclThenSink(VfrH* p) { int[] r = move p->v; return vfrTakeMove(move r); }
+}
+expect_error("cannot 'move' field 'VfrH.v' through borrowed parameter 'p'") {
+    int vfrAssignThenSink(VfrH* p) { int[] r = default; r = move p->v; return vfrTakeMove(move r); }
+}
+// Round 4: a nested store does not clear the provenance: one borrowed arm keeps the merge refused.
+expect_error("cannot 'move' field 'VfrH.v' through borrowed parameter 'p'") {
+    int vfrIfElseThenSink(VfrH* p, int c) { int[] r = default; if (c == 0) r = p->v; else r = new int[3]; return vfrTakeMove(move r); }
+}
+// VIEWTERN: a `?:` / `??` join assigned to a local view takes the provenance of any borrowed-field arm
+// (either arm, nested, parenthesized, `??` either side), so a later sink of that local is refused.
+int[] vfrJoinMk() { int[] n = new int[3]; n[0] = 4; n[2] = 6; return n; }
+expect_error("cannot 'move' field 'VfrH.v' through borrowed parameter 'p'") {
+    int vfrJoinTrueArm(VfrH* p, int c) { int[] r = default; r = c > 0 ? p->v : vfrJoinMk(); return vfrTakeMove(move r); }
+}
+expect_error("cannot 'move' field 'VfrH.v' through borrowed parameter 'p'") {
+    int vfrJoinFalseArm(VfrH* p, int c) { int[] r = default; r = c > 0 ? vfrJoinMk() : p->v; return vfrTakeMove(move r); }
+}
+expect_error("cannot 'move' field 'VfrH.v' through borrowed parameter 'p'") {
+    int vfrJoinAfterCopy(VfrH* p, int c) { int[] r = default; r = p->v; r = c > 0 ? p->v : vfrJoinMk(); return vfrTakeMove(move r); }
+}
+expect_error("cannot 'move' field 'VfrH.v' through borrowed parameter 'p'") {
+    int vfrJoinNestedTrue(VfrH* p, int c) { int[] r = default; r = c > 0 ? (c > 1 ? p->v : vfrJoinMk()) : vfrJoinMk(); return vfrTakeMove(move r); }
+}
+expect_error("cannot 'move' field 'VfrH.v' through borrowed parameter 'p'") {
+    int vfrJoinNestedFalse(VfrH* p, int c) { int[] r = default; r = c > 5 ? vfrJoinMk() : (c > 1 ? vfrJoinMk() : p->v); return vfrTakeMove(move r); }
+}
+expect_error("cannot 'move' field 'VfrH.v' through borrowed parameter 'p'") {
+    int vfrJoinParen(VfrH* p, int c) { int[] r = default; r = (c > 0 ? p->v : vfrJoinMk()); return vfrTakeMove(move r); }
+}
+expect_error("cannot 'move' field 'VfrH.v' through borrowed parameter 'p'") {
+    int vfrJoinCoalesceLeft(VfrH* p) { int[] r = default; r = p->v ?? vfrJoinMk(); return vfrTakeMove(move r); }
+}
+expect_error("cannot 'move' field 'VfrH.v' through borrowed parameter 'p'") {
+    int vfrJoinCoalesceRight(VfrH* p) { int[] r = default; r = vfrJoinMk() ?? p->v; return vfrTakeMove(move r); }
+}
+expect_error("cannot 'move' field 'VfrH.v' through borrowed parameter 'p'") {
+    int vfrJoinInIf(VfrH* p, int c) { int[] r = default; if (c > 0) { r = c > 1 ? p->v : vfrJoinMk(); } return vfrTakeMove(move r); }
+}
+expect_error("cannot 'move' field 'VfrH.v' through borrowed parameter 'p'") {
+    int vfrJoinCopied(VfrH* p, int c) { int[] r = default; r = c > 0 ? p->v : vfrJoinMk(); int[] s = default; s = r; return vfrTakeMove(move s); }
+}

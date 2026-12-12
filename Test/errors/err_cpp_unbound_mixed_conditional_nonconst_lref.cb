@@ -1,5 +1,9 @@
 import cpp "cpp_interop_lastuse.h";
 import cpp "cpp_interop_refdef.hpp";
+import cpp "cpp_copycount.hpp";
+
+// AGGELIDE3: a later argument writes the class lvalue a by-value parameter copies (the wrapper would copy late).
+int aggelideBump(copycount.C* p) { p.v = p.v + 50; return 1; }
 
 extern int main()
 {
@@ -43,6 +47,19 @@ extern int main()
     expect_error("a '?:' argument of C++ 't518refdef.tconv' cannot be checked against its parameter type in this call form") {
         t418.Val x = t418.Val(7);
         t518refdef.tconv<int>(false ? default : x, 2);
+    }
+    expect_error("C++ free function 'copycount.ncv' could not be bound (clang: call to deleted constructor of 'NC')") {
+        copycount.C lv = copycount.C(1);
+        int v = copycount.ncv(copycount.mkncCk(lv, aggelideBump(&lv)));
+    }
+    expect_error("C++ free function 'copycount.ncv' could not be bound (clang: call to deleted constructor of 'NC')") {
+        copycount.C lv = copycount.C(1);
+        int v = copycount.ncv(copycount.mkncCk(lv, copycount.bump(&lv.v)));
+    }
+    expect_error("C++ free function 'copycount.ncv' could not be bound (clang: call to deleted constructor of 'NC')") {
+        copycount.C lv = copycount.C(1);
+        int* pv = &lv.v;
+        int v = copycount.ncv(copycount.mkncCk(lv, (*pv)++));
     }
     return 0;
 }

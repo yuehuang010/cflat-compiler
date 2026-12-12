@@ -2,9 +2,12 @@
 #pragma warning(disable: 4244 4267)
 #include <bit>
 #include <cctype>
+#include <cstdlib>
+#include <memory>
 #include <thread>
 #include <fstream>
 #include <iterator>
+#include <llvm/Demangle/Demangle.h>
 #include <llvm/Support/xxhash.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/LLVMContext.h>
@@ -1271,13 +1274,27 @@ bool LLVMBackend::SpellCxxBraceDeferredConstruction(const NamedVariable& constru
             for (size_t i = 0; i < children.size(); ++i)
             {
                 const NamedVariable& child = children[i];
+                if (i >= 2 && child.IsCxxDirectConstruction)
+                {
+                    // A class argument built here lives to the end of the full expression, like the
+                    // by-value parameter clang builds; the callable takes its address.
+                    std::string nested, type;
+                    if (!CxxSpellingForCflatType(child.CxxDirectConstructionType, type)
+                        || !SpellCxxBraceDeferredConstruction(child, nextParameter, parameterTypes,
+                            forwarded, nested, error))
+                        return false;
+                    // No builtin (the wrapper may name only its includes); no overloaded `operator&`.
+                    names.push_back("[](" + type + "&& t) { return reinterpret_cast<" + type
+                        + "*>(&reinterpret_cast<char&>(t)); }(" + nested + ")");
+                    continue;
+                }
                 std::string spelling;
                 if (i == 0)
                     spelling = "int";
                 else if (i == 1 || child.TypeAndValue.IsFunctionPointer
                     || IsCxxFunctionDesignatorArgument(child))
                 {
-                    if (!CxxThinFunctionPointerSpelling(child.TypeAndValue, spelling))
+                    if (!CxxThinFunctionPointerSpelling(child.TypeAndValue, spelling, false, i == 1))
                         return false;
                 }
                 else
@@ -1285,19 +1302,30 @@ bool LLVMBackend::SpellCxxBraceDeferredConstruction(const NamedVariable& constru
                     const TypeAndValue& type = child.TypeAndValue;
                     if (!CxxBraceDeferredParameterSpelling(type, spelling)) return false;
                 }
-                names.push_back("p" + std::to_string(nextParameter++));
+                const std::string name = "p" + std::to_string(nextParameter++);
+                // A callable taking a function pointer has no CFlat import spelling: it crosses
+                // as `void *` and is cast back to its function type inside the wrapper.
+                const auto& params = child.TypeAndValue.FuncPtrParams;
+                if (i == 1 && std::any_of(params.begin(), params.end(),
+                        [](const TypeAndValue::FuncPtrParam& p) { return p.FunctionTypeSignature != nullptr; }))
+                {
+                    names.push_back("reinterpret_cast<" + spelling + ">(" + name + ")");
+                    parameterTypes.push_back("void *");
+                    if (forwarded != nullptr)
+                    {
+                        NamedVariable opaque = child;
+                        opaque.TypeAndValue = TypeAndValue{ .TypeName = "void", .Pointer = true, .PointerDepth = 1 };
+                        forwarded->push_back(std::move(opaque));
+                    }
+                    continue;
+                }
+                names.push_back(name);
                 parameterTypes.push_back(std::move(spelling));
                 if (forwarded != nullptr) forwarded->push_back(child);
             }
             const std::string& shape = construction.CxxDeferredTernaryShape;
-            if (shape == "@F1")
-            {
-                expression = names[1] + "(";
-                for (size_t i = 2; i < names.size(); ++i)
-                    expression += (i == 2 ? "" : ", ") + names[i];
-                expression += ")";
-                return true;
-            }
+            if (shape.starts_with("@F1"))
+                return SpellCxxCapturedCallShape(shape, names, expression);
             expression.clear();
             for (size_t at = 0; at < shape.size(); )
             {
@@ -1578,6 +1606,58 @@ bool LLVMBackend::IsBareNullptrBraceLiteral(const NamedVariable& element)
             && llvm::isa_and_nonnull<llvm::ConstantPointerNull>(element.Primary);
 }
 
+bool LLVMBackend::CxxConditionalFunctionArms(const llvm::Value* value, std::string& text) const
+{
+        // `c ? f : g` over named functions: every leaf of the select / phi join is a Function.
+        std::vector<std::string> arms;
+        bool allFunctions = true;
+        auto collect = [&](auto&& self, const llvm::Value* current, int depth) -> void {
+            current = current != nullptr ? current->stripPointerCasts() : nullptr;
+            if (current == nullptr || depth > 8) { allFunctions = false; return; }
+            if (const auto* fn = llvm::dyn_cast<llvm::Function>(current))
+            {
+                // C++ arms: Itanium (`_Z`) or MS-ABI (`?`) names, demangled to source spelling.
+                const std::string symbol = fn->getName().str();
+                std::string spelled;
+                if (symbol.starts_with("_Z")) spelled = llvm::demangle(symbol);
+                else if (symbol.starts_with('?'))
+                {
+                    int status = 0;
+                    std::unique_ptr<char, void (*)(void*)> text(llvm::microsoftDemangle(symbol, nullptr,
+                        &status, static_cast<llvm::MSDemangleFlags>(
+                            llvm::MSDF_NoCallingConvention | llvm::MSDF_NoAccessSpecifier)), std::free);
+                    if (status == llvm::demangle_success && text) spelled = text.get();
+                }
+                else spelled = SpellFunctionSymbol(*this, symbol);
+                // A mangled name that did not demangle is never printed raw; a plain symbol is the source name.
+                const bool mangled = symbol.starts_with("_Z") || symbol.starts_with('?');
+                if (spelled.empty() || (mangled && spelled == symbol)) spelled = "a C++ function";
+                std::string arm = "'" + spelled + "'";
+                if (std::find(arms.begin(), arms.end(), arm) == arms.end()) arms.push_back(arm);
+            }
+            else if (const auto* select = llvm::dyn_cast<llvm::SelectInst>(current))
+            {
+                self(self, select->getTrueValue(), depth + 1);
+                self(self, select->getFalseValue(), depth + 1);
+            }
+            else if (const auto* phi = llvm::dyn_cast<llvm::PHINode>(current))
+            {
+                if (phi->getNumIncomingValues() == 0) allFunctions = false;
+                for (const llvm::Value* incoming : phi->incoming_values())
+                    self(self, incoming, depth + 1);
+            }
+            else allFunctions = false;
+        };
+        if (value == nullptr || (!llvm::isa<llvm::SelectInst>(value) && !llvm::isa<llvm::PHINode>(value)))
+            return false;
+        collect(collect, value, 0);
+        if (!allFunctions || arms.empty()) return false;
+        text = "the conditional over " + arms.front();
+        for (size_t i = 1; i < arms.size(); ++i)
+            text += (i + 1 == arms.size() ? " and " : ", ") + arms[i];
+        return true;
+}
+
 bool LLVMBackend::RequestCxxDirectBraceConstructor(
         const std::string& typeName, std::vector<NamedVariable>& elements,
         const std::string& initializerList, bool copyListInit, std::string& wrapperName,
@@ -1787,13 +1867,38 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
                 if (elementIsFunctionReference[i]
                     && !CxxThinFunctionPointerSpelling(type, spelling))
                 {
+                    // A conditional over functions with no single signature has no reference type to bind.
+                    std::string arms;
+                    if (elements[i].Storage == nullptr && !IsCxxFunctionDesignatorArgument(elements[i])
+                        && CxxConditionalFunctionArms(elements[i].Primary, arms))
+                    {
+                        error = std::format("C++ brace element {} of '{}' cannot bind {}: it has no single "
+                            "C++ signature, so use one named function of the field's type",
+                            i + 1, DisplayCxxClassName(typeName), arms);
+                        return false;
+                    }
                     // An existing C++ function reference (no CFlat spelling): bind by reference, clang checks it.
                     elementIsFunctionReference[i] = false;
                     spelling = targetType;
                 }
                 else if (elementIsFunctionReference[i])
                 {
-                    if (!IsCxxFunctionDesignatorArgument(elements[i])
+                    // `c ? f : g` over named functions joins designators only (select / phi of functions).
+                    auto designatorJoin = [](auto&& self, llvm::Value* value, int depth) -> bool {
+                        value = value != nullptr ? value->stripPointerCasts() : nullptr;
+                        if (value == nullptr || depth > 8) return false;
+                        if (llvm::isa<llvm::Function>(value)) return true;
+                        if (auto* select = llvm::dyn_cast<llvm::SelectInst>(value))
+                            return self(self, select->getTrueValue(), depth + 1)
+                                && self(self, select->getFalseValue(), depth + 1);
+                        if (auto* phi = llvm::dyn_cast<llvm::PHINode>(value))
+                            return phi->getNumIncomingValues() != 0
+                                && std::all_of(phi->incoming_values().begin(), phi->incoming_values().end(),
+                                       [&](llvm::Value* incoming) { return self(self, incoming, depth + 1); });
+                        return false;
+                    };
+                    if (!(IsCxxFunctionDesignatorArgument(elements[i])
+                            || designatorJoin(designatorJoin, elements[i].Primary, 0))
                         || elements[i].Storage != nullptr)
                     {
                         error = "cannot bind a C++ function reference to a function pointer value; use a named function";
@@ -4026,7 +4131,7 @@ bool LLVMBackend::RequestCxxOperatorArrow(const std::string& typeName, std::stri
 
 bool LLVMBackend::RequestCxxConversionOperatorTemplate(const std::string& typeName,
         const std::string& targetType, bool receiverConst, bool allowExplicit,
-        std::string& wrapperName, std::string& error)
+        std::string& wrapperName, std::string& error, bool lvalueReference, bool rvalueReceiver)
 {
         wrapperName.clear();
         error.clear();
@@ -4046,14 +4151,22 @@ bool LLVMBackend::RequestCxxConversionOperatorTemplate(const std::string& typeNa
         }
         const std::string key = typeName + "|conversion-template|" + targetType + "|"
             + (receiverConst ? "const|" : "mutable|")
-            + (allowExplicit ? "explicit" : "implicit");
+            + (allowExplicit ? "explicit" : "implicit") + (lvalueReference ? "|lref" : "")
+            + (rvalueReceiver ? "|rvalue" : "");
         wrapperName = std::format("__cflat_convop_{:016x}", HashWrapperKey(key));
+        if (!rvalueReceiver)
+            cxxConversionTemplateRequests_[wrapperName] = { typeName, targetType, receiverConst, allowExplicit,
+                                                            lvalueReference };
+        // clang deduces `operator T&()` from the referent ([temp.deduct.conv] 1) and binds it directly.
+        if (lvalueReference) targetSpelling += "&";
         const std::string receiverType = receiverConst ? "const " + ownerSpelling : ownerSpelling;
+        // CXXCALL7: a temporary receiver is converted as the xvalue it is (its ref-qualifier decides).
+        const std::string object = rvalueReceiver ? "static_cast<" + receiverType + "&&>(p0)" : "p0";
         const std::string body = allowExplicit
-            ? "return static_cast<" + targetSpelling + ">(p0);"
-            : "return p0;";
+            ? "return static_cast<" + targetSpelling + ">(" + object + ");"
+            : "return " + object + ";";
         const std::string wrapperSource = "extern \"C\" __attribute__((weak)) "
-            + targetSpelling + " " + wrapperName + "(" + receiverType + "& p0) { "
+            + targetSpelling + " " + wrapperName + "(" + receiverType + (rvalueReceiver ? "&& p0) { " : "& p0) { ")
             + body + " }\n";
         CxxRequestGroup group = MakeCxxClassRequestGroup(ownerGroup->second, typeName);
         if (group.headers.empty())
@@ -4158,6 +4271,9 @@ bool LLVMBackend::TryBindCxxFunction(const std::string& functionName)
             raw.selectedCalleeDefaults = stored.selectedCalleeDefaults;
             raw.selectedCalleeSymbol = stored.selectedCalleeSymbol;
             raw.selectedBodyCalleeSymbol = stored.selectedBodyCalleeSymbol;
+            raw.selectedStaticCalleeType = stored.selectedStaticCalleeType;
+            raw.selectedStaticCalleeIsTemplate = stored.selectedStaticCalleeIsTemplate;
+            raw.selectedCalleeDeducedParams = stored.selectedCalleeDeducedParams;
             raw.selectedCalleeOperator = stored.selectedCalleeOperator;
             for (const TypeAndValue& param : stored.params)
                 raw.paramNames.push_back(param.VariableName);
@@ -4383,6 +4499,7 @@ void LLVMBackend::RememberCxxGroupClosureContent(size_t group, const std::vector
         for (const CHeaderDep& dep : deps)
             g.closureContent[NormalizeCxxOwnershipPath(dep.path)] = dep.hash;
         g.closureHashFiles = static_cast<size_t>(-1);
+        ++cxxClosureContentGeneration_;
 }
 
 /*
@@ -4773,6 +4890,29 @@ bool LLVMBackend::RequestCxxForeignType(const std::string& cflatName, const std:
             g.type.VariableName = cflatName;
             RegisterCGlobals({ g }, group.headers.empty() ? cflatName : group.headers.front());
             cxxForeignRequests_[cflatName] = "";
+            // CXXCALL: a dynamic thread_local is read through a generated accessor, whose body clang
+            // lowers through the TLS wrapper (lazy per-thread initialization).
+            if (g.isThreadLocal && symbolSink_ == nullptr)
+                if (auto* global = llvm::dyn_cast_or_null<llvm::GlobalVariable>(
+                        GetGlobalVariableNV(cflatName).Storage);
+                    global != nullptr && !cxxThreadLocalAccessors_.contains(global->getName().str()))
+                {
+                    const std::string accessor = std::format("__cflat_tls_{:016x}",
+                        HashWrapperKey(group.headers.empty() ? cxxSpelling : group.headers.front() + "|" + cxxSpelling));
+                    // The request spells the object as `decltype(ns::v)`.
+                    std::string object = cxxSpelling;
+                    if (object.starts_with("decltype(") && object.ends_with(")"))
+                        object = object.substr(9, object.size() - 10);
+                    const std::string source = "extern \"C\" __attribute__((weak)) void* " + accessor
+                        + "() { return (void*)__builtin_addressof(" + object + "); }\n";
+                    CSigEntry accessorSig;
+                    std::string accessorError;
+                    if (RequestGeneratedCxxWrapper(group, source, accessor, "TLS", accessorSig, accessorError))
+                    {
+                        cxxThreadLocalAccessors_[global->getName().str()] = accessor;
+                        cxxThreadLocalNames_[global->getName().str()] = cflatName;
+                    }
+                }
             return GetGlobalVariableNV(cflatName).Storage != nullptr
                 || fail(std::format("'{}' is not a constant of a supported type", cxxSpelling));
         };
@@ -4834,9 +4974,10 @@ bool LLVMBackend::RequestCxxForeignType(const std::string& cflatName, const std:
                                                  needDefinitions, explicitInstantiation, tentative,
                                                  extraSource, prefixSource, persistOnSuccess,
                                                  ownershipProbe);
-                // A refused owner probe served from disk never put its failing chunk into this
-                // group's TU; the TU's next live request replays it first (DrainServedOwnerProbes).
+                // A served refused owner probe whose cold chunk left TU state is replayed into this
+                // group's live TU before its next live request (DrainServedOwnerProbes); a stateless one is not.
                 if (ownershipProbe && incrementalRequests && incrementalSpellingSafe
+                    && negative.macros.front().value != kNegativeCxxRequestLeftNoState
                     && !cxxDemandLiveKeys_.contains(negativeKey)
                     && servedOwnerProbeKeys_.insert(negativeKey).second)
                     pendingServedOwnerProbes_.push_back(
@@ -4844,11 +4985,17 @@ bool LLVMBackend::RequestCxxForeignType(const std::string& cflatName, const std:
                 return fail(negative.macros.front().file);
             }
         }
+        // Stage 1's verdict on the live TU, read before any later request overwrites it.
+        bool stage1LeftState = true;
         auto failDeterministic = [&](std::string why) {
             CFileSigCacheEntry negative;
             CMacroEntry marker;
             marker.name = kNegativeCxxRequestMarker;
             marker.file = why;
+            if (!stage1LeftState) marker.value = kNegativeCxxRequestLeftNoState;
+            if (verbose && ownershipProbe)
+                std::cout << std::format("[verbose] C++ owner probe '{}' refused, {} TU state\n",
+                                         cxxSpelling, stage1LeftState ? "left" : "left no");
             negative.macros.push_back(std::move(marker));
             StoreCxxTypeRequestCache(group, negativeKey, /*emitDefinitions*/ false,
                                      std::move(negative), /*allowDisk*/ true, nullptr);
@@ -4949,6 +5096,7 @@ bool LLVMBackend::RequestCxxForeignType(const std::string& cflatName, const std:
                                             effectivePrefixSource))
                         return fail(std::format("C++ type '{}' could not be parsed: {}",
                                                 cxxSpelling, error));
+                    stage1LeftState = lastCxxTypeRequestLeftState_;
                     if (!probe.invalidCxxTypeRequestError.empty())
                     {
                         if (probe.invalidCxxTypeRequestError.find(

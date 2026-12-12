@@ -440,6 +440,40 @@ bool MainListener::IsFollowedByCall(CFlatParser::PostfixExpressionContext* ctx, 
         return IsFollowedByToken(ctx, child, CFlatParser::LeftParen);
     }
 
+/*
+ * Per template parameter, whether its declared type names one of the function's type parameters
+ * (`T v`, `T* p`, `Box<T> b`): read from the type-name nodes of its declaration specifiers.
+ * Those keep today's C++ const deduction; a concrete `F* p` judges a const result like any CFlat
+ * parameter. A variadic tail past the record keeps the exemption.
+ */
+void MainListener::RecordGenericParameterTypeParams(const std::string& mangledName,
+        CFlatParser::FunctionDefinitionContext* tmplCtx, const std::vector<std::string>& typeParams,
+        const std::vector<std::string>& valueParams) {
+        auto& record = compilerLLVM->gts.genericFunctionParamTypeParams;
+        record.erase(mangledName);
+        auto* typeList = tmplCtx->parameterTypeList();
+        if (typeList == nullptr || typeList->parameterList() == nullptr) return;
+        std::unordered_set<std::string> typeNames;
+        for (size_t i = 0; i < typeParams.size(); ++i)
+            if (i >= valueParams.size() || valueParams[i].empty()) typeNames.insert(typeParams[i]);
+        std::function<bool(antlr4::tree::ParseTree*)> namesTypeParam = [&](antlr4::tree::ParseTree* node) {
+            antlr4::tree::TerminalNode* name = nullptr;
+            if (auto* generic = dynamic_cast<CFlatParser::GenericIdentifierContext*>(node))
+                name = generic->Identifier();
+            else if (auto* typedefName = dynamic_cast<CFlatParser::TypedefNameContext*>(node))
+                name = typedefName->Identifier();
+            if (name != nullptr && typeNames.count(name->getText()) != 0) return true;
+            for (auto* child : node->children)
+                if (namesTypeParam(child)) return true;
+            return false;
+        };
+        std::string flags;
+        for (auto* parameter : typeList->parameterList()->parameterDeclaration())
+            flags += parameter->declarationSpecifiers() != nullptr
+                && !namesTypeParam(parameter->declarationSpecifiers()) ? '0' : '1';
+        record[mangledName] = std::move(flags);
+    }
+
 std::string MainListener::InstantiateGenericFunction(const std::string& baseName,
         const std::vector<std::string>& spelledArgs, size_t candidateIndex) {
         if (StackBytesRemaining() < kMinStackHeadroomBytes)
@@ -582,6 +616,7 @@ std::string MainListener::InstantiateGenericFunction(const std::string& baseName
         // emitted as a member (implicit `this` param) so its body can reach the owner's
         // fields; a static one keeps the free-function shape.
         std::string ownerStruct = GenericMethodOwner(baseName, tmplCtx);
+        RecordGenericParameterTypeParams(mangledName, tmplCtx, typeParams, valueParams);
 
         // Save the current IRBuilder insertion point so that emitting a new
         // function definition mid-block does not corrupt the caller's block.
@@ -2203,6 +2238,28 @@ static std::string GenericFunctionCandidateDescription(
         }
         description += ")";
         return description;
+}
+
+bool MainListener::TryBindCxxFunctionTemplateValue(antlr4::ParserRuleContext* site,
+        const std::string& templateName, const std::vector<std::string>& explicitArgs,
+        const std::string& displayName, const std::string& sourceName,
+        std::string& registeredName, const LLVMBackend::TypeAndValue* expected)
+{
+        registeredName.clear();
+        LLVMBackend::TypeAndValue destination = expected != nullptr ? *expected : declExpectedType;
+        if (destination.FuncPtrReturnTypeName.empty() && !destination.Pointer)
+            if (const auto* encoded = compilerLLVM->GetEncodedClosureType(destination.TypeName))
+                destination = *encoded;
+        std::string error;
+        if (compilerLLVM->RequestCxxFunctionTemplateValue(templateName, explicitArgs, destination,
+                                                          sourceName, registeredName, error))
+            return true;
+        // Relayed clang text keeps its "clang: " prefix (ruling 2026-09-27).
+        if (!error.empty())
+            LogErrorContext(site, std::format(
+                "C++ function template '{}' has no specialization of the function type it is "
+                "bound to: {}{}", displayName, error.starts_with("clang: ") ? "" : "clang: ", error));
+        return false;
 }
 
 std::string MainListener::TryInferAndInstantiateFromFuncPtr(const std::string& funcName,

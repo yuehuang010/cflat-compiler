@@ -12,6 +12,7 @@
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/StructuralHash.h>
 #include <llvm/IR/Verifier.h>
+#include <llvm/IR/ReplaceConstant.h>
 #include <llvm/ADT/SetVector.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
@@ -2754,6 +2755,65 @@ void LLVMBackend::InsertThreadLocalLazyInits()
                 call.CreateCall(initFn->getFunctionType(), initFn);
             }
         }
+    }
+}
+
+std::string LLVMBackend::CxxThreadLocalInConstant(const llvm::Constant* init) const
+{
+    if (init == nullptr || cxxThreadLocalNames_.empty()) return {};
+    std::vector<const llvm::Constant*> work{ init };
+    std::unordered_set<const llvm::Constant*> seen;
+    while (!work.empty())
+    {
+        const llvm::Constant* c = work.back();
+        work.pop_back();
+        if (!seen.insert(c).second) continue;
+        if (auto* global = llvm::dyn_cast<llvm::GlobalVariable>(c))
+        {
+            if (auto found = cxxThreadLocalNames_.find(global->getName().str()); found != cxxThreadLocalNames_.end())
+                return found->second;
+            continue;
+        }
+        for (const llvm::Use& op : c->operands())
+            if (auto* operand = llvm::dyn_cast<llvm::Constant>(op.get())) work.push_back(operand);
+    }
+    return {};
+}
+
+/*
+ * CXXCALL: every CFlat instruction naming a C++ dynamic thread_local reads its address from the
+ * generated accessor instead (cxxThreadLocalAccessors_), so the first access on each thread runs
+ * the initializer, as clang's own odr-uses do. Runs before the companion link: every user is CFlat.
+ */
+void LLVMBackend::RouteCxxThreadLocalAccesses()
+{
+    for (const auto& [symbol, accessorName] : cxxThreadLocalAccessors_)
+    {
+        auto* global = module->getGlobalVariable(symbol);
+        if (global == nullptr || global->use_empty()) continue;
+        llvm::convertUsersOfConstantsToInstructions({ global });
+        llvm::SmallVector<llvm::Instruction*, 16> users;
+        for (llvm::User* user : global->users())
+            if (auto* inst = llvm::dyn_cast<llvm::Instruction>(user); inst != nullptr && inst->getFunction() != nullptr)
+                users.push_back(inst);
+        if (users.empty()) continue;
+        auto* accessorType = llvm::FunctionType::get(llvm::PointerType::get(*context, 0), false);
+        llvm::FunctionCallee accessor = module->getOrInsertFunction(accessorName, accessorType);
+        for (llvm::Instruction* inst : users)
+            for (unsigned op = 0; op < inst->getNumOperands(); ++op)
+            {
+                if (inst->getOperand(op) != global) continue;
+                // A PHI's use is read on its incoming edge.
+                llvm::Instruction* point = inst;
+                if (auto* phi = llvm::dyn_cast<llvm::PHINode>(inst))
+                    point = cflat_llvm::GetTerminatorOrNull(phi->getIncomingBlock(op));
+                if (point == nullptr) continue;
+                llvm::IRBuilder<> call(point);
+                call.SetCurrentDebugLocation(point->getDebugLoc());
+                auto* address = call.CreateCall(accessor, {}, "cxx.tls.addr");
+                address->setDoesNotThrow();
+                inst->setOperand(op, address);
+            }
     }
 }
 

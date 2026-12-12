@@ -8755,7 +8755,7 @@ int testOwningAssignIntoArrayViewElement()
     // the block is the only thing that can see the dropped old element.
     dtorCount = 0;
     {
-        OaiBox[2] base;
+        static OaiBox[2] base;
         base[0] = oaiMake(1);
         aveViewOfGlobal = base;
         aveViewOfGlobal[0] = oaiMake(6);
@@ -16748,6 +16748,38 @@ McPlain mcMoveArg(McHolder* p) { return mcTakePlain(move p->field); }
 int mcMoveScalar(McHolder* p) { return move p->scalar; }
 struct McViewHolder { int[] view = default; };
 int mcMoveView(McViewHolder* p) { int[] r = move p->view; return r[0] * 10 + r[2]; }
+// Ruled 2026-11-23: `move p->view` as a non-move view argument or a local view's `=` RHS copies it.
+int mcTakeView(int[] v) { return v[0] * 10 + v[2]; }
+int mcMoveViewArg(McViewHolder* p) { return mcTakeView(move p->view); }
+int mcMoveViewAssign(McViewHolder* p) { int[] r = default; r = move p->view; return r[0] * 10 + r[2]; }
+struct McElemView { int x = 0; };
+struct McElemHolder { McElemView[] view = default; };
+int mcTakeElemView(McElemView[] v) { return v[0].x * 10 + v[1].x; }
+int mcMoveElemViewArg(McElemHolder* p) { return mcTakeElemView(move p->view); }
+struct McNestedViewHolder { McViewHolder inner = default; };
+int mcMoveNestedViewArg(McNestedViewHolder* p) { return mcTakeView(move p->inner.view); }
+// Round 2: `move h.v` of a view FIELD of a LOCAL aggregate follows a local view. A stack-backed
+// field is non-owning, so the move copies it; a heap-backed field transfers and is nulled.
+struct McLocalViewHolder { int[] v = default; };
+int mcLocalFieldMoveDecl() { int[3] s = {4, 5, 6}; McLocalViewHolder h = default; h.v = s; int[] r = move h.v; return r[0] * 10 + r[2]; }
+int mcLocalFieldMoveAssign() { int[3] s = {4, 5, 6}; McLocalViewHolder h = default; h.v = s; int[] r = default; r = move h.v; return r[0] * 10 + r[2]; }
+int mcLocalFieldMoveHeap() { McLocalViewHolder h = default; h.v = new int[3]; h.v[0] = 4; h.v[2] = 6; int[] r = move h.v; return h.v == nullptr ? r[0] * 10 + r[2] : -1; }
+// Round 4: a local re-owned by a later owned store sheds the field provenance (a dominating store).
+int mcSinkView(move int[] v) { return v[0] * 10 + v[2]; }
+int[] mcMakeView3() { int[] n = new int[3]; n[0] = 4; n[2] = 6; return n; }
+int mcReownCopyThenOwned(McViewHolder* p) { int[] r = default; r = p->view; r = mcMakeView3(); return mcSinkView(move r); }
+int mcReownMoveThenOwned(McViewHolder* p) { int[] r = default; r = move p->view; int x = r[0]; r = new int[3]; r[0] = 4; r[2] = 6; return mcSinkView(move r) + x - 4; }
+// VIEWTERN: a `?:` / `??` join assigned to a local view keeps a borrowed-field arm's provenance;
+// joins of owned arms, method-call arms and owned-root fields, and plain reads, stay accepted.
+int[] mcMakeView79() { int[] n = new int[3]; n[0] = 7; n[2] = 9; return n; }
+struct McViewMaker { int[] view = default; int[] make() { int[] n = new int[3]; n[0] = 8; n[2] = 1; return n; } };
+int mcTernBothOwned(int c) { int[] r = default; r = c > 0 ? mcMakeView3() : mcMakeView79(); return mcSinkView(move r); }
+int mcCoalesceBothOwned() { int[] r = default; r = mcMakeView79() ?? mcMakeView3(); return mcSinkView(move r); }
+int mcTernMethodArm(McViewMaker* p, int c) { int[] r = default; r = c > 0 ? p->make() : mcMakeView3(); return mcSinkView(move r); }
+int mcTernOwnedRoot(int c) { McViewHolder* o = new McViewHolder(); o->view = new int[3]; o->view[0] = 2; o->view[2] = 3; int[] r = default; r = c > 0 ? o->view : mcMakeView3(); int t = mcSinkView(move r); delete o; return t; }
+int mcTernFieldRead(McViewHolder* p, int c) { int[] r = default; r = c > 0 ? p->view : mcMakeView3(); return mcTakeView(r) * 100 + r[0] * 10 + r[2]; }
+int mcTernFieldReown(McViewHolder* p, int c) { int[] r = default; r = c > 0 ? p->view : mcMakeView3(); int a = mcTakeView(r); r = mcMakeView79(); return mcSinkView(move r) * 100 + a; }
+int mcCoalesceFieldRead(McViewHolder* p) { int[] r = default; r = p->view ?? mcMakeView3(); return mcTakeView(r); }
 struct McFnHolder { function<int()> fn = default; };
 int mcMoveFnField(McFnHolder* p) { function<int()> fn = move p->fn; return fn(); }
 struct McReceiverHolder
@@ -17017,6 +17049,44 @@ int testReturnOfOwningField()
         viewHolder.view = viewStorage;
         passed += Test("mc_move_view_value", mcMoveView(&viewHolder), 46);
         passed += Test("mc_move_view_source_live", viewHolder.view[0] * 10 + viewHolder.view[2], 46);
+        passed += Test("mc_move_view_arg_value", mcMoveViewArg(&viewHolder), 46);
+        passed += Test("mc_move_view_arg_source_live", viewHolder.view[0] * 10 + viewHolder.view[2], 46);
+        passed += Test("mc_move_view_assign_value", mcMoveViewAssign(&viewHolder), 46);
+        passed += Test("mc_move_view_assign_source_live", viewHolder.view[0] * 10 + viewHolder.view[2], 46);
+        passed += Test("mc_reown_copy_then_owned_value", mcReownCopyThenOwned(&viewHolder), 46);
+        passed += Test("mc_reown_move_then_owned_value", mcReownMoveThenOwned(&viewHolder), 46);
+        McNestedViewHolder nestedHolder = default;
+        nestedHolder.inner.view = viewStorage;
+        passed += Test("mc_move_view_arg_nested_value", mcMoveNestedViewArg(&nestedHolder), 46);
+        passed += Test("mc_move_view_arg_nested_source_live", nestedHolder.inner.view[0] * 10 + nestedHolder.inner.view[2], 46);
+    }
+    {
+        McElemView[2] elemStorage = default;
+        elemStorage[0].x = 4;
+        elemStorage[1].x = 6;
+        McElemHolder elemHolder = default;
+        elemHolder.view = elemStorage;
+        passed += Test("mc_move_view_arg_elem_value", mcMoveElemViewArg(&elemHolder), 46);
+        passed += Test("mc_move_view_arg_elem_source_live", elemHolder.view[0].x * 10 + elemHolder.view[1].x, 46);
+    }
+    passed += Test("mc_local_field_move_decl_value", mcLocalFieldMoveDecl(), 46);
+    passed += Test("mc_local_field_move_assign_value", mcLocalFieldMoveAssign(), 46);
+    passed += Test("mc_local_field_move_heap_value", mcLocalFieldMoveHeap(), 46);
+    {
+        int[3] ternStorage = {1, 0, 5};
+        McViewHolder ternHolder = default;
+        ternHolder.view = ternStorage;
+        McViewMaker maker = default;
+        passed += Test("mc_tern_both_owned_true", mcTernBothOwned(1), 46);
+        passed += Test("mc_tern_both_owned_false", mcTernBothOwned(0), 79);
+        passed += Test("mc_coalesce_both_owned", mcCoalesceBothOwned(), 79);
+        passed += Test("mc_tern_method_arm_true", mcTernMethodArm(&maker, 1), 81);
+        passed += Test("mc_tern_method_arm_false", mcTernMethodArm(&maker, 0), 46);
+        passed += Test("mc_tern_owned_root_true", mcTernOwnedRoot(1), 23);
+        passed += Test("mc_tern_field_read_true", mcTernFieldRead(&ternHolder, 1), 1515);
+        passed += Test("mc_tern_field_reown", mcTernFieldReown(&ternHolder, 1), 7915);
+        passed += Test("mc_coalesce_field_read", mcCoalesceFieldRead(&ternHolder), 15);
+        passed += Test("mc_tern_field_source_live", ternHolder.view[0] * 10 + ternHolder.view[2], 15);
     }
     // 7. The `string` FIELD sibling. Every leg below returned the EMPTY string before the fix
     // (rc 0), because the frame's destructor freed the buffer the caller was handed. The value
@@ -21700,7 +21770,7 @@ extern int main()
     total += 83;
 
     passed += testReturnOfOwningField();
-    total += 111;
+    total += 134;
     passed += testForInOverFixedArrayElement();
     total += 45;
 
@@ -22066,6 +22136,8 @@ extern int main()
     total += 19;
     passed += testNrawownInBlockSink();
     total += 9;
+    passed += testNrawswSkippedSwitchDefaults();
+    total += 8;
     passed += testT216RebindLocalNotTaken();
     total += 3;
     passed += testT216RebindLocalTaken();
@@ -22512,6 +22584,14 @@ extern int main()
     passed += testMoveSinkIndirect();
     total += 4;
     passed += testAliasDfAcceptSet();
+    total += 30;
+    passed += testNborrowAcceptSet();
+    total += 120;
+    passed += testAliasReturnOriginAndRebind();
+    total += 24;
+    passed += testViewEscapeCopyAliasAcceptSet();
+    total += 30;
+    passed += testViewEscape3AcceptSet();
     printf("\n%d / %d tests passed.\n", passed, total);
     return passed == total ? 0 : 1;
 }
@@ -24941,6 +25021,556 @@ int testNrawownInBlockSink()
     t207InBlockSinkElse(&outer, false);
     passed += Test("nrawown_in_block_sink_else_dtors", gT207Dtors, 3);
     gT207Dtors = 0;
+    return passed;
+}
+
+int gNrawswCtor = 0;
+int gNrawswDtor = 0;
+int gNrawswDtorSum = 0;
+int gNrawswInit = 0;
+int gNrawswDestructureCalls = 0;
+int gNrawswIfaceDtor = 0;
+int gNrawswArmDtor = 0;
+
+struct NrawswOwned
+{
+    int value = default;
+    NrawswOwned(int x) { gNrawswCtor++; value = x; }
+    ~NrawswOwned() { gNrawswDtor++; gNrawswDtorSum += value; }
+};
+
+struct NrawswPod { int value = default; };
+enum NrawswMode : int { NrawswModeA = 0, NrawswModeB = 1 };
+interface NrawswIface { int get(); };
+class NrawswImpl : NrawswIface
+{
+    int get() { return 77; }
+    ~NrawswImpl() { gNrawswIfaceDtor++; }
+};
+interface NrawswArmIface { int get(); };
+class NrawswArmImpl : NrawswArmIface
+{
+    int get() { return 90; }
+    ~NrawswArmImpl() { gNrawswArmDtor++; }
+};
+
+void nrawswReset()
+{
+    gNrawswCtor = 0;
+    gNrawswDtor = 0;
+    gNrawswDtorSum = 0;
+    gNrawswInit = 0;
+    gNrawswDestructureCalls = 0;
+    gNrawswIfaceDtor = 0;
+    gNrawswArmDtor = 0;
+}
+
+int nrawswMark() { gNrawswInit++; return 90; }
+int nrawswFn(int x) { return x + 1; }
+
+int nrawswRawBefore(int k)
+{
+    int result = -1;
+    switch (k)
+    {
+        NrawswOwned* p = new NrawswOwned(11);
+        case 0: result = p == nullptr ? 10 : p->value; break;
+        default: result = p == nullptr ? 11 : p->value; break;
+    }
+    return result;
+}
+
+int nrawswUniqueBefore(int k)
+{
+    int result = -1;
+    switch (k)
+    {
+        unique NrawswOwned* p = new NrawswOwned(21);
+        case 0: result = p == nullptr ? 10 : p->value; break;
+        default: result = p == nullptr ? 11 : p->value; break;
+    }
+    return result;
+}
+
+int nrawswAutoBefore(int k)
+{
+    int result = -1;
+    switch (k)
+    {
+        auto p = new NrawswOwned(31);
+        case 0: result = p == nullptr ? 10 : p->value; break;
+        default: result = p == nullptr ? 11 : p->value; break;
+    }
+    return result;
+}
+
+int nrawswStringBefore(int k)
+{
+    int result = -1;
+    switch (k)
+    {
+        string value = "left" + "right";
+        case 0: result = (int)value.length(); break;
+        default: result = (int)value.length(); break;
+    }
+    return result;
+}
+
+int nrawswArrayBefore(int k)
+{
+    int result = -1;
+    switch (k)
+    {
+        unique NrawswOwned* owners[2] = default;
+        case 0: result = owners[0] == nullptr ? 10 : owners[0]->value; break;
+        default: result = owners[0] == nullptr ? 11 : owners[0]->value; break;
+    }
+    return result;
+}
+
+int nrawswIntBefore(int k)
+{
+    int result = -1;
+    switch (k)
+    {
+        int value = nrawswMark();
+        case 0: result = value; break;
+        default: result = value; break;
+    }
+    return result;
+}
+
+int nrawswPodBefore(int k)
+{
+    int result = -1;
+    switch (k)
+    {
+        NrawswPod value = {.value = 42};
+        case 0: result = value.value; break;
+        default: result = value.value; break;
+    }
+    return result;
+}
+
+int nrawswMultipleBefore(int k)
+{
+    int result = -1;
+    switch (k)
+    {
+        int a = nrawswMark(), b = nrawswMark();
+        case 0: result = a * 100 + b; break;
+        default: result = a * 100 + b; break;
+    }
+    return result;
+}
+
+int nrawswMoveBefore(int k)
+{
+    NrawswOwned* source = new NrawswOwned(41);
+    int result = -1;
+    switch (k)
+    {
+        unique NrawswOwned* moved = move source;
+        case 0: result = moved == nullptr ? 10 : moved->value; break;
+        default: result = moved == nullptr ? 11 : moved->value; break;
+    }
+    return result;
+}
+
+int nrawswValueDtorBefore(int k)
+{
+    int result = -1;
+    switch (k)
+    {
+        NrawswOwned value = NrawswOwned(52);
+        case 0: result = value.value; break;
+        default: result = value.value; break;
+    }
+    return result;
+}
+
+int nrawswBetweenSequence(int k)
+{
+    int result = -1;
+    switch (k)
+    {
+        case 0: result = 100;
+        NrawswOwned* p = new NrawswOwned(12);
+        case 1: result = p == nullptr ? 1 : p->value; break;
+        default: result = p == nullptr ? 2 : p->value; break;
+    }
+    return result;
+}
+
+int nrawswFallthrough(int k)
+{
+    int result = -1;
+    switch (k)
+    {
+        NrawswOwned* p = nullptr;
+        case 0: p = new NrawswOwned(22);
+        case 1: result = p == nullptr ? 1 : p->value; break;
+        default: result = p == nullptr ? 2 : p->value; break;
+    }
+    return result;
+}
+
+int nrawswNestedBlockBefore(int k)
+{
+    int result = -1;
+    switch (k)
+    {
+        { NrawswOwned* p = new NrawswOwned(57); }
+        case 0: result = 57; break;
+        default: result = 58; break;
+    }
+    return result;
+}
+
+int nrawswNullableBefore(int k)
+{
+    NrawswOwned external = default;
+    int result = -1;
+    switch (k)
+    {
+        NrawswOwned? p = &external;
+        case 0: result = p == nullptr ? 10 : 11; break;
+        default: result = p == nullptr ? 12 : 13; break;
+    }
+    return result;
+}
+
+int nrawswFunctionBefore(int k)
+{
+    int result = -1;
+    switch (k)
+    {
+        function<int(int)> f = nrawswFn;
+        case 0: result = f == nullptr ? 10 : 11; break;
+        default: result = f == nullptr ? 12 : 13; break;
+    }
+    return result;
+}
+
+int nrawswInterfaceBefore(int k)
+{
+    int result = -1;
+    switch (k)
+    {
+        NrawswIface value = new NrawswImpl();
+        case 0: result = value?.get(); break;
+        default: result = value?.get(); break;
+    }
+    return result;
+}
+
+int nrawswEnumSwitch(int k)
+{
+    int result = -1;
+    switch ((NrawswMode)k)
+    {
+        int value = nrawswMark();
+        case NrawswMode.NrawswModeA: result = value; break;
+        default: result = value; break;
+    }
+    return result;
+}
+
+int nrawswConditionalSwitch(int k)
+{
+    int result = -1;
+    switch (k == 0 ? 0 : 1)
+    {
+        int value = nrawswMark();
+        case 0: result = value; break;
+        default: result = value; break;
+    }
+    return result;
+}
+
+int nrawswCallSwitch(int k)
+{
+    int result = -1;
+    switch (nrawswMark() - k)
+    {
+        int value = 55;
+        case 1: result = value; break;
+        default: result = value; break;
+    }
+    return result;
+}
+
+int nrawswStringSwitch()
+{
+    int result = -1;
+    int selector = 1;
+    switch (selector.toString())
+    {
+        int value = 61;
+        case "1": result = value; break;
+        default: result = value; break;
+    }
+    return result;
+}
+
+int nrawswNestedSwitch(int k)
+{
+    int result = -1;
+    switch (k)
+    {
+        int outer = 70;
+        case 0:
+            switch (k)
+            {
+                int inner = 71;
+                case 0: result = outer * 100 + inner; break;
+                default: result = outer * 100 + inner; break;
+            }
+            break;
+        default: result = outer; break;
+    }
+    return result;
+}
+
+(int, int) nrawswMakePair()
+{
+    gNrawswDestructureCalls++;
+    return (4, 5);
+}
+
+int nrawswDestructure(int k)
+{
+    int result = -1;
+    switch (k)
+    {
+        (int a, int b) = nrawswMakePair();
+        case 0: result = a * 10 + b; break;
+        default: result = a * 10 + b; break;
+    }
+    return result;
+}
+
+int nrawswArmValue(int k)
+{
+    int result = -1;
+    switch (k)
+    {
+        int value = nrawswMark();
+        case 0 => { result = value; }
+        default => { result = value; }
+    }
+    return result;
+}
+
+int nrawswTypeArm()
+{
+    NrawswArmImpl concrete = default;
+    NrawswArmIface value = &concrete;
+    int result = -1;
+    switch (value)
+    {
+        int local = nrawswMark();
+        case NrawswArmImpl* obj => { result = local; }
+        default => { result = local; }
+    }
+    return result;
+}
+
+int nrawswBreakExit(int k)
+{
+    int result = -1;
+    switch (k)
+    {
+        NrawswOwned* p = new NrawswOwned(81);
+        case 0: result = p == nullptr ? 1 : 2; break;
+        default: result = p == nullptr ? 3 : 4; break;
+    }
+    return result;
+}
+
+int nrawswReturnExit(int k)
+{
+    switch (k)
+    {
+        NrawswOwned* p = new NrawswOwned(91);
+        case 0: return p == nullptr ? 1 : 2;
+        default: return p == nullptr ? 3 : 4;
+    }
+}
+
+int nrawswContinueExit()
+{
+    int result = 0;
+    for (int i = 0; i < 2; i++)
+    {
+        switch (i)
+        {
+            NrawswOwned* p = new NrawswOwned(100);
+            case 0: p = new NrawswOwned(101); break;
+            case 1: result = p == nullptr ? 1 : p->value; continue;
+        }
+    }
+    return result;
+}
+
+int nrawswLoopReuse()
+{
+    int result = 0;
+    for (int i = 0; i < 2; i++)
+    {
+        switch (i)
+        {
+            unique NrawswOwned* p = new NrawswOwned(60);
+            case 0: p = new NrawswOwned(63); break;
+            case 1: result = p == nullptr ? 1 : p->value; break;
+        }
+    }
+    return result;
+}
+
+int nrawswBetweenScope(int k)
+{
+    int result = -1;
+    switch (k)
+    {
+        case 0: { NrawswOwned* p = new NrawswOwned(9); result = p == nullptr ? 1 : 2; }
+        case 1: result = result + 10; break;
+        default: result = result + 20; break;
+    }
+    return result;
+}
+
+int testNrawswSkippedSwitchDefaults()
+{
+    int passed = 0;
+    nrawswReset();
+    int raw0 = nrawswRawBefore(0);
+    int rawDefault = nrawswRawBefore(8);
+    passed += Test("nrawsw_raw_skipped_initializer_defaults", raw0 == 10 && rawDefault == 11
+        && gNrawswCtor == 0 && gNrawswDtor == 0 && gNrawswDtorSum == 0, true);
+
+    nrawswReset();
+    int arrayValue = nrawswArrayBefore(0);
+    HeapAudit.enable();
+    i64 stringLeakBase = (i64)HeapAudit.reportLeaks();
+    int stringValue = nrawswStringBefore(0);
+    i64 stringLeakDelta = (i64)HeapAudit.reportLeaks() - stringLeakBase;
+    int uniqueValue = nrawswUniqueBefore(0);
+    int autoValue = nrawswAutoBefore(0);
+    passed += Test("nrawsw_owner_array_string_zero_seed", arrayValue == 10 && stringValue == 0
+        && uniqueValue == 10 && autoValue == 10 && stringLeakDelta == 0
+        && gNrawswCtor == 0 && gNrawswDtor == 0, true);
+
+    nrawswReset();
+    int intValue = nrawswIntBefore(0);
+    int intInit = gNrawswInit;
+    nrawswReset();
+    int podValue = nrawswPodBefore(0);
+    int multipleValue = nrawswMultipleBefore(0);
+    int multipleInit = gNrawswInit;
+    nrawswReset();
+    int enumValue = nrawswEnumSwitch(1);
+    int enumInit = gNrawswInit;
+    nrawswReset();
+    int conditionalValue = nrawswConditionalSwitch(0);
+    int conditionalInit = gNrawswInit;
+    nrawswReset();
+    int callValue = nrawswCallSwitch(0);
+    int callInit = gNrawswInit;
+    int stringSwitchValue = nrawswStringSwitch();
+    passed += Test("nrawsw_scalar_enum_and_switch_operands", intValue == 0 && intInit == 0
+        && podValue == 0 && multipleValue == 0 && multipleInit == 0 && enumValue == 0
+        && enumInit == 0 && conditionalValue == 0 && conditionalInit == 0
+        && callValue == 0 && callInit == 1 && stringSwitchValue == 0, true);
+
+    nrawswReset();
+    int moveValue = nrawswMoveBefore(0);
+    int moveCtor = gNrawswCtor;
+    int moveDtor = gNrawswDtor;
+    int moveSum = gNrawswDtorSum;
+    nrawswReset();
+    int valueDtor = nrawswValueDtorBefore(0);
+    passed += Test("nrawsw_move_and_value_dtor_defaults", moveValue == 10 && moveCtor == 1
+        && moveDtor == 1 && moveSum == 41 && valueDtor == 0 && gNrawswCtor == 0
+        && gNrawswDtor == 1 && gNrawswDtorSum == 0, true);
+
+    nrawswReset();
+    int sequence0 = nrawswBetweenSequence(0);
+    int seq0Ctor = gNrawswCtor, seq0Dtor = gNrawswDtor, seq0Sum = gNrawswDtorSum;
+    nrawswReset();
+    int sequence1 = nrawswBetweenSequence(1);
+    int seq1Ctor = gNrawswCtor, seq1Dtor = gNrawswDtor, seq1Sum = gNrawswDtorSum;
+    nrawswReset();
+    int sequenceDefault = nrawswBetweenSequence(2);
+    int seqDefaultCtor = gNrawswCtor, seqDefaultDtor = gNrawswDtor;
+    nrawswReset();
+    int fall0 = nrawswFallthrough(0);
+    int fall0Dtor = gNrawswDtor, fall0Sum = gNrawswDtorSum;
+    nrawswReset();
+    int fall1 = nrawswFallthrough(1);
+    int fall1Dtor = gNrawswDtor;
+    nrawswReset();
+    int fallDefault = nrawswFallthrough(2);
+    passed += Test("nrawsw_between_labels_and_fallthrough", sequence0 == 12 && seq0Ctor == 1
+        && seq0Dtor == 1 && seq0Sum == 12 && sequence1 == 1 && seq1Ctor == 0
+        && seq1Dtor == 0 && seq1Sum == 0 && sequenceDefault == 2 && seqDefaultCtor == 0
+        && seqDefaultDtor == 0 && fall0 == 22 && fall0Dtor == 1 && fall0Sum == 22
+        && fall1 == 1 && fall1Dtor == 0 && fallDefault == 2 && gNrawswDtor == 0, true);
+
+    nrawswReset();
+    int loopValue = nrawswLoopReuse();
+    int loopCtor = gNrawswCtor, loopDtor = gNrawswDtor, loopSum = gNrawswDtorSum;
+    nrawswReset();
+    int continueValue = nrawswContinueExit();
+    int continueCtor = gNrawswCtor, continueDtor = gNrawswDtor, continueSum = gNrawswDtorSum;
+    nrawswReset();
+    int breakValue = nrawswBreakExit(0);
+    int breakDtor = gNrawswDtor;
+    nrawswReset();
+    int returnValue = nrawswReturnExit(0);
+    int returnDtor = gNrawswDtor;
+    passed += Test("nrawsw_loop_and_scope_exit_defaults", loopValue == 1 && loopCtor == 1
+        && loopDtor == 1 && loopSum == 63 && continueValue == 1 && continueCtor == 1
+        && continueDtor == 1 && continueSum == 101 && breakValue == 1 && breakDtor == 0
+        && returnValue == 1 && returnDtor == 0, true);
+
+    nrawswReset();
+    int nullableValue = nrawswNullableBefore(0);
+    int nullableDtor = gNrawswDtor, nullableSum = gNrawswDtorSum;
+    int functionValue = nrawswFunctionBefore(0);
+    int interfaceValue = nrawswInterfaceBefore(0);
+    int interfaceDtor = gNrawswIfaceDtor;
+    int nestedBlockValue = nrawswNestedBlockBefore(0);
+    int nestedValue = nrawswNestedSwitch(0);
+    passed += Test("nrawsw_nullable_function_interface_nested", nullableValue == 10
+        && nullableDtor == 1 && nullableSum == 0 && functionValue == 10
+        && interfaceValue == 0 && interfaceDtor == 0
+        && nestedBlockValue == 57 && nestedValue == 0 && gNrawswCtor == 0
+        && gNrawswDtor == 1, true);
+
+    nrawswReset();
+    int destructured0 = nrawswDestructure(0);
+    int destructureCalls0 = gNrawswDestructureCalls;
+    nrawswReset();
+    int destructuredDefault = nrawswDestructure(1);
+    int destructureCallsDefault = gNrawswDestructureCalls;
+    nrawswReset();
+    int armValue = nrawswArmValue(0);
+    int armInit = gNrawswInit;
+    nrawswReset();
+    int typeArmValue = nrawswTypeArm();
+    int typeArmInit = gNrawswInit, typeArmDtor = gNrawswArmDtor;
+    nrawswReset();
+    int scope0 = nrawswBetweenScope(0);
+    int scope0Dtor = gNrawswDtor;
+    nrawswReset();
+    int scope1 = nrawswBetweenScope(1);
+    int scope1Dtor = gNrawswDtor;
+    passed += Test("nrawsw_destructure_arms_and_scopes", destructured0 == 0
+        && destructureCalls0 == 0 && destructuredDefault == 0 && destructureCallsDefault == 0
+        && armValue == 0 && armInit == 0 && typeArmValue == 0 && typeArmInit == 0
+        && typeArmDtor == 1 && scope0 == 12 && scope0Dtor == 1
+        && scope1 == 9 && scope1Dtor == 0, true);
     return passed;
 }
 
@@ -32379,5 +33009,603 @@ int testMoveSinkIndirect()
     dtorCount = 0;
     passed += Test("ms_sink_same_statement_call", msSkSameStatementCall(), 7);
     passed += Test("ms_sink_same_statement_call_freed", dtorCount, 2);
+    return passed;
+}
+
+/*
+ * NBORROW accept set. Item 4: an overloaded operator call (binary, free, compound, shift, unary)
+ * after a consume earlier in its statement drops the pending mark exactly as a postfix call does
+ * (msSkSameStatementCall), so re-initializing the path through the operator is accepted. Item 2:
+ * `move` out of a global / static unique field, a local field into a global, and a field moved
+ * between two statics stay legal next to the new implicit-consume refusals.
+ */
+struct NbBoxOps
+{
+    int n = 0;
+    int operator+(UniqueBox* b) { b->item = new Resource(); b->item->id = 5; return 5; }
+    int operator*(UniqueBox* b) { b->item = new Resource(); b->item->id = 6; return 6; }
+    bool operator==(UniqueBox* b) { b->item = new Resource(); b->item->id = 7; return true; }
+    int operator<<(UniqueBox* b) { b->item = new Resource(); b->item->id = 4; return 4; }
+    int operator&(UniqueBox* b) { b->item = new Resource(); b->item->id = 3; return 3; }
+    NbBoxOps operator+=(UniqueBox* b) { b->item = new Resource(); b->item->id = 8; return default; }
+};
+int operator-(NbBoxOps r, UniqueBox* b) { b->item = new Resource(); b->item->id = 2; return 2; }
+struct NbBoxRef { UniqueBox* q = nullptr; };
+int operator-(NbBoxRef r) { r.q->item = new Resource(); r.q->item->id = 9; return 9; }
+struct NbBoxNeg { UniqueBox* q = nullptr; int operator-() { q->item = new Resource(); q->item->id = 9; return 9; } };
+int nbOpPlus() { UniqueBox s = default; UniqueBox* ps = &s; ps->item = new Resource(); NbBoxOps r = default; int k = msSinkI(ps->item) + (r + ps); return ps->item->id + k; }
+int nbOpMul() { UniqueBox s = default; UniqueBox* ps = &s; ps->item = new Resource(); NbBoxOps r = default; int k = msSinkI(ps->item) + r * ps; return ps->item->id + k; }
+int nbOpEq() { UniqueBox s = default; UniqueBox* ps = &s; ps->item = new Resource(); NbBoxOps r = default; int k = msSinkI(ps->item) + ((r == ps) ? 1 : 0); return ps->item->id + k; }
+int nbOpShift() { UniqueBox s = default; UniqueBox* ps = &s; ps->item = new Resource(); NbBoxOps r = default; int k = msSinkI(ps->item) + (r << ps); return ps->item->id + k; }
+int nbOpBitAnd() { UniqueBox s = default; UniqueBox* ps = &s; ps->item = new Resource(); NbBoxOps r = default; int k = msSinkI(ps->item) + (r & ps); return ps->item->id + k; }
+int nbOpFree() { UniqueBox s = default; UniqueBox* ps = &s; ps->item = new Resource(); NbBoxOps r = default; int k = msSinkI(ps->item) + (r - ps); return ps->item->id + k; }
+int nbOpCompound() { UniqueBox s = default; UniqueBox* ps = &s; ps->item = new Resource(); NbBoxOps r = default; int k = msSinkI(ps->item) + (r += ps).n; return ps->item->id + k; }
+int nbOpAfterMoveStore() { UniqueBox s = default; UniqueBox* ps = &s; ps->item = new Resource(); NbBoxOps r = default; UniqueBox t = default; int k = (t.item = move ps->item) != nullptr ? r + ps : 0; return ps->item->id + k; }
+int nbOpUnaryFree() { UniqueBox s = default; UniqueBox* ps = &s; ps->item = new Resource(); NbBoxRef n = default; n.q = ps; UniqueBox t = default; int k = (t.item = move ps->item) != nullptr ? -n : 0; return ps->item->id + k; }
+int nbOpUnaryMember() { UniqueBox s = default; UniqueBox* ps = &s; ps->item = new Resource(); NbBoxNeg n = default; n.q = ps; UniqueBox t = default; int k = (t.item = move ps->item) != nullptr ? -n : 0; return ps->item->id + k; }
+UniqueBox nbGlobalBox = default;
+UniqueBox nbGlobalBox2 = default;
+int nbGlobalMoveIntoLocal() { nbGlobalBox.item = new Resource(); nbGlobalBox.item->id = 31; UniqueBox t = default; t.item = move nbGlobalBox.item; return t.item->id + (nbGlobalBox.item == nullptr ? 100 : 0); }
+int nbStaticMoveIntoLocal() { static UniqueBox s; s.item = new Resource(); s.item->id = 32; UniqueBox t = default; t.item = move s.item; return t.item->id + (s.item == nullptr ? 100 : 0); }
+int nbGlobalMoveBraceInit() { nbGlobalBox.item = new Resource(); nbGlobalBox.item->id = 33; UniqueBox t = { item = move nbGlobalBox.item }; return t.item->id + (nbGlobalBox.item == nullptr ? 100 : 0); }
+int nbStaticIntoStatic() { static UniqueBox a; static UniqueBox b; b.item = new Resource(); b.item->id = 34; a.item = b.item; return a.item->id + (b.item == nullptr ? 100 : 0); }
+int nbLocalIntoGlobal() { UniqueBox s = default; s.item = new Resource(); s.item->id = 35; nbGlobalBox2.item = s.item; return nbGlobalBox2.item->id + (s.item == nullptr ? 100 : 0); }
+int testNborrowAcceptSet()
+{
+    int passed = 0;
+    dtorCount = 0; passed += Test("nb_op_plus", nbOpPlus(), 11); passed += Test("nb_op_plus_freed", dtorCount, 2);
+    dtorCount = 0; passed += Test("nb_op_mul", nbOpMul(), 13); passed += Test("nb_op_mul_freed", dtorCount, 2);
+    dtorCount = 0; passed += Test("nb_op_eq", nbOpEq(), 9); passed += Test("nb_op_eq_freed", dtorCount, 2);
+    dtorCount = 0; passed += Test("nb_op_shift", nbOpShift(), 9); passed += Test("nb_op_shift_freed", dtorCount, 2);
+    dtorCount = 0; passed += Test("nb_op_bitand", nbOpBitAnd(), 7); passed += Test("nb_op_bitand_freed", dtorCount, 2);
+    dtorCount = 0; passed += Test("nb_op_free", nbOpFree(), 5); passed += Test("nb_op_free_freed", dtorCount, 2);
+    dtorCount = 0; passed += Test("nb_op_compound", nbOpCompound(), 9); passed += Test("nb_op_compound_freed", dtorCount, 2);
+    dtorCount = 0; passed += Test("nb_op_after_move_store", nbOpAfterMoveStore(), 10);
+    passed += Test("nb_op_after_move_store_freed", dtorCount, 2);
+    dtorCount = 0; passed += Test("nb_op_unary_free", nbOpUnaryFree(), 18); passed += Test("nb_op_unary_free_freed", dtorCount, 2);
+    dtorCount = 0; passed += Test("nb_op_unary_member", nbOpUnaryMember(), 18);
+    passed += Test("nb_op_unary_member_freed", dtorCount, 2);
+    dtorCount = 0; passed += Test("nb_global_move_into_local", nbGlobalMoveIntoLocal(), 131);
+    passed += Test("nb_global_move_into_local_freed", dtorCount, 1);
+    dtorCount = 0; passed += Test("nb_static_move_into_local", nbStaticMoveIntoLocal(), 132);
+    passed += Test("nb_static_move_into_local_freed", dtorCount, 1);
+    dtorCount = 0; passed += Test("nb_global_move_brace_init", nbGlobalMoveBraceInit(), 133);
+    passed += Test("nb_global_move_brace_init_freed", dtorCount, 1);
+    dtorCount = 0; passed += Test("nb_static_into_static", nbStaticIntoStatic(), 134);
+    passed += Test("nb_static_into_static_freed", dtorCount, 0);
+    dtorCount = 0; passed += Test("nb_local_into_global", nbLocalIntoGlobal(), 135);
+    passed += Test("nb_local_into_global_freed", dtorCount, 0);
+    return passed;
+}
+
+/*
+ * ALIASRET (fix box 18). `ArfT x = arfPass(a);` binds an inferred 'alias' return of a by-value
+ * parameter: a shallow copy sharing what `a` owns. Part 1 is the ACCEPT set of the new refusal
+ * (Test/errors/err_alias_return_origin_store.cb): a read of `x` after an owning store into `a`
+ * is refused, everything below must keep compiling and freeing exactly once. Part 2: a re-bind of
+ * `x` on a path that does not provably run (a branch, a loop) used to LEAK the new value (`x`
+ * stayed a borrow, its scope-exit destructor suppressed) and `x = default` double-freed `a`'s
+ * pointee; a run-time owner flag now frees the new value and never the borrowed one.
+ */
+struct ArfT { unique Resource* u = nullptr; int n = 0; };
+struct ArfH { ArfT t = default; ArfT w = default; };
+ArfT arfPass(ArfT w) { return w; }
+ArfT arfMk(int id) { ArfT t = default; t.u = new Resource(); t.u->id = id; return t; }
+ArfH arfMkH(int id) { ArfH h = default; h.t = arfMk(id); return h; }
+Resource* arfNew(int id) { Resource* r = new Resource(); r->id = id; return r; }
+bool arfFlag = true;
+bool arfTaken() { return arfFlag; }
+int arfUseN(int n) { return n; }
+// NESC: nested alias-return calls. A named inner source keeps the result a borrow of `a`; only a
+// temporary that flowed down the chain is adopted (master: the outer slot always owned -> abort).
+ArfT arfPick(bool c, ArfT a, ArfT b) { if (c) { return a; } return b; }
+TT arfGid<TT>(TT w) { return w; }
+int arfUseT(ArfT t) { return t.u->id; }
+// ALIASRET2: a generic struct instance taken and returned by value is an alias return like its
+// non-generic twin (master: "module verification failed", the body was emitted before the
+// instance's fields were known, so the call passed a slot the by-value definition did not take).
+struct ArfG<TT> { TT val = default; int n = 0; };
+ArfG<ArfT> arfGPass(ArfG<ArfT> w) { return w; }
+// ALIASRET2: per-field kills. An owning store into one field of the origin frees only that field's
+// bytes, so a read of a disjoint field of the alias local stays legal, and a raw (non-unique) pointer
+// field reads like a scalar after any store (master refused every read below; the overlapping reads
+// stay refused in Test/errors/err_alias_return_origin_store.cb).
+struct ArfI { unique Resource* u = nullptr; int n = 0; };
+struct ArfP { ArfI inner = default; Resource* p = nullptr; unique Resource* u = nullptr; string s = default; int n = 0; };
+struct ArfHP { int k = 0; ArfP a = default; };
+ArfP arfPPass(ArfP w) { return w; }
+ArfP arfPPick(bool c, ArfP a, ArfP b) { if (c) { return a; } return b; }
+ArfP arfMkP(int id, Resource* p)
+{
+    ArfP t = default; t.inner.u = arfNew(id); t.inner.n = 6; t.p = p; t.u = arfNew(id + 1);
+    t.s = "ab"; t.s = t.s + "c"; t.n = 2; return t;
+}
+int arfUseI(ArfI i) { return i.n + i.u->id; }
+int arfUseR(Resource* r) { return r->id; }
+int arfSlen(string s) { return (int)s.length(); }
+// A raw pointer field its struct's destructor deletes keeps its own bytes: a sibling store leaves it
+// readable, a store replacing the struct does not (err_alias_return_origin_store.cb).
+struct ArfD { Resource* p = nullptr; unique Resource* u = nullptr; ~ArfD() { if (p != nullptr) { delete p; } } };
+ArfD arfDPass(ArfD w) { return w; }
+ArfD arfMkD(int id) { ArfD t = default; t.p = arfNew(id); t.u = arfNew(id + 1); return t; }
+// ALIASRET3: a store at a run-time index may free any element of that array field, and a pointer
+// holding `&x` + offset reads those bytes of x; disjoint fields and x's own scalars stay readable
+// (the overlapping reads are refused in Test/errors/err_alias_return_origin_store.cb).
+struct ArfA { ArfI arr[2]; unique Resource* w = nullptr; int n = 0; };
+ArfA arfAPass(ArfA w) { return w; }
+ArfA arfMkA()
+{
+    ArfA t = default; t.arr[0].u = arfNew(5); t.arr[0].n = 1; t.arr[1].u = arfNew(7); t.arr[1].n = 2;
+    t.w = arfNew(8); t.n = 3; return t;
+}
+int arfRuntimeOne = 1;
+ArfI arfIPass(ArfI w) { return w; }
+
+int testAliasReturnOriginAndRebind()
+{
+    int passed = 0;
+    int v = 0;
+    // Part 1 - accept set (same values and frees on master).
+    dtorCount = 0;
+    { ArfT a = arfMk(1); ArfT x = arfPass(a); v = x.u->id; a.u = arfNew(9); }
+    passed += Test("arf_read_before_store", v, 1);
+    passed += Test("arf_read_before_store_freed", dtorCount, 2);
+    dtorCount = 0;
+    { ArfH h = default; h.t = arfMk(1); h.w = arfMk(2); ArfT x = arfPass(h.t); h.w = arfMk(9); v = x.u->id; }
+    passed += Test("arf_sibling_field_store", v, 1);
+    passed += Test("arf_sibling_field_store_freed", dtorCount, 3);
+    dtorCount = 0;
+    { ArfT a = arfMk(1); ArfT x = arfPass(a); a.n = 7; a.u->id = 6; v = x.u->id * 10 + x.n; }
+    passed += Test("arf_non_owning_stores", v, 60);
+    dtorCount = 0;
+    { ArfT a = arfMk(1); ArfT x = arfPass(a); a.u = arfNew(x.u->id + 8); v = a.u->id; }
+    passed += Test("arf_store_rhs_reads_alias", v, 9);
+    passed += Test("arf_store_rhs_reads_alias_freed", dtorCount, 2);
+    dtorCount = 0;
+    { ArfT a = arfMk(1); ArfT x = arfPass(a); a.u = arfNew(9); x = arfMk(3); v = x.u->id; }
+    passed += Test("arf_rebound_before_read", v, 3);
+    passed += Test("arf_rebound_before_read_freed", dtorCount, 3);
+    dtorCount = 0;
+    { ArfT a = arfMk(1); v = 0; for (int i = 0; i < 3; i++) { ArfT x = arfPass(a); v = v + x.u->id; a.u = arfNew(10 + i); } }
+    passed += Test("arf_per_iteration_bind", v, 22);
+    passed += Test("arf_per_iteration_bind_freed", dtorCount, 4);
+    // A by-value scalar field of the alias local is its own copy: readable after the origin store.
+    dtorCount = 0;
+    { ArfT a = arfMk(1); a.n = 7; ArfT x = arfPass(a); a.u = arfNew(9); v = x.n + a.u->id; }
+    passed += Test("arf_scalar_field_after_field_store", v, 16);
+    passed += Test("arf_scalar_field_after_field_store_freed", dtorCount, 2);
+    dtorCount = 0;
+    { ArfT a = arfMk(1); a.n = 2; ArfT x = arfPass(a); a = arfMk(5); v = x.n; }
+    passed += Test("arf_scalar_field_after_whole_store", v, 2);
+    passed += Test("arf_scalar_field_after_whole_store_freed", dtorCount, 2);
+    dtorCount = 0;
+    { ArfT a = arfMk(1); a.n = 4; ArfT x = arfPass(a); a.u = arfNew(9); v = arfUseN(x.n) + a.u->id; }
+    passed += Test("arf_scalar_field_argument_after_store", v, 13);
+    passed += Test("arf_scalar_field_argument_after_store_freed", dtorCount, 2);
+    // Part 2 - re-bind ownership (master: the *_freed legs counted a leak, the default leg aborted).
+    dtorCount = 0;
+    {
+        ArfT a = arfMk(1);
+        { ArfT x = arfPass(a); if (arfTaken()) { x = arfMk(2); } v = x.u->id; }
+        passed += Test("arf_rebind_cond_taken_value", v, 2);
+        passed += Test("arf_rebind_cond_taken_freed", dtorCount, 1);
+        passed += Test("arf_rebind_cond_taken_owner_alive", a.u->id, 1);
+    }
+    passed += Test("arf_rebind_cond_taken_total", dtorCount, 2);
+    dtorCount = 0;
+    arfFlag = false;
+    {
+        ArfT a = arfMk(1);
+        { ArfT x = arfPass(a); if (arfTaken()) { x = arfMk(2); } v = x.u->id; }
+        passed += Test("arf_rebind_cond_untaken_value", v, 1);
+        passed += Test("arf_rebind_cond_untaken_no_free", dtorCount, 0);
+    }
+    passed += Test("arf_rebind_cond_untaken_total", dtorCount, 1);
+    arfFlag = true;
+    dtorCount = 0;
+    {
+        ArfT a = arfMk(1);
+        { ArfT x = arfPass(a); for (int i = 0; i < 2; i++) { x = arfMk(5 + i); } v = x.u->id; }
+        passed += Test("arf_rebind_loop_value", v, 6);
+        passed += Test("arf_rebind_loop_freed", dtorCount, 2);
+    }
+    passed += Test("arf_rebind_loop_total", dtorCount, 3);
+    dtorCount = 0;
+    {
+        ArfT a = arfMk(1);
+        { ArfT x = arfPass(a); if (arfTaken()) { ArfT b = arfMk(4); x = move b; } v = x.u->id; }
+        passed += Test("arf_rebind_cond_move_freed", dtorCount, 1);
+        { ArfT x = arfPass(a); if (arfTaken()) { x = arfMkH(2).t; } v = v * 10 + x.u->id; }
+        passed += Test("arf_rebind_cond_temp_field_freed", dtorCount, 2);
+        { ArfT x = arfPass(a); x = arfMkH(3).t; v = v * 10 + x.u->id; }
+        passed += Test("arf_rebind_temp_field_same_block_freed", dtorCount, 3);
+        passed += Test("arf_rebind_move_and_temp_field_values", v, 423);
+    }
+    passed += Test("arf_rebind_move_and_temp_field_total", dtorCount, 4);
+    dtorCount = 0;
+    {
+        ArfT a = arfMk(1);
+        { ArfT x = arfPass(a); x = default; v = x.u == nullptr ? -1 : x.u->id; }
+        passed += Test("arf_rebind_default_value", v, -1);
+        passed += Test("arf_rebind_default_borrow_kept", dtorCount, 0);
+        passed += Test("arf_rebind_default_owner_alive", a.u->id, 1);
+    }
+    passed += Test("arf_rebind_default_total", dtorCount, 1);
+    // NESC - nested alias-return calls (each double-freed on master unless marked accept-set).
+    dtorCount = 0;
+    { ArfT a = arfMk(1); ArfT x = arfPass(arfPass(a)); v = x.u->id; }
+    passed += Test("arf_nested_named", v, 1);
+    passed += Test("arf_nested_named_freed", dtorCount, 1);
+    dtorCount = 0;
+    { ArfT a = arfMk(2); ArfT x = arfPass(arfPass(arfPass(a))); v = x.u->id; }
+    passed += Test("arf_nested_named_triple", v, 2);
+    passed += Test("arf_nested_named_triple_freed", dtorCount, 1);
+    dtorCount = 0;
+    { ArfT a = arfMk(3); ArfT x = arfGid(arfPass(a)); v = x.u->id; }
+    passed += Test("arf_nested_generic", v, 3);
+    passed += Test("arf_nested_generic_freed", dtorCount, 1);
+    dtorCount = 0;
+    { ArfT a = arfMk(4); ArfT b = arfMk(5); ArfT x = arfPick(true, arfPass(a), b); v = x.u->id; }
+    passed += Test("arf_nested_pick_named", v, 4);
+    passed += Test("arf_nested_pick_named_freed", dtorCount, 2);
+    dtorCount = 0;
+    { ArfT a = arfMk(6); ArfT x = arfPass(arfPick(false, arfMk(7), a)); v = x.u->id; }
+    passed += Test("arf_nested_mixed_named_selected", v, 6);
+    passed += Test("arf_nested_mixed_named_selected_freed", dtorCount, 2);
+    dtorCount = 0;
+    { ArfT a = arfMk(8); ArfT x = arfPass(arfPass(arfPick(false, arfMk(9), a))); v = x.u->id; }
+    passed += Test("arf_nested_mixed_named_selected_deep", v, 8);
+    passed += Test("arf_nested_mixed_named_selected_deep_freed", dtorCount, 2);
+    dtorCount = 0;
+    { ArfT a = arfMk(10); ArfT x = arfPick(true, arfPass(a), arfMk(11)); v = x.u->id; }
+    passed += Test("arf_nested_outer_mixed_named", v, 10);
+    passed += Test("arf_nested_outer_mixed_named_freed", dtorCount, 2);
+    dtorCount = 0;
+    { ArfT a = arfMk(1); v = 0; for (int i = 0; i < 3; i++) { ArfT x = arfPass(arfPass(a)); v = v + x.u->id; } }
+    passed += Test("arf_nested_loop", v, 3);
+    passed += Test("arf_nested_loop_freed", dtorCount, 1);
+    dtorCount = 0;
+    { ArfT a = arfMk(1); ArfT x = arfPass(arfPass(a)); x = arfMk(12); v = x.u->id; }
+    passed += Test("arf_nested_rebind", v, 12);
+    passed += Test("arf_nested_rebind_freed", dtorCount, 2);
+    dtorCount = 0;
+    { ArfT a = arfMk(13); bool c = arfTaken(); ArfT b = arfMk(14); ArfT x = c ? arfPass(arfPass(a)) : arfPass(b); v = x.u->id; }
+    passed += Test("arf_nested_ternary_arm", v, 13);
+    passed += Test("arf_nested_ternary_arm_freed", dtorCount, 2);
+    dtorCount = 0;
+    { ArfT a = arfMk(1); v = 0; for (int i = 0; i < 4; i++) { ArfT x = arfPass(arfPick(i % 2 == 1, arfMk(10), a)); v = v + x.u->id; } }
+    passed += Test("arf_nested_mixed_loop", v, 22);
+    passed += Test("arf_nested_mixed_loop_freed", dtorCount, 5);
+    // Accept set (same values and frees on master): the temporary is adopted down the chain.
+    dtorCount = 0;
+    { ArfT a = arfMk(15); ArfT x = arfPass(arfPick(true, arfMk(16), a)); v = x.u->id; }
+    passed += Test("arf_nested_mixed_temp_selected", v, 16);
+    passed += Test("arf_nested_mixed_temp_selected_freed", dtorCount, 2);
+    dtorCount = 0;
+    { ArfT a = arfMk(17); ArfT x = arfPass(arfPass(arfPick(true, arfMk(18), a))); v = x.u->id; }
+    passed += Test("arf_nested_mixed_temp_selected_deep", v, 18);
+    passed += Test("arf_nested_mixed_temp_selected_deep_freed", dtorCount, 2);
+    dtorCount = 0;
+    { ArfT x = arfPass(arfPass(arfMk(19))); v = x.u->id; }
+    passed += Test("arf_nested_all_temps", v, 19);
+    passed += Test("arf_nested_all_temps_freed", dtorCount, 1);
+    dtorCount = 0;
+    { ArfT a = arfMk(20); v = arfUseT(arfPass(arfPass(a))); }
+    passed += Test("arf_nested_into_borrow_param", v, 20);
+    passed += Test("arf_nested_into_borrow_param_freed", dtorCount, 1);
+    // ALIASRET2 - generic struct instance (master: module verification failed).
+    dtorCount = 0;
+    { ArfG<ArfT> a = default; a.val = arfMk(1); ArfG<ArfT> x = arfGPass(a); v = x.val.u->id; }
+    passed += Test("arf_generic_struct_read", v, 1);
+    passed += Test("arf_generic_struct_read_freed", dtorCount, 1);
+    dtorCount = 0;
+    { ArfG<ArfT> a = default; a.val = arfMk(1); a.n = 3; ArfG<ArfT> x = arfGPass(a); a.val.u = arfNew(9); v = x.n * 10 + a.val.u->id; }
+    passed += Test("arf_generic_struct_scalar_after_store", v, 39);
+    passed += Test("arf_generic_struct_scalar_after_store_freed", dtorCount, 2);
+    dtorCount = 0;
+    { ArfG<ArfT> b = default; b.val = arfMk(4); ArfG<ArfT> x = arfGPass(arfGPass(b)); v = x.val.u->id; }
+    passed += Test("arf_generic_struct_nested", v, 4);
+    passed += Test("arf_generic_struct_nested_freed", dtorCount, 1);
+    // ALIASRET2 - per-field kills and raw pointer fields (master: "cannot read 'x' after ...").
+    Resource* keep = arfNew(8);
+    dtorCount = 0;
+    { ArfP a = arfMkP(1, keep); ArfP x = arfPPass(a); a.u = arfNew(9); v = arfUseR(x.p); }
+    passed += Test("arf_raw_pointer_field_after_field_store", v, 8);
+    passed += Test("arf_raw_pointer_field_after_field_store_freed", dtorCount, 3);
+    dtorCount = 0;
+    { ArfP a = arfMkP(1, keep); ArfP x = arfPPass(a); a = arfMkP(3, keep); Resource* q = x.p; v = q->id; }
+    passed += Test("arf_raw_pointer_field_after_whole_store", v, 8);
+    passed += Test("arf_raw_pointer_field_after_whole_store_freed", dtorCount, 4);
+    dtorCount = 0;
+    { ArfP a = arfMkP(1, keep); ArfP x = arfPPass(a); a.u = arfNew(9); v = arfUseI(x.inner); }
+    passed += Test("arf_sibling_owning_field_argument", v, 7);
+    passed += Test("arf_sibling_owning_field_argument_freed", dtorCount, 3);
+    dtorCount = 0;
+    { ArfP a = arfMkP(1, keep); ArfP x = arfPPass(a); a.u = arfNew(9); ArfI j = x.inner; v = j.n + j.u->id * 10; }
+    passed += Test("arf_sibling_owning_field_declaration", v, 16);
+    passed += Test("arf_sibling_owning_field_declaration_freed", dtorCount, 3);
+    dtorCount = 0;
+    { ArfP a = arfMkP(1, keep); ArfP x = arfPPass(a); a.u = arfNew(9); v = x.inner.u->id * 100 + arfSlen(x.s) * 10 + x.inner.n; }
+    passed += Test("arf_sibling_fields_deref_and_string", v, 136);
+    passed += Test("arf_sibling_fields_deref_and_string_freed", dtorCount, 3);
+    dtorCount = 0;
+    { ArfP a = arfMkP(1, keep); ArfP x = arfPPass(a); a.u = arfNew(9); ArfI* ip = &x.inner; v = ip->u->id; }
+    passed += Test("arf_sibling_field_address", v, 1);
+    passed += Test("arf_sibling_field_address_freed", dtorCount, 3);
+    dtorCount = 0;
+    { ArfHP h = default; h.a = arfMkP(1, keep); ArfP x = arfPPass(h.a); h.a.u = arfNew(9); v = arfUseI(x.inner); }
+    passed += Test("arf_sibling_field_holder_path", v, 7);
+    passed += Test("arf_sibling_field_holder_path_freed", dtorCount, 3);
+    dtorCount = 0;
+    { ArfP a = arfMkP(1, keep); ArfP b = arfMkP(3, keep); ArfP x = arfPPick(false, a, b); b.u = arfNew(9); v = arfUseI(x.inner); }
+    passed += Test("arf_sibling_field_second_root", v, 9);
+    passed += Test("arf_sibling_field_second_root_freed", dtorCount, 5);
+    dtorCount = 0;
+    { ArfP a = arfMkP(1, keep); ArfP x = arfPPass(a); v = 0; for (int i = 0; i < 2; i++) { v = v + arfUseI(x.inner); a.u = arfNew(10 + i); } }
+    passed += Test("arf_sibling_field_loop", v, 14);
+    passed += Test("arf_sibling_field_loop_freed", dtorCount, 4);
+    dtorCount = 0;
+    { ArfP a = arfMkP(1, keep); ArfP x = arfGid(a); a.u = arfNew(9); v = arfUseI(x.inner); }
+    passed += Test("arf_sibling_field_generic_call", v, 7);
+    passed += Test("arf_sibling_field_generic_call_freed", dtorCount, 3);
+    dtorCount = 0;
+    { ArfD a = arfMkD(5); ArfD x = arfDPass(a); a.u = arfNew(9); v = arfUseR(x.p); }
+    passed += Test("arf_destructor_raw_field_after_sibling_store", v, 5);
+    passed += Test("arf_destructor_raw_field_after_sibling_store_freed", dtorCount, 3);
+    // ALIASRET3 - run-time index stores and pointers into the alias local. Guards (same value and
+    // frees on master) unless marked.
+    dtorCount = 0;
+    { ArfA a = arfMkA(); ArfA x = arfAPass(a); int i = arfRuntimeOne; a.arr[i].u = arfNew(9); v = arfUseR(x.w); }
+    passed += Test("arf_runtime_index_store_disjoint_field", v, 8);
+    passed += Test("arf_runtime_index_store_disjoint_field_freed", dtorCount, 4);
+    dtorCount = 0;
+    { ArfA a = arfMkA(); ArfA x = arfAPass(a); int i = arfRuntimeOne; a.arr[i].u = arfNew(9); v = x.arr[1].n * 10 + x.n; }
+    passed += Test("arf_runtime_index_store_scalar_element", v, 23);
+    passed += Test("arf_runtime_index_store_scalar_element_freed", dtorCount, 4);
+    // Master: "cannot read 'x' after 'a.w' was reassigned" (a run-time index read took the whole local).
+    dtorCount = 0;
+    { ArfA a = arfMkA(); ArfA x = arfAPass(a); a.w = arfNew(9); int i = arfRuntimeOne; v = arfUseR(x.arr[i].u); }
+    passed += Test("arf_runtime_index_read_disjoint_store", v, 7);
+    passed += Test("arf_runtime_index_read_disjoint_store_freed", dtorCount, 4);
+    dtorCount = 0;
+    { ArfP a = arfMkP(1, keep); ArfP x = arfPPass(a); ArfI* ip = &x.inner; a.u = arfNew(9); v = ip->u->id; }
+    passed += Test("arf_pointer_to_alias_disjoint_store", v, 1);
+    passed += Test("arf_pointer_to_alias_disjoint_store_freed", dtorCount, 3);
+    dtorCount = 0;
+    { ArfP a = arfMkP(1, keep); ArfP x = arfPPass(a); ArfI* ip = &x.inner; a.inner.u = arfNew(9); v = ip->n; }
+    passed += Test("arf_pointer_to_alias_scalar_read", v, 6);
+    passed += Test("arf_pointer_to_alias_scalar_read_freed", dtorCount, 3);
+    dtorCount = 0;
+    { ArfP a = arfMkP(1, keep); ArfP x = arfPPass(a); ArfP* xp = &x; a.inner.u = arfNew(9); v = arfUseR(xp->u) * 10 + xp->n; }
+    passed += Test("arf_pointer_to_whole_alias_disjoint_store", v, 22);
+    passed += Test("arf_pointer_to_whole_alias_disjoint_store_freed", dtorCount, 3);
+    dtorCount = 0;
+    { ArfP a = arfMkP(1, keep); ArfP x = arfPPass(a); ArfP o = arfMkP(4, keep); ArfI* ip = &x.inner; ip = &o.inner;
+      a.inner.u = arfNew(9); v = ip->u->id; }
+    passed += Test("arf_pointer_rebound_before_store", v, 4);
+    passed += Test("arf_pointer_rebound_before_store_freed", dtorCount, 5);
+    dtorCount = 0;
+    { ArfP a = arfMkP(1, keep); ArfP x = arfPPass(a); ArfI* ip = &x.inner; a.inner.u = arfNew(9); v = ip != nullptr ? 1 : 0; }
+    passed += Test("arf_pointer_compared_after_store", v, 1);
+    passed += Test("arf_pointer_compared_after_store_freed", dtorCount, 3);
+    dtorCount = 0;
+    { ArfP a = arfMkP(1, keep); ArfP x = arfPPass(a); ArfP* ap = &a; ap->u = arfNew(9); v = arfUseI(x.inner); }
+    passed += Test("arf_store_through_origin_pointer_disjoint", v, 7);
+    passed += Test("arf_store_through_origin_pointer_disjoint_freed", dtorCount, 3);
+    dtorCount = 0;
+    { ArfA a = arfMkA(); int i = arfRuntimeOne; ArfI x = arfIPass(a.arr[i]); a.w = arfNew(9); v = arfUseI(x); }
+    passed += Test("arf_runtime_index_root_disjoint_store", v, 9);
+    passed += Test("arf_runtime_index_root_disjoint_store_freed", dtorCount, 4);
+    // A pointer re-pointed later in a loop body reaches the read through the back edge (unknown).
+    dtorCount = 0;
+    { ArfP a = arfMkP(1, keep); ArfP x = arfPPass(a); ArfP o = arfMkP(4, keep); ArfI* ip = &x.inner; a.inner.u = arfNew(9);
+      v = 0; for (int k = 0; k < 2; k++) { if (k == 1) { v = ip->u->id; } ip = &o.inner; } }
+    passed += Test("arf_pointer_repointed_in_loop", v, 4);
+    passed += Test("arf_pointer_repointed_in_loop_freed", dtorCount, 5);
+    dtorCount = 0;
+    { ArfP a = arfMkP(1, keep); ArfP x = arfPPass(a); ArfP o = arfMkP(4, keep); ArfP* ap = &a;
+      for (int k = 0; k < 2; k++) { if (k == 1) { ap->inner.u = arfNew(9); } ap = &o; } v = arfUseI(x.inner); }
+    passed += Test("arf_origin_pointer_repointed_in_loop", v, 7);
+    passed += Test("arf_origin_pointer_repointed_in_loop_freed", dtorCount, 5);
+    dtorCount = 0;
+    { ArfP a = arfMkP(1, keep); ArfP x = arfPPass(a); int* np = &x.n; a = arfMkP(3, keep); v = *np; }
+    passed += Test("arf_int_pointer_after_whole_store", v, 2);
+    passed += Test("arf_int_pointer_after_whole_store_freed", dtorCount, 4);
+    delete keep;
+    return passed;
+}
+
+// VIEWESC2: the NESC store gate and the RETVIEW return gate follow a whole-struct copy (`H h2 = h;`,
+// `h2 = h;`, `H h2 = *hp;`) and a store through an address-only pointer to the local (`H* hp = &h;
+// hp.v = m;`). Accept set, frozen before the guards: every view below reaches global, parameter or
+// caller storage (master and fix both accept and run these).
+struct VescH { int[3] a = default; int[] v = default; };
+int[3] vescG = default;
+int[3] vescG2 = default;
+VescH vescGh = default;
+int[] vescView = default;
+void vescSetv(VescH* h, int[] x) { h.v = x; }
+int[] vescCopyGlobal() { VescH h = default; h.v = vescG; VescH h2 = h; return h2.v; }
+int[] vescCopyParam(int[] p) { VescH h = default; h.v = p; VescH h2 = h; return h2.v; }
+int[] vescCopyByValue(VescH p) { VescH h2 = p; return h2.v; }
+int[] vescCopyReset() { int[3] m = default; VescH h = default; h.v = m; VescH h2 = h; h2.v = vescG2; return h2.v; }
+int[] vescResetBeforeCopy() { int[3] m = default; VescH h = default; h.v = m; h.v = vescG; VescH h2 = h; return h2.v; }
+void vescCopyStore() { VescH h = default; h.v = vescG2; VescH h2 = h; vescView = h2.v; }
+void vescAssignStore() { VescH h = default; h.v = vescG; VescH h2 = default; h2 = h; vescView = h2.v; }
+void vescCopyStructStore() { VescH h = default; h.v = vescG2; VescH h2 = h; vescGh = h2; }
+int[] vescCopyFromGlobal() { VescH h2 = vescGh; return h2.v; }
+int[] vescCopyFromPtrParam(VescH* hp) { VescH h2 = *hp; return h2.v; }
+int[] vescCopyCycle() { VescH h = default; h.v = vescG; VescH h2 = default; for (int i = 0; i < 3; i++) { h2 = h; h = h2; } return h2.v; }
+int[] vescAliasGlobal() { VescH h = default; VescH* hp = &h; hp.v = vescG; return h.v; }
+int[] vescAliasReset() { int[3] m = default; VescH h = default; h.v = m; VescH* hp = &h; hp.v = vescG2; return h.v; }
+VescH vescAliasResetStruct() { int[3] m = default; VescH h = default; h.v = m; VescH* hp = &h; hp.v = vescG; return h; }
+VescH vescAliasTwice() { int[3] m = default; VescH h = default; VescH* hp = &h; hp.v = m; hp.v = vescG2; return h; }
+int[] vescAliasOtherLocal() { int[3] m = default; VescH h = default; VescH h2 = default; VescH* hp = &h2; hp.v = m; h.v = vescG; return h.v; }
+int[] vescAliasCall() { VescH h = default; VescH* hp = &h; vescSetv(hp, vescG2); return h.v; }
+void vescAliasStore() { VescH h = default; VescH* hp = &h; hp.v = vescG; vescView = h.v; }
+VescH vescAliasArrayField() { VescH h = default; VescH* hp = &h; hp.a[1] = 41; hp.v = vescG; return h; }
+int[] vescAliasReadOnly() { VescH h = default; h.v = vescG2; VescH* hp = &h; int[] q = hp.v; return q; }
+int[] vescAliasElemOther() { int[3] m = default; VescH[2] hs = default; VescH* hp = &hs[1]; hp.v = m; hs[0].v = vescG; return hs[0].v; }
+int[] vescAliasByValue(VescH p) { VescH* hp = &p; hp.v = vescG2; return p.v; }
+int[] vescAliasViewParam(int[] q) { VescH h = default; VescH* hp = &h; hp.v = q; return h.v; }
+// A pointer that may hold the local OR a global: not every reaching value is the local, so unknown (accepted).
+int[] vescAliasMixed(bool k) { VescH h = default; VescH* hp = k ? &h : &vescGh; hp.v = vescG; return h.v; }
+
+int testViewEscapeCopyAliasAcceptSet()
+{
+    int passed = 0;
+    vescG[0] = 11; vescG[1] = 12; vescG[2] = 13;
+    vescG2[0] = 21; vescG2[1] = 22; vescG2[2] = 23;
+    int[3] local = default;
+    local[2] = 31;
+    passed += Test("vesc_copy_global", vescCopyGlobal()[1], 12);
+    passed += Test("vesc_copy_param", vescCopyParam(local)[2], 31);
+    VescH byValue = default;
+    byValue.v = vescG2;
+    passed += Test("vesc_copy_by_value", vescCopyByValue(byValue)[0], 21);
+    passed += Test("vesc_copy_reset", vescCopyReset()[2], 23);
+    passed += Test("vesc_reset_before_copy", vescResetBeforeCopy()[0], 11);
+    vescCopyStore();
+    passed += Test("vesc_copy_store", vescView[1], 22);
+    vescAssignStore();
+    passed += Test("vesc_assign_store", vescView[2], 13);
+    vescCopyStructStore();
+    passed += Test("vesc_copy_struct_store", vescGh.v[0], 21);
+    vescGh.v = vescG;
+    passed += Test("vesc_copy_from_global", vescCopyFromGlobal()[1], 12);
+    VescH viaPtr = default;
+    viaPtr.v = local;
+    passed += Test("vesc_copy_from_ptr_param", vescCopyFromPtrParam(&viaPtr)[2], 31);
+    passed += Test("vesc_copy_cycle", vescCopyCycle()[2], 13);
+    passed += Test("vesc_alias_global", vescAliasGlobal()[0], 11);
+    passed += Test("vesc_alias_reset", vescAliasReset()[1], 22);
+    VescH reset = vescAliasResetStruct();
+    passed += Test("vesc_alias_reset_struct", reset.v[2], 13);
+    VescH twice = vescAliasTwice();
+    passed += Test("vesc_alias_twice", twice.v[0], 21);
+    passed += Test("vesc_alias_other_local", vescAliasOtherLocal()[1], 12);
+    passed += Test("vesc_alias_call", vescAliasCall()[2], 23);
+    vescAliasStore();
+    passed += Test("vesc_alias_store", vescView[0], 11);
+    VescH arrayField = vescAliasArrayField();
+    passed += Test("vesc_alias_array_field", arrayField.a[1] + arrayField.v[1], 53);
+    passed += Test("vesc_alias_read_only", vescAliasReadOnly()[0], 21);
+    passed += Test("vesc_alias_elem_other", vescAliasElemOther()[2], 13);
+    passed += Test("vesc_alias_by_value", vescAliasByValue(byValue)[1], 22);
+    passed += Test("vesc_alias_view_param", vescAliasViewParam(local)[2], 31);
+    passed += Test("vesc_alias_mixed", vescAliasMixed(true)[1], 12);
+    return passed;
+}
+
+// VIEWESC3: a `?:` of fixed arrays is never a heap array; a call result is frame storage only when an
+// argument the callee may hand back is (a getter over a global, heap or by-value view is not); a
+// struct returned by value carries its arguments' frame views; a reassigned alias counts its last
+// value. Accept set, frozen before the guards; legs marked (guard) also compile and run on master.
+struct Ve3H { int[3] a = default; int[] v = default; };
+struct Ve3G { int[3] a = default; int[] v = default; int[] getv() { return v; } };
+int[3] ve3G = default;
+int[3] ve3G2 = default;
+Ve3H ve3Gh = default;
+int[] ve3View = default;
+Ve3H ve3IdH(Ve3H x) { return x; }
+Ve3H ve3MkH(int[] x) { Ve3H r = default; r.v = x; return r; }
+int[] ve3Pass(int[] x) { return x; }
+int[] ve3TernGlobals(bool k) { return k ? ve3G : ve3G2; }
+int[] ve3TernStatic(bool k) { static int[3] s = default; s[1] = 45; return k ? ve3G : s; }
+int[] ve3TernGlobalField(bool k) { return k ? ve3Gh.a : ve3G2; }
+int* ve3PtrTernGlobals(bool k) { return k ? ve3G : ve3G2; }
+int[] ve3GetvGlobal() { Ve3G h = default; h.v = ve3G; return h.getv(); }
+int[] ve3GetvGlobalViaLocal() { Ve3G h = default; h.v = ve3G2; int[] r = h.getv(); return r; }
+int[] ve3GetvByValue(Ve3G p) { return p.getv(); }
+int[] ve3TernGetv(bool k) { Ve3G h = default; h.v = ve3G; return k ? h.getv() : ve3G2; }
+int[] ve3GetvHeap() { Ve3G h = default; h.v = new int[3]; h.v[1] = 46; return h.getv(); }
+int[] ve3GetvHeapViaLocal() { Ve3G h = default; h.v = new int[3]; h.v[2] = 47; int[] r = h.getv(); return r; }
+int[] ve3GetvHeapCopy() { Ve3G h = default; h.v = new int[3]; h.v[0] = 48; Ve3G h2 = h; return h2.getv(); }
+int[] ve3ByValGlobal() { Ve3H h = default; h.v = ve3G; Ve3H h2 = ve3IdH(h); return h2.v; }
+int[] ve3MkHGlobal() { Ve3H h2 = ve3MkH(ve3G2); return h2.v; }
+int[] ve3ByValParam(Ve3H p) { Ve3H h2 = ve3IdH(p); return h2.v; }
+int[] ve3ByValReset() { int[3] m = default; Ve3H h = default; h.v = m; Ve3H h2 = ve3IdH(h); h2.v = ve3G; return h2.v; }
+void ve3ByValStore() { Ve3H h = default; h.v = ve3G2; Ve3H h2 = ve3IdH(h); ve3View = h2.v; }
+int ve3ByValLocalUse() { int[3] m = default; m[1] = 50; Ve3H h = default; h.v = m; Ve3H h2 = ve3IdH(h); return h2.v[1]; }
+int[] ve3ReassignBack() { int[3] m = default; Ve3H h = default; Ve3H h2 = default; Ve3H* hp = &h; hp = &h2; hp.v = m; h.v = ve3G; return h.v; }
+int[] ve3ReassignThenFrame() { int[3] m = default; Ve3H h = default; Ve3H h2 = default; Ve3H* hp = &h; hp.v = ve3G2; hp = &h2; hp.v = m; return h.v; }
+int[] ve3PassFieldGlobal() { Ve3H h = default; h.v = ve3G; return ve3Pass(h.v); }
+int[] ve3PassViewGlobal() { int[] w = ve3G2; return ve3Pass(w); }
+// (guard) a by-value call copies each field to its own place; a weak alias store reaches only a read.
+struct Ve3H2 { int[] v = default; int[] w = default; };
+Ve3H2 ve3IdH2(Ve3H2 x) { return x; }
+Ve3H2 ve3Swap(Ve3H2 x) { Ve3H2 r = default; r.v = x.w; r.w = x.v; return r; }
+Ve3H2 ve3Mk2(int[] x, int[] y) { Ve3H2 r = default; r.v = x; r.w = y; return r; }
+int[] ve3FieldW() { int[3] m = default; Ve3H2 h = default; h.v = m; h.w = ve3G; Ve3H2 h2 = ve3IdH2(h); return h2.w; }
+int[] ve3FieldWAssign() { int[3] m = default; Ve3H2 h = default; h.v = m; h.w = ve3G; Ve3H2 h2 = default; h2 = ve3IdH2(h); return h2.w; }
+int[] ve3Mk2W() { int[3] m = default; Ve3H2 h2 = ve3Mk2(m, ve3G2); return h2.w; }
+int[] ve3SwapV() { int[3] m = default; Ve3H2 h = default; h.v = m; h.w = ve3G; return ve3Swap(h).v; }
+int[] ve3MemberW() { int[3] m = default; Ve3H2 h = default; h.v = m; h.w = ve3G2; return ve3IdH2(h).w; }
+int[] ve3WeakKill(bool k) { int[3] m = default; Ve3H h = default; Ve3H h2 = default; Ve3H* hp = &h2; if (k) { hp = &h; } hp.v = m; h.v = ve3G; return h.v; }
+int ve3WeakLocal(bool k) { int[3] m = default; m[1] = 51; Ve3H h = default; Ve3H* hp = k ? &h : &ve3Gh; hp.v = m; int r = k ? h.v[1] : ve3Gh.v[1]; ve3Gh.v = default; return r; }
+void ve3SetW(Ve3H2* p, int[] w) { p.w = w; }
+Ve3H2 ve3Part(Ve3H2 x) { Ve3H2 r = default; ve3SetW(&r, x.w); r.v = x.v; return r; }
+int[] ve3PartV() { int[3] m = default; Ve3H2 h = default; h.v = ve3G2; h.w = m; Ve3H2 h2 = ve3Part(h); return h2.v; }
+int[] ve3LateW() { Ve3H2 h = default; h.v = ve3G2; h.w = ve3G; Ve3H2 h2 = ve3LateId(h); return h2.w; }
+Ve3H2 ve3LateId(Ve3H2 x) { return x; }
+
+int testViewEscape3AcceptSet()
+{
+    int passed = 0;
+    ve3G[0] = 31; ve3G[1] = 32; ve3G[2] = 33;
+    ve3G2[0] = 41; ve3G2[1] = 42; ve3G2[2] = 43;
+    ve3Gh.a[1] = 44;
+    passed += Test("ve3_tern_globals", ve3TernGlobals(true)[1] + ve3TernGlobals(false)[2], 75);
+    passed += Test("ve3_tern_static", ve3TernStatic(false)[1], 45);
+    passed += Test("ve3_tern_global_field", ve3TernGlobalField(true)[1], 44);
+    passed += Test("ve3_ptr_tern_globals", ve3PtrTernGlobals(false)[0], 41);
+    passed += Test("ve3_getv_global", ve3GetvGlobal()[2], 33);
+    passed += Test("ve3_getv_global_via_local", ve3GetvGlobalViaLocal()[0], 41);
+    Ve3G byValue = default;
+    byValue.v = ve3G2;
+    passed += Test("ve3_getv_by_value", ve3GetvByValue(byValue)[1], 42);
+    passed += Test("ve3_tern_getv", ve3TernGetv(true)[0] + ve3TernGetv(false)[0], 72);
+    // The heap legs reuse freed memory before the read: a block freed at the callee's scope exit fails.
+    int[] heap = ve3GetvHeap();
+    int[] reuse = new int[3];
+    reuse[1] = 1;
+    passed += Test("ve3_getv_heap", heap[1], 46);
+    delete reuse;
+    delete heap;
+    int[] heapLocal = ve3GetvHeapViaLocal();
+    int[] reuse2 = new int[3];
+    reuse2[2] = 1;
+    passed += Test("ve3_getv_heap_via_local", heapLocal[2], 47);
+    delete reuse2;
+    delete heapLocal;
+    int[] heapCopy = ve3GetvHeapCopy();
+    int[] reuse3 = new int[3];
+    reuse3[0] = 1;
+    passed += Test("ve3_getv_heap_copy", heapCopy[0], 48);
+    delete reuse3;
+    delete heapCopy;
+    // (guard) by-value struct calls and reassigned aliases that hold no frame view.
+    passed += Test("ve3_byval_global", ve3ByValGlobal()[1], 32);
+    passed += Test("ve3_mkh_global", ve3MkHGlobal()[2], 43);
+    Ve3H param = default;
+    param.v = ve3G;
+    passed += Test("ve3_byval_param", ve3ByValParam(param)[0], 31);
+    passed += Test("ve3_byval_reset", ve3ByValReset()[2], 33);
+    ve3ByValStore();
+    passed += Test("ve3_byval_store", ve3View[1], 42);
+    passed += Test("ve3_byval_local_use", ve3ByValLocalUse(), 50);
+    passed += Test("ve3_reassign_back", ve3ReassignBack()[0], 31);
+    passed += Test("ve3_reassign_then_frame", ve3ReassignThenFrame()[2], 43);
+    passed += Test("ve3_pass_field_global", ve3PassFieldGlobal()[1], 32);
+    passed += Test("ve3_pass_view_global", ve3PassViewGlobal()[0], 41);
+    passed += Test("ve3_field_w", ve3FieldW()[1], 32);
+    passed += Test("ve3_field_w_assign", ve3FieldWAssign()[2], 33);
+    passed += Test("ve3_mk2_w", ve3Mk2W()[0], 41);
+    passed += Test("ve3_swap_v", ve3SwapV()[0], 31);
+    passed += Test("ve3_member_w", ve3MemberW()[1], 42);
+    passed += Test("ve3_weak_kill", ve3WeakKill(true)[2] + ve3WeakKill(false)[2], 66);
+    passed += Test("ve3_weak_local", ve3WeakLocal(true) + ve3WeakLocal(false), 102);
+    passed += Test("ve3_part_v", ve3PartV()[2], 43);
+    passed += Test("ve3_late_w", ve3LateW()[0], 31);
     return passed;
 }

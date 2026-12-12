@@ -276,6 +276,12 @@ namespace cflat_cinterop
         std::string selectedCalleeSymbol;  // Itanium/MSVC symbol of the selected callee, external linkage only
         // Failure relay only: the non-template class-template member or static method Clang called.
         std::string selectedBodyCalleeSymbol;
+        // CXXCALL4: a static method pick's canonical function type (call-rule check only).
+        std::string selectedStaticCalleeType;
+        bool selectedStaticCalleeIsTemplate = false;  // that pick is a template specialization
+        // CXXCALL5: per picked-specialization parameter, the deduced template parameter it names
+        // ("P" pack, "-" none, else the highest index), comma-separated; empty when unknown.
+        std::string selectedCalleeDeducedParams;
         std::string selectedCalleeOperator;  // operator spelling ("<<") when the selected callee is one
         bool variadic = false;
         bool isCxx = false;
@@ -713,6 +719,8 @@ namespace cflat_cinterop
         bool isEnumerator = false;
         // MS ABI: the object is __declspec(dllimport) data (MSVC's std::cout) - reached via __imp_.
         bool isDllImport = false;
+        // Itanium C++ dynamic thread_local: every access goes through its TLS wrapper (_ZTW).
+        bool isThreadLocal = false;
         std::string file;
         int line = 1;
         int col = 0;

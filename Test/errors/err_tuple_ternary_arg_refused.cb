@@ -1,0 +1,14 @@
+struct TernaryArgO { int v = 1; };
+int ternaryArgTake((unique TernaryArgO*, string) t) { return 1; }
+
+extern int main()
+{
+    bool c = true;
+    expect_error("ternary branches have incompatible types 'tuple<TernaryArgO*, string>' and 'tuple<void*, string>'") {
+        int r = ternaryArgTake(c ? (new TernaryArgO(), "a") : (nullptr, "b"));
+    }
+    expect_error("ternary branches have incompatible types 'tuple<void*, string>' and 'tuple<TernaryArgO*, string>'") {
+        int r = ternaryArgTake(c ? (nullptr, "b") : (new TernaryArgO(), "a"));
+    }
+    return 0;
+}

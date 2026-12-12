@@ -679,6 +679,9 @@ bool LLVMBackend::MapRawSig(const cflat_cinterop::RawSig& r, CSigEntry& e)
         e.selectedCalleeDefaults = r.selectedCalleeDefaults;
         e.selectedCalleeSymbol = r.selectedCalleeSymbol;
         e.selectedBodyCalleeSymbol = r.selectedBodyCalleeSymbol;
+        e.selectedStaticCalleeType = r.selectedStaticCalleeType;
+        e.selectedStaticCalleeIsTemplate = r.selectedStaticCalleeIsTemplate;
+        e.selectedCalleeDeducedParams = r.selectedCalleeDeducedParams;
         e.selectedCalleeOperator = r.selectedCalleeOperator;
         e.retSpelling = r.retType;
         e.defaultArgs = r.defaultArgs;
@@ -801,10 +804,10 @@ bool LLVMBackend::MapRawSig(const cflat_cinterop::RawSig& r, CSigEntry& e)
         }
         if (r.isCxx && e.ret.Pointer && !e.ret.IsFunctionPointer)
             e.ret.ConstMask |= CxxSpellingPointeeConstMask(r.retType, e.ret.ValuePointerDepth());
-        // A C result keeps its spelled pointee levels like a C parameter (`const char *` -> 1).
+        // A C result keeps its exact spelled pointee levels like a C parameter (`const char *` -> 1,
+        // `int *const *` -> the middle level only).
         if (!r.isCxx && e.ret.Pointer && !e.ret.IsFunctionPointer && !e.ret.IsArrayView)
-            if (const uint32_t mask = CSpellingPointeeConstMask(r.retType, e.ret.ValuePointerDepth());
-                mask != 0 && (mask & (mask + 1u)) == 0)
+            if (const uint32_t mask = CSpellingPointeeConstMask(r.retType, e.ret.ValuePointerDepth()); mask != 0)
                 e.ret.ConstMask = mask;
         if (r.isCxx && CxxSpellingHasVolatileTarget(r.retType))
             e.ret.IsCxxPointeeVolatile = true;
@@ -959,6 +962,9 @@ void LLVMBackend::RebindCxxCachedSignatures(std::vector<CSigEntry>& sigs)
             raw.selectedCalleeDefaults = cached.selectedCalleeDefaults;
             raw.selectedCalleeSymbol = cached.selectedCalleeSymbol;
             raw.selectedBodyCalleeSymbol = cached.selectedBodyCalleeSymbol;
+            raw.selectedStaticCalleeType = cached.selectedStaticCalleeType;
+            raw.selectedStaticCalleeIsTemplate = cached.selectedStaticCalleeIsTemplate;
+            raw.selectedCalleeDeducedParams = cached.selectedCalleeDeducedParams;
             raw.selectedCalleeOperator = cached.selectedCalleeOperator;
             raw.paramNames = cached.paramNames;
             raw.defaultArgs = cached.defaultArgs;
@@ -1864,13 +1870,21 @@ bool LLVMBackend::MapRawGlobal(const cflat_cinterop::RawGlobalVar& r, CGlobalEnt
         e.isInternalLinkage = r.isInternalLinkage;
         e.constInitHash = r.constInitHash;
         e.isDllImport = r.isDllImport;
+        e.isThreadLocal = r.isThreadLocal;
         e.fromCxxHeader = cxxBoundary;
         e.line = r.line ? r.line : 1;
         e.col  = r.col < 0 ? 0 : r.col;
 
         std::vector<uint64_t> arrayDims;
         const bool isArray = r.ctype.find('[') != std::string::npos;
-        const std::string mappedType = isArray ? StripFixedArrayDims(r.ctype, arrayDims) : r.ctype;
+        // A C `T x[]` (`tzname`, `sys_errlist`): an array of unknown extent, bound like clang -
+        // element access and decay to `T *`, no length. Typed `[1]` and flagged like a flexible member.
+        const size_t openDim = r.ctype.find('[');
+        const bool incompleteArray = isArray && !cxxBoundary && r.ctype.find('<') == std::string::npos
+            && r.ctype.compare(openDim, 2, "[]") == 0 && r.ctype.find('[', openDim + 1) == std::string::npos;
+        const std::string arraySpelling = incompleteArray
+            ? r.ctype.substr(0, openDim) + "[1]" + r.ctype.substr(openDim + 2) : r.ctype;
+        const std::string mappedType = isArray ? StripFixedArrayDims(arraySpelling, arrayDims) : r.ctype;
         if (isArray && (mappedType.find('[') != std::string::npos || arrayDims.empty()
                         || std::any_of(arrayDims.begin(), arrayDims.end(),
                                        [](uint64_t dim) { return dim == 0; })))
@@ -1902,36 +1916,36 @@ bool LLVMBackend::MapRawGlobal(const cflat_cinterop::RawGlobalVar& r, CGlobalEnt
             e.type.ConstArraySize = arrayDims.front();
             if (arrayDims.size() > 1)
                 e.type.ConstInnerDimensions.assign(arrayDims.begin() + 1, arrayDims.end());
+            e.type.IsFlexibleArrayMember = incompleteArray;
+            e.type.IsIncompleteArrayGlobal = incompleteArray;
         }
-        // A C global carries the ConstMask of its native spelling (an array's mask is its element's);
-        // only a downward-closed mask is a CFlat spelling (R11), so `int* const` keeps none.
+        // A C global carries its exact spelled levels (an array's mask is its element's); a mask
+        // no CFlat spelling covers (`int *const *`) stays exact and shallow, like a C++ one (R11).
         if (!cxxBoundary && !e.type.IsFunctionPointer && !e.type.IsArrayView)
         {
             const int depth = e.type.ValuePointerDepth();
             const uint32_t mask = static_cast<uint32_t>(CSpellingPointeeConstMask(mappedType, depth)
                 | (r.isConst ? LLVMBackend::TypeAndValue::ConstBitAt(depth) : 0u));
-            if (mask != 0 && (mask & (mask + 1u)) == 0) e.type.ConstMask = mask;
+            if (mask != 0) e.type.ConstMask = mask;
         }
-        // A C const array, or a C `const int *` global (the pointer is writable, its pointee is
-        // read-only), is read-only C storage to the boundary checks.
-        if (isArray)
-        {
-            if (r.isConst) e.type.SetPointeeConstBit(true);
-        }
-        else if (!cxxBoundary && e.type.Pointer && !e.type.IsFunctionPointer
-                 && CxxSpellingHasConstPointee(r.ctype))
+        // A C `const int *` global (the pointer is writable, its pointee is read-only) is
+        // read-only C storage to the boundary checks.
+        if (!isArray && !cxxBoundary && e.type.Pointer && !e.type.IsFunctionPointer
+            && CxxSpellingHasConstPointee(r.ctype))
         {
             e.type.SetPointeeConstBit(true);
         }
         // A C++ `const int *` global keeps its spelled pointee const, so a ctor wrapper spells the
         // argument as clang sees it (`const int *&` binds only a const pointee).
         if (cxxBoundary && e.type.Pointer && !e.type.IsFunctionPointer)
-            e.type.ConstMask |= CxxSpellingPointeeConstMask(r.ctype, e.type.ValuePointerDepth());
+            e.type.ConstMask |= CxxSpellingPointeeConstMask(
+                isArray && !IsCxxArrayReferenceSpelling(r.ctype) ? mappedType : r.ctype,
+                e.type.ValuePointerDepth());
         // The global's own const is its object level in ConstMask (C and C++, `T *const` too): the
         // one source the boundary checks read. A header global's levels are exact, never filled.
+        // An array's object is its element: `int *const a[2]` leaves `*a[i]` writable (clang).
         if (r.isConst && !e.type.IsArrayView)
-            e.type.ConstMask |= LLVMBackend::TypeAndValue::ConstBitAt(
-                isArray ? 0 : e.type.ValuePointerDepth());
+            e.type.ConstMask |= LLVMBackend::TypeAndValue::ConstBitAt(e.type.ValuePointerDepth());
         e.type.RecordSpelledSinglePointerDepth();
         e.type.VariableName = r.name;
         if (auto it = cxxBindingRefusals_.find(e.name);

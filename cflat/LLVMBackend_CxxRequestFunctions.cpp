@@ -19,6 +19,7 @@
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/Transforms/Utils/Mem2Reg.h>
 #include <llvm/Transforms/Utils/Cloning.h>
+#include <llvm/Transforms/Utils/ModuleUtils.h>
 #include <llvm/Transforms/Scalar/SROA.h>
 #include <llvm/Transforms/InstCombine/InstCombine.h>
 #include <llvm/Transforms/Scalar/SimplifyCFG.h>
@@ -3952,6 +3953,15 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                     if (conversion == 2)
                         convertedSelectedArguments.emplace_back(i + argumentOffset, sourceUnsigned);
                     if (conversion != 0) continue;
+                    // CXXCALL2: an early-moved `move x` into another by-value class is converted in
+                    // its slot by the direct route (SwitchCxxDirectByValueCall retargets it).
+                    if (TypeAndValue target; !sig.isInstanceTemplateWrapper && argument.IsExplicitMove
+                        && argument.CxxEarlyCopySlot != nullptr && argument.CxxEarlyCopyJoin == nullptr
+                        && MapCTypeToTypeAndValue(params[i].substr(params[i].find_first_not_of(' ')),
+                                                  target, true)
+                        && !target.Pointer && !target.IsCxxRef() && !target.IsRvalueRef
+                        && IsCxxRecord(target.TypeName))
+                        continue;
                     nonExactSelectedArgument = i + argumentOffset;
                     return false;
                 }
@@ -4763,6 +4773,209 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
         return true;
 }
 
+/*
+ * No slot type (`auto v = f<int>;`): ask clang for the specialization's own type first, as
+ * `decltype(&f<int>)`, then bind that type like a slot. An overloaded name has no single type
+ * there, and clang's refusal is the answer.
+ */
+bool LLVMBackend::RequestCxxFunctionTemplateValueType(const std::string& key,
+        const std::string& ownerName, const std::string& target,
+        const std::vector<size_t>& dependencyGroups, const std::vector<std::string>& explicitArgs,
+        const std::string& sourceName,
+        std::string& registeredName, std::string& error)
+{
+        if (explicitArgs.empty()) return false;
+        const std::string probeName = std::format("__cflat_tpl_value_type_{:016x}",
+                                                  HashWrapperKey(key + "|" + target));
+        if (auto known = cxxTemplateValueTypes_.find(probeName); known != cxxTemplateValueTypes_.end())
+            return RequestCxxFunctionTemplateValue(key, explicitArgs, known->second, sourceName,
+                                                   registeredName, error);
+        auto groupIt = cxxFunctionTemplateOwnerGroup_.find(ownerName);
+        if (groupIt == cxxFunctionTemplateOwnerGroup_.end()) return false;
+        CxxRequestGroup group = MakeCxxRequestGroup(groupIt->second, dependencyGroups);
+        if (group.headers.empty()) return false;
+        CxxRequestGroupScope groupScope(*this, &group);
+        CSigEntry probe;
+        std::string probeError;
+        if (!RequestGeneratedCxxWrapper(group, "extern \"C\" __attribute__((weak)) decltype(auto) "
+                + probeName + "() { return &" + target + "; }\n", probeName, "TPL_VALUE_TYPE",
+                probe, probeError))
+        {
+            error = probeError.empty() ? std::string("clang refused the specialization") : probeError;
+            return false;
+        }
+        if (!probe.ret.IsFunctionPointer || probe.ret.FuncPtrReturnTypeName.empty()) return false;
+        cxxTemplateValueTypes_[probeName] = probe.ret;
+        return RequestCxxFunctionTemplateValue(key, explicitArgs, probe.ret, sourceName, registeredName,
+                                               error);
+}
+
+bool LLVMBackend::RequestCxxFunctionTemplateValue(const std::string& templateName,
+                                                  const std::vector<std::string>& explicitArgs,
+                                                  const TypeAndValue& functionType,
+                                                  const std::string& sourceName,
+                                                  std::string& registeredName, std::string& error)
+{
+        registeredName.clear();
+        error.clear();
+        std::string key = templateName;
+        if (!cxxFunctionTemplates_.contains(key))
+            if (const size_t dot = templateName.rfind('.'); dot != std::string::npos)
+                key = ResolveCxxFunctionTemplateName(templateName.substr(0, dot),
+                                                     templateName.substr(dot + 1));
+        auto templatesIt = cxxFunctionTemplates_.find(key);
+        if (templatesIt == cxxFunctionTemplates_.end() || templatesIt->second.empty()) return false;
+        // A namespace-scope or static member template has a plain address; an instance member
+        // template (a bound method) stays refused.
+        const cflat_cinterop::RawFunctionTemplate* selected = nullptr;
+        for (const auto& candidate : templatesIt->second)
+        {
+            if (candidate.kind == cflat_cinterop::RawFunctionTemplate::InstanceMember
+                || (selected != nullptr && selected->kind != candidate.kind))
+                return false;
+            if (selected == nullptr) selected = &candidate;
+        }
+        std::string targetSpelling = selected->cxxSpelling;
+        if (selected->kind == cflat_cinterop::RawFunctionTemplate::StaticMember)
+        {
+            std::string ownerSpelling;
+            if (!CxxSpellingForCflatType(selected->owner, ownerSpelling)) return false;
+            targetSpelling = ownerSpelling + "::" + selected->memberName;
+        }
+        std::vector<size_t> dependencyGroups;
+        auto addDependency = [&](const std::string& typeName) {
+            std::string base = typeName;
+            while (!base.empty() && base.back() == '*') base.pop_back();
+            if (auto owner = cxxTypeOwnerGroup_.find(base);
+                owner != cxxTypeOwnerGroup_.end() && owner->second < cxxImportGroups_.size()
+                && std::find(dependencyGroups.begin(), dependencyGroups.end(), owner->second)
+                       == dependencyGroups.end())
+                dependencyGroups.push_back(owner->second);
+        };
+        std::string explicitSuffix;
+        for (const std::string& arg : explicitArgs)
+        {
+            std::string spelling;
+            if (arg.starts_with("#")) spelling = arg.substr(1);
+            else if (!CxxTemplateArgSpellingForCflatType(arg, spelling)) return false;
+            else addDependency(arg);
+            explicitSuffix += (explicitSuffix.empty() ? "<" : ", ") + spelling;
+        }
+        if (!explicitSuffix.empty()) explicitSuffix += ">";
+        const std::string target = targetSpelling + explicitSuffix;
+        if (functionType.FuncPtrReturnTypeName.empty())
+            return RequestCxxFunctionTemplateValueType(key, selected->name, target, dependencyGroups,
+                                                       explicitArgs, sourceName, registeredName,
+                                                       error);
+        if (functionType.FuncPtrVariadic
+            || functionType.FuncPtrNoPrototype || functionType.FuncPtrReturnFunctionType != nullptr
+            || functionType.FuncPtrReturnOwned || functionType.FuncPtrReturnAlias
+            || functionType.FuncPtrReturnConstMask > 0)
+            return false;
+
+        // A slot component spells as its C++ type: a primitive or an imported C++ type, by value
+        // or through plain pointers. Anything else (views, moves, references, CFlat structs) is
+        // not spelled, and the caller keeps its refusal.
+        auto spell = [&](const std::string& typeName, bool pointer, int depth,
+                         std::string& out) -> bool {
+            if (typeName.empty() || typeName.find('*') != std::string::npos) return false;
+            if (IsDataStructure(typeName) && !IsCxxRecord(typeName)
+                && !IsCxxForeignTypeRegistered(typeName))
+                return false;
+            if (!CxxSpellingForCflatType(typeName, out)) return false;
+            for (int i = 0; i < (pointer ? std::max(depth, 1) : 0); ++i) out += " *";
+            addDependency(typeName);
+            return true;
+        };
+        std::string returnSpelling;
+        if (!spell(functionType.FuncPtrReturnTypeName, functionType.FuncPtrReturnPointer,
+                   functionType.FuncPtrReturnPointerDepth, returnSpelling))
+            return false;
+        std::vector<std::string> parameterSpellings;
+        for (const auto& param : functionType.FuncPtrParams)
+        {
+            if (param.IsArrayView || param.IsMove || param.IsRvalueRef || param.IsAlias
+                || param.IsCxxRefToPointer || param.IsCxxLvalueRef || param.IsPointeeConst
+                || param.ConstMask > 0 || param.FunctionTypeSignature != nullptr
+                || param.AllocAlignValue != 0)
+                return false;
+            std::string spelling;
+            if (!spell(param.TypeName, param.Pointer, param.PointerDepth, spelling)
+                || spelling == "void")
+                return false;
+            parameterSpellings.push_back(std::move(spelling));
+        }
+        std::string parameterList, typeList, forwarded;
+        for (size_t i = 0; i < parameterSpellings.size(); ++i)
+        {
+            const std::string separator = i == 0 ? "" : ", ";
+            parameterList += separator + parameterSpellings[i] + " p" + std::to_string(i);
+            typeList += separator + parameterSpellings[i];
+            forwarded += separator + "static_cast<" + parameterSpellings[i] + " &&>(p"
+                + std::to_string(i) + ")";
+        }
+        const std::string wrapperName = std::format(
+            "__cflat_tpl_value_{:016x}",
+            HashWrapperKey(key + "|" + target + "|" + returnSpelling + "(" + typeList + ")"));
+        registeredName = wrapperName;
+        if (functionTable.contains(wrapperName)) return true;
+        // Initializing the slot-typed pointer is C++'s own selection of the specialization.
+        const std::string wrapperSource = "extern \"C\" __attribute__((weak)) " + returnSpelling
+            + " " + wrapperName + "(" + parameterList + ") { using __cflat_value_type = "
+            + returnSpelling + "(" + typeList + "); __cflat_value_type* __cflat_own = &" + target
+            + "; return __cflat_own(" + forwarded + "); }\n";
+
+        auto groupIt = cxxFunctionTemplateOwnerGroup_.find(selected->name);
+        if (groupIt == cxxFunctionTemplateOwnerGroup_.end())
+        {
+            registeredName.clear();
+            return false;
+        }
+        CxxRequestGroup group = MakeCxxRequestGroup(groupIt->second, dependencyGroups);
+        if (group.headers.empty())
+        {
+            registeredName.clear();
+            return false;
+        }
+        CxxRequestGroupScope groupScope(*this, &group);
+        CSigEntry bound;
+        std::string wrapperError;
+        if (!RequestGeneratedCxxWrapper(group, wrapperSource, wrapperName, "TPL_VALUE", bound,
+                                        wrapperError))
+        {
+            registeredName.clear();
+            error = wrapperError.empty() ? std::string("clang refused the specialization")
+                                         : wrapperError;
+            return false;
+        }
+        bound.name = wrapperName;
+        RegisterCSignatures({ bound }, selected->file.empty() ? group.headers.front() : selected->file);
+        /*
+         * Diagnostics name the value as written (`f<int>`), never the wrapper. The value is f<int>'s
+         * own symbol (C++ address identity, same ABI); the used wrapper keeps its chunk demanded.
+         */
+        if (auto it = functionTable.find(wrapperName); it != functionTable.end())
+            for (auto& symbol : it->second)
+            {
+                symbol.SourceName = sourceName;
+                if (bound.selectedCalleeSymbol.empty() || symbol.Function == nullptr) continue;
+                llvm::Function* forwarder = symbol.Function;
+                llvm::Function* own = module->getFunction(bound.selectedCalleeSymbol);
+                if (own == nullptr)
+                {
+                    own = llvm::Function::Create(forwarder->getFunctionType(), llvm::Function::ExternalLinkage,
+                                                 bound.selectedCalleeSymbol, module.get());
+                    own->setAttributes(forwarder->getAttributes());
+                    own->setCallingConv(forwarder->getCallingConv());
+                }
+                else if (own->getFunctionType() != forwarder->getFunctionType())
+                    continue;
+                llvm::appendToCompilerUsed(*module, { forwarder });
+                symbol.Function = own;
+            }
+        return true;
+}
+
 bool LLVMBackend::RequestCxxFreeFunction(const std::string& functionName,
                                          const std::vector<std::string>& explicitArgs,
                                          std::vector<NamedVariable>& arguments,
@@ -4881,7 +5094,7 @@ bool LLVMBackend::SwitchCxxDirectByValueCall(const std::string& functionName,
                         break;
                     }
         if (wrapperSig == nullptr) return true;
-        const std::string bindKinds = wrapperSig->paramBindKinds;
+        std::string bindKinds = wrapperSig->paramBindKinds;
         const std::string calleeType = wrapperSig->selectedCalleeType;
         const std::string calleeOwner = wrapperSig->selectedCalleeOwner;
         const std::string calleeTemplateArgs = wrapperSig->selectedCalleeTemplateArgs;
@@ -4889,6 +5102,57 @@ bool LLVMBackend::SwitchCxxDirectByValueCall(const std::string& functionName,
         const std::vector<cflat_cinterop::RawDefaultArg> calleeDefaults = wrapperSig->selectedCalleeDefaults;
         const bool instanceWrapper = wrapperSig->isInstanceTemplateWrapper;
         const size_t argumentOffset = instanceWrapper ? 1 : 0;
+        /*
+         * CXXCALL: a `move x` bound by reference to a wrapper whose selected callee takes another class
+         * BY VALUE (a `W(C&&)` conversion) is built into its early slot instead, at its position; one
+         * such argument per call, so a failed retarget leaves every argument as it was.
+         */
+        size_t retargetIndex = SIZE_MAX;
+        {
+            size_t open = std::string::npos, close = std::string::npos;
+            for (int depth = 0, i = 0; i < static_cast<int>(calleeType.size()); ++i)
+            {
+                const char c = calleeType[i];
+                if (c == '(' && depth++ == 0) open = static_cast<size_t>(i);
+                else if (c == ')' && --depth == 0) close = static_cast<size_t>(i);
+            }
+            std::vector<std::string> spellings;
+            if (open != std::string::npos && close != std::string::npos && close > open)
+            {
+                const std::string list = calleeType.substr(open + 1, close - open - 1);
+                int depth = 0;
+                size_t start = 0;
+                for (size_t i = 0; i <= list.size(); ++i)
+                {
+                    const char c = i == list.size() ? ',' : list[i];
+                    if (c == '<' || c == '(' || c == '[') ++depth;
+                    else if ((c == '>' || c == ')' || c == ']') && depth > 0) --depth;
+                    else if (c == ',' && depth == 0)
+                    {
+                        std::string one = list.substr(start, i - start);
+                        while (!one.empty() && one.back() == ' ') one.pop_back();
+                        spellings.push_back(one);
+                        start = i + 1;
+                    }
+                }
+            }
+            size_t candidates = 0;
+            for (size_t i = argumentOffset; i < arguments.size(); ++i)
+            {
+                const NamedVariable& a = arguments[i];
+                const size_t k = i - argumentOffset;
+                if (a.IsCxxDirectConstruction) { candidates = 0; break; }
+                if (i >= bindKinds.size() || bindKinds[i] != 'r' || a.CxxEarlyCopySlot == nullptr
+                    || !a.IsExplicitMove || a.CxxEarlyCopyJoin != nullptr
+                    || cxxEarlyMoveBranches_.count(a.CxxEarlyCopySlot) == 0 || k >= spellings.size()
+                    || spellings[k].empty() || spellings[k].back() == '&' || spellings[k].back() == '*')
+                    continue;
+                ++candidates;
+                retargetIndex = i;
+            }
+            if (candidates != 1) retargetIndex = SIZE_MAX;
+            if (retargetIndex != SIZE_MAX) bindKinds[retargetIndex] = 'v';
+        }
         // A deferred `?:` / construction argument is flattened into several wrapper parameters.
         auto leaves = [](auto&& self, const NamedVariable& value) -> size_t {
             if (!value.IsCxxDirectConstruction) return 1;
@@ -4977,6 +5241,11 @@ bool LLVMBackend::SwitchCxxDirectByValueCall(const std::string& functionName,
             return arguments[i].CxxEarlyCopySlot != nullptr
                 && arguments[i].CxxEarlyCopyRequiredByLaterWrite;
         });
+        // REFCALL: an early-moved `move x` that cannot take its slot keeps master's late move, never a refusal.
+        const bool hasRequiredEarlyCopyRefusal = std::any_of(byValue.begin(), byValue.end(), [&](size_t i) {
+            return arguments[i].CxxEarlyCopySlot != nullptr
+                && arguments[i].CxxEarlyCopyRequiredByLaterWrite && !arguments[i].IsExplicitMove;
+        });
         const bool hasHeuristicEarlyCopyByValue = std::any_of(byValue.begin(), byValue.end(), [&](size_t i) {
             return arguments[i].CxxEarlyCopySlot != nullptr
                 && arguments[i].CxxEarlyCopyHeuristicByLaterCall;
@@ -4998,7 +5267,7 @@ bool LLVMBackend::SwitchCxxDirectByValueCall(const std::string& functionName,
                 clearMarkers();
                 return false;
             }
-            if (!hasRequiredNontrivialEarlyCopyByValue)
+            if (!hasRequiredEarlyCopyRefusal)
             {
                 // Trivial snapshots can pass through the wrapper when the selected callee takes
                 // them by value; reference bindings keep the original storage.
@@ -5126,6 +5395,9 @@ bool LLVMBackend::SwitchCxxDirectByValueCall(const std::string& functionName,
         std::string directKeyWithNoDtorBinding = directKey;
         if (!noDtorByValueBindingPattern.empty())
             directKeyWithNoDtorBinding += "|NDTOR_INDIRECT|" + noDtorByValueBindingPattern;
+        // The retargeted parameter is built in place: its class needs no CFlat copy or move.
+        if (retargetIndex != SIZE_MAX)
+            directKeyWithNoDtorBinding += "|INPLACE|" + std::to_string(retargetIndex);
         const std::string name = std::format("__cflat_byval_{:016x}",
                                              HashWrapperKey(directKeyWithNoDtorBinding));
         const std::string getter = name + "_fp";
@@ -5347,6 +5619,13 @@ bool LLVMBackend::SwitchCxxDirectByValueCall(const std::string& functionName,
             }
             direct.allowsDirectNontrivialByValue = knownByValueArguments != nullptr
                 || (indirectNoDtorByValueAbi && foundNoDtorByValueAbi);
+            if (retargetIndex != SIZE_MAX && !direct.allowsDirectNontrivialByValue
+                && retargetIndex < direct.params.size())
+            {
+                CSigEntry probe = direct;
+                probe.params[retargetIndex].Pointer = true;
+                direct.allowsDirectNontrivialByValue = !RejectCxxRecordByValue(probe);
+            }
             RegisterCSignatures({ direct }, group.headers.front());
             known = false;
             if (auto fit = functionTable.find(name); fit != functionTable.end())
@@ -5368,6 +5647,10 @@ bool LLVMBackend::SwitchCxxDirectByValueCall(const std::string& functionName,
                     break;
                 }
         if (directSymbol == nullptr) return refuse("the selected callee could not be registered");
+        if (retargetIndex != SIZE_MAX
+            && (retargetIndex >= directSymbol->Parameters.size()
+                || !RetargetCxxEarlyMoveSlot(arguments[retargetIndex], directSymbol->Parameters[retargetIndex], false)))
+            return refuse("the moved argument cannot be converted into its parameter in place");
         if (typeDefaultTrailing)
         {
             const size_t index = explicitArgumentCount;
@@ -6034,6 +6317,41 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
              * T418: a deferred `?:` argument: the selector is an int, each place leaf the CALLER's
              * object (lvalue), and the wrapper spells the conditional so clang types and elides it.
              */
+            /*
+             * A captured call (selector, callable, its arguments): the wrapper calls it in the
+             * argument position, so a by-value parameter is built in place (guaranteed elision).
+             */
+            if (construction.CxxDeferredTernaryShape.starts_with("@F1"))
+            {
+                const auto& children = construction.CxxDirectConstructionArguments;
+                if (children.size() < 2) return false;
+                std::vector<std::string> names;
+                for (size_t c = 0; c < children.size(); ++c)
+                {
+                    const TypeAndValue& type = children[c].TypeAndValue;
+                    std::string spelling = "int";
+                    names.push_back("p" + std::to_string(parameterSpellings.size()));
+                    // An opaque callable (a captured call's own free wrapper) crosses as `void *`.
+                    if (c == 1 && children[c].CxxOpaqueCallableSignature != nullptr)
+                    {
+                        if (!CxxThinFunctionPointerSpelling(*children[c].CxxOpaqueCallableSignature,
+                                spelling, false, true))
+                            return false;
+                        names.back() = "reinterpret_cast<" + spelling + ">(" + names.back() + ")";
+                        parameterSpellings.push_back("void *");
+                        continue;
+                    }
+                    if (c == 1 && std::any_of(type.FuncPtrParams.begin(), type.FuncPtrParams.end(),
+                            [](const TypeAndValue::FuncPtrParam& p) { return p.FunctionTypeSignature != nullptr; }))
+                        return false;
+                    if ((c == 1 || type.IsFunctionPointer || IsCxxFunctionDesignatorArgument(children[c]))
+                        ? !CxxThinFunctionPointerSpelling(type, spelling, false, c == 1)
+                        : c != 0 && !CxxBraceDeferredParameterSpelling(type, spelling))
+                        return false;
+                    parameterSpellings.push_back(std::move(spelling));
+                }
+                return SpellCxxCapturedCallShape(construction.CxxDeferredTernaryShape, names, expression);
+            }
             if (!construction.CxxDeferredTernaryShape.empty())
             {
                 std::string defaultSpelling;

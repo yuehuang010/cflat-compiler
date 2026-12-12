@@ -59,4 +59,214 @@ expect_error("cannot return the address of 'value': it points into this function
     int* byValueParameter(int value) { return &value; }
 }
 
+// RETVIEW: a `T[]` return of a fixed array, a row, or an array / view field of this frame dangles
+// the same way (a static, a global, the heap and a parameter outlive the frame and stay legal).
+struct RvHolder { int[3] a = default; int[] v = default; };
+struct RvOuter { RvHolder h = default; int[] w = default; };
+int[3] rvGlobal = default;
+RvHolder rvGlobalHolder = default;
+
+expect_error("cannot return the address of 'm': it points into this function's own frame") {
+    int[] rvFixedLocal() { int[3] m = default; return m; }
+}
+expect_error("cannot return the address of local 'm' through 'm[1]': it points into this function's own frame") {
+    int[] rvRowLocal() { int[2][3] m = default; return m[1]; }
+}
+expect_error("cannot return the address of local 'm' through 'h.v': it points into this function's own frame") {
+    int[] rvViewField() { int[3] m = default; RvHolder h = default; h.v = m; return h.v; }
+}
+expect_error("cannot return the address of local 'h' through 'h.a': it points into this function's own frame") {
+    int[] rvArrayField() { RvHolder h = default; return h.a; }
+}
+expect_error("cannot return the address of local 'm' through 'o.h.v': it points into this function's own frame") {
+    int[] rvNestedViewField() { int[3] m = default; RvOuter o = default; o.h.v = m; return o.h.v; }
+}
+expect_error("cannot return the address of local 'o' through 'o.h.a': it points into this function's own frame") {
+    int[] rvNestedArrayField() { RvOuter o = default; return o.h.a; }
+}
+expect_error("cannot return the address of local 'h' through 'h.a': it points into this function's own frame") {
+    int[] rvByValueParamField(RvHolder h) { return h.a; }
+}
+expect_error("cannot return the address of 'm': it points into this function's own frame") {
+    alias int[] rvAliasFixedLocal() { int[3] m = default; return m; }
+}
+
+// VIEWESC2: the return gate follows a whole-struct copy (`H h2 = h;`, `h2 = h;`, `H h2 = *hp;`) and a
+// store or read through a pointer local whose every reaching value is `&h` (master accepted each).
+expect_error("cannot return the address of local 'm' through 'h2.v': it points into this function's own frame") {
+    int[] rvCopyField() { int[3] m = default; RvHolder h = default; h.v = m; RvHolder h2 = h; return h2.v; }
+}
+expect_error("cannot return the address of local 'm' through 'h2.v': it points into this function's own frame") {
+    int[] rvAssignField() { int[3] m = default; RvHolder h = default; h.v = m; RvHolder h2 = default; h2 = h; return h2.v; }
+}
+expect_error("cannot return the address of local 'm' through 'h2.v': it points into this function's own frame") {
+    int[] rvCopyViewLocal() { int[3] m = default; RvHolder h = default; h.v = m; RvHolder h2 = h; int[] q = h2.v; return q; }
+}
+expect_error("cannot return the address of local 'm' through 'h3.v': it points into this function's own frame") {
+    int[] rvCopyChain() { int[3] m = default; RvHolder h = default; h.v = m; RvHolder h2 = h; RvHolder h3 = h2; return h3.v; }
+}
+expect_error("cannot return the address of local 'm' through 'h2.v': it points into this function's own frame") {
+    int[] rvCopyNestedSource() { int[3] m = default; RvOuter o = default; o.h.v = m; RvHolder h2 = o.h; return h2.v; }
+}
+expect_error("cannot return the address of local 'm' through 'o.h.v': it points into this function's own frame") {
+    int[] rvCopyNestedDest() { int[3] m = default; RvHolder h = default; h.v = m; RvOuter o = default; o.h = h; return o.h.v; }
+}
+expect_error("cannot return the address of local 'm' through 'h2.v': it points into this function's own frame") {
+    int[] rvCopyOneBranch(bool k) { int[3] m = default; RvHolder h = default; h.v = m; RvHolder h2 = default; if (k) { h2 = h; } return h2.v; }
+}
+expect_error("cannot return the address of local 'm' through 'h2.v': it points into this function's own frame") {
+    int[] rvCopyElement() { int[3] m = default; RvHolder[2] hs = default; hs[1].v = m; RvHolder h2 = hs[1]; return h2.v; }
+}
+expect_error("cannot return the address of local 'm' through 'h2.v': it points into this function's own frame") {
+    int[] rvCopySourceResetAfter() { int[3] m = default; RvHolder h = default; h.v = m; RvHolder h2 = h; h.v = rvGlobal; return h2.v; }
+}
+expect_error("cannot return the address of local 'm' through 'h2.v': it points into this function's own frame") {
+    int[] rvCopyLoopCycle() { int[3] m = default; RvHolder h = default; h.v = m; RvHolder h2 = default; for (int i = 0; i < 3; i++) { h2 = h; h = h2; } return h2.v; }
+}
+expect_error("cannot return the address of local 'm' through 'h2.v': it points into this function's own frame") {
+    int[] rvCopyThroughPointer() { int[3] m = default; RvHolder h = default; h.v = m; RvHolder* hp = &h; RvHolder h2 = *hp; return h2.v; }
+}
+expect_error("cannot return the address of local 'm' through 'h.v': it points into this function's own frame") {
+    int[] rvAliasStore() { int[3] m = default; RvHolder h = default; RvHolder* hp = &h; hp.v = m; return h.v; }
+}
+expect_error("cannot return the address of local 'm' through 'o.h.v': it points into this function's own frame") {
+    int[] rvAliasNested() { int[3] m = default; RvOuter o = default; RvHolder* hp = &o.h; hp.v = m; return o.h.v; }
+}
+expect_error("cannot return the address of local 'm' through 'h2.v': it points into this function's own frame") {
+    int[] rvAliasThenCopy() { int[3] m = default; RvHolder h = default; RvHolder* hp = &h; hp.v = m; RvHolder h2 = h; return h2.v; }
+}
+expect_error("cannot return the address of local 'm' through 'hp.v': it points into this function's own frame") {
+    int[] rvAliasRead() { int[3] m = default; RvHolder h = default; RvHolder* hp = &h; hp.v = m; return hp.v; }
+}
+expect_error("cannot return the address of local 'm' through 'hs.v': it points into this function's own frame") {
+    int[] rvAliasElement() { int[3] m = default; RvHolder[2] hs = default; RvHolder* hp = &hs[1]; hp.v = m; return hs[1].v; }
+}
+// A `?:` of fixed arrays names the local (master: "the heap array from 'new'" / "a '?:' arm").
+expect_error("cannot return the address of local 'm' through 'k ? m : rvGlobal': it points into this function's own frame") {
+    int[] rvJoinLocalGlobal(bool k) { int[3] m = default; return k ? m : rvGlobal; }
+}
+expect_error("cannot return the address of local 'm' through 'k ? rvGlobal : m': it points into this function's own frame") {
+    int[] rvJoinGlobalLocal(bool k) { int[3] m = default; return k ? rvGlobal : m; }
+}
+expect_error("cannot return the address of local 'm' through 'k ? m : m2': it points into this function's own frame") {
+    int[] rvJoinTwoLocals(bool k) { int[3] m = default; int[3] m2 = default; return k ? m : m2; }
+}
+expect_error("cannot return the address of local 'm' through 'r': it points into this function's own frame") {
+    int[] rvJoinViaLocal(bool k) { int[3] m = default; int[] r = k ? m : rvGlobal; return r; }
+}
+expect_error("cannot return the address of local 'm' through 'k ? p : m': it points into this function's own frame") {
+    int[] rvJoinParamLocal(bool k, int[] p) { int[3] m = default; return k ? p : m; }
+}
+
+int[] rvStaticLocal() { static int[3] s = default; return s; }
+int[] rvStaticRow() { static int[2][3] s = default; return s[1]; }
+int[] rvGlobalArray() { return rvGlobal; }
+int[] rvGlobalField() { return rvGlobalHolder.a; }
+int[] rvGlobalViewField() { RvHolder h = default; h.v = rvGlobal; return h.v; }
+int[] rvHeapView() { int[] p = new int[3]; return p; }
+int[] rvViewParam(int[] p) { return p; }
+int[] rvPointerParamField(RvOuter* o) { return o.h.a; }
+int[] rvByValueParamViewField(RvHolder h) { return h.v; }
+int[] rvRepointedView() { int[3] m = default; int[] v = m; v = rvGlobal; return v; }
+// VIEWESC3: a struct returned by value carries the frame views of the arguments it may copy, a
+// reassigned alias counts its last reaching value, and a getter read through an alias of the local
+// is the local's (master accepted each).
+RvHolder rvIdHolder(RvHolder x) { return x; }
+RvHolder rvMakeHolder(int[] x) { RvHolder r = default; r.v = x; return r; }
+struct RvGetter { int[] v = default; int[] getv() { return v; } };
+expect_error("cannot return the address of local 'm' through 'h2.v': it points into this function's own frame") {
+    int[] rvByValueCopy() { int[3] m = default; RvHolder h = default; h.v = m; RvHolder h2 = rvIdHolder(h); return h2.v; }
+}
+expect_error("cannot return the address of local 'm' through 'h2.v': it points into this function's own frame") {
+    int[] rvByValueAssign() { int[3] m = default; RvHolder h = default; h.v = m; RvHolder h2 = default; h2 = rvIdHolder(h); return h2.v; }
+}
+expect_error("cannot return the address of local 'm' through 'h2.v': it points into this function's own frame") {
+    int[] rvByValueNested() { int[3] m = default; RvHolder h = default; h.v = m; RvHolder h2 = rvIdHolder(rvIdHolder(h)); return h2.v; }
+}
+expect_error("cannot return the address of local 'm' through 'h2.v': it points into this function's own frame") {
+    int[] rvByValueBuilt() { int[3] m = default; RvHolder h2 = rvMakeHolder(m); return h2.v; }
+}
+expect_error("cannot return the address of local 'm' through 'h2.v': it points into this function's own frame") {
+    int[] rvByValueBuiltView() { int[3] m = default; int[] w = m; RvHolder h2 = rvMakeHolder(w); return h2.v; }
+}
+expect_error("cannot return the address of local 'm' through 'h2.v': it points into this function's own frame") {
+    int[] rvByValueAfterAlias() { int[3] m = default; RvHolder h = default; RvHolder* hp = &h; hp.v = m; RvHolder h2 = rvIdHolder(h); return h2.v; }
+}
+expect_error("cannot return the address of local 'm' through 'h.v': it points into this function's own frame") {
+    int[] rvReassignedAlias() { int[3] m = default; RvHolder h = default; RvHolder h2 = default; RvHolder* hp = &h2; hp = &h; hp.v = m; return h.v; }
+}
+expect_error("cannot return the address of local 'm' through 'h2.v': it points into this function's own frame") {
+    int[] rvReassignedBack() { int[3] m = default; RvHolder h = default; RvHolder h2 = default; RvHolder* hp = &h; hp = &h2; hp.v = m; return h2.v; }
+}
+expect_error("cannot return the address of local 'm' through 'h.v': it points into this function's own frame") {
+    int[] rvReassignedAfterStore() { int[3] m = default; RvHolder h = default; RvHolder h2 = default; RvHolder* hp = &h; hp.v = m; hp = &h2; hp.v = rvGlobal; return h.v; }
+}
+expect_error("cannot return the address of this value: it points into this function's own frame") {
+    int[] rvAliasGetter() { int[3] m = default; RvGetter h = default; h.v = m; RvGetter* hp = &h; return hp.getv(); }
+}
+
+// A field read straight off a struct returned by value is that argument's field; an alias that
+// may hold `&h` on some paths only is a weak update of h (review r1 of VIEWESC3).
+expect_error("cannot return the address of local 'm'") {
+    int[] rvMemberOfCall() { int[3] m = default; RvHolder h = default; h.v = m; return rvIdHolder(h).v; }
+}
+expect_error("cannot return the address of local 'm'") {
+    int[] rvMemberOfCallLocal() { int[3] m = default; RvHolder h = default; h.v = m; int[] r = rvIdHolder(h).v; return r; }
+}
+expect_error("cannot return the address of local 'm' through 'k ? rvGlobal : rvMakeHolder(m).v'") {
+    int[] rvJoinMemberOfBuilt(bool k) { int[3] m = default; return k ? rvGlobal : rvMakeHolder(m).v; }
+}
+expect_error("cannot return the address of local 'm' through 'k ? rvGlobal : rvIdHolder(h).v'") {
+    int[] rvJoinMemberOfCopy(bool k) { int[3] m = default; RvHolder h = default; h.v = m; return k ? rvGlobal : rvIdHolder(h).v; }
+}
+expect_error("cannot return the address of local 'm' through 'h.v': it points into this function's own frame") {
+    int[] rvMayAliasBranch(bool c) { int[3] m = default; RvHolder h = default; RvHolder h2 = default; RvHolder* hp = &h2; if (c) { hp = &h; } hp.v = m; return h.v; }
+}
+expect_error("cannot return the address of local 'm' through 'h.v': it points into this function's own frame") {
+    int[] rvMayAliasIfElse(bool c) { int[3] m = default; RvHolder h = default; RvHolder h2 = default; RvHolder* hp = &h2; if (c) { hp = &h; } else { hp = &h2; } hp.v = m; return h.v; }
+}
+expect_error("cannot return the address of local 'm' through 'h.v': it points into this function's own frame") {
+    int[] rvMayAliasLoop() { int[3] m = default; RvHolder h = default; RvHolder h2 = default; RvHolder* hp = &h2; for (int i = 0; i < 2; i++) { hp.v = m; hp = &h; } return h.v; }
+}
+
+// An unresolved field map (an opaque write, a body not visible yet, interface dispatch) walks the
+// same field of each struct argument; a member of an array element and a whole-struct store through
+// a sometimes-alias are followed too (review r2 of VIEWESC3).
+struct RvPair { int[] v = default; int[] w = default; };
+struct RvPairs { RvPair[2] e = default; };
+void rvSetPairV(RvPair* p, int[] v) { p.v = v; }
+RvPair rvPart(RvPair x) { RvPair r = default; rvSetPairV(&r, x.v); r.w = x.w; return r; }
+RvPairs rvIdPairs(RvPairs x) { return x; }
+interface RvIMake { RvPair make(RvPair x); };
+class RvMaker : RvIMake { RvPair make(RvPair x) { return x; } };
+expect_error("cannot return the address of local 'm' through 'h2.v': it points into this function's own frame") {
+    int[] rvOpaquePart() { int[3] m = default; RvPair h = default; h.v = m; h.w = rvGlobal; RvPair h2 = rvPart(h); return h2.v; }
+}
+expect_error("cannot return the address of local 'm'") {
+    int[] rvArrayElementMember() { int[3] m = default; RvPairs a = default; a.e[1].v = m; return rvIdPairs(a).e[1].v; }
+}
+expect_error("cannot return the address of local 'm' through 'h.v': it points into this function's own frame") {
+    int[] rvMayAliasWholeStore(bool c) { int[3] m = default; RvHolder h = default; RvHolder h2 = default; RvHolder h3 = default; h3.v = m; RvHolder* hp = &h2; if (c) { hp = &h; } *hp = h3; return h.v; }
+}
+expect_error("cannot return the address of local 'm' through 'h2.v': it points into this function's own frame") {
+    int[] rvLateCallee() { int[3] m = default; RvPair h = default; h.v = m; RvPair h2 = rvLatePair(h); return h2.v; }
+}
+RvPair rvLatePair(RvPair x) { return x; }
+expect_error("cannot return the address of local 'm' through 'h2.v': it points into this function's own frame") {
+    int[] rvInterfaceCallee() { int[3] m = default; RvPair h = default; h.v = m; RvMaker c = default; RvIMake ip = c; RvPair h2 = ip.make(h); return h2.v; }
+}
+
+// An unresolved callee may move any field to any other; a pointer parameter it only reads maps
+// each field (review r3 of VIEWESC3).
+expect_error("cannot return the address of local 'm'") {
+    int[] rvLateSwap() { int[3] m = default; RvPair h = default; h.v = m; h.w = rvGlobal; return rvLateSwapPair(h).w; }
+}
+RvPair rvLateSwapPair(RvPair x) { RvPair r = default; r.v = x.w; r.w = x.v; return r; }
+RvPair rvSwapThrough(RvPair* x) { RvPair r = default; r.w = x.v; return r; }
+expect_error("cannot return the address of local 'm'") {
+    int[] rvPointerParamSwap() { int[3] m = default; RvPair h = default; h.v = m; return rvSwapThrough(&h).w; }
+}
+
+struct RvMethod { int[3] a = default; int[] get() { return a; } };
+
 extern int main() { return 0; }

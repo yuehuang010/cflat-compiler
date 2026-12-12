@@ -494,6 +494,7 @@ bool LLVMBackend::RejectCxxRecordByValue(const CSigEntry& sig)
             std::string reason = refusalFor(tv.TypeName);
             if (verbose) std::cout << "[verbose]   refused: " << reason << "\n";
             cxxBindingRefusals_.emplace(sig.name, std::move(reason));
+            cxxByValueRefusedNames_.insert(sig.name);
             return true;
         };
         if (refuse(sig.ret, true)) return true;
@@ -510,6 +511,7 @@ bool LLVMBackend::RejectCxxRecordByValue(const CSigEntry& sig)
             std::string reason = refusalFor(rawRejectedType);
             if (verbose) std::cout << "[verbose]   refused: " << reason << "\n";
             cxxBindingRefusals_.emplace(sig.name, std::move(reason));
+            cxxByValueRefusedNames_.insert(sig.name);
             return true;
         }
         return projectingReject();
@@ -2552,7 +2554,7 @@ bool LLVMBackend::ResetMovedStdFunctionSource(const std::string& typeName,
 }
 
 bool LLVMBackend::CxxThinFunctionPointerSpelling(const TypeAndValue& type, std::string& out,
-                                                bool closureAbi) const
+                                                bool closureAbi, bool nestedFunctionPointers) const
 {
         // A stored function<> argument may carry its signature with IsFunctionPointer unset
         // (see TypeAndValue::FuncPtrReturnTypeName); the thin TypeName still identifies it.
@@ -2583,7 +2585,14 @@ bool LLVMBackend::CxxThinFunctionPointerSpelling(const TypeAndValue& type, std::
         for (const auto& param : type.FuncPtrParams)
         {
             std::string one;
-            if (!spell(param.IsMove && closureAbi && param.TypeName == "string"
+            // A function-pointer parameter spells its own function type (`int (*)(int)`).
+            if (nestedFunctionPointers && param.FunctionTypeSignature != nullptr
+                && param.TypeName == "__c_fn_ptr")
+            {
+                if (!CxxThinFunctionPointerSpelling(*param.FunctionTypeSignature, one, closureAbi, true))
+                    return false;
+            }
+            else if (!spell(param.IsMove && closureAbi && param.TypeName == "string"
                            ? std::string("__cflat_move_string_arg") : param.TypeName,
                        param.Pointer, param.PointerDepth, one))
                 return false;

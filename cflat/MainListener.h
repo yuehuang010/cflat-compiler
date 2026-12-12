@@ -1768,6 +1768,10 @@ bool ViewFieldAliasProvesParam(antlr4::tree::ParseTree* bodyRoot,
 // True when the `move` is the whole initializer of a LOCAL declaration (`T[] r = move p->v;`): the one
 // destination where moving a borrowed view copies it. Sinks and owning slots keep the refusal.
 bool MoveIsLocalDeclInitializer(antlr4::tree::ParseTree* move);
+// Ruling 2026-11-23: `move` of a borrowed view field that COPIES (non-move view argument of a CFlat
+// free function, or `=` RHS of a local view). The summary pre-pass passes its params (no scope yet).
+bool ViewMoveIsPlainCopy(LLVMBackend* compiler, antlr4::ParserRuleContext* ctx,
+        const std::vector<LLVMBackend::TypeAndValue>* prepassParams);
 
 std::string ViewFieldMovePath(CFlatParser::UnaryExpressionContext* source,
         antlr4::tree::ParseTree* bodyRoot,
@@ -3787,9 +3791,18 @@ private:
 
     struct SwitchContext
     {
+        struct SkippedLocalDefault
+        {
+            llvm::AllocaInst* storage = nullptr;
+            llvm::Value* rawArrayLengthStorage = nullptr;
+            llvm::AllocaInst* ownFlag = nullptr;
+            llvm::Value* conditionalDropFlag = nullptr;
+        };
         std::unordered_map<CFlatParser::LabeledStatementContext*, SwitchCaseEntry> caseMap;
         llvm::BasicBlock* defaultBlock = nullptr;
         llvm::BasicBlock* resumeBlock = nullptr;
+        llvm::BasicBlock* dispatchBlock = nullptr;
+        std::vector<SkippedLocalDefault> skippedLocalDefaults;
         bool isStringSwitch = false;
         bool isTypeSwitch = false;                // true if this switch contains type cases
         bool isArmStyle = false;                  // true if any case uses => syntax
@@ -3882,6 +3895,8 @@ private:
         llvm::Value* interfaceStorage = nullptr;
         bool isFixedArray = false;
         bool isArrayView = false;
+        // A 2-D row loop variable is an ordinary view local, not a container element: no 'set' leg.
+        bool isRowView = false;
         bool isInterface = false;
         // list<T> (_data/_size) / array<T> (_ptr/_len) buffer and count field indices: the live slot is
         // recomputed from the container since its buffer may move. -1 = no live slot.
@@ -3996,6 +4011,10 @@ private:
     // The call argument's destination parameter is the only candidate (no overload set to rank).
     bool callArgDestinationUnique_ = false;
     const CFlatParser::PostfixExpressionContext* directViewCallArgument_ = nullptr;
+    // The unary operand of the `move` being parsed, and the owns bit its field read captured
+    // before the escape disarm cleared it (see DisarmNonLocalViewFieldsForEscape).
+    antlr4::ParserRuleContext* moveOperand_ = nullptr;
+    LLVMBackend::NonLocalViewOwnsRead movedFieldOwnsRead_;
     bool inCxxCallArgument_ = false;
     // An argument of a C++ free function call that binds through its clang wrapper (no bound symbol).
     bool inCxxUnboundFreeCallArgument_ = false;
@@ -4025,6 +4044,9 @@ private:
     bool* cxxDirectConstructionCallOrderSafe_ = nullptr;
     // BRACEPRV: the deferral is armed by a brace element; it must be spellable in the brace wrapper.
     bool cxxDirectConstructionBraceElement_ = false;
+    // A later brace element's captured CFlat call: these C++ call arguments (to their class) are
+    // captured too and built in the wrapper. Set only while that element parses.
+    std::unordered_map<CFlatParser::AssignmentExpressionContext*, std::string> cxxBraceWrapperBuiltArguments_;
     // The one postfix expression whose flexible-array member stays an array (the direct operand
     // of `sizeof` or unary `&`); every other value context decays it to `T*`, as C does.
     std::vector<antlr4::ParserRuleContext*> flexibleArrayKeep_;
@@ -4666,6 +4688,12 @@ public:
     std::string TryInferAndInstantiateFromFuncPtr(const std::string& funcName,
         const LLVMBackend::TypeAndValue& destSig, std::string& refusal,
         const std::vector<size_t>* allowedCandidateIndices = nullptr);
+    // A C++ function template with explicit arguments named as a VALUE into a function-typed slot
+    // (declExpectedType): binds clang's specialization for that type. False = not bound.
+    bool TryBindCxxFunctionTemplateValue(antlr4::ParserRuleContext* site,
+        const std::string& templateName, const std::vector<std::string>& explicitArgs,
+        const std::string& displayName, const std::string& sourceName,
+        std::string& registeredName, const LLVMBackend::TypeAndValue* expected = nullptr);
 
     std::vector<size_t> DeduceGenericFunctionCallbackCandidates(
         const std::string& funcName,
@@ -5007,6 +5035,11 @@ public:
     // rather than naming the wrong type and advising a 'new' that would not compile.
     void LogInterfaceReturnDangle(antlr4::ParserRuleContext* ctx, const std::string& structName,
                                   const std::string& ifaceName, bool unproven = false);
+    // T522: refuse a class-pointer value returned as an interface when its root is this frame or a
+    // borrow of an owning local (a '?:' join takes its worst arm); returns the root kind it found.
+    PointerValueRootKind RefuseInterfaceReturnPointerRoot(antlr4::ParserRuleContext* ctx, llvm::Value* value,
+                                  const std::string& structName, const std::string& ifaceName,
+                                  bool memberAddressOfOwner = false, bool splitJoinArms = false);
 
     // The shared `return <expr>;` lowering, used by the return statement and by an
     // expression-body lambda (`=> expr`, which is `=> { return expr; }`).
@@ -5730,7 +5763,81 @@ public:
     bool CxxStorageValueFrameBound(llvm::Value* storage, const CxxFactPoint& at,
                                    unsigned depth) const;
     static bool PointsIntoStackFrame(llvm::Value* value);
+    // What a non-escaping scalar pointer slot may hold just before `before` (end of `atBlock` when null).
+    static bool ReachingPointerSlotStores(llvm::AllocaInst* slot, llvm::BasicBlock* atBlock,
+                                          llvm::Instruction* before, std::vector<llvm::Value*>& stored);
     static bool IsFrameOwnedBorrowingMemberCall(const LLVMBackend* compiler, llvm::Value* value);
+    // Field twin of ReachingPointerSlotStores: the pointers a constant-offset field of a local
+    // struct may hold (null entry = whole-struct store). False when an escape of the struct hides it.
+    static bool ReachingFieldSlotStores(llvm::Value* address, llvm::BasicBlock* atBlock,
+                                        llvm::Instruction* before, const llvm::DataLayout& layout,
+                                        std::vector<llvm::Value*>& stored, std::vector<int64_t>* within = nullptr);
+    // `within`, when given, gets one entry per stored value: -1 for the field's own value, else the
+    // field's offset inside the aggregate stored (a struct returned by a call, a by-value parameter).
+    static bool ReachingFieldSlotStoresAt(llvm::AllocaInst* root, int64_t fieldOffset, llvm::BasicBlock* atBlock,
+                                          llvm::Instruction* before, const llvm::DataLayout& layout,
+                                          std::vector<llvm::Value*>& stored, int depth = 0,
+                                          std::vector<int64_t>* within = nullptr);
+    // A pointer local only ever read or written THROUGH: its loads feed load / store addresses
+    // (constant GEPs, compares), never a call, a stored value or a return.
+    static bool IsAddressOnlyPointerSlot(llvm::AllocaInst* slot);
+    // The local a pointer read `load` holds when every reaching store is the same `root + offset`;
+    // -1 unknown, 0 not an address-only alias of `root`, 1 `root` at `offset`, 2 `root` at `offset` on
+    // some paths only (a store through it is a weak update).
+    static int AliasedRootOfLoad(llvm::LoadInst* load, llvm::AllocaInst* root, const llvm::DataLayout& layout,
+                                 int64_t& offset);
+    // The local an address points into (constant offsets accumulated into `offset`), directly or
+    // through an AliasedRootOfLoad pointer local; null when unknown.
+    static llvm::AllocaInst* FieldAddressRoot(llvm::Value* address, const llvm::DataLayout& layout, int64_t& offset);
+    // A frame-local root an array-view value provably reaches (the return gate's policy:
+    // parameters, globals and heap allocations are not frame roots); Via names the local read through.
+    struct FrameViewRoot { llvm::Value* Root = nullptr; std::string Via; };
+    // `within` >= 0: `value` is a struct and only its pointer field at that offset is walked.
+    FrameViewRoot FrameRootOfView(llvm::Value* value, llvm::Value* unloadedSlot = nullptr, int64_t within = -1);
+    // A native CFlat struct (or fixed array of them, or of primitives) with no destructor: nothing
+    // it holds is freed when it goes out of scope.
+    static bool HoldsNothingItFrees(LLVMBackend* compiler, llvm::Type* type, int depth = 0);
+    // Offsets of every pointer leaf of `type` (nested structs, fixed arrays up to 64 elements);
+    // false when the layout is too large to enumerate.
+    static bool PointerLeafOffsets(llvm::Type* type, const llvm::DataLayout& layout, int64_t base,
+                                   std::vector<int64_t>& offsets, int depth = 0);
+    // The arguments a complete CFlat callee returning a struct by value may copy into a pointer
+    // field of its result (the proven ones; false when some flow is unresolved).
+    bool StructReturnMayReturnArguments(llvm::CallBase* call, std::vector<unsigned>& arguments);
+    // Per result field: the (argument, offset in it; -1 = the argument itself) a struct returned by
+    // value may copy into the pointer at `resultOffset`. False when a flow is unresolved.
+    bool StructReturnFieldSources(llvm::CallBase* call, int64_t resultOffset,
+                                  std::vector<std::pair<unsigned, int64_t>>& sources, int depth = 0);
+    // The pointer parameter a callee value holds (directly or via its one spill local) when the callee
+    // only reads through it; null otherwise.
+    static llvm::Argument* ReadOnlyPointerParameter(llvm::Value* base);
+    // Byte offset of an extractvalue / insertvalue index path in `type`; -1 when not computable.
+    static int64_t AggregateIndexOffset(llvm::Type* type, llvm::ArrayRef<unsigned> indices,
+                                        const llvm::DataLayout& layout);
+    // A call result proven NOT to be frame storage: every (argument, deref level) the callee's
+    // borrow summary may hand back is itself proven non-frame. False is "unknown", never "frame".
+    bool CallResultProvenNonFrame(llvm::CallBase* call, int depth = 0);
+    bool ValueProvenNonFrame(llvm::Value* value, int depth);
+    // Every pointer the memory `address` points at may hold (a local struct's reaching field
+    // stores, or caller / global memory) is proven non-frame.
+    // `receiverDisarmed`: `at` is a CFlat method call that disowns the receiver's view fields
+    // first, so a fresh block held there is never freed by this frame.
+    bool PointeeProvenNonFrame(llvm::Value* address, llvm::Instruction* at, int depth,
+                               bool receiverDisarmed = false);
+    // A slot outliving this frame: program-lifetime storage, or memory behind a pointer read from
+    // a global (directly or through pointer locals that only ever hold such reads).
+    bool DestinationOutlivesFrame(const LLVMBackend::NamedVariable& destination) const;
+    void ReportFrameViewEscape(FrameViewRoot root, const LLVMBackend::NamedVariable& destination,
+                               const std::string& destinationName, antlr4::ParserRuleContext* ctx);
+    // Refuses a view rooted in this frame stored into a slot that outlives it; the Field form
+    // checks every view field of a local struct copied whole (`g = h;`).
+    void RejectFrameViewFieldEscape(const LLVMBackend::NamedVariable& destination,
+                                    const std::string& destinationName,
+                                    const LLVMBackend::NamedVariable& source, antlr4::ParserRuleContext* ctx);
+    void RejectFrameViewEscape(const LLVMBackend::NamedVariable& destination,
+                               const std::string& destinationName,
+                               const LLVMBackend::NamedVariable& source, llvm::Value* value,
+                               antlr4::ParserRuleContext* ctx);
     void RejectLambdaReferenceCaptureEscape(
         bool destinationHasProgramLifetime,
         const LLVMBackend::NamedVariable& source,
@@ -7000,7 +7107,7 @@ public:
     // equality operand.
     void CheckMovedValueRead(const LLVMBackend::NamedVariable& nv, llvm::Value* readValue);
     void CheckMovedUse(const LLVMBackend::NamedVariable& nv, std::vector<DeferredMovedRead>* deferred,
-                       llvm::Value* readValue);
+                       llvm::Value* readValue, bool asReceiver = false);
     bool IsPointeeMoveUse(const LLVMBackend::NamedVariable& source);
     void LogMovedUse(const std::string& subject, int line, int column, bool pointeeMove = false,
                      bool nonDerefUse = false);
@@ -7142,6 +7249,22 @@ public:
         void Release() { if (depth != nullptr) { --*depth; depth = nullptr; } }
         AdlSuppressScope(const AdlSuppressScope&) = delete;
         AdlSuppressScope& operator=(const AdlSuppressScope&) = delete;
+    };
+    /*
+     * An overloaded operator call may re-initialize a field consumed earlier in its statement, as a
+     * postfix call does: on scope exit, when a call was emitted since entry, drop the pending marks
+     * recorded before the operator's operands began (their start token's NoteExpressionEntrySeq).
+     * One scope at the entry of each Try*OperatorOverload, not one per operator call site.
+     */
+    struct OperatorCallReinitScope
+    {
+        LLVMBackend* compiler = nullptr;
+        std::optional<uint64_t> mark;
+        std::pair<llvm::BasicBlock*, const llvm::Instruction*> anchor;
+        OperatorCallReinitScope(LLVMBackend* backend, antlr4::ParserRuleContext* ctx);
+        ~OperatorCallReinitScope();
+        OperatorCallReinitScope(const OperatorCallReinitScope&) = delete;
+        OperatorCallReinitScope& operator=(const OperatorCallReinitScope&) = delete;
     };
     llvm::Value* TryBinaryOperatorOverload(
         llvm::Value* lvalue, const std::string& op, llvm::Value* rvalue,
@@ -7963,6 +8086,11 @@ public:
     bool RejectImplicitThisFieldConsume(
         LLVMBackend* compiler, const LLVMBackend::NamedVariable& srcNV,
         bool srcIsMove, antlr4::ParserRuleContext* ctx);
+    // An implicit `unique` field consume out of a global / static-local ROOT into a destination
+    // outside global storage (`t.p = g.p`, `S t = { p = g.p }`): the q11 refusal of `mvP(g.p)`.
+    bool RejectImplicitUniqueFieldConsumeOfGlobalRoot(
+        LLVMBackend* compiler, const LLVMBackend::NamedVariable& srcNV,
+        const llvm::Value* destination, antlr4::ParserRuleContext* ctx);
     // Slot key of the `=` destination being lowered; `item = item;` is no transfer out.
     std::string thisFieldAssignDestPath_;
     // Field path + constant index path; empty (never exempt) for a dynamic index or non-this slot.
@@ -8211,6 +8339,12 @@ public:
 
     // Build a tuple<T1,T2,...> value from a parenthesized expression list: (e1, e2, ...)
     LLVMBackend::NamedVariable ParseTupleExpression(CFlatParser::TupleExpressionContext* ctx);
+    // Builds C++ class element `index` of a typed tuple literal into its stage field like a named
+    // brace-init field (in-place prvalue or `?:`, move or copy otherwise); false after an error.
+    bool BuildTupleClassElementInPlace(llvm::Value* stage, const std::string& tupleName, size_t index,
+                                       CFlatParser::TupleConstructEntryContext* entry,
+                                       const LLVMBackend::TypeAndValue& field,
+                                       std::vector<LLVMBackend::NamedVariable>& elementRecords);
     void PrepareTupleLiteralStringsForAdoption(
         LLVMBackend::NamedVariable& value, antlr4::ParserRuleContext* ctx);
     bool ConditionalTupleHasLiteralArms(antlr4::tree::ParseTree* node);
@@ -8302,7 +8436,32 @@ public:
         const LLVMBackend::TypeAndValue& dest, bool directLoweredSret = false);
     LLVMBackend::TypeAndValue InferTernaryArmType(llvm::Value* value);
     std::string UnevaluatedMixedCxxJoinClass(CFlatParser::ConditionalExpressionContext* ctx);
+    bool CallLeafJoinIsPrvalue(CFlatParser::ConditionalExpressionContext* join);
+    bool JoinLeavesArePrvalueOrLvalue(CFlatParser::ConditionalExpressionContext* join, std::string& joinClass,
+        bool& sawPrvalue, int* leafKinds = nullptr);
+    static constexpr int kJoinLeafRvalueRef = 1, kJoinLeafOther = 2, kJoinLeafConstRvalueRef = 4;
+    bool MemberOfRvalueReferenceJoin(antlr4::tree::ParseTree* node);
+    // By-value lvalue arguments whose copy is observable copy at their position (direct, interface and
+    // function-value callees share the rule; see ClassifyByValueEarlyCopy).
+    struct ByValueEarlyCopyShape { bool ClassCandidate = false; bool LoweredCandidate = false; bool LocalCopy = false; };
+    ByValueEarlyCopyShape ClassifyByValueEarlyCopy(const LLVMBackend::TypeAndValue& parameter,
+        const LLVMBackend::NamedVariable& argNV, bool singleCandidate);
+    bool ByValueArgumentReadsNonlocalStorage(const LLVMBackend::NamedVariable& argNV, bool* globalStorage = nullptr);
+    bool LaterArgumentContainsCall(const std::vector<CFlatParser::ArgumentNamedExpressionContext*>& args,
+        size_t argIdx);
+    bool SoleArityCandidate(const LLVMBackend::FunctionSymbol* funcSym,
+        const std::vector<LLVMBackend::FunctionSymbol>* family, size_t argumentCount);
+    bool GenericTemplateConcreteParameter(const std::string& functionName, int64_t parameterIndex,
+        size_t argumentCount, LLVMBackend::TypeAndValue& parameter);
+    bool ApplyByValueEarlyCopy(const ByValueEarlyCopyShape& shape, bool readsNonlocal,
+        LLVMBackend::NamedVariable& argNV, const std::vector<CFlatParser::ArgumentNamedExpressionContext*>& args,
+        size_t argIdx);
     LLVMBackend::TypeAndValue InferTernaryArmType(const LLVMBackend::TypedValue& value);
+    void RecordGenericParameterTypeParams(const std::string& mangledName,
+        CFlatParser::FunctionDefinitionContext* tmplCtx, const std::vector<std::string>& typeParams,
+        const std::vector<std::string>& valueParams);
+    // The store pointee rule on a pointer compare; a fixed array operand decays on either side.
+    void RejectPointeeCompare(const LLVMBackend::TypedValue& lhs, const LLVMBackend::TypedValue& rhs);
     LLVMBackend::TypeAndValue CxxCompareOperandType(const LLVMBackend::TypedValue& value);
     // Pointee name of a `??` / `?:` pointer join, read from its arms (empty when unproven).
     LLVMBackend::TypeAndValue JoinedPointerArmType(llvm::Value* joined);

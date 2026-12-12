@@ -1,0 +1,14 @@
+import cpp "cpp_interop_struct_assign.h";
+
+// CPPASSIGN: a [cpp] struct copy-assign from a named value stays refused (implicit copy needs an
+// explicit move); the text is cflat's own, not the relayed clang deleted-operator line.
+[cpp] struct CppsaErrHQ { int z = 0; };
+extern int main()
+{
+    expect_error("cannot copy-assign struct 'CppsaErrHQ': the source needs an explicit move") {
+        CppsaErrHQ h = CppsaErrHQ();
+        CppsaErrHQ g = CppsaErrHQ();
+        h = g;
+    }
+    return 0;
+}

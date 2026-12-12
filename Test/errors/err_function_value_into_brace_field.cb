@@ -1,0 +1,146 @@
+// A bare function name stored into a scalar struct field through a brace initializer must be
+// refused, not silently dropped (the field kept its default). Same message as 'int n = f;'.
+
+struct Q { int n = 5; };
+struct Outer { Q inner; int m = 1; };
+struct V { void* p = nullptr; };
+struct IP { int* p = nullptr; };
+struct A2 { int[2] a; };
+
+import cpp "cpp_fnfield_conv.hpp";
+struct H5 { FnfieldConv* p = nullptr; };
+struct H1 { FnfieldConv c; };
+struct HNoConv { FnfieldNoConv c; };
+
+int dbl2(int x) { return x * 2; }
+T dbl<T>(T x) { return x * 2; }
+
+// Named designator, declaration.
+expect_error("'dbl2' is a function used as a value") {
+    int test_named_decl()
+    {
+        Q q = { n = dbl2 };
+        return q.n;
+    }
+}
+
+// Named designator, constructor-style declaration.
+expect_error("'dbl2' is a function used as a value") {
+    int test_named_ctor()
+    {
+        Q q { n = dbl2 };
+        return q.n;
+    }
+}
+
+// Nested struct brace.
+expect_error("'dbl2' is a function used as a value") {
+    int test_nested_brace()
+    {
+        Outer o = { inner = { n = dbl2 } };
+        return o.inner.n;
+    }
+}
+
+// Heap brace.
+expect_error("'dbl2' is a function used as a value") {
+    int test_new_brace()
+    {
+        Q* p = new Q{ n = dbl2 };
+        return p->n;
+    }
+}
+
+// Return brace.
+expect_error("'dbl2' is a function used as a value") {
+    Q test_return_brace()
+    {
+        return { n = dbl2 };
+    }
+}
+
+// Generic instance named as a value.
+expect_error("'dbl<int>' is a function used as a value") {
+    int test_generic_brace()
+    {
+        Q q = { n = dbl<int> };
+        return q.n;
+    }
+}
+
+// Generic instance into a pointer field.
+expect_error("'dbl<int>' is a function used as a value") {
+    int test_generic_pointer_brace()
+    {
+        V v = { p = dbl<int> };
+        return 0;
+    }
+}
+
+// Named function into an int* field (refused by the existing pointer-field message).
+expect_error("cannot brace-initialize a function-pointer or closure VALUE into field 'IP.p'") {
+    int test_pointer_brace()
+    {
+        IP ip = { p = dbl2 };
+        return 0;
+    }
+}
+
+// Named function into a fixed-array field.
+expect_error("'dbl2' is a function used as a value") {
+    int test_array_brace()
+    {
+        A2 x = { a = dbl2 };
+        return x.a[0];
+    }
+}
+
+// Named function into a struct field.
+expect_error("'dbl2' is a function used as a value") {
+    int test_struct_field_brace()
+    {
+        Outer o = { inner = dbl2 };
+        return o.inner.n;
+    }
+}
+
+// Generic instance into a C++ class pointer field.
+expect_error("'dbl<int>' is a function used as a value") {
+    int test_cxx_pointer_generic_brace()
+    {
+        H5 h = { p = dbl<int> };
+        return 0;
+    }
+}
+
+// Named function into a by-value C++ class field with a converting constructor.
+expect_error("'dbl2' is a function used as a value") {
+    int test_cxx_conv_named_brace()
+    {
+        H1 h = { c = dbl2 };
+        return h.c.v;
+    }
+}
+
+// Generic instance into a by-value C++ class field with a converting constructor.
+expect_error("'dbl<int>' is a function used as a value") {
+    int test_cxx_conv_generic_brace()
+    {
+        H1 h = { c = dbl<int> };
+        return h.c.v;
+    }
+}
+
+// Named function into a by-value C++ class field without a converting constructor.
+expect_error("'dbl2' is a function used as a value") {
+    int test_cxx_noconv_brace()
+    {
+        HNoConv h = { c = dbl2 };
+        return h.c.v;
+    }
+}
+
+extern int main()
+{
+    return 0;
+}

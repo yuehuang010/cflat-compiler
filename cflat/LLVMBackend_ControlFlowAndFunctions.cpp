@@ -795,7 +795,10 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
         for (size_t i = 0; i < args.size() && i < funcPtrType.FuncPtrParams.size(); ++i)
         {
             const auto& param = funcPtrType.FuncPtrParams[i];
-            if (!param.Pointer || param.IsAlias || param.IsRvalueRef || IsCxxRecord(param.TypeName)) continue;
+            // A C++ class pointer parameter judges only the pointee const on the class's type
+            // (a const C++ result, or a local that inherited it).
+            const bool cxxClassParam = IsCxxRecord(param.TypeName);
+            if (!param.Pointer || param.IsAlias || param.IsRvalueRef) continue;
             TypeAndValue target;
             target.TypeName = param.TypeName;
             target.Pointer = true;
@@ -808,7 +811,7 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
             const TypeAndValue source = argNVs != nullptr && i < argNVs->size()
                 ? (*argNVs)[i].TypeAndValue : TypeAndValue{};
             std::string from, to;
-            if (ConversionDiscardsConst(args[i], source, target, from, to))
+            if (ConversionDiscardsConst(args[i], source, target, from, to, false, cxxClassParam))
                 LogError(std::format(
                     "cannot pass argument {} ('{}') to parameter '{}' ('{}'): the conversion "
                     "discards const", i + 1, from, i + 1, to));
@@ -903,6 +906,18 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
                         "cannot pass C++ class '{}' through a function value: the argument must "
                         "have addressable storage so its copy or move constructor can run",
                         DisplayCxxClassName(params[i].TypeName)));
+                    continue;
+                }
+                // TERNARY3: an argument copied at its position (before later arguments) is the parameter.
+                if (auto* early = (*argNVs)[i].CxxEarlyCopySlot; early != nullptr
+                    && (*argNVs)[i].Storage == early && early->getAllocatedType() == slot.structTy)
+                {
+                    if ((!IsForeignNontrivialCxxClass(params[i].TypeName)
+                            && HasForeignNontrivialCxxField(params[i].TypeName))
+                        || IsCxxParamDestroyedInCallee(params[i].TypeName))
+                        UnregisterOwnedStructTemp(early);
+                    if (prepared.size() < params.size()) prepared.resize(params.size(), nullptr);
+                    prepared[i] = early;
                     continue;
                 }
                 auto* temp = AllocaAtEntry(slot.structTy, nullptr, "cxx.indirect.argtemp", slot.align);
@@ -1844,15 +1859,13 @@ LLVMBackend::AbiRecipe LLVMBackend::ComputeCxxReturnAbiRecipe(
         AbiRecipe recipe;
         const bool cxxReturn = !retType.Pointer && !retType.IsAlias
             && ReturnsViaInPlaceSret(retType.TypeName);
-        bool cxxParam = false;
-        for (const auto& param : params)
-            if (!param.Pointer && !param.IsAlias
-                && (IsForeignNontrivialCxxClass(param.TypeName)
-                    || HasForeignNontrivialCxxField(param.TypeName)))
-            {
-                cxxParam = true;
-                break;
-            }
+        // The by-value param an 'alias' return hands back is passed as its caller's slot
+        // (ParamIsAliasReturnSlot), never as a C++ by-value object the caller copies.
+        auto cxxValueParam = [&](const TypeAndValue& param) {
+            return !param.Pointer && !param.IsAlias && !ParamIsAliasReturnSlot(retType, param)
+                && (IsForeignNontrivialCxxClass(param.TypeName) || HasForeignNontrivialCxxField(param.TypeName));
+        };
+        const bool cxxParam = std::any_of(params.begin(), params.end(), cxxValueParam);
         if (!cxxReturn && !cxxParam)
             return recipe;
 
@@ -1869,10 +1882,7 @@ LLVMBackend::AbiRecipe LLVMBackend::ComputeCxxReturnAbiRecipe(
         for (size_t i = 0; i < params.size(); ++i)
         {
             const auto& param = params[i];
-            if (param.Pointer || param.IsAlias
-                || !(IsForeignNontrivialCxxClass(param.TypeName)
-                     || HasForeignNontrivialCxxField(param.TypeName)))
-                continue;
+            if (!cxxValueParam(param)) continue;
             auto it = dataStructures.find(param.TypeName);
             if (it == dataStructures.end() || it->second.StructType == nullptr) return {};
             auto& slot = recipe.paramSlots[i];

@@ -1,0 +1,46 @@
+// A C++ function-template specialization as a function value: every refusal clang gives for the
+// same C++ pointer initialization (clang++ -std=c++20), and the shapes that stay refused.
+import cpp "cpp_template_value.hpp";
+
+// `int (*p)(int) = tval::by_ref<int>;` - the specialization is int(int&&).
+expect_error("C++ function template 'by_ref' has no specialization of the function type it is bound to: clang: ") {
+    int useRvalueReferenceSpecialization() {
+        function<int(int)> value = tval.by_ref<int>;
+        return value(1);
+    }
+}
+
+// `auto p = tval::pick<int>;` - two templates match, so the name has no single type.
+expect_error("C++ function template 'pick' has no specialization of the function type it is bound to: clang: ") {
+    int useOverloadedSpecializationWithoutSlotType() {
+        auto value = tval.pick<int>;
+        return value(1);
+    }
+}
+
+// A function value in a scalar slot names the specialization as written.
+expect_error("'tval.width<int>' is a function used as a value - did you mean 'tval.width<int>()'?") {
+    int useSpecializationAsScalar() {
+        int value = tval.width<int>;
+        return value;
+    }
+}
+
+// An instance member template is a bound method, never a plain function value.
+expect_error("C++ function template 'get' cannot be used as a function value; call it instead") {
+    int useMemberTemplateValue() {
+        tval.Holder holder = default;
+        function<int(int)> value = holder.get<int>;
+        return value(1);
+    }
+}
+
+// A CFlat struct has no C++ spelling in the slot type.
+struct TvalNativePoint { int x = default; int y = default; };
+expect_error("C++ function template 'sumxy' cannot be used as a function value; call it instead") {
+    int useNativeStructSlot() {
+        function<int(TvalNativePoint)> value = tval.sumxy<TvalNativePoint>;
+        TvalNativePoint point = default;
+        return value(point);
+    }
+}

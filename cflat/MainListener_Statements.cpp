@@ -1,6 +1,8 @@
 #include "MainListener.h"
 #include <llvm/Support/SaveAndRestore.h>
 #include <llvm/Analysis/ValueTracking.h>
+#include <llvm/IR/CFG.h>
+#include <llvm/IR/IntrinsicInst.h>
 
 void MainListener::CheckReturnedStructFramePointerFields(
     LLVMBackend* compiler, llvm::Function* function)
@@ -20,6 +22,35 @@ void MainListener::CheckReturnedStructFramePointerFields(
             if (auto* alloca = llvm::dyn_cast<llvm::AllocaInst>(current))
             {
                 root = std::to_string(reinterpret_cast<uintptr_t>(alloca));
+                return true;
+            }
+            // `hp.v` with every reaching store of `hp` naming the same `&h` (hp only read / written through) is `h.v`.
+            if (auto* load = llvm::dyn_cast<llvm::LoadInst>(current))
+            {
+                auto* slot = llvm::dyn_cast<llvm::AllocaInst>(load->getPointerOperand());
+                // Cheap first: only a pointer local that is ever handed a local's address (not `this`).
+                const bool holdsLocal = slot != nullptr && std::any_of(slot->user_begin(), slot->user_end(),
+                    [&](llvm::User* user) {
+                        auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+                        return store != nullptr && store->getPointerOperand() == slot
+                            && llvm::isa<llvm::AllocaInst>(llvm::getUnderlyingObject(store->getValueOperand()));
+                    });
+                std::vector<llvm::Value*> reaching;
+                if (!holdsLocal || !IsAddressOnlyPointerSlot(slot)
+                    || !ReachingPointerSlotStores(slot, load->getParent(), load, reaching) || reaching.empty())
+                    return false;
+                std::string firstRoot;
+                std::vector<int64_t> firstIndices;
+                for (size_t i = 0; i < reaching.size(); ++i)
+                {
+                    root.clear();
+                    indices.clear();
+                    if (!walk(reaching[i])) return false;
+                    if (i == 0) { firstRoot = root; firstIndices = indices; }
+                    else if (root != firstRoot || indices != firstIndices) return false;
+                }
+                root = firstRoot;
+                indices = firstIndices;
                 return true;
             }
             auto* gep = llvm::dyn_cast<llvm::GEPOperator>(current);
@@ -106,9 +137,20 @@ void MainListener::CheckReturnedStructFramePointerFields(
                 return;
             }
             if (auto* phi = llvm::dyn_cast<llvm::PHINode>(current))
+            {
                 for (llvm::Value* incoming : phi->incoming_values()) walk(incoming);
+                return;
+            }
+            // A call relaying a borrow of its argument (`h.v = idv(m);`), per the callee summary.
+            auto* call = llvm::dyn_cast<llvm::CallBase>(current);
+            std::vector<std::pair<unsigned, unsigned>> borrowed;
+            if (call != nullptr && call->getCalledFunction() != nullptr
+                && compiler->ReturnBorrowedArguments(call->getCalledFunction(), borrowed))
+                for (const auto& [index, dereferences] : borrowed)
+                    if (dereferences == 0 && index < call->arg_size()) walk(call->getArgOperand(index));
         };
-        if (PointsIntoStackFrame(pointer)) walk(pointer);
+        if (PointsIntoStackFrame(pointer) || llvm::isa<llvm::CallBase>(pointer->stripPointerCasts()))
+            walk(pointer);
         else if (auto* load = llvm::dyn_cast<llvm::LoadInst>(pointer->stripPointerCasts()))
         {
             std::string root;
@@ -121,6 +163,34 @@ void MainListener::CheckReturnedStructFramePointerFields(
         }
         return roots;
     };
+    // A key drops the zero-index GEPs it was reached through, so its indices can name the wrong
+    // field (`o.h.v` with `h` at offset 0); the store's byte offset names it unambiguously.
+    std::unordered_map<std::string, llvm::Value*> storeAddresses;
+    const llvm::DataLayout& layout = compiler->module->getDataLayout();
+    std::function<std::string(llvm::StructType*, int64_t)> pointerFieldAt =
+        [&](llvm::StructType* structure, int64_t at) -> std::string {
+            auto nested = std::find_if(compiler->dataStructures.begin(), compiler->dataStructures.end(),
+                [&](const auto& entry) { return entry.second.StructType == structure; });
+            if (nested == compiler->dataStructures.end() || structure->isOpaque()) return {};
+            const llvm::StructLayout* structLayout = layout.getStructLayout(structure);
+            if (at < 0 || (uint64_t)at >= structLayout->getSizeInBytes()) return {};
+            const unsigned index = structLayout->getElementContainingOffset((uint64_t)at);
+            if (index >= nested->second.StructFields.size()) return {};
+            llvm::Type* fieldType = structure->getElementType(index);
+            int64_t inner = at - (int64_t)structLayout->getElementOffset(index);
+            while (auto* array = llvm::dyn_cast<llvm::ArrayType>(fieldType))
+            {
+                const int64_t stride = (int64_t)layout.getTypeAllocSize(array->getElementType());
+                if (stride <= 0) return {};
+                inner %= stride;
+                fieldType = array->getElementType();
+            }
+            const std::string& component = nested->second.StructFields[index].VariableName;
+            if (fieldType->isPointerTy()) return inner == 0 ? component : std::string();
+            auto* child = llvm::dyn_cast<llvm::StructType>(fieldType);
+            const std::string rest = child != nullptr ? pointerFieldAt(child, inner) : std::string();
+            return rest.empty() ? std::string() : component + "." + rest;
+        };
     auto merge = [](State& into, const State& from) {
         bool changed = false;
         for (const auto& [key, names] : from)
@@ -164,6 +234,7 @@ void MainListener::CheckReturnedStructFramePointerFields(
         llvm::Value* stored = store->getValueOperand();
         if (stored->getType()->isPointerTy())
         {
+            storeAddresses[dest] = store->getPointerOperand();
             std::string storedRoot;
             std::vector<int64_t> storedIndices;
             auto storedBase = slotPath(stored, storedRoot, storedIndices)
@@ -175,7 +246,8 @@ void MainListener::CheckReturnedStructFramePointerFields(
                 store->getPointerOperand()->stripPointerCasts());
             const bool bindsPointerLocal = destAlloca != nullptr
                 && destAlloca->getAllocatedType()->isPointerTy();
-            if (bindsPointerLocal && pointsAtEscapingLocal)
+            // An address-only `H* hp = &h;` is an alias slotPath resolves, not an escape.
+            if (bindsPointerLocal && pointsAtEscapingLocal && !IsAddressOnlyPointerSlot(destAlloca))
                 escape(stored);
             if (bindsPointerLocal) state.erase(dest);
             if (!bindsPointerLocal
@@ -195,16 +267,28 @@ void MainListener::CheckReturnedStructFramePointerFields(
         for (auto it = state.begin(); it != state.end();)
             if (it->first.starts_with(dest)) it = state.erase(it);
             else ++it;
-        auto* load = llvm::dyn_cast<llvm::LoadInst>(stored);
-        if (load == nullptr) return;
-        std::string sourceRoot;
-        std::vector<int64_t> sourceIndices;
-        if (!slotPath(load->getPointerOperand(), sourceRoot, sourceIndices)) return;
-        const std::string source = makeKey(sourceRoot, sourceIndices);
+        std::vector<llvm::LoadInst*> sources;
+        if (auto* load = llvm::dyn_cast<llvm::LoadInst>(stored)) sources.push_back(load);
+        // A struct built by a call (`H h2 = idH(h);`) copies a same-typed by-value argument it may return.
+        std::vector<unsigned> carried;
+        auto* call = llvm::dyn_cast<llvm::CallBase>(stored);
+        if (call != nullptr) StructReturnMayReturnArguments(call, carried);
+        if (call != nullptr)
+            for (unsigned index : carried)
+                if (index < call->arg_size() && call->getArgOperand(index)->getType() == stored->getType())
+                    if (auto* argument = llvm::dyn_cast<llvm::LoadInst>(call->getArgOperand(index)))
+                        sources.push_back(argument);
         State copied;
-        for (const auto& [key, roots] : before)
-            if (key.starts_with(source))
-                copied[dest + key.substr(source.size())] = roots;
+        for (llvm::LoadInst* load : sources)
+        {
+            std::string sourceRoot;
+            std::vector<int64_t> sourceIndices;
+            if (!slotPath(load->getPointerOperand(), sourceRoot, sourceIndices)) continue;
+            const std::string source = makeKey(sourceRoot, sourceIndices);
+            for (const auto& [key, roots] : before)
+                if (key.starts_with(source))
+                    copied[dest + key.substr(source.size())].insert(roots.begin(), roots.end());
+        }
         for (auto& [key, roots] : copied) state[key] = std::move(roots);
     };
 
@@ -228,20 +312,30 @@ void MainListener::CheckReturnedStructFramePointerFields(
     }
     for (const auto& candidate : candidates->second)
     {
-        if (candidate.Return == nullptr || candidate.Value.Storage == nullptr
-            || !candidate.Value.Storage->getType()->isPointerTy()) continue;
-        llvm::BasicBlock* stopBlock = candidate.Return->getParent();
+        if (candidate.Return == nullptr) continue;
+        // The fields as the returned aggregate was LOADED: a view field's move-out cleanup nulls
+        // the slot between that load and the `ret`, which would hide the root it carried.
+        llvm::Instruction* stopAt = candidate.Return;
+        llvm::Value* returnedStorage = candidate.Value.Storage;
+        if (auto* loaded = llvm::dyn_cast_or_null<llvm::LoadInst>(candidate.Return->getReturnValue()))
+        {
+            stopAt = loaded;
+            // `return move h;` carries no Storage: the loaded slot is the returned struct.
+            if (returnedStorage == nullptr) returnedStorage = loaded->getPointerOperand();
+        }
+        if (returnedStorage == nullptr || !returnedStorage->getType()->isPointerTy()) continue;
+        llvm::BasicBlock* stopBlock = stopAt->getParent();
         State state;
         for (llvm::BasicBlock* predecessor : llvm::predecessors(stopBlock))
             merge(state, out[predecessor]);
         for (llvm::Instruction& instruction : *stopBlock)
         {
-            if (&instruction == candidate.Return) break;
+            if (&instruction == stopAt) break;
             transfer(instruction, state);
         }
         std::string valueRoot;
         std::vector<int64_t> valueIndices;
-        if (!slotPath(candidate.Value.Storage, valueRoot, valueIndices)) continue;
+        if (!slotPath(returnedStorage, valueRoot, valueIndices)) continue;
         const std::string prefix = makeKey(valueRoot, valueIndices);
         for (const auto& [key, roots] : state)
         {
@@ -280,14 +374,25 @@ void MainListener::CheckReturnedStructFramePointerFields(
                         };
                     return visit(structure);
                 };
-            if (key == prefix)
+            if (auto address = storeAddresses.find(key); address != storeAddresses.end()
+                && data != compiler->dataStructures.end() && data->second.StructType != nullptr)
+            {
+                // FieldAddressRoot also names a store made through an alias (`hp = &o.h; hp.v = m;`).
+                int64_t storeOffset = 0;
+                int64_t valueOffset = 0;
+                const llvm::AllocaInst* storeBase = FieldAddressRoot(address->second, layout, storeOffset);
+                const llvm::AllocaInst* valueBase = FieldAddressRoot(returnedStorage, layout, valueOffset);
+                if (storeBase != nullptr && storeBase == valueBase)
+                    fieldName = pointerFieldAt(data->second.StructType, storeOffset - valueOffset);
+            }
+            if (fieldName.empty() && key == prefix)
             {
                 if (data == compiler->dataStructures.end() || data->second.StructType == nullptr) continue;
                 fieldName = firstPointerField(data->second.StructType);
                 if (fieldName.empty() && !data->second.StructFields.empty())
                     fieldName = data->second.StructFields.front().VariableName;
             }
-            else
+            else if (fieldName.empty())
             {
                 const std::string suffix = key.substr(prefix.size());
                 std::vector<int64_t> indices;
@@ -352,8 +457,9 @@ void MainListener::CheckReturnedStructFramePointerFields(
             LogErrorContext(candidate.Context, std::format(
                 "cannot return '{}': its field '{}' holds the address of '{}', which points into "
                 "this function's own frame and would dangle once the function returns",
-                candidate.Value.CallerName.empty() ? candidate.Value.TypeAndValue.VariableName
-                                                    : candidate.Value.CallerName,
+                !candidate.Value.CallerName.empty() ? candidate.Value.CallerName
+                    : !candidate.Value.TypeAndValue.VariableName.empty() ? candidate.Value.TypeAndValue.VariableName
+                    : SpellType(*compiler, candidate.Value.TypeAndValue),
                 fieldName, rootNameFor(*roots.begin(), candidate.RootNames)));
         }
     }
@@ -1218,6 +1324,26 @@ void MainListener::ParseBlockItemList(CFlatParser::BlockItemListContext* ctx) {
             }
         }
 
+        auto recordSkippedSwitchLocal = [&](llvm::Value* value)
+        {
+            if (switchStack.empty()) return;
+            auto* storage = llvm::dyn_cast_or_null<llvm::AllocaInst>(value);
+            if (storage == nullptr || storage->getFunction() != enumBackend->builder->GetInsertBlock()->getParent()
+                || storage->getParent() != &storage->getFunction()->getEntryBlock())
+                return;
+            auto* namedVar = enumBackend->FindVariableByStorage(storage);
+            if (namedVar == nullptr) return;
+            for (auto& switchCtx : switchStack)
+            {
+                auto found = std::find_if(switchCtx.skippedLocalDefaults.begin(),
+                    switchCtx.skippedLocalDefaults.end(),
+                    [&](const SwitchContext::SkippedLocalDefault& item) { return item.storage == storage; });
+                if (found == switchCtx.skippedLocalDefaults.end())
+                    switchCtx.skippedLocalDefaults.push_back({ storage, namedVar->RawArrayLengthStorage,
+                        namedVar->OwnFlag, namedVar->ConditionalDropFlag });
+            }
+        };
+
         for (const auto& blockItem : blockItems)
         {
             auto decl = blockItem->declaration();
@@ -1240,7 +1366,8 @@ void MainListener::ParseBlockItemList(CFlatParser::BlockItemListContext* ctx) {
             if (decl != nullptr)
             {
                 compiler->SetCurrentDebugLocation(decl->getStart()->getLine());
-                ParseDeclaration(decl);
+                for (const auto& [name, storage] : ParseDeclaration(decl))
+                    recordSkippedSwitchLocal(storage);
             }
             else if (statement != nullptr)
             {
@@ -1255,6 +1382,13 @@ void MainListener::ParseBlockItemList(CFlatParser::BlockItemListContext* ctx) {
             {
                 compiler->SetCurrentDebugLocation(destructuring->getStart()->getLine());
                 ParseDestructuringDeclaration(destructuring);
+                for (auto* entry : destructuring->destructuringEntry())
+                {
+                    auto* identifier = entry->Identifier();
+                    if (identifier == nullptr) continue;
+                    auto storage = compiler->FindVariableStorageForViewAnalysis(identifier->getText());
+                    recordSkippedSwitchLocal(storage.Storage);
+                }
             }
 
             // End of a full expression: land pending postfix ++/-- (destructuring has no own flush),
@@ -1793,6 +1927,1081 @@ void MainListener::LogInterfaceReturnDangle(antlr4::ParserRuleContext* ctx, cons
             SpellType(*Compiler(ctx), structType)));
     }
 
+/*
+ * The values a scalar pointer slot (a pointer local or a parameter's own slot) may hold just
+ * before `before` (the end of `atBlock` when null): the nearest store into the slot on each
+ * backward path. False when
+ * the slot's address escapes (any use other than a direct load, a store into it or a lifetime /
+ * debug intrinsic) - a call could then write it - or when the walk grows past its bound.
+ */
+bool MainListener::ReachingPointerSlotStores(llvm::AllocaInst* slot, llvm::BasicBlock* atBlock,
+        llvm::Instruction* before, std::vector<llvm::Value*>& stored)
+{
+        if (slot == nullptr || atBlock == nullptr || !slot->getAllocatedType()->isPointerTy()
+            || slot->isArrayAllocation())
+            return false;
+        for (llvm::User* user : slot->users())
+        {
+            if (auto* reload = llvm::dyn_cast<llvm::LoadInst>(user); reload != nullptr && reload->getType()->isPointerTy())
+                continue;
+            if (auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+                store != nullptr && store->getPointerOperand() == slot && store->getValueOperand() != slot
+                && store->getValueOperand()->getType()->isPointerTy())
+                continue;
+            if (auto* intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(user);
+                intrinsic != nullptr && (intrinsic->isLifetimeStartOrEnd() || llvm::isa<llvm::DbgInfoIntrinsic>(intrinsic)))
+                continue;
+            return false;
+        }
+        std::unordered_set<llvm::BasicBlock*> visited;
+        std::vector<std::pair<llvm::BasicBlock*, llvm::Instruction*>> work{ { atBlock, before } };
+        while (!work.empty())
+        {
+            auto [block, from] = work.back();
+            work.pop_back();
+            bool killed = false;
+            for (auto it = from != nullptr ? from->getIterator() : block->end(); it != block->begin();)
+            {
+                --it;
+                if (auto* store = llvm::dyn_cast<llvm::StoreInst>(&*it); store != nullptr && store->getPointerOperand() == slot)
+                {
+                    stored.push_back(store->getValueOperand());
+                    killed = true;
+                    break;
+                }
+            }
+            if (killed) continue;
+            for (llvm::BasicBlock* pred : llvm::predecessors(block))
+                if (visited.insert(pred).second) work.emplace_back(pred, nullptr);
+            if (stored.size() > 64 || visited.size() > 4096) return false;
+        }
+        return true;
+    }
+
+bool MainListener::ReachingFieldSlotStores(llvm::Value* address, llvm::BasicBlock* atBlock,
+        llvm::Instruction* before, const llvm::DataLayout& layout, std::vector<llvm::Value*>& stored,
+        std::vector<int64_t>* within)
+{
+        if (address == nullptr || atBlock == nullptr || !address->getType()->isPointerTy()) return false;
+        int64_t offset = 0;
+        auto* root = FieldAddressRoot(address, layout, offset);
+        if (root == nullptr || (root == address && root->getAllocatedType()->isPointerTy())) return false;
+        return ReachingFieldSlotStoresAt(root, offset, atBlock, before, layout, stored, 0, within);
+    }
+
+llvm::AllocaInst* MainListener::FieldAddressRoot(llvm::Value* address, const llvm::DataLayout& layout, int64_t& offset)
+{
+        llvm::APInt at(layout.getIndexTypeSizeInBits(address->getType()), 0);
+        llvm::Value* base = address->stripAndAccumulateConstantOffsets(layout, at, true);
+        offset = at.getSExtValue();
+        if (auto* root = llvm::dyn_cast<llvm::AllocaInst>(base)) return root;
+        // A field reached through `hp` whose every reaching value is `&h` is h's field.
+        auto* load = llvm::dyn_cast<llvm::LoadInst>(base);
+        auto* slot = load != nullptr ? llvm::dyn_cast<llvm::AllocaInst>(load->getPointerOperand()) : nullptr;
+        std::vector<llvm::Value*> reaching;
+        if (slot == nullptr || !ReachingPointerSlotStores(slot, load->getParent(), load, reaching) || reaching.empty())
+            return nullptr;
+        int64_t aliasAt = 0;
+        auto* candidate = llvm::dyn_cast<llvm::AllocaInst>(llvm::getUnderlyingObject(reaching.front()));
+        if (candidate == nullptr || AliasedRootOfLoad(load, candidate, layout, aliasAt) != 1) return nullptr;
+        offset += aliasAt;
+        return candidate;
+    }
+
+bool MainListener::IsAddressOnlyPointerSlot(llvm::AllocaInst* slot)
+{
+        if (slot == nullptr || !slot->getAllocatedType()->isPointerTy() || slot->isArrayAllocation()) return false;
+        std::function<bool(llvm::Value*)> addressOnly = [&](llvm::Value* pointer) {
+            for (llvm::User* user : pointer->users())
+            {
+                if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(user);
+                    gep != nullptr && gep->getPointerOperand() == pointer && gep->hasAllConstantIndices())
+                {
+                    if (!addressOnly(gep)) return false;
+                    continue;
+                }
+                if (auto* load = llvm::dyn_cast<llvm::LoadInst>(user); load != nullptr && load->getPointerOperand() == pointer)
+                    continue;
+                if (auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+                    store != nullptr && store->getPointerOperand() == pointer && store->getValueOperand() != pointer)
+                    continue;
+                if (llvm::isa<llvm::ICmpInst>(user)) continue;
+                return false;
+            }
+            return true;
+        };
+        for (llvm::User* user : slot->users())
+        {
+            if (auto* load = llvm::dyn_cast<llvm::LoadInst>(user);
+                load != nullptr && load->getPointerOperand() == slot && load->getType()->isPointerTy())
+            {
+                // A reassignment's release of the old value (EmitOwnedPtrRelease) keeps no alias.
+                if (load->getMetadata("cflat.own-release-read") != nullptr) continue;
+                if (!addressOnly(load)) return false;
+                continue;
+            }
+            if (auto* store = llvm::dyn_cast<llvm::StoreInst>(user); store != nullptr && store->getPointerOperand() == slot
+                && store->getValueOperand() != slot && store->getValueOperand()->getType()->isPointerTy())
+                continue;
+            if (auto* intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(user);
+                intrinsic != nullptr && (intrinsic->isLifetimeStartOrEnd() || llvm::isa<llvm::DbgInfoIntrinsic>(intrinsic)))
+                continue;
+            return false;
+        }
+        return true;
+    }
+
+int MainListener::AliasedRootOfLoad(llvm::LoadInst* load, llvm::AllocaInst* root, const llvm::DataLayout& layout,
+        int64_t& offset)
+{
+        auto* slot = load != nullptr ? llvm::dyn_cast<llvm::AllocaInst>(load->getPointerOperand()) : nullptr;
+        if (slot == nullptr || slot == root || !slot->getAllocatedType()->isPointerTy()) return 0;
+        bool holdsRoot = false;
+        for (llvm::User* user : slot->users())
+            if (auto* store = llvm::dyn_cast<llvm::StoreInst>(user); store != nullptr && store->getPointerOperand() == slot
+                && store->getValueOperand()->getType()->isPointerTy()
+                && llvm::getUnderlyingObject(store->getValueOperand()) == root)
+                holdsRoot = true;
+        if (!holdsRoot) return 0;
+        std::vector<llvm::Value*> reaching;
+        if (!IsAddressOnlyPointerSlot(slot) || !ReachingPointerSlotStores(slot, load->getParent(), load, reaching))
+            return -1;
+        // Every reaching value must be the same place in `root` (or none of them in it); a mix is unknown.
+        bool sawRoot = false, sawOther = false;
+        int64_t rootAt = 0;
+        for (llvm::Value* value : reaching)
+        {
+            llvm::APInt at(layout.getIndexTypeSizeInBits(value->getType()), 0);
+            llvm::Value* base = value->stripAndAccumulateConstantOffsets(layout, at, true);
+            if (base == root)
+            {
+                if (sawRoot && rootAt != at.getSExtValue()) return -1;
+                sawRoot = true;
+                rootAt = at.getSExtValue();
+                continue;
+            }
+            if (llvm::getUnderlyingObject(value) == root) return -1;
+            if (llvm::isa<llvm::GlobalValue>(base) || llvm::isa<llvm::AllocaInst>(base)
+                || llvm::isa<llvm::Argument>(base) || llvm::isa<llvm::ConstantPointerNull>(base))
+            {
+                sawOther = true;
+                continue;
+            }
+            return -1;
+        }
+        if (!sawRoot) return 0;
+        offset = rootAt;
+        return sawOther ? 2 : 1;
+    }
+
+bool MainListener::ReachingFieldSlotStoresAt(llvm::AllocaInst* root, int64_t field, llvm::BasicBlock* atBlock,
+        llvm::Instruction* before, const llvm::DataLayout& layout, std::vector<llvm::Value*>& stored, int depth,
+        std::vector<int64_t>* within)
+{
+        auto record = [&](llvm::Value* value, int64_t inside) {
+            stored.push_back(value);
+            if (within != nullptr) within->push_back(inside);
+        };
+        if (root == nullptr || atBlock == nullptr || root->isArrayAllocation()) return false;
+        const int64_t fieldSize = (int64_t)layout.getPointerSize();
+        auto derivesFromRoot = [&](llvm::Value* v) {
+            return v != nullptr && v->getType()->isPointerTy() && llvm::getUnderlyingObject(v) == root;
+        };
+        // `H* hp = &h;` binds an alias, not an escape, when hp is only ever read or written through.
+        auto bindsAlias = [&](llvm::StoreInst* store) {
+            auto* slot = llvm::dyn_cast<llvm::AllocaInst>(store->getPointerOperand());
+            return slot != nullptr && slot != root && IsAddressOnlyPointerSlot(slot);
+        };
+        std::unordered_set<llvm::BasicBlock*> visited;
+        std::vector<std::pair<llvm::BasicBlock*, llvm::Instruction*>> work{ { atBlock, before } };
+        while (!work.empty())
+        {
+            auto [block, from] = work.back();
+            work.pop_back();
+            bool killed = false;
+            for (auto it = from != nullptr ? from->getIterator() : block->end(); it != block->begin();)
+            {
+                --it;
+                if (auto* store = llvm::dyn_cast<llvm::StoreInst>(&*it))
+                {
+                    // The struct's address saved anywhere could be written through later: unknown.
+                    if (derivesFromRoot(store->getValueOperand()) && !bindsAlias(store)) return false;
+                    llvm::APInt offset(layout.getIndexTypeSizeInBits(store->getPointerOperand()->getType()), 0);
+                    llvm::Value* base = store->getPointerOperand()->stripAndAccumulateConstantOffsets(
+                        layout, offset, true);
+                    int64_t at = offset.getSExtValue();
+                    bool weakUpdate = false;
+                    if (base != root)
+                    {
+                        if (derivesFromRoot(store->getPointerOperand())) return false;
+                        // A store through `hp` whose every reaching value is `&h` is a store into h.
+                        int64_t aliasAt = 0;
+                        const int aliased = AliasedRootOfLoad(llvm::dyn_cast<llvm::LoadInst>(base), root, layout, aliasAt);
+                        if (aliased < 0) return false;
+                        if (aliased == 0) continue;
+                        at += aliasAt;
+                        weakUpdate = aliased == 2;
+                    }
+                    llvm::Value* value = store->getValueOperand();
+                    const int64_t size = (int64_t)layout.getTypeStoreSize(value->getType()).getFixedValue();
+                    if (at + size <= field || field + fieldSize <= at) continue;
+                    const bool exact = at == field && value->getType()->isPointerTy();
+                    // `hp` holds `&h` on some paths only: a weak update, the field may hold this value or
+                    // what it held before, so the earlier stores stay reaching.
+                    if (!weakUpdate) killed = true;
+                    bool resolved = false;
+                    // A whole-struct copy (`H h2 = h;`, `h2 = h;`): the field as the source local held it.
+                    auto* copied = llvm::dyn_cast<llvm::LoadInst>(value);
+                    if (!exact && copied != nullptr && value->getType()->isAggregateType() && at <= field
+                        && field + fieldSize <= at + size && depth < 8)
+                    {
+                        int64_t sourceOffset = 0;
+                        auto* source = FieldAddressRoot(copied->getPointerOperand(), layout, sourceOffset);
+                        std::vector<llvm::Value*> inner;
+                        std::vector<int64_t> innerWithin;
+                        if (source != nullptr && ReachingFieldSlotStoresAt(source, sourceOffset + field - at,
+                                copied->getParent(), copied, layout, inner, depth + 1, &innerWithin))
+                        {
+                            for (size_t i = 0; i < inner.size(); ++i) record(inner[i], innerWithin[i]);
+                            resolved = true;
+                        }
+                    }
+                    // A struct built by a call (`H h2 = idH(h);`), read off one (`idA(a).e[1]`) or a by-value
+                    // parameter's copy: the aggregate itself, resolved by the reader (FrameRootOfView).
+                    const bool wholeAggregate = !exact && value->getType()->isAggregateType() && at <= field
+                        && field + fieldSize <= at + size
+                        && (llvm::isa<llvm::CallBase>(value) || llvm::isa<llvm::Argument>(value)
+                            || llvm::isa<llvm::ExtractValueInst>(value));
+                    if (!resolved) record(exact || wholeAggregate ? value : nullptr, wholeAggregate ? field - at : -1);
+                    if (weakUpdate) continue;
+                    break;
+                }
+                if (auto* call = llvm::dyn_cast<llvm::CallBase>(&*it))
+                {
+                    if (auto* intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(call);
+                        intrinsic != nullptr && (intrinsic->isLifetimeStartOrEnd()
+                            || llvm::isa<llvm::DbgInfoIntrinsic>(intrinsic)))
+                        continue;
+                    for (llvm::Value* operand : call->args())
+                        if (derivesFromRoot(operand)) return false;
+                }
+            }
+            if (killed) continue;
+            for (llvm::BasicBlock* pred : llvm::predecessors(block))
+                if (visited.insert(pred).second) work.emplace_back(pred, nullptr);
+            if (stored.size() > 64 || visited.size() > 4096) return false;
+        }
+        return true;
+    }
+
+MainListener::FrameViewRoot MainListener::FrameRootOfView(llvm::Value* value, llvm::Value* unloadedSlot,
+        int64_t within)
+{
+        auto* compiler = compilerLLVM;
+        FrameViewRoot found;
+        llvm::BasicBlock* here = compiler->builder->GetInsertBlock();
+        if (here == nullptr) return found;
+        llvm::Function* fn = here->getParent();
+        const llvm::DataLayout& layout = compiler->module->getDataLayout();
+        std::unordered_set<llvm::Value*> visited;
+        std::string via;
+        auto slotName = [&](llvm::Value* address) {
+            llvm::Value* root = llvm::getUnderlyingObject(address);
+            return compiler->FindVariableNameByStorage(root);
+        };
+        std::function<void(llvm::Value*)> walk;
+        std::function<void(llvm::Value*, int64_t)> walkAggregate;
+        std::set<std::pair<llvm::Value*, int64_t>> visitedFields;
+        auto walkAt = [&](llvm::Value* reaching, int64_t inside) {
+            if (inside < 0) walk(reaching);
+            else walkAggregate(reaching, inside);
+        };
+        auto walkSlot = [&](llvm::Value* address, llvm::BasicBlock* block, llvm::Instruction* before) {
+            std::vector<llvm::Value*> stored;
+            std::vector<int64_t> within;
+            auto* slot = llvm::dyn_cast<llvm::AllocaInst>(address);
+            if (slot != nullptr && !slot->getAllocatedType()->isPointerTy()) slot = nullptr;
+            const bool known = slot != nullptr
+                ? ReachingPointerSlotStores(slot, block, before, stored)
+                : ReachingFieldSlotStores(address, block, before, layout, stored, &within);
+            if (!known) return;
+            const std::string name = slotName(address);
+            llvm::SaveAndRestore<std::string> keep(via, via.empty() ? name : via);
+            for (size_t i = 0; i < stored.size(); ++i)
+            {
+                walkAt(stored[i], i < within.size() ? within[i] : -1);
+                if (found.Root != nullptr) return;
+            }
+        };
+        // The pointer at offset `inside` of a struct value: the field a local's reaching stores left
+        // there, or what a by-value call result maps it to (`idH(h).v` is h.v, `mkH(m).v` is m).
+        walkAggregate = [&](llvm::Value* aggregate, int64_t inside) {
+            if (found.Root != nullptr || aggregate == nullptr || !visitedFields.insert({ aggregate, inside }).second)
+                return;
+            if (auto* load = llvm::dyn_cast<llvm::LoadInst>(aggregate))
+            {
+                int64_t offset = 0;
+                llvm::AllocaInst* root = FieldAddressRoot(load->getPointerOperand(), layout, offset);
+                std::vector<llvm::Value*> stored;
+                std::vector<int64_t> within;
+                if (root == nullptr || root->getAllocatedType()->isPointerTy()
+                    || !ReachingFieldSlotStoresAt(root, offset + inside, load->getParent(), load, layout, stored, 0,
+                           &within))
+                    return;
+                for (size_t i = 0; i < stored.size() && found.Root == nullptr; ++i) walkAt(stored[i], within[i]);
+                return;
+            }
+            if (auto* call = llvm::dyn_cast<llvm::CallBase>(aggregate))
+            {
+                // The fields of the local struct `pointer` points into, as they stand at the call.
+                auto walkPointee = [&](llvm::Value* pointer, const std::vector<int64_t>* only) {
+                    int64_t at = 0;
+                    llvm::AllocaInst* pointee = FieldAddressRoot(pointer, layout, at);
+                    std::vector<int64_t> leaves;
+                    if (only != nullptr) for (int64_t leaf : *only) leaves.push_back(at + leaf);
+                    if (pointee == nullptr || !pointee->getAllocatedType()->isStructTy()
+                        || (only == nullptr && !PointerLeafOffsets(pointee->getAllocatedType(), layout, 0, leaves)))
+                        return false;
+                    for (int64_t leaf : leaves)
+                    {
+                        std::vector<llvm::Value*> stored;
+                        std::vector<int64_t> within;
+                        if (!ReachingFieldSlotStoresAt(pointee, leaf, call->getParent(), call, layout, stored, 0, &within))
+                            continue;
+                        for (size_t i = 0; i < stored.size() && found.Root == nullptr; ++i) walkAt(stored[i], within[i]);
+                    }
+                    return true;
+                };
+                std::vector<std::pair<unsigned, int64_t>> sources;
+                if (StructReturnFieldSources(call, inside, sources))
+                {
+                    for (const auto& [index, at] : sources)
+                    {
+                        if (index >= call->arg_size() || found.Root != nullptr) continue;
+                        llvm::Value* argument = call->getArgOperand(index);
+                        // `x.v` read through a pointer parameter: that field of what the argument points at.
+                        const std::vector<int64_t> field{ at };
+                        if (argument->getType()->isPointerTy() && at >= 0)
+                        {
+                            if (!walkPointee(argument, &field)) walk(argument);
+                        }
+                        else
+                            walkAt(argument, at);
+                    }
+                    return;
+                }
+                // Unresolved (body not visible, indirect, an opaque write in it): it may move any field to
+                // any other, so every pointer argument and every field of each struct argument.
+                for (llvm::Value* argument : call->args())
+                {
+                    if (found.Root != nullptr) return;
+                    if (argument->getType()->isPointerTy())
+                    {
+                        if (!walkPointee(argument, nullptr)) walk(argument);
+                    }
+                    else if (argument->getType()->isAggregateType())
+                        walk(argument);
+                }
+                return;
+            }
+            if (auto* extract = llvm::dyn_cast<llvm::ExtractValueInst>(aggregate))
+            {
+                const int64_t at = AggregateIndexOffset(extract->getAggregateOperand()->getType(),
+                    extract->getIndices(), layout);
+                if (at >= 0) walkAggregate(extract->getAggregateOperand(), at + inside);
+                return;
+            }
+            if (auto* phi = llvm::dyn_cast<llvm::PHINode>(aggregate))
+            {
+                for (llvm::Value* incoming : phi->incoming_values()) walkAggregate(incoming, inside);
+                return;
+            }
+            if (auto* select = llvm::dyn_cast<llvm::SelectInst>(aggregate))
+            {
+                walkAggregate(select->getTrueValue(), inside);
+                walkAggregate(select->getFalseValue(), inside);
+            }
+        };
+        walk = [&](llvm::Value* current) {
+            if (found.Root != nullptr || current == nullptr) return;
+            // A whole struct value with no field named: each of its pointer fields.
+            if (current->getType()->isAggregateType())
+            {
+                std::vector<int64_t> leaves;
+                if (!PointerLeafOffsets(current->getType(), layout, 0, leaves)) return;
+                for (int64_t leaf : leaves) walkAggregate(current, leaf);
+                return;
+            }
+            // A field read straight off a struct value (`return idH(h).v;`).
+            if (auto* extract = llvm::dyn_cast<llvm::ExtractValueInst>(current))
+            {
+                const int64_t at = AggregateIndexOffset(extract->getAggregateOperand()->getType(),
+                    extract->getIndices(), layout);
+                if (at >= 0) walkAggregate(extract->getAggregateOperand(), at);
+                return;
+            }
+            if (!current->getType()->isPointerTy()) return;
+            current = current->stripPointerCasts();
+            if (!visited.insert(current).second) return;
+            if (llvm::isa<llvm::AllocaInst>(current))
+            {
+                found = { current, via };
+                return;
+            }
+            if (auto* phi = llvm::dyn_cast<llvm::PHINode>(current))
+            {
+                for (llvm::Value* incoming : phi->incoming_values()) walk(incoming);
+                return;
+            }
+            if (auto* select = llvm::dyn_cast<llvm::SelectInst>(current))
+            {
+                walk(select->getTrueValue());
+                walk(select->getFalseValue());
+                return;
+            }
+            if (const auto* join = compiler->FindNullCoalesceJoin(current))
+            {
+                for (const auto& arm : join->Arms) walk(arm.Value);
+                return;
+            }
+            if (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(current))
+            {
+                walk(gep->getPointerOperand());
+                return;
+            }
+            if (auto* load = llvm::dyn_cast<llvm::LoadInst>(current))
+            {
+                walkSlot(load->getPointerOperand(), load->getParent(), load);
+                return;
+            }
+            // A call handing back a borrow of a frame-rooted argument (`idv(m)`), as at a return.
+            auto* call = llvm::dyn_cast<llvm::CallBase>(current);
+            if (call == nullptr) return;
+            bool borrowedResult = compiler->IsAliasValue(call);
+            if (!borrowedResult && call->getCalledFunction() != nullptr)
+            {
+                std::vector<std::pair<unsigned, unsigned>> borrowedArguments;
+                borrowedResult = compiler->ReturnBorrowedArguments(call->getCalledFunction(), borrowedArguments);
+            }
+            bool statementOwnedTempRoot = false;
+            const int borrowKind = CallResultFrameBorrowKind(call, compiler, fn, nullptr, &statementOwnedTempRoot);
+            // Kind 2 only (frame storage): a local OWNER's view getter may hand out heap storage
+            // that outlives it (test_move t472_view_getter_value_after_scope).
+            if (!statementOwnedTempRoot && !(borrowedResult && borrowKind == 2)) return;
+            if (!statementOwnedTempRoot && CallResultProvenNonFrame(call)) return;
+            // Name the local the borrowed argument roots at, through the call that relays it.
+            const auto* symbol = call->getCalledFunction() != nullptr
+                ? compiler->FindSymbolForFunction(call->getCalledFunction()) : nullptr;
+            const std::string callee = symbol != nullptr ? symbol->SourceName : std::string();
+            for (llvm::Value* argument : call->args())
+            {
+                llvm::SaveAndRestore<std::string> keep(via, via.empty() ? callee : via);
+                walk(argument);
+                if (found.Root != nullptr) return;
+            }
+            found = { current, via.empty() ? callee : via };
+        };
+        if (value != nullptr) walkAt(value, value->getType()->isAggregateType() ? within : -1);
+        else if (unloadedSlot != nullptr) walkSlot(unloadedSlot, here, nullptr);
+        return found;
+    }
+
+bool MainListener::HoldsNothingItFrees(LLVMBackend* compiler, llvm::Type* type, int depth)
+{
+        if (type == nullptr || depth > 8) return false;
+        if (auto* arrayType = llvm::dyn_cast<llvm::ArrayType>(type))
+            return HoldsNothingItFrees(compiler, arrayType->getElementType(), depth + 1);
+        auto* structType = llvm::dyn_cast<llvm::StructType>(type);
+        if (structType == nullptr) return !type->isPointerTy();
+        for (const auto& [name, data] : compiler->dataStructures)
+            if (data.StructType == structType)
+                return data.Destructor == nullptr && !compiler->IsCxxRecord(name)
+                    && !compiler->TypeHasDestructor(name);
+        return false;
+    }
+
+bool MainListener::PointerLeafOffsets(llvm::Type* type, const llvm::DataLayout& layout, int64_t base,
+        std::vector<int64_t>& offsets, int depth)
+{
+        if (type == nullptr || depth > 8 || offsets.size() > 64) return false;
+        if (type->isPointerTy())
+        {
+            offsets.push_back(base);
+            return true;
+        }
+        if (auto* structType = llvm::dyn_cast<llvm::StructType>(type))
+        {
+            if (structType->isOpaque()) return false;
+            const llvm::StructLayout* structLayout = layout.getStructLayout(structType);
+            for (unsigned i = 0; i < structType->getNumElements(); ++i)
+                if (!PointerLeafOffsets(structType->getElementType(i), layout,
+                        base + (int64_t)structLayout->getElementOffset(i), offsets, depth + 1))
+                    return false;
+            return true;
+        }
+        if (auto* arrayType = llvm::dyn_cast<llvm::ArrayType>(type))
+        {
+            llvm::Type* element = arrayType->getElementType();
+            if (element->isIntegerTy() || element->isFloatingPointTy()) return true;
+            if (arrayType->getNumElements() > 64) return false;
+            const int64_t stride = (int64_t)layout.getTypeAllocSize(element);
+            for (uint64_t k = 0; k < arrayType->getNumElements(); ++k)
+                if (!PointerLeafOffsets(element, layout, base + (int64_t)k * stride, offsets, depth + 1)) return false;
+            return true;
+        }
+        return !type->getScalarType()->isPointerTy();
+    }
+
+int64_t MainListener::AggregateIndexOffset(llvm::Type* type, llvm::ArrayRef<unsigned> indices,
+        const llvm::DataLayout& layout)
+{
+        int64_t offset = 0;
+        for (unsigned index : indices)
+        {
+            if (auto* structType = llvm::dyn_cast<llvm::StructType>(type))
+            {
+                if (structType->isOpaque() || index >= structType->getNumElements()) return -1;
+                offset += (int64_t)layout.getStructLayout(structType)->getElementOffset(index);
+                type = structType->getElementType(index);
+            }
+            else if (auto* arrayType = llvm::dyn_cast<llvm::ArrayType>(type))
+            {
+                offset += (int64_t)index * (int64_t)layout.getTypeAllocSize(arrayType->getElementType());
+                type = arrayType->getElementType();
+            }
+            else
+                return -1;
+        }
+        return offset;
+    }
+
+bool MainListener::StructReturnFieldSources(llvm::CallBase* call, int64_t resultOffset,
+        std::vector<std::pair<unsigned, int64_t>>& sources, int depth)
+{
+        /*
+         * Where the pointer at `resultOffset` of a struct returned by value may come from: an argument
+         * itself (offset -1, `r.v = x;`) or a field of a by-value struct argument (`return x;` maps F
+         * to F). False when some flow is not resolved; the proven ones are listed even then.
+         */
+        auto* compiler = compilerLLVM;
+        llvm::Function* callee = call != nullptr ? call->getCalledFunction() : nullptr;
+        const auto* symbol = callee != nullptr ? compiler->FindSymbolForFunction(callee) : nullptr;
+        if (symbol == nullptr || symbol->IsCxx || callee->isDeclaration() || callee == compiler->currentFunction
+            || !callee->getReturnType()->isAggregateType() || depth > 4)
+            return false;
+        for (const auto& block : *callee)
+            if (cflat_llvm::GetTerminatorOrNull(&block) == nullptr) return false;
+        const llvm::DataLayout& layout = compiler->module->getDataLayout();
+        bool complete = true;
+        std::set<std::pair<llvm::Value*, int64_t>> seen;
+        std::function<void(llvm::Value*, int64_t, int)> visit;
+        auto visitReaching = [&](llvm::AllocaInst* root, int64_t at, llvm::LoadInst* load, int steps) {
+            std::vector<llvm::Value*> stored;
+            std::vector<int64_t> within;
+            if (!ReachingFieldSlotStoresAt(root, at, load->getParent(), load, layout, stored, 0, &within))
+            {
+                complete = false;
+                return;
+            }
+            for (size_t i = 0; i < stored.size(); ++i) visit(stored[i], within[i], steps + 1);
+        };
+        // `inside` -1: `value` is the pointer itself; else the pointer at that offset of aggregate `value`.
+        visit = [&](llvm::Value* value, int64_t inside, int steps) {
+            if (value == nullptr || steps > 16)
+            {
+                complete = false;
+                return;
+            }
+            if (inside < 0) value = value->stripPointerCasts();
+            if (!seen.insert({ value, inside }).second) return;
+            if (llvm::isa<llvm::Constant>(value)) return;
+            if (auto* argument = llvm::dyn_cast<llvm::Argument>(value))
+            {
+                sources.emplace_back(argument->getArgNo(), inside);
+                return;
+            }
+            if (auto* phi = llvm::dyn_cast<llvm::PHINode>(value))
+            {
+                for (llvm::Value* incoming : phi->incoming_values()) visit(incoming, inside, steps + 1);
+                return;
+            }
+            if (auto* select = llvm::dyn_cast<llvm::SelectInst>(value))
+            {
+                visit(select->getTrueValue(), inside, steps + 1);
+                visit(select->getFalseValue(), inside, steps + 1);
+                return;
+            }
+            if (auto* extract = llvm::dyn_cast<llvm::ExtractValueInst>(value))
+            {
+                const int64_t at = AggregateIndexOffset(extract->getAggregateOperand()->getType(),
+                    extract->getIndices(), layout);
+                if (at < 0) complete = false;
+                else visit(extract->getAggregateOperand(), at + std::max<int64_t>(inside, 0), steps + 1);
+                return;
+            }
+            if (auto* insert = llvm::dyn_cast<llvm::InsertValueInst>(value); insert != nullptr && inside >= 0)
+            {
+                const int64_t at = AggregateIndexOffset(insert->getType(), insert->getIndices(), layout);
+                const int64_t size = (int64_t)layout.getTypeStoreSize(insert->getInsertedValueOperand()->getType());
+                if (at < 0) complete = false;
+                else if (inside < at || inside >= at + size) visit(insert->getAggregateOperand(), inside, steps + 1);
+                else visit(insert->getInsertedValueOperand(),
+                    insert->getInsertedValueOperand()->getType()->isPointerTy() ? -1 : inside - at, steps + 1);
+                return;
+            }
+            if (inside < 0)
+            {
+                if (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(value))
+                {
+                    visit(gep->getPointerOperand(), -1, steps + 1);
+                    return;
+                }
+            }
+            if (auto* inner = llvm::dyn_cast<llvm::CallBase>(value);
+                inner != nullptr && inside >= 0 && inner->getType()->isAggregateType())
+            {
+                std::vector<std::pair<unsigned, int64_t>> nested;
+                if (!StructReturnFieldSources(inner, inside, nested, depth + 1)) complete = false;
+                for (const auto& [index, at] : nested)
+                    if (index < inner->arg_size()) visit(inner->getArgOperand(index), at, steps + 1);
+                return;
+            }
+            // A pointer call hands back only the arguments its borrow summary lists; one given no
+            // pointer or struct (`new int[3]`) hands back none.
+            if (auto* inner = llvm::dyn_cast<llvm::CallBase>(value); inner != nullptr && inside < 0)
+            {
+                if (std::none_of(inner->arg_begin(), inner->arg_end(), [](const llvm::Use& use) {
+                        return use->getType()->isPointerTy() || use->getType()->isAggregateType();
+                    }))
+                    return;
+                std::vector<std::pair<unsigned, unsigned>> borrowed;
+                bool pending = false;
+                if (inner->getCalledFunction() == nullptr
+                    || !compiler->ReturnBorrowedArguments(inner->getCalledFunction(), borrowed, &pending) || pending)
+                {
+                    complete = false;
+                    return;
+                }
+                for (const auto& [index, level] : borrowed)
+                {
+                    if (level != 0 || index >= inner->arg_size()) complete = false;
+                    else visit(inner->getArgOperand(index), -1, steps + 1);
+                }
+                return;
+            }
+            auto* load = llvm::dyn_cast<llvm::LoadInst>(value);
+            if (load == nullptr)
+            {
+                complete = false;
+                return;
+            }
+            auto* slot = llvm::dyn_cast<llvm::AllocaInst>(load->getPointerOperand()->stripPointerCasts());
+            if (inside < 0 && slot != nullptr && slot->getAllocatedType()->isPointerTy())
+            {
+                std::vector<llvm::Value*> stored;
+                if (!ReachingPointerSlotStores(slot, load->getParent(), load, stored)) complete = false;
+                else for (llvm::Value* reaching : stored) visit(reaching, -1, steps + 1);
+                return;
+            }
+            int64_t offset = 0;
+            llvm::AllocaInst* root = FieldAddressRoot(load->getPointerOperand(), layout, offset);
+            if (root == nullptr)
+            {
+                // `x.v` through a pointer parameter the callee only reads: that field of the argument's pointee.
+                llvm::APInt at(layout.getIndexTypeSizeInBits(load->getPointerOperand()->getType()), 0);
+                llvm::Value* base = load->getPointerOperand()->stripAndAccumulateConstantOffsets(layout, at, true);
+                if (llvm::Argument* parameter = ReadOnlyPointerParameter(base))
+                {
+                    sources.emplace_back(parameter->getArgNo(), at.getSExtValue() + std::max<int64_t>(inside, 0));
+                    return;
+                }
+            }
+            if (root == nullptr || root->getAllocatedType()->isPointerTy())
+            {
+                complete = false;
+                return;
+            }
+            visitReaching(root, offset + std::max<int64_t>(inside, 0), load, steps);
+        };
+        for (auto& block : *callee)
+            if (auto* ret = llvm::dyn_cast<llvm::ReturnInst>(block.getTerminator());
+                ret != nullptr && ret->getReturnValue() != nullptr)
+                visit(ret->getReturnValue(), resultOffset, 0);
+        return complete;
+    }
+
+llvm::Argument* MainListener::ReadOnlyPointerParameter(llvm::Value* base)
+{
+        /*
+         * The pointer parameter `base` holds: the parameter itself, or a load of the one local it was
+         * spilled to. Only when nothing in the callee writes through it, passes it on or re-points the
+         * local, so the pointee's fields stand as the caller left them.
+         */
+        llvm::Argument* parameter = llvm::dyn_cast_or_null<llvm::Argument>(base);
+        llvm::AllocaInst* spill = nullptr;
+        if (parameter == nullptr)
+        {
+            auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(base);
+            spill = load != nullptr ? llvm::dyn_cast<llvm::AllocaInst>(load->getPointerOperand()) : nullptr;
+            if (spill == nullptr || !spill->getAllocatedType()->isPointerTy()) return nullptr;
+            for (llvm::User* user : spill->users())
+                if (auto* store = llvm::dyn_cast<llvm::StoreInst>(user); store != nullptr
+                    && store->getPointerOperand() == spill)
+                {
+                    if (parameter != nullptr || !llvm::isa<llvm::Argument>(store->getValueOperand())) return nullptr;
+                    parameter = llvm::cast<llvm::Argument>(store->getValueOperand());
+                }
+        }
+        if (parameter == nullptr || !parameter->getType()->isPointerTy()) return nullptr;
+        std::function<bool(llvm::Value*, int)> readOnly = [&](llvm::Value* pointer, int depth) {
+            if (depth > 8) return false;
+            for (llvm::User* user : pointer->users())
+            {
+                if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(user); gep != nullptr
+                    && gep->getPointerOperand() == pointer)
+                {
+                    if (!readOnly(gep, depth + 1)) return false;
+                    continue;
+                }
+                if (auto* load = llvm::dyn_cast<llvm::LoadInst>(user); load != nullptr && load->getPointerOperand() == pointer)
+                    continue;
+                // The one spill of the parameter into its local; that local's reads are checked below.
+                if (auto* store = llvm::dyn_cast<llvm::StoreInst>(user); store != nullptr && pointer == parameter
+                    && store->getValueOperand() == parameter && store->getPointerOperand() == spill)
+                    continue;
+                if (auto* intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(user);
+                    intrinsic != nullptr && llvm::isa<llvm::DbgInfoIntrinsic>(intrinsic))
+                    continue;
+                return false;
+            }
+            return true;
+        };
+        if (!readOnly(parameter, 0)) return nullptr;
+        if (spill != nullptr)
+            for (llvm::User* user : spill->users())
+            {
+                if (auto* load = llvm::dyn_cast<llvm::LoadInst>(user))
+                {
+                    if (!readOnly(load, 0)) return nullptr;
+                    continue;
+                }
+                if (auto* store = llvm::dyn_cast<llvm::StoreInst>(user); store != nullptr && store->getPointerOperand() == spill
+                    && store->getValueOperand() == parameter)
+                    continue;
+                if (auto* intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(user);
+                    intrinsic != nullptr && (intrinsic->isLifetimeStartOrEnd() || llvm::isa<llvm::DbgInfoIntrinsic>(intrinsic)))
+                    continue;
+                return nullptr;
+            }
+        return parameter;
+    }
+
+bool MainListener::StructReturnMayReturnArguments(llvm::CallBase* call, std::vector<unsigned>& arguments)
+{
+        arguments.clear();
+        const llvm::DataLayout& layout = compilerLLVM->module->getDataLayout();
+        std::vector<int64_t> leaves;
+        if (call == nullptr || !call->getType()->isAggregateType()
+            || !PointerLeafOffsets(call->getType(), layout, 0, leaves))
+            return false;
+        std::set<unsigned> found;
+        bool complete = true;
+        for (int64_t leaf : leaves)
+        {
+            std::vector<std::pair<unsigned, int64_t>> sources;
+            if (!StructReturnFieldSources(call, leaf, sources)) complete = false;
+            for (const auto& source : sources) found.insert(source.first);
+        }
+        arguments.assign(found.begin(), found.end());
+        return complete;
+    }
+
+bool MainListener::ValueProvenNonFrame(llvm::Value* value, int depth)
+{
+        if (value == nullptr || depth > 8) return false;
+        value = value->stripPointerCasts();
+        // A constant (null, a global, a function) or a parameter: caller or program storage; a
+        // by-value struct parameter arrives as an aggregate, its fields are the caller's values.
+        if (llvm::isa<llvm::Constant>(value)) return true;
+        if (llvm::isa<llvm::Argument>(value))
+            return !value->getType()->isAggregateType() || HoldsNothingItFrees(compilerLLVM, value->getType());
+        if (auto* phi = llvm::dyn_cast<llvm::PHINode>(value))
+        {
+            for (llvm::Value* incoming : phi->incoming_values())
+                if (!ValueProvenNonFrame(incoming, depth + 1)) return false;
+            return true;
+        }
+        if (auto* select = llvm::dyn_cast<llvm::SelectInst>(value))
+            return ValueProvenNonFrame(select->getTrueValue(), depth + 1)
+                && ValueProvenNonFrame(select->getFalseValue(), depth + 1);
+        if (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(value))
+            return ValueProvenNonFrame(gep->getPointerOperand(), depth + 1);
+        if (auto* load = llvm::dyn_cast<llvm::LoadInst>(value))
+            return PointeeProvenNonFrame(load->getPointerOperand(), load, depth + 1);
+        // A struct returned by value may hold blocks its new holder owns: see PointeeProvenNonFrame.
+        auto* call = llvm::dyn_cast<llvm::CallBase>(value);
+        return call != nullptr && call->getType()->isPointerTy() && CallResultProvenNonFrame(call, depth + 1);
+    }
+
+bool MainListener::PointeeProvenNonFrame(llvm::Value* address, llvm::Instruction* at, int depth,
+        bool receiverDisarmed)
+{
+        auto* compiler = compilerLLVM;
+        if (address == nullptr || at == nullptr || depth > 8 || !address->getType()->isPointerTy()) return false;
+        const llvm::DataLayout& layout = compiler->module->getDataLayout();
+        int64_t offset = 0;
+        if (llvm::AllocaInst* root = FieldAddressRoot(address, layout, offset))
+        {
+            std::vector<llvm::Value*> stored;
+            if (root->getAllocatedType()->isPointerTy())
+            {
+                // A pointer or view local: what its reaching stores left there. An owning local
+                // (`int[] n = new int[3];`) frees that block at scope exit, so `new` never proves.
+                if (offset != 0 || !ReachingPointerSlotStores(root, at->getParent(), at, stored) || stored.empty())
+                    return false;
+                for (llvm::Value* reaching : stored)
+                    if (!ValueProvenNonFrame(reaching, depth + 1)) return false;
+                return true;
+            }
+            // A local struct or array: a read at a fixed type reaches only those leaves; a callee
+            // reading through the address may reach any of them.
+            auto* load = llvm::dyn_cast<llvm::LoadInst>(at);
+            const bool exactRead = load != nullptr && load->getPointerOperand() == address;
+            std::vector<int64_t> leaves;
+            if (!PointerLeafOffsets(exactRead ? load->getType() : root->getAllocatedType(), layout,
+                    exactRead ? offset : 0, leaves))
+                return false;
+            // An owner (`unique<T>`, a struct with a destructor) frees what it holds at scope exit.
+            if (!HoldsNothingItFrees(compiler, root->getAllocatedType())) return false;
+            const bool keepsFreshBlocks = receiverDisarmed;
+            for (int64_t leaf : leaves)
+            {
+                stored.clear();
+                if (!ReachingFieldSlotStoresAt(root, leaf, at->getParent(), at, layout, stored) || stored.empty())
+                    return false;
+                for (llvm::Value* reaching : stored)
+                {
+                    // A call handed no frame address (`new int[3]`) cannot return one; the disarm keeps
+                    // whatever block it made alive past this frame.
+                    auto* made = keepsFreshBlocks ? llvm::dyn_cast<llvm::CallBase>(reaching) : nullptr;
+                    if (made != nullptr && made->getType()->isPointerTy()
+                        && std::none_of(made->arg_begin(), made->arg_end(), [](const llvm::Use& use) {
+                               return use->getType()->isPointerTy() || use->getType()->isAggregateType();
+                           }))
+                        continue;
+                    // A plain struct returned by value: every argument it may copy is non-frame.
+                    std::vector<unsigned> carried;
+                    if (made != nullptr && made->getType()->isAggregateType()
+                        && HoldsNothingItFrees(compiler, made->getType())
+                        && StructReturnMayReturnArguments(made, carried)
+                        && std::all_of(carried.begin(), carried.end(), [&](unsigned index) {
+                               if (index >= made->arg_size()) return false;
+                               llvm::Value* argument = made->getArgOperand(index);
+                               return argument->getType()->isPointerTy()
+                                   ? ValueProvenNonFrame(argument, depth + 1)
+                                       && PointeeProvenNonFrame(argument, made, depth + 1)
+                                   : ValueProvenNonFrame(argument, depth + 1);
+                           }))
+                        continue;
+                    if (!ValueProvenNonFrame(reaching, depth + 1)) return false;
+                }
+            }
+            return true;
+        }
+        // Memory of a global, behind a parameter, or behind a pointer proven not to be frame storage.
+        llvm::Value* base = llvm::getUnderlyingObject(address->stripPointerCasts());
+        if (llvm::isa<llvm::GlobalVariable>(base) || llvm::isa<llvm::Argument>(base)) return true;
+        if (llvm::isa<llvm::LoadInst>(base)) return ValueProvenNonFrame(base, depth + 1);
+        return false;
+    }
+
+bool MainListener::CallResultProvenNonFrame(llvm::CallBase* call, int depth)
+{
+        auto* compiler = compilerLLVM;
+        if (call == nullptr || depth > 8) return false;
+        llvm::Function* callee = call->getCalledFunction();
+        const auto* symbol = callee != nullptr ? compiler->FindSymbolForFunction(callee) : nullptr;
+        if (symbol == nullptr || symbol->IsCxx || compiler->CalleeReturnsOwned(callee)) return false;
+        // A fresh allocation is owned by whoever holds it in this frame: never proven here.
+        if (const auto* raw = compiler->FindRawArrayResult(call);
+            raw != nullptr && (raw->Owns || raw->RuntimeOwns != nullptr))
+            return false;
+        if (compiler->IsOwnedNewTemp(call)) return false;
+        std::vector<std::pair<unsigned, unsigned>> borrowed;
+        bool pending = false;
+        if (!compiler->ReturnBorrowedArguments(callee, borrowed, &pending) || pending) return false;
+        // Borrowing no argument may mean a fresh block, owned by whichever local now holds it.
+        if (borrowed.empty() && !symbol->ReturnsGlobalBorrow) return false;
+        for (auto [index, levels] : borrowed)
+        {
+            if (index >= call->arg_size()) return false;
+            llvm::Value* argument = call->getArgOperand(index);
+            if (!argument->getType()->isPointerTy()) return false;
+            // A CFlat method that may hand out its receiver's views disowns them before the call.
+            const bool receiverDisarmed = index == 0 && symbol->IsMethod
+                && (!compiler->IsReadOnlyMethod(*symbol) || compiler->ReceiverMayHandOutViewOrPointer(*symbol));
+            if (levels == 0 ? !ValueProvenNonFrame(argument, depth + 1)
+                    : levels != 1 || !PointeeProvenNonFrame(argument, call, depth + 1, receiverDisarmed))
+                return false;
+        }
+        return true;
+    }
+
+bool MainListener::DestinationOutlivesFrame(const LLVMBackend::NamedVariable& destination) const
+{
+        if (IsProgramLifetimeStorage(destination)) return true;
+        if (destination.Storage == nullptr || !destination.Storage->getType()->isPointerTy()) return false;
+        // A global's address, a pointer read from a global, or a pointer local whose every reaching
+        // store is one. A fresh `new` holder is NOT assumed to outlive the frame (needs lifetimes).
+        std::unordered_set<llvm::Value*> visiting;
+        std::function<bool(llvm::Value*)> pointeeOutlives = [&](llvm::Value* pointer) -> bool {
+            if (pointer == nullptr) return false;
+            pointer = pointer->stripPointerCasts();
+            while (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(pointer))
+                pointer = gep->getPointerOperand()->stripPointerCasts();
+            if (llvm::isa<llvm::GlobalVariable>(pointer)) return true;
+            if (!visiting.insert(pointer).second) return false;
+            auto* load = llvm::dyn_cast<llvm::LoadInst>(pointer);
+            if (load == nullptr || !load->getType()->isPointerTy()) return false;
+            llvm::Value* slot = load->getPointerOperand()->stripPointerCasts();
+            if (llvm::isa<llvm::GlobalVariable>(slot)) return true;
+            std::vector<llvm::Value*> stored;
+            if (!ReachingPointerSlotStores(llvm::dyn_cast<llvm::AllocaInst>(slot), load->getParent(), load, stored)
+                || stored.empty())
+                return false;
+            return std::all_of(stored.begin(), stored.end(), pointeeOutlives);
+        };
+        llvm::Value* root = destination.Storage->stripPointerCasts();
+        while (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(root))
+            root = gep->getPointerOperand()->stripPointerCasts();
+        return pointeeOutlives(root);
+    }
+
+void MainListener::ReportFrameViewEscape(FrameViewRoot root, const LLVMBackend::NamedVariable& destination,
+        const std::string& destinationName, antlr4::ParserRuleContext* ctx)
+{
+        std::string shownDestination = destinationName;
+        if (shownDestination.empty() && destination.Storage != nullptr)
+            for (const auto& [globalName, global] : compilerLLVM->globalNamedVariable)
+                if (global == destination.Storage) { shownDestination = globalName; break; }
+        if (shownDestination.empty()) shownDestination = "the destination";
+        std::string local = llvm::isa<llvm::AllocaInst>(root.Root)
+            ? compilerLLVM->FindVariableNameByStorage(root.Root) : std::string();
+        std::string what;
+        if (!local.empty())
+            what = "a view of local '" + local + "'"
+                + (!root.Via.empty() && root.Via != local ? " (through '" + root.Via + "')" : "");
+        else if (!root.Via.empty())
+            what = "a view of a local through '" + root.Via + "'";
+        else
+            what = "a view of a local";
+        LogErrorContext(ctx, std::format("cannot store {} into '{}': it points into this function's own "
+            "frame, and '{}' outlives it, so the view would dangle once the function returns. Store a view "
+            "of global, static or heap storage instead, or copy the elements.", what, shownDestination,
+            shownDestination));
+    }
+
+void MainListener::RejectFrameViewEscape(const LLVMBackend::NamedVariable& destination,
+        const std::string& destinationName, const LLVMBackend::NamedVariable& source, llvm::Value* value,
+        antlr4::ParserRuleContext* ctx)
+{
+        if (!DestinationOutlivesFrame(destination)) return;
+        // `g = move v;` stays accepted: test_move moveviewTestGlobalFrameAssignment parks a frame view
+        // in a global that way and moves it back out before its frame ends.
+        if (source.IsExplicitMove || source.TypeAndValue.IsMove) return;
+        llvm::Value* unloadedSlot = nullptr;
+        if (value == nullptr && source.Storage != nullptr)
+        {
+            // A view local or field is read later; a fixed array (or a row of one) decays to its storage.
+            if (source.TypeAndValue.Pointer || source.TypeAndValue.IsArrayView) unloadedSlot = source.Storage;
+            else value = source.Storage;
+        }
+        FrameViewRoot root = FrameRootOfView(value, unloadedSlot);
+        if (root.Root == nullptr) return;
+        if (!source.FieldName.empty() && root.Via == source.CallerName)
+            root.Via = !source.FieldPathText.empty() ? source.FieldPathText
+                                                     : source.CallerName + "." + source.FieldName;
+        ReportFrameViewEscape(root, destination, destinationName, ctx);
+    }
+
+void MainListener::RejectFrameViewFieldEscape(const LLVMBackend::NamedVariable& destination,
+        const std::string& destinationName, const LLVMBackend::NamedVariable& source,
+        antlr4::ParserRuleContext* ctx)
+{
+        auto* compiler = compilerLLVM;
+        if (source.IsExplicitMove || source.TypeAndValue.IsMove || source.TypeAndValue.Pointer
+            || compiler->builder->GetInsertBlock() == nullptr)
+            return;
+        // The source struct's own storage: a whole local struct (or a struct field of one).
+        llvm::Value* address = source.Storage;
+        if (auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(source.Primary);
+            load != nullptr && load->getType()->isStructTy())
+            address = load->getPointerOperand();
+        if (address == nullptr || !address->getType()->isPointerTy()) return;
+        const llvm::DataLayout& layout = compiler->module->getDataLayout();
+        llvm::APInt baseOffset(layout.getIndexTypeSizeInBits(address->getType()), 0);
+        auto* root = llvm::dyn_cast<llvm::AllocaInst>(
+            address->stripAndAccumulateConstantOffsets(layout, baseOffset, true));
+        if (root == nullptr) return;
+        // Every view field of a native struct, nested structs included; a layout that does not
+        // map field-for-field onto its LLVM type (C++ lowering, unions) is skipped, not guessed.
+        std::vector<std::pair<int64_t, std::string>> viewFields;
+        std::function<void(const std::string&, int64_t, const std::string&, int)> collect;
+        collect = [&](const std::string& typeName, int64_t offset, const std::string& path, int depth) {
+            const std::string resolved = compiler->ResolveTypeAlias(typeName);
+            auto data = compiler->dataStructures.find(resolved);
+            if (depth > 8 || data == compiler->dataStructures.end() || compiler->IsCxxRecord(resolved)) return;
+            auto* structType = llvm::dyn_cast_or_null<llvm::StructType>(
+                compiler->GetType(LLVMBackend::TypeAndValue{ .TypeName = resolved }));
+            const auto& fields = data->second.StructFields;
+            if (structType == nullptr || structType->isOpaque() || !data->second.Bitfields.empty()
+                || structType->getNumElements() != fields.size())
+                return;
+            const llvm::StructLayout* structLayout = layout.getStructLayout(structType);
+            for (size_t i = 0; i < fields.size(); ++i)
+            {
+                const auto& field = fields[i];
+                const int64_t at = offset + (int64_t)structLayout->getElementOffset((unsigned)i);
+                const std::string fieldPath = path + "." + field.VariableName;
+                auto* fixedArray = llvm::dyn_cast<llvm::ArrayType>(structType->getElementType((unsigned)i));
+                if (field.IsArrayViewValue() && structType->getElementType((unsigned)i)->isPointerTy())
+                    viewFields.emplace_back(at, fieldPath);
+                else if (!field.Pointer && fixedArray != nullptr && fixedArray->getElementType()->isStructTy()
+                    && fixedArray->getNumElements() <= 64)
+                {
+                    // A fixed array of structs: walk each element (`VH[2] hs` -> hs[0].v, hs[1].v).
+                    const int64_t stride = (int64_t)layout.getTypeAllocSize(fixedArray->getElementType());
+                    for (uint64_t k = 0; k < fixedArray->getNumElements(); ++k)
+                        collect(field.TypeName, at + (int64_t)k * stride, std::format("{}[{}]", fieldPath, k),
+                            depth + 1);
+                }
+                else if (!field.Pointer && field.ConstArraySize == 0 && !field.IsArrayView)
+                    collect(field.TypeName, at, fieldPath, depth + 1);
+            }
+        };
+        const std::string sourceName = !source.FieldPathText.empty() ? source.FieldPathText
+            : !source.FieldName.empty() ? source.CallerName + "." + source.FieldName
+            : !source.CallerName.empty() ? source.CallerName : compiler->FindVariableNameByStorage(root);
+        collect(source.TypeAndValue.TypeName, baseOffset.getSExtValue(), sourceName, 0);
+        if (viewFields.empty() || !DestinationOutlivesFrame(destination)) return;
+        for (const auto& [offset, path] : viewFields)
+        {
+            std::vector<llvm::Value*> stored;
+            std::vector<int64_t> within;
+            if (!ReachingFieldSlotStoresAt(root, offset, compiler->builder->GetInsertBlock(), nullptr, layout, stored,
+                    0, &within))
+                continue;
+            for (size_t i = 0; i < stored.size(); ++i)
+            {
+                FrameViewRoot found = FrameRootOfView(stored[i], nullptr, within[i]);
+                if (found.Root == nullptr) continue;
+                if (found.Via.empty()) found.Via = path;
+                ReportFrameViewEscape(found, destination, destinationName, ctx);
+                return;
+            }
+        }
+    }
+
 // T522: the texts a deferred interface-return borrow reports (same wording as the immediate checks).
 static std::pair<std::string, std::string> DeferredInterfaceReturnTexts(LLVMBackend& compiler,
         const std::string& structName, const std::string& ifaceName)
@@ -1817,6 +3026,59 @@ static std::pair<std::string, std::string> DeferredInterfaceReturnTexts(LLVMBack
             "cannot outlive its owner; return the owning local itself "
             "('return t;' from a 'move' function) or a heap object", SpellType(compiler, interfaceType));
         return { std::move(frame), std::move(alias) };
+    }
+
+PointerValueRootKind MainListener::RefuseInterfaceReturnPointerRoot(antlr4::ParserRuleContext* ctx,
+        llvm::Value* value, const std::string& structName, const std::string& ifaceName,
+        bool memberAddressOfOwner, bool splitJoinArms) {
+        auto* compiler = Compiler(ctx);
+        // A '?:' / '??' join is judged arm by arm: a '??' slot would read as an alias of its arms.
+        std::vector<llvm::Value*> arms{ value };
+        for (size_t i = 0; splitJoinArms && i < arms.size() && arms.size() < 64; )
+        {
+            auto joined = CollectPointerJoinArms(arms[i]);
+            if (joined.empty()) { ++i; continue; }
+            arms.erase(arms.begin() + static_cast<std::ptrdiff_t>(i));
+            for (const auto& arm : joined)
+                if (arm.Value != nullptr && !llvm::isa<llvm::ConstantPointerNull>(arm.Value)) arms.push_back(arm.Value);
+        }
+        std::vector<LLVMBackend::DeferredCallBorrow> deferred;
+        PointerValueRootKind rootKind = PointerValueRootKind::Borrowed;
+        bool unproven = false;
+        for (llvm::Value* arm : arms)
+        {
+            std::vector<LLVMBackend::DeferredCallBorrow> armDeferred;
+            const PointerValueRootKind armKind = PointerRootKindDeferring(arm, compiler, armDeferred);
+            const bool armUnproven = TakeUnprovenPointerRoot();
+            if (static_cast<int>(armKind) > static_cast<int>(rootKind))
+            {
+                rootKind = armKind;
+                unproven = armUnproven;
+            }
+            deferred.insert(deferred.end(), armDeferred.begin(), armDeferred.end());
+        }
+        if (rootKind != PointerValueRootKind::FrameLocal
+            && rootKind != PointerValueRootKind::AliasOfOwnedLocal && !deferred.empty())
+        {
+            auto [frame, alias] = DeferredInterfaceReturnTexts(*compiler, structName, ifaceName);
+            compiler->RecordDeferredReturnBorrow(std::move(deferred), std::move(frame),
+                std::move(alias), ctx->getStart()->getLine(),
+                ctx->getStart()->getCharPositionInLine(),
+                UnprovenInterfaceReturnText(*compiler, ifaceName));
+        }
+        // `&hp->first` folds to `hp` in IR (field 0): a member address of an owning local is a borrow.
+        if (rootKind == PointerValueRootKind::OwnedLocal && memberAddressOfOwner)
+            rootKind = PointerValueRootKind::AliasOfOwnedLocal;
+        if (rootKind == PointerValueRootKind::FrameLocal)
+            LogInterfaceReturnDangle(ctx, structName, ifaceName, unproven);
+        else if (rootKind == PointerValueRootKind::AliasOfOwnedLocal)
+            LogErrorContext(ctx, std::format(
+                "cannot return a borrow of a local owner as interface '{}' - the "
+                "owning local is freed when this function returns and a borrow "
+                "cannot outlive its owner; return the owning local itself "
+                "('return t;' from a 'move' function) or a heap object",
+                SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName = ifaceName })));
+        return rootKind;
     }
 
 LLVM_ATTRIBUTE_NOINLINE static bool IsNamedIdentityCastOperand(
@@ -3229,6 +4491,27 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
         // A raw heap array handed back through a bare `T*` / `T[]` return loses its element count
         // at the boundary (only `move T*` carries one), so the caller can never free it correctly.
         // `alias T*` is the documented hand-managed spelling and stays legal.
+        // The frame root a `T[]` return reaches (NESC's walk): a fixed array, a row, an array or view
+        // field read, or a `?:` join of fixed arrays (registered as a raw array result, not from `new`).
+        auto returnFrameViewRoot = [&]() -> FrameViewRoot {
+            if (!compiler->currentFunctionReturnIsArrayView || compiler->builder->GetInsertBlock() == nullptr)
+                return {};
+            llvm::Value* value = returnNV.Primary;
+            llvm::Value* unloadedSlot = nullptr;
+            if (value == nullptr && returnNV.Storage != nullptr)
+            {
+                // A view local or field is read later; a fixed array (or a row of one) decays to its storage.
+                // Only array storage decays; a struct owner (`array<int> a`) is the type gate's to refuse.
+                auto* alloca = llvm::dyn_cast<llvm::AllocaInst>(returnNV.Storage);
+                auto* gep = llvm::dyn_cast<llvm::GEPOperator>(returnNV.Storage);
+                if (returnNV.TypeAndValue.Pointer || returnNV.TypeAndValue.IsArrayView)
+                    unloadedSlot = returnNV.Storage;
+                else if ((alloca != nullptr && alloca->getAllocatedType()->isArrayTy())
+                    || (gep != nullptr && gep->getResultElementType()->isArrayTy()))
+                    value = returnNV.Storage;
+            }
+            return FrameRootOfView(value, unloadedSlot);
+        };
         const auto* rawReturn = compiler->FindRawArrayResult(returnNV.Primary);
         if (returnNV.TypeAndValue.Pointer
             && compiler->currentFunctionReturnTV.Pointer
@@ -3236,8 +4519,10 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             && !compiler->currentFunctionReturnTV.IsMove
             && !compiler->IsCoreUniqueReleaseResult(returnNV.Primary)
             && !returnNV.IsCoreUniqueRelease
+            && !(rawReturn != nullptr && rawReturn->FixedArrayJoin)
             && (compiler->HasRawNewArrayProvenance(returnNV)
-                || (rawReturn != nullptr && !rawReturn->IsArrayView)))
+                || (rawReturn != nullptr && !rawReturn->IsArrayView))
+            && returnFrameViewRoot().Root == nullptr)
         {
             std::string sourceName = returnNV.CallerName.empty()
                 ? returnNV.TypeAndValue.VariableName : returnNV.CallerName;
@@ -3663,6 +4948,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
         bool frameLocalPointerReturn = false;
         std::string frameLocalArmJoin;
         bool cflatAliasJoinArm = false;
+        bool frameLocalThroughSlot = false;
         if (!aliasRefReturn && assignExpr != nullptr && cxxRefReturnAddr == nullptr
             && !cxxReferenceResultTernaryJoin && compiler->currentFunctionReturnTV.Pointer)
         {
@@ -3676,6 +4962,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                 return sym != nullptr && !sym->IsCxx && !sym->ReturnType.Pointer
                     && (sym->ReturnType.IsAlias || sym->ReturnsAlias);
             };
+            bool insidePointerSlot = false;
             std::function<void(llvm::Value*, const char*, bool)> walkJoinArms;
             walkJoinArms = [&](llvm::Value* value, const char* armJoin, bool selectedArm) {
                 if (value == nullptr || frameLocalPointerReturn || cflatAliasJoinArm) return;
@@ -3704,8 +4991,24 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                     walkJoinArms(gep->getPointerOperand(), armJoin, false);
                     return;
                 }
+                // A pointer local or a reassigned parameter returns whatever its reaching stores left in it.
+                if (auto* load = llvm::dyn_cast<llvm::LoadInst>(value))
+                {
+                    std::vector<llvm::Value*> stored;
+                    if (ReachingPointerSlotStores(llvm::dyn_cast<llvm::AllocaInst>(load->getPointerOperand()),
+                            load->getParent(), load, stored))
+                    {
+                        llvm::SaveAndRestore<bool> inside(insidePointerSlot, true);
+                        for (llvm::Value* reaching : stored) walkJoinArms(reaching, armJoin, selectedArm);
+                        if (frameLocalPointerReturn) frameLocalThroughSlot = true;
+                        return;
+                    }
+                }
+                // A call whose every argument it may hand back is proven non-frame returns no frame storage.
+                auto* resultCall = llvm::dyn_cast<llvm::CallBase>(value);
+                const bool provenNonFrameCall = resultCall != nullptr && CallResultProvenNonFrame(resultCall);
                 frameLocalPointerReturn = PointsIntoStackFrame(value)
-                    || IsFrameOwnedBorrowingMemberCall(compiler, value);
+                    || (!provenNonFrameCall && IsFrameOwnedBorrowingMemberCall(compiler, value));
                 if (!frameLocalPointerReturn)
                     if (auto* borrowedCall = llvm::dyn_cast<llvm::CallBase>(value);
                         borrowedCall != nullptr && borrowedCall->getType()->isPointerTy())
@@ -3722,7 +5025,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                         const int borrowKind = CallResultFrameBorrowKind(
                             borrowedCall, compiler, currentFn, nullptr, &statementOwnedTempRoot);
                         frameLocalPointerReturn = statementOwnedTempRoot;
-                        if (borrowedResult && !frameLocalPointerReturn)
+                        if (borrowedResult && !frameLocalPointerReturn && !provenNonFrameCall)
                         {
                             const auto* callee = borrowedCall->getCalledFunction();
                             const auto* symbol = callee != nullptr
@@ -3737,10 +5040,48 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                     }
                 if (frameLocalPointerReturn && armJoin != nullptr)
                     frameLocalArmJoin = armJoin;
-                if (!frameLocalPointerReturn && armJoin != nullptr && isCflatAliasCall(value))
+                if (!frameLocalPointerReturn && armJoin != nullptr && !insidePointerSlot && isCflatAliasCall(value))
                     cflatAliasJoinArm = true;
             };
             walkJoinArms(returnNV.Primary, nullptr, false);
+            // A pointer variable read (`return p;`) is loaded later: resolve its slot as of here.
+            std::vector<llvm::Value*> stored;
+            if (returnNV.Primary == nullptr && returnNV.TypeAndValue.Pointer && returnNV.FieldName.empty()
+                && compiler->builder->GetInsertBlock() != nullptr
+                && ReachingPointerSlotStores(llvm::dyn_cast_or_null<llvm::AllocaInst>(returnNV.Storage),
+                    compiler->builder->GetInsertBlock(), nullptr, stored))
+            {
+                llvm::SaveAndRestore<bool> inside(insidePointerSlot, true);
+                for (llvm::Value* reaching : stored) walkJoinArms(reaching, nullptr, false);
+                if (frameLocalPointerReturn) frameLocalThroughSlot = true;
+            }
+        }
+        /*
+         * A `T[]` return of a fixed array, a row, or an array / view field read (`return m;`,
+         * `return m[1];`, `return h.v;`) has no Primary for the walk above: classify its frame
+         * root with the NESC store gate's walk (a static, global, heap or parameter root has none).
+         */
+        std::string frameViewReturnWhat;
+        // A `?:` arm already flagged above is named through the same walk (`return k ? m : g;`).
+        if ((!frameLocalPointerReturn || !frameLocalArmJoin.empty()) && !cflatAliasJoinArm && !aliasRefReturn
+            && assignExpr != nullptr && cxxRefReturnAddr == nullptr && !cxxReferenceResultTernaryJoin
+            && compiler->currentFunctionReturnIsArrayView && compiler->builder->GetInsertBlock() != nullptr)
+        {
+            const FrameViewRoot root = returnFrameViewRoot();
+            if (root.Root != nullptr)
+            {
+                frameLocalPointerReturn = true;
+                const std::string local = llvm::isa<llvm::AllocaInst>(root.Root)
+                    ? compiler->FindVariableNameByStorage(root.Root) : std::string();
+                std::string path = !returnNV.FieldPathText.empty() ? returnNV.FieldPathText
+                    : !returnNV.FieldName.empty() && !returnNV.CallerName.empty()
+                    ? returnNV.CallerName + "." + returnNV.FieldName
+                    : CollapsedSourceText(assignExpr);
+                if (!root.Via.empty() && root.Via != local && path == local) path = root.Via;
+                frameViewReturnWhat = local.empty() ? "a local through '" + path + "'"
+                    : path.empty() || path == local ? "'" + local + "'"
+                    : "local '" + local + "' through '" + path + "'";
+            }
         }
         bool coreUniqueRawReturn = !aliasRefReturn && cxxRefReturnAddr == nullptr
             && compiler->IsCoreUniqueToRawPointer(returnNV, compiler->currentFunctionReturnTV);
@@ -4064,7 +5405,12 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             if (auto* fat = UpcastPointerJoinToInterface(
                     right, ifaceName, &ternaryArmFailure, &joinSpelling,
                     compiler->currentFunctionReturnsOwned, &ternaryArmNotOwned))
+            {
+                // Each class-pointer arm gets the verdict `return arm;` gets (worst arm wins).
+                RefuseInterfaceReturnPointerRoot(errCtx, right, BoxedStructNameOfFatValue(fat, compiler), ifaceName,
+                    false, true);
                 right = fat;
+            }
             else if (ternaryArmNotOwned)
                 LogErrorContext(errCtx, "function declares 'move' return type but returned expression is not owned - value must come from 'new', a move parameter, or another move-returning function");
             else if (!ternaryArmFailure.empty())
@@ -4404,7 +5750,11 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                     && ReturnSourceIsIndirectOwningLvalue(returnNV, right)));
         if (frameLocalPointerReturn)
         {
-            const std::string what = !returnNV.CallerName.empty()
+            const std::string what = !frameViewReturnWhat.empty() ? frameViewReturnWhat
+                : frameLocalThroughSlot && !returnNV.CallerName.empty()
+                ? "a local through '" + returnNV.CallerName + "'"
+                : frameLocalThroughSlot ? std::string("a local through a pointer variable")
+                : !returnNV.CallerName.empty()
                 ? "'" + returnNV.CallerName + "'"
                 : frameLocalArmJoin == "??" ? std::string("a '??' arm")
                 : !frameLocalArmJoin.empty() ? std::string("a '?:' arm")
@@ -4426,10 +5776,19 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             // A '?:' join carries no type name of its own; spell the return type.
             if (aliasName.empty())
                 aliasName = SpellType(*compiler, compiler->currentFunctionReturnTV);
-            LogErrorContext(errCtx, std::format(
-                "cannot return an 'alias' value '{}'; it borrows storage it does not own and "
-                "would dangle. Declare the function 'alias', or use '.copy()' for an owned copy.",
-                aliasName));
+            const auto& returnedType = returnNV.TypeAndValue.TypeName.empty()
+                ? compiler->currentFunctionReturnTV : returnNV.TypeAndValue;
+            // Steer to '.copy()' only when the type has one; otherwise to the owner.
+            if (compiler->IsCopyableType(compiler->ResolveTypeAlias(returnedType.TypeName)))
+                LogErrorContext(errCtx, std::format(
+                    "cannot return an 'alias' value '{}'; it borrows storage it does not own and "
+                    "would dangle. Declare the function 'alias', or use '.copy()' for an owned copy.",
+                    aliasName));
+            else
+                LogErrorContext(errCtx, std::format(
+                    "cannot return an 'alias' value '{}'; it borrows storage it does not own and "
+                    "would dangle. Declare the function 'alias', or return the value it borrows from "
+                    "('{}' cannot be copied).", aliasName, SpellType(*compiler, returnedType)));
         }
 
         // Same hazard through a suppressed (mixed) '?:' join of an owning-value
@@ -4895,18 +6254,6 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                     // provable roots refuse; an undecided root is accepted as before.
                     if (right->getType()->isPointerTy() && !llvm::isa<llvm::Constant>(right))
                     {
-                        std::vector<LLVMBackend::DeferredCallBorrow> deferred;
-                        PointerValueRootKind rootKind = PointerRootKindDeferring(right, compiler, deferred);
-                        const bool unproven = TakeUnprovenPointerRoot();
-                        if (rootKind != PointerValueRootKind::FrameLocal
-                            && rootKind != PointerValueRootKind::AliasOfOwnedLocal && !deferred.empty())
-                        {
-                            auto [frame, alias] = DeferredInterfaceReturnTexts(*compiler, structName, ifaceName);
-                            compiler->RecordDeferredReturnBorrow(std::move(deferred), std::move(frame),
-                                std::move(alias), errCtx->getStart()->getLine(),
-                                errCtx->getStart()->getCharPositionInLine(),
-                                UnprovenInterfaceReturnText(*compiler, ifaceName));
-                        }
                         // `&hp->first` folds to `hp` in IR (field 0): a member address of an owning local
                         // is still a borrow of it. `&t[0]` is not a member access and stays a move.
                         auto addressOfMemberShape = [&]() {
@@ -4956,17 +6303,8 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                             return unary->castExpression()->unaryExpression() != nullptr
                                 && isMemberLvalue(unary->castExpression()->unaryExpression());
                         };
-                        if (rootKind == PointerValueRootKind::OwnedLocal && addressOfMemberShape())
-                            rootKind = PointerValueRootKind::AliasOfOwnedLocal;
-                        if (rootKind == PointerValueRootKind::FrameLocal)
-                            LogInterfaceReturnDangle(errCtx, structName, ifaceName, unproven);
-                        else if (rootKind == PointerValueRootKind::AliasOfOwnedLocal)
-                            LogErrorContext(errCtx, std::format(
-                                "cannot return a borrow of a local owner as interface '{}' - the "
-                                "owning local is freed when this function returns and a borrow "
-                                "cannot outlive its owner; return the owning local itself "
-                                "('return t;' from a 'move' function) or a heap object",
-                                SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName = ifaceName })));
+                        RefuseInterfaceReturnPointerRoot(errCtx, right, structName, ifaceName,
+                            addressOfMemberShape());
                     }
                     // Concrete implementer pointer: defer the boxing to
                     // CreateReturnCall so the owning local's scope-exit free is
@@ -5054,7 +6392,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             compiler->FlushConditionalPtrTempsSince(returnOwnedTempMark.Ptrs, preserveReturned, right);
         }
         compiler->RejectImplicitPointeePointerStore(
-            returnNV.TypeAndValue, compiler->currentFunctionReturnTV);
+            returnNV, compiler->currentFunctionReturnTV);
         // `return move x` of a whole native value local: copy out, zero-fill x, and let x's
         // destructor run on the zero state like clang's moved-from object (ruling 2026-10-31).
         bool returnSourceZeroFilled = false;
@@ -6634,6 +7972,83 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                             }
                     }
 
+                    // Fixed-array and view legs read the element at its own stride: the loop variable
+                    // must accept what `T e = a[i];` accepts (enum by backing type, void* over any
+                    // pointer element, a row of a 2-D array by an array view).
+                    if (isFixedArray || isArrayView)
+                    {
+                        const auto& collTV = collNV.TypeAndValue;
+                        const int collElemDepth = collTV.ElementPointerDepth();
+                        // An enum compares as its backing primitive, as the declaration does.
+                        auto valueName = [&](const LLVMBackend::TypeAndValue& tv) {
+                            const std::string name = compiler->ResolveTypeAlias(tv.TypeName);
+                            std::string backing = compiler->GetEnumBackingType(name);
+                            if (backing.empty()) backing = tv.EnumBacking;
+                            return backing.empty() ? name : compiler->ResolveTypeAlias(backing);
+                        };
+                        const std::string collElemName = valueName(collTV);
+                        const std::string loopName = valueName(elemType);
+                        // Base spelling of the element (no outer or inner dimensions).
+                        LLVMBackend::TypeAndValue baseTV = collTV;
+                        baseTV.ConstArraySize = 0;
+                        baseTV.ConstInnerDimensions.clear();
+                        baseTV.IsArrayView = false;
+                        baseTV.Pointer = collElemDepth > 0;
+                        baseTV.ElemPointer = collElemDepth >= 2;
+                        baseTV.PointerDepth = collElemDepth >= 3 ? collElemDepth : 0;
+                        const std::string baseSpelled = SpellType(*compiler, baseTV);
+                        if (elemType.TypeName != "auto" && !collTV.ConstInnerDimensions.empty()
+                            && isFixedArray)
+                        {
+                            // The element spells every inner dimension: 'int[3][4]' for int[2][3][4].
+                            std::string rowSpelled = baseSpelled;
+                            for (uint64_t dim : collTV.ConstInnerDimensions)
+                                rowSpelled += std::format("[{}]", dim);
+                            // A 2-D array's element is a ROW: only an array view of its base binds it.
+                            // A 3-D element is no row: `T[] r` would be unsized, so nothing binds it.
+                            const bool multiDim = collTV.ConstInnerDimensions.size() > 1;
+                            const bool rowOk = !multiDim && elemType.IsArrayView && loopName == collElemName
+                                && elemType.ElementPointerDepth() == collElemDepth;
+                            if (!rowOk && multiDim)
+                                LogErrorContext(iterationStatement, std::format(
+                                    "loop variable '{0}' of type '{1}' does not match the element type "
+                                    "'{2}' (a 3-D row) - index the array instead",
+                                    varName, shownElemType, rowSpelled));
+                            else if (!rowOk)
+                                LogErrorContext(iterationStatement, std::format(
+                                    "loop variable '{0}' of type '{1}' does not match the element type "
+                                    "'{2}' (a row) - declare it as '{3}[] {0}'",
+                                    varName, shownElemType, rowSpelled, baseSpelled));
+                        }
+                        else
+                        {
+                            const bool voidPointer = loopName == "void" && elemType.ValuePointerDepth() == 1
+                                && collElemDepth >= 1;
+                            const bool bothPrimitive = LLVMBackend::IsPrimitiveTypeName(collElemName)
+                                && LLVMBackend::IsPrimitiveTypeName(loopName);
+                            const bool depthMismatch = elemType.TypeName != "auto" && !voidPointer
+                                && (elemType.ValuePointerDepth() != collElemDepth
+                                    || (loopName != collElemName && (collElemDepth > 0 || !bothPrimitive)));
+                            if (depthMismatch && (collTV.IsUnique || compiler->IsCoreUniqueType(collTV.TypeName))
+                                && collElemDepth == 0 && elemType.ValuePointerDepth() >= 1)
+                            {
+                                // The owned element is not a loop-borrowable pointer; say what does work.
+                                LLVMBackend::TypeAndValue pointeeTV;
+                                pointeeTV.TypeName = compiler->IsCoreUniqueType(collTV.TypeName)
+                                    ? MangledGenericArgument(*compiler, collTV.TypeName, 0) : collTV.TypeName;
+                                LogErrorContext(iterationStatement, std::format(
+                                    "loop variable '{0}' of type '{1}' does not match the element type '{2}' "
+                                    "- a for-in over unique elements does not bind a raw pointer; index the "
+                                    "array instead ('{3}* {0} = a[i];')", varName, shownElemType,
+                                    baseSpelled, SpellType(*compiler, pointeeTV)));
+                            }
+                            else if (depthMismatch)
+                                LogErrorContext(iterationStatement, std::format(
+                                    "loop variable '{0}' of type '{1}' does not match the element type '{2}' "
+                                    "- declare it as '{2} {0}'", varName, shownElemType, baseSpelled));
+                        }
+                    }
+
                     // Call count() once and cache it
                     llvm::Value* countVal = nullptr;
                     llvm::Value* ifacePtr = nullptr;
@@ -6715,7 +8130,28 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                     llvm::Value* elemStorage = nullptr;
                     llvm::Value* rangeCollectionValue = nullptr;
                     llvm::Value* rangeHeaderStorage = nullptr;
-                    if (isFixedArray)
+                    // A 2-D row loop variable (`int[] r in m`) is a view of the row: its own slot
+                    // takes the row's first element and the row's extent as its count.
+                    const bool rowViewLoop = isFixedArray && elemType.IsArrayView
+                        && collNV.TypeAndValue.ConstInnerDimensions.size() == 1;
+                    if (rowViewLoop)
+                    {
+                        auto* arrTy = llvm::cast<llvm::ArrayType>(collNV.BaseType);
+                        llvm::Value* zero   = compiler->builder->getInt64(0);
+                        llvm::Value* idxI64 = compiler->builder->CreateZExt(
+                            compiler->CreateLoad(indexAlloca), compiler->builder->getInt64Ty(), "idxi64");
+                        auto* rowPtr = compiler->builder->CreateGEP(
+                            arrTy, collNV.Storage, {zero, idxI64}, "rowptr");
+                        auto* rowStart = compiler->builder->CreateGEP(
+                            arrTy->getElementType(), rowPtr, {zero, zero}, "rowview");
+                        auto& rowSlot = compiler->GetOrCreateStackVariable(varName);
+                        compiler->builder->CreateStore(rowStart, rowSlot.Storage);
+                        compiler->StoreRawArrayLength(rowSlot,
+                            compiler->builder->getInt64(collNV.TypeAndValue.ConstInnerDimensions.front()));
+                        compiler->SetRawArrayLengthStateForStorage(rowSlot.Storage,
+                            LLVMBackend::RawArrayLengthState{ true, true, {} });
+                    }
+                    else if (isFixedArray)
                     {
                         auto* arrTy = llvm::cast<llvm::ArrayType>(collNV.BaseType);
                         llvm::Value* zero   = compiler->builder->getInt64(0);
@@ -6732,9 +8168,13 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                     }
                     else if (isArrayView)
                     {
+                        // The element is the COLLECTION's (a `T*[]` view yields `T*` whatever the loop
+                        // variable spells), so the element pointer depth comes from the view.
                         auto viewElemType = elemType;
-                        viewElemType.Pointer = false;
-                        viewElemType.ElemPointer = false;
+                        const int viewElemDepth = collNV.TypeAndValue.ElementPointerDepth();
+                        viewElemType.Pointer = viewElemDepth > 0;
+                        viewElemType.ElemPointer = viewElemDepth >= 2;
+                        viewElemType.PointerDepth = viewElemDepth >= 3 ? viewElemDepth : 0;
                         viewElemType.IsArrayView = false;
                         viewElemType.ConstArraySize = 0;
                         auto* viewElemLLVMType = compiler->GetType(viewElemType);
@@ -6829,6 +8269,7 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                     rangeCtx.interfaceStorage = ifacePtr;
                     rangeCtx.isFixedArray = isFixedArray;
                     rangeCtx.isArrayView = isArrayView;
+                    rangeCtx.isRowView = rowViewLoop;
                     rangeCtx.isInterface = isFaceType;
                     if (dataFieldIndex >= 0 && sizeFieldIndex >= 0)
                     {
@@ -7119,6 +8560,8 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                     scrutineeTemps.push_back(condVal);
                 compiler->lastCallReturnsOwned = false;
 
+                switchCtx.dispatchBlock = compiler->builder->GetInsertBlock();
+
                 if (switchCtx.isTypeSwitch)
                 {
                     // Type switch: dispatch on the concrete type behind an interface fat pointer
@@ -7301,6 +8744,11 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                     if (body && body->blockItemList())
                         ParseBlockItemList(body->blockItemList());
                 }
+
+                for (const auto& local : switchStack.back().skippedLocalDefaults)
+                    compiler->InitializeSkippedSwitchLocal(switchStack.back().dispatchBlock,
+                        local.storage, local.rawArrayLengthStorage, local.ownFlag,
+                        local.conditionalDropFlag);
 
                 // Fallthrough at end of switch body -> resume
                 if (compiler->IsInsertBlockLive() && !compiler->IsCurrentBlockUnreachable())

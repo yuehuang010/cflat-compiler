@@ -1,0 +1,394 @@
+// CXXCALL2: takeA(WI, int, int) is refused at registration (by-value WI), so CFlat's visible set
+// held only takeA(int, int, int) and picked it. Clang ranks the whole set: CI -> WI (converting
+// ctor) and CI -> int (operator int) are different user conversions, so the call is ambiguous.
+// Clang's pick from such a set still obeys CFlat's call rules: no implicit narrowing at a call,
+// and `move u` into a visible `const CI&` sibling transfers nothing.
+import cpp "cpp_interop_lastuse.h";
+
+int NarrowDouble()
+{
+    cxxcall.CI u = cxxcall.CI(4);
+    expect_error("narrows argument 2 from 'double' to 'int' (no implicit narrowing at a call)") {
+        return cxxcall.takeN(u, 3.5);
+    }
+    return 0;
+}
+
+int NarrowLong()
+{
+    cxxcall.CI u = cxxcall.CI(4);
+    long n = 5;
+    expect_error("(no implicit narrowing at a call)") {
+        return cxxcall.takeN(u, n);
+    }
+    return 0;
+}
+
+int NarrowDoubleToFloat()
+{
+    cxxcall.CI u = cxxcall.CI(4);
+    double d = (double)cxxcall.live + 2.5;
+    expect_error("narrows argument 2 from 'double' to 'float' (no implicit narrowing at a call)") {
+        return cxxcall.takeF(u, d);
+    }
+    return 0;
+}
+
+int NarrowDoubleConstToFloat()
+{
+    cxxcall.CI u = cxxcall.CI(4);
+    double d = 3.5;
+    expect_error("narrows argument 2 from 'double' to 'float' (no implicit narrowing at a call)") {
+        return cxxcall.takeF(u, d);
+    }
+    return 0;
+}
+
+int MoveIntoBorrow()
+{
+    cxxcall.CI u = cxxcall.CI(4);
+    expect_error("BORROWS its argument") {
+        return cxxcall.takeR(move u, 1);
+    }
+    return 0;
+}
+
+// CXXCALL3: clang ranks a function template beside its non-template siblings (free and member);
+// its pick obeys the same CFlat rules. A `const double&` conversion result into an int parameter
+// converts like `operator double()`: refused as a fractional loss.
+int TemplateSiblingNarrow()
+{
+    expect_error("C++ overload of 'cxxcall.takeK' selected for these arguments narrows argument 2 from 'double' to 'int'") {
+        return cxxcall.takeK(4, 3.5);
+    }
+    return 0;
+}
+
+int TemplateSiblingMoveIntoBorrow()
+{
+    cxxcall.C u = cxxcall.C(4);
+    expect_error("takes argument 1 by reference ('const cxxcall::C &'), so 'move u' transfers nothing") {
+        return cxxcall.takeKR(move u, 1);
+    }
+    return 0;
+}
+
+int MemberTemplateSiblingNarrow()
+{
+    cxxcall.KM o = cxxcall.KM();
+    double d = 3.5;
+    expect_error("C++ overload of 'k' selected for these arguments narrows argument 2 from 'double' to 'int'") {
+        return o.k(4, d);
+    }
+    return 0;
+}
+
+int RefConversionFractional()
+{
+    cxxcall.CRD u = cxxcall.CRD(4.5);
+    expect_error("implicit conversion from 'double' to 'int' loses the fractional part") {
+        return cxxcall.takeIInt(u);
+    }
+    return 0;
+}
+
+// CXXCALL4: a lone function template, explicit template arguments (lone or beside a sibling), a
+// static member template sibling and a `const` member template: clang's pick obeys the same rules.
+int LoneTemplateNarrow()
+{
+    expect_error("C++ overload of 'cxxcall.lone1' selected for these arguments narrows argument 2 from 'double' to 'int'") {
+        return cxxcall.lone1(2.5, 3.5);
+    }
+    return 0;
+}
+
+int ExplicitTemplateNarrow()
+{
+    expect_error("C++ overload of 'cxxcall.loneX' selected for these arguments narrows argument 1 from 'double' to 'int'") {
+        return cxxcall.loneX<int>(3.5);
+    }
+    return 0;
+}
+
+int ExplicitTemplateSiblingNarrow()
+{
+    expect_error("C++ overload of 'cxxcall.loneXS' selected for these arguments narrows argument 1 from 'double' to 'int'") {
+        return cxxcall.loneXS<int>(3.5);
+    }
+    return 0;
+}
+
+int LoneTemplateMoveIntoBorrow()
+{
+    cxxcall.C u = cxxcall.C(4);
+    expect_error("call to 'cxxcall.loneCR': the C++ overload selected for these arguments takes argument 1 by reference ('const cxxcall::C &'), so 'move u' transfers nothing") {
+        return cxxcall.loneCR(move u);
+    }
+    return 0;
+}
+
+int StaticTemplateSiblingNarrow()
+{
+    expect_error("C++ overload of 'cxxcall.KS.s' selected for these arguments narrows argument 2 from 'double' to 'int'") {
+        return cxxcall.KS.s(4, 3.5);
+    }
+    return 0;
+}
+
+int ConstMemberTemplateNarrow()
+{
+    cxxcall.KS o = cxxcall.KS();
+    expect_error("C++ overload of 'mc' selected for these arguments narrows argument 2 from 'double' to 'int'") {
+        return o.mc(2.5, 3.5);
+    }
+    return 0;
+}
+
+// CXXCALL4: by value and `const double&` through the same `operator const double&()` tie, as in
+// clang (and master); the scalar `const T&` binding must not make the reference side win.
+int RefConversionValueReferenceTie()
+{
+    cxxcall.CD4 u = cxxcall.CD4(4.0);
+    expect_error("ambiguous call to 'cxxcall.takeQ': no candidate ranks better than the others") {
+        return cxxcall.takeQ(u);
+    }
+    return 0;
+}
+
+// CXXCALL4 r1: an enum conversion result never reaches a parameter of another enum type (clang:
+// no viable conversion), by reference or by value.
+int EnumReferenceResultOtherEnum()
+{
+    cxxcall.CE4R er = cxxcall.CE4R(cxxcall.CE4A);
+    expect_error("no overload of 'cxxcall.takeE4B' matches the given arguments") {
+        return cxxcall.takeE4B(er);
+    }
+    return 0;
+}
+
+int EnumValueResultOtherEnum()
+{
+    cxxcall.CE4V ev = cxxcall.CE4V(0);
+    expect_error("no overload of 'cxxcall.takeE4B' matches the given arguments") {
+        return cxxcall.takeE4B(ev);
+    }
+    return 0;
+}
+
+// CXXCALL4 r1: a parameter naming T only inside `Id4<T>::` is not deduced, and only the template
+// clang picked (by arity) counts, so both narrowings are refused.
+int NonDeducedContextNarrow()
+{
+    expect_error("C++ overload of 'cxxcall.ndc4' selected for these arguments narrows argument 2 from 'double' to 'int'") {
+        return cxxcall.ndc4(1, 2.5);
+    }
+    return 0;
+}
+
+int OtherArityTemplateNarrow()
+{
+    expect_error("C++ overload of 'cxxcall.ar4' selected for these arguments narrows argument 2 from 'double' to 'int'") {
+        return cxxcall.ar4(2.5, 3.5);
+    }
+    return 0;
+}
+
+// CXXCALL5: of two same-arity templates only the one clang picked counts: fs5(T, T*) cannot take
+// 3.5, so fs5(T, int) is picked and its non-deduced `int b` narrows (master accepted, 28).
+int SameArityTemplateNarrow()
+{
+    expect_error("C++ overload of 'cxxcall.fs5' selected for these arguments narrows argument 2 from 'double' to 'int'") {
+        return cxxcall.fs5(2.5, 3.5);
+    }
+    return 0;
+}
+
+int SameArityConflictNarrow()
+{
+    expect_error("C++ overload of 'cxxcall.fz5' selected for these arguments narrows argument 2 from 'double' to 'int'") {
+        return cxxcall.fz5(2, 3.5);
+    }
+    return 0;
+}
+
+int SameArityMemberTemplateNarrow()
+{
+    cxxcall.MT5 o = cxxcall.MT5();
+    expect_error("C++ overload of 'm' selected for these arguments narrows argument 2 from 'double' to 'int'") {
+        return o.m(2.5, 3.5);
+    }
+    return 0;
+}
+
+int SameArityStaticTemplateNarrow()
+{
+    expect_error("C++ overload of 'cxxcall.MT5.st' selected for these arguments narrows argument 2 from 'double' to 'int'") {
+        return cxxcall.MT5.st(2.5, 3.5);
+    }
+    return 0;
+}
+
+// CXXCALL5: fp5(Ts..., int b) now takes one argument; 2.5 into the non-deduced `int b` narrows.
+int InteriorPackNarrow()
+{
+    expect_error("C++ overload of 'cxxcall.fp5' selected for these arguments narrows argument 1 from 'double' to 'int'") {
+        return cxxcall.fp5(2.5);
+    }
+    return 0;
+}
+
+// CXXCALL5: a non-const `double&` binds only an `operator double&()` result: `operator double*()`
+// (master accepted it) and `operator const double&()` do not (clang: cannot bind).
+int MutableRefPointerResult()
+{
+    cxxcall.CDP5 p = cxxcall.CDP5(4.0);
+    expect_error("no overload of 'cxxcall.wr5' matches the given arguments") {
+        return cxxcall.wr5(p);
+    }
+    return 0;
+}
+
+int MutableRefConstResult()
+{
+    cxxcall.CDC5 c = cxxcall.CDC5(4.0);
+    expect_error("no overload of 'cxxcall.wr5' matches the given arguments") {
+        return cxxcall.wr5(c);
+    }
+    return 0;
+}
+
+// CXXCALL5: no conversion reaches an enum but its own, so `operator int()` binds no `const E&`.
+int EnumRefIntResult()
+{
+    cxxcall.CIV5 c = cxxcall.CIV5(3);
+    expect_error("no overload of 'cxxcall.crE5' matches the given arguments") {
+        return cxxcall.crE5(c);
+    }
+    return 0;
+}
+
+// CXXCALL5: double and double& through the same `operator double&()` tie (clang: ambiguous;
+// master picked the by-value overload).
+int MutableRefValueTie()
+{
+    cxxcall.CDM5 d = cxxcall.CDM5(4.0);
+    expect_error("ambiguous call to 'cxxcall.ovm5': no candidate ranks better than the others") {
+        return cxxcall.ovm5(d);
+    }
+    return 0;
+}
+
+// CXXCALL6: no implicit conversion reaches an enum, so `operator int()` (master accepted, 3) and
+// `operator double()` (master: a fractional-part refusal) bind no by-value E5 (clang: no viable conversion).
+int EnumValueIntResult()
+{
+    cxxcall.CIV5 c = cxxcall.CIV5(3);
+    expect_error("C++ class 'cxxcall.CIV5' converts through 'operator int' to 'int', and no implicit conversion reaches the enum parameter") {
+        return cxxcall.takeEV6(c);
+    }
+    return 0;
+}
+
+int EnumValueDoubleResult()
+{
+    cxxcall.CDV6 c = cxxcall.CDV6(3.0);
+    expect_error("no implicit conversion reaches the enum parameter 'x' of type 'cxxcall.E5'") {
+        return cxxcall.takeEV6(c);
+    }
+    return 0;
+}
+
+// CXXCALL6: a pack element an explicit template argument fixed is not deduced, so 1.5 into the
+// explicit `int` narrows (master accepted, 102 / 101).
+int ExplicitPackNarrow()
+{
+    expect_error("C++ overload of 'cxxcall.fp6' selected for these arguments narrows argument 1 from 'double' to 'int'") {
+        return cxxcall.fp6<int>(1.5, 2);
+    }
+    return 0;
+}
+
+int ExplicitTrailingPackNarrow()
+{
+    expect_error("C++ overload of 'cxxcall.ft6' selected for these arguments narrows argument 2 from 'double' to 'int'") {
+        return cxxcall.ft6<int>(1, 2.5);
+    }
+    return 0;
+}
+
+// CXXCALL6: a double lvalue binds `double` and `double&` by identity conversions (clang: ambiguous;
+// master picked the reference).
+int ScalarValueMutableRefTie()
+{
+    double d = 1.0;
+    expect_error("ambiguous call to 'cxxcall.ovm5': no candidate ranks better than the others") {
+        return cxxcall.ovm5(d);
+    }
+    return 0;
+}
+
+// CXXCALL7: a const scalar lvalue binds no non-const `T&` (clang: binding drops 'const' qualifier;
+// master accepted and wrote through the const object): a `const T&` result, a const local, a method
+// parameter, an enum.
+int ConstResultMutableRef()
+{
+    expect_error("argument 1 of 'cxxcall.wr5': the const 'double' value cannot bind the non-const reference parameter 'd' of type 'double&'") {
+        return cxxcall.wr5(cxxcall.gcd6());
+    }
+    return 0;
+}
+
+int ConstLocalMutableRef()
+{
+    const int ci = 2;
+    expect_error("the const 'int' value cannot bind the non-const reference parameter 'i' of type 'int&'") {
+        return cxxcall.wri7(ci);
+    }
+    return 0;
+}
+
+int ConstMethodArgMutableRef()
+{
+    cxxcall.M7 m;
+    expect_error("the const 'double' value cannot bind the non-const reference parameter 'x' of type 'double&'") {
+        return m.wrm7(cxxcall.gcd6());
+    }
+    return 0;
+}
+
+int ConstEnumMutableRef()
+{
+    expect_error("the const 'cxxcall.E5' value cannot bind the non-const reference parameter 'e'") {
+        return cxxcall.wrE7(cxxcall.gcE7());
+    }
+    return 0;
+}
+
+// CXXCALL7: assigning a class with only `operator int()` to a C++ enum (clang: assigning from
+// incompatible type; master stored 3).
+int EnumAssignIntResult()
+{
+    cxxcall.CIV5 c = cxxcall.CIV5(3);
+    cxxcall.E5 e = cxxcall.E5Zero;
+    expect_error("cannot assign C++ class 'cxxcall.CIV5' to 'e' of enum type 'cxxcall.E5'") {
+        e = c;
+    }
+    return (int)e;
+}
+
+// CXXCALL7: an `&`-qualified conversion template converts no temporary (clang: no viable conversion);
+// the refusal names the user's conversion, not the internal wrapper (master named '__cflat_convop_').
+int TempLvalueQualifiedConversionTemplate()
+{
+    expect_error("the conversion template 'operator double&' of C++ class 'cxxcall.CTL7' cannot convert a temporary") {
+        return cxxcall.wr5(cxxcall.mkCTL7());
+    }
+    return 0;
+}
+
+extern int main()
+{
+    cxxcall.CI u = cxxcall.CI(4);
+    expect_error("call to 'takeA' is ambiguous");
+    return cxxcall.takeA(move u, 1, 2);
+}

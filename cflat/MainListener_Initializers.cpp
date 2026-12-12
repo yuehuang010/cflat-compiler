@@ -606,6 +606,7 @@ llvm::Value* MainListener::TryDirectCxxAssignOperator(
         std::string& refusal, bool probeOnly,
         LLVMBackend::TypeAndValue* selectedReturn) {
         auto* compiler = Compiler(ctx);
+        OperatorCallReinitScope reinitScope(compiler, ctx);
         refusal.clear();
         if (destination.Storage == nullptr || destination.BaseType == nullptr) return nullptr;
         const std::string opName = "operator=";
@@ -1269,7 +1270,7 @@ bool MainListener::EmitOneFieldInit(
         }
         // A named field initializer copy-initializes the field: an lvalue needs a usable copy ctor.
         if (RejectUnusableFieldCopy(errCtx, rightNV, fieldType, fieldName)) return false;
-        compiler->RejectImplicitPointeePointerStore(rightNV.TypeAndValue, fieldType);
+        compiler->RejectImplicitPointeePointerStore(rightNV, fieldType);
         if ((fieldType.TypeName == "string" || fieldType.TypeName == "string_view")
             && !fieldType.Pointer
             && RejectStackCharBufferEscape(rightNV, errCtx))
@@ -1430,6 +1431,28 @@ bool MainListener::EmitOneFieldInit(
                     "bonded value cannot be stored in a struct field or through a pointer - bond lifetime would be untrackable");
         }
 
+        // A generic instance named as a value has no Primary until a slot binds it, so the load below
+        // would return null. Instantiate it here; function-slot fields already bound it in the caller.
+        const bool functionSlotField = fieldType.IsFunctionPointer
+            || !fieldType.FuncPtrReturnTypeName.empty()
+            || compiler->GetEncodedClosureType(fieldType.TypeName) != nullptr
+            || compiler->StdFunctionClosureSignature(fieldType.TypeName) != nullptr;
+        auto* braceValueExpr = errCtx != nullptr
+            ? errCtx->getRuleContext<CFlatParser::AssignmentExpressionContext>(0) : nullptr;
+        antlr4::ParserRuleContext* braceValueSite = braceValueExpr != nullptr
+            ? static_cast<antlr4::ParserRuleContext*>(braceValueExpr) : errCtx;
+        if (rightNV.GenericFunctionValue && rightNV.Primary == nullptr && !rightNV.CallerName.empty()
+            && !functionSlotField)
+        {
+            rightNV.Primary = compiler->GetFunctionForFuncPtr(rightNV.CallerName, -1, nullptr,
+                nullptr, /*compareReturnOwnership*/ true);
+            if (rightNV.Primary == nullptr)
+            {
+                LogErrorContext(braceValueSite, GenericFunctionScalarValueDiagnostic(compiler, rightNV.CallerName));
+                return false;
+            }
+        }
+
         llvm::Value* val = LoadNamedVariable(rightNV);
         if (!val) return false;
 
@@ -1536,6 +1559,8 @@ bool MainListener::EmitOneFieldInit(
             if (RejectConsumeOfBorrowedByValueParamField(compiler, rightNV, errCtx))
                 return false;
             if (RejectJoinedSourceIntoUniqueField(compiler, rightNV, errCtx))
+                return false;
+            if (RejectImplicitUniqueFieldConsumeOfGlobalRoot(compiler, rightNV, structPtr, errCtx))
                 return false;
             EmitImplicitUniqueFieldMove(rightNV, val, nullptr, std::string(), errCtx);
         }
@@ -1668,6 +1693,24 @@ bool MainListener::EmitOneFieldInit(
             }
         }
 
+        // A bare function name into a non-function field is refused as at `int n = f;`, never stored.
+        // bool is a truth test (exempt). C++ class fields are not exempt: no converting-ctor binding here.
+        if (val != nullptr && llvm::isa<llvm::Function>(val) && !functionSlotField)
+        {
+            auto* valueFieldType = compiler->GetType(fieldType);
+            const bool boolField = valueFieldType != nullptr && valueFieldType->isIntegerTy(1)
+                && !fieldType.Pointer && fieldType.ConstArraySize == 0;
+            // A named function into a data pointer already refuses below with its own message;
+            // only the generic instance (instantiated above) needs this gate to refuse it.
+            const bool pointerNamed = fieldType.Pointer && !rightNV.GenericFunctionValue;
+            if (!boolField && !pointerNamed)
+            {
+                LogErrorContext(braceValueSite, rightNV.GenericFunctionValue
+                    ? GenericFunctionScalarValueDiagnostic(compiler, rightNV.CallerName)
+                    : compiler->BareFunctionValueDiagnostic(llvm::cast<llvm::Function>(val)));
+                return false;
+            }
+        }
         // Numeric field brace-init: convert the source to the field's own type with the `=` path's
         // conversion (widen, then cast), so a float source into a double slot is extended and a
         // wider source into a narrower slot is truncated. A raw store of a mismatched width leaves
@@ -1897,6 +1940,15 @@ void MainListener::BindNamedFunctionToFuncPtrSlot(LLVMBackend* compiler,
         LLVMBackend::NamedVariable& value, const LLVMBackend::TypeAndValue& slot,
         antlr4::ParserRuleContext* site)
 {
+        // A generic instance as a value (`f = dbl<int>`) has no Primary yet: bind it by the slot signature.
+        if (value.GenericFunctionValue && value.Primary == nullptr && !value.CallerName.empty()
+            && slot.IsFunctionPointer)
+        {
+            value.Primary = compiler->GetFunctionForFuncPtr(value.CallerName,
+                static_cast<int>(slot.FuncPtrParams.size()), &slot.FuncPtrParams,
+                &slot, /*compareReturnOwnership*/ true);
+            return;
+        }
         auto* function = llvm::dyn_cast_or_null<llvm::Function>(value.Primary);
         if (function == nullptr || value.CallerName.empty()) return;
         if (!slot.IsFunctionPointer) return;
@@ -1992,7 +2044,7 @@ llvm::Value* MainListener::ParseFieldDefaultInitializer(
             LogErrorContext(ae, std::format("incompatible function pointer initializer: {}", why));
         // A field default initializer is a field store (`cppi.CrPair* p = &crConst;` is refused).
         RejectConstRecordPointeeStore(ae, field, nv, "field", field.VariableName);
-        compiler->RejectImplicitPointeePointerStore(nv.TypeAndValue, field);
+        compiler->RejectImplicitPointeePointerStore(nv, field);
         // `struct W { X d = g; }` copy-initializes the field from `g` at every construction.
         RejectUnusableFieldCopy(ae, nv, field, field.VariableName);
         llvm::Value* val = LoadNamedVariable(nv);
@@ -3070,6 +3122,129 @@ bool MainListener::EmitDeferredLoweredMoveIntoField(
     return true;
 }
 
+bool MainListener::BuildTupleClassElementInPlace(llvm::Value* stage, const std::string& tupleName,
+        size_t index, CFlatParser::TupleConstructEntryContext* entry,
+        const LLVMBackend::TypeAndValue& field,
+        std::vector<LLVMBackend::NamedVariable>& elementRecords)
+{
+        auto* compiler = Compiler(entry);
+        auto* assign = entry->assignmentExpression();
+        const auto& sd = compiler->GetDataStructure(tupleName);
+        const std::string fieldName = "item_" + std::to_string(index);
+        unsigned fieldIndex = 0;
+        while (fieldIndex < sd.StructFields.size()
+            && sd.StructFields[fieldIndex].VariableName != fieldName)
+            ++fieldIndex;
+        if (assign == nullptr || fieldIndex == sd.StructFields.size()) return false;
+        const std::string& typeName = field.TypeName;
+        auto* slot = compiler->CreateCxxFieldGEP(sd, stage, fieldIndex, fieldName + "_tuple_init");
+        auto ownedTempMark = compiler->MarkOwnedTemps();
+        compiler->lastCxxRetTemp_ = nullptr;
+        compiler->lastCxxRetValue_ = nullptr;
+        LLVMBackend::NamedVariable rightNV;
+        bool builtInPlace = false;
+        if (SoleTernaryExpression(assign) != nullptr)
+        {
+            // Each selected arm is built in the field (C++17 guaranteed elision), as for a declaration.
+            compiler->pendingCxxTernaryDeclDest_ = slot;
+            compiler->pendingCxxTernaryDeclTypeName_ = typeName;
+            compiler->pendingCxxTernaryDeclConsumed_ = false;
+            compiler->pendingCxxTernaryDeclFailed_ = false;
+            rightNV = ParseAssignmentExpressionNamed(assign);
+            const bool consumed = compiler->pendingCxxTernaryDeclConsumed_;
+            const bool failed = compiler->pendingCxxTernaryDeclFailed_;
+            compiler->pendingCxxTernaryDeclDest_ = nullptr;
+            compiler->pendingCxxTernaryDeclTypeName_.clear();
+            compiler->pendingCxxTernaryDeclConsumed_ = false;
+            compiler->pendingCxxTernaryDeclFailed_ = false;
+            if (failed)
+            {
+                compiler->lastCxxRetTemp_ = nullptr;
+                compiler->lastCxxRetValue_ = nullptr;
+                LogErrorContext(entry, std::format(
+                    "cannot initialize C++ class '{}' from this expression; use '{}(args)', a '{}' "
+                    "lvalue, or 'move <{}> lvalue' in each arm",
+                    compiler->DisplayCxxClassName(typeName), compiler->DisplayCxxClassName(typeName),
+                    compiler->DisplayCxxClassName(typeName), compiler->DisplayCxxClassName(typeName)));
+                return false;
+            }
+            builtInPlace = consumed;
+        }
+        else
+        {
+            const bool armSret = (compiler->ReturnsViaInPlaceSret(typeName)
+                    || compiler->IsNativeValueConstructor(typeName,
+                        LLVMBackend::TypeAndValue{ .TypeName = typeName }, {}))
+                && FieldInitializerIsSingleCall(assign);
+            if (armSret)
+            {
+                compiler->pendingCxxSretDest_ = slot;
+                compiler->pendingCxxSretTypeName_ = typeName;
+                compiler->pendingCxxSretReturn_ = true;
+                compiler->pendingCxxSretForFixedArray_ = true;
+            }
+            const void* callSite = armSret ? nullptr : CxxSretElementCallSite(assign, typeName);
+            std::optional<CxxSretResultSlotScope> callSlot;
+            if (callSite != nullptr) callSlot.emplace(compiler, true, callSite, slot, typeName);
+            auto* moveExpr = TopLevelMoveExpression(assign);
+            LLVMBackend::DeclTypeAndValue declField;
+            static_cast<LLVMBackend::TypeAndValue&>(declField) = field;
+            const bool loweredMove = moveExpr != nullptr && IsLoweredMoveFieldTarget(compiler, declField);
+            if (loweredMove)
+            {
+                LoweredBraceMoveScope deferMove(*this, moveExpr, typeName, slot);
+                rightNV = ParseAssignmentExpressionNamed(assign);
+            }
+            else
+                rightNV = ParseAssignmentExpressionNamed(assign);
+            builtInPlace = (armSret && compiler->pendingCxxSretDest_ == nullptr)
+                || (callSlot.has_value() && callSlot->Consumed());
+            callSlot.reset();
+            if (armSret)
+            {
+                compiler->pendingCxxSretDest_ = nullptr;
+                compiler->pendingCxxSretTypeName_.clear();
+                compiler->pendingCxxSretReturn_ = false;
+                compiler->pendingCxxSretForFixedArray_ = false;
+            }
+            if (!builtInPlace && loweredMove
+                && EmitDeferredLoweredMoveIntoField(slot, typeName, rightNV, moveExpr, true, ownedTempMark))
+            {
+                elementRecords.push_back(rightNV);
+                return true;
+            }
+        }
+        // A subobject of a class temporary (`mk().a`) or an unconsumed temporary is an xvalue of
+        // the field class: it move-constructs the field (its owner still destroys the source).
+        const bool rvalueSameClass = !builtInPlace && rightNV.Storage != nullptr
+            && rightNV.IsRvalue && !rightNV.IsExplicitMove && !rightNV.TypeAndValue.Pointer
+            && compiler->ResolveTypeAlias(rightNV.TypeAndValue.TypeName)
+                == compiler->ResolveTypeAlias(typeName);
+        if (builtInPlace)
+        {
+            compiler->lastCxxRetTemp_ = nullptr;
+            compiler->lastCxxRetValue_ = nullptr;
+        }
+        else if (rvalueSameClass)
+        {
+            compiler->EmitCxxCopyOrMoveConstruct(typeName, slot, rightNV.Storage, true,
+                std::format("into field '{}'", fieldName).c_str(), field.DiagnosticTypeName,
+                compiler->CxxConstReceiverKind(rightNV) != 0);
+            compiler->lastCxxRetTemp_ = nullptr;
+            compiler->lastCxxRetValue_ = nullptr;
+        }
+        else
+        {
+            // Records its own unwind entry for the fresh field.
+            EmitOneFieldInit(stage, sd, tupleName, fieldName, rightNV, ownedTempMark, entry, true);
+            elementRecords.push_back(rightNV);
+            return true;
+        }
+        compiler->NoteUnwindPartial(LLVMBackend::UnwindPartialEntry::Kind::Slot, slot, typeName);
+        elementRecords.push_back(rightNV);
+        return true;
+}
+
 void MainListener::EmitFieldInitializer(
         llvm::Value* structPtr,
         const std::string& typeName,
@@ -3724,6 +3899,8 @@ void MainListener::EmitFieldInitializer(
                 compiler->EndCastOccurrence(savedCastOcc);
                 continue;
             }
+            if (initField != nullptr && rightNV.GenericFunctionValue)
+                BindNamedFunctionToFuncPtrSlot(compiler, rightNV, *initField, fi);
             // A bare named function binds its function-pointer field through the same by-name
             // rule as a declaration (GetFunctionForFuncPtr refuses what cannot bind).
             if (initField != nullptr && initField->IsFunctionPointer
@@ -4640,7 +4817,7 @@ void MainListener::EmitPositionalFixedArrayIntoSlot(
             if (RejectUnusableElementCopy(fi, nv, fixedElemTV, i, name))
                 continue;
 
-            compiler->RejectImplicitPointeePointerStore(nv.TypeAndValue, fixedElemTV);
+            compiler->RejectImplicitPointeePointerStore(nv, fixedElemTV);
 
             if (RejectImplicitPrimitiveToPointer(
                     fi, fixedElemTV, nv, val, "brace-initialize",
@@ -5405,7 +5582,7 @@ void MainListener::EmitGlobalFixedArrayInit(
                                 ? &globalElemTV : compiler->GetEncodedClosureType(globalElemTV.TypeName);
                             gclo && gclo->IsThinFnPtr() && !globalElemTV.Pointer)
                             val = compiler->BareFunctionToThinValue(val, gclo);
-                        compiler->RejectImplicitPointeePointerStore(nv.TypeAndValue, globalElemTV);
+                        compiler->RejectImplicitPointeePointerStore(nv, globalElemTV);
                         RejectConstDiscardingConversion(fi, nv, val, globalElemTV);
                         val = compiler->AdjustCxxPointerForStore(globalElemTV, nv.TypeAndValue, val,
                             std::format("element {} of '{}'", leafIndices[i], name));
@@ -5642,7 +5819,7 @@ void MainListener::EmitGlobalFixedArrayInit(
                             return nullptr;
                         if (value != nullptr)
                         {
-                            compiler->RejectImplicitPointeePointerStore(nv.TypeAndValue, fieldTV);
+                            compiler->RejectImplicitPointeePointerStore(nv, fieldTV);
                             RejectConstDiscardingConversion(fieldInit, nv, value, fieldTV);
                             fieldValue = foldGlobalInteger(value);
                         }
@@ -5707,7 +5884,7 @@ void MainListener::EmitGlobalFixedArrayInit(
                         ? &globalElemTV : compiler->GetEncodedClosureType(globalElemTV.TypeName);
                     gclo && gclo->IsThinFnPtr() && !globalElemTV.Pointer)
                     val = compiler->BareFunctionToThinValue(val, gclo);
-                compiler->RejectImplicitPointeePointerStore(nv.TypeAndValue, globalElemTV);
+                compiler->RejectImplicitPointeePointerStore(nv, globalElemTV);
                 RejectConstDiscardingConversion(fi, nv, val, globalElemTV);
                 val = compiler->AdjustCxxPointerForStore(globalElemTV, nv.TypeAndValue, val,
                                                          std::format("element {} of '{}'", i, name));
@@ -5800,6 +5977,15 @@ void MainListener::EmitGlobalFixedArrayInit(
             return;
         }
 
+        // CXXCALL: a C++ thread_local is reached through a per-thread accessor call, which a
+        // constant initializer cannot make (the array-view backing comes through here too).
+        if (const std::string tls = compiler->CxxThreadLocalInConstant(arrConst); !tls.empty())
+        {
+            LogErrorContext(errCtx, std::format(
+                "address of C++ thread_local '{}' cannot initialize global '{}'; take it inside a function",
+                tls, name));
+            return;
+        }
         auto* globalArr = hiddenBacking
             ? new llvm::GlobalVariable(*compiler->module, arrTy, false,
                 llvm::GlobalValue::InternalLinkage, arrConst,

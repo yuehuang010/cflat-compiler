@@ -12,6 +12,7 @@ struct TypedPointerOwner
     (const char)* textPointer = nullptr;
     int** itemPointer = nullptr;
     int*[2] pointers = default;
+    int* itemSlot = nullptr;
 };
 struct TypedPointerSink
 {
@@ -35,7 +36,7 @@ void rejectCharPointerMember()
 void rejectElemPointerMember()
 {
     TypedPointerOwner* owner = new TypedPointerOwner();
-    owner.itemPointer = &owner.item;
+    owner.itemPointer = &owner.itemSlot;
     TypedPointerOwner* borrowed = borrowTyped(owner);
     TypedPointerSink sink = default;
     expect_error("cannot store an 'alias' value");

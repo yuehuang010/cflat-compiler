@@ -3377,6 +3377,10 @@ int sumPair<T>(T seed)
     return total;
 }
 
+struct GenbraceHold { function<int(int)> f = default; };
+struct GenbraceFlag { bool b = false; };
+GenbraceHold genbraceMake() { return { f = dbl<int> }; }
+
 bool testGenericFnAsValue()
 {
     bool result = true;
@@ -3399,6 +3403,18 @@ bool testGenericFnAsValue()
     // The cast result must still be CALLABLE as the instantiation it names.
     function<int(int)> castFn = (function<int(int)>)dbl<int>;
     result &= Test("genfn_cast_fnptr_call", castFn(21), 42);
+
+    // A generic instance as a brace element stored a null function value (SIGSEGV on call).
+    GenbraceHold gbBrace = { f = dbl<int> };
+    result &= Test("genfn_brace_field", gbBrace.f(21), 42);
+    GenbraceHold gbParen { f = dbl<int> };
+    result &= Test("genfn_brace_paren_field", gbParen.f(21), 42);
+    function<int(int)>[2] gbArr = { dbl<int>, dbl<int> };
+    result &= Test("genfn_brace_array", gbArr[1](21), 42);
+    result &= Test("genfn_brace_return", genbraceMake().f(21), 42);
+    // A generic instance into a bool field is a truth test, as `bool b = dbl<int>;` and `{ b = dbl2 }`.
+    GenbraceFlag gbFlag = { b = dbl<int> };
+    result &= Test("genfn_brace_bool_field", gbFlag.b ? 1 : 0, 1);
     return result;
 }
 
@@ -3736,6 +3752,10 @@ int genovlrStringLiteral(char* value) { return 2; }
 int genovlrStringLiteral<T>(T value) { return 9; }
 int genovlrConstPtr(int* value) { return 2; }
 int genovlrConstPtr<T>(T* value) { return 9; }
+// Kept by ruling (2026-11-18): a mutable int* picks the const-pointee concrete overload; clang
+// picks the template (9). A pinned divergence, not a gap.
+int genovlrConstPointeeConcrete((const int)* value) { return 1; }
+int genovlrConstPointeeConcrete<T>(T* value) { return 9; }
 int genovlrNamedFree<T>(T a, T* b) { return a * 10 + *b; }
 namespace GenOvlRNamed
 {
@@ -4274,6 +4294,10 @@ bool testGenericArgInference()
     result &= Test("genovlr_static_pair_accept_set", genovlrStaticPairControls(), 11);
     result &= Test("genovlr_strlit_exact_generic", genovlrStringLiteral("hi"), 9);
     result &= Test("genovlr_const_pointee_exact_generic", genovlrConstPtr(genOvlConstPtr), 9);
+    int genovlrMutableValue = 4;
+    int* genovlrMutablePointer = &genovlrMutableValue;
+    result &= Test("genovlr_const_pointee_concrete_pinned",
+        genovlrConstPointeeConcrete(genovlrMutablePointer), 1);
     int genovlrNamedValue = 3;
     int* genovlrNamedPointer = &genovlrNamedValue;
     result &= Test("genovlr_named_free_generic",
@@ -4398,6 +4422,8 @@ bool testGenericArgInference()
     result &= Test("genovlr_expr_size_bitwise_and", genovlrExprSize(1 & 2), 4);
     result &= Test("genovlr_expr_size_bitwise_xor", genovlrExprSize(1 ^ 2), 4);
     result &= Test("genovlr_expr_size_bitwise_or", genovlrExprSize(1 | 2), 4);
+    // bool + bool promotes to int, as in C (clang deduces int).
+    result &= Test("genovlr_expr_size_bool_add", genovlrExprSize(true + false), 4);
     GenOvlRMethodGenericFirst genovlrMethodGenericFirst;
     GenOvlRMethodConcreteFirst genovlrMethodConcreteFirst;
     result &= Test("genovlr_method_explicit_generic_first",
@@ -9667,10 +9693,26 @@ struct TupleLeftoverImplicit
 TupleLiteralFieldHolder tupleLeftoverRetBrace() { string s = toString(8); return { p = (1, s) }; }
 int tupleLeftoverTakeH(TupleLiteralFieldHolder h) { return h.p.item_1 == "123" ? 1 : 0; }
 int tupleLeftoverTakeH2(TupleLiteralFieldHolder h) { return h.p.item_1 == "5" ? 1 : 0; }
+// Ternary of nullptr-element tuple literals as call arguments: 10 = null pointer, 1 = "b", 2 = "c".
+int ternNullGeneric<T>(T t) { return (t.item_0 == nullptr ? 10 : 0) + (t.item_1 == "b" ? 1 : (t.item_1 == "c" ? 2 : 0)); }
+int ternNullVoidParam((void*, string) t) { return (t.item_0 == nullptr ? 10 : 0) + (t.item_1 == "b" ? 1 : (t.item_1 == "c" ? 2 : 0)); }
+int ternNullNested(((void*, string), int) t)
+{
+    return (t.item_0.item_0 == nullptr ? 10 : 0) + (t.item_0.item_1 == "b" ? 1 : (t.item_0.item_1 == "c" ? 2 : 0)) + t.item_1 * 100;
+}
 
 bool testTupleLiteralElementConversions()
 {
     bool result = true;
+    bool ternCond = true;
+    result &= Test("ternary nullptr tuple generic arg true", ternNullGeneric(ternCond ? (nullptr, "b") : (nullptr, "c")), 11);
+    result &= Test("ternary nullptr tuple generic arg false", ternNullGeneric(!ternCond ? (nullptr, "b") : (nullptr, "c")), 12);
+    result &= Test("ternary nullptr tuple void* param arg true", ternNullVoidParam(ternCond ? (nullptr, "b") : (nullptr, "c")), 11);
+    result &= Test("ternary nullptr tuple void* param arg false", ternNullVoidParam(!ternCond ? (nullptr, "b") : (nullptr, "c")), 12);
+    result &= Test("ternary nullptr tuple void* param parenthesized true", ternNullVoidParam(ternCond ? ((nullptr, "b")) : ((nullptr, "c"))), 11);
+    result &= Test("ternary nullptr tuple void* param parenthesized false", ternNullVoidParam(!ternCond ? ((nullptr, "b")) : ((nullptr, "c"))), 12);
+    result &= Test("ternary nullptr tuple nested arg true", ternNullNested(ternCond ? ((nullptr, "b"), 1) : ((nullptr, "c"), 2)), 111);
+    result &= Test("ternary nullptr tuple nested arg false", ternNullNested(!ternCond ? ((nullptr, "b"), 1) : ((nullptr, "c"), 2)), 212);
     (i64, int) wideInt = (3, 4);
     result &= Test("tuple literal declaration i64", wideInt.item_0, 3);
     result &= Test("tuple literal declaration i64 tail", wideInt.item_1, 4);

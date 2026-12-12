@@ -2,12 +2,14 @@
 #pragma warning(disable: 4244 4267)
 #include <llvm/Support/xxhash.h>
 #include <llvm/IR/CFG.h>
+#include <llvm/IR/GetElementPtrTypeIterator.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/CFG.h>
 #include <unordered_set>
+#include <limits>
 #include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/Linker/Linker.h>
@@ -2657,6 +2659,38 @@ void LLVMBackend::SetVariableOwning(const std::string& varName, bool value)
         }
     }
 
+void LLVMBackend::SetVariableBorrowedFieldProvenance(const std::string& varName,
+                                                     const NamedVariable& source)
+{
+        for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
+        {
+            auto it = frame.namedVariable.find(varName);
+            if (it == frame.namedVariable.end()) continue;
+            it->second.OwningStructName = source.OwningStructName;
+            it->second.FieldName = source.FieldName;
+            it->second.IsBorrowed = source.IsBorrowed;
+            it->second.BorrowedOrigin = source.BorrowedOrigin;
+            return;
+        }
+}
+
+void LLVMBackend::SetVariableJoinFieldProvenance(const std::string& varName,
+                                                 uint32_t joinFieldBorrow)
+{
+        const ViewFieldBorrow* borrow = FindViewFieldBorrow(joinFieldBorrow);
+        if (borrow == nullptr) return;
+        for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
+        {
+            auto it = frame.namedVariable.find(varName);
+            if (it == frame.namedVariable.end()) continue;
+            it->second.OwningStructName = borrow->Struct;
+            it->second.FieldName = borrow->Field;
+            it->second.IsBorrowed = true;
+            it->second.BorrowedOrigin = borrow->Origin;
+            return;
+        }
+}
+
 void LLVMBackend::SetVariableOwnFlagValue(const std::string& varName, bool mayOwn,
                                          llvm::Value* value, bool runtimeCanBeFalse,
                                          bool updateRuntimeFlag)
@@ -3069,7 +3103,14 @@ void LLVMBackend::EmitOwnedPtrRelease(const NamedVariable& namedVar, llvm::Value
         // A field escape already cleared the flag (ClearOwnFlag), so an escaped block is never
         // released here; the replacement block starts a fresh field-escape count of one holder.
         auto* preBlock = builder->GetInsertBlock();
+        std::unordered_set<llvm::User*> priorReads(slot->user_begin(), slot->user_end());
         EmitOwningPtrCleanup(namedVar, replacement, gate);
+        // The release's own reads of the OLD value (compares, its destructor and delete under the
+        // own bit) are not aliases of it: IsAddressOnlyPointerSlot skips them.
+        old->setMetadata("cflat.own-release-read", llvm::MDNode::get(*context, {}));
+        for (llvm::User* user : slot->users())
+            if (auto* read = llvm::dyn_cast<llvm::LoadInst>(user); read != nullptr && !priorReads.contains(user))
+                read->setMetadata("cflat.own-release-read", llvm::MDNode::get(*context, {}));
         RetargetStraightLineBlockFacts(preBlock, builder->GetInsertBlock());
         // An aliased old block is neither released nor disowned (the pre-existing scope-exit
         // behaviour), except that a provable stack address or null is never owned.
@@ -7875,13 +7916,19 @@ bool LLVMBackend::ReturnBorrowedArguments(const llvm::Function* fn,
             auto frameOnly = [](const llvm::Value* address) {
                 return llvm::isa<llvm::AllocaInst>(llvm::getUnderlyingObject(address));
             };
+            // The hidden element-count out-parameter of a `T[]` return holds only the count.
+            const llvm::Argument* countArgument = ReturnCarriesRawArrayCount(sym->ReturnType) && !fn->arg_empty()
+                ? &*std::prev(fn->arg_end()) : nullptr;
             for (const auto& block : *fn)
             {
                 for (const auto& instruction : block)
                 {
                     if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(&instruction))
                     {
-                        if (!frameOnly(store->getPointerOperand())) known = false;
+                        const bool countStore = countArgument != nullptr
+                            && store->getPointerOperand() == countArgument
+                            && store->getValueOperand()->getType()->isIntegerTy();
+                        if (!countStore && !frameOnly(store->getPointerOperand())) known = false;
                     }
                     else if (const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction))
                     {
@@ -8069,6 +8116,12 @@ void LLVMBackend::RegisterRawArrayResult(llvm::Value* value, llvm::Value* count,
             }
         rawArrayResults_.push_back({ value, count, allocAlign, owns, runtimeOwns, isArrayView,
                                      countKnown, std::move(countSourceParams) });
+    }
+
+void LLVMBackend::MarkRawArrayResultFixedJoin(llvm::Value* value)
+{
+        for (auto& entry : rawArrayResults_)
+            if (entry.Value == value) entry.FixedArrayJoin = true;
     }
 
 const LLVMBackend::RawArrayResult* LLVMBackend::FindRawArrayResult(llvm::Value* value) const
@@ -8892,6 +8945,25 @@ bool LLVMBackend::IsOwnedStructTempSince(const OwnedTempMark& mark, llvm::Value*
 bool LLVMBackend::IsFieldOfOwnedStructTemp(const llvm::Value* storage,
                                           const llvm::Value* fieldValue) const
 {
+        auto isOwnedSlot = [&](const llvm::Value* value) {
+            return std::any_of(pendingOwnedStructTemps.begin(), pendingOwnedStructTemps.end(),
+                [&](const PendingOwnedStructTemp& e) { return e.Alloca == value; });
+        };
+        // TERNARY3: a `?:` storage join whose every arm is an owned temporary (a mixed lvalue /
+        // prvalue join copies its lvalue arm into one) is a temporary, nested joins included.
+        std::function<bool(const llvm::PHINode*, int)> allArmsOwned = [&](const llvm::PHINode* join, int depth) {
+            if (depth > 8 || join->getNumIncomingValues() == 0) return false;
+            for (const llvm::Value* incoming : join->incoming_values())
+            {
+                if (const auto* nested = llvm::dyn_cast<llvm::PHINode>(incoming))
+                {
+                    if (!allArmsOwned(nested, depth + 1)) return false;
+                }
+                else if (!llvm::isa<llvm::AllocaInst>(incoming) || !isOwnedSlot(incoming))
+                    return false;
+            }
+            return true;
+        };
         std::vector<std::pair<const llvm::Value*, bool>> work{ { storage, false } };
         llvm::SmallPtrSet<const llvm::Value*, 16> seenDirect;
         llvm::SmallPtrSet<const llvm::Value*, 16> seenGep;
@@ -8905,6 +8977,10 @@ bool LLVMBackend::IsFieldOfOwnedStructTemp(const llvm::Value* storage,
             if (auto* field = llvm::dyn_cast<llvm::GetElementPtrInst>(base))
                 work.emplace_back(field->getPointerOperand(), true);
             // A PHI may join a named object with a temp; moving from it would empty the named one.
+            else if (auto* join = llvm::dyn_cast<llvm::PHINode>(base))
+            {
+                if (throughGep && allArmsOwned(join, 0)) return true;
+            }
             else if (auto* cast = llvm::dyn_cast<llvm::BitCastInst>(base))
                 work.emplace_back(cast->getOperand(0), throughGep);
             else if (auto* alloca = llvm::dyn_cast<llvm::AllocaInst>(base))
@@ -9212,10 +9288,11 @@ std::vector<LLVMBackend::PendingOwnedStructTemp> LLVMBackend::HoistBraceListTemp
     }
 
 void LLVMBackend::RegisterAliasReturnTempSlot(llvm::Value* result, llvm::Value* slot,
-                                               std::vector<llvm::Value*> ancestors, const std::string& callee)
+                                               std::vector<llvm::Value*> ancestors, const std::string& callee,
+                                               std::vector<std::pair<llvm::Value*, llvm::Value*>> ancestorOwners)
 {
         if (result == nullptr || slot == nullptr) return;
-        aliasReturnTempSlots_.push_back({ result, slot, std::move(ancestors), callee });
+        aliasReturnTempSlots_.push_back({ result, slot, std::move(ancestors), callee, std::move(ancestorOwners) });
     }
 
 bool LLVMBackend::IsAliasReturnResult(llvm::Value* value, std::string* callee) const
@@ -9298,7 +9375,7 @@ bool LLVMBackend::AdoptAliasReturnTemps(llvm::Value* aliasStorage, NamedVariable
             auto* slot = entry.Slot;
             auto temp = std::find_if(pendingOwnedStructTemps.begin(), pendingOwnedStructTemps.end(),
                 [slot](const PendingOwnedStructTemp& entry) { return entry.Alloca == slot; });
-            if (temp == pendingOwnedStructTemps.end() && entry.AncestorSlots.empty()) continue;
+            if (temp == pendingOwnedStructTemps.end() && entry.AncestorOwners.empty()) continue;
             auto* selected = builder->CreateICmpEQ(aliasStorage, slot, "aliasret.temp.selected");
             if (temp != pendingOwnedStructTemps.end())
             {
@@ -9313,21 +9390,25 @@ bool LLVMBackend::AdoptAliasReturnTemps(llvm::Value* aliasStorage, NamedVariable
                     temp->LiveFlag = AllocaAtEntry(builder->getInt1Ty(), nullptr, "aliasret.temp.owner");
                 builder->CreateStore(cleanup, temp->LiveFlag);
             }
-            if (!entry.AncestorSlots.empty())
-                ownsSelectedTemp = builder->CreateOr(ownsSelectedTemp, selected);
-            for (auto* ancestorSlot : entry.AncestorSlots)
+            // The local owns an ancestor temp only when this slot is selected AND that temp's value
+            // flowed into the slot on this run; a named inner source (f(f(a))) stays a borrow.
+            for (const auto& [ancestorSlot, fromFlag] : entry.AncestorOwners)
             {
                 auto ancestor = std::find_if(pendingOwnedStructTemps.begin(), pendingOwnedStructTemps.end(),
                     [ancestorSlot](const PendingOwnedStructTemp& pending) {
                         return pending.Alloca == ancestorSlot;
                     });
                 if (ancestor == pendingOwnedStructTemps.end()) continue;
+                auto* taken = builder->CreateAnd(selected,
+                    builder->CreateLoad(builder->getInt1Ty(), fromFlag, "aliasret.ancestor.from"),
+                    "aliasret.ancestor.taken");
+                ownsSelectedTemp = builder->CreateOr(ownsSelectedTemp, taken);
                 llvm::Value* ancestorLive = ancestor->LiveFlag != nullptr
                     ? static_cast<llvm::Value*>(builder->CreateLoad(
                         builder->getInt1Ty(), ancestor->LiveFlag, "aliasret.ancestor.live"))
                     : static_cast<llvm::Value*>(builder->getInt1(true));
                 auto* ancestorCleanup = builder->CreateAnd(ancestorLive,
-                    builder->CreateICmpNE(aliasStorage, slot, "aliasret.ancestor.unselected"));
+                    builder->CreateNot(taken, "aliasret.ancestor.unselected"));
                 if (ancestor->LiveFlag == nullptr)
                     ancestor->LiveFlag = AllocaAtEntry(builder->getInt1Ty(), nullptr,
                                                        "aliasret.ancestor.owner");
@@ -9341,6 +9422,614 @@ bool LLVMBackend::AdoptAliasReturnTemps(llvm::Value* aliasStorage, NamedVariable
         builder->CreateStore(ownsSelectedTemp, owner.ConditionalDropFlag);
         return true;
     }
+
+std::vector<llvm::Value*> LLVMBackend::AliasOriginRootsOfArgument(const NamedVariable& arg) const
+{
+        std::vector<llvm::Value*> roots;
+        llvm::BasicBlock* here = builder != nullptr ? builder->GetInsertBlock() : nullptr;
+        llvm::Function* function = here != nullptr ? here->getParent() : nullptr;
+        if (function == nullptr) return roots;
+        auto addRoot = [&](llvm::Value* root) {
+            if (root != nullptr && std::find(roots.begin(), roots.end(), root) == roots.end())
+                roots.push_back(root);
+        };
+        std::unordered_set<const llvm::Value*> visited;
+        std::function<void(llvm::Value*)> resolve = [&](llvm::Value* value) {
+            if (value == nullptr || !visited.insert(value).second) return;
+            auto* load = llvm::dyn_cast<llvm::LoadInst>(value);
+            const llvm::Value* through = load != nullptr ? load->getPointerOperand() : nullptr;
+            // A nested alias-return call or a local bound from one shares its own origins.
+            for (const auto& call : aliasOriginCalls_)
+                if (call.Function == function && call.Result != nullptr
+                    && (call.Result == value || call.Result == through))
+                {
+                    for (const auto& root : call.Roots) addRoot(root);
+                    return;
+                }
+            for (const auto& binding : aliasOriginBindings_)
+                if (binding.Function == function && binding.Storage != nullptr
+                    && (binding.Storage == value || binding.Storage == through))
+                {
+                    for (const auto& root : binding.Roots) addRoot(root);
+                    return;
+                }
+            if (auto* phi = llvm::dyn_cast<llvm::PHINode>(value))
+            {
+                for (llvm::Value* incoming : phi->incoming_values()) resolve(incoming);
+                return;
+            }
+            if (auto* select = llvm::dyn_cast<llvm::SelectInst>(value))
+            {
+                resolve(select->getTrueValue());
+                resolve(select->getFalseValue());
+                return;
+            }
+            if (load != nullptr)
+            {
+                resolve(load->getPointerOperand());
+                return;
+            }
+            if (!value->getType()->isPointerTy()) return;
+            const llvm::Value* base = llvm::getUnderlyingObject(value);
+            if (llvm::isa<llvm::AllocaInst>(base) || llvm::isa<llvm::Argument>(base)) addRoot(value);
+        };
+        if (arg.Storage != nullptr) resolve(arg.Storage);
+        else resolve(arg.Primary);
+        return roots;
+}
+
+void LLVMBackend::RegisterAliasOriginCall(llvm::Value* result, const std::vector<llvm::Value*>& roots,
+                                          const std::string& callee)
+{
+        if (result == nullptr || roots.empty() || builder == nullptr || builder->GetInsertBlock() == nullptr)
+            return;
+        AliasOriginCall call;
+        call.Result = result;
+        call.Function = builder->GetInsertBlock()->getParent();
+        for (auto* root : roots) call.Roots.emplace_back(root);
+        call.Callee = callee;
+        aliasOriginCalls_.push_back(std::move(call));
+}
+
+void LLVMBackend::BindAliasOriginLocal(const NamedVariable& nv, const std::string& name,
+                                       const NamedVariable& source)
+{
+        auto* slot = llvm::dyn_cast_or_null<llvm::AllocaInst>(nv.Storage);
+        if (slot == nullptr || builder == nullptr || builder->GetInsertBlock() == nullptr) return;
+        llvm::Function* function = builder->GetInsertBlock()->getParent();
+        // Only an initializer that IS a recorded alias-return call or a bound local qualifies.
+        std::string callee;
+        bool matched = false;
+        auto* sourceLoad = llvm::dyn_cast_or_null<llvm::LoadInst>(source.Primary);
+        const llvm::Value* through = sourceLoad != nullptr ? sourceLoad->getPointerOperand() : nullptr;
+        for (const auto& call : aliasOriginCalls_)
+            if (call.Function == function && call.Result != nullptr
+                && (call.Result == source.Primary || call.Result == source.Storage || call.Result == through))
+            {
+                callee = call.Callee;
+                matched = true;
+            }
+        for (const auto& binding : aliasOriginBindings_)
+            if (binding.Function == function && binding.Storage != nullptr
+                && (binding.Storage == source.Storage || binding.Storage == through))
+            {
+                callee = binding.Callee;
+                matched = true;
+            }
+        if (!matched) return;
+        NamedVariable probe = source;
+        std::vector<llvm::Value*> roots = AliasOriginRootsOfArgument(probe);
+        if (roots.empty() && source.Storage != nullptr && source.Primary != nullptr)
+        {
+            probe.Storage = nullptr;
+            roots = AliasOriginRootsOfArgument(probe);
+        }
+        if (roots.empty()) return;
+        AliasOriginBinding binding;
+        binding.Storage = slot;
+        binding.Function = function;
+        binding.Name = name;
+        binding.Key = std::format("aliasret#{}", ++aliasOriginKeyCounter_);
+        binding.Callee = callee;
+        for (auto* root : roots) binding.Roots.emplace_back(root);
+        binding.RootSize = module->getDataLayout().getTypeAllocSize(slot->getAllocatedType());
+        RecordMoveGenBind(binding.Key);
+        aliasOriginBindings_.push_back(std::move(binding));
+        aliasOriginFunctions_.insert(function);
+}
+
+bool LLVMBackend::AliasOriginActiveHere() const
+{
+        if (aliasOriginFunctions_.empty() || builder == nullptr || builder->GetInsertBlock() == nullptr)
+            return false;
+        return aliasOriginFunctions_.count(builder->GetInsertBlock()->getParent()) != 0;
+}
+
+bool LLVMBackend::AliasOriginStoreFrees(const TypeAndValue& tv)
+{
+        const std::string typeName = ResolveTypeAlias(tv.TypeName);
+        return tv.IsUnique
+            || (!tv.Pointer && !tv.IsFunctionPointer && !typeName.empty()
+                && (typeName == "string" || IsOwningValueType(typeName)));
+}
+
+static std::string AliasOriginByteRange(int64_t lo, int64_t hi) { return std::format("@{}:{}", lo, hi); }
+
+/*
+ * The object `address` points into (the first base that is not a GEP) and the bytes [lo, hi) of
+ * it that `size` bytes at `address` may cover. A variable index widens the range to the whole
+ * array it indexes (`a.arr[i].u` -> all of `a.arr`); a variable first index to any byte.
+ */
+static const llvm::Value* AliasOriginAddressBase(const llvm::Value* address, int64_t size,
+                                                 const llvm::DataLayout& dl, int64_t& lo, int64_t& hi)
+{
+        constexpr int64_t kAny = std::numeric_limits<int64_t>::max() / 4;
+        lo = 0;
+        hi = size;
+        bool any = false;
+        const llvm::Value* value = address;
+        for (int depth = 0; value != nullptr && depth < 16; ++depth)
+        {
+            int64_t offset = 0;
+            const llvm::Value* base = llvm::GetPointerBaseWithConstantOffset(value, offset, dl);
+            if (!any)
+            {
+                lo += offset;
+                hi += offset;
+            }
+            const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(base);
+            if (gep == nullptr) return base;
+            int64_t prefix = 0;
+            llvm::Type* outer = nullptr;
+            unsigned index = 0;
+            bool widened = false;
+            for (auto step = llvm::gep_type_begin(gep); step != llvm::gep_type_end(gep); ++step, ++index)
+            {
+                const auto* constant = llvm::dyn_cast<llvm::ConstantInt>(step.getOperand());
+                if (constant == nullptr)
+                {
+                    if (index == 0 || outer == nullptr || !outer->isSized()) any = true;
+                    else if (!any)
+                    {
+                        lo = prefix;
+                        hi = prefix + static_cast<int64_t>(dl.getTypeAllocSize(outer));
+                    }
+                    widened = true;
+                    break;
+                }
+                if (llvm::StructType* st = step.getStructTypeOrNull())
+                    prefix += static_cast<int64_t>(
+                        dl.getStructLayout(st)->getElementOffset(static_cast<unsigned>(constant->getZExtValue())));
+                else if (step.getIndexedType()->isSized())
+                    prefix += constant->getSExtValue() * static_cast<int64_t>(dl.getTypeAllocSize(step.getIndexedType()));
+                else
+                    return nullptr;
+                outer = step.getIndexedType();
+            }
+            if (!widened) return nullptr;
+            if (any)
+            {
+                lo = -kAny;
+                hi = kAny;
+            }
+            value = gep->getPointerOperand();
+        }
+        return nullptr;
+}
+
+bool LLVMBackend::AliasOriginPointerTarget(const llvm::Value* pointerSlot, const llvm::Value* slot,
+                                           uint64_t slotSize, int64_t& at, int64_t& size,
+                                           const llvm::Value** place, llvm::BasicBlock* atBlock,
+                                           llvm::Instruction* before) const
+{
+        auto* local = llvm::dyn_cast_or_null<llvm::AllocaInst>(const_cast<llvm::Value*>(pointerSlot));
+        if (local == nullptr || local == slot || module == nullptr || atBlock == nullptr
+            || !local->getAllocatedType()->isPointerTy())
+            return false;
+        std::vector<llvm::Value*> reaching;
+        if (!MainListener::ReachingPointerSlotStores(local, atBlock, before, reaching) || reaching.empty())
+            return false;
+        const llvm::DataLayout& dl = module->getDataLayout();
+        bool first = true;
+        const llvm::Value* common = slot;
+        for (llvm::Value* value : reaching)
+        {
+            int64_t offset = 0;
+            const llvm::Value* base = llvm::GetPointerBaseWithConstantOffset(value, offset, dl);
+            if (common == nullptr && (llvm::isa<llvm::AllocaInst>(base) || llvm::isa<llvm::Argument>(base)))
+                common = base;
+            if (base != common || offset < 0 || (slot != nullptr && offset >= static_cast<int64_t>(slotSize)))
+                return false;
+            int64_t bytes = slot != nullptr ? static_cast<int64_t>(slotSize) - offset
+                : std::numeric_limits<int64_t>::max() / 4;
+            if (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(value);
+                gep != nullptr && gep->getResultElementType()->isSized())
+                bytes = std::min(bytes, static_cast<int64_t>(dl.getTypeAllocSize(gep->getResultElementType())));
+            else if (const auto* whole = llvm::dyn_cast<llvm::AllocaInst>(value); whole != nullptr && whole == base)
+                bytes = std::min(bytes, static_cast<int64_t>(dl.getTypeAllocSize(whole->getAllocatedType())));
+            // A mix of places (`k ? &x.inner : &x.u`) is unknown.
+            if (!first && offset != at) return false;
+            at = offset;
+            size = first ? bytes : std::max(size, bytes);
+            first = false;
+        }
+        if (place != nullptr) *place = common;
+        return true;
+}
+
+/*
+ * The bytes of the alias local `slot` a read takes, as an "@lo:hi" field (movedf::IsPathMoved
+ * matches it against the kills by overlap). A read through a dereference (`x.inner.u->v`) takes
+ * the pointer it loads out of the local; a read through or of a pointer local whose every reaching
+ * value is `&x` + offset takes those bytes of x. Anything not provably inside the local is the
+ * whole slot (`resolved` false).
+ */
+std::string LLVMBackend::AliasOriginReadRange(const NamedVariable& receiver, const llvm::Value* slot,
+                                              uint64_t slotSize, bool* resolved, bool* direct,
+                                              AliasOriginVia* via) const
+{
+        if (resolved != nullptr) *resolved = false;
+        if (direct != nullptr) *direct = true;
+        const std::string whole = AliasOriginByteRange(0, static_cast<int64_t>(slotSize));
+        if (module == nullptr || slotSize == 0) return whole;
+        const llvm::DataLayout& dl = module->getDataLayout();
+        const llvm::Value* value = receiver.Storage != nullptr ? receiver.Storage : receiver.Primary;
+        int64_t loadedSize = -1;
+        auto inSlot = [&](int64_t lo, int64_t hi) {
+            if (lo < 0 || hi <= lo || hi > static_cast<int64_t>(slotSize)) return whole;
+            if (resolved != nullptr) *resolved = true;
+            return AliasOriginByteRange(lo, hi);
+        };
+        for (int depth = 0; value != nullptr && depth < 16; ++depth)
+        {
+            if (!value->getType()->isPointerTy())
+            {
+                // A loaded value (no address): the bytes it was loaded from.
+                const auto* load = llvm::dyn_cast<llvm::LoadInst>(value);
+                if (load == nullptr || !load->getType()->isSized()) return whole;
+                loadedSize = static_cast<int64_t>(dl.getTypeStoreSize(load->getType()));
+                value = load->getPointerOperand();
+                continue;
+            }
+            int64_t size = loadedSize;
+            if (size < 0)
+                if (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(value);
+                    gep != nullptr && gep->getResultElementType()->isSized())
+                    size = static_cast<int64_t>(dl.getTypeAllocSize(gep->getResultElementType()));
+            int64_t lo = 0, hi = 0;
+            const llvm::Value* base = AliasOriginAddressBase(value, std::max<int64_t>(size, 0), dl, lo, hi);
+            auto pointerLocal = [&](const llvm::Value* v) {
+                const auto* local = llvm::dyn_cast_or_null<llvm::AllocaInst>(v);
+                return local != nullptr && local != slot && local->getAllocatedType()->isPointerTy();
+            };
+            // The pointer local itself, read whole (`use(ip)`): all of the place it holds.
+            if (via != nullptr && base == value && pointerLocal(base))
+            {
+                if (direct != nullptr) *direct = false;
+                *via = AliasOriginVia{ base, nullptr, true, 0, 0 };
+                return {};
+            }
+            // An address inside what a pointer local holds (`ip->u`, `*np`): those bytes of that place.
+            if (const auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(base);
+                via != nullptr && load != nullptr && pointerLocal(load->getPointerOperand()))
+            {
+                *via = AliasOriginVia{ load->getPointerOperand(), load, base == value || size <= 0, lo, hi };
+                return {};
+            }
+            if (base == nullptr) return whole;
+            if (base == slot)
+            {
+                if (size <= 0) return whole;
+                return inSlot(lo, hi);
+            }
+            // The address is inside a pointee: step to the pointer loaded to reach it.
+            const llvm::Value* loaded = base;
+            if (const auto* extract = llvm::dyn_cast<llvm::ExtractValueInst>(loaded))
+                loaded = extract->getAggregateOperand();
+            const auto* load = llvm::dyn_cast<llvm::LoadInst>(loaded);
+            if (load == nullptr || !load->getType()->isSized()) return whole;
+            if (direct != nullptr) *direct = false;
+            loadedSize = static_cast<int64_t>(dl.getTypeStoreSize(load->getType()));
+            value = load->getPointerOperand();
+        }
+        return whole;
+}
+
+void LLVMBackend::NoteAliasOriginStore(llvm::Value* destination, bool frees,
+                                       const std::function<std::string()>& display)
+{
+        if (destination == nullptr || !AliasOriginActiveHere()) return;
+        llvm::Function* function = builder->GetInsertBlock()->getParent();
+        // A whole store into the bound local itself gives it a fresh value on this path.
+        for (const auto& binding : aliasOriginBindings_)
+            if (binding.Function == function && binding.Storage == destination)
+                RecordMoveGenBind(binding.Key);
+        if (!frees) return;
+        llvm::Type* destType = nullptr;
+        if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(destination))
+            destType = gep->getResultElementType();
+        else if (auto* alloca = llvm::dyn_cast<llvm::AllocaInst>(destination))
+            destType = alloca->getAllocatedType();
+        const llvm::DataLayout& dl = module->getDataLayout();
+        // A store at a run-time index (`a.arr[i].u = ...`) may free any element of that array.
+        int64_t destOffset = 0, destEnd = 0;
+        const llvm::Value* destBase = nullptr;
+        if (destType != nullptr && destType->isSized())
+            destBase = AliasOriginAddressBase(
+                destination, static_cast<int64_t>(dl.getTypeAllocSize(destType)), dl, destOffset, destEnd);
+        else if (llvm::isa<llvm::LoadInst>(destination))
+            destBase = destination;   // `*ap = ...`: the whole place the pointer holds
+        else
+            return;
+        auto boundHere = [&](const AliasOriginBinding& binding) {
+            if (binding.Function != function || binding.Storage == nullptr) return false;
+            const NamedVariable* bound = FindVariableByStorage(binding.Storage);
+            return bound != nullptr && bound->IsAliasBorrow;
+        };
+        // Through a pointer local (`ap->u = ...`, `*ap = ...`): resolved once the body is complete.
+        if (const auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(destBase); load != nullptr
+            && llvm::isa<llvm::AllocaInst>(load->getPointerOperand())
+            && load->getPointerOperand()->getType()->isPointerTy())
+        {
+            const std::string shown = display ? display() : std::string();
+            for (const auto& binding : aliasOriginBindings_)
+            {
+                if (!boundHere(binding)) continue;
+                const size_t mark = moveEventLog_[function].size();
+                RecordMoveKillField(binding.Key, "@via");
+                if (moveEventLog_[function].size() != mark + 1) continue;
+                movedf::Event& event = moveEventLog_[function].back();
+                event.viaSlot = const_cast<llvm::Value*>(load->getPointerOperand());
+                event.viaPoint = const_cast<llvm::LoadInst*>(load);
+                event.viaWhole = load == destination;
+                event.viaLo = destOffset;
+                event.viaHi = destEnd;
+                event.viaDisplay = shown;
+                for (const auto& root : binding.Roots)
+                {
+                    int64_t lo = 0, hi = 0;
+                    const llvm::Value* base = root != nullptr
+                        ? AliasOriginAddressBase(root, 0, module->getDataLayout(), lo, hi) : nullptr;
+                    event.viaOrigins.push_back(base != nullptr ? FindVariableNameByStorage(base) : std::string());
+                }
+                event.viaLine = static_cast<int>(currentLine);
+            }
+            return;
+        }
+        if (!llvm::isa_and_nonnull<llvm::AllocaInst>(destBase) && !llvm::isa_and_nonnull<llvm::Argument>(destBase))
+            return;
+        for (const auto& binding : aliasOriginBindings_)
+        {
+            if (!boundHere(binding)) continue;
+            const std::string range = AliasOriginKillRange(binding, destBase, destOffset, destEnd);
+            if (range.empty()) continue;
+            RecordMoveKillField(binding.Key, range);
+            aliasOriginKills_.try_emplace(movedf::DisplayPath(binding.Key, range),
+                AliasOriginKill{ binding.Name, FindVariableNameByStorage(destBase), binding.Callee,
+                                 display ? display() : std::string(), static_cast<int>(currentLine) });
+        }
+}
+
+std::string LLVMBackend::AliasOriginKillRange(const AliasOriginBinding& binding, const llvm::Value* destBase,
+                                              int64_t destOffset, int64_t destEnd, size_t* rootIndex) const
+{
+        const llvm::DataLayout& dl = module->getDataLayout();
+        for (size_t index = 0; index < binding.Roots.size(); ++index)
+        {
+            const auto& root = binding.Roots[index];
+            if (root == nullptr) continue;
+            if (rootIndex != nullptr) *rootIndex = index;
+            const int64_t rootSize = static_cast<int64_t>(binding.RootSize);
+            int64_t rootOffset = 0, rootEnd = 0;
+            const llvm::Value* rootBase = AliasOriginAddressBase(root, rootSize, dl, rootOffset, rootEnd);
+            if (rootBase != destBase || rootOffset >= destEnd || destOffset >= rootEnd) continue;
+            // Kill only the bytes of the alias local the store freed (`a.u = ...` leaves `x.inner`);
+            // a root at a run-time index (`f(a.arr[i])`) may be any element, so all of them.
+            if (rootEnd - rootOffset != rootSize) return AliasOriginByteRange(0, rootSize);
+            return AliasOriginByteRange(std::max(destOffset, rootOffset) - rootOffset,
+                                        std::min(destEnd, rootEnd) - rootOffset);
+        }
+        return {};
+}
+
+/*
+ * Pointer-local reads and stores of F's alias locals, recorded at codegen as "@via" events, are
+ * resolved here on the finished CFG (a loop's back edge re-pointing `ip` is a reaching store). A
+ * pointer whose every reaching value is one place + constant offset stands for those bytes; a
+ * mixed or unknown pointer drops the event (no read, no kill).
+ */
+void LLVMBackend::ResolveAliasOriginVias(llvm::Function* F)
+{
+        auto log = moveEventLog_.find(F);
+        if (log == moveEventLog_.end() || module == nullptr) return;
+        for (auto& event : log->second)
+        {
+            if (event.viaSlot == nullptr) continue;
+            const AliasOriginBinding* binding = nullptr;
+            for (const auto& candidate : aliasOriginBindings_)
+                if (candidate.Function == F && candidate.Key == event.name) binding = &candidate;
+            auto* point = llvm::dyn_cast_or_null<llvm::Instruction>(static_cast<llvm::Value*>(event.viaPoint));
+            llvm::BasicBlock* block = point != nullptr ? point->getParent() : event.block;
+            llvm::Instruction* before = point;
+            if (point != nullptr && event.viaInclusive) before = point->getNextNode();
+            else if (point == nullptr && block != nullptr) before = block->empty() ? nullptr : &block->front();
+            const bool isUse = event.kind == movedf::EventKind::Use;
+            int64_t at = 0, bytes = 0;
+            const llvm::Value* place = nullptr;
+            std::string range;
+            if (binding != nullptr && block != nullptr
+                && AliasOriginPointerTarget(event.viaSlot, isUse ? static_cast<const llvm::Value*>(binding->Storage) : nullptr,
+                                            isUse ? binding->RootSize : 0, at, bytes, &place, block, before))
+            {
+                const int64_t lo = at + (event.viaWhole ? 0 : event.viaLo);
+                const int64_t hi = event.viaWhole ? at + bytes : at + event.viaHi;
+                if (isUse)
+                {
+                    const int64_t from = std::max<int64_t>(lo, 0);
+                    const int64_t to = std::min<int64_t>(hi, static_cast<int64_t>(binding->RootSize));
+                    if (from < to) range = AliasOriginByteRange(from, to);
+                }
+                else if (size_t root = 0; (range = AliasOriginKillRange(*binding, place, lo, hi, &root)), !range.empty())
+                    // The body's scopes are gone here: the origin name was kept when the store was seen.
+                    aliasOriginKills_.try_emplace(movedf::DisplayPath(binding->Key, range),
+                        AliasOriginKill{ binding->Name,
+                                         root < event.viaOrigins.size() ? event.viaOrigins[root] : std::string(),
+                                         binding->Callee, event.viaDisplay, event.viaLine });
+            }
+            event.viaSlot = nullptr;
+            event.field = range;
+            // Dropped in place (sites hold log indices): a use of a name nothing kills.
+            if (range.empty())
+            {
+                event.kind = movedf::EventKind::Use;
+                event.name = "aliasret#unresolved";
+                event.reportLinear = false;
+            }
+        }
+}
+
+/*
+ * True unless every struct the GEP chain from the alias local `slot` to `address` indexes into is
+ * a known CFlat struct with no destructor of its own. A user `~T()` or a C++ class destructor may
+ * free what a raw pointer field holds; an unknown or unreachable path counts as one that may.
+ */
+bool LLVMBackend::AliasOriginPathMayFreeRawField(const llvm::Value* address, const llvm::Value* slot)
+{
+        auto structMayFree = [&](llvm::StructType* st) {
+            if (st->isLiteral()) return false;
+            const std::string name = st->getName().str();
+            auto it = dataStructures.find(name);
+            if (it == dataStructures.end() || it->second.StructType != st)
+            {
+                it = std::find_if(dataStructures.begin(), dataStructures.end(),
+                    [&](const auto& entry) { return entry.second.StructType == st; });
+                if (it == dataStructures.end()) return true;
+            }
+            return it->second.Destructor != nullptr || IsCxxRecord(it->first)
+                || GetFunction("~" + it->first) != nullptr;
+        };
+        const llvm::Value* value = address;
+        for (int depth = 0; value != nullptr && depth < 16; ++depth)
+        {
+            if (value == slot) return false;
+            const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(value);
+            if (gep == nullptr) return true;
+            for (auto step = llvm::gep_type_begin(gep); step != llvm::gep_type_end(gep); ++step)
+                if (llvm::StructType* st = step.getStructTypeOrNull(); st != nullptr && structMayFree(st))
+                    return true;
+            value = gep->getPointerOperand();
+        }
+        return true;
+}
+
+void LLVMBackend::NoteAliasOriginRead(const NamedVariable& receiver, bool asReceiver, llvm::Value* readValue)
+{
+        if (receiver.IdentifierLine <= 0 || receiver.CallerName.empty() || !AliasOriginActiveHere()) return;
+        // A by-value scalar field (`x.n`), or a raw pointer field (`x.p`, slot pointer-typed) no
+        // destructor on its path may delete, is the local's own copy: no owning store frees it.
+        const NamedVariable* live = FindLiveNamedVariable(receiver.CallerName);
+        if (live == nullptr || live->Storage == nullptr) return;
+        const TypeAndValue& read = receiver.TypeAndValue;
+        llvm::Function* function = builder->GetInsertBlock()->getParent();
+        auto recordUse = [&](const AliasOriginBinding& binding, const std::string& range) {
+            RecordMoveUse(binding.Key, range, receiver.IdentifierLine, receiver.IdentifierColumn);
+            auto log = moveEventLog_.find(function);
+            if (log != moveEventLog_.end() && !log->second.empty() && log->second.back().name == binding.Key)
+                log->second.back().reportLinear = true;
+        };
+        // x's own by-value scalar bytes (`x.arr[1].n`, `ip->n`) are its copy: no owning store frees them.
+        const bool scalarRead = !read.Pointer && !read.IsFunctionPointer && !read.IsArrayView
+            && !AliasOriginStoreFrees(read);
+        if (!live->IsAliasBorrow)
+        {
+            // A pointer local holding `&x` + offset (`I2* ip = &x.inner;`): reads through it read x.
+            // `ip->n` / `ip->get()`: the dereference read that follows names the bytes it takes.
+            auto* pointerSlot = llvm::dyn_cast<llvm::AllocaInst>(live->Storage);
+            if (pointerSlot == nullptr || !pointerSlot->getAllocatedType()->isPointerTy()
+                || (asReceiver && receiver.Storage == pointerSlot))
+                return;
+            for (const auto& binding : aliasOriginBindings_)
+            {
+                if (binding.Function != function || binding.Storage == nullptr) continue;
+                const NamedVariable* bound = FindVariableByStorage(binding.Storage);
+                if (bound == nullptr || !bound->IsAliasBorrow) continue;
+                bool resolved = false, direct = false;
+                AliasOriginVia via;
+                AliasOriginReadRange(receiver, binding.Storage, binding.RootSize, &resolved, &direct, &via);
+                if (via.Slot == nullptr || (direct && scalarRead)) continue;
+                const size_t mark = moveEventLog_[function].size();
+                recordUse(binding, "@via");
+                if (moveEventLog_[function].size() != mark + 1) continue;
+                movedf::Event& event = moveEventLog_[function].back();
+                auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(readValue);
+                event.viaSlot = const_cast<llvm::Value*>(via.Slot);
+                event.viaWhole = via.Whole;
+                event.viaLo = via.Lo;
+                event.viaHi = via.Hi;
+                // Where the pointer is read: its load, else just after the last instruction emitted.
+                if (via.Point != nullptr) event.viaPoint = const_cast<llvm::Instruction*>(via.Point);
+                else if (load != nullptr && load->getPointerOperand() == via.Slot) event.viaPoint = load;
+                else
+                {
+                    event.viaPoint = const_cast<llvm::Instruction*>(event.anchor);
+                    event.viaInclusive = true;
+                }
+                if (receiver.Storage == pointerSlot && load != nullptr && load->getPointerOperand() == pointerSlot)
+                    event.pointerRead = load;
+            }
+            return;
+        }
+        const auto* loadedRead = llvm::dyn_cast_or_null<llvm::LoadInst>(receiver.Primary);
+        const llvm::Value* fieldAddress = receiver.Storage != nullptr ? receiver.Storage
+            : loadedRead != nullptr ? loadedRead->getPointerOperand() : nullptr;
+        const auto* fieldGep = llvm::dyn_cast_or_null<llvm::GEPOperator>(fieldAddress);
+        const bool rawPointerField = read.Pointer && !read.IsUnique && fieldGep != nullptr
+            && fieldGep->getResultElementType()->isPointerTy()
+            && !AliasOriginPathMayFreeRawField(fieldAddress, live->Storage);
+        if (!FieldMoveKey(receiver).empty() && !receiver.FieldPathHasPointerDereference
+            && !receiver.IsElementAccess && !read.IsFunctionPointer && !read.IsArrayView
+            && (read.Pointer ? rawPointerField : !AliasOriginStoreFrees(read)))
+            return;
+        for (const auto& binding : aliasOriginBindings_)
+            if (binding.Function == function && binding.Storage == live->Storage)
+            {
+                bool resolved = false, direct = false;
+                const std::string range = AliasOriginReadRange(receiver, binding.Storage, binding.RootSize,
+                                                               &resolved, &direct);
+                if (!(resolved && direct && scalarRead)) recordUse(binding, range);
+            }
+}
+
+std::string LLVMBackend::AliasOriginDivergenceMessage(const std::string& key) const
+{
+        auto it = aliasOriginKills_.find(key);
+        // A read range ("<key>.@lo:hi") names the earliest kill whose freed range it overlaps.
+        const size_t dot = key.rfind(".@");
+        uint64_t lo = 0, hi = 0;
+        if (it == aliasOriginKills_.end() && dot != std::string::npos
+            && movedf::ParseByteRangeField(key.substr(dot + 1), lo, hi))
+        {
+            const std::string prefix = key.substr(0, dot + 1);
+            for (auto k = aliasOriginKills_.lower_bound(prefix);
+                 k != aliasOriginKills_.end() && k->first.starts_with(prefix); ++k)
+            {
+                uint64_t klo = 0, khi = 0;
+                if (movedf::ParseByteRangeField(k->first.substr(prefix.size()), klo, khi)
+                    && klo < hi && lo < khi && (it == aliasOriginKills_.end() || k->second.Line < it->second.Line))
+                    it = k;
+            }
+        }
+        if (it == aliasOriginKills_.end()) return {};
+        const AliasOriginKill& kill = it->second;
+        const std::string origin = kill.Origin.empty() ? std::string("its argument") : "'" + kill.Origin + "'";
+        const std::string callee = kill.Callee.empty() ? std::string("its initializer")
+                                                       : "'" + kill.Callee + "'";
+        return std::format(
+            "cannot read '{}' after '{}' was reassigned at line {}: '{}' shares what {} owns through "
+            "the alias return of {}, and that reassignment freed it; finish using '{}' before "
+            "reassigning '{}'", kill.Binding, kill.Store, kill.Line, kill.Binding, origin, callee,
+            kill.Binding, kill.Store);
+}
 
 void LLVMBackend::UnregisterOwnedStructTemp(llvm::Value* value)
 {
