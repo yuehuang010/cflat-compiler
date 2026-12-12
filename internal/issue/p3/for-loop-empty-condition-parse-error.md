@@ -1,6 +1,6 @@
 # for-loop-empty-condition-parse-error
 
-Found by the box 19 Opus native scout, 2026-12-06, on master 8101973c9 and the unmerged stack181 (pre-existing; reproduced on both).
+Found by the box 19 Opus native scout, 2026-12-06, on master 9e1e9910c and the unmerged stack181 (pre-existing; reproduced on both).
 
 - Type: false refusal (C accepts) + poor diagnostic (dumps ~30 expected tokens)
 - Severity: LOW. Possibly deliberate, but nothing in doc/ or internal/ says so - confirm before building.

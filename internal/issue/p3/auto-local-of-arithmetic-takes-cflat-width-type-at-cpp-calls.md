@@ -1,7 +1,7 @@
 # auto local of an arithmetic expression deduces CFlat's width type at C++ template calls
 
 Integer half: Fixed in `cflat/MainListener_Declarations.cpp:MainListener::ParseDeclaration(DeclarationSpecifiersContext*, InitDeclaratorListContext*, ...)`.
-Box 19 AUTOSHIFT (8101973c9) extended the integer half to shifts, bitwise ops, unary ~ - + and literal `?:` arms
+Box 19 AUTOSHIFT (9e1e9910c) extended the integer half to shifts, bitwise ops, unary ~ - + and literal `?:` arms
 (`auto v = lv << 1` is long, clang decltype). Floating half remains open. Regression coverage: `Test/test_cpp_interop.cb` T58 leg 27070, classified by `Test/library/cpp_t27_ptrdiff.hpp::integer_arith_kind`.
 
 Pre-existing (master same); found by the T58 review 5 (2026-10-06).
@@ -25,12 +25,12 @@ Pre-existing, seen in the autoloc review (2026-11-01, master a9e82a96): a direct
 decision: accepted - `auto` is the expression's type and `long` is a C spelling), so the direct call is now the odd one out. Repro
 scratch/repro_keep/autoloc/rev_autoloc_nat_direct.cb (main checkout).
 
-NATLONG 14244fd41 (box 19) closes the native direct-call paragraph above: native overload ranking and a generic `T` take the C
+NATLONG 2db4babd0 (box 19) closes the native direct-call paragraph above: native overload ranking and a generic `T` take the C
 arithmetic identity of the argument, so `nf(l + 1)` picks `nf(long)` like clang (signedness guarded after a test_operators ambiguity).
 Left, pre-existing (NATLONG review, 2026-11-30): `nf(lq - lp)` (pointer difference, ptrdiff_t = long) picks `nf(long long)`;
 `nu(sizeof(l) + 1)` is ambiguous (clang: size_t = unsigned long overload); `nk(int)` / `nk(long long)` with `l + 1` picks `nk(long long)`
 where clang is ambiguous. Corpus scratch/repro_keep/natlong/.
-CLOSED by NATLONG2 8101973c9 (box 19): all three (ptrdiff_t identity for pointer difference, size_t spelling binds
+CLOSED by NATLONG2 9e1e9910c (box 19): all three (ptrdiff_t identity for pointer difference, size_t spelling binds
 nu(unsigned long), nk(int) / nk(long long) with `l + 1` refused as ambiguous like clang).
-Box 19 TERNWIDE review LOW (TERNWIDE landed 8101973c9): `typeof(+em)` on an int-backed enum reports the enum type EI; clang int
+Box 19 TERNWIDE review LOW (TERNWIDE landed 9e1e9910c): `typeof(+em)` on an int-backed enum reports the enum type EI; clang int
 (value right).

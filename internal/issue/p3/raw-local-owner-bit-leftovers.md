@@ -1,11 +1,11 @@
 # Raw-local owner-bit leftovers (T207 review round 1, note 3)
 
-## Fixed by NRAWOWN (5673af676, 2026-11-24)
+## Fixed by NRAWOWN (2c0221a2b, 2026-11-24)
 Item 2 (T207 r2): a local re-owned by `new` inside a braced block and consumed there owns for the rest of that block;
 the borrow state is restored at every block exit and case label (18 shapes, legs Test/test_move.cb testNrawownInBlockSink).
 Still refused: consume after the block, unbraced `if`, reborrow before the sink, store inside `?:`, a case label after
 the store, a sink in a nested loop. Item 3 (loop `if (i == 0) owner = raw;`) still refused - not cheap. Item 1 stays.
-FIXED box 19 NRAWSW (57a203b37): a switch-body local whose declaration is jumped over is default-seeded (zero storage,
+FIXED box 19 NRAWSW (98b1f320e): a switch-body local whose declaration is jumped over is default-seeded (zero storage,
 owner / drop flags clear) before dispatch; the skipped initializer still does not run. Master-equal and not in scope: a
 nested `case` inside a compound under an outer case is not a dispatch entry; identifier labels parse but `goto` does not.
 

@@ -1,6 +1,6 @@
 # `q = g ?? new T(x);` assignment with `g` null only at runtime leaks the fallback (p3)
 
-## Fixed by NRAWOWN (5673af676, 2026-11-24)
+## Fixed by NRAWOWN (2c0221a2b, 2026-11-24)
 Assignment `q = g ?? new T(x);` into an existing same-frame local frees each fallback once (hidden owner in q's frame,
 nulled at q's declaration, off when q escapes or is deleted; legs Test/test_collection_leaks.cb NRAWOWN block).
 Still open: `return g ?? new T(x);` (the caller would need runtime owned-or-borrowed ownership) and the

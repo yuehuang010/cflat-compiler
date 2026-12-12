@@ -28,12 +28,12 @@ Measured picks (same on all six paths; return value = 1-based overload index):
 Remaining:
 - ConstMask hole: a `const C*` to a native class still calls a single non-const native method (no overload set involved).
   Closing it needs const annotations on core containers first (core/list.cb and friends call through const receivers).
-- CLOSED (Box 19 IFACERANK 8c40a467a). Was OPEN, RULED 2026-12-05 below (ambiguous; pinned legs flip): `nullptr` to two pointer overloads picks the first declared on every
+- CLOSED (Box 19 IFACERANK e00e61cbb). Was OPEN, RULED 2026-12-05 below (ambiguous; pinned legs flip): `nullptr` to two pointer overloads picks the first declared on every
   path; clang (and the GENOVLR 2026-10-29 ruling text, "nullptr to two pointer overloads is ambiguous") say ambiguous.
   `struct Pt { int a; }; struct Qt { int b; }; int f(Pt* a) { return 1; } int f(Qt* a) { return 2; }` + `f(nullptr)` -> 1.
   Test/test_interface.cb `iface_ov_pointer_concrete_null` / `iface_ov_pointer_null` assert `f(nullptr)` over
   `{f(int*), f(char*)}` = 11 (the first); those legs pin the pick, so ambiguity waited for the maintainer (ruled below).
-- CLOSED (Box 19 IFACERANK 8c40a467a, per-argument enum backing rank). Was OPEN, RULED 2026-12-05 below (identity wins): an unscoped `enum Col : u8` and `u8` tie as exact matches, so declaration order decides, on every path.
+- CLOSED (Box 19 IFACERANK e00e61cbb, per-argument enum backing rank). Was OPEN, RULED 2026-12-05 below (identity wins): an unscoped `enum Col : u8` and `u8` tie as exact matches, so declaration order decides, on every path.
   `enum Col : u8 { R = 1, G = 2 }; int f(u8 a) { return 1; } int f(Col a) { return 2; }` + `Col v = Col.G; f(v)` -> 1
   (clang 2, exact). Reversed declarations `int f(Col a) {..2} int f(u8 a) {..1}` + `u8 u = 1; f(u)` -> 2 (clang 1:
   u8 -> Col is not implicit). No ruling covers enum-vs-backing-type ranking.
@@ -74,7 +74,7 @@ result changes for programs that declared the other overload first. NOT decided:
 is the only candidate (unchanged today).
 
 RULED 2026-12-05 (maintainer, accepted the rule-issues pick; PARENT MEANING, clang's verdict + PRECEDENT 2026-10-13 "any -> bool
-stays implicit"; proposed 2026-11-23), CONVPTR residue (CLOSED - Box 19 IFACERANK 8c40a467a: test_cpp_interop.cb convPtrCfBool = 46,
+stays implicit"; proposed 2026-11-23), CONVPTR residue (CLOSED - Box 19 IFACERANK e00e61cbb: test_cpp_interop.cb convPtrCfBool = 46,
 err_cpp_class_pointer_ctor_copy_init.cb expects the convPtrCf2 ambiguity; re-verified 2026-12-06 CONVPTR probe = clang): a CFlat callee `cfx(RBool)` given a `Foo*` converts pointer -> bool ->
 RBool like clang (46) instead of being refused, and `cf2(R)` / `cf2(RBool)` with both viable is AMBIGUOUS like clang instead of
 picking R. Rejected: keeping the refusal / the silent R pick. Test consequence: value leg 46, one err_ leg for the ambiguous pair

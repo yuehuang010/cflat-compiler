@@ -1,11 +1,11 @@
 # fixed-string-array-assign-misleading-diagnostic
 
-Found by the box 19 Opus scout SCOUTCTL, 2026-12-06, on master 8c40a467a.
+Found by the box 19 Opus scout SCOUTCTL, 2026-12-06, on master e00e61cbb.
 
 - Type: misleading diagnostic
 - Severity: LOW
 
-MOSTLY CLOSED (Box 19 STRARRDIAG 13ff3daa5, landed 2026-12-07): copy / move / assignment of a whole fixed array of an
+MOSTLY CLOSED (Box 19 STRARRDIAG f71830dec, landed 2026-12-07): copy / move / assignment of a whole fixed array of an
 owning element type now reports one message ("cannot copy or move a whole fixed array ... owns a resource. Assign the
 elements one by one instead."). Residue: `unique<int>[2] b = a;` and `= move a` still give their older unique-specific
 messages (they fire before the new check). Whole-array copy / move support itself still needs a ruling.

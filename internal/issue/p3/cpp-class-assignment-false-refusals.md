@@ -4,9 +4,9 @@
 call-result source (`a = ra.mkPub();` 109 - a register-returned class, any spelling: namespace / static /
 member function, CFlat generic, field / `*p` / element destination, chained) and the prvalue destination
 of a class with a user-declared copy / move operator= (`(ra.mkPub() = b).v` 107, counts match clang).
-Status 2026-12-06: item 4 CLOSED by ruling (keep cflat's text, no change); item 5 CLOSED (Box 19 REFASGN 8101973c9); item 6 CLOSED
-(Box 19 PRVASGN 8c40a467a). Only item 7 (evaluation order) is open. Earlier text: items 4, 5 and 6 each needed a maintainer ruling; 7 is an evaluation-order gap. Item 2 (`[cpp]`
-struct assignment, member-wise, `h = g` needs move) and SLICEPICK k_assign_mv landed in 57a203b37 (CPPASSIGN).
+Status 2026-12-06: item 4 CLOSED by ruling (keep cflat's text, no change); item 5 CLOSED (Box 19 REFASGN 9e1e9910c); item 6 CLOSED
+(Box 19 PRVASGN e00e61cbb). Only item 7 (evaluation order) is open. Earlier text: items 4, 5 and 6 each needed a maintainer ruling; 7 is an evaluation-order gap. Item 2 (`[cpp]`
+struct assignment, member-wise, `h = g` needs move) and SLICEPICK k_assign_mv landed in 98b1f320e (CPPASSIGN).
 
 **Fixture** (`opeq.hpp`, used by every repro below):
 
@@ -33,7 +33,7 @@ Test/errors/err_cpp_move_only_lvalue_assign.cb:33 (`t = c > 0 ? a : b;`, pinned 
 would split the join from the plain `t = a` leg (line 24, same pin). Taking clang's text means
 rewriting those legs for every lvalue spelling together.
 
-**5. CLOSED (Box 19 REFASGN 8101973c9). Kept accepted until the 2026-12-05 ruling below is built (wrongly accepted vs clang):** a class whose assignment clang
+**5. CLOSED (Box 19 REFASGN 9e1e9910c). Kept accepted until the 2026-12-05 ruling below is built (wrongly accepted vs clang):** a class whose assignment clang
 implicitly deletes because of a reference member (`struct BraceRefInner { int& r; int v; double d; };`
 in Test/library/cpp_interop_ref_member.h) still assigns in cflat, rebinding `r`; clang says `object of
 type 'cppref::BraceRefInner' cannot be assigned because its copy assignment operator is implicitly
@@ -43,7 +43,7 @@ stable;`, loop overwrites, r4 forms) assign such aggregates to test reference-es
 like clang means rewriting those legs; a class with a user-declared copy constructor and a reference member
 was already refused before CPPOPEQ.
 
-**6. CLOSED (Box 19 PRVASGN 8c40a467a). Prvalue destinations kept on the old path (pinned):** clang accepts `(ra::mkTriv() = b).v`
+**6. CLOSED (Box 19 PRVASGN e00e61cbb). Prvalue destinations kept on the old path (pinned):** clang accepts `(ra::mkTriv() = b).v`
 (`struct Triv { int v = 1; }`, implicit copy assignment) and `box[0] = box[0]` on `cpppa::ImplicitBox`;
 cflat refuses both with `Left side of assignment is not an addressable lvalue.`, pinned by
 Test/errors/err_cpp_proxy_assign_refused.cb (first leg). A class with no user-declared copy / move operator= (`cpppa::ProxyInt`, only `operator=(int)`) also keeps

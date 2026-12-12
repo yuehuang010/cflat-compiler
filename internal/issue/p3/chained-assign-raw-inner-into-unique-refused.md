@@ -4,7 +4,7 @@ Bucket: p3 (usable-surface gap) + one silent leak (see item 2)
 
 Status 2026-12-06: the RULED 2026-12-05 model below is fully built. (a) a pointer parameter adopts (2026-11-18); (b) raw fields /
 globals never own (by design, the split-form leaks below are the user's leak), and the chain `outer = h.raw = new PS()` follows its
-split form - CLOSED (Box 19 CHAINRAW 8101973c9: raw field / global middle chain 1 / 1 -> 1 / 0, HolderD twin 1 / 1, no double free).
+split form - CLOSED (Box 19 CHAINRAW 9e1e9910c: raw field / global middle chain 1 / 1 -> 1 / 0, HolderD twin 1 / 1, no double free).
 Still open (the one bug the ruling leaves): a by-value lambda capture of an adopted parameter drops the adoption and leaks:
 ```cflat
 import "cruntime.cb";
@@ -14,7 +14,7 @@ int use(PS* p) { return p->value; }
 void f(PS* p) { p = new PS(); Lambda<int()> l = () => { return use(p); }; int x = l(); }
 extern int main() { PS x; f(&x); printf("%d / %d\n", constructs, destructs); return 0; }
 ```
-master 8c40a467a (`--run`) prints 2 / 0; expected 2 / 1 (the adopted object released at f's exit; `x` dies after the print).
+master e00e61cbb (`--run`) prints 2 / 0; expected 2 / 1 (the adopted object released at f's exit; `x` dies after the print).
 Without the lambda (`int x = use(p);`) it prints 2 / 1.
 
 History (pre-ruling text, kept as record):
@@ -89,7 +89,7 @@ History (pre-ruling text, kept as record):
    meaning - the chain with a raw field in the middle goes 1 / 1 -> 1 / 0 with the split-form twin beside it, and a
    destructor-owning twin (HolderD) stays 1 / 1 with no double free. NOT decided: a diagnostic for a raw field that is
    assigned `new` and never freed (not owed); the by-value lambda capture residue of (a) (2 / 1) stays a bug.
-   Probe 2026-12-05 on master 8101973c9 (counting PS ctor / dtor; `struct HolderD { PS* raw = nullptr; ~HolderD() { if (raw !=
+   Probe 2026-12-05 on master 9e1e9910c (counting PS ctor / dtor; `struct HolderD { PS* raw = nullptr; ~HolderD() { if (raw !=
    nullptr) { delete raw; } } }`): `PS* outer = nullptr; Holder h; outer = h.raw = new PS();` 1 / 1; split `h.raw = new PS();
    outer = h.raw;` 1 / 0; the chain with `HolderD h` aborts at scope exit (exit code 133, the object is freed twice).
 

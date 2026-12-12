@@ -13,7 +13,7 @@ Test/test_cpp_interop_template.cb (int Leaf, 57150) and Test/test_cpp_interop_br
 Leaf, 44750). The originally filed `true == bits[0]` wrapper was already keyed sfinae + vector on
 e1c9f2121.
 
-## Fixed by CACHE2 (e3d008aa9, 2026-11-24): the refusal guard
+## Fixed by CACHE2 (15d58fbbc, 2026-11-24): the refusal guard
 CxxIncrementalGroup::UsesOutsideRequestIncludes refuses a wrapper (and the chunk-text functions it calls) whose body
 uses a declaration the request's own includes do not reach, at RequestGeneratedCxxWrapperUncached and in
 ReplayCxxDemandChunks (a refusal fails the whole replay, then the cache-bypassed retry runs). Negative-cached only when
@@ -28,7 +28,7 @@ Also unrecorded: `cxxFunctionOwnerGroup_` keeps only the primary group of the re
 registered a free function. Import harvests (no dependency groups) register nearly all of them;
 no repro of a function registered under a request with dependency groups.
 
-## Carried from cpp-check-mode-cannot-repopulate-type-request-cache (closed by CACHE3 e3d008aa9)
+## Carried from cpp-check-mode-cannot-repopulate-type-request-cache (closed by CACHE3 15d58fbbc)
 
 CACHE3 made --check persist type-request entries (warm --check on test_cpp_interop.cb parses 3 headers, was 96) and
 keys warm-served refusals by (failure scope, error location, mangled innermost instantiation, error line) so a warm

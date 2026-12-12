@@ -1,6 +1,6 @@
 # CFlat call into a C++ callee-destroyed by-value class parameter skips the move ctor
 
-The [cpp] override half is fixed. OVRMOVE (2026-11-19) and then OVRDBL (box 19, a65bb3ce0) did it:
+The [cpp] override half is fixed. OVRMOVE (2026-11-19) and then OVRDBL (box 19, 5d2843616) did it:
 C++ dispatch into an override now enters a cloned body entry that does not destroy the parameter
 (`CloneOverrideBodyKeepingParams`, gated per override by `CxxOverrideHasNonDestroyingEntry`). The
 repro below now gives 108/1/0/2, matching clang. The T331 33101/33102 and T340 34003 Windows pins

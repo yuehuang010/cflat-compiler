@@ -6,7 +6,7 @@ function template's parameter when every argument already has its selected param
 later arguments (narrowing, derived-to-base, `?:` of a derived class) keeps the wrapper, so C++
 converts it; that path is correct in value but still makes the one extra move master made.
 
-Fixed by PRVARG2 (6e9c57ecb, 2026-11-24; legs bridge PRVARG block 44697-44720): non-constant scalar default
+Fixed by PRVARG2 (2c561d55b, 2026-11-24; legs bridge PRVARG block 44697-44720): non-constant scalar default
 `int z = side()`, class default `Ev z = Ev(3)` (both built at the call site, after the explicit arguments and after any
 converted later argument), string literal bound to `U&&`, operator-named templates (clang's selected-is-operator fact,
 cached as "scop", replaces the `.operator` text gate), narrowing / scalar conversions of a later argument, derived-to-base
@@ -14,7 +14,7 @@ as the LAST explicit argument, function-pointer / array-pointer defaults (helper
 repeated call to an already-registered template wrapper. `Sm` (trivial dtor, non-trivial move) already matched clang.
 A failed helper request falls back to the wrapper (CxxIncrementalGroup MaterializeReachable lends the TU as CurContext).
 
-Fixed by TDEF (35ae11e32, 2026-11-26; legs Test/test_cpp_interop.cb 13674-13688): a T-dependent class default
+Fixed by TDEF (74b15fd1f, 2026-11-26; legs Test/test_cpp_interop.cb 13674-13688): a T-dependent class default
 (`const T& r = T(8)`, `T r = T(8)`, `T&& r = T(8)`, `T{}` whose ctor has its own default), free or member template, is
 captured as the selected specialization's instantiated default; a later same-class argument bound to `const T&` counts
 as exact. A ctor default holding `__builtin_LINE()` / source_location stays on the wrapper (re-evaluation would move it).
@@ -23,7 +23,7 @@ Still one extra move or open (clang++ -std=c++20 oracle; probes scratch/repro_ke
 
 - C variadic template `cvv(T x, int n, ...)` with a later call (m1 d2; clang m0 d1). Blocked: the direct route would
   pass a non-trivial class by value to a C variadic, and the NON-template `nt_cvv(Ev(1), 2, side())` already segfaults
-  on master (Ev passed as i32) - that crash needs its own fix first. Scout 2026-12-05 (master 3014e9be2): `nt_cvv` no longer
+  on master (Ev passed as i32) - that crash needs its own fix first. Scout 2026-12-05 (master 5721567a2): `nt_cvv` no longer
   segfaults, = clang 112/304 (repro scratch/scout1205/cvvabi/cv.cb) - the template route may be unblocked; re-probe `cvv`.
 - Member-template calls with a converting later argument stay on the wrapper (m1 d2): legs
   Test/test_cpp_interop.cb 47155 / 47157 pin m1 d2; dropping the `memberTemplate` hold in directConversion gives m0 d1

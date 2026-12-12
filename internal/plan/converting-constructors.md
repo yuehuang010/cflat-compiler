@@ -3,9 +3,9 @@
 Status: RULED 2026-09-26. Phases 1 + 3 landed (shared resolver
 `LLVMBackend::ConvertThroughCxxConvertingCtor`, C++ class targets at init, assignment, field /
 element store, return, brace element); phase 2 part A (native CFlat init, `=`, field / element store,
-brace element, field default, return) landed 5673af676 (CONVCTOR2); phase 2 part B (native call arguments:
+brace element, field default, return) landed 2c0221a2b (CONVCTOR2); phase 2 part B (native call arguments:
 user-defined conversion ranked below every standard one, position-aware ambiguity, function values / lambdas, param
-defaults; unconvertible struct defaults refused) landed 5673af676 (CONVCTOR3); phase 4 (docs) open. Known CONVCTOR3
+defaults; unconvertible struct defaults refused) landed 2c0221a2b (CONVCTOR3); phase 4 (docs) open. Known CONVCTOR3
 divergences from clang, all from point 4 (CFlat call rules): os/od/om/on cells in the CONVCTOR3 matrix
 (scratch/repro_keep/convctor3/); a constant-zero struct DEFAULT (`Meters m = 0`) is refused pending the native
 constant zero ruling below (master emitted invalid IR).

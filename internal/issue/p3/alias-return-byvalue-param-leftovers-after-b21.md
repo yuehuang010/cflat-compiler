@@ -43,7 +43,7 @@ RULED 2026-10-01 (maintainer): item 5 RATIFIED - an extern "C" callee owns its b
   accepted as today.
 
 
-## Box 18 ALIASRET 57a203b37 (2026-11-28)
+## Box 18 ALIASRET 98b1f320e (2026-11-28)
 
 Closed: item 1 - a read of an alias local `x` (whole, passed to a call, a field passed by value, an owning / pointer
 field, a method on a field) after an owning store into its origin (`a.u = ...`, `a = ...`, holder paths) is refused
@@ -57,9 +57,9 @@ kills like `move y.u`. Needs a ruling: c02 `x.u = nr(9)` through the alias doubl
 n6 `T x = f(f(a));` double-frees; `G<T> gpass(G<T> w) { return w; }` module verify (x08.cb); alias return of a struct
 holding a C++ class field module verify (s17b.cb). Corpus scratch/repro_keep/aliasret/ (rev_aliasret/c/, aliasret_tmp/).
 
-Box 18 NESC 57a203b37 (2026-11-28): n6 `T x = f(f(a));` double free CLOSED (alias slots own only the temps that flowed in).
+Box 18 NESC 98b1f320e (2026-11-28): n6 `T x = f(f(a));` double free CLOSED (alias slots own only the temps that flowed in).
 
-## Box 18 ALIASRET2 57a203b37 (2026-11-28)
+## Box 18 ALIASRET2 98b1f320e (2026-11-28)
 
 Closed: x08 (`G<T> gpass(G<T> w) { return w; }` module verify - the generic pre-scan runs before the alias-return check;
 every generic cell = its non-generic twin, nested `G<G<T>>` too); s17b (alias return of a struct holding a C++ class field
@@ -72,7 +72,7 @@ parameter"); the CFlat-field twin `useQS(x)` stays a borrow (rule A: the by-valu
 kill (c/a4.cb), a pointer taken before the store `I2* ip = &x.inner;` reads freed memory (c/n2.cb). Corpus
 scratch/repro_keep/aliasret2/.
 
-## Box 18 ALIASRET3 57a203b37 (2026-11-28)
+## Box 18 ALIASRET3 98b1f320e (2026-11-28)
 
 FIXED: a4 - an owning store at a run-time index kills the whole indexed array field (`a.arr[i].u = ...`, nested arrays,
 loop indexes); a run-time-index read takes only that array field, so a store into a disjoint field no longer refuses it.
@@ -87,7 +87,7 @@ f02, which is correct - telling them apart needs k's value); a `?:` pointer betw
 (run-time offset); `ip = ip`; a helper returning its argument (`idp(&x.inner)`); pointer-to-pointer and pointers stored in
 struct fields; a lambda capturing ip. Items c02 and 2 (Windows) still open. Corpus scratch/repro_keep/aliasret3/.
 
-## Box 19 ALIASRET4 a65bb3ce0 (2026-11-29)
+## Box 19 ALIASRET4 5d2843616 (2026-11-29)
 
 FIXED from the list above: a `?:` of address-of arms (each arm its own byte range; an arm on another local, a global or
 a static is another object), `ip = &x.arr[i]` (whole array field), `jp = ip` / `ip = ip` copies, and a visibly-identity
@@ -96,14 +96,14 @@ memory): f02h; an if/else rebind of the same pointer (`if (k) ip = &x.f; else ip
 plain reassignment stays untracked (same rule as the loop mix); `n0 ?? &x.inner` (temp-slot join); a later helper written
 `return (p);` or with a default argument; pointer-to-pointer, pointers in struct fields, lambda capture. Corpus
 scratch/repro_keep/aliasret4/.
-ALIASRET5 a65bb3ce0 FIXED: a later helper `return (p);` / with a default argument; `??` temp-slot stores are join arms
+ALIASRET5 5d2843616 FIXED: a later helper `return (p);` / with a default argument; `??` temp-slot stores are join arms
 (null arm holds no bytes, another object skipped). Ruled join cost (same as `?:` on master): `n0 ?? &x.inner` with a
 tracked non-null n0 and a mid-chain `??` refuse correct programs. Still open: a STORE through a `??` / `?:` pointer
 (`pp = n0 ?? &a; pp->inner.u = ...`); parameter / global / call-result left sides. Corpus scratch/repro_keep/aliasret5/.
-ALIASRET6 a65bb3ce0 FIXED: a store through a `??` / `?:` join, a copied pointer or a helper result kills each span, not
-the hull; global and chain left sides. ALIASRET7 a65bb3ce0 FIXED the acyclic plain two-place rebind (`ap = &a; if (..) ap = &o;` then a store
+ALIASRET6 5d2843616 FIXED: a store through a `??` / `?:` join, a copied pointer or a helper result kills each span, not
+the hull; global and chain left sides. ALIASRET7 5d2843616 FIXED the acyclic plain two-place rebind (`ap = &a; if (..) ap = &o;` then a store
 through ap kills each reaching place; per-store-instruction tracking; a use in a loop that stores the slot keeps
-master's unknown). ALIASLP a65bb3ce0 FIXED the rebind in a loop across the back edge (o_lp3; loop-carried store targets).
+master's unknown). ALIASLP 5d2843616 FIXED the rebind in a loop across the back edge (o_lp3; loop-carried store targets).
 Left: the first-pass place set is path-insensitive, so unioning it with the back-edge places falsely refuses test_move
 `arf_origin_pointer_repointed_in_loop` (store guarded by `k==1`) - needs path sensitivity, tried and reverted. Still open: copy-carried multi-place
 sets, read-side multi-place pointers (scratch/repro_keep/aliasret7/); parameter / call-result left sides (use-after-free, needs a ruling); `c_store_through_o` is a

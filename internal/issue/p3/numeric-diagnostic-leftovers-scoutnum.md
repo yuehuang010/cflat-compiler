@@ -7,12 +7,12 @@ Found by the box 19 Opus scout (SCOUTNUM), 2026-12-06; reproduces on master and 
 - Type: diagnostics / docs
 - Severity: LOW
 
-1. CLOSED (Box 19 NUMDIAG 8c40a467a, landed 2026-12-06: integer -D defines typed as their literal, u64 kept unsigned as a value arg).
+1. CLOSED (Box 19 NUMDIAG e00e61cbb, landed 2026-12-06: integer -D defines typed as their literal, u64 kept unsigned as a value arg).
    Was: `-D` integer defines outside int range silently become strings: `-DA=3000000000`, `-DA=0x80000000`, `-DA=7u` make
    `i64 a = A;` fail "... from a value of type 'pointer' - a pointer is not a number" and `if const (A > 0)` fail "must be a
    compile-time constant". doc/CLI.md only says a whole integer becomes an `int` macro. Either widen to i64 / honour the suffix
    or name the overflow in the error.
-2. CLOSED (Box 19 NUMDIAG 8c40a467a, landed 2026-12-06: value-arg range errors anchor at the use).
+2. CLOSED (Box 19 NUMDIAG e00e61cbb, landed 2026-12-06: value-arg range errors anchor at the use).
    Was: Value-argument range errors point at the template, not the use: `struct VU<u8 N> {...}` at line 2 and `VU<300> a;` at line
    9 report `(2,0): value argument '300' is outside the range of 'u8'`. Should anchor at line 9.
 3. doc/LANGUAGE.md disagrees with the compiler (the compiler matches C each time) - needs a doc fix or a ruling:

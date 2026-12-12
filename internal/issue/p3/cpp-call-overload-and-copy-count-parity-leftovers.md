@@ -7,9 +7,9 @@ candidate binds, a tie is refused as ambiguous and a stand-in's win keeps the CF
 function templates and hidden friends; a CFlat generic stands in with its own `template <class T0> f(T0)` shape;
 legs CallresTake..CallresGenericShape, Test/errors/err_cpp_adl_visible_ambiguous.cb).
 
-COPYCOUNT (6e9c57ecb, 2026-11-24) fixed items 1 (member set beside a member template, `?:` and prvalue arguments),
+COPYCOUNT (2c561d55b, 2026-11-24) fixed items 1 (member set beside a member template, `?:` and prvalue arguments),
 2 (non-final reference pack deduces empty: 1010) and 6 (classes without a destructor: defaulted class parameter and
-`?:` prvalue arms build in place), legs 13640-13655. Item 3 measured at parity on 6e9c57ecb (6 / 7 11020) and is
+`?:` prvalue arms build in place), legs 13640-13655. Item 3 measured at parity on 2c561d55b (6 / 7 11020) and is
 dropped. Still open: items 4 and 5 below; `Host2.mr(const C&)` beside a template (37/1 vs clang 137/102); a ternary into
 `hov(H)` / `hov(long)` refused "no overload"; PRE-EXISTING (COPYCOUNT review): `ddefp(D a, int k = dprobe())` 250/1023
 vs clang 50/1001, an lvalue derived slice with a later write 20506/200 vs 10506/100, unbound by-value functions in a
@@ -56,7 +56,7 @@ namespace rv   // item 4
    `template <class T> int rv::gd(const T&)`: CFlat pick 1, clang ambiguous) and a generic not yet instantiated for the call (`g1<T>(T* a)` called
    with a value beside `template <class T> int rv::g1(T)`: refused "no overload", clang 2) are skipped too.
 
-5. ADL through a conversion operator: ADLCONV 14244fd41 (box 19) - when the `__cflat_udc_*` wrapper has exactly one fitting
+5. ADL through a conversion operator: ADLCONV 2db4babd0 (box 19) - when the `__cflat_udc_*` wrapper has exactly one fitting
    C++ target and the by-value class parameter is reached only through a by-value `operator T()`, the caller builds T with the
    copy-init ctor wrapper, destroys it at its own full-expression end (and on unwind) and calls the target directly:
    `observe(cv(u))` = clang 51001 (legs 69901-69913). Left: an `operator T&()` referent into a by-value T still dies in the

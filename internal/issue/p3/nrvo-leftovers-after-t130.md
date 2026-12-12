@@ -71,7 +71,7 @@ clang parity). (By-value argument temp extra move fixed by T231.)
   `construct_at(ps, MkP(3))` with ps a CFlat struct pointer is refused "cannot assign a struct value to a pointer
   variable" (master too).
 
-## Box 18 AGGELIDE 57a203b37 (2026-11-28)
+## Box 18 AGGELIDE 98b1f320e (2026-11-28)
 
 Closed: "Still open" item 3 (function-pointer parameter `{ mkfp(f), 1 }`, C++ / CFlat function / non-capturing lambda /
 function value: 2/1001 = clang; the wrapper takes the callable as `void *`) and item 4 (CFlat callee taking a C++ class by
@@ -82,7 +82,7 @@ temp); `{ C(3), rb(C(1)), 1 }` order rule; `CHHolder{ CHolder(mkfp(inc)) }` (fun
 param refused (clang 5/2002); `{ keep(C(1)), 1 }` with a moving callee 22/2024 (clang 12/2013); interface `{ ip.rb(C(1)), 1 }`
 not captured 12/2013 (clang 2/2002). Corpus scratch/repro_keep/aggelide/.
 
-## Box 18 AGGELIDE2 57a203b37 (2026-11-28)
+## Box 18 AGGELIDE2 98b1f320e (2026-11-28)
 
 Closed (= clang): interface callee as an aggregate element `{ ip.rb(C(1)), 1 }` 2/2002 (CallInterfaceMethod captures into the
 brace wrapper; receiver not a temporary, not `?.`); a moving CFlat callee `{ keep(C(1)), 1 }` 12/2013; a deleted copy/move
@@ -95,7 +95,7 @@ a plain call `ncv(mknc(5))` with a deleted copy/move param refused (clang 5/1001
 `getI(ra).rb(nt(3))` not captured; `{ ip.rb(C(1)), setg(50) }` not captured (11/2013 vs 1/2002). Corpus
 scratch/repro_keep/aggelide2/.
 
-## Box 18 AGGELIDE3 57a203b37 (2026-11-28)
+## Box 18 AGGELIDE3 98b1f320e (2026-11-28)
 
 FIXED (the four AGGELIDE2 residue items): a method call as the sole brace element through a variable root's CFlat struct /
 interface type; a CFlat / struct-method / interface callee nested in a C++ ctor argument (first argument of the first

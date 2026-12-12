@@ -6,7 +6,7 @@ lifetime extension, `{ r = move x }`, and nested aggregates landed in REFMEM (1c
 clang++ -std=c++20 is the oracle. Repros: scratch/repro_keep/refmem/ and scratch/repro_keep/t47/.
 
 
-REFMEM3 (6e9c57ecb, 2026-11-24) fixed, for the filed shapes: the DIRORD brace form `T t{s, C(2)}` / `{C(1), C(2)}`
+REFMEM3 (2c561d55b, 2026-11-24) fixed, for the filed shapes: the DIRORD brace form `T t{s, C(2)}` / `{C(1), C(2)}`
 (local, declarator, field / param / global lvalue elements, `new T{...}` incl. throw; legs 57015-57021, 57025-57027),
 the mutable-reference by-value param `one(R(x)) + cref2(...)` (R dies at the end of the full-expression = clang; locals,
 args, aliases, CFlat globals, `RC(C&)`; legs 57120 / 57121) and the extra copy + destroy of a class prvalue element into
@@ -17,7 +17,7 @@ keep master's order: `{move s, bump(s), C(2)}` 402 (clang 102), a defaulted-argu
 a CFlat global by reference, `{s, side(), C(x++)}`, a template callee, AR3 `const C&` member temp (72 2 11 vs 11 72 2),
 aggregate `AC4{s, bump(s), s, C(2)}` 4042 (clang 1042) - probes scratch/repro_keep/braceord/; TRR / TRV / overloaded TP / converting `{C(1), D(2)}` keep
 master's extra move; a positional `T(args)` element with a class-prvalue argument keeps master's path (+1 move, T copy);
-overloaded `(C,C)` / `(int,int)` ctors; `R(b.f)` / `R(arr[i])` / `R(*p)` / C++ global / C++ field are fixed by REFMEM4 (6e9c57ecb, legs
+overloaded `(C,C)` / `(int,int)` ctors; `R(b.f)` / `R(arr[i])` / `R(*p)` / C++ global / C++ field are fixed by REFMEM4 (2c561d55b, legs
 57122-57132; a C++-global index `garr[gidx]`, a side-effecting index and mixed-arg ctors `RC2(K&, int)` stay eager); the bound temporary of a ref-member aggregate is destroyed before the member (33 32 vs clang 32 33); a
 ternary temporary bound to a reference member is not lifetime-extended (REFMEM3 review, master same).
 Repros: scratch/repro_keep/refmem3/.
@@ -31,11 +31,11 @@ Repros: scratch/repro_keep/refmem3/.
 2. Function-reference members landed REFFN (ef83ffa02): a named function or an existing C++ function reference binds, a
    function-pointer value is refused. RULED 2026-10-29 (main session, from precedent; maintainer may veto): `{ &f, 5 }` and `{ (function<int(int)>)f, 5 }` stay ACCEPTED - working
    as intended (T478: `&f` on a named function is the function value; no runtime risk; clang's pointer-prvalue refusal is a
-   spelling rule). No err leg. CLOSED (REFFN2 probe 2026-12-03, = clang on master since REFPARAM 57a203b37): a function template
-   specialization `q.tf<int>` and a ternary `c ? f : g` element. REFFN2 (stack77 7678d026b, landed) closes the template-id ternary arm, `new FR{...}` / `new FR(...)`, named `new FR{ f = ... }` / `new IR{ r = x }`, and
+   spelling rule). No err leg. CLOSED (REFFN2 probe 2026-12-03, = clang on master since REFPARAM 98b1f320e): a function template
+   specialization `q.tf<int>` and a ternary `c ? f : g` element. REFFN2 (stack77 07cfa11cd, landed) closes the template-id ternary arm, `new FR{...}` / `new FR(...)`, named `new FR{ f = ... }` / `new IR{ r = x }`, and
    `IR(x, 2)` now aliases x. Open (= master): the `int&` rvalue refusal names `__cflat_dbrace_<hash>`; `new IR(5, 2)` says "no constructor
    taking 2 argument(s)"; `new AGS{ Tr(3), 2 }` (class member) refused, its paren form +1 move; a function name into a C++
-   `int (&)(int)` parameter refused - CLOSED by FNREFARG (stack80 7678d026b; also call results returning a function
+   `int (&)(int)` parameter refused - CLOSED by FNREFARG (stack80 07cfa11cd; also call results returning a function
    reference, refs to function pointers refused). C++ ctor taking `int (&)(int)` / `int (&&)(int)` CLOSED by FNREFCTOR (stack82;
    member fn refs located by a constant-offset walk over the _Z global record, unions refused). FNREFCTOR residue: a fn-ref
    member reached through a union (`union U1 { SF s; long x; }; ghus.u.s.f`, anonymous-union `ghau.s.f`) refused at C1/CR
@@ -45,34 +45,34 @@ Repros: scratch/repro_keep/refmem3/.
    an implementation choice the implementer makes; schedule it as an opus-tier fix) - clang and CFlat dedupe the record layouts
    (`ghus`/`ghuq`/`ghau` all load as one {i32, union.anon} whose union is a single pointer member), so no IR/offset walk can
    separate `u.s.f` (fn ref) from a fn-pointer sibling `u.q`; a fix needs the declared C++ type of the member-access chain on
-   TypeAndValue (+ --init round-trip). Probes: scratch/repro_keep/fnunion/. NBCONST (stack86 3014e9be2): a nested brace that drops const into an
+   TypeAndValue (+ --init round-trip). Probes: scratch/repro_keep/fnunion/. NBCONST (stack86 5721567a2): a nested brace that drops const into an
    `int&` aggregate member (`ttake<RA>({get().value})`, `CRA({get().value})`, temp / new / overloaded) is refused = clang. Open (=
-   master, NBCONST / KTPAR reviews): NESTAGG (stack89 3014e9be2) CLOSED `takeOutI({{get().value}, 1})` (51) and `LRI({{kc}, {kc}})` (27); NESTAGG2 (stack93 3014e9be2) CLOSED `{{}, 2}`,
+   master, NBCONST / KTPAR reviews): NESTAGG (stack89 5721567a2) CLOSED `takeOutI({{get().value}, 1})` (51) and `LRI({{kc}, {kc}})` (27); NESTAGG2 (stack93 5721567a2) CLOSED `{{}, 2}`,
    three-level nesting, base-class aggregates (bases first), array members (incl. brace elision), non-explicit-ctor members = clang. Was: `takeOutI({{get().value}, 1})` refused "scalar values of one type" (clang 51); `LRI({{kc}, {kc}})`
-   refused (clang 27); refusals through `__cflat_tpl_<hash>` wrappers printed the raw name - CLOSED by TPLNAME (stack90 3014e9be2: owner names) +
-   CANDLIST (stack90 3014e9be2: candidate lists print `owner(<generated wrapper: parameters omitted>)`; residue low: the member brace
-   candidate site is unregistered, the declared signature is not recovered, Call arguments are omitted); CREFID (stack87 3014e9be2) closed the identity cell (a nested lvalue element binds the caller's object = clang); a `const int&` member binds the wrapper's by-value copy, not the caller's object (identity 5 vs clang 15). CGSIB (stack90 3014e9be2) + CGSIB3 (stack90 3014e9be2, cache 429) CLOSED the const PLAIN
+   refused (clang 27); refusals through `__cflat_tpl_<hash>` wrappers printed the raw name - CLOSED by TPLNAME (stack90 5721567a2: owner names) +
+   CANDLIST (stack90 5721567a2: candidate lists print `owner(<generated wrapper: parameters omitted>)`; residue low: the member brace
+   candidate site is unregistered, the declared signature is not recovered, Call arguments are omitted); CREFID (stack87 5721567a2) closed the identity cell (a nested lvalue element binds the caller's object = clang); a `const int&` member binds the wrapper's by-value copy, not the caller's object (identity 5 vs clang 15). CGSIB (stack90 5721567a2) + CGSIB3 (stack90 5721567a2, cache 429) CLOSED the const PLAIN
    argument beside a brace list into `int&` (`C2({1}, kc)`, `fb({1}, kc)`, const CFlat locals/globals/members/enums refused = clang);
-   residue low: a static const member and an enum keep clang's generic wording. DECLREF (stack91 3014e9be2, cache 430) CLOSED the decl/new
+   residue low: a static const member and an enum keep clang's generic wording. DECLREF (stack91 5721567a2, cache 430) CLOSED the decl/new
    sibling slot index (`p3` undeclared) and const-pointee siblings at `const T*` (refusal names the user's argument + C++ parameter).
-   DBRREF (stack92 3014e9be2, cache 433) CLOSED the direct-brace `const T&` sibling copy (identity = clang) and the free-function
-   brace hidden 'p1' name. MBRNAME (stack95 3014e9be2) CLOSED the method brace `m.m({1}, q)` 'p2' / argument 3 text (user argument + declared C++
-   name, instance / static / pointer receiver). DIAGARG (stack104 8101973c9) CLOSED the expression argument
+   DBRREF (stack92 5721567a2, cache 433) CLOSED the direct-brace `const T&` sibling copy (identity = clang) and the free-function
+   brace hidden 'p1' name. MBRNAME (stack95 5721567a2) CLOSED the method brace `m.m({1}, q)` 'p2' / argument 3 text (user argument + declared C++
+   name, instance / static / pointer receiver). DIAGARG (stack104 9e1e9910c) CLOSED the expression argument
    printing '<argument>' (source text now) and the INHERITED method brace call with a const pointee (`d.m({1}, q)`, same text as
-   the direct method); inherited pointer receivers `pm->m({2}, px)` now accepted like clang. XHDR (stack94 3014e9be2, cache 436) CLOSED the cross-header folded C++ global in a brace wrapper
-   ("undeclared identifier"; RegisterCGlobals records the group before every skip, import-order independent). FNREFMEM (stack100 3014e9be2) CLOSED `ghrr.f` R(&&),
+   the direct method); inherited pointer receivers `pm->m({2}, px)` now accepted like clang. XHDR (stack94 5721567a2, cache 436) CLOSED the cross-header folded C++ global in a brace wrapper
+   ("undeclared identifier"; RegisterCGlobals records the group before every skip, import-order independent). FNREFMEM (stack100 5721567a2) CLOSED `ghrr.f` R(&&),
    virtual-base `gdv.f` (dynamic vbase offset), unnamed-struct `gan.s.f`, prvalue `mk().f` into ctors (= clang; taker / ownership
    sinks stay refused by ruling). Pre-existing: a CFlat `alias function<>` struct field (lambda or fn pointer) into
    `fnrefctor.CA(h.g)` compiles and crashes rc 139: `import cpp "cpp_interop_ref_member.h"; struct H { int k = 0; alias function<int(int)> g; };`
    `function<int(int)> fa = (int x) => { return x + 2; }; H h = { k = 1, g = fa }; fnrefctor.CA c = fnrefctor.CA(h.g);` (also
    with `fa = fnrefctor.fp1`); clang refuses the twin (int (*&)(int) field into int (&)(int)). Open (= master): int(*&)(int) member into a fn-ref
-   param, `CP(gref)`, alias of getr()/getpr() into C1/AR brace or CR ctor CLOSED by ALIASFN 3014e9be2 + ALIASFN2 8101973c9 (stack103: an
+   param, `CP(gref)`, alias of getr()/getpr() into C1/AR brace or CR ctor CLOSED by ALIASFN 5721567a2 + ALIASFN2 9e1e9910c (stack103: an
    alias bound to a C++ function reference - global / member / name / `*fnptr` / call result / alias - is marked from its source
-   and passes the code address; getpr refusal kept; the alias-param crash, `*gfpr` rebind and ternary into C1 CLOSED by ALIASFN3 8101973c9 +
-   ALIASFN4 (8101973c9); residue by ruling (b): y_dereflocal_rebind, N1, N8); `AP{gar.f,1}` crash CLOSED by APGARF (stack97 3014e9be2: C++ function-reference member AND global reads no longer
+   and passes the code address; getpr refusal kept; the alias-param crash, `*gfpr` rebind and ternary into C1 CLOSED by ALIASFN3 9e1e9910c +
+   ALIASFN4 (9e1e9910c); residue by ruling (b): y_dereflocal_rebind, N1, N8); `AP{gar.f,1}` crash CLOSED by APGARF (stack97 5721567a2: C++ function-reference member AND global reads no longer
    load through the code address - AP brace, `a.p =`, direct call, `fc.gref(3)`, `CP(fc.gref)` = clang). Also open: `take(*gfp)` / `CR(*gfp)` refused (clang 203),
-   a stored C++ fn ref into `&&` ("takes ownership"). REFDIAG (stack81 7678d026b) names the member in the `int&` rvalue refusal,
-   accepts `new AGS{ Tr(3), 2 }`. Paren `new AGS(Tr(3),2)` +1 move CLOSED by AGSMOVE (stack84 3014e9be2); "argument N" counts flattened
+   a stored C++ fn ref into `&&` ("takes ownership"). REFDIAG (stack81 07cfa11cd) names the member in the `int&` rvalue refusal,
+   accepts `new AGS{ Tr(3), 2 }`. Paren `new AGS(Tr(3),2)` +1 move CLOSED by AGSMOVE (stack84 5721567a2); "argument N" counts flattened
    leaf elements under nested braces (wording). Repros scratch/repro_keep/reffn/, scratch/repro_keep/refdiag/.
 3. Refused contexts landed REFCTX (483f3b83d): global, `return { r = x }`, call argument, CFlat struct field, array
    element names. Residue (conservative refusals, clang accepts; repros scratch/repro_keep/refctx/): return binding to
@@ -112,7 +112,7 @@ Repros: scratch/repro_keep/refmem3/.
    - A conditional mixing a prvalue and an lvalue arm (`c ? D(1) : y`) is refused; clang accepts.
 
 
-## Box 18 REFPARAM 57a203b37 (2026-11-27)
+## Box 18 REFPARAM 98b1f320e (2026-11-27)
 FIXED (= clang value + event order, legs test_cpp_interop.cb 57160-57189, RefparamBraceOrderLegs):
 - item 1: `{move s, bump(s), C(2)}` 402 -> 102 (moved named object takes the BRACEORD copy-at-position slot as a MOVE; also on
   `new K{...}` / `new K(...)` and the paren declaration, source marked moved after the ctor; copy-only class falls back to its
@@ -126,7 +126,7 @@ Still open (master = fix unless noted):
 - bound temporary: AR3 `{s, side(), C(2)}` with C(2) bound to a `const C&` member (72 2 11 vs clang 11 72 2); ARM `{C(2), C(3)}`
   extra copy+dtor (2 3 22 32 vs 2 3) - needs a caller-owned extended temp built inside the wrapper.
 - BRACEORD residue: AC3 `{C(4), side(), s}` extra move; `{move mk(3), side(), C(2)}` call-result temp early;
-  `{s, bumpi(x), x++}` and `C(x++)` after `&x` keep master order. REFCALL 57a203b37 FIXED: ordinary call
+  `{s, bumpi(x), x++}` and `C(x++)` after `&x` keep master order. REFCALL 98b1f320e FIXED: ordinary call
   `takeV(move u, bump(u), C(2))` (702 -> 402, all ordinary call forms), C++ / CFlat global brace paths (8082 -> 5082,
   802 -> 502, `bo.gh.s`, static members), later call taking `&h` / `&h.s` / `&s` / `&gs` on a pointer-free object (legs
   57190-57209). Still late (master = fix): `p_ptr`, `p_arr`, `p_hr`, `p_this`, `p_fieldinc`, `bo.hrg.s`, `*bo.pg`, `bo.rg`;
@@ -138,7 +138,7 @@ Still open (master = fix unless noted):
   `{s, C(2)}` 2 11 22 48 (11 2 48), `{C(1), C(2)}` +2.
 - `T3{move s, peek(s), C(2)}` refused "use of moved variable" while the aggregate form is accepted.
 - ternary function element with mismatched signatures / overloads / template-id arm (`k ? bo.tfree<int> : bo.fn1`, clang
-  accepts) refused; since DIAGLEAK 57a203b37 the message names the element, class and demangled arms (no internal wrapper
+  accepts) refused; since DIAGLEAK 98b1f320e the message names the element, class and demangled arms (no internal wrapper
   name). Other paths that can still print a `__cflat_` wrapper name: the `C++ brace constructor call ... (clang: ...)` and
   `C++ initializer_list ... (clang: ...)` lines, and `no overload of '{}'` when the callee is a brace wrapper.
 - deleted-move class `new TDV3{move s, ...}` accepted (clang refuses "call to deleted constructor"), leg 57189 pins master.
@@ -148,7 +148,7 @@ Still open (master = fix unless noted):
   one) - the single-early-dtor description above is stale; `alias bo.CP r = *bo.CP(6).ptr()` dangles (same UB as clang).
 Corpus: scratch/repro_keep/refparam/ (refparam_matrix.md, briefs/refparam_report.md, rev_refparam/).
 
-## Box 18 CXXCALL 57a203b37 (2026-11-28)
+## Box 18 CXXCALL 98b1f320e (2026-11-28)
 
 Closed: thread_local C++ globals (external, dynamic) initialize on first use through a `__cflat_tls_<hash>` accessor
 (every CFlat use routed, "tls" request-cache key); `&tls` in a CFlat scalar or brace/array global initializer refused.
@@ -161,7 +161,7 @@ late (702 vs 402, convI.cb); trivially copyable source into a converting param l
 lvalue (no `move`) copies late (WLv/WLvT); `static inline thread_local` members, internal `static thread_local`,
 `thread_local const C` / `thread_local int` unbound.
 
-## Box 18 CXXCALL2 57a203b37 (2026-11-28)
+## Box 18 CXXCALL2 98b1f320e (2026-11-28)
 
 Closed: a qualified C++ free-function set with a by-value overload refused at registration and a class argument no
 visible candidate takes directly is ranked by clang (takeO picks W, 402; ambiguous sets refused like clang), and
@@ -175,7 +175,7 @@ extra copy (i2ms); the template-sibling clang route skips the pick check (i1nar3
 `operator const int&()` into a double param module verify "Invalid bitcast" (r2opOpRefDM/DL); `operator bool` /
 `const int&` on a plain u late (r2opOpBoolL, r2opOpRefL).
 
-## Box 18 CXXCALL3 57a203b37 (2026-11-28)
+## Box 18 CXXCALL3 98b1f320e (2026-11-28)
 
 Closed: the template-sibling clang route now runs the CFlat pick check on clang's pick (free and member calls): `i1nar3`
 narrowing and `i1refmt` (`move u` into `const C&`) refused like the non-template call; `operator const int&()` (and the
@@ -188,7 +188,7 @@ a `const double&` param, `operator const E&()` into int / double, `operator int*
 matches" (clang 40 / 30 / 20). Still open, outside CXXCALL4: `r2opOpRefDL` (conversion on a plain `u` runs late, 702 vs
 clang 402, same as `r2opOpRefL`). Corpus scratch/repro_keep/cxxcall3/.
 
-## Box 18 CXXCALL4 57a203b37 (2026-11-28)
+## Box 18 CXXCALL4 98b1f320e (2026-11-28)
 
 Closed (all master-equal before): every clang-picked C++ template specialization (lone template, explicit template
 arguments, static member and const member siblings) runs the CFlat pick check - narrowing on a non-deduced parameter and
@@ -203,7 +203,7 @@ E&()` into a `const E&` param refused (clang 1); `operator double&()` into `doub
 bool (no ruling); CFlat's by-value vs `const T&` tie-break where clang says ambiguous (ovPlain / ovLit). Corpus
 scratch/repro_keep/cxxcall4/.
 
-## Box 18 CXXCALL5 57a203b37 (2026-11-28)
+## Box 18 CXXCALL5 98b1f320e (2026-11-28)
 
 FIXED: only the template clang picked marks deduced parameters (same-arity template sets); a pack before the last
 parameter (`fp(Ts..., int b)`) takes no argument; `operator const E&()` binds `const E&` and `operator double&()` binds a
@@ -216,7 +216,7 @@ the no-narrowing ruling (closed by ruling, no code); `operator int()` into a by-
 double: 2 vs clang 1); `ovd` with a CDC / const CDMC argument refused (clang 2); template `operator T&()` into `double&`
 refused (master fails module verification, clang 175). Corpus scratch/repro_keep/cxxcall5/.
 
-## Box 18 CXXCALL6 57a203b37 (2026-11-28)
+## Box 18 CXXCALL6 98b1f320e (2026-11-28)
 
 FIXED: a C++ class converting only to an arithmetic type (`operator int` / `double` / `bool` / `const int&`) no longer
 reaches a by-value C/C++ ENUM parameter (scoped too), at declaration init or at `(E)u`, matching clang, with a specific
@@ -238,7 +238,7 @@ FIXED: a const scalar / enum lvalue binds no non-const arithmetic or enum `T&` (
 second conversion (beats promotion to int / long / double siblings); a temporary receiver of a conversion template calls an
 rvalue-receiver wrapper twin; a `mutable` member and its subobjects of a const object is not a const source and picks `int&`
 over `const int&` (master picked `const int&`) - legs 57279-57285, six refusal blocks.
-CLOSED (Box 19 LVAMB 8c40a467a, landed 2026-12-06): the PBYVAL lvalue ambiguity below. Was: still open, RULED 2026-12-05 (ambiguous like clang; the ruling paragraph is item 23 of cpp-crash-hunt-leftovers-after-cxxcrash.md,
+CLOSED (Box 19 LVAMB e00e61cbb, landed 2026-12-06): the PBYVAL lvalue ambiguity below. Was: still open, RULED 2026-12-05 (ambiguous like clang; the ruling paragraph is item 23 of cpp-crash-hunt-leftovers-after-cxxcrash.md,
 buildable from the parked PBYVAL patch): `ovmc(double)` / `ovmc(const double&)` on a double lvalue picks 2, clang says ambiguous: the fix
 (built, backed out) turns legs 65065 / 65066 (MIX18 r3 "identity binds keep master's pick") into ambiguity errors;
   Box 19 PBYVAL (2026-12-01) rebuilt it: drop the folded-const requirement in `scalarValueConstReferenceMix`
@@ -263,20 +263,20 @@ const): brace / copy-init into an overload set `K(int&)` + `K(const int&)` (46 v
 unsigned long)`, `KO3(int&, int)` + `KO3(const int&, long)`; nested `{c, {2}}` into `K5(int&, int)` binds silently (the
 check skips nested elements); template `T&` constructors refuse a const scalar in copy / paren / `new` forms clang accepts;
 `pr.takeKO(c)` (C++ by-value class parameter from a const int) refused, clang accepts. Corpus scratch/repro_keep/constctor/.
-Scout 2026-12-05 (master 3014e9be2): `takeKO(c)` = clang 56 and the template `T&` ctor with a const int = clang 76 76
+Scout 2026-12-05 (master 5721567a2): `takeKO(c)` = clang 56 and the template `T&` ctor with a const int = clang 76 76
 (scratch/scout1205/constko/ko2.cb, ko3.cb); still open: `K k = c;` / `K k = {c};` into K(int&) + K(const int&) give
 56 46 149 c=99 vs clang 56 56 56 c=6 (wrapper spells arg<P_0, int &>; repro scratch/scout1205/constko/ko.cb + ko.h + ko_twin.cpp).
-CLOSED by CONSTKO 8101973c9 (box 19): `K k = c;` / `K k = {c};` with a const int / enum or a folded const global now
+CLOSED by CONSTKO 9e1e9910c (box 19): `K k = c;` / `K k = {c};` with a const int / enum or a folded const global now
 picks `K(const int&)` (= clang 56 c=6); legs CxxCtorOverConstCopyForms (test_cpp_interop.cb ~57294).
-CLOSED by CONSTENUM 8101973c9 (box 19): a C++ enum through a converting / aggregate constructor `T{v}` (brace elision) matches
+CLOSED by CONSTENUM 9e1e9910c (box 19): a C++ enum through a converting / aggregate constructor `T{v}` (brace elision) matches
 clang (38 cells); a private-member non-aggregate is refused and bool / char narrowing refused (= clang). Records scratch/repro_keep/constenum/.
 
-## Box 19 NEWAGG / NEWAGG2 (NEWAGG landed 8101973c9, NEWAGG2 landed 8101973c9, 2026-12-06) - residue
+## Box 19 NEWAGG / NEWAGG2 (NEWAGG landed 9e1e9910c, NEWAGG2 landed 9e1e9910c, 2026-12-06) - residue
 CLOSED: a scalar into a C++ aggregate field (`struct ADB { double d; }`) is built as `f{v}` at every brace site (local, `new`,
 call argument, return, default argument, method / function<> argument, array element, field default); an aggregate with a
 ctor/dtor member (`struct AGD { DC dc; int k; }`) is accepted with clang's ctor/dtor counts; narrowing (mutable int into a
 double member, const 300 into char) is refused like clang.
-CLOSED by Box 19 AGGARR (landed 8101973c9, 2026-12-06; see the AGGARR section below) - was: a scalar into an ARRAY field of C++ aggregates stored raw bits (array fields skipped
+CLOSED by Box 19 AGGARR (landed 9e1e9910c, 2026-12-06; see the AGGARR section below) - was: a scalar into an ARRAY field of C++ aggregates stored raw bits (array fields skipped
 EmitCxxAggregateScalarInit). CFlat "2.96439e-323 0", clang `{.arr = c}` "6 0". nh.hpp is `namespace nh { struct ADB { double d; }; }`:
 ```cflat
 import cpp "nh.hpp";
@@ -287,10 +287,10 @@ extern int main() { const int c = 6; HA h = {arr = c}; printf("%g %g\n", h.arr[0
 Open, LOW (existing CFlat rule): `fa({g = c})` with H holding a C++ field with a user copy ctor is refused "cannot pass struct
 'H' by value ... must be a variable, a field or another addressable object"; clang accepts.
 
-## Box 19 AGGARR (landed 8101973c9, 2026-12-06) - residue
+## Box 19 AGGARR (landed 9e1e9910c, 2026-12-06) - residue
 CLOSED: a scalar into a fixed ARRAY field of C++ aggregates builds element 0 as `arr[0]{v}` (= clang `{.arr = c}`: "6 0"),
 narrowing refused like clang, 2-D builds [0][0].
-CLOSED (Box 19 ELISION 8c40a467a, brace elision into the first leaf: `{arr = c}` gives 6 0 0). Was: PRE-EXISTING MEDIUM wrong code (native, no C++): a scalar or CFlat-struct element array field with `{arr = c}` stores raw
+CLOSED (Box 19 ELISION e00e61cbb, brace elision into the first leaf: `{arr = c}` gives 6 0 0). Was: PRE-EXISTING MEDIUM wrong code (native, no C++): a scalar or CFlat-struct element array field with `{arr = c}` stores raw
 bits (CFlat "2.96439e-323 0 0", C/clang "6 0 0"):
 ```cflat
 import "cruntime.cb";
@@ -323,7 +323,7 @@ extern int main() { const int c = 6; int v = 0; { HE h = {arr = c}; v = h.arr[0]
 ```
 
 ### Brace elision of a scalar into a struct field / struct array element (ARRFILL, stack135)
-CLOSED (Box 19 ELISION 8c40a467a, landed 2026-12-06): the ruling below is implemented.
+CLOSED (Box 19 ELISION e00e61cbb, landed 2026-12-06): the ruling below is implemented.
 RULED 2026-12-05 (maintainer, accepted the rule-issues pick; PARENT MEANING - the spelling parses and C and C++ agree; clang++
 -std=c++20 twin `{.si = 6}` / `{.sd = c}` / `{.arr = c}` prints `6 0 9 | 6 7 | 6 0 7`): ACCEPT brace elision INSIDE a brace list. A
 scalar given to a struct-typed field, or to a field that is a fixed array of structs, initializes the FIRST LEAF member of that
@@ -338,5 +338,5 @@ print `6 0` on master today, so landing stack135 before the elision run regresse
 NOT decided: a top-level `SD s = c;` stays refused (C and C++ refuse it too; S3); L07 (a scalar into a field whose struct declares
 `operator=(int)`, master 5, ARRFILL refused) is a separate regression question for the ARRFILL landing, not elision; C++ aggregate
 fields already follow clang (AGGARR).
-Probe 2026-12-05 on master 8101973c9 (`struct SI { int i = 0; int j = 0; }; struct SD { double d = 0.0; int k = 7; };` fields `SI si`,
+Probe 2026-12-05 on master 9e1e9910c (`struct SI { int i = 0; int j = 0; }; struct SD { double d = 0.0; int k = 7; };` fields `SI si`,
 `SD sd`, `SD[3] arr`, `HI hi = {si = 6}; HD hd = {sd = c}; HA ha = {arr = c};`): CFlat `6 0 9 | 2.96439e-323 7 | 2.96439e-323 0 7`.

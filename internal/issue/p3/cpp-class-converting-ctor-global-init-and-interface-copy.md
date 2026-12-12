@@ -25,7 +25,7 @@ struct RvPP { int value; RvPP(const RvFoo* const* p) : value(9) {} };
    dynamic initialization) - a design question for the global/static storage ruling, not a
    conversion gap.
 
-Fixed by GLOBINIT (6e9c57ecb): an interface call with a CFlat struct prvalue holding a C++ class field
+Fixed by GLOBINIT (2c561d55b): an interface call with a CFlat struct prvalue holding a C++ class field
 (`ih.n(mkH(fp))`) passes the owned call result in place, as a direct call does (CallInterfaceMethod;
 values + counts = clang, 0 leaks; leg IFACEHOLD). Pre-existing, same on master: `ih.n(mkO(fp).h)` copies the
 field where clang moves it; `ih.n(c ? h : h2)` with named holders is still refused "must have addressable storage".

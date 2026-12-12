@@ -18,7 +18,7 @@ Repro: run each Test/*.cb with x64/Debug/cflat -B (one at a time, gtimeout 900).
   stack (Release then compiles the 100-deep ternary and the expect_error fails), and Debug still SIGBUSes inside ANTLR's
   unguarded `TerminalNodeImpl::getText` recursion. A Debug-only fix must keep Release acceptance identical.
 
-## Box 19 DBGSWEEP a65bb3ce0 (2026-11-29)
+## Box 19 DBGSWEEP 5d2843616 (2026-11-29)
 FIXED: the `err_cpp_header_leaves_scope_open` IncrementalParser EOF assert (removed sentinel forceEof in
 CxxIncrementalGroup.cpp); lazy-core use-list asserts under `--check` (materialized_users / materialized_uses in
 FunctionPointerTarget(s)FromStorage and PointerValueRootImpl; `--check` links C inline demand bodies only when some

@@ -36,7 +36,7 @@ on master; element-selected `1 2 0 1 3`) and `sl.D g = c ? mkH(1).d : sl.D(2)` (
 `1 1 0 1 2` / `2 1 0 0 1`).
 
 
-## Box 18 TERNARY 57a203b37 (2026-11-27)
+## Box 18 TERNARY 98b1f320e (2026-11-27)
 FIXED: by-value call-argument joins whose arm is a subobject of a class temporary or a `move` against a prvalue
 (`takeB(c ? mkHA(1).a[0] : D(2))`, reversed, takeD, `mkH(1).d`, C++ ctakeB/ctakeD, `c ? move d : D(2)`) - 10 shapes
 refused on master, now = clang; legs 93117-93132. Still open: the global initializer `B g = move d` is refused ("not a

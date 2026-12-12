@@ -73,7 +73,7 @@ temporary (and `return k ? y : h;` into a local), the same way `h.get()` / `HG(4
 operator there and was backed out as a safety hole. Accepting the PC form needs a ruling on borrowed results of
 conversion operators on frame-owned receivers.
 
-## Box 18 TERNARY 57a203b37 (2026-11-27)
+## Box 18 TERNARY 98b1f320e (2026-11-27)
 FIXED: TernaryCnt call-argument joins ts1/ts3/ts4/ts7 (were refused) and ts2/cr3 (wrong counts) - legs 93133-93140;
 TERNLEFT5 typed tuple elements (15 of 17 forms copied / extra dtor) now build in place - legs 93141-93163;
 parenthesized call-base arms `(mk()).a` - legs 93175-93179; const by-value parameter pinned 93171-93174.
@@ -82,7 +82,7 @@ Still open (measured, master = fix): `auto` tuple forms copy (needs an element d
 a `?:` as the parenthesized base `((j ? mkH(3) : mkH(4))).a` refused. Take2 argument order is not join-specific (plain
 by-value calls order the same). Corpus: scratch/repro_keep/ternary/ (tern_matrix.md, briefs/ternary_report.md, rev_ternary/).
 
-## Box 18 TERNARY2 57a203b37 (2026-11-28)
+## Box 18 TERNARY2 98b1f320e (2026-11-28)
 
 FIXED: mv12 `rrefTc(k ? move h1 : mkTc(5))` into a `T&&` param binds the join temp like `const T&` (+ r6-r19 neighbours);
 a parenthesized `?:` call base `((j ? mkH(3) : mkH(4))).a` is accepted when every leaf call is proven to return a class by
@@ -95,7 +95,7 @@ declaration forms `T z = mk().t` / `auto z = mk().t` copy (p4, p12-p14, v4, q12,
 keep the late copy; the second by-value copy throwing leaks the first (a5, out of scope above); lowered `k ? move h1 : h3`
 argument refused (a7). Corpus scratch/repro_keep/ternary2/.
 
-## Box 18 TERNARY3 57a203b37 (2026-11-28)
+## Box 18 TERNARY3 98b1f320e (2026-11-28)
 
 FIXED: interface and function-value callees copy a by-value argument with an observable copy before later arguments
 run (shared helpers with the TERNARY2 direct-callee rule; receiver side effect, then copy, then later argument = clang;
@@ -111,7 +111,7 @@ C(2)`, a native CFlat struct place leaf; function value `f3(rv3.C(9), h2, Mut(&h
 struct ctor `WC(h2, Mut(&h2))` and generic callee `TakeG<T>(HT a, T x)` copy late (53), `new WC(h2, ...)` refused; the
 earlier declaration forms, overload sets / last-use moves, a5, a7. Corpus scratch/repro_keep/ternary3/.
 
-## Box 19 TERNARY4 57a203b37 (2026-11-28)
+## Box 19 TERNARY4 98b1f320e (2026-11-28)
 
 FIXED: CFlat struct constructors (direct and `new`) and generic callees copy a lowered-holder lvalue argument before later
 arguments run; `T&&` and `mk().h` xvalue leaves of a `?:` join move; a member of an owned temporary initializes or assigns
@@ -127,13 +127,13 @@ Still open (types and helpers in Test/library/cpp_t231_byvalue.hpp; counts again
   differently (r11 / r12); a discarded join (xm7) differs from clang.
 - A throwing second by-value copy leaks the first (a5); field defaults and static locals initialized from `mk().a` copy.
 Corpus: scratch/repro_keep/ternary4/.
-TUPJOIN a65bb3ce0 passes lowered holder prvalue arguments through a function pointer, Lambda and closure like the
+TUPJOIN 5d2843616 passes lowered holder prvalue arguments through a function pointer, Lambda and closure like the
 direct call. Left, pre-existing: a temp leaks when a later argument's copy throws; a member of a call result is copied
 instead of moved; `move Mk()` through a function value is refused. Corpus scratch/repro_keep/tupjoin/.
-PRVMEMBER a65bb3ce0 moves a member of a CFlat-holder prvalue into a by-value call argument (xvalue, like clang); PRVDECL
-a65bb3ce0 does the same for declaration init, return, assignment and brace elements (per-case clang table TupJPrvIs).
+PRVMEMBER 5d2843616 moves a member of a CFlat-holder prvalue into a by-value call argument (xvalue, like clang); PRVDECL
+5d2843616 does the same for declaration init, return, assignment and brace elements (per-case clang table TupJPrvIs).
 Left, pre-existing: a throwing later copy loses destructors on unwind; event order with a later prvalue argument; a
-ternary arm copies; PRVARR a65bb3ce0 moves an array element of a prvalue member (`HT x = MkA(9).a[1];`,
+ternary arm copies; PRVARR 5d2843616 moves an array element of a prvalue member (`HT x = MkA(9).a[1];`,
 `return MkA(9).a[1];`, C++ holder, `?:` of two holders) and destroys it once, like clang; default member init `HT h = Mk(9).h;`
 differs from clang; `MO x = w.m;` copies a `[unique]` field out of a named lvalue. Corpus scratch/repro_keep/prvmember/,
 scratch/repro_keep/prvdecl/.

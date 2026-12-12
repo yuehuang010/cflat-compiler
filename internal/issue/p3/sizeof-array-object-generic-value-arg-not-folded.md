@@ -1,6 +1,6 @@
 # sizeof of a local / field path / pointer object does not fold in a generic value argument (residue after SIZEOFARR)
 
-Severity: p3 LOW (false refusal). Found by SCOUTARR scout 2026-12-07. Box 19 SIZEOFARR (13ff3daa5, 2026-12-07) folds
+Severity: p3 LOW (false refusal). Found by SCOUTARR scout 2026-12-07. Box 19 SIZEOFARR (f71830dec, 2026-12-07) folds
 `sizeof(object)` for globals (also declared after the use) and nested-array globals; the main pass folds only when the
 ForwardRefScanner folded the same node to the same size. Legs: Test/test_basic.cb (sizeof object generic value legs).
 

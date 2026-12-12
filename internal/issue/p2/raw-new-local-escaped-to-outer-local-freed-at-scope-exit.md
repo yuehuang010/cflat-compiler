@@ -1,6 +1,6 @@
 # raw-new-local escape residue after RAWESC: chained store into a global from an inner scope
 
-Box 19 RAWESC (13ff3daa5, 2026-12-07) fixed the canonical shapes: a raw `new` local copied into an outer local, a global, a
+Box 19 RAWESC (f71830dec, 2026-12-07) fixed the canonical shapes: a raw `new` local copied into an outer local, a global, a
 field, an out-param, through alias chains (`y = x; gl = y;`, `z = y = x`), through ?: / ?? joins, and through a call that may
 return its argument (`h = id(x)`; only callees whose every return is nullptr / a direct new / a fresh-only call are trusted -
 ReturnsFreshOnly, --init key "rfo"). Legs: Test/test_collection_leaks.cb RAWESC.
@@ -22,7 +22,7 @@ extern int main()
 }
 ```
 
-`--asan`: heap-use-after-free at `gl->v` (verified on master 13ff3daa5). The ruled chained raw-to-global assignment keeps the
+`--asan`: heap-use-after-free at `gl->v` (verified on master f71830dec). The ruled chained raw-to-global assignment keeps the
 LOCAL as owner (leg cpa_global_lhs_dtor_once in Test/test_collection_leaks.cb pins one destructor), so x frees the block at the
 inner scope exit while gl still points at it. RAWESC excludes chained stores from its escape rule for that reason.
 

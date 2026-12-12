@@ -81,11 +81,11 @@ Master e1306e5d0 (Release, macOS): compiles; prints a garbage `s` (115389600; ex
 `for (auto p in v)` and `for (unique fe.R* p in v)`; the loop runs twice, and the index form `v[i]->id` gives 3. So
 a POINTER element of a C++ begin()/end() container is bound wrong (int elements work, test_cpp_interop t22 legs).
 That is a bug, not a ruling: fix it first (expected s=3 for the plain and `auto` forms).
-FIXED 2026-11-23 (FOREACHPTR 6e9c57ecb): T*& / const T*& / Fn& operator* results bind the element (s=3, clang parity
+FIXED 2026-11-23 (FOREACHPTR 2c561d55b): T*& / const T*& / Fn& operator* results bind the element (s=3, clang parity
 across vector/list/deque/set/map/user iterators; legs Test/test_cpp_interop_bridge.cb bridge_rfp_*). `unique` loop var
 post-fix: s=3, dt=0 (nothing adopted) - the refusal below is RULED 2026-12-05 and buildable.
 
-CLOSED (Box 19 UNIQFE 8101973c9, landed 2026-12-06): the refusal below is implemented (err_unique_foreach_cpp_container.cb).
+CLOSED (Box 19 UNIQFE 9e1e9910c, landed 2026-12-06): the refusal below is implemented (err_unique_foreach_cpp_container.cb).
 RULED 2026-12-05 (maintainer, accepted the rule-issues pick; COMPILER SAFETY - an adopting loop variable would release an element
 the C++ container still owns - on top of PRECEDENT 2026-09-07 "std:: imports as plain foreign types, no CFlat sugar"; proposed
 2026-11-23): a `unique` loop variable over a C++ container is REFUSED ("cannot adopt an element of a C++ container; bind it as a

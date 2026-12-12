@@ -1,7 +1,7 @@
 # C++ demand replay chunks: stored order and prefix of a recorded chunk
 
 Merged 2026-11-23 from: cpp-demand-chunk-order-numbering-per-interpreter.md, cpp-default-wrapper-batch-chunk-stores-stripped-prefix.md.
-Status 2026-11-23 (CACHEHYG e3d008aa9): prefix half CLOSED (reviewed: the default-wrapper batch writer was removed in 93b361f67;
+Status 2026-11-23 (CACHEHYG 15d58fbbc): prefix half CLOSED (reviewed: the default-wrapper batch writer was removed in 93b361f67;
 every demand-chunk writer stores whole prefix + offset; its source file was deleted in the fix). Numbering LANDED: a new
 chunk is ordered above the highest replayed order (NoteReplayedDemandOrder); no repro reached the inverted-cache path in
 22 probe compiles. Still open: the poisoned-instantiation entries a successful retry supersedes (see below).

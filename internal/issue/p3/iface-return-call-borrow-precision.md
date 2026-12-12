@@ -25,7 +25,7 @@ module end, compositionally) and recursive groups are summarized to a fixed poin
   that parameter, so `IN take2(N* q, BigH b) { return b.h; }` called as `take2(&loc, b)` and a method
   `m.holdB(b)` on a stack-local receiver are refused even when the field holds `&g` (T522 r12/review 10).
 
-## Box 18 NBORROW 57a203b37 (2026-11-27)
+## Box 18 NBORROW 98b1f320e (2026-11-27)
 FIXED: a `?:` / `??` of pointer locals returned as an interface now follows the non-ternary verdict (each arm judged, worst
 wins; frame arms "cannot return local value ... as interface", owner arms "borrow of a local owner"); `T* get(T* p) { T x;
 p = &x; return p; }` and its interface / one-path / alias / array twins refused "cannot return the address of a local through
@@ -48,7 +48,7 @@ and the `IThing r = a; ... r = a; return r;` loop form). Fix direction: make tha
 also un-refuses plain `return a;`. Raw owner-borrow alias `T* q = o; return q;` still needs a ruling. Corpus
 scratch/repro_keep/ifacecast/.
 
-## Box 19 IFACEREACH (landed 8101973c9, 2026-12-05)
+## Box 19 IFACEREACH (landed 9e1e9910c, 2026-12-05)
 FIXED: interface / box / raw T* returns are judged by the stores that reach the return on the complete CFG: a frame address
 overwritten on every path before the return is accepted; a frame address reaching a return inside a loop via the back edge
 (`while (k) { if (k) return a; a = &x; }`, `r = a` / `IThing t = a; r = t;` box copies, do-while, copy chains) is refused;

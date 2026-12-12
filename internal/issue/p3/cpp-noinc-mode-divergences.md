@@ -27,7 +27,7 @@ Fixture first stops (rc 1 = compile refused), master -> fix:
 - `Test/test_cpp_interop_template.cb`: 423 enable_shared_from_this -> 431 (below).
 - `Test/test_cpp_interop.cb`: calloc (reported as application.cb 48,31) -> 282 (below).
 
-Fixed by NOINC2 (e3d008aa9, 2026-11-24), each measured on master and the fix under noinc: the four 2026-11-19 open
+Fixed by NOINC2 (15d58fbbc, 2026-11-24), each measured on master and the fix under noinc: the four 2026-11-19 open
 items. Eager broken inline bodies (interop 282) are tolerated in the one-shot import and requests; a free function or a
 polymorphic class whose final overrider reaches a tolerated broken body is refused with clang's text (never emitted as
 an empty body); CRTP over the incomplete [cpp] struct (template 431) binds; one-shot wrapper TUs declare the [cpp]

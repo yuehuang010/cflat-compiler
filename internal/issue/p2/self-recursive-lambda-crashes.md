@@ -2,7 +2,7 @@
 
 Self-recursive `Lambda` and a call through an unassigned `Lambda` crash with no diagnostic.
 
-Found by the box 19 Opus scout (SCOUTGEN), 2026-12-06, on master 8101973c9; reproduces on the unmerged stack186 exe.
+Found by the box 19 Opus scout (SCOUTGEN), 2026-12-06, on master 9e1e9910c; reproduces on the unmerged stack186 exe.
 
 - Type: crash (exit 138 SIGBUS)
 - Severity: MEDIUM

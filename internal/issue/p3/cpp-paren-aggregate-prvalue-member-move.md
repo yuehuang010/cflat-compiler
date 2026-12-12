@@ -21,20 +21,20 @@ Brace shapes (CONSTJOIN review, 2026-11-19; r/sig, sig = ctor e5 + copy e4 + mov
 101006 (+1 move); `Holder{ c ? mk(5) : ref(x) }` 11006 vs 10005 (+1 move). Same gap: `CHHolder{ CHolder(move k) }`
 (k const) 12007 vs 11006 since CONSTJOIN r2 (copies k, then +1 move).
 
-COPYCOUNT (6e9c57ecb, 2026-11-24): the sole brace element from a call (`Holder h{ mk(5) }`, `= { mk(5) }`,
+COPYCOUNT (2c561d55b, 2026-11-24): the sole brace element from a call (`Holder h{ mk(5) }`, `= { mk(5) }`,
 `{ mkc(5) }`) now builds in place = clang (legs 13656-13657). Still open: paren `CM(mk(5))` 153/1012 vs clang 53/1001
 (deferred argument evaluation at every caller - changes evaluation order); `CHHolder{ CHolder(mk(5)) }` 25/1023 vs
 15/1012 (nested call capture in an aggregate prvalue); ternary elements `Holder{ t ? mk(5) : ref(x) }` 15/1013 vs 5/1002
 (ResolveCxxDeferredCallArm takes only zero-argument CFlat callees); sole-element `Fac.make`, a member with a converting
 ctor and a mixed-return overload set keep one extra move (COPYCOUNT review).
 
-Box 18 AGGELIDE 57a203b37 (2026-11-28): `Holder{ mkc(5) }` was already at parity (COPYCOUNT leg 13657); the const call into a
+Box 18 AGGELIDE 98b1f320e (2026-11-28): `Holder{ mkc(5) }` was already at parity (COPYCOUNT leg 13657); the const call into a
 by-value ctor param `CHHolder{ CHolder(mkc(5)) }` / `CHolder h{ mkc(5) }` 101002 = clang, and the nested capture
 `CHHolder{ CHolder(mk(5)) }` 15/1012 = clang - CLOSED. A sole brace element takes the brace path for non-aggregate classes
 too. Still open: paren `CM(mk(5))`, ternary elements, the extra-move sole elements (`Fac.make`, converting-ctor member,
 mixed-return overload set).
 
-Box 19 TERNELIDE 14244fd41 + MIXRES3 14244fd41 (2026-11-30): ternary brace elements (`Holder{ t ? mk(5) : ref(x) }`) and the
+Box 19 TERNELIDE 2db4babd0 + MIXRES3 2db4babd0 (2026-11-30): ternary brace elements (`Holder{ t ? mk(5) : ref(x) }`) and the
 sole factory / converting-ctor-member elements build in the member = clang (CLOSED); a C++ ctor from a converted call or a mixed
 `?:` builds its parameter in place in declarations, `new` and expression position (return, argument, assignment, `.v`). Still
 open: paren `CM(mk(5))` for a non-converting class (eval order); a ctor arm taking a CFlat temp; eval-order-held cells; two
@@ -53,7 +53,7 @@ rule), the brace form `W10{h.mk(9)}`, a pointer receiver `hp->mk`, a static memb
 member calls, an mk overloaded with different result classes; the overloaded free factory `mko`. Probe scratch/repro_keep/elide2/ after
 landing (scratch/review/elide2/probe.sh).
 
-AGSMOVE (stack84 3014e9be2, 2026-12-04): the ctor-prvalue paren cell is CLOSED - `CM(Cnt(5), 3)`, `new CM(Cnt(5), 3)`,
+AGSMOVE (stack84 5721567a2, 2026-12-04): the ctor-prvalue paren cell is CLOSED - `CM(Cnt(5), 3)`, `new CM(Cnt(5), 3)`,
 `Ags(Tr(3), 2)` (local, `new`, typed decl, nested, default member init, return, by-value args, ternary arms) build the member
 in place = clang, when every argument is a literal / name / construction over those. Still open: call-result arguments
 (`CM(mk(5))`, `W3(mkA(3), 2)`), side-effect arguments `Ags(Tr(f()), g())`, cast arguments `(int)2.0`, and an eager

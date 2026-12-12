@@ -20,6 +20,6 @@ lint) with date stamps in test.sh; (2) split test_cpp_interop.cb into two or thr
 path drops below the parallel floor - fixture split needs the maintainer's OK (no-new-test-files rule); (3)
 run the warm pass in parallel with the remaining cold tests instead of after them.
 
-Measured 2026-12-07 08:44-08:52 (box 19 wind-down), master 13ff3daa5, 2282 tests, default -j, no agents running: warm rerun
+Measured 2026-12-07 08:44-08:52 (box 19 wind-down), master f71830dec, 2282 tests, default -j, no agents running: warm rerun
 (immediately after a loaded first pass of 693 s) Elapsed 524 s, load 4-6.7 from the suite itself. The 2026-11-27 log line
 (warm 286 / cold 367) no longer holds; +284 tests since box 16. Not chased in the box (timebox tail).

@@ -2,7 +2,7 @@
 
 `IComparable<T>` is documented in interfaces.cb but does not exist.
 
-Found by the box 19 Opus scout (SCOUTGEN), 2026-12-06, on master 8101973c9; reproduces on the unmerged stack186 exe.
+Found by the box 19 Opus scout (SCOUTGEN), 2026-12-06, on master 9e1e9910c; reproduces on the unmerged stack186 exe.
 
 - Type: doc / stdlib gap
 - Severity: LOW
