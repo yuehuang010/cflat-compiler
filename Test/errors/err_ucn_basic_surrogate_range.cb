@@ -1,0 +1,22 @@
+// Universal character names are refused where clang refuses them: a name below U+00A0 other than
+// $, @ or `, a surrogate code point, and a value above U+10FFFF. Covers narrow, char, wide, UTF-16
+// and UTF-32 literals. Refused with LogError at the literal. Each leg is scoped.
+
+extern int main()
+{
+    expect_error("universal character name below U+00A0 must be $, @ or `") {
+        string s = "\U00000041";
+    }
+    expect_error("universal character name below U+00A0 must be $, @ or `") {
+        char c = '\u0041';
+    }
+    expect_error("universal character name below U+00A0 must be $, @ or `") {
+        (const wchar)* w = L"\u009F";
+    }
+    expect_error("universal character name cannot name a surrogate code point") {
+        (const c16)* u = u"\uD800";
+    }
+    expect_error("universal character name is above U+10FFFF") {
+        c32 c = U'\U00110000';
+    }
+}

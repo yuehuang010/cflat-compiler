@@ -2140,7 +2140,11 @@ std::string MainListener::TryInferAndInstantiateFromArgs(const std::string& func
                         ? matched[i].TypeAndValue.TypeName
                         : !matched[i].LiteralIdentity.empty() ? matched[i].LiteralIdentity
                         : matched[i].InferSourceTypeName;
-                    const std::string targetType = candidate.parameterTypes[i];
+                    // A callable parameter spells `<c_fn_ptr>` / `<closure_fat_ptr>`; its encoded name matches the argument.
+                    const std::string targetType = i < candidate.parameterValues.size()
+                        && (candidate.parameterValues[i].TypeName == "__c_fn_ptr"
+                            || candidate.parameterValues[i].TypeName == "__closure_fat_ptr")
+                        ? candidate.parameterValues[i].TypeName : candidate.parameterTypes[i];
                     rank.rank = !sourceType.empty() && !targetType.empty()
                         && compilerLLVM->ResolveTypeAlias(sourceType)
                             == compilerLLVM->ResolveTypeAlias(targetType) ? 0 : 2;
@@ -3604,7 +3608,8 @@ void MainListener::PreDeclareInstantiationMembers(
                         ReturnsParameterBorrow(func, declAllParams, returnIfConst),
                         ReturnsSingleParameterIndex(func, declAllParams, returnIfConst),
                         ReturnsInferredOwned(func, declAllParams, returnIfConst,
-                            [&](const std::string& callee) { return FunctionNameIsExternC(compiler->functionTable, callee); }));
+                            [&](const std::string& callee) { return FunctionNameIsExternC(compiler->functionTable, callee); }),
+                        ReturnsInferredOwned(func, declAllParams, returnIfConst));
                 }
 
             // Generic instantiations bypass ForwardRefScanner, so declare default wrappers now.

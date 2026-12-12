@@ -49,11 +49,13 @@ class XmlBuilder : IReflector, IReflectorUInt
         _tags.removeAt(last);
     }
 
-    // Open an array element named `name`.
+    // Open an array element named `name`; an unnamed (nested) array element uses the "item" tag.
     void beginArray(string name)
     {
-        _openTag(name);
-        _tags.add(name);
+        string tag = name;
+        if (tag.length() == 0) tag = "item";
+        _openTag(tag);
+        _tags.add(move tag);
     }
 
     // Close the current array element.

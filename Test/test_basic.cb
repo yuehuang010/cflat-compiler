@@ -1,4 +1,4 @@
-import "test_helper.cb"; import "list.cb"; import "application.cb";
+import "test_helper.cb"; import "list.cb"; import "application.cb"; import "library/arralias_typedef.h";
 
 // =============================================================
 // Union types
@@ -321,6 +321,9 @@ int asaPtSum(AsaPt p) { return p.x * 10 + p.y; }
 int asaApply(function<int(int)> fn, int v) { return fn(v); }
 int t126GenericDerefCall<T>(T f) { return (*f)(4); }
 int t126NamedAdd1(int n) { return n + 1; }
+// Unnamed parameters stay legal: a C-style prototype, and an unnamed slot before a named one.
+extern int abs(int);
+int unnamedLead(int, int b) { return b; }
 int t126PointerTarget = 43;
 int* t126GetPointer() { return &t126PointerTarget; }
 
@@ -3026,6 +3029,20 @@ int typeofBumpCount = 0;
 int TypeofBump() { typeofBumpCount++; return 1; }
 double TypeofBumpD() { typeofBumpCount++; return 2.0; }
 
+struct TypeofFixedArrayProbe {
+    int[3] values = default;
+    int[2][3] nested = default;
+};
+using TypeofFixedArrayAlias = int[3];
+using ArrayAliasA3 = int[3];
+using ArrayAliasB3 = ArrayAliasA3;
+struct ArrayAliasFieldProbe {
+    ArrayAliasA3[2] rows = default;
+    int[2][3] twin = default;
+};
+ArrayAliasA3[2] arrayAliasGlobal = default;
+int[2][3] arrayAliasGlobalTwin = default;
+
 bool testTypeof()
 {
     bool result = true;
@@ -3043,6 +3060,76 @@ bool testTypeof()
     result &= Test("typeof_type_int", typeof(int), "int");
     result &= Test("typeof_type_name", typeof(TypedThing), "TypedThing");
     result &= Test("typeof_local_enum", typeof(localEnum), "LocalTypeofEnum");
+
+    TypeofFixedArrayProbe fixedArrayProbe = default;
+    TypeofFixedArrayAlias fixedArrayAlias = default;
+    int[3] fixedArrayLocal = default;
+    int[2][3] nestedFixedArrayLocal = default;
+    result &= Test("typeof_fixed_array_field", typeof(fixedArrayProbe.values), "int[3]");
+    result &= Test("typeof_fixed_array_local_alias", typeof(fixedArrayAlias), "int[3]");
+    result &= Test("typeof_fixed_array_local", typeof(fixedArrayLocal), "int[3]");
+    result &= Test("typeof_nested_fixed_array_field", typeof(fixedArrayProbe.nested), "int[2][3]");
+    result &= Test("typeof_nested_fixed_array_local", typeof(nestedFixedArrayLocal), "int[2][3]");
+
+    ArrayAliasA3[2] aliasRows = default;
+    int[2][3] aliasRowsTwin = default;
+    aliasRows[1][2] = 101;
+    aliasRowsTwin[1][2] = 101;
+    result &= Test("array_alias_local_size", (int)sizeof(aliasRows), (int)sizeof(aliasRowsTwin));
+    result &= Test("array_alias_local_count", (int)countof(aliasRows), (int)countof(aliasRowsTwin));
+    result &= Test("array_alias_local_type", typeof(aliasRows), "int[2][3]");
+    result &= Test("array_alias_local_last", aliasRows[1][2], aliasRowsTwin[1][2]);
+
+    arrayAliasGlobal[1][2] = 103;
+    arrayAliasGlobalTwin[1][2] = 103;
+    result &= Test("array_alias_global_size", (int)sizeof(arrayAliasGlobal), (int)sizeof(arrayAliasGlobalTwin));
+    result &= Test("array_alias_global_count", (int)countof(arrayAliasGlobal), (int)countof(arrayAliasGlobalTwin));
+    result &= Test("array_alias_global_type", typeof(arrayAliasGlobal), "int[2][3]");
+    result &= Test("array_alias_global_last", arrayAliasGlobal[1][2], arrayAliasGlobalTwin[1][2]);
+
+    ArrayAliasFieldProbe aliasField = default;
+    aliasField.rows[1][2] = 107;
+    aliasField.twin[1][2] = 107;
+    result &= Test("array_alias_field_size", (int)sizeof(aliasField.rows), (int)sizeof(aliasField.twin));
+    result &= Test("array_alias_field_count", (int)countof(aliasField.rows), (int)countof(aliasField.twin));
+    result &= Test("array_alias_field_type", typeof(aliasField.rows), "int[2][3]");
+    result &= Test("array_alias_field_last", aliasField.rows[1][2], aliasField.twin[1][2]);
+
+    ArrayAliasA3[2][4] aliasCube = default;
+    int[2][4][3] aliasCubeTwin = default;
+    aliasCube[1][3][2] = 127;
+    aliasCubeTwin[1][3][2] = 127;
+    result &= Test("array_alias_nested_size", (int)sizeof(aliasCube), (int)sizeof(aliasCubeTwin));
+    result &= Test("array_alias_nested_count", (int)countof(aliasCube), (int)countof(aliasCubeTwin));
+    result &= Test("array_alias_nested_type", typeof(aliasCube), "int[2][4][3]");
+    result &= Test("array_alias_nested_last", aliasCube[1][3][2], aliasCubeTwin[1][3][2]);
+
+    ArrayAliasB3[2] aliasOfAliasRows = default;
+    int[2][3] aliasOfAliasTwin = default;
+    aliasOfAliasRows[1][2] = 131;
+    aliasOfAliasTwin[1][2] = 131;
+    result &= Test("array_alias_chain_size", (int)sizeof(aliasOfAliasRows), (int)sizeof(aliasOfAliasTwin));
+    result &= Test("array_alias_chain_count", (int)countof(aliasOfAliasRows), (int)countof(aliasOfAliasTwin));
+    result &= Test("array_alias_chain_type", typeof(aliasOfAliasRows), "int[2][3]");
+    result &= Test("array_alias_chain_last", aliasOfAliasRows[1][2], aliasOfAliasTwin[1][2]);
+
+    ArrayAliasB3[2][4] aliasChainCube = default;
+    int[2][4][3] aliasChainCubeTwin = default;
+    aliasChainCube[1][3][2] = 139;
+    aliasChainCubeTwin[1][3][2] = 139;
+    result &= Test("array_alias_chain_nested_size", (int)sizeof(aliasChainCube), (int)sizeof(aliasChainCubeTwin));
+    result &= Test("array_alias_chain_nested_count", (int)countof(aliasChainCube), (int)countof(aliasChainCubeTwin));
+    result &= Test("array_alias_chain_nested_type", typeof(aliasChainCube), "int[2][4][3]");
+    result &= Test("array_alias_chain_nested_last", aliasChainCube[1][3][2], aliasChainCubeTwin[1][3][2]);
+
+    CHeaderA3[2] cHeaderRows = default;
+    int[2][3] cHeaderTwin = default;
+    cHeaderRows[1][2] = 137;
+    cHeaderTwin[1][2] = 137;
+    result &= Test("array_alias_header_size", (int)sizeof(cHeaderRows), (int)sizeof(cHeaderTwin));
+    result &= Test("array_alias_header_count", (int)countof(cHeaderRows), (int)countof(cHeaderTwin));
+    result &= Test("array_alias_header_type", typeof(cHeaderRows), "int[2][3]");
+    result &= Test("array_alias_header_last", cHeaderRows[1][2], cHeaderTwin[1][2]);
 
     // A ternary / binary / cast operand is typed whole, as `auto v = <expr>;` deduces it.
     int k = 1;
@@ -6793,6 +6880,19 @@ second"#;
     result &= Test("wide_hex_escape_1234", (wchar)wideHexEdge[0], (wchar)0x1234);
     (const c32)* utf32HexEdge = U"\x12345";
     result &= Test("utf32_hex_escape_12345", (c32)utf32HexEdge[0], (c32)0x12345);
+    result &= Test("unnamed_param_extern_prototype", abs(-4), 4);
+    result &= Test("unnamed_param_before_named", unnamedLead(3, 9), 9);
+    // Universal character names at or above U+00A0, and U+0024, decode to their code point.
+    (const char)* ucnNarrow = "\u00A0\u00E9";
+    result &= Test("narrow_ucn_a0_lead", (int)ucnNarrow[0] & 255, 194);
+    result &= Test("narrow_ucn_a0_tail", (int)ucnNarrow[1] & 255, 160);
+    result &= Test("narrow_ucn_e9_lead", (int)ucnNarrow[2] & 255, 195);
+    result &= Test("narrow_ucn_e9_tail", (int)ucnNarrow[3] & 255, 169);
+    result &= Test("char_ucn_dollar", (int)'\U00000024', 36);
+    (const c16)* ucnUtf16 = u"\u00A0";
+    result &= Test("utf16_ucn_a0", (c16)ucnUtf16[0], (c16)0xA0);
+    (const wchar)* ucnWide = L"\u00E9";
+    result &= Test("wide_ucn_e9", (wchar)ucnWide[0], (wchar)0xE9);
 
     return result;
 }
@@ -10530,6 +10630,39 @@ bool testFixedArrays()
     int vaByteSum = 0;
     for (u8 e in vaBytes) vaByteSum += e;
     result &= Test("forin_enum_backing_u8", vaByteSum, 9);
+    // A loop variable of another primitive type converts each slot like `T v = elem;` (no reinterpretation
+    // of the slot). Widening, narrowing by assignment, signed and float conversions, and fixed arrays.
+    list<u8> vaMisBytes = default; vaMisBytes.add(1); vaMisBytes.add(2); vaMisBytes.add(3);
+    int vaMisByteSum = 0;
+    for (int v in vaMisBytes) vaMisByteSum += v;
+    result &= Test("forin_widen_u8_to_int", vaMisByteSum, 6);
+    list<float> vaMisFloats = default; vaMisFloats.add(1.5); vaMisFloats.add(2.5);
+    double vaMisFloatSum = 0.0;
+    for (double v in vaMisFloats) vaMisFloatSum += v;
+    result &= Test("forin_widen_float_to_double", (int)(vaMisFloatSum * 2.0), 8);
+    list<int> vaMisInts = default; vaMisInts.add(5); vaMisInts.add(-1);
+    i64 vaMisIntSum = 0;
+    for (i64 v in vaMisInts) vaMisIntSum += v;
+    result &= Test("forin_widen_int_to_i64_sign", vaMisIntSum, 4);
+    list<i64> vaMisLongs = default; vaMisLongs.add(5); vaMisLongs.add(6);
+    int vaMisNarrowSum = 0;
+    for (int v in vaMisLongs) vaMisNarrowSum += v;
+    result &= Test("forin_narrow_i64_to_int", vaMisNarrowSum, 11);
+    float vaMisLongFloatSum = 0.0;
+    for (float v in vaMisLongs) vaMisLongFloatSum += v;
+    result &= Test("forin_i64_to_float", (int)vaMisLongFloatSum, 11);
+    list<int> vaMisWide = default; vaMisWide.add(300); vaMisWide.add(7);
+    int vaMisTruncSum = 0;
+    for (u8 v in vaMisWide) vaMisTruncSum += v;
+    result &= Test("forin_narrow_int_to_u8", vaMisTruncSum, 51);
+    int[3] vaMisFixed = default; vaMisFixed[0] = 300; vaMisFixed[1] = 7; vaMisFixed[2] = 9;
+    int vaMisFixedSum = 0;
+    for (u8 v in vaMisFixed) vaMisFixedSum += v;
+    result &= Test("forin_fixed_int_to_u8", vaMisFixedSum, 60);
+    // Matching alias loop variables still write through to the element.
+    list<int> vaMisAlias = default; vaMisAlias.add(4); vaMisAlias.add(5);
+    for (alias int v in vaMisAlias) v += 10;
+    result &= Test("forin_alias_same_type_writes", vaMisAlias.get(0) * 100 + vaMisAlias.get(1), 1415);
     int*[2] vaPtrs = default;
     int vaVoidCount = 0;
     for (void* e in vaPtrs) vaVoidCount++;
@@ -11368,9 +11501,38 @@ const double WidefoldGQ = WidefoldGK / 2;
 const i64 WidefoldGFloatOperand = 3000000000;
 const double WidefoldGFloatMixed = WidefoldGFloatOperand + 0.5;
 
+enum CTFoldEnum:int{A=1,B=2};
+int[5] CTFoldArray=default;
+const i32 CTFoldNegativeI32 = (i32)alignof(CTFoldEnum) - (i32)CTFoldEnum.B - 10;
+const i32 CTFoldNegativeI32Derived = CTFoldNegativeI32 + 0;
+const i16 CTFoldNegativeI16 = (i32)alignof(CTFoldEnum) - (i32)CTFoldEnum.B - 10;
+const i32 CTFoldNegativeI16Derived = CTFoldNegativeI16 + 0;
+const i8 CTFoldNegativeI8 = (i32)alignof(CTFoldEnum) - (i32)CTFoldEnum.B - 10;
+const i32 CTFoldNegativeI8Derived = CTFoldNegativeI8 + 0;
+const i32 CTFoldI32 = (i32)alignof(CTFoldEnum) + (i32)CTFoldEnum.B;
+const i64 CTFoldI64 = alignof(CTFoldEnum) + (i64)CTFoldEnum.B;
+const u8 CTFoldU8 = (u8)(alignof(CTFoldEnum) + (i64)CTFoldEnum.B);
+const i64 CTFoldMixed = (i64)sizeof(CTFoldEnum) + (i64)alignof(CTFoldEnum)
+    + (i64)countof(CTFoldArray) + (i64)CTFoldEnum.B;
+enum CTFoldByteEnum:u8{A=1,B=2};
+const i64 CTFoldByteI64 = alignof(CTFoldByteEnum) + (i64)CTFoldByteEnum.B;
+const u8 CTFoldByteU8 = (u8)(alignof(CTFoldByteEnum) + (i64)CTFoldByteEnum.B);
+
 bool testWidefoldGlobalConsts()
 {
     bool result = true;
+    result &= Test("ctfold global enum arithmetic to i32", CTFoldI32, 6);
+    result &= Test("ctfold negative global i32", CTFoldNegativeI32 == -8, true);
+    result &= Test("ctfold negative global i32 derived", CTFoldNegativeI32Derived == -8, true);
+    result &= Test("ctfold negative global i16 and derived",
+                   CTFoldNegativeI16 == -8 && CTFoldNegativeI16Derived == -8, true);
+    result &= Test("ctfold negative global i8 and derived",
+                   CTFoldNegativeI8 == -8 && CTFoldNegativeI8Derived == -8, true);
+    result &= Test("ctfold global enum arithmetic to i64", CTFoldI64, (i64)6);
+    result &= Test("ctfold global enum arithmetic to u8", (int)CTFoldU8, 6);
+    result &= Test("ctfold global sizeof alignof countof enum mix", CTFoldMixed, (i64)15);
+    result &= Test("ctfold global u8 enum arithmetic to i64", CTFoldByteI64, (i64)3);
+    result &= Test("ctfold global u8 enum arithmetic to u8", (int)CTFoldByteU8, 3);
     result &= Test("widefold global i64 + 1", WidefoldGD, (i64)3000000001);
     result &= Test("widefold global i64 chain", WidefoldGChain, (i64)3000000001);
     result &= Test("widefold global u32 / 2", (i64)WidefoldGHalf, (i64)1500000000);
@@ -17294,6 +17456,11 @@ int[3][4] countofGlobalMatrix = default;
 const int countofGlobalExtent = (int)countof(countofGlobalMatrix);
 CountofBuffer<int, (int)countof(countofGlobalMatrix)> countofGlobalBuffer = default;
 CountofBuffer<int, 3> countofLiteralBuffer = default;
+int[4] sizeofArgGlobalSource = default;
+int[2][3] sizeofArgGlobalMatrix = default;
+CountofBuffer<int, (int)sizeof(sizeofArgGlobalSource) / 4> sizeofArgGlobalBuffer = default;
+CountofBuffer<int, (int)sizeof(sizeofArgLateSource) / 4> sizeofArgLateBuffer = default;
+int[4] sizeofArgLateSource = default;
 
 struct SizeofRowCell { int first = default; int second = default; };
 struct SizeofRowCollision { int one = default; int two = default; };
@@ -17428,6 +17595,10 @@ bool testCountofSemantics()
     result &= Test("countof local generic value argument", localBuffer.count(), 3);
     result &= Test("countof generic value argument", countofGlobalBuffer.count(), 3);
     result &= Test("countof generic body T[N]", countofLiteralBuffer.count(), 3);
+    CountofBuffer<int, (int)sizeof(sizeofArgGlobalMatrix) / 4> sizeofArgMatrixBuffer = default;
+    result &= Test("sizeof generic value argument global array", sizeofArgGlobalBuffer.count(), 4);
+    result &= Test("sizeof generic value argument late global", sizeofArgLateBuffer.count(), 4);
+    result &= Test("sizeof generic value argument nested array", sizeofArgMatrixBuffer.count(), 6);
     result &= Test("sizeof remains byte size", (int)sizeof(matrix), 48);
 
     // Packed dimensions make each row-size leg fail on master while checking scalar sizes too.

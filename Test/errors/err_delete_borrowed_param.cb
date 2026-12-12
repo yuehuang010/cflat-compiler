@@ -27,4 +27,8 @@ expect_error("cannot delete 'raw' - it aliases borrowed parameter 'n'") {
     void t207DeleteAfterBorrow(Node* n) { Node* raw = new Node; raw = n; delete raw; }
 }
 
+expect_error("cannot delete borrowed parameter 'p' - caller may own this pointer and will free it on scope exit. Declare the parameter 'move p' to take ownership.") {
+    void deleteAfterNullCoalesceAssign(Node* p) { p ??= new Node; delete p; }
+}
+
 extern int main() { return 0; }

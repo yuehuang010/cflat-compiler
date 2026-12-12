@@ -4013,13 +4013,14 @@ void LLVMBackend::CreateReturnCall(llvm::Value* value, llvm::Value* returnedLoca
                 {
                     if (auto* c = llvm::dyn_cast<llvm::Constant>(value); c && IsStringLiteralConstant(c))
                         value = WrapStringLiteralAsString(value);
-                    else if (GetFunction("operator string"))
+                    else if (!VisibleOperatorCandidates("operator string", "char").empty())
                     {
                         NamedVariable argNV;
                         argNV.Primary = value;
                         argNV.BaseType = ptrTy;
                         argNV.TypeAndValue = { "char", "", true, false };
-                        value = CreateOverloadedFunctionCall("operator string", { argNV });
+                        value = CreateOverloadedConversionOperatorCall(
+                            "operator string", { argNV }, "char");
                     }
                 }
             }

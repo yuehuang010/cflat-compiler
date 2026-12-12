@@ -1,0 +1,31 @@
+// A non-pointer void parameter is refused, named or not, with LogError at the parameter and kept
+// out of the parameter list. Covers functions, methods, interface methods, extern prototypes,
+// lambdas and a void alias. void* and void** stay legal.
+
+expect_error("parameter 'x' cannot have type 'void'") {
+    int f(void x) { return 0; }
+}
+expect_error("parameter 'x' cannot have type 'void'") {
+    struct S { int m(void x) { return 0; } };
+}
+expect_error("parameter 'x' cannot have type 'void'") {
+    interface I { int m(void x); };
+}
+expect_error("parameter 'x' cannot have type 'void'") {
+    extern int ext(void x);
+}
+expect_error("parameter 'v' cannot have type 'void'") {
+    using V = void;
+    int g(V v) { return 0; }
+}
+
+int ctlVoidPointer(void* x) { return 0; }
+int ctlVoidPointerPointer(void** x) { return 0; }
+
+extern int main()
+{
+    expect_error("parameter 'x' cannot have type 'void'") {
+        function<int(int)> lam = (void x) => { return 0; };
+    }
+    return ctlVoidPointer(nullptr) + ctlVoidPointerPointer(nullptr);
+}

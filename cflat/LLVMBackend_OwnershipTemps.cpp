@@ -3734,6 +3734,65 @@ void LLVMBackend::ClearOwnFlag(const std::string& varName)
         }
     }
 
+size_t LLVMBackend::StorageOwnerDepth(const llvm::Value* destination) const
+{
+        const llvm::Value* root = destination == nullptr ? nullptr : destination->stripPointerCasts();
+        while (const auto* gep = llvm::dyn_cast_or_null<llvm::GetElementPtrInst>(root))
+            root = gep->getPointerOperand()->stripPointerCasts();
+        const auto* nv = llvm::isa_and_nonnull<llvm::AllocaInst>(root) ? FindVariableByStorage(root) : nullptr;
+        return nv != nullptr ? nv->DeclarationScopeDepth : 0;
+}
+
+void LLVMBackend::WithholdCallRelayedOwners(llvm::Value* result, size_t destinationDepth, const TypeAndValue& resultType)
+{
+        auto* call = llvm::dyn_cast_or_null<llvm::CallBase>(result == nullptr ? nullptr : result->stripPointerCasts());
+        if (call == nullptr || !call->getType()->isPointerTy()) return;
+        // A CFlat callee with a body whose every return is provably fresh (ReturnsFreshOnly) cannot relay its arguments.
+        const llvm::Function* callee = call->getCalledFunction();
+        const auto* symbol = callee != nullptr ? FindSymbolForFunction(callee) : nullptr;
+        if (symbol != nullptr && !symbol->External && !symbol->IsCxx && !callee->isDeclaration()
+            && symbol->ReturnsFreshOnly) return;
+        for (unsigned i = 0; i < call->arg_size(); i++)
+        {
+                auto* load = llvm::dyn_cast<llvm::LoadInst>(call->getArgOperand(i)->stripPointerCasts());
+                if (load == nullptr || !load->getType()->isPointerTy()) continue;
+                const auto* arg = FindVariableByStorage(load->getPointerOperand());
+                if (arg == nullptr || arg->TypeAndValue.TypeName != resultType.TypeName
+                    || arg->TypeAndValue.ValuePointerDepth() != resultType.ValuePointerDepth()) continue;
+                WithholdEscapedOwner(load->getPointerOperand(), nullptr, destinationDepth);
+        }
+}
+
+void LLVMBackend::WithholdEscapedOwner(llvm::Value* slot, llvm::Value* joined, size_t destinationDepth)
+{
+        // An owning local, or an alias that borrows one (OwningLocalStorage), is the owner whose release is withheld.
+        const auto* alias = FindVariableByStorage(slot);
+        if (alias == nullptr || alias->BaseType == nullptr || !IsInsertBlockLive()) return;
+        const auto hasSuppressedRuntimeOwner = [](const NamedVariable& nv) {
+            return nv.BorrowSuppressedOwner && nv.OwnFlagActive && nv.OwnFlag != nullptr;
+        };
+        llvm::Value* ownerStorage = alias->IsOwning || alias->IsNewAllocated
+            || hasSuppressedRuntimeOwner(*alias) ? slot
+            : (alias->BorrowsOwningLocal ? alias->OwningLocalStorage : nullptr);
+        const auto* owner = ownerStorage != nullptr ? FindVariableByStorage(ownerStorage) : nullptr;
+        if (owner == nullptr || !(owner->IsOwning || owner->IsNewAllocated
+                || hasSuppressedRuntimeOwner(*owner))
+            || owner->DeclarationScopeDepth <= destinationDepth || !owner->OwnFlagActive
+            || owner->OwnFlag == nullptr || owner->BaseType == nullptr
+            || owner->OwnFlag->getFunction() != builder->GetInsertBlock()->getParent()) return;
+        if (joined == nullptr)
+        {
+                builder->CreateStore(builder->getInt1(false), owner->OwnFlag);
+                return;
+        }
+        // A join clears the flag only on the path where the joined value IS the alias's block.
+        auto* held = builder->CreateLoad(alias->BaseType, slot, "join.held");
+        auto* taken = builder->CreateICmpEQ(builder->CreatePointerBitCastOrAddrSpaceCast(joined, held->getType()),
+                                            held, "join.taken");
+        auto* flag = builder->CreateLoad(builder->getInt1Ty(), owner->OwnFlag, "join.own");
+        builder->CreateStore(builder->CreateAnd(flag, builder->CreateNot(taken)), owner->OwnFlag);
+}
+
 void LLVMBackend::SetVariableOwnsProducedInterfaceBox(const std::string& varName, bool value)
 {
         if (varName.empty()) return;
@@ -5514,6 +5573,7 @@ void LLVMBackend::DropModuleEscapeMemo()
         borrowingSinkMemo_.clear();
         borrowingSinkInProgress_.clear();
         tempUniqueFieldArgs_.clear();
+        reflectEmitterFns_.clear();
         tempUniqueFieldGates_.clear();
         coreUniqueGetterSource_.clear();
         owningLocalBorrowingHelperArgs_.clear();
@@ -5945,6 +6005,9 @@ bool LLVMBackend::ParameterRetainsArgument(const llvm::Function* fn, unsigned ar
         if (fn == nullptr) return true;
         if (fn->isVarArg() && argIndex >= fn->arg_size()) return false;
         if (argIndex >= fn->arg_size() || depth > kMaxRetainDepth) return true;
+        // __strconcat copies each segment's bytes into a fresh allocation and stores no input
+        // pointer, so its pointer table and segments never outlive the call.
+        if (fn == module->getFunction("__strconcat")) return false;
         // Gate before consulting the memo: a half-emitted body can later grow an escaping use.
         if (!FunctionBodyIsComplete(fn)) return true;
         auto key = std::make_pair(fn, argIndex);
@@ -6106,10 +6169,15 @@ bool LLVMBackend::OwningPtrEscapes(const llvm::Value* root, int depth, bool retu
                             && StoredValueMayBeCallerOwned(st->getValueOperand(), 0)) return true;
                         continue;
                     }
-                    // The tracked value is parked in a stack slot (the parameter prologue shape):
-                    // track the SLOT, so every later read of it - or of one field of it - is
-                    // judged by these same rules. Any other destination is a global or a field.
-                    const auto* slot = llvm::dyn_cast<llvm::AllocaInst>(st->getPointerOperand());
+                    // The tracked value is parked in a stack slot (the parameter prologue shape,
+                    // or an element of a frame-local array such as an interpolation's pointer
+                    // table): track the SLOT, so every later read of it - or of one field or
+                    // element of it - is judged by these same rules. Any other destination is a
+                    // global or a non-frame pointer.
+                    const llvm::Value* base = st->getPointerOperand();
+                    while (const auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(base))
+                        base = gep->getPointerOperand();
+                    const auto* slot = llvm::dyn_cast<llvm::AllocaInst>(base);
                     if (slot == nullptr) return true;
                     if (visited.insert(slot).second) work.push_back(slot);
                     continue;
@@ -7806,6 +7874,8 @@ void LLVMBackend::RejectTempUniqueFieldInterfaceArgEscape(const TempUniqueFieldA
 bool LLVMBackend::StoredValueMayBeCallerOwned(const llvm::Value* val, int depth) const
 {
         if (val == nullptr || depth > kMaxRetainDepth) return true;
+        // A read-only global (a string literal's address) is never freed, so it cannot be owned.
+        if (const auto* g = llvm::dyn_cast<llvm::GlobalVariable>(val)) return !g->isConstant();
         if (llvm::isa<llvm::Constant>(val)) return llvm::isa<llvm::GlobalValue>(val);
         if (const auto* arg = llvm::dyn_cast<llvm::Argument>(val))
             return !ParameterIsMove(arg->getParent(), arg->getArgNo());

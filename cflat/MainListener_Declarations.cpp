@@ -729,6 +729,9 @@ std::string MainListener::ResolveTypeArgEntry(CFlatParser::TypeParameterEntryCon
 std::string MainListener::ResolveTypeArgEntryRaw(CFlatParser::TypeParameterEntryContext* entry,
                                                   bool pointerOnly,
                                                   bool* outUnresolvedTypeArgument) {
+        static constexpr char BadArrayTypeArgumentMessage[] =
+            "'T[]' is the only bracketed form valid as a generic or tuple type argument; a sized "
+            "'T[N]', an unsized multi-dimensional 'T[][]' and a pointer-to-array 'T[]*' are not";
         if (outUnresolvedTypeArgument != nullptr) *outUnresolvedTypeArgument = false;
         if (entry->shiftExpression() != nullptr && entry->typeSpecifier() == nullptr)
         {
@@ -771,9 +774,7 @@ std::string MainListener::ResolveTypeArgEntryRaw(CFlatParser::TypeParameterEntry
         // substituted arg supplies its own element depth below. -1 = no substitution seen.
         int substElemPtrDepth = -1;
         if (IsBadArrayArg(entry))
-            LogErrorContext(entry, "'T[]' is the only bracketed form valid as a generic or tuple "
-                "type argument; a sized 'T[N]', an unsized multi-dimensional 'T[][]' and a "
-                "pointer-to-array 'T[]*' are not");
+            LogErrorContext(entry, BadArrayTypeArgumentMessage);
         std::string resolved;
         const bool forceRootType = IsGlobalScopeQualifiedType(typeSpec);
         if (typeSpec != nullptr && typeSpec->rootQualifiedTypeName() != nullptr
@@ -939,6 +940,13 @@ std::string MainListener::ResolveTypeArgEntryRaw(CFlatParser::TypeParameterEntry
             {
                 resolved = Compiler(entry)->ResolveQualifiedName(resolved, forceRootType);
                 resolved = Compiler(entry)->ResolveTypeAlias(resolved);
+                if (entry->pointer() == nullptr && entry->arrayTypeSuffix() == nullptr)
+                {
+                    std::string aliasElementType = resolved;
+                    std::vector<uint64_t> aliasDimensions;
+                    if (PeelAliasArrayDims(aliasElementType, aliasDimensions))
+                        LogErrorContext(entry, BadArrayTypeArgumentMessage);
+                }
                 substIt = activeTypeSubstitutions.find(resolved);
                 substituted = substIt != activeTypeSubstitutions.end();
             }
@@ -1114,6 +1122,8 @@ std::string MainListener::ResolveTypeArgEntryRaw(CFlatParser::TypeParameterEntry
             while (knownTypeProbe.size() >= 2
                 && knownTypeProbe.compare(knownTypeProbe.size() - 2, 2, "[]") == 0)
                 knownTypeProbe.resize(knownTypeProbe.size() - 2);
+            std::vector<uint64_t> knownArrayDimensions;
+            PeelAliasArrayDims(knownTypeProbe, knownArrayDimensions);
             if (validateNamedTypeArgument && typeSpec != nullptr
                 && typeSpec->genericIdentifier() != nullptr
                 && typeSpec->genericIdentifier()->genericTypeParameters() == nullptr
@@ -6470,6 +6480,8 @@ void MainListener::ParseFunctionDefinition(CFlatParser::FunctionDefinitionContex
                         sym.ReturnsInferredOwned = ReturnsInferredOwned(
                             func, allParams, returnIfConst,
                             [&](const std::string& callee) { return FunctionNameIsExternC(compiler->functionTable, callee); });
+                        // No extern predicate: an extern C call (memcpy) may hand its argument back.
+                        sym.ReturnsFreshOnly = ReturnsInferredOwned(func, allParams, returnIfConst);
                     }
                     break;
                 }
@@ -6626,6 +6638,8 @@ std::vector<LLVMBackend::DeclTypeAndValue> MainListener::ParseDeclarationList(st
                         // C-style fixed-size array field: char buf[N]
                         if (auto sz = parseConstDim(directDecl->assignmentExpression(), directDecl, "array size must be a compile-time constant"))
                             typeAndValue.ConstArraySize = *sz;
+                        AppendAliasArrayDimensions(typeAndValue.AliasArraySize,
+                            typeAndValue.AliasInnerDims, typeAndValue.ConstInnerDimensions);
                     }
                     else if (typeAndValue.ArraySize != nullptr)
                     {
@@ -6637,6 +6651,8 @@ std::vector<LLVMBackend::DeclTypeAndValue> MainListener::ParseDeclarationList(st
                             if (auto dim = parseConstDim(dimExpr, dimExpr, "array dimension must be a compile-time constant"))
                                 typeAndValue.ConstInnerDimensions.push_back(*dim);
                         }
+                        AppendAliasArrayDimensions(typeAndValue.AliasArraySize,
+                            typeAndValue.AliasInnerDims, typeAndValue.ConstInnerDimensions);
                     }
                     else if (typeAndValue.AliasArraySize > 0)
                     {
@@ -15177,11 +15193,13 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
             else
                 LogErrorContext(dimExpr, "array dimension must be a compile-time constant");
         }
-        // Inner dims from an array alias (using Mat = float[2][3]) when the declarator carries
-        // no brackets of its own. The sizes were folded at registration (see ParseDeclarationSpecifiers).
-        if (typeAndValue.ConstInnerDimensions.empty() && !typeAndValue.AliasInnerDims.empty())
+        // Explicit dimensions extend the aliased array element type, as in C typedef declarators.
+        if (typeAndValue.ArraySize != nullptr)
+            AppendAliasArrayDimensions(typeAndValue.AliasArraySize,
+                typeAndValue.AliasInnerDims, typeAndValue.ConstInnerDimensions);
+        else
             typeAndValue.ConstInnerDimensions = typeAndValue.AliasInnerDims;
-        // The outer size is the bracket's, or the alias's when the declaration has none (`using A = int[N][2]; A a;`).
+        // Without an explicit outer bound, the alias supplies the outer dimension too.
         const uint64_t outerDim = llvm::isa_and_nonnull<llvm::ConstantInt>(arraySize)
             ? llvm::cast<llvm::ConstantInt>(arraySize)->getZExtValue() : typeAndValue.AliasArraySize;
         if (outerDim > 0)
@@ -15533,6 +15551,9 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                             "a 'static' local array must have a compile-time constant length");
                     if (auto* ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(sizeVal))
                         typeAndValue.ConstArraySize = ci->getZExtValue();
+                    typeAndValue.ConstInnerDimensions.clear();
+                    AppendAliasArrayDimensions(typeAndValue.AliasArraySize,
+                        typeAndValue.AliasInnerDims, typeAndValue.ConstInnerDimensions);
                 }
                 else if (arraySize != nullptr)
                 {
@@ -15544,6 +15565,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                     // Size came from an array alias (using Vec3 = float[3]); the declarator has no
                     // brackets of its own. The size lives on the type, shared by every declarator.
                     typeAndValue.ConstArraySize = typeAndValue.AliasArraySize;
+                    typeAndValue.ConstInnerDimensions = typeAndValue.AliasInnerDims;
                 }
                 typeAndValue.VariableName = name;
                 PendingCallVisibleLocalScope pendingCallName(this, compiler, name, typeAndValue, initDecl);
@@ -18350,7 +18372,18 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 right = LLVMBackend::ConvertIntegerConstantToFloatingPoint(
                                     integer, initType, false);
                             }
-                            else if (initType != nullptr && (initType->isIntegerTy() || initType->isFloatingPointTy()))
+                            else if (initType != nullptr && initType->isIntegerTy()
+                                && initType->getIntegerBitWidth() <= 64)
+                            {
+                                uint64_t foldedInt = 0;
+                                if (TryFoldConstInt(right, foldedInt, &constFoldableGlobals_,
+                                                    &compiler->ImportedEnumeratorGlobals()))
+                                    right = llvm::ConstantInt::get(initType,
+                                        llvm::APInt(initType->getIntegerBitWidth(), foldedInt,
+                                                    /*isSigned=*/false, /*implicitTrunc=*/true));
+                            }
+                            else if (initType != nullptr
+                                && (initType->isFloatingPointTy() || initType->isIntegerTy()))
                                 if (auto* constant = FoldGlobalInitOverConstGlobals(
                                         right, constFoldableGlobals_, compiler->module->getDataLayout());
                                     constant != nullptr && constant->getType() == initType)
@@ -20014,6 +20047,10 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                        : "",
                                 name, name));
                         }
+                        else if (!bindAliasReference && typeAndValue.ConstArraySize > 0
+                            && srcIsArrayShaped && FixedArrayElementStars(typeAndValue) == 0
+                            && compiler->IsOwningValueType(typeAndValue.TypeName))
+                            LogErrorContext(direct, OwningWholeArrayCopyError(direct, typeAndValue));
                         else if (!bindAliasReference)
                         {
                             bool movedCxxReturn = elideCxxReturn || loweredSretResultRetargeted;

@@ -1,0 +1,18 @@
+// A C string operand compares up to its first NUL, so "a\0" duplicates "a".
+expect_error("duplicate case label") {
+    int char_pointer_nul_duplicate()
+    {
+        char* value = (char*)"a";
+        switch (value) { case "a": return 1; case "a\0": return 2; default: return 0; }
+    }
+}
+
+expect_error("duplicate case label") {
+    int const_char_pointer_nul_duplicate()
+    {
+        const char* value = "a";
+        switch (value) { case "a\0b": return 1; case "a\0c": return 2; default: return 0; }
+    }
+}
+
+extern int main() { return 0; }

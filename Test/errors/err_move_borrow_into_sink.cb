@@ -16,6 +16,10 @@ expect_error("cannot move borrowed parameter 'p' into move parameter 'q' of 'sin
     void explicitMove(Ci* p) { sink(move p); }
 }
 
+expect_error("cannot move borrowed parameter 'p' into move parameter 'q' of 'sink' - the caller may still own this pointer and will free it on scope exit. Move it from its actual owner instead, or declare 'p' as 'move p' if this function owns it.") {
+    void coalesceAssignThenMove(Ci* p) { p ??= new Ci(); sink(move p); }
+}
+
 // 2. The IMPLICIT form: a bare pointer argument bound to a `move T*` parameter is the same
 // transfer with no keyword, so it is rejected identically.
 expect_error("cannot move borrowed parameter 'p' into move parameter 'q' of 'sink'") {

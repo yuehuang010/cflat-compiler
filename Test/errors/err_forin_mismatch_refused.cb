@@ -1,0 +1,18 @@
+import "list.cb";
+
+extern int main()
+{
+    expect_error("loses the fractional part") {
+        double[3] vaMisDoubles = default;
+        for (int v in vaMisDoubles) { }
+    }
+    expect_error("loses the fractional part") {
+        list<double> vaMisDoubleList = default;
+        for (int v in vaMisDoubleList) { }
+    }
+    expect_error("an alias loop variable must spell the element type") {
+        list<u8> vaMisAliasBytes = default;
+        for (alias int v in vaMisAliasBytes) { }
+    }
+    return 0;
+}

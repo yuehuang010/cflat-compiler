@@ -37,6 +37,7 @@
 #include "LLVMBackend.h"
 #include "CxxSpelling.h"
 #include "MainListener.h"
+#include <atomic>
 #include "GrammarTreeListener.h"
 #include <filesystem>
 #include <optional>
@@ -10235,6 +10236,125 @@ llvm::Value* LLVMBackend::CreateOverloadedNativeOperatorCall(const std::string& 
                                             nullptr, true, op);
 }
 
+llvm::Value* LLVMBackend::CreateOverloadedConversionOperatorCall(
+        const std::string& operatorName, const std::vector<NamedVariable>& arguments,
+        const std::string& sourceTypeName)
+{
+        const auto keys = VisibleOperatorFunctionKeys(operatorName, sourceTypeName);
+        if (keys.empty())
+            return CreateOverloadedFunctionCall(operatorName, arguments, false, operatorName);
+        if (keys.size() == 1)
+            return CreateOverloadedFunctionCall(keys.front(), arguments, false, operatorName);
+
+        std::vector<FunctionSymbol> candidates;
+        std::vector<std::string> candidateScopes;
+        std::set<std::string> seen;
+        std::string soleCandidateKey;
+        for (const auto& key : keys)
+            for (const auto& candidate : functionTable.at(key))
+                if (seen.insert(candidate.UniqueName).second)
+                {
+                    candidates.push_back(candidate);
+                    candidateScopes.push_back(key);
+                    soleCandidateKey = key;
+                }
+        if (candidates.size() == 1)
+            return CreateOverloadedFunctionCall(soleCandidateKey, arguments, false, operatorName);
+
+        auto sameParameterTypes = [&](const FunctionSymbol& left, const FunctionSymbol& right) {
+            if (left.Variadic != right.Variadic
+                || left.Parameters.size() != right.Parameters.size())
+                return false;
+            for (size_t i = 0; i < left.Parameters.size(); ++i)
+            {
+                const auto& a = left.Parameters[i];
+                const auto& b = right.Parameters[i];
+                if (ResolveTypeAlias(a.TypeName) != ResolveTypeAlias(b.TypeName)
+                    || a.Pointer != b.Pointer || a.ElemPointer != b.ElemPointer
+                    || a.PointerDepth != b.PointerDepth || a.ConstMask != b.ConstMask
+                    || a.IsNullable != b.IsNullable || a.IsAlias != b.IsAlias
+                    || a.IsRvalueRef != b.IsRvalueRef || a.IsCxxRefToPointer != b.IsCxxRefToPointer
+                    || a.CxxRefLevel != b.CxxRefLevel || a.ConstArraySize != b.ConstArraySize
+                    || a.ConstInnerDimensions != b.ConstInnerDimensions
+                    || a.IsArrayView != b.IsArrayView || a.IsSimd != b.IsSimd
+                    || a.SimdLanes != b.SimdLanes || a.IsFunctionPointer != b.IsFunctionPointer)
+                    return false;
+            }
+            return true;
+        };
+        auto matchesArgumentTypes = [&](const FunctionSymbol& candidate) {
+            if (candidate.Parameters.size() != arguments.size()) return false;
+            for (size_t i = 0; i < candidate.Parameters.size(); ++i)
+            {
+                const auto& parameter = candidate.Parameters[i];
+                const auto& argument = arguments[i].TypeAndValue;
+                const std::string& argumentType = argument.TypeName.empty()
+                    ? arguments[i].InferSourceTypeName : argument.TypeName;
+                if (ResolveTypeAlias(parameter.TypeName) != ResolveTypeAlias(argumentType)
+                    || parameter.Pointer != argument.Pointer
+                    || parameter.ElemPointer != argument.ElemPointer
+                    || parameter.ValuePointerDepth() != argument.ValuePointerDepth()
+                    || parameter.IsArrayView != argument.IsArrayView
+                    || parameter.IsSimd != argument.IsSimd || parameter.SimdLanes != argument.SimdLanes)
+                    return false;
+            }
+            return true;
+        };
+        std::vector<std::string> ambiguousScopes;
+        // Scope order cannot break a tie between identical visible signatures.
+        for (size_t i = 0; i < candidates.size(); ++i)
+            for (size_t j = i + 1; j < candidates.size(); ++j)
+                if (candidateScopes[i] != candidateScopes[j]
+                    && matchesArgumentTypes(candidates[i]) && matchesArgumentTypes(candidates[j])
+                    && sameParameterTypes(candidates[i], candidates[j]))
+                    for (const size_t index : { i, j })
+                    {
+                        const std::string& key = candidateScopes[index];
+                        const size_t suffixSize = operatorName.size() + 1;
+                        const std::string scope = key == operatorName
+                            ? "global" : key.substr(0, key.size() - suffixSize);
+                        if (std::find(ambiguousScopes.begin(), ambiguousScopes.end(), scope)
+                            == ambiguousScopes.end())
+                            ambiguousScopes.push_back(scope);
+                    }
+        if (!ambiguousScopes.empty())
+        {
+            std::string scopeList;
+            for (const auto& scope : ambiguousScopes)
+            {
+                if (!scopeList.empty()) scopeList += ", ";
+                scopeList += "'" + scope + "'";
+            }
+            const std::string error = std::format(
+                "ambiguous call to '{}': identical parameter candidates are visible in scopes {}",
+                operatorName, scopeList);
+            const auto context = std::find_if(arguments.begin(), arguments.end(), [](const auto& arg) {
+                return arg.SourceExpressionContext != nullptr;
+            });
+            if (context != arguments.end() && contextualErrorReporter)
+                contextualErrorReporter(context->SourceExpressionContext, error);
+            else
+                LogError(error);
+            return nullptr;
+        }
+
+        static std::atomic<uint64_t> nextCandidateSet{ 0 };
+        std::string candidateSetName;
+        do
+        {
+            candidateSetName = "__cflat_internal_visible_conversion_"
+                + std::to_string(nextCandidateSet.fetch_add(1, std::memory_order_relaxed));
+        } while (functionTable.contains(candidateSetName));
+        functionTable.emplace(candidateSetName, std::move(candidates));
+        struct CandidateSetScope
+        {
+            decltype(functionTable)& table;
+            std::string name;
+            ~CandidateSetScope() { table.erase(name); }
+        } cleanup{ functionTable, candidateSetName };
+        return CreateOverloadedFunctionCall(candidateSetName, arguments, true, operatorName);
+}
+
 llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functionNameIn, const std::vector<LLVMBackend::NamedVariable>& inputArguments, bool forceRoot,
         const std::string& displayName, const std::string& cxxMemberReceiver,
         bool postfixMemberCall, const std::string& enclosingFunctionName,
@@ -12609,6 +12729,47 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                     }
                 }
             }
+            // NARROWMSG: a native candidate that refuses an integer or floating argument only because it
+            // would narrow (no implicit narrowing at a call). Named ahead of an unrelated pointer candidate.
+            auto narrowingRefusalText = [&]() -> std::string {
+                for (const auto& [args, c] : resolvedCandidate)
+                {
+                    if (c.IsCxx || c.Variadic || c.Parameters.size() != args.size()) continue;
+                    size_t narrows = 0;
+                    size_t narrowAt = 0;
+                    for (size_t i = 0; i < args.size(); ++i)
+                        if (ClassifyScalarArgConversion(args[i], c.Parameters[i]) == ScalarArgConversion::Narrow)
+                        { ++narrows; narrowAt = i; }
+                    if (narrows != 1) continue;
+                    // Named only when the resolver accepts the call once that argument has the parameter's
+                    // own type, i.e. every other argument converts.
+                    const size_t i = narrowAt;
+                    const NamedVariable& arg = args[i];
+                    NamedVariable asParam;
+                    asParam.BaseType = GetType(c.Parameters[i]);
+                    if (asParam.BaseType == nullptr) continue;
+                    asParam.Primary = llvm::Constant::getNullValue(asParam.BaseType);
+                    asParam.TypeAndValue.TypeName = c.Parameters[i].TypeName;
+                    asParam.InferSourceTypeName = c.Parameters[i].TypeName;
+                    asParam.IsRvalue = true;
+                    std::vector<NamedVariable> probeArgs = args;
+                    probeArgs[i] = std::move(asParam);
+                    if (ComputeOverloadFunction({ { std::move(probeArgs), c } }).second.Parameters.empty()) continue;
+                    std::string from = !arg.TypeAndValue.TypeName.empty() ? arg.TypeAndValue.TypeName
+                        : !arg.InferSourceTypeName.empty() ? arg.InferSourceTypeName
+                        : arg.BaseType != nullptr ? LlvmTypeToTypeName(arg.BaseType) : std::string();
+                    std::string params;
+                    for (size_t k = 0; k < c.Parameters.size(); ++k)
+                        params += (k == 0 ? "" : ", ") + SpellType(*this, c.Parameters[k]);
+                    const std::string to = SpellType(*this, c.Parameters[i]);
+                    return std::format("no overload of '{}' matches the given arguments.\n  {}({}) would narrow "
+                                       "argument {} from '{}' to '{}' (no implicit narrowing at a call); cast it "
+                                       "explicitly, e.g. '({})x'",
+                                       shownFunctionName, shownFunctionName, params, i,
+                                       SpellType(*this, TypeAndValue{ .TypeName = from }), to, to);
+                }
+                return {};
+            };
             if (!receiverHasCflatArrowMember)
                 for (const auto& c : candidates)
                 {
@@ -12624,6 +12785,11 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                     for (size_t i = 0; i < arguments.size(); ++i)
                         if (IsImplicitPrimitiveToPointer(c.Parameters[i], arguments[i], arguments[i].Primary))
                         {
+                            if (const std::string narrowing = narrowingRefusalText(); !narrowing.empty())
+                            {
+                                LogError(narrowing);
+                                return nullptr;
+                            }
                             LogError(DescribeImplicitPrimitiveToPointer(
                                 c.Parameters[i], arguments[i], arguments[i].Primary, "pass",
                                 std::format("parameter '{}' of '{}'", c.Parameters[i].VariableName,

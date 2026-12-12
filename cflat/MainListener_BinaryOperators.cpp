@@ -6894,6 +6894,26 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
         const bool lhsIsStringValue = stringTy != nullptr && ty == stringTy;
         const bool rhsIsStringValue = stringTy != nullptr && rvalue != nullptr
             && rvalue->getType() == stringTy;
+        if (equalityComparison && rhsIsStringValue && !lhsIsStringValue
+            && lvalue->getType()->isPointerTy() && lhsPointerDepth == 1
+            && compiler->ResolveTypeAlias(lhsTypeName) == "char")
+        {
+            // Match the literal-left route: wrap a runtime C string as a borrowed string value
+            // before native operator lookup, while leaving pointer-pointer comparisons intact.
+            llvm::Value* convertedLeft = compiler->WrapStringLiteralAsString(lvalue);
+            return TryBinaryOperatorOverload(
+                convertedLeft, op, rvalue, ctx, stringTy,
+                rhsPointerDepth, rhsElemPointer, nullptr, rhsStorage,
+                reportMissing, allowReversed, true, rhsIsRvalue,
+                "string", rhsTypeName, 0, false,
+                {}, {}, false, rhsCallerName, rhsFieldName, rhsIsElementAccess,
+                {}, rhsConditionalMoves, rhsCxxPointeeConst, {}, rhsArithIdentity,
+                rhsExplicitMove, false, false, rhsCxxNullptrT, false,
+                false, 0, rhsObjectCv, false, false, nullptr, rhsOperandRule,
+                rhsBitfieldStorage, enumCompoundRefusalCtx, enumCompoundOperator,
+                cxxFreeOperatorSelected, writtenOperatorForDiagnostic,
+                0, rhsCxxVolatileMask);
+        }
         const bool anyComparison = equalityComparison
             || op == "<" || op == ">" || op == "<=" || op == ">=";
         if (anyComparison

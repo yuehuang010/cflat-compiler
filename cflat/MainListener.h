@@ -40,6 +40,14 @@
 
 #include "platform/GeneratedParser.h"
 #include "LLVMBackend.h"
+
+inline void AppendAliasArrayDimensions(uint64_t aliasOuter,
+    const std::vector<uint64_t>& aliasInner, std::vector<uint64_t>& innerDimensions)
+{
+    if (aliasOuter == 0) return;
+    innerDimensions.push_back(aliasOuter);
+    innerDimensions.insert(innerDimensions.end(), aliasInner.begin(), aliasInner.end());
+}
 #include "TypeMangling.h"
 #include "LspSymbolIndex.h"
 
@@ -527,7 +535,10 @@ std::optional<int64_t> FoldIfConstChecked(LLVMBackend* compiler, antlr4::tree::P
 // the usual arithmetic conversions; a signed overflow or a value beyond int64 is not a constant.
 std::optional<int64_t> FoldCompileTimeIntWide(LLVMBackend* compiler, antlr4::tree::ParseTree* node);
 // The spelling of a value argument: FoldCompileTimeIntWide in its own C type (a u64 above INT64_MAX unsigned).
-std::optional<std::string> FoldCompileTimeValueArgSpelling(LLVMBackend* compiler, antlr4::tree::ParseTree* node);
+std::optional<std::string> FoldCompileTimeValueArgSpelling(LLVMBackend* compiler, antlr4::tree::ParseTree* node,
+    bool fromScanner = false);
+// Drops the sizeof-object sizes the scanner recorded; called per file by ResetForReanalysis.
+void ClearScannerSizeofFolds();
 // Type-argument name folds: a bare name as a value (macro, enum const), and a qualified enum member.
 std::optional<int64_t> FoldQualifiedEnumMemberTypeArg(LLVMBackend* compiler, CFlatParser::QualifiedGenericIdentifierContext* qgid);
 std::optional<int64_t> ParseScannerIntegerLiteralCapped(const std::string& textIn, int64_t cap);
@@ -1681,7 +1692,7 @@ void SetPointerBorrowReturnSummaries(
     std::vector<LLVMBackend::FunctionSymbol>& overloads,
     const std::vector<LLVMBackend::TypeAndValue>& allParams,
     bool returnsGlobal, bool returnsParameter, int singleParameterIndex,
-    bool returnsInferredOwned = false);
+    bool returnsInferredOwned = false, bool returnsFreshOnly = false);
 
 // Inferred ownership of a plain pointer return (see the definition).
 bool ReturnsInferredOwned(CFlatParser::FunctionDefinitionContext* func,
@@ -3593,6 +3604,11 @@ private:
     std::unordered_map<std::string, std::unordered_map<std::string, std::vector<std::string>>>& genericClassConstraints;
     // Active type parameter substitutions during generic instantiation (e.g. "T" -> "int")
     TypeSubstitutionMap activeTypeSubstitutions;
+    // A type parameter in scope names a type over any same-named global (C++ template rule).
+    bool IsActiveTypeParameter(const std::string& name) const
+    {
+        return activeTypeSubstitutions.find(name) != activeTypeSubstitutions.end();
+    }
     // Active compile-time value substitutions during generic instantiation (e.g. "N" -> "8").
     std::unordered_map<std::string, std::string> activeValueSubstitutions;
     // >0 while a generic free-function template's signature is parsed at its definition: its own
@@ -6080,6 +6096,13 @@ public:
         antlr4::ParserRuleContext* ctx, std::string* deferredDiagnostic = nullptr,
         bool borrowProvenByCaller = false, bool isNullCoalesce = false);
 
+    // `??=` on a raw parameter arms a runtime own flag; a read that may copy the pointer, or a
+    // write other than '=' / '??=', clears it at that point (source order independent).
+    void DisarmCoalesceFilledParam(antlr4::ParserRuleContext* site, llvm::Value* storage);
+    bool BodyCoalescesIntoParam(antlr4::tree::ParseTree* site, const std::string& name);
+    std::unordered_map<const antlr4::tree::ParseTree*, std::unordered_set<std::string>>
+        coalesceParamTargets_;
+
     // Shared declaration/assignment predicate for borrowing a named owning pointer source.
     bool ShouldBorrowPlainPointerBinding(
         const LLVMBackend::TypeAndValue& destination,
@@ -8110,6 +8133,11 @@ public:
     static std::string DescribeArrayShape(const std::string& typeName, int stars, uint64_t n,
                                           const std::vector<uint64_t>& innerDims);
 
+    // The one refusal for a whole-array copy or move (decl init, assignment, move) of a fixed
+    // array whose element type owns a resource. Offers no declaration-copy remedy: refused too.
+    std::string OwningWholeArrayCopyError(antlr4::ParserRuleContext* ctx,
+                                          const LLVMBackend::TypeAndValue& tv);
+
     /*
      * `T[N] b = a;` - copy one fixed array into another. The destination owns its storage, so
      * this is a memcpy of sizeof(T) * N, not an alias. Only ever entered for an ARRAY-SHAPED
@@ -8361,6 +8389,10 @@ public:
     bool RejectStoreIntoBorrowedField(
         LLVMBackend* compiler, const LLVMBackend::NamedVariable& destNV,
         antlr4::ParserRuleContext* ctx);
+
+    // True when a store through an alias call result's slot may land in a shallow copy: the
+    // slot's address derives from a borrowed by-value parameter or an alias-borrow binding.
+    bool AliasCallSlotMayBeBorrowCopy(LLVMBackend* compiler, llvm::Value* slot);
 
     /*
      * Copy the OWNERSHIP PROVENANCE of a wrapped operand onto the wrapper's result. A

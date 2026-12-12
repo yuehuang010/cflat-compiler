@@ -137,6 +137,13 @@ struct AnnotatedPerson {
     string lastName = default;
 };
 
+[Private]
+struct AnnotatedAliasProbe {
+    [JsonName("alias_value")]
+    int value = 0;
+};
+using AnnotatedAliasProbeAlias = AnnotatedAliasProbe;
+
 struct BracefoldAnnotationProbe {
     [JsonName("v{{x}}")]
     int ordinary = 0;
@@ -266,6 +273,20 @@ class DebugReflector : IReflector {
     }
 };
 
+// Records the callback sequence as text; doubles are recorded in tenths.
+class ArrTrace : IReflector {
+    stringbuilder out = default;
+    void visitInt(string name, i64 value) { out.append("i("); out.append(name); out.append(","); out.append(value); out.append(") "); }
+    void visitBool(string name, bool value) { out.append("b("); out.append(name); out.append(","); out.append(value ? 1 : 0); out.append(") "); }
+    void visitFloat(string name, double value) { out.append("f("); out.append(name); out.append(","); out.append((i64)(value * 10.0)); out.append(") "); }
+    void visitString(string name, string value) { out.append("s("); out.append(name); out.append(","); out.append(value); out.append(") "); }
+    void visitNull(string name) { out.append("n("); out.append(name); out.append(") "); }
+    void beginObject(string name) { out.append("{("); out.append(name); out.append(") "); }
+    void endObject() { out.append("} "); }
+    void beginArray(string name) { out.append("[("); out.append(name); out.append(") "); }
+    void endArray() { out.append("] "); }
+};
+
 class BfCollector : IReflector {
     int intCount = 0;
     int boolCount = 0;
@@ -329,9 +350,31 @@ struct RsOuter {
 struct RsLists { list<u64> lu = default; list<bool> lb = default; list<string> ls = default; list<RsOuter> lo = default; };
 struct RsVal { int v = 0; };
 struct RsElems { list<RsCol> lc = default; list<char> lch = default; list<long> llo = default; list<ulong> lul = default; list<RsVal> lin = default; };
+class RsPtrC { int x = 0; };
+struct RsPtrs { int* raw = nullptr; RsPtrC* rec = nullptr; unique RsPtrC* own = nullptr; };
+struct RsPtrNest { RsPtrs ptrs = default; list<RsPtrs> items = default; };
+struct RsPtrPp { RsPtrC** pp = nullptr; int** ip = nullptr; };
+enum RsEnI : int { RsEA = 1, RsEB = 2 };
+struct RsEnums { RsEnI one = default; list<RsEnI> ei = default; };
+
+struct ArrScalars { int[2] iv = default; bool[2] bv = default; double[2] dv = default; string[2] sv = default; u8[4] uv = default; };
+struct ArrPoint { int x = 0; };
+enum ArrColor : u8 { ArrRed = 1, ArrBlue = 2 };
+struct ArrNested { ArrPoint[2] pts = default; int[2][2] m = default; ArrColor[2] cs = default; };
+struct ArrBig { int[20] big = default; };
+struct ArrPtrs { int*[2] raw = default; RsPtrC*[2] rec = default; unique RsPtrC*[2] own = default; };
+struct ArrLists { list<int>[2] ls = default; };
+struct ArrGrid { int[2][2] m = default; };
+struct ArrInts { char[2] c = default; long[2] l = default; ulong[2] u = default; long s = 0; };
 
 i64   retI64()   { return 5; }
 float retFloat() { return 1.0f; }
+
+struct RcNode { int v = 0; RcNode* next = nullptr; };
+struct RcA { int x = 0; RcB* b = nullptr; };
+struct RcB { int y = 0; RcA* a = nullptr; };
+struct RcTree { int v = 0; RcTree* left = nullptr; RcTree* right = nullptr; };
+struct RcWide { long lo = 0; long hi = 0; ulong u = 0; };
 
 extern int main()
 {
@@ -395,6 +438,13 @@ extern int main()
     // =========================================================================
 
     total++; passed += Test("application name brace folding", Application.name(), r"Reflect {Name}");
+
+    string aliasedTypeAnnotation = annotationof(AnnotatedAliasProbeAlias, "Private");
+    total++; passed += Test("annotationof type through using alias",
+        aliasedTypeAnnotation.data(), "1");
+    string aliasedFieldAnnotation = annotationof(AnnotatedAliasProbeAlias, "value", "JsonName");
+    total++; passed += Test("annotationof field through using alias",
+        aliasedFieldAnnotation.data(), "alias_value");
 
     string fn = annotationof(AnnotatedPerson, "firstName", "JsonName");
     total++; passed += Test("JsonName on firstName", fn.data(), "first_name");
@@ -1032,6 +1082,41 @@ extern int main()
         total++; passed += Test("fromJson_list_elem_empty", ee.lc.count() == 0 && ee.lch.count() == 0 && ee.llo.count() == 0 && ee.lul.count() == 0 && ee.lin.count() == 0, true);
         RsElems ex = XmlBuilder.fromXml<RsElems>("<RsElems><lc><i>2</i><i>300</i><i>1</i></lc><lch><i>65</i><i>300</i><i>x</i><i>-1</i></lch><llo><i>-7</i><i>x</i></llo><lul><i>1</i><i>-1</i></lul><lin><i><v>3</v></i><i>7</i></lin></RsElems>");
         total++; passed += Test("fromXml_list_enum_char_long_skip", ex.lc.count() == 2 && (int)ex.lc[1] == 1 && ex.lch.count() == 2 && (int)ex.lch[1] == -1 && ex.llo.count() == 1 && ex.llo[0] == -7 && ex.lul.count() == 1, true);
+        // toJson pointer fields: null and primitive pointers emit null, a struct pointee emits its object, unique<C> emits as C*.
+        RsPtrs pn = default;
+        total++; passed += Test("toJson_ptr_null_keys", JsonBuilder.toJson(pn), "{\"raw\":null,\"rec\":null,\"own\":null}");
+        RsPtrC pc = default;
+        pc.x = 5;
+        int pint = 9;
+        RsPtrs pf = default;
+        pf.raw = &pint; pf.rec = &pc; pf.own = new RsPtrC();
+        total++; passed += Test("toJson_ptr_nonnull", JsonBuilder.toJson(pf), "{\"raw\":null,\"rec\":{\"x\":5},\"own\":{\"x\":0}}");
+        RsPtrNest pnest = default;
+        pnest.ptrs.rec = &pc;
+        RsPtrs pl = default;
+        pl.rec = &pc;
+        pnest.items.add(move pl);
+        // Pointer-to-pointer fields have no JSON form: non-null C** and int** both emit null.
+        RsPtrC* ppc = &pc;
+        int* pip = &pint;
+        RsPtrPp pp = default;
+        pp.pp = &ppc; pp.ip = &pip;
+        total++; passed += Test("toJson_ptr_to_ptr_null", JsonBuilder.toJson(pp), "{\"pp\":null,\"ip\":null}");
+        total++; passed += Test("toJson_ptr_nested_and_list",JsonBuilder.toJson(pnest), "{\"ptrs\":{\"raw\":null,\"rec\":{\"x\":5},\"own\":null},\"items\":[{\"raw\":null,\"rec\":{\"x\":5},\"own\":null}]}");
+        // toJson list elements: enum backing int, char, long and ulong; the output reads back.
+        RsEnums ev = default;
+        ev.one = RsEnI.RsEB; ev.ei.add(RsEnI.RsEA); ev.ei.add(RsEnI.RsEB);
+        total++; passed += Test("toJson_list_enum_int", JsonBuilder.toJson(ev), "{\"one\":2,\"ei\":[1,2]}");
+        RsEnums evr = JsonBuilder.fromJson<RsEnums>(JsonBuilder.toJson(ev));
+        total++; passed += Test("fromJson_list_enum_int_roundtrip", evr.ei.count() == 2 && evr.ei[1] == RsEnI.RsEB, true);
+        RsElems ew = default;
+        ew.lc.add(RsCol.RsB); ew.lch.add('A'); ew.llo.add(-7); ew.lul.add(4294967295); ew.lul.add(9);
+        total++; passed += Test("toJson_list_char_long_ulong", JsonBuilder.toJson(ew), "{\"lc\":[2],\"lch\":[65],\"llo\":[-7],\"lul\":[4294967295,9],\"lin\":[]}");
+        RsElems ewr = JsonBuilder.fromJson<RsElems>(JsonBuilder.toJson(ew));
+        RsElems eu = default;
+        eu.lul.add(18446744073709551615);
+        total++; passed += Test("toJson_list_ulong_high_bit", JsonBuilder.toJson(eu), "{\"lc\":[],\"lch\":[],\"llo\":[],\"lul\":[18446744073709551615],\"lin\":[]}");
+        total++; passed += Test("fromJson_list_char_long_ulong_roundtrip",ewr.lch.count() == 1 && (int)ewr.lch[0] == 65 && ewr.llo[0] == -7 && (u64)ewr.lul[0] == 4294967295 && ewr.lul.count() == 2, true);
     }
     // JSON parser: \u escapes (surrogate pair -> 4-byte UTF-8), \b, \f, strtod-exact numbers.
     {
@@ -1054,6 +1139,76 @@ extern int main()
         total++; passed += Test("toJson_control_escape", js.contains("q\\u0001\\u001f\\u0008z"), true);
         AllPrimitives back = JsonBuilder.fromJson<AllPrimitives>(js);
         total++; passed += Test("json_control_roundtrip", back.s == ap.s, true);
+
+        // Recursive pointer types: each pointee is emitted by an out-of-line emitter, so expansion terminates.
+        RcNode r3 = default; r3.v = 3;
+        RcNode r2 = default; r2.v = 2; r2.next = &r3;
+        RcNode r1 = default; r1.v = 1; r1.next = &r2;
+        total++; passed += Test("toJson_rec_node_list", JsonBuilder.toJson(r1), "{\"v\":1,\"next\":{\"v\":2,\"next\":{\"v\":3,\"next\":null}}}");
+        RcA ra = default; RcB rb = default; rb.y = 2; ra.x = 1; ra.b = &rb;
+        total++; passed += Test("toJson_rec_mutual", JsonBuilder.toJson(ra), "{\"x\":1,\"b\":{\"y\":2,\"a\":null}}");
+        RcTree tl = default; tl.v = 2; RcTree tr = default; tr.v = 1; tr.left = &tl;
+        total++; passed += Test("toJson_rec_tree", JsonBuilder.toJson(tr), "{\"v\":1,\"left\":{\"v\":2,\"left\":null,\"right\":null},\"right\":null}");
+        // long / ulong fields: 32-bit-safe values, since CFlat long follows the target C long.
+        RcWide rw = default; rw.lo = 2147483647; rw.hi = -2147483647; rw.u = 4294967295;
+        total++; passed += Test("toJson_long_ulong_fields", JsonBuilder.toJson(rw), "{\"lo\":2147483647,\"hi\":-2147483647,\"u\":4294967295}");
+        RcWide rwb = JsonBuilder.fromJson<RcWide>(JsonBuilder.toJson(rw));
+        total++; passed += Test("fromJson_long_ulong_fields", rwb.lo == rw.lo && rwb.hi == rw.hi && rwb.u == rw.u, true);
+    }
+
+    // Fixed-array fields walk like list fields: beginArray, one callback per element, endArray.
+    {
+        ArrScalars sc;
+        sc.iv[1] = 7; sc.bv[0] = true; sc.dv[0] = 1.5; sc.dv[1] = -2.0;
+        sc.sv[0] = "a"; sc.sv[1] = "bc"; sc.uv[3] = 255;
+        ArrTrace tr; IReflector trv = tr;
+        reflect(sc, trv);
+        string want = "{{() [(iv) i(,0) i(,7) ] [(bv) b(,1) b(,0) ] [(dv) f(,15) f(,-20) ] [(sv) s(,a) s(,bc) ] [(uv) i(,0) i(,0) i(,0) i(,255) ] }} ";
+        total++; passed += Test("reflect_array_scalars", tr.out.toString() == want, true);
+    }
+    {
+        ArrNested nd;
+        nd.pts[0].x = 1; nd.pts[1].x = 2;
+        nd.m[0][1] = 2; nd.m[1][0] = 3; nd.m[1][1] = 4;
+        nd.cs[1] = ArrColor.ArrBlue;
+        ArrTrace tr; IReflector trv = tr;
+        reflect(nd, trv);
+        string want = "{{() [(pts) {{() i(x,1) }} {{() i(x,2) }} ] [(m) [() i(,0) i(,2) ] [() i(,3) i(,4) ] ] [(cs) i(,0) i(,2) ] }} ";
+        total++; passed += Test("reflect_array_struct_matrix_enum", tr.out.toString() == want, true);
+    }
+    {
+        // 20 elements exceeds the unrolled walk, so the element visits run in a runtime loop.
+        ArrBig bg;
+        bg.big[19] = 5;
+        ArrTrace tr; IReflector trv = tr;
+        reflect(bg, trv);
+        stringbuilder want; want.append("{{() [(big) ");
+        for (int i = 0; i < 19; i++) want.append("i(,0) ");
+        want.append("i(,5) ] }} ");
+        total++; passed += Test("reflect_array_runtime_loop", tr.out.toString() == want.toString(), true);
+    }
+
+    // Array elements take the field rules per element: pointers as toJson pointer fields, unique<C> as C*,
+    // lists as list fields, and nested arrays as nested arrays (an unnamed array has no key).
+    {
+        ArrPtrs pa = default;
+        total++; passed += Test("toJson_array_ptr_null", JsonBuilder.toJson(pa), "{\"raw\":[null,null],\"rec\":[null,null],\"own\":[null,null]}");
+        RsPtrC pc = default;
+        pc.x = 5;
+        int pint = 9;
+        pa.raw[0] = &pint; pa.rec[1] = &pc; pa.own[0] = new RsPtrC();
+        total++; passed += Test("toJson_array_ptr_nonnull", JsonBuilder.toJson(pa), "{\"raw\":[null,null],\"rec\":[null,{\"x\":5}],\"own\":[{\"x\":0},null]}");
+        ArrLists al = default;
+        total++; passed += Test("toJson_array_list_empty", JsonBuilder.toJson(al), "{\"ls\":[[],[]]}");
+        al.ls[1].add(1);
+        total++; passed += Test("toJson_array_list_elem", JsonBuilder.toJson(al), "{\"ls\":[[],[1]]}");
+        ArrGrid g = default;
+        g.m[0][1] = 2; g.m[1][0] = 3; g.m[1][1] = 4;
+        total++; passed += Test("toJson_array_nested", JsonBuilder.toJson(g), "{\"m\":[[0,2],[3,4]]}");
+        total++; passed += Test("toXml_array_nested", XmlBuilder.toXml(g, "ArrGrid"), "<ArrGrid><m><item><item>0</item><item>2</item></item><item><item>3</item><item>4</item></item></m></ArrGrid>");
+        ArrInts ai = default;
+        ai.c[0] = 'A'; ai.c[1] = 'B'; ai.l[0] = -5; ai.l[1] = 7; ai.u[0] = (ulong)-1; ai.u[1] = 1; ai.s = 9;
+        total++; passed += Test("toJson_array_char_long_ulong", JsonBuilder.toJson(ai), "{\"c\":[65,66],\"l\":[-5,7],\"u\":[18446744073709551615,1],\"s\":9}");
     }
 
     printf("%d/%d tests passed.\n", passed, total);

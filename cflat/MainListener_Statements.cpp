@@ -7267,7 +7267,7 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
 
                 compiler->InitializeBlock(blockCondition, false);
                 auto condition = ParseConditionExpression(expression);
-                condition = compiler->CoerceToBoolCondition(condition);
+                condition = compiler->CoerceToBoolCondition(condition, true, expression);
                 // Free owned-string temps produced inside the condition (e.g. `do {...} while
                 // (s.toString() != "x")`) here, in the condition block. The block-item flush runs
                 // in the post-loop block, where the dominance guard would drop them and leak.
@@ -7303,7 +7303,7 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
 
                 compiler->InitializeBlock(blockCondition, true, blockCondition, blockResume, blockResume);
                 auto condition = ParseConditionExpression(expression);
-                condition = compiler->CoerceToBoolCondition(condition);
+                condition = compiler->CoerceToBoolCondition(condition, true, expression);
                 // Free owned-string temps from the condition in the condition block (see do-while).
                 // Runs each iteration after the guard is evaluated.
                 compiler->FlushOwnedTemps();
@@ -7419,7 +7419,7 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                     auto condition = compareCond != nullptr
                         ? ConvertConditionToBool(ParseConditionalExpression(compareCond))
                         : ParseAssignmentExpression(compareCtx);
-                    condition = compiler->CoerceToBoolCondition(condition);
+                    condition = compiler->CoerceToBoolCondition(condition, true, compareCtx);
                     // Free owned-string temps from the condition in the condition block (see do-while).
                     compiler->FlushOwnedTemps();
                     compiler->FlushIndirectNullSets(); // a condition / for-clause ends its consumes here
@@ -7568,6 +7568,58 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                     // so the by-value ownership guard that follows covers all of them.
                     auto elemType = ParseDeclarationSpecifiers(declSpecCtx);
                     elemType.VariableName = varName;
+
+                    // A CFlat range has no iterator operator* result to deduce from. Reuse the
+                    // resolved slot type for the native indexed shapes that expose one directly.
+                    if (elemType.TypeName == "auto")
+                    {
+                        LLVMBackend::TypeAndValue inferredElement;
+                        bool haveInferredElement = false;
+                        const bool fixedArray = collNV.BaseType
+                            && llvm::isa<llvm::ArrayType>(collNV.BaseType);
+                        if ((fixedArray || collNV.TypeAndValue.IsArrayView)
+                            && collNV.TypeAndValue.ConstInnerDimensions.empty())
+                        {
+                            inferredElement = collNV.TypeAndValue;
+                            const int elementDepth = collNV.TypeAndValue.ElementPointerDepth();
+                            inferredElement.Pointer = elementDepth > 0;
+                            inferredElement.ElemPointer = elementDepth >= 2;
+                            inferredElement.PointerDepth = elementDepth >= 3 ? elementDepth : 0;
+                            inferredElement.IsArrayView = false;
+                            inferredElement.ConstArraySize = 0;
+                            inferredElement.ConstInnerDimensions.clear();
+                            haveInferredElement = true;
+                        }
+                        else
+                        {
+                            const std::string_view containerBase = MangledBase(collNV.TypeAndValue.TypeName);
+                            if (containerBase == "list" || containerBase == "array")
+                            {
+                                const auto data = compiler->GetDataStructure(collNV.TypeAndValue.TypeName);
+                                const std::string dataFieldName = containerBase == "list" ? "_data" : "_ptr";
+                                for (const auto& field : data.StructFields)
+                                {
+                                    if (field.VariableName != dataFieldName || !field.Pointer) continue;
+                                    inferredElement = field;
+                                    int elementDepth = inferredElement.ValuePointerDepth();
+                                    if (elementDepth == 0) break;
+                                    --elementDepth;
+                                    inferredElement.Pointer = elementDepth > 0;
+                                    inferredElement.ElemPointer = elementDepth >= 2;
+                                    inferredElement.PointerDepth = elementDepth >= 3 ? elementDepth : 0;
+                                    haveInferredElement = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (haveInferredElement)
+                        {
+                            const bool borrow = elemType.IsAlias;
+                            static_cast<LLVMBackend::TypeAndValue&>(elemType) = inferredElement;
+                            elemType.IsAlias = borrow;
+                            elemType.VariableName = varName;
+                        }
+                    }
 
                     // A by-value loop var bit-copies the element; an owning raw pointer has no
                     // owned bit to clear, so the once-only dtor at forRangeResume double-frees.
@@ -8445,6 +8497,38 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                             }
                     }
 
+                    // An enum compares as its backing primitive, as the declaration does.
+                    auto valueName = [&](const LLVMBackend::TypeAndValue& tv) {
+                        const std::string name = compiler->ResolveTypeAlias(tv.TypeName);
+                        std::string backing = compiler->GetEnumBackingType(name);
+                        if (backing.empty()) backing = tv.EnumBacking;
+                        return backing.empty() ? name : compiler->ResolveTypeAlias(backing);
+                    };
+                    // The primitive a container slot stores: a fixed array's or view's element, or a list's
+                    // first generic argument. A primitive loop variable of another primitive type reads
+                    // the slot at that type and converts by assignment (the copy path below).
+                    LLVMBackend::TypeAndValue slotTV;
+                    if (isFixedArray || isArrayView)
+                        slotTV.TypeName = valueName(collNV.TypeAndValue);
+                    else if (dataFieldIndex >= 0)
+                    {
+                        LLVMBackend::TypeAndValue slotArg;
+                        slotArg.TypeName = MangledGenericArgument(*compiler, collNV.TypeAndValue.TypeName, 0);
+                        slotTV.TypeName = valueName(slotArg);
+                    }
+                    const bool slotIsPlain = !(isFixedArray || isArrayView)
+                        || collNV.TypeAndValue.ElementPointerDepth() == 0;
+                    const std::string loopName = valueName(elemType);
+                    const bool primitiveMismatch = slotIsPlain && !elemType.IsArrayView
+                        && elemType.ValuePointerDepth() == 0 && LLVMBackend::IsPrimitiveTypeName(slotTV.TypeName)
+                        && LLVMBackend::IsPrimitiveTypeName(loopName) && slotTV.TypeName != loopName;
+                    if (primitiveMismatch && elemType.IsAlias)
+                        LogErrorContext(iterationStatement, std::format(
+                            "loop variable '{0}' of type '{1}' does not match the element type '{2}' "
+                            "- an alias loop variable must spell the element type ('alias {2} {0}')",
+                            varName, shownElemType, slotTV.TypeName));
+                    // The type a slot is read at: the loop variable's own, or the slot's when converting.
+                    const LLVMBackend::TypeAndValue& readTV = primitiveMismatch ? slotTV : elemType;
                     // Fixed-array and view legs read the element at its own stride: the loop variable
                     // must accept what `T e = a[i];` accepts (enum by backing type, void* over any
                     // pointer element, a row of a 2-D array by an array view).
@@ -8452,15 +8536,7 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                     {
                         const auto& collTV = collNV.TypeAndValue;
                         const int collElemDepth = collTV.ElementPointerDepth();
-                        // An enum compares as its backing primitive, as the declaration does.
-                        auto valueName = [&](const LLVMBackend::TypeAndValue& tv) {
-                            const std::string name = compiler->ResolveTypeAlias(tv.TypeName);
-                            std::string backing = compiler->GetEnumBackingType(name);
-                            if (backing.empty()) backing = tv.EnumBacking;
-                            return backing.empty() ? name : compiler->ResolveTypeAlias(backing);
-                        };
                         const std::string collElemName = valueName(collTV);
-                        const std::string loopName = valueName(elemType);
                         // Base spelling of the element (no outer or inner dimensions).
                         LLVMBackend::TypeAndValue baseTV = collTV;
                         baseTV.ConstArraySize = 0;
@@ -8612,7 +8688,7 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                             || compiler->lastCallReturnType.Pointer || elemVal == nullptr)
                             return;
                         // Same 1-index element GEP as the list slot, so stores take the element arm.
-                        elemStorage = compiler->builder->CreateGEP(compiler->GetType(elemType), elemVal,
+                        elemStorage = compiler->builder->CreateGEP(compiler->GetType(readTV), elemVal,
                             compiler->builder->getInt64(0), "rangealiasslot");
                         if (elemType.IsAlias)
                         {
@@ -8620,7 +8696,7 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                             return;
                         }
                         elemVal = compiler->builder->CreateLoad(
-                            compiler->GetType(elemType), elemStorage, "rangealiasvalue");
+                            compiler->GetType(readTV), elemStorage, "rangealiasvalue");
                         elemVal = compiler->ClearStringOwnedBit(elemVal);
                         elemVal = compiler->ClearStructOwnedBits(elemVal, elemType.TypeName);
                     };
@@ -8664,7 +8740,7 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                     {
                         // The element is the COLLECTION's (a `T*[]` view yields `T*` whatever the loop
                         // variable spells), so the element pointer depth comes from the view.
-                        auto viewElemType = elemType;
+                        auto viewElemType = readTV;
                         const int viewElemDepth = collNV.TypeAndValue.ElementPointerDepth();
                         viewElemType.Pointer = viewElemDepth > 0;
                         viewElemType.ElemPointer = viewElemDepth >= 2;
@@ -8693,7 +8769,7 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                             headerStructType, rangeHeaderStorage, (uint32_t)dataFieldIndex);
                         auto* dataPtr = compiler->builder->CreateLoad(
                             compiler->GetType(dataField), dataSlot, "rangeptr");
-                        auto* elemLLVMType = compiler->GetType(elemType);
+                        auto* elemLLVMType = compiler->GetType(readTV);
                         auto* idxI64 = compiler->builder->CreateZExt(
                             compiler->CreateLoad(indexAlloca), compiler->builder->getInt64Ty(), "idxi64");
                         elemStorage = compiler->builder->CreateGEP(
@@ -8717,6 +8793,9 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                         bindRangeAliasResult();
                     }
 
+                    // A converting copy has no live slot: the else branch assigns it to the loop variable.
+                    if (primitiveMismatch)
+                        elemStorage = nullptr;
                     auto& rangeVariable = compiler->GetOrCreateStackVariable(varName);
                     if (elemStorage != nullptr)
                     {
@@ -8733,7 +8812,10 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                     }
                     else if (elemVal)
                     {
-                        compiler->CreateAssignment(elemVal, elemAlloca);
+                        // A converting copy reads the slot's signedness, as `T v = elem;` does.
+                        compiler->CreateAssignment(elemVal, elemAlloca,
+                            primitiveMismatch && slotTV.IsUnsignedInteger() != -1, nullptr,
+                            elemType.IsUnsignedInteger() != -1);
                     }
 
                     RangeForContext rangeCtx;
@@ -8845,7 +8927,7 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
 
                 compiler->InitializeBlock(blockCondition, true, nullptr, nullptr, blockFalse);
                 auto condition = ParseConditionExpression(expression);
-                condition = compiler->CoerceToBoolCondition(condition);
+                condition = compiler->CoerceToBoolCondition(condition, true, expression);
                 // Free owned-string temps produced inside the condition (e.g. `if (s.toString()
                 // == x)`) here, while still in the condition block. The block-item flush runs in
                 // the post-if merge block, where the dominance guard would drop them and leak.
@@ -9305,10 +9387,15 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                     {
                         auto& entry = switchCtx.caseMap.at(labeledCtx);
                         if (!entry.strLiteral) continue;
-                        if (auto bytes = literalBytes(entry.strLiteral);
-                            bytes.has_value() && !seenStringLabels.insert(*bytes).second)
-                            LogErrorContext(labeledCtx, std::format("duplicate case label '{}' in switch",
-                                labeledCtx->constantExpression()->getText()));
+                        if (auto bytes = literalBytes(entry.strLiteral); bytes.has_value())
+                        {
+                            // A C string operand compares up to its first NUL, so its label key stops there too.
+                            if (stringOperand == nullptr)
+                                if (auto nul = bytes->find('\0'); nul != std::string::npos) bytes->resize(nul);
+                            if (!seenStringLabels.insert(*bytes).second)
+                                LogErrorContext(labeledCtx, std::format("duplicate case label '{}' in switch",
+                                    labeledCtx->constantExpression()->getText()));
+                        }
                         auto* nextBlock = compiler->CreateBasicBlock("switchCmp");
                         llvm::Value* isEqual = nullptr;
                         if (stringOperand != nullptr)
@@ -9323,7 +9410,13 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                             auto* cmpResult = compiler->builder->CreateCall(strcmpFn, { condVal, entry.strLiteral });
                             isEqual = compiler->builder->CreateICmpEQ(cmpResult, i32Zero);
                         }
-                        if (isEqual == nullptr) isEqual = compiler->builder->getFalse();
+                        if (isEqual == nullptr)
+                        {
+                            LogErrorContext(labeledCtx, std::format(
+                                "string switch could not compare label '{}' with a '{}' operand",
+                                labeledCtx->constantExpression()->getText(), isStringValue ? "string" : "char*"));
+                            isEqual = compiler->builder->getFalse();
+                        }
                         if (matchedBlock != nullptr)
                         {
                             matchedEdges.emplace_back(compiler->builder->GetInsertBlock(), entry.block);

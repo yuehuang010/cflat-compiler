@@ -1,0 +1,39 @@
+// A whole-array copy or move of a fixed array whose element type owns a resource (string, a
+// struct with a destructor, unique<T>) is refused on every spelling. The message names the
+// refused operation and the element-wise remedy; it never offers the declaration copy, which is
+// refused for these element types too.
+import "string.cb";
+struct Dt { int x = default; ~Dt() { } };
+
+expect_error("cannot copy or move a whole fixed array 'string[2]' - its element type 'string' owns a resource") {
+    void strDeclCopy() { string[2] a = default; string[2] b = a; }
+}
+
+expect_error("cannot copy or move a whole fixed array 'string[2]' - its element type 'string' owns a resource") {
+    void strDeclMove() { string[2] a = default; string[2] b = move a; }
+}
+
+expect_error("cannot copy or move a whole fixed array 'string[2]' - its element type 'string' owns a resource") {
+    void strAssignCopy() { string[2] a = default; string[2] b = default; b = a; }
+}
+
+expect_error("cannot copy or move a whole fixed array 'string[2]' - its element type 'string' owns a resource") {
+    void strAssignMove() { string[2] a = default; string[2] b = default; b = move a; }
+}
+
+expect_error("cannot copy or move a whole fixed array 'Dt[2]' - its element type 'Dt' owns a resource") {
+    void dtAssignMove() { Dt[2] a = default; Dt[2] b = default; b = move a; }
+}
+
+expect_error("cannot copy or move a whole fixed array 'unique<int>[2]' - its element type 'unique<int>' owns a resource") {
+    void uniqAssignCopy() { unique<int>[2] a = default; unique<int>[2] b = default; b = a; }
+}
+
+expect_error("cannot copy or move a whole fixed array 'string[2][2]' - its element type 'string' owns a resource") {
+    void strNestedAssignCopy() { string[2][2] a = default; string[2][2] b = default; b = a; }
+}
+
+extern int main()
+{
+    return 0;
+}

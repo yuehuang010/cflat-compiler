@@ -2731,6 +2731,9 @@ public:
         // Same question for an `alias`-BORROW local root (`Box k = w.get(); move k.item;`): answered
         // where the root binding is RESOLVED, since a downstream name lookup cannot see a shadow.
         bool RootIsAliasBorrowLocal = false;
+        // That alias root is a call result (`a[0]`, `pick()`), not a named binding: its slot is
+        // live storage unless the call reached it through a borrow copy (see the store guard).
+        bool RootIsAliasCallResult = false;
         // Field reached THROUGH an interface value (data ptr + the vtable's byte-offset slot). The
         // address is a byte GEP, not a 2-index struct GEP, so field-store rules must be told.
         bool IsInterfaceField = false;
@@ -3123,6 +3126,8 @@ public:
         bool ReturnsParameterBorrow = false;
         // Plain pointer return whose every path hands back a fresh `new` / an owned local (not a borrow).
         bool ReturnsInferredOwned = false;
+        // Every live return is nullptr / a fresh `new` / a new-only local / a fresh-only CFlat call: never relays a parameter.
+        bool ReturnsFreshOnly = false;
         // Index when every live return forwards the same pointer parameter; otherwise -1.
         int ReturnsSingleParameterIndex = -1;
         bool IsMethod = false;    // true when registered as a struct/class method (has implicit self pointer)
@@ -4397,6 +4402,8 @@ private:
         std::vector<std::pair<const llvm::Function*, unsigned>> LaunderConds;
     };
     std::vector<TempUniqueFieldArg> tempUniqueFieldArgs_;
+    // reflect(): the out-of-line field emitter per struct type reached through a pointer, keyed by struct name.
+    std::map<std::string, llvm::Function*> reflectEmitterFns_;
     // Keep gates on the owners of temp unique fields passed straight to a CFlat parameter: opened
     // only by a None store verdict (ResolveRawPointerCalleeStoreVerdicts).
     struct TempUniqueFieldGate
@@ -6935,6 +6942,13 @@ private:
     // A pointer/view local stored into a field no longer owns its block alone: it is never
     // released at reassignment, and scope exit (refcount-gated) keeps its pre-existing behaviour.
     void ClearOwnFlag(const std::string& varName);
+    // An escape of the owner behind `slot` (itself, or the local it borrows) into a slot of depth destinationDepth:
+    // withholds its OwnFlag, unconditionally (joined null) or only where the joined value is the alias's block.
+    void WithholdEscapedOwner(llvm::Value* slot, llvm::Value* joined, size_t destinationDepth);
+    size_t StorageOwnerDepth(const llvm::Value* destination) const;
+    // A call whose pointer result is stored into a slot of depth destinationDepth may return any same-typed
+    // owning (or aliasing) local passed to it: each such argument escapes (its release is withheld).
+    void WithholdCallRelayedOwners(llvm::Value* result, size_t destinationDepth, const TypeAndValue& resultType);
     NamedVariable* FindStackVariableByStorage(const llvm::Value* storage);
     // The same lookup over the function-argument frames (a parameter's own slot).
     NamedVariable* FindStackArgumentByStorage(const llvm::Value* storage);
@@ -8228,9 +8242,11 @@ private:
     void EmitFixedArrayElementWalk(llvm::IRBuilder<>& b, llvm::Value* base, llvm::Type* elemTy,
                                    uint64_t n, const std::function<void(llvm::Value*)>& emitElem);
     // Same walk; `emitElem` also receives the element index (a constant, or the loop's phi).
+    // `unrollLimit` caps the unrolled element count; 0 forces the runtime loop.
     void EmitFixedArrayElementWalk(llvm::IRBuilder<>& b, llvm::Value* base, llvm::Type* elemTy,
                                    uint64_t n,
-                                   const std::function<void(llvm::Value*, llvm::Value*)>& emitElem);
+                                   const std::function<void(llvm::Value*, llvm::Value*)>& emitElem,
+                                   uint64_t unrollLimit = kMaxUnrolledArrayElements);
 
     /*
      * Walk `n` elements of a fixed array from the LAST element down to element 0 (C++ destroys
@@ -12325,9 +12341,17 @@ public:
     /// Lower an arbitrary scalar condition value to the i1 LLVM demands of a branch or a
     /// select. Shared by the if/while/for path (CreateConditionJump) and by '?:'.
     /// </summary>
-    llvm::Value* CoerceToBoolCondition(llvm::Value* cond, bool allowOperatorBool = true);
+    llvm::Value* CoerceToBoolCondition(llvm::Value* cond, bool allowOperatorBool = true,
+                                       antlr4::ParserRuleContext* sourceContext = nullptr);
     bool HasOperatorBoolForType(llvm::Type* type) const;
     std::string OperatorBoolFunctionNameForType(llvm::Type* type) const;
+    std::vector<std::string> VisibleOperatorFunctionKeys(
+        const std::string& operatorName, const std::string& sourceTypeName) const;
+    std::vector<FunctionSymbol> VisibleOperatorCandidates(
+        const std::string& operatorName, const std::string& sourceTypeName) const;
+    llvm::Value* CreateOverloadedConversionOperatorCall(
+        const std::string& operatorName, const std::vector<NamedVariable>& arguments,
+        const std::string& sourceTypeName);
     // True when the class of `type` has an operator bool member qualified with a bare `&`.
     bool HasLValueQualifiedOperatorBool(llvm::StructType* type) const;
     // True when the class has at least one conversion member and every one is `&`-qualified.

@@ -3047,6 +3047,11 @@ bool MainListener::RejectStoreIntoBorrowedField(
         antlr4::ParserRuleContext* ctx) {
         if (destNV.OwningStructName.empty() || destNV.FieldName.empty()) return false;
         if (!destNV.RootIsBorrowedByValueParam && !destNV.RootIsAliasBorrowLocal) return false;
+        // An alias call result is the live slot the callee handed out, so the drop-old frees exactly
+        // the value being replaced (as `+=` does) - unless that slot was reached through a borrow copy.
+        if (!destNV.RootIsBorrowedByValueParam && destNV.RootIsAliasCallResult
+            && !AliasCallSlotMayBeBorrowCopy(compiler, destNV.Storage))
+            return false;
         const bool ownsValue = compiler->IsOwningValueType(destNV.TypeAndValue.TypeName)
             || IsOwningUniquePointerField(destNV.TypeAndValue)
             || IsOwningUniqueInterfaceField(destNV.TypeAndValue);
@@ -3071,6 +3076,47 @@ bool MainListener::RejectStoreIntoBorrowedField(
                 destNV.OwningStructName, destNV.FieldName, root));
         }
         return true;
+    }
+
+bool MainListener::AliasCallSlotMayBeBorrowCopy(LLVMBackend* compiler, llvm::Value* slot) {
+        /*
+         * An alias return points into storage that outlives the callee: memory reachable from its
+         * arguments (receiver included), a global or the heap. Walk the slot's address back through
+         * field GEPs, alias calls and pointer loads; any step that is a borrowed by-value parameter
+         * or an alias-borrow binding may be a shallow copy. Unrecognised shapes answer true.
+         */
+        std::vector<llvm::Value*> work{ slot };
+        std::unordered_set<llvm::Value*> seen;
+        while (!work.empty())
+        {
+            llvm::Value* value = work.back();
+            work.pop_back();
+            if (value == nullptr || seen.size() > 64) return true;
+            value = value->stripPointerCasts();
+            if (!seen.insert(value).second) continue;
+            if (const auto* binding = compiler->FindVariableByStorage(value))
+            {
+                if (IsBorrowedByValueParamBinding(compiler, *binding)
+                    || IsAliasBorrowLocalBinding(*binding)
+                    || binding->PointsToBorrowedByValueParam)
+                    return true;
+            }
+            if (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(value))
+                work.push_back(gep->getPointerOperand());
+            else if (llvm::isa<llvm::Constant>(value))
+                continue;
+            else if (auto* load = llvm::dyn_cast<llvm::LoadInst>(value))
+                work.push_back(load->getPointerOperand());
+            else if (auto* call = llvm::dyn_cast<llvm::CallBase>(value))
+            {
+                for (llvm::Value* arg : call->args())
+                    if (arg->getType()->isPointerTy() || arg->getType()->isAggregateType())
+                        work.push_back(arg);
+            }
+            else if (!llvm::isa<llvm::AllocaInst>(value))
+                return true;
+        }
+        return false;
     }
 
 void MainListener::AdoptWrapperProvenance(LLVMBackend::NamedVariable& dst,
@@ -3104,6 +3150,7 @@ void MainListener::AdoptWrapperProvenance(LLVMBackend::NamedVariable& dst,
         dst.IsStaticLocal = src.IsStaticLocal;
         dst.RootIsBorrowedByValueParam = src.RootIsBorrowedByValueParam;
         dst.RootIsAliasBorrowLocal = src.RootIsAliasBorrowLocal;
+        dst.RootIsAliasCallResult = src.RootIsAliasCallResult;
         dst.PointsToBorrowedByValueParam = src.PointsToBorrowedByValueParam;
         dst.IsInterfaceField = src.IsInterfaceField;
         // Element provenance: a view slot is LIVE storage, a container's internal slot is not.
@@ -4488,6 +4535,16 @@ LLVMBackend::NamedVariable MainListener::ParseOperatorStringExpression(CFlatPars
                 LLVMBackend::NamedVariable argVar;
                 argVar.Primary = argVal;
                 argVar.BaseType = argVal->getType();
+                std::string sourceTypeName = parsed.TypeAndValue.TypeName;
+                if (sourceTypeName.empty())
+                {
+                    if (auto* structType = llvm::dyn_cast<llvm::StructType>(argVal->getType());
+                        structType != nullptr && structType->hasName())
+                        sourceTypeName = structType->getName().str();
+                }
+                argVar.InferSourceTypeName = sourceTypeName;
+                if (argVal->getType()->isStructTy())
+                    argVar.TypeAndValue.TypeName = sourceTypeName;
                 // A narrow operand ranks by its own name (u8 stays unsigned). char and char-backed enums
                 // rank as i8 so the explicit form never picks the char overload; unnamed ones take the width.
                 if (auto* narrow = llvm::dyn_cast<llvm::IntegerType>(argVal->getType());
@@ -4504,8 +4561,13 @@ LLVMBackend::NamedVariable MainListener::ParseOperatorStringExpression(CFlatPars
             }
         }
 
-        // Dispatch to the global "operator string" overload matching the argument types.
-        auto result = compiler->CreateOverloadedFunctionCall("operator string", arguments);
+        // Dispatch to the visible "operator string" overload matching the argument types.
+        const std::string sourceType = arguments.empty() ? std::string{}
+            : (arguments.front().TypeAndValue.TypeName.empty()
+                ? arguments.front().InferSourceTypeName
+                : arguments.front().TypeAndValue.TypeName);
+        auto result = compiler->CreateOverloadedConversionOperatorCall(
+            "operator string", arguments, sourceType);
         if (!result) { LogErrorContext(ctx, "'operator string' is not defined"); return {}; }
 
         LLVMBackend::NamedVariable ret;

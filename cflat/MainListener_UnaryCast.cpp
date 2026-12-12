@@ -667,7 +667,8 @@ LLVMBackend::NamedVariable MainListener::ParseCastExpressionImpl(CFlatParser::Ca
             bool isSpecialConversion = destTypeName.TypeName == "string";
             if (isSpecialConversion && !redundantCastOfSource
                 && !destTypeName.Pointer && !destTypeName.IsArrayView
-                && compiler->GetFunction(opName) != nullptr)
+                && !compiler->VisibleOperatorCandidates(
+                    opName, namedVar.TypeAndValue.TypeName).empty())
             {
                 auto argNV = namedVar;
                 argNV.TypeAndValue.VariableName = "";  // clear name so positional matching is used
@@ -697,9 +698,11 @@ LLVMBackend::NamedVariable MainListener::ParseCastExpressionImpl(CFlatParser::Ca
                 }
 
                 auto* literalValue = llvm::dyn_cast_or_null<llvm::Constant>(argNV.Primary);
+                argNV.SourceExpressionContext = ctx;
                 auto result = compiler->IsStringLiteralConstant(literalValue)
                     ? compiler->CoerceCharPointerToString(argNV.Primary)
-                    : compiler->CreateOverloadedFunctionCall(opName, { argNV });
+                    : compiler->CreateOverloadedConversionOperatorCall(
+                        opName, { argNV }, namedVar.TypeAndValue.TypeName);
                 namedVar.Primary = result;
                 namedVar.Storage = nullptr;
                 namedVar.TypeAndValue = destTypeName;
@@ -830,6 +833,32 @@ LLVMBackend::NamedVariable MainListener::ParseCastExpressionImpl(CFlatParser::Ca
             if (sourceStruct != nullptr && destTypeName.IsPrimitive()
                 && !compiler->IsCoreUniqueType(sourceTypeName))
             {
+                const auto visibleOperators = compiler->VisibleOperatorCandidates(
+                    opName, sourceTypeName);
+                const bool hasExactCflatFreeConversion = std::any_of(
+                    visibleOperators.begin(), visibleOperators.end(), [&](const auto& candidate) {
+                        if (candidate.IsCxx || candidate.IsMethod || candidate.Parameters.size() != 1)
+                            return false;
+                        const auto& sourceParam = candidate.Parameters[0];
+                        const auto& candidateReturn = candidate.ReturnType;
+                        return !sourceParam.Pointer && !sourceParam.ElemPointer
+                            && sourceParam.TypeName == sourceTypeName
+                            && candidateReturn.TypeName == destTypeName.TypeName
+                            && candidateReturn.Pointer == destTypeName.Pointer
+                            && candidateReturn.ElemPointer == destTypeName.ElemPointer
+                            && candidateReturn.IsArrayView == destTypeName.IsArrayView;
+                    });
+                if (hasExactCflatFreeConversion)
+                {
+                    auto argNV = namedVar;
+                    argNV.TypeAndValue.VariableName.clear();
+                    argNV.SourceExpressionContext = ctx;
+                    namedVar.Primary = compiler->CreateOverloadedConversionOperatorCall(
+                        opName, { argNV }, sourceTypeName);
+                    namedVar.Storage = nullptr;
+                    namedVar.TypeAndValue = destTypeName;
+                    return namedVar;
+                }
                 auto converted = namedVar;
                 converted.TypeAndValue.TypeName = sourceTypeName;
                 if (cxxCastStorage != nullptr) converted.Storage = cxxCastStorage;
@@ -843,9 +872,8 @@ LLVMBackend::NamedVariable MainListener::ParseCastExpressionImpl(CFlatParser::Ca
             {
                 auto hasMatchingConversion = [&]() {
                     if (sourceStruct == nullptr || !sourceStruct->hasName()) return false;
-                    auto fnIt = compiler->functionTable.find(opName);
-                    if (fnIt == compiler->functionTable.end()) return false;
-                    for (const auto& candidate : fnIt->second)
+                    for (const auto& candidate : compiler->VisibleOperatorCandidates(
+                            opName, sourceTypeName))
                     {
                         if (candidate.Parameters.size() != 1) continue;
                         const auto& sourceParam = candidate.Parameters[0];
@@ -899,7 +927,9 @@ LLVMBackend::NamedVariable MainListener::ParseCastExpressionImpl(CFlatParser::Ca
                     auto argNV = namedVar;
                     argNV.TypeAndValue.VariableName.clear();
                     if (cxxCastStorage != nullptr) argNV.Storage = cxxCastStorage;
-                    auto result = compiler->CreateOverloadedFunctionCall(opName, { argNV });
+                    argNV.SourceExpressionContext = ctx;
+                    auto result = compiler->CreateOverloadedConversionOperatorCall(
+                        opName, { argNV }, sourceTypeName);
                     namedVar.Primary = result;
                     namedVar.Storage = nullptr;
                     namedVar.TypeAndValue = destTypeName;
@@ -923,7 +953,9 @@ LLVMBackend::NamedVariable MainListener::ParseCastExpressionImpl(CFlatParser::Ca
                     auto argNV = namedVar;
                     argNV.TypeAndValue.VariableName.clear();
                     if (cxxCastStorage != nullptr) argNV.Storage = cxxCastStorage;
-                    auto result = compiler->CreateOverloadedFunctionCall(opName, { argNV });
+                    argNV.SourceExpressionContext = ctx;
+                    auto result = compiler->CreateOverloadedConversionOperatorCall(
+                        opName, { argNV }, sourceTypeName);
                     namedVar.Primary = result;
                     namedVar.Storage = nullptr;
                     namedVar.TypeAndValue = destTypeName;
@@ -1711,6 +1743,7 @@ LLVMBackend::NamedVariable MainListener::TrySizeofPostfixAsType(CFlatParser::Una
             if (!typeValue.Pointer
                 && postfixText.find('.') == std::string::npos
                 && postfixText.find('<') == std::string::npos
+                && !IsActiveTypeParameter(postfixText)
                 && NamesVisibleVariable(compiler, postfixText))
             {
                 typeValue = SizeOfBareNameType(compiler, postfixText);
@@ -3783,7 +3816,8 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                 // A bare name that is a visible variable measures the variable, even when it also
                 // names a type: in C an ordinary identifier in scope hides a type name (so typeof).
                 auto* bareName = BareTypeNameIdentifier(typeNameCtx);
-                auto typeValue = bareName != nullptr && NamesVisibleVariable(compiler, bareName->getText())
+                auto typeValue = bareName != nullptr && !IsActiveTypeParameter(bareName->getText())
+                    && NamesVisibleVariable(compiler, bareName->getText())
                     ? SizeOfBareNameType(compiler, bareName->getText())
                     : ParseTypeName(typeNameCtx, true, ctx);
                 if (bareName != nullptr && typeValue.TypeName == "auto")

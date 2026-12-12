@@ -1,0 +1,17 @@
+using A3 = int[3];
+
+expect_error("fixed-size array parameter 'rows' of type 'A3' is not supported; pass 'int**' instead") {
+    int InspectArrayAliasParameter(A3[] rows, int r, int c)
+    {
+        return rows[r][c];
+    }
+}
+
+struct ArrayAliasBox<T>
+{
+    T[2] rows = default;
+};
+
+expect_error("'T[]' is the only bracketed form valid as a generic or tuple type argument") {
+    ArrayAliasBox<A3> value = default;
+}

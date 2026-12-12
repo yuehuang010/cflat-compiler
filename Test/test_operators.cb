@@ -117,6 +117,90 @@ struct GenericTruthinessBox<T>
     bool operator bool(GenericTruthinessBox<T> b) { return b.value != 0; }
 };
 
+namespace NsConv
+{
+    struct C { int value = 0; };
+    int operator int(C value) { return value.value + 3; }
+    bool operator bool(C value) { return value.value != 0; }
+    float operator float(C value) { return (float)(value.value + 0.5f); }
+    int castInNamespace() { C value; value.value = 6; return (int)value; }
+    namespace Nested
+    {
+        struct C { int value = 0; };
+        int operator int(C value) { return value.value + 3; }
+    }
+    struct Box<T> { T value = default; };
+    int operator int(Box<int> value) { return value.value + 3; }
+}
+
+namespace NsConvOther { struct C { int value = 0; }; }
+namespace NsConvOperator
+{
+    int operator int(NsConvOther.C value) { return value.value + 3; }
+    int castInNamespace() { NsConvOther.C value; value.value = 9; return (int)value; }
+}
+
+namespace NsConvAmbigGlobal
+{
+    struct C { int value = 0; };
+    int operator int(C value) { return value.value + 3; }
+    bool operator bool(C value) { return false; }
+    int inside(C value) { return (int)value; }
+}
+int operator int(NsConvAmbigGlobal.C value) { return value.value + 5; }
+bool operator bool(NsConvAmbigGlobal.C value) { return true; }
+
+namespace NsConvAmbigM { struct C { int value = 0; }; }
+int operator int(NsConvAmbigM.C value) { return value.value + 5; }
+namespace NsConvAmbigN2
+{
+    int operator int(NsConvAmbigM.C value) { return value.value + 8; }
+    int inside(NsConvAmbigM.C value) { return (int)value; }
+}
+
+namespace NsStringConv
+{
+    struct C { int value = 0; };
+    string operator string(C value)
+    {
+        if (value.value == 8) return "ns-eight";
+        return "ns-other";
+    }
+}
+
+struct NsConvGlobalSource { int value = 0; };
+int operator int(NsConvGlobalSource value) { return value.value + 5; }
+bool operator bool(NsConvGlobalSource value) { return true; }
+string operator string(NsConvGlobalSource value) { return "global-G"; }
+namespace NsConvGlobalType
+{
+    struct D { int value = 0; };
+    int operator int(D value) { return value.value + 1; }
+    bool operator bool(D value) { return false; }
+    string operator string(D value) { return "namespace-D"; }
+    int castInt(NsConvGlobalSource value) { return (int)value; }
+    int condition(NsConvGlobalSource value) { if (value) return 1; return 0; }
+    string castString(NsConvGlobalSource value) { return (string)value; }
+    string interpolate(NsConvGlobalSource value) { return "{value}"; }
+    string charPointer(char* value) { string result = value; return result; }
+    string primitiveString(int value) { return "{value}"; }
+}
+
+// A generic argument from another namespace does not move the source type's namespace.
+namespace NsConvGenArg
+{
+    struct B<T> { T value = default; };
+    int operator int(B<NsConvOther.C> value) { return value.value.value + 4; }
+}
+struct NsConvGlobalBox<T> { T value = default; };
+int operator int(NsConvGlobalBox<NsConvOther.C> value) { return value.value.value + 6; }
+namespace NsConvGenArgUse
+{
+    struct D { int value = 0; };
+    int operator int(D value) { return value.value; }
+    int castGlobalBox(NsConvGlobalBox<NsConvOther.C> value) { return (int)value; }
+}
+
 // ── Bits: bitwise NOT overload ───────────────────────────────────────────────
 
 struct Bits
@@ -1821,6 +1905,62 @@ extern int main()
     Fahrenheit fahrenheit = (Fahrenheit)celsius;
     Test("operator Fahrenheit struct target", fahrenheit.degrees, 52);
     Test("chained conversion operators", (int)(Fahrenheit)celsius, 1052);
+
+    NsConv.C nsConv = default;
+    nsConv.value = 9;
+    Test("namespace operator int cast", (int)nsConv, 12);
+    Test("namespace operator int inside namespace", NsConv.castInNamespace(), 9);
+    int nsConvBool = 0;
+    if (nsConv) nsConvBool = 1;
+    Test("namespace operator bool in if", nsConvBool, 1);
+    Test("namespace operator float cast", (int)(float)nsConv, 9);
+    NsConv.Nested.C nestedNsConv = default;
+    nestedNsConv.value = 9;
+    Test("nested namespace operator int cast", (int)nestedNsConv, 12);
+    NsConv.Box<int> genericNsConv = default;
+    genericNsConv.value = 9;
+    Test("namespace operator int generic struct", (int)genericNsConv, 12);
+    Test("different namespace operator int current scope",
+        NsConvOperator.castInNamespace(), 12);
+    NsConvAmbigGlobal.C currentScopeConversion = default;
+    currentScopeConversion.value = 37;
+    Test("current namespace conversion hides global",
+        NsConvAmbigGlobal.inside(currentScopeConversion), 40);
+    NsConvAmbigM.C outerScopeConversion = default;
+    Test("nearest namespace conversion hides global",
+        NsConvAmbigN2.inside(outerScopeConversion), 8);
+    NsConvOther.C noAssociatedOperator = default;
+    expect_error("no 'operator int' defined") {
+        int rejectedNamespaceConversion = (int)noAssociatedOperator;
+    }
+    NsStringConv.C nsStringSource = default;
+    nsStringSource.value = 8;
+    Test("namespace operator string cast", (string)nsStringSource, "ns-eight");
+    Test("namespace operator string invocation",
+        operator string(nsStringSource), "ns-eight");
+    Test("namespace operator string(expr)", string(nsStringSource), "ns-eight");
+
+    NsConvGlobalSource globalNsConv = default;
+    globalNsConv.value = 7;
+    Test("global type int cast inside namespace",
+        NsConvGlobalType.castInt(globalNsConv), 12);
+    Test("global type bool condition inside namespace",
+        NsConvGlobalType.condition(globalNsConv), 1);
+    Test("global type string cast inside namespace",
+        NsConvGlobalType.castString(globalNsConv), "global-G");
+    Test("global type string interpolation inside namespace",
+        NsConvGlobalType.interpolate(globalNsConv), "global-G");
+    Test("char pointer string conversion inside namespace",
+        NsConvGlobalType.charPointer((char*)"char-pointer"), "char-pointer");
+    Test("primitive string interpolation inside namespace",
+        NsConvGlobalType.primitiveString(17), "17");
+    NsConvGenArg.B<NsConvOther.C> genArgBox = default;
+    genArgBox.value.value = 2;
+    Test("namespaced generic source with a foreign generic argument", (int)genArgBox, 6);
+    NsConvGlobalBox<NsConvOther.C> globalGenBox = default;
+    globalGenBox.value.value = 2;
+    Test("global generic source with a namespaced argument inside namespace",
+        NsConvGenArgUse.castGlobalBox(globalGenBox), 8);
 
     // operator~(): bitwise NOT on Bits
     Bits bits; bits.value = 0xFF;

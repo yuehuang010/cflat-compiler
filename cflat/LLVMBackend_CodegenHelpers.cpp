@@ -1120,11 +1120,12 @@ void LLVMBackend::EmitFixedArrayElementWalk(llvm::IRBuilder<>& b, llvm::Value* b
 
 void LLVMBackend::EmitFixedArrayElementWalk(llvm::IRBuilder<>& b, llvm::Value* base, llvm::Type* elemTy,
                                    uint64_t n,
-                                   const std::function<void(llvm::Value*, llvm::Value*)>& emitElem)
+                                   const std::function<void(llvm::Value*, llvm::Value*)>& emitElem,
+                                   uint64_t unrollLimit)
 {
         if (base == nullptr || elemTy == nullptr || n == 0) return;
 
-        if (n <= kMaxUnrolledArrayElements)
+        if (n <= unrollLimit)
         {
             for (uint64_t i = 0; i < n; i++)
             {
@@ -1912,6 +1913,10 @@ std::string LLVMBackend::DescribeImplicitPrimitiveToPointer(
     const std::string& action, const std::string& destination) const
 {
     std::string sourceType = SpellType(*this, sourceNV.TypeAndValue);
+    // The declared type survives where TypeName is dropped for a primitive; every integer width
+    // otherwise prints as 'int' below.
+    if (sourceType.empty() && !sourceNV.InferSourceTypeName.empty())
+        sourceType = SpellType(*this, TypeAndValue{ .TypeName = sourceNV.InferSourceTypeName });
     if (sourceType.empty())
     {
         auto* sourceLlvmType = value == nullptr ? nullptr : value->getType();

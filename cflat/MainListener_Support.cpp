@@ -1247,6 +1247,8 @@ struct ScannerFoldType
 static thread_local bool gWideFoldMode = false;
 // Set around a value-argument fold: C macros, imported enumerators and enum-typed const globals fold there.
 static thread_local bool gValueArgFoldMode = false;
+// Set for a value argument folded by the ForwardRefScanner; the main pass checks sizeof objects against it.
+static thread_local bool gValueArgScanPhase = false;
 static thread_local ScannerFoldType gFoldType;
 static thread_local bool gQuietUndefinedConstantIntegerDiagnostics = false;
 
@@ -1535,20 +1537,24 @@ std::optional<int64_t> FoldQualifiedEnumMemberTypeArg(LLVMBackend* compiler,
 
 // A value argument's spelling: the wide fold in its own C type. A u64 above INT64_MAX is held as its bit
 // pattern, so it is spelled unsigned; ParseValueArg reads it back and the range check sees it unsigned.
-std::optional<std::string> FoldCompileTimeValueArgSpelling(LLVMBackend* compiler, antlr4::tree::ParseTree* node)
+std::optional<std::string> FoldCompileTimeValueArgSpelling(LLVMBackend* compiler, antlr4::tree::ParseTree* node,
+    bool fromScanner)
 {
     const bool prevMode = gIfConstFoldMode;
     const bool prevWide = gWideFoldMode;
     const bool prevValueArg = gValueArgFoldMode;
+    const bool prevScanPhase = gValueArgScanPhase;
     const ScannerFoldType prevType = gFoldType;
     gIfConstFoldMode = false;
     gWideFoldMode = true;
     gValueArgFoldMode = true;
+    gValueArgScanPhase = fromScanner;
     auto folded = FoldCompileTimeInt(compiler, node);
     const ScannerFoldType type = gFoldType;
     gIfConstFoldMode = prevMode;
     gWideFoldMode = prevWide;
     gValueArgFoldMode = prevValueArg;
+    gValueArgScanPhase = prevScanPhase;
     gFoldType = prevType;
     if (!folded) return std::nullopt;
     if (type.Unsigned && type.Bits == 64 && *folded < 0) return std::to_string((uint64_t)*folded);
@@ -1875,10 +1881,34 @@ static std::optional<LLVMBackend::TypeAndValue> ScanTimeVariableType(
         auto thisValue = compiler->GetThisPointer();
         if (!thisValue.TypeAndValue.TypeName.empty()) return thisValue.TypeAndValue;
     }
-    if (const auto* field = compiler->FindImplicitThisField(name, nullptr, nullptr))
-        return field->TypeAndValue;
+    // An implicit-this field is not typed here: FindImplicitThisField returns the `this` argument, and
+    // the ForwardRefScanner cannot see the field, so refuse (and never fall through to a global).
+    if (compiler->FindImplicitThisField(name, nullptr, nullptr) != nullptr) return std::nullopt;
     if (auto scanType = compiler->GetScanTimeVariableType(name)) return scanType;
     return ScanTimeGlobalVariableType(compiler, name);
+}
+
+// Sizes of sized object operands, per sizeof node, recorded by the ForwardRefScanner value-argument fold.
+// The main pass folds a sizeof object only when the scanner folded the same node to the same size, so
+// a generic instantiation is never registered for a size the scanner did not see. Cleared per file.
+static thread_local std::unordered_map<const antlr4::tree::ParseTree*, int64_t> gScannerSizeofFolds;
+void ClearScannerSizeofFolds()
+{
+    gScannerSizeofFolds.clear();
+}
+
+static std::optional<int64_t> AgreeSizeofObjectFold(const antlr4::tree::ParseTree* node,
+    std::optional<int64_t> value)
+{
+    if (!value || !gValueArgFoldMode) return value;
+    if (gValueArgScanPhase)
+    {
+        gScannerSizeofFolds[node] = *value;
+        return value;
+    }
+    auto it = gScannerSizeofFolds.find(node);
+    if (it == gScannerSizeofFolds.end() || it->second != *value) return std::nullopt;
+    return value;
 }
 
 static std::optional<LLVMBackend::TypeAndValue> ScanTimeCountofOperandType(
@@ -2042,6 +2072,79 @@ static std::optional<int64_t> FoldScanTimeCountof(
         || compiler->IsCoreUniqueType(compiler->ResolveTypeAlias(type->TypeName)))
         return std::nullopt;
     return extent <= INT64_MAX ? std::optional<int64_t>(static_cast<int64_t>(extent)) : std::nullopt;
+}
+
+// `sizeof expr` over an object whose size is fixed at compile time: a primitive, a pointer, or a
+// fixed (nested) array of those. Structs and anything else stay undecidable.
+// `sizeof(a.b)` parses as a qualified type name; resolve the object path it spells (a local or global
+// head, then struct fields). A generic or abstract form is not an object path.
+static std::optional<LLVMBackend::TypeAndValue> ScanTimeQualifiedTypeNameObjectType(
+    LLVMBackend* compiler, CFlatParser::TypeNameContext* typeName)
+{
+    if (compiler == nullptr || typeName == nullptr || typeName->abstractDeclarator() != nullptr
+        || typeName->specifierQualifierList() == nullptr
+        || typeName->specifierQualifierList()->typeQualifier() != nullptr
+        || typeName->specifierQualifierList()->typeSpecifier().size() != 1)
+        return std::nullopt;
+    auto* qgid = typeName->specifierQualifierList()->typeSpecifier(0)->qualifiedGenericIdentifier();
+    if (qgid == nullptr || qgid->genericTypeParameters() != nullptr || qgid->Identifier() == nullptr)
+        return std::nullopt;
+    const std::string head = qgid->Identifier()->getText();
+    auto resolved = ScanTimeVariableType(compiler, head);
+    if (!resolved)
+    {
+        std::string qualifiedName = head;
+        for (auto* member : qgid->memberNameToken()) qualifiedName += "." + member->getText();
+        return ScanTimeGlobalVariableType(compiler, qualifiedName);
+    }
+    LLVMBackend::TypeAndValue type = std::move(*resolved);
+    for (auto* member : qgid->memberNameToken())
+    {
+        const std::string owner = compiler->ResolveTypeAlias(type.TypeName);
+        auto structure = compiler->GetDataStructure(owner);
+        if (structure.StructType == nullptr) structure = compiler->GetDataStructure(type.TypeName);
+        if (structure.StructType == nullptr) return std::nullopt;
+        bool matched = false;
+        for (const auto& field : structure.StructFields)
+            if (field.VariableName == member->getText())
+            {
+                type = static_cast<const LLVMBackend::TypeAndValue&>(field);
+                matched = true;
+                break;
+            }
+        if (!matched) return std::nullopt;
+    }
+    return type;
+}
+
+static std::optional<int64_t> FoldScanTimeSizeofObjectType(
+    LLVMBackend* compiler, const std::optional<LLVMBackend::TypeAndValue>& type)
+{
+    if (compiler == nullptr || !type) return std::nullopt;
+    if (type->IsArrayView || type->IsUnique || type->IsSimd || type->IsCxxRef()
+        || type->IsFunctionPointer || type->IsInterface || type->IsInterfacePointer
+        || compiler->IsCoreUniqueType(type->TypeName)
+        || compiler->IsCoreUniqueType(compiler->ResolveTypeAlias(type->TypeName)))
+        return std::nullopt;
+    int64_t elementBytes = 0;
+    if (!compiler->TryGetScanTimeTypeSize(type->Pointer ? type->TypeName + "*" : type->TypeName, elementBytes))
+        return std::nullopt;
+    const bool isArray = type->ConstArraySize != 0 || type->AliasArraySize != 0;
+    std::vector<uint64_t> dims;
+    if (isArray)
+    {
+        dims.push_back(type->ConstArraySize != 0 ? type->ConstArraySize : type->AliasArraySize);
+        const auto& inner = type->ConstArraySize != 0 ? type->ConstInnerDimensions : type->AliasInnerDims;
+        dims.insert(dims.end(), inner.begin(), inner.end());
+    }
+    uint64_t total = static_cast<uint64_t>(elementBytes);
+    for (uint64_t dim : dims)
+    {
+        if (dim == 0 || total > static_cast<uint64_t>(INT64_MAX) / dim) return std::nullopt;
+        total *= dim;
+    }
+    return total <= static_cast<uint64_t>(INT64_MAX) ? std::optional<int64_t>(static_cast<int64_t>(total))
+                                                     : std::nullopt;
 }
 
 bool HasUnfoldableCountofCall(LLVMBackend* compiler, antlr4::tree::ParseTree* node)
@@ -2313,13 +2416,37 @@ std::optional<int64_t> FoldCompileTimeIntLeaf(LLVMBackend* compiler, antlr4::tre
             if (n->typeName() != nullptr && n->children.size() == 4 && !n->Sizeof().empty())
             {
                 int64_t bytes = 0;
-                if (compiler == nullptr
-                    || !compiler->TryGetScanTimeTypeSize(n->typeName()->getText(), bytes))
-                    return std::nullopt;
-                return FoldTyped(InScannerInt32Range(bytes) ? std::optional<int64_t>(bytes) : std::nullopt);
+                if (compiler == nullptr) return std::nullopt;
+                if (compiler->TryGetScanTimeTypeSize(n->typeName()->getText(), bytes))
+                    return FoldTyped(InScannerInt32Range(bytes) ? std::optional<int64_t>(bytes) : std::nullopt);
+                // A bare or qualified name parses as a type; an unknown type name measures an object instead.
+                std::optional<LLVMBackend::TypeAndValue> objectType;
+                if (auto* bare = BareTypeNameIdentifier(n->typeName()))
+                {
+                    if (compiler->IsKnownTypeName(bare->getText())
+                        || compiler->AnyGenericTypeTemplateNamed(bare->getText()))
+                        return std::nullopt;
+                    objectType = ScanTimeVariableType(compiler, bare->getText());
+                }
+                else objectType = ScanTimeQualifiedTypeNameObjectType(compiler, n->typeName());
+                auto object = FoldScanTimeSizeofObjectType(compiler, objectType);
+                if (!object || !InScannerInt32Range(*object)) return std::nullopt;
+                auto agreed = AgreeSizeofObjectFold(n, *object);
+                if (!agreed) return std::nullopt;
+                return FoldTyped(*agreed);
             }
-            // Any other `sizeof` measures its operand; folding the operand's VALUE would be wrong.
-            if (!n->Sizeof().empty()) return std::nullopt;
+            // `sizeof expr` measures its operand's type, never its VALUE; only sized objects fold.
+            if (!n->Sizeof().empty())
+            {
+                if (n->Sizeof().size() != 1 || n->children.size() != 2 || n->postfixExpression() == nullptr)
+                    return std::nullopt;
+                auto bytes = FoldScanTimeSizeofObjectType(
+                    compiler, ScanTimeCountofOperandType(compiler, n->postfixExpression()));
+                if (!bytes || !InScannerInt32Range(*bytes)) return std::nullopt;
+                auto agreed = AgreeSizeofObjectFold(n, *bytes);
+                if (!agreed) return std::nullopt;
+                return FoldTyped(*agreed);
+            }
             if (n->postfixExpression() != nullptr) return FoldCompileTimeIntLeaf(compiler, n->postfixExpression());
             if (n->unaryOperator() != nullptr && n->castExpression() != nullptr)
             {
@@ -5950,7 +6077,8 @@ int ReturnsSingleParameterIndex(
 void SetPointerBorrowReturnSummaries(
     std::vector<LLVMBackend::FunctionSymbol>& overloads,
     const std::vector<LLVMBackend::TypeAndValue>& allParams,
-    bool returnsGlobal, bool returnsParameter, int singleParameterIndex, bool returnsInferredOwned)
+    bool returnsGlobal, bool returnsParameter, int singleParameterIndex, bool returnsInferredOwned,
+    bool returnsFreshOnly)
 {
     for (auto& sym : overloads)
         if (sym.ReturnType.Pointer && sym.Parameters.size() == allParams.size()
@@ -5961,6 +6089,7 @@ void SetPointerBorrowReturnSummaries(
             sym.ReturnsParameterBorrow = returnsParameter;
             sym.ReturnsSingleParameterIndex = singleParameterIndex;
             sym.ReturnsInferredOwned = returnsInferredOwned;
+            sym.ReturnsFreshOnly = returnsFreshOnly;
         }
 }
 bool UniquePointerSourceIsOwned(const LLVMBackend::NamedVariable& source)

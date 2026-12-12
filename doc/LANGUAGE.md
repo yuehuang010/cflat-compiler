@@ -3845,22 +3845,19 @@ bare unqualified form `fromJson<T>(...)` does not compile.
 
 | Field type | `toJson` | `fromJson` |
 |------------|----------|------------|
-| `int`, `bool`, `float` | yes | yes |
+| `int`, `long`, `ulong`, `bool`, `float` | yes | yes |
 | `string` | yes | yes (heap-owned copy) |
 | nested struct (value) | yes | yes |
 | `list<int>`, `list<bool>`, `list<float>`, `list<string>` | yes | yes |
-| `list<struct>` | yes | CURRENT LIMITATION - compile error with misleading message |
-| pointer fields | yes (as null) | no |
+| `list<struct>` | yes | yes |
+| pointer fields | yes: a null pointer and a pointer to a primitive emit `null`; a non-null struct / class pointer emits the pointee object; `unique C*` emits what `C*` would | no |
 
 **String ownership in `fromJson`.** String fields in a deserialized struct are
 heap-allocated copies (independent of the JSON input string). They are freed when
 the struct goes out of scope. Strings inside a `list<string>` field are also
 heap-copied at `add()` time, so the list owns them and they are freed with the list.
 
-**`list<struct>` fields do not round-trip through `fromJson`.** Attempting to
-deserialize a struct that contains a `list<NestedStruct>` field produces a compiler
-error with a misleading message pointing to a non-existent line. Use `list<int>`,
-`list<string>`, or a manually parsed approach for arrays of nested objects.
+**Pointer fields are not read by `fromJson`.** A pointer field is written by `toJson` as described in the table, but `fromJson` on a struct that has one is a compile-time error. A self-referential pointer type (directly or through another struct) serializes each pointee through an out-of-line emitter, so compilation terminates. A runtime cycle (`n.next = &n`) recurses without end at run time; like C++ serializers, avoiding it is the user's responsibility.
 
 ### Embedding literal braces in strings
 

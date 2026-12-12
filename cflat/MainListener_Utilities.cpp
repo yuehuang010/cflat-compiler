@@ -239,8 +239,8 @@ void MainListener::RegisterSelectArrayViewJoin(bool expectedIsView, llvm::Value*
  * scalar and no `T[N]` argument can bind. Reject the spelling instead of decaying it. Three
  * spellings carry a dimension: bracketed `T[N] p`, an array alias, and the C-style `T p[N]`
  * (whose parameter name would otherwise bind as the text "p[N]"). Returns the diagnostic, or ""
- * when the parameter is not a fixed array. `T[]` never reaches here: empty brackets leave
- * ArraySize null and set IsArrayView.
+ * when the parameter is not a fixed array. A bare `T[]` is a view; `A3[]` still carries A3's
+ * fixed extent and is rejected through the alias branch below.
  */
 static std::string FixedArrayParamMessage(CFlatParser::ParameterDeclarationContext* paramDecl,
     const LLVMBackend::DeclTypeAndValue& paramType)
@@ -376,13 +376,17 @@ std::vector<LLVMBackend::DeclTypeAndValue> MainListener::ParseParameterTypeList(
                 && IsNullptrLiteralExpressionTree(paramType.DefaultValue->assignmentExpression()))
                 LogErrorContext(paramType.DefaultValue, std::format(
                     "cannot initialize string '{}' from nullptr", paramType.VariableName));
-            params.push_back(paramType);
-
-            if (paramType.VariableName == "")
+            // A non-pointer void parameter is refused and kept out of params so codegen never sees it.
+            // An unnamed one is the empty list spelled (void).
+            if (!paramType.Pointer && Compiler(paramDecl)->ResolveTypeAlias(paramType.TypeName) == "void")
             {
-                PrintContext(paramDecl);
-                std::cout << "Function parameter name is missing.\n";
+                if (paramType.VariableName == "")
+                    LogErrorContext(paramDecl, "Function parameter name is missing.");
+                else
+                    LogErrorContext(paramDecl, std::format("parameter '{}' cannot have type 'void'", paramType.VariableName));
             }
+            else
+                params.push_back(paramType);
         }
 
         return params;

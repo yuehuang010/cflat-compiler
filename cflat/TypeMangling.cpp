@@ -823,10 +823,10 @@ std::string PrintTypeSpelling(const LLVMBackend& compiler, const TypeSpelling& s
 std::string RemangleTypeSpelling(const LLVMBackend& compiler, const TypeSpelling& spelling)
 {
     // Encoded carriers keep the alias marker so alias and by-value closures stay distinct keys.
-    if (!spelling.encodedName.empty()) return (spelling.alias ? ".a$" : "") + spelling.encodedName;
     std::string result;
     if (spelling.alias) result += ".a$";
     if (spelling.constDepth > 0) result += ".c" + std::to_string(spelling.constDepth) + "$";
+    if (!spelling.encodedName.empty()) return result + spelling.encodedName;
     // The view code comes first, then the ELEMENT's stars: "int*[]" -> ".v$.p$int".
     if (spelling.view) result += ".v$";
     for (int i = 0; i < std::max(spelling.pointerDepth, 0); i++) result += ".p$";
@@ -1048,10 +1048,19 @@ std::string SpellNestedOwnerKey(const LLVMBackend& compiler, std::string_view ke
 std::string SpellType(const LLVMBackend& compiler,
                       const LLVMBackend::TypeAndValue& type)
 {
+    auto aliasArraySuffix = [&]()
+    {
+        std::string suffix;
+        if (type.AliasArraySize > 0)
+            suffix += "[" + std::to_string(type.AliasArraySize) + "]";
+        for (uint64_t dimension : type.AliasInnerDims)
+            suffix += "[" + std::to_string(dimension) + "]";
+        return suffix;
+    };
     std::string localEnum = GenericLocalEnumDisplayName(compiler, type.TypeName);
     if (!localEnum.empty())
     {
-        if (type.IsArrayView) return localEnum + "[]";
+        if (type.IsArrayView) return localEnum + aliasArraySuffix() + "[]";
         if (type.Pointer) return localEnum + std::string(type.ValuePointerDepth(), '*');
         return localEnum;
     }
@@ -1066,7 +1075,11 @@ std::string SpellType(const LLVMBackend& compiler,
     }
     else if (type.Pointer)
         spelling.pointerDepth = type.ValuePointerDepth();
-    return PrintTypeSpelling(compiler, spelling);
+    std::string result = PrintTypeSpelling(compiler, spelling);
+    if (type.IsArrayView && type.AliasArraySize > 0)
+        if (size_t view = result.rfind("[]"); view != std::string::npos)
+            result.insert(view, aliasArraySuffix());
+    return result;
 }
 
 std::string SpellTypeForSymbolDump(const LLVMBackend& compiler,

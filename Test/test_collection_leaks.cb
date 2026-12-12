@@ -1159,6 +1159,7 @@ struct NewTempProbe
 int _newTempProbeLook(NewTempProbe* p) { return p->v; }
 int _newTempProbeRead(int* p) { return *p; }
 int _newTempProbeReadLive(int* p) { return _newTempProbeDtors == 0 ? *p : -1; }
+int _newTempProbeReadLiveObject(NewTempProbe* p) { return _newTempProbeDtors == 0 && p != nullptr ? p->v : -1; }
 // T215: a callee that RETAINS its pointer argument (stores it in a global); must not be freed early.
 NewTempProbe* _newTempProbeKept = nullptr;
 void _newTempProbeKeep(NewTempProbe* p) { _newTempProbeKept = p; }
@@ -1196,9 +1197,233 @@ int _t220MoveLocal(NewTempProbe* g) { NewTempProbe* q = g ?? new NewTempProbe(61
 NewTempProbe* _t220MoveReturn(NewTempProbe* g) { NewTempProbe* q = g ?? new NewTempProbe(62); return move q; }
 NewTempProbe* _t220MovedGlobal = nullptr;
 void _t220MoveGlobal(NewTempProbe* g) { NewTempProbe* q = g ?? new NewTempProbe(63); _t220MovedGlobal = move q; }
+// RAWESC: an owning raw local copied into an outer-scope slot escapes its scope, so its release is withheld.
+// Plain struct (no destructor): a block freed too early is handed back by the probe allocated after the scope.
+struct RawEscNode { int v = 0; RawEscNode* next = nullptr; };
+// Reads the held block after a probe allocation: a block freed too early is reused by the probe.
+int _rawEscProbeAfter(RawEscNode* held) { RawEscNode* probe = new RawEscNode(); probe->v = 99; int got = held->v; delete probe; return got; }
+int _rawEscBlock(int x) {
+    RawEscNode* h = nullptr;
+    { RawEscNode* n = new RawEscNode(); n->v = x; h = n; }
+    int got = _rawEscProbeAfter(h);
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+int _rawEscFor() {
+    RawEscNode* h = nullptr;
+    for (int i = 0; i < 3; i++) { RawEscNode* n = new RawEscNode(); n->v = 10 + i; n->next = h; h = n; }
+    int got = _rawEscProbeAfter(h);
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+int _rawEscWhile() {
+    RawEscNode* h = nullptr;
+    int i = 0;
+    while (i < 3) { RawEscNode* n = new RawEscNode(); n->v = 20 + i; n->next = h; h = n; i++; }
+    int got = _rawEscProbeAfter(h);
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+int _rawEscIf() {
+    RawEscNode* h = nullptr;
+    if (true) { RawEscNode* n = new RawEscNode(); n->v = 30; h = n; }
+    int got = _rawEscProbeAfter(h);
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+int _rawEscNested() {
+    RawEscNode* h = nullptr;
+    { { RawEscNode* n = new RawEscNode(); n->v = 40; h = n; } }
+    int got = _rawEscProbeAfter(h);
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+int _rawEscTernary(bool c) {
+    RawEscNode* h = nullptr;
+    { RawEscNode* n = new RawEscNode(); n->v = 50; h = c ? n : nullptr; }
+    int got = c ? _rawEscProbeAfter(h) : 0;
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+int _rawEscList(int count) {
+    RawEscNode* h = nullptr;
+    for (int i = 0; i < count; i++) { RawEscNode* x = new RawEscNode(); x->v = i; x->next = h; h = x; }
+    RawEscNode* probe = new RawEscNode(); probe->v = 99;
+    int s = 0; for (RawEscNode* p = h; p != nullptr; p = p->next) s += p->v;
+    delete probe;
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return s;
+}
+RawEscNode* _rawEscGlobal = nullptr;
+int _rawEscGlobalTernary(bool c) {
+    { RawEscNode* n = new RawEscNode(); n->v = 60; _rawEscGlobal = c ? n : nullptr; }
+    int got = c ? _rawEscProbeAfter(_rawEscGlobal) : 0;
+    RawEscNode* g = _rawEscGlobal;
+    while (g != nullptr) { RawEscNode* nx = g->next; delete g; g = nx; }
+    _rawEscGlobal = nullptr;
+    return got;
+}
+// RAWESC control: a local that never escapes is freed once per iteration.
+int _rawEscNoEscape(int count) { int s = 0; for (int i = 0; i < count; i++) { NewTempProbe* p = new NewTempProbe(i); s += p->v; } return s; }
+// RAWESC r2: an alias chain (y = x, z = y) of an owning local escapes through the outer slot.
+int _rawEscAlias() {
+    RawEscNode* h = nullptr;
+    { RawEscNode* x = new RawEscNode(); x->v = 4; { RawEscNode* y = x; h = y; } }
+    int got = _rawEscProbeAfter(h);
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+int _rawEscAliasMulti() {
+    RawEscNode* h = nullptr;
+    { RawEscNode* x = new RawEscNode(); x->v = 5; { RawEscNode* y = x; { RawEscNode* z = y; h = z; } } }
+    int got = _rawEscProbeAfter(h);
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+// RAWESC r2: a raw owning local passed to a pointer-returning call whose result escapes.
+RawEscNode* _rawEscId(RawEscNode* p) { return p; }
+int _rawEscCallRelay() {
+    RawEscNode* h = nullptr;
+    { RawEscNode* x = new RawEscNode(); x->v = 6; h = _rawEscId(x); }
+    int got = _rawEscProbeAfter(h);
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+// RAWESC r3: a plain alias stored into a global or a field escapes the owner it borrows.
+struct RawEscHolder { RawEscNode* p = nullptr; };
+RawEscNode* _rawEscAliasSlot = nullptr;
+int _rawEscAliasToGlobal() {
+    { RawEscNode* x = new RawEscNode(); x->v = 7; RawEscNode* y = x; _rawEscAliasSlot = y; }
+    int got = _rawEscProbeAfter(_rawEscAliasSlot);
+    RawEscNode* h = _rawEscAliasSlot;
+    _rawEscAliasSlot = nullptr;
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+int _rawEscAliasToField() {
+    RawEscHolder o;
+    { RawEscNode* x = new RawEscNode(); x->v = 8; RawEscNode* y = x; o.p = y; }
+    int got = _rawEscProbeAfter(o.p);
+    RawEscNode* h = o.p;
+    o.p = nullptr;
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+// RAWESC r3 control: a factory that returns a fresh block does not relay its argument, so x is freed once.
+move NewTempProbe* _rawEscMakeProbe(NewTempProbe* src) { return new NewTempProbe(src->v + 7); }
+int _rawEscFactoryNoRelay() {
+    int got = 0;
+    { NewTempProbe* x = new NewTempProbe(1); unique NewTempProbe* h = _rawEscMakeProbe(x); got = h->v; }
+    return got;
+}
+// RAWESC r4: a callee relaying its parameter through a local, a '?:' or another call returns x itself.
+RawEscNode* _rawEscViaLocal(RawEscNode* p) { RawEscNode* r = p; return r; }
+RawEscNode* _rawEscViaCond(RawEscNode* p, RawEscNode* q, bool c) { return c ? p : q; }
+RawEscNode* _rawEscViaCall(RawEscNode* p) { return _rawEscId(p); }
+int _rawEscRelayLocal() {
+    RawEscNode* h = nullptr;
+    { RawEscNode* x = new RawEscNode(); x->v = 91; h = _rawEscViaLocal(x); }
+    int got = _rawEscProbeAfter(h);
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+int _rawEscRelayCond() {
+    RawEscNode* h = nullptr;
+    { RawEscNode* x = new RawEscNode(); x->v = 92; h = _rawEscViaCond(x, nullptr, true); }
+    int got = _rawEscProbeAfter(h);
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+int _rawEscRelayCall() {
+    RawEscNode* h = nullptr;
+    { RawEscNode* x = new RawEscNode(); x->v = 93; h = _rawEscViaCall(x); }
+    int got = _rawEscProbeAfter(h);
+    while (h != nullptr) { RawEscNode* nx = h->next; delete h; h = nx; }
+    return got;
+}
+// RAWESC r4 control: a factory returning a new-only local (no relay) into an outer local frees x once.
+NewTempProbe* _rawEscMakeLocalProbe(NewTempProbe* src) { NewTempProbe* r = new NewTempProbe(src->v + 9); return r; }
+int _rawEscFactoryLocalNoRelay() {
+    NewTempProbe* h = nullptr;
+    { NewTempProbe* x = new NewTempProbe(1); h = _rawEscMakeLocalProbe(x); }
+    int got = h->v;
+    delete h;
+    return got;
+}
 // NRAWOWN: `q = g ?? new T(x);` into an existing local. The hidden owner lives in q's frame, is nulled
 // where q is declared, frees the fallback a store replaces, and the last one at q's scope exit.
 int _nrawAssign(NewTempProbe* g) { NewTempProbe* q = nullptr; q = g ?? new NewTempProbe(71); return q->v; }
+// NULLCOASG: `p ??= new T(x);` on a raw local that starts null: the fallback is owned by p (nothing
+// else holds it), freed once at scope exit, per loop iteration, and when p is the expression value.
+int _ncaNil() { NewTempProbe* p = nullptr; p ??= new NewTempProbe(81); return p->v; }
+int _ncaLoop(int n) { int sum = 0; for (int i = 0; i < n; i++) { NewTempProbe* p = nullptr; p ??= new NewTempProbe(81); sum += p->v; } return sum; }
+int _ncaExpr() { NewTempProbe* p = nullptr; NewTempProbe* r = (p ??= new NewTempProbe(82)); return r->v; }
+// NULLCOASG raw parameter: a null argument gets an owned fallback freed at return (once); a caller's object is not freed.
+void _npFill(NewTempProbe* p) { p ??= new NewTempProbe(91); }
+int _npFillUse(NewTempProbe* p) { p ??= new NewTempProbe(96); return p->v; }
+void _npLoop(NewTempProbe* p) { for (int i = 0; i < 2; i++) { p ??= new NewTempProbe(95); } }
+NewTempProbe* _npCopyEscaped = nullptr;
+void _npFillCopyGlobal(NewTempProbe* p)
+{
+    p ??= new NewTempProbe(97);
+    NewTempProbe* r = p;
+    _npCopyEscaped = r;
+}
+NewTempProbe* _npFillCopyReturn(NewTempProbe* p)
+{
+    p ??= new NewTempProbe(98);
+    NewTempProbe* r = p;
+    return r;
+}
+// q18: an ASSIGNMENT copy (not a declaration copy) of the fallback escapes.
+void _npFillAssignCopyGlobal(NewTempProbe* p)
+{
+    p ??= new NewTempProbe(101);
+    NewTempProbe* r = nullptr;
+    r = p;
+    _npCopyEscaped = r;
+}
+NewTempProbe* _npFillAssignChainReturn(NewTempProbe* p)
+{
+    p ??= new NewTempProbe(102);
+    NewTempProbe* r = nullptr;
+    r = p;
+    NewTempProbe* s = nullptr;
+    s = r;
+    return s;
+}
+// Ternary arm and struct-field escapes of the fallback.
+void _npFillTernaryGlobal(NewTempProbe* p, bool c)
+{
+    p ??= new NewTempProbe(103);
+    NewTempProbe* r = c ? p : nullptr;
+    _npCopyEscaped = r;
+}
+// Escape textually before the `??=` runs on the loop back edge; pointer stepping off the fallback.
+void _npLoopEscapeBeforeFill(NewTempProbe* p)
+{
+    for (int i = 0; i < 2; i++) { if (i == 1) _npCopyEscaped = p; p ??= new NewTempProbe(105); }
+}
+int _npStepDtors = 0;
+struct NpStepProbe { int v = 0; NpStepProbe(int x) { v = x; } ~NpStepProbe() { _npStepDtors++; } void note() { _npStepNote(this); } };
+NpStepProbe* _npStepLast = nullptr;
+void _npStepNote(NpStepProbe* made) { _npStepLast = made; }
+// note() hands the block to the caller so it can free the fallback the step disowned.
+void _npFillThenStep(NpStepProbe* p) { p ??= new NpStepProbe(106); p->note(); p++; }
+void _npFillLambdaGlobal(NewTempProbe* p)
+{
+    p ??= new NewTempProbe(107);
+    Lambda<void()> l = () => { _npCopyEscaped = p; };
+    l();
+}
+struct NpFieldHolder { NewTempProbe* f = nullptr; };
+void _npFillFieldGlobal(NewTempProbe* p)
+{
+    p ??= new NewTempProbe(104);
+    NpFieldHolder h;
+    h.f = p;
+    _npCopyEscaped = h.f;
+}
 int _nrawAssignCond(NewTempProbe* g, bool c) { NewTempProbe* q = g; if (c) q = g ?? new NewTempProbe(72); return q == nullptr ? 0 : q->v; }
 int _nrawAssignLoop(int n, NewTempProbe* live)
 {
@@ -7563,6 +7788,95 @@ extern int main()
         int nrawLoop = _nrawAssignLoop(10, nrawLive);
         total++; passed += Test("NRAWOWN loop assign sum", nrawLoop, 5 * 73 + 5 * 52);
         total++; passed += Test("NRAWOWN loop assign released", _newTempProbeNews * 10 + _newTempProbeDtors, 55);
+        // NULLCOASG: `p ??= new T` into a null raw local frees its fallback once (master leaked each).
+        _newTempProbeNews = 0; _newTempProbeDtors = 0;
+        int ncaNil = _ncaNil();
+        total++; passed += Test("NULLCOASG coalesce-assign value", ncaNil, 81);
+        total++; passed += Test("NULLCOASG coalesce-assign frees once", _newTempProbeNews * 10 + _newTempProbeDtors, 11);
+        _newTempProbeNews = 0; _newTempProbeDtors = 0;
+        int ncaLoop = _ncaLoop(3);
+        total++; passed += Test("NULLCOASG coalesce-assign loop sum", ncaLoop, 3 * 81);
+        total++; passed += Test("NULLCOASG coalesce-assign loop frees", _newTempProbeNews * 10 + _newTempProbeDtors, 33);
+        _newTempProbeNews = 0; _newTempProbeDtors = 0;
+        int ncaExpr = _ncaExpr();
+        total++; passed += Test("NULLCOASG coalesce-assign expr value", ncaExpr, 82);
+        total++; passed += Test("NULLCOASG coalesce-assign expr frees", _newTempProbeNews * 10 + _newTempProbeDtors, 11);
+        // NULLCOASG raw parameter: the null-arg fallback frees once; a caller-owned object is never freed.
+        _newTempProbeNews = 0; _newTempProbeDtors = 0;
+        _npFill(nullptr);
+        total++; passed += Test("NULLCOASG param fill frees", _newTempProbeNews * 10 + _newTempProbeDtors, 11);
+        _newTempProbeNews = 0; _newTempProbeDtors = 0;
+        NewTempProbe* npOwn = new NewTempProbe(93);
+        _npFill(npOwn);
+        delete npOwn;
+        total++; passed += Test("NULLCOASG param caller-owned not freed twice", _newTempProbeNews * 10 + _newTempProbeDtors, 11);
+        _newTempProbeNews = 0; _newTempProbeDtors = 0;
+        int npUse = _npFillUse(nullptr);
+        total++; passed += Test("NULLCOASG param use value", npUse, 96);
+        total++; passed += Test("NULLCOASG param use frees", _newTempProbeNews * 10 + _newTempProbeDtors, 11);
+        _newTempProbeNews = 0; _newTempProbeDtors = 0;
+        _npLoop(nullptr);
+        total++; passed += Test("NULLCOASG param loop frees", _newTempProbeNews * 10 + _newTempProbeDtors, 11);
+        _newTempProbeNews = 0; _newTempProbeDtors = 0; _npCopyEscaped = nullptr;
+        _npFillCopyGlobal(nullptr);
+        total++; passed += Test("NULLCOASG param copied global value", _newTempProbeReadLiveObject(_npCopyEscaped), 97);
+        total++; passed += Test("NULLCOASG param copied global stays alive", _newTempProbeDtors, 0);
+        if (_newTempProbeDtors == 0) delete _npCopyEscaped;
+        _npCopyEscaped = nullptr;
+        total++; passed += Test("NULLCOASG param copied global caller frees once", _newTempProbeDtors, 1);
+        _newTempProbeNews = 0; _newTempProbeDtors = 0;
+        NewTempProbe* npReturnedCopy = _npFillCopyReturn(nullptr);
+        total++; passed += Test("NULLCOASG param copied return value", _newTempProbeReadLiveObject(npReturnedCopy), 98);
+        total++; passed += Test("NULLCOASG param copied return stays alive", _newTempProbeDtors, 0);
+        if (_newTempProbeDtors == 0) delete npReturnedCopy;
+        total++; passed += Test("NULLCOASG param copied return caller frees once", _newTempProbeDtors, 1);
+        _newTempProbeNews = 0; _newTempProbeDtors = 0; _npCopyEscaped = nullptr;
+        _npFillTernaryGlobal(nullptr, true);
+        total++; passed += Test("NULLCOASG param ternary-copied global value", _newTempProbeReadLiveObject(_npCopyEscaped), 103);
+        total++; passed += Test("NULLCOASG param ternary-copied global stays alive", _newTempProbeDtors, 0);
+        if (_newTempProbeDtors == 0) delete _npCopyEscaped;
+        _npCopyEscaped = nullptr;
+        total++; passed += Test("NULLCOASG param ternary-copied global caller frees once", _newTempProbeDtors, 1);
+        _newTempProbeNews = 0; _newTempProbeDtors = 0;
+        _npLoopEscapeBeforeFill(nullptr);
+        total++; passed += Test("NULLCOASG param loop escape-before-fill value", _newTempProbeReadLiveObject(_npCopyEscaped), 105);
+        total++; passed += Test("NULLCOASG param loop escape-before-fill stays alive", _newTempProbeDtors, 0);
+        if (_newTempProbeDtors == 0) delete _npCopyEscaped;
+        _npCopyEscaped = nullptr;
+        total++; passed += Test("NULLCOASG param loop escape-before-fill caller frees once", _newTempProbeDtors, 1);
+        _npStepDtors = 0; _npStepLast = nullptr;
+        _npFillThenStep(nullptr);
+        total++; passed += Test("NULLCOASG param fill then p++ frees nothing", _npStepDtors, 0);
+        if (_npStepDtors == 0 && _npStepLast != nullptr) delete _npStepLast;
+        _npStepLast = nullptr;
+        total++; passed += Test("NULLCOASG param fill then p++ caller frees once", _npStepDtors, 1);
+        _newTempProbeNews = 0; _newTempProbeDtors = 0;
+        _npFillLambdaGlobal(nullptr);
+        total++; passed += Test("NULLCOASG param lambda-captured global value", _newTempProbeReadLiveObject(_npCopyEscaped), 107);
+        total++; passed += Test("NULLCOASG param lambda-captured global stays alive", _newTempProbeDtors, 0);
+        if (_newTempProbeDtors == 0) delete _npCopyEscaped;
+        _npCopyEscaped = nullptr;
+        total++; passed += Test("NULLCOASG param lambda-captured global caller frees once", _newTempProbeDtors, 1);
+        _newTempProbeNews = 0; _newTempProbeDtors = 0;
+        _npFillFieldGlobal(nullptr);
+        total++; passed += Test("NULLCOASG param field-copied global value", _newTempProbeReadLiveObject(_npCopyEscaped), 104);
+        total++; passed += Test("NULLCOASG param field-copied global stays alive", _newTempProbeDtors, 0);
+        if (_newTempProbeDtors == 0) delete _npCopyEscaped;
+        _npCopyEscaped = nullptr;
+        total++; passed += Test("NULLCOASG param field-copied global caller frees once", _newTempProbeDtors, 1);
+        _newTempProbeNews = 0; _newTempProbeDtors = 0; _npCopyEscaped = nullptr;
+        _npFillAssignCopyGlobal(nullptr);
+        total++; passed += Test("NULLCOASG param assign-copied global value", _newTempProbeReadLiveObject(_npCopyEscaped), 101);
+        total++; passed += Test("NULLCOASG param assign-copied global stays alive", _newTempProbeDtors, 0);
+        if (_newTempProbeDtors == 0) delete _npCopyEscaped;
+        _npCopyEscaped = nullptr;
+        total++; passed += Test("NULLCOASG param assign-copied global caller frees once", _newTempProbeDtors, 1);
+        _newTempProbeNews = 0; _newTempProbeDtors = 0;
+        NewTempProbe* npAssignChainCopy = _npFillAssignChainReturn(nullptr);
+        total++; passed += Test("NULLCOASG param assign-chain return value", _newTempProbeReadLiveObject(npAssignChainCopy), 102);
+        total++; passed += Test("NULLCOASG param assign-chain return stays alive", _newTempProbeDtors, 0);
+        if (_newTempProbeDtors == 0) delete npAssignChainCopy;
+        total++; passed += Test("NULLCOASG param assign-chain return caller frees once", _newTempProbeDtors, 1);
         _newTempProbeNews = 0; _newTempProbeDtors = 0;
         int nrawBody = _nrawAssignBodyLocal(4, nullptr);
         total++; passed += Test("NRAWOWN body-local assign sum", nrawBody, 3 * 74);
@@ -7576,6 +7890,35 @@ extern int main()
         _newTempProbeNews = 0; _newTempProbeDtors = 0;
         _nrawAssignDeleteLoop(nullptr, 3);
         total++; passed += Test("NRAWOWN delete loop frees once each", _newTempProbeNews * 10 + _newTempProbeDtors, 33);
+
+        // RAWESC: each escape keeps the block its outer slot holds (the probe must not reuse it).
+        total++; passed += Test("RAWESC block escape value", _rawEscBlock(5), 5);
+        total++; passed += Test("RAWESC for-body escape value", _rawEscFor(), 12);
+        total++; passed += Test("RAWESC while-body escape value", _rawEscWhile(), 22);
+        total++; passed += Test("RAWESC if-branch escape value", _rawEscIf(), 30);
+        total++; passed += Test("RAWESC nested-block escape value", _rawEscNested(), 40);
+        total++; passed += Test("RAWESC ternary escape value", _rawEscTernary(true), 50);
+        total++; passed += Test("RAWESC ternary-global escape value", _rawEscGlobalTernary(true), 60);
+        total++; passed += Test("RAWESC linked-list build sum", _rawEscList(3), 3);
+        _newTempProbeNews = 0; _newTempProbeDtors = 0;
+        total++; passed += Test("RAWESC no-escape loop sum", _rawEscNoEscape(3), 3);
+        total++; passed += Test("RAWESC no-escape frees once each", _newTempProbeNews * 10 + _newTempProbeDtors, 33);
+        total++; passed += Test("RAWESC alias-chain escape value", _rawEscAlias(), 4);
+        total++; passed += Test("RAWESC multi-hop alias escape value", _rawEscAliasMulti(), 5);
+        total++; passed += Test("RAWESC call-relay escape value", _rawEscCallRelay(), 6);
+        total++; passed += Test("RAWESC alias-to-global escape value", _rawEscAliasToGlobal(), 7);
+        total++; passed += Test("RAWESC alias-to-field escape value", _rawEscAliasToField(), 8);
+        _newTempProbeNews = 0; _newTempProbeDtors = 0;
+        int rawEscFactoryValue = _rawEscFactoryNoRelay();
+        total++; passed += Test("RAWESC factory no-relay value", rawEscFactoryValue, 8);
+        total++; passed += Test("RAWESC factory no-relay frees once each", _newTempProbeNews * 10 + _newTempProbeDtors, 22);
+        total++; passed += Test("RAWESC r4 relay-through-local escape value", _rawEscRelayLocal(), 91);
+        total++; passed += Test("RAWESC r4 relay-through-?: escape value", _rawEscRelayCond(), 92);
+        total++; passed += Test("RAWESC r4 relay-through-call escape value", _rawEscRelayCall(), 93);
+        _newTempProbeNews = 0; _newTempProbeDtors = 0;
+        int rawEscFactoryLocalValue = _rawEscFactoryLocalNoRelay();
+        total++; passed += Test("RAWESC r4 factory new-local no-relay value", rawEscFactoryLocalValue, 10);
+        total++; passed += Test("RAWESC r4 factory new-local no-relay frees once each", _newTempProbeNews * 10 + _newTempProbeDtors, 22);
 
         // T222: `?.` chains on owned temps. The count legs fail on the pre-T222 build (the receiver leaked);
         // a pointer result into the receiver stays a leak like `->`, so those legs pin the value only.

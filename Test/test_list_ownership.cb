@@ -1975,6 +1975,63 @@ int testOwnhuntRangeForAndSubscript()
     return passed;
 }
 
+struct IdxOwnV { int id = 0; string s = default; };
+struct IdxOwnW { IdxOwnV inner = default; };
+struct IdxOwnD { Val v = default; };
+IdxOwnV g_idxOwnV = default;
+alias IdxOwnV idxOwnPick() { return g_idxOwnV; }
+void idxOwnSetByValueList(list<IdxOwnV> l) { l[0].s = "w"; }
+
+// `=` into an owning field of an alias call result (`a[0].s`, `pick().s`) writes the live slot
+// the callee handed out, as `+=` does: the drop-old frees exactly the replaced value. These were
+// refused as an 'alias' borrow store; HeapAudit in main() pins the old buffers freed once.
+int testIndexedElementOwningFieldStore()
+{
+    int passed = 0;
+
+    array<IdxOwnV> a = new IdxOwnV[2];
+    a[0].s = "x";
+    passed += Test("indexed array owning field store", a[0].s, "x");
+
+    list<IdxOwnV> l = default;
+    IdxOwnV seed = default;
+    l.add(seed);
+    l[0].s = "yy";
+    passed += Test("indexed list owning field store", l[0].s, "yy");
+    l[0].s = "zzz";
+    passed += Test("indexed list owning field store replaces", l[0].s, "zzz");
+
+    array<IdxOwnW> w = new IdxOwnW[1];
+    w[0].inner.s = "abc";
+    passed += Test("nested indexed owning field store", w[0].inner.s, "abc");
+
+    string t = "qq";
+    a[1].s = t;
+    passed += Test("indexed owning field from local copy", a[1].s, "qq");
+    passed += Test("indexed owning field local source kept", t, "qq");
+
+    string t2 = "mm";
+    a[0].s = move t2;
+    passed += Test("indexed owning field from move", a[0].s, "mm");
+
+    idxOwnPick().s = "g";
+    passed += Test("free alias result owning field store", g_idxOwnV.s, "g");
+
+    // A by-value list parameter writes its own copy: the caller's element is untouched.
+    idxOwnSetByValueList(l);
+    passed += Test("by-value list param element store keeps caller", l[0].s, "zzz");
+
+    // Destructor-bearing field: only the old value is destructed, the temp moves into the slot -
+    // the same count as `x.v = makeVal(7)` on an owning local.
+    array<IdxOwnD> d = new IdxOwnD[1];
+    g_dtor = 0;
+    d[0].v = makeVal(7);
+    passed += Test("indexed dtor field store destructs old once", g_dtor, 1);
+    passed += Test("indexed dtor field store stores value", d[0].v.id, 7);
+
+    return passed;
+}
+
 extern int main()
 {
     HeapAudit.enable();
@@ -2023,6 +2080,7 @@ extern int main()
     total += 4;  passed += testUserDefinedContainersAccept();
     total += 43; passed += testHelperShapeAcceptSet();
     total += 20; passed += testOwnhuntRangeForAndSubscript();
+    total += 11; passed += testIndexedElementOwningFieldStore();
 
     // Every ownership rule above is only meaningful if nothing leaked.
     int leaks = (int)HeapAudit.reportLeaks();

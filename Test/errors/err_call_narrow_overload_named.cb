@@ -1,0 +1,59 @@
+// No viable overload where a char* candidate and an int candidate both refuse: the message names the
+// argument's real type (long, double) and the int candidate that refuses only by narrowing, not the
+// unrelated char* candidate. Call narrowing stays refused (no implicit narrowing at a call).
+int narrowNamedF(const char* s) { return 1; }
+int narrowNamedF(int x) { return 2; }
+int narrowMixH(int x, const char* s) { return 1; }
+int narrowMixH(const char* p, const char* s) { return 2; }
+struct NarrowFoo { int v = 1; };
+struct NarrowBar { int v = 2; };
+int narrowPtrH(int x, NarrowFoo* f) { return 1; }
+int narrowPtrH(const char* p, const char* s) { return 2; }
+struct NarrowS { int s = 1; };
+struct NarrowT { int t = 2; };
+int narrowStructH(int x, NarrowS s) { return 1; }
+int narrowStructH(const char* p, NarrowS s) { return 2; }
+int narrowIntH(int x, int y) { return 1; }
+int narrowIntH(const char* p, const char* s) { return 2; }
+struct NarrowNamedK { int m(const char* s) { return 1; } int m(int x) { return 2; } };
+
+extern int main()
+{
+    expect_error("narrowNamedF(int) would narrow argument 0 from 'long' to 'int'") {
+        long narrowLong = 5;
+        int narrowA = narrowNamedF(narrowLong);
+    }
+    expect_error("narrowNamedF(int) would narrow argument 0 from 'double' to 'int'") {
+        double narrowDouble = 2.5;
+        int narrowB = narrowNamedF(narrowDouble);
+    }
+    expect_error("m(NarrowNamedK*, int) would narrow argument 1 from 'long' to 'int'") {
+        NarrowNamedK narrowK = default;
+        long narrowLong2 = 5;
+        int narrowC = narrowK.m(narrowLong2);
+    }
+    // The int candidate also mismatches argument 1 (int -> char*), so it is not named as narrowing-only.
+    expect_error("cannot pass parameter 's' of 'narrowMixH' of type 'char*' from a value of type 'int'") {
+        long narrowMixL = 5;
+        int narrowMixI = 3;
+        int narrowD = narrowMixH(narrowMixL, narrowMixI);
+    }
+    // A Bar* does not convert to the Foo* parameter, so the int candidate is not narrowing-only.
+    expect_error("cannot pass parameter 'p' of 'narrowPtrH' of type 'char*' from a value of type 'long'") {
+        long narrowPtrL = 5;
+        NarrowBar narrowBar = default;
+        int narrowPtrR = narrowPtrH(narrowPtrL, &narrowBar);
+    }
+    // A NarrowT does not convert to the NarrowS parameter, so the int candidate is not narrowing-only.
+    expect_error("cannot pass parameter 'p' of 'narrowStructH' of type 'char*' from a value of type 'long'") {
+        long narrowStructL = 5;
+        NarrowT narrowT = default;
+        int narrowStructR = narrowStructH(narrowStructL, narrowT);
+    }
+    // A string literal does not convert to the int parameter, so the int candidate is not narrowing-only.
+    expect_error("cannot pass parameter 'p' of 'narrowIntH' of type 'char*' from a value of type 'long'") {
+        long narrowIntL = 5;
+        int narrowIntR = narrowIntH(narrowIntL, "str");
+    }
+    return 0;
+}

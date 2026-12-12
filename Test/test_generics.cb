@@ -7636,6 +7636,18 @@ const i64 WidefoldC = 5000000000;
 const i64 WidefoldSmall = 5;
 const u32 WidefoldM = 3000000000;
 const u32 WidefoldU5 = 5;
+// FWDENUM: enum-typed and enum-member-initialized consts fold as value args before their declaration.
+int fwdenumEnumArg() { GvaInt<FwdEK> a = default; return a.v(); }
+int fwdenumImplicitArg() { GvaInt<FwdEC> a = default; return a.v(); }
+int fwdenumCastArg() { GvaInt<FwdCast> a = default; return a.v(); }
+int fwdenumIntArg() { GvaInt<FwdEI> a = default; return a.v(); }
+enum FwdEnum : int { FwdA = 3, FwdB = 9 };
+const FwdEnum FwdEK = FwdEnum.FwdB;
+enum FwdTri : int { FwdX, FwdY, FwdZ };
+const FwdTri FwdEC = FwdTri.FwdZ;
+const int FwdEI = FwdEnum.FwdB;
+const FwdEnum FwdCast = (FwdEnum)9;
+int FwdRtVar = 7;
 int tparamqualGlobalVarShadow<TParamqualGlobal>() { return TParamqualGlobal.sm(); }
 int tparamqualValueParam<int N>() { return N.g(); }
 int tparamqualNamespaceControl<X>() { return Q.sm() + X.sm(); }
@@ -7780,6 +7792,12 @@ int testGenericValueWide()
     expect_error("does not fold to an integer of type 'i64'") { GvaLong<GVM_UB> bigSigned = default; }
     expect_error("has the wrong kind") { GvaInt<GVM_FN> callArg = default; }
     expect_error("has the wrong kind") { GvaInt<GVM_STR> strArg = default; }
+    // FWDENUM: forward enum-typed, implicit-valued, cast and enum-member int consts fold; a runtime variable stays refused.
+    result &= Test("fwdenum forward enum const arg", fwdenumEnumArg(), 9);
+    result &= Test("fwdenum forward implicit enum const arg", fwdenumImplicitArg(), 2);
+    result &= Test("fwdenum forward cast enum const arg", fwdenumCastArg(), 9);
+    result &= Test("fwdenum forward int const from enum member", fwdenumIntArg(), 9);
+    expect_error("has the wrong kind") { GvaInt<FwdRtVar> rtArg = default; }
     // Consts fold with their declared types: u32 wraps like C++, an i64 const widens the product.
     WidefoldSig<WidefoldC> fromConst = default;
     WidefoldSig<WidefoldC / 2> fromConstHalf = default;
@@ -10784,7 +10802,19 @@ int gdBareOrFn<T>(T f) { return 100; }
 int gdBareOrFn<U>(function<U(int)> f) { return 300; }
 int gdBareOrFat<T>(T f) { return 100; }
 int gdBareOrFat<U>(Lambda<U(int)> f) { return 300; }
+// Exact-callable ranking: an exact function<> or Lambda<> argument picks its own overload (identity wins).
+int gdFnOrFat<U>(function<U(int)> f) { return 100; }
+int gdFnOrFat<U>(Lambda<U(int)> f) { return 200; }
 int gdTwice(int x) { return x * 2; }
+
+// A type parameter must win over a same-named file-scope struct (C++ template parameter rule).
+struct GnP { int x; };
+int gnAssignable<GnP>() { return is_assignable(GnP) ? 2 : 0; }
+int gnSized<GnP>() { return sizeof(GnP); }
+// Same rule for a value global: the type parameter GnV wins in sizeof and typeof.
+int GnV = 3;
+int gnValSized<GnV>() { return sizeof(GnV); }
+int gnTypeofV<GnV>() { printf("%s\n", typeof(GnV)); return 0; }
 
 bool testStructuralDeduction()
 {
@@ -10868,5 +10898,21 @@ bool testStructuralDeduction()
     result &= Test("gendeduce named function over bare T", gdBareOrFn(gdTwice), 300);
     result &= Test("gendeduce Lambda over bare T", gdBareOrFat(twiceFat), 300);
     result &= Test("gendeduce bare T for a value", gdBareOrFn(5), 100);
+    function<int(int)> exactFn = gdTwice;
+    Lambda<int(int)> exactFat = gdTwice;
+    result &= Test("gendeduce exact function over Lambda", gdFnOrFat(exactFn), 100);
+    result &= Test("gendeduce exact Lambda over function", gdFnOrFat(exactFat), 200);
+    expect_error("ambiguous call to 'gdFnOrFat'") {
+        gdFnOrFat(gdTwice);
+    }
+    result &= Test("global-named type param is_assignable", gnAssignable<int>(), 2);
+    result &= Test("global-named type param sizeof", gnSized<u8>(), 1);
+    result &= Test("global-named value sizeof uses type param", gnValSized<u8>(), 1);
+    expect_error("Undefined variable GnV.") {
+        gnTypeofV<u8>();
+    }
+    GnP gnGlobal = default;
+    gnGlobal.x = 3;
+    result &= Test("global-named struct visible outside generics", gnGlobal.x, 3);
     return result;
 }

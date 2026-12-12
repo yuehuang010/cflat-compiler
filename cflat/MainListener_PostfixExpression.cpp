@@ -30,11 +30,69 @@ static bool IsUnsignedReflectInt(const std::string& name, unsigned bits)
 {
     if (name == "wchar") return bits == 16;
     return name == "u8" || name == "u16" || name == "u32" || name == "u64" || name == "u128"
-        || name == "c8" || name == "c16" || name == "c32";
+        || name == "ulong" || name == "c8" || name == "c16" || name == "c32";
+}
+
+// reflect / reflect_set: the integer type a list element is read and written as. An enum gives its
+// backing integer; empty when the type is not integral (bool has its own visit).
+static std::string ReflectIntegerTypeName(LLVMBackend* compiler, const std::string& typeName)
+{
+    const std::string backing = compiler->GetEnumBackingType(typeName);
+    const std::string name = backing.empty() ? typeName : backing;
+    if (name == "bool") return {};
+    return compiler->GetType(LLVMBackend::TypeAndValue{ .TypeName = name })->isIntegerTy() ? name : std::string();
 }
 
 // True when the expression subtree calls, assigns, increments, decrements, allocates, deletes
 // or moves. Decided from the parse-tree shape only.
+/*
+ * True when a bare pointer read sits where its value cannot be copied anywhere: a deref or
+ * '!' operand, a comparison, a logical operand, a '?:' condition, an if/while/do condition,
+ * or an assignment target. Every other context may alias the pointer.
+ */
+static bool BarePointerReadCannotAlias(antlr4::tree::ParseTree* node)
+{
+    for (auto* parent = node->parent; parent != nullptr; node = parent, parent = node->parent)
+    {
+        if (parent->children.size() == 1) continue;
+        if (auto* primary = dynamic_cast<CFlatParser::PrimaryExpressionContext*>(parent))
+        {
+            if (primary->expression() == node && primary->getStart()->getText() == "(") continue;
+            return false;
+        }
+        if (auto* unary = dynamic_cast<CFlatParser::UnaryExpressionContext*>(parent))
+        {
+            auto* op = unary->unaryOperator();
+            return op != nullptr && (op->getText() == "*" || op->getText() == "!");
+        }
+        if (dynamic_cast<CFlatParser::EqualityExpressionContext*>(parent) != nullptr
+            || dynamic_cast<CFlatParser::RelationalExpressionContext*>(parent) != nullptr
+            || dynamic_cast<CFlatParser::LogicalAndExpressionContext*>(parent) != nullptr
+            || dynamic_cast<CFlatParser::LogicalOrExpressionContext*>(parent) != nullptr)
+            return true;
+        if (dynamic_cast<CFlatParser::ConditionalExpressionContext*>(parent) != nullptr)
+            return parent->children[0] == node && parent->children[1]->getText() == "?";
+        if (auto* assignment = dynamic_cast<CFlatParser::AssignmentExpressionContext*>(parent))
+            return parent->children[0] == node && (AssignmentOperatorText(assignment) == "="
+                || AssignmentOperatorText(assignment) == "?" "?=");
+        if (dynamic_cast<CFlatParser::SelectionStatementContext*>(parent) != nullptr)
+            return parent->children[0]->getText() == "if";
+        if (auto* loop = dynamic_cast<CFlatParser::IterationStatementContext*>(parent))
+            return loop->For() == nullptr;
+        return false;
+    }
+    return false;
+}
+
+static void CollectCoalesceTargets(antlr4::tree::ParseTree* node, std::unordered_set<std::string>& out)
+{
+    if (auto* assignment = dynamic_cast<CFlatParser::AssignmentExpressionContext*>(node);
+        assignment != nullptr && assignment->unaryExpression() != nullptr
+        && AssignmentOperatorText(assignment) == "?" "?=")
+        out.insert(assignment->unaryExpression()->getText());
+    for (auto* child : node->children) CollectCoalesceTargets(child, out);
+}
+
 static bool ArgumentHasSideEffect(antlr4::tree::ParseTree* tree)
 {
     if (tree == nullptr) return false;
@@ -2382,6 +2440,13 @@ static uint32_t DecodeLiteralScalar(std::string::const_iterator& it,
                 value = value * 16 + d;
                 ++it;
             }
+            // clang refuses a UCN naming a basic or control character, a surrogate or a value past U+10FFFF.
+            if (value < 0xA0 && value != 0x24 && value != 0x40 && value != 0x60)
+                escapeError = "universal character name below U+00A0 must be $, @ or `";
+            else if (value >= 0xD800 && value <= 0xDFFF)
+                escapeError = "universal character name cannot name a surrogate code point";
+            else if (value > 0x10FFFF)
+                escapeError = "universal character name is above U+10FFFF";
             return value;
         }
         if (esc == 'x')
@@ -3168,6 +3233,18 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpression(CFlatParser::Pos
         const auto callAnchor = Compiler(ctx)->InsertAnchor();
         Compiler(ctx)->NoteExpressionEntrySeq(ctx->getStart(), indirectNullSetMark);
         auto namedVar = ParsePostfixExpressionInner(ctx, lValue, dropTrailingChildren, use);
+        // A raw parameter whose `??=` fallback armed its runtime own flag gives that ownership up
+        // at any read that may copy the pointer: the fallback then leaks, never frees an alias.
+        if (!lValue && dropTrailingChildren == 0 && ctx->children.size() == 1
+            && namedVar.Storage != nullptr && namedVar.TypeAndValue.Pointer
+            && !BarePointerReadCannotAlias(ctx))
+            DisarmCoalesceFilledParam(ctx, namedVar.Storage);
+        // `p++` / `p--` moves the parameter off the fallback block it may own.
+        if (dropTrailingChildren == 0 && ctx->children.size() == 2
+            && ctx->primaryExpression()->genericIdentifier() != nullptr
+            && (ctx->children.back()->getText() == "++" || ctx->children.back()->getText() == "--"))
+            DisarmCoalesceFilledParam(ctx, Compiler(ctx)->FindVariableStorage(
+                ctx->primaryExpression()->getText()).Storage);
         // A call after a consume earlier in the statement may re-initialize the consumed field.
         if (!ctx->LeftParen().empty())
             Compiler(ctx)->DropIndirectNullSetsBefore(indirectNullSetMark, callAnchor);
@@ -6845,9 +6922,10 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     // does not masquerade as the original owner.
                                     const auto* rootBinding = Compiler(ctx)->FindVariableByStorage(
                                         structVar.Storage);
-                                    bool rootIsAliasLocal = (structVar.TypeAndValue.IsAlias
-                                            && !structVar.TypeAndValue.Pointer
-                                            && !structVar.CallerName.empty())
+                                    const bool rootIsAliasCall = structVar.TypeAndValue.IsAlias
+                                        && !structVar.TypeAndValue.Pointer
+                                        && !structVar.CallerName.empty();
+                                    bool rootIsAliasLocal = rootIsAliasCall
                                         || (rootBinding != nullptr
                                             && IsAliasBorrowLocalBinding(*rootBinding));
                                     if (rootIsAliasLocal)
@@ -6876,6 +6954,11 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         || (structVar.FieldPathRoot.empty()
                                             ? IsAliasBorrowLocalBinding(structVar)
                                             : structVar.RootIsAliasBorrowLocal);
+                                    // A NAMED alias binding (`alias V r = a[0]`) keeps the binding rule.
+                                    namedVar.RootIsAliasCallResult = rootIsAliasLocal
+                                        ? rootIsAliasCall && rootBinding == nullptr
+                                        : !structVar.FieldPathRoot.empty()
+                                            && structVar.RootIsAliasCallResult;
                                     // A cast off this read (`(Res*)b.p`, `free((void*)b.p)`) severs
                                     // Storage and rewrites the type; carry the unique provenance so
                                     // the borrow rules still fire (see IsUniqueFieldRead / Trap B).
@@ -10315,6 +10398,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 auto substIt = activeTypeSubstitutions.find(typeName);
                                 if (substIt != activeTypeSubstitutions.end())
                                     typeName = substIt->second;
+                                typeName = compiler->ResolveTypeAlias(
+                                    compiler->ResolveQualifiedName(typeName));
 
                                 // The matched annotation's value: "1" for a present no-arg marker,
                                 // the argument otherwise (multi-arg forms are comma-joined),
@@ -10476,7 +10561,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     return;
                                 }
                                 auto* fatTy = compiler->GetFatPtrType();
-                                auto* uintA = compiler->builder->CreateAlloca(fatTy, nullptr, "reflect_uint_visitor");
+                                // Entry-block slot: element walks may run this inside a runtime loop.
+                                auto* uintA = compiler->AllocaAtEntry(fatTy, nullptr, "reflect_uint_visitor");
                                 compiler->builder->CreateStore(compiler->RebuildInterfaceFatValue(
                                     compiler->builder->CreateLoad(fatTy, visitorAlloca), "IReflectorUInt"), uintA);
                                 auto* data = compiler->builder->CreateExtractValue(
@@ -10499,6 +10585,289 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
 
                             // Define recursive lambda to emit fields for any struct
                             std::function<void(const LLVMBackend::StructData&, llvm::Value*)> emitFields;
+                            // One out-of-line emitter per struct type, memoized before its body is generated, so a
+                            // self-referential pointer recurses at run time instead of at compile time.
+                            auto reflectEmitterFor = [&](const LLVMBackend::StructData& sd) -> llvm::Function*
+                            {
+                                const std::string key = sd.StructType->getName().str();
+                                if (auto found = compiler->reflectEmitterFns_.find(key); found != compiler->reflectEmitterFns_.end())
+                                    return found->second;
+                                auto* ptrTy = llvm::PointerType::getUnqual(*compiler->context);
+                                auto* fn = llvm::Function::Create(
+                                    llvm::FunctionType::get(compiler->builder->getVoidTy(), { ptrTy, ptrTy }, false),
+                                    llvm::Function::InternalLinkage, "__reflect_emit." + key, *compiler->module);
+                                compiler->reflectEmitterFns_[key] = fn;
+                                // Swap insert point, current function, visitor and debug location; restored below.
+                                const auto savedIP = compiler->builder->saveIP();
+                                const auto savedDL = compiler->builder->getCurrentDebugLocation();
+                                llvm::Function* savedFn = compiler->currentFunction;
+                                llvm::Value* savedVisitor = visitorAlloca;
+                                compiler->currentFunction = fn;
+                                compiler->builder->SetCurrentDebugLocation(llvm::DebugLoc());
+                                compiler->builder->SetInsertPoint(compiler->CreateBasicBlock("entry", fn));
+                                visitorAlloca = fn->getArg(0);
+                                emitFields(sd, fn->getArg(1));
+                                compiler->builder->CreateRetVoid();
+                                visitorAlloca = savedVisitor;
+                                compiler->currentFunction = savedFn;
+                                compiler->builder->SetCurrentDebugLocation(savedDL);
+                                compiler->builder->restoreIP(savedIP);
+                                return fn;
+                            };
+                            std::function<void(const LLVMBackend::StructData&, const LLVMBackend::DeclTypeAndValue&, llvm::Value*, const std::string&)> emitField;
+                            // A pointer slot emits under its key: a non-null struct pointer emits the pointee object.
+                            // Null, a pointer to a non-struct (a raw address has no JSON form) and a pointer-to-pointer emit null.
+                            auto emitPointerSlot = [&](const LLVMBackend::DeclTypeAndValue& slot, llvm::Value* slotGep,
+                                                       const std::string& displayName)
+                            {
+                                const std::string& ptrTypeName = slot.TypeName;
+                                auto nameNV = compiler->MakeStringLiteralNV(displayName);
+                                if (slot.PointerDepth >= 2 || slot.ElemPointer || !compiler->dataStructures.count(ptrTypeName))
+                                {
+                                    compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "visitNull", {nameNV});
+                                    return;
+                                }
+                                auto* ptrVal = compiler->builder->CreateLoad(
+                                    llvm::PointerType::getUnqual(*compiler->context), slotGep);
+                                auto* isNull = compiler->builder->CreateICmpEQ(ptrVal,
+                                    llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(ptrVal->getType())));
+                                auto* thenBB = compiler->CreateBasicBlock("reflect_null_f");
+                                auto* elseBB = compiler->CreateBasicBlock("reflect_obj_f");
+                                auto* mergeBB = compiler->CreateBasicBlock("reflect_merge_f");
+                                compiler->builder->CreateCondBr(isNull, thenBB, elseBB);
+                                // null branch
+                                compiler->builder->SetInsertPoint(thenBB);
+                                compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "visitNull", {nameNV});
+                                compiler->builder->CreateBr(mergeBB);
+                                // non-null branch
+                                compiler->builder->SetInsertPoint(elseBB);
+                                auto nestedData = compiler->GetDataStructure(ptrTypeName);
+                                compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "beginObject", {nameNV});
+                                compiler->builder->CreateCall(reflectEmitterFor(nestedData), { visitorAlloca, ptrVal });
+                                compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "endObject", {});
+                                compiler->builder->CreateBr(mergeBB);
+                                // merge
+                                compiler->builder->SetInsertPoint(mergeBB);
+                            };
+                            // One field, or one fixed-array element (`displayName` is empty), stored at `gep`.
+                            emitField = [&](const LLVMBackend::StructData& sd, const LLVMBackend::DeclTypeAndValue& field,
+                                            llvm::Value* gep, const std::string& displayName)
+                            {
+                                const std::string& typeName = field.TypeName;
+                                LLVMBackend::NamedVariable intNV, boolNV, floatNV, strNV;
+                                if (const std::string wide = Reflect128BitType(compiler, typeName); !field.Pointer && !wide.empty())
+                                {
+                                    logReflectError(std::format(
+                                        "reflection does not support 128-bit integer field '{}' ('{}') of struct '{}'",
+                                        field.VariableName, wide, SpellType(*compiler, LLVMBackend::TypeAndValue{
+                                            .TypeName = sd.StructType->getName().str() })));
+                                    return;
+                                }
+                        // ── fixed array field (`T[N]`, any depth) ─────────────────
+                        // beginArray/endArray per dimension; each leaf goes through this same
+                        // dispatch as a field, so an element reads exactly as a field of its type.
+                        if (field.ConstArraySize > 0)
+                        {
+                            auto leaf = field;
+                            leaf.ConstArraySize = 0;
+                            leaf.ConstInnerDimensions.clear();
+                            llvm::Type* leafTy = nullptr;
+                            const uint64_t total = compiler->PeelFixedArrayType(compiler->GetType(field), leafTy);
+                            // The unroll budget is the whole array: a bigger one loops at every level.
+                            const uint64_t unroll = total <= LLVMBackend::kMaxUnrolledArrayElements
+                                ? LLVMBackend::kMaxUnrolledArrayElements : 0;
+                            auto emptyNameNV = compiler->MakeStringLiteralNV("");
+                            std::function<void(llvm::ArrayType*, llvm::Value*, const LLVMBackend::NamedVariable&)> emitArrayLevel;
+                            emitArrayLevel = [&](llvm::ArrayType* arrTy, llvm::Value* base,
+                                                 const LLVMBackend::NamedVariable& levelNV)
+                            {
+                                llvm::Type* elemTy = arrTy->getElementType();
+                                compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "beginArray", {levelNV});
+                                compiler->EmitFixedArrayElementWalk(*compiler->builder, base, elemTy,
+                                    arrTy->getNumElements(), [&](llvm::Value* elemPtr, llvm::Value*)
+                                    {
+                                        if (auto* inner = llvm::dyn_cast<llvm::ArrayType>(elemTy))
+                                            emitArrayLevel(inner, elemPtr, emptyNameNV);
+                                        else
+                                            emitField(sd, leaf, elemPtr, "");
+                                    }, unroll);
+                                compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "endArray", {});
+                            };
+                            emitArrayLevel(llvm::cast<llvm::ArrayType>(compiler->GetType(field)), gep,
+                                compiler->MakeStringLiteralNV(displayName));
+                        }
+                        // Integers, char, long / ulong and enums (as their backing integer).
+                        else if (const std::string intName = field.Pointer ? std::string()
+                            : ReflectIntegerTypeName(compiler, typeName); !intName.empty())
+                        {
+                            auto* val = compiler->builder->CreateLoad(compiler->GetType(field), gep);
+                            emitIntVisit(val, intName, compiler->MakeStringLiteralNV(displayName));
+                        }
+                            else if (typeName == "string" && !field.Pointer)
+                            {
+                                auto nameNV = compiler->MakeStringLiteralNV(displayName);
+                                strNV = {};
+                                strNV.Storage = gep;
+                                strNV.TypeAndValue.TypeName = "string";
+                                compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "visitString", {nameNV, strNV});
+                            }
+                            else if (typeName == "bool" && !field.Pointer)
+                            {
+                                auto* val = compiler->builder->CreateLoad(compiler->GetType(field), gep);
+                                auto nameNV = compiler->MakeStringLiteralNV(displayName);
+                                boolNV = {};
+                                boolNV.Primary = val;
+                                boolNV.TypeAndValue.TypeName = "bool";
+                                compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "visitBool", {nameNV, boolNV});
+                            }
+                            else if ((typeName == "float" || typeName == "double" || typeName == "longdouble") && !field.Pointer)
+                            {
+                                llvm::Value* val = compiler->builder->CreateLoad(compiler->GetType(field), gep);
+                                // visitFloat takes double, so widen a 'float' field instead of narrowing.
+                                if (typeName == "float")
+                                    val = compiler->builder->CreateFPCast(val, compiler->builder->getDoubleTy());
+                                auto nameNV = compiler->MakeStringLiteralNV(displayName);
+                                floatNV = {};
+                                floatNV.Primary = val;
+                                floatNV.TypeAndValue.TypeName = "double";
+                                compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "visitFloat", {nameNV, floatNV});
+                            }
+                            // ── list<T> field (value type, not pointer) ──────────────
+                            // Check BEFORE nested struct to avoid treating list as a struct
+                            else if (MangledBase(typeName) == "list" && !field.Pointer)
+                            {
+                                TypeSpelling listSpelling;
+                                if (!DemangleType(*compiler, typeName, listSpelling)
+                                    || listSpelling.args.size() != 1)
+                                    return;
+                                std::string elemTypeName = MangleType(
+                                    *compiler, listSpelling.args[0]);
+                                auto nameNV = compiler->MakeStringLiteralNV(displayName);
+                                compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "beginArray", {nameNV});
+
+                                // Call count() on the list struct
+                                LLVMBackend::NamedVariable selfNV;
+                                selfNV.Storage = gep;
+                                selfNV.TypeAndValue.TypeName = typeName;
+                                auto* countVal = compiler->CreateOverloadedFunctionCall("count", {selfNV});
+
+                                // Loop: for (int i = 0; i < count; i++)
+                                auto* i32Ty = compiler->builder->getInt32Ty();
+                                auto* indexAlloca = compiler->builder->CreateAlloca(i32Ty, nullptr, "reflect_arr_idx");
+                                compiler->builder->CreateStore(compiler->builder->getInt32(0), indexAlloca);
+
+                                auto* condBB = compiler->CreateBasicBlock("reflect_arr_cond");
+                                auto* bodyBB = compiler->CreateBasicBlock("reflect_arr_body");
+                                auto* afterBB = compiler->CreateBasicBlock("reflect_arr_after");
+                                compiler->builder->CreateBr(condBB);
+
+                                // condition: i < count
+                                compiler->builder->SetInsertPoint(condBB);
+                                auto* idx = compiler->builder->CreateLoad(i32Ty, indexAlloca);
+                                auto* cmp = compiler->builder->CreateICmpSLT(idx, countVal);
+                                compiler->builder->CreateCondBr(cmp, bodyBB, afterBB);
+
+                                // loop body: get element and dispatch
+                                compiler->builder->SetInsertPoint(bodyBB);
+                                auto* idx2 = compiler->builder->CreateLoad(i32Ty, indexAlloca);
+                                LLVMBackend::NamedVariable idxNV;
+                                idxNV.Primary = idx2;
+                                idxNV.TypeAndValue.TypeName = "int";
+                                auto elemNV = compiler->CreateOverloadedFunctionCall("get", {selfNV, idxNV});
+                                if (compiler->lastCallReturnType.IsAlias
+                                    && !compiler->lastCallReturnType.Pointer && elemNV != nullptr)
+                                {
+                                    elemNV = compiler->builder->CreateLoad(
+                                        compiler->GetType(compiler->lastCallReturnType), elemNV,
+                                        "reflect_alias_value");
+                                    elemNV = compiler->ClearStringOwnedBit(elemNV);
+                                    elemNV = compiler->ClearStructOwnedBits(
+                                        elemNV, compiler->lastCallReturnType.TypeName);
+                                }
+                                auto emptyNV = compiler->MakeStringLiteralNV("");
+
+                                // Dispatch element by type
+                                // Integers, char, long / ulong and enums (as their backing integer).
+                                if (const std::string elemIntName = ReflectIntegerTypeName(compiler, elemTypeName);
+                                    !elemIntName.empty())
+                                {
+                                    emitIntVisit(elemNV, elemIntName, emptyNV);
+                                }
+                                else if (elemTypeName == "bool")
+                                {
+                                    LLVMBackend::NamedVariable elemBoolNV;
+                                    elemBoolNV.Primary = elemNV;
+                                    elemBoolNV.TypeAndValue.TypeName = "bool";
+                                    compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "visitBool", {emptyNV, elemBoolNV});
+                                }
+                                else if (elemTypeName == "float" || elemTypeName == "double" || elemTypeName == "longdouble")
+                                {
+                                    llvm::Value* val = elemNV;
+                                    if (elemTypeName == "float")
+                                        val = compiler->builder->CreateFPCast(val, compiler->builder->getDoubleTy());
+                                    LLVMBackend::NamedVariable elemFloatNV;
+                                    elemFloatNV.Primary = val;
+                                    elemFloatNV.TypeAndValue.TypeName = "double";
+                                    compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "visitFloat", {emptyNV, elemFloatNV});
+                                }
+                                else if (elemTypeName == "string")
+                                {
+                                    // For string, spill to alloca and set Storage
+                                    LLVMBackend::TypeAndValue strTV;
+                                    strTV.TypeName = "string";
+                                    auto* strAlloca = compiler->builder->CreateAlloca(compiler->GetType(strTV), nullptr, "reflect_arr_elem");
+                                    compiler->builder->CreateStore(elemNV, strAlloca);
+                                    LLVMBackend::NamedVariable elemStrNV;
+                                    elemStrNV.Storage = strAlloca;
+                                    elemStrNV.TypeAndValue.TypeName = "string";
+                                    compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "visitString", {emptyNV, elemStrNV});
+                                }
+                                else if (compiler->dataStructures.count(elemTypeName))
+                                {
+                                    // Struct element - spill to alloca and recurse
+                                    auto nestedData = compiler->GetDataStructure(elemTypeName);
+                                    auto* elemAlloca = compiler->builder->CreateAlloca(nestedData.StructType, nullptr, "reflect_arr_elem");
+                                    compiler->builder->CreateStore(elemNV, elemAlloca);
+                                    compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "beginObject", {emptyNV});
+                                    emitFields(nestedData, elemAlloca);
+                                    compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "endObject", {});
+                                }
+
+                                // i++
+                                auto* nextIdx = compiler->builder->CreateAdd(idx2, compiler->builder->getInt32(1));
+                                compiler->builder->CreateStore(nextIdx, indexAlloca);
+                                compiler->builder->CreateBr(condBB);
+
+                                // after loop
+                                compiler->builder->SetInsertPoint(afterBB);
+                                compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "endArray", {});
+                            }
+                            // ── unique<T> over a pointer: emits what T* would, under this key ──
+                            else if (!field.Pointer && MangledBase(typeName) == "unique"
+                                && compiler->dataStructures.count(typeName)
+                                && compiler->GetDataStructure(typeName).StructFields.front().Pointer)
+                            {
+                                auto uniqueData = compiler->GetDataStructure(typeName);
+                                // unique<T> keeps its pointer in its first field.
+                                auto* ownedGep = compiler->CreateCxxFieldGEP(uniqueData, gep, 0,
+                                    field.VariableName + "_p_ptr");
+                                emitPointerSlot(uniqueData.StructFields.front(), ownedGep, displayName);
+                            }
+                            // ── nested struct (value type) ────────────────────────────
+                            else if (!field.Pointer && compiler->dataStructures.count(typeName))
+                            {
+                                auto nestedData = compiler->GetDataStructure(typeName);
+                                auto nameNV = compiler->MakeStringLiteralNV(displayName);
+                                compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "beginObject", {nameNV});
+                                emitFields(nestedData, gep);
+                                compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "endObject", {});
+                            }
+                            // ── pointer field (any pointee) ───────────────────────────
+                            else if (field.Pointer)
+                            {
+                                emitPointerSlot(field, gep, displayName);
+                            }
+                            };
                             emitFields = [&](const LLVMBackend::StructData& sd, llvm::Value* objPtr)
                             {
                                 if (sd.IsUnion)
@@ -10509,7 +10878,6 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             .TypeName = sd.StructType->getName().str() })));
                                     return;
                                 }
-                                LLVMBackend::NamedVariable intNV, boolNV, floatNV, strNV;
                                 for (size_t i = 0; i < sd.StructFields.size(); i++)
                                 {
                                     const auto& field = sd.StructFields[i];
@@ -10525,209 +10893,12 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         if (ann.Name == "Private") { isPrivate = true; break; }
                                     if (isPrivate) continue;
 
-                                    const std::string& typeName = field.TypeName;
                                     std::string displayName = field.VariableName;
                                     for (const auto& ann : field.Annotations)
                                         if (ann.Name == "JsonName" && !ann.Value.empty()) { displayName = ann.Value; break; }
-                                    if (const std::string wide = Reflect128BitType(compiler, typeName); !field.Pointer && !wide.empty())
-                                    {
-                                        logReflectError(std::format(
-                                            "reflection does not support 128-bit integer field '{}' ('{}') of struct '{}'",
-                                            field.VariableName, wide, SpellType(*compiler, LLVMBackend::TypeAndValue{
-                                                .TypeName = sd.StructType->getName().str() })));
-                                        continue;
-                                    }
                                     auto* gep = compiler->CreateCxxFieldGEP(sd, objPtr, (unsigned)i,
                                         field.VariableName + "_ptr");
-
-                                        if ((typeName == "int" || typeName == "i8" || typeName == "i16" || typeName == "i32" || typeName == "i64" || typeName == "i128"
-                                         || typeName == "u8" || typeName == "u16" || typeName == "u32" || typeName == "u64" || typeName == "u128"
-                                         || typeName == "c8" || typeName == "c16" || typeName == "c32" || typeName == "wchar")
-                                        && !field.Pointer)
-                                    {
-                                        auto* val = compiler->builder->CreateLoad(compiler->GetType(field), gep);
-                                        emitIntVisit(val, typeName, compiler->MakeStringLiteralNV(displayName));
-                                    }
-                                    else if (typeName == "string" && !field.Pointer)
-                                    {
-                                        auto nameNV = compiler->MakeStringLiteralNV(displayName);
-                                        strNV = {};
-                                        strNV.Storage = gep;
-                                        strNV.TypeAndValue.TypeName = "string";
-                                        compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "visitString", {nameNV, strNV});
-                                    }
-                                    else if (typeName == "bool" && !field.Pointer)
-                                    {
-                                        auto* val = compiler->builder->CreateLoad(compiler->GetType(field), gep);
-                                        auto nameNV = compiler->MakeStringLiteralNV(displayName);
-                                        boolNV = {};
-                                        boolNV.Primary = val;
-                                        boolNV.TypeAndValue.TypeName = "bool";
-                                        compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "visitBool", {nameNV, boolNV});
-                                    }
-                                    else if ((typeName == "float" || typeName == "double" || typeName == "longdouble") && !field.Pointer)
-                                    {
-                                        llvm::Value* val = compiler->builder->CreateLoad(compiler->GetType(field), gep);
-                                        // visitFloat takes double, so widen a 'float' field instead of narrowing.
-                                        if (typeName == "float")
-                                            val = compiler->builder->CreateFPCast(val, compiler->builder->getDoubleTy());
-                                        auto nameNV = compiler->MakeStringLiteralNV(displayName);
-                                        floatNV = {};
-                                        floatNV.Primary = val;
-                                        floatNV.TypeAndValue.TypeName = "double";
-                                        compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "visitFloat", {nameNV, floatNV});
-                                    }
-                                    // ── list<T> field (value type, not pointer) ──────────────
-                                    // Check BEFORE nested struct to avoid treating list as a struct
-                                    else if (MangledBase(typeName) == "list" && !field.Pointer)
-                                    {
-                                        TypeSpelling listSpelling;
-                                        if (!DemangleType(*compiler, typeName, listSpelling)
-                                            || listSpelling.args.size() != 1)
-                                            continue;
-                                        std::string elemTypeName = MangleType(
-                                            *compiler, listSpelling.args[0]);
-                                        auto nameNV = compiler->MakeStringLiteralNV(displayName);
-                                        compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "beginArray", {nameNV});
-
-                                        // Call count() on the list struct
-                                        LLVMBackend::NamedVariable selfNV;
-                                        selfNV.Storage = gep;
-                                        selfNV.TypeAndValue.TypeName = typeName;
-                                        auto* countVal = compiler->CreateOverloadedFunctionCall("count", {selfNV});
-
-                                        // Loop: for (int i = 0; i < count; i++)
-                                        auto* i32Ty = compiler->builder->getInt32Ty();
-                                        auto* indexAlloca = compiler->builder->CreateAlloca(i32Ty, nullptr, "reflect_arr_idx");
-                                        compiler->builder->CreateStore(compiler->builder->getInt32(0), indexAlloca);
-
-                                        auto* condBB = compiler->CreateBasicBlock("reflect_arr_cond");
-                                        auto* bodyBB = compiler->CreateBasicBlock("reflect_arr_body");
-                                        auto* afterBB = compiler->CreateBasicBlock("reflect_arr_after");
-                                        compiler->builder->CreateBr(condBB);
-
-                                        // condition: i < count
-                                        compiler->builder->SetInsertPoint(condBB);
-                                        auto* idx = compiler->builder->CreateLoad(i32Ty, indexAlloca);
-                                        auto* cmp = compiler->builder->CreateICmpSLT(idx, countVal);
-                                        compiler->builder->CreateCondBr(cmp, bodyBB, afterBB);
-
-                                        // loop body: get element and dispatch
-                                        compiler->builder->SetInsertPoint(bodyBB);
-                                        auto* idx2 = compiler->builder->CreateLoad(i32Ty, indexAlloca);
-                                        LLVMBackend::NamedVariable idxNV;
-                                        idxNV.Primary = idx2;
-                                        idxNV.TypeAndValue.TypeName = "int";
-                                        auto elemNV = compiler->CreateOverloadedFunctionCall("get", {selfNV, idxNV});
-                                        if (compiler->lastCallReturnType.IsAlias
-                                            && !compiler->lastCallReturnType.Pointer && elemNV != nullptr)
-                                        {
-                                            elemNV = compiler->builder->CreateLoad(
-                                                compiler->GetType(compiler->lastCallReturnType), elemNV,
-                                                "reflect_alias_value");
-                                            elemNV = compiler->ClearStringOwnedBit(elemNV);
-                                            elemNV = compiler->ClearStructOwnedBits(
-                                                elemNV, compiler->lastCallReturnType.TypeName);
-                                        }
-                                        auto emptyNV = compiler->MakeStringLiteralNV("");
-
-                                        // Dispatch element by type
-                                        if ((elemTypeName == "int" || elemTypeName == "i8" || elemTypeName == "i16" || elemTypeName == "i32" || elemTypeName == "i64" || elemTypeName == "i128"
-                                             || elemTypeName == "u8" || elemTypeName == "u16" || elemTypeName == "u32" || elemTypeName == "u64" || elemTypeName == "u128"
-                                             || elemTypeName == "c8" || elemTypeName == "c16" || elemTypeName == "c32" || elemTypeName == "wchar"))
-                                        {
-                                            emitIntVisit(elemNV, elemTypeName, emptyNV);
-                                        }
-                                        else if (elemTypeName == "bool")
-                                        {
-                                            LLVMBackend::NamedVariable elemBoolNV;
-                                            elemBoolNV.Primary = elemNV;
-                                            elemBoolNV.TypeAndValue.TypeName = "bool";
-                                            compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "visitBool", {emptyNV, elemBoolNV});
-                                        }
-                                        else if (elemTypeName == "float" || elemTypeName == "double" || elemTypeName == "longdouble")
-                                        {
-                                            llvm::Value* val = elemNV;
-                                            if (elemTypeName == "float")
-                                                val = compiler->builder->CreateFPCast(val, compiler->builder->getDoubleTy());
-                                            LLVMBackend::NamedVariable elemFloatNV;
-                                            elemFloatNV.Primary = val;
-                                            elemFloatNV.TypeAndValue.TypeName = "double";
-                                            compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "visitFloat", {emptyNV, elemFloatNV});
-                                        }
-                                        else if (elemTypeName == "string")
-                                        {
-                                            // For string, spill to alloca and set Storage
-                                            LLVMBackend::TypeAndValue strTV;
-                                            strTV.TypeName = "string";
-                                            auto* strAlloca = compiler->builder->CreateAlloca(compiler->GetType(strTV), nullptr, "reflect_arr_elem");
-                                            compiler->builder->CreateStore(elemNV, strAlloca);
-                                            LLVMBackend::NamedVariable elemStrNV;
-                                            elemStrNV.Storage = strAlloca;
-                                            elemStrNV.TypeAndValue.TypeName = "string";
-                                            compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "visitString", {emptyNV, elemStrNV});
-                                        }
-                                        else if (compiler->dataStructures.count(elemTypeName))
-                                        {
-                                            // Struct element - spill to alloca and recurse
-                                            auto nestedData = compiler->GetDataStructure(elemTypeName);
-                                            auto* elemAlloca = compiler->builder->CreateAlloca(nestedData.StructType, nullptr, "reflect_arr_elem");
-                                            compiler->builder->CreateStore(elemNV, elemAlloca);
-                                            compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "beginObject", {emptyNV});
-                                            emitFields(nestedData, elemAlloca);
-                                            compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "endObject", {});
-                                        }
-
-                                        // i++
-                                        auto* nextIdx = compiler->builder->CreateAdd(idx2, compiler->builder->getInt32(1));
-                                        compiler->builder->CreateStore(nextIdx, indexAlloca);
-                                        compiler->builder->CreateBr(condBB);
-
-                                        // after loop
-                                        compiler->builder->SetInsertPoint(afterBB);
-                                        compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "endArray", {});
-                                    }
-                                    // Enum values serialize through their declared backing integer.
-                                    else if (!field.Pointer && !compiler->GetEnumBackingType(typeName).empty())
-                                    {
-                                        auto* val = compiler->builder->CreateLoad(compiler->GetType(field), gep);
-                                        emitIntVisit(val, compiler->GetEnumBackingType(typeName), compiler->MakeStringLiteralNV(displayName));
-                                    }
-                                    // ── nested struct (value type) ────────────────────────────
-                                    else if (!field.Pointer && compiler->dataStructures.count(typeName))
-                                    {
-                                        auto nestedData = compiler->GetDataStructure(typeName);
-                                        auto nameNV = compiler->MakeStringLiteralNV(displayName);
-                                        compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "beginObject", {nameNV});
-                                        emitFields(nestedData, gep);
-                                        compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "endObject", {});
-                                    }
-                                    // ── nested struct pointer ─────────────────────────────────
-                                    else if (field.Pointer && compiler->dataStructures.count(typeName))
-                                    {
-                                        auto nameNV = compiler->MakeStringLiteralNV(displayName);
-                                        auto* ptrVal = compiler->builder->CreateLoad(
-                                            llvm::PointerType::getUnqual(*compiler->context), gep);
-                                        auto* isNull = compiler->builder->CreateICmpEQ(ptrVal,
-                                            llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(ptrVal->getType())));
-                                        auto* thenBB = compiler->CreateBasicBlock("reflect_null_f");
-                                        auto* elseBB = compiler->CreateBasicBlock("reflect_obj_f");
-                                        auto* mergeBB = compiler->CreateBasicBlock("reflect_merge_f");
-                                        compiler->builder->CreateCondBr(isNull, thenBB, elseBB);
-                                        // null branch
-                                        compiler->builder->SetInsertPoint(thenBB);
-                                        compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "visitNull", {nameNV});
-                                        compiler->builder->CreateBr(mergeBB);
-                                        // non-null branch
-                                        compiler->builder->SetInsertPoint(elseBB);
-                                        auto nestedData = compiler->GetDataStructure(typeName);
-                                        compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "beginObject", {nameNV});
-                                        emitFields(nestedData, ptrVal);
-                                        compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "endObject", {});
-                                        compiler->builder->CreateBr(mergeBB);
-                                        // merge
-                                        compiler->builder->SetInsertPoint(mergeBB);
-                                    }
+                                    emitField(sd, field, gep, displayName);
                                 }
 
                                 // Named bitfields live in a side-table, not StructFields.
@@ -10976,13 +11147,14 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         auto* ty = compiler->GetType(tv);
                                         if (!ty->isIntegerTy()) return 1;
                                         unsigned bits = std::min(ty->getIntegerBitWidth(), 64u);
-                                        const bool isUnsigned = IsUnsignedReflectInt(tv.TypeName, bits) || tv.TypeName == "ulong";
+                                        const bool isUnsigned = IsUnsignedReflectInt(tv.TypeName, bits);
                                         return (isUnsigned ? 0x200 : 0x100) | (int)bits;
                                     };
                                     const bool isIntField = typeName == "int" || typeName == "i8" || typeName == "i16" || typeName == "i32"
                                         || typeName == "i64" || typeName == "i128" || typeName == "u8" || typeName == "u16"
                                         || typeName == "u32" || typeName == "u64" || typeName == "u128" || typeName == "c8"
-                                        || typeName == "c16" || typeName == "c32" || typeName == "wchar";
+                                        || typeName == "c16" || typeName == "c32" || typeName == "wchar"
+                                        || typeName == "long" || typeName == "ulong";
                                     const bool isScalarField = !field.Pointer && (isIntField || typeName == "bool"
                                         || typeName == "float" || typeName == "double" || typeName == "longdouble"
                                         || typeName == "string" || !compiler->GetEnumBackingType(typeName).empty());
@@ -11134,12 +11306,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         elemTV.TypeName = elemTypeName;
                                         // Scalar elements follow the scalar field rule: one that is not of the element's
                                         // kind (integral and in range for integers) is skipped, the rest still fill.
-                                        // Enum elements read their backing integer.
-                                        const bool enumElem = !compiler->GetEnumBackingType(elemTypeName).empty();
-                                        LLVMBackend::TypeAndValue intTV;
-                                        intTV.TypeName = enumElem ? compiler->GetEnumBackingType(elemTypeName) : elemTypeName;
-                                        llvm::Type* intTy = elemTypeName == "bool" ? nullptr : compiler->GetType(intTV);
-                                        if (intTy != nullptr && !intTy->isIntegerTy()) intTy = nullptr;
+                                        const std::string intName = ReflectIntegerTypeName(compiler, elemTypeName);
+                                        llvm::Type* intTy = intName.empty() ? nullptr
+                                            : compiler->GetType(LLVMBackend::TypeAndValue{ .TypeName = intName });
                                         const bool scalarElem = elemTypeName == "bool" || elemTypeName == "string"
                                             || elemTypeName == "float" || elemTypeName == "double" || elemTypeName == "longdouble"
                                             || intTy != nullptr;
@@ -11544,6 +11713,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     std::string rootName;
                                     std::string qualifiedName;
                                     bool rootIsNamespace = false;
+                                    bool rootIsTypeParam = false;
                                     while (rootNode != nullptr)
                                     {
                                         if (auto* postfix = dynamic_cast<CFlatParser::PostfixExpressionContext*>(rootNode))
@@ -11562,11 +11732,13 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         qualifiedName = be->ResolveQualifiedName(rootName);
                                         rootIsNamespace = be->IsNamespace(rootName)
                                             || be->IsCxxNamespace(rootName);
-                                        bool valueName =
-                                            !be->GetScopedLocalOrArgument(rootName).CallerName.empty()
-                                            || be->HasMemberVariable(rootName)
-                                            || be->GetGlobalVariableNV(rootName).Storage != nullptr;
-                                        if (!valueName && !rootIsNamespace && qualifiedName != rootName)
+                                        // An active generic parameter names a type over any same-named global.
+                                        rootIsTypeParam = IsActiveTypeParameter(rootName);
+                                        bool valueName = !rootIsTypeParam
+                                            && (!be->GetScopedLocalOrArgument(rootName).CallerName.empty()
+                                                || be->HasMemberVariable(rootName)
+                                                || be->GetGlobalVariableNV(rootName).Storage != nullptr);
+                                        if (!valueName && !rootIsTypeParam && !rootIsNamespace && qualifiedName != rootName)
                                             valueName = be->GetGlobalVariableNV(qualifiedName).Storage != nullptr;
                                         if (valueName)
                                             LogErrorContext(ctx, "is_assignable expects a type operand.");
@@ -11647,7 +11819,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         if (!resolved)
                                             LogErrorContext(ctx, "is_assignable expects a type operand.");
                                     }
-                                    if (!rootName.empty() && !rootIsNamespace)
+                                    // A same-named struct's constructor is a function too: skip it for a type parameter.
+                                    if (!rootName.empty() && !rootIsNamespace && !rootIsTypeParam)
                                     {
                                         auto findResolvedFunction = [&](const std::string& name) {
                                             auto it = be->functionTable.find(name);
@@ -20606,7 +20779,10 @@ llvm::Value* MainListener::ParseFormatString(CFlatParser::PrimaryExpressionConte
                         const auto* literalStart = ctx->getStart();
                         LLVMBackend::ReportingFileScope formatSite(
                             compiler, {}, literalStart->getLine(), literalStart->getCharPositionInLine());
-                        strVal = compiler->CreateOverloadedFunctionCall("operator string", { arg });
+                        const std::string sourceType = arg.TypeAndValue.TypeName.empty()
+                            ? arg.InferSourceTypeName : arg.TypeAndValue.TypeName;
+                        strVal = compiler->CreateOverloadedConversionOperatorCall(
+                            "operator string", { arg }, sourceType);
                         if (!strVal)
                         {
                             compiler->LogError("no operator string for expression in format string: " + exprText);
@@ -21055,6 +21231,9 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
                 if (p.IsInterface)
                     p.IsInterfacePointer = param->pointer() != nullptr;
                 p.VariableName = param->Identifier()->getText();
+                // A non-pointer void parameter is refused and kept out of params (as ParseParameterTypeList does).
+                if (!p.Pointer && compiler->ResolveTypeAlias(p.TypeName) == "void")
+                    LogErrorContext(param, std::format("parameter '{}' cannot have type 'void'", p.VariableName));
                 params.push_back(p);
             }
         }
@@ -21160,6 +21339,9 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
         // the body: the env does not own it, so adopting it into a unique slot must be refused, not freed twice.
         for (auto& cap : captures)
         {
+            // The closure copies (or aliases) a `??=`-filled parameter without a bare read.
+            if (!cap.IsThis)
+                DisarmCoalesceFilledParam(ctx, compiler->FindVariableStorage(cap.Name).Storage);
             if (cap.ByReference || cap.IsThis || !cap.TV.Pointer) continue;
             compiler->ReleaseParamAdoptionForCapture(cap.Name);
             const auto outer = compiler->GetScopedLocalOrArgument(cap.Name);
@@ -23067,27 +23249,24 @@ LLVMBackend::NamedVariable MainListener::ParseStringFunctionalConstruction(
                 && sourceType == compiler->ResolveTypeAlias("string");
             if (!sameTypeIdentity)
             {
-                if (auto it = compiler->functionTable.find("operator string");
-                    it != compiler->functionTable.end())
+                for (const auto& candidate : compiler->VisibleOperatorCandidates(
+                        "operator string", sourceType))
                 {
-                    for (const auto& candidate : it->second)
+                    if (candidate.IsMethod || candidate.Parameters.size() != 1) continue;
+                    const auto& parameter = candidate.Parameters[0];
+                    const std::string parameterType = compiler->ResolveTypeAlias(parameter.TypeName);
+                    if (sourceType == parameterType && type.Pointer == parameter.Pointer
+                        && type.IsArrayView == parameter.IsArrayView
+                        && type.ElemPointer == parameter.ElemPointer)
                     {
-                        if (candidate.IsMethod || candidate.Parameters.size() != 1) continue;
-                        const auto& parameter = candidate.Parameters[0];
-                        const std::string parameterType = compiler->ResolveTypeAlias(parameter.TypeName);
-                        if (sourceType == parameterType && type.Pointer == parameter.Pointer
-                            && type.IsArrayView == parameter.IsArrayView
-                            && type.ElemPointer == parameter.ElemPointer)
-                        {
-                            hasStringOperator = true;
-                            break;
-                        }
-                        if (parameter.IsInterface && !type.Pointer && !type.IsArrayView
-                            && compiler->TypeImplementsInterface(sourceType, parameterType))
-                        {
-                            hasStringOperator = true;
-                            break;
-                        }
+                        hasStringOperator = true;
+                        break;
+                    }
+                    if (parameter.IsInterface && !type.Pointer && !type.IsArrayView
+                        && compiler->TypeImplementsInterface(sourceType, parameterType))
+                    {
+                        hasStringOperator = true;
+                        break;
                     }
                 }
             }
@@ -23283,6 +23462,7 @@ llvm::Value* MainListener::ParsePrimaryExpression(CFlatParser::PrimaryExpression
 
             // typeof(expr) - navigate down to unaryExpression to read TypeAndValue
             LLVMBackend::TypeAndValue type;
+            llvm::Type* expressionBaseType = nullptr;
 
             // ANTLR picks the expression alternative for user-defined type names (Identifier
             // matches both expression and typeSpecifier); catch them here before evaluating.
@@ -23292,6 +23472,12 @@ llvm::Value* MainListener::ParsePrimaryExpression(CFlatParser::PrimaryExpression
             CanonicalizePrimitiveTypeWords({ expressionText }, primitiveType, primitiveError);
             const bool primitiveName = !HasPrimitiveTypeError(primitiveError)
                 && compiler->IsKnownTypeName(primitiveType);
+            // A bare type parameter names no value: a same-named global is not its operand (refused as with no global).
+            if (IsActiveTypeParameter(expressionText))
+            {
+                LogErrorContext(expressionCtx, std::format("Undefined variable {}.", expressionText));
+                return nullptr;
+            }
             if (primitiveName && !NamesVisibleVariable(compiler, expressionText))
                 type.TypeName = compiler->ResolveTypeAlias(
                     compiler->ResolveQualifiedName(primitiveType));
@@ -23323,6 +23509,7 @@ llvm::Value* MainListener::ParsePrimaryExpression(CFlatParser::PrimaryExpression
                         arithIdentity = value.CxxArithIdentity;
                         return value;
                     });
+                    expressionBaseType = namedVar.BaseType;
                     type = namedVar.Type;
                     // T58, as the auto declaration: `l + 1` on a `long` spells `long`, not `i64`.
                     if (!arithIdentity.empty() && namedVar.ValueType != nullptr
@@ -23364,6 +23551,10 @@ llvm::Value* MainListener::ParsePrimaryExpression(CFlatParser::PrimaryExpression
             // The spelling carries const (`(const char)*` for a literal, R11).
             std::string spelling = type.TypeName.empty() || type.TypeName == "auto"
                 ? "unknown" : SpellTypeForSymbolDump(*compiler, type);
+            for (auto* array = llvm::dyn_cast_or_null<llvm::ArrayType>(expressionBaseType);
+                 array != nullptr;
+                 array = llvm::dyn_cast<llvm::ArrayType>(array->getElementType()))
+                spelling += std::format("[{}]", array->getNumElements());
             return compiler->CreateGlobalString("typeof", spelling);
         }
         else if (ctx->NameOf())
@@ -24979,6 +25170,7 @@ std::string DecodeStringLiteralToken(const std::string& rawText, bool foldBraces
                 {
                     auto escape = itr - 1;
                     const uint32_t scalar = DecodeLiteralScalar(escape, endIter, UINT32_MAX, escapeError);
+                    if (!escapeError.empty()) return output;
                     AppendUtf8Scalar(output, scalar);
                     itr = escape;
                 }
@@ -25900,3 +26092,37 @@ bool MainListener::BuildCxxNestedBraceElement(CFlatParser::FieldInitContext* nes
     }
     return true;
 }
+
+bool MainListener::BodyCoalescesIntoParam(antlr4::tree::ParseTree* site, const std::string& name)
+{
+        antlr4::tree::ParseTree* scope = site;
+        while (scope != nullptr
+            && dynamic_cast<CFlatParser::FunctionDefinitionContext*>(scope) == nullptr
+            && dynamic_cast<CFlatParser::LambdaExpressionContext*>(scope) == nullptr)
+            scope = scope->parent;
+        if (scope == nullptr) return false;
+        auto [it, inserted] = coalesceParamTargets_.try_emplace(scope);
+        if (inserted) CollectCoalesceTargets(scope, it->second);
+        return it->second.count(name) != 0;
+    }
+
+void MainListener::DisarmCoalesceFilledParam(antlr4::ParserRuleContext* site, llvm::Value* storage)
+{
+        auto* compiler = Compiler(site);
+        auto* param = storage != nullptr ? compiler->FindStackArgumentByStorage(storage) : nullptr;
+        if (param == nullptr || !param->TypeAndValue.Pointer || !compiler->IsInsertBlockLive()) return;
+        auto* fn = compiler->builder->GetInsertBlock()->getParent();
+        const bool armed = param->BorrowSuppressedOwner && param->OwnFlagActive
+            && param->OwnFlag != nullptr;
+        // A `??=` later in the body (or on a loop back edge) may arm the flag before this read
+        // runs again: the flag exists from entry (false), so the store is order independent.
+        if (!armed)
+        {
+            if (param->IsOwning || compiler->FindAdoptingPointerParam(storage) == nullptr
+                || !BodyCoalescesIntoParam(site, param->TypeAndValue.VariableName))
+                return;
+            compiler->EnsureAdoptingParamOwnFlag(*param, true);
+        }
+        if (param->OwnFlag == nullptr || param->OwnFlag->getFunction() != fn) return;
+        compiler->builder->CreateStore(compiler->builder->getInt1(false), param->OwnFlag);
+    }

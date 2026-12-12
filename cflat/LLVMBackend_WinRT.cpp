@@ -1470,7 +1470,7 @@ llvm::Value* LLVMBackend::WrapStringLiteralAsString(llvm::Value* strLitPtr)
             return strVal;
         }
 
-        if (GetFunction("operator string"))
+        if (!VisibleOperatorCandidates("operator string", "char").empty())
         {
             // Save/restore the post-call flag channel: this injected call must not clobber
             // flags the caller is mid-statement consuming from its own pending call.
@@ -1482,7 +1482,8 @@ llvm::Value* LLVMBackend::WrapStringLiteralAsString(llvm::Value* strLitPtr)
             argNV.BaseType = strLitPtr->getType();
             argNV.TypeAndValue.TypeName = "char";
             argNV.TypeAndValue.Pointer = true;
-            llvm::Value* result = CreateOverloadedFunctionCall("operator string", { argNV });
+            llvm::Value* result = CreateOverloadedConversionOperatorCall(
+                "operator string", { argNV }, "char");
 
             lastCallReturnType = savedReturnType;
             lastCallReturnsOwned = savedReturnsOwned;
@@ -1507,14 +1508,14 @@ llvm::Value* LLVMBackend::CoerceCharPointerToString(llvm::Value* rawPtr)
         auto* c = llvm::dyn_cast<llvm::Constant>(rawPtr);
         if (c != nullptr && IsStringLiteralConstant(c))
             return WrapStringLiteralAsString(rawPtr);
-        if (GetFunction("operator string") != nullptr)
+        if (!VisibleOperatorCandidates("operator string", "char").empty())
         {
             NamedVariable argNV;
             argNV.Primary = rawPtr;
             argNV.BaseType = rawPtr->getType();
             argNV.TypeAndValue.TypeName = "char";
             argNV.TypeAndValue.Pointer = true;
-            return CreateOverloadedFunctionCall("operator string", { argNV });
+            return CreateOverloadedConversionOperatorCall("operator string", { argNV }, "char");
         }
         return WrapStringLiteralAsString(rawPtr);
     }
@@ -5374,14 +5375,15 @@ llvm::Value* LLVMBackend::LowerByValueArg(llvm::Value* value, const TypeAndValue
             auto* c = llvm::dyn_cast<llvm::Constant>(value);
             if (c && IsStringLiteralConstant(c))
                 value = WrapStringLiteralAsString(value);
-            else if (GetFunction("operator string"))
+            else if (!VisibleOperatorCandidates("operator string", "char").empty())
             {
                 NamedVariable argNV2;
                 argNV2.Primary = value;
                 argNV2.BaseType = value->getType();
                 argNV2.TypeAndValue.TypeName = "char";
                 argNV2.TypeAndValue.Pointer = true;
-                value = CreateOverloadedFunctionCall("operator string", { argNV2 });
+                value = CreateOverloadedConversionOperatorCall(
+                    "operator string", { argNV2 }, "char");
             }
             else
                 value = WrapStringLiteralAsString(value);

@@ -1429,12 +1429,17 @@ llvm::Value* MainListener::BoxConcreteIntoInterface(antlr4::ParserRuleContext* e
         // Ownership transfer: null the owning source and mark it moved so its scope-exit free
         // cannot double-free the object the interface box now owns.
         bool transferred = false;
-        if (adoptsOwnership && srcNV != nullptr && srcNV->IsOwning && sourceIsPointer
+        const bool sourceOwnsSuppressedFallback = srcNV != nullptr
+            && srcNV->BorrowSuppressedOwner && srcNV->OwnFlagActive && srcNV->OwnFlag != nullptr;
+        if (adoptsOwnership && srcNV != nullptr
+            && (srcNV->IsOwning || sourceOwnsSuppressedFallback) && sourceIsPointer
             && srcNV->Storage != nullptr)
         {
             if (auto* ptrTy = llvm::dyn_cast<llvm::PointerType>(srcNV->BaseType))
             {
                 compiler->builder->CreateStore(llvm::ConstantPointerNull::get(ptrTy), srcNV->Storage);
+                if (sourceOwnsSuppressedFallback)
+                    compiler->builder->CreateStore(compiler->builder->getInt1(false), srcNV->OwnFlag);
                 transferred = true;
                 if (!srcNV->CallerName.empty())
                 {
@@ -5469,6 +5474,10 @@ llvm::Value* MainListener::ParseAssignmentExpression(
             auto* assignmentBlock = compiler->builder->GetInsertBlock();
             std::string operatorText = AssignmentOperatorText(ctx);
             auto assignCtx = ctx->assignmentExpression();
+            // A compound write (`p += k`) moves a raw parameter off the fallback block it may own.
+            if (operatorText != "=" && operatorText != "?" "?=" && ctx->unaryExpression() != nullptr)
+                DisarmCoalesceFilledParam(ctx,
+                    compiler->FindVariableStorage(ctx->unaryExpression()->getText()).Storage);
             std::optional<LLVMBackend::NamedVariable> castAssignmentRight;
             // Set by ASGACC: the destination is a materialized prvalue temporary (a `&&` operator= binds).
             bool prvalueDestination = false;
@@ -8026,6 +8035,9 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                         "literal, 'string s = ...' for a managed string, or copy the bytes into "
                         "'{}' element by element.",
                         DescribeArrayShape(namedVar.TypeAndValue), lhsName));
+                else if (FixedArrayElementStars(namedVar.TypeAndValue) == 0
+                    && compiler->IsOwningValueType(namedVar.TypeAndValue.TypeName))
+                    LogErrorContext(unaryCtx, OwningWholeArrayCopyError(unaryCtx, namedVar.TypeAndValue));
                 else
                     LogErrorContext(unaryCtx, std::format(
                         "assignment to a whole fixed array '{}' is not supported - assign its "
@@ -8203,6 +8215,8 @@ llvm::Value* MainListener::ParseAssignmentExpression(
             std::optional<BranchPostfixScope> coalescePostfix;  // `??=` RHS runs only on null
             std::optional<OwnershipControlScope> coalesceControlScope;
             std::string coalesceLhsOwner;
+            bool coalesceNullParamLhs = false;  // raw parameter, null in the arm: owns nothing there
+            bool coalesceNullParamOwnsFallback = false;
             if (operatorText == "?" "?=")
             {
                 auto* lhs = derefLoad();
@@ -8221,6 +8235,12 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                 if (tracksOwnership)
                 {
                     const auto* lhsNV = compiler->FindVariableByStorage(namedVar.Storage);
+                    // A raw parameter's self-borrow reads as an owner (its caller's object), but the
+                    // '??=' arm runs only when it is null: an owned RHS may adopt there.
+                    coalesceNullParamLhs = lhsNV != nullptr && !lhsNV->IsOwning
+                        && !lhsNV->AdoptedParamOwner && !lhsNV->BorrowsOwnedElement
+                        && !lhsNV->InheritedKeepsOwner && lhsNV->BorrowedOrigin == namedVar.CallerName
+                        && compiler->FindAdoptingPointerParam(namedVar.Storage) != nullptr;
                     if (BindingKeepsOwnershipOfBoxedObject(lhsNV))
                         coalesceLhsOwner = DescribeBoxedSourceOwner(nullptr, lhsNV);
                 }
@@ -9059,6 +9079,11 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                 rightNV.IsOwning = false;
                 rightNV.BorrowsOwningLocal = true;
                 assignmentBorrowsOwningLocal = true;
+                // An owning source copied into an outer-scope slot escapes its scope: withhold its
+                // scope-exit release (a leak at worst, never a free of a reachable block).
+                if (sourceBinding != nullptr && existingDestination != nullptr)
+                    compiler->WithholdEscapedOwner(sourceBinding->Storage, nullptr,
+                        existingDestination->DeclarationScopeDepth);
                 assignmentBorrowOrigin = sourceBinding != nullptr
                     && sourceBinding->BorrowsOwningLocal
                     && !sourceBinding->OwningLocalOrigin.empty()
@@ -9271,12 +9296,24 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                         && (compiler->FindStackArgumentByStorage(namedVar.Storage) == nullptr
                             || compiler->FindAdoptingPointerParam(namedVar.Storage) != nullptr)
                         && chainedAssignmentJoinOwns(rightNV.Primary, nullptr);
-                    bool reboundToOwnedStore = coalesceResume == nullptr
+                    // A raw parameter stays a borrow after `??=`; only its null arm owns the fallback.
+                    coalesceNullParamOwnsFallback = coalesceResume != nullptr && coalesceNullParamLhs
+                        && !assignmentBorrowsOwningLocal
+                        && (srcIsOwnedPtrRhs || rightNV.IsOwning || adoptsOwningPointerJoin)
+                        && !rhsIsStackAddress && !compiler->IsMovedBorrowedPtrValue(rightNV.Primary);
+                    // A non-parameter binding that owns nothing on entry adopts the arm's RHS like
+                    // a plain '='; a raw parameter uses a separate runtime flag below.
+                    const bool coalesceAdopts = coalesceResume != nullptr
+                        && coalesceLhsOwner.empty()
+                        && !assignmentBorrowsOwningLocal
+                        && (srcIsOwnedPtrRhs || rightNV.IsOwning || adoptsOwningPointerJoin)
+                        && !rhsIsStackAddress && !compiler->IsMovedBorrowedPtrValue(rightNV.Primary);
+                    bool reboundToOwnedStore = (coalesceResume == nullptr || coalesceAdopts)
                         && !assignmentBorrowsOwningLocal
                         && (srcIsOwnedPtrRhs || rightNV.IsOwning || adoptsOwningPointerJoin)
                         && !rhsIsStackAddress
                         && !compiler->IsMovedBorrowedPtrValue(rightNV.Primary);
-                    assignmentAdoptsOwnedSource = coalesceResume == nullptr
+                    assignmentAdoptsOwnedSource = (coalesceResume == nullptr || coalesceAdopts)
                         && !assignmentBorrowsOwningLocal
                         && (srcIsOwnedPtrRhs || adoptsOwningPointerJoin)
                         && !compiler->IsMovedBorrowedPtrValue(rightNV.Primary);
@@ -9284,10 +9321,10 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                         ? std::string() : DescribeAssignedSourceOwner(rightNV);
                     // A cast erases the RHS binding's Storage; the boxed VALUE still names the slot,
                     // which is what the pre-tail '??=' handler asked. Coalesce path only.
-                    if (coalesceResume != nullptr && assignedOwner.empty()
+                    if (coalesceResume != nullptr && !coalesceAdopts && assignedOwner.empty()
                         && ProvingBindingForBoxedSource(rightNV.Primary, nullptr) != nullptr)
                         assignedOwner = DescribeBoxedSourceOwner(rightNV.Primary, nullptr);
-                    if (coalesceResume != nullptr)
+                    if (coalesceResume != nullptr && !coalesceAdopts)
                     {
                         std::string joined;
                         if (!coalesceLhsOwner.empty() && !assignedOwner.empty())
@@ -9433,6 +9470,14 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                         storeJoinSlots = rightNV.JoinKeepsOwnerSlots;
                     }
                     compiler->SetJoinKeepsOwner(namedVar.CallerName, storeJoinOwner, storeJoinSlots);
+                    // An unbound destination (global, field, out-param) outlives every local: depth 0.
+                    const size_t joinDestinationDepth = existingDestination != nullptr
+                        ? existingDestination->DeclarationScopeDepth : 0;
+                    // Every arm that loads a local may escape it (phi or select); JoinArmValues is empty for a non-join.
+                    for (auto* arm : compiler->JoinArmValues(rightNV.Primary))
+                        if (auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(arm))
+                            compiler->WithholdEscapedOwner(load->getPointerOperand(), rightNV.Primary,
+                                joinDestinationDepth);
                 }
             }
             // An assignment to an existing variable (not a declaration) does not transfer
@@ -13919,6 +13964,30 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                     compiler->AttachViewNoalias(st, namedVar.TypeAndValue.NoaliasScopeId);
             // Skip when the unique-field store above already consumed the source: it did the
             // transfer explicitly, and re-running here would take the aliasing refcount path.
+            // A call result stored into a slot may be an argument the callee returned: that local escapes too.
+            if (operatorText == "=" && destination != nullptr)
+                compiler->WithholdCallRelayedOwners(rightNV.Primary, compiler->StorageOwnerDepth(destination),
+                    rightNV.TypeAndValue);
+            // A plain alias of a local stored into a global or field escapes the owner it borrows.
+            // A chained raw store into a global keeps the chain's local owner (ruled), so it is not an escape.
+            if (operatorText == "=" && destination != nullptr && !llvm::isa<llvm::AllocaInst>(destination)
+                && !chainedRawNonlocalKeepsLocalOwner)
+            {
+                const auto* sourceBinding = rightNV.Storage != nullptr
+                    ? compiler->FindVariableByStorage(rightNV.Storage)
+                    : rightNV.CallerName.empty() ? nullptr
+                        : compiler->FindLiveNamedVariable(rightNV.CallerName);
+                if (sourceBinding != nullptr)
+                    compiler->WithholdEscapedOwner(sourceBinding->Storage, nullptr,
+                        compiler->StorageOwnerDepth(destination));
+            }
+            // A '?:' join stored into a global, field or out-param escapes each local arm its slot outlives.
+            if (operatorText == "=" && destination != nullptr && rightNV.Primary != nullptr
+                && !llvm::isa<llvm::AllocaInst>(destination))
+                for (auto* arm : compiler->JoinArmValues(rightNV.Primary))
+                    if (auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(arm))
+                        compiler->WithholdEscapedOwner(load->getPointerOperand(), rightNV.Primary,
+                            compiler->StorageOwnerDepth(destination));
             bool storeNulledSource = false;
             if (operatorText == "=" && !consumedUniqueFieldSource
                 && !chainedRawNonlocalKeepsLocalOwner)
@@ -13988,6 +14057,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
             // it adopts the owned store and scope exit releases it.
             auto* adoptingParam = operatorText == "=" && namedVar.FieldName.empty()
                 && !namedVar.CallerName.empty() && !namedVar.TypeAndValue.IsUnique
+                && !coalesceNullParamOwnsFallback
                 && !assignmentMovesArrayViewWithOwnState
                 && (assignmentAdoptsOwnedSource || (storeNulledSource && rightNV.FieldName.empty()))
                 ? compiler->FindAdoptingPointerParam(destination) : nullptr;
@@ -13996,6 +14066,18 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                 compiler->AdoptOwnedStoreIntoParam(*adoptingParam);
                 compiler->ConsumeOwnedNewTemp(rightNV.Primary);
                 compiler->GateOwnFlagAdoption(*adoptingParam, right);
+            }
+            else if (coalesceNullParamOwnsFallback)
+            {
+                if (auto* fallbackParam = compiler->FindAdoptingPointerParam(destination))
+                {
+                    // Keep the parameter statically borrowed for delete/move diagnostics. The
+                    // runtime flag arms only in this null arm and gates scope-exit release.
+                    compiler->EnsureAdoptingParamOwnFlag(*fallbackParam, true);
+                    fallbackParam->BorrowSuppressedOwner = true;
+                    compiler->ArmSuppressedOwnFlag(namedVar.CallerName);
+                    compiler->ConsumeOwnedNewTemp(rightNV.Primary);
+                }
             }
             else if (operatorText == "="
                 && (assignmentAdoptsOwnedSource || (storeNulledSource && rightNV.FieldName.empty()))

@@ -2887,6 +2887,9 @@ void LLVMBackend::RegisterTypeAliasSymbols(const std::vector<CTypeAliasEntry>& a
             if (!a.target.empty() && a.target != a.name)
             {
                 cTypedefMap_.emplace(a.name, a.target);
+                if (!cxxBoundary && a.target.find('[') != std::string::npos
+                    && ResolveTypeAlias(a.name) == a.name)
+                    RegisterTypeAlias(a.name, a.target);
                 if (!a.qualifiedName.empty() && a.qualifiedName != a.name)
                 {
                     std::string qualifiedTarget = a.target;
@@ -2906,6 +2909,9 @@ void LLVMBackend::RegisterTypeAliasSymbols(const std::vector<CTypeAliasEntry>& a
                         else if (mappedTarget.ElemPointer) qualifiedTarget += "*";
                     }
                     cTypedefMap_.emplace(a.qualifiedName, qualifiedTarget);
+                    if (!cxxBoundary && a.target.find('[') != std::string::npos
+                        && ResolveTypeAlias(a.qualifiedName) == a.qualifiedName)
+                        RegisterTypeAlias(a.qualifiedName, a.target);
                     // A function-pointer typedef carries its signature: bind it like `using F = function<...>`.
                     if (mapped && mappedTarget.IsFunctionPointer)
                         RegisterFunctionTypeAlias(a.qualifiedName, mappedTarget);

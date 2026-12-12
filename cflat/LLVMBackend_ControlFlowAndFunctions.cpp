@@ -1458,6 +1458,55 @@ llvm::Function* LLVMBackend::GetOrDeclareStrcmp()
         return llvm::Function::Create(fnTy, llvm::Function::ExternalLinkage, "strcmp", module.get());
     }
 
+std::vector<std::string> LLVMBackend::VisibleOperatorFunctionKeys(
+        const std::string& operatorName, const std::string& sourceTypeName) const
+{
+        std::vector<std::string> keys;
+        std::set<std::string> seen;
+        auto add = [&](const std::string& key) {
+            auto it = functionTable.find(key);
+            if (it != functionTable.end() && !it->second.empty() && seen.insert(key).second)
+                keys.push_back(key);
+        };
+        std::string ordinaryKey = operatorName;
+        for (std::string scope = currentNamespace_; !scope.empty();)
+        {
+            const std::string key = scope + "." + operatorName;
+            const auto it = functionTable.find(key);
+            if (it != functionTable.end() && !it->second.empty())
+            {
+                ordinaryKey = key;
+                break;
+            }
+            const size_t dot = scope.rfind('.');
+            if (dot == std::string::npos) break;
+            scope.resize(dot);
+        }
+        if (ordinaryKey == operatorName)
+            add(ordinaryKey);
+        const std::string resolvedSourceType = ResolveTypeAlias(sourceTypeName);
+        // The namespace dot sits before any generic arguments (`N.B<M.X>`, mangled `N.B$M.X`, is in N).
+        const size_t dot = resolvedSourceType.substr(0, resolvedSourceType.find_first_of("<$")).rfind('.');
+        add(dot == std::string::npos
+            ? operatorName
+            : resolvedSourceType.substr(0, dot) + "." + operatorName);
+        if (ordinaryKey != operatorName)
+            add(ordinaryKey);
+        return keys;
+}
+
+std::vector<LLVMBackend::FunctionSymbol> LLVMBackend::VisibleOperatorCandidates(
+        const std::string& operatorName, const std::string& sourceTypeName) const
+{
+        std::vector<FunctionSymbol> candidates;
+        std::set<std::string> seen;
+        for (const auto& key : VisibleOperatorFunctionKeys(operatorName, sourceTypeName))
+            for (const auto& candidate : functionTable.at(key))
+                if (seen.insert(candidate.UniqueName).second)
+                    candidates.push_back(candidate);
+        return candidates;
+}
+
 bool LLVMBackend::HasOperatorBoolForType(llvm::Type* type) const
 {
         return !OperatorBoolFunctionNameForType(type).empty();
@@ -1471,20 +1520,28 @@ std::string LLVMBackend::OperatorBoolFunctionNameForType(llvm::Type* type) const
             const_cast<LLVMBackend*>(this)->EnsureCxxMemberProjected(st->getName().str(),
                                                                      "operator bool");
 
+        const std::string typeName = st->getName().str();
         auto matches = [&](const std::string& name, bool allowCxxReceiver) {
             auto it = functionTable.find(name);
             if (it == functionTable.end()) return false;
             for (const auto& candidate : it->second)
                 if (candidate.Parameters.size() == 1
-                    && candidate.Parameters[0].TypeName == st->getName().str()
+                    && candidate.Parameters[0].TypeName == typeName
                     && (!candidate.Parameters[0].Pointer
-                        || (allowCxxReceiver && IsCxxRecord(st->getName().str()))))
+                        || (allowCxxReceiver && IsCxxRecord(typeName))))
                     return true;
             return false;
         };
         if (matches("operator bool", true)) return "operator bool";
-        std::string memberName = st->getName().str() + ".operator bool";
-        return matches(memberName, true) ? memberName : std::string{};
+        std::string memberName = typeName + ".operator bool";
+        if (matches(memberName, true)) return memberName;
+        for (const auto& candidate : VisibleOperatorCandidates("operator bool", typeName))
+            if (candidate.Parameters.size() == 1
+                && candidate.Parameters[0].TypeName == typeName
+                && !candidate.Parameters[0].Pointer
+                && !candidate.IsCxx && !candidate.IsMethod)
+                return "operator bool";
+        return {};
 }
 
 bool LLVMBackend::HasLValueQualifiedOperatorBool(llvm::StructType* type) const
@@ -1575,7 +1632,8 @@ llvm::Value* LLVMBackend::StorageOfLoadedCxxObject(llvm::Value* value) const
         return joinable(value, kMaxJoinDepth) ? join(value) : nullptr;
     }
 
-llvm::Value* LLVMBackend::CoerceToBoolCondition(llvm::Value* cond, bool allowOperatorBool)
+llvm::Value* LLVMBackend::CoerceToBoolCondition(
+        llvm::Value* cond, bool allowOperatorBool, antlr4::ParserRuleContext* sourceContext)
 {
         if (cond == nullptr || cond->getType()->isIntegerTy(1))
             return cond;
@@ -1609,10 +1667,13 @@ llvm::Value* LLVMBackend::CoerceToBoolCondition(llvm::Value* cond, bool allowOpe
                 arg.BaseType = cond->getType();
                 arg.TypeAndValue.TypeName = llvm::cast<llvm::StructType>(cond->getType())->getName().str();
                 arg.Storage = StorageOfLoadedCxxObject(cond);
+                arg.SourceExpressionContext = sourceContext;
                 auto savedReturnType = lastCallReturnType;
                 bool savedReturnsOwned = lastCallReturnsOwned;
                 bool savedOwningResult = lastOwningResult;
-                auto result = CreateOverloadedFunctionCall(opName, { arg });
+                auto result = opName == "operator bool"
+                    ? CreateOverloadedConversionOperatorCall(opName, { arg }, arg.TypeAndValue.TypeName)
+                    : CreateOverloadedFunctionCall(opName, { arg });
                 lastCallReturnType = savedReturnType;
                 lastCallReturnsOwned = savedReturnsOwned;
                 lastOwningResult = savedOwningResult;

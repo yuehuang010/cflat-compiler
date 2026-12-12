@@ -611,6 +611,45 @@ expect_error("cannot 'move' field 'JoinBox.item' out of 'alias' borrow 'ko'") {
     }
 }
 
+// `a[0].s = v` on an OWNED container is accepted (Test/test_list_ownership.cb). These keep the
+// refusal: the store path passes through an alias binding, so the slot may be a shallow copy.
+struct IdxErrV { int id = 0; string s = default; };
+struct IdxErrBox { array<IdxErrV> items = default; };
+
+expect_error("cannot assign owning field 'IdxErrV.s' through 'alias' borrow 'r'") {
+    void idxErrAliasArrayLocal()
+    {
+        array<IdxErrV> a = new IdxErrV[2];
+        alias array<IdxErrV> r = a;
+        r[0].s = "x";
+    }
+}
+
+expect_error("cannot assign owning field 'IdxErrV.s' through 'alias' borrow 'a'") {
+    void idxErrAliasArrayParam(alias array<IdxErrV> a) { a[0].s = "x"; }
+}
+
+expect_error("cannot assign owning field 'IdxErrV.s' of borrowed parameter 'b'") {
+    void idxErrAliasBoxParam(alias IdxErrBox b) { b.items[0].s = "x"; }
+}
+
+expect_error("cannot assign owning field 'IdxErrV.s' through 'alias' borrow 'r'") {
+    void idxErrAliasElemLocal()
+    {
+        array<IdxErrV> a = new IdxErrV[2];
+        alias IdxErrV r = a[0];
+        r.s = "x";
+    }
+}
+
+expect_error("cannot assign owning field 'IdxErrV.s' through 'alias' borrow 'v'") {
+    void idxErrForInAlias()
+    {
+        array<IdxErrV> a = new IdxErrV[2];
+        for (alias IdxErrV v in a) v.s = "x";
+    }
+}
+
 // A non-owning '?:' join is the SECOND declaration site that marks a local a borrow, and which arm
 // ran is not knowable, so the field spelling is rejected there too - the whole-value `move kj`
 // already was. (A join whose arms DISAGREE on ownership is rejected at the join itself, so the

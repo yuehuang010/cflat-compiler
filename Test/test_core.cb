@@ -1118,6 +1118,49 @@ int testFor()
         sum += x;
     passed += Test("for sum", sum, 60);
 
+    int autoListSum = 0;
+    for (auto x in l)
+        autoListSum += x;
+    passed += Test("for auto list int sum", autoListSum, 60);
+
+    list<int> autoWriteList = default;
+    autoWriteList.add(1); autoWriteList.add(2);
+    for (auto x in autoWriteList) x += 10;
+    passed += Test("for auto list int writes through",
+        autoWriteList[0] * 100 + autoWriteList[1], 1112);
+
+    array<int> autoArray = default;
+    autoArray.init(3);
+    autoArray.set(0, 1); autoArray.set(1, 2); autoArray.set(2, 3);
+    int autoArraySum = 0;
+    for (auto x in autoArray) autoArraySum += x;
+    passed += Test("for auto array int sum", autoArraySum, 6);
+
+    int[3] autoFixed = {4, 5, 6};
+    int autoFixedSum = 0;
+    for (auto x in autoFixed) autoFixedSum += x;
+    passed += Test("for auto fixed array sum", autoFixedSum, 15);
+
+    int[3] autoViewBacking = {4, 5, 6};
+    int[] autoView = autoViewBacking;
+    int autoViewSum = 0;
+    for (auto x in autoView) autoViewSum += x;
+    passed += Test("for auto array view sum", autoViewSum, 15);
+
+    list<string> autoStrings = default;
+    autoStrings.add("ab"); autoStrings.add("cde");
+    int autoStringLength = 0;
+    for (auto x in autoStrings) autoStringLength += x.length();
+    passed += Test("for auto list string length", autoStringLength, 5);
+
+    list<T19WriteP> autoStructs = default;
+    T19WriteP autoStructOne = default; autoStructOne.v = 1;
+    T19WriteP autoStructTwo = default; autoStructTwo.v = 2;
+    autoStructs.add(autoStructOne); autoStructs.add(autoStructTwo);
+    for (auto x in autoStructs) x.v += 10;
+    passed += Test("for auto list struct writes through",
+        autoStructs[0].v * 100 + autoStructs[1].v, 1112);
+
     // Correct element values
     int first = -1;
     int last  = -1;
@@ -2287,6 +2330,28 @@ int testStringSwitch()
             default: variableResult = 9; break;
         }
         passed += Test("switch_string_variable_scrutinee", variableResult, 7);
+    }
+    {
+        // A string operand keeps full-length keys: "a\0b" and "a\0c" are distinct labels.
+        string nulString = "a\0c";
+        int nulResult = 0;
+        switch (nulString)
+        {
+            case "a\0b": nulResult = 1; break;
+            case "a\0c": nulResult = 7; break;
+            default: nulResult = 9; break;
+        }
+        passed += Test("switch_string_nul_labels_full_length", nulResult, 7);
+        // A char* operand stops at NUL; "ab" and "a" are distinct keys and "a" still matches.
+        char* cstrOperand = (char*)"a";
+        int cstrResult = 0;
+        switch (cstrOperand)
+        {
+            case "ab": cstrResult = 1; break;
+            case "a": cstrResult = 7; break;
+            default: cstrResult = 9; break;
+        }
+        passed += Test("switch_char_pointer_prefix_labels", cstrResult, 7);
     }
     {
         int n = 2;
@@ -3768,6 +3833,23 @@ int testStringAPI()
         }
         // The borrowed literal buffer must still be valid after the list is destroyed.
         passed += Test("borrowed buffer still alive", (string)rawLit, "borrowed-buf");
+
+        string equalityText = "borrowed-buf";
+        const char* equalityTextC = "borrowed-buf";
+        const char* differentTextC = "different";
+        passed += Test("charptr left string equal", equalityTextC == equalityText, true);
+        passed += Test("string left charptr equal", equalityText == equalityTextC, true);
+        passed += Test("literal left string equal", "borrowed-buf" == equalityText, true);
+        passed += Test("charptr left string unequal", differentTextC != equalityText, true);
+        passed += Test("string left charptr unequal", equalityText != differentTextC, true);
+
+        char* pointerA = new char[4];
+        char* pointerB = new char[4];
+        pointerA[0] = 'a'; pointerA[1] = 'b'; pointerA[2] = 'c'; pointerA[3] = 0;
+        pointerB[0] = 'a'; pointerB[1] = 'b'; pointerB[2] = 'c'; pointerB[3] = 0;
+        passed += Test("charptr pointer equal same", pointerA == pointerA, true);
+        passed += Test("charptr pointer equal distinct", pointerA == pointerB, false);
+        delete[] pointerA; delete[] pointerB;
     }
 
     // Item 3: char* + char* concatenates (operator+(const char*, const char*)) instead of
@@ -7631,17 +7713,17 @@ extern int main()
     r = testStackQueueOwning(); passed += r; total += 7;
     r = testQueueStackTrackedRelease(); passed += r; total += 8;
     r = testListPtrOwnership(); passed += r; total += 4;
-    r = testFor();              passed += r; total += 18;
+    r = testFor();              passed += r; total += 25;
     r = testString();           passed += r; total += 61;
     r = testStringConcat();     passed += r; total += 14;
     r = testStringIString();    passed += r; total += 4;
     r = testStringInterpolation(); passed += r; total += 21;
-    r = testStringSwitch();     passed += r; total += 27;
+    r = testStringSwitch();     passed += r; total += 29;
     r = testStringSwitchByteExact(); passed += r; total += 7;
     r = testStringBuilder();    passed += r; total += 28;
     r = testNumericRoundTripFormatting(); passed += r; total += 159;
     r = testStringView();       passed += r; total += 73;
-    r = testStringAPI();        passed += r; total += 211;
+    r = testStringAPI();        passed += r; total += 218;
     r = testNarrowstrAcceptSet(); passed += r; total += 214;
     r = testDiscard();          passed += r; total += 6;
     r = testDirectReturnOwnership(); passed += r; total += 6;

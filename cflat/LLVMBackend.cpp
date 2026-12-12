@@ -3526,6 +3526,8 @@ bool LLVMBackend::Compile(const ArgParser& args, const std::string& inputOverrid
                 scanner.PreRegisterRenameAliases(tu);
                 for (auto* decl : tu->externalDeclaration())
                     scanner.PreRegisterEnums(decl);
+                // Second seed: enum-typed consts fold `E.M` only once the members are registered.
+                scanner.SeedConstIntGlobals(tu);
                 for (auto* decl : tu->externalDeclaration())
                     scanner.PreRegisterAggregateTypeShells(decl);
                 for (auto* decl : tu->externalDeclaration())
@@ -4868,6 +4870,8 @@ bool LLVMBackend::CompileImportedFile(const std::string& importingFilePath, cons
                 scanner.PreRegisterRenameAliases(tu);
                 for (auto* decl : tu->externalDeclaration())
                     scanner.PreRegisterEnums(decl);
+                // Second seed: enum-typed consts fold `E.M` only once the members are registered.
+                scanner.SeedConstIntGlobals(tu);
                 for (auto* decl : tu->externalDeclaration())
                     scanner.PreRegisterAggregateTypeShells(decl);
                 for (auto* decl : tu->externalDeclaration())
@@ -5909,6 +5913,8 @@ bool LLVMBackend::Analyze(const std::string& filePath,
                 scanner.PreRegisterRenameAliases(tu);
                 for (auto* decl : tu->externalDeclaration())
                     scanner.PreRegisterEnums(decl);
+                // Second seed: enum-typed consts fold `E.M` only once the members are registered.
+                scanner.SeedConstIntGlobals(tu);
                 for (auto* decl : tu->externalDeclaration())
                     scanner.PreRegisterAggregateTypeShells(decl);
                 for (auto* decl : tu->externalDeclaration())
@@ -6050,8 +6056,11 @@ void LLVMBackend::ReleaseCxxIncrementalGroups()
 #endif
 }
 
+void ClearScannerSizeofFolds();
+
 void LLVMBackend::ResetForReanalysis()
 {
+    ClearScannerSizeofFolds();
     printedDiagnostics_.clear();
     anonRecordDeclHeaders_.clear();
     viewFieldBorrows_.clear();
@@ -9048,6 +9057,7 @@ static llvm::json::Object SerializeFuncSym(const std::string& key, const FS& s)
     if (s.ReturnsGlobalBorrow) o["rgb"] = true;
     if (s.ReturnsParameterBorrow) o["rpb"] = true;
     if (s.ReturnsInferredOwned) o["rio"] = true;
+    if (s.ReturnsFreshOnly) o["rfo"] = true;
     if (s.ReturnsSingleParameterIndex >= 0) o["rpi"] = s.ReturnsSingleParameterIndex;
     if (s.HasCFlatBody) o["cb"] = true;
     if (s.CannotUnwind) o["nu"] = true;
@@ -10061,6 +10071,7 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
             if (auto v = fo->getBoolean("rgb")) sym.ReturnsGlobalBorrow = *v;
             if (auto v = fo->getBoolean("rpb")) sym.ReturnsParameterBorrow = *v;
             if (auto v = fo->getBoolean("rio")) sym.ReturnsInferredOwned = *v;
+            if (auto v = fo->getBoolean("rfo")) sym.ReturnsFreshOnly = *v;
             if (auto v = fo->getInteger("rpi"))
                 sym.ReturnsSingleParameterIndex = static_cast<int>(*v);
             if (auto v = fo->getBoolean("cb")) sym.HasCFlatBody = *v;

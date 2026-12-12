@@ -1,0 +1,39 @@
+namespace NsConvAmbigGlobal
+{
+    struct C { int value = 0; };
+    int operator int(C value) { return value.value + 3; }
+    bool operator bool(C value) { return false; }
+}
+int operator int(NsConvAmbigGlobal.C value) { return value.value + 5; }
+bool operator bool(NsConvAmbigGlobal.C value) { return true; }
+
+extern int main()
+{
+    NsConvAmbigGlobal.C c = default;
+    expect_error("ambiguous call to 'operator int': identical parameter candidates are visible in scopes 'global', 'NsConvAmbigGlobal'") {
+        int value = (int)c;
+    }
+    expect_error("ambiguous call to 'operator bool': identical parameter candidates are visible in scopes 'global', 'NsConvAmbigGlobal'") {
+        if (c) { }
+    }
+    return 0;
+}
+
+expect_error("ambiguous call to 'operator int': identical parameter candidates are visible in scopes 'NsConvAmbigM', 'NsConvAmbigN'") {
+    namespace NsConvAmbigM
+    {
+        struct C { int value = 0; };
+        int operator int(C value) { return value.value + 3; }
+    }
+    namespace NsConvAmbigN
+    {
+        int operator int(NsConvAmbigM.C value) { return value.value + 7; }
+        int inside(NsConvAmbigM.C value) { return (int)value; }
+    }
+}
+
+expect_error("redefinition of 'operator int'") {
+    struct NsConvSameScope { int value = 0; };
+    int operator int(NsConvSameScope value) { return value.value + 1; }
+    int operator int(NsConvSameScope value) { return value.value + 2; }
+}

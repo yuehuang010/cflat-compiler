@@ -7034,6 +7034,15 @@ class IstrTmpT : IString
     ~IstrTmpT() { gIstrTmpDead++; v = -1; }
     string ToString() { return "I{v}"; }
 };
+// Pointer-holding ToString shapes: an interpolation or concat result is fresh, a field return aliases it.
+class IstrFieldI : IString { int v = 0; string name = "nm"; IstrFieldI(int x) { v = x; } ~IstrFieldI() { gIstrTmpDead++; } string ToString() { return "F{v}{name}"; } };
+class IstrFieldC : IString { int v = 0; string name = "nm"; IstrFieldC(int x) { v = x; } ~IstrFieldC() { gIstrTmpDead++; } string ToString() { return "F" + name; } };
+int istrFieldUse(IString s) { string r = s.ToString(); return r == "F1nm" ? 1 : 0; }
+// A keeping implementor on its own interface: an IString implementor that returns its field would make
+// every IString dispatch in this program judged as retaining.
+interface IIstrFieldKeep { string Get(); };
+class IstrFieldK : IIstrFieldKeep { string name = "nm"; string Get() { return name; } };
+string istrFieldKeep(IIstrFieldKeep k) { return k.Get(); }
 interface IIstrTmpVal { int val(); };
 class IstrTmpU : IIstrTmpVal
 {
@@ -7184,6 +7193,15 @@ bool testClassTempAsInterfaceDestroyed()
     result &= Test("istrtmp_reassign_named_dead", istrTmpDeadSince(), 2);
     { IString r = IstrTmpP(1); r = istrTmpP(2); v = r.ToString() == "P2" ? 1 : 0; }
     result &= Test("istrtmp_reassign_value_type", v, 1);
+    // A fresh interpolation / concat result never aliases its field: the temp is destroyed once.
+    { v = istrFieldUse(IstrFieldI(1)); }
+    result &= Test("istrtmp_field_interp_arg_value", v, 1);
+    result &= Test("istrtmp_field_interp_arg_dead", istrTmpDeadSince(), 1);
+    { istrFieldUse(IstrFieldC(2)); }
+    result &= Test("istrtmp_field_concat_arg_dead", istrTmpDeadSince(), 1);
+    // A field return aliases the buffer; the returned value must stay intact after the call.
+    { string keep = istrFieldKeep(IstrFieldK()); v = keep == "nm" ? 1 : 0; }
+    result &= Test("istrtmp_field_return_kept_value", v, 1);
     // A move hands an owned produced box to its receiver, which destroys it exactly once.
     { IString m = IstrTmpT(60); IString t = move m; }
     result &= Test("istrtmp_move_decl_dead", istrTmpDeadSince(), 1);

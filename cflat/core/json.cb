@@ -33,14 +33,18 @@ class JsonBuilder : IReflector, IReflectorUInt
         firstField = false;
     }
 
-    // Emit the "name":[ prefix and start an array.
+    // Emit the "name":[ prefix and start an array. An unnamed array (a nested array element) has no key.
     void beginArray(string name)
     {
         if (!firstField) sb.appendChar(',');
         firstField = false;
-        sb.appendChar('"');
-        sb.append(name);
-        sb.append("\":[");
+        if (name.length() > 0)
+        {
+            sb.appendChar('"');
+            sb.append(name);
+            sb.append("\":");
+        }
+        sb.appendChar('[');
         firstField = true;
     }
 

@@ -1010,6 +1010,9 @@ std::vector<LLVMBackend::DeclTypeAndValue> ForwardRefScanner::ParseParameterType
                     Compiler(paramDecl)->LogError("lock(this) is the only supported form on function parameters");
             }
             paramType.DefaultValue = paramDecl->initializer();
+            // A non-pointer void parameter is refused by the main pass; keep it out of the signature so LLVM never sees it.
+            if (!paramType.Pointer && Compiler(paramDecl)->ResolveTypeAlias(paramType.TypeName) == "void")
+                continue;
             params.push_back(paramType);
         }
         return params;
@@ -1458,7 +1461,8 @@ void ForwardRefScanner::ScanFunctionDefinition(CFlatParser::FunctionDefinitionCo
                     ReturnsParameterBorrow(func, allParams, scannerIfConst),
                     ReturnsSingleParameterIndex(func, allParams, scannerIfConst),
                     ReturnsInferredOwned(func, allParams, scannerIfConst,
-                        [&](const std::string& callee) { return FunctionNameIsExternC(compiler->functionTable, callee); }));
+                        [&](const std::string& callee) { return FunctionNameIsExternC(compiler->functionTable, callee); }),
+                    ReturnsInferredOwned(func, allParams, scannerIfConst));
             }
 
         // Populate RequiredLocks from the function's lock clause and any extra locks
@@ -3038,7 +3042,10 @@ void ForwardRefScanner::SeedConstIntGlobals(CFlatParser::TranslationUnitContext*
         }
         if (!isConst || hasPointer || typeName.empty()) return false;
         LLVMBackend::TypeAndValue tv{ .TypeName = typeName };
-        if (tv.IsInteger() == -1 && tv.IsUnsignedInteger() == -1 && typeName != "bool") return false;
+        // An enum-typed const seeds too once its enum is registered (second seed pass).
+        if (tv.IsInteger() == -1 && tv.IsUnsignedInteger() == -1 && typeName != "bool"
+            && compilerLLVM->ResolveEnumTypeName(typeName).empty())
+            return false;
         for (auto* init : list->initDeclarator()) out.push_back(init);
         declaredType = typeName;
         return true;
@@ -3397,7 +3404,7 @@ LLVM_ATTRIBUTE_NOINLINE static void ResolveDefaultedCxxAliasTypeArgumentForScan(
 std::string ForwardRefScanner::ResolveForwardTypeArg(CFlatParser::TypeParameterEntryContext* entry) {
         if (entry->shiftExpression() != nullptr && entry->typeSpecifier() == nullptr)
         {
-            auto folded = FoldCompileTimeValueArgSpelling(Compiler(entry), entry->shiftExpression());
+            auto folded = FoldCompileTimeValueArgSpelling(Compiler(entry), entry->shiftExpression(), /*fromScanner*/ true);
             if (!folded)
                 return "0";
             return *folded;
@@ -3554,7 +3561,7 @@ std::string ForwardRefScanner::ResolveForwardTypeArg(CFlatParser::TypeParameterE
                             return ParseDeclarationSpecifiers(d);
                         };
                     LexicalConstParserScope lexicalScope(&parseType);
-                    if (auto folded = FoldCompileTimeValueArgSpelling(Compiler(entry), typeSpec->genericIdentifier()))
+                    if (auto folded = FoldCompileTimeValueArgSpelling(Compiler(entry), typeSpec->genericIdentifier(), /*fromScanner*/ true))
                         return *folded;
                     if (auto member = FoldQualifiedEnumMemberTypeArg(Compiler(entry),
                             typeSpec->qualifiedGenericIdentifier()))
@@ -4139,7 +4146,7 @@ void ForwardRefScanner::CollectGenericTemplateDecls(antlr4::RuleContext* ctx, bo
                                 valueParams.push_back(ValueParameterTypeSpelling(entry));
                                 std::string defaultSpelling;
                                 if (auto* defExpr = entry->valueParameterDeclaration()->shiftExpression())
-                                    if (auto folded = FoldCompileTimeValueArgSpelling(compiler, defExpr))
+                                    if (auto folded = FoldCompileTimeValueArgSpelling(compiler, defExpr, /*fromScanner*/ true))
                                         defaultSpelling = *folded;
                                 valueDefaults.push_back(defaultSpelling);
                             }
@@ -5313,6 +5320,8 @@ void ForwardRefScanner::PreRegisterGlobals(CFlatParser::ExternalDeclarationConte
                 if (!inner || *inner <= 0) return;
                 type.ConstInnerDimensions.push_back(static_cast<uint64_t>(*inner));
             }
+            AppendAliasArrayDimensions(type.AliasArraySize,
+                type.AliasInnerDims, type.ConstInnerDimensions);
         }
         else if (type.AliasArraySize > 0)
         {
@@ -5347,6 +5356,9 @@ void ForwardRefScanner::PreRegisterGlobals(CFlatParser::ExternalDeclarationConte
                 auto size = FoldCompileTimeIntWide(compilerLLVM, direct->assignmentExpression());
                 if (!itemType.Pointer || !size || *size <= 0) continue;
                 itemType.ConstArraySize = static_cast<uint64_t>(*size);
+                itemType.ConstInnerDimensions.clear();
+                AppendAliasArrayDimensions(itemType.AliasArraySize,
+                    itemType.AliasInnerDims, itemType.ConstInnerDimensions);
             }
             const std::string resolvedTypeName = compilerLLVM->ResolveTypeAlias(itemType.TypeName);
             bool genericType = false;

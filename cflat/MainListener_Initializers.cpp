@@ -2104,12 +2104,13 @@ bool MainListener::EmitOneFieldInit(
             auto* c = llvm::dyn_cast<llvm::Constant>(val);
             if (c && compiler->IsStringLiteralConstant(c))
                 val = compiler->WrapStringLiteralAsString(val);
-            else if (compiler->GetFunction("operator string"))
+            else if (!compiler->VisibleOperatorCandidates("operator string", "char").empty())
             {
                 LLVMBackend::NamedVariable argNV;
                 argNV.Primary = val;
                 argNV.BaseType = val->getType();
-                val = compiler->CreateOverloadedFunctionCall("operator string", { argNV });
+                val = compiler->CreateOverloadedConversionOperatorCall(
+                    "operator string", { argNV }, "char");
             }
         }
         // A string-STRUCT source stored into an owning string field: deep-copy so the
@@ -3101,7 +3102,8 @@ llvm::Value* MainListener::ParseFieldDefaultInitializer(
             && !compiler->IsCoreUniqueType(field.TypeName)
             && val->getType() == cflat_llvm::PointerTo(compiler->builder->getInt8Ty())
             && compiler->GetDataStructure(field.TypeName).StructType != nullptr
-            && compiler->GetFunction("operator " + field.TypeName) != nullptr)
+            && !compiler->VisibleOperatorCandidates(
+                "operator " + field.TypeName, "char").empty())
         {
             val = compiler->CoerceCharPointerToString(val);
         }
@@ -4786,14 +4788,15 @@ void MainListener::CoerceElementToString(
         {
             strVal = compiler->WrapStringLiteralAsString(val);
         }
-        else if (compiler->GetFunction("operator string"))
+        else if (!compiler->VisibleOperatorCandidates("operator string", "char").empty())
         {
             LLVMBackend::NamedVariable argNV;
             argNV.Primary = val;
             argNV.BaseType = val->getType();
             argNV.TypeAndValue.TypeName = "char";
             argNV.TypeAndValue.Pointer = true;
-            strVal = compiler->CreateOverloadedFunctionCall("operator string", { argNV });
+            strVal = compiler->CreateOverloadedConversionOperatorCall(
+                "operator string", { argNV }, "char");
         }
         if (!strVal)
             return;
@@ -5899,6 +5902,14 @@ void MainListener::EmitFixedArrayLiteralStore(antlr4::ParserRuleContext* ctx,
             elements.push_back(llvm::ConstantInt::get(destArrTy->getElementType(), ch));
         }
         compiler->builder->CreateStore(llvm::ConstantArray::get(destArrTy, elements), alloc);
+}
+
+std::string MainListener::OwningWholeArrayCopyError(antlr4::ParserRuleContext* ctx,
+                                                    const LLVMBackend::TypeAndValue& tv)
+{
+    return std::format("cannot copy or move a whole fixed array '{}' - its element type '{}' owns "
+        "a resource. Assign the elements one by one instead.",
+        DescribeArrayShape(tv), SpellType(*Compiler(ctx), tv));
 }
 
 void MainListener::EmitFixedArrayValueCopy(antlr4::ParserRuleContext* ctx,
