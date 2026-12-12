@@ -19,6 +19,27 @@ expect_error("generic 'Pair' expects 3 type argument(s), but 1 were provided and
     int usePair() { Pair<int> p = default; return p.n(); }
 }
 
+// A wide default folds with C++ typing: int * int still overflows int (WIDEFOLD).
+expect_error("default for value parameter 'N' must be a compile-time constant") {
+    struct BadWideDefault<i64 N = 2000000000 * 2> { i64 n() { return N; } };
+}
+
+// Value arguments: int overflow, an int shift past its width and narrowing stay refused.
+struct WideArgSig<i64 K> { i64 v() { return K; } };
+struct WideArgU32<u32 K> { u32 v() { return K; } };
+expect_error("value argument '2000000000*2' does not fold to an integer") {
+    i64 wideIntOverflow() { WideArgSig<2000000000 * 2> s = default; return s.v(); }
+}
+expect_error("constant integer operation '<<' is undefined for folded values 1 and 40: use a wider left operand, e.g. '(i64)1 << 40' or '1L << 40' (shift count must be in [0, 32))") {
+    i64 wideIntShift() { WideArgSig<1 << 40> s = default; return s.v(); }
+}
+expect_error("value argument '9223372036854775808' does not fold to an integer") {
+    i64 wideBeyondI64() { WideArgSig<9223372036854775808> s = default; return s.v(); }
+}
+expect_error("value argument '4294967296' is outside the range of 'u32'") {
+    u32 wideNarrowU32() { WideArgU32<4294967296> s = default; return s.v(); }
+}
+
 extern int main()
 {
     return 0;

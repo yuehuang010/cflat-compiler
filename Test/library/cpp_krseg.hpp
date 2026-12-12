@@ -309,6 +309,57 @@ struct MRLast { int m(int* p, RI a) { return *p + a.v; } };
 struct MRTwo { int m(RI a, int* p, RI b) { return a.v + *p + b.v; } };
 struct MRStatic { static int m(RI a, int* p) { return a.v + *p; } };
 struct MRUnnamed { int m(RI a, int*) { return a.v + 3; } };
+struct MRDerived : MRPointer {};
+struct MRStaticDerived : MRStatic {};
+struct MROverload { int m(RI a, int* p) { return a.v + *p + 600; } int m(RI a, double d) { return 7; } };
+struct MROverloadDerived : MROverload {};
+// OVBRACE: the braced first argument fits every overload; the second argument alone decides.
+struct OvbOverload {
+    int m(RI a, int* p) { return a.v + *p + 100; }
+    int m(RI a, double d) { return a.v + 30 + (int)d; }
+    static int s(RI a, int* p) { return a.v + *p + 140; }
+    static int s(RI a, double d) { return a.v + 60 + (int)d; }
+};
+struct OvbOverloadDerived : OvbOverload {};
+inline int ovbf(RI a, int* p) { return a.v + *p + 180; }
+inline int ovbf(RI a, double d) { return a.v + 90 + (int)d; }
+// OVBRACE2: an imported const / constexpr 0 and `false` are no null pointer constants (C++11+).
+static const int ovbK0 = 0;
+constexpr int ovbKC0 = 0;
+inline int ovbl(RI a, int* p) { return a.v + *p + 200; }
+inline int ovbl(RI a, long long d) { return a.v + 70 + (int)d; }
+// OVBRACE2: a floating element narrows into the aggregate's int field.
+struct OvbRP { int* p; };
+inline int ovbr(OvbRP a, int k) { return 70 + k; }
+inline int ovbr(RI a, int k) { return a.v + 40 + k; }
+inline int ovbr1(RI a) { return a.v + 41; }
+// DERIVBR: a const scalar beside a brace list through an inherited member binds as const (clang).
+struct OvbOverloadDerived2 : OvbOverloadDerived {};
+struct OvbRefOverload { int m(RI a, int& r) { return a.v + 10; } int m(RI a, double d) { return a.v + 20 + (int)d; } };
+struct OvbRefOverloadDerived : OvbRefOverload {};
+struct OvbRefOnly { int m(RI a, int& r) { return a.v + r; } };
+struct OvbRefOnlyDerived : OvbRefOnly {};
+struct OvbRvalOnly { int m(RI a, int&& r) { return a.v + r; } };
+struct OvbRvalOnlyDerived : OvbRvalOnly {};
+// DIRECTBR: reference-binding overloads beside a brace argument, in both declaration orders (clang ranks).
+enum DbE { DbEA = 1, DbEB = 2 };
+struct DbK { int v; };
+struct DirBr {
+    int r(RI a, int&& p) { p = 7; return a.v + 20; }
+    int r(RI a, const int& p) { return a.v + 21; }
+    int e(RI a, DbE& x) { x = DbEB; return a.v + 70; }
+    int e(RI a, const DbE& x) { return a.v + 71; }
+    int c(RI a, DbK& k) { k.v = 9; return a.v + 40; }
+    int c(RI a, const DbK& k) { return a.v + 41; }
+    int mv(RI a, int&& p) { p = 8; return a.v + 50; }
+};
+struct DirBrRev {
+    int m(RI a, const int& p) { return a.v + 12; }
+    int m(RI a, int& p) { p = 42; return a.v + 11; }
+    int r(RI a, const int& p) { return a.v + 21; }
+    int r(RI a, int&& p) { p = 7; return a.v + 20; }
+};
+struct DirBrDerived : DirBr {};
 inline int fb(RI a, int& k) { return a.v + k; }
 inline int fbp(RI a, int* p) { return a.v + *p; }
 inline int fbc(RI a, const int& k) { return a.v + k; }

@@ -1075,7 +1075,40 @@ namespace cxxcall
     struct CtorValue { int value; CtorValue(int x) : value(20 + x) {} };
     struct CtorForward { int value; template <class T> CtorForward(T& x) : value(30 + (int)x) {} };
     struct CtorOver { int value; CtorOver(int& x) : value(40 + x) {} CtorOver(const int& x) : value(50 + x) {} };
-    enum CtorE { CtorEOne = 1 };
+    enum CtorE { CtorEOne = 1, CtorESix = 6 };
+    // CONSTKO: `int&` beside a by-value or `const E&` sibling; the `int&` one writes through its source.
+    struct CtorOverDouble { int value; CtorOverDouble(int& x) : value(40 + x) { x = 99; } CtorOverDouble(double d) : value(20 + (int)d) {} };
+    struct CtorOverEnum { int value; CtorOverEnum(CtorE& x) : value(40 + (int)x) {} CtorOverEnum(const CtorE& x) : value(50 + (int)x) {} };
+    // CONSTENUM r2: aggregates (no constructor) a scalar field init `{f = v}` brace-elides into.
+    struct CtorAggInt { int value; };
+    struct CtorAggPair { int a; int b; };
+    struct CtorAggNest { CtorAggInt inner; int z; };
+    struct CtorAggBase : CtorAggInt { int w; };
+    struct CtorAggDouble { double d; };
+    struct CtorAggChar { char c; };
+    inline int ctorAggCtorCount = 0, ctorAggDtorCount = 0;
+    struct CtorAggCounted
+    {
+        int v;
+        CtorAggCounted(int x) : v(x) { ++ctorAggCtorCount; }
+        CtorAggCounted(const CtorAggCounted& o) : v(o.v) { ++ctorAggCtorCount; }
+        ~CtorAggCounted() { ++ctorAggDtorCount; }
+    };
+    struct CtorAggOwner { CtorAggCounted dc; int k; };
+    inline CtorAggOwner ctorAggOwner() { return CtorAggOwner{ CtorAggCounted(1), 0 }; }
+    inline int ctorAggCtors() { return ctorAggCtorCount; }
+    inline int ctorAggDtors() { return ctorAggDtorCount; }
+    struct CtorAggFloat { float f; };
+    struct CtorAggDefCounted
+    {
+        int v;
+        CtorAggDefCounted() : v(-1) { ++ctorAggCtorCount; }
+        CtorAggDefCounted(int x) : v(x) { ++ctorAggCtorCount; }
+        CtorAggDefCounted(const CtorAggDefCounted& o) : v(o.v) { ++ctorAggCtorCount; }
+        ~CtorAggDefCounted() { ++ctorAggDtorCount; }
+    };
+    struct CtorAggDefOwner { CtorAggDefCounted dc; int k; };
+    struct CtorAggArrayAge { CtorAggDefCounted dd; int k; };
     struct CtorEnumMut { int value; CtorEnumMut(CtorE& x) : value((int)x) {} };
     struct CtorClassObj { int value; };
     inline const CtorClassObj& ctorConstObject() { static CtorClassObj value{6}; return value; }

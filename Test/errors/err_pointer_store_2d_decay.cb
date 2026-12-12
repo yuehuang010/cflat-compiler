@@ -1,0 +1,39 @@
+// PTRSTORE: a whole 2-D (or deeper) fixed array stored into an element pointer is refused (clang
+// refuses: the array decays to a pointer to its first row). `&m[0][0]` and a cast stay legal.
+struct PsD { int x; };
+int[2][2] r2Grid = default;
+
+expect_error("cannot convert 'int[2][2]' to 'int*'") {
+    int* r2Return() { return r2Grid; }
+}
+
+extern int main(int argc, char** argv)
+{
+    int[2][2] ok = default;
+    int* first = &ok[0][0];
+    int* cast = (int*)ok;
+    expect_error("cannot convert 'int[2][2]' to 'int*'") {
+        int[2][2] m = default;
+        int* p = m;
+    }
+    expect_error("cannot convert 'PsD[2][2]' to 'PsD*'") {
+        PsD[2][2] d = default;
+        PsD* q = d;
+    }
+    expect_error("cannot convert 'int[2][2][2]' to 'int*'") {
+        int[2][2][2] c3 = default;
+        int* r = c3;
+    }
+    // r2: `const int*` target, a named array in the hint, a `return`, and a ?: join of 2-D and 1-D arms.
+    expect_error("cannot convert 'int[2][2]' to 'const int*': a multi-dimensional array decays to a pointer to its first row. Use '&grid[0][0]'") {
+        int[2][2] grid = default;
+        const int* cp = grid;
+    }
+    expect_error("cannot convert 'int[2][2]' to 'int*'") {
+        bool c = argc > 0;
+        int[2][2] m = default;
+        int[4] n = default;
+        int* q = c ? m : n;
+    }
+    return first == cast ? 0 : 1;
+}

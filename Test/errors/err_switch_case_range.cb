@@ -69,6 +69,39 @@ extern int main()
         enum ErrEnumAstro : u64 { EA_V = 10000000000000000000000000000000000000000 };
     }
 
+    // A second default (or `_` arm) overwrote the first block: the verifier saw an unterminated block.
+    expect_error("duplicate default label in switch") {
+        int dd = 2;
+        switch (dd) { default: dd = 1; break; default: dd = 3; break; }
+    }
+
+    expect_error("duplicate default label in switch") {
+        int da = 2;
+        switch (da) { case 1 => da = 0; default => da = 1; default => da = 3; }
+    }
+
+    expect_error("duplicate default label in switch") {
+        int dw = 2;
+        switch (dw) { case 1 => dw = 0; default => dw = 1; case _ => dw = 3; }
+    }
+
+    // Duplicate string labels were accepted with the second arm dead; "a" and "\x61" are one label.
+    expect_error("duplicate case label '\"\\x61\"' in switch") {
+        string ds = "a";
+        switch (ds) { case "a": return 1; case "\x61": return 2; default: return 0; }
+    }
+
+    // 128-bit labels: pre-fix a u128 label past 2^64 truncated, and an i64 operand silently took 2^100 as 0.
+    expect_error("duplicate case label '18446744073709551616' in switch") {
+        u128 du = 0;
+        switch (du) { case 18446744073709551616: return 1; case 18446744073709551616: return 2; default: return 0; }
+    }
+
+    expect_error("case label '1267650600228229401496703205376' does not fit the switch operand type 'i64'") {
+        i64 dl = 0;
+        switch (dl) { case 1267650600228229401496703205376: return 1; default: return 0; }
+    }
+
     return 0;
 }
 

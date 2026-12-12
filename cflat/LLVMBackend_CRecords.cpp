@@ -2558,6 +2558,7 @@ bool LLVMBackend::RefuseCxxAnonEnumeratorClash(const std::string& name, const st
             cxxBindingRefusals_[member] = std::format("'{}' is ambiguous: {}", member, reason);
             globalNamedVariable.erase(member);
             constGlobalInts_.erase(member);
+            constGlobalIntTypes_.erase(member);
         };
         withdraw(name);
         for (const auto& [member, file] : cxxAnonEnumeratorFiles_)
@@ -2635,6 +2636,7 @@ bool LLVMBackend::NoteCxxGroupStatic(const CGlobalEntry& e, bool folded, const s
                 base(prev.importHeader), base(importHeader));
         globalNamedVariable.erase(e.name);
         constGlobalInts_.erase(e.name);
+        constGlobalIntTypes_.erase(e.name);
         cxxGroupStatics_.erase(it);
         return true;
 }
@@ -2747,13 +2749,35 @@ void LLVMBackend::RegisterCGlobals(const std::vector<CGlobalEntry>& globals, con
                     continue;
                 }
             }
+            // A C header static's own storage (CFlat's private copy, not the .c object's).
+            else if (e.isCHeaderStatic && e.hasStaticInit)
+            {
+                llvm::Type* valueType = GetType(tv);
+                if (e.isStringInit)
+                    init = llvm::cast<llvm::Constant>(CreateGlobalString(".str", e.stringValue));
+                else if (valueType->isIntegerTy())
+                    init = llvm::ConstantInt::get(valueType,
+                        llvm::APInt(valueType->getIntegerBitWidth(), (uint64_t)e.constantValue,
+                                    /*isSigned=*/true, /*implicitTrunc=*/true));
+                else if (e.isFloatConstant && valueType->isFloatingPointTy())
+                    init = llvm::ConstantFP::get(valueType, e.floatValue);
+                else
+                    init = llvm::Constant::getNullValue(valueType);
+            }
 
             for (size_t pos = 0; (pos = e.name.find('.', pos)) != std::string::npos; ++pos)
                 RegisterNamespace(e.name.substr(0, pos));
             if (e.isCxxConstexpr || !e.linkageName.empty()) NoteCxxForeignNamespace(e.name);
+            const bool ownStorage = e.isCHeaderStatic && e.hasStaticInit && !isConstant;
             auto* global = CreateGlobalVariable(tv, init, /*threadLocal*/ false,
-                /*userAlign*/ 0, /*externalDecl*/ !isConstant, /*srcIsUnsigned*/ false,
+                /*userAlign*/ 0, /*externalDecl*/ !isConstant && !ownStorage, /*srcIsUnsigned*/ false,
                 e.linkageName);
+            if (global != nullptr && e.isCHeaderStatic && !global->isDeclaration())
+                global->setLinkage(llvm::GlobalValue::InternalLinkage);
+            // Marks CFlat's own copy: a folded const keeps this storage for '&G' (F1).
+            if (global != nullptr && e.isCHeaderStatic)
+                global->setMetadata("cflat.c-header-static",
+                    llvm::MDNode::get(*context, llvm::MDString::get(*context, "true")));
             if (e.isDllImport && global != nullptr && global->isDeclaration())
                 global->setDLLStorageClass(llvm::GlobalValue::DLLImportStorageClass);
             if (global != nullptr && !e.fromCxxHeader) cGlobalSymbols_.insert(global->getName().str());
@@ -4716,17 +4740,17 @@ void LLVMBackend::RegisterCRecords(std::vector<CRecordEntry>& records, const std
             for (const auto& tv : fields) { if (tv.IsBitfield) { anyBitfields = true; break; } }
             // A synthetic anonymous member of a C++ record is not itself isCxx, but carries
             // clang's size so a [[no_unique_address]] member inside it takes this layout too.
-            const bool clangZeroSizeLayout = (r.isCxx || r.sizeBytes != 0) && !generated
+            bool clangZeroSizeLayout = (r.isCxx || r.sizeBytes != 0) && !generated
                 && !r.isUnion && std::any_of(r.fields.begin(), r.fields.end(),
                     [](const CRecordFieldEntry& f) { return f.isZeroSize; });
             const bool hasZeroSizeFields = clangZeroSizeLayout && !anyBitfields;
             const bool hasPromotedFields = r.isCxx && !generated
                 && std::any_of(r.fields.begin(), r.fields.end(),
                     [](const CRecordFieldEntry& f) { return f.isPromoted; });
-            const bool hasSemanticOnlyFields = hasZeroSizeFields || (hasPromotedFields && !r.isUnion);
+            bool hasSemanticOnlyFields = hasZeroSizeFields || (hasPromotedFields && !r.isUnion);
             // With bitfields the zero-size members are lifted out before packing and appended
             // after the physical slots, so BitfieldInfo storage indices stay element indices.
-            const bool zeroSizeBitfields = clangZeroSizeLayout && anyBitfields;
+            bool zeroSizeBitfields = clangZeroSizeLayout && anyBitfields;
             std::vector<DeclTypeAndValue> liftedZeroSizeFields;
             std::vector<uint64_t> liftedZeroSizeOffsets;
             if (zeroSizeBitfields)
@@ -4818,6 +4842,132 @@ void LLVMBackend::RegisterCRecords(std::vector<CRecordEntry>& records, const std
                             module->getDataLayout().getABITypeAlign(ft).value());
                 cOverAligned = r.alignBytes > cMaxFieldAlign;
             }
+            bool fellBackToBlob = false;
+            if (r.fallbackToBlobOnLayoutMismatch && !r.isCxx && r.sizeBytes != 0)
+            {
+                std::vector<llvm::Type*> probeFields;
+                probeFields.reserve(fields.size());
+                for (const auto& field : fields)
+                {
+                    llvm::Type* type = GetType(field);
+                    if (type == nullptr || !type->isSized())
+                    {
+                        probeFields.clear();
+                        break;
+                    }
+                    probeFields.push_back(type);
+                }
+
+                llvm::StructType* probeType = nullptr;
+                uint64_t probeUserAlign = 0;
+                if (probeFields.size() == fields.size())
+                {
+                    if (r.isUnion)
+                    {
+                        const bool probeUnionClangAlign = r.isPacked || anyBitfields;
+                        probeUserAlign = probeUnionClangAlign || cOverAligned ? r.alignBytes : 0;
+                        uint64_t maxSize = 1;
+                        llvm::Align maxAlign(1);
+                        for (size_t i = 0; i < probeFields.size(); ++i)
+                        {
+                            llvm::Type* type = probeFields[i];
+                            maxSize = std::max<uint64_t>(maxSize,
+                                module->getDataLayout().getTypeAllocSize(type));
+                            maxAlign = std::max(maxAlign,
+                                module->getDataLayout().getABITypeAlign(type));
+                            probeUserAlign = std::max<uint64_t>(probeUserAlign,
+                                fields[i].UserAlignValue);
+                        }
+                        if (probeUserAlign > 1)
+                            maxSize = llvm::alignTo(maxSize, probeUserAlign);
+                        if (probeUnionClangAlign && probeUserAlign >= 1
+                            && maxAlign.value() > probeUserAlign)
+                            maxAlign = llvm::Align(probeUserAlign);
+                        llvm::Type* alignType = maxAlign.value() == 8 ? builder->getInt64Ty()
+                            : maxAlign.value() == 4 ? builder->getInt32Ty()
+                            : maxAlign.value() == 2 ? builder->getInt16Ty() : builder->getInt8Ty();
+                        const uint64_t elemSize = module->getDataLayout().getTypeAllocSize(alignType);
+                        auto* bodyType = llvm::ArrayType::get(alignType,
+                            (maxSize + elemSize - 1) / elemSize);
+                        std::vector<llvm::Type*> unionFields{ bodyType };
+                        probeType = llvm::StructType::get(*context, unionFields);
+                    }
+                    else
+                    {
+                        probeUserAlign = r.isPacked || clangZeroSizeLayout || cBitfieldOffsetLayout
+                            || cOverAligned ? r.alignBytes : 0;
+                        const uint64_t physicalAlignment =
+                            (cBitfieldOffsetLayout && !r.isPacked) || cOverAligned ? r.alignBytes : 0;
+                        if (probeUserAlign > 1)
+                        {
+                            auto* naturalType = llvm::StructType::get(*context, probeFields, r.isPacked);
+                            const uint64_t natural = module->getDataLayout().getTypeAllocSize(naturalType);
+                            const uint64_t padded = llvm::alignTo(natural, probeUserAlign);
+                            if (padded > natural)
+                                probeFields.push_back(llvm::ArrayType::get(builder->getInt8Ty(),
+                                                                           padded - natural));
+                        }
+                        if (physicalAlignment > 1)
+                        {
+                            llvm::IntegerType* alignType = physicalAlignment >= 16 ? builder->getInt128Ty()
+                                : physicalAlignment >= 8 ? builder->getInt64Ty()
+                                : physicalAlignment >= 4 ? builder->getInt32Ty()
+                                : physicalAlignment >= 2 ? builder->getInt16Ty()
+                                : builder->getInt8Ty();
+                            probeFields.push_back(llvm::ArrayType::get(alignType, 0));
+                        }
+                        probeType = llvm::StructType::get(*context, probeFields, r.isPacked);
+                    }
+                }
+
+                auto layoutIt = dataStructures.find(r.name);
+                if (probeType != nullptr && layoutIt != dataStructures.end())
+                {
+                    auto& data = layoutIt->second;
+                    llvm::StructType* oldType = data.StructType;
+                    auto oldFields = data.StructFields;
+                    auto oldBitfields = data.Bitfields;
+                    const uint64_t oldUserAlign = data.UserRequestedAlignment;
+                    const bool oldOffsetLayout = data.CxxOffsetLayout;
+                    data.StructType = probeType;
+                    data.StructFields = fields;
+                    data.Bitfields = packedBitfields;
+                    if (probeUserAlign > 1) data.UserRequestedAlignment = probeUserAlign;
+                    data.CxxOffsetLayout = false;
+                    const std::string mismatch = VerifyImportedRecordLayout(r);
+                    data.StructType = oldType;
+                    data.StructFields = std::move(oldFields);
+                    data.Bitfields = std::move(oldBitfields);
+                    data.UserRequestedAlignment = oldUserAlign;
+                    data.CxxOffsetLayout = oldOffsetLayout;
+                    if (!mismatch.empty())
+                    {
+                        uint64_t blobAlign = r.alignBytes == 0 ? 1 : r.alignBytes;
+                        if (blobAlign > 8) blobAlign = 8;
+                        while (blobAlign > 1 && r.sizeBytes % blobAlign != 0) blobAlign /= 2;
+                        const uint64_t blobCount = r.sizeBytes / blobAlign;
+                        if (blobCount != 0)
+                        {
+                            DeclTypeAndValue blob;
+                            blob.TypeName = blobAlign == 8 ? "u64" : blobAlign == 4 ? "u32"
+                                : blobAlign == 2 ? "u16" : "u8";
+                            blob.ConstArraySize = blobCount;
+                            fields.assign(1, std::move(blob));
+                            packedBitfields.clear();
+                            prePackFields.clear();
+                            liftedZeroSizeFields.clear();
+                            liftedZeroSizeOffsets.clear();
+                            anyBitfields = false;
+                            cBitfieldOffsetLayout = false;
+                            cOverAligned = false;
+                            clangZeroSizeLayout = false;
+                            zeroSizeBitfields = false;
+                            hasSemanticOnlyFields = false;
+                            fellBackToBlob = true;
+                        }
+                    }
+                }
+            }
             if (r.isUnion)
             {
                 const bool cUnionClangAlign = !r.isCxx && (r.isPacked || anyBitfields);
@@ -4884,6 +5034,14 @@ void LLVMBackend::RegisterCRecords(std::vector<CRecordEntry>& records, const std
                     if (auto it = dataStructures.find(r.name); it != dataStructures.end())
                         cxxOpaqueFieldOwners_[it->second.StructType] = r.name;
             }
+            if (fellBackToBlob)
+                if (auto it = dataStructures.find(r.name); it != dataStructures.end())
+                {
+                    it->second.Bitfields.clear();
+                    it->second.CxxOffsetLayout = false;
+                    it->second.CxxFieldOffsets.clear();
+                    it->second.CxxFieldElements.clear();
+                }
             if (!tooDeepFields.empty())
                 if (auto it = dataStructures.find(r.name); it != dataStructures.end())
                     tooDeepOpaqueFields_[it->second.StructType] = tooDeepFields;
@@ -5430,6 +5588,20 @@ bool LLVMBackend::IsCxxMultiDimArrayClassPointerConversion(const TypeAndValue& d
             && !dest.IsArrayView && !dest.IsFunctionPointer && dest.ConstArraySize == 0
             && !src.TypeName.empty() && src.TypeName != dest.TypeName
             && IsCxxRecord(src.TypeName) && IsCxxRecord(dest.TypeName);
+}
+
+bool LLVMBackend::IsMultiDimArrayElementPointerStore(const TypeAndValue& src,
+                                                      const TypeAndValue& dest) const
+{
+        if (src.Pointer || src.IsArrayView || src.ElemPointer || src.ConstArraySize <= 0
+            || src.ConstInnerDimensions.empty() || src.IsSimd || src.IsInterface
+            || src.IsInterfacePointer || src.IsFunctionPointer)
+            return false;
+        if (!dest.Pointer || dest.ValuePointerDepth() != 1 || dest.ElemPointer || dest.IsArrayView
+            || dest.IsFunctionPointer || dest.IsSimd || dest.ConstArraySize != 0
+            || !dest.ConstInnerDimensions.empty() || ResolveTypeAlias(dest.TypeName) == "void")
+            return false;
+        return !IsCxxMultiDimArrayClassPointerConversion(dest, src);
 }
 
 bool LLVMBackend::RejectCxxMultiDimArrayClassPointerStore(const TypeAndValue& dest,
@@ -8115,6 +8287,7 @@ void LLVMBackend::RegisterCxxClassMembers(const CRecordEntry& r, const std::stri
                         reaching[0], reaching[1]);
                     globalNamedVariable.erase(regName);
                     constGlobalInts_.erase(regName);
+                    constGlobalIntTypes_.erase(regName);
                     continue;
                 }
             }
@@ -10188,7 +10361,7 @@ void LLVMBackend::RegisterCMacroAliases(const std::vector<CMacroEntry>& macros,
 
 // Two identifiers side by side (`X DIR`, a token-pasting body) are no expression.
 
-bool LLVMBackend::TranslateMacroBody(const CFunctionMacroEntry& m, std::string& out)
+bool LLVMBackend::TranslateMacroBody(const CFunctionMacroEntry& m, std::string& out, bool selfNamesFunction)
 {
         std::unordered_set<std::string> paramSet(m.params.begin(), m.params.end());
         out.clear();
@@ -10223,6 +10396,7 @@ bool LLVMBackend::TranslateMacroBody(const CFunctionMacroEntry& m, std::string& 
             std::string bare = spelling;
             std::erase_if(bare, [](char ch) { return std::isspace((unsigned char)ch); });
             if (paramSet.count(bare) != 0) return false;
+            if (selfNamesFunction && bare == m.name) return false;   // `(NAME)(...)` calls the function
             TypeAndValue mapped;
             if (!MapCTypeToTypeAndValue(spelling, mapped, /*cxxBoundary*/ false)
                 && !MapCTypeToTypeAndValue(spelling, mapped, /*cxxBoundary*/ true))
@@ -10267,6 +10441,20 @@ bool LLVMBackend::TranslateMacroBody(const CFunctionMacroEntry& m, std::string& 
                 size_t j = i;
                 while (j < s.size() && std::isspace((unsigned char)s[j])) ++j;
                 bool isCall = (j < s.size() && s[j] == '(');
+                if (selfNamesFunction && ident == m.name)
+                {
+                    // C never re-expands a macro inside its own body: the name is the function.
+                    // Spelled `(NAME)` so the call-site macro dispatch leaves it alone.
+                    size_t before = out.size();
+                    while (before > 0 && std::isspace((unsigned char)out[before - 1])) --before;
+                    const bool wrapped = before > 0 && out[before - 1] == '(' && j < s.size() && s[j] == ')';
+                    size_t k = j + 1;
+                    while (wrapped && k < s.size() && std::isspace((unsigned char)s[k])) ++k;
+                    pendingCallParen = isCall || (wrapped && k < s.size() && s[k] == '(');
+                    out += wrapped ? ident : "(" + ident + ")";
+                    hasContent = true;
+                    continue;
+                }
                 if (isCall)
                 {
                     if (!functionTable.count(ident)) return false;   // unknown callee: drop
@@ -10425,6 +10613,23 @@ bool LLVMBackend::TranslateMacroBody(const CFunctionMacroEntry& m, std::string& 
                 char prev = out[prevPos - 1];
                 if (std::isalnum((unsigned char)prev) || prev == '_') { ++pos; continue; }
             }
+            // The argument list of a `(NAME)(...)` self-call is not a grouping paren.
+            auto followsSelfCallee = [&]() {
+                size_t k = prevPos;
+                auto skipBack = [&]() { while (k > 0 && std::isspace((unsigned char)out[k - 1])) --k; };
+                if (k == 0 || out[k - 1] != ')') return false;
+                --k;
+                skipBack();
+                if (k < m.name.size() || out.compare(k - m.name.size(), m.name.size(), m.name) != 0) return false;
+                k -= m.name.size();
+                skipBack();
+                return k > 0 && out[k - 1] == '(';
+            };
+            if (selfNamesFunction && followsSelfCallee())
+            {
+                ++pos;
+                continue;
+            }
             size_t inner = pos + 1;
             while (inner < out.size() && std::isspace((unsigned char)out[inner])) ++inner;
             if (inner >= out.size() ||
@@ -10440,7 +10645,8 @@ bool LLVMBackend::TranslateMacroBody(const CFunctionMacroEntry& m, std::string& 
             while (after < out.size() && std::isspace((unsigned char)out[after])) ++after;
             if (after >= out.size() || out[after] != ')') { ++pos; continue; }
             const std::string innerName = out.substr(inner, identEnd - inner);
-            if (!paramSet.count(innerName) && translatedCastTypes.count(innerName))
+            if ((!paramSet.count(innerName) && translatedCastTypes.count(innerName))
+                || (selfNamesFunction && innerName == m.name))
             {
                 ++pos;
                 continue;
@@ -10751,12 +10957,12 @@ std::string LLVMBackend::CMacroArgumentError(const std::string& name, size_t arg
             const size_t uses = uncond[a] + cond[a];
             if (uses == 0 && unev[a] == 0)
                 return LocalizeMessage("macro '{}' drops argument '{}'; an argument with side effects would be evaluated where C does not evaluate it",
-                                       { name, shown });
+                                       { def.name, shown });
             if (uses <= 1)
                 return LocalizeMessage("macro '{}' uses argument '{}' only in a conditional or unevaluated position; an argument with side effects would be evaluated a different number of times than in C",
-                                       { name, shown });
+                                       { def.name, shown });
             return LocalizeMessage("macro '{}' uses argument '{}' {} times; an argument with side effects would be evaluated a different number of times than in C",
-                                   { name, shown, std::to_string(uses) });
+                                   { def.name, shown, std::to_string(uses) });
         }
         return {};
 }
@@ -10767,12 +10973,53 @@ void LLVMBackend::RegisterCFunctionMacros(const std::vector<CFunctionMacroEntry>
 {
         if (funcMacros.empty()) return;
 
+        // A macro and an inline function from one header: C expands `NAME(...)` and keeps every
+        // other use of the name for the function, so the macro gets its own template name.
+        auto shadowsSameHeaderInline = [&](const CFunctionMacroEntry& m) {
+            const std::filesystem::path macroFile =
+                std::filesystem::path(m.file.empty() ? fileForLsp : m.file).lexically_normal();
+            if (m.variadic || macroFile.empty() || globalNamedVariable.count(m.name) != 0)
+                return false;
+            if (auto c = cInlineBodyRequests_.find(m.name); c != cInlineBodyRequests_.end())
+                return std::filesystem::path(c->second.header).lexically_normal() == macroFile;
+            auto cxx = cxxFunctionSignatures_.find(m.name);
+            return cxx != cxxFunctionSignatures_.end()
+                && std::any_of(cxx->second.begin(), cxx->second.end(), [&](const CSigEntry& sig) {
+                       return sig.isInline && !sig.file.empty()
+                           && std::filesystem::path(sig.file).lexically_normal() == macroFile;
+                   });
+        };
+
         std::string generated;
         generated.reserve(funcMacros.size() * 60);
         size_t accepted = 0, rejected = 0, skipped = 0;
 
         for (const auto& m : funcMacros)
         {
+            const bool shadow = functionTable.count(m.name) != 0 && shadowsSameHeaderInline(m);
+            if (shadow)
+            {
+                std::string translatedBody;
+                if (m.params.empty() || !std::all_of(m.params.begin(), m.params.end(), IsPlainCFlatIdentifier)
+                    || !TranslateMacroBody(m, translatedBody, true) || HasAdjacentIdentifiers(translatedBody))
+                {
+                    ++skipped;
+                    if (verbose) std::cout << std::format("[verbose]   skip macro {}: same-name inline function, body not translated\n", m.name);
+                    continue;
+                }
+                const std::string templateName = "__cflat_cmacro_" + m.name;
+                cMacroShadowTemplates_[m.name] = templateName;
+                cMacroDefs_.insert_or_assign(templateName, m);
+                generated += "auto " + templateName + "<";
+                for (size_t i = 0; i < m.params.size(); ++i)
+                    generated += (i ? ", T" : "T") + std::to_string(i);
+                generated += ">(";
+                for (size_t i = 0; i < m.params.size(); ++i)
+                    generated += (i ? ", T" : "T") + std::to_string(i) + " " + m.params[i];
+                generated += ") { return (" + translatedBody + "); }\n";
+                ++accepted;
+                continue;
+            }
             if (functionTable.count(m.name) ||
                 globalNamedVariable.count(m.name))
             {

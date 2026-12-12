@@ -4994,7 +4994,8 @@ llvm::Value* LLVMBackend::LowerAliasByPointerArg(const NamedVariable& arg,
 {
         RejectCxxConstLvalueReferenceBinding(param, arg);
         // A bitfield has no address: a non-const lvalue reference never binds it (clang).
-        if (arg.BitfieldStorage != nullptr && !param.IsRvalueRef && !param.CxxConstRef())
+        if (arg.BitfieldStorage != nullptr && param.IsAlias && !param.IsRvalueRef && !param.CxxConstRef()
+            && !param.IsConstObject())
         {
             LogErrorMessage("the parameter '{}' is a non-const reference and cannot bind a bitfield",
                             { param.VariableName });
@@ -5154,7 +5155,13 @@ llvm::Value* LLVMBackend::LowerAliasByPointerArg(const NamedVariable& arg,
         llvm::Value* sameSlot = arg.Storage;
         if (sameSlot == nullptr && !arg.TypeAndValue.Pointer && IsCxxFoldedConstObject(arg))
             sameSlot = CxxFoldedObjectStorage(arg.CxxFoldedConstGlobal);
-        if (sameSlot != nullptr && arg.BaseType == paramTy && sameReferentType
+        const bool cxxFunctionReferenceParam = param.IsFunctionPointer && param.Pointer
+            && !param.IsCxxRefToPointer && (param.IsAlias || param.IsRvalueRef);
+        const bool functionReferenceValue = IsCxxFunctionReferenceLvalue(arg)
+            || arg.CxxFunctionReferenceStorageIsCode || arg.IsCxxFunctionReferenceValue
+            || ((!arg.TypeAndValue.IsAlias || cxxFunctionReferenceParam)
+                && IsCxxFunctionReferenceArgument(arg));
+        if (!functionReferenceValue && sameSlot != nullptr && arg.BaseType == paramTy && sameReferentType
             && !arg.TypeAndValue.IsInterface)
             return sameSlot;
         llvm::Value* value = arg.Primary != nullptr ? arg.Primary : LoadArgStorage(arg);

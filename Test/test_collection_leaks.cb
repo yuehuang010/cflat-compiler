@@ -3565,6 +3565,22 @@ extern int main()
         total++; passed += Test("dict<str,str> count", d.count(), 2);
     }
 
+    // A miss through operator[] inserts default(V) and the dictionary owns the key and value;
+    // get() inserts nothing. Everything is freed at scope end.
+    {
+        u64 before = HeapAudit.reportLeaks();
+        bool clean = false;
+        {
+            dictionary<string, string> d = default;
+            d["three"] = "owned fallback string buffer".copy();
+            bool firstDefault = d["nope"] == "";
+            bool secondDefault = d.get("later") == "";
+            clean = d.count() == 2 && d["three"] == "owned fallback string buffer" && firstDefault && secondDefault;
+        }
+        total++; passed += Test("dict operator[] miss inserts string", clean, true);
+        total++; passed += Test("dict operator[] miss string released at scope end", HeapAudit.reportLeaks() == before, true);
+    }
+
     // === Bug 3b: dictionary with a NESTED container value (list<string>) ===
     // The headline double-free case: V owns buffers transitively. add()/set() must move.
     {

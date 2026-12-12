@@ -556,6 +556,66 @@ static std::string PointerStars(const LLVMBackend::TypeAndValue& tv)
     return std::string(std::max(tv.ValuePointerDepth(), 1), '*');
 }
 
+// The declared (canonical) scalar name of a bit-field operand, or "" when the carrier lost it.
+static std::string BitfieldDeclaredName(const LLVMBackend& backend, const LLVMBackend::NamedVariable& arg)
+{
+    // The carrier can drop the declared name; the original operand type still spells it.
+    std::string declared = arg.TypeAndValue.TypeName;
+    if (declared.empty() && arg.HasOriginalArgumentType) declared = arg.OriginalArgumentType.TypeName;
+    if (declared.empty()) return "";
+    return CanonicalPrimitiveTypeName(backend.ResolveTypeAlias(declared));
+}
+
+// A bit-field binds a scalar reference only when its declared type IS the referent (clang). Any other
+// referent takes a converted prvalue: an rvalue reference binds the temporary, a non-const lvalue does not.
+static bool BitfieldConvertsToReferent(const LLVMBackend& backend, const LLVMBackend::NamedVariable& arg,
+                                       const LLVMBackend::TypeAndValue& param)
+{
+    if (!arg.IsBitfieldLvalue || !(param.IsAlias || param.IsRvalueRef) || param.IsCxxRefToPointer)
+        return false;
+    const LLVMBackend::TypeAndValue referent = LLVMBackend::ScalarArgumentReferent(param);
+    if (referent.Pointer || referent.ElemPointer || referent.TypeName.empty()) return false;
+    const std::string declared = BitfieldDeclaredName(backend, arg);
+    return !declared.empty()
+        && declared != CanonicalPrimitiveTypeName(backend.ResolveTypeAlias(referent.TypeName));
+}
+
+// The LLVM integer type of a bit-field's declared type (the read value is widened to its storage word).
+static llvm::Type* BitfieldDeclaredIntegerType(const LLVMBackend& backend, const LLVMBackend::NamedVariable& arg)
+{
+    const std::string declared = BitfieldDeclaredName(backend, arg);
+    if (declared.empty()) return nullptr;
+    LLVMBackend::TypeAndValue probe;
+    probe.TypeName = declared;
+    llvm::Type* type = probe.IsInteger() > 0 ? backend.GetType(probe) : nullptr;
+    return type != nullptr && type->isIntegerTy() ? type : nullptr;
+}
+
+// The converted copy of a bit-field: a prvalue of its declared type, with no lvalue provenance left.
+static void MakeBitfieldPrvalue(LLVMBackend::NamedVariable& arg, llvm::Type* declaredType)
+{
+    arg.IsBitfieldLvalue = false;
+    arg.CxxLvalueKind = 0;
+    arg.IsRvalue = true;
+    arg.BitfieldStorage = nullptr;   // the value is already read; nothing addressable remains
+    // No TypeName: a scalar prvalue argument carries none, so it scores like an ordinary int prvalue
+    // (the named arm has no converted-temporary binding for `T&&`); BaseType keeps the declared width.
+    if (declaredType != nullptr) arg.BaseType = declaredType;
+}
+
+// A converted bit-field prvalue takes its declared integer width (the read value is widened to a storage word).
+void LLVMBackend::WidenBitfieldPrvalueToDeclared(NamedVariable& arg)
+{
+    llvm::Type* declaredType = BitfieldDeclaredIntegerType(*this, arg);
+    if (declaredType == nullptr || arg.Primary == nullptr || !arg.Primary->getType()->isIntegerTy())
+        return;
+    if (arg.Primary->getType() != declaredType)
+        arg.Primary = (arg.BitfieldUnsigned || arg.TypeAndValue.IsUnsignedInteger() == 1)
+            ? builder->CreateZExtOrTrunc(arg.Primary, declaredType)
+            : builder->CreateSExtOrTrunc(arg.Primary, declaredType);
+    arg.BaseType = declaredType;
+}
+
 static bool NormalizeCxxCharPointerJoin(const LLVMBackend& backend,
                                         LLVMBackend::NamedVariable& arg)
 {
@@ -2263,6 +2323,9 @@ std::string LLVMBackend::LiteralIdentityForOverload(std::string_view text, bool*
         if (value <= intMax + 1)
             return "int";
         const uint64_t i64Max = (uint64_t)std::numeric_limits<int64_t>::max();
+        // -2^63: the magnitude has no signed row, so clang types the negation unsigned long.
+        if (value == i64Max + 1)
+            return longBits_ == 64 ? "ulong" : "u64";
         if (value > i64Max + 1)
             return "";
         return longBits_ == 64 ? "long" : "i64";
@@ -2374,6 +2437,10 @@ int LLVMBackend::RankIntegerConversion(const std::string& argIdentity, const std
 {
         if (CanonicalPrimitiveTypeName(argIdentity) == CanonicalPrimitiveTypeName(paramIdentity))
             return 0;
+        // Native long / ulong rank just below exact as their same-width twin (i64 / u64 on LP64).
+        if (!cxxCandidate && (argIdentity == "long" || argIdentity == "ulong")
+            && CanonicalPrimitiveTypeName(CanonicalPointeeTypeName(argIdentity)) == CanonicalPrimitiveTypeName(paramIdentity))
+            return 1;
 
         TypeAndValue argType;
         argType.TypeName = argIdentity;
@@ -2394,7 +2461,9 @@ int LLVMBackend::RankIntegerConversion(const std::string& argIdentity, const std
         // conversion (LLP64 'long' -> 'long long' ties with 'long' -> 'unsigned long', as in clang).
         if (cxxCandidate)
             return kIntegerConversionCost;
-        return 1 + paramBits;
+        // Only the i64 / u64 pair: an unsigned narrow value takes the signed 64-bit target first.
+        const bool signedFirst = argUnsigned && argBits < 64 && CanonicalPointeeTypeName(paramIdentity) == "u64";
+        return 1 + paramBits + (signedFirst ? 1 : 0);
 }
 
 /*
@@ -3300,6 +3369,15 @@ std::vector<LLVMBackend::CxxConversionRank> LLVMBackend::RankCxxConversionSequen
                 if (NormalizeCxxCharPointerJoin(*this, normalizedCharPointerJoin))
                     argument = &normalizedCharPointerJoin;
             }
+            NamedVariable normalizedBitfield;
+            const bool bitfieldPrvalue = candidate.IsCxx
+                && BitfieldConvertsToReferent(*this, *argument, candidate.Parameters[i]);
+            if (bitfieldPrvalue)
+            {
+                normalizedBitfield = *argument;
+                MakeBitfieldPrvalue(normalizedBitfield, BitfieldDeclaredIntegerType(*this, *argument));
+                argument = &normalizedBitfield;
+            }
             const NamedVariable& arg = *argument;
             // A class pointer parameter bound as `void*` ranks as the class its spelling names.
             TypeAndValue spelledClassParam;
@@ -3321,6 +3399,24 @@ std::vector<LLVMBackend::CxxConversionRank> LLVMBackend::RankCxxConversionSequen
             const TypeAndValue& param = spelledClassParam.TypeName.empty()
                 ? candidate.Parameters[i] : spelledClassParam;
             CxxConversionRank& out = ranks[i];
+            // An unconverted bit-field is an lvalue: a `T&&` of its declared type never binds it.
+            if (candidate.IsCxx && arg.IsBitfieldLvalue && param.IsRvalueRef && !param.IsCxxRefToPointer)
+            {
+                out.rank = kCxxNonViableRank;
+                out.cxxViable = false;
+                out.from = arg.TypeAndValue.TypeName;
+                continue;
+            }
+            // A bit-field converted to its referent is a prvalue: it never binds a non-const lvalue reference.
+            if (candidate.IsCxx && arg.BitfieldWidth != 0 && arg.CxxLvalueKind == 0 && param.IsAlias
+                && !param.IsRvalueRef && !param.IsCxxRefToPointer && !param.CxxConstRef()
+                && (CxxSpellingCv(CxxReferenceParameterSpelling(candidate, i)) & 1) == 0)
+            {
+                out.rank = kCxxNonViableRank;
+                out.cxxViable = false;
+                out.from = arg.TypeAndValue.TypeName;
+                continue;
+            }
             out.deepPointerOther = IsCxxDeepPointerNonExactParam(candidate, i, arg, param);
             // The carrier keeps a depth-3 argument's outermost const at its own level, where master's
             // shape check for void* no longer sees it; the conversion would drop that const.
@@ -4487,8 +4583,9 @@ std::vector<LLVMBackend::CxxConversionRank> LLVMBackend::RankCxxConversionSequen
                 else if (param.IsRvalueRef && !referentType.empty())
                 {
                     const std::string sourceType = argumentIdentity(arg);
+                    // A converted bit-field is a prvalue of its declared type: any scalar conversion binds it.
                     if ((!sourceType.empty() && sourceType != referentType
-                            && ClassifyScalarArgConversion(arg, scalarReferent) == ScalarArgConversion::Widen)
+                            && (bitfieldPrvalue || ClassifyScalarArgConversion(arg, scalarReferent) == ScalarArgConversion::Widen))
                         || (!sourceEnum.empty() && !at.IsScopedEnum))
                         to = referentType;
                 }
@@ -5358,6 +5455,32 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                     && arg.BaseType->isIntegerTy();
                 if (cxxPointerValueParam && cxxIntegerValue
                     && !IsNullPointerConstantArgument(arg, true))
+                {
+                    perfectMatch = false;
+                    promotionMatch = false;
+                    implicitMatch = false;
+                    break;
+                }
+                const bool cflatPointerValueParam = !candidate.IsCxx
+                    && (candidateParamItr->Pointer || candidateParamItr->IsFunctionPointer)
+                    && !candidateParamItr->IsArrayView;
+                auto scalarSourceType = arg.TypeAndValue;
+                if (scalarSourceType.TypeName.empty())
+                    scalarSourceType.TypeName = arg.InferSourceTypeName;
+                llvm::Type* scalarSourceLLVMType = arg.BaseType;
+                if (scalarSourceLLVMType == nullptr && arg.Primary != nullptr)
+                    scalarSourceLLVMType = arg.Primary->getType();
+                const bool cflatArithmeticValue = !arg.TypeAndValue.Pointer
+                    && !arg.TypeAndValue.ElemPointer && !arg.TypeAndValue.IsArrayView
+                    && arg.TypeAndValue.ConstArraySize == 0
+                    && ((scalarSourceLLVMType != nullptr
+                            && (scalarSourceLLVMType->isIntegerTy()
+                                || scalarSourceLLVMType->isFloatingPointTy()))
+                        || scalarSourceType.TypeName == "bool"
+                        || scalarSourceType.IsInteger() != -1
+                        || scalarSourceType.IsFloatingPoint() != -1);
+                if (cflatPointerValueParam && cflatArithmeticValue
+                    && !IsNullPointerConstantArgument(arg, false))
                 {
                     perfectMatch = false;
                     promotionMatch = false;
@@ -6721,6 +6844,17 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                             ? RankIntegerConversion("int", "long", candidate.IsCxx)
                             : RankIntegerConversion(argIdentity, paramIdentity, candidate.IsCxx);
                         if (ulongAlias && integerCost == 0) integerCost = 1;
+                        // A sizeof result is native i64 and also size_t: a parameter spelled exactly its
+                        // C identity binds it ranked-below-exact, so nu(ulong) beats nu(u64) as in clang.
+                        if (!candidate.IsCxx && nativeArith.empty() && integerCost > 1
+                            && !promotedNarrowArg && arg.BaseType != nullptr && arg.BaseType->isIntegerTy())
+                        {
+                            const std::string cIdentity = CxxArithIdentityForArgument(arg,
+                                arg.Primary != nullptr ? arg.Primary->getType() : arg.BaseType);
+                            if (!cIdentity.empty()
+                                && CanonicalPrimitiveTypeName(cIdentity) == CanonicalPrimitiveTypeName(paramIdentity))
+                                integerCost = 1;
+                        }
                         result = integerCost == 0 ? 0 : 1;
                         // A 64-bit suffixed literal into another 64-bit name is an integral conversion (clang), not identity;
                         // sets where another candidate also binds it are judged below (SuffixedLiteralConversionHasRival).
@@ -7733,12 +7867,64 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
             const std::vector<Result> one = { Result{ { pair.first[i] }, probe } };
             return !ComputeOverloadFunction(one).second.Parameters.empty();
         };
+        /*
+         * clang ranks native narrowing (`long` into `int`) as a conversion; CFlat refuses it. A refused
+         * native candidate that differs from a native winner only at integer arithmetic arguments the
+         * winner binds by conversion too ties it in C, so the call is ambiguous (nk(int) / nk(long long)
+         * with `l + 1`). Only arithmetic results (NativeArithIdentityForArgument) are judged; a method's
+         * receiver is argument 0 and identical across the overloads of one struct.
+         */
+        auto nativeNarrowingRival = [&](const Ranked& winner) -> const Result* {
+            const FunctionSymbol& won = winner.pair->second;
+            const std::vector<NamedVariable>& args = winner.pair->first;
+            if (won.IsCxx || won.Variadic || won.Parameters.size() != args.size())
+                return nullptr;
+            auto viable = [&](const Result* pair) {
+                return std::any_of(perfect.begin(), perfect.end(), [&](const Ranked& r) { return r.pair == pair; })
+                    || std::any_of(possible.begin(), possible.end(), [&](const Ranked& r) { return r.pair == pair; });
+            };
+            for (const auto& pair : candidates)
+            {
+                const FunctionSymbol& other = pair.second;
+                if (&pair == winner.pair || other.IsCxx || other.Variadic
+                    || other.Parameters.size() != args.size() || viable(&pair))
+                    continue;
+                bool differs = false;
+                bool tie = true;
+                for (size_t i = 0; i < args.size() && tie; ++i)
+                {
+                    const TypeAndValue& wonParam = won.Parameters[i];
+                    const TypeAndValue& otherParam = other.Parameters[i];
+                    if (wonParam.IsMove == otherParam.IsMove
+                        && wonParam.ToUniqueString(*this) == otherParam.ToUniqueString(*this))
+                        continue;
+                    differs = true;
+                    TypeAndValue argProbe;
+                    argProbe.TypeName = NativeArithIdentityForArgument(args[i]);
+                    TypeAndValue otherProbe;
+                    otherProbe.TypeName = IntegerParameterIdentity(otherParam);
+                    tie = !argProbe.TypeName.empty() && !otherProbe.TypeName.empty()
+                        && !IntegerParameterIdentity(wonParam).empty()
+                        && otherProbe.IsInteger() > 0 && otherProbe.IsInteger() < argProbe.IsInteger()
+                        && i < winner.integerCosts.size() && winner.integerCosts[i] >= kIntegerConversionCost;
+                }
+                if (differs && tie)
+                    return &pair;
+            }
+            return nullptr;
+        };
         auto finish = [&](const Ranked* winner) -> Result {
             // Only callback mismatches are refused here; a kept record-const drop keeps master's pick.
             if (winner == nullptr || winner->cxxCallbackNotViable)
                 return Result{};
             if (selectedPerfectOut != nullptr)
                 *selectedPerfectOut = winner->perfectMatch && !winner->enumToIntegerConversion;
+            if (const Result* rival = nativeNarrowingRival(*winner); rival != nullptr && tiedOut != nullptr)
+            {
+                tiedOut->push_back(winner->pair->second);
+                tiedOut->push_back(rival->second);
+                return Result{};
+            }
             if (!cxxRanking || !fullyRanked(cxxRanks[winner->pair]))
                 return *winner->pair;
             // CXXCALL6: a failed default wrapper ranked only through the new `T&` identity rule keeps
@@ -10621,6 +10807,25 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
             candidateSet = &requiredCandidateSet;
         }
         const auto& candidates = *candidateSet;
+        // A bit-field that every candidate binds as a converted prvalue is one from here on (a set of
+        // C++ candidates only: the wrapper path reads the call arguments, not the candidate copies).
+        const bool allCxxCandidates = std::all_of(candidates.begin(), candidates.end(),
+            [](const FunctionSymbol& candidate) { return candidate.IsCxx; });
+        if (allCxxCandidates)
+            for (size_t i = 0; i < arguments.size(); ++i)
+            {
+                if (!arguments[i].IsBitfieldLvalue) continue;
+                bool everyCandidateConverts = !candidates.empty();
+                for (const FunctionSymbol& c : candidates)
+                    if (i >= c.Parameters.size()
+                        || !BitfieldConvertsToReferent(*this, arguments[i], c.Parameters[i]))
+                        everyCandidateConverts = false;
+                if (everyCandidateConverts)
+                {
+                    WidenBitfieldPrvalueToDeclared(arguments[i]);
+                    MakeBitfieldPrvalue(arguments[i], nullptr);
+                }
+            }
         std::vector<NamedVariable> cxxArguments;
         if (std::any_of(candidates.begin(), candidates.end(), [](const FunctionSymbol& candidate) {
                 return candidate.IsCxx;
@@ -10905,6 +11110,13 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
             if (isCFlatDefaultParamWrapper(candidate)
                 && hasCallerEvaluableClassDefault(candidate, candidateArguments))
                 continue;
+            if (candidate.IsCxx)
+                for (size_t i = 0; i < candidateArguments.size() && i < candidate.Parameters.size(); ++i)
+                    if (BitfieldConvertsToReferent(*this, candidateArguments[i], candidate.Parameters[i]))
+                    {
+                        WidenBitfieldPrvalueToDeclared(candidateArguments[i]);
+                        MakeBitfieldPrvalue(candidateArguments[i], nullptr);
+                    }
             if (candidate.IsCxx)
                 for (size_t i = 0; i < candidateArguments.size()
                      && i < candidate.Parameters.size(); ++i)
@@ -11249,8 +11461,8 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                         && param.IsCxxRefToPointer && !param.CxxConstRef() && !param.IsRvalueRef
                         && param.TypeName == arg.TypeAndValue.TypeName)
                     {
-                        const std::string sourceName = !arg.CallerName.empty()
-                            ? arg.CallerName : arg.TypeAndValue.VariableName;
+                        const std::string sourceName = CxxRefusalArgumentText(arg, !arg.CallerName.empty()
+                            ? arg.CallerName : arg.TypeAndValue.VariableName);
                         LogError(CxxConstPointerArgumentError(i + 1, sourceName,
                             param.VariableName));
                     }
@@ -11842,9 +12054,8 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                         const std::string position = std::to_string(shown);
                         if (pointerDrop == 1)
                         {
-                            const std::string sourceName = !arg.CallerName.empty() ? arg.CallerName
-                                : arg.TypeAndValue.VariableName.empty() ? "<argument>"
-                                : arg.TypeAndValue.VariableName;
+                            const std::string sourceName = CxxRefusalArgumentText(arg,
+                                !arg.CallerName.empty() ? arg.CallerName : arg.TypeAndValue.VariableName);
                             std::string cxxGlobalName;
                             const bool cxxConstSource = arg.TypeAndValue.CxxSpelledCvrQualifier
                                 || IsCxxRecord(ResolveTypeAlias(arg.TypeAndValue.TypeName))
@@ -12565,6 +12776,11 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                               "(C++20 rewritten '{}' candidate).\n",
                     writtenOperatorForDiagnostic, rewrittenCandidateOperatorForDiagnostic)
                 : std::format("no overload of '{}' matches the given arguments.\n", shownFunctionName);
+            // One name, two kinds: a C header static of this name is a variable, not a callee.
+            if (auto header = globalNamedVariable.find(shownFunctionName);
+                header != globalNamedVariable.end() && IsCHeaderStaticGlobal(header->second))
+                msg += std::format("  '{}' is also a C header static variable in this program.\n",
+                                   shownFunctionName);
 
             // Recover a named-argument diagnostic only from candidates whose parameter names
             // actually bind. A losing candidate with different names must not blame the call for
@@ -13066,6 +13282,8 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                         || (rvalueSym.IsCxx ? IsCxxRvalueReferenceArgument(rvalueArgs[i])
                                             : IsRvalueReferenceArgument(rvalueArgs[i])))
                         continue;
+                    // A bit-field is judged by the call-argument guard (const copies, mutable refuses).
+                    if (rvalueArgs[i].IsBitfieldLvalue) continue;
                     if (rvalueSym.IsCxx && IsCopyDeletedCxxLvalue(rvalueArgs[i]))
                     {
                         const std::string sibling = refusedConstRefSibling(rvalueArgs, i);
@@ -13655,6 +13873,43 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                                 { diagnosticFunctionName });
         }
 
+        // A bit-field is an lvalue with no address: neither `T&` nor `T&&` binds it (clang). A const
+        // reference (or a const alias) copies it, so only a mutable or rvalue reference is refused here.
+        for (size_t i = 0; i < arguments.size() && i < candidate.Parameters.size(); ++i)
+        {
+            const auto& param = candidate.Parameters[i];
+            if (param.IsRvalueRef && BitfieldConvertsToReferent(*this, arguments[i], param))
+            {
+                WidenBitfieldPrvalueToDeclared(arguments[i]);
+                MakeBitfieldPrvalue(arguments[i], nullptr);
+                continue;
+            }
+            if (!arguments[i].IsBitfieldLvalue || param.CxxConstRef() || param.IsConstObject()
+                || param.IsCxxRefToPointer)
+                continue;
+            const std::string referenceSpelling = CxxReferenceParameterSpelling(candidate, i);
+            if (!referenceSpelling.empty() && (CxxSpellingCv(referenceSpelling) & 1) != 0)
+                continue;
+            if (!param.IsRvalueRef && !param.IsAlias)
+                continue;
+            if (auto* source = arguments[i].SourceExpressionContext;
+                source != nullptr && source->getStart() != nullptr)
+                SetSourceLocation(source->getStart()->getLine(), source->getStart()->getCharPositionInLine());
+            if (param.IsRvalueRef)
+                LogErrorMessage("parameter '{}' of '{}' is an rvalue reference and cannot bind a bitfield: "
+                                "bit-fields are lvalues",
+                                { CxxShownParameterName(candidate, i), diagnosticFunctionName });
+            else if (arguments[i].FieldName.empty())
+                LogErrorMessage("parameter '{}' of '{}' is a non-const reference and cannot bind a bitfield: "
+                                "the bit-field has no address; pass a copy in a variable",
+                                { CxxShownParameterName(candidate, i), diagnosticFunctionName });
+            else
+                LogErrorMessage("parameter '{}' of '{}' is a non-const reference and cannot bind a bitfield: "
+                                "the bitfield '{}' has no address; pass a copy in a variable",
+                                { CxxShownParameterName(candidate, i), diagnosticFunctionName,
+                                  arguments[i].FieldName });
+            return nullptr;
+        }
         // convert parameter to vector of llvm::value*
         for (size_t i = 0; i < arguments.size() && i < candidate.Parameters.size(); ++i)
         {
@@ -14007,9 +14262,8 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                 }
                 if (constRelation == CxxPointeeConstRelation::Drops)
                 {
-                    const std::string sourceName = !arg.CallerName.empty()
-                        ? arg.CallerName : source.VariableName.empty()
-                            ? "<argument>" : source.VariableName;
+                    const std::string sourceName = CxxRefusalArgumentText(arg,
+                        !arg.CallerName.empty() ? arg.CallerName : source.VariableName);
                     std::string cxxGlobalName;
                     const bool cxxConstSource = source.CxxSpelledCvrQualifier
                         || IsCxxRecord(ResolveTypeAlias(source.TypeName))
@@ -14482,8 +14736,12 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                         && (arg.OriginalArgumentType.IsFunctionPointer
                             || !arg.OriginalArgumentType.FuncPtrReturnTypeName.empty()
                             || arg.OriginalArgumentType.TypeName == "__c_fn_ptr"));
+                // A CFlat alias whose Storage is a function-pointer slot binds `R (&)(A)` by its code.
+                const bool aliasSlotToFunctionReference = !candParamItr->IsCxxRefToPointer
+                    && arg.TypeAndValue.IsAlias && !arg.CxxFunctionReferenceStorageIsCode
+                    && !IsCxxFunctionReferenceLvalue(arg);
                 const bool sourceFunctionReference = arg.IsCxxFunctionReferenceValue
-                    || IsCxxFunctionCallResultArgument(arg);
+                    || IsCxxFunctionCallResultArgument(arg) || aliasSlotToFunctionReference;
                 if (sourceFunctionPointer && arg.Storage != nullptr && !sourceFunctionReference)
                     argList.push_back(arg.Storage);
                 else
@@ -16118,8 +16376,8 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
             }
             if (cxxClassReturn)
             {
-                // A CFlat callee builds its result in the caller's slot like clang. A lambda naming
-                // a same-type by-value param borrows it (no capture copy): the result copy stays.
+                // A CFlat callee builds its result in the caller's slot like clang. An escaping
+                // lambda naming a same-type by-value param keeps the result copy (see the predicate).
                 bool hasUnforwardedSameTypeCxxByValueArg = false;
                 if (!candidate.IsCxx && !pendingCxxSretReturn_
                     && candidate.LambdaNamesReturnTypeParam

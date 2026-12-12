@@ -592,6 +592,42 @@ void MainListener::RestoreExpectErrorRecoveryState(const ExpectErrorRecoveryMark
 
 namespace {
 
+// A discarded `if const` arm is never code-generated, so its jumps are checked here. Loops bind
+// continue and break, switches bind break, and a lambda body is a boundary (both flags false).
+void CheckDiscardedArmJumps(LLVMBackend* compiler, antlr4::tree::ParseTree* node,
+    bool continueTarget, bool breakTarget)
+{
+    if (node == nullptr) return;
+    if (auto* jump = dynamic_cast<CFlatParser::JumpStatementContext*>(node))
+    {
+        if (jump->Continue() && !continueTarget)
+            MainListener::LogErrorContext(compiler, jump, "'continue' statement not in loop statement");
+        else if (jump->Break() && !breakTarget)
+            MainListener::LogErrorContext(compiler, jump, "'break' statement not in loop or switch statement");
+        return;
+    }
+    if (dynamic_cast<CFlatParser::LambdaExpressionContext*>(node))
+    {
+        continueTarget = false;
+        breakTarget = false;
+    }
+    else if (dynamic_cast<CFlatParser::IterationStatementContext*>(node))
+    {
+        continueTarget = true;
+        breakTarget = true;
+    }
+    else if (auto* selection = dynamic_cast<CFlatParser::SelectionStatementContext*>(node);
+        selection != nullptr && selection->Switch())
+    {
+        breakTarget = true;
+    }
+    if (auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node))
+    {
+        for (auto* child : rule->children)
+            CheckDiscardedArmJumps(compiler, child, continueTarget, breakTarget);
+    }
+}
+
 using LoopConstKind = std::function<int(const LLVMBackend::NamedVariable&)>;
 
 bool IsImplicitMoveReturnLocal(LLVMBackend* compiler,
@@ -1563,11 +1599,77 @@ void MainListener::ParseDestructuringDeclaration(CFlatParser::DestructuringDecla
             compiler->UnregisterOwnedStructTemp(tupleAlloca);
     }
 
+static bool GenericTypeSwitchCaseName(
+    CFlatParser::ConstantExpressionContext* expression,
+    std::string& base,
+    CFlatParser::GenericTypeParametersContext*& typeParams)
+{
+        base.clear();
+        typeParams = nullptr;
+        auto* postfix = SolePostfixExpressionShape(expression);
+        if (postfix == nullptr) return false;
+        auto* primary = postfix->primaryExpression();
+        if (primary == nullptr || primary->genericIdentifier() == nullptr
+            || primary->genericIdentifier()->Identifier() == nullptr)
+            return false;
+        auto* root = primary->genericIdentifier();
+        base = root->Identifier()->getText();
+        if (root->genericTypeParameters() != nullptr)
+        {
+            if (postfix->children.size() != 1) return false;
+            typeParams = root->genericTypeParameters();
+            return true;
+        }
+
+        auto members = postfix->memberNameToken();
+        if (members.empty() || postfix->expression().size() != 0
+            || postfix->argumentExpressionList().size() != 0
+            || postfix->Arrow().size() != 0 || postfix->QuestionDot().size() != 0
+            || postfix->Dot().size() != members.size())
+            return false;
+        size_t memberIndex = 0;
+        for (size_t i = 1; i < postfix->children.size(); ++i)
+        {
+            if (auto* terminal = dynamic_cast<antlr4::tree::TerminalNode*>(postfix->children[i]))
+            {
+                if (terminal->getSymbol()->getType() != CFlatParser::Dot) return false;
+                continue;
+            }
+            if (auto* member = dynamic_cast<CFlatParser::MemberNameTokenContext*>(postfix->children[i]))
+            {
+                base += "." + member->getText();
+                ++memberIndex;
+                continue;
+            }
+            if (auto* params = dynamic_cast<CFlatParser::GenericTypeParametersContext*>(postfix->children[i]))
+            {
+                if (typeParams != nullptr || memberIndex != members.size()) return false;
+                typeParams = params;
+                continue;
+            }
+            return false;
+        }
+        return memberIndex == members.size() && typeParams != nullptr;
+    }
+
 void MainListener::CollectCasesFromStatement(CFlatParser::StatementContext* stmt, SwitchContext& ctx) {
         auto* compiler = Compiler(stmt);
         if (!stmt) return;
         auto labeled = stmt->labeledStatement();
         if (!labeled) return;
+
+        auto rejectDuplicateTypeCase = [&](const std::string& typeName) {
+            for (const auto& [_, entry] : ctx.caseMap)
+                if (entry.isTypeCase && entry.typeCaseName == typeName)
+                    LogErrorContext(labeled, std::format("duplicate type case '{}' in switch",
+                        SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName = typeName })));
+        };
+
+        // A second default (or `_` arm) would overwrite the first block and leave it unterminated.
+        auto rejectDuplicateDefault = [&]() {
+            if (ctx.defaultBlock != nullptr)
+                LogErrorContext(labeled, "duplicate default label in switch");
+        };
 
         bool hasArrow = labeled->FatArrow() != nullptr;
 
@@ -1584,16 +1686,29 @@ void MainListener::CollectCasesFromStatement(CFlatParser::StatementContext* stmt
             // Arm-style type pointer case: case TypeName* optVar => body
             if (labeled->typeSpecifier() && labeled->pointer())
             {
-                PrimitiveTypeError typeError;
-                std::string typeName = CanonicalTypeSpecifierText(
-                    labeled->typeSpecifier(), labeled->multiWordTypeSuffix(), false, &typeError);
-                if (HasPrimitiveTypeError(typeError))
-                    LogErrorContext(labeled, LocalizePrimitiveTypeError(compiler, typeError));
-                std::string resolvedTypeName = compiler->ResolveQualifiedName(typeName);
-                if (compiler->HasInterface(typeName))
-                    resolvedTypeName = compiler->ResolveInterfaceName(typeName);
+                auto* typeSpec = labeled->typeSpecifier();
+                std::string genericBase;
+                auto* genericParams = GenericSpecOf(typeSpec, genericBase);
+                std::string typeName;
+                std::string resolvedTypeName;
+                if (genericParams != nullptr)
+                {
+                    typeName = ParseGenericTypeName(genericParams, genericBase, labeled, typeSpec, true);
+                    resolvedTypeName = compiler->ResolveTypeAlias(typeName);
+                }
                 else
-                    resolvedTypeName = compiler->ResolveTypeAlias(resolvedTypeName);
+                {
+                    PrimitiveTypeError typeError;
+                    typeName = CanonicalTypeSpecifierText(
+                        typeSpec, labeled->multiWordTypeSuffix(), false, &typeError);
+                    if (HasPrimitiveTypeError(typeError))
+                        LogErrorContext(labeled, LocalizePrimitiveTypeError(compiler, typeError));
+                    resolvedTypeName = compiler->ResolveQualifiedName(typeName);
+                    if (compiler->HasInterface(typeName))
+                        resolvedTypeName = compiler->ResolveInterfaceName(typeName);
+                    else
+                        resolvedTypeName = compiler->ResolveTypeAlias(resolvedTypeName);
+                }
                 std::string boundVar = labeled->Identifier() ? labeled->Identifier()->getText() : "";
                 bool isStruct = compiler->dataStructures.count(resolvedTypeName) > 0;
                 bool isInterface = compiler->HasInterface(resolvedTypeName);
@@ -1602,6 +1717,7 @@ void MainListener::CollectCasesFromStatement(CFlatParser::StatementContext* stmt
                         SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName = typeName })));
                 if (!ctx.isTypeSwitch && !ctx.caseMap.empty())
                     LogErrorContext(labeled, "cannot mix type cases with constant cases in a switch");
+                rejectDuplicateTypeCase(resolvedTypeName);
                 ctx.isTypeSwitch = true;
                 ctx.caseMap[labeled] = { nullptr, nullptr, compiler->CreateBasicBlock("switchTypeCase"), true, resolvedTypeName, boundVar, true };
                 return;
@@ -1616,11 +1732,29 @@ void MainListener::CollectCasesFromStatement(CFlatParser::StatementContext* stmt
             }
 
             std::string exprText = constExpr->getText();
-            std::string resolvedExprText = compiler->ResolveQualifiedName(exprText);
-            if (compiler->HasInterface(exprText))
-                resolvedExprText = compiler->ResolveInterfaceName(exprText);
-            else
-                resolvedExprText = compiler->ResolveTypeAlias(resolvedExprText);
+            std::string resolvedExprText;
+            std::string genericBase;
+            CFlatParser::GenericTypeParametersContext* genericParams = nullptr;
+            bool genericTypeCase = GenericTypeSwitchCaseName(constExpr, genericBase, genericParams);
+            if (genericTypeCase)
+            {
+                const std::string enclosingScope = !structScopeStack.empty() ? structScopeStack.back()
+                    : EnclosingAggregateScopeFromContext(compiler, genericParams);
+                const std::string resolvedBase = ResolveGenericTemplateBaseAtScope(
+                    compiler, genericBase, enclosingScope, genericParams, genericBase);
+                genericTypeCase = compiler->AnyGenericTypeTemplateNamed(resolvedBase);
+                if (genericTypeCase)
+                    resolvedExprText = compiler->ResolveTypeAlias(ParseGenericTypeName(
+                        genericParams, genericBase, labeled, nullptr, true));
+            }
+            if (!genericTypeCase)
+            {
+                resolvedExprText = compiler->ResolveQualifiedName(exprText);
+                if (compiler->HasInterface(exprText))
+                    resolvedExprText = compiler->ResolveInterfaceName(exprText);
+                else
+                    resolvedExprText = compiler->ResolveTypeAlias(resolvedExprText);
+            }
             bool isStruct = compiler->dataStructures.count(resolvedExprText) > 0;
             bool isInterface = compiler->HasInterface(resolvedExprText);
 
@@ -1628,6 +1762,7 @@ void MainListener::CollectCasesFromStatement(CFlatParser::StatementContext* stmt
             // so ParseStatement can locate this labeled node and emit the arm body with auto-jump.
             if (hasArrow && exprText == "_")
             {
+                rejectDuplicateDefault();
                 ctx.defaultBlock = compiler->CreateBasicBlock("switchDefault");
                 ctx.caseMap[labeled] = { nullptr, nullptr, ctx.defaultBlock, false, "", "", true };
                 return;
@@ -1637,6 +1772,7 @@ void MainListener::CollectCasesFromStatement(CFlatParser::StatementContext* stmt
             {
                 if (!ctx.isTypeSwitch && !ctx.caseMap.empty())
                     LogErrorContext(labeled, "cannot mix type cases with constant cases in a switch");
+                rejectDuplicateTypeCase(resolvedExprText);
                 ctx.isTypeSwitch = true;
                 ctx.caseMap[labeled] = { nullptr, nullptr, compiler->CreateBasicBlock("switchTypeCase"), true, resolvedExprText, "", hasArrow };
                 if (!hasArrow) CollectCasesFromStatement(labeled->statement(), ctx);
@@ -1725,9 +1861,10 @@ void MainListener::CollectCasesFromStatement(CFlatParser::StatementContext* stmt
                     else
                         LogErrorContext(labeled, "case value must be a constant integer or string literal");
                 }
-                // An unsuffixed hex literal in [2^31, 2^32) (or a decimal past INT64_MAX) folds to a
-                // signed value keeping its bit pattern; a label that IS that literal is the unsigned pattern.
+                // An unsuffixed hex literal in [2^31, 2^32) folds to a signed value keeping its bit
+                // pattern; a label that IS that literal is the unsigned pattern.
                 bool labelIsUnsigned = typedVal.isUnsigned
+                    || (val && val->getBitWidth() == 1)  // `case 2 < 3:` / `case true:` is C's int 1, not i1 -1
                     || (val && val->isNegative() && lastNumberLiteralIsBitPattern
                         && val->getBitWidth() == lastNumberLiteralWidth
                         && val->getValue().getZExtValue() == lastNumberLiteralBits);
@@ -1737,6 +1874,7 @@ void MainListener::CollectCasesFromStatement(CFlatParser::StatementContext* stmt
         }
         else if (labeled->Default())
         {
+            rejectDuplicateDefault();
             ctx.defaultBlock = compiler->CreateBasicBlock("switchDefault");
             if (!hasArrow) CollectCasesFromStatement(labeled->statement(), ctx);
         }
@@ -1830,6 +1968,16 @@ llvm::AllocaInst* MainListener::FrameLocalDataPointer(llvm::Value* data,
         {
             if (auto* slot = FrameLocalDataPointer(sel->getTrueValue(), seen)) return slot;
             return FrameLocalDataPointer(sel->getFalseValue(), seen);
+        }
+        if (auto* load = llvm::dyn_cast<llvm::LoadInst>(data); load != nullptr && load->getType()->isPointerTy())
+        {
+            auto* slot = llvm::dyn_cast<llvm::AllocaInst>(load->getPointerOperand()->stripPointerCasts());
+            std::vector<llvm::Value*> reaching;
+            if (slot == nullptr || !ReachingPointerSlotStores(slot, load->getParent(), load, reaching))
+                return nullptr;
+            for (llvm::Value* stored : reaching)
+                if (auto* frame = FrameLocalDataPointer(stored, seen)) return frame;
+            return nullptr;
         }
         return llvm::dyn_cast<llvm::AllocaInst>(data);
     }
@@ -3138,6 +3286,9 @@ PointerValueRootKind MainListener::RefuseInterfaceReturnPointerRoot(antlr4::Pars
         std::vector<LLVMBackend::DeferredCallBorrow> deferred;
         PointerValueRootKind rootKind = PointerValueRootKind::Borrowed;
         bool unproven = false;
+        // Only a loop still open can add a back edge into emitted blocks: elsewhere the answer is final.
+        std::vector<ReachingSlotSnapshot> rechecks;
+        auto* savedSink = SwapReachingSlotSink(loopBreakMovedStates_.empty() ? nullptr : &rechecks);
         for (llvm::Value* arm : arms)
         {
             std::vector<LLVMBackend::DeferredCallBorrow> armDeferred;
@@ -3149,6 +3300,13 @@ PointerValueRootKind MainListener::RefuseInterfaceReturnPointerRoot(antlr4::Pars
                 unproven = armUnproven;
             }
             deferred.insert(deferred.end(), armDeferred.begin(), armDeferred.end());
+        }
+        SwapReachingSlotSink(savedSink);
+        if (rootKind != PointerValueRootKind::FrameLocal
+            && rootKind != PointerValueRootKind::AliasOfOwnedLocal && !rechecks.empty())
+        {
+            auto [frame, alias] = DeferredInterfaceReturnTexts(*compiler, structName, ifaceName);
+            RecordReachingSlotRechecks(rechecks, ctx, frame, alias, nullptr, false);
         }
         if (rootKind != PointerValueRootKind::FrameLocal
             && rootKind != PointerValueRootKind::AliasOfOwnedLocal && !deferred.empty())
@@ -3994,6 +4152,57 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                 return;
             default:
                 break;
+            }
+        }
+        llvm::Type* returnSourceType = returnNV.Primary != nullptr
+            ? returnNV.Primary->getType() : returnNV.BaseType != nullptr
+                ? returnNV.BaseType : returnNV.Storage != nullptr
+                    ? compiler->GetType(returnNV.TypeAndValue) : nullptr;
+        if (!defaultValue && assignExpr != nullptr
+            && !compiler->currentFunctionReturnTV.Pointer
+            && compiler->IsCxxRecord(compiler->currentFunctionReturnTypeName)
+            && !returnNV.TypeAndValue.Pointer && !returnNV.TypeAndValue.ElemPointer
+            && !compiler->ResolveEnumTypeName(returnNV.TypeAndValue.TypeName).empty()
+            && returnSourceType != nullptr
+            && (returnSourceType->isIntegerTy() || returnSourceType->isFloatingPointTy()))
+        {
+            const std::string retType = compiler->currentFunctionReturnTypeName;
+            LLVMBackend::TypeAndValue classType;
+            classType.TypeName = retType;
+            llvm::Value* slot = cxxSretReturn ? cxxSretDest : nullptr;
+            if (slot == nullptr)
+                slot = compiler->AllocaAtEntry(compiler->GetType(classType), nullptr,
+                                               "cxx.return.enum");
+            std::string refusal;
+            LLVMBackend::NamedVariable source = returnNV;
+            source.TypeAndValue.VariableName.clear();
+            if (source.Primary == nullptr && source.Storage != nullptr)
+                source.Primary = compiler->LoadArgStorage(source);
+            std::string wrapperName;
+            const bool requested = compiler->RequestCxxVariadicConstructor(
+                retType, { source }, wrapperName, refusal, /*copyInit*/ true);
+            if (requested)
+            {
+                LLVMBackend::NamedVariable built;
+                compiler->ConstructThroughCxxCtorWrapper(
+                    built, source, retType, wrapperName, slot);
+                if (cxxSretReturn)
+                {
+                    ProcessPlusPlus();
+                    compiler->FlushOwnedTemps();
+                    compiler->CreateReturnCall(nullptr);
+                    return;
+                }
+                returnNV = LLVMBackend::NamedVariable{};
+                returnNV.TypeAndValue = classType;
+                returnNV.BaseType = compiler->GetType(classType);
+                returnNV.Primary = compiler->CreateLoad(returnNV.BaseType, slot);
+                returnNV.IsRvalue = true;
+            }
+            else if (!refusal.empty())
+            {
+                LogErrorContext(errCtx, refusal);
+                return;
             }
         }
         const bool cxxReturnCallConstructed = cxxSretReturn && !defaultValue && !cxxReturnTernary
@@ -5060,6 +5269,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
         std::string frameLocalArmJoin;
         bool cflatAliasJoinArm = false;
         bool frameLocalThroughSlot = false;
+        std::vector<ReachingSlotSnapshot> rawRechecks;
         if (!aliasRefReturn && assignExpr != nullptr && cxxRefReturnAddr == nullptr
             && !cxxReferenceResultTernaryJoin && compiler->currentFunctionReturnTV.Pointer)
         {
@@ -5111,6 +5321,9 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                     if (ReachingPointerSlotStores(llvm::dyn_cast<llvm::AllocaInst>(load->getPointerOperand()),
                             load->getParent(), load, stored))
                     {
+                        if (!loopBreakMovedStates_.empty())
+                            rawRechecks.push_back({ llvm::cast<llvm::AllocaInst>(load->getPointerOperand()),
+                                load->getParent(), load, stored });
                         llvm::SaveAndRestore<bool> inside(insidePointerSlot, true);
                         for (llvm::Value* reaching : stored) walkJoinArms(reaching, armJoin, selectedArm);
                         if (frameLocalPointerReturn) frameLocalThroughSlot = true;
@@ -5164,6 +5377,9 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                 && ReachingPointerSlotStores(llvm::dyn_cast_or_null<llvm::AllocaInst>(returnNV.Storage),
                     compiler->builder->GetInsertBlock(), nullptr, stored))
             {
+                if (!loopBreakMovedStates_.empty())
+                    rawRechecks.push_back({ llvm::cast<llvm::AllocaInst>(returnNV.Storage),
+                        compiler->builder->GetInsertBlock(), nullptr, stored });
                 llvm::SaveAndRestore<bool> inside(insidePointerSlot, true);
                 for (llvm::Value* reaching : stored) walkJoinArms(reaching, nullptr, false);
                 if (frameLocalPointerReturn) frameLocalThroughSlot = true;
@@ -5358,7 +5574,12 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             constCheckReturnTV.IsAlias = false;
             constCheckReturnTV.Pointer = true;
         }
-        if (std::string from, to; right != nullptr && !retFunctionSlot
+        // PTRSTORE: `return m;` of a 2-D array into an element pointer is the same store refusal.
+        if (right != nullptr && !retFunctionSlot
+            && RejectMultiDimArrayElementPointer(errCtx, returnNV.TypeAndValue, constCheckReturnTV,
+                returnNV.TypeAndValue.VariableName)) {
+        }
+        else if (std::string from, to; right != nullptr && !retFunctionSlot
             && compiler->ConversionDiscardsConst(
                 right, returnNV.TypeAndValue, constCheckReturnTV, from, to))
             LogErrorContext(errCtx, std::format("cannot return '{}' as '{}': the conversion discards const",
@@ -5890,6 +6111,16 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                 "return does not change that). Return a pointer into caller-owned, global or heap "
                 "storage instead.", what));
         }
+        else if (!rawRechecks.empty())
+        {
+            // A loop around this return may still add a reaching frame store: recheck at body end.
+            const std::string what = !returnNV.CallerName.empty()
+                ? "a local through '" + returnNV.CallerName + "'" : std::string("a local through a pointer variable");
+            RecordReachingSlotRechecks(rawRechecks, errCtx, std::format("cannot return the address of {}: it "
+                "points into this function's own frame and would dangle once the function returns (an 'alias' "
+                "return does not change that). Return a pointer into caller-owned, global or heap "
+                "storage instead.", what), {}, nullptr, true);
+        }
         if (!frameLocalPointerReturn && !compiler->currentFunctionReturnTV.IsAlias
             && !cxxReferenceResultTernaryJoin
             && (((SourceIsDanglingAliasBorrow(compiler, returnNV)
@@ -6264,6 +6495,16 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
         llvm::AllocaInst* returnedFatFrameSlot =
             right != nullptr && right->getType() == compiler->GetFatPtrType()
                 ? FrameLocalDataOfFatValue(right) : nullptr;
+        if (right != nullptr && returnedFatFrameSlot == nullptr
+            && compiler->currentFunction != nullptr
+            && compiler->currentFunction->getReturnType() == compiler->GetFatPtrType()
+            && right->getType() == compiler->GetFatPtrType())
+        {
+            if (const auto* box = compiler->FindInterfaceBoxByFatValue(right);
+                box != nullptr && box->DataPointer != nullptr)
+                RefuseInterfaceReturnPointerRoot(errCtx, box->DataPointer, box->SourceClassName,
+                    compiler->currentFunctionReturnTypeName);
+        }
         /*
          * DEFERRED existential check for the shape the walk above cannot see:
          * `IShape r = loc as IShape; return r;` arrives here as a plain load of
@@ -6845,6 +7086,11 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
             }
             else if (jump->Continue())
             {
+                if (!compiler->HasJumpTargetInCurrentFunction(true))
+                {
+                    LogErrorContext(jump, "'continue' statement not in loop statement");
+                    return;
+                }
                 NoteCxxFactJump(true);
                 // continue re-tests the condition; an always-true condition never exits the loop there.
                 compiler->RecordOwnFlagLoopContinueState();
@@ -6862,6 +7108,11 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
             }
             else if (jump->Break())
             {
+                if (!compiler->HasJumpTargetInCurrentFunction(false))
+                {
+                    LogErrorContext(jump, "'break' statement not in loop or switch statement");
+                    return;
+                }
                 NoteCxxFactJump(false);
                 // A break whose innermost breakable is the switch joins the switch's exits.
                 if (!switchStack.empty() && switchStack.back().loopDepth == loopBreakMovedStates_.size())
@@ -7652,6 +7903,16 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                     const bool freeRange = !freeBeginName.empty();
                     const bool isForeignRangeClass = !isFaceType && !isFixedArray && !isArrayView
                         && ((foreignInfo != nullptr && hasBegin && hasEnd) || freeRange);
+                    // RULED 2026-12-05: the C++ container owns its elements and cannot be told a
+                    // slot was emptied, so a unique loop variable there would release a live element.
+                    if (isForeignRangeClass && HasSoftDeclarationSpecifier(declSpecCtx, "unique"))
+                    {
+                        LogErrorContext(iterationStatement, std::format(
+                            "cannot adopt an element of a C++ container; bind it as a plain pointer "
+                            "(loop variable '{}' over '{}' is declared unique)",
+                            varName, compiler->DisplayCxxClassName(collTypeName)));
+                        return;
+                    }
 
                     if (isForeignRangeClass)
                     {
@@ -8461,10 +8722,15 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                 }
 
                 bool taken = decision != 0;
+                antlr4::tree::ParseTree* discardedArm = taken
+                    ? (innerStatement.size() > 1 ? innerStatement[1] : nullptr) : innerStatement[0];
                 if (taken)
                     ParseStatement(innerStatement[0]);
                 else if (innerStatement.size() > 1)
                     ParseStatement(innerStatement[1]);
+                CheckDiscardedArmJumps(compiler, discardedArm,
+                    compiler->HasJumpTargetInCurrentFunction(true),
+                    compiler->HasJumpTargetInCurrentFunction(false));
                 return;
             }
             else if (selectionStatement->If())
@@ -8853,19 +9119,60 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                         LogErrorContext(expression,
                             "string case labels require a 'string' or 'char*' switch operand");
 
-                    llvm::Value* strPtr = isStringValue
-                        ? compiler->builder->CreateExtractValue(condVal, { 0u })
-                        : condVal;
-                    auto* strcmpFn = compiler->GetOrDeclareStrcmp();
+                    // A string operand (or a narrow literal, wrapped like any literal operand) compares
+                    // with the same byte-exact, default-safe operator== that `s == "x"` calls.
+                    llvm::Value* stringOperand = isStringValue ? condVal : nullptr;
+                    if (stringOperand == nullptr && isStringLiteralPointer)
+                        if (auto* c = llvm::dyn_cast<llvm::Constant>(condVal);
+                            c != nullptr && compiler->IsStringLiteralConstant(c))
+                            stringOperand = compiler->WrapStringLiteralAsString(condVal);
+                    // A C string operand keeps C's strcmp over NUL-terminated bytes.
+                    llvm::Function* strcmpFn = stringOperand == nullptr
+                        ? compiler->GetOrDeclareStrcmp() : nullptr;
                     auto* i32Zero = compiler->builder->getInt32(0);
+
+                    // Label bytes over the literal's tracked length, so "a" and "a\0" stay distinct.
+                    auto literalBytes = [&](llvm::Constant* literal) -> std::optional<std::string> {
+                        auto lenIt = compiler->stringLiteralLenByPtr.find(literal);
+                        auto* global = llvm::dyn_cast<llvm::GlobalVariable>(literal->stripPointerCasts());
+                        if (lenIt == compiler->stringLiteralLenByPtr.end() || global == nullptr
+                            || !global->hasInitializer() || lenIt->second < 0)
+                            return std::nullopt;
+                        auto* init = global->getInitializer();
+                        if (llvm::isa<llvm::ConstantAggregateZero>(init))
+                            return std::string((size_t)lenIt->second, '\0');
+                        auto* data = llvm::dyn_cast<llvm::ConstantDataSequential>(init);
+                        if (data == nullptr) return std::nullopt;
+                        size_t bytes = (size_t)lenIt->second * data->getElementByteSize();
+                        llvm::StringRef raw = data->getRawDataValues();
+                        if (bytes > raw.size()) return std::nullopt;
+                        return raw.substr(0, bytes).str();
+                    };
+                    std::set<std::string> seenStringLabels;
 
                     for (auto* labeledCtx : orderedCaseLabels)
                     {
                         auto& entry = switchCtx.caseMap.at(labeledCtx);
                         if (!entry.strLiteral) continue;
+                        if (auto bytes = literalBytes(entry.strLiteral);
+                            bytes.has_value() && !seenStringLabels.insert(*bytes).second)
+                            LogErrorContext(labeledCtx, std::format("duplicate case label '{}' in switch",
+                                labeledCtx->constantExpression()->getText()));
                         auto* nextBlock = compiler->CreateBasicBlock("switchCmp");
-                        auto* cmpResult = compiler->builder->CreateCall(strcmpFn, { strPtr, entry.strLiteral });
-                        auto* isEqual = compiler->builder->CreateICmpEQ(cmpResult, i32Zero);
+                        llvm::Value* isEqual = nullptr;
+                        if (stringOperand != nullptr)
+                        {
+                            auto* label = compiler->WrapStringLiteralAsString(entry.strLiteral);
+                            isEqual = TryBinaryOperatorOverload(stringOperand, "==", label, expression);
+                            if (isEqual != nullptr && isEqual->getType() != compiler->builder->getInt1Ty())
+                                isEqual = compiler->builder->CreateIsNotNull(isEqual);
+                        }
+                        else
+                        {
+                            auto* cmpResult = compiler->builder->CreateCall(strcmpFn, { condVal, entry.strLiteral });
+                            isEqual = compiler->builder->CreateICmpEQ(cmpResult, i32Zero);
+                        }
+                        if (isEqual == nullptr) isEqual = compiler->builder->getFalse();
                         compiler->builder->CreateCondBr(isEqual, entry.block, nextBlock);
                         compiler->SwitchToBlock(nextBlock);
                     }
@@ -8882,7 +9189,8 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                             continue;
                         if (condVal->getType()->isIntegerTy())
                         {
-                            auto wide = compiler->WidenCaseValue(entry.value, entry.valueIsUnsigned);
+                            auto wide = compiler->WidenCaseValue(entry.value, entry.valueIsUnsigned,
+                                condVal->getType());
                             if (!compiler->CaseValueFits(wide, entry.valueIsUnsigned, condVal->getType(), condIsUnsigned))
                                 LogErrorContext(labeledCtx, std::format(
                                     "case label '{}' does not fit the switch operand type '{}'",
@@ -8981,7 +9289,7 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
             if (auto* cs = expectErrorStmt->compoundStatement())
             {
                 // Scoped block form: expect_error("msg") { ... } - error must occur inside the braces.
-                size_t expectScope = compilerLLVM->ArmExpectScope(ProcessRawText(rawText), SIZE_MAX);
+                size_t expectScope = compilerLLVM->ArmExpectScope(ProcessRawText(rawText, expectErrorStmt), SIZE_MAX);
                 size_t savedDepth = compilerLLVM->stackNamedVariable.size();
                 auto* entryBB = compilerLLVM->builder->GetInsertBlock();
                 bool entryWasUnterminated = entryBB != nullptr && cflat_llvm::GetTerminatorOrNull(entryBB) == nullptr;
@@ -9080,7 +9388,7 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
             else
             {
                 // Bare-semicolon form: expect_error("msg"); - error must occur before the enclosing scope exits.
-                compilerLLVM->ArmExpectScope(ProcessRawText(rawText), compilerLLVM->stackNamedVariable.size());
+                compilerLLVM->ArmExpectScope(ProcessRawText(rawText, expectErrorStmt), compilerLLVM->stackNamedVariable.size());
             }
             return;
         }

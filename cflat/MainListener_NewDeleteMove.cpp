@@ -3854,7 +3854,7 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
                     if (token == CFlatLexer::Spaceship) op = "<=>";
                     break;
                 case RuleKind::Relational:
-                    if (token == CFlatLexer::Less) op = "<";
+                    if (token == CFlatLexer::Less || token == CFlatParser::RelationalLess) op = "<";
                     else if (token == CFlatLexer::LessEqual) op = "<=";
                     else if (token == CFlatLexer::Greater) op = ">";
                     else if (token == CFlatLexer::GreaterEqual) op = ">=";
@@ -5422,8 +5422,8 @@ bool MainListener::RefuseCxxConstReferentWrite(antlr4::ParserRuleContext* ctx,
             if (wholeObject)
             {
                 LogErrorContext(ctx, std::format(
-                    "cannot {} '{}': it is a C++ const variable, so its storage is read-only",
-                    operation, target));
+                    "cannot {} '{}': it is a {} const variable, so its storage is read-only",
+                    operation, target, compiler->IsCHeaderStaticGlobal(destination) ? "C" : "C++"));
                 return true;
             }
             LogErrorContext(ctx, std::format(

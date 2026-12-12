@@ -268,7 +268,9 @@ std::optional<StringLiteralExpressionInfo> MainListener::StringLiteralExpression
             value.HasExpressionSegment = value.HasExpressionSegment
                 || HasInterpolationSegment(spelling);
         }
-        value.Value += DecodeStringLiteralToken(spelling, /*foldBraces=*/true);
+        std::string escapeError;
+        value.Value += DecodeStringLiteralToken(spelling, /*foldBraces=*/true, escapeError);
+        ReportEscapeError(literal, escapeError);
     }
     return value;
 }
@@ -1158,7 +1160,11 @@ std::string getInterfaceMethodName(CFlatParser::InterfaceMethodContext* m)
 std::string AnnotationArgOne(CFlatParser::AnnotationArgContext* arg)
 {
     if (arg != nullptr && arg->StringLiteral() != nullptr)
-        return DecodeStringLiteralToken(arg->StringLiteral()->getText(), /*foldBraces=*/true);
+    {
+        // Malformed escapes are reported by MainListener::enterAnnotationArg (same tree walk).
+        std::string escapeError;
+        return DecodeStringLiteralToken(arg->StringLiteral()->getText(), /*foldBraces=*/true, escapeError);
+    }
     return arg == nullptr ? std::string{} : arg->getText();
 }
 std::vector<std::string> AnnotationArgTexts(CFlatParser::AnnotationContext* ann)
@@ -1231,6 +1237,135 @@ bool IsGroupedFoldCandidate(antlr4::tree::ParseTree* node) {
 static thread_local bool gIfConstFoldMode = false;
 static thread_local int gIfConstSignHits = 0;
 
+// Wide fold mode (set only by FoldCompileTimeIntWide): every folded value carries its C type, int or a
+// 32/64-bit (un)signed integer. gFoldType is the type of the value the last fold step returned.
+struct ScannerFoldType
+{
+    unsigned Bits = 32;
+    bool Unsigned = false;
+};
+static thread_local bool gWideFoldMode = false;
+static thread_local ScannerFoldType gFoldType;
+static thread_local bool gQuietUndefinedConstantIntegerDiagnostics = false;
+
+QuietConstantIntegerFoldDiagnostics::QuietConstantIntegerFoldDiagnostics()
+    : previous_(gQuietUndefinedConstantIntegerDiagnostics)
+{
+    gQuietUndefinedConstantIntegerDiagnostics = true;
+}
+
+QuietConstantIntegerFoldDiagnostics::~QuietConstantIntegerFoldDiagnostics()
+{
+    gQuietUndefinedConstantIntegerDiagnostics = previous_;
+}
+
+static std::optional<int64_t> FoldTyped(std::optional<int64_t> value, ScannerFoldType type = {})
+{
+    gFoldType = type;
+    return value;
+}
+
+// `value` converted to `type`: a u32 wraps; a u64 above INT64_MAX and a signed value outside its
+// type are not representable here, so the fold answers undecidable.
+static std::optional<int64_t> WideConvert(int64_t value, ScannerFoldType type)
+{
+    if (type.Unsigned && type.Bits == 32) return (int64_t)((uint64_t)value & 0xFFFFFFFFull);
+    if (type.Unsigned) return value < 0 ? std::nullopt : std::optional<int64_t>(value);
+    if (type.Bits == 32 && !InScannerInt32Range(value)) return std::nullopt;
+    return value;
+}
+
+// Fold type of an integer type name: narrower than int promotes to int. Values still use int64,
+// while wider widths are retained so shift-count validation uses the operand's actual width.
+static std::optional<ScannerFoldType> ScannerFoldTypeOf(LLVMBackend* compiler, const std::string& typeName)
+{
+    if (compiler == nullptr || typeName.empty()) return std::nullopt;
+    std::string name = compiler->ResolveTypeAlias(typeName);
+    if (std::string enumKey = compiler->ResolveEnumTypeName(name); !enumKey.empty())
+        name = compiler->GetEnumBackingType(enumKey);
+    if (name == "bool") return ScannerFoldType{};
+    LLVMBackend::TypeAndValue probe{ .TypeName = name };
+    const int bits = probe.IsInteger();
+    if (bits <= 0) return std::nullopt;
+    if (bits < 32) return ScannerFoldType{};
+    return ScannerFoldType{ static_cast<unsigned>(bits), probe.IsUnsignedInteger() != -1 };
+}
+
+// A typed const global's value in wide mode, or the int32-capped legacy value for an untyped one.
+static std::optional<int64_t> FoldConstGlobalValue(LLVMBackend* compiler, const std::string& key, int64_t value)
+{
+    if (gWideFoldMode)
+        if (auto type = ScannerFoldTypeOf(compiler, compiler->GetConstGlobalIntType(key)))
+            return FoldTyped(WideConvert(value, *type), *type);
+    return FoldTyped(InScannerInt32Range(value) ? std::optional<int64_t>(value) : std::nullopt);
+}
+
+// One binary operator under the usual arithmetic conversions; `type` receives the result's type.
+static std::optional<int64_t> WideFoldBinary(const std::string& op, int64_t l, ScannerFoldType lt,
+                                             int64_t r, ScannerFoldType rt, ScannerFoldType& type)
+{
+    if (op == "<<" || op == ">>")
+    {
+        // The left operand's type is the result's; a count outside [0, width) is not a constant.
+        type = lt;
+        if (r < 0 || r >= (int64_t)lt.Bits) return std::nullopt;
+        if (op == ">>")
+        {
+            if (r >= 64) return lt.Unsigned ? std::optional<int64_t>(0)
+                                            : std::optional<int64_t>(l < 0 ? -1 : 0);
+            return l >> r;
+        }
+        if (lt.Unsigned)
+        {
+            if (r >= 64) return l == 0 ? std::optional<int64_t>(0) : std::nullopt;
+            return WideConvert((int64_t)((uint64_t)l << r), lt);
+        }
+        int64_t out = 0;
+        if (r >= 63) return l == 0 ? std::optional<int64_t>(0) : std::nullopt;
+        if (ScannerMulOverflow(l, int64_t(1) << r, &out)) return std::nullopt;
+        return WideConvert(out, lt);
+    }
+    // The wider type wins; equal widths go unsigned if either operand is.
+    const ScannerFoldType common = lt.Bits != rt.Bits ? (lt.Bits > rt.Bits ? lt : rt)
+                                                      : ScannerFoldType{ lt.Bits, lt.Unsigned || rt.Unsigned };
+    auto a = WideConvert(l, common), b = WideConvert(r, common);
+    if (!a || !b) return std::nullopt;
+    type = ScannerFoldType{};
+    if (op == "==") return (int64_t)(*a == *b);
+    if (op == "!=") return (int64_t)(*a != *b);
+    if (op == "<")  return (int64_t)(*a < *b);
+    if (op == ">")  return (int64_t)(*a > *b);
+    if (op == "<=") return (int64_t)(*a <= *b);
+    if (op == ">=") return (int64_t)(*a >= *b);
+    type = common;
+    if (op == "&") return *a & *b;
+    if (op == "|") return *a | *b;
+    if (op == "^") return *a ^ *b;
+    if (common.Unsigned)
+    {
+        const uint64_t x = (uint64_t)*a, y = (uint64_t)*b;
+        uint64_t out = 0;
+        if (op == "+")      out = x + y;
+        else if (op == "-") out = x - y;
+        else if (op == "*") out = x * y;
+        else if (op == "/") { if (y == 0) return std::nullopt; out = x / y; }
+        else if (op == "%") { if (y == 0) return std::nullopt; out = x % y; }
+        else return std::nullopt;
+        return WideConvert((int64_t)out, common);
+    }
+    int64_t out = 0;
+    if (op == "+")      { if (ScannerAddOverflow(*a, *b, &out)) return std::nullopt; }
+    else if (op == "-") { if (ScannerSubOverflow(*a, *b, &out)) return std::nullopt; }
+    else if (op == "*") { if (ScannerMulOverflow(*a, *b, &out)) return std::nullopt; }
+    else if (op == "/" || op == "%")
+    {
+        if (*b == 0 || (*a == INT64_MIN && *b == -1)) return std::nullopt;
+        out = op == "/" ? *a / *b : *a % *b;
+    }
+    else return std::nullopt;
+    return WideConvert(out, common);
+}
+
 static antlr4::tree::ParseTree* IfConstUnwrapSingle(antlr4::tree::ParseTree* node)
 {
     while (auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node))
@@ -1285,6 +1420,19 @@ static bool IfConstSignShapeOk(LLVMBackend* compiler, antlr4::tree::ParseTree* n
 
 std::optional<int64_t> ScannerIntegerLiteralLeaf(const std::string& text)
 {
+    gFoldType = {};
+    if (auto charValue = ScannerCharLiteralLeaf(text)) return charValue;
+    if (gWideFoldMode)
+    {
+        auto v = ParseScannerIntegerLiteralCapped(text, INT64_MAX);
+        if (!v || InScannerInt32Range(*v)) return v;
+        // C literal typing: a decimal outside int is long long; a hex / binary one up to UINT32_MAX
+        // is unsigned int.
+        const size_t digits = !text.empty() && text[0] == '-' ? 1 : 0;
+        const bool radix = text.size() > digits + 1 && text[digits] == '0';
+        const bool asU32 = radix && *v > 0 && *v <= (int64_t)UINT32_MAX;
+        return FoldTyped(v, ScannerFoldType{ asU32 ? 32u : 64u, asU32 });
+    }
     if (!gIfConstFoldMode) return ParseScannerIntegerLiteral(text);
     auto v = ParseScannerIntegerLiteralCapped(text, INT64_MAX);
     if (v && !InScannerInt32Range(*v)) ++gIfConstSignHits;
@@ -1294,18 +1442,36 @@ std::optional<int64_t> ScannerIntegerLiteralLeaf(const std::string& text)
 std::optional<int64_t> FoldIfConstChecked(LLVMBackend* compiler, antlr4::tree::ParseTree* node)
 {
     const bool prevMode = gIfConstFoldMode;
+    const bool prevWide = gWideFoldMode;
     const int prevHits = gIfConstSignHits;
     gIfConstFoldMode = true;
+    gWideFoldMode = false;
     gIfConstSignHits = 0;
     auto folded = FoldCompileTimeInt(compiler, node);
     bool ok = folded.has_value();
     if (ok && gIfConstSignHits > 0) ok = IfConstSignShapeOk(compiler, node);
     gIfConstFoldMode = prevMode;
+    gWideFoldMode = prevWide;
     gIfConstSignHits = prevHits;
     return ok ? folded : std::nullopt;
 }
 
+std::optional<int64_t> FoldCompileTimeIntWide(LLVMBackend* compiler, antlr4::tree::ParseTree* node)
+{
+    const bool prevMode = gIfConstFoldMode;
+    const bool prevWide = gWideFoldMode;
+    const ScannerFoldType prevType = gFoldType;
+    gIfConstFoldMode = false;
+    gWideFoldMode = true;
+    auto folded = FoldCompileTimeInt(compiler, node);
+    gIfConstFoldMode = prevMode;
+    gWideFoldMode = prevWide;
+    gFoldType = prevType;
+    return folded;
+}
+
 std::optional<int64_t> FoldCompileTimeInt(LLVMBackend* compiler, antlr4::tree::ParseTree* node) {
+        gFoldType = {};
         if (node == nullptr) return std::nullopt;
         if (auto* c = dynamic_cast<CFlatParser::ConditionalExpressionContext*>(node))
         {
@@ -1327,10 +1493,10 @@ std::optional<int64_t> FoldCompileTimeInt(LLVMBackend* compiler, antlr4::tree::P
             for (auto* op : operands)
             {
                 auto v = FoldCompileTimeInt(compiler, op);
-                if (v && *v != 0) return (int64_t)1;
+                if (v && *v != 0) return FoldTyped((int64_t)1);
                 if (!v) allKnownFalse = false;
             }
-            return allKnownFalse ? std::optional<int64_t>(0) : std::nullopt;
+            return FoldTyped(allKnownFalse ? std::optional<int64_t>(0) : std::nullopt);
         }
         if (auto* a = dynamic_cast<CFlatParser::LogicalAndExpressionContext*>(node))
         {
@@ -1340,10 +1506,10 @@ std::optional<int64_t> FoldCompileTimeInt(LLVMBackend* compiler, antlr4::tree::P
             for (auto* op : operands)
             {
                 auto v = FoldCompileTimeInt(compiler, op);
-                if (v && *v == 0) return (int64_t)0;
+                if (v && *v == 0) return FoldTyped((int64_t)0);
                 if (!v) allKnownTrue = false;
             }
-            return allKnownTrue ? std::optional<int64_t>(1) : std::nullopt;
+            return FoldTyped(allKnownTrue ? std::optional<int64_t>(1) : std::nullopt);
         }
         if (auto* e = dynamic_cast<CFlatParser::ExpressionContext*>(node))
             return FoldCompileTimeInt(compiler, e->assignmentExpression());
@@ -1371,7 +1537,7 @@ static bool ResolveStaticPathTypeArgs(LLVMBackend* compiler,
     {
         if (entry->shiftExpression() != nullptr && entry->typeSpecifier() == nullptr)
         {
-            auto value = FoldCompileTimeInt(compiler, entry->shiftExpression());
+            auto value = FoldCompileTimeIntWide(compiler, entry->shiftExpression());
             if (!value) return false;
             args.push_back(std::to_string(*value));
             continue;
@@ -1886,6 +2052,7 @@ static bool QualifierNamesValue(LLVMBackend* compiler, const std::string& name)
 }
 
 std::optional<int64_t> FoldCompileTimeIntLeaf(LLVMBackend* compiler, antlr4::tree::ParseTree* node) {
+        gFoldType = {};
         if (node == nullptr) return std::nullopt;
 
         // Left-associative binary chains: fold pairwise using the operator token between operands.
@@ -1895,6 +2062,7 @@ std::optional<int64_t> FoldCompileTimeIntLeaf(LLVMBackend* compiler, antlr4::tre
             if (ops.empty()) return std::nullopt;
             auto acc = FoldCompileTimeIntLeaf(compiler, ops[0]);
             if (ops.size() == 1 || !acc) return acc;
+            ScannerFoldType accType = gFoldType;
             // Walk the parent's children to recover the operator tokens in source order.
             size_t opIdx = 0;
             for (size_t i = 0; i < parent->children.size(); i++)
@@ -1912,6 +2080,32 @@ std::optional<int64_t> FoldCompileTimeIntLeaf(LLVMBackend* compiler, antlr4::tre
                 if (++opIdx > ops.size() - 1) break;
                 auto rhs = FoldCompileTimeIntLeaf(compiler, ops[opIdx]);
                 if (!rhs) return std::nullopt;
+                if (compiler != nullptr)
+                {
+                    LLVMBackend::Operation operation = LLVMBackend::Operation::None;
+                    if (op == "/") operation = LLVMBackend::Operation::Divide;
+                    else if (op == "%") operation = LLVMBackend::Operation::Modulo;
+                    else if (op == "<<") operation = LLVMBackend::Operation::ShiftLeft;
+                    else if (op == ">>") operation = LLVMBackend::Operation::ShiftRight;
+                    if (operation != LLVMBackend::Operation::None)
+                    {
+                        const llvm::APInt leftValue(accType.Bits, static_cast<uint64_t>(*acc),
+                                                     !accType.Unsigned);
+                        const llvm::APInt rightValue(gFoldType.Bits, static_cast<uint64_t>(*rhs),
+                                                      !gFoldType.Unsigned);
+                        if (compiler->CheckUndefinedConstantIntegerOperation(operation,
+                                leftValue, accType.Bits, accType.Unsigned,
+                                rightValue, gFoldType.Bits, gFoldType.Unsigned,
+                                !gQuietUndefinedConstantIntegerDiagnostics))
+                            return std::nullopt;
+                    }
+                }
+                if (gWideFoldMode)
+                {
+                    acc = WideFoldBinary(op, *acc, accType, *rhs, gFoldType, accType);
+                    if (!acc) return std::nullopt;
+                    continue;
+                }
                 int64_t l = *acc, r = *rhs, out = 0;
                 // Every operand is already inside the 32-bit range (ParseScannerIntegerLiteral and
                 // the macro leaf both guarantee it), so computing in int64 and rejecting an
@@ -1937,7 +2131,7 @@ std::optional<int64_t> FoldCompileTimeIntLeaf(LLVMBackend* compiler, antlr4::tre
                 if (!InScannerInt32Range(out)) return std::nullopt;
                 acc = out;
             }
-            return acc;
+            return FoldTyped(acc, accType);
         };
 
         if (auto* n = dynamic_cast<CFlatParser::InclusiveOrExpressionContext*>(node))
@@ -2006,7 +2200,12 @@ std::optional<int64_t> FoldCompileTimeIntLeaf(LLVMBackend* compiler, antlr4::tre
                 int64_t out = 0;
                 if (!compiler->TryGetScanTimeIntegerCast(targetTypeName, *v, out))
                     return std::nullopt;
-                return InScannerInt32Range(out) ? std::optional<int64_t>(out) : std::nullopt;
+                if (gWideFoldMode)
+                {
+                    auto type = ScannerFoldTypeOf(compiler, targetTypeName);
+                    return type ? FoldTyped(WideConvert(out, *type), *type) : FoldTyped(std::nullopt);
+                }
+                return FoldTyped(InScannerInt32Range(out) ? std::optional<int64_t>(out) : std::nullopt);
             }
             if (n->unaryExpression() != nullptr) return FoldCompileTimeIntLeaf(compiler, n->unaryExpression());
             return ScannerIntegerLiteralLeaf(n->getText());
@@ -2022,7 +2221,7 @@ std::optional<int64_t> FoldCompileTimeIntLeaf(LLVMBackend* compiler, antlr4::tre
                 int64_t offset = 0;
                 if (!compiler->TryGetScanTimeFieldOffset(n->typeName()->getText(), path, offset))
                     return std::nullopt;
-                return InScannerInt32Range(offset) ? std::optional<int64_t>(offset) : std::nullopt;
+                return FoldTyped(InScannerInt32Range(offset) ? std::optional<int64_t>(offset) : std::nullopt);
             }
             // `sizeof '(' typeName ')'` - exactly four children, so `sizeof alignof(T)` and the
             // expression form are not mistaken for it. Aggregates answer undecidable.
@@ -2032,7 +2231,7 @@ std::optional<int64_t> FoldCompileTimeIntLeaf(LLVMBackend* compiler, antlr4::tre
                 if (compiler == nullptr
                     || !compiler->TryGetScanTimeTypeSize(n->typeName()->getText(), bytes))
                     return std::nullopt;
-                return InScannerInt32Range(bytes) ? std::optional<int64_t>(bytes) : std::nullopt;
+                return FoldTyped(InScannerInt32Range(bytes) ? std::optional<int64_t>(bytes) : std::nullopt);
             }
             // Any other `sizeof` measures its operand; folding the operand's VALUE would be wrong.
             if (!n->Sizeof().empty()) return std::nullopt;
@@ -2042,8 +2241,19 @@ std::optional<int64_t> FoldCompileTimeIntLeaf(LLVMBackend* compiler, antlr4::tre
                 auto v = FoldCompileTimeIntLeaf(compiler, n->castExpression());
                 if (!v) return std::nullopt;
                 std::string op = n->unaryOperator()->getText();
-                if (op == "!") return (*v == 0) ? (int64_t)1 : (int64_t)0;
+                if (op == "!") return FoldTyped((*v == 0) ? (int64_t)1 : (int64_t)0);
                 if (op == "+") return *v;
+                if (gWideFoldMode)
+                {
+                    // Unsigned negation and complement wrap at the operand's width; signed ones may not overflow.
+                    const ScannerFoldType type = gFoldType;
+                    int64_t wide = 0;
+                    if (op == "-" && type.Unsigned) wide = (int64_t)(0 - (uint64_t)*v);
+                    else if (op == "-") { if (ScannerSubOverflow((int64_t)0, *v, &wide)) return std::nullopt; }
+                    else if (op == "~") wide = ~*v;
+                    else return std::nullopt;
+                    return FoldTyped(WideConvert(wide, type), type);
+                }
                 int64_t out = 0;
                 if (op == "-")      { if (ScannerSubOverflow((int64_t)0, *v, &out)) return std::nullopt; }
                 else if (op == "~") out = ~*v;
@@ -2054,10 +2264,12 @@ std::optional<int64_t> FoldCompileTimeIntLeaf(LLVMBackend* compiler, antlr4::tre
         }
         if (auto* n = dynamic_cast<CFlatParser::PostfixExpressionContext*>(node))
         {
-            if (auto count = FoldScanTimeCountof(compiler, n)) return count;
+            if (auto count = FoldScanTimeCountof(compiler, n)) return FoldTyped(count);
+            gFoldType = {};
             const auto staticMember = ResolveCxxStaticMemberPath(compiler, n);
             if (staticMember.Found)
             {
+                gFoldType = {};
                 if (!staticMember.Accessible || !staticMember.IsIntegerConstant) return std::nullopt;
                 if (!gIfConstFoldMode)
                     return InScannerInt32Range(staticMember.Value)
@@ -2094,7 +2306,7 @@ std::optional<int64_t> FoldCompileTimeIntLeaf(LLVMBackend* compiler, antlr4::tre
                     }
                     int64_t offset = 0;
                     if (compiler->TryGetScanTimeFieldOffset(typeText, path, offset))
-                        return InScannerInt32Range(offset) ? std::optional<int64_t>(offset) : std::nullopt;
+                        return FoldTyped(InScannerInt32Range(offset) ? std::optional<int64_t>(offset) : std::nullopt);
                 }
             }
             // Only a bare primary folds - a call, index or non-enum member access does not.
@@ -2112,7 +2324,7 @@ std::optional<int64_t> FoldCompileTimeIntLeaf(LLVMBackend* compiler, antlr4::tre
                     int64_t ev = 0;
                     if (compiler->TryGetEnumMemberInt(gid->Identifier()->getText(),
                                                       member->getText(), ev))
-                        return InScannerInt32Range(ev) ? std::optional<int64_t>(ev) : std::nullopt;
+                        return FoldTyped(InScannerInt32Range(ev) ? std::optional<int64_t>(ev) : std::nullopt);
                 }
                 // `A.K`: a namespace-qualified const folds like its unqualified spelling, unless
                 // `A` names a value (member access on it is not a qualified lookup).
@@ -2124,7 +2336,7 @@ std::optional<int64_t> FoldCompileTimeIntLeaf(LLVMBackend* compiler, antlr4::tre
                     const std::string qualified = compiler->ResolveQualifiedName(
                         gid->Identifier()->getText() + "." + member->getText());
                     if (compiler->TryGetConstGlobalInt(qualified, cv))
-                        return InScannerInt32Range(cv) ? std::optional<int64_t>(cv) : std::nullopt;
+                        return FoldConstGlobalValue(compiler, qualified, cv);
                 }
             }
             // C++ enum members keep their fully qualified spelling in the global registry, so
@@ -2138,8 +2350,8 @@ std::optional<int64_t> FoldCompileTimeIntLeaf(LLVMBackend* compiler, antlr4::tre
                     auto* ci = gv != nullptr && gv->hasInitializer()
                         ? llvm::dyn_cast<llvm::ConstantInt>(gv->getInitializer()) : nullptr;
                     if (ci != nullptr && ci->getBitWidth() <= 64)
-                        return InScannerInt32Range(ci->getSExtValue())
-                            ? std::optional<int64_t>(ci->getSExtValue()) : std::nullopt;
+                        return FoldTyped(InScannerInt32Range(ci->getSExtValue())
+                            ? std::optional<int64_t>(ci->getSExtValue()) : std::nullopt);
                 }
             }
             return std::nullopt;
@@ -2462,6 +2674,7 @@ std::optional<int64_t> FoldLexicalConstLocal(LLVMBackend* compiler, antlr4::tree
 std::optional<int64_t> FoldCompileTimeIdentifier(LLVMBackend* compiler,
                                                         CFlatParser::GenericIdentifierContext* gid)
 {
+    gFoldType = {};
     if (compiler == nullptr || gid == nullptr) return std::nullopt;
     if (gid->genericTypeParameters() != nullptr || gid->Identifier() == nullptr) return std::nullopt;
     const std::string name = gid->Identifier()->getText();
@@ -2473,7 +2686,7 @@ std::optional<int64_t> FoldCompileTimeIdentifier(LLVMBackend* compiler,
         bool lexicalBinding = false;
         auto lexical = FoldLexicalConstLocal(compiler, gid, name, *activeLexicalConstTypeParser,
                                              &lexicalBinding);
-        if (lexicalBinding) return lexical;
+        if (lexicalBinding) return FoldTyped(lexical);
     }
     // An implicit-this field shadows a global constant of the same name.
     if (compiler->FindImplicitThisField(name, nullptr, nullptr) != nullptr) return std::nullopt;
@@ -2483,6 +2696,10 @@ std::optional<int64_t> FoldCompileTimeIdentifier(LLVMBackend* compiler,
         int64_t mv = (int64_t)ci->getSExtValue();
         return InScannerInt32Range(mv) ? std::optional<int64_t>(mv) : std::nullopt;
     }
+    // A generic value argument outside int32 is bound as an "i64" macro (GenericValueMacroScope::Bind).
+    if (auto* ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(macro.value);
+        ci != nullptr && macro.type == "i64" && ci->getBitWidth() == 64)
+        return gWideFoldMode ? FoldTyped(ci->getSExtValue(), ScannerFoldType{ 64u, false }) : std::nullopt;
     // Innermost enclosing namespace first (C++ lookup): a seeded "N.name" const folds to its own value,
     // while a non-const global or function of that qualified name hides the file-scope const.
     for (std::string scope = compiler->GetCurrentNamespace(); !scope.empty();)
@@ -2490,7 +2707,7 @@ std::optional<int64_t> FoldCompileTimeIdentifier(LLVMBackend* compiler,
         const std::string key = scope + "." + name;
         int64_t nsValue = 0;
         if (compiler->TryGetConstGlobalInt(key, nsValue))
-            return InScannerInt32Range(nsValue) ? std::optional<int64_t>(nsValue) : std::nullopt;
+            return FoldConstGlobalValue(compiler, key, nsValue);
         if (compiler->GetGlobalVariableNV(key).Storage != nullptr || compiler->GetFunction(key))
             return std::nullopt;
         const size_t dot = scope.rfind('.');
@@ -2524,7 +2741,7 @@ std::optional<int64_t> FoldCompileTimeIdentifier(LLVMBackend* compiler,
         }
         return ci->getSExtValue();
     }
-    return InScannerInt32Range(cv) ? std::optional<int64_t>(cv) : std::nullopt;
+    return FoldConstGlobalValue(compiler, name, cv);
 }
 bool InScannerInt32Range(int64_t v) {
         return v >= (int64_t)INT32_MIN && v <= (int64_t)INT32_MAX;
@@ -2736,11 +2953,13 @@ bool IsDecimalIntegerSpelling(const std::string& text)
 }
 int64_t ParseValueArg(const std::string& text)
 {
-    int64_t out = 0;
+    uint64_t out = 0;
     size_t start = (!text.empty() && text[0] == '-') ? 1 : 0;
     auto res = std::from_chars(text.data() + start, text.data() + text.size(), out);
     if (res.ec != std::errc() || res.ptr != text.data() + text.size()) return 0;
-    return start == 1 ? -out : out;
+    // Negated in uint64 so INT64_MIN's magnitude, which int64 cannot hold, still round-trips.
+    if (start == 1) return out <= (uint64_t)INT64_MAX + 1 ? (int64_t)(0 - out) : 0;
+    return out <= (uint64_t)INT64_MAX ? (int64_t)out : 0;
 }
 CFlatParser::NewExpressionContext* RawNewArrayValueOf(antlr4::tree::ParseTree* node)
 {
@@ -5166,6 +5385,55 @@ bool ReturnsOnlyMovedByValueParam(
     }
     return true;
 }
+// The InitDeclarator that binds `lambda` as a local's whole initializer, or null when its value
+// leaves the statement (assigned, returned, passed, or nested in a larger expression).
+static CFlatParser::InitDeclaratorContext* LocalLambdaBinding(antlr4::tree::ParseTree* lambda)
+{
+    antlr4::tree::ParseTree* node = lambda;
+    while (AsRuleCtx<CFlatParser::InitializerContext>(node) == nullptr
+        && node->parent != nullptr && node->parent->children.size() == 1)
+        node = node->parent;
+    if (AsRuleCtx<CFlatParser::InitializerContext>(node) == nullptr || node->parent == nullptr)
+        return nullptr;
+    return AsRuleCtx<CFlatParser::InitDeclaratorContext>(node->parent);
+}
+// True when the identifier is the callee of a postfix call: `name(...)`.
+static bool IsCallCalleeIdentifier(antlr4::tree::ParseTree* identifier)
+{
+    antlr4::tree::ParseTree* node = identifier;
+    while (node->parent != nullptr && node->parent->children.size() == 1) node = node->parent;
+    auto* postfix = node->parent != nullptr
+        ? AsRuleCtx<CFlatParser::PostfixExpressionContext>(node->parent) : nullptr;
+    if (postfix == nullptr || postfix->children.size() < 2 || postfix->children[0] != node) return false;
+    auto* open = dynamic_cast<antlr4::tree::TerminalNode*>(postfix->children[1]);
+    return open != nullptr && open->getSymbol()->getType() == CFlatParser::LeftParen;
+}
+// A lambda escapes unless it binds a local whose name in `body` is only ever called. Name
+// identity is spelling-based (as the parameter match is): a same-spelled use only adds escapes.
+static bool LambdaEscapes(antlr4::tree::ParseTree* lambda, antlr4::tree::ParseTree* body)
+{
+    auto* binding = LocalLambdaBinding(lambda);
+    if (binding == nullptr || binding->declarator() == nullptr
+        || binding->declarator()->directDeclarator() == nullptr)
+        return true;
+    const std::string name = getDirectDeclName(binding->declarator()->directDeclarator());
+    std::vector<antlr4::tree::ParseTree*> stack{ body };
+    while (!stack.empty())
+    {
+        antlr4::tree::ParseTree* node = stack.back();
+        stack.pop_back();
+        if (node == binding) continue;
+        if (auto* terminal = dynamic_cast<antlr4::tree::TerminalNode*>(node))
+        {
+            if (terminal->getSymbol()->getType() == CFlatParser::Identifier
+                && terminal->getText() == name && !IsCallCalleeIdentifier(terminal))
+                return true;
+            continue;
+        }
+        for (antlr4::tree::ParseTree* child : node->children) stack.push_back(child);
+    }
+    return false;
+}
 bool LambdaNamesReturnTypeParam(CFlatParser::FunctionDefinitionContext* func,
     const LLVMBackend::DeclTypeAndValue& returnType,
     const std::vector<LLVMBackend::TypeAndValue>& allParams)
@@ -5178,12 +5446,14 @@ bool LambdaNamesReturnTypeParam(CFlatParser::FunctionDefinitionContext* func,
             && p.TypeName == returnType.TypeName)
             names.push_back(p.VariableName);
     if (names.empty()) return false;
-    std::vector<std::pair<antlr4::tree::ParseTree*, bool>> pending{ { func->compoundStatement(), false } };
+    antlr4::tree::ParseTree* body = func->compoundStatement();
+    std::vector<std::pair<antlr4::tree::ParseTree*, bool>> pending{ { body, false } };
     while (!pending.empty())
     {
         auto [node, inLambda] = pending.back();
         pending.pop_back();
-        inLambda = inLambda || AsRuleCtx<CFlatParser::LambdaExpressionContext>(node) != nullptr;
+        inLambda = inLambda || (AsRuleCtx<CFlatParser::LambdaExpressionContext>(node) != nullptr
+            && LambdaEscapes(node, body));
         if (inLambda)
             if (auto* terminal = dynamic_cast<antlr4::tree::TerminalNode*>(node);
                 terminal != nullptr && terminal->getSymbol()->getType() == CFlatParser::Identifier

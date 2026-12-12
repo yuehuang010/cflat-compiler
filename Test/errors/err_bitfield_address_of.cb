@@ -6,3 +6,16 @@ expect_error("cannot take the address of bitfield 'ready'") {
     Flags f = default;
     u32* p = &f.ready;
 }
+
+// A non-const `alias` (parameter or local) cannot bind a bitfield either; `const alias` copies it.
+int setFlag(alias u32 r) { r = 1; return 61; }
+
+expect_error("parameter 'r' of 'setFlag' is a non-const reference and cannot bind a bitfield: the bitfield 'mode' has no address") {
+    Flags f2 = default;
+    int r = setFlag(f2.mode);
+}
+
+expect_error("a non-const alias cannot bind the bitfield 'mode'") {
+    Flags f3 = default;
+    alias u32 m = f3.mode;
+}

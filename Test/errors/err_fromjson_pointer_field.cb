@@ -1,0 +1,13 @@
+// fromJson / fromXml cannot fill a struct-pointer field: nothing would own the pointee.
+// The reflect_set lowering used to call a null function here and crash the compiler.
+import "json.cb";
+
+struct ErrPtrInner { int a = 0; };
+struct ErrPtrOuter { int i = 0; ErrPtrInner* p = nullptr; };
+
+extern int main()
+{
+    expect_error("cannot fill pointer field 'p' of struct 'ErrPtrOuter'");
+    ErrPtrOuter o = JsonBuilder.fromJson<ErrPtrOuter>("{}");
+    return 0;
+}

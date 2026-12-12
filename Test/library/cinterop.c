@@ -237,6 +237,53 @@ int cbf_char_short_check(struct CBF_CharShort v)
     return (unsigned char)v.c * 10000 + v.a * 1000 + v.s * 10 + v.b;
 }
 
+int cbf_typedef_anon_one_size(void) { return (int)sizeof(CBF_TypedefAnonOne); }
+int cbf_typedef_anon_one_value(CBF_TypedefAnonOne v) { return (int)v.a; }
+int cbf_typedef_anon_mixed_size(void) { return (int)sizeof(CBF_TypedefAnonMixed); }
+CBF_TypedefAnonMixed cbf_typedef_anon_mixed_make(void)
+{
+    CBF_TypedefAnonMixed v = { 0 };
+    v.a = 5;
+    v.b = -7;
+    v.c = 0x654321;
+    return v;
+}
+int cbf_typedef_anon_mixed_check(CBF_TypedefAnonMixed v)
+{
+    return v.a == 5 && v.b == -7 && v.c == 0x654321;
+}
+unsigned int cbf_typedef_anon_mixed_raw(CBF_TypedefAnonMixed v)
+{
+    union { CBF_TypedefAnonMixed bits; unsigned int word; } raw;
+    raw.bits = v;
+    return raw.word;
+}
+int cbf_typedef_anon_cross_size(void) { return (int)sizeof(CBF_TypedefAnonCross); }
+int cbf_typedef_anon_cross_check(CBF_TypedefAnonCross v)
+{
+    return v.a == 0xabcde && v.b == 0x54321;
+}
+int cbf_typedef_anon_zero_size(void) { return (int)sizeof(CBF_TypedefAnonZero); }
+int cbf_typedef_anon_zero_check(CBF_TypedefAnonZero v) { return v.a == 5 && v.b == 17; }
+int cbf_typedef_anon_pad_size(void) { return (int)sizeof(CBF_TypedefAnonPad); }
+int cbf_typedef_anon_pad_check(CBF_TypedefAnonPad v) { return v.a == 5 && v.b == 17; }
+int cbf_typedef_anon_nested_size(void) { return (int)sizeof(CBF_TypedefAnonNested); }
+int cbf_typedef_anon_nested_check(CBF_TypedefAnonNested v)
+{
+    return v.a == 5 && v.b == -7 && v.c == 9;
+}
+int cbf_typedef_anon_union_size(void) { return (int)sizeof(CBF_TypedefAnonUnion); }
+int cbf_typedef_anon_union_check_a(CBF_TypedefAnonUnion v) { return v.a == 5; }
+int cbf_typedef_anon_union_check_b(CBF_TypedefAnonUnion v) { return v.b == 17; }
+int cbf_named_anon_nested_check(struct CBF_NamedAnonNested v)
+{
+    return v.a == 5 && v.b == -7;
+}
+int cbf_named_anon_nested_union_check(union CBF_NamedAnonNestedUnion v)
+{
+    return v.a == 5 && v.b == -7;
+}
+
 int cbf_pack1_size(void) { return (int)sizeof(struct CBF_Pack1); }
 int cbf_pack1_align(void) { return (int)_Alignof(struct CBF_Pack1); }
 int cbf_pack1_n_offset(void) { return (int)offsetof(struct CBF_Pack1, n); }

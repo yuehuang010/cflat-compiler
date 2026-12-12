@@ -20,5 +20,22 @@ extern int main()
         long nc = 7;
         int taken = cpp_krseg.CnarrowFree({nc, {1}});
     }
+    // OVBRACE2: a floating or wider runtime element narrows into the aggregate's int field (clang
+    // refuses), with an overload whose pointer field the element cannot reach and without.
+    expect_error("brace-list element 1 of 'cgsib.ovbr' narrows to the C++ field's 'int'") {
+        float fv = 1.5f;
+        int picked = cgsib.ovbr({fv}, 1);
+    }
+    expect_error("brace-list element 1 of 'cgsib.ovbr' narrows to the C++ field's 'int'") {
+        int picked = cgsib.ovbr({2.5}, 1);
+    }
+    expect_error("brace-list element 1 of 'cgsib.ovbr1' narrows to the C++ field's 'int'") {
+        double dv = 2.5;
+        int picked = cgsib.ovbr1({dv});
+    }
+    expect_error("brace-list element 1 of 'cgsib.ovbr1' narrows to the C++ field's 'int'") {
+        i64 lv = 7;
+        int picked = cgsib.ovbr1({lv});
+    }
     return 0;
 }

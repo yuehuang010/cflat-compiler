@@ -268,3 +268,68 @@ inline int pn(decltype(T98_AI_N)) { return 41; }
 inline int pn(int) { return 42; }
 }
 }
+// COMMALV: a comma argument's double / class / pointer last operand is the same object, same category.
+namespace cpi_t98 {
+namespace cl {
+struct K {
+    int v;
+    static inline int copies = 0;
+    static inline int moves = 0;
+    K(int v) : v(v) {}
+    K(const K& o) : v(o.v) { ++copies; }
+    K(K&& o) : v(o.v) { ++moves; }
+};
+struct KR { int v; KR(const K& k) : v(k.v + 100) {} };
+struct M { int kval(K k) { return k.v + 200; } };
+template <class T> struct Cat { static constexpr int v = 22; };
+template <class T> struct Cat<T&> { static constexpr int v = 21; };
+template <class T> struct Cat<const T&> { static constexpr int v = 23; };
+template <class T> inline int fwd(T&&) { return Cat<T>::v; }
+inline void reset() { K::copies = 0; K::moves = 0; }
+inline int counts() { return K::copies * 10 + K::moves; }
+inline int dref(double& d) { d = 9.5; return 1; }
+inline int dcref(const double& d) { return (int)d + 300; }
+inline const double* daddr(const double& d) { return &d; }
+inline int dpick(double&) { return 81; }
+inline int dpick(double&&) { return 85; }
+inline int kref(K& k) { k.v = 42; return 1; }
+inline int kcref(const K& k) { return k.v + 100; }
+inline const K* kaddr(const K& k) { return &k; }
+inline int kval(K k) { return k.v + 200; }
+inline int krr(K&& k) { return k.v; }
+inline int kpick(K&) { return 81; }
+inline int kpick(K&&) { return 85; }
+inline int pref(int*& p) { p = nullptr; return 1; }
+inline int ppick(int*&) { return 81; }
+inline int ppick(int*&&) { return 85; }
+}
+}
+// COMMALV r2: a user C++ `operator,` in a C++ call argument - free, member, enum, or none viable.
+namespace cpi_t98 {
+namespace clo {
+struct OC { int v; };
+inline OC operator,(int a, const OC& o) { return OC{o.v + a + 1000}; }
+struct OD { int v; };
+inline int operator,(const OD& o, int a) { return o.v * 10 + a; }
+struct OM { int v; OM operator,(int a) const { return OM{v + a + 2000}; } };
+enum class EE { A = 1 };
+inline int operator,(EE, int b) { return 3000 + b; }
+inline int occref(const OC& o) { return o.v; }
+inline int ocval(OC o) { return o.v; }
+inline int icref(const int& x) { return x; }
+inline int omcref(const OM& o) { return o.v; }
+template <class T> inline int fwd(T&&) { return cl::Cat<T>::v; }
+// COMMALV r3: a built-in comma pair keeps its right operand - the next pair's class, or a prvalue.
+inline OD mkod(int v) { return OD{v}; }
+struct KD {
+    int v;
+    static inline int life = 0;
+    KD(int v) : v(v) { life += 1000; }
+    KD(const KD& o) : v(o.v) { life += 100; }
+    KD(KD&& o) : v(o.v) { life += 10; }
+    ~KD() { life += 1; }
+};
+inline int kdval(KD k) { return k.v + 200; }
+inline int kdlife() { return KD::life; }
+}
+}

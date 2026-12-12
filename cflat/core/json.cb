@@ -2,7 +2,7 @@ import "arena.cb";
 
 // JsonBuilder - serializes a struct to JSON using the reflect intrinsic.
 // Honors [JsonName] (field rename) and [Private] (field skip) annotations.
-class JsonBuilder : IReflector
+class JsonBuilder : IReflector, IReflectorUInt
 {
     stringbuilder sb = default;
     bool firstField = true;
@@ -58,6 +58,16 @@ class JsonBuilder : IReflector
         sb.append(value);
     }
 
+    // Emit an unsigned 64-bit field.
+    void visitUInt(string name, u64 value)
+    {
+        emitKey(name);
+        char[24] buf;
+        i32 len = sprintf(&buf[0], "%llu", value);
+        buf[len] = 0;
+        sb.appendCStr(&buf[0]);
+    }
+
     // Emit a bool field as true/false.
     void visitBool(string name, bool value)
     {
@@ -73,6 +83,8 @@ class JsonBuilder : IReflector
     void visitFloat(string name, double value)
     {
         emitKey(name);
+        // -0.0 is integral but "0" would read back as +0.
+        if (value == 0 && 1.0 / value < 0) { sb.append("-0.0"); return; }
         i64 ival = (i64)value;
         if ((double)ival == value) { sb.append(ival); return; }
         char[32] buf;
@@ -132,11 +144,21 @@ class JsonBuilder : IReflector
             else if (c == 10)   { sb.appendChar('\\'); sb.appendChar('n');  }
             else if (c == 13)   { sb.appendChar('\\'); sb.appendChar('r');  }
             else if (c == 9)    { sb.appendChar('\\'); sb.appendChar('t');  }
+            else if (c >= 0 && c < 32)
+            {
+                // Other control bytes must be escaped in JSON text: \u00XX.
+                sb.append("\\u00");
+                sb.appendChar(_hexDigit(c >> 4));
+                sb.appendChar(_hexDigit(c & 15));
+            }
             else                { sb.appendChar(c); }
             i++;
         }
         sb.appendChar('"');
     }
+
+    // Lowercase hex digit for 0..15.
+    static i8 _hexDigit(int d) { if (d < 10) return (i8)('0' + d); return (i8)('a' + d - 10); }
 
     // Emit a null field.
     void visitNull(string name)
@@ -236,10 +258,12 @@ class JsonBuilder : IReflector
 // Array nodes  (kind=5): children are ordered items; `_count` caches the count.
 //
 // kind: 0=null  1=bool  2=int  3=float  4=string  5=array  6=object
-class JsonNode : IJSON, IJSONArray
+class JsonNode : IJSON, IJSONArray, IJSONKinds
 {
     int    kind       = 0;
     i64    intVal     = 0;
+    bool   uintBig    = false;   // kind 2 above INT64_MAX: intVal holds the u64 bits
+    bool   intOverflow = false;  // kind 3 from an integer literal outside the i64 / u64 range
     bool   boolVal    = false;
     double floatVal   = 0;
     string strVal     = default;
@@ -320,6 +344,38 @@ class JsonNode : IJSON, IJSONArray
     // True if a child with the given key exists.
     bool hasField(string key) { return _findKey(key) != nullptr; }
 
+    // True if field `key` holds a value of `kind`: 1 number, 2 bool, 3 string (null matches none).
+    bool hasKind(string key, int kind)
+    {
+        JsonNode* n = _findKey(key);
+        return n != nullptr && _nodeIsKind(n, kind);
+    }
+
+    // True if element `index` holds a value of `kind` (see hasKind).
+    bool hasKindAt(int index, int kind)
+    {
+        JsonNode* n = _getIndex(index);
+        return n != nullptr && _nodeIsKind(n, kind);
+    }
+
+    // True if node `n` holds a value of IJSONKinds `kind`.
+    static bool _nodeIsKind(JsonNode* n, int kind)
+    {
+        if (kind == 1) return n.kind == 2 || n.kind == 3;
+        if (kind == 2) return n.kind == 1;
+        if (kind == 3) return n.kind == 4;
+        if (kind < 0x100) return false;
+        bool neg = false;
+        u64 mag = 0;
+        if (n.kind == 2)
+        {
+            neg = n.intVal < 0 && !n.uintBig;
+            mag = neg ? (u64)0 - (u64)n.intVal : (u64)n.intVal;
+        }
+        else if (n.kind != 3 || n.intOverflow || !_jsonDoubleIntegral(n.floatVal, &neg, &mag)) return false;
+        return _jsonIntegralFits(neg, mag, kind);
+    }
+
     // Integer value of field `key`, or 0 if absent/non-numeric.
     int getInt(string key) { return (int)getInt64(key); }
 
@@ -329,8 +385,15 @@ class JsonNode : IJSON, IJSONArray
         JsonNode* n = _findKey(key);
         if (n == nullptr) return 0;
         if (n.kind == 2) return n.intVal;
-        if (n.kind == 3) return (i64)n.floatVal;
+        if (n.kind == 3) return _floatToInt64(n.floatVal);
         return 0;
+    }
+
+    // Integer bits of an integral double; values in [2^63, 2^64) keep their u64 bits.
+    static i64 _floatToInt64(double v)
+    {
+        if (v >= 9223372036854775808.0 && v < 18446744073709551616.0) return (i64)(u64)v;
+        return (i64)v;
     }
 
     // Bool value of field `key`, or false if absent.
@@ -350,7 +413,7 @@ class JsonNode : IJSON, IJSONArray
         JsonNode* n = _findKey(key);
         if (n == nullptr) return 0;
         if (n.kind == 3) return n.floatVal;
-        if (n.kind == 2) return (double)n.intVal;
+        if (n.kind == 2) return n.uintBig ? (double)(u64)n.intVal : (double)n.intVal;
         return 0;
     }
 
@@ -396,7 +459,7 @@ class JsonNode : IJSON, IJSONArray
         JsonNode* n = _getIndex(index);
         if (n == nullptr) return 0;
         if (n.kind == 2) return n.intVal;
-        if (n.kind == 3) return (i64)n.floatVal;
+        if (n.kind == 3) return _floatToInt64(n.floatVal);
         return 0;
     }
 
@@ -417,7 +480,7 @@ class JsonNode : IJSON, IJSONArray
         JsonNode* n = _getIndex(index);
         if (n == nullptr) return 0;
         if (n.kind == 3) return n.floatVal;
-        if (n.kind == 2) return (double)n.intVal;
+        if (n.kind == 2) return n.uintBig ? (double)(u64)n.intVal : (double)n.intVal;
         return 0;
     }
 
@@ -516,6 +579,48 @@ struct JsonParser
         return result;
     }
 
+    // Value of the four hex digits at `at`, or -1 if fewer than four hex digits are there.
+    int _hex4(int at)
+    {
+        if (at + 4 > _len) return -1;
+        int v = 0;
+        int k = 0;
+        while (k < 4)
+        {
+            i8 h = _src[at + k];
+            int d = -1;
+            if (h >= '0' && h <= '9') d = h - '0';
+            else if (h >= 'a' && h <= 'f') d = h - 'a' + 10;
+            else if (h >= 'A' && h <= 'F') d = h - 'A' + 10;
+            if (d < 0) return -1;
+            v = v * 16 + d;
+            k++;
+        }
+        return v;
+    }
+
+    // Append code point `cp` (<= 0x10FFFF) as UTF-8.
+    void _appendUtf8(stringbuilder* sb, int cp)
+    {
+        if (cp < 0x80) { sb.appendChar((i8)cp); return; }
+        if (cp < 0x800)
+        {
+            sb.appendChar((i8)(0xC0 | (cp >> 6)));
+        }
+        else if (cp < 0x10000)
+        {
+            sb.appendChar((i8)(0xE0 | (cp >> 12)));
+            sb.appendChar((i8)(0x80 | ((cp >> 6) & 0x3F)));
+        }
+        else
+        {
+            sb.appendChar((i8)(0xF0 | (cp >> 18)));
+            sb.appendChar((i8)(0x80 | ((cp >> 12) & 0x3F)));
+            sb.appendChar((i8)(0x80 | ((cp >> 6) & 0x3F)));
+        }
+        sb.appendChar((i8)(0x80 | (cp & 0x3F)));
+    }
+
     // Parse a double-quoted JSON string (with escapes) into an owning string.
     move string _parseString()
     {
@@ -552,12 +657,49 @@ struct JsonParser
                 if (esc == 'n')  { sb.appendChar(10);   continue; }
                 if (esc == 'r')  { sb.appendChar(13);   continue; }
                 if (esc == 't')  { sb.appendChar(9);    continue; }
+                if (esc == 'b')  { sb.appendChar(8);    continue; }
+                if (esc == 'f')  { sb.appendChar(12);   continue; }
+                if (esc == 'u')
+                {
+                    int cp = _hex4(_pos);
+                    if (cp < 0) { sb.appendChar(esc); continue; }
+                    _pos += 4;
+                    if (cp >= 0xD800 && cp <= 0xDBFF)
+                    {
+                        // High surrogate: combine with a following \uDC00-\uDFFF, else U+FFFD.
+                        int lo = -1;
+                        if (_pos + 1 < _len && _src[_pos] == '\\' && _src[_pos + 1] == 'u') lo = _hex4(_pos + 2);
+                        if (lo >= 0xDC00 && lo <= 0xDFFF)
+                        {
+                            _pos += 6;
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                        }
+                        else cp = 0xFFFD;
+                    }
+                    else if (cp >= 0xDC00 && cp <= 0xDFFF) cp = 0xFFFD;
+                    _appendUtf8(&sb, cp);
+                    continue;
+                }
                 sb.appendChar(esc);
                 continue;
             }
             sb.appendChar(c);
         }
         return _copyOut(sb.data(), sb.length());
+    }
+
+    // strtod over `len` bytes at `text`, which need not be NUL-terminated.
+    static double _strtodRange((const char)* text, int len)
+    {
+        char[64] small;
+        char* buf = &small[0];
+        if (len >= 64) buf = new char[len + 1];
+        int i = 0;
+        while (i < len) { buf[i] = text[i]; i++; }
+        buf[len] = 0;
+        double v = strtod(buf, nullptr);
+        if (len >= 64) delete[] buf;
+        return v;
     }
 
     // Parse a JSON number into an int or float node.
@@ -568,7 +710,10 @@ struct JsonParser
         bool isFloat = false;
 
         if (_pos < _len && _src[_pos] == '-') _pos++;
+        int intStart = _pos;
         while (_pos < _len && _src[_pos] >= '0' && _src[_pos] <= '9') _pos++;
+        // A '-' with no digits ("-Infinity") is not a number: read it as null.
+        if (_pos == intStart) { node.kind = 0; return node; }
         if (_pos < _len && _src[_pos] == '.')
         {
             isFloat = true;
@@ -586,29 +731,8 @@ struct JsonParser
         if (isFloat)
         {
             node.kind = 3;
-            int bi = start;
-            bool neg = false;
-            if (_src[bi] == '-') { neg = true; bi++; }
-            double acc = 0;
-            while (bi < _pos && _src[bi] >= '0' && _src[bi] <= '9') { acc = acc * 10 + (_src[bi] - '0'); bi++; }
-            if (bi < _pos && _src[bi] == '.')
-            {
-                bi++;
-                double frac = 0.1;
-                while (bi < _pos && _src[bi] >= '0' && _src[bi] <= '9') { acc = acc + (_src[bi] - '0') * frac; frac = frac * 0.1; bi++; }
-            }
-            if (bi < _pos && (_src[bi] == 'e' || _src[bi] == 'E'))
-            {
-                bi++;
-                bool eneg = false;
-                if (bi < _pos && _src[bi] == '-') { eneg = true; bi++; }
-                else if (bi < _pos && _src[bi] == '+') bi++;
-                int exp = 0;
-                while (bi < _pos && _src[bi] >= '0' && _src[bi] <= '9') { exp = exp * 10 + (_src[bi] - '0'); bi++; }
-                int ei = 0;
-                while (ei < exp) { if (eneg) acc = acc / 10.0; else acc = acc * 10.0; ei++; }
-            }
-            node.floatVal = neg ? -acc : acc;
+            // strtod on the scanned text rounds correctly; digit-by-digit accumulation does not.
+            node.floatVal = _strtodRange(_src + start, _pos - start);
         }
         else
         {
@@ -616,9 +740,27 @@ struct JsonParser
             int bi = start;
             bool neg = false;
             if (_src[bi] == '-') { neg = true; bi++; }
-            i64 acc = 0;
-            while (bi < _pos && _src[bi] >= '0' && _src[bi] <= '9') { acc = acc * 10 + (_src[bi] - '0'); bi++; }
-            node.intVal = neg ? -acc : acc;
+            // Exact u64 magnitude; anything beyond the i64 / u64 range becomes a double node.
+            u64 mag = 0;
+            bool over = false;
+            while (bi < _pos && _src[bi] >= '0' && _src[bi] <= '9')
+            {
+                u64 d = (u64)(_src[bi] - '0');
+                if (mag > (u64)1844674407370955161 || (mag == (u64)1844674407370955161 && d > 5)) over = true;
+                else mag = mag * 10 + d;
+                bi++;
+            }
+            if (over || (neg && mag > (u64)9223372036854775807 + 1))
+            {
+                node.kind = 3;
+                node.floatVal = _strtodRange(_src + start, _pos - start);
+                node.intOverflow = true;
+            }
+            else
+            {
+                node.intVal = neg ? (i64)((u64)0 - mag) : (i64)mag;
+                node.uintBig = !neg && mag > (u64)9223372036854775807;
+            }
         }
         return node;
     }

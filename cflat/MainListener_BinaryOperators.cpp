@@ -361,6 +361,17 @@ LLVMBackend::TypedValue MainListener::ParseAndExpression(CFlatParser::AndExpress
                     });
                 }();
                 NormalizeCxxReferenceOperand(ctx, rv);
+                // A bit-field beside a scalar is a promoted int operand (C 6.3.1.1p2, clang).
+                if (i == 1 && PromoteBitfieldOperand(compiler, lv, rv.value, rv.sourceTypeName))
+                {
+                    acc = lv.value;
+                    arithRunning = lv;
+                    accumulatorCxxArithIdentity = lv.cxxArithIdentity;
+                    accumulatorSourceTypeName = lv.sourceTypeName;
+                    accumulatorStorage = nullptr;
+                    accumulatorIsRvalue = true;
+                }
+                PromoteBitfieldOperand(compiler, rv, acc, accumulatorSourceTypeName);
                 RegisterBorrowedStringOperandTemp(compiler, rv.value);
                 compiler->RegisterOwnedPtrTemp(rv.value);
                 CxxFoldSretScope foldSret(compiler, i + 1 < nextCtxs.size());
@@ -785,6 +796,9 @@ LLVMBackend::TypedValue MainListener::ParseEqualityExpression(CFlatParser::Equal
                 return parseOperand(nextCtxs[1], rvMovedReads);
             }();
             NormalizeCxxReferenceOperand(ctx, rv);
+            // A bit-field beside a scalar is a promoted int operand (C 6.3.1.1p2, clang).
+            PromoteBitfieldOperand(Compiler(ctx), lv, rv.value, rv.sourceTypeName);
+            PromoteBitfieldOperand(Compiler(ctx), rv, lv.value, lv.sourceTypeName);
             RegisterBorrowedStringOperandTemp(Compiler(ctx), rv.value);
             Compiler(ctx)->RegisterOwnedPtrTemp(rv.value);
             // A moved slot compared with the null constant is exempt only when the operand IS that
@@ -1026,6 +1040,17 @@ LLVMBackend::TypedValue MainListener::TypedValueOfNamedOperand(LLVMBackend::Name
         result.arithNarrowWidth = namedVar.ArithNarrowWidth;
         result.cxxBraceInvalidConstant = namedVar.CxxBraceInvalidConstant;
         result.isAlias = namedVar.TypeAndValue.IsAlias || namedVar.IsAliasBorrow;
+        const bool functionReferenceLvalue = Compiler(ctx)->IsCxxFunctionReferenceLvalue(namedVar);
+        const bool functionDereference = LeadingUnaryOperator(ctx) == "*"
+            && namedVar.TypeAndValue.IsFunctionPointer && !namedVar.TypeAndValue.Pointer
+            && !namedVar.TypeAndValue.IsCxxRefToPointer
+            && Compiler(ctx)->IsCxxFunctionPointerStorage(namedVar);
+        result.isCxxFunctionReferenceValue = namedVar.IsCxxFunctionReferenceValue
+            || functionReferenceLvalue || functionDereference
+            || Compiler(ctx)->IsCxxDeclaredFunctionDesignator(namedVar)
+            || Compiler(ctx)->IsCxxFunctionCallResultArgument(namedVar);
+        result.cxxFunctionReferenceStorageIsCode = namedVar.CxxFunctionReferenceStorageIsCode
+            || functionReferenceLvalue;
         result.stackCharBufferBorrow = namedVar.StackCharBufferBorrow;
         result.stackCharBufferSource = namedVar.StackCharBufferSource;
         result.stackCharBufferScopeDepth = namedVar.StackCharBufferScopeDepth;
@@ -1041,6 +1066,9 @@ LLVMBackend::TypedValue MainListener::TypedValueOfNamedOperand(LLVMBackend::Name
         result.sourceFieldName = namedVar.FieldName.empty() && namedVar.RootIsBorrowedThisField
             ? namedVar.ThisFieldPath : namedVar.FieldName;
         result.bitfieldStorage = namedVar.BitfieldStorage;
+        result.isBitfieldLvalue = namedVar.IsBitfieldLvalue || namedVar.BitfieldStorage != nullptr;
+        result.bitfieldPromotion = LLVMBackend::BitfieldArithPromotion(namedVar);
+        result.bitfieldReadUnsigned = namedVar.BitfieldUnsigned;
         if (Compiler(ctx)->IsCxxFoldedConstObject(namedVar))
             result.cxxFoldedConstObject = namedVar.CxxFoldedConstGlobal;
         result.sourceMovePathKey = namedVar.MovePathKey;
@@ -1777,6 +1805,9 @@ LLVMBackend::TypedValue MainListener::ParseRelationalExpression(CFlatParser::Rel
                 return ParseSpaceshipExpression(nextCtxs[1], ResultUse::Value);
             }();
             NormalizeCxxReferenceOperand(ctx, rv);
+            // A bit-field beside a scalar is a promoted int operand (C 6.3.1.1p2, clang).
+            PromoteBitfieldOperand(Compiler(ctx), lv, rv.value, rv.sourceTypeName);
+            PromoteBitfieldOperand(Compiler(ctx), rv, lv.value, lv.sourceTypeName);
             RegisterBorrowedStringOperandTemp(Compiler(ctx), rv.value);
             Compiler(ctx)->RegisterOwnedPtrTemp(rv.value);
             std::string op = ctx->children[1]->getText();
@@ -1916,6 +1947,9 @@ LLVMBackend::TypedValue MainListener::ParseSpaceshipExpression(
         NormalizeCxxReferenceOperand(ctx, right);
         RegisterBorrowedStringOperandTemp(compiler, right.value);
         compiler->RegisterOwnedPtrTemp(right.value);
+        // A bit-field beside a scalar is a promoted int operand ([conv.prom]/5, clang).
+        PromoteBitfieldOperand(compiler, left, right.value, right.sourceTypeName);
+        PromoteBitfieldOperand(compiler, right, left.value, left.sourceTypeName);
 
         auto preserveSpaceshipEnumSign = [&](LLVMBackend::TypedValue& operand) {
             if (operand.pointerDepth != 0 || operand.value == nullptr
@@ -2627,6 +2661,13 @@ int8_t MainListener::CxxArgumentLvalueKind(antlr4::tree::ParseTree* tree)
             if (auto* pr = dynamic_cast<CFlatParser::PrimaryExpressionContext*>(tree))
             {
                 if (pr->genericIdentifier() != nullptr && pr->children.size() == 1) return 1;
+                // A call argument `(a, b)` is a C++ comma expression: its category is the last operand's.
+                if (auto* tuple = pr->tupleExpression(); tuple != nullptr
+                    && (IsDirectCallArgument(tuple) || IsCallArgumentThroughParens(tuple)))
+                {
+                    tree = tuple->tupleConstructEntry().back()->assignmentExpression();
+                    continue;
+                }
                 if (pr->expression() != nullptr && pr->children.size() == 3
                     && pr->children.front()->getText() == "(")
                 {
@@ -2672,8 +2713,8 @@ bool MainListener::ReportCxxConstPointerOperatorFailure(
                                                   rhsCxxName)
                 || retryName.empty())
                 continue;
-            const std::string argumentName = source.VariableName.empty()
-                ? "<argument>" : source.VariableName;
+            const std::string argumentName = compiler->CxxRefusalArgumentText(
+                arguments[i], source.VariableName);
             const size_t argumentIndex = i + (lhsCxxName.empty() ? 0 : 1) + 1;
             LogErrorContext(ctx, compiler->CxxConstPointerArgumentError(
                 argumentIndex, argumentName, {}, true));
@@ -3370,6 +3411,13 @@ LLVMBackend::TypedValue MainListener::ParseShiftExpression(CFlatParser::ShiftExp
                 rhs.literalType = literalTypeOf(nextCtxs[i], rhs.value);
                 rhs.expr = nextCtxs[i];
             }
+            // A bit-field beside a scalar is a promoted int operand (C 6.3.1.1p2, clang).
+            if (lhs.cxxName.empty() && rhs.cxxName.empty())
+            {
+                if (i == 1)
+                    PromoteBitfieldOperand(compiler, lhs.value, rhs.value.value, rhs.value.sourceTypeName);
+                PromoteBitfieldOperand(compiler, rhs.value, lhs.value.value, lhs.value.sourceTypeName);
+            }
             auto pair = ParseShiftPair(lhs, rhs, operators[i - 1], ctx,
                                        i + 1 == nextCtxs.size() ? use : ResultUse::Value,
                                        i + 1 < nextCtxs.size());
@@ -3478,6 +3526,8 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
                 return Compiler(ctx)->GetType(rowType);
             };
             LLVMBackend::TypeAndValue pointerArithmeticSourceType = lv.sourceType;
+            LLVMBackend::TypeAndValue operatorResultType;
+            bool hasOperatorResultType = false;
             int pointerArithmeticDepth = lv.pointerDepth;
             bool hasPointerArithmeticResultType = false;
             bool hasPointerOperatorResultType = false;
@@ -3489,6 +3539,7 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
 
             for (size_t i = 1; i < nextCtxs.size(); i++)
             {
+                hasOperatorResultType = false;
                 Compiler(ctx)->lastCallReturnsOwned = false;
                 auto parseRightOperand = [&] {
                     return ParseCxxFoldOperand(Compiler(ctx), [&] {
@@ -3536,6 +3587,18 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
                     return parsed;
                 }();
                 NormalizeCxxReferenceOperand(ctx, rv);
+                // A bit-field beside a scalar is a promoted int operand (C 6.3.1.1p2, clang).
+                if (i == 1 && PromoteBitfieldOperand(Compiler(ctx), lv, rv.value, rv.sourceTypeName))
+                {
+                    lvalue = lv.value;
+                    lu = lv.isUnsigned;
+                    arithRunning = lv;
+                    lhsSourceTypeName = lv.sourceTypeName;
+                    lhsArithIdentity = lv.cxxArithIdentity;
+                    lhsStorage = nullptr;
+                    lhsIsRvalue = true;
+                }
+                PromoteBitfieldOperand(Compiler(ctx), rv, lvalue, lhsSourceTypeName);
                 llvm::Value* rvalue = rv.value;
                 bool ru = rv.isUnsigned;
                 TrackOwnedStringOperatorResult(Compiler(ctx), rvalue);
@@ -3632,6 +3695,8 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
                     // ptrdiff_t is signed: the target long where long is 64-bit, else long long (i64).
                     lhsSourceTypeName = PtrdiffTypeName(Compiler(ctx));
                     lhsNativeArithmeticTypeName = lhsSourceTypeName;
+                    // The difference is a ptrdiff_t prvalue: overload ranking and `auto` see its C identity.
+                    lhsArithIdentity = lhsSourceTypeName;
                     lu = false;
                 }
                 else if (elemType && lvalue->getType()->isPointerTy()
@@ -3934,6 +3999,8 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
                                                lhsStorage, lhsIsRvalue, lhsRefType,
                                                lhsSourceTypeName);
                         const auto& returnType = Compiler(ctx)->lastCallReturnType;
+                        operatorResultType = returnType;
+                        hasOperatorResultType = true;
                         const int returnPointerDepth = returnType.PointerDepth > 0
                             ? returnType.PointerDepth : returnType.ElemPointer ? 2 : 1;
                         pointerOperatorResult = returnType.Pointer
@@ -4129,6 +4196,11 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
                     result.sourceType.IsArrayView = false;
                 }
                 result.sourceTypeName = result.sourceType.TypeName;
+                result.hasSourceType = true;
+            }
+            if (hasOperatorResultType)
+            {
+                result.sourceType = operatorResultType;
                 result.hasSourceType = true;
             }
             result.isUnsignedStorage = unsignedStorage;
@@ -4366,6 +4438,8 @@ llvm::Value* MainListener::LoadNamedVariableImpl(LLVMBackend::NamedVariable& nam
         // A consumed `unique` field path reads as null; the read is a guard for its null state.
         if (std::string key = compiler->UniqueFieldNullKey(namedVar); !key.empty())
             compiler->RecordNullRead(key, namedVar.Storage, namedVar.Primary);
+        if (namedVar.CxxFunctionReferenceStorageIsCode && namedVar.Storage != nullptr)
+            return namedVar.Storage;
         if (namedVar.TypeAndValue.Pointer)
         {
             if (namedVar.Primary != nullptr)
@@ -5855,6 +5929,68 @@ llvm::Value* MainListener::TryPointerLhsOperatorOverload(
 
         return nullptr;
     }
+
+bool MainListener::CxxCommaOperatorDeclared(const std::string& typeName, llvm::Value* value)
+{
+        auto* compiler = Compiler();
+        const std::string type = compiler->ResolveTypeAlias(typeName);
+        const bool record = value->getType()->isStructTy() && compiler->IsCxxRecord(type);
+        if (!record && !(value->getType()->isIntegerTy() && !compiler->ResolveEnumTypeName(type).empty()))
+            return false;
+        const std::string opName = "operator,";
+        if (record && CxxClassDeclaresMemberComma(type)) return true;
+        for (const std::string& source : CxxFreeOperatorSources(type, opName))
+            if (compiler->HasCxxFunctionTemplate(source) || compiler->cxxFunctionSignatures_.count(source) != 0)
+                return true;
+        return false;
+}
+
+bool MainListener::CxxClassDeclaresMemberComma(const std::string& typeName, int depth)
+{
+        auto* compiler = Compiler();
+        if (depth > 32 || !compiler->IsCxxRecord(typeName)) return false;
+        if (compiler->CxxRecordDeclaresMember(typeName, "operator,")) return true;
+        const auto* info = compiler->GetCxxClassInfo(typeName);
+        if (info == nullptr) return false;
+        for (const auto* bases : { &info->bases, &info->virtualBases })
+            for (const auto& base : *bases)
+                if (CxxClassDeclaresMemberComma(compiler->ResolveTypeAlias(base.name), depth + 1)) return true;
+        return false;
+}
+
+std::optional<LLVMBackend::NamedVariable> MainListener::TryCxxCommaOperator(
+        antlr4::ParserRuleContext* ctx, const LLVMBackend::NamedVariable& left, llvm::Value* leftValue,
+        const LLVMBackend::NamedVariable& right, llvm::Value* rightValue, bool& builtin)
+{
+        auto* compiler = Compiler(ctx);
+        builtin = false;
+        llvm::Value* marker = llvm::PoisonValue::get(llvm::Type::getInt1Ty(leftValue->getContext()));
+        llvm::SaveAndRestore<llvm::Value*> markerScope(cxxCommaBuiltinMarker_, marker);
+        int leftDepth = 0, rightDepth = 0;
+        bool leftElem = false, rightElem = false;
+        OperandPointerDepth(left, leftValue, leftDepth, leftElem);
+        OperandPointerDepth(right, rightValue, rightDepth, rightElem);
+        llvm::Value* overload = TryBinaryOperatorOverload(leftValue, ",", rightValue, ctx, nullptr,
+            rightDepth, rightElem, left.Storage, right.Storage,
+            /*reportMissing*/ false, /*allowReversed*/ false, left.IsRvalue, right.IsRvalue,
+            left.TypeAndValue.TypeName, right.TypeAndValue.TypeName, leftDepth, leftElem,
+            left.CallerName, std::string(), left.IsElementAccess,
+            right.CallerName, std::string(), right.IsElementAccess, {}, {},
+            right.TypeAndValue.PointeeConstBit(), left.CxxArithIdentity, right.CxxArithIdentity,
+            right.IsExplicitMove, left.IsExplicitMove,
+            left.TypeAndValue.IsCxxNullptrT, right.TypeAndValue.IsCxxNullptrT, false,
+            left.TypeAndValue.PointeeConstBit(), compiler->CxxOperandObjectCv(left),
+            compiler->CxxOperandObjectCv(right), false, false, nullptr, nullptr, right.BitfieldStorage);
+        builtin = overload == marker;
+        if (overload == nullptr || builtin) return std::nullopt;
+        LLVMBackend::NamedVariable result;
+        result.Primary = overload;
+        result.BaseType = overload->getType();
+        result.TypeAndValue = compiler->lastCallReturnType;
+        if (compiler->lastCxxRetValue_ == overload) result.Storage = compiler->lastCxxRetTemp_;
+        PrepareAliasCallResult(ctx, result, true);
+        return result;
+}
 
 /*
  * A free C++ operator (template, or bound overload whose first parameter is this class or a base)
@@ -7518,10 +7654,20 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                 {
                     adlClangRefusal.clear();
                     adlClangAmbiguous = false;
-                    if (!compiler->RequestCxxFreeFunction(sourceName, {}, templateArgs,
+                    const bool requested = compiler->RequestCxxFreeFunction(sourceName, {}, templateArgs,
                                                           registeredName, templateError, op,
                                                           {}, {}, allowGlobalOperatorAdl)
-                        || registeredName.empty())
+                        && !registeredName.empty();
+                    // COMMALV: the wrapper clang built for a comma argument evaluates the built-in comma:
+                    // the caller lowers it natively, so nothing is emitted here.
+                    if (requested && op == "," && cxxCommaBuiltinMarker_ != nullptr)
+                        for (const std::string& key : { registeredName, sourceName })
+                            if (auto sigs = compiler->cxxFunctionSignatures_.find(key);
+                                sigs != compiler->cxxFunctionSignatures_.end())
+                                for (const auto& sig : sigs->second)
+                                    if (sig.linkageName == registeredName && sig.builtinComma)
+                                        return cxxCommaBuiltinMarker_;
+                    if (!requested)
                     {
                         if (ReportCxxConstPointerOperatorFailure(
                                 compiler, ctx, sourceName, templateArgs, op,
@@ -7671,7 +7817,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                     return nullptr;
                 static const std::set<std::string> enumOperators = {
                     "+", "-", "*", "/", "%", "<<", ">>", "&", "|", "^", "<=>", "==", "!=", "<", "<=",
-                    ">", ">=", "+=", "-=", "*=", "/=", "%=", "<<=", ">>=", "&=", "|=", "^="
+                    ">", ">=", "+=", "-=", "*=", "/=", "%=", "<<=", ">>=", "&=", "|=", "^=", ","
                 };
                 if (enumOperators.count(op) == 0) return nullptr;
                 auto cxxEnumKey = [&](const std::string& name, int pointerDepth,
@@ -7795,7 +7941,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
             {
                 static const std::set<std::string> adlOperators = {
                     "+", "-", "*", "/", "%", "<<", ">>", "&", "|", "^", "==", "!=", "<", "<=",
-                    ">", ">=", "&&", "||", "+=", "-=", "*=", "/=", "%=", "<<=", ">>=", "&=", "|=", "^="
+                    ">", ">=", "&&", "||", "+=", "-=", "*=", "/=", "%=", "<<=", ">>=", "&=", "|=", "^=", ","
                 };
                 if (adlOperators.count(op) == 0 || cxxOperatorRewriteDepth_ > 0
                     || cxxAdlSuppressDepth_ > 0)
@@ -7808,8 +7954,9 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                 const bool rightClass = cxxClass(rightInfo.second);
                 if (!leftClass && !rightClass) return nullptr;
                 // Nothing to find beyond what master's lookup already tried: no clang request.
+                // No `operator,` is ever bound (COMMALV), so clang always decides a comma.
                 auto mayHide = [&](const std::string& name) {
-                    return cxxClass(name) && compiler->CxxClassMayHaveUnregisteredOperators(name);
+                    return cxxClass(name) && (op == "," || compiler->CxxClassMayHaveUnregisteredOperators(name));
                 };
                 auto enumOperand = [&](const std::string& name) {
                     return !name.empty() && (compiler->IsScopedEnumTypeName(name)
@@ -11540,10 +11687,10 @@ LLVMBackend::TypedValue MainListener::ParseMultiplicativeExpression(CFlatParser:
             for (size_t i = 1; i < nextCtxs.size(); i++)
             {
                 // Set again only by the built-in arithmetic arm below.
-                const std::string leftArith = !lhsArithIdentity.empty() ? lhsArithIdentity : leftLiteralIdentity;
-                const std::string leftIdentity = !lhsArithIdentity.empty() ? lhsArithIdentity
+                std::string leftArith = !lhsArithIdentity.empty() ? lhsArithIdentity : leftLiteralIdentity;
+                std::string leftIdentity = !lhsArithIdentity.empty() ? lhsArithIdentity
                     : !leftLiteralIdentity.empty() ? leftLiteralIdentity : lhsSourceTypeName;
-                const std::string leftNativeIdentity = !lhsNativeArithmeticTypeName.empty()
+                std::string leftNativeIdentity = !lhsNativeArithmeticTypeName.empty()
                     ? lhsNativeArithmeticTypeName : lhsSourceTypeName;
                 leftLiteralIdentity.clear();
                 lhsArithIdentity.clear();
@@ -11560,6 +11707,19 @@ LLVMBackend::TypedValue MainListener::ParseMultiplicativeExpression(CFlatParser:
                 NormalizeCxxReferenceNamed(ctx, rightNV);
                 bool ru = rightNV.TypeAndValue.IsUnsignedInteger() != -1;
                 llvm::Value* rvalue = LoadNamedVariable(rightNV);
+                // A bit-field beside a scalar is a promoted int operand (C 6.3.1.1p2, clang).
+                if (i == 1)
+                {
+                    const std::string promoted = PromoteBitfieldOperand(Compiler(ctx), firstNV, lvalue, lu,
+                        rvalue, rightNV.TypeAndValue.TypeName);
+                    if (!promoted.empty())
+                    {
+                        lhsSourceTypeName = leftArith = leftIdentity = leftNativeIdentity = promoted;
+                        lhsStorage = nullptr;
+                        lhsIsRvalue = true;
+                    }
+                }
+                PromoteBitfieldOperand(Compiler(ctx), rightNV, rvalue, ru, lvalue, lhsSourceTypeName);
                 CxxFoldSretScope foldSret(Compiler(ctx), i + 1 < nextCtxs.size());
                 unsigned leftBits = BinaryOperandBits(lvalue);
                 unsigned rightBits = BinaryOperandBits(rvalue);

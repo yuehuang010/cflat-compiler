@@ -35,6 +35,10 @@ grammar CFlat;
 
 options { contextSuperClass = CFlatRuleContext; }
 
+// Never produced by the lexer: the post-parse normalizer (LLVMBackend.cpp) retypes a `<` that
+// opened a misparsed generic argument list to this, so a re-parse can only read it as relational.
+tokens { RelationalLess }
+
 @parser::header {
 #include "CFlatRuleContext.h"
 }
@@ -210,7 +214,7 @@ shiftExpression
     ;
 
 relationalExpression
-    : spaceshipExpression (('<' | '>' | '<=' | '>=') spaceshipExpression)?
+    : spaceshipExpression (('<' | RelationalLess | '>' | '<=' | '>=') spaceshipExpression)?
     ;
 
 spaceshipExpression

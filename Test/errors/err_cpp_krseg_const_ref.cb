@@ -1,6 +1,9 @@
 import cpp "cpp_krseg.hpp";
 
 const int lvpErrCfg = 3;
+// DIAGARG: an expression argument to a method brace wrapper is echoed as written.
+struct DiagArgHolder { (const int)* q = default; };
+(const int)* diagArgPass((const int)* p) { return p; }
 
 // KRSEG: a const scalar lvalue never binds a braced-list constructor's non-const `T&`; an
 // lvalue of another scalar type never binds by address (clang: int& cannot bind short).
@@ -157,6 +160,52 @@ extern int main()
         (const int)* q = &x;
         cgsib.MRUnnamed m;
         m.m({1}, q);
+    }
+    // DIAGARG: an inherited method brace call names the argument like a declared one.
+    expect_error("cannot pass const pointer argument 2 ('q') to mutable C++ pointer parameter 'p'") {
+        int x = 3;
+        (const int)* q = &x;
+        cgsib.MRDerived m;
+        m.m({1}, q);
+    }
+    expect_error("cannot pass const pointer argument 2 ('q') to mutable C++ pointer parameter 'p'") {
+        int x = 3;
+        (const int)* q = &x;
+        cgsib.MRDerived m;
+        cgsib.MRDerived* pm = &m;
+        pm->m({1}, q);
+    }
+    expect_error("cannot pass const pointer argument 2 ('q') to mutable C++ pointer parameter 'p'") {
+        int x = 3;
+        (const int)* q = &x;
+        cgsib.MRStaticDerived.m({1}, q);
+    }
+    // DIAGARG: expression arguments print their source text, not a root name or '<argument>'.
+    expect_error("cannot pass const pointer argument 2 ('h.q') to mutable C++ pointer parameter 'p'") {
+        int x = 3;
+        DiagArgHolder h;
+        h.q = &x;
+        cgsib.MRPointer m;
+        m.m({1}, h.q);
+    }
+    expect_error("cannot pass C++ const pointer argument 2 ('diagArgPass(q)') to mutable C++ pointer parameter 'p'") {
+        int x = 3;
+        (const int)* q = &x;
+        cgsib.MRDerived m;
+        m.m({1}, diagArgPass(q));
+    }
+    expect_error("cannot pass const pointer argument 2 ('((const int)*)px') to mutable C++ pointer parameter 'p'") {
+        int x = 3;
+        int* px = &x;
+        cgsib.MRStatic.m({1}, ((const int)*)px);
+    }
+    expect_error("cannot pass const pointer argument 2 ('pick ? q : q') to mutable C++ pointer parameter 'p'") {
+        int x = 3;
+        bool pick = x > 1;
+        (const int)* q = &x;
+        cgsib.MRPointer m;
+        cgsib.MRPointer* pm = &m;
+        pm->m({1}, pick ? q : q);
     }
     return 0;
 }

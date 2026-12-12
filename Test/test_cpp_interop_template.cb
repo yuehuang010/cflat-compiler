@@ -3705,7 +3705,7 @@ extern int main()
         nest.Cell *crpMemberReturn = crpHolder.out();
         if (crpMemberReturn->a != 2)                                         return 2472;
         crpHolder.set_const_slot(crp);
-        nest.Cell *crpMemberConstReturn = crpHolder.const_out();
+        const nest.Cell *crpMemberConstReturn = crpHolder.const_out();
         if (crpMemberConstReturn->b != 3)                                    return 2473;
         crpHolder.set_int_slot(&crpInt);
         int *crpMemberIntReturn = crpHolder.int_out();
@@ -4050,6 +4050,11 @@ extern int main()
         if (nttp.zero<int>() != 4 || nttp.zero<long>() != 8)                return 2566;
         if (nttp.enumVal<nttp.Choice.High>() != 9
             || nttp.enumVal<nttp.Choice.Low>() != 4)                        return 2567;
+        if (nttp.val<'a'>() != 97 || nttp.val<97>() != 97)                  return 2568;
+        if (nttp.CharNt<true, 'a', -3>.val() != 194)                        return 2569;
+        if (nttp.wideLL<5000000000>() != 5000000000
+            || nttp.wideLL<2500000000 * 2 + 1>() != 5000000001
+            || nttp.wideULL<7000000000>() != 7000000000)                    return 2570;
     }
 
     // ---- std::pair constructor templates and value-record controls (section 2580-2599) ---------

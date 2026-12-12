@@ -98,6 +98,26 @@ struct NbiDefaultOuter { NbiMiddle middle = { leaf = { x = 5, label = "field" } 
 // POSITIONAL, so the value is built as an [N x T] aggregate for the insertvalue - the named
 // field-init path the struct case uses cannot express it.
 struct FbaHost   { int[3] a = { 1, 2, 3 }; int z; };        // the headline repro
+struct ArrfillAcceptDouble { double[3] arr = default; };
+struct ArrfillAcceptInt { int[3] arr = default; };
+struct ArrfillAcceptPtr { int* ptr = default; };
+struct ArrfillAcceptPtrArray { int*[2] ptrs = default; };
+struct ArrfillAcceptView { int[] view = default; };
+enum ArrfillNativeEnum : i32 { ArrfillNativeZero = 0, ArrfillNativeSix = 6 };
+struct ArrfillNativeTypes {
+    double[3] d = default;
+    float[3] f = default;
+    i8[3] s8 = default;
+    u16[3] u16s = default;
+    bool[3] b = default;
+    ArrfillNativeEnum[3] e = default;
+    double[2][2] grid = default;
+};
+using ArrfillNativeAlias = double[3];
+struct ArrfillNativeAliasHolder { ArrfillNativeAlias arr = default; };
+struct ArrfillNativeDouble { double[3] arr = default; };
+struct ArrfillNativeOuter { ArrfillNativeDouble h = default; };
+struct ArrfillNativeFieldDefault { ArrfillNativeDouble h = {arr = 6}; };
 struct FbaShort  { int[3] a = { 4 }; };                     // short list: trailing slots zero
 struct FbaChar   { char[4] c = { 'a', 'b', 'c' }; };        // char element, NUL-terminated tail
 struct FbaPtr    { FbIn*[2] p = { nullptr, nullptr }; };    // pointer ELEMENT, positional
@@ -1905,6 +1925,113 @@ int TestCgsibBraceSiblingControls()
     return passed;
 }
 
+// DIAGARG: a method brace call on a class that inherits the method (instance, pointer, static).
+int TestDiagargInheritedMethodBrace()
+{
+    int passed = 0;
+    int x = 3;
+    cgsib.MRDerived m = {};
+    passed += Test("diagarg inherited method brace call", m.m({1}, &x), 4);
+    cgsib.MRDerived* pm = &m;
+    passed += Test("diagarg inherited method brace call through a pointer", pm->m({2}, &x), 5);
+    passed += Test("diagarg inherited static method brace call", cgsib.MRStaticDerived.m({4}, &x), 7);
+    cgsib.MROverloadDerived od = {};
+    passed += Test("diagarg inherited overload set brace call picks double", od.m({1}, 2.5), 7);
+    return passed;
+}
+
+// OVBRACE: a brace argument every overload accepts; a runtime or floating second argument picks
+// the double overload (a non-null-constant scalar never converts to int*, clang).
+int TestOvbraceOverloadSecondArgument()
+{
+    int passed = 0;
+    int x = 3;
+    double dv = 2.5;
+    float fv = 2.5f;
+    bool bv = true;
+    cgsib.MROverload oa = {};
+    passed += Test("ovbrace direct overload set brace call picks double", oa.m({1}, 2.5), 7);
+    cgsib.MROverloadDerived od = {};
+    cgsib.MROverloadDerived* pod = &od;
+    passed += Test("ovbrace inherited overload set through a pointer picks double", pod->m({1}, 2.5), 7);
+    cgsib.OvbOverload o = {};
+    passed += Test("ovbrace double literal", o.m({4}, 2.5), 36);
+    passed += Test("ovbrace empty brace with double variable", o.m({}, dv), 32);
+    passed += Test("ovbrace float variable promotes to double", o.m({4}, fv), 36);
+    passed += Test("ovbrace int variable converts to double", o.m({4}, x), 37);
+    passed += Test("ovbrace bool variable converts to double", o.m({4}, bv), 35);
+    passed += Test("ovbrace int pointer keeps the int* overload", o.m({4}, &x), 107);
+    cgsib.OvbOverload* po = &o;
+    passed += Test("ovbrace pointer receiver float literal", po->m({4}, 2.5f), 36);
+    cgsib.OvbOverloadDerived d = {};
+    cgsib.OvbOverloadDerived* pd = &d;
+    passed += Test("ovbrace inherited pointer receiver int variable", pd->m({4}, x), 37);
+    passed += Test("ovbrace inherited instance double variable", d.m({4}, dv), 36);
+    passed += Test("ovbrace static overload double variable", cgsib.OvbOverload.s({4}, dv), 66);
+    passed += Test("ovbrace static overload int pointer", cgsib.OvbOverload.s({4}, &x), 147);
+    passed += Test("ovbrace free overload double literal", cgsib.ovbf({4}, 2.5), 96);
+    passed += Test("ovbrace free overload int variable", cgsib.ovbf({4}, x), 97);
+    passed += Test("ovbrace free overload int pointer", cgsib.ovbf({4}, &x), 187);
+    // OVBRACE2: an imported const / constexpr 0 and `false` are no null pointer constants (clang).
+    passed += Test("ovbrace imported const zero picks double", o.m({4}, cgsib.ovbK0), 34);
+    passed += Test("ovbrace imported constexpr zero picks double", o.m({4}, cgsib.ovbKC0), 34);
+    passed += Test("ovbrace false picks double", o.m({4}, false), 34);
+    passed += Test("ovbrace static imported const zero picks double", cgsib.OvbOverload.s({4}, cgsib.ovbK0), 64);
+    passed += Test("ovbrace free false picks double", cgsib.ovbf({4}, false), 94);
+    passed += Test("ovbrace free constexpr zero picks long long", cgsib.ovbl({4}, cgsib.ovbKC0), 74);
+    passed += Test("ovbrace free false picks long long", cgsib.ovbl({4}, false), 74);
+    passed += Test("ovbrace inherited imported const zero picks double", pd->m({4}, cgsib.ovbK0), 34);
+    passed += Test("ovbrace int pointer keeps the long long pair int* overload", cgsib.ovbl({4}, &x), 207);
+    passed += Test("ovbrace int element in the aggregate overload", cgsib.ovbr({x}, 1), 44);
+    passed += Test("ovbrace bool element in the aggregate", cgsib.ovbr1({bv}), 42);
+    // DERIVBR: a const scalar beside the brace through an inherited member binds as const (clang).
+    const int cz = 5;
+    const double cdz = 2.5;
+    const cpp_krseg.KrsegEnum cez = cpp_krseg.KrsegEnum.KE7;
+    passed += Test("ovbrace inherited instance const int picks double", d.m({4}, cz), 39);
+    passed += Test("ovbrace inherited instance const double", d.m({4}, cdz), 36);
+    passed += Test("ovbrace inherited instance const enum picks double", d.m({4}, cez), 41);
+    passed += Test("ovbrace inherited instance imported const zero picks double", d.m({4}, cgsib.ovbK0), 34);
+    cgsib.OvbOverloadDerived2 dd = {};
+    passed += Test("ovbrace doubly inherited const int picks double", dd.m({4}, cz), 39);
+    passed += Test("ovbrace inherited int pointer beside a const keeps int*", d.m({4}, &x), 107);
+    cgsib.OvbRefOverloadDerived rd = {};
+    passed += Test("ovbrace inherited int& overload: const int picks double", rd.m({4}, cz), 29);
+    passed += Test("ovbrace inherited int& overload: mutable int picks int&", rd.m({4}, x), 14);
+    // DIRECTBR: the direct receiver ranks reference bindings as clang does, in either declaration order.
+    cgsib.DirBr b = {};
+    int xa = 3;
+    int xb = 3;
+    passed += Test("directbr lvalue picks const int& over int&&", b.r({1}, xa), 22);
+    passed += Test("directbr const int picks const int& over int&&", b.r({1}, cz), 22);
+    passed += Test("directbr literal picks int&&", b.r({1}, 5), 21);
+    passed += Test("directbr moved local picks int&&", b.r({1}, move xa), 21);
+    passed += Test("directbr moved local binds the lone int&&", b.mv({1}, move xb), 51);
+    passed += Test("directbr literal binds the lone int&&", b.mv({1}, 5), 51);
+    cgsib.DbE ev = cgsib.DbE.DbEA;
+    const cgsib.DbE ce = cgsib.DbE.DbEA;
+    int re = b.e({1}, ev);
+    passed += Test("directbr mutable enum picks E& and is written", re * 10 + (int)ev, 712);
+    passed += Test("directbr const enum picks const E&", b.e({1}, ce), 72);
+    cgsib.DbK k = {};
+    const cgsib.DbK ck = {};
+    int rk = b.c({1}, k);
+    passed += Test("directbr mutable class picks K& and is written", rk * 10 + k.v, 419);
+    passed += Test("directbr const class picks const K&", b.c({1}, ck), 42);
+    cgsib.DirBrRev rv = {};
+    int xc = 3;
+    int rm = rv.m({1}, xc);
+    passed += Test("directbr const int& declared first: mutable int picks int&", rm * 100 + xc, 1242);
+    passed += Test("directbr const int& declared first: const int picks const int&", rv.m({1}, cz), 13);
+    passed += Test("directbr const int& declared first: lvalue picks const int&", rv.r({1}, xc), 22);
+    passed += Test("directbr const int& declared first: literal picks int&&", rv.r({1}, 6), 21);
+    cgsib.DirBrDerived bd = {};
+    int xd = 3;
+    passed += Test("directbr inherited moved local picks int&&", bd.r({1}, move xd), 21);
+    passed += Test("directbr inherited const enum picks const E&", bd.e({1}, ce), 72);
+    return passed;
+}
+
 int TestCrefidNestedBraceReferenceMember()
 {
     int passed = 0;
@@ -1984,10 +2111,82 @@ int TestNestaggNestedBraceAggregate()
     return passed;
 }
 
+ArrfillNativeDouble ArrfillReturnDoubleArray(int value) { return {arr = value}; }
+double ArrfillTakeDoubleArray(ArrfillNativeDouble value) { return value.arr[0] * 10 + value.arr[1]; }
+double ArrfillDefaultDoubleArray(ArrfillNativeDouble value = {arr = 6})
+{
+    return value.arr[0] * 10 + value.arr[1];
+}
+
+int TestArrfillNativeScalarSites()
+{
+    int passed = 0;
+    const int constant = 6;
+    int mutableSource = 6;
+    ArrfillNativeDouble local = {arr = constant};
+    ArrfillNativeDouble* heap = new ArrfillNativeDouble{arr = constant};
+    ArrfillNativeDouble returned = ArrfillReturnDoubleArray(constant);
+    double callArgument = ArrfillTakeDoubleArray({arr = constant});
+    double defaultArgument = ArrfillDefaultDoubleArray();
+    ArrfillNativeOuter nested = {h = {arr = constant}};
+    ArrfillNativeFieldDefault fieldDefault = default;
+    ArrfillNativeDouble mutableValue = {arr = mutableSource};
+    ArrfillNativeDouble literalValue = {arr = 6};
+    passed += Test("arrfill native local double array scalar", local.arr[0] == 6.0 && local.arr[1] == 0.0 && local.arr[2] == 0.0, true);
+    passed += Test("arrfill native new double array scalar", heap->arr[0] == 6.0 && heap->arr[1] == 0.0 && heap->arr[2] == 0.0, true);
+    passed += Test("arrfill native return double array scalar", returned.arr[0] == 6.0 && returned.arr[1] == 0.0, true);
+    passed += Test("arrfill native call argument double array scalar", callArgument == 60.0, true);
+    passed += Test("arrfill native default argument double array scalar", defaultArgument == 60.0, true);
+    passed += Test("arrfill native nested double array scalar", nested.h.arr[0] == 6.0 && nested.h.arr[1] == 0.0, true);
+    passed += Test("arrfill native field default double array scalar", fieldDefault.h.arr[0] == 6.0 && fieldDefault.h.arr[1] == 0.0, true);
+    passed += Test("arrfill native mutable int converts to double element", mutableValue.arr[0] == 6.0 && mutableValue.arr[1] == 0.0, true);
+    passed += Test("arrfill native literal converts to double element", literalValue.arr[0] == 6.0 && literalValue.arr[1] == 0.0, true);
+    delete heap;
+    return passed;
+}
+
+int TestArrfillNativeElementConversions()
+{
+    int passed = 0;
+    const int value = 6;
+    ArrfillNativeTypes fields = {d = value, f = value, s8 = value, u16s = value,
+        b = value, e = value, grid = value};
+    passed += Test("arrfill native double element conversion", fields.d[0] == 6.0 && fields.d[1] == 0.0 && fields.d[2] == 0.0, true);
+    passed += Test("arrfill native float element conversion", fields.f[0] == 6.0 && fields.f[1] == 0.0 && fields.f[2] == 0.0, true);
+    passed += Test("arrfill native i8 element conversion", fields.s8[0] == 6 && fields.s8[1] == 0 && fields.s8[2] == 0, true);
+    passed += Test("arrfill native u16 element conversion", fields.u16s[0] == 6 && fields.u16s[1] == 0 && fields.u16s[2] == 0, true);
+    passed += Test("arrfill native bool truth conversion", fields.b[0] && !fields.b[1] && !fields.b[2], true);
+    passed += Test("arrfill native enum element conversion", (int)fields.e[0] == 6 && (int)fields.e[1] == 0 && (int)fields.e[2] == 0, true);
+    passed += Test("arrfill native 2-D scalar converts to first leaf", fields.grid[0][0] == 6.0 && fields.grid[0][1] == 0.0 && fields.grid[1][0] == 0.0 && fields.grid[1][1] == 0.0, true);
+    ArrfillNativeAliasHolder aliasField = {arr = value};
+    passed += Test("arrfill native fixed array alias converts to first element", aliasField.arr[0] == 6.0 && aliasField.arr[1] == 0.0 && aliasField.arr[2] == 0.0, true);
+    return passed;
+}
+
 extern int main()
 {
     int passed = 0;
     int total = 0;
+    double arrfillDoubleSource = 6.0;
+    ArrfillAcceptDouble arrfillSameType = {arr = arrfillDoubleSource};
+    total++; passed += Test("arrfill accept same-typed double scalar", arrfillSameType.arr[0] == 6.0 && arrfillSameType.arr[1] == 0.0 && arrfillSameType.arr[2] == 0.0, true);
+    ArrfillAcceptInt arrfillInt = {arr = 6};
+    total++; passed += Test("arrfill accept int array scalar stays first element", arrfillInt.arr[0] * 100 + arrfillInt.arr[1] * 10 + arrfillInt.arr[2], 600);
+    ArrfillAcceptDouble arrfillDefault = {arr = default};
+    total++; passed += Test("arrfill accept default array seed", arrfillDefault.arr[0] == 0.0 && arrfillDefault.arr[1] == 0.0 && arrfillDefault.arr[2] == 0.0, true);
+    int arrfillPointee = 7;
+    ArrfillAcceptPtr arrfillPointer = {ptr = &arrfillPointee};
+    total++; passed += Test("arrfill accept pointer field unchanged", *arrfillPointer.ptr, 7);
+    ArrfillAcceptPtrArray arrfillPointerArray = {ptrs = &arrfillPointee};
+    total++; passed += Test("arrfill accept pointer array first element", *arrfillPointerArray.ptrs[0], 7);
+    total++; passed += Test("arrfill accept pointer array trailing null", arrfillPointerArray.ptrs[1] == nullptr, true);
+    int[2] arrfillBacking = {8, 9};
+    ArrfillAcceptView arrfillView = {view = arrfillBacking};
+    total++; passed += Test("arrfill accept array view field unchanged", arrfillView.view[0] + arrfillView.view[1], 17);
+    total += 9;
+    passed += TestArrfillNativeScalarSites();
+    total += 8;
+    passed += TestArrfillNativeElementConversions();
     total += 16;
     passed += TestDeclBraceScalarLvalues();
     total += 4;
@@ -2834,6 +3033,9 @@ extern int main()
         BnD bd4 = { a = 0.1, b = 0.3 };
         BnD bd5; bd5.a = 0.1; bd5.b = 0.3;
         total++; passed += Test("brace literal equals the '=' literal bit for bit", bd4.a == bd5.a && bd4.b == bd5.b, true);
+        BnD bd6 = { a = 1.0 / 3.0, b = 1.0 / 3.0 };
+        total++; passed += Test("braced double fields evaluate literals in double",
+                                bd6.a == 0.33333333333333331 && bd6.b == bd6.a, true);
         BnD* bnHeap = new BnD { a = 1.5, b = bnFv };
         total++; passed += Test("new with a braced double field", bnHeap.a == 1.5 && bnHeap.b == 4.5, true);
         delete bnHeap;
@@ -3121,6 +3323,10 @@ extern int main()
     passed += TestNestaggNestedBraceAggregate();
     passed += TestCgsibBraceSiblingControls();
     total += 52;
+    passed += TestDiagargInheritedMethodBrace();
+    total += 4;
+    passed += TestOvbraceOverloadSecondArgument();
+    total += 51;
     if (passed == total)
     {
         printf("ALL %d initializer-list tests passed.\n", total);

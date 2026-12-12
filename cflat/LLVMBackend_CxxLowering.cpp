@@ -87,6 +87,43 @@ llvm::Value* LLVMBackend::MaterializeCxxDefaultArgument(const cflat_cinterop::Ra
         return nullptr;
 }
 
+std::string LLVMBackend::CxxRefusalArgumentText(const NamedVariable& argument,
+                                                const std::string& name) const
+{
+        const std::string fallback = name.empty() ? std::string("<argument>") : name;
+        antlr4::tree::ParseTree* node = argument.SourceExpressionContext;
+        // `move x` shows its operand; the peel follows single-child rules only (shape, never text).
+        for (auto* walk = node; walk != nullptr;)
+        {
+            if (auto* moved = dynamic_cast<CFlatParser::MoveExpressionContext*>(walk))
+            {
+                node = moved->unaryExpression();
+                break;
+            }
+            auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(walk);
+            walk = rule != nullptr && rule->children.size() == 1 ? rule->children[0] : nullptr;
+        }
+        auto* expression = dynamic_cast<antlr4::ParserRuleContext*>(node);
+        if (expression == nullptr || BareIdentifierInExpression(expression) != nullptr) return fallback;
+        // The tree's tokens only (comments stay on the hidden channel); any gap becomes one space.
+        std::string text;
+        size_t previousStop = 0;
+        std::function<void(antlr4::tree::ParseTree*)> append = [&](antlr4::tree::ParseTree* child) {
+            if (auto* terminal = dynamic_cast<antlr4::tree::TerminalNode*>(child))
+            {
+                auto* token = terminal->getSymbol();
+                if (token == nullptr || token->getType() == cflat::kTokenEOF) return;
+                if (!text.empty() && token->getStartIndex() > previousStop + 1) text += ' ';
+                text += token->getText();
+                previousStop = token->getStopIndex();
+                return;
+            }
+            for (auto* grandchild : child->children) append(grandchild);
+        };
+        append(expression);
+        return text.empty() ? fallback : TruncateDiagnosticText(std::move(text), kIfConstConditionTextLimit);
+}
+
 bool LLVMBackend::RejectLiteralZeroCxxConstructorFunctionSlotArgs(
         const std::string& typeName, const std::vector<NamedVariable>& args,
         const std::vector<llvm::Value*>& values) const
@@ -722,7 +759,14 @@ bool LLVMBackend::EmitCxxStructorCall(const std::string& typeName,
                 if (param->IsFunctionPointer && param->Pointer && !param->ElemPointer
                     && (param->IsAlias || param->IsRvalueRef || param->CxxConstRef()))
                 {
-                    if (source.TypeAndValue.IsFunctionPointer && source.Storage != nullptr)
+                    // FNREFCTOR: reference values carry code addresses, not their alias slots.
+                    const bool sourceFunctionReference = source.IsCxxFunctionReferenceValue
+                        || IsCxxFunctionCallResultArgument(source)
+                        || (source.TypeAndValue.IsAlias && source.TypeAndValue.IsFunctionPointer
+                            && !source.TypeAndValue.IsCxxRefToPointer);
+                    if (sourceFunctionReference)
+                        a = source.Primary != nullptr ? source.Primary : LoadArgStorage(source);
+                    else if (source.TypeAndValue.IsFunctionPointer && source.Storage != nullptr)
                         a = source.Storage;
                     // FNREFCTOR: a named function or a returned C++ function reference is its code address.
                     else if ((IsCxxFunctionDesignatorArgument(source) || IsCxxFunctionCallResultArgument(source)
@@ -850,6 +894,8 @@ bool LLVMBackend::EmitCxxStructorCall(const std::string& typeName,
                 else if (!source.TypeAndValue.Pointer && param->Pointer && !param->ElemPointer
                          && (param->IsAlias || param->IsRvalueRef || param->CxxConstRef())
                          && source.Storage != nullptr
+                         && !source.IsCxxFunctionReferenceValue
+                         && !IsCxxFunctionCallResultArgument(source)
                          && (param->TypeName == source.TypeAndValue.TypeName
                              || (param->TypeName == "void"
                                  && IsForeignCxxClassWithConstructors(

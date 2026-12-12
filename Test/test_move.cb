@@ -22305,7 +22305,7 @@ extern int main()
     total += 19;
     passed += testChainedRawShapes();
     total += 14;
-    total += 30;  // +2 r4 legs; +6 r5 field/global raw-outer legs; +6 r6 explicit-field/owner-raw-field legs
+    total += 44;  // +2 r4; +6 r5; +6 r6; +9 chain r1 split/deleter/global; +5 chain r2 delete/move
     passed += testChainedRawDeepShapes();
     total += 4;
     passed += chainRawTernaryArmCase(true) + chainRawTernaryArmCase(false);
@@ -23918,6 +23918,7 @@ struct ChainFieldRawBox
     ~ChainFieldRawBox() { chainFieldRawDtors = chainFieldRawDtors + 1; }
 };
 struct ChainFieldRawHolder { ChainFieldRawBox* raw = nullptr; };
+struct ChainFieldRawDeleter { ChainFieldRawBox* raw = nullptr; ~ChainFieldRawDeleter() { if (raw != nullptr) { delete raw; } } };
 ChainFieldRawBox* chainFieldRawGlobal = nullptr;
 // Round 6: an explicit-receiver control and an owner read through a raw field (the implicit-this unique
 // field chain is refused in Test/errors/err_unique_borrow_into_unique.cb, R7Field).
@@ -26820,7 +26821,31 @@ int testChainedRawDeepShapes()
         passed += Test("chain_field_raw_outer_value", rawOuter->v, 18);
     }
     passed += Test("chain_field_raw_outer_births", chainFieldRawBirths, 1);
-    passed += Test("chain_field_raw_outer_dtors", chainFieldRawDtors, 1);
+    passed += Test("chain_field_raw_outer_dtors", chainFieldRawDtors, 0);
+    chainFieldRawBirths = 0;
+    chainFieldRawDtors = 0;
+    {
+        ChainFieldRawHolder splitHolder;
+        ChainFieldRawBox* splitOuter = nullptr;
+        splitHolder.raw = new ChainFieldRawBox();
+        splitOuter = splitHolder.raw;
+        splitOuter->v = 19;
+        passed += Test("chain_field_raw_split_value", splitOuter->v, 19);
+    }
+    passed += Test("chain_field_raw_split_births", chainFieldRawBirths, 1);
+    passed += Test("chain_field_raw_split_dtors", chainFieldRawDtors, 0);
+    chainFieldRawBirths = 0;
+    chainFieldRawDtors = 0;
+    {
+        ChainFieldRawDeleter owner;
+        ChainFieldRawBox* deleterOuter = nullptr;
+        bool useNew = true;
+        deleterOuter = owner.raw = (useNew ? new ChainFieldRawBox() : nullptr);
+        deleterOuter->v = 20;
+        passed += Test("chain_field_raw_deleter_value", deleterOuter->v, 20);
+    }
+    passed += Test("chain_field_raw_deleter_births", chainFieldRawBirths, 1);
+    passed += Test("chain_field_raw_deleter_dtors", chainFieldRawDtors, 1);
     chainFieldRawBirths = 0;
     chainFieldRawDtors = 0;
     {
@@ -26832,7 +26857,42 @@ int testChainedRawDeepShapes()
     }
     chainFieldRawGlobal = nullptr;
     passed += Test("chain_global_raw_outer_births", chainFieldRawBirths, 1);
-    passed += Test("chain_global_raw_outer_dtors", chainFieldRawDtors, 1);
+    passed += Test("chain_global_raw_outer_dtors", chainFieldRawDtors, 0);
+    chainFieldRawBirths = 0;
+    chainFieldRawDtors = 0;
+    {
+        ChainFieldRawBox* splitGlobalOuter = nullptr;
+        chainFieldRawGlobal = new ChainFieldRawBox();
+        splitGlobalOuter = chainFieldRawGlobal;
+        splitGlobalOuter->v = 21;
+        passed += Test("chain_global_raw_split_value", splitGlobalOuter->v, 21);
+    }
+    chainFieldRawGlobal = nullptr;
+    passed += Test("chain_global_raw_split_births", chainFieldRawBirths, 1);
+    passed += Test("chain_global_raw_split_dtors", chainFieldRawDtors, 0);
+    chainFieldRawBirths = 0;
+    chainFieldRawDtors = 0;
+    // r2: a later `delete` / `move` of the chained raw outer must match its split form.
+    {
+        ChainFieldRawHolder deleteHolder;
+        ChainFieldRawBox* deleteOuter = nullptr;
+        deleteOuter = deleteHolder.raw = new ChainFieldRawBox();
+        delete deleteOuter;
+    }
+    passed += Test("chain_field_raw_delete_births", chainFieldRawBirths, 1);
+    passed += Test("chain_field_raw_delete_dtors", chainFieldRawDtors, 1);
+    chainFieldRawBirths = 0;
+    chainFieldRawDtors = 0;
+    {
+        ChainFieldRawHolder moveHolder;
+        ChainFieldRawBox* moveOuter = nullptr;
+        moveOuter = moveHolder.raw = new ChainFieldRawBox();
+        unique ChainFieldRawBox* moveOwner = move moveOuter;
+        moveOwner->v = 22;
+        passed += Test("chain_field_raw_move_value", moveOwner->v, 22);
+    }
+    passed += Test("chain_field_raw_move_births", chainFieldRawBirths, 1);
+    passed += Test("chain_field_raw_move_dtors", chainFieldRawDtors, 1);
     chainFieldRawBirths = 0;
     chainFieldRawDtors = 0;
     chainFieldRawBirths = 0;

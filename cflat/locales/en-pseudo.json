@@ -1283,7 +1283,20 @@
       "x",
       "member_l"
     ],
+    "parameterarg0ofarg1i...dbitfieldsarelvalues6f5d0be7676fecd8": [
+      "x",
+      "mvops.bf7RRef"
+    ],
     "parameterarg0ofarg1i...dcannotbindabitfield09f6586d5c0f4b95": [
+      "p1",
+      "operator*"
+    ],
+    "parameterarg0ofarg1i...passacopyinavariable219fd0d178e579bb": [
+      "r",
+      "setFlag",
+      "mode"
+    ],
+    "parameterarg0ofarg1i...passacopyinavariablef4151e7e6ed70b29": [
       "p1",
       "operator*"
     ],
@@ -2689,7 +2702,10 @@
     "parameterarg0cannotp...emaynotbetransferreddd908812a4374611": "parameter '{0}': cannot pass a value of type '{1}' to a by-value or 'move' parameter of '{2}' - the type is [immovable], so its value may not be transferred",
     "parameterarg0cannotp...toftheirsourcesscope0c92f2fcfe931fdb": "parameter '{0}': cannot pass bonded value to '{1}' parameter - bonded values cannot be transferred out of their source's scope",
     "parameterarg0ofarg1i...anrvaluepassanlvalueec25f7364020bcfb": "parameter '{0}' of '{1}' is a non-const lvalue reference and cannot bind an rvalue; pass an lvalue",
+    "parameterarg0ofarg1i...dbitfieldsarelvalues6f5d0be7676fecd8": "parameter '{0}' of '{1}' is an rvalue reference and cannot bind a bitfield: bit-fields are lvalues",
     "parameterarg0ofarg1i...dcannotbindabitfield09f6586d5c0f4b95": "parameter '{0}' of '{1}' is a non-const reference and cannot bind a bitfield",
+    "parameterarg0ofarg1i...passacopyinavariable219fd0d178e579bb": "parameter '{0}' of '{1}' is a non-const reference and cannot bind a bitfield: the bitfield '{2}' has no address; pass a copy in a variable",
+    "parameterarg0ofarg1i...passacopyinavariablef4151e7e6ed70b29": "parameter '{0}' of '{1}' is a non-const reference and cannot bind a bitfield: the bit-field has no address; pass a copy in a variable",
     "parameterarg0ofarg1i...smoveargoratemporarydf5863f826e239c2": "parameter '{0}' of '{1}' is an rvalue reference; pass 'move <arg>' or a temporary",
     "passinganewarg0byval...landpassapointertoit7f1a0c05acf35f5a": "passing a new '{0}' by value would leave its stored closure pointing at the temporary ('this' captured in {1}'s constructor); declare it as a local and pass a pointer to it",
     "programdefinitionsrequireatrailing": "program definitions require a trailing ';'",

@@ -40,14 +40,14 @@ extern int main(int argc, char** argv)
         int r5 = fv(pcr_getcf(&a));
     }
     expect_error("cannot pass argument 1 ('(const PcrF)*') to parameter '1' ('PcrF*'): the conversion discards const") {
-        PcrF* l6 = pcr_getcf(&a);
+        const PcrF* l6 = pcr_getcf(&a);
         int r6 = fv(l6);
     }
     expect_error("cannot pass argument 1 ('(const PcrF)*') to parameter 'p' ('PcrF*'): the conversion discards const") {
         int r7 = iw.write(pcr_getcf(&a));
     }
     expect_error("cannot pass argument 1 ('(const PcrF)*') to parameter 'p' ('PcrF*'): the conversion discards const") {
-        PcrF* l8 = pcr_getcf(&a);
+        const PcrF* l8 = pcr_getcf(&a);
         int r8 = iw.write(l8);
     }
     expect_error("cannot pass argument 2 ('(const PcrF)*') to parameter 'p' ('PcrF*'): the conversion discards const") {
@@ -58,6 +58,14 @@ extern int main(int argc, char** argv)
     }
     expect_error("cannot pass argument 1 ('(const PcrF)*') to parameter 'p' ('PcrF*'): the conversion discards const") {
         int r11 = pcrDefaultLast<int>(pcr_getcf(&a));
+    }
+    // PTRSTORE: the same const result stored into a mutable local, and the ?: join of two such results.
+    expect_error("cannot convert '(const PcrD2)*' to 'PcrD2*': the conversion discards const") {
+        PcrD2* s1 = pcr_getcd(&d2);
+    }
+    expect_error("cannot convert '(const PcrD2)*' to 'PcrD2*': the conversion discards const") {
+        int c = argc;
+        PcrD2* s2 = c ? pcr_getcd(&d2) : pcr_getcd(&d2);
     }
     return 0;
 }

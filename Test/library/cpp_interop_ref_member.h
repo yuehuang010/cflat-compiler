@@ -328,6 +328,7 @@ struct CE { int v; CE(int (&g)(int)) : v(g(6)) {} CE(int x) : v(x) {} };
 struct AP { int (*p)(int); int k; };
 struct HR { int (*&pr)(int); };
 inline HR ghr{ fp1 };
+inline AP gap{ g1, 1 };
 inline int (*&getpr())(int) { return fp1; }
 inline int ap(const AP& a) { return a.p(3) * 10 + a.k; }
 inline int takep(int (*p)(int)) { return p(3); }
@@ -364,3 +365,4 @@ inline AN gan{ 1, { g1 } };
 inline IN mkin() { return { 2, g1 }; }
 inline AN mkan() { return gan; }
 }
+extern "C" { inline int (*fnrefctor_cgp)(int) = fnrefctor::g1; }

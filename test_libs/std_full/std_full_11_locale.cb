@@ -18,8 +18,8 @@ extern int main()
     std.locale c2 = std.locale("C");
     if (classic.name() != "C" || !(classic == c2) || classic != std.locale("C") || def.name().empty())
     { printf("FAIL locale objects\n"); failures |= 2; }
-    std.ctype<char>* ct = &std.use_facet<std.ctype<char>>(classic);
-    std.numpunct<char>* np = &std.use_facet<std.numpunct<char>>(classic);
+    const std.ctype<char>* ct = &std.use_facet<std.ctype<char>>(classic);
+    const std.numpunct<char>* np = &std.use_facet<std.numpunct<char>>(classic);
     if (ct.toupper('a') != 'A' || ct.tolower('Q') != 'q' || !ct.is(std.ctype_base.digit, '5') || ct.is(std.ctype_base.digit, 'x') || np.decimal_point() != '.' || np.thousands_sep() != ',' || np.truename() != "true" || np.falsename() != "false")
     { printf("FAIL facets\n"); failures |= 4; }
     if (!std.has_facet<std.ctype<char>>(classic) || !std.has_facet<std.numpunct<char>>(classic)) { printf("FAIL has_facet\n"); failures |= 8; }

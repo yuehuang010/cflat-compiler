@@ -1168,6 +1168,9 @@ llvm::Value* LLVMBackend::LoadArgStorage(const NamedVariable& arg)
 {
         if (arg.Storage == nullptr)
             return nullptr;
+        // An alias bound to a C++ function reference lvalue keeps the code address, not a slot.
+        if (arg.CxxFunctionReferenceStorageIsCode)
+            return arg.Storage;
         if (arg.UnionFieldType)
             return CreateLoad(arg.UnionFieldType, arg.Storage);
         // A non-pointer `alias` lvalue keeps the SOURCE SLOT in Storage (a call/GEP), so the
@@ -1711,6 +1714,27 @@ llvm::Value* LLVMBackend::LoadBitfieldWord(llvm::Value* storagePtr, llvm::Type* 
         // Only a byte run ([N x i8], placed by clang at any byte) needs unaligned access.
         if (wordTy != storageTy) load->setAlignment(llvm::Align(1));
         return load;
+    }
+
+llvm::Value* LLVMBackend::PromoteBitfieldRead(llvm::Value* value, bool readUnsigned)
+{
+        return builder->CreateIntCast(value, builder->getInt32Ty(), !readUnsigned);
+    }
+
+void LLVMBackend::EmitBitfieldIncrement(llvm::Value* storagePtr, llvm::Type* storageTy, unsigned offset,
+                                        unsigned width, bool isBool, int amount)
+{
+        auto* word = LoadBitfieldWord(storagePtr, storageTy);
+        auto* wordTy = word->getType();
+        const unsigned bits = wordTy->getIntegerBitWidth();
+        const llvm::APInt valueMask = llvm::APInt::getLowBitsSet(bits, width);
+        auto* field = builder->CreateAnd(builder->CreateLShr(word, offset), valueMask);
+        auto* sum = builder->CreateAdd(field, llvm::ConstantInt::getSigned(wordTy, amount));
+        llvm::Value* next = isBool
+            ? builder->CreateZExt(builder->CreateICmpNE(sum, llvm::ConstantInt::get(wordTy, 0)), wordTy)
+            : builder->CreateAnd(sum, valueMask);
+        auto* kept = builder->CreateAnd(word, ~valueMask.shl(offset));
+        StoreBitfieldWord(storagePtr, storageTy, builder->CreateOr(kept, builder->CreateShl(next, offset)));
     }
 
 void LLVMBackend::StoreBitfieldWord(llvm::Value* storagePtr, llvm::Type* storageTy, llvm::Value* word)
@@ -2790,6 +2814,93 @@ llvm::Value* LLVMBackend::CreateOperation(const std::string& oper, llvm::Value* 
         return CreateOperation(op, left, right);
     }
 
+bool LLVMBackend::CheckUndefinedConstantIntegerOperation(Operation op,
+    const llvm::APInt& leftValue, unsigned leftBits, bool leftIsUnsigned,
+    const llvm::APInt& rightValue, unsigned rightBits, bool rightIsUnsigned,
+    bool reportError) const
+{
+    const bool isDivision = op == Operation::Divide || op == Operation::DivideAssignment;
+    const bool isModulo = op == Operation::Modulo || op == Operation::ModAssignment;
+    const bool isLeftShift = op == Operation::ShiftLeft || op == Operation::LeftShiftAssignment;
+    const bool isRightShift = op == Operation::ShiftRight || op == Operation::RightShiftAssignment;
+    if (!isDivision && !isModulo && !isLeftShift && !isRightShift)
+        return false;
+
+    const auto operationName = [&]() -> const char* {
+        if (op == Operation::DivideAssignment) return "/=";
+        if (op == Operation::ModAssignment) return "%=";
+        if (op == Operation::LeftShiftAssignment) return "<<=";
+        if (op == Operation::RightShiftAssignment) return ">>=";
+        if (isDivision) return "/";
+        if (isModulo) return "%";
+        return isLeftShift ? "<<" : ">>";
+    };
+    const auto extend = [](const llvm::APInt& value, unsigned sourceBits, bool isUnsigned,
+                           unsigned targetBits) {
+        llvm::APInt normalized = isUnsigned ? value.zextOrTrunc(sourceBits)
+                                             : value.sextOrTrunc(sourceBits);
+        return isUnsigned ? normalized.zextOrTrunc(targetBits)
+                          : normalized.sextOrTrunc(targetBits);
+    };
+
+    if (isLeftShift || isRightShift)
+    {
+        if (leftBits == 0 || rightBits == 0) return false;
+        const llvm::APInt left = extend(leftValue, leftBits, leftIsUnsigned, leftBits);
+        const llvm::APInt right = extend(rightValue, rightBits, rightIsUnsigned, rightBits);
+        const bool negative = !rightIsUnsigned && right.isNegative();
+        const bool tooLarge = !negative && right.getLimitedValue() >= leftBits;
+        if (!negative && !tooLarge) return false;
+
+        const std::string leftText = llvm::toString(left, 10, !leftIsUnsigned);
+        const std::string rightText = llvm::toString(right, 10, !rightIsUnsigned);
+        std::string fix;
+        if (negative)
+            fix = "use a nonnegative shift count";
+        else if (leftBits <= 32)
+            fix = std::format("use a wider left operand, e.g. '(i64)1 {} {}' or '1L {} {}'",
+                              isLeftShift ? "<<" : ">>", rightText,
+                              isLeftShift ? "<<" : ">>", rightText);
+        else if (leftBits <= 64)
+            fix = std::format("use a wider left operand, e.g. '(i128)1 {} {}'",
+                              isLeftShift ? "<<" : ">>", rightText);
+        else
+            fix = std::format("reduce the shift count below {}", leftBits);
+        if (reportError)
+            LogError(std::format("constant integer operation '{}' is undefined for folded values {} and {}: "
+                                 "{} (shift count must be in [0, {}))",
+                                 operationName(), leftText, rightText, fix, leftBits));
+        return true;
+    }
+
+    if (leftBits == 0 || rightBits == 0) return false;
+    const unsigned commonBits = std::max(leftBits, rightBits);
+    const bool commonUnsigned = leftIsUnsigned == rightIsUnsigned
+        ? leftIsUnsigned
+        : leftIsUnsigned ? leftBits >= rightBits : rightBits >= leftBits;
+    const llvm::APInt left = extend(leftValue, leftBits, leftIsUnsigned, commonBits);
+    const llvm::APInt right = extend(rightValue, rightBits, rightIsUnsigned, commonBits);
+    if (right.isZero())
+    {
+        if (reportError)
+            LogError(std::format("constant integer operation '{}' is undefined for folded values {} and {}: "
+                                 "division by zero",
+                                 operationName(), llvm::toString(left, 10, !commonUnsigned),
+                                 llvm::toString(right, 10, !commonUnsigned)));
+        return true;
+    }
+    if (!commonUnsigned && left.isMinSignedValue() && right.isAllOnes())
+    {
+        if (reportError)
+            LogError(std::format("constant integer operation '{}' is undefined for folded values {} and {}: "
+                                 "signed minimum divided by -1 overflows",
+                                 operationName(), llvm::toString(left, 10, true),
+                                 llvm::toString(right, 10, true)));
+        return true;
+    }
+    return false;
+}
+
 llvm::Value* LLVMBackend::CreateOperation(Operation op, llvm::Value* left, llvm::Value* right)
 {
         if (left == nullptr)
@@ -2988,6 +3099,16 @@ llvm::Value* LLVMBackend::CreateOperation(Operation op, llvm::Value* left, llvm:
             left = PromoteToInt(left);
             right = PromoteToInt(right);
         }
+
+        const unsigned operationLeftBits = left->getType()->isIntegerTy()
+            ? left->getType()->getIntegerBitWidth() : 0;
+        const unsigned operationRightBits = right->getType()->isIntegerTy()
+            ? right->getType()->getIntegerBitWidth() : 0;
+        if (auto* leftConstant = llvm::dyn_cast<llvm::ConstantInt>(left))
+            if (auto* rightConstant = llvm::dyn_cast<llvm::ConstantInt>(right))
+                if (CheckUndefinedConstantIntegerOperation(op, leftConstant->getValue(),
+                        operationLeftBits, false, rightConstant->getValue(), operationRightBits, false))
+                    return nullptr;
 
         // Upconvert both
         left = Upconvert(left, right);
@@ -3223,6 +3344,12 @@ llvm::Value* LLVMBackend::CreateOperation(Operation op, llvm::Value* left, llvm:
         // a wider signed type covers the unsigned range, so `(i64)-1 < 1u` stays a signed compare.
         unsigned leftBits  = left->getType()->isIntegerTy()  ? left->getType()->getIntegerBitWidth()  : 0;
         unsigned rightBits = right->getType()->isIntegerTy() ? right->getType()->getIntegerBitWidth() : 0;
+
+        if (auto* leftConstant = llvm::dyn_cast<llvm::ConstantInt>(left))
+            if (auto* rightConstant = llvm::dyn_cast<llvm::ConstantInt>(right))
+                if (CheckUndefinedConstantIntegerOperation(op, leftConstant->getValue(), leftBits,
+                        leftIsUnsigned, rightConstant->getValue(), rightBits, rightIsUnsigned))
+                    return nullptr;
 
         left  = Upconvert(left,  right, leftIsUnsigned);
         right = Upconvert(right, left,  rightIsUnsigned);

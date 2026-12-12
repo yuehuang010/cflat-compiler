@@ -8,6 +8,7 @@
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/IR/Dominators.h>
+#include <llvm/Analysis/PostDominators.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
@@ -592,6 +593,32 @@ static bool RefineStoresByCorrelatedBranches(
             branchFacts.push_back(fact);
             return true;
         };
+        /*
+         * Walking above a block re-enters an EARLIER execution of what it defines (a loop back edge):
+         * a fact on a condition defined there no longer holds, unless it compares stable values
+         * (constants or loads of a slot stored once). Returns the facts to restore.
+         */
+        auto stableOperand = [&](const llvm::Value* value) {
+            if (llvm::isa<llvm::Constant>(value)) return true;
+            const auto* operandLoad = llvm::dyn_cast<llvm::LoadInst>(value);
+            const llvm::Value* operandSlot = operandLoad != nullptr
+                ? operandLoad->getPointerOperand()->stripPointerCasts() : nullptr;
+            return operandSlot != nullptr && llvm::isa<llvm::AllocaInst>(operandSlot)
+                && storesToSlot(operandSlot) == 1;
+        };
+        auto definedIn = [](const llvm::Value* value, const llvm::BasicBlock* block) {
+            const auto* instruction = llvm::dyn_cast_or_null<llvm::Instruction>(value);
+            return instruction != nullptr && instruction->getParent() == block;
+        };
+        auto leaveBlock = [&](const llvm::BasicBlock* block) {
+            std::vector<BranchFact> saved = branchFacts;
+            std::erase_if(branchFacts, [&](const BranchFact& fact) {
+                if (!definedIn(fact.Condition, block) && !definedIn(fact.Comparison, block)) return false;
+                return fact.Comparison == nullptr || !stableOperand(fact.Comparison->getOperand(0))
+                    || !stableOperand(fact.Comparison->getOperand(1));
+            });
+            return saved;
+        };
         // T522: a store's own block must be reachable from entry under the facts gathered below
         // it (`if (k == 99) i = &loc; if (k == 99) i = &g;`). Simple paths suffice: a cycle only
         // adds facts. Exhaustion answers reachable (conservative).
@@ -606,6 +633,7 @@ static bool RefineStoresByCorrelatedBranches(
                 if (block == &block->getParent()->getEntryBlock()) return true;
                 if (!onPath.insert(block).second) return false;
                 bool any = false;
+                std::vector<BranchFact> outerFacts = leaveBlock(block);
                 for (llvm::BasicBlock* predecessor : llvm::predecessors(block))
                 {
                     auto* branch = llvm::dyn_cast<llvm::BranchInst>(predecessor->getTerminator());
@@ -614,6 +642,7 @@ static bool RefineStoresByCorrelatedBranches(
                     branchFacts.resize(factCount);
                     if (any || exhausted) break;
                 }
+                branchFacts = std::move(outerFacts);
                 onPath.erase(block);
                 return any || exhausted;
             };
@@ -640,6 +669,7 @@ static bool RefineStoresByCorrelatedBranches(
                     path.erase(block);
                     return;
                 }
+                std::vector<BranchFact> outerFacts = leaveBlock(block);
                 for (llvm::BasicBlock* predecessor : llvm::predecessors(block))
                 {
                     auto* branch = llvm::dyn_cast<llvm::BranchInst>(predecessor->getTerminator());
@@ -647,6 +677,7 @@ static bool RefineStoresByCorrelatedBranches(
                     if (addBranchFact(branch, block)) walk(predecessor, nullptr);
                     branchFacts.resize(factCount);
                 }
+                branchFacts = std::move(outerFacts);
                 path.erase(block);
             };
         walk(load->getParent(), load);
@@ -672,8 +703,35 @@ void LLVMBackend::RunInterfaceReturnDangleCheck(llvm::Function* F)
         if (it == pendingReturnDangleChecks_.end()) return;
         std::vector<PendingReturnDangleCheck> pending = std::move(it->second);
         pendingReturnDangleChecks_.erase(it);
+        // Reaching-slot rechecks first: a box they mark FrameStorage feeds the fat-slot checks below.
+        std::set<std::pair<int, int>> recheckLogged;
+        for (const auto& rec : pending)
+        {
+            if (rec.ReturnedLoad != nullptr || rec.Slot == nullptr || rec.Block == nullptr) continue;
+            std::vector<llvm::Value*> reaching;
+            if (!MainListener::ReachingPointerSlotStores(rec.Slot, rec.Block, rec.Before, reaching)) continue;
+            int kind = 0;
+            for (llvm::Value* value : reaching)
+                if (std::find(rec.Seen.begin(), rec.Seen.end(), value) == rec.Seen.end())
+                    kind = std::max(kind, ReachingSlotValueDangleKind(value, this, F));
+            if (kind == 0 || (rec.RawPointerReturn && kind != 2)) continue;
+            if (rec.BoxFatValue != nullptr)
+            {
+                for (auto& box : interfaceBoxRecords_)
+                    if (box.FatValue == rec.BoxFatValue)
+                    {
+                        if (kind == 2) box.Source = InterfaceBoxSource::FrameStorage;
+                        else box.AliasOfOwnedLocal = true;
+                    }
+                continue;
+            }
+            if (!recheckLogged.insert({ rec.Line, rec.Col }).second) continue;
+            SetSourceLocation(static_cast<size_t>(rec.Line), static_cast<size_t>(rec.Col));
+            LogError(kind == 2 ? rec.FrameMessage : rec.AliasMessage);
+        }
         llvm::DominatorTree dominatorTree(*F);
         llvm::LoopInfo loopInfo(dominatorTree);
+        llvm::PostDominatorTree postDominatorTree(*F);
 
         for (const auto& rec : pending)
         {
@@ -800,7 +858,47 @@ void LLVMBackend::RunInterfaceReturnDangleCheck(llvm::Function* F)
             // Loops are not unrolled; keep accepting when one can write a non-frame box.
             if (!frameStorageClassName.empty())
             {
-                bool hasNonFrameLoopWriter = false;
+                // A loop writer copied from another interface local (`r = t;`) writes what reaches that copy.
+                std::function<bool(const llvm::Value*, int)> mayWriteNonFrame =
+                    [&](const llvm::Value* value, int depth) {
+                        if (llvm::isa<llvm::UndefValue>(value) || llvm::isa<llvm::ConstantAggregateZero>(value)
+                            || (llvm::isa<llvm::Constant>(value) && llvm::cast<llvm::Constant>(value)->isNullValue()))
+                            return true;
+                        if (const InterfaceBoxRecord* box = FindInterfaceBoxByFatValue(value))
+                            return box->Source != InterfaceBoxSource::FrameStorage;
+                        const auto* copy = llvm::dyn_cast<llvm::LoadInst>(value);
+                        auto* from = copy != nullptr && copy->getType() == GetFatPtrType()
+                            ? llvm::dyn_cast<llvm::AllocaInst>(copy->getPointerOperand()->stripPointerCasts()) : nullptr;
+                        if (from == nullptr || from == rec.Slot || depth > 8) return true;
+                        std::vector<llvm::StoreInst*> copied = storesForLoad(const_cast<llvm::LoadInst*>(copy),
+                            const_cast<llvm::AllocaInst*>(from));
+                        if (copied.empty()) return true;
+                        for (const llvm::StoreInst* source : copied)
+                            if (mayWriteNonFrame(source->getValueOperand(), depth + 1)) return true;
+                        return false;
+                    };
+                std::vector<const llvm::StoreInst*> frameLoopWriters;
+                std::vector<const llvm::StoreInst*> nonFrameLoopWriters;
+                std::function<bool(const llvm::Value*, int)> mayWriteFrame =
+                    [&](const llvm::Value* value, int depth) {
+                        if (llvm::isa<llvm::UndefValue>(value) || llvm::isa<llvm::ConstantAggregateZero>(value)
+                            || (llvm::isa<llvm::Constant>(value) && llvm::cast<llvm::Constant>(value)->isNullValue()))
+                            return false;
+                        if (const InterfaceBoxRecord* box = FindInterfaceBoxByFatValue(value))
+                            return box->Source == InterfaceBoxSource::FrameStorage;
+                        const auto* copy = llvm::dyn_cast<llvm::LoadInst>(value);
+                        auto* from = copy != nullptr && copy->getType() == GetFatPtrType()
+                            ? llvm::dyn_cast<llvm::AllocaInst>(copy->getPointerOperand()->stripPointerCasts()) : nullptr;
+                        if (from != nullptr && from != rec.Slot && depth <= 8)
+                        {
+                            std::vector<llvm::StoreInst*> copied = storesForLoad(const_cast<llvm::LoadInst*>(copy),
+                                const_cast<llvm::AllocaInst*>(from));
+                            for (const llvm::StoreInst* source : copied)
+                                if (mayWriteFrame(source->getValueOperand(), depth + 1)) return true;
+                            if (!copied.empty()) return false;
+                        }
+                        return false;
+                    };
                 for (const llvm::User* user : rec.Slot->users())
                 {
                     const auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
@@ -808,19 +906,205 @@ void LLVMBackend::RunInterfaceReturnDangleCheck(llvm::Function* F)
                         || store->getPointerOperand()->stripPointerCasts() != rec.Slot
                         || loopInfo.getLoopFor(store->getParent()) == nullptr)
                         continue;
-                    const llvm::Value* value = store->getValueOperand();
-                    bool isNullish = llvm::isa<llvm::UndefValue>(value)
-                        || llvm::isa<llvm::ConstantAggregateZero>(value)
-                        || (llvm::isa<llvm::Constant>(value)
-                            && llvm::cast<llvm::Constant>(value)->isNullValue());
-                    const InterfaceBoxRecord* box = FindInterfaceBoxByFatValue(value);
-                    if (isNullish || box == nullptr || box->Source != InterfaceBoxSource::FrameStorage)
+                    if (mayWriteNonFrame(store->getValueOperand(), 0))
+                        nonFrameLoopWriters.push_back(store);
+                    if (mayWriteFrame(store->getValueOperand(), 0))
+                        frameLoopWriters.push_back(store);
+                }
+                // True when both stores sit in one loop nest (their innermost loops are nested or equal).
+                auto sharesIteration = [&](const llvm::StoreInst* later, const llvm::StoreInst* earlier) {
+                    const llvm::Loop* earlierLoop = loopInfo.getLoopFor(earlier->getParent());
+                    const llvm::Loop* laterLoop = loopInfo.getLoopFor(later->getParent());
+                    for (const llvm::Loop* a = earlierLoop; a != nullptr; a = a->getParentLoop())
+                        for (const llvm::Loop* b = laterLoop; b != nullptr; b = b->getParentLoop())
+                            if (a == b) return true;
+                    return false;
+                };
+                auto postDominatesInIteration = [&](const llvm::StoreInst* later, const llvm::StoreInst* earlier) {
+                    if (!sharesIteration(later, earlier)) return false;
+                    if (later->getParent() == earlier->getParent()) return earlier->comesBefore(later);
+                    if (postDominatorTree.getNode(later->getParent()) == nullptr
+                        || postDominatorTree.getNode(earlier->getParent()) == nullptr)
+                        return false;
+                    return postDominatorTree.dominates(later->getParent(), earlier->getParent());
+                };
+                struct GuardFact
+                {
+                    const llvm::BranchInst* Branch;
+                    const llvm::Value* Condition;
+                    bool Truth;
+                    const llvm::ICmpInst* Comparison;
+                    bool ComparisonTruth;
+                    const llvm::BasicBlock* Taken;  // the successor that dominates the guarded store
+                };
+                // Guards come from the store's own loop only; memoized per store (compile-time cliff).
+                std::unordered_map<const llvm::StoreInst*, std::vector<GuardFact>> guardMemo;
+                auto guardFacts = [&](const llvm::StoreInst* store) -> const std::vector<GuardFact>& {
+                    auto cached = guardMemo.find(store);
+                    if (cached != guardMemo.end()) return cached->second;
+                    std::vector<GuardFact> facts;
+                    const llvm::Loop* own = loopInfo.getLoopFor(store->getParent());
+                    if (own != nullptr && dominatorTree.getNode(store->getParent()) != nullptr)
+                        for (const llvm::BasicBlock* block : own->blocks())
+                        {
+                            const auto* branch = llvm::dyn_cast_or_null<llvm::BranchInst>(block->getTerminator());
+                            if (branch == nullptr || !branch->isConditional()
+                                || branch->getSuccessor(0) == branch->getSuccessor(1))
+                                continue;
+                            if (dominatorTree.getNode(branch->getSuccessor(0)) == nullptr
+                                || dominatorTree.getNode(branch->getSuccessor(1)) == nullptr)
+                                continue;
+                            const bool trueDominates = dominatorTree.dominates(
+                                branch->getSuccessor(0), store->getParent());
+                            const bool falseDominates = dominatorTree.dominates(
+                                branch->getSuccessor(1), store->getParent());
+                            if (trueDominates == falseDominates) continue;
+                            GuardFact fact{ branch, branch->getCondition(), trueDominates,
+                                llvm::dyn_cast<llvm::ICmpInst>(branch->getCondition()), trueDominates,
+                                trueDominates ? branch->getSuccessor(0) : branch->getSuccessor(1) };
+                            if (fact.Comparison == nullptr)
+                                if (const auto* inverted = llvm::dyn_cast<llvm::BinaryOperator>(fact.Condition);
+                                    inverted != nullptr && inverted->getOpcode() == llvm::Instruction::Xor)
+                                    if (const auto* one = llvm::dyn_cast<llvm::ConstantInt>(inverted->getOperand(1));
+                                        one != nullptr && one->isOne())
+                                    {
+                                        fact.Comparison = llvm::dyn_cast<llvm::ICmpInst>(inverted->getOperand(0));
+                                        fact.ComparisonTruth = !fact.Truth;
+                                    }
+                            facts.push_back(fact);
+                        }
+                    return guardMemo.emplace(store, std::move(facts)).first->second;
+                };
+                // Every store to each slot, built once, so stability checks do not rescan the function.
+                std::unordered_map<const llvm::Value*, std::vector<const llvm::StoreInst*>> storesBySlot;
+                for (const llvm::BasicBlock& block : *F)
+                    for (const llvm::Instruction& instruction : block)
+                        if (const auto* slotStore = llvm::dyn_cast<llvm::StoreInst>(&instruction))
+                            storesBySlot[slotStore->getPointerOperand()->stripPointerCasts()].push_back(slotStore);
+                auto sameConditionOperand = [&](const llvm::Value* left, const llvm::Value* right) {
+                    if (left == right) return true;
+                    const auto* leftLoad = llvm::dyn_cast<llvm::LoadInst>(left);
+                    const auto* rightLoad = llvm::dyn_cast<llvm::LoadInst>(right);
+                    if (leftLoad == nullptr || rightLoad == nullptr) return false;
+                    const llvm::Value* leftSlot = leftLoad->getPointerOperand()->stripPointerCasts();
+                    const llvm::Value* rightSlot = rightLoad->getPointerOperand()->stripPointerCasts();
+                    if (leftSlot != rightSlot || !llvm::isa<llvm::AllocaInst>(leftSlot)) return false;
+                    return true;
+                };
+                auto sameComparisonOperands = [&](const llvm::ICmpInst* left, const llvm::ICmpInst* right) {
+                    return left != nullptr && right != nullptr
+                        && ((sameConditionOperand(left->getOperand(0), right->getOperand(0))
+                                && sameConditionOperand(left->getOperand(1), right->getOperand(1)))
+                            || (sameConditionOperand(left->getOperand(0), right->getOperand(1))
+                                && sameConditionOperand(left->getOperand(1), right->getOperand(0))));
+                };
+                auto conditionStableBetween = [&](const GuardFact& earlier, const GuardFact& later) {
+                    if (earlier.Condition == later.Condition) return true;
+                    if (earlier.Comparison == nullptr || later.Comparison == nullptr) return false;
+                    std::vector<const llvm::Value*> watchedSlots;
+                    for (const llvm::Value* left : earlier.Comparison->operands())
+                        for (const llvm::Value* right : later.Comparison->operands())
+                            if (sameConditionOperand(left, right))
+                                if (const auto* load = llvm::dyn_cast<llvm::LoadInst>(left))
+                                    watchedSlots.push_back(load->getPointerOperand()->stripPointerCasts());
+                    std::sort(watchedSlots.begin(), watchedSlots.end());
+                    watchedSlots.erase(std::unique(watchedSlots.begin(), watchedSlots.end()), watchedSlots.end());
+                    for (const llvm::Value* slot : watchedSlots)
                     {
-                        hasNonFrameLoopWriter = true;
+                        auto found = storesBySlot.find(slot);
+                        if (found == storesBySlot.end()) continue;
+                        for (const llvm::StoreInst* slotStore : found->second)
+                        {
+                            const llvm::BasicBlock* storeBlock = slotStore->getParent();
+                            // comesBefore is defined only within one block; across blocks the order is unknown.
+                            if (storeBlock == earlier.Branch->getParent())
+                            {
+                                if (earlier.Comparison->getParent() != storeBlock
+                                    || earlier.Comparison->comesBefore(slotStore)) return false;
+                                continue;
+                            }
+                            if (storeBlock == later.Branch->getParent())
+                            {
+                                if (later.Comparison->getParent() != storeBlock
+                                    || slotStore->comesBefore(later.Comparison)) return false;
+                                continue;
+                            }
+                            if (dominatorTree.dominates(storeBlock, earlier.Branch->getParent())) continue;
+                            const llvm::Loop* loop = loopInfo.getLoopFor(later.Branch->getParent());
+                            bool loopLatch = false;
+                            for (const llvm::Loop* current = loop; current != nullptr;
+                                 current = current->getParentLoop())
+                                loopLatch = loopLatch || current->getLoopLatch() == storeBlock;
+                            if (loopLatch) continue;
+                            return false;
+                        }
+                    }
+                    return true;
+                };
+                auto sameGuardOutcome = [&](const GuardFact& left, const GuardFact& right) {
+                    if (left.Condition == right.Condition) return left.Truth == right.Truth;
+                    if (!sameComparisonOperands(left.Comparison, right.Comparison)
+                        || !conditionStableBetween(left, right)) return false;
+                    const auto leftPredicate = left.Comparison->getPredicate();
+                    const auto rightPredicate = right.Comparison->getPredicate();
+                    if (leftPredicate == rightPredicate)
+                        return left.ComparisonTruth == right.ComparisonTruth;
+                    if (leftPredicate == llvm::CmpInst::getInversePredicate(rightPredicate))
+                        return left.ComparisonTruth != right.ComparisonTruth;
+                    return false;
+                };
+                // The kill must run whenever the later guard takes its edge: its block post-dominates that edge.
+                auto killRunsOnGuardEdge = [&](const llvm::StoreInst* store, const GuardFact& fact) {
+                    return postDominatorTree.getNode(store->getParent()) != nullptr
+                        && postDominatorTree.getNode(fact.Taken) != nullptr
+                        && postDominatorTree.dominates(store->getParent(), fact.Taken);
+                };
+                auto killedByCorrelatedGuard = [&](const llvm::StoreInst* later, const llvm::StoreInst* earlier) {
+                    if (!sharesIteration(later, earlier)
+                        || postDominatorTree.getNode(earlier->getParent()) == nullptr) return false;
+                    const auto& frameFacts = guardFacts(earlier);
+                    const auto& laterFacts = guardFacts(later);
+                    for (const GuardFact& frameFact : frameFacts)
+                        for (const GuardFact& laterFact : laterFacts)
+                            if (frameFact.Branch != laterFact.Branch
+                                && dominatorTree.getNode(frameFact.Branch->getParent()) != nullptr
+                                && dominatorTree.getNode(laterFact.Branch->getParent()) != nullptr
+                                && postDominatorTree.getNode(laterFact.Branch->getParent()) != nullptr
+                                && dominatorTree.dominates(frameFact.Branch->getParent(),
+                                    laterFact.Branch->getParent())
+                                && postDominatorTree.dominates(laterFact.Branch->getParent(),
+                                    earlier->getParent())
+                                && killRunsOnGuardEdge(later, laterFact)
+                                && sameGuardOutcome(frameFact, laterFact))
+                                return true;
+                    return false;
+                };
+                bool everyFrameWriterKilled = !frameLoopWriters.empty();
+                for (const llvm::StoreInst* frameWriter : frameLoopWriters)
+                {
+                    // Plain post-dominance first (cheap); the correlated-guard path only when it fails.
+                    bool killed = false;
+                    for (const llvm::StoreInst* nonFrameWriter : nonFrameLoopWriters)
+                        if (nonFrameWriter != frameWriter && postDominatesInIteration(nonFrameWriter, frameWriter))
+                        {
+                            killed = true;
+                            break;
+                        }
+                    for (const llvm::StoreInst* nonFrameWriter : nonFrameLoopWriters)
+                        if (!killed && nonFrameWriter != frameWriter
+                            && killedByCorrelatedGuard(nonFrameWriter, frameWriter))
+                            killed = true;
+                    if (!killed)
+                    {
+                        everyFrameWriterKilled = false;
                         break;
                     }
                 }
-                if (hasNonFrameLoopWriter) frameStorageClassName.clear();
+                // Frame stores that are all pre-loop keep the old leniency (a loop writer is present);
+                // in-loop frame writers must each be killed by a post-dominating non-frame writer.
+                const bool onlyPreLoopFrame = frameLoopWriters.empty() && !nonFrameLoopWriters.empty();
+                if (onlyPreLoopFrame || everyFrameWriterKilled)
+                    frameStorageClassName.clear();
             }
 
             if (aliasOfOwnedLocal)
@@ -1847,9 +2131,17 @@ void LLVMBackend::SetCompileTimeMacro(const std::string& name, llvm::Constant* v
         compileTimeMacros[name] = {name, value, type};
     }
 
-void LLVMBackend::SetConstGlobalInt(const std::string& name, int64_t value)
+void LLVMBackend::SetConstGlobalInt(const std::string& name, int64_t value, const std::string& typeName)
 {
         constGlobalInts_[name] = value;
+        if (typeName.empty()) constGlobalIntTypes_.erase(name);
+        else constGlobalIntTypes_[name] = typeName;
+    }
+
+std::string LLVMBackend::GetConstGlobalIntType(const std::string& name) const
+{
+        auto it = constGlobalIntTypes_.find(name);
+        return it == constGlobalIntTypes_.end() ? std::string{} : it->second;
     }
 
 void LLVMBackend::SetSourceOrderedIfConstDecision(
@@ -2447,6 +2739,12 @@ const LLVMBackend::NamedVariable* LLVMBackend::FindVariableByStorage(const llvm:
 bool LLVMBackend::IsNativeConstObject(const TypeAndValue& tv) const
 {
         return tv.IsConstObject() && !IsCxxRecord(tv.TypeName);
+    }
+
+bool LLVMBackend::IsCHeaderStaticGlobal(const llvm::Value* storage) const
+{
+        auto* global = llvm::dyn_cast_or_null<llvm::GlobalVariable>(storage);
+        return global != nullptr && global->getMetadata("cflat.c-header-static") != nullptr;
     }
 
 bool LLVMBackend::IsNativeConstGlobal(const NamedVariable& globalNV) const

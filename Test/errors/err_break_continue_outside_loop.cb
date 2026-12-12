@@ -1,0 +1,73 @@
+// break/continue with no enclosing loop (or switch, for break) in the current function is
+// refused. A lambda body is a function boundary: it does not reach the loop around it.
+expect_error("'continue' statement not in loop statement") {
+    extern int main()
+    {
+        int x = 1;
+        switch (x) { case 1: continue; }
+        return 0;
+    }
+}
+
+expect_error("'break' statement not in loop or switch statement") {
+    extern int main()
+    {
+        break;
+        return 0;
+    }
+}
+
+expect_error("'continue' statement not in loop statement") {
+    void helper()
+    {
+        continue;
+    }
+}
+
+expect_error("'break' statement not in loop or switch statement") {
+    extern int main()
+    {
+        for (int i = 0; i < 2; i++)
+        {
+            Lambda<void()> f = () => { break; };
+            f();
+        }
+        return 0;
+    }
+}
+
+expect_error("'continue' statement not in loop statement") {
+    extern int main()
+    {
+        for (int i = 0; i < 2; i++)
+        {
+            Lambda<void()> f = () => { continue; };
+            f();
+        }
+        return 0;
+    }
+}
+
+expect_error("'break' statement not in loop or switch statement") {
+    extern int main()
+    {
+        int x = 1;
+        switch (x)
+        {
+            case 1:
+            {
+                Lambda<void()> f = () => { break; };
+                f();
+            }
+        }
+        return 0;
+    }
+}
+
+expect_error("'break' statement not in loop or switch statement") {
+    extern int main()
+    {
+        if const (false) { break; }
+        return 0;
+    }
+}

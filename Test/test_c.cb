@@ -534,6 +534,23 @@ int switchNegExpr(int x)
     }
 }
 
+// RELGEN: `case true:` on an int operand is C's 1 (pre-fix the i1 label widened to -1).
+int switchBoolLabel(int x)
+{
+    switch (x)
+    {
+        case true: return 57;
+        default: return 0;
+    }
+}
+
+// RELGEN: `a < b, c % d, a >> 1` / `a < b, d > (c)` in an argument or initializer list are
+// comparisons, not a generic argument list (pre-fix: value-argument / cannot-find-type refusals).
+int relArgs3(int a, int b, int c) { return a * 100 + b * 10 + c; }
+int relArgsShift(int a, int b, int c, int d) { return relArgs3(a < b, c % d, a >> 1); }
+int relArgsParen(int a, int b, int c, int d) { return relArgs3(a < b, d > (c), c - a); }
+int relArgsInit(int a, int b, int c, int d) { int[3] arr = { a < b, c % d, a >> 1 }; return relArgs3(arr[0], arr[1], arr[2]); }
+
 // Unsuffixed hex in [2^31, 2^32) folds to i32 with the bit pattern kept (0xFFFFFFFF -> -1); on an
 // unsigned operand of the same width that pattern is the label, so these must match.
 int switchHexU32(u32 x)
@@ -620,6 +637,17 @@ int switchEnumU8(u8 x)
         case SwitchSmall.Lo: return 1;
         case SwitchSmall.Mid: return 2;
         case SwitchSmall.Hi: return 3;
+        default: return 0;
+    }
+}
+
+// RELGEN: a comparison or bool case label is C's int 0/1 (pre-fix i1 1 widened to -1, never matched).
+int switchRelationalLabel(int x)
+{
+    switch (x)
+    {
+        case 3 < 2: return 5;
+        case SwitchDir.Back < SwitchDir.Fwd: return 52;
         default: return 0;
     }
 }
@@ -955,6 +983,147 @@ bool testBitfieldsBareSelf()
     return result;
 }
 
+// C 6.3.1.1p2 as clang applies it: a bit-field read narrower than int (any declared type) is an
+// int operand; an int-width unsigned one stays unsigned. PRE-FIX the narrow legs did u32 / u64 math.
+struct BfProm
+{
+    u32 u    : 3;
+    u32 full : 32;
+    u64 w    : 3;
+    i64 t    : 5;
+    u64 w32  : 32;
+    int s    : 5;
+};
+
+struct BfPromCls
+{
+    int v;
+    int operator+(int b) { return 1; }
+    int operator+(u32 b) { return 2; }
+};
+
+// An enum-declared bit-field keeps its enum's promotion, like a plain field of that enum (clang++).
+enum BfPromE : u32 { One = 1, Five = 5 };
+struct BfPromEnum { BfPromE e : 3; BfPromE f = BfPromE.One; };
+
+int bfPromPick(int x) { return 1; }
+int bfPromPick(u32 x) { return 2; }
+
+bool testBitfieldPromotion()
+{
+    bool result = true;
+    BfProm b = default;
+    BfProm* p = &b;
+    b.u = 5; b.full = 5; b.w = 5; b.t = -3; b.w32 = 5; b.s = -6;
+    i64 diff = b.u - 6;
+    result &= Test("bfprom_sub_wide",      (long long)diff, (long long)-1);   // pre: 4294967295
+    result &= Test("bfprom_div",           (b.u - 6) / 2, 0);                 // pre: 2147483647
+    result &= Test("bfprom_less",          b.u - 10 < 0, true);
+    result &= Test("bfprom_arrow",         p->u - 6 < 0, true);
+    result &= Test("bfprom_u64_narrow",    b.w - 6 < 0, true);
+    result &= Test("bfprom_u64_32_size",   (int)sizeof(b.w32 + 1), 4);       // u64 : 32 -> unsigned int
+    result &= Test("bfprom_i64_size",      (int)sizeof(b.t + 1), 4);
+    result &= Test("bfprom_negate",        -b.u < 0, true);
+    result &= Test("bfprom_complement",    ~b.u < 0, true);
+    result &= Test("bfprom_shift",         (b.u - 6) >> 1, -1);
+    result &= Test("bfprom_cmp_negative",  b.u < -1, false);
+    result &= Test("bfprom_or_negative",   (b.u | -8) < 0, true);
+    bool k = true;
+    result &= Test("bfprom_ternary",       (k ? -1 : b.u) < 0, true);
+    auto sum = b.u - 6;
+    result &= Test("bfprom_auto_sum",      sum < 0, true);
+    result &= Test("bfprom_pick_sum",      bfPromPick(b.u + 1), 1);
+    b.t = -1;
+    u32 allOnes = 4294967295;
+    result &= Test("bfprom_equal_unsigned", b.t == allOnes, true);            // int -1 converts to u32
+    BfProm c = default;
+    c.s = -6; c.u = 3;
+    c.s /= c.u;
+    result &= Test("bfprom_compound_div",  c.s, -2);                          // pre: unsigned division
+    // Unchanged by the promotion (same pre-fix): int-width unsigned, the field's own type, a class peer.
+    result &= Test("bfprom_full_unsigned", b.full - 6 < 0, false);
+    auto plain = b.u;
+    result &= Test("bfprom_auto_field",    plain - 6 < 0, false);
+    result &= Test("bfprom_pick_field",    bfPromPick(b.u), 2);
+    BfPromCls q = default;
+    result &= Test("bfprom_class_peer",    q + b.u, 2);
+    BfPromEnum en = default;
+    en.e = BfPromE.Five; en.f = BfPromE.Five;
+    result &= Test("bfprom_enum_field",    en.e - 6 < 0, en.f - 6 < 0);
+    result &= Test("bfprom_enum_pick",     bfPromPick(en.e + 0), 2);
+    // A parenthesized bit-field is still the bit-field. PRE-FIX: (b.u) did u32 math.
+    result &= Test("bfprom_paren",         (b.u) - 6 < 0, true);
+    result &= Test("bfprom_paren_nested",  ((b.u)) * -1 < 0, true);
+    // An explicit cast yields a prvalue of its target type, never the bit-field: no int promotion.
+    result &= Test("bfprom_cast_same",     (u32)b.u - 6 < 0, false);
+    result &= Test("bfprom_cast_wide",     (u64)b.u - 6 < 0, false);
+    result &= Test("bfprom_cast_paren",    ((u32)(b.u)) - 6 < 0, false);
+    result &= Test("bfprom_cast_size",     (int)sizeof((u64)b.u - 6), 8);
+    result &= Test("bfprom_cast_int",      (int)(b.u) - 6 < 0, true);
+    return result;
+}
+
+// Postfix ++/-- on a bit-field: a masked read-modify-write of its storage word that wraps at the
+// field width; the result is the old value of the declared type (clang). PRE-FIX: refused as
+// "'++' requires an addressable operand".
+struct BfInc
+{
+    int s    : 5;
+    u32 u    : 3;
+    bool f   : 1;
+    u32 tail : 7;
+};
+
+struct BfIncOuter
+{
+    int pad;
+    BfInc inner;
+};
+
+int bfIncGeneric<T>(T* p) { int r = p->u++; return r * 10 + p->u; }
+
+bool testBitfieldIncrement()
+{
+    bool result = true;
+    BfInc b = default;
+    BfInc* p = &b;
+    b.s = 3; b.u = 6; b.tail = 99;
+    b.s++; p->u++; b.s--;
+    result &= Test("bfinc_issue",          b.s * 10 + (int)b.u, 37);
+    b.u++;
+    result &= Test("bfinc_wrap_unsigned",  (int)b.u, 0);
+    b.s = 15; b.s++;
+    result &= Test("bfinc_wrap_signed",    b.s, -16);
+    b.s--;
+    result &= Test("bfinc_wrap_down",      b.s, 15);
+    b.u = 7;
+    int old = b.u++;
+    result &= Test("bfinc_old_value",      old * 10 + (int)b.u, 70);
+    b.u = 6;
+    i64 oldDiff = b.u++ - 10;                 // a u32 prvalue, not a bit-field: no promotion
+    result &= Test("bfinc_result_type",    (long long)oldDiff, (long long)4294967292);
+    b.f = false; b.f--;
+    result &= Test("bfinc_bool",           b.f, true);
+    result &= Test("bfinc_neighbour",      (int)b.tail, 99);
+    BfInc[2] arr = default;
+    arr[1].u = 7; arr[1].u++; arr[1].s--;
+    result &= Test("bfinc_element",        arr[1].s * 10 + (int)arr[1].u, -10);
+    BfIncOuter o = default;
+    o.inner.u = 2;
+    result &= Test("bfinc_generic",        bfIncGeneric<BfInc>(&o.inner), 23);
+    int n = 0;
+    for (b.u = 0; b.u < 5; b.u++) n++;
+    result &= Test("bfinc_loop",           n, 5);
+    bool z = false;
+    b.u = 1;
+    bool skipped = z && b.u++ > 0;
+    result &= Test("bfinc_short_circuit",  (int)b.u + (int)skipped, 1);
+    b.u = 7; b.s = -16;
+    (b.u)++; (b.s)--; ((b.u)) += 3;
+    result &= Test("bfinc_paren",          b.s * 10 + (int)b.u, 153);  // PRE-FIX: '++' refused
+    return result;
+}
+
 // Regression: int -> pointer casts must widen with the source's sign before
 // inttoptr (which zero-extends), so negative sentinels like RTLD_DEFAULT
 // ((void*)-2) keep their high bits. Unsigned sources stay zero-extended.
@@ -1027,6 +1196,12 @@ extern int main(int argc, char** argv)
     result &= Test("switch_neg_i64_min",  switchNegI64(-2147483648), 2);
     result &= Test("switch_neg_promoted", switchNegPromoted((u8)128), 1);
     result &= Test("switch_neg_expr",     switchNegExpr(-128), 1);
+    result &= Test("switch_rel_label_true",  switchRelationalLabel(1), 52);
+    result &= Test("switch_rel_label_false", switchRelationalLabel(0), 5);
+    result &= Test("switch_bool_label",      switchBoolLabel(1), 57);
+    result &= Test("rel_args_shift",         relArgsShift(1, 2, 3, 4), 130);
+    result &= Test("rel_args_paren",         relArgsParen(1, 2, 3, 4), 112);
+    result &= Test("rel_args_init",          relArgsInit(1, 2, 3, 4), 130);
     result &= Test("switch_hex_u32_max",  switchHexU32(4294967295u), 1);
     result &= Test("switch_hex_u32_high", switchHexU32(0x80000000u), 2);
     result &= Test("switch_hex_u32_miss", switchHexU32(1), 0);
@@ -1065,6 +1240,8 @@ extern int main(int argc, char** argv)
     result &= Test("testShortCircuitIf",     testShortCircuitIf(), true);
     result &= Test("testBitfields",          testBitfields(), true);
     result &= Test("testBitfieldsBareSelf",  testBitfieldsBareSelf(), true);
+    result &= Test("testBitfieldPromotion",  testBitfieldPromotion(), true);
+    result &= Test("testBitfieldIncrement",  testBitfieldIncrement(), true);
     result &= Test("testIntToPtrCast",       testIntToPtrCast(), true);
     result &= Test("extern_repeat_toupper",  toupper('a'), 65);
     result &= Test("extern_repeat_abs",      abs(-7), 7);

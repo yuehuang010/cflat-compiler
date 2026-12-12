@@ -62,6 +62,7 @@ import "library/c_tag_same_b.h";
 // C++ views with layouts identical to a C definition, in both orders (accepted).
 import cpp "library/c_tag_same_cpp.hpp";
 import cpp "library/c_tag_cppfirst.hpp";
+import cpp "library/c_tdcast_alias.hpp";
 import "library/c_tag_cppfirst_c.h";
 import "library/c_variadic_aggregate.c";
 import "library/c_variadic_fnptr.h";
@@ -77,6 +78,8 @@ import "library/c_inline_demand_a.h";
 import "library/c_inline_demand_b.h";
 import "library/c_inline_demand_transitive.h";
 import "library/c_inline_demand_source.c";
+import "library/c_header_static.h";
+import "library/c_header_static_user.c";
 import "library/float_macros.h";
 import "library/c_array_dim_macro.h";
 import cpp "library/cpp_array_dim_macro.hpp";
@@ -84,6 +87,9 @@ import cpp "library/cpp_array_dim_macro.hpp";
 // bound (core putn/printf, and c_add from cinterop.c above) must be a silent no-op.
 import "library/extern_agree_core.h";
 import "string.cb";
+
+using C_TDCAST_FlatUsing = int;
+typedef int C_TDCAST_FlatTypedef;
 
 // Section B: hand-written extern alongside auto-extern. Same signatures the auto-
 // extern path infers; first-writer-wins resolves the duplicate without diagnostic.
@@ -1033,6 +1039,16 @@ extern int main()
         if (hdrOnly(1) != 2) return 229;
     }
     if (ADD5(1) != 6) return 224;
+    // A macro beside a same-name inline function: NAME(...) expands it, other spellings name the function.
+    if (CB_MACFN(2.5) != 2) return 34941;
+    if (!near((CB_MACFN)(2.5), 3.5, 1e-12)) return 34942;
+    function<double(double)> macfnValue = CB_MACFN;
+    function<double(double)> macfnAddress = &CB_MACFN;
+    if (!near(macfnValue(2.5), 3.5, 1e-12) || !near(macfnAddress(2.5), 3.5, 1e-12)) return 34943;
+    if (!near(CB_MACFN_SELF(2.5), 7.0, 1e-12)) return 34944;
+    if (!near(CB_MACFN_UNDEF(2.5), 3.5, 1e-12)) return 34945;
+    int macfnSide = 0;
+    if (CB_MACFN(macfnSide++) != 0 || macfnSide != 1) return 34946;
     // A side-effecting argument runs where and as often as C runs it; a dropped pure one is harmless.
     c_drop_hits = 0;
     if (C_DROP_FIRST(c_drop_side(), 2) != 7 || c_drop_hits != 1) return 34911;
@@ -1242,6 +1258,15 @@ extern int main()
     // C-side write via helper, CFlat-side read.
     ml_flags_set_count(&qg, 8675309);
     if (qg.count != 8675309)                    return 176;
+    // A header bit-field reads as an int operand (C 6.3.1.1p2), and ++/-- rewrite only its own bits.
+    qg.mode = 5;
+    if (qg.mode - 6 >= 0)                       return 177;   // pre-fix: u32 math, 0xFFFFFFFF
+    qg.mode = 7;
+    qg.ready = 0;
+    int qOld = qg.mode++;
+    qg.ready--;
+    if (qOld != 7 || qg.mode != 0 || qg.ready != 1) return 178;   // pre-fix: '++' refused
+    if (ml_flags_word(&qg) != (((u32)8675309 << 8) | ((u32)9 << 4) | (u32)1)) return 179;
 
     // ---- Section Q2: clang-offset C bitfield records -----------------------
     // These records cover zero-width alignment, nesting, mixed base types, and
@@ -1338,6 +1363,71 @@ extern int main()
     }
     CBF_WordUnion wi = { nib = 9 };
     if (wi.nib != 9 || (int)wi.t != 1) return 301;
+
+    // ---- Section Q3: typedef'd anonymous C bitfield records ----------------
+    CBF_CanonbitImportSentinel canonbitImport = default;
+    canonbitImport.value = 7;
+    printf("%d\n", canonbitImport.value);
+    if (canonbitImport.value != 7) return 371;
+
+    if ((int)sizeof(CBF_TypedefAnonOne) != cbf_typedef_anon_one_size()) return 350;
+    CBF_TypedefAnonOne one = default;
+    one.a = 3;
+    if (one.a != 3 || cbf_typedef_anon_one_value(one) != 3) return 351;
+    CBF_TypedefAnonOne* onePtr = &one;
+    onePtr->a = 6;
+    if (onePtr->a != 6 || cbf_typedef_anon_one_value(one) != 6) return 352;
+
+    if ((int)sizeof(CBF_TypedefAnonMixed) != cbf_typedef_anon_mixed_size()) return 353;
+    CBF_TypedefAnonMixed mixed = default;
+    mixed.a = 5; mixed.b = -7; mixed.c = 0x654321;
+    if (mixed.a != 5 || mixed.b != -7 || mixed.c != 0x654321) return 354;
+    if (cbf_typedef_anon_mixed_check(mixed) != 1) return 355;
+    if (cbf_typedef_anon_mixed_raw(mixed)
+        != cbf_typedef_anon_mixed_raw(cbf_typedef_anon_mixed_make())) return 356;
+    CBF_TypedefAnonMixed mixedFromC = cbf_typedef_anon_mixed_make();
+    if (mixedFromC.a != 5 || mixedFromC.b != -7 || mixedFromC.c != 0x654321
+        || cbf_typedef_anon_mixed_check(mixedFromC) != 1) return 357;
+
+    if ((int)sizeof(CBF_TypedefAnonCross) != cbf_typedef_anon_cross_size()) return 358;
+    CBF_TypedefAnonCross cross = default;
+    cross.a = 0xabcde; cross.b = 0x54321;
+    if (cross.a != 0xabcde || cross.b != 0x54321
+        || cbf_typedef_anon_cross_check(cross) != 1) return 359;
+
+    if ((int)sizeof(CBF_TypedefAnonZero) != cbf_typedef_anon_zero_size()) return 360;
+    CBF_TypedefAnonZero zeroBits = default;
+    zeroBits.a = 5; zeroBits.b = 17;
+    if (zeroBits.a != 5 || zeroBits.b != 17
+        || cbf_typedef_anon_zero_check(zeroBits) != 1) return 361;
+
+    if ((int)sizeof(CBF_TypedefAnonPad) != cbf_typedef_anon_pad_size()) return 362;
+    CBF_TypedefAnonPad padBits = default;
+    padBits.a = 5; padBits.b = 17;
+    if (padBits.a != 5 || padBits.b != 17
+        || cbf_typedef_anon_pad_check(padBits) != 1) return 363;
+
+    if ((int)sizeof(CBF_TypedefAnonNested) != cbf_typedef_anon_nested_size()) return 364;
+    CBF_TypedefAnonNested nestedBits = default;
+    nestedBits.a = 5; nestedBits.b = -7; nestedBits.c = 9;
+    if (nestedBits.a != 5 || nestedBits.b != -7 || nestedBits.c != 9
+        || cbf_typedef_anon_nested_check(nestedBits) != 1) return 365;
+
+    if ((int)sizeof(CBF_TypedefAnonUnion) != cbf_typedef_anon_union_size()) return 366;
+    CBF_TypedefAnonUnion unionBits = default;
+    unionBits.a = 5;
+    if (unionBits.a != 5 || cbf_typedef_anon_union_check_a(unionBits) != 1) return 367;
+    unionBits.b = 17;
+    if (unionBits.b != 17 || cbf_typedef_anon_union_check_b(unionBits) != 1) return 368;
+
+    CBF_NamedAnonNested namedNestedBits = default;
+    namedNestedBits.a = 5; namedNestedBits.b = -7;
+    if (namedNestedBits.a != 5 || namedNestedBits.b != -7
+        || cbf_named_anon_nested_check(namedNestedBits) != 1) return 369;
+    CBF_NamedAnonNestedUnion namedNestedUnionBits = default;
+    namedNestedUnionBits.a = 5; namedNestedUnionBits.b = -7;
+    if (namedNestedUnionBits.a != 5 || namedNestedUnionBits.b != -7
+        || cbf_named_anon_nested_union_check(namedNestedUnionBits) != 1) return 370;
 
     // ---- Section R: extern global variables (header-bind + .c auto-extern) ---
     // mathlib.h declares `extern int/double/const char*` globals; the import-package
@@ -1842,6 +1932,9 @@ extern int main()
     int t170 = t170FnPtrLegs();
     if (t170 != 0) return t170;
 
+    int hs = cHeaderStaticLegs();
+    if (hs != 0) return hs;
+
     int c06 = c06ConstCharFieldLegs();
     if (c06 != 0) return c06;
 
@@ -1850,6 +1943,11 @@ extern int main()
 
     int c13 = c13StructPointerResultLegs();
     if (c13 != 0) return c13;
+
+    int tdcast = cTdCastValueLegs();
+    if (tdcast != 0) return tdcast;
+    int tdcastCpp = cTdCastCppLegs();
+    if (tdcastCpp != 0) return tdcastCpp;
 
     int cet = cEnumConstantIntLegs();
     if (cet != 0) return cet;
@@ -1924,6 +2022,31 @@ int cEnumUnnamedWideLegs()
     return 0;
 }
 
+// A header's file-scope statics (folded const, mutable, tentative, char*) are CFlat's own copy;
+// the .c object that includes the same header keeps its copy (hs_c_bump touches only that one).
+int hs_takes_ptr(const int* p) { return *p; }
+
+int cHeaderStaticLegs()
+{
+    if (HS_G != 1234) return 35201;
+    if (HS_GD != 2.5) return 35202;
+    hs_cnt = hs_cnt + 1;
+    if (hs_cnt != 6) return 35203;
+    hs_tent = 7;
+    if (hs_tent != 7) return 35204;
+    if (HS_NAME[0] != 'h' || HS_NAME[2] != 'r' || HS_NAME[3] != 0) return 35205;
+    if (hs_c_peek() != 5) return 35206;
+    hs_c_bump();
+    if (hs_c_peek() != 15 || hs_cnt != 6) return 35207;
+    // A folded header const keeps its private storage: '&G' and a const pointer parameter bind it.
+    const int* pg = &HS_G;
+    if (*pg != 1234) return 35208;
+    const double* pd = &HS_GD;
+    if (*pd != 2.5) return 35209;
+    if (hs_takes_ptr(&HS_G) != 1234) return 35210;
+    return 0;
+}
+
 // c06: a C struct field spelled `const char*` (directly or via a typedef) keeps its pointee const,
 // so a string literal is accepted; a mutable `char*` field still refuses one (#5).
 int c06ConstCharFieldLegs()
@@ -1973,3 +2096,46 @@ int c13StructPointerResultLegs()
 }
 
 int c348ReadLevels((const int*)* p) { return **p; }
+
+// Imported C typedef casts resolve through the header typedef map; each check pins the resulting value.
+int cTdCastValueLegs()
+{
+    int x = 2;
+    if ((C_TDCAST_Int)(x) != 2) return 34947;
+    if ((C_TDCAST_Int)x != 2) return 34948;
+    if ((C_TDCAST_Double)(x) != 2.0) return 34949;
+    int storage = 7;
+    auto pointerParen = (C_TDCAST_IntPtr)(&storage);
+    if (*pointerParen != 7) return 34950;
+    auto pointerBare = (C_TDCAST_IntPtr)&storage;
+    if (*pointerBare != 7) return 34951;
+    C_TDCAST_Record record = default;
+    record.value = 8;
+    auto recordPointer = (C_TDCAST_RecordPtr)&record;
+    if (recordPointer->value != 8) return 34952;
+    int enumValue = (C_TDCAST_Enum)3;
+    if (enumValue != 3) return 34953;
+    cb_int_fn castFunction = (cb_int_fn)add6;
+    if (castFunction(2) != 8) return 34954;
+    {
+        cb_int_fn cb_int_fn = add6;
+        if ((cb_int_fn)(2) != 8) return 34955;
+    }
+    function<int(int)> fp = add6;
+    if ((fp)(1) != 7) return 34956;
+    if ((add6)(1) != 7) return 34957;
+    if ((C_TDCAST_FlatUsing)(x) != 2) return 34958;
+    if ((C_TDCAST_FlatTypedef)x != 2) return 34959;
+    double fraction = 5.5;
+    if ((int)(fraction) != 5) return 34960;
+    return 0;
+}
+
+int cTdCastCppLegs()
+{
+    int x = 7;
+    int castValue = (C_TDCAST_CppInt)(x);
+    int overload = c_tdcast_pick((C_TDCAST_CppInt)x);
+    if (castValue != 7 || overload != 101) return 34961;
+    return 0;
+}

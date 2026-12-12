@@ -200,10 +200,10 @@ extern int main()
         cxxconv.ShortAgg a = { .s = -CXXCONV_OVF_I32_MIN + CXXCONV_OVF_I32_MIN };
     }
     expect_error("narrows to the C++ field's 'short'") {
-        cxxconv.ShortAgg a = { .s = ((-2147483647 - 1) / -1) + (-2147483647 - 1) };
+        cxxconv.ShortAgg a = { .s = (-2147483647L - 1) / -1 };
     }
     expect_error("narrows to the C++ field's 'short'") {
-        cxxconv.ShortAgg a = { .s = 1 << 32 };
+        cxxconv.ShortAgg a = { .s = 1L << 32 };
     }
     expect_error("narrows to the C++ field's 'short'") {
         cxxconv.ShortAgg a = { .s = 1 + (2147483647 + 2147483647 + 2) };

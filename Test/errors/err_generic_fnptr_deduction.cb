@@ -147,3 +147,11 @@ expect_error("conflicting or incompatible type deductions") {
 expect_error("without a function-pointer destination") {
     t300.LongCtor bad = t300.LongCtor(t373Delete);
 }
+
+// GENDEDUCE: two callable arguments whose signatures deduce different U stay refused.
+double gdeHalf(int x) { return x / 2.0; }
+int gdeTwice(int x) { return x * 2; }
+U gdeCallTwo<U>(function<U(int)> f, function<U(int)> g) { return f(1) + g(1); }
+expect_error("no overload of 'gdeCallTwo' matches the given arguments; candidates: 'gdeCallTwo<U>(function<U(int)>, function<U(int)>)'") {
+    int gdeTestCallTwo() { return (int)gdeCallTwo(gdeHalf, gdeTwice); }
+}

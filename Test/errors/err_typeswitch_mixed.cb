@@ -11,6 +11,8 @@ class Circle : IShape
     int area() { return r * r; }
 };
 
+class Gen<T> : IShape { int area() { return 1; } };
+
 expect_error("cannot mix constant cases with type cases") {
     int test_mixed_cases()
     {
@@ -21,6 +23,30 @@ expect_error("cannot mix constant cases with type cases") {
             case 42: printf("42\n"); break;  // Error: cannot mix constant case with type case
         }
         return 0;
+    }
+}
+
+expect_error("duplicate type case") {
+    int test_duplicate_generic_type_case(IShape c)
+    {
+        switch(c)
+        {
+            case Gen<int>: return 1;
+            case Gen<int>: return 2;
+            default: return 0;
+        }
+    }
+}
+
+expect_error("duplicate type case") {
+    int test_duplicate_plain_type_case(IShape c)
+    {
+        switch(c)
+        {
+            case Circle: return 1;
+            case Circle: return 2;
+            default: return 0;
+        }
     }
 }
 

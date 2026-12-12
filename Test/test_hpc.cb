@@ -156,6 +156,59 @@ int testSimdScalarReturn(int seed)
     return passed;
 }
 
+// SIMDFIELD: a scalar brace-initializing a simd<T,N> field splats like 's.v = x;' (converted to
+// the element type, every lane). Pre-fix the raw scalar bytes landed in lane 0 only.
+struct SimdFieldF { simd<float, 4> v = default; int z = 9; };
+struct SimdFieldD { simd<double, 4> v = default; };
+struct SimdFieldI { simd<i32, 4> v = default; };
+struct SimdFieldOuter { SimdFieldF inner = default; };
+struct SimdFieldDefault { simd<float, 4> v = 3; simd<i32, 4> b = true; };
+SimdFieldF simdFieldMake(int k) { return { v = k }; }
+
+int testSimdFieldBraceSplat(int seed)
+{
+    int passed = 0;
+    int k = seed + 2;            // 3
+    bool t = seed > 0;           // runtime true
+    float fv = 2.5f;
+    double dv = 2.5;
+    char ch = 'A';
+    SimdFieldF fi = { v = k };
+    SimdFieldF ff = { .v = fv };
+    SimdFieldF fd = { v = dv };
+    SimdFieldF fb = { v = t };
+    SimdFieldD dk = { v = k };
+    SimdFieldD db = { v = true };
+    SimdFieldI ic = { v = ch };
+    SimdFieldI ib = { v = t };
+    SimdFieldOuter on = { inner = { v = k } };
+    SimdFieldF* np = new SimdFieldF{ v = k };
+    SimdFieldF[2] arr = { { v = k }, { v = fv } };
+    SimdFieldF rt = simdFieldMake(k);
+    SimdFieldDefault fdef;
+    simd<float, 4> same = fv;
+    SimdFieldF sw = { v = same };   // same-shape simd stays a plain copy
+    passed += Test("simd field int lane0", fi.v[0], 3.0f);      // pre-fix: 4.2e-45 (raw i32 bits)
+    passed += Test("simd field int lane3", fi.v[3], 3.0f);      // pre-fix: 0
+    passed += Test("simd field float lane3", ff.v[3], 2.5f);    // pre-fix: 0 (lane 0 only)
+    passed += Test("simd field double lane2", fd.v[2], 2.5f);   // pre-fix: 0
+    passed += Test("simd field bool lane1", fb.v[1], 1.0f);     // pre-fix: 0
+    passed += Test("simd field neighbour", fi.z, 9);
+    passed += Test("simd field dbl int lane3", (float)dk.v[3], 3.0f);
+    passed += Test("simd field dbl bool const", (float)db.v[0] + (float)db.v[3], 2.0f);
+    passed += Test("simd field i32 char lane3", ic.v[3], 65);   // pre-fix: 0
+    passed += Test("simd field i32 bool lane2", ib.v[2], 1);
+    passed += Test("simd field nested lane3", on.inner.v[3], 3.0f);
+    passed += Test("simd field new lane3", np.v[3], 3.0f);
+    passed += Test("simd field array lane3", arr[0].v[3] + arr[1].v[3], 5.5f);
+    passed += Test("simd field return lane3", rt.v[3], 3.0f);
+    passed += Test("simd field default int lane3", fdef.v[3], 3.0f);   // pre-fix: invalid IR
+    passed += Test("simd field default bool lane3", fdef.b[3], 1);     // pre-fix: -1
+    passed += Test("simd field same-shape simd lane3", sw.v[3], 2.5f);
+    delete np;
+    return passed;
+}
+
 int testMixedScalarVector(int seed)
 {
     int passed = 0;
@@ -2506,6 +2559,7 @@ extern int main(int argc, char** argv)
     passed += testT84SimdConversion(seed); total += 6;
     passed += testMixedScalarVector(seed); total += 4;
     passed += testSimdScalarReturn(seed);  total += 9;
+    passed += testSimdFieldBraceSplat(seed); total += 17;
     passed += testIntegerSimd(seed);       total += 4;
     passed += testSimdPostfixIncrement();  total += 20;
     passed += testUnsignedSimd(seed);      total += 1;

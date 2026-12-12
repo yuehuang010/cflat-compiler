@@ -7377,6 +7377,23 @@ namespace TParamqualTypeScope
 
 int tparamqualFunction<X>() { return X.sm(); }
 int tparamqualNamespaceShadow<N>() { return N.sm(); }
+struct GenCharBox<char C> { int val() { return C; } };
+struct GenCharIntBox<int C> { int val() { return C; } };
+int tgenchar<char C>() { return C; }
+// Value arguments beyond int32 fold with C++ integer typing (WIDEFOLD).
+struct WidefoldSig<i64 K> { i64 v() { return K; } static i64 twice() { return K * 2; } };
+struct WidefoldU32<u32 K> { u32 v() { return K; } };
+struct WidefoldU64<u64 K> { u64 v() { return K; } };
+struct WidefoldI128<i128 K> { i64 v() { return (i64)K; } };
+struct WidefoldU128<u128 K> { i64 v() { return (i64)K; } };
+struct WidefoldOuter<i64 K> { WidefoldSig<K> inner = default; i64 v() { return inner.v(); } };
+struct WidefoldDefault<i64 K = 5000000000> { i64 v() { return K; } };
+i64 widefoldFn<i64 K>() { return K; }
+u64 widefoldFnU<u64 K>() { return K; }
+const i64 WidefoldC = 5000000000;
+const i64 WidefoldSmall = 5;
+const u32 WidefoldM = 3000000000;
+const u32 WidefoldU5 = 5;
 int tparamqualGlobalVarShadow<TParamqualGlobal>() { return TParamqualGlobal.sm(); }
 int tparamqualValueParam<int N>() { return N.g(); }
 int tparamqualNamespaceControl<X>() { return Q.sm() + X.sm(); }
@@ -7410,6 +7427,29 @@ bool testTypeParameterQualifierResolution()
     result &= Test("tparamqual generic namespace control",
         tparamqualNamespaceControl<TParamqualTarget>(), 13);
     result &= Test("tparamqual value parameter control", tparamqualValueParam<7>(), 5);
+    GenCharBox<'a'> gcA = default;
+    GenCharBox<'\n'> gcNl = default;
+    GenCharBox<'\x41'> gcHex = default;
+    GenCharBox<'\''> gcQuote = default;
+    GenCharBox<'\\'> gcBackslash = default;
+    GenCharBox<'\0'> gcNul = default;
+    GenCharBox<'\xff'> gcHigh = default;
+    GenCharBox<97> gcSame = gcA;
+    result &= Test("genchar struct 'a'", gcA.val(), 97);
+    result &= Test("genchar struct '\\n'", gcNl.val(), 10);
+    result &= Test("genchar struct '\\x41'", gcHex.val(), 65);
+    result &= Test("genchar struct '\\''", gcQuote.val(), 39);
+    result &= Test("genchar struct '\\\\'", gcBackslash.val(), 92);
+    result &= Test("genchar struct '\\0'", gcNul.val(), 0);
+    result &= Test("genchar struct '\\xff' signed", gcHigh.val(), -1);
+    result &= Test("genchar same type as 97", gcSame.val(), 97);
+    GenCharIntBox<'a'> giA = default;
+    GenCharIntBox<'a' + 1> giNext = default;
+    GenCharIntBox<L'a'> giWide = default;
+    result &= Test("genchar int param 'a'", giA.val(), 97);
+    result &= Test("genchar int param 'a' + 1", giNext.val(), 98);
+    result &= Test("genchar wide 'a' int param", giWide.val(), 97);
+    result &= Test("genchar generic function", tgenchar<'a'>(), 97);
     return result;
 }
 
@@ -7427,6 +7467,58 @@ int testGenericValueDefaults()
     result &= Test("generic_value_default_overridden", wider.cap(), 8);
     result &= Test("generic_value_default_typeof", typeof(omitted), "DefBuf<int>");
     result &= Test("generic_value_default_typeof_spelled", typeof(spelled), "DefBuf<int>");
+    return result;
+}
+
+int testGenericValueWide()
+{
+    int result = 1;
+    WidefoldSig<5000000000> a = default;
+    WidefoldSig<5000000000 * 1> sameA = a;
+    WidefoldSig<2500000000 + 2500000000> sameB = sameA;
+    WidefoldSig<-5000000000> neg = default;
+    WidefoldSig<9223372036854775807> max = default;
+    WidefoldSig<-9223372036854775807 - 1> min = default;
+    WidefoldSig<(i64)1 << 40> shifted = default;
+    WidefoldSig<5000000000 % 7> rem = default;
+    WidefoldU32<3000000000> u32Big = default;
+    WidefoldU32<0xFFFFFFFF> u32Hex = default;
+    WidefoldU64<5000000000> u64Big = default;
+    WidefoldI128<5000000000> i128Big = default;
+    WidefoldU128<5> u128Small = default;
+    WidefoldU128<6000000000> u128Big = default;
+    WidefoldOuter<5000000000> outer = default;
+    WidefoldDefault<> defaulted = default;
+    result &= Test("widefold i64 arg", a.v(), (i64)5000000000);
+    result &= Test("widefold same type across spellings", sameB.v(), (i64)5000000000);
+    result &= Test("widefold typeof", typeof(sameB), "WidefoldSig<5000000000>");
+    result &= Test("widefold negative", neg.v(), (i64)-5000000000);
+    result &= Test("widefold i64 max", max.v(), (i64)9223372036854775807);
+    result &= Test("widefold i64 min", min.v(), (i64)-9223372036854775807 - 1);
+    result &= Test("widefold cast shift", shifted.v(), (i64)1099511627776);
+    result &= Test("widefold remainder", rem.v(), (i64)2);
+    result &= Test("widefold u32 arg", (i64)u32Big.v(), (i64)3000000000);
+    result &= Test("widefold u32 hex arg", (i64)u32Hex.v(), (i64)4294967295);
+    result &= Test("widefold u64 arg", (i64)u64Big.v(), (i64)5000000000);
+    result &= Test("widefold i128 arg", i128Big.v(), (i64)5000000000);
+    result &= Test("widefold u128 small arg", u128Small.v(), (i64)5);
+    result &= Test("widefold u128 arg", u128Big.v(), (i64)6000000000);
+    result &= Test("widefold nested value param", outer.v(), (i64)5000000000);
+    result &= Test("widefold default", defaulted.v(), (i64)5000000000);
+    result &= Test("widefold static member", WidefoldSig<6000000000>.twice(), (i64)12000000000);
+    result &= Test("widefold generic function", widefoldFn<5000000000>(), (i64)5000000000);
+    result &= Test("widefold generic function u64", (i64)widefoldFnU<7000000000>(), (i64)7000000000);
+    // Consts fold with their declared types: u32 wraps like C++, an i64 const widens the product.
+    WidefoldSig<WidefoldC> fromConst = default;
+    WidefoldSig<WidefoldC / 2> fromConstHalf = default;
+    WidefoldSig<WidefoldSmall * 1000000000> fromSmallConst = default;
+    WidefoldSig<WidefoldM + WidefoldM> u32Wrap = default;
+    WidefoldSig<WidefoldU5 - 10> u32Under = default;
+    result &= Test("widefold const arg", fromConst.v(), (i64)5000000000);
+    result &= Test("widefold const expression arg", fromConstHalf.v(), (i64)2500000000);
+    result &= Test("widefold i64 const widens product", fromSmallConst.v(), (i64)5000000000);
+    result &= Test("widefold u32 const wraps", u32Wrap.v(), (i64)1705032704);
+    result &= Test("widefold u32 const underflow wraps", u32Under.v(), (i64)4294967291);
     return result;
 }
 
@@ -9196,6 +9288,7 @@ extern int main()
     total++; passed += testGenericAlias()                ? 1 : 0;
     total++; passed += testGenericStructs();
     total++; passed += testGenericValueDefaults();
+    total++; passed += testGenericValueWide();
     total++; passed += testGenericValueParameterShadowsOuterNames();
     total++; passed += testTypeParameterQualifierResolution();
     total++; passed += testInterface()                   ? 1 : 0;
@@ -9390,6 +9483,7 @@ extern int main()
     total++; passed += testGenns2NestedValueBindingDoesNotLeak()       ? 1 : 0;
     total++; passed += testGenns2NestedSizeofUsesType()                ? 1 : 0;
     total++; passed += testGenericConstructorDeduction()        ? 1 : 0;
+    total++; passed += testStructuralDeduction()                ? 1 : 0;
 
     printf("%d/%d tests passed.\n", passed, total);
     return passed == total ? 0 : 1;
@@ -10316,5 +10410,143 @@ bool testTupleLiteralElementConversions()
     }
     result &= Test("tuple array conditional call heap stable",
         HeapAudit.reportLeaks(), tupleStringHeapBaseline);
+    return result;
+}
+
+// GENDEDUCE: implicit deduction reads every type / value parameter out of a generic-struct
+// argument and the return / parameter types out of a callable argument (the explicit form's pick).
+struct GdTriple<A, B, C> { A a = default; B b = default; C c = default; };
+struct GdBuf<T, int N> { T[N] items = default; };
+struct GdWrap<T>
+{
+    T v = default;
+    U map<U>(function<U(T)> f) { return f(v); }
+    K take<K>(Pair<K, T> p) { return p.first; }
+};
+K gdFirst<K, V>(Pair<K, V> p) { return p.first; }
+V gdSecond<K, V>(Pair<K, V> p) { return p.second; }
+K gdFixedSecond<K>(Pair<K, int> p) { return p.first; }
+K gdFirstPtr<K, V>(Pair<K, V>* p) { return p->first; }
+K gdFirstView<K, V>(Pair<K, V>[] v) { return v[1].first; }
+K gdDerefFirst<K, V>(Pair<K*, V> p) { return *p.first; }
+B gdBoxPairSecond<A, B>(Box<Pair<A, B>> b) { return b.value.second; }
+T gdUnbox2<T>(Box<Box<T>> b) { return b.value.value; }
+C gdTripleC<A, B, C>(GdTriple<A, B, C> t) { return t.c; }
+int gdBufCap<T, int N>(GdBuf<T, N> b) { return N + (int)b.items[0]; }
+T gdBufHead<T>(GdBuf<T, 4> b) { return b.items[0]; }
+int gdCmpFirst<K, V>(Pair<K, V> a, Pair<K, V> b) where K : ICmp<K> { return a.first.cmp(b.first); }
+int gdDictCount<K, V>(dictionary<K, V>* d) { return d->count(); }
+U gdCallOne<U>(function<U(int)> f) { return f(3); }
+U gdCallNone<U>(function<U()> f) { return f(); }
+U gdMapOne<T, U>(T x, function<U(T)> f) { return f(x); }
+U gdMapFat<T, U>(T x, Lambda<U(T)> f) { return f(x); }
+U gdMapList<T, U>(list<T> l, Lambda<U(T)> f)
+{
+    U total = default;
+    for (int i = 0; i < l.count(); i++) total += f(l[i]);
+    return total;
+}
+double gdHalf(int x) { return x / 2.0; }
+int gdTwelve() { return 12; }
+int gdOvl<K, V>(Pair<K, V> p) { return 100; }
+int gdOvl(Pair<int, double> p) { return 200; }
+int gdOvlFn(function<double(int)> f) { return 200; }
+int gdOvlFn<U>(function<U(int)> f) { return 100; }
+int gdSpecial<T>(Pair<T, int> p) { return 100; }
+int gdSpecial<K, V>(Pair<K, V> p) { return 300; }
+int gdBareOrPair<T>(T x) { return 100; }
+int gdBareOrPair<K, V>(Pair<K, V> x) { return 300; }
+int gdBareOrPairPtr<T>(T* x) { return 100; }
+int gdBareOrPairPtr<K, V>(Pair<K, V>* x) { return 300; }
+int gdBareOrPairView<T>(T[] x) { return 100; }
+int gdBareOrPairView<K, V>(Pair<K, V>[] x) { return 300; }
+int gdBareOrFn<T>(T f) { return 100; }
+int gdBareOrFn<U>(function<U(int)> f) { return 300; }
+int gdBareOrFat<T>(T f) { return 100; }
+int gdBareOrFat<U>(Lambda<U(int)> f) { return 300; }
+int gdTwice(int x) { return x * 2; }
+
+bool testStructuralDeduction()
+{
+    bool result = true;
+    Pair<int, double> p = default;
+    p.first = 3;
+    p.second = 1.25;
+    result &= Test("gendeduce pair first", gdFirst(p), 3);
+    result &= Test("gendeduce pair second", gdSecond(p) == 1.25, true);
+    Pair<int, int> q = default;
+    q.first = 7;
+    result &= Test("gendeduce pair fixed arg", gdFixedSecond(q), 7);
+    result &= Test("gendeduce pair pointer", gdFirstPtr(&p), 3);
+    Pair<int, double>[2] pairs = default;
+    pairs[1].first = 9;
+    Pair<int, double>[] pairView = pairs;
+    result &= Test("gendeduce pair view", gdFirstView(pairView), 9);
+    int nine = 9;
+    Pair<int*, double> pointerPair = default;
+    pointerPair.first = &nine;
+    result &= Test("gendeduce pointer entry", gdDerefFirst(pointerPair), 9);
+    using GdIntDouble = Pair<int, double>;
+    GdIntDouble aliased = default;
+    aliased.first = 5;
+    result &= Test("gendeduce alias of pair", gdFirst(aliased), 5);
+    Box<Pair<int, double>> boxedPair = default;
+    boxedPair.value.second = 2.5;
+    result &= Test("gendeduce nested box pair", gdBoxPairSecond(boxedPair) == 2.5, true);
+    Box<Box<int>> boxBox = default;
+    boxBox.value.value = 4;
+    result &= Test("gendeduce nested box box", gdUnbox2(boxBox), 4);
+    GdTriple<int, char, double> triple = default;
+    triple.c = 4.5;
+    result &= Test("gendeduce triple", gdTripleC(triple) == 4.5, true);
+    GdBuf<int, 8> buf8 = default;
+    buf8.items[0] = 2;
+    result &= Test("gendeduce value param", gdBufCap(buf8), 10);
+    GdBuf<int, 4> buf4 = default;
+    buf4.items[0] = 6;
+    result &= Test("gendeduce fixed value arg", gdBufHead(buf4), 6);
+    Pair<Num, int> numA = default;
+    Pair<Num, int> numB = default;
+    numA.first.value = 9;
+    numB.first.value = 4;
+    result &= Test("gendeduce constrained", gdCmpFirst(numA, numB), 5);
+    dictionary<int, int> dict = default;
+    dict.add(1, 10);
+    dict.add(2, 20);
+    result &= Test("gendeduce dictionary", gdDictCount(&dict), 2);
+    GdWrap<double> wrapD = default;
+    result &= Test("gendeduce method pair", wrapD.take(p), 3);
+
+    function<double(int)> halfFn = gdHalf;
+    Lambda<double(int)> halfFat = gdHalf;
+    function<int()> twelve = gdTwelve;
+    result &= Test("gendeduce named function", gdCallOne(gdHalf) == 1.5, true);
+    result &= Test("gendeduce function variable", gdCallOne(halfFn) == 1.5, true);
+    result &= Test("gendeduce no-arg callable", gdCallNone(twelve), 12);
+    result &= Test("gendeduce callable after arg", gdMapOne(4, gdHalf) == 2.0, true);
+    result &= Test("gendeduce lambda variable", gdMapFat(6, halfFat) == 3.0, true);
+    result &= Test("gendeduce thin to fat", gdMapFat(6, halfFn) == 3.0, true);
+    list<int> ints = default;
+    ints.add(4);
+    ints.add(6);
+    result &= Test("gendeduce list and lambda", gdMapList(ints, halfFat) == 5.0, true);
+    GdWrap<int> wrapI = default;
+    wrapI.v = 5;
+    result &= Test("gendeduce generic method callable", wrapI.map(gdHalf) == 2.5, true);
+
+    Pair<char, int> charPair = default;
+    result &= Test("gendeduce concrete wins", gdOvl(p), 200);
+    result &= Test("gendeduce generic candidate", gdOvl(charPair), 100);
+    result &= Test("gendeduce concrete callable wins", gdOvlFn(gdHalf), 200);
+    result &= Test("gendeduce more specialized", gdSpecial(q), 100);
+    result &= Test("gendeduce pair over bare T", gdBareOrPair(p), 300);
+    result &= Test("gendeduce pair pointer over bare T*", gdBareOrPairPtr(&p), 300);
+    result &= Test("gendeduce pair view over bare T[]", gdBareOrPairView(pairView), 300);
+    function<int(int)> twiceFn = gdTwice;
+    Lambda<int(int)> twiceFat = gdTwice;
+    result &= Test("gendeduce function over bare T", gdBareOrFn(twiceFn), 300);
+    result &= Test("gendeduce named function over bare T", gdBareOrFn(gdTwice), 300);
+    result &= Test("gendeduce Lambda over bare T", gdBareOrFat(twiceFat), 300);
+    result &= Test("gendeduce bare T for a value", gdBareOrFn(5), 100);
     return result;
 }

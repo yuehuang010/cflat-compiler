@@ -4,6 +4,8 @@ struct T119Fit { u8 a = 0; int b = 0; };
 struct T119Named { int b = 0; };
 union T119Union { int f = 0; double d; };
 struct T119Byte { u8 a : 8; };
+struct T119Simd { simd<int, 4> v = default; };
+struct T119SimdByte { simd<u8, 16> v = default; };
 
 expect_error("cannot be narrowed to type 'int'") {
     int [1] g119 = { 3000000000 };
@@ -31,6 +33,13 @@ extern int main()
     }
     expect_error("cannot be narrowed to type 'u8'") {
         T119Byte y119 = { a = 300 };
+    }
+    // SIMDFIELD r2: a scalar splatted into a simd<int,N> field lane keeps the brace rule.
+    expect_error("integer constant 5000000000 cannot be narrowed to type 'int' in a brace-list initializer") {
+        T119Simd s119 = { v = 5000000000 };
+    }
+    expect_error("cannot be narrowed to type 'u8'") {
+        T119SimdByte* p119 = new T119SimdByte{ v = 300 };
     }
     return 0;
 }

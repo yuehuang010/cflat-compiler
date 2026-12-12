@@ -809,6 +809,8 @@ bool LLVMBackend::IsCxxRvalueReferenceArgument(const NamedVariable& arg) const
         // Every imported macro constant, and a `?:` joining two of them, is a C++ prvalue.
         if (arg.IsCxxMacroGlobal || arg.IsCxxMacroJoin) return true;
         if (arg.IsExplicitMove) return true;
+        // A bit-field is an lvalue with no address: it never binds an rvalue reference.
+        if (arg.IsBitfieldLvalue) return false;
         // The preserved header-global provenance outranks value-capture flags: the named object is an lvalue.
         if (IsCxxFoldedConstObject(arg)) return false;
         if (IsCxxRvalueRefClassResult(arg)) return true;
@@ -858,6 +860,7 @@ bool LLVMBackend::IsProvenCxxScalarLvalue(const NamedVariable& arg, bool thinFnP
         // An imported integer-zero macro is a literal prvalue, as IsCxxRvalueReferenceArgument says.
         if (IsNullPointerConstantArgument(arg, true)) return false;
         if (arg.IsCxxMacroGlobal || arg.IsCxxMacroJoin) return false;
+        if (arg.IsBitfieldLvalue) return true;
         if (IsRvalueReferenceArgument(arg)) return false;
         // A function<> value is a function pointer VALUE in C++, and the extractor cannot spell
         // `R (*&)(A)`; a caller passing the slot as `void *` opts in (thinFnPtrSlot).

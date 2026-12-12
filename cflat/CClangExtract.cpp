@@ -3380,6 +3380,18 @@ namespace cflat_cinterop
                 st.probes.push_back(std::move(mp));
                 if (ownedState) st.out.macroProbes.push_back(st.probes.back());
             }
+
+            // `#undef NAME` ends a function-like macro, as in C: later uses name the function again.
+            void MacroUndefined(const Token& nameTok, const MacroDefinition&, const MacroDirective*) override
+            {
+                if (active && !*active) return;
+                const IdentifierInfo* ii = nameTok.getIdentifierInfo();
+                if (ii == nullptr) return;
+                auto& macros = st.out.funcMacros;
+                macros.erase(std::remove_if(macros.begin(), macros.end(),
+                                            [&](const RawFuncMacro& m) { return m.name == ii->getName(); }),
+                             macros.end());
+            }
         };
 
         struct IncrementalMacroPrepassAction : public PPCallbacks
@@ -3401,6 +3413,11 @@ namespace cflat_cinterop
             void MacroDefined(const Token& nameTok, const MacroDirective* md) override
             {
                 collector.MacroDefined(nameTok, md);
+            }
+            void MacroUndefined(const Token& nameTok, const MacroDefinition& def,
+                                const MacroDirective* undef) override
+            {
+                collector.MacroUndefined(nameTok, def, undef);
             }
         };
 
@@ -3732,7 +3749,8 @@ namespace cflat_cinterop
          * non-member context (no viable or ambiguous set, deleted or non-public selection).
          * Implicit members, defaulted-deleted moves and ref-qualifiers are clang's call.
          */
-        struct AssignmentResolution { bool selectsConstRef = false; bool refused = false; };
+        struct AssignmentResolution { bool selectsConstRef = false; bool refused = false;
+                                      bool referenceDeleted = false; };
         AssignmentResolution ResolveSameClassAssignment(Sema& sema, const CXXRecordDecl* cxx,
                                                         bool constSource, bool lvalueSource)
         {
@@ -3785,11 +3803,12 @@ namespace cflat_cinterop
             if (selected == nullptr) return result;
             if (selected->isDeleted())
             {
-                // cflat rebinds a reference member on assignment (the reference-escape analysis
-                // relies on it), so a deletion clang implies from one is not counted as refused.
+                // Clang deleted it (implicitly for a reference member, or as written): C++ cannot
+                // express the rebind cflat would otherwise do, so it is refused.
+                result.refused = true;
                 const bool referenceMember = std::any_of(cxx->field_begin(), cxx->field_end(),
                     [](const FieldDecl* field) { return field->getType()->isReferenceType(); });
-                result.refused = selected->isDeletedAsWritten() || !referenceMember;
+                result.referenceDeleted = !selected->isDeletedAsWritten() && referenceMember;
                 return result;
             }
             // A CFlat assignment is never inside the class or a friend: only public is usable.
@@ -4676,6 +4695,15 @@ namespace cflat_cinterop
                         ctx, fd, sig.braceListElementTypes);
                     sig.conditionalArgumentKinds = WrapperConditionalArgumentKinds(fd);
                     sig.closureKeptParams = WrapperClosureKeptParams(fd);
+                    auto findBuiltinComma = [](auto&& self, const Stmt* s) -> bool {
+                        if (s == nullptr) return false;
+                        if (const auto* bin = llvm::dyn_cast<BinaryOperator>(s); bin != nullptr
+                            && bin->getOpcode() == BO_Comma) return true;
+                        for (const Stmt* child : s->children())
+                            if (self(self, child)) return true;
+                        return false;
+                    };
+                    sig.builtinComma = findBuiltinComma(findBuiltinComma, fd->getBody());
                     auto firstCall = [](const Stmt* body) {
                         const CallExpr* result = nullptr;
                         auto findCall = [&](auto&& self, const Stmt* s) -> void {
@@ -5608,15 +5636,18 @@ namespace cflat_cinterop
                     Sema& sema = st.ci->getSema();
                     const auto rvalue = ResolveSameClassAssignment(sema, cxx, false, false);
                     const auto constRvalue = ResolveSameClassAssignment(sema, cxx, true, false);
+                    const auto lvalue = ResolveSameClassAssignment(sema, cxx, false, true);
+                    const auto constLvalue = ResolveSameClassAssignment(sema, cxx, true, true);
                     rec.moveAssignBindsConstRef = rvalue.selectsConstRef;
                     rec.moveAssignConstSourceBindsConstRef = constRvalue.selectsConstRef;
+                    const bool referenceDeleted = lvalue.referenceDeleted || constLvalue.referenceDeleted
+                        || rvalue.referenceDeleted || constRvalue.referenceDeleted;
                     rec.assignRefusedMask = static_cast<uint8_t>(
-                        (ResolveSameClassAssignment(sema, cxx, false, true).refused
-                            ? cflat_cinterop::CxxAssignRefusedLvalue : 0)
-                        | (ResolveSameClassAssignment(sema, cxx, true, true).refused
-                            ? cflat_cinterop::CxxAssignRefusedConstLvalue : 0)
+                        (lvalue.refused ? cflat_cinterop::CxxAssignRefusedLvalue : 0)
+                        | (constLvalue.refused ? cflat_cinterop::CxxAssignRefusedConstLvalue : 0)
                         | (rvalue.refused ? cflat_cinterop::CxxAssignRefusedRvalue : 0)
-                        | (constRvalue.refused ? cflat_cinterop::CxxAssignRefusedConstRvalue : 0));
+                        | (constRvalue.refused ? cflat_cinterop::CxxAssignRefusedConstRvalue : 0)
+                        | (referenceDeleted ? cflat_cinterop::CxxAssignRefusedReferenceMember : 0));
                 }
                 rec.paramDestroyedInCallee = cxx->isParamDestroyedInCallee();
                 rec.copyCtorRefusedMask = ResolveSameClassCopyCtorMask(cxx);
@@ -6416,6 +6447,9 @@ namespace cflat_cinterop
                     if (const auto* named = dyn_cast<NamedDecl>(d);
                         named != nullptr && named->getIdentifier() != nullptr)
                         names.insert(named->getNameAsString());
+                    // A member `operator,` is never bound, but a C++ comma argument must see it (COMMALV).
+                    if (const auto* fn = d->getAsFunction(); fn != nullptr && fn->getOverloadedOperator() == OO_Comma)
+                        names.insert("operator,");
                     if (const auto* enumeration = dyn_cast<EnumDecl>(d);
                         enumeration != nullptr && !enumeration->isScoped())
                         for (const EnumConstantDecl* value : enumeration->enumerators())
@@ -6811,7 +6845,7 @@ namespace cflat_cinterop
             }
 
             void EmitDefinedRecord(RecordDecl* rd, const std::string& nameOverride,
-                                   bool forcedBase = false)
+                                   bool forcedBase = false, bool anonymousTypedef = false)
             {
                 // A class-template PATTERN, a partial specialization, or any record nested inside
                 // one is DEPENDENT: it has no record layout, and asking clang for one recurses
@@ -7023,10 +7057,23 @@ namespace cflat_cinterop
                     {
                         CollectFields(rd, rec.name, rec);
                         hasPublicField = std::any_of(rec.fields.begin(), rec.fields.end(),
-                            [](const RawField& field) {
-                                return !field.isBitfield && field.access == AccessPublic
-                                    && !field.isAnonymousMember;
+                            [this](const RawField& field) {
+                                return field.access == AccessPublic && !field.isAnonymousMember
+                                    && (!field.isBitfield
+                                        || (!st.req.cxxMode && !field.name.empty()));
                             });
+                        const bool hasNamedPublicBitfield = std::any_of(
+                            rec.fields.begin(), rec.fields.end(), [this](const RawField& field) {
+                                return field.access == AccessPublic && !field.isAnonymousMember
+                                    && field.isBitfield && !field.name.empty();
+                            });
+                        const bool hasPublicNonBitfield = std::any_of(
+                            rec.fields.begin(), rec.fields.end(), [this](const RawField& field) {
+                                return field.access == AccessPublic && !field.isAnonymousMember
+                                    && !field.isBitfield;
+                            });
+                        rec.fallbackToBlobOnLayoutMismatch = anonymousTypedef
+                            && hasNamedPublicBitfield && !hasPublicNonBitfield;
                     }
                     if (!hasPublicField)
                     {
@@ -7780,7 +7827,8 @@ namespace cflat_cinterop
                     t.isAnonymousRecord = (rd->isStruct() || rd->isUnion()) && !rd->getIdentifier()
                                        && rd->getTypedefNameForAnonDecl() == td;
                     if (t.isAnonymousRecord && st.req.requireInScope && !st.req.cxxMode)
-                        EmitDefinedRecord(const_cast<RecordDecl*>(rd), name);
+                        EmitDefinedRecord(const_cast<RecordDecl*>(rd), name,
+                                          /*forcedBase*/ false, /*anonymousTypedef*/ true);
                 }
                 FillTypedefUnderlying(u, t);
                 st.out.typedefs.push_back(std::move(t));
@@ -8129,17 +8177,78 @@ namespace cflat_cinterop
                 return true;
             }
 
+            // A header `static` with a scalar or `char*` initializer (or tentative): CFlat owns one
+            // private copy per program, as C gives each includer. Other shapes stay unharvested.
+            bool HarvestCHeaderStaticVar(VarDecl* vd)
+            {
+                const VarDecl* def = vd->getDefinition();
+                if (def == nullptr) def = vd->getActingDefinition();
+                if (def == nullptr) return true;
+                std::string file; int line = 1, col = 0;
+                if (!LocOf(vd, file, line, col)) return true;
+                const std::string name = vd->getNameAsString();
+                if (!st.emittedGlobals.insert(name).second) return true;
+
+                const QualType type = def->getType();
+                const Expr* init = def->getInit();
+                RawGlobalVar g;
+                g.name = name;
+                g.ctype = CanonicalSpelling(ctx, type.getUnqualifiedType());
+                g.isConst = type.isConstQualified();
+                g.isCHeaderStatic = true;
+                g.file = file; g.line = line; g.col = col;
+                if (type->isPointerType())
+                {
+                    const auto* literal = init != nullptr
+                        ? llvm::dyn_cast<StringLiteral>(init->IgnoreParenImpCasts()) : nullptr;
+                    if (literal != nullptr)
+                    {
+                        if (!literal->isOrdinary() || !type->getPointeeType()->isCharType()) return true;
+                        g.hasStaticInit = g.isStringInit = true;
+                        g.stringValue = literal->getBytes().str();
+                    }
+                    else if (init == nullptr || init->isNullPointerConstant(
+                                 ctx, Expr::NPC_ValueDependentIsNotNull) != Expr::NPCK_NotNull)
+                        g.hasStaticInit = true;   // zero or null: no value to carry
+                    else return true;
+                }
+                else
+                {
+                    const auto* builtin = type->getAs<BuiltinType>();
+                    const bool integral = type->isIntegralOrEnumerationType();
+                    const bool floating = builtin != nullptr
+                        && (builtin->getKind() == BuiltinType::Float || builtin->getKind() == BuiltinType::Double);
+                    if (!integral && !floating) return true;
+                    g.isFloatConstant = floating;
+                    if (init != nullptr)
+                    {
+                        const APValue* value = const_cast<VarDecl*>(def)->evaluateValue();
+                        if (value == nullptr) return true;
+                        if (integral && value->isInt()) g.constantValue = ApsIntToLongLong(value->getInt());
+                        else if (floating && value->isFloat()) g.floatValue = ApFloatToDouble(value->getFloat());
+                        else return true;
+                    }
+                    g.hasStaticInit = true;
+                    // A const scalar folds like an enum constant; a mutable one keeps its storage.
+                    if (g.isConst) { g.isCompileTimeConstant = true; g.isCxxConstexpr = true; }
+                }
+                st.out.globals.push_back(std::move(g));
+                return true;
+            }
+
             // Harvest an externally-linkable file-scope global variable - a header `extern int x;`
-            // declaration or a .c-defined `int x = 5;`. Skips statics (internal linkage), locals,
-            // and (in definitionsOnly / .c mode) pure declarations with no definition in this TU.
-            // Dedups redeclarations by name. Returns true (continue traversal) unconditionally.
+            // declaration or a .c-defined `int x = 5;`. Skips locals, and (in definitionsOnly /
+            // .c mode) pure declarations with no definition in this TU. Header statics go to
+            // HarvestCHeaderStaticVar. Dedups redeclarations by name. Returns true unconditionally.
             bool HarvestGlobalVar(VarDecl* vd)
             {
                 if (!vd->isFileVarDecl()) return true;            // locals, params, instance members
                 if (vd->isStaticDataMember()) return true;       // reached through its class
                 if (st.req.cxxMode) return HarvestCxxNamespaceVar(vd);
 
-                if (vd->getStorageClass() == SC_Static) return true;  // internal linkage
+                // A .c file's statics stay private to that file; a header's are visible to CFlat.
+                if (vd->getStorageClass() == SC_Static)
+                    return st.req.definitionsOnly ? true : HarvestCHeaderStaticVar(vd);
                 if (!vd->hasExternalFormalLinkage()) return true;
                 if (vd->getType()->isFunctionType()) return true; // not a data symbol
                 // .c auto-extern mode: only globals this TU actually defines.
@@ -8885,6 +8994,25 @@ namespace cflat_cinterop
         {
             st.out.headerErrors = 0;
             st.out.firstHeaderError.clear();
+            // C: an error in a user header (a declaration its own macro broke, say) means the header
+            // does not compile, as clang says; binding the error-recovered remnants would hide it.
+            if (!st.req.cxxMode && st.ci != nullptr)
+            {
+                const auto* diags =
+                    dynamic_cast<const PrereqDiagConsumer*>(st.ci->getDiagnostics().getClient());
+                if (diags == nullptr) return;
+                const SourceManager& sm = st.ci->getSourceManager();
+                for (const auto& e : diags->errors)
+                {
+                    if (e.inMainFile || e.tolerated || e.prereq || e.file.empty() || e.location.isInvalid()
+                        || sm.isInSystemHeader(sm.getExpansionLoc(e.location)))
+                        continue;
+                    ++st.out.headerErrors;
+                    if (st.out.firstHeaderError.empty())
+                        st.out.firstHeaderError = std::format("{} at {}:{}", e.message, e.file, e.line);
+                }
+                return;
+            }
             if (!st.req.cxxMode || !st.req.requireInScope || st.normDirs.empty()
                 || st.ci == nullptr)
                 return;

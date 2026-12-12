@@ -193,6 +193,52 @@ std::string MainListener::ResolveTupleTypeElementSpecifier(
         return compiler->ResolveTypeAlias(ParseTypeSpecifierName(typeSpec, suffix));
     }
 
+std::string MainListener::ParseGenericTypeName(
+    CFlatParser::GenericTypeParametersContext* params,
+    const std::string& spelledTypeBase,
+    antlr4::ParserRuleContext* ctx,
+    CFlatParser::TypeSpecifierContext* typeSpec,
+    bool processPending) {
+        if (params == nullptr || ctx == nullptr) return {};
+        auto* compiler = Compiler(ctx);
+        std::vector<std::string> args;
+        // ResolveTypeArgEntry applies substitutions and recursively resolves nested generics.
+        for (auto* entry : params->typeParameterList()->typeParameterEntry())
+            args.push_back(ResolveTypeArgEntry(entry));
+        ResolveEnumTypeArguments(args);
+        std::string base = spelledTypeBase;
+        const bool aliasedNestedGenericBase = typeSpec != nullptr
+            && (base = ResolveAliasedNestedGenericBase(compiler, typeSpec, base)) != spelledTypeBase;
+        if (aliasedNestedGenericBase)
+        {
+            LLVMBackend::BuilderStateGuard savedState(compiler);
+            ProcessPendingInstantiations();
+        }
+        const std::string spelledBase = base;
+        const std::string enclosingScope = !structScopeStack.empty() ? structScopeStack.back()
+            : EnclosingAggregateScopeFromContext(compiler, params);
+        base = ResolveGenericTemplateSpellingAtScope(
+            compiler, spelledBase, args, enclosingScope, params, spelledBase, true);
+        compiler->CompleteCxxTemplateTypeArgs(base, args);
+        std::string mangledName = MangledGenericName(base, args);
+        if (compiler->AnyGenericTypeTemplateNamed(base))
+            QueueAndProcessLocalEnumInstantiation(params, base, args, mangledName, ctx);
+        if (aliasedNestedGenericBase && compiler->AnyGenericTypeTemplateNamed(base))
+        {
+            QueueGenericInstantiation(base, args, mangledName, ctx);
+            LLVMBackend::BuilderStateGuard savedState(compiler);
+            ProcessPendingInstantiations();
+            return compiler->ResolveTypeAlias(mangledName);
+        }
+        if (processPending && compiler->AnyGenericTypeTemplateNamed(base))
+        {
+            QueueGenericInstantiation(base, args, mangledName, ctx);
+            LLVMBackend::BuilderStateGuard savedState(compiler);
+            ProcessPendingInstantiations();
+        }
+        return mangledName;
+    }
+
 std::string MainListener::ParseTypeSpecifierName(
     CFlatParser::TypeSpecifierContext* ctx,
     CFlatParser::MultiWordTypeSuffixContext* suffix) {
@@ -200,41 +246,7 @@ std::string MainListener::ParseTypeSpecifierName(
             return ParseTupleTypeSpecifier(tupleSpec);
         std::string base;
         if (auto* genParams = GenericSpecOf(ctx, base))
-        {
-            // Generic type: Box<int> -> Box$int
-            // Also apply type substitutions to arguments (e.g. Box<T> with T=int -> Box$int)
-            std::vector<std::string> args;
-            // ResolveTypeArgEntry applies active substitutions AND recursively
-            // resolves/queues nested generics (e.g. list<int> inside list<list<int>>).
-            for (auto* entry : genParams->typeParameterList()->typeParameterEntry())
-                args.push_back(ResolveTypeArgEntry(entry));
-            ResolveEnumTypeArguments(args);
-            const std::string originalBase = base;
-            base = ResolveAliasedNestedGenericBase(Compiler(ctx), ctx, base);
-            const bool aliasedNestedGenericBase = base != originalBase;
-            if (aliasedNestedGenericBase)
-            {
-                LLVMBackend::BuilderStateGuard savedState(Compiler(ctx));
-                ProcessPendingInstantiations();
-            }
-            const std::string spelledBase = base;
-            const std::string enclosingScope = !structScopeStack.empty() ? structScopeStack.back()
-                : EnclosingAggregateScopeFromContext(Compiler(ctx), genParams);
-            base = ResolveGenericTemplateSpellingAtScope(
-                Compiler(ctx), spelledBase, args, enclosingScope, genParams, spelledBase, true);
-            Compiler(ctx)->CompleteCxxTemplateTypeArgs(base, args);
-            std::string mangledName = MangledGenericName(base, args);
-            if (Compiler(ctx)->AnyGenericTypeTemplateNamed(base))
-                QueueAndProcessLocalEnumInstantiation(genParams, base, args, mangledName, ctx);
-            if (aliasedNestedGenericBase && Compiler(ctx)->AnyGenericTypeTemplateNamed(base))
-            {
-                QueueGenericInstantiation(base, args, mangledName, ctx);
-                LLVMBackend::BuilderStateGuard savedState(Compiler(ctx));
-                ProcessPendingInstantiations();
-                return Compiler(ctx)->ResolveTypeAlias(mangledName);
-            }
-            return mangledName;
-        }
+            return ParseGenericTypeName(genParams, base, ctx, ctx);
         if (auto* memberType = ctx->memberTypeSpecifier())
             return ResolveMemberTypeSpecifier(memberType);
         PrimitiveTypeError canonicalError;
@@ -1277,6 +1289,78 @@ bool MainListener::EmitForeignCxxFixedArrayIntoSlot(
         return true;
 }
 
+// An aggregate C++ class has no constructor: a scalar `v` into it brace-elides, so clang builds
+// `T{v}` (copy-list-init, narrowing checked) in `slot`. False after logging a refusal.
+bool MainListener::EmitCxxAggregateScalarInit(
+        const std::string& classTypeName,
+        llvm::Value* slot,
+        const LLVMBackend::NamedVariable& source,
+        llvm::Value* val,
+        antlr4::ParserRuleContext* errCtx) {
+        auto* compiler = Compiler(errCtx);
+        std::string wrapperName;
+        std::string wrapperError;
+        std::vector<LLVMBackend::NamedVariable> elements{ source };
+        // A literal carries no type name; the brace wrapper spells its LLVM type.
+        if (elements[0].TypeAndValue.TypeName.empty())
+            elements[0].TypeAndValue.TypeName = compiler->LlvmTypeToTypeName(val->getType());
+        // Prepared and folded as the element of `T x{v}`: a constant (const local,
+        // enumerator) stays a constant for clang's narrowing check.
+        if (auto* expression = errCtx != nullptr
+                ? errCtx->getRuleContext<CFlatParser::AssignmentExpressionContext>(0) : nullptr)
+        {
+            LLVMBackend::NamedVariable& element = elements[0];
+            element.CxxLvalueKind = CxxArgumentLvalueKind(expression);
+            std::vector<std::string> targetTypes;
+            PrepareCxxBraceElement(element, val, false, false, std::string(), targetTypes);
+            auto* literalShape = SolePostfixExpressionShape(expression);
+            const bool literalElement = literalShape != nullptr
+                && literalShape->primaryExpression() != nullptr
+                && literalShape->primaryExpression()->Constant() != nullptr;
+            std::string enumSpelling;
+            const bool importedEnum = compiler->CxxImportedEnumElementSpelling(
+                element.TypeAndValue.TypeName, enumSpelling);
+            if (!element.ConstFoldInt.has_value() && !element.IsExplicitMove
+                && (element.TypeAndValue.IsInteger() != -1
+                    || (importedEnum && !element.IsRvalue && element.CxxLvalueKind == 1
+                        && element.TypeAndValue.IsConstObject()
+                        && !compiler->IsCxxEnumeratorPrvalueStorage(element.Storage)))
+                && !literalElement && !llvm::isa<llvm::ConstantInt>(element.Primary)
+                && !llvm::isa_and_nonnull<llvm::GlobalVariable>(element.Storage))
+                element.ConstFoldInt = FoldCompileTimeInt(compiler, expression);
+        }
+        std::vector<size_t> forwarded;
+        std::vector<std::vector<LLVMBackend::NamedVariable>> deferredArguments;
+        if (!compiler->RequestCxxDirectBraceConstructor(classTypeName, elements,
+                "{__cflat_arg_0__}", /*copyListInit*/ true, wrapperName, wrapperError,
+                true, &forwarded, nullptr, &deferredArguments))
+        {
+            LogErrorContext(errCtx, wrapperError.empty()
+                ? std::format("C++ class '{}' has no constructor accepting this brace list",
+                    compiler->DisplayCxxClassName(classTypeName))
+                : wrapperError);
+            return false;
+        }
+        LLVMBackend::NamedVariable self;
+        self.Primary = slot;
+        self.BaseType = slot->getType();
+        self.TypeAndValue.TypeName = classTypeName;
+        self.TypeAndValue.Pointer = true;
+        self.IsRvalue = true;
+        std::vector<LLVMBackend::NamedVariable> wrapperArguments{ self };
+        for (size_t index : forwarded)
+        {
+            if (index >= elements.size()) continue;
+            if (elements[index].IsCxxDirectConstruction && index < deferredArguments.size())
+                wrapperArguments.insert(wrapperArguments.end(),
+                    deferredArguments[index].begin(), deferredArguments[index].end());
+            else if (!elements[index].IsCxxDirectConstruction)
+                wrapperArguments.push_back(elements[index]);
+        }
+        compiler->CreateOverloadedFunctionCall(wrapperName, wrapperArguments);
+        return true;
+}
+
 bool MainListener::EmitOneFieldInit(
         llvm::Value* structPtr,
         const LLVMBackend::StructData& sd,
@@ -1309,17 +1393,19 @@ bool MainListener::EmitOneFieldInit(
             return false;
         }
         // Plan converting-constructors.md phase 2: a field element `{f = u}` is `{f = T(u)}`.
+        LLVMBackend::CxxConvertingCtorResult nativeFieldConversion =
+            LLVMBackend::CxxConvertingCtorResult::NotApplicable;
         {
             auto* expr = errCtx != nullptr
                 ? errCtx->getRuleContext<CFlatParser::AssignmentExpressionContext>(0) : nullptr;
-            const auto converted = compiler->ConvertThroughNativeConvertingCtor(rightNV, fieldType,
+            nativeFieldConversion = compiler->ConvertThroughNativeConvertingCtor(rightNV, fieldType,
                 /*cxxValueClass*/ true, expr != nullptr ? expr->getText() : std::string());
             // A scalar no constructor takes is refused as at `T t = u;`, never silently dropped.
             llvm::Type* scalarType = rightNV.Primary != nullptr ? rightNV.Primary->getType()
                 : rightNV.Storage != nullptr && !rightNV.TypeAndValue.Pointer
                     ? compiler->GetType(rightNV.TypeAndValue) : nullptr;
             auto* constant = llvm::dyn_cast_or_null<llvm::Constant>(rightNV.Primary);
-            if (converted == LLVMBackend::CxxConvertingCtorResult::NotApplicable
+            if (nativeFieldConversion == LLVMBackend::CxxConvertingCtorResult::NotApplicable
                 && !fieldType.Pointer && fieldType.ConstArraySize == 0 && scalarType != nullptr
                 && (scalarType->isIntegerTy() || scalarType->isFloatingPointTy())
                 && (constant == nullptr || !constant->isNullValue())
@@ -1852,59 +1938,83 @@ bool MainListener::EmitOneFieldInit(
         // like '='); bool fields keep truth-test handling below.
         bool rightIsUnsigned = (val != nullptr && val->getType()->isIntegerTy(1))
             || rightNV.TypeAndValue.IsUnsignedInteger() != -1;
+        auto convertBraceScalar = [&](llvm::Value*& scalarValue, llvm::Type* scalarDestType) {
+            if (scalarDestType == nullptr
+                || (!scalarDestType->isIntegerTy() && !scalarDestType->isFloatingPointTy()))
+                return true;
+
+            LLVMBackend::NativeBraceScope braceScope(*compiler);
+            if (compiler->IsCxxRecord(typeName) && !classSourceChecked)
+            {
+                LLVMBackend::CxxBraceArgument fieldBrace;
+                fieldBrace.elements.push_back(rightNV);
+                fieldBrace.elements.back().Primary = scalarValue;
+                llvm::APInt constantValue;
+                llvm::ConstantFP* foldedFloat = nullptr;
+                auto constantKind = scalarValue->getType()->isFloatingPointTy()
+                    ? compiler->EvaluateCxxBraceFloatConstant(
+                        scalarValue, rightNV.TypeAndValue, foldedFloat)
+                    : compiler->EvaluateCxxBraceConstant(
+                        scalarValue, rightNV.TypeAndValue, constantValue);
+                if (rightNV.CxxBraceInvalidConstant)
+                    constantKind = LLVMBackend::CxxBraceConstantKind::NonConstant;
+                if (scalarValue->getType()->isFloatingPointTy() && scalarDestType->isIntegerTy()
+                    && constantKind == LLVMBackend::CxxBraceConstantKind::Unfoldable)
+                    constantKind = LLVMBackend::CxxBraceConstantKind::NonConstant;
+                if (constantKind == LLVMBackend::CxxBraceConstantKind::Known && foldedFloat != nullptr)
+                    fieldBrace.elements.back().Primary = foldedFloat;
+                if (constantKind == LLVMBackend::CxxBraceConstantKind::Known && !foldedFloat)
+                    fieldBrace.elements.back().CxxConstantValue = llvm::ConstantInt::get(
+                        llvm::cast<llvm::IntegerType>(scalarValue->getType()),
+                        constantValue.getZExtValue());
+                std::string narrowingError;
+                if (constantKind != LLVMBackend::CxxBraceConstantKind::Unfoldable
+                    && !compiler->CheckCxxBraceNarrowing(fieldBrace,
+                        CxxNarrowingFieldSpelling(fieldType),
+                        std::format("{}.{}", displayTypeName, fieldName), "field", narrowingError,
+                        /*boolElement*/ true))
+                {
+                    LogErrorContext(braceValueSite, narrowingError);
+                    return false;
+                }
+            }
+
+            compiler->RefuseNarrowingBraceConstant(rightNV.Primary, rightIsUnsigned,
+                scalarDestType, fieldType.IsUnsignedInteger() != -1);
+            if (scalarDestType != scalarValue->getType() && !scalarDestType->isIntegerTy(1))
+                scalarValue = compiler->ConvertScalarToType(scalarValue, scalarDestType,
+                    rightIsUnsigned, fieldType.IsUnsignedInteger() != -1);
+            return true;
+        };
+        // A simd value of another shape into a simd field refuses like 's.v = w;' (CreateCast);
+        // the raw store reinterpreted the bits and could overrun the field.
+        if (val != nullptr && val->getType()->isVectorTy() && !fieldType.Pointer
+            && fieldType.ConstArraySize == 0)
+        {
+            auto* fieldVecType = llvm::dyn_cast_or_null<llvm::FixedVectorType>(compiler->GetType(fieldType));
+            if (fieldVecType != nullptr && val->getType() != fieldVecType)
+                val = compiler->CreateCast(val, fieldVecType, false, fieldType.IsUnsignedInteger() != -1);
+        }
         if (val != nullptr
             && (val->getType()->isIntegerTy() || val->getType()->isFloatingPointTy())
             && !fieldType.Pointer && fieldType.ConstArraySize == 0)
         {
             auto* fieldLLVMType = compiler->GetType(fieldType);
+            // A scalar into a simd<T,N> field splats across the lanes exactly like 's.v = x;' -
+            // the raw store wrote the scalar's bytes into lane 0 only.
+            // A brace list keeps T119: an out-of-range integer constant lane is refused (ruling r2).
+            if (auto* fieldVecType = llvm::dyn_cast_or_null<llvm::FixedVectorType>(fieldLLVMType))
+            {
+                LLVMBackend::NativeBraceScope splatBraceScope(*compiler);
+                val = compiler->SplatScalarToVectorType(val, fieldVecType, rightIsUnsigned,
+                    fieldType.IsUnsignedInteger() != -1);
+            }
             // The range check runs before the same-LLVM-type shortcut: '{ f = (u32)4294967295 }'
             // into an int field has equal types but does not fit.
             if (fieldLLVMType != nullptr
                 && (fieldLLVMType->isIntegerTy() || fieldLLVMType->isFloatingPointTy()))
             {
-                // Named brace fields ('{ f = v }'): T119 constant fit applies to this store.
-                LLVMBackend::NativeBraceScope braceScope(*compiler);
-                if (compiler->IsCxxRecord(typeName) && !classSourceChecked)
-                {
-                    LLVMBackend::CxxBraceArgument fieldBrace;
-                    fieldBrace.elements.push_back(rightNV);
-                    fieldBrace.elements.back().Primary = val;
-                    // A constant expression is checked by its folded value (clang); a runtime leaf is refused.
-                    // Constant shapes with no fold here are accepted, as master did.
-                    llvm::APInt constantValue;
-                    llvm::ConstantFP* foldedFloat = nullptr;
-                    auto constantKind = val->getType()->isFloatingPointTy()
-                        ? compiler->EvaluateCxxBraceFloatConstant(val, rightNV.TypeAndValue, foldedFloat)
-                        : compiler->EvaluateCxxBraceConstant(val, rightNV.TypeAndValue, constantValue);
-                    if (rightNV.CxxBraceInvalidConstant)
-                        constantKind = LLVMBackend::CxxBraceConstantKind::NonConstant;
-                    // A floating source into an integer field narrows whatever its value (clang): never skipped.
-                    if (val->getType()->isFloatingPointTy() && fieldLLVMType->isIntegerTy()
-                        && constantKind == LLVMBackend::CxxBraceConstantKind::Unfoldable)
-                        constantKind = LLVMBackend::CxxBraceConstantKind::NonConstant;
-                    // A folded floating constant is checked by its value; a runtime leaf stays the source itself.
-                    if (constantKind == LLVMBackend::CxxBraceConstantKind::Known && foldedFloat != nullptr)
-                        fieldBrace.elements.back().Primary = foldedFloat;
-                    if (constantKind == LLVMBackend::CxxBraceConstantKind::Known && !foldedFloat)
-                        fieldBrace.elements.back().CxxConstantValue = llvm::ConstantInt::get(
-                            llvm::cast<llvm::IntegerType>(val->getType()), constantValue.getZExtValue());
-                    std::string narrowingError;
-                    if (constantKind != LLVMBackend::CxxBraceConstantKind::Unfoldable
-                        && !compiler->CheckCxxBraceNarrowing(fieldBrace, CxxNarrowingFieldSpelling(fieldType),
-                            std::format("{}.{}", displayTypeName, fieldName), "field", narrowingError,
-                            /*boolElement*/ true))
-                    {
-                        LogErrorContext(braceValueSite, narrowingError);
-                        return false;
-                    }
-                }
-                // The loaded value is no longer a constant; the literal source is checked here.
-                compiler->RefuseNarrowingBraceConstant(rightNV.Primary, rightIsUnsigned, fieldLLVMType,
-                    fieldType.IsUnsignedInteger() != -1);
-                // A bool field takes the truth test below, not a width conversion.
-                if (fieldLLVMType != val->getType() && !fieldLLVMType->isIntegerTy(1))
-                    val = compiler->ConvertScalarToType(val, fieldLLVMType, rightIsUnsigned,
-                        fieldType.IsUnsignedInteger() != -1);
+                if (!convertBraceScalar(val, fieldLLVMType)) return false;
             }
         }
 
@@ -1969,7 +2079,87 @@ bool MainListener::EmitOneFieldInit(
                 if (auto* dtor = compiler->GetOrCreateFullDestructor(fieldType.TypeName))
                     compiler->EmitReplacementDestructor(dtor, gep, fieldType.TypeName);
             }
-            if (isForeignCxxField
+            // Every brace site builds a C++ class field (default seed first): a scalar constructs
+            // it, `f{v}` for an aggregate, never a raw store into the class storage.
+            llvm::Type* scalarArrayElementType = nullptr;
+            const bool scalarArrayValue = val->getType()->isIntegerTy()
+                || val->getType()->isFloatingPointTy();
+            const uint64_t scalarArrayElementCount = scalarArrayValue && !fieldType.Pointer
+                && !fieldType.ElemPointer && !fieldType.IsArrayView
+                ? compiler->PeelFixedArrayType(compiler->GetType(fieldType), scalarArrayElementType)
+                : 0;
+            const bool scalarFixedArrayField = scalarArrayElementCount > 0
+                && scalarArrayElementType != nullptr;
+            const std::string scalarArrayElementName = scalarArrayElementType != nullptr
+                    && scalarArrayElementType->isStructTy()
+                ? compiler->LlvmTypeToTypeName(scalarArrayElementType) : fieldType.TypeName;
+            const bool scalarArrayIsCxxRecord = compiler->IsCxxRecord(scalarArrayElementName);
+            const bool scalarCxxClassInit = !fieldType.Pointer && !fieldType.ElemPointer
+                && !fieldType.IsArrayView && !scalarFixedArrayField
+                && compiler->IsCxxRecord(fieldType.TypeName)
+                && (val->getType()->isIntegerTy() || val->getType()->isFloatingPointTy());
+            // A brace-elided scalar has no converting constructor, even with a nontrivial member.
+            const bool scalarIntoAggregate = scalarCxxClassInit
+                && nativeFieldConversion == LLVMBackend::CxxConvertingCtorResult::NotApplicable
+                && compiler->IsForeignCxxAggregateClass(fieldType.TypeName);
+            // Fixed arrays brace-elide a scalar into element 0; initialize the C++ tail as `{}`.
+            if (scalarFixedArrayField && scalarArrayIsCxxRecord
+                && compiler->IsForeignCxxAggregateClass(scalarArrayElementName))
+            {
+                if (!destinationIsFresh && compiler->HasNonTrivialDestructor(scalarArrayElementName))
+                    if (auto* dtor = compiler->GetOrCreateFullDestructor(scalarArrayElementName))
+                        compiler->EmitReplacementDestructor(dtor, gep, scalarArrayElementName);
+                LLVMBackend::NamedVariable source = rightNV;
+                source.Primary = val;
+                source.BaseType = val->getType();
+                source.TypeAndValue.VariableName.clear();
+                if (!EmitCxxAggregateScalarInit(scalarArrayElementName, gep, source, val, errCtx))
+                    return false;
+                if (destinationIsFresh && compiler->HasNonTrivialDestructor(scalarArrayElementName))
+                    compiler->NoteUnwindPartial(LLVMBackend::UnwindPartialEntry::Kind::Slot,
+                                                gep, scalarArrayElementName);
+                if (destinationIsFresh && scalarArrayElementCount > 1)
+                {
+                    auto* tailBase = compiler->builder->CreateInBoundsGEP(
+                        scalarArrayElementType, gep,
+                        { compiler->builder->getInt64(1) }, "arrfill_tail");
+                    bool tailBuilt = true;
+                    compiler->EmitArrayConstructionWalk(tailBase, scalarArrayElementType,
+                        scalarArrayElementCount - 1, scalarArrayElementName,
+                        [&](llvm::Value* elementSlot) {
+                            if (tailBuilt)
+                                tailBuilt = EmitCxxEmptyBraceConstruct(
+                                    elementSlot, scalarArrayElementName, errCtx, true);
+                        });
+                    if (!tailBuilt) return false;
+                }
+                destination = gep;
+                return true;
+            }
+            if (scalarFixedArrayField && !scalarArrayIsCxxRecord)
+            {
+                if (scalarArrayElementType->isIntegerTy() || scalarArrayElementType->isFloatingPointTy()
+                    || scalarArrayElementType->isStructTy())
+                {
+                    if (!convertBraceScalar(val, scalarArrayElementType)) return false;
+                    compiler->CreateAssignment(val, gep, rightIsUnsigned, scalarArrayElementType,
+                        fieldType.IsUnsignedInteger() != -1);
+                    destination = gep;
+                    return true;
+                }
+            }
+            auto* fieldLLVMType = compiler->GetType(fieldType);
+            if (nativeFieldConversion == LLVMBackend::CxxConvertingCtorResult::NotApplicable
+                && !fieldType.Pointer && !fieldType.ElemPointer && !fieldType.IsArrayView
+                && fieldType.ConstArraySize == 0 && !compiler->IsCxxRecord(fieldType.TypeName)
+                && fieldLLVMType != nullptr && fieldLLVMType->isStructTy()
+                && (val->getType()->isIntegerTy() || val->getType()->isFloatingPointTy()))
+            {
+                compiler->CreateAssignment(val, gep, rightIsUnsigned, fieldLLVMType,
+                    fieldType.IsUnsignedInteger() != -1);
+                return false;
+            }
+            if (isForeignCxxField && !scalarIntoAggregate
                 && EmitForeignCxxValueIntoSlot(fieldType, gep, rightNV, val, ownedTempMark,
                                                "into a struct field", errCtx, destinationIsFresh,
                                                deferDropUntilConverted))
@@ -1978,6 +2168,50 @@ bool MainListener::EmitOneFieldInit(
                 if (destinationIsFresh)
                     compiler->NoteUnwindPartial(LLVMBackend::UnwindPartialEntry::Kind::Slot,
                                                 gep, fieldType.TypeName);
+                return true;
+            }
+            if (scalarCxxClassInit
+                && nativeFieldConversion == LLVMBackend::CxxConvertingCtorResult::NotApplicable)
+            {
+                LLVMBackend::NamedVariable source = rightNV;
+                source.Primary = val;
+                source.BaseType = val->getType();
+                source.TypeAndValue.VariableName.clear();
+                std::string wrapperName;
+                std::string wrapperError;
+                if (scalarIntoAggregate)
+                {
+                    if (deferDropUntilConverted)
+                        if (auto* dtor = compiler->GetOrCreateFullDestructor(fieldType.TypeName))
+                            compiler->EmitReplacementDestructor(dtor, gep, fieldType.TypeName);
+                    if (!EmitCxxAggregateScalarInit(fieldType.TypeName, gep, source, val, errCtx))
+                        return false;
+                    if (destinationIsFresh)
+                        compiler->NoteUnwindPartial(LLVMBackend::UnwindPartialEntry::Kind::Slot,
+                                                    gep, fieldType.TypeName);
+                    destination = gep;
+                    return true;
+                }
+                if (!compiler->RequestCxxVariadicConstructor(fieldType.TypeName, { source },
+                        wrapperName, wrapperError, /*copyInit*/ true))
+                {
+                    LogErrorContext(errCtx, std::format(
+                        "cannot initialize C++ class '{}' from this expression; {}",
+                        compiler->DisplayCxxClassName(fieldType.TypeName),
+                        wrapperError.empty() ? "no viable constructor or conversion" : wrapperError));
+                    return false;
+                }
+                LLVMBackend::NamedVariable self;
+                self.Primary = gep;
+                self.BaseType = gep->getType();
+                self.TypeAndValue.TypeName = fieldType.TypeName;
+                self.TypeAndValue.Pointer = true;
+                self.IsRvalue = true;
+                compiler->CreateOverloadedFunctionCall(wrapperName, { self, source });
+                if (destinationIsFresh)
+                    compiler->NoteUnwindPartial(LLVMBackend::UnwindPartialEntry::Kind::Slot,
+                                                gep, fieldType.TypeName);
+                destination = gep;
                 return true;
             }
             compiler->builder->CreateStore(val, gep);
@@ -3213,11 +3447,33 @@ bool MainListener::RejectUnusableElementCopy(antlr4::ParserRuleContext* ctx,
         return true;
 }
 
+bool MainListener::RejectMultiDimArrayElementPointer(
+    antlr4::ParserRuleContext* ctx, const LLVMBackend::TypeAndValue& source,
+    const LLVMBackend::TypeAndValue& target, const std::string& sourceName) {
+        auto* compiler = Compiler(ctx);
+        if (!compiler->IsMultiDimArrayElementPointerStore(source, target)) return false;
+        // SpellType drops array dimensions: spell `T[N][M]` here.
+        std::string spelled = SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName = source.TypeName })
+            + std::format("[{}]", source.ConstArraySize);
+        for (uint64_t inner : source.ConstInnerDimensions) spelled += std::format("[{}]", inner);
+        LogErrorContext(ctx, std::format("cannot convert '{}' to '{}': a multi-dimensional array "
+            "decays to a pointer to its first row. Use '&{}[0][0]' or an explicit cast",
+            spelled, (target.PointeeConstBit() ? "const " : "") + SpellType(*compiler, target),
+            sourceName.empty() ? std::string("a") : sourceName));
+        return true;
+    }
+
 bool MainListener::RejectConstDiscardingConversion(
     antlr4::ParserRuleContext* ctx, const LLVMBackend::NamedVariable& source, llvm::Value* value,
     const LLVMBackend::TypeAndValue& target) {
         std::string from, to;
-        if (Compiler(ctx)->ConversionDiscardsConst(value, source.TypeAndValue, target, from, to))
+        if (RejectMultiDimArrayElementPointer(ctx, source.TypeAndValue, target,
+                source.TypeAndValue.VariableName))
+            return true;
+        // A store judges a C++ class pointer's pointee const like a call does (PTRCONST): a const
+        // result into a mutable `T*` is refused even for the same class.
+        if (Compiler(ctx)->ConversionDiscardsConst(value, source.TypeAndValue, target, from, to,
+                false, true))
         {
             LogErrorContext(ctx, std::format("cannot convert '{}' to '{}': the conversion discards const. "
                 "Use an explicit cast if the object is really writable", from, to));
@@ -4219,7 +4475,7 @@ void MainListener::EmitConstructedFieldOverrides(
                                  structPtr, &typeName);
             return;
         }
-        EmitFieldInitializer(structPtr, typeName, ctx);
+        EmitFieldInitializer(structPtr, typeName, ctx, false, nullptr, false);
 }
 
 void MainListener::CoerceElementToString(

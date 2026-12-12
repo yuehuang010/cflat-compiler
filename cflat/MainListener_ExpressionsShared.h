@@ -210,6 +210,12 @@ inline std::string PtrdiffTypeName(LLVMBackend* compiler)
     llvm::Type* longLlvm = compiler->GetType(longType);
     return longLlvm != nullptr && longLlvm->isIntegerTy(64) ? std::string("long") : std::string("i64");
 }
+// size_t is unsigned: the target unsigned long where long is 64-bit, else unsigned long long (u64).
+// No TypeAndValue local: this inlines into the recursive unary parser, whose frame bounds `?:` depth.
+inline const char* SizeTypeName()
+{
+    return LLVMBackend::CanonicalPointeeTypeName("long") == "i64" ? "ulong" : "u64";
+}
 inline LLVMBackend::TypedValue ArithRunningOperand(const LLVMBackend::TypedValue& running,
                                                     llvm::Value* current)
 {
@@ -331,6 +337,72 @@ inline std::string ScalarArithmeticResultName(LLVMBackend* compiler,
     if (identityType == nullptr || (identityType != resultType && !widerFloating))
         return std::string();
     return name;
+}
+// A bit-field operand's peer that leaves no operator to rank: a primitive scalar, a native enum or an
+// untyped literal. Beside a class or C++ enum the bit-field keeps its declared type for ranking.
+inline bool BitfieldPromotionPeerIsScalar(LLVMBackend* compiler, llvm::Value* value,
+                                          const std::string& typeName)
+{
+    if (value == nullptr || !(value->getType()->isIntegerTy() || value->getType()->isFloatingPointTy()))
+        return false;
+    if (typeName.empty() || LLVMBackend::IsPrimitiveTypeName(typeName)) return true;
+    return !compiler->GetEnumBackingType(typeName).empty()
+        && compiler->CxxEnumPromotedTypeName(typeName).empty();
+}
+// Applies LLVMBackend::BitfieldArithPromotion to a bit-field read; returns the promoted type name.
+inline std::string PromoteBitfieldOperand(LLVMBackend* compiler, llvm::Value*& value, bool& isUnsigned,
+                                          uint8_t promotion, bool readUnsigned)
+{
+    if (promotion == 0 || value == nullptr || !value->getType()->isIntegerTy()) return std::string();
+    value = compiler->PromoteBitfieldRead(value, readUnsigned);
+    isUnsigned = promotion == 2;
+    return isUnsigned ? "u32" : "int";
+}
+// The TypedValue form: the operand reads as a promoted prvalue of that type from here on.
+inline bool PromoteBitfieldOperand(LLVMBackend* compiler, LLVMBackend::TypedValue& operand,
+                                   llvm::Value* peer, const std::string& peerTypeName)
+{
+    if (!BitfieldPromotionPeerIsScalar(compiler, peer, peerTypeName)) return false;
+    const std::string name = PromoteBitfieldOperand(compiler, operand.value, operand.isUnsigned,
+                                                    operand.bitfieldPromotion, operand.bitfieldReadUnsigned);
+    if (name.empty()) return false;
+    operand.bitfieldPromotion = 0;
+    operand.sourceTypeName = name;
+    operand.cxxArithIdentity = name;
+    operand.sourceType = LLVMBackend::TypeAndValue{ .TypeName = name };
+    operand.hasSourceType = true;
+    operand.bitfieldStorage = nullptr;
+    operand.isBitfieldLvalue = false;
+    operand.isRvalue = true;
+    operand.receiverStorage = nullptr;
+    return true;
+}
+// The NamedVariable form: `loaded` / `isUnsigned` are the operand's loaded value and signedness.
+inline std::string PromoteBitfieldOperand(LLVMBackend* compiler, LLVMBackend::NamedVariable& operand,
+                                          llvm::Value*& loaded, bool& isUnsigned,
+                                          llvm::Value* peer, const std::string& peerTypeName)
+{
+    if (!BitfieldPromotionPeerIsScalar(compiler, peer, peerTypeName)) return std::string();
+    const std::string name = PromoteBitfieldOperand(compiler, loaded, isUnsigned,
+        LLVMBackend::BitfieldArithPromotion(operand), operand.BitfieldUnsigned);
+    if (name.empty()) return name;
+    operand.Primary = loaded;
+    operand.BaseType = loaded->getType();
+    operand.Storage = nullptr;
+    operand.TypeAndValue.TypeName = name;
+    operand.TypeAndValue.EnumBacking.clear();
+    operand.CxxArithIdentity = name;
+    operand.BitfieldStorage = nullptr;
+    operand.IsBitfieldLvalue = false;
+    operand.IsRvalue = true;
+    return name;
+}
+// Unary - / + / ~ on a bit-field read: the operand is promoted like a binary operand.
+inline bool PromoteBitfieldUnaryOperand(LLVMBackend* compiler, llvm::Value*& loaded,
+                                        LLVMBackend::NamedVariable& operand)
+{
+    bool isUnsigned = false;
+    return !PromoteBitfieldOperand(compiler, operand, loaded, isUnsigned, loaded, std::string()).empty();
 }
 inline std::string CxxLiteralOperandIdentity(antlr4::ParserRuleContext* operand)
 {
@@ -817,13 +889,14 @@ inline CFlatParser::ConditionalExpressionContext* ArmTernaryThroughParens(
         return nullptr;
     }
 inline bool PromoteNarrowUnaryOperand(LLVMBackend* compiler, llvm::Value*& value,
-                                      LLVMBackend::NamedVariable& namedVar)
+                                      LLVMBackend::NamedVariable& namedVar,
+                                      bool promoteSignedConstant = false)
 {
         if (value == nullptr || !value->getType()->isIntegerTy()) return false;
         unsigned bits = value->getType()->getIntegerBitWidth();
         if (bits != 8 && bits != 16) return false;
         bool isUnsigned = namedVar.TypeAndValue.IsUnsignedInteger() != -1;
-        if (!isUnsigned && llvm::isa<llvm::ConstantInt>(value)) return false;
+        if (!isUnsigned && llvm::isa<llvm::ConstantInt>(value) && !promoteSignedConstant) return false;
         value = compiler->PromoteToInt(value, isUnsigned);
         namedVar.TypeAndValue.TypeName = "i32";
         return true;

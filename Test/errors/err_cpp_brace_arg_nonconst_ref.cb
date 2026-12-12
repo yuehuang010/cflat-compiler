@@ -81,6 +81,24 @@ extern int main()
         long fl = 5;
         int fv = cgsib.fb({1}, fl);
     }
+    // DERIVBR: a const sibling through an inherited member never binds a non-const int& / int&& (clang).
+    expect_error("no overload of 'm' matches") {
+        const int cz = 5;
+        cgsib.OvbRefOnlyDerived d = {};
+        int r = d.m({1}, cz);
+    }
+    expect_error("no overload of 'm' matches") {
+        const int cz = 5;
+        cgsib.OvbRvalOnlyDerived d = {};
+        int r = d.m({1}, move cz);
+    }
+    // DIRECTBR: a local moved into an inherited member's int&& beside a brace list is moved, as on the direct receiver.
+    expect_error("use of moved variable 'xm'") {
+        int xm = 1;
+        cgsib.DirBrDerived d = {};
+        int r = d.r({1}, move xm);
+        int after = xm;
+    }
     return 0;
 }
 

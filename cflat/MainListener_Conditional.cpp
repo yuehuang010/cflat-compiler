@@ -2,6 +2,7 @@
 #include <charconv>
 #include <optional>
 #include <llvm/Support/SaveAndRestore.h>
+#include <llvm/ADT/ScopeExit.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/IntrinsicInst.h>
@@ -155,6 +156,91 @@ bool MainListener::RejectCodeValueTernaryStringArm(CFlatParser::ConditionalExpre
             "the raw code address is what you want");
         return true;
     }
+
+static bool IsConditionalLiteralShape(antlr4::tree::ParseTree* operand)
+{
+    auto* node = operand;
+    for (;;)
+    {
+        auto* primary = dynamic_cast<CFlatParser::PrimaryExpressionContext*>(node);
+        if (primary != nullptr)
+        {
+            if (primary->Constant() != nullptr) return true;
+            if (primary->expression() != nullptr && primary->children.size() == 3)
+            {
+                node = primary->expression();
+                continue;
+            }
+        }
+        auto* cast = dynamic_cast<CFlatParser::CastExpressionContext*>(node);
+        if (cast != nullptr && cast->DigitSequence() != nullptr) return true;
+        auto* unary = dynamic_cast<CFlatParser::UnaryExpressionContext*>(node);
+        if (unary != nullptr && unary->unaryOperator() != nullptr
+            && unary->castExpression() != nullptr)
+        {
+            const size_t op = unary->unaryOperator()->getStart()->getType();
+            if (op == CFlatParser::Plus || op == CFlatParser::Minus)
+            {
+                node = unary->castExpression();
+                continue;
+            }
+        }
+        auto* context = dynamic_cast<antlr4::ParserRuleContext*>(node);
+        if (context != nullptr && context->children.size() == 1)
+        {
+            node = context->children[0];
+            continue;
+        }
+        return false;
+    }
+}
+
+static std::string ConditionalLiteralIdentity(antlr4::tree::ParseTree* operand)
+{
+    auto* context = dynamic_cast<antlr4::ParserRuleContext*>(operand);
+    if (context == nullptr || !IsConditionalLiteralShape(operand)) return {};
+    return LLVMBackend::LiteralIdentityForOverload(context->getText());
+}
+
+// C typing of a native integer `?:` arm: a literal beside an int-or-wider non-literal arm is its C
+// type (`k ? l : 1` is long; `k ? a8 : 1` keeps CFlat's narrow literal typing), an arithmetic arm
+// its C identity when that lowers to the arm's own type.
+static std::string NativeIntegerArmTypeName(LLVMBackend* compiler,
+    const LLVMBackend::TypedValue& shape, antlr4::ParserRuleContext* arm,
+    const LLVMBackend::TypedValue& otherShape, antlr4::ParserRuleContext* otherArm)
+{
+    auto integerLiteralIdentity = [](antlr4::tree::ParseTree* operand) {
+        std::string literal = ConditionalLiteralIdentity(operand);
+        return literal == "int" || literal == "u32" || literal == "long" || literal == "ulong"
+            || literal == "i64" || literal == "u64" ? literal : std::string();
+    };
+    std::string literal = integerLiteralIdentity(arm);
+    if (!literal.empty())
+    {
+        const bool otherWide = otherShape.value != nullptr && otherShape.value->getType()->isIntegerTy()
+            && otherShape.value->getType()->getIntegerBitWidth() >= 32;
+        return otherWide && integerLiteralIdentity(otherArm).empty() ? literal : std::string();
+    }
+    if (shape.cxxArithIdentity.empty() || shape.value == nullptr) return std::string();
+    LLVMBackend::TypeAndValue identity;
+    identity.TypeName = shape.cxxArithIdentity;
+    llvm::Type* identityType = compiler->GetType(identity);
+    return identityType != nullptr && identityType->isIntegerTy() && identityType == shape.value->getType()
+        ? shape.cxxArithIdentity : std::string();
+}
+
+// Overwrites `type` with the native C type of an integer arm (NativeIntegerArmTypeName), if any.
+LLVM_ATTRIBUTE_NOINLINE static void ApplyNativeIntegerArmType(LLVMBackend* compiler,
+    LLVMBackend::TypeAndValue& type, const LLVMBackend::TypedValue& shape, llvm::Value* value,
+    antlr4::ParserRuleContext* arm, const LLVMBackend::TypedValue& otherShape,
+    antlr4::ParserRuleContext* otherArm)
+{
+    if (value == nullptr || !value->getType()->isIntegerTy()) return;
+    std::string name = NativeIntegerArmTypeName(compiler, shape, arm, otherShape, otherArm);
+    if (name.empty()) return;
+    type = LLVMBackend::TypeAndValue{};
+    type.TypeName = std::move(name);
+}
 
 // A parenthesized `?:` arm returns the join just parsed by value: that join's element-borrow fact
 // (set on lastTernaryJoinShape by ParseTernaryBranches) carries over to the arm.
@@ -312,13 +398,24 @@ LLVM_ATTRIBUTE_NOINLINE LLVMBackend::TypedValue MainListener::ParseTernaryArmExp
             CarryNestedTernaryBorrow(Compiler(ctx), tv);
             return tv;
         }
+        // ALIASFN2: an alias whose Storage is a function's code address joins as a slot holding it,
+        // so the storage join never mixes code with pointer slots.
+        auto spillFunctionReferenceCode = [&](LLVMBackend::NamedVariable& named) {
+            if (!named.CxxFunctionReferenceStorageIsCode || named.Storage == nullptr) return;
+            auto* slot = Compiler(ctx)->AllocaAtEntry(named.Storage->getType(), nullptr, "fnref.arm");
+            Compiler(ctx)->builder->CreateStore(named.Storage, slot);
+            named.Storage = slot;
+            named.CxxFunctionReferenceStorageIsCode = false;
+        };
         if (assignCtx != nullptr && !HasAssignmentOperator(assignCtx)
             && bareIdentifier != nullptr)
         {
             auto named = ParseAssignmentExpressionNamed(assignCtx);
+            spillFunctionReferenceCode(named);
             return TypedValueOfNamedOperand(named, ctx);
         }
         auto named = ParseAssignmentExpressionNamed(assignCtx);
+        spillFunctionReferenceCode(named);
         auto tv = TypedValueOfNamedOperand(named, ctx);
         ProcessPlusPlus();
         auto* value = tv.value;
@@ -631,6 +728,27 @@ bool MainListener::HasDefaultOnlyTernaryArm(antlr4::ParserRuleContext* ctx) cons
             return false;
         };
         return containsDefaultTernary(containsDefaultTernary, ctx);
+}
+
+bool MainListener::IsCommaListArgument(antlr4::ParserRuleContext* ctx) const
+{
+        for (antlr4::tree::ParseTree* node = ctx; node != nullptr;)
+        {
+            if (auto* primary = dynamic_cast<CFlatParser::PrimaryExpressionContext*>(node);
+                primary != nullptr && primary->tupleExpression() != nullptr)
+                return true;
+            auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node);
+            if (rule == nullptr) return false;
+            if (rule->children.size() == 1)
+                node = rule->children.front();
+            else if (rule->children.size() == 3
+                && IsParenTerminal(rule->children[0], CFlatParser::LeftParen)
+                && IsParenTerminal(rule->children[2], CFlatParser::RightParen))
+                node = rule->children[1];
+            else
+                return false;
+        }
+        return false;
 }
 
 /*
@@ -2258,6 +2376,106 @@ static bool TernaryArmIsUnsigned(LLVMBackend* compiler, const LLVMBackend::Typed
     return shape.isUnsigned;
 }
 
+// The common type of two `?:` arms, shared with `??`: a same-type pair keeps its type, otherwise
+// C promotion and the usual conversions. An enum arm is replaced by its promoted type.
+LLVMBackend::TypeAndValue MainListener::ConditionalArmCommonType(
+    LLVMBackend::TypeAndValue& left, LLVMBackend::TypeAndValue& right)
+{
+    auto* compiler = compilerLLVM;
+    LLVMBackend::TypeAndValue common;
+    auto isEnum = [&](const LLVMBackend::TypeAndValue& type) {
+        return !compiler->ResolveEnumTypeName(type.TypeName).empty();
+    };
+    // Same-type arms keep their type with no promotion ([expr.cond]/7), lvalues included. A C
+    // enumerator (EnumBacking "int", RegisterCEnums) and its enum's u32 value differ in type.
+    if (!left.TypeName.empty() && left.TypeName == right.TypeName
+        && left.IntegralSpelling() == right.IntegralSpelling())
+    {
+        common = left;
+        // A const lvalue in EITHER arm makes the joined lvalue const ([expr.cond]/4).
+        if (!common.Pointer && !right.Pointer && right.IsConstObject()) common.ConstMask |= right.ConstMask;
+    }
+    else
+    {
+        if (isEnum(left))
+        {
+            const std::string enumKey = compiler->ResolveEnumTypeName(left.TypeName);
+            if (compiler->IsScopedEnumTypeName(enumKey)) left.TypeName.clear();
+            else if (auto promoted = compiler->enumPromotedTypes_.find(enumKey);
+                     promoted != compiler->enumPromotedTypes_.end())
+                left.TypeName = promoted->second;
+            else left.TypeName = !left.EnumBacking.empty() ? left.EnumBacking
+                : compiler->GetEnumBackingType(enumKey);
+        }
+        if (isEnum(right))
+        {
+            const std::string enumKey = compiler->ResolveEnumTypeName(right.TypeName);
+            if (compiler->IsScopedEnumTypeName(enumKey)) right.TypeName.clear();
+            else if (auto promoted = compiler->enumPromotedTypes_.find(enumKey);
+                     promoted != compiler->enumPromotedTypes_.end())
+                right.TypeName = promoted->second;
+            else right.TypeName = !right.EnumBacking.empty() ? right.EnumBacking
+                : compiler->GetEnumBackingType(enumKey);
+        }
+        auto promoted = [](std::string type) {
+            if (type == "bool" || type == "char" || type == "i8" || type == "u8"
+                || type == "short" || type == "i16" || type == "u16"
+                || type == "c8" || type == "c16" || type == "c32" || type == "wchar")
+                return std::string("int");
+            if (type == "i32") return std::string("int");
+            return type;
+        };
+        std::string a = promoted(left.TypeName), b = promoted(right.TypeName);
+        auto floatRank = [](const std::string& type) {
+            return type == "longdouble" ? 3 : type == "double" ? 2 : type == "float" ? 1 : 0;
+        };
+        auto integer = [](const std::string& type) {
+            if (type == "int") return std::pair(3, false);
+            if (type == "u32" || type == "uint") return std::pair(3, true);
+            if (type == "long") return std::pair(4, false);
+            if (type == "ulong") return std::pair(4, true);
+            if (type == "i64") return std::pair(5, false);
+            if (type == "u64") return std::pair(5, true);
+            return std::pair(0, false);
+        };
+        if (!a.empty() && !b.empty() && (floatRank(a) || floatRank(b)))
+            common.TypeName = floatRank(a) >= floatRank(b) ? a : b;
+        else
+        {
+            auto [arank, aunsigned] = integer(a);
+            auto [brank, bunsigned] = integer(b);
+            if (arank != 0 && brank != 0)
+            {
+                if (a == b) common.TypeName = a;
+                else if (aunsigned == bunsigned)
+                    common.TypeName = arank >= brank ? a : b;
+                else
+                {
+                    const std::string& unsignedType = aunsigned ? a : b;
+                    const std::string& signedType = aunsigned ? b : a;
+                    const int urank = integer(unsignedType).first;
+                    const int srank = integer(signedType).first;
+                    LLVMBackend::TypeAndValue signedTv;
+                    signedTv.TypeName = signedType;
+                    LLVMBackend::TypeAndValue unsignedTv;
+                    unsignedTv.TypeName = unsignedType;
+                    llvm::Type* signedLlvm = compiler->GetType(signedTv);
+                    llvm::Type* unsignedLlvm = compiler->GetType(unsignedTv);
+                    if (urank >= srank) common.TypeName = unsignedType;
+                    else if (signedLlvm != nullptr && unsignedLlvm != nullptr
+                             && signedLlvm->getIntegerBitWidth()
+                                 > unsignedLlvm->getIntegerBitWidth())
+                        common.TypeName = signedType;
+                    else
+                        common.TypeName = signedType == "int" ? "u32"
+                            : signedType == "long" ? "ulong" : "u64";
+                }
+            }
+        }
+    }
+    return common;
+}
+
 // The one implicit scalar conversion a class offers (its own result name), or empty when none or several.
 std::string ClassSoleScalarConversionResult(LLVMBackend* compiler, const std::string& className)
 {
@@ -2642,6 +2860,11 @@ bool MainListener::UnifyTernaryArmTypes(CFlatParser::ConditionalExpressionContex
                             *named, *storeDestination));
                         break;
                     }
+                    // PTRSTORE: a 2-D array arm decays to a row pointer, never to an element pointer.
+                    if (!isLiteral(value)
+                        && RejectMultiDimArrayElementPointer(ctx, *named, *storeDestination,
+                            named->VariableName))
+                        break;
                     // A `T**` join reaches the store as a bare pointer, so a cross-class C++ arm
                     // (`B** = c ? d1 : d2`) is refused per arm; depth 1 converts per arm below.
                     if (LLVMBackend::ArrayDecayedPointer(*named).ValuePointerDepth() >= 2
@@ -3267,12 +3490,12 @@ bool MainListener::UnifyTernaryArmTypes(CFlatParser::ConditionalExpressionContex
         {
             // Mixed int/float (e.g. cond ? 1 : 2.5): promote the integer side.
             atTrue();
-            trueValue = compiler->Upconvert(trueValue, ft);
+            trueValue = compiler->Upconvert(trueValue, ft, trueIsUnsigned);
         }
         else if (ft->isIntegerTy() && tt->isFloatingPointTy())
         {
             atFalse();
-            falseValue = compiler->Upconvert(falseValue, tt);
+            falseValue = compiler->Upconvert(falseValue, tt, falseIsUnsigned);
         }
         else if (strTy && tt == strTy && ft->isPointerTy())
         {
@@ -6130,6 +6353,19 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                 trueShape.isArrayView = trueNV.TypeAndValue.IsArrayView;
                 trueShape.isAlias = trueAlias;
                 trueShape.storage = trueStorage;
+                trueShape.isBitfieldLvalue = CxxArgumentLvalueKind(expressionTrueCtx) == 1
+                    && (trueNV.IsBitfieldLvalue || trueNV.BitfieldStorage != nullptr);
+                const bool functionReferenceLvalue = compiler->IsCxxFunctionReferenceLvalue(trueNV);
+                const bool functionDereference = LeadingUnaryOperator(expressionTrueCtx) == "*"
+                    && trueNV.TypeAndValue.IsFunctionPointer && !trueNV.TypeAndValue.Pointer
+                    && !trueNV.TypeAndValue.IsCxxRefToPointer
+                    && compiler->IsCxxFunctionPointerStorage(trueNV);
+                trueShape.isCxxFunctionReferenceValue = trueNV.IsCxxFunctionReferenceValue
+                    || functionReferenceLvalue || functionDereference
+                    || compiler->IsCxxDeclaredFunctionDesignator(trueNV)
+                    || compiler->IsCxxFunctionCallResultArgument(trueNV);
+                trueShape.cxxFunctionReferenceStorageIsCode =
+                    trueNV.CxxFunctionReferenceStorageIsCode || functionReferenceLvalue;
                 // Same value category as TypedValueOfNamedOperand: a call result or `move x` is an rvalue.
                 trueShape.isRvalue = trueNV.IsRvalue || (trueNV.IsExplicitMove
                     && compiler->IsCxxRecord(trueNV.TypeAndValue.TypeName));
@@ -6388,6 +6624,8 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             convertScopedEnumArmToClass(falseTv, !falseFirst, trueShape, expressionTrueCtx);
             falseValue = falseTv.value;
             falseShape = falseTv;
+            falseShape.isBitfieldLvalue = CxxArgumentLvalueKind(expressionFalseCtx) == 1
+                && (falseTv.isBitfieldLvalue || falseTv.bitfieldStorage != nullptr);
             falseUnsigned = TernaryArmIsUnsigned(compiler, falseTv);
             falseStorage = falseTv.storage;
             // A NESTED `?:` arm publishes its own storage join on receiverStorage: a PHI
@@ -8283,6 +8521,24 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             compiler->builder->SetInsertPoint(falseEnd);
             activeArmEnd = &falseEnd;
         };
+        // A bit-field arm beside a scalar arm of another type joins promoted (C 6.3.1.1p2, clang);
+        // arms of one declared type need no conversion and stay the C++ lvalue join.
+        if (trueShape.sourceTypeName != falseShape.sourceTypeName)
+        {
+            const auto peerTrue = trueShape;
+            if (trueShape.bitfieldPromotion != 0)
+            {
+                atTrue();
+                if (PromoteBitfieldOperand(compiler, trueShape, falseValue, falseShape.sourceTypeName))
+                    trueValue = trueShape.value, trueUnsigned = trueShape.isUnsigned;
+            }
+            if (falseShape.bitfieldPromotion != 0)
+            {
+                atFalse();
+                if (PromoteBitfieldOperand(compiler, falseShape, peerTrue.value, peerTrue.sourceTypeName))
+                    falseValue = falseShape.value, falseUnsigned = falseShape.isUnsigned;
+            }
+        }
         bool joinUnsigned = TernaryJoinIsUnsigned(
             trueUnsigned,  trueValue->getType()->isIntegerTy()  ? trueValue->getType()->getIntegerBitWidth()  : 0,
             falseUnsigned, falseValue->getType()->isIntegerTy() ? falseValue->getType()->getIntegerBitWidth() : 0);
@@ -9199,8 +9455,21 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
         JoinConditionalStackCharBufferBorrow(result, trueShape, falseShape);
         JoinConditionalViewFieldBorrow(result, trueShape, falseShape);
         result.isAlias = (trueAlias || falseAlias) && !cxxRefBorrowJoin;
+        result.isCxxFunctionReferenceValue = trueShape.isCxxFunctionReferenceValue
+            && falseShape.isCxxFunctionReferenceValue;
+        result.cxxFunctionReferenceStorageIsCode = result.isCxxFunctionReferenceValue
+            && trueShape.cxxFunctionReferenceStorageIsCode
+            && falseShape.cxxFunctionReferenceStorageIsCode;
         // A join is an explicit move only when every arm is one: `cond ? move a : b` stays a borrow.
         result.isExplicitMove = trueShape.isExplicitMove && falseShape.isExplicitMove;
+        // Lvalue arms of one type, either a bit-field: the join is a bit-field lvalue (clang), not a prvalue.
+        // Arms of one DECLARED type and signedness (`short:5` vs `int:4` differ): a widened value would not tell.
+        const std::string trueDeclared = CanonicalPrimitiveTypeName(compiler->ResolveTypeAlias(trueShape.sourceTypeName));
+        const std::string falseDeclared = CanonicalPrimitiveTypeName(compiler->ResolveTypeAlias(falseShape.sourceTypeName));
+        const bool bitfieldArmsAlike = !trueDeclared.empty() && trueDeclared == falseDeclared
+            && trueUnsigned == falseUnsigned;
+        result.isBitfieldLvalue = (trueShape.isBitfieldLvalue || falseShape.isBitfieldLvalue)
+            && !trueArmIsRvalue && !falseArmIsRvalue && bitfieldArmsAlike;
         // Either arm a data-pointer null cast makes the join one (refused at a function slot).
         result.isDataNullCast = trueShape.isDataNullCast || falseShape.isDataNullCast;
         result.storage = storageJoin != nullptr ? storageJoin : cxxLvalueStorageJoin;
@@ -9341,7 +9610,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                                   antlr4::ParserRuleContext* arm) {
                 if (inCxxCallArgument_)
                 {
-                    const std::string literal = LLVMBackend::LiteralIdentityForOverload(arm->getText());
+                    const std::string literal = ConditionalLiteralIdentity(arm);
                     if (!literal.empty())
                     {
                         LLVMBackend::TypeAndValue type;
@@ -9367,102 +9636,54 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             };
             auto left = sourceType(trueShape, trueValue, expressionTrueCtx);
             auto right = sourceType(falseShape, falseValue, expressionFalseCtx);
-            auto isEnum = [&](const LLVMBackend::TypeAndValue& type) {
-                return !compiler->ResolveEnumTypeName(type.TypeName).empty();
-            };
-            LLVMBackend::TypeAndValue common;
-            // Same-type arms keep their type with no promotion ([expr.cond]/7), lvalues included. A C
-            // enumerator (EnumBacking "int", RegisterCEnums) and its enum's u32 value differ in type.
-            if (!left.TypeName.empty() && left.TypeName == right.TypeName
-                && left.IntegralSpelling() == right.IntegralSpelling())
+            if (!inCxxCallArgument_)
             {
-                common = left;
-                // A const lvalue in EITHER arm makes the joined lvalue const ([expr.cond]/4).
-                if (!common.Pointer && !right.Pointer && right.IsConstObject()) common.ConstMask |= right.ConstMask;
+                ApplyNativeIntegerArmType(compiler, left, trueShape, trueValue, expressionTrueCtx,
+                                          falseShape, expressionFalseCtx);
+                ApplyNativeIntegerArmType(compiler, right, falseShape, falseValue, expressionFalseCtx,
+                                          trueShape, expressionTrueCtx);
             }
-            else
-            {
-                if (isEnum(left))
-                {
-                    const std::string enumKey = compiler->ResolveEnumTypeName(left.TypeName);
-                    if (compiler->IsScopedEnumTypeName(enumKey)) left.TypeName.clear();
-                    else if (auto promoted = compiler->enumPromotedTypes_.find(enumKey);
-                             promoted != compiler->enumPromotedTypes_.end())
-                        left.TypeName = promoted->second;
-                    else left.TypeName = !left.EnumBacking.empty() ? left.EnumBacking
-                        : compiler->GetEnumBackingType(enumKey);
-                }
-                if (isEnum(right))
-                {
-                    const std::string enumKey = compiler->ResolveEnumTypeName(right.TypeName);
-                    if (compiler->IsScopedEnumTypeName(enumKey)) right.TypeName.clear();
-                    else if (auto promoted = compiler->enumPromotedTypes_.find(enumKey);
-                             promoted != compiler->enumPromotedTypes_.end())
-                        right.TypeName = promoted->second;
-                    else right.TypeName = !right.EnumBacking.empty() ? right.EnumBacking
-                        : compiler->GetEnumBackingType(enumKey);
-                }
-                auto promoted = [](std::string type) {
-                    if (type == "bool" || type == "char" || type == "i8" || type == "u8"
-                        || type == "short" || type == "i16" || type == "u16"
-                        || type == "c8" || type == "c16" || type == "c32" || type == "wchar")
-                        return std::string("int");
-                    if (type == "i32") return std::string("int");
-                    return type;
-                };
-                std::string a = promoted(left.TypeName), b = promoted(right.TypeName);
-                auto floatRank = [](const std::string& type) {
-                    return type == "longdouble" ? 3 : type == "double" ? 2 : type == "float" ? 1 : 0;
-                };
-                auto integer = [](const std::string& type) {
-                    if (type == "int") return std::pair(3, false);
-                    if (type == "u32" || type == "uint") return std::pair(3, true);
-                    if (type == "long") return std::pair(4, false);
-                    if (type == "ulong") return std::pair(4, true);
-                    if (type == "i64") return std::pair(5, false);
-                    if (type == "u64") return std::pair(5, true);
-                    return std::pair(0, false);
-                };
-                if (!a.empty() && !b.empty() && (floatRank(a) || floatRank(b)))
-                    common.TypeName = floatRank(a) >= floatRank(b) ? a : b;
-                else
-                {
-                    auto [arank, aunsigned] = integer(a);
-                    auto [brank, bunsigned] = integer(b);
-                    if (arank != 0 && brank != 0)
-                    {
-                        if (a == b) common.TypeName = a;
-                        else if (aunsigned == bunsigned)
-                            common.TypeName = arank >= brank ? a : b;
-                        else
-                        {
-                            const std::string& unsignedType = aunsigned ? a : b;
-                            const std::string& signedType = aunsigned ? b : a;
-                            const int urank = integer(unsignedType).first;
-                            const int srank = integer(signedType).first;
-                            LLVMBackend::TypeAndValue signedTv;
-                            signedTv.TypeName = signedType;
-                            LLVMBackend::TypeAndValue unsignedTv;
-                            unsignedTv.TypeName = unsignedType;
-                            llvm::Type* signedLlvm = compiler->GetType(signedTv);
-                            llvm::Type* unsignedLlvm = compiler->GetType(unsignedTv);
-                            if (urank >= srank) common.TypeName = unsignedType;
-                            else if (signedLlvm != nullptr && unsignedLlvm != nullptr
-                                     && signedLlvm->getIntegerBitWidth()
-                                         > unsignedLlvm->getIntegerBitWidth())
-                                common.TypeName = signedType;
-                            else
-                                common.TypeName = signedType == "int" ? "u32"
-                                    : signedType == "long" ? "ulong" : "u64";
-                        }
-                    }
-                }
-            }
+            LLVMBackend::TypeAndValue common = ConditionalArmCommonType(left, right);
             if (!common.TypeName.empty())
             {
                 llvm::Type* commonLlvmType = compiler->GetType(common);
                 if (commonLlvmType != nullptr && commonLlvmType != resultValue->getType())
-                    resultValue = compiler->CreateCast(resultValue, commonLlvmType, !result.isUnsigned);
+                {
+                    auto* oldPhi = llvm::dyn_cast<llvm::PHINode>(resultValue);
+                    const int trueIndex = oldPhi != nullptr ? oldPhi->getBasicBlockIndex(trueEnd) : -1;
+                    const int falseIndex = oldPhi != nullptr ? oldPhi->getBasicBlockIndex(falseEnd) : -1;
+                    const bool canCastIntegerArms = commonLlvmType->isIntegerTy()
+                        && resultValue->getType()->isIntegerTy()
+                        && trueValue != nullptr && trueValue->getType()->isIntegerTy()
+                        && falseValue != nullptr && falseValue->getType()->isIntegerTy()
+                        && trueIndex >= 0 && falseIndex >= 0
+                        && oldPhi->getIncomingValue(trueIndex) == trueValue
+                        && oldPhi->getIncomingValue(falseIndex) == falseValue
+                        && trueEnd != nullptr && trueEnd->getTerminator() != nullptr
+                        && falseEnd != nullptr && falseEnd->getTerminator() != nullptr;
+                    if (canCastIntegerArms)
+                    {
+                        auto castArm = [&](llvm::Value* value, llvm::BasicBlock* end,
+                                           const LLVMBackend::TypeAndValue& source) {
+                            auto savedIP = compiler->builder->saveIP();
+                            compiler->builder->SetInsertPoint(end->getTerminator());
+                            auto* converted = compiler->CreateCast(value, commonLlvmType,
+                                source.IsUnsignedInteger() == -1,
+                                common.IsUnsignedInteger() != -1);
+                            compiler->builder->restoreIP(savedIP);
+                            return converted;
+                        };
+                        auto* trueConverted = castArm(trueValue, trueEnd, left);
+                        auto* falseConverted = castArm(falseValue, falseEnd, right);
+                        auto* nativePhi = llvm::PHINode::Create(commonLlvmType, 2,
+                            "ternary.native.join", oldPhi);
+                        nativePhi->addIncoming(trueConverted, trueEnd);
+                        nativePhi->addIncoming(falseConverted, falseEnd);
+                        resultValue = nativePhi;
+                    }
+                    else
+                        resultValue = compiler->CreateCast(resultValue, commonLlvmType, !result.isUnsigned);
+                }
                 result.value = resultValue;
                 result.isUnsigned = common.IsUnsignedInteger() != -1;
                 result.sourceType = common;
@@ -9850,6 +10071,672 @@ std::string MainListener::UnevaluatedMixedCxxJoinClass(CFlatParser::ConditionalE
 }
 
 LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
+        CFlatParser::ConditionalExpressionContext* ctx, ResultUse use) {
+        auto* compiler = Compiler(ctx);
+        auto narrowFoldedResult = [&](LLVMBackend::TypedValue result) {
+            if (result.value != nullptr)
+                if (auto* constant = llvm::dyn_cast<llvm::ConstantFP>(result.value);
+                    constant != nullptr && constant->getType()->isDoubleTy())
+                {
+                    const double value = constant->getValueAPF().convertToDouble();
+                    const float narrowed = static_cast<float>(value);
+                    if (std::isfinite(value) && static_cast<double>(narrowed) == value)
+                    {
+                        result.value = llvm::ConstantFP::get(compiler->builder->getFloatTy(), narrowed);
+                        result.sourceType.TypeName = "float";
+                        result.sourceTypeName = "float";
+                        result.hasSourceType = true;
+                    }
+                }
+            return result;
+        };
+        if (floatLiteralContextSuppressed_.count(ctx) != 0)
+        {
+            auto result = ParseConditionalExpressionCore(ctx, use);
+            return floatLiteralContextFoldRoots_.count(ctx) != 0
+                ? narrowFoldedResult(std::move(result)) : result;
+        }
+
+        auto parseLiteral = [&](const std::string& raw, bool& unsuffixedFloat) {
+            const bool savedBits = lastNumberLiteralIsBitPattern;
+            const uint64_t savedValue = lastNumberLiteralBits;
+            const unsigned savedWidth = lastNumberLiteralWidth;
+            auto value = ParseNumberConstant(raw, false, &unsuffixedFloat);
+            lastNumberLiteralIsBitPattern = savedBits;
+            lastNumberLiteralBits = savedValue;
+            lastNumberLiteralWidth = savedWidth;
+            return value;
+        };
+        auto numericValue = [](const LLVMBackend::ConstantVariant& value) -> std::optional<double> {
+            return std::visit([](const auto& item) -> std::optional<double> {
+                using T = std::decay_t<decltype(item)>;
+                if constexpr (std::is_same_v<T, LLVMBackend::WideIntegerConstant>)
+                    return item.Value.roundToDouble(!item.IsUnsigned);
+                else
+                    return static_cast<double>(item);
+            }, value);
+        };
+        auto isNumericName = [&](const std::string& sourceName) {
+            if (sourceName.empty()) return false;
+            const std::string name = compiler->ResolveTypeAlias(sourceName);
+            static const std::unordered_set<std::string> numericNames = {
+                "bool", "char", "uchar", "short", "ushort", "int", "uint", "long", "ulong",
+                "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "i128", "u128",
+                "float", "double", "wchar_t", "char8_t", "char16_t", "char32_t"
+            };
+            return numericNames.count(name) != 0;
+        };
+        struct LiteralInfo {
+            bool all = false;
+            bool hasFloat = false;
+            bool hasArithmetic = false;
+            bool hasContextualLiteral = false;
+            bool isNumeric = false;
+            bool isDouble = false;
+            bool needsDoubleContext = false;
+            bool hasValue = false;
+            double value = 0.0;
+            bool pointer = false;
+            std::string typeName;
+        };
+        auto typeInfo = [&](const LLVMBackend::TypeAndValue& type, llvm::Type* baseType = nullptr) {
+            LiteralInfo out;
+            out.typeName = type.TypeName;
+            out.pointer = type.Pointer;
+            const std::string resolved = type.TypeName.empty()
+                ? std::string() : compiler->ResolveTypeAlias(type.TypeName);
+            out.isDouble = !type.Pointer && resolved == "double";
+            out.isNumeric = !type.Pointer && isNumericName(type.TypeName);
+            if (!type.Pointer && baseType != nullptr && !baseType->isPointerTy())
+            {
+                out.isDouble = out.isDouble || baseType->isDoubleTy();
+                out.isNumeric = out.isNumeric || baseType->isFloatingPointTy()
+                    || (baseType->isIntegerTy() && !baseType->isIntegerTy(1));
+            }
+            return out;
+        };
+        auto namedVariableInfo = [&](const std::string& name, bool globalOnly) {
+            if (!globalOnly)
+                for (auto frame = compiler->stackNamedVariable.rbegin();
+                     frame != compiler->stackNamedVariable.rend(); ++frame)
+                {
+                    if (auto it = frame->namedVariable.find(name); it != frame->namedVariable.end())
+                        return typeInfo(it->second.TypeAndValue, it->second.BaseType);
+                    if (auto it = frame->functionArgument.find(name); it != frame->functionArgument.end())
+                        return typeInfo(it->second.TypeAndValue, it->second.BaseType);
+                }
+            if (auto it = compiler->globalVariableTypes.find(name);
+                it != compiler->globalVariableTypes.end())
+            {
+                llvm::Type* baseType = nullptr;
+                if (auto value = compiler->globalNamedVariable.find(name);
+                    value != compiler->globalNamedVariable.end() && value->second != nullptr)
+                    baseType = value->second->getValueType();
+                return typeInfo(it->second, baseType);
+            }
+            if (auto it = compiler->globalNamedVariable.find(name);
+                it != compiler->globalNamedVariable.end() && it->second != nullptr)
+            {
+                LLVMBackend::TypeAndValue type;
+                type.TypeName = LLVMTypeToTypeName(it->second->getValueType());
+                return typeInfo(type, it->second->getValueType());
+            }
+            return LiteralInfo{};
+        };
+        std::unordered_map<antlr4::tree::ParseTree*, LiteralInfo> infoCache;
+        std::vector<CFlatParser::PrimaryExpressionContext*> addedDouble;
+        std::vector<CFlatParser::PrimaryExpressionContext*> addedFold;
+        std::vector<CFlatParser::ConditionalExpressionContext*> addedSuppressed;
+        std::vector<CFlatParser::ConditionalExpressionContext*> addedFoldRoots;
+        auto cleanup = llvm::make_scope_exit([&] {
+            for (auto* primary : addedDouble) doubleContextFloatLiterals_.erase(primary);
+            for (auto* primary : addedFold) foldContextFloatLiterals_.erase(primary);
+            for (auto* nested : addedSuppressed) floatLiteralContextSuppressed_.erase(nested);
+            for (auto* nested : addedFoldRoots) floatLiteralContextFoldRoots_.erase(nested);
+        });
+        std::function<LiteralInfo(antlr4::tree::ParseTree*)> literalInfo;
+        literalInfo = [&](antlr4::tree::ParseTree* node) -> LiteralInfo {
+            if (node == nullptr) return {};
+            if (auto it = infoCache.find(node); it != infoCache.end()) return it->second;
+            auto finish = [&](LiteralInfo out) {
+                infoCache.emplace(node, out);
+                if (auto* conditional = dynamic_cast<CFlatParser::ConditionalExpressionContext*>(node);
+                    conditional != nullptr && conditional != ctx
+                    && floatLiteralContextSuppressed_.insert(conditional).second)
+                    addedSuppressed.push_back(conditional);
+                return out;
+            };
+            auto combine = [](const std::vector<LiteralInfo>& parts, bool arithmetic = false) {
+                LiteralInfo out;
+                out.all = !parts.empty();
+                out.isNumeric = !parts.empty();
+                out.hasArithmetic = arithmetic;
+                bool anyDouble = false;
+                for (const auto& part : parts)
+                {
+                    out.all = out.all && part.all;
+                    out.isNumeric = out.isNumeric && part.isNumeric;
+                    out.hasFloat = out.hasFloat || part.hasFloat;
+                    out.hasArithmetic = out.hasArithmetic || part.hasArithmetic;
+                    out.hasContextualLiteral = out.hasContextualLiteral || part.hasContextualLiteral;
+                    anyDouble = anyDouble || part.isDouble;
+                }
+                out.isDouble = out.isNumeric && anyDouble;
+                return out;
+            };
+            auto foldArithmetic = [&](LiteralInfo out, const std::vector<LiteralInfo>& parts,
+                                      antlr4::ParserRuleContext* expression, bool additive) {
+                out.needsDoubleContext = out.hasFloat
+                    && std::ranges::any_of(parts, [](const auto& part) { return part.isDouble; });
+                if (parts.size() < 2 || !std::ranges::all_of(parts,
+                        [](const auto& part) { return part.hasValue; }))
+                    return out;
+                double value = parts.front().value;
+                for (size_t i = 1; i < parts.size(); ++i)
+                {
+                    auto* op = dynamic_cast<antlr4::tree::TerminalNode*>(expression->children[2 * i - 1]);
+                    if (op == nullptr) return out;
+                    const auto token = op->getSymbol()->getType();
+                    if (additive && token == CFlatParser::Plus) value += parts[i].value;
+                    else if (additive && token == CFlatParser::Minus) value -= parts[i].value;
+                    else if (!additive && token == CFlatParser::Star) value *= parts[i].value;
+                    else if (!additive && token == CFlatParser::Div) value /= parts[i].value;
+                    else return out;
+                }
+                out.value = value;
+                out.hasValue = true;
+                if (out.all && out.hasFloat && out.hasArithmetic && !out.hasContextualLiteral)
+                {
+                    const float narrowed = static_cast<float>(value);
+                    out.isDouble = !std::isfinite(value) || static_cast<double>(narrowed) != value;
+                    out.needsDoubleContext = false;
+                }
+                return out;
+            };
+            if (auto* primary = dynamic_cast<CFlatParser::PrimaryExpressionContext*>(node))
+            {
+                if (primary->Constant() != nullptr)
+                {
+                    bool unsuffixedFloat = false;
+                    const auto value = parseLiteral(primary->Constant()->getText(), unsuffixedFloat);
+                    const bool floating = std::holds_alternative<float>(value)
+                        || std::holds_alternative<double>(value);
+                    const bool numeric = floating || std::holds_alternative<bool>(value)
+                        || std::holds_alternative<char>(value) || std::holds_alternative<unsigned char>(value)
+                        || std::holds_alternative<short>(value) || std::holds_alternative<unsigned short>(value)
+                        || std::holds_alternative<int>(value) || std::holds_alternative<unsigned int>(value)
+                        || std::holds_alternative<int64_t>(value) || std::holds_alternative<uint64_t>(value)
+                        || std::holds_alternative<LLVMBackend::WideIntegerConstant>(value);
+                    if (!numeric) return finish({});
+                    LiteralInfo out;
+                    out.all = !floating || unsuffixedFloat;
+                    out.hasFloat = floating && unsuffixedFloat;
+                    out.isNumeric = true;
+                    out.isDouble = std::holds_alternative<double>(value);
+                    out.hasContextualLiteral = doubleContextFloatLiterals_.count(primary) != 0;
+                    if (out.hasContextualLiteral) out.isDouble = true;
+                    if (auto numeric = numericValue(value))
+                    {
+                        out.value = *numeric;
+                        out.hasValue = true;
+                    }
+                    return finish(out);
+                }
+                if (primary->expression() != nullptr && primary->LeftParen() != nullptr)
+                    return finish(literalInfo(primary->expression()));
+                if (primary->genericIdentifier() != nullptr
+                    && primary->genericIdentifier()->Identifier() != nullptr)
+                    return finish(namedVariableInfo(primary->genericIdentifier()->Identifier()->getText(),
+                        primary->DoubleColon() != nullptr));
+                return finish({});
+            }
+            if (auto* postfix = dynamic_cast<CFlatParser::PostfixExpressionContext*>(node))
+            {
+                if (postfix->children.size() == 1 && postfix->primaryExpression() != nullptr)
+                    return finish(literalInfo(postfix->primaryExpression()));
+                LiteralInfo result = postfix->primaryExpression() != nullptr
+                    ? literalInfo(postfix->primaryExpression()) : LiteralInfo{};
+                bool hasCall = false;
+                std::string memberName;
+                for (auto* child : postfix->children)
+                {
+                    if (auto* member = dynamic_cast<CFlatParser::MemberNameTokenContext*>(child))
+                    {
+                        memberName = member->getText();
+                        auto structIt = compiler->dataStructures.find(
+                            compiler->ResolveTypeAlias(result.typeName));
+                        if (structIt != compiler->dataStructures.end())
+                            for (const auto& field : structIt->second.StructFields)
+                                if (field.VariableName == memberName)
+                                {
+                                    result = typeInfo(field);
+                                    break;
+                                }
+                    }
+                    else if (auto* terminal = dynamic_cast<antlr4::tree::TerminalNode*>(child))
+                    {
+                        const auto token = terminal->getSymbol()->getType();
+                        hasCall = hasCall || token == CFlatParser::LeftParen;
+                        if (token == CFlatParser::LeftBracket)
+                        {
+                            result.pointer = false;
+                            result.isDouble = compiler->ResolveTypeAlias(result.typeName) == "double";
+                            result.isNumeric = result.isDouble || isNumericName(result.typeName);
+                        }
+                    }
+                    else if (dynamic_cast<CFlatParser::ArgumentExpressionListContext*>(child) != nullptr)
+                        hasCall = true;
+                }
+                if (hasCall)
+                {
+                    std::string functionName = memberName;
+                    if (functionName.empty() && postfix->primaryExpression() != nullptr
+                        && postfix->primaryExpression()->genericIdentifier() != nullptr
+                        && postfix->primaryExpression()->genericIdentifier()->Identifier() != nullptr)
+                        functionName = postfix->primaryExpression()->genericIdentifier()->Identifier()->getText();
+                    auto candidates = compiler->functionTable.find(functionName);
+                    bool found = false;
+                    bool allDouble = candidates != compiler->functionTable.end();
+                    if (allDouble)
+                        for (const auto& candidate : candidates->second)
+                        {
+                            if (memberName.empty() == candidate.IsMethod) continue;
+                            found = true;
+                            allDouble = allDouble && !candidate.ReturnType.Pointer
+                                && compiler->ResolveTypeAlias(candidate.ReturnType.TypeName) == "double";
+                        }
+                    if (found && allDouble)
+                    {
+                        LLVMBackend::TypeAndValue returnType;
+                        returnType.TypeName = "double";
+                        result = typeInfo(returnType);
+                    }
+                    else result = {};
+                }
+                return finish(result);
+            }
+            if (auto* unary = dynamic_cast<CFlatParser::UnaryExpressionContext*>(node))
+            {
+                if (!unary->Sizeof().empty()) return finish({});
+                if (unary->unaryOperator() != nullptr && unary->castExpression() != nullptr
+                    && (unary->unaryOperator()->getStart()->getType() == CFlatParser::Plus
+                        || unary->unaryOperator()->getStart()->getType() == CFlatParser::Minus))
+                {
+                    auto out = literalInfo(unary->castExpression());
+                    if (out.hasValue && unary->unaryOperator()->getStart()->getType() == CFlatParser::Minus)
+                        out.value = -out.value;
+                    return finish(out);
+                }
+                return finish(unary->postfixExpression() != nullptr
+                    ? literalInfo(unary->postfixExpression()) : LiteralInfo{});
+            }
+            if (auto* cast = dynamic_cast<CFlatParser::CastExpressionContext*>(node))
+            {
+                if (cast->castTypeName() == nullptr && cast->unaryExpression() != nullptr)
+                    return finish(literalInfo(cast->unaryExpression()));
+                if (cast->castTypeName() != nullptr && cast->castTypeName()->abstractDeclarator() == nullptr
+                    && cast->castTypeName()->typeSpecifier().size() == 1)
+                {
+                    auto* specifier = cast->castTypeName()->typeSpecifier(0);
+                    LLVMBackend::TypeAndValue castType;
+                    if (specifier->Double() != nullptr)
+                        castType.TypeName = "double";
+                    else if (specifier->genericIdentifier() != nullptr
+                        && specifier->genericIdentifier()->genericTypeParameters() == nullptr
+                        && specifier->genericIdentifier()->Identifier() != nullptr)
+                        castType.TypeName = specifier->genericIdentifier()->Identifier()->getText();
+                    if (!castType.TypeName.empty()) return finish(typeInfo(castType));
+                }
+                return finish({});
+            }
+            if (auto* mult = dynamic_cast<CFlatParser::MultiplicativeExpressionContext*>(node))
+            {
+                std::vector<LiteralInfo> parts;
+                for (auto* child : mult->castExpression()) parts.push_back(literalInfo(child));
+                if (parts.size() == 1) return finish(parts.front());
+                return finish(foldArithmetic(combine(parts, true), parts, mult, false));
+            }
+            if (auto* add = dynamic_cast<CFlatParser::AdditiveExpressionContext*>(node))
+            {
+                std::vector<LiteralInfo> parts;
+                for (auto* child : add->multiplicativeExpression()) parts.push_back(literalInfo(child));
+                if (parts.size() == 1) return finish(parts.front());
+                return finish(foldArithmetic(combine(parts, true), parts, add, true));
+            }
+            if (auto* conditional = dynamic_cast<CFlatParser::ConditionalExpressionContext*>(node))
+            {
+                if (conditional->Question() != nullptr && conditional->expression() != nullptr
+                    && conditional->conditionalExpression() != nullptr)
+                {
+                    auto whenTrue = literalInfo(conditional->expression());
+                    auto whenFalse = literalInfo(conditional->conditionalExpression());
+                    auto out = combine({ whenTrue, whenFalse });
+                    out.all = false;
+                    out.isNumeric = whenTrue.isNumeric && whenFalse.isNumeric;
+                    out.isDouble = out.isNumeric && (whenTrue.isDouble || whenFalse.isDouble);
+                    out.needsDoubleContext = (whenTrue.hasFloat || whenFalse.hasFloat)
+                        && (whenTrue.isDouble || whenFalse.isDouble);
+                    return finish(out);
+                }
+                if (conditional->Question() == nullptr && conditional->QuestionQuestion() == nullptr
+                    && conditional->logicalOrExpression() != nullptr)
+                    return finish(literalInfo(conditional->logicalOrExpression()));
+                return finish({});
+            }
+            if (auto* shift = dynamic_cast<CFlatParser::ShiftExpressionContext*>(node))
+                return finish(shift->additiveExpression().size() == 1
+                    ? literalInfo(shift->additiveExpression(0)) : LiteralInfo{});
+            if (auto* spaceship = dynamic_cast<CFlatParser::SpaceshipExpressionContext*>(node))
+                return finish(spaceship->shiftExpression().size() == 1
+                    ? literalInfo(spaceship->shiftExpression(0)) : LiteralInfo{});
+            if (auto* relational = dynamic_cast<CFlatParser::RelationalExpressionContext*>(node))
+                return finish(relational->spaceshipExpression().size() == 1
+                    ? literalInfo(relational->spaceshipExpression(0)) : LiteralInfo{});
+            if (auto* typeCheck = dynamic_cast<CFlatParser::TypeCheckExpressionContext*>(node))
+                return finish(typeCheck->children.size() == 1 && typeCheck->relationalExpression() != nullptr
+                    ? literalInfo(typeCheck->relationalExpression()) : LiteralInfo{});
+            if (auto* equality = dynamic_cast<CFlatParser::EqualityExpressionContext*>(node))
+                return finish(equality->typeCheckExpression().size() == 1
+                    ? literalInfo(equality->typeCheckExpression(0)) : LiteralInfo{});
+            if (auto* andExpr = dynamic_cast<CFlatParser::AndExpressionContext*>(node))
+                return finish(andExpr->equalityExpression().size() == 1
+                    ? literalInfo(andExpr->equalityExpression(0)) : LiteralInfo{});
+            if (auto* xorExpr = dynamic_cast<CFlatParser::ExclusiveOrExpressionContext*>(node))
+                return finish(xorExpr->andExpression().size() == 1
+                    ? literalInfo(xorExpr->andExpression(0)) : LiteralInfo{});
+            if (auto* orExpr = dynamic_cast<CFlatParser::InclusiveOrExpressionContext*>(node))
+                return finish(orExpr->exclusiveOrExpression().size() == 1
+                    ? literalInfo(orExpr->exclusiveOrExpression(0)) : LiteralInfo{});
+            if (auto* logicAnd = dynamic_cast<CFlatParser::LogicalAndExpressionContext*>(node))
+                return finish(logicAnd->inclusiveOrExpression().size() == 1
+                    ? literalInfo(logicAnd->inclusiveOrExpression(0)) : LiteralInfo{});
+            if (auto* logicOr = dynamic_cast<CFlatParser::LogicalOrExpressionContext*>(node))
+                return finish(logicOr->logicalAndExpression().size() == 1
+                    ? literalInfo(logicOr->logicalAndExpression(0)) : LiteralInfo{});
+            if (auto* assignment = dynamic_cast<CFlatParser::AssignmentExpressionContext*>(node))
+                return finish(assignment->conditionalExpression() != nullptr
+                    ? literalInfo(assignment->conditionalExpression()) : LiteralInfo{});
+            if (auto* expression = dynamic_cast<CFlatParser::ExpressionContext*>(node))
+                return finish(expression->assignmentExpression() != nullptr
+                    ? literalInfo(expression->assignmentExpression()) : LiteralInfo{});
+            return finish({});
+        };
+        std::unordered_set<antlr4::tree::ParseTree*> doubleContextRoots;
+        std::vector<CFlatParser::ConditionalExpressionContext*> analyzedConditionals{ ctx };
+        std::function<void(antlr4::tree::ParseTree*)> inspectSiblingContexts;
+        inspectSiblingContexts = [&](antlr4::tree::ParseTree* node) {
+            auto check = [&](const auto& operands) {
+                bool hasFloatingLiteral = false;
+                bool hasDoubleOperand = false;
+                for (auto* operand : operands)
+                {
+                    const auto info = literalInfo(operand);
+                    hasFloatingLiteral = hasFloatingLiteral || info.hasFloat;
+                    hasDoubleOperand = hasDoubleOperand || info.isDouble;
+                }
+                if (hasFloatingLiteral && hasDoubleOperand)
+                    for (auto* operand : operands) doubleContextRoots.insert(operand);
+            };
+            if (auto* add = dynamic_cast<CFlatParser::AdditiveExpressionContext*>(node))
+            {
+                if (add->multiplicativeExpression().size() > 1) check(add->multiplicativeExpression());
+                for (auto* operand : add->multiplicativeExpression()) inspectSiblingContexts(operand);
+                return;
+            }
+            if (auto* mult = dynamic_cast<CFlatParser::MultiplicativeExpressionContext*>(node))
+            {
+                if (mult->castExpression().size() > 1) check(mult->castExpression());
+                for (auto* operand : mult->castExpression()) inspectSiblingContexts(operand);
+                return;
+            }
+            if (auto* equality = dynamic_cast<CFlatParser::EqualityExpressionContext*>(node))
+            {
+                if (equality->typeCheckExpression().size() > 1) check(equality->typeCheckExpression());
+                for (auto* operand : equality->typeCheckExpression()) inspectSiblingContexts(operand);
+                return;
+            }
+            if (auto* relational = dynamic_cast<CFlatParser::RelationalExpressionContext*>(node))
+            {
+                if (relational->spaceshipExpression().size() > 1) check(relational->spaceshipExpression());
+                for (auto* operand : relational->spaceshipExpression()) inspectSiblingContexts(operand);
+                return;
+            }
+            if (auto* conditional = dynamic_cast<CFlatParser::ConditionalExpressionContext*>(node))
+            {
+                if (conditional != ctx) analyzedConditionals.push_back(conditional);
+                if (conditional->Question() != nullptr && conditional->expression() != nullptr
+                    && conditional->conditionalExpression() != nullptr)
+                {
+                    auto* trueArm = conditional->expression();
+                    auto* falseArm = conditional->conditionalExpression();
+                    const auto trueInfo = literalInfo(trueArm);
+                    const auto falseInfo = literalInfo(falseArm);
+                    if ((trueInfo.hasFloat || falseInfo.hasFloat)
+                        && (trueInfo.isDouble || falseInfo.isDouble))
+                    {
+                        doubleContextRoots.insert(trueArm);
+                        doubleContextRoots.insert(falseArm);
+                    }
+                    inspectSiblingContexts(trueArm);
+                    inspectSiblingContexts(falseArm);
+                }
+                else if (conditional->QuestionQuestion() == nullptr
+                    && conditional->logicalOrExpression() != nullptr)
+                    inspectSiblingContexts(conditional->logicalOrExpression());
+                return;
+            }
+            if (auto* primary = dynamic_cast<CFlatParser::PrimaryExpressionContext*>(node))
+            {
+                if (primary->expression() != nullptr && primary->LeftParen() != nullptr)
+                    inspectSiblingContexts(primary->expression());
+                return;
+            }
+            if (auto* postfix = dynamic_cast<CFlatParser::PostfixExpressionContext*>(node))
+            {
+                if (postfix->children.size() == 1 && postfix->primaryExpression() != nullptr)
+                    inspectSiblingContexts(postfix->primaryExpression());
+                return;
+            }
+            if (auto* unary = dynamic_cast<CFlatParser::UnaryExpressionContext*>(node))
+            {
+                if (!unary->Sizeof().empty()) return;
+                if (unary->unaryOperator() != nullptr)
+                {
+                    const auto token = unary->unaryOperator()->getStart()->getType();
+                    if ((token == CFlatParser::Plus || token == CFlatParser::Minus)
+                        && unary->castExpression() != nullptr)
+                        inspectSiblingContexts(unary->castExpression());
+                }
+                else if (unary->postfixExpression() != nullptr)
+                    inspectSiblingContexts(unary->postfixExpression());
+                return;
+            }
+            if (auto* cast = dynamic_cast<CFlatParser::CastExpressionContext*>(node))
+            {
+                if (cast->castTypeName() == nullptr && cast->unaryExpression() != nullptr)
+                    inspectSiblingContexts(cast->unaryExpression());
+                return;
+            }
+            if (auto* assignment = dynamic_cast<CFlatParser::AssignmentExpressionContext*>(node))
+            { if (assignment->conditionalExpression() != nullptr) inspectSiblingContexts(assignment->conditionalExpression()); return; }
+            if (auto* expression = dynamic_cast<CFlatParser::ExpressionContext*>(node))
+            { if (expression->assignmentExpression() != nullptr) inspectSiblingContexts(expression->assignmentExpression()); return; }
+            if (auto* shift = dynamic_cast<CFlatParser::ShiftExpressionContext*>(node))
+            { if (shift->additiveExpression().size() == 1) inspectSiblingContexts(shift->additiveExpression(0)); return; }
+            if (auto* spaceship = dynamic_cast<CFlatParser::SpaceshipExpressionContext*>(node))
+            { for (auto* child : spaceship->shiftExpression()) inspectSiblingContexts(child); return; }
+            if (auto* typeCheck = dynamic_cast<CFlatParser::TypeCheckExpressionContext*>(node))
+            { if (typeCheck->relationalExpression() != nullptr) inspectSiblingContexts(typeCheck->relationalExpression()); return; }
+            if (auto* andExpr = dynamic_cast<CFlatParser::AndExpressionContext*>(node))
+            { for (auto* child : andExpr->equalityExpression()) inspectSiblingContexts(child); return; }
+            if (auto* xorExpr = dynamic_cast<CFlatParser::ExclusiveOrExpressionContext*>(node))
+            { for (auto* child : xorExpr->andExpression()) inspectSiblingContexts(child); return; }
+            if (auto* orExpr = dynamic_cast<CFlatParser::InclusiveOrExpressionContext*>(node))
+            { for (auto* child : orExpr->exclusiveOrExpression()) inspectSiblingContexts(child); return; }
+            if (auto* logicAnd = dynamic_cast<CFlatParser::LogicalAndExpressionContext*>(node))
+            { for (auto* child : logicAnd->inclusiveOrExpression()) inspectSiblingContexts(child); return; }
+            if (auto* logicOr = dynamic_cast<CFlatParser::LogicalOrExpressionContext*>(node))
+            { for (auto* child : logicOr->logicalAndExpression()) inspectSiblingContexts(child); return; }
+        };
+
+        auto expectedIsDouble = !suppressExpectedFloatLiteralContext_ && !declExpectedType.Pointer
+            && !declExpectedType.TypeName.empty()
+            && compiler->ResolveTypeAlias(declExpectedType.TypeName) == "double";
+        auto expectedIsFloat = !suppressExpectedFloatLiteralContext_ && !declExpectedType.Pointer
+            && !declExpectedType.TypeName.empty()
+            && compiler->ResolveTypeAlias(declExpectedType.TypeName) == "float";
+        auto* compoundAssignment = [&]() -> CFlatParser::AssignmentExpressionContext* {
+            antlr4::tree::ParseTree* child = ctx;
+            for (auto* node = ctx->parent; node != nullptr; child = node, node = node->parent)
+            {
+                if (auto* assignment = dynamic_cast<CFlatParser::AssignmentExpressionContext*>(node);
+                    assignment != nullptr && assignment->assignmentExpression() == child
+                    && assignment->assignmentOperator() != nullptr
+                    && assignment->assignmentOperator()->getStart()->getType() != CFlatParser::Assign)
+                    return assignment;
+                auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node);
+                if (rule == nullptr) return nullptr;
+                if (rule->children.size() == 1) continue;
+                if (auto* primary = dynamic_cast<CFlatParser::PrimaryExpressionContext*>(rule);
+                    primary != nullptr && primary->children.size() == 3
+                    && primary->expression() == child)
+                    continue;
+                return nullptr;
+            }
+            return nullptr;
+        }();
+        const bool compoundTargetIsDouble = compoundAssignment != nullptr
+            && compoundAssignment->unaryExpression() != nullptr
+            && literalInfo(compoundAssignment->unaryExpression()).isDouble;
+        const bool inheritedDouble = literalInfo(ctx).hasContextualLiteral;
+        if (expectedIsDouble || compoundTargetIsDouble)
+            doubleContextRoots.insert(ctx);
+        inspectSiblingContexts(ctx);
+
+        auto foldCandidate = [&](CFlatParser::ConditionalExpressionContext* conditional) {
+            const auto info = literalInfo(conditional);
+            return !expectedIsFloat && info.all && info.hasFloat && info.hasArithmetic
+                && !info.hasContextualLiteral;
+        };
+        for (auto* conditional : analyzedConditionals)
+        {
+            if (!foldCandidate(conditional)) continue;
+            bool coveredByFoldAncestor = false;
+            bool coveredByDoubleContext = expectedIsDouble || compoundTargetIsDouble;
+            for (auto* parent = conditional->parent; parent != nullptr; parent = parent->parent)
+            {
+                if (auto* ancestor = dynamic_cast<CFlatParser::ConditionalExpressionContext*>(parent);
+                    ancestor != nullptr && foldCandidate(ancestor))
+                    coveredByFoldAncestor = true;
+                if (doubleContextRoots.count(parent) != 0) coveredByDoubleContext = true;
+                if (parent == ctx) break;
+            }
+            if (doubleContextRoots.count(conditional) != 0) coveredByDoubleContext = true;
+            if (coveredByFoldAncestor || coveredByDoubleContext) continue;
+            if (floatLiteralContextFoldRoots_.insert(conditional).second)
+                addedFoldRoots.push_back(conditional);
+        }
+        const bool foldLiteralExpression = floatLiteralContextFoldRoots_.count(ctx) != 0;
+        std::function<void(antlr4::tree::ParseTree*, bool, bool)> markContexts;
+        markContexts = [&](antlr4::tree::ParseTree* node, bool inheritedDouble, bool inheritedFold) {
+            if (node == nullptr) return;
+            const bool forceDouble = inheritedDouble || doubleContextRoots.count(node) != 0;
+            bool forceFold = inheritedFold;
+            if (auto* conditional = dynamic_cast<CFlatParser::ConditionalExpressionContext*>(node))
+                forceFold = forceFold || floatLiteralContextFoldRoots_.count(conditional) != 0;
+            if (auto* primary = dynamic_cast<CFlatParser::PrimaryExpressionContext*>(node))
+            {
+                if (primary->Constant() != nullptr)
+                {
+                    bool unsuffixedFloat = false;
+                    const auto value = parseLiteral(primary->Constant()->getText(), unsuffixedFloat);
+                    const bool floating = std::holds_alternative<float>(value)
+                        || std::holds_alternative<double>(value);
+                    if (floating && unsuffixedFloat)
+                    {
+                        auto& set = forceDouble ? doubleContextFloatLiterals_ : foldContextFloatLiterals_;
+                        if ((forceDouble || forceFold) && set.insert(primary).second)
+                            (forceDouble ? addedDouble : addedFold).push_back(primary);
+                    }
+                }
+                else if (primary->expression() != nullptr && primary->LeftParen() != nullptr)
+                    markContexts(primary->expression(), forceDouble, forceFold);
+                return;
+            }
+            if (auto* postfix = dynamic_cast<CFlatParser::PostfixExpressionContext*>(node))
+            {
+                if (postfix->children.size() == 1 && postfix->primaryExpression() != nullptr)
+                    markContexts(postfix->primaryExpression(), forceDouble, forceFold);
+                return;
+            }
+            if (auto* unary = dynamic_cast<CFlatParser::UnaryExpressionContext*>(node))
+            {
+                if (!unary->Sizeof().empty()) return;
+                if (unary->unaryOperator() != nullptr)
+                {
+                    const auto token = unary->unaryOperator()->getStart()->getType();
+                    if ((token == CFlatParser::Plus || token == CFlatParser::Minus)
+                        && unary->castExpression() != nullptr)
+                        markContexts(unary->castExpression(), forceDouble, forceFold);
+                }
+                else if (unary->postfixExpression() != nullptr)
+                    markContexts(unary->postfixExpression(), forceDouble, forceFold);
+                return;
+            }
+            if (auto* cast = dynamic_cast<CFlatParser::CastExpressionContext*>(node))
+            {
+                if (cast->castTypeName() == nullptr && cast->unaryExpression() != nullptr)
+                    markContexts(cast->unaryExpression(), forceDouble, forceFold);
+                return;
+            }
+            if (auto* mult = dynamic_cast<CFlatParser::MultiplicativeExpressionContext*>(node))
+            { for (auto* child : mult->castExpression()) markContexts(child, forceDouble, forceFold); return; }
+            if (auto* add = dynamic_cast<CFlatParser::AdditiveExpressionContext*>(node))
+            { for (auto* child : add->multiplicativeExpression()) markContexts(child, forceDouble, forceFold); return; }
+            if (auto* conditional = dynamic_cast<CFlatParser::ConditionalExpressionContext*>(node))
+            {
+                if (conditional->Question() != nullptr && conditional->expression() != nullptr
+                    && conditional->conditionalExpression() != nullptr)
+                {
+                    markContexts(conditional->expression(), forceDouble, forceFold);
+                    markContexts(conditional->conditionalExpression(), forceDouble, forceFold);
+                }
+                else if (conditional->Question() == nullptr && conditional->QuestionQuestion() == nullptr
+                    && conditional->logicalOrExpression() != nullptr)
+                    markContexts(conditional->logicalOrExpression(), forceDouble, forceFold);
+                return;
+            }
+            if (auto* assignment = dynamic_cast<CFlatParser::AssignmentExpressionContext*>(node))
+            { if (assignment->conditionalExpression() != nullptr) markContexts(assignment->conditionalExpression(), forceDouble, forceFold); return; }
+            if (auto* expression = dynamic_cast<CFlatParser::ExpressionContext*>(node))
+            { if (expression->assignmentExpression() != nullptr) markContexts(expression->assignmentExpression(), forceDouble, forceFold); return; }
+            if (auto* shift = dynamic_cast<CFlatParser::ShiftExpressionContext*>(node))
+            { if (shift->additiveExpression().size() == 1) markContexts(shift->additiveExpression(0), forceDouble, forceFold); return; }
+            if (auto* spaceship = dynamic_cast<CFlatParser::SpaceshipExpressionContext*>(node))
+            { for (auto* child : spaceship->shiftExpression()) markContexts(child, forceDouble, forceFold); return; }
+            if (auto* relational = dynamic_cast<CFlatParser::RelationalExpressionContext*>(node))
+            { for (auto* child : relational->spaceshipExpression()) markContexts(child, forceDouble, forceFold); return; }
+            if (auto* typeCheck = dynamic_cast<CFlatParser::TypeCheckExpressionContext*>(node))
+            { if (typeCheck->relationalExpression() != nullptr) markContexts(typeCheck->relationalExpression(), forceDouble, forceFold); return; }
+            if (auto* equality = dynamic_cast<CFlatParser::EqualityExpressionContext*>(node))
+            { for (auto* child : equality->typeCheckExpression()) markContexts(child, forceDouble, forceFold); return; }
+            if (auto* andExpr = dynamic_cast<CFlatParser::AndExpressionContext*>(node))
+            { for (auto* child : andExpr->equalityExpression()) markContexts(child, forceDouble, forceFold); return; }
+            if (auto* xorExpr = dynamic_cast<CFlatParser::ExclusiveOrExpressionContext*>(node))
+            { for (auto* child : xorExpr->andExpression()) markContexts(child, forceDouble, forceFold); return; }
+            if (auto* orExpr = dynamic_cast<CFlatParser::InclusiveOrExpressionContext*>(node))
+            { for (auto* child : orExpr->exclusiveOrExpression()) markContexts(child, forceDouble, forceFold); return; }
+            if (auto* logicAnd = dynamic_cast<CFlatParser::LogicalAndExpressionContext*>(node))
+            { for (auto* child : logicAnd->inclusiveOrExpression()) markContexts(child, forceDouble, forceFold); return; }
+            if (auto* logicOr = dynamic_cast<CFlatParser::LogicalOrExpressionContext*>(node))
+            { for (auto* child : logicOr->logicalAndExpression()) markContexts(child, forceDouble, forceFold); return; }
+        };
+        markContexts(ctx, expectedIsDouble || compoundTargetIsDouble, false);
+        auto result = ParseConditionalExpressionCore(ctx, use);
+        return foldLiteralExpression ? narrowFoldedResult(std::move(result)) : result;
+}
+
+LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
         CFlatParser::ConditionalExpressionContext* ctx, ResultUse use) {
         RequireStackHeadroom(ctx);
         LLVMBackend::TypeAndValue outerExpected = declExpectedType;
@@ -10436,6 +11323,13 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
                     : compiler->builder->getInt64(-1),
                 rawCountAlloca);
             auto* lhsBr = compiler->CreateJump(resumeBlock);
+            // Numeric arms of a different type or sign join in a slot of the `?:` join type.
+            llvm::Value* numericLhsValue = nullptr;
+            llvm::Value* numericRhsValue = nullptr;
+            LLVMBackend::TypeAndValue numericCommon;
+            LLVMBackend::TypeAndValue numericLhsArm;
+            LLVMBackend::TypeAndValue numericRhsArm;
+            llvm::Type* numericType = nullptr;
 
             compiler->SwitchToBlock(nullBlock);
             nullCoalesceControlScope.emplace(compiler);
@@ -10711,9 +11605,55 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
                             break;
                     }
                 }
-                if (resultAlloca->getAllocatedType()->isPointerTy())
-                    rhs = compiler->BareFunctionToThinValue(rhs, nullptr);
-                compiler->CreateAssignment(rhs, resultAlloca);
+                // Numeric arms take the `?:` common type; a type change widens each arm in its block.
+                const auto isNumeric = [](llvm::Value* value) {
+                    return value->getType()->isIntegerTy() || value->getType()->isFloatingPointTy();
+                };
+                if (isNumeric(lhs) && isNumeric(rhs))
+                {
+                    // The `?:` arm lookup (its `sourceType`): the shape's spelling keeps unsigned types.
+                    auto armType = [&](const LLVMBackend::TypedValue& shape) {
+                        if (shape.hasSourceType && !shape.sourceType.TypeName.empty())
+                            return shape.sourceType;
+                        if (!shape.sourceTypeName.empty())
+                        {
+                            LLVMBackend::TypeAndValue type;
+                            type.TypeName = shape.sourceTypeName;
+                            return type;
+                        }
+                        return InferTernaryArmType(shape.value);
+                    };
+                    numericLhsArm = armType(lhsTv);
+                    numericRhsArm = armType(rhsShape);
+                    // The `?:` declared-name rule: a named integer arm keeps its C type.
+                    if (!inCxxCallArgument_)
+                    {
+                        ApplyNativeIntegerArmType(compiler, numericLhsArm, lhsTv, lhs, logicCtx,
+                                                  rhsShape, ctx->conditionalExpression());
+                        ApplyNativeIntegerArmType(compiler, numericRhsArm, rhsShape, rhs,
+                                                  ctx->conditionalExpression(), lhsTv, logicCtx);
+                    }
+                    numericCommon = ConditionalArmCommonType(numericLhsArm, numericRhsArm);
+                    numericType = numericCommon.TypeName.empty() ? nullptr : compiler->GetType(numericCommon);
+                }
+                if (numericType != nullptr)
+                {
+                    // Each arm widens in its own block; the resume block joins them with a PHI.
+                    const bool lhsUnsignedArm = numericLhsArm.IsUnsignedInteger() != -1;
+                    const bool rhsUnsignedArm = numericRhsArm.IsUnsignedInteger() != -1;
+                    {
+                        llvm::IRBuilderBase::InsertPointGuard guard(*compiler->builder);
+                        compiler->builder->SetInsertPoint(lhsBr);
+                        numericLhsValue = compiler->Upconvert(lhs, numericType, lhsUnsignedArm);
+                    }
+                    numericRhsValue = compiler->Upconvert(rhs, numericType, rhsUnsignedArm);
+                }
+                else
+                {
+                    if (resultAlloca->getAllocatedType()->isPointerTy())
+                        rhs = compiler->BareFunctionToThinValue(rhs, nullptr);
+                    compiler->CreateAssignment(rhs, resultAlloca);
+                }
                 if (rhsOwnsFallback)
                     compiler->builder->CreateStore(rhs, fallbackOwner.Slot);
                 rhsCount = GetTernaryArrayCountState(rhs, rhsStorage, rhsShape);
@@ -10745,7 +11685,16 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
 
             nullCoalesceControlScope.reset();
             compiler->SwitchToBlock(resumeBlock);
-            auto* joined = compiler->CreateLoad(resultAlloca);
+            llvm::Value* joined = nullptr;
+            if (numericType != nullptr)
+            {
+                auto* numericJoin = compiler->builder->CreatePHI(numericType, 2, "coalesce.num");
+                numericJoin->addIncoming(numericLhsValue, lhsBr->getParent());
+                numericJoin->addIncoming(numericRhsValue, rhsBr->getParent());
+                joined = numericJoin;
+            }
+            else
+                joined = compiler->CreateLoad(resultAlloca);
             // A C++ reference result is an alias value, but as one arm of a '??' it is only a
             // borrowed pointer: `p ?? &cell()` joins to a plain pointer unless a cflat alias joins.
             const bool joinAlias = (lhsAlias && rhsAlias)
@@ -10893,7 +11842,13 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
                     compiler->PropagateUniqueFieldRead(lhs, rhs, joined);
                 }
             }
-            LLVMBackend::TypedValue result{ joined, false };
+            LLVMBackend::TypedValue result{ joined, numericCommon.IsUnsignedInteger() != -1 };
+            if (numericType != nullptr)
+            {
+                result.sourceType = numericCommon;
+                result.sourceTypeName = numericCommon.TypeName;
+                result.hasSourceType = true;
+            }
             JoinElementBorrow(compiler, result, lhsTv, rhsShape);
             JoinConditionalViewFieldBorrow(result, lhsTv, rhsShape);
             // Both arms named one raw pointer shape: the '??' join carries it like a '?:' join.
@@ -12001,6 +12956,17 @@ LLVMBackend::TypedValue MainListener::ParseInclusiveOrExpression(CFlatParser::In
                     });
                 }();
                 NormalizeCxxReferenceOperand(ctx, rv);
+                // A bit-field beside a scalar is a promoted int operand (C 6.3.1.1p2, clang).
+                if (i == 1 && PromoteBitfieldOperand(compiler, lv, rv.value, rv.sourceTypeName))
+                {
+                    acc = lv.value;
+                    arithRunning = lv;
+                    accumulatorCxxArithIdentity = lv.cxxArithIdentity;
+                    accumulatorSourceTypeName = lv.sourceTypeName;
+                    accumulatorStorage = nullptr;
+                    accumulatorIsRvalue = true;
+                }
+                PromoteBitfieldOperand(compiler, rv, acc, accumulatorSourceTypeName);
                 RegisterBorrowedStringOperandTemp(compiler, rv.value);
                 compiler->RegisterOwnedPtrTemp(rv.value);
                 CxxFoldSretScope foldSret(compiler, i + 1 < exclusiveCtxs.size());
@@ -12124,6 +13090,17 @@ LLVMBackend::TypedValue MainListener::ParseExclusiveOrExpression(CFlatParser::Ex
                     });
                 }();
                 NormalizeCxxReferenceOperand(ctx, rv);
+                // A bit-field beside a scalar is a promoted int operand (C 6.3.1.1p2, clang).
+                if (i == 1 && PromoteBitfieldOperand(compiler, lv, rv.value, rv.sourceTypeName))
+                {
+                    acc = lv.value;
+                    arithRunning = lv;
+                    accumulatorCxxArithIdentity = lv.cxxArithIdentity;
+                    accumulatorSourceTypeName = lv.sourceTypeName;
+                    accumulatorStorage = nullptr;
+                    accumulatorIsRvalue = true;
+                }
+                PromoteBitfieldOperand(compiler, rv, acc, accumulatorSourceTypeName);
                 RegisterBorrowedStringOperandTemp(compiler, rv.value);
                 compiler->RegisterOwnedPtrTemp(rv.value);
                 CxxFoldSretScope foldSret(compiler, i + 1 < andCtxs.size());

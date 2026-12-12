@@ -6308,9 +6308,9 @@ extern int main(int argc, char** argv)
         cppi.Tracked value = bridge_capture_return(cppi.Tracked(43));
         bridge_check("captured C++ return value", value.value(), 43);
     }
-    bridge_check("captured C++ return copy", cppi.copy_count(), 2);
+    bridge_check("captured C++ return copy", cppi.copy_count(), 1);
     bridge_check("captured C++ return move", cppi.move_count(), 0);
-    bridge_check("captured C++ return dtor", cppi.dtor_count(), 3);
+    bridge_check("captured C++ return dtor", cppi.dtor_count(), 2);
     bridge_check("captured C++ source remains", bridge_capture_probe(43), 4343);
 
     {

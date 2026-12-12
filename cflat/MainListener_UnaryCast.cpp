@@ -87,9 +87,16 @@ static bool CallFragmentIsWhole(CFlatParser& parser)
             && parser.getCurrentToken()->getType() == cflat::kTokenEOF;
 }
 
-// `(name)(args)` is a call when `name` is a function, or a visible variable that is callable. A visible
-// variable decides first: a non-callable one shadows any function of its name, so the cast keeps its
-// own "unknown type" diagnostic, as on master.
+static bool IsKnownCastTargetName(LLVMBackend* compiler, const std::string& name)
+{
+        if (compiler == nullptr) return false;
+        if (compiler->IsKnownTypeName(name)) return true;
+        LLVMBackend::TypeAndValue mapped;
+        return compiler->MapImportedCTypedefToTypeAndValue(name, mapped);
+}
+
+// `(name)(args)` is a call when `name` is a function or a callable variable. For imported C typedefs,
+// the variable shadows the type; a non-callable variable reaches the cast ambiguity diagnostic.
 bool MainListener::CastIsCallSpelling(CFlatParser::CastExpressionContext* ctx)
 {
         auto* spec = CastCalleeSpelling(ctx);
@@ -99,6 +106,7 @@ bool MainListener::CastIsCallSpelling(CFlatParser::CastExpressionContext* ctx)
         if (compiler->IsKnownTypeName(name)) return false;
         if (NamesVisibleVariable(compiler, name))
             return compiler->IsFunctionValueType(VisibleVariableType(compiler, name));
+        if (IsKnownCastTargetName(compiler, name)) return false;
         const std::string resolved = compiler->ResolveQualifiedName(name);
         return compiler->functionTable.count(name) != 0 || compiler->functionTable.count(resolved) != 0
             || genericFunctionTemplates.count(name) != 0 || genericFunctionTemplates.count(resolved) != 0
@@ -107,7 +115,7 @@ bool MainListener::CastIsCallSpelling(CFlatParser::CastExpressionContext* ctx)
 
 // The text of `(name)(args)` with the header parentheses blanked, placed at the original line and
 // column of every token. Empty when the cast does not have the call shape.
-std::string MainListener::CastCallFragment(CFlatParser::CastExpressionContext* ctx)
+std::string MainListener::CastCallFragment(CFlatParser::CastExpressionContext* ctx, size_t* calleeAt)
 {
         auto* spec = CastCalleeSpelling(ctx);
         auto* closeNode = dynamic_cast<antlr4::tree::TerminalNode*>(ctx->children[2]);
@@ -128,6 +136,7 @@ std::string MainListener::CastCallFragment(CFlatParser::CastExpressionContext* c
         fragment.append(open->getCharPositionInLine(), ' ');
         fragment += blank(chars->getText(antlr4::misc::Interval(open->getStartIndex(),
             nameTok->getStartIndex() - 1)));
+        if (calleeAt != nullptr) *calleeAt = fragment.size();
         fragment += chars->getText(antlr4::misc::Interval(nameTok->getStartIndex(),
             nameLast->getStopIndex()));
         fragment += blank(chars->getText(antlr4::misc::Interval(nameLast->getStopIndex() + 1,
@@ -145,9 +154,11 @@ CFlatParser::AssignmentExpressionContext* MainListener::CastCallInitializer(
         if (assign == nullptr) return nullptr;
         auto* cast = tryGetCastExpression(assign);
         if (cast == nullptr || cast->stop != assign->stop || !CastIsCallSpelling(cast)) return assign;
-        const std::string text = CastCallFragment(cast);
+        size_t calleeAt = std::string::npos;
+        const std::string text = CastCallFragment(cast, &calleeAt);
         if (text.empty()) return assign;
         auto* parse = NewCallFragment(Compiler(assign), text);
+        parse->parenCallee = calleeAt;
         auto* call = parse->parser.assignmentExpression();
         return CallFragmentIsWhole(parse->parser) ? call : assign;
 }
@@ -166,15 +177,27 @@ bool MainListener::TryReparseCastAsCall(CFlatParser::CastExpressionContext* ctx,
                                         ResultUse use, LLVMBackend::NamedVariable& out)
 {
         if (!CastIsCallSpelling(ctx)) return false;
-        const std::string fragment = CastCallFragment(ctx);
-        return !fragment.empty() && ReparseFragmentAsCast(Compiler(ctx), fragment, lvalue, use, out);
+        size_t calleeAt = std::string::npos;
+        const std::string fragment = CastCallFragment(ctx, &calleeAt);
+        return !fragment.empty() && ReparseFragmentAsCast(Compiler(ctx), fragment, lvalue, use, out, calleeAt);
+}
+
+// True when `name` is the callee a `(name)(args)` re-spelling blanked the parentheses around.
+bool MainListener::IsParenCallFragmentCallee(const antlr4::Token* name) const
+{
+        if (name == nullptr) return false;
+        for (const auto& parse : callFragmentParses_)
+            if (&parse->input == name->getInputStream())
+                return parse->parenCallee == name->getStartIndex();
+        return false;
 }
 
 // Parses `fragment` as one cast-expression and emits it. A syntax error returns false and emits nothing.
 bool MainListener::ReparseFragmentAsCast(LLVMBackend* compiler, const std::string& fragment, bool lvalue,
-                                         ResultUse use, LLVMBackend::NamedVariable& out)
+                                         ResultUse use, LLVMBackend::NamedVariable& out, size_t parenCallee)
 {
         auto* parse = NewCallFragment(compiler, fragment);
+        parse->parenCallee = parenCallee;
         auto* call = parse->parser.castExpression();
         if (!CallFragmentIsWhole(parse->parser)) return false;
         NormalizeForInitTree(parse->parser, call);
@@ -237,7 +260,16 @@ LLVMBackend::NamedVariable MainListener::ParseCastExpression(CFlatParser::CastEx
         }
         // An explicit cast spells its type: `(int)(s + 1)` is an int, never a narrow-arithmetic mark.
         if (ctx->castTypeName() != nullptr)
+        {
             result.ArithNarrowWidth = 0;
+            // A cast yields a prvalue of its target type, never the bit-field (no int promotion).
+            if (result.BitfieldStorage != nullptr)
+            {
+                result.BitfieldStorage = nullptr;
+                result.IsBitfieldLvalue = false;
+                result.IsRvalue = true;
+            }
+        }
         return result;
 }
 
@@ -264,7 +296,7 @@ LLVMBackend::NamedVariable MainListener::ParseCastExpressionImpl(CFlatParser::Ca
                 std::string typeCandidate;
                 CanonicalizePrimitiveTypeWords({ candidate }, typeCandidate, spellingError);
                 if (!HasPrimitiveTypeError(spellingError)
-                    && compiler->IsKnownTypeName(typeCandidate)
+                    && IsKnownCastTargetName(compiler, typeCandidate)
                     && NamesVisibleVariable(compiler, candidate))
                 {
                     LogErrorContext(ctx, compiler->LocalizeMessage(
@@ -1238,15 +1270,25 @@ LLVMBackend::TypeAndValue MainListener::ParseTypeNameParts(
                         LogErrorContext(typeContext, compilerLLVM->CInteropLongDoubleRefusal());
                     // A C function-pointer typedef is a function-type alias, not a type alias:
                     // expand it to its signature as the declaration path does (MainListener_Declarations).
-                    if (!compilerLLVM->NativeTypeShadowsFunctionAlias(typeValue.TypeName))
-                        if (const auto* fit = compilerLLVM->FindOrRequestFunctionTypeAlias(typeValue.TypeName);
-                            fit != nullptr)
+                    const auto* fit = compilerLLVM->NativeTypeShadowsFunctionAlias(typeValue.TypeName)
+                        ? nullptr : compilerLLVM->FindOrRequestFunctionTypeAlias(typeValue.TypeName);
+                    if (fit != nullptr)
+                    {
+                        typeValue = *fit;
+                        typeValue.Pointer = false;
+                        typeValue.PointerDepth = 0;
+                        typeValue.ElemPointer = false;
+                    }
+                    else if (IsUnparameterizedNamedTypeSpecifier(typeSpec)
+                        && !compilerLLVM->IsKnownTypeName(typeValue.TypeName))
+                    {
+                        LLVMBackend::TypeAndValue mapped;
+                        if (compilerLLVM->MapImportedCTypedefToTypeAndValue(typeValue.TypeName, mapped))
                         {
-                            typeValue = *fit;
-                            typeValue.Pointer = false;
-                            typeValue.PointerDepth = 0;
-                            typeValue.ElemPointer = false;
+                            mapped.ConstMask |= typeValue.ConstMask;
+                            typeValue = std::move(mapped);
                         }
+                    }
                 }
         }
         else
@@ -1364,11 +1406,7 @@ LLVMBackend::NamedVariable MainListener::SizeOrAlignOfType(const LLVMBackend::Ty
         LLVMBackend::NamedVariable namedVar;
         namedVar.Primary = result;
         namedVar.TypeAndValue.TypeName = "i64";
-#if defined(_WIN32)
-        namedVar.CxxArithIdentity = "u64";
-#else
-        namedVar.CxxArithIdentity = "ulong";
-#endif
+        namedVar.CxxArithIdentity = SizeTypeName();
         return namedVar;
     }
 
@@ -3257,7 +3295,8 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                 }
                 else if (ReportMissingUnaryStructOperator(ctx, newValue, "-"))
                     return namedVar;
-                else if (PromoteBooleanUnaryOperand(compiler, newValue, namedVar)
+                else if (PromoteBitfieldUnaryOperand(compiler, newValue, namedVar)
+                         || PromoteBooleanUnaryOperand(compiler, newValue, namedVar)
                          || PromoteNarrowUnaryOperand(compiler, newValue, namedVar))
                 {
                     namedVar.Primary = compiler->CreateNeg(newValue);
@@ -3275,7 +3314,14 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                              ci != nullptr && ci->getBitWidth() <= 64)
                     {
                         int64_t neg = -(int64_t)ci->getSExtValue();
-                        if (neg >= std::numeric_limits<int8_t>::min() && neg <= std::numeric_limits<int8_t>::max())
+                        const bool preserveWideOperand = !namedVar.TypeAndValue.TypeName.empty()
+                            || namedVar.LiteralIdentitySuffixed
+                            || (ctx->castExpression() != nullptr
+                                && ctx->castExpression()->castTypeName() != nullptr);
+                        // Preserve typed or suffixed wide operands; unsuffixed literals use the smallest fit.
+                        if (ci->getBitWidth() > 32 && preserveWideOperand)
+                            namedVar.Primary = compiler->CreateNeg(newValue);
+                        else if (neg >= std::numeric_limits<int8_t>::min() && neg <= std::numeric_limits<int8_t>::max())
                             namedVar.Primary = compiler->builder->getInt8((int8_t)neg);
                         else if (neg >= std::numeric_limits<int16_t>::min() && neg <= std::numeric_limits<int16_t>::max())
                             namedVar.Primary = compiler->builder->getInt16((int16_t)neg);
@@ -3322,7 +3368,9 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                     return namedVar;
                 else
                 {
-                    PromoteBooleanUnaryOperand(compiler, newValue, namedVar);
+                    if (!PromoteBitfieldUnaryOperand(compiler, newValue, namedVar)
+                        && !PromoteBooleanUnaryOperand(compiler, newValue, namedVar))
+                        PromoteNarrowUnaryOperand(compiler, newValue, namedVar, true);
                     // unary + is a no-op: just load the value
                     namedVar.Primary = newValue;
                     // ...but a new value: `+ZERO` is no longer the macro's literal.
@@ -3363,7 +3411,8 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                     return namedVar;
                 else
                 {
-                    if (!PromoteBooleanUnaryOperand(compiler, newValue, namedVar))
+                    if (!PromoteBitfieldUnaryOperand(compiler, newValue, namedVar)
+                        && !PromoteBooleanUnaryOperand(compiler, newValue, namedVar))
                         PromoteNarrowUnaryOperand(compiler, newValue, namedVar);
                     namedVar.Primary = compiler->CreateNot(newValue);
                 }
@@ -3857,11 +3906,7 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                 LLVMBackend::NamedVariable namedVar;
                 namedVar.Primary = result;
                 namedVar.TypeAndValue.TypeName = "i64";
-#if defined(_WIN32)
-                namedVar.CxxArithIdentity = "u64";
-#else
-                namedVar.CxxArithIdentity = "ulong";
-#endif
+                namedVar.CxxArithIdentity = SizeTypeName();
                 namedVar.Storage = nullptr;
                 return namedVar;
             }

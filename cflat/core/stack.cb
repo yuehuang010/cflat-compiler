@@ -107,8 +107,10 @@ class stack<T>
             compile_error("stack<T>: element type is [immovable] - popping or relocating elements; use stack<T*>");
         else
         {
+            int index = _size - 1;
+            T value = move _data[index];
+            _releaseAt(index);
             _size--;
-            T value = move _data[_size];
             return value;
         }
         while (true) { }

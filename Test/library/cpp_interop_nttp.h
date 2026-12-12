@@ -16,6 +16,15 @@ namespace nttp
     template<auto V>
     inline int val() { return static_cast<int>(V); }
 
+    template<bool B, char C, signed char N>
+    struct CharNt { static int val() { return (B ? 100 : 0) + C + N; } };
+
     template<Choice V>
     inline int enumVal() { return static_cast<int>(V); }
+
+    template<long long N>
+    inline long long wideLL() { return N; }
+
+    template<unsigned long long N>
+    inline unsigned long long wideULL() { return N; }
 }

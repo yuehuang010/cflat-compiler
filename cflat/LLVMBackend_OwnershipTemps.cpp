@@ -1413,6 +1413,15 @@ void LLVMBackend::RecordPendingReturnDangleCheck(llvm::AllocaInst* slot,
             { bb->getParent(), slot, returnedLoad, line, col, ifaceName });
 }
 
+void LLVMBackend::RecordPendingReachingSlotCheck(PendingReturnDangleCheck check)
+{
+        if (check.Slot == nullptr || check.Block == nullptr || check.Block->getParent() == nullptr) return;
+        llvm::Function* fn = check.Block->getParent();
+        check.Fn = fn;
+        check.ReturnedLoad = nullptr;
+        pendingReturnDangleChecks_[fn].push_back(std::move(check));
+}
+
 void LLVMBackend::DiscardPendingReturnDangleChecks(llvm::Function* F)
 {
         if (F) pendingReturnDangleChecks_.erase(F);

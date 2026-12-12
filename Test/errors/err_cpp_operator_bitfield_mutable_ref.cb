@@ -18,5 +18,81 @@ extern int main()
     expect_error("is a non-const reference and cannot bind a bitfield") {
         int r = a ^ s.bits;
     }
+    // A bitfield call argument at a selected non-const `int&` (direct, comma, member, subscript,
+    // call operator, a deduced `U&&`), clang: "non-const reference cannot bind to bit-field".
+    mvops.TBits7 b7 = {};
+    bool b7C = true;
+    mvops.TBf7Obj b7O = {};
+    expect_error("of 'mvops.bf7Ref' is a non-const reference and cannot bind a bitfield: the bitfield 's' has no address") {
+        int r = mvops.bf7Ref(b7.s);
+    }
+    expect_error("of 'mvops.bf7Ref' is a non-const reference and cannot bind a bitfield: the bitfield 't' has no address") {
+        int r = mvops.bf7Ref((0, b7.t));
+    }
+    expect_error("of 'set' is a non-const reference and cannot bind a bitfield: the bitfield 's' has no address") {
+        int r = b7O.set(b7.s);
+    }
+    expect_error("of 'operator[]' is a non-const reference and cannot bind a bitfield: the bitfield 's' has no address") {
+        int r = b7O[b7.s];
+    }
+    expect_error("of 'operator()' is a non-const reference and cannot bind a bitfield: the bitfield 't' has no address") {
+        int r = b7O(b7.t);
+    }
+    expect_error("of 'mvops.bf7Fwd' is a non-const reference and cannot bind a bitfield") {
+        int r = mvops.bf7Fwd(b7.a);
+    }
+    expect_error("is an rvalue reference and cannot bind a bitfield") {
+        int r = mvops.bf7RRef(b7.s);
+    }
+    expect_error("of 'mvops.bf7Pick' is a non-const reference and cannot bind a bitfield") {
+        int r = mvops.bf7Pick(b7.s);
+    }
+    expect_error("of 'mvops.bf7PickRev' is a non-const reference and cannot bind a bitfield") {
+        int r = mvops.bf7PickRev(b7.s);
+    }
+    expect_error("of 'mvops.bf7PickConst' is a non-const reference and cannot bind a bitfield") {
+        int r = mvops.bf7PickConst(b7.s);
+    }
+    expect_error("of 'mvops.bf7PickConstRev' is a non-const reference and cannot bind a bitfield") {
+        int r = mvops.bf7PickConstRev(b7.s);
+    }
+    expect_error("of 'mvops.bf7UPick' is a non-const reference and cannot bind a bitfield") {
+        int r = mvops.bf7UPick(b7.a);
+    }
+    expect_error("of 'mvops.bf7UPickRev' is a non-const reference and cannot bind a bitfield") {
+        int r = mvops.bf7UPickRev(b7.a);
+    }
+    mvops.TBf7OverloadObj overloadObj = {};
+    mvops.TBf7OverloadObjRev overloadObjRev = {};
+    mvops.TBf7MemberConst memberConst = {};
+    mvops.TBf7MemberConstRev memberConstRev = {};
+    expect_error("of 'pick' is a non-const reference and cannot bind a bitfield") {
+        int r = overloadObj.pick(b7.s);
+    }
+    expect_error("of 'pick' is a non-const reference and cannot bind a bitfield") {
+        int r = overloadObjRev.pick(b7.s);
+    }
+    expect_error("of 'pick' is a non-const reference and cannot bind a bitfield") {
+        int r = memberConst.pick(b7.s);
+    }
+    expect_error("of 'pick' is a non-const reference and cannot bind a bitfield") {
+        int r = memberConstRev.pick(b7.s);
+    }
+    expect_error("of 'operator()' is a non-const reference and cannot bind a bitfield") {
+        int r = overloadObj(b7.s);
+    }
+    expect_error("of 'operator()' is a non-const reference and cannot bind a bitfield") {
+        int r = overloadObjRev(b7.s);
+    }
+    expect_error("of 'mvops.bf7Fwd' is a non-const reference and cannot bind a bitfield") {
+        int r = mvops.bf7Fwd(b7C ? b7.s : b7.t);
+    }
+    int plain = 6;
+    expect_error("of 'mvops.bf7Fwd' is a non-const reference and cannot bind a bitfield") {
+        int r = mvops.bf7Fwd(b7C ? b7.s : plain);
+    }
+    expect_error("of 'mvops.bf7Fwd' is a non-const reference and cannot bind a bitfield") {
+        int r = mvops.bf7Fwd(b7C ? plain : b7.s);
+    }
     return 0;
 }

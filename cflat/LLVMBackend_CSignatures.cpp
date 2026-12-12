@@ -1226,6 +1226,7 @@ bool LLVMBackend::MapRawSig(const cflat_cinterop::RawSig& r, CSigEntry& e)
         e.selectedCalleeDeducedParams = r.selectedCalleeDeducedParams;
         e.selectedCalleeWrittenLevels = r.selectedCalleeWrittenLevels;
         e.selectedCalleeOperator = r.selectedCalleeOperator;
+        e.builtinComma = r.builtinComma;
         e.retSpelling = r.retType;
         e.defaultArgs = r.defaultArgs;
         e.name     = r.name;
@@ -1523,10 +1524,13 @@ void LLVMBackend::RebindCxxCachedSignatures(std::vector<CSigEntry>& sigs)
             raw.selectedCalleeDeducedParams = cached.selectedCalleeDeducedParams;
             raw.selectedCalleeWrittenLevels = cached.selectedCalleeWrittenLevels;
             raw.selectedCalleeOperator = cached.selectedCalleeOperator;
+            raw.builtinComma = cached.builtinComma;
             raw.paramNames = cached.paramNames;
             raw.defaultArgs = cached.defaultArgs;
             raw.variadic = cached.variadic;
             raw.isCxx = true;
+            raw.isInline = cached.isInline;
+            raw.isStaticInline = cached.isStaticInline;
             raw.isDeleted = cached.isDeleted;
             raw.isTemplateSpecialization = cached.isTemplateSpecialization;
             raw.isNoexcept = cached.isNoexcept;
@@ -2426,6 +2430,10 @@ bool LLVMBackend::MapRawGlobal(const cflat_cinterop::RawGlobalVar& r, CGlobalEnt
         e.isCxxClassObject = r.isCxxClassObject;
         e.file = r.file;
         e.isInternalLinkage = r.isInternalLinkage;
+        e.isCHeaderStatic = r.isCHeaderStatic;
+        e.hasStaticInit = r.hasStaticInit;
+        e.isStringInit = r.isStringInit;
+        e.stringValue = r.stringValue;
         e.constInitHash = r.constInitHash;
         e.isDllImport = r.isDllImport;
         e.isThreadLocal = r.isThreadLocal;
@@ -3151,6 +3159,7 @@ void LLVMBackend::MapRawRecords(const cflat_cinterop::ExtractResult& raw, std::v
             CRecordEntry rec;
             rec.name = r.name; rec.isUnion = r.isUnion;
             rec.isCxx = r.isCxx; rec.isPacked = r.isPacked;
+            rec.fallbackToBlobOnLayoutMismatch = r.fallbackToBlobOnLayoutMismatch;
             rec.declHeader = r.declHeader;
             rec.isOpaqueForward = r.isOpaqueForward;
             rec.specialMembersPending = r.specialMembersPending;

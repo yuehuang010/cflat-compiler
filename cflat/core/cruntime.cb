@@ -562,6 +562,8 @@ extern i64    strtoll(const char* str, char** endptr, int base);
 extern u64    strtoull(const char* str, char** endptr, int base);
 // Parse a double from `str`; *endptr gets the first unparsed character.
 extern double strtod(const char* str, char** endptr);
+// Parse a float from `str`; *endptr gets the first unparsed character.
+extern float strtof(const char* str, char** endptr);
 
 // === Math Functions (basic) ===
 // C's abs family is one function per width - binding a narrower one as i64 reads the

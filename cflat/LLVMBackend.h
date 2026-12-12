@@ -43,6 +43,7 @@
 #include <future>
 #include <optional>
 #include <memory>
+#include <llvm/ADT/APInt.h>
 #if defined(_WIN32)
 #include <io.h>
 #endif
@@ -2206,8 +2207,6 @@ public:
         LLVMBackend::TypeAndValue TypeAndValue;
         LLVMBackend::TypeAndValue OriginalArgumentType;
         bool HasOriginalArgumentType = false;
-        // A C++ function-reference field read has become a function-pointer value.
-        bool IsCxxFunctionReferenceValue = false;
         // Monotonic local declaration order used for lifetime checks and cleanup order.
         uint64_t DeclSequence = 0;
         llvm::Type* BaseType = nullptr;  // The type of the value, even if it is a pointer.
@@ -2559,7 +2558,9 @@ public:
         // CONSUMING param (sink/`move`/unique) or moving it out would launder ownership and double-free.
         bool IsBorrowedOwningValue = false;
         bool IsAliasBorrow = false;      // compile-time: local bound from an `alias` return - shallow-aliases storage it does not own, so its scope-exit destructor is suppressed
-        bool IsCxxFunctionReferenceValue = false; // alias local initialized by a C++ function-reference call result
+        // C++ function reference value (field read, alias of a designator / reference); Primary holds the code address.
+        bool IsCxxFunctionReferenceValue = false;
+        bool CxxFunctionReferenceStorageIsCode = false; // with the marker: Storage is the code address, not a slot
         bool IsAliasReturnBorrow = false; // compile-time: alias borrow originated from an alias-return call
         // The block/function the borrow BINDING was created in. A rebind emitted in that same block
         // runs on every path that reaches scope exit, which is the only case the borrow may retire.
@@ -2734,6 +2735,8 @@ public:
         unsigned BitfieldOffset = 0;
         unsigned BitfieldWidth  = 0;
         bool BitfieldUnsigned   = false;
+        // Lvalue bit-field category (C++): true for a bit-field, or a `?:` joining bit-field lvalues.
+        bool IsBitfieldLvalue   = false;
         int IdentifierLine = 0;          // source location for use-after-move error reporting
         int IdentifierColumn = 0;
         // True when a subscript '[i]' produced this NamedVariable (an array/pointer element).
@@ -2827,6 +2830,9 @@ public:
         // carries that fact to the declaration / assignment that binds it (NamedVariable::BorrowsOwnedElement).
         bool         borrowsOwnedElement = false;
         bool         borrowedElementExternallyOwned = false;
+        // C++ function-reference provenance of an operand or join; placed in padding (frame size).
+        bool         isCxxFunctionReferenceValue = false;
+        bool         cxxFunctionReferenceStorageIsCode = false;
         std::string  ownedElementContainer;
         bool         stackCharBufferBorrow = false;
         std::string  stackCharBufferSource;
@@ -2840,6 +2846,9 @@ public:
         llvm::Value* storage    = nullptr;  // lvalue storage for an addressable alias result/join
         llvm::Value* receiverStorage = nullptr; // lvalue storage retained for synthesized method calls
         llvm::Value* bitfieldStorage = nullptr; // NamedVariable::BitfieldStorage of a bitfield operand
+        bool isBitfieldLvalue = false;          // NamedVariable::IsBitfieldLvalue of the operand or join
+        uint8_t bitfieldPromotion = 0;          // BitfieldArithPromotion of a bit-field operand read
+        bool bitfieldReadUnsigned = false;      // NamedVariable::BitfieldUnsigned of that read
         llvm::GlobalVariable* cxxFoldedConstObject = nullptr; // a folded C++ const global read (FOLDID)
         // Non-null when `value` is the POINTER a C++ operator returned for a `T&` result: the
         // referenced value type, so an outer precedence level can reload the real object.
@@ -2895,6 +2904,18 @@ public:
 
     // Named bitfield. Multiple entries may share StorageFieldIndex when the packing
     // pass groups adjacent bitfields into one storage unit (MSVC LSB-first layout).
+    // Integer promotion of a bit-field read in arithmetic (C 6.3.1.1p2 as clang applies it): 1 = int
+    // (narrower than int, or int-width signed), 2 = unsigned int, else 0. An enum field promotes as its enum.
+    static uint8_t BitfieldArithPromotion(const NamedVariable& nv)
+    {
+        if (nv.BitfieldStorage == nullptr || nv.BitfieldWidth == 0 || nv.BitfieldWidth > 32
+            || !nv.TypeAndValue.EnumBacking.empty())
+            return 0;
+        return nv.BitfieldWidth < 32 || !nv.BitfieldUnsigned ? 1 : 2;
+    }
+    // A bit-field read (extended to its storage word) as the 32-bit value it promotes to.
+    llvm::Value* PromoteBitfieldRead(llvm::Value* value, bool readUnsigned);
+
     struct BitfieldInfo
     {
         std::string Name;
@@ -4056,11 +4077,26 @@ private:
         int Line = 0;
         int Col = 0;
         std::string InterfaceName;
+        /*
+         * Reaching-slot recheck (ReturnedLoad null, Block set): a return judged by the stores reaching
+         * Before (the end of Block when null) while a loop around it was still open. A value reaching
+         * it on the complete CFG that is not in Seen is judged then: a frame address logs FrameMessage
+         * (AliasMessage for a borrow of a local owner, interface returns only) or, with BoxFatValue,
+         * marks that box FrameStorage for the fat-slot check below.
+         */
+        llvm::BasicBlock* Block = nullptr;
+        llvm::Instruction* Before = nullptr;
+        std::vector<llvm::Value*> Seen;
+        std::string FrameMessage;
+        std::string AliasMessage;
+        llvm::Value* BoxFatValue = nullptr;
+        bool RawPointerReturn = false;
     };
     std::unordered_map<llvm::Function*, std::vector<PendingReturnDangleCheck>> pendingReturnDangleChecks_;
 
     void RecordPendingReturnDangleCheck(llvm::AllocaInst* slot, llvm::LoadInst* returnedLoad,
                                         int line, int col, const std::string& ifaceName);
+    void RecordPendingReachingSlotCheck(PendingReturnDangleCheck check);
 
     // Drop a function's pending return-dangle checks without analyzing them (an aborted body
     // has a partial CFG - same rationale as DiscardNullDerefEvents).
@@ -5880,6 +5916,7 @@ private:
         std::string selectedCalleeDeducedParams;  // RawSig field of the same name (cached)
         std::string selectedCalleeWrittenLevels;  // RawSig field of the same name (cached)
         std::string selectedCalleeOperator;
+        bool builtinComma = false;  // RawSig field of the same name (cached)
         std::string name;
         std::string linkageName; // C++ ABI symbol; empty for C
         TypeAndValue ret;
@@ -6011,6 +6048,11 @@ private:
         std::string file;
         // C++ internal linkage: one object per import group, whether or not it folded.
         bool isInternalLinkage = false;
+        // C header `static`: one private object per CFlat program; hasStaticInit gives its storage value.
+        bool isCHeaderStatic = false;
+        bool hasStaticInit = false;
+        bool isStringInit = false;
+        std::string stringValue;
         // Internal const object: hash of the evaluated initializer (0 = unknown).
         uint64_t constInitHash = 0;
         // MS ABI dllimport data (MSVC's std::cout): the declaration is DLLImport.
@@ -6092,6 +6134,8 @@ private:
         std::string declHeader;                 // real path of the declaring header (anon namespace only)
         bool isOpaqueForward = false;
         bool isPacked = false;
+        // Carried through the header cache for the CANONBIT layout fallback.
+        bool fallbackToBlobOnLayoutMismatch = false;
         uint64_t sizeBytes = 0;
         uint64_t alignBytes = 0;
         bool isTrivial = false;
@@ -6493,6 +6537,8 @@ private:
 
     // Fold-only view of file-scope `const` integer globals (see SetConstGlobalInt).
     std::unordered_map<std::string, int64_t> constGlobalInts_;
+    // Declared integer type of a seeded const global; absent = the int32-capped legacy view.
+    std::unordered_map<std::string, std::string> constGlobalIntTypes_;
     // Fixed-array global types seeded before generic type shells are scanned.
     std::unordered_map<std::string, TypeAndValue> scanTimeGlobalVariableTypes_;
     std::vector<std::unordered_map<std::string, TypeAndValue>> scanTimeVariableTypeScopes_;
@@ -8866,6 +8912,10 @@ private:
     bool IsCxxFunctionCallResultArgument(const NamedVariable& arg) const;
     bool IsCxxFunctionReferenceArgument(const NamedVariable& arg) const;
     bool IsCxxFunctionReferenceGlobalLoad(const NamedVariable& arg, bool wholeGlobal) const;
+    bool IsCxxFunctionReferenceLvalue(const NamedVariable& arg) const;
+    // ALIASFN3 C++ provenance: a C++-declared function name; `*p` where p lives in C++ storage.
+    bool IsCxxDeclaredFunctionDesignator(const NamedVariable& arg) const;
+    bool IsCxxFunctionPointerStorage(const NamedVariable& arg) const;
     bool CxxStringLiteralSpelling(const NamedVariable& arg, std::string& spelling) const;
     std::string CxxStringLiteralArrayLvalue(const NamedVariable& arg, size_t parameterIndex) const;
     bool CxxNonTemplateOverloadsTakePointerConstRef(const std::string& name,
@@ -8885,6 +8935,8 @@ private:
     bool LastCxxRequestNoViableAtRequest() const { return lastCxxRequestNoViableAtRequest_; }
     // True when the newest RequestCxxFreeBraceCall refused because the list would die early.
     bool LastCxxBraceLifetimeRefused() const { return lastCxxBraceLifetimeRefused_; }
+    // DIRECTBR: the wrapper a successful RequestCxxBraceFunction registered; the call binds it by name.
+    const std::string& LastCxxBraceFunctionWrapper() const { return lastCxxBraceFunctionWrapper_; }
     bool RequestCxxFunctionTemplateOnce(const std::string& functionName,
                                         const std::string& ownerType,
                                         const std::vector<std::string>& explicitArgs,
@@ -8984,6 +9036,8 @@ private:
                                              const std::string& argumentName,
                                              const std::string& parameterName,
                                              bool cxxConstSource = true) const;
+    // A refused argument as the user wrote it: source text for an expression, `name` for a bare name.
+    std::string CxxRefusalArgumentText(const NamedVariable& argument, const std::string& name) const;
     /*
      * A free C++ call with brace-list arguments and no bound declaration (std.max({3, 9, 4})):
      * each list's elements become wrapper parameters and the wrapper writes the list back as
@@ -9020,7 +9074,8 @@ private:
                                  const std::string& memberName,
                                  std::vector<NamedVariable>& arguments,
                                  std::vector<CxxBraceArgument>& braceArguments,
-                                 std::string& error);
+                                 std::string& error, bool inheritedLookup = true,
+                                 bool* inheritedSkipped = nullptr);
     // The one class E every C++ overload that can take a braced list of elementCount elements at
     // parameterIndex declares there as std::initializer_list<E> (defaults may cover the tail).
     // stuckClass, when set, is a list element's class with no conversion function.
@@ -9448,6 +9503,14 @@ private:
     void EnsureVariadicMacroArity(const std::string& name, size_t totalArgs);
     // Accepted non-variadic function-like macros: the definition CMacroArgumentError reads.
     std::unordered_map<std::string, CFunctionMacroEntry> cMacroDefs_;
+    // Function-like macro sharing its name with a same-header inline function: name -> the
+    // internal template a call spelled `NAME(...)` expands to; other uses name the function.
+    std::unordered_map<std::string, std::string> cMacroShadowTemplates_;
+    std::string CMacroShadowTemplate(const std::string& name) const
+    {
+        auto found = cMacroShadowTemplates_.find(name);
+        return found == cMacroShadowTemplates_.end() ? std::string() : found->second;
+    }
     // Empty when the call may evaluate its arguments as the macro body does; else the refusal text.
     std::string CMacroArgumentError(const std::string& name, size_t argc, const std::vector<bool>& sideEffects);
     bool IsCFunctionMacroDef(const std::string& name) const
@@ -9938,7 +10001,7 @@ private:
                                const std::vector<CFunctionMacroEntry>& funcMacros,
                                const std::string& fileForLsp);
 
-    bool TranslateMacroBody(const CFunctionMacroEntry& m, std::string& out);
+    bool TranslateMacroBody(const CFunctionMacroEntry& m, std::string& out, bool selfNamesFunction = false);
     std::string ExpandVaText(const std::string& text, size_t extras, bool& ok);
 
     void RegisterCFunctionMacros(const std::vector<CFunctionMacroEntry>& funcMacros,
@@ -10042,6 +10105,11 @@ private:
     Operation ParseOperation(const std::string& operationText);
 
 public:
+    bool MapImportedCTypedefToTypeAndValue(const std::string& ctype, TypeAndValue& out)
+    {
+        if (!cTypedefMap_.contains(ctype)) return false;
+        return MapCTypeToTypeAndValue(ctype, out, false);
+    }
     bool IsImportedCxxTypeRegistered(const std::string& cflatName) const
     { return IsCxxForeignTypeRegistered(cflatName); }
     // CFlat itself binds the name (local, parameter, implicit-this field, non-macro global).
@@ -10352,6 +10420,9 @@ public:
                                                   const TypeAndValue& src) const;
     bool RejectCxxMultiDimArrayClassPointerStore(const TypeAndValue& dest, const TypeAndValue& src,
                                                  const std::string& destDesc);
+    // PTRSTORE: a whole 2-D (or deeper) fixed array of a non-pointer element stored into a plain
+    // element pointer (`int* p = m`, `const int* p = m`). `void*` and class-pointer routes excluded.
+    bool IsMultiDimArrayElementPointerStore(const TypeAndValue& src, const TypeAndValue& dest) const;
     // A call argument as the pointer it decays to; an unnamed fixed array of a C++ class takes
     // the class from its IR array type.
     TypeAndValue CxxArrayArgumentPointer(const NamedVariable& arg, llvm::Value* value) const;
@@ -11908,6 +11979,9 @@ public:
     llvm::Type* GetBitfieldWordType(llvm::Type* storageTy) const;
     llvm::Value* LoadBitfieldWord(llvm::Value* storagePtr, llvm::Type* storageTy);
     void StoreBitfieldWord(llvm::Value* storagePtr, llvm::Type* storageTy, llvm::Value* word);
+    // `amount` added to one bit-field in place, wrapping at its width (a bool field stores the truth).
+    void EmitBitfieldIncrement(llvm::Value* storagePtr, llvm::Type* storageTy, unsigned offset,
+                               unsigned width, bool isBool, int amount);
 
     // Target-aware LSB-first bitfield packing. Consumes the user's declList;
     // groups bitfields into storage slots, populates outBitfields, and returns
@@ -12086,6 +12160,12 @@ public:
     llvm::Value* CreateOperation(Operation op, llvm::Value* left, llvm::Value* right,
                                   bool leftIsUnsigned, bool rightIsUnsigned);
 
+    // Shared diagnostic for syntax-folded and LLVM constant integer operands.
+    bool CheckUndefinedConstantIntegerOperation(Operation op,
+        const llvm::APInt& leftValue, unsigned leftBits, bool leftIsUnsigned,
+        const llvm::APInt& rightValue, unsigned rightBits, bool rightIsUnsigned,
+        bool reportError = true) const;
+
     llvm::Value* CreateOperation(const std::string& oper, llvm::Value* left, llvm::Value* right,
                                   bool leftIsUnsigned, bool rightIsUnsigned);
 
@@ -12160,7 +12240,7 @@ public:
     llvm::SwitchInst* CreateSwitchInst(llvm::Value* cond, llvm::BasicBlock* defaultBlock, unsigned numCases);
 
     static std::string SpellIntegerType(llvm::Type* t, bool isUnsigned);
-    llvm::APInt WidenCaseValue(llvm::ConstantInt* val, bool labelIsUnsigned);
+    llvm::APInt WidenCaseValue(llvm::ConstantInt* val, bool labelIsUnsigned, llvm::Type* switchType);
     bool CaseValueFits(const llvm::APInt& wide, bool labelIsUnsigned, llvm::Type* switchType, bool switchIsUnsigned);
     llvm::ConstantInt* CoerceCaseValue(llvm::ConstantInt* val, llvm::Type* switchType, bool labelIsUnsigned);
 
@@ -14114,6 +14194,7 @@ public:
     // C++ calls also classify address-less literals and expression results as rvalues. Keep this
     // broader predicate gated to C++ callees so native CFlat overload selection is unchanged.
     bool IsCxxRvalueReferenceArgument(const NamedVariable& arg) const;
+    void WidenBitfieldPrvalueToDeclared(NamedVariable& arg);
     // True when `name` resolves to an imported C++ macro's backing global (no local shadows it).
     bool IsCxxMacroGlobalName(const std::string& name);
     // A C++ call result of type `T&&` to a C++ class (std::move, std::forward, any T&& return):
@@ -14225,6 +14306,7 @@ public:
     bool lastCxxRequestClangRejected_ = false;
     bool lastCxxRequestNoViableAtRequest_ = false;
     bool lastCxxBraceLifetimeRefused_ = false;
+    std::string lastCxxBraceFunctionWrapper_;
     // True when one line of `diagnostics` names the copy constructor of the class spelled
     // `cxxSpelling` (or a deleted constructor of it): the failure really was that copy.
     bool CxxDiagnosticBlamesCopyOf(const std::string& diagnostics,
@@ -15608,8 +15690,10 @@ public:
      * (breaking `&g`), and be narrowed to i32 whatever its declared type. Only the folder reads
      * this map; every ordinary use of the global still goes through the normal global path.
      */
-    void SetConstGlobalInt(const std::string& name, int64_t value);
+    void SetConstGlobalInt(const std::string& name, int64_t value, const std::string& typeName = {});
     bool TryGetConstGlobalInt(const std::string& name, int64_t& out) const;
+    // Declared type recorded with SetConstGlobalInt, or "" when none was given.
+    std::string GetConstGlobalIntType(const std::string& name) const;
     void SetScanTimeGlobalVariableType(const std::string& name, const TypeAndValue& type);
     std::optional<TypeAndValue> GetScanTimeGlobalVariableType(const std::string& name) const;
     void PushScanTimeVariableTypeScope();
@@ -15814,6 +15898,8 @@ public:
     std::optional<ConstObjectRoot> FindConstObjectRoot(const llvm::Value* address) const;
     bool IsNativeConstObject(const TypeAndValue& tv) const;
     bool IsNativeConstGlobal(const NamedVariable& globalNV) const;
+    // A file-scope `static` an imported C header defines (one private copy per program).
+    bool IsCHeaderStaticGlobal(const llvm::Value* storage) const;
 
     /*
      * Why a write to `address` is refused, innermost cause first: a const native field on the
@@ -16359,6 +16445,10 @@ public:
     // that the dead exit of an infinite loop (e.g. `while (true)` with no break)
     // is not mistaken for a live path that must end in a return.
     bool IsCurrentBlockUnreachable();
+
+    // True when the innermost break (loop or switch) / continue (loop) target lies in the
+    // current function. A function frame is a boundary: lambdas do not reach outer loops.
+    bool HasJumpTargetInCurrentFunction(bool isContinue) const;
 
     void CreateBreakCall();
 
@@ -17112,7 +17202,10 @@ public:
     // 430: ctor wrapper sibling after a brace skipped its parameter slot (DECLREF).
     // 433: direct-brace ctor wrappers preserve const-ref sibling object identity (DBRREF).
     // 436: folded header const globals bind by reference, and their owner groups join the TU (XHDR).
-    static constexpr int kCHeaderCacheVersion = 436;
+    // 438: C anonymous typedef records retain public bit-fields (CANONBIT).
+    // 439: preserve the CANONBIT opaque fallback for newly unrepresentable record layouts.
+    // 440: C header statics carry their initializer (CHSTATIC).
+    static constexpr int kCHeaderCacheVersion = 440;
     static std::string CompilerBuildStamp();
     static std::string EffectiveBuildStamp();
     // THE switch for "the compiler build is part of cache entry validity": header/request
@@ -17640,6 +17733,9 @@ inline void CompilerManager::DumpAllState() const
 int CallResultFrameBorrowKind(llvm::Value* call, LLVMBackend* compiler, llvm::Function* fn,
                               std::vector<LLVMBackend::DeferredCallBorrow>* deferred = nullptr,
                               bool* statementOwnedTempRoot = nullptr);
+// What a value reaching a recheck slot (PendingReturnDangleCheck) holds, judged on the complete
+// CFG: 0 nothing local, 1 a local owner, 2 frame storage. Defined with PointerValueRoot.
+int ReachingSlotValueDangleKind(llvm::Value* value, LLVMBackend* compiler, llvm::Function* fn);
 // T522: true (and cleared) when the last root query's frame verdict came from unproven provenance.
 bool TakeUnprovenPointerRoot();
 // The one "cannot prove the returned interface ..." text (T522), interface spelled via SpellType.

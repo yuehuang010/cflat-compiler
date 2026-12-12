@@ -1411,11 +1411,15 @@ std::string LLVMBackend::SpellIntegerType(llvm::Type* t, bool isUnsigned)
         return std::format("{}{}", isUnsigned ? "u" : "i", bits);
     }
 
-llvm::APInt LLVMBackend::WidenCaseValue(llvm::ConstantInt* val, bool labelIsUnsigned)
+llvm::APInt LLVMBackend::WidenCaseValue(llvm::ConstantInt* val, bool labelIsUnsigned, llvm::Type* switchType)
 {
-        // Common 65-bit signed domain: wide enough to hold every i64 and every u64 exactly.
+        // Common signed domain one bit wider than both the label and the operand (at least 65):
+        // holds every signed and unsigned value of either width exactly, i128 / u128 included.
         const llvm::APInt& raw = val->getValue();
-        return labelIsUnsigned ? raw.zext(65) : raw.sext(65);
+        unsigned domainBits = std::max(65u, raw.getBitWidth() + 1);
+        if (auto* intTy = llvm::dyn_cast_or_null<llvm::IntegerType>(switchType))
+            domainBits = std::max(domainBits, intTy->getBitWidth() + 1);
+        return labelIsUnsigned ? raw.zext(domainBits) : raw.sext(domainBits);
     }
 
 bool LLVMBackend::CaseValueFits(const llvm::APInt& wide, bool labelIsUnsigned, llvm::Type* switchType, bool switchIsUnsigned)
@@ -1425,8 +1429,8 @@ bool LLVMBackend::CaseValueFits(const llvm::APInt& wide, bool labelIsUnsigned, l
         // signed operand too (C: 0xFFFFFFFF converts to int -1). A negative label needs a signed operand.
         if (labelIsUnsigned || switchIsUnsigned)
             return !wide.isNegative() && wide.getActiveBits() <= destBits;
-        return wide.sge(llvm::APInt::getSignedMinValue(destBits).sext(65))
-            && wide.sle(llvm::APInt::getSignedMaxValue(destBits).sext(65));
+        return wide.sge(llvm::APInt::getSignedMinValue(destBits).sext(wide.getBitWidth()))
+            && wide.sle(llvm::APInt::getSignedMaxValue(destBits).sext(wide.getBitWidth()));
     }
 
 llvm::ConstantInt* LLVMBackend::CoerceCaseValue(llvm::ConstantInt* val, llvm::Type* switchType, bool labelIsUnsigned)
@@ -1434,7 +1438,7 @@ llvm::ConstantInt* LLVMBackend::CoerceCaseValue(llvm::ConstantInt* val, llvm::Ty
         // Convert through the widened value so a narrow signed label (-129 folds to i16) is
         // sign-extended, not zero-extended, into the switch operand's width.
         auto* destTy = llvm::cast<llvm::IntegerType>(switchType);
-        llvm::APInt wide = WidenCaseValue(val, labelIsUnsigned);
+        llvm::APInt wide = WidenCaseValue(val, labelIsUnsigned, destTy);
         return llvm::cast<llvm::ConstantInt>(llvm::ConstantInt::get(destTy, wide.trunc(destTy->getBitWidth())));
     }
 

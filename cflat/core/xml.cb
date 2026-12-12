@@ -4,7 +4,7 @@ import "list.cb";
 // XmlBuilder - serializes a struct to XML using the reflect intrinsic.
 // Honors [JsonName] (field rename) and [Private] (field skip) annotations,
 // the same as JsonBuilder, because both use the reflect/reflect_set intrinsics.
-class XmlBuilder : IReflector
+class XmlBuilder : IReflector, IReflectorUInt
 {
     stringbuilder sb      = default;
     string        _rootTag = default;
@@ -76,6 +76,19 @@ class XmlBuilder : IReflector
         _closeTag(tag);
     }
 
+    // Emit an unsigned 64-bit field.
+    void visitUInt(string name, u64 value)
+    {
+        string tag = name;
+        if (tag.length() == 0) tag = "item";
+        _openTag(tag);
+        char[24] buf;
+        i32 len = sprintf(&buf[0], "%llu", value);
+        buf[len] = 0;
+        sb.appendCStr(&buf[0]);
+        _closeTag(tag);
+    }
+
     // Emit a bool field as <tag>true</tag> or <tag>false</tag>.
     void visitBool(string name, bool value)
     {
@@ -97,7 +110,12 @@ class XmlBuilder : IReflector
         if (tag.length() == 0) tag = "item";
         _openTag(tag);
         i64 ival = (i64)value;
-        if ((double)ival == value)
+        // -0.0 is integral but "0" would read back as +0.
+        if (value == 0 && 1.0 / value < 0)
+        {
+            sb.append("-0.0");
+        }
+        else if ((double)ival == value)
         {
             sb.append(ival);
         }
@@ -243,7 +261,7 @@ class XmlBuilder : IReflector
 //
 // Children are a singly-linked list via _nextSibling. Leaf elements store their
 // text content in _text; container elements store children and leave _text empty.
-class XmlNode : IJSON, IJSONArray
+class XmlNode : IJSON, IJSONArray, IJSONKinds
 {
     string   _tag         = default;
     string   _text        = default;
@@ -310,12 +328,62 @@ class XmlNode : IJSON, IJSONArray
     {
         (const char)* p = text.data();
         int len = text.length();
+        bool ineg = false;
+        u64 mag = 0;
+        if (_textIntegral(text, &ineg, &mag)) return ineg ? (i64)((u64)0 - mag) : (i64)mag;
+        // Not an integral value: the leading-digits reading.
         int i = 0;
+        while (i < len && _isXmlSpace(p[i])) i++;
         bool neg = false;
         if (i < len && p[i] == '-') { neg = true; i++; }
+        else if (i < len && p[i] == '+') i++;
         i64 acc = 0;
         while (i < len && p[i] >= '0' && p[i] <= '9') { acc = acc * 10 + (p[i] - '0'); i++; }
         return neg ? -acc : acc;
+    }
+
+    // Sign and magnitude of `text` when it is a number with an integral value below 2^64:
+    // digit runs exactly, other spellings ("1e3", "-.5e1", "5.") through strtod.
+    bool _textIntegral(string text, bool* neg, u64* mag)
+    {
+        if (!_isNumberText(text)) return false;
+        (const char)* p = text.data();
+        int len = text.length();
+        int i = 0;
+        while (i < len && _isXmlSpace(p[i])) i++;
+        while (len > i && _isXmlSpace(p[len - 1])) len--;
+        bool n = false;
+        if (p[i] == '-') { n = true; i++; }
+        else if (p[i] == '+') i++;
+        int j = i;
+        u64 m = 0;
+        while (j < len && p[j] >= '0' && p[j] <= '9')
+        {
+            u64 d = (u64)(p[j] - '0');
+            if (m > (u64)1844674407370955161 || (m == (u64)1844674407370955161 && d > 5)) return false;
+            m = m * 10 + d;
+            j++;
+        }
+        if (j == len) { *neg = n; *mag = m; return true; }
+        return _jsonDoubleIntegral(_textToDouble(text), neg, mag);
+    }
+
+    // XML whitespace: space, tab, CR, LF.
+    static bool _isXmlSpace(i8 c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+
+    // True if `text`, without surrounding XML whitespace, equals `word`.
+    static bool _trimmedIs(string text, string word)
+    {
+        (const char)* p = text.data();
+        int a = 0;
+        int b = text.length();
+        while (a < b && _isXmlSpace(p[a])) a++;
+        while (b > a && _isXmlSpace(p[b - 1])) b--;
+        if (b - a != word.length()) return false;
+        (const char)* w = word.data();
+        int i = 0;
+        while (i < b - a) { if (p[a + i] != w[i]) return false; i++; }
+        return true;
     }
 
     // Parse decimal text with an optional fractional part into a float.
@@ -324,26 +392,98 @@ class XmlNode : IJSON, IJSONArray
     // Parse decimal text with an optional fractional part into a double.
     double _textToDouble(string text)
     {
-        (const char)* p = text.data();
+        // strtod rounds correctly and reads the exponent form the writer emits (1e-05).
         int len = text.length();
+        char[64] small;
+        char* buf = &small[0];
+        if (len >= 64) buf = new char[len + 1];
+        (const char)* p = text.data();
         int i = 0;
-        bool neg = false;
-        if (i < len && p[i] == '-') { neg = true; i++; }
-        double acc = 0;
-        while (i < len && p[i] >= '0' && p[i] <= '9') { acc = acc * 10.0 + (double)(p[i] - '0'); i++; }
-        if (i < len && p[i] == '.')
-        {
-            i++;
-            double frac = 0.1;
-            while (i < len && p[i] >= '0' && p[i] <= '9') { acc = acc + (double)(p[i] - '0') * frac; frac = frac * 0.1; i++; }
-        }
-        return neg ? -acc : acc;
+        while (i < len) { buf[i] = p[i]; i++; }
+        buf[len] = 0;
+        double v = strtod(buf, nullptr);
+        if (len >= 64) delete[] buf;
+        return v;
     }
 
     // -- IJSON -----------------------------------------------------------------
 
     // True if a child element named `key` exists.
     bool hasField(string key) { return _findTag(key) != nullptr; }
+
+    // True if leaf element `key` holds `kind`: 1 number text, 2 "true" / "false", 3 any text.
+    bool hasKind(string key, int kind)
+    {
+        XmlNode* n = _findTag(key);
+        return n != nullptr && _nodeIsKind(n, kind);
+    }
+
+    // True if the child at `index` holds `kind` (see hasKind).
+    bool hasKindAt(int index, int kind)
+    {
+        XmlNode* n = _getIndex(index);
+        return n != nullptr && _nodeIsKind(n, kind);
+    }
+
+    // True if element `n` is a leaf holding IJSONKinds `kind`.
+    bool _nodeIsKind(XmlNode* n, int kind)
+    {
+        if (n._childCount > 0) return false;
+        if (kind == 1) return _isNumberText(n._text);
+        if (kind == 2) return _trimmedIs(n._text, "true") || _trimmedIs(n._text, "false");
+        if (kind == 3) return true;
+        if (kind < 0x100) return false;
+        bool neg = false;
+        u64 mag = 0;
+        return _textIntegral(n._text, &neg, &mag) && _jsonIntegralFits(neg, mag, kind);
+    }
+
+    // True if the `n` bytes at `p` equal lowercase `word`, ignoring ASCII case.
+    static bool _wordIs((const char)* p, int n, string word)
+    {
+        if (n != word.length()) return false;
+        (const char)* w = word.data();
+        int i = 0;
+        while (i < n)
+        {
+            i8 c = p[i];
+            if (c >= 'A' && c <= 'Z') c = (i8)(c + 32);
+            if (c != w[i]) return false;
+            i++;
+        }
+        return true;
+    }
+
+    // True if `text`, without surrounding XML whitespace, is an XML Schema decimal / double:
+    // [+-]? (digits [. digits?] | . digits) ([eE][+-]?digits)?, or [+-]? INF / Infinity / NaN (any case).
+    bool _isNumberText(string text)
+    {
+        (const char)* p = text.data();
+        int i = 0;
+        int len = text.length();
+        while (i < len && _isXmlSpace(p[i])) i++;
+        while (len > i && _isXmlSpace(p[len - 1])) len--;
+        if (i < len && (p[i] == '-' || p[i] == '+')) i++;
+        if (_wordIs(p + i, len - i, "inf") || _wordIs(p + i, len - i, "infinity") || _wordIs(p + i, len - i, "nan"))
+            return true;
+        int digits = 0;
+        while (i < len && p[i] >= '0' && p[i] <= '9') { i++; digits++; }
+        if (i < len && p[i] == '.')
+        {
+            i++;
+            while (i < len && p[i] >= '0' && p[i] <= '9') { i++; digits++; }
+        }
+        if (digits == 0) return false;
+        if (i < len && (p[i] == 'e' || p[i] == 'E'))
+        {
+            i++;
+            if (i < len && (p[i] == '+' || p[i] == '-')) i++;
+            int exp = i;
+            while (i < len && p[i] >= '0' && p[i] <= '9') i++;
+            if (i == exp) return false;
+        }
+        return i == len;
+    }
 
     // Integer value of child element `key`, or 0 if absent.
     int getInt(string key) { return (int)getInt64(key); }
@@ -361,7 +501,7 @@ class XmlNode : IJSON, IJSONArray
     {
         XmlNode* n = _findTag(key);
         if (n == nullptr) return false;
-        return n._text == "true";
+        return _trimmedIs(n._text, "true");
     }
 
     // Float value of child element `key`, or 0 if absent.
@@ -424,7 +564,7 @@ class XmlNode : IJSON, IJSONArray
     {
         XmlNode* n = _getIndex(index);
         if (n == nullptr) return false;
-        return n._text == "true";
+        return _trimmedIs(n._text, "true");
     }
 
     // Float value of the child at `index`, or 0 if out of range.

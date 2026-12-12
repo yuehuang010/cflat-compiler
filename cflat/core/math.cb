@@ -120,6 +120,22 @@ namespace Math
         return x < minVal ? minVal : (x > maxVal ? maxVal : x);
     }
 
+    // Minimum / maximum / clamp of two u64 values (a long or ulong argument ranks as its u64 twin).
+    u64 min(u64 a, u64 b)
+    {
+        return a < b ? a : b;
+    }
+
+    u64 max(u64 a, u64 b)
+    {
+        return a > b ? a : b;
+    }
+
+    u64 clamp(u64 x, u64 minVal, u64 maxVal)
+    {
+        return x < minVal ? minVal : (x > maxVal ? maxVal : x);
+    }
+
     // --- floating-point min/max/clamp ---
 
     // Minimum of two doubles.

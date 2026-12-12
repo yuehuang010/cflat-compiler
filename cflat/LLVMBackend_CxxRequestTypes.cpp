@@ -3391,18 +3391,32 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
                     && parameterTypes[elementParameterTypes[i]] == "const " + ownType + " &")
                     bindsObject = true;
             }
-            if (scalarElement && !enumElement && type.IsInteger() != -1 && elements[i].ConstFoldInt.has_value()
+            std::string foldedEnumType;
+            const bool foldedImportedEnum = enumElement && !elements[i].IsRvalue
+                && elements[i].CxxLvalueKind == 1
+                && !IsCxxEnumeratorPrvalueStorage(elements[i].Storage)
+                && CxxImportedEnumElementSpelling(type.TypeName, foldedEnumType);
+            if (((scalarElement && !enumElement && type.IsInteger() != -1) || foldedImportedEnum)
+                && elements[i].ConstFoldInt.has_value()
                 && !elements[i].IsExplicitMove && !bindsObject)
             {
                 std::string constantType;
-                if (CxxSpellingForCflatType(type.TypeName, constantType))
+                if (foldedImportedEnum)
+                    constantType = foldedEnumType;
+                else
+                    CxxSpellingForCflatType(type.TypeName, constantType);
+                if (!constantType.empty())
                 {
                     const std::string value = std::to_string(*elements[i].ConstFoldInt);
-                    std::string constant = "static_cast<" + constantType + ">(" + value + ")";
+                    const std::string valueExpression = foldedImportedEnum
+                        ? "static_cast<" + constantType + ">(" + value + ")" : value;
+                    std::string constant = foldedImportedEnum
+                        ? valueExpression : "static_cast<" + constantType + ">(" + value + ")";
                     if (elements[i].CxxLvalueKind == 1)
                     {
                         constant = "cflat_const" + std::to_string(i);
-                        constDecls += "static constexpr " + constantType + " " + constant + " = " + value + "; ";
+                        constDecls += "static constexpr " + constantType + " " + constant + " = "
+                            + valueExpression + "; ";
                     }
                     size_t at = 0;
                     while ((at = init.find(marker, at)) != std::string::npos)
@@ -5617,11 +5631,12 @@ bool LLVMBackend::RequestCxxVariadicConstructor(
                     if (spelling.ends_with(" &&")) spelling.resize(spelling.size() - 3);
                     else if (spelling.ends_with(" &")) spelling.resize(spelling.size() - 2);
                     // A const scalar lvalue keeps its const: a `const T&` ctor ties it, a `T&&` ctor deduces `const T`.
-                    // A folded header const global names its const object even without lvalue provenance.
+                    // A folded header const global names its const object even without lvalue provenance;
+                    // CONSTKO: so does a folded CFlat const global read (`K k = gc;`).
                     const bool constLvalue = !xvalue && !arguments[i].TypeAndValue.Pointer
                         && !IsCxxRecord(arguments[i].TypeAndValue.TypeName) && !spelling.starts_with("const ")
                         && ((arguments[i].TypeAndValue.IsConstObject() && IsProvenCxxScalarLvalue(arguments[i]))
-                            || IsCxxFoldedConstObject(arguments[i]));
+                            || IsCxxFoldedConstObject(arguments[i]) || IsFoldedConstGlobalRead(arguments[i]));
                     if (constLvalue) spelling = "const " + spelling;
                     exact.push_back(xvalue ? spelling : spelling + " &");
                 }
@@ -6131,6 +6146,7 @@ bool LLVMBackend::TryBindCxxFunction(const std::string& functionName)
             raw.selectedCalleeDeducedParams = stored.selectedCalleeDeducedParams;
             raw.selectedCalleeWrittenLevels = stored.selectedCalleeWrittenLevels;
             raw.selectedCalleeOperator = stored.selectedCalleeOperator;
+            raw.builtinComma = stored.builtinComma;
             for (const TypeAndValue& param : stored.params)
                 raw.paramNames.push_back(param.VariableName);
             raw.defaultArgs = stored.defaultArgs;

@@ -58,7 +58,7 @@ char* data_mut(string* self)
     {
         i32 len = self->_len;
         char* buf = new char[len + 1];
-        (const char)* src = self->_ptr;
+        (const char)* src = self->data();
         i32 i = 0;
         while (i < len)
         {
@@ -75,7 +75,7 @@ char* data_mut(string* self)
 // FNV-1a hash over the bytes (basis 0x811C9DC5, prime 0x01000193, byte zero-extended).
 i32 hash(string self)
 {
-    (const char)* p = self._ptr;
+    (const char)* p = self.data();
     i32 len = self.length();
     i32 h = (i32)2166136261;
     i32 i = 0;
@@ -114,6 +114,12 @@ move string toString(i64 self)
     return _strOwned(move buf, len);
 }
 
+// Preserve the native C long identity while reusing the signed 64-bit formatter.
+move string toString(long self)
+{
+    return toString((i64)self);
+}
+
 // Convert an unsigned 32-bit integer to its decimal string. Allocates; caller owns it.
 move string toString(u32 self)
 {
@@ -128,6 +134,12 @@ move string toString(u64 self)
     char* buf = new char[24];
     i32 len = sprintf(buf, "%llu", self);
     return _strOwned(move buf, len);
+}
+
+// Preserve the native C unsigned long identity while reusing the u64 formatter.
+move string toString(ulong self)
+{
+    return toString((u64)self);
 }
 
 // Convert a signed 128-bit integer without passing it through a C varargs ABI.
@@ -183,11 +195,71 @@ move string toString(i8 self)
     return _strOwned(move buf, len);
 }
 
-// Convert a double to a string using %g (shortest representation). Allocates; caller owns it.
+// Format doubles with the first %g precision that preserves every bit.
+i32 _formatDoubleRoundTrip(char* buf, double value)
+{
+    i32 len = sprintf(buf, "%.15g", value);
+    double parsed = strtod(buf, nullptr);
+    if (memcmp(&parsed, &value, (i64)sizeof(double)) == 0) return len;
+    len = sprintf(buf, "%.16g", value);
+    parsed = strtod(buf, nullptr);
+    if (memcmp(&parsed, &value, (i64)sizeof(double)) == 0) return len;
+    return sprintf(buf, "%.17g", value);
+}
+
+// Format floats with the first %g precision that preserves every bit.
+i32 _formatFloatRoundTrip(char* buf, float value)
+{
+    i32 len = sprintf(buf, "%.6g", (double)value);
+    float parsed = strtof(buf, nullptr);
+    if (memcmp(&parsed, &value, (i64)sizeof(float)) == 0) return len;
+    len = sprintf(buf, "%.7g", (double)value);
+    parsed = strtof(buf, nullptr);
+    if (memcmp(&parsed, &value, (i64)sizeof(float)) == 0) return len;
+    len = sprintf(buf, "%.8g", (double)value);
+    parsed = strtof(buf, nullptr);
+    if (memcmp(&parsed, &value, (i64)sizeof(float)) == 0) return len;
+    return sprintf(buf, "%.9g", (double)value);
+}
+
+// Convert a char to the one-character string it names (not its code). Allocates; caller owns it.
+move string toString(char self)
+{
+    char* buf = new char[2];
+    buf[0] = self;
+    buf[1] = (char)0;
+    return _strOwned(move buf, 1);
+}
+
+// u8 / i16 / u16 -> decimal text via the 32-bit / 64-bit bodies; caller owns the result.
+move string toString(u8 self)
+{
+    return toString((u32)self);
+}
+
+move string toString(i16 self)
+{
+    return toString((i32)self);
+}
+
+move string toString(u16 self)
+{
+    return toString((u32)self);
+}
+
+// Convert a double to its shortest round-trip %g representation. Caller owns it.
 move string toString(double self)
 {
     char* buf = new char[32];
-    i32 len = sprintf(buf, "%g", self);
+    i32 len = _formatDoubleRoundTrip(buf, self);
+    return _strOwned(move buf, len);
+}
+
+// Convert a float to its shortest round-trip %g representation. Caller owns it.
+move string toString(float self)
+{
+    char* buf = new char[32];
+    i32 len = _formatFloatRoundTrip(buf, self);
     return _strOwned(move buf, len);
 }
 
@@ -252,6 +324,60 @@ move string toString(i64 self, i32 base)
     return _strOwned(move buf, len);
 }
 
+move string toString(i8 self, i32 base)
+{
+    return toString((i64)self, base);
+}
+
+move string toString(i32 self, i32 base)
+{
+    return toString((i64)self, base);
+}
+
+move string toString(long self, i32 base)
+{
+    return toString((i64)self, base);
+}
+
+// Convert an unsigned 64-bit integer to a string in the given base (2..36).
+move string toString(u64 self, i32 base)
+{
+    if (base < 2) base = 10;
+    if (base > 36) base = 10;
+
+    i8[66] tmp;
+    i32 pos = 66;
+    u64 mag = self;
+    u64 ubase = (u64)base;
+    bool first = true;
+    while (mag > (u64)0 || first)
+    {
+        first = false;
+        i32 d = (i32)(mag % ubase);
+        pos = pos - 1;
+        if (d < 10) { tmp[pos] = (i8)((i32)'0' + d); }
+        else        { tmp[pos] = (i8)((i32)'a' + (d - 10)); }
+        mag = mag / ubase;
+    }
+
+    i32 len = 66 - pos;
+    char* buf = new char[len + 1];
+    i32 i = 0;
+    while (i < len) { buf[i] = tmp[pos + i]; i = i + 1; }
+    buf[len] = (i8)0;
+    return _strOwned(move buf, len);
+}
+
+move string toString(u32 self, i32 base)
+{
+    return toString((u64)self, base);
+}
+
+move string toString(ulong self, i32 base)
+{
+    return toString((u64)self, base);
+}
+
 // Owned string copy of a NUL-terminated C string; the source buffer is not
 // consumed or freed - the bytes are copied and the caller owns the result. Reach
 // it with method-call syntax on a char* / char[N] receiver: `pe.szExeFile.toString()`.
@@ -291,6 +417,32 @@ string operator string(const char* s)
     return result;
 }
 
+// One overload per 8/16-bit type: interpolation picks these by name, so no integer tie arises.
+move string _fmtChar(char c)
+{
+    return toString(c);
+}
+
+move string _fmtI8(i8 n)
+{
+    return toString(n);
+}
+
+move string _fmtU8(u8 n)
+{
+    return toString(n);
+}
+
+move string _fmtI16(i16 n)
+{
+    return toString(n);
+}
+
+move string _fmtU16(u16 n)
+{
+    return toString(n);
+}
+
 // bool -> string (non-owning); interpolation hook.
 string operator string(bool b)
 {
@@ -303,16 +455,31 @@ move string operator string(i32 n)
     return toString(n);
 }
 
+move string operator string(u32 n)
+{
+    return toString((u64)n);
+}
+
 // i64 -> string; interpolation hook.
 move string operator string(i64 n)
 {
     return toString(n);
 }
 
+move string operator string(long n)
+{
+    return toString((i64)n);
+}
+
 // u64 -> string; interpolation hook.
 move string operator string(u64 n)
 {
     return toString(n);
+}
+
+move string operator string(ulong n)
+{
+    return toString((u64)n);
 }
 
 move string operator string(i128 n)
@@ -331,6 +498,12 @@ move string operator string(double d)
     return toString(d);
 }
 
+// float -> string; interpolation hook.
+move string operator string(float f)
+{
+    return toString(f);
+}
+
 // -- string equality ----------------------------------------------------------
 
 // Byte-exact equality: same length and identical bytes (NUL-safe, memcmp-based).
@@ -342,7 +515,7 @@ bool operator==(string a, string b)
     // first embedded NUL, so "a\0b" and "a\0c" would wrongly compare equal. This matches
     // compare()/operator</operator>, which are also length-based, and honors the type's
     // binary/UTF-8 storage contract.
-    return memcmp(a._ptr, b._ptr, (i64)alen) == 0;
+    return memcmp(a.data(), b.data(), (i64)alen) == 0;
 }
 
 // Byte-exact inequality (negation of operator==).
@@ -504,13 +677,13 @@ move string copy(string self, IAllocator alloc)
 // Parse a base-10 signed 32-bit integer.
 int toInt(string self)
 {
-    return atoi(self._ptr);
+    return atoi(self.data());
 }
 
 // Parse a base-10 signed 64-bit integer.
 i64 toLong(string self)
 {
-    return atoll(self._ptr);
+    return atoll(self.data());
 }
 
 // Parse a base-10 signed 128-bit integer without a C runtime call.
@@ -544,14 +717,14 @@ u128 parseU128(string self)
 // Parse a floating-point value.
 double toDouble(string self)
 {
-    return atof(self._ptr);
+    return atof(self.data());
 }
 
 // Parse a signed 64-bit integer in an explicit base (10, 16, ...; base 0 auto-detects
 // a 0x / 0 prefix). Unparsed suffix is ignored.
 i64 toIntBase(string self, int base)
 {
-    return strtoll(self._ptr, nullptr, base);
+    return strtoll(self.data(), nullptr, base);
 }
 
 // -- Phase 1: Non-allocating queries ------------------------------------------
@@ -570,7 +743,7 @@ i8 charAt(string self, i32 i)
     if (len == 0) return 0;
     if (i < 0) i = 0;
     if (i >= len) i = len - 1;
-    return self._ptr[i];
+    return self.data()[i];
 }
 
 // Return the index of the first occurrence of needle at or after startPos.
@@ -581,8 +754,8 @@ i32 indexOf(string self, string needle, i32 startPos)
     i32 nlen = needle.length();
     if (nlen == 0) return startPos < 0 ? 0 : (startPos > slen ? slen : startPos);
     if (startPos < 0) startPos = 0;
-    (const char)* sp = self._ptr;
-    (const char)* np = needle._ptr;
+    (const char)* sp = self.data();
+    (const char)* np = needle.data();
     i32 limit = slen - nlen;
     i32 i = startPos;
     while (i <= limit)
@@ -603,7 +776,7 @@ i32 indexOf(string self, string needle)
 i32 indexOf(string self, i8 c)
 {
     i32 len = self.length();
-    (const char)* p = self._ptr;
+    (const char)* p = self.data();
     i32 i = 0;
     while (i < len)
     {
@@ -620,8 +793,8 @@ i32 lastIndexOf(string self, string needle)
     i32 nlen = needle.length();
     if (nlen == 0) return slen;
     if (nlen > slen) return -1;
-    (const char)* sp = self._ptr;
-    (const char)* np = needle._ptr;
+    (const char)* sp = self.data();
+    (const char)* np = needle.data();
     i32 i = slen - nlen;
     while (i >= 0)
     {
@@ -635,7 +808,7 @@ i32 lastIndexOf(string self, string needle)
 i32 lastIndexOf(string self, i8 c)
 {
     i32 len = self.length();
-    (const char)* p = self._ptr;
+    (const char)* p = self.data();
     i32 i = len - 1;
     while (i >= 0)
     {
@@ -657,7 +830,7 @@ bool startsWith(string self, string prefix)
     i32 plen = prefix.length();
     if (plen == 0) return true;
     if (plen > self.length()) return false;
-    return memcmp(self._ptr, prefix._ptr, (i64)plen) == 0;
+    return memcmp(self.data(), prefix.data(), (i64)plen) == 0;
 }
 
 // Return true if self ends with suffix (byte-level comparison).
@@ -667,7 +840,7 @@ bool endsWith(string self, string suffix)
     i32 selfLen = self.length();
     if (slen == 0) return true;
     if (slen > selfLen) return false;
-    return memcmp(self._ptr + (selfLen - slen), suffix._ptr, (i64)slen) == 0;
+    return memcmp(self.data() + (selfLen - slen), suffix.data(), (i64)slen) == 0;
 }
 
 // Lexicographic comparison using byte values and length.
@@ -680,7 +853,7 @@ i32 compare(string a, string b)
     i32 minLen = alen < blen ? alen : blen;
     if (minLen > 0)
     {
-        i32 r = memcmp(a._ptr, b._ptr, (i64)minLen);
+        i32 r = memcmp(a.data(), b.data(), (i64)minLen);
         if (r != 0) return r;
     }
     return alen - blen;
@@ -696,6 +869,18 @@ bool operator<(string a, string b)
 bool operator>(string a, string b)
 {
     return compare(a, b) > 0;
+}
+
+// Lexicographic less-than-or-equal.
+bool operator<=(string a, string b)
+{
+    return compare(a, b) <= 0;
+}
+
+// Lexicographic greater-than-or-equal.
+bool operator>=(string a, string b)
+{
+    return compare(a, b) >= 0;
 }
 
 // -- string_view ---------------------------------------------------------------
@@ -735,7 +920,7 @@ move string toString(string_view self)
 string_view* view(bond string* this)
 {
     string_view* sv = new string_view;
-    sv->_ptr = this->_ptr;
+    sv->_ptr = this->data();
     sv->_len = this->length();
     return sv;
 }
@@ -748,7 +933,7 @@ string_view* span(bond string* this, i32 start, i32 end)
     if (end > len) end = len;
     if (start > end) start = end;
     string_view* sv = new string_view;
-    sv->_ptr = this->_ptr + start;
+    sv->_ptr = this->data() + start;
     sv->_len = end - start;
     return sv;
 }
@@ -917,11 +1102,25 @@ struct stringbuilder
         _length = newLen;
     }
 
-    // Append a double formatted with %g (shortest decimal representation).
+    // Append a double using its shortest round-trip %g representation.
     void append(double d)
     {
         char* buf = new char[32];
-        i32 len = sprintf(buf, "%g", d);
+        i32 len = _formatDoubleRoundTrip(buf, d);
+        i32 newLen = _length + len;
+        _ensure(newLen + 1);
+        int i = 0;
+        while (i < len) { _data[_length + i] = buf[i]; i++; }
+        _data[newLen] = 0;
+        _length = newLen;
+        delete[] buf;
+    }
+
+    // Append a float using its shortest round-trip %g representation.
+    void append(float f)
+    {
+        char* buf = new char[32];
+        i32 len = _formatFloatRoundTrip(buf, f);
         i32 newLen = _length + len;
         _ensure(newLen + 1);
         int i = 0;
@@ -1006,7 +1205,7 @@ move string substring(string self, i32 start)
     if (start > slen) start = slen;
     i32 len = slen - start;
     char* buf = new char[len + 1];
-    (const char)* src = self._ptr + start;
+    (const char)* src = self.data() + start;
     i32 i = 0;
     while (i < len) { buf[i] = src[i]; i++; }
     buf[len] = 0;
@@ -1020,9 +1219,9 @@ move string substring(string self, i32 start, i32 len)
     if (start < 0) start = 0;
     if (start > slen) start = slen;
     if (len < 0) len = 0;
-    if (start + len > slen) len = slen - start;
+    if (len > slen - start) len = slen - start;
     char* buf = new char[len + 1];
-    (const char)* src = self._ptr + start;
+    (const char)* src = self.data() + start;
     i32 i = 0;
     while (i < len) { buf[i] = src[i]; i++; }
     buf[len] = 0;
@@ -1037,9 +1236,9 @@ move string replace(string self, string oldVal, string newVal)
     i32 olen = oldVal.length();
     if (olen == 0) return self.copy();
     i32 slen = self.length();
-    (const char)* sp = self._ptr;
-    (const char)* op = oldVal._ptr;
-    (const char)* np = newVal._ptr;
+    (const char)* sp = self.data();
+    (const char)* op = oldVal.data();
+    (const char)* np = newVal.data();
     i32 nlen = newVal.length();
     stringbuilder sb;
     i32 pos = 0;
@@ -1072,7 +1271,7 @@ move string toUpper(string self)
 {
     i32 len = self.length();
     char* buf = new char[len + 1];
-    (const char)* src = self._ptr;
+    (const char)* src = self.data();
     i32 i = 0;
     while (i < len)
     {
@@ -1090,7 +1289,7 @@ move string toLower(string self)
 {
     i32 len = self.length();
     char* buf = new char[len + 1];
-    (const char)* src = self._ptr;
+    (const char)* src = self.data();
     i32 i = 0;
     while (i < len)
     {
@@ -1107,7 +1306,7 @@ move string toLower(string self)
 move string trimStart(string self)
 {
     i32 len = self.length();
-    (const char)* src = self._ptr;
+    (const char)* src = self.data();
     i32 startIdx = 0;
     while (startIdx < len)
     {
@@ -1127,7 +1326,7 @@ move string trimStart(string self)
 move string trimEnd(string self)
 {
     i32 len = self.length();
-    (const char)* src = self._ptr;
+    (const char)* src = self.data();
     i32 endIdx = len;
     while (endIdx > 0)
     {
@@ -1146,7 +1345,7 @@ move string trimEnd(string self)
 move string trim(string self)
 {
     i32 len = self.length();
-    (const char)* src = self._ptr;
+    (const char)* src = self.data();
     i32 startIdx = 0;
     while (startIdx < len)
     {
@@ -1179,7 +1378,7 @@ move string padLeft(string self, i32 width)
     char* buf = new char[width + 1];
     i32 i = 0;
     while (i < pad) { buf[i] = ' '; i++; }
-    (const char)* src = self._ptr;
+    (const char)* src = self.data();
     i32 j = 0;
     while (j < len) { buf[pad + j] = src[j]; j++; }
     buf[width] = 0;
@@ -1193,7 +1392,7 @@ move string padRight(string self, i32 width)
     i32 len = self.length();
     if (len >= width) return self.copy();
     char* buf = new char[width + 1];
-    (const char)* src = self._ptr;
+    (const char)* src = self.data();
     i32 i = 0;
     while (i < len) { buf[i] = src[i]; i++; }
     while (i < width) { buf[i] = ' '; i++; }
@@ -1234,8 +1433,8 @@ move list<string> split(string self, string sep, bool removeEmpty)
         out.add(self.copy());
         return move out;
     }
-    (const char)* sp = self._ptr;
-    (const char)* dp = sep._ptr;
+    (const char)* sp = self.data();
+    (const char)* dp = sep.data();
     i32 pos = 0;
     while (pos <= slen)
     {
@@ -1269,7 +1468,7 @@ move list<string> split(string self, i8 sep)
 {
     list<string> out = default;
     i32 slen = self.length();
-    (const char)* sp = self._ptr;
+    (const char)* sp = self.data();
     i32 pos = 0;
     while (pos <= slen)
     {
@@ -1314,7 +1513,7 @@ move string join(string sep, list<string> parts)
         idx++;
     }
     char* buf = new char[total + 1];
-    (const char)* sepPtr = sep._ptr;
+    (const char)* sepPtr = sep.data();
     i32 pos = 0;
     idx = 0;
     while (idx < count)

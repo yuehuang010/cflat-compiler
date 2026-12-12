@@ -121,6 +121,7 @@ class queue<T>
         else
         {
             T value = move _data[_front];
+            _releaseAt(_front);
             _advance();
             return value;
         }

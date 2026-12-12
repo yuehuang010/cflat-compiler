@@ -1037,6 +1037,49 @@ int*[2][2] dixGlobalPointers;
 int srctypeTag(i64 value) { return 5; }
 int srctypeTag(u64 value) { return 6; }
 int srctypeTag(u32 value) { return 7; }
+int ternWideTag(u32 value) { return 3; }
+int ternWideTag(long value) { return 5; }
+int ternWideTag(i64 value) { return 6; }
+int ternWideTag(ulong value) { return 7; }
+long ternWideReturn(int condition, u32 value) { return condition ? value : -1L; }
+i64 ternWideReturnLL(int condition, u32 value) { return condition ? value : -1LL; }
+int ternWideLegs()
+{
+    u32 value = 7;
+    int condition = 0;
+    auto native = condition ? value : -1L;
+    long typed = condition ? value : -1L;
+    long reversed = 1 ? -1L : value;
+    auto wide = condition ? value : -1LL;
+    int passed = 0;
+    if const (__WINDOWS__)
+    {
+        passed += Test("native ternary u32 long type", typeof(condition ? value : -1L), "ulong");
+        passed += Test("native ternary auto long type", typeof(native), "ulong");
+        passed += Test("native ternary auto long value", (u64)native == 4294967295u, true);
+        passed += Test("native ternary typed long value", (i32)typed == -1, true);
+        passed += Test("native ternary reverse long value", (i32)reversed == -1, true);
+        passed += Test("native ternary long comparison", (condition ? value : -1L) < 0, false);
+        passed += Test("native ternary long overload", ternWideTag(condition ? value : -1L), 7);
+        passed += Test("native ternary return long", (i32)ternWideReturn(condition, value) == -1, true);
+    }
+    else
+    {
+        passed += Test("native ternary u32 long type", typeof(condition ? value : -1L), "long");
+        passed += Test("native ternary auto long type", typeof(native), "long");
+        passed += Test("native ternary auto long value", (i64)native == -1, true);
+        passed += Test("native ternary typed long value", (i64)typed == -1, true);
+        passed += Test("native ternary reverse long value", (i64)reversed == -1, true);
+        passed += Test("native ternary long comparison", (condition ? value : -1L) < 0, true);
+        passed += Test("native ternary long overload", ternWideTag(condition ? value : -1L), 5);
+        passed += Test("native ternary return long", (i64)ternWideReturn(condition, value) == -1, true);
+    }
+    passed += Test("native ternary i64 value", (i64)wide == -1, true);
+    passed += Test("native ternary i64 comparison", (condition ? value : -1LL) < 0, true);
+    passed += Test("native ternary i64 overload", ternWideTag(condition ? value : -1LL), 6);
+    passed += Test("native ternary return i64", ternWideReturnLL(condition, value) == -1, true);
+    return passed == 12 ? 0 : 1;
+}
 
 struct SpaceshipNative
 {
@@ -1374,20 +1417,21 @@ extern int main()
     srctypePassed += Test("native auto sizeof comparison", srctypeSize - 8 < 0 ? 1 : 0, 1);
     srctypePassed += Test("native auto sizeof overload", srctypeTag(srctypeSize), 5);
     if const (__WINDOWS__) {
-        // LLP64: long is int and ulong is uint, so the usual conversions stay 32-bit.
-        srctypePassed += Test("native auto shift type", typeof(srctypeShift), "int");
-        srctypePassed += Test("native auto xor type", typeof(srctypeXor), "u32");
-        srctypePassed += Test("native auto and type", typeof(srctypeAnd), "u32");
+        // LLP64: long is 32-bit, so uint ^ long is unsigned long (clang decltype).
+        srctypePassed += Test("native auto shift type", typeof(srctypeShift), "long");
+        srctypePassed += Test("native auto xor type", typeof(srctypeXor), "ulong");
+        srctypePassed += Test("native auto and type", typeof(srctypeAnd), "ulong");
         srctypePassed += Test("native auto unsigned overload", srctypeTag(srctypeAnd), 7);
     } else {
-        srctypePassed += Test("native auto shift type", typeof(srctypeShift), "i64");
-        srctypePassed += Test("native auto xor type", typeof(srctypeXor), "i64");
-        srctypePassed += Test("native auto and type", typeof(srctypeAnd), "u64");
+        srctypePassed += Test("native auto shift type", typeof(srctypeShift), "long");
+        srctypePassed += Test("native auto xor type", typeof(srctypeXor), "long");
+        srctypePassed += Test("native auto and type", typeof(srctypeAnd), "ulong");
         srctypePassed += Test("native auto unsigned overload", srctypeTag(srctypeAnd), 6);
     }
     srctypePassed += Test("native auto shift value", srctypeShift, 6);
     srctypePassed += Test("native auto xor value", srctypeXor, 5);
     srctypePassed += Test("native auto and value", srctypeAnd, 2);
+    if (ternWideLegs() != 0) return 314190;
     auto srctypeParen = (srctypeLong + 1);
     auto srctypeParen2 = ((srctypeLong * 2));
     srctypePassed += Test("native auto paren additive type", typeof(srctypeParen), "long");

@@ -7,6 +7,15 @@ void c_p2i_take_ulong(unsigned long* value);
 static inline int add3(int x) { return x + 3; }
 inline int add4(int x) { return x + 4; }
 #define ADD5(x) (add3(x) + 2)
+/* A function-like macro beside a same-name inline function: a call spelled NAME(...) expands
+   the macro; (NAME)(...), &NAME and NAME as a value name the function; #undef restores it. */
+static inline double CB_MACFN(double x) { return x + 1.0; }
+#define CB_MACFN(x) ((int)(x) * 1)
+static inline double CB_MACFN_SELF(double x) { return x + 1.0; }
+#define CB_MACFN_SELF(x) ((CB_MACFN_SELF)(x) * 2)
+static inline double CB_MACFN_UNDEF(double x) { return x + 1.0; }
+#define CB_MACFN_UNDEF(x) ((int)(x) * 1)
+#undef CB_MACFN_UNDEF
 /* A plain inline the program never names: only a static inline body takes its address, so the
    body is reached only transitively and must still bind the real symbol (C11 6.5.9). */
 typedef int (*cb_int_fn)(int);
@@ -44,6 +53,23 @@ struct CBF_CharShort
     short s;
     unsigned int b : 4;
 };
+
+typedef struct { unsigned int a : 3; } CBF_TypedefAnonOne;
+typedef struct { unsigned int a : 3; signed int b : 5; unsigned int c : 24; } CBF_TypedefAnonMixed;
+typedef struct { unsigned int a : 20; unsigned int b : 20; } CBF_TypedefAnonCross;
+typedef struct { unsigned int a : 3; unsigned int : 0; unsigned int b : 5; } CBF_TypedefAnonZero;
+typedef struct { unsigned int a : 3; unsigned int : 4; unsigned int b : 5; } CBF_TypedefAnonPad;
+typedef struct { struct { unsigned int a : 3; signed int b : 5; }; unsigned int c : 4; } CBF_TypedefAnonNested;
+typedef union { unsigned int a : 3; unsigned int b : 5; } CBF_TypedefAnonUnion;
+typedef struct { unsigned : 4; unsigned : 0; } CBF_CanonbitA;
+typedef struct { unsigned : 4; } CBF_CanonbitB;
+typedef struct { unsigned : 32; unsigned : 32; } CBF_CanonbitC;
+typedef struct { unsigned : 3; union { int i; float f; }; } CBF_CanonbitD;
+typedef struct { unsigned : 3; struct { int q; }; } CBF_CanonbitE;
+typedef struct { unsigned a : 20; unsigned b : 20; unsigned long long c : 40; } CBF_CanonbitF;
+typedef struct { int value; } CBF_CanonbitImportSentinel;
+struct CBF_NamedAnonNested { struct { unsigned int a : 3; signed int b : 5; }; };
+union CBF_NamedAnonNestedUnion { struct { unsigned int a : 3; signed int b : 5; }; };
 
 /* #pragma pack records: clang lays these out with MaxFieldAlignmentAttr, not PackedAttr. */
 #pragma pack(push, 1)
@@ -109,6 +135,25 @@ int cbf_mixed_check(struct CBF_Mixed v);
 int cbf_char_short_size(void);
 struct CBF_CharShort cbf_char_short_make(int c, unsigned a, int s, unsigned b);
 int cbf_char_short_check(struct CBF_CharShort v);
+int cbf_typedef_anon_one_size(void);
+int cbf_typedef_anon_one_value(CBF_TypedefAnonOne v);
+int cbf_typedef_anon_mixed_size(void);
+CBF_TypedefAnonMixed cbf_typedef_anon_mixed_make(void);
+int cbf_typedef_anon_mixed_check(CBF_TypedefAnonMixed v);
+unsigned int cbf_typedef_anon_mixed_raw(CBF_TypedefAnonMixed v);
+int cbf_typedef_anon_cross_size(void);
+int cbf_typedef_anon_cross_check(CBF_TypedefAnonCross v);
+int cbf_typedef_anon_zero_size(void);
+int cbf_typedef_anon_zero_check(CBF_TypedefAnonZero v);
+int cbf_typedef_anon_pad_size(void);
+int cbf_typedef_anon_pad_check(CBF_TypedefAnonPad v);
+int cbf_typedef_anon_nested_size(void);
+int cbf_typedef_anon_nested_check(CBF_TypedefAnonNested v);
+int cbf_typedef_anon_union_size(void);
+int cbf_typedef_anon_union_check_a(CBF_TypedefAnonUnion v);
+int cbf_typedef_anon_union_check_b(CBF_TypedefAnonUnion v);
+int cbf_named_anon_nested_check(struct CBF_NamedAnonNested v);
+int cbf_named_anon_nested_union_check(union CBF_NamedAnonNestedUnion v);
 int cbf_flex_int_size(void);
 int cbf_flex_int_offset(void);
 int cbf_flex_zero_size(void);
@@ -218,3 +263,10 @@ int c_negate(int x);                  /* defined in cinterop.c */
 /* Colliding name whose target has the SAME arity, so an alias that did not lose to the
    real declaration would be a live overload candidate for the call in leg 249. */
 #define c_alias_victim   c_negate
+
+typedef int C_TDCAST_Int;
+typedef double C_TDCAST_Double;
+typedef int* C_TDCAST_IntPtr;
+typedef struct C_TDCAST_Record { int value; } C_TDCAST_Record;
+typedef C_TDCAST_Record* C_TDCAST_RecordPtr;
+typedef enum C_TDCAST_Enum { C_TDCAST_Zero = 0, C_TDCAST_Three = 3 } C_TDCAST_Enum;

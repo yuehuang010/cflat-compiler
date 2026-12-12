@@ -229,8 +229,10 @@ namespace cflat_cinterop
     // Ref-qualifier on a non-static C++ member function. The integer values are kept in the
     // clang-independent extraction record and in the backend caches.
     // RawCxxRecord::assignRefusedMask bits: clang refuses `dst = src` for that source kind.
+    // CxxAssignRefusedReferenceMember: the refusal is clang's implicit deletion from a reference member.
     enum CxxAssignRefused : uint8_t { CxxAssignRefusedLvalue = 1, CxxAssignRefusedConstLvalue = 2,
-                                      CxxAssignRefusedRvalue = 4, CxxAssignRefusedConstRvalue = 8 };
+                                      CxxAssignRefusedRvalue = 4, CxxAssignRefusedConstRvalue = 8,
+                                      CxxAssignRefusedReferenceMember = 16 };
     // RawCxxRecord::copyCtorRefusedMask bits: clang refuses `T t = src;` (low 3 bits), the
     // selected constructor is deleted (next 3 bits) or explicit (bits 7-9), per source kind;
     // RvalueMovePick: the refused xvalue pick is a move constructor.
@@ -305,6 +307,7 @@ namespace cflat_cinterop
         // Per pattern parameter "k/mask": pointer levels above the deduced U and their written volatile bits (or "-").
         std::string selectedCalleeWrittenLevels;
         std::string selectedCalleeOperator;  // operator spelling ("<<") when the selected callee is one
+        bool builtinComma = false;  // the wrapper body evaluates a built-in comma (no `operator,` picked)
         bool variadic = false;
         bool isCxx = false;
         bool isInline = false;
@@ -617,6 +620,8 @@ namespace cflat_cinterop
         std::string declHeader;
         bool isOpaqueForward = false;
         bool isPacked = false;
+        // Anonymous C typedefs exposed by named bit-fields can fall back to the old blob layout.
+        bool fallbackToBlobOnLayoutMismatch = false;
         uint64_t sizeBytes = 0;
         uint64_t alignBytes = 0;
         bool isTrivial = false;
@@ -798,6 +803,12 @@ namespace cflat_cinterop
         // Request-only marker: the object has a C++ record type and needs class binding first.
         bool isCxxClassObject = false;
         bool isInternalLinkage = false;  // C++ internal linkage: one object per import group
+        // C header `static`: CFlat owns one private object per program (not a C++ group static).
+        bool isCHeaderStatic = false;
+        // Initializer known: constantValue/floatValue, or stringValue when isStringInit.
+        bool hasStaticInit = false;
+        bool isStringInit = false;
+        std::string stringValue;
         uint64_t constInitHash = 0;      // internal const object: hash of its evaluated value
         // decltype request of an ENUMERATOR (ns::format_first_only, ios_base::beg): ctype names
         // its enum type, constantValue its value. Request-only; never cached as a global.

@@ -152,6 +152,242 @@ static void SplitForInitDeclarator(CFlatParser& parser, CFlatParser::ForDeclarat
     forDecl->children.insert(forDecl->children.begin() + 1, list);
 }
 
+// Relational re-reading of a misparsed generic argument list. ANTLR resolves `f(a < b, c % d, a >> 1)`
+// as the generic `a<b, c%d, a>` followed by `> 1`, and `f(a < b, c > (d))` as the call `a<b, c>(d)`.
+// C reads both as comparisons. A generic list in expression position with two or more entries is
+// re-read when the token after its `>` cannot follow a generic name (C#'s rule), or when it is `(`
+// and the name is a variable declared in an enclosing scope (a variable shadows a template, as in
+// C++). The `<` is retyped to RelationalLess and the enclosing argument / initializer list is
+// re-parsed in place; the re-read is kept only if it parses and spans exactly the same tokens.
+namespace
+{
+class SilentBailErrorStrategy : public antlr4::BailErrorStrategy
+{
+public:
+    void reportError(antlr4::Parser*, const antlr4::RecognitionException&) override {}
+};
+
+bool IsRelationalReparseUnit(antlr4::tree::ParseTree* node)
+{
+    if (!antlr4::RuleContext::is(*node)) return false;
+    const size_t rule = static_cast<antlr4::RuleContext*>(node)->getRuleIndex();
+    return rule == CFlatParser::RuleArgumentExpressionList || rule == CFlatParser::RuleInitializerList;
+}
+
+// Tokens that may follow a generic name in expression position: C#'s disambiguation set plus
+// CFlat's brace-init, scope, member and arm forms.
+bool TokenMayFollowGenericName(size_t type)
+{
+    switch (type)
+    {
+    case CFlatParser::LeftParen: case CFlatParser::RightParen:
+    case CFlatParser::LeftBracket: case CFlatParser::RightBracket:
+    case CFlatParser::LeftBrace: case CFlatParser::RightBrace:
+    case CFlatParser::Colon: case CFlatParser::Semi: case CFlatParser::Comma:
+    case CFlatParser::Dot: case CFlatParser::Question: case CFlatParser::QuestionDot:
+    case CFlatParser::Equal: case CFlatParser::NotEqual:
+    case CFlatParser::Or: case CFlatParser::Caret: case CFlatParser::AndAnd: case CFlatParser::OrOr:
+    case CFlatParser::And: case CFlatParser::DoubleColon: case CFlatParser::Arrow: case CFlatParser::FatArrow:
+        return true;
+    default:
+        return false;
+    }
+}
+
+const antlr4::Token* NextDefaultChannelToken(antlr4::TokenStream* tokens, size_t index)
+{
+    for (size_t i = index + 1; i < tokens->size(); ++i)
+    {
+        const antlr4::Token* token = tokens->get(i);
+        if (token->getChannel() == antlr4::Token::DEFAULT_CHANNEL)
+            return token;
+    }
+    return nullptr;
+}
+
+// The variable a plain declarator names, or nullptr for a function declarator.
+antlr4::tree::TerminalNode* DeclaratorVariableName(CFlatParser::DeclaratorContext* declarator)
+{
+    while (declarator != nullptr && declarator->children.size() == 1)
+    {
+        auto* direct = declarator->directDeclarator();
+        if (direct == nullptr) return nullptr;
+        if (direct->Identifier() != nullptr) return direct->Identifier();
+        declarator = direct->declarator();
+    }
+    return nullptr;
+}
+
+bool InitDeclaratorsName(CFlatParser::InitDeclaratorListContext* list, const std::string& name)
+{
+    if (list == nullptr) return false;
+    for (auto* init : list->initDeclarator())
+        if (auto* id = DeclaratorVariableName(init->declarator()); id != nullptr && id->getText() == name)
+            return true;
+    return false;
+}
+
+// Syntactic scope lookup: is `name` a variable declared before `use` in an enclosing block, a
+// parameter of the enclosing function or lambda, a for-loop variable, or a file-scope variable?
+bool NamesVisibleVariable(antlr4::tree::ParseTree* use, const std::string& name)
+{
+    antlr4::tree::ParseTree* child = use;
+    for (antlr4::tree::ParseTree* node = use->parent; node != nullptr; child = node, node = node->parent)
+    {
+        if (auto* block = dynamic_cast<CFlatParser::BlockItemListContext*>(node))
+        {
+            for (auto* item : block->blockItem())
+            {
+                if (item == child) break;
+                if (item->declaration() != nullptr && InitDeclaratorsName(item->declaration()->initDeclaratorList(), name))
+                    return true;
+            }
+        }
+        else if (auto* fn = dynamic_cast<CFlatParser::FunctionDefinitionContext*>(node))
+        {
+            if (fn->parameterTypeList() != nullptr)
+                for (auto* param : fn->parameterTypeList()->parameterList()->parameterDeclaration())
+                    if (auto* id = DeclaratorVariableName(param->declarator()); id != nullptr && id->getText() == name)
+                        return true;
+        }
+        else if (auto* lambda = dynamic_cast<CFlatParser::LambdaExpressionContext*>(node))
+        {
+            if (lambda->lambdaParamList() != nullptr)
+                for (auto* param : lambda->lambdaParamList()->lambdaParam())
+                    if (param->Identifier() != nullptr && param->Identifier()->getText() == name)
+                        return true;
+        }
+        else if (auto* loop = dynamic_cast<CFlatParser::IterationStatementContext*>(node))
+        {
+            if (loop->In() != nullptr && loop->Identifier() != nullptr && loop->Identifier()->getText() == name)
+                return true;
+            if (loop->forCondition() != nullptr && loop->forCondition()->forDeclaration() != nullptr
+                && InitDeclaratorsName(loop->forCondition()->forDeclaration()->initDeclaratorList(), name))
+                return true;
+        }
+        else if (auto* unit = dynamic_cast<CFlatParser::TranslationUnitContext*>(node))
+        {
+            for (auto* external : unit->externalDeclaration())
+                if (external->declaration() != nullptr && InitDeclaratorsName(external->declaration()->initDeclaratorList(), name))
+                    return true;
+        }
+    }
+    return false;
+}
+
+// A generic argument list in expression position that the relational reading should replace.
+bool IsMisparsedRelationalGenericList(CFlatParser& parser, CFlatParser::GenericTypeParametersContext* params)
+{
+    auto* list = params->typeParameterList();
+    if (list == nullptr || list->typeParameterEntry().size() < 2 || params->stop == nullptr) return false;
+    antlr4::tree::TerminalNode* name = nullptr;
+    if (auto* generic = dynamic_cast<CFlatParser::GenericIdentifierContext*>(params->parent))
+    {
+        auto* primary = dynamic_cast<CFlatParser::PrimaryExpressionContext*>(generic->parent);
+        if (primary == nullptr) return false;
+        if (primary->children.size() == 1) name = generic->Identifier();
+    }
+    else if (dynamic_cast<CFlatParser::PostfixExpressionContext*>(params->parent) == nullptr)
+        return false;
+    const antlr4::Token* follower = NextDefaultChannelToken(parser.getTokenStream(), params->stop->getTokenIndex());
+    if (follower == nullptr) return false;
+    if (!TokenMayFollowGenericName(follower->getType())) return true;
+    return follower->getType() == CFlatParser::LeftParen && name != nullptr
+        && NamesVisibleVariable(params, name->getText());
+}
+
+// First misparsed generic list owned by `unit` (nested argument / initializer lists and
+// compound statements are their own units), skipping `<` tokens already tried.
+CFlatParser::GenericTypeParametersContext* FindMisparsedRelationalGeneric(
+    CFlatParser& parser, antlr4::ParserRuleContext* unit, const std::vector<const antlr4::Token*>& tried)
+{
+    std::vector<antlr4::tree::ParseTree*> pending(unit->children.rbegin(), unit->children.rend());
+    while (!pending.empty())
+    {
+        antlr4::tree::ParseTree* node = pending.back();
+        pending.pop_back();
+        if (IsRelationalReparseUnit(node) || dynamic_cast<CFlatParser::CompoundStatementContext*>(node) != nullptr)
+            continue;
+        if (auto* params = dynamic_cast<CFlatParser::GenericTypeParametersContext*>(node);
+            params != nullptr && std::find(tried.begin(), tried.end(), params->start) == tried.end()
+            && IsMisparsedRelationalGenericList(parser, params))
+            return params;
+        pending.insert(pending.end(), node->children.rbegin(), node->children.rend());
+    }
+    return nullptr;
+}
+
+// Parser::_matchedEOF stays set after the whole-unit parse and would make exitRule stamp every
+// re-parsed context's stop with the token after it; reach it through a derived-class member pointer.
+struct MatchedEofAccess : CFlatParser
+{
+    static constexpr bool antlr4::Parser::* kFlag = &MatchedEofAccess::_matchedEOF;
+};
+
+// Re-parse `unit` from its first token with the parser state it was parsed in; on success the
+// fresh context replaces it in its parent and is returned.
+antlr4::ParserRuleContext* ReparseRelationalUnit(CFlatParser& parser, antlr4::ParserRuleContext* unit)
+{
+    auto* parent = dynamic_cast<antlr4::ParserRuleContext*>(unit->parent);
+    if (parent == nullptr || unit->start == nullptr || unit->stop == nullptr) return nullptr;
+    auto slot = std::find(parent->children.begin(), parent->children.end(), unit);
+    if (slot == parent->children.end()) return nullptr;
+    const size_t slotIndex = static_cast<size_t>(slot - parent->children.begin());
+    const size_t childCount = parent->children.size();
+    auto savedHandler = parser.getErrorHandler();
+    const size_t savedState = parser.getState();
+    antlr4::ParserRuleContext* savedContext = parser.getContext();
+    const size_t savedIndex = parser.getTokenStream()->index();  // fragment parsers check LA(1) afterwards
+    const bool savedMatchedEof = parser.*MatchedEofAccess::kFlag;
+    parser.*MatchedEofAccess::kFlag = false;
+    parser.setErrorHandler(std::make_shared<SilentBailErrorStrategy>());
+    parser.getTokenStream()->seek(unit->start->getTokenIndex());
+    parser.setContext(parent);
+    parser.setState(unit->invokingState);
+    antlr4::ParserRuleContext* fresh = nullptr;
+    try
+    {
+        if (dynamic_cast<CFlatParser::ArgumentExpressionListContext*>(unit) != nullptr)
+            fresh = parser.argumentExpressionList();
+        else
+            fresh = parser.initializerList();
+    }
+    catch (...)
+    {
+        fresh = nullptr;
+    }
+    parser.setContext(savedContext);
+    parser.setState(savedState);
+    parser.setErrorHandler(savedHandler);
+    parser.*MatchedEofAccess::kFlag = savedMatchedEof;
+    parser.getTokenStream()->seek(savedIndex);
+    // The re-parse attached its context to `parent`; drop it and put it in the old slot instead.
+    parent->children.resize(childCount);
+    if (fresh == nullptr || fresh->start != unit->start || fresh->stop != unit->stop) return nullptr;
+    parent->children[slotIndex] = fresh;
+    fresh->parent = parent;
+    fresh->invokingState = unit->invokingState;
+    return fresh;
+}
+
+antlr4::ParserRuleContext* NormalizeRelationalGenericUnit(CFlatParser& parser, antlr4::ParserRuleContext* unit)
+{
+    std::vector<const antlr4::Token*> tried;
+    while (auto* params = FindMisparsedRelationalGeneric(parser, unit, tried))
+    {
+        auto* less = dynamic_cast<antlr4::WritableToken*>(params->start);
+        if (less == nullptr || params->start->getType() != CFlatParser::Less) return unit;
+        tried.push_back(params->start);
+        less->setType(CFlatParser::RelationalLess);
+        if (auto* fresh = ReparseRelationalUnit(parser, unit))
+            unit = fresh;
+        else
+            less->setType(CFlatParser::Less);
+    }
+    return unit;
+}
+} // namespace
+
 void NormalizeForInitTree(CFlatParser& parser, antlr4::tree::ParseTree* root)
 {
     std::vector<antlr4::tree::ParseTree*> pending;
@@ -161,6 +397,8 @@ void NormalizeForInitTree(CFlatParser& parser, antlr4::tree::ParseTree* root)
         antlr4::tree::ParseTree* node = pending.back();
         pending.pop_back();
         if (!antlr4::RuleContext::is(*node)) continue;
+        if (IsRelationalReparseUnit(node))
+            node = NormalizeRelationalGenericUnit(parser, static_cast<antlr4::ParserRuleContext*>(node));
         auto* ctx = static_cast<antlr4::RuleContext*>(node);
         if (ctx->getRuleIndex() == CFlatParser::RuleForDeclaration)
             SplitForInitDeclarator(parser, static_cast<CFlatParser::ForDeclarationContext*>(ctx));
@@ -3268,6 +3506,7 @@ bool LLVMBackend::Compile(const ArgParser& args, const std::string& inputOverrid
         ForwardRefScanner scanner(this);
         scanner.SetTokens(&tokens);
         {
+            QuietConstantIntegerFoldDiagnostics quietConstantFolds;
             llvm::TimeTraceScope scanScope("ForwardRefScan", sourceFileName);
             if (verbose) std::cout << std::format("[verbose] forward-ref scan ({})\n", sourceFileName);
             scanner.ValidateIsolatedIntegralPointerCasts(computeUnit);
@@ -4610,6 +4849,7 @@ bool LLVMBackend::CompileImportedFile(const std::string& importingFilePath, cons
         ForwardRefScanner scanner(this);
         scanner.SetTokens(tokensPtr);
         {
+            QuietConstantIntegerFoldDiagnostics quietConstantFolds;
             llvm::TimeTraceScope scanScope("ForwardRefScan", importFilename);
             if (verbose) std::cout << std::format("[verbose]   forward-ref scan: {}\n", importFilename);
             scanner.ValidateIsolatedIntegralPointerCasts(computeUnit);
@@ -5653,6 +5893,7 @@ bool LLVMBackend::Analyze(const std::string& filePath,
         ForwardRefScanner scanner(this);
         scanner.SetTokens(&tokens);
         {
+            QuietConstantIntegerFoldDiagnostics quietConstantFolds;
             llvm::TimeTraceScope scanScope("ForwardRefScan", sourceFileName);
             scanner.ValidateIsolatedIntegralPointerCasts(computeUnit);
             // Generic interface templates first: a use like Container<int> must not be
@@ -6005,6 +6246,7 @@ void LLVMBackend::ResetForReanalysis()
     cxxFunctionMacros_.clear();
     cxxVariadicMacros_.clear();
     cMacroDefs_.clear();
+    cMacroShadowTemplates_.clear();
     cxxVariadicArityEmitted_.clear();
     importedCxxFunctionMacros_.clear();
     cxxMacroExpansionZeroCache_.clear();
@@ -6341,6 +6583,7 @@ void LLVMBackend::ResetForReanalysis()
     returnBlockTable.clear();
     compileTimeMacros.clear();
     constGlobalInts_.clear();
+    constGlobalIntTypes_.clear();
     sourceOrderedIfConstDecisions_.clear();
     constGlobalFPs_.clear();
     stringLiteralLenByPtr.clear();
@@ -6474,6 +6717,7 @@ void LLVMBackend::ResetForReanalysis()
     lastCxxRequestClangRejected_ = false;
     lastCxxVariadicCtorClangRefused_ = false;
     lastCxxBraceLifetimeRefused_ = false;
+    lastCxxBraceFunctionWrapper_.clear();
     // Left non-zero by an aborted compile mid-ternary, this would wrongly suppress the deref
     // guard for the next file's straight-line code.
     suppressExplicitNullDerefGuard_ = 0;

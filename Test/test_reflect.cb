@@ -315,6 +315,19 @@ bool floatNear(float a, float b)
 }
 
 // Helpers for typeof-on-auto: the inferred type should follow the return type.
+// Missing / null / wrong-kind nested objects and arrays keep the field default; fromJson and
+// fromXml used to call through the default (null) IJSON / IJSONArray and crash. Doubles read at
+// double precision; every list integer width reads back.
+struct RsInner { int a = 7; };
+enum RsCol : u8 { RsA = 1, RsB = 2 };
+struct RsOuter {
+    int i = 0; RsInner inner = default; list<int> li = default; list<RsInner> lin = default;
+    int keep = 5; double d = 2.5; i8 a8 = 0; u16 b16 = 0; i8 tail = 0;
+    list<double> ld = default; list<i64> l64 = default; bool flag = true; string tag = "t";
+    u8 ub = 22; i64 big = 33; u64 ubig = 44; RsCol col = RsCol.RsB;
+};
+struct RsLists { list<u64> lu = default; list<bool> lb = default; list<string> ls = default; list<RsOuter> lo = default; };
+
 i64   retI64()   { return 5; }
 float retFloat() { return 1.0f; }
 
@@ -932,6 +945,105 @@ extern int main()
         move JsonNode* doc = JsonParser.parse("42");
         total++; passed += Test("json_toplevel_scalar_absent_key", doc.getInt("nope"), 0);
         delete doc;
+    }
+    // reflect_set on missing / null / wrong-kind objects and arrays: no crash, defaults kept.
+    {
+        RsOuter m = JsonBuilder.fromJson<RsOuter>("{\"i\": 3}");
+        total++; passed += Test("fromJson_missing_nested", m.i * 100 + m.inner.a * 10 + m.li.count(), 370);
+        total++; passed += Test("fromJson_missing_scalar_default", m.keep, 5);
+        RsOuter n = JsonBuilder.fromJson<RsOuter>("{\"i\": 3, \"inner\": null, \"li\": null, \"lin\": null}");
+        total++; passed += Test("fromJson_null_nested", n.i * 100 + n.inner.a * 10 + n.li.count() + n.lin.count(), 370);
+        RsOuter w = JsonBuilder.fromJson<RsOuter>("{\"i\": 3, \"inner\": 5, \"li\": {\"x\": 1}, \"lin\": [1, {\"a\": 2}, null]}");
+        total++; passed += Test("fromJson_wrongkind_nested", w.i * 100 + w.inner.a * 10 + w.li.count(), 370);
+        total++; passed += Test("fromJson_wrongkind_list_elem", w.lin.count() * 10 + w.lin[1].a, 32);
+        RsOuter x = XmlBuilder.fromXml<RsOuter>("<RsOuter><i>3</i></RsOuter>");
+        total++; passed += Test("fromXml_missing_nested", x.i * 100 + x.inner.a * 10 + x.li.count() + x.keep * 1000, 5370);
+        RsOuter t = JsonBuilder.fromJson<RsOuter>("{\"i\": 3, \"inner\": {\"a\": 4");
+        total++; passed += Test("fromJson_truncated_nested", t.i * 10 + t.inner.a, 34);
+        // Null and wrong-kind scalars keep their defaults too (number / bool / string must match).
+        RsOuter sn = JsonBuilder.fromJson<RsOuter>("{\"keep\": null, \"d\": null, \"flag\": null, \"tag\": null}");
+        total++; passed += Test("fromJson_null_scalar", sn.keep == 5 && sn.d == 2.5 && sn.flag && sn.tag == "t", true);
+        RsOuter sw = JsonBuilder.fromJson<RsOuter>("{\"keep\": \"9\", \"d\": [1], \"flag\": 1, \"tag\": 4, \"i\": 3.7}");
+        total++; passed += Test("fromJson_wrongkind_scalar", sw.keep == 5 && sw.d == 2.5 && sw.flag && sw.tag == "t" && sw.i == 0, true);
+        RsOuter xw = XmlBuilder.fromXml<RsOuter>("<RsOuter><keep>abc</keep><d>1e</d><flag>yes</flag><tag><x>1</x></tag><i>3</i></RsOuter>");
+        total++; passed += Test("fromXml_wrongkind_scalar", xw.keep == 5 && xw.d == 2.5 && xw.flag && xw.tag == "t" && xw.i == 3, true);
+        // XML numbers: surrounding whitespace, sign and dot forms, INF / NaN read as numbers.
+        RsOuter xs = XmlBuilder.fromXml<RsOuter>("<RsOuter><keep>\n  7\n</keep><d> +.5 </d><flag> true </flag><i>5.</i></RsOuter>");
+        total++; passed += Test("fromXml_number_forms", xs.keep == 7 && xs.d == 0.5 && xs.flag && xs.i == 5, true);
+        double zero = 0.0;
+        RsOuter xi = default; xi.d = -1.0 / zero; xi.ld.add(1.0 / zero); xi.ld.add(zero / zero);
+        RsOuter xb = XmlBuilder.fromXml<RsOuter>(XmlBuilder.toXml(xi, "RsOuter"));
+        total++; passed += Test("fromXml_inf_nan_roundtrip",
+            xb.d == xi.d && xb.ld.count() == 2 && xb.ld[0] == xi.ld[0] && xb.ld[1] != xb.ld[1], true);
+        // Integer fields store only integral, in-range values (JSON and XML); otherwise the default stays.
+        RsOuter ji = JsonBuilder.fromJson<RsOuter>("{\"keep\": 2.0, \"ub\": 1e2, \"big\": -9223372036854775808, \"ubig\": 18446744073709551615, \"col\": 1}");
+        total++; passed += Test("fromJson_int_integral", ji.keep == 2 && ji.ub == 100 && ji.big == -9223372036854775807 - 1
+            && ji.ubig == 18446744073709551615 && ji.col == RsCol.RsA, true);
+        RsOuter jo = JsonBuilder.fromJson<RsOuter>("{\"keep\": 2.9, \"ub\": 300, \"big\": 9223372036854775808, \"ubig\": -1, \"col\": 256}");
+        total++; passed += Test("fromJson_int_nonintegral_range", jo.keep == 5 && jo.ub == 22 && jo.big == 33 && jo.ubig == 44
+            && jo.col == RsCol.RsB, true);
+        RsOuter xii = XmlBuilder.fromXml<RsOuter>("<RsOuter><keep>1e3</keep><ub> 5. </ub><big>-.5e1</big><ubig>18446744073709551615</ubig><col>1</col></RsOuter>");
+        total++; passed += Test("fromXml_int_integral", xii.keep == 1000 && xii.ub == 5 && xii.big == -5
+            && xii.ubig == 18446744073709551615 && xii.col == RsCol.RsA, true);
+        RsOuter xo = XmlBuilder.fromXml<RsOuter>("<RsOuter><keep>.5</keep><ub>-1</ub><big>inf</big><ubig>nan</ubig><col>300</col></RsOuter>");
+        total++; passed += Test("fromXml_int_nonintegral_range", xo.keep == 5 && xo.ub == 22 && xo.big == 33 && xo.ubig == 44
+            && xo.col == RsCol.RsB, true);
+        // Unsigned values above the signed range are written unsigned and read back.
+        RsOuter ur = default; ur.ub = 200; ur.ubig = 18446744073709551615;
+        RsOuter urj = JsonBuilder.fromJson<RsOuter>(JsonBuilder.toJson(ur));
+        RsOuter urx = XmlBuilder.fromXml<RsOuter>(XmlBuilder.toXml(ur, "RsOuter"));
+        total++; passed += Test("json_xml_unsigned_roundtrip", urj.ub == 200 && urj.ubig == ur.ubig && urx.ub == 200 && urx.ubig == ur.ubig, true);
+        // JSON integer literals outside the i64 / u64 range never fit an integer field.
+        RsOuter jb = JsonBuilder.fromJson<RsOuter>("{\"big\": -9223372036854775809, \"ubig\": 18446744073709551616, \"d\": -9223372036854775809}");
+        total++; passed += Test("fromJson_int_literal_overflow", jb.big == 33 && jb.ubig == 44 && jb.d == -9223372036854775808.0, true);
+    }
+    // Doubles and every list integer width round-trip exactly; narrow fields do not clobber neighbours.
+    {
+        RsOuter r = default;
+        r.d = 0.3; r.ld.add(1.1); r.ld.add(1e-5); r.ld.add(-0.0); r.l64.add(9000000000); r.a8 = -5; r.b16 = 60000; r.tail = 99;
+        RsOuter j = JsonBuilder.fromJson<RsOuter>(JsonBuilder.toJson(r));
+        total++; passed += Test("fromJson_double_exact", j.d == 0.3 && j.ld[0] == 1.1 && j.ld[1] == 1e-5, true);
+        total++; passed += Test("fromJson_negative_zero", j.ld.count() == 3 && j.ld[2] == 0.0 && 1.0 / j.ld[2] < 0.0, true);
+        total++; passed += Test("fromJson_list_i64", j.l64.count() == 1 && j.l64[0] == (i64)9000000000, true);
+        total++; passed += Test("fromJson_narrow_fields", (int)j.a8 * 10000 + (int)j.b16 + (int)j.tail * 100000, 9910000);
+        RsOuter x = XmlBuilder.fromXml<RsOuter>(XmlBuilder.toXml(r, "RsOuter"));
+        total++; passed += Test("fromXml_double_exact", x.d == 0.3 && x.ld[0] == 1.1 && x.ld[1] == 1e-5 && 1.0 / x.ld[2] < 0.0, true);
+        total++; passed += Test("fromXml_list_i64", x.l64.count() == 1 && x.l64[0] == (i64)9000000000, true);
+    }
+    // List elements follow the scalar rule: an element not of the element kind (integral and in range
+    // for integers, not an overflowed literal) is skipped and the rest still fill.
+    {
+        RsOuter j = JsonBuilder.fromJson<RsOuter>("{\"l64\":[-9223372036854775809,1,-9223372036854775808,2.5,\"x\",3],\"li\":[1.5,4294967296,9,2147483648,1e3]}");
+        total++; passed += Test("fromJson_list_i64_skip", j.l64.count() == 3 && j.l64[0] == 1 && j.l64[1] == -9223372036854775807 - 1 && j.l64[2] == 3, true);
+        total++; passed += Test("fromJson_list_int_skip", j.li.count() == 2 && j.li[0] == 9 && j.li[1] == 1000, true);
+        RsLists k = JsonBuilder.fromJson<RsLists>("{\"lu\":[18446744073709551616,18446744073709551615,-1,7],\"lb\":[true,1,null,false],\"ls\":[\"s\",1,null,\"t\"],\"lo\":[{\"l64\":[1,1e30,2]},{\"l64\":[-9223372036854775809,5]}]}");
+        total++; passed += Test("fromJson_list_u64_skip", k.lu.count() == 2 && k.lu[0] == 18446744073709551615 && k.lu[1] == 7, true);
+        total++; passed += Test("fromJson_list_bool_string_skip", k.lb.count() == 2 && k.lb[0] && !k.lb[1] && k.ls.count() == 2 && k.ls[1] == "t", true);
+        total++; passed += Test("fromJson_list_nested_skip", k.lo.count() == 2 && k.lo[0].l64.count() == 2 && k.lo[0].l64[1] == 2 && k.lo[1].l64.count() == 1 && k.lo[1].l64[0] == 5, true);
+        RsLists x = XmlBuilder.fromXml<RsLists>("<RsLists><lu><i>-1</i><i>18446744073709551616</i><i> 1e3 </i></lu><lo><i><l64><i>3</i><i>3.5</i></l64><li><i>x</i><i>4294967296</i><i>7</i></li></i></lo></RsLists>");
+        total++; passed += Test("fromXml_list_skip", x.lu.count() == 1 && x.lu[0] == 1000 && x.lo.count() == 1 && x.lo[0].l64.count() == 1 && x.lo[0].l64[0] == 3 && x.lo[0].li.count() == 1 && x.lo[0].li[0] == 7, true);
+    }
+    // JSON parser: \u escapes (surrogate pair -> 4-byte UTF-8), \b, \f, strtod-exact numbers.
+    {
+        move JsonNode* doc = JsonParser.parse("{\"s\": \"a\\u0041\\b\\f\\/\\u00e9\\ud83d\\ude00\\ud800z\", \"a\": 0.3, \"c\": 1e-5}");
+        string s = doc.getString("s");
+        stringbuilder want; want.append("aA"); want.appendChar(8); want.appendChar(12); want.append("/");
+        want.appendChar((i8)0xC3); want.appendChar((i8)0xA9);                                    // U+00E9
+        want.appendChar((i8)0xF0); want.appendChar((i8)0x9F); want.appendChar((i8)0x98); want.appendChar((i8)0x80); // U+1F600
+        want.appendChar((i8)0xEF); want.appendChar((i8)0xBF); want.appendChar((i8)0xBD); want.append("z");     // lone -> U+FFFD
+        string wants = want.toString();
+        total++; passed += Test("json_unicode_escapes", s == wants, true);
+        total++; passed += Test("json_strtod_exact", doc.getDouble("a") == 0.3 && doc.getDouble("c") == 1e-5, true);
+        delete doc;
+    }
+    // JSON writer escapes control bytes as \u00XX; the string round-trips.
+    {
+        stringbuilder sb; sb.append("q"); sb.appendChar(1); sb.appendChar(31); sb.appendChar(8); sb.append("z");
+        AllPrimitives ap = default; ap.s = sb.toString();
+        string js = JsonBuilder.toJson(ap);
+        total++; passed += Test("toJson_control_escape", js.contains("q\\u0001\\u001f\\u0008z"), true);
+        AllPrimitives back = JsonBuilder.fromJson<AllPrimitives>(js);
+        total++; passed += Test("json_control_roundtrip", back.s == ap.s, true);
     }
 
     printf("%d/%d tests passed.\n", passed, total);

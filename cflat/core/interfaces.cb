@@ -229,6 +229,13 @@ interface IReflector {
     void endArray();
 };
 
+// Optional companion to IReflector: reflect() sends unsigned 64-bit fields through visitUInt when
+// the visitor implements it, so values above INT64_MAX are not written negative.
+interface IReflectorUInt {
+    // Visit a named unsigned 64-bit field.
+    void visitUInt(string name, u64 value);
+};
+
 // Read-only view of a JSON array - element count and typed element access.
 interface IJSONArray {
     // Number of elements in the array.
@@ -270,6 +277,42 @@ interface IJSON {
     // Value of the key as a nested array.
     IJSONArray getArray(string key);
 };
+
+// Optional companion to IJSON: whether a key holds a value of a scalar kind. reflect_set casts
+// its source to it; a source without it is gated by hasField alone.
+interface IJSONKinds {
+    // True if `key` holds a value of `kind`: 1 number, 2 bool, 3 string, 0x100 | bits an integral
+    // number in range of a signed `bits`-wide integer, 0x200 | bits the same for unsigned.
+    bool hasKind(string key, int kind);
+    // The same for element `index` of an array.
+    bool hasKindAt(int index, int kind);
+};
+
+// Sign and magnitude of `v` when it is an integral double below 2^64 in magnitude.
+bool _jsonDoubleIntegral(double v, bool* neg, u64* mag)
+{
+    if (v != v) return false;
+    double a = v < 0 ? -v : v;
+    if (a >= 18446744073709551616.0) return false;
+    if (a < 9223372036854775808.0 && (double)(i64)a != a) return false;
+    *neg = v < 0;
+    *mag = (u64)a;
+    return true;
+}
+
+// True if the integer -mag (neg) or mag fits integer kind 0x100 | bits / 0x200 | bits.
+bool _jsonIntegralFits(bool neg, u64 mag, int kind)
+{
+    int bits = kind & 0xFF;
+    if ((kind & 0x200) != 0)
+    {
+        if (neg) return mag == 0;
+        if (bits >= 64) return true;
+        return mag <= ((u64)1 << bits) - 1;
+    }
+    u64 lim = (u64)1 << (bits - 1);
+    return neg ? mag <= lim : mag < lim;
+}
 
 // Contract for types that can be destructured as a fixed-length tuple.
 // T... is the ordered list of element types; get() returns all elements as a tuple.

@@ -394,6 +394,11 @@ elseif(UNIX)
   # find_package(Threads) + LLVM's interface libs cover most; filled in Stage 2.
   find_package(Threads REQUIRED)
   target_link_libraries(cflat PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+  if(APPLE)
+    # 12 MB main-thread stack (default 8 MB): one `?:` level is ~200 KB, so the 30-deep chains in
+    # test_operators sat at the edge and failed with env size; 100-deep still hits the headroom guard.
+    target_link_options(cflat PRIVATE "-Wl,-stack_size,0xC00000")
+  endif()
 endif()
 
 if(CFLAT_USE_MIMALLOC)

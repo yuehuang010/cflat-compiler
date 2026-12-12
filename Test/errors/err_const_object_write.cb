@@ -94,3 +94,22 @@ const int c01TypeN = 9;
 expect_error("generic argument for value parameter 'N' in template 'C01EBuf' has the wrong kind") {
     int c01EnumShadow() { enum c01TypeN : int { A = 3 }; const int k = c01TypeN + 1; C01EBuf<int, k> b = default; return b.cap(); }
 }
+
+// A bit-field of a const object is read-only as well: ++/--, compound and plain writes are judged
+// on its storage word (clang refuses all of them). Pre-fix: ++ was accepted, `-=` / `=` too.
+struct C01Bits { u32 u : 3; int s : 5; int x = 0; };
+expect_error("cannot increment 'cb.u': 'cb' is const") {
+    int c01BitInc() { const C01Bits cb = default; cb.u++; return 0; }
+}
+expect_error("cannot decrement 'cp->s': it is reached through a pointer to const ('cp')") {
+    int c01BitDecPtr(const C01Bits* cp) { cp->s--; return 0; }
+}
+expect_error("cannot modify 'cb.u': 'cb' is const") {
+    int c01BitCompound() { const C01Bits cb = default; cb.u -= 1; return 0; }
+}
+expect_error("cannot assign to 'cb.s': 'cb' is const") {
+    int c01BitAssign() { const C01Bits cb = default; cb.s = 2; return 0; }
+}
+expect_error("method 'bump' is declared const but writes 'u'") {
+    struct C01BitsM { u32 u : 3; void bump() const { u++; } };
+}

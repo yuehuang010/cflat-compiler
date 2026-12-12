@@ -1,0 +1,13 @@
+// A narrow hex escape above 0xFF cannot fit one byte (clang: "hex escape sequence out of range").
+// Refused with LogError at the literal. A long hex run must refuse cleanly, not throw from stoi.
+// Wide literals keep their prior value. Each leg is scoped.
+
+extern int main()
+{
+    expect_error("hex escape sequence out of range") {
+        string s = "\x100";
+    }
+    expect_error("hex escape sequence out of range") {
+        string s = "\x123456789abcdef0123";
+    }
+}

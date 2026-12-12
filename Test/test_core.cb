@@ -14,6 +14,47 @@ import "cruntime.cb";
 import "application.cb";
 import "staticview_import_store.cb";
 
+enum NstrEU8 : u8 { R = 1, G = 2 };
+enum NstrEI16 : i16 { N = -5, P = 2 };
+enum NstrEInt : int { V = 7 };
+
+struct NstrFields
+{
+    bool boolValue = default;
+    char charValue = default;
+    i8 i8Value = default;
+    u8 u8Value = default;
+    i16 i16Value = default;
+    u16 u16Value = default;
+    short shortValue = default;
+    i32 i32Value = default;
+    u32 u32Value = default;
+    int intValue = default;
+    long longValue = default;
+    ulong ulongValue = default;
+    i64 i64Value = default;
+    u64 u64Value = default;
+    i128 i128Value = default;
+    u128 u128Value = default;
+    float floatValue = default;
+    NstrEU8 eu8Value = default;
+    NstrEI16 ei16Value = default;
+    NstrEInt eintValue = default;
+};
+
+int NstrPickInt(const char* text) { return -1; }
+int NstrPickInt(int value) { return 1000 + value; }
+int NstrPickLong(const char* text) { return -1; }
+int NstrPickLong(long value) { return 2000 + (int)value; }
+int NstrPickDouble(const char* text) { return -1; }
+int NstrPickDouble(double value) { return 3000 + (int)value; }
+int NstrPointerInt(const char* text) { return 11; }
+int NstrPointerInt(int value) { return 12; }
+int NstrPointerLong(const char* text) { return 21; }
+int NstrPointerLong(long value) { return 22; }
+int NstrPointerDouble(const char* text) { return 31; }
+int NstrPointerDouble(double value) { return 32; }
+
 struct T74NativeDefault { int value = 31; };
 T74NativeDefault[2] t74NativeDefault;
 struct T74NativeTrivial { int value; };
@@ -35,6 +76,43 @@ struct Tracked
     {
         g_dtor_count++;
     }
+};
+
+int g_dict_missing_value_allocs = 0;
+int g_dict_missing_value_frees = 0;
+int g_dict_missing_owned_allocs = 0;
+int g_dict_missing_owned_frees = 0;
+
+struct DictMissingValue
+{
+    int value = 0;
+    unique int* owned = nullptr;
+    ~DictMissingValue() { if (owned != nullptr) g_dict_missing_value_frees++; }
+};
+
+struct DictMissingConst
+{
+    const int tag = 7;
+    int value = 0;
+    ~DictMissingConst() { }
+};
+
+struct DictConstRead
+{
+    dictionary<string, int> values = default;
+    int read(string key) const { return values.get(key); }
+};
+
+int dictConstPointerRead(const dictionary<string, int>* values)
+{
+    return values.get("nope") + values.get("k");
+}
+
+struct DictMissingOwned
+{
+    int value = 0;
+    DictMissingOwned() { g_dict_missing_owned_allocs++; }
+    ~DictMissingOwned() { g_dict_missing_owned_frees++; }
 };
 
 struct FixedBuf
@@ -686,6 +764,108 @@ int testDictionary()
     passed += Test("dict big contains 0",  big.contains(0),  true);
     passed += Test("dict big contains 50", big.contains(50), false);
 
+    return passed;
+}
+
+int testDictionaryMissingReset()
+{
+    int passed = 0;
+    {
+        dictionary<string, int> d = default;
+        d["three"] = 3;
+        passed += Test("dict operator[] miss inserts int", d.count() == 1 && d.get("three") == 3 && d.get("nope") == 0 && d.get("later") == 0 && d.count() == 1, true);
+    }
+    {
+        dictionary<string, string> d = default;
+        d["three"] = "bad";
+        passed += Test("dict operator[] miss inserts string", d.count() == 1 && d.get("three") == "bad" && d.get("nope") == "" && d.get("later") == "", true);
+    }
+    {
+        dictionary<string, DictMissingConst> d = default;
+        d["three"].value = 73;
+        DictMissingConst first = d.get("nope");
+        DictMissingConst second = d.get("later");
+        passed += Test("dict get miss const-field value default", d.count() == 1 && d.get("three").value == 73 && first.value == 0 && second.value == 0 && first.tag == 7 && second.tag == 7, true);
+    }
+    g_dict_missing_value_allocs = 0;
+    g_dict_missing_value_frees = 0;
+    {
+        dictionary<string, DictMissingValue> d = default;
+        d["three"].value = 73;
+        g_dict_missing_value_allocs++;
+        d["three"].owned = new int(73);
+        int firstValue = d["nope"].value;
+        bool secondNull = d.get("later").owned == nullptr;
+        passed += Test("dict operator[] miss inserts dtor value", d.count() == 2 && firstValue == 0 && secondNull && d["three"].value == 73 && g_dict_missing_value_frees == 0, true);
+    }
+    passed += Test("dict missed dtor value allocation balanced", g_dict_missing_value_allocs, g_dict_missing_value_frees);
+    g_dict_missing_owned_allocs = 0;
+    g_dict_missing_owned_frees = 0;
+    {
+        dictionary<string, unique DictMissingOwned*> d = default;
+        d["three"] = new DictMissingOwned();
+        bool firstNull = d["nope"] == nullptr;
+        bool secondNull = d.get("later") == nullptr;
+        passed += Test("dict operator[] miss inserts unique null", d.count() == 2 && firstNull && secondNull && d["three"] != nullptr && g_dict_missing_owned_frees == 0, true);
+    }
+    passed += Test("dict missed unique allocations balanced", g_dict_missing_owned_allocs, g_dict_missing_owned_frees);
+    {
+        dictionary<string, int> d = default;
+        d.add("one", 1);
+        int r = d["zzz"];
+        passed += Test("dict operator[] read miss inserts default", d.count() == 2 && r == 0 && d.contains("zzz"), true);
+    }
+    {
+        DictConstRead holder = default;
+        holder.values.add("k", 4);
+        passed += Test("dict get on const receiver method", holder.read("nope") + holder.read("k"), 4);
+        dictionary<string, int> d = default;
+        d.add("k", 4);
+        passed += Test("dict get on const pointer parameter", dictConstPointerRead(&d), 4);
+    }
+    return passed;
+}
+
+int testQueueStackTrackedRelease()
+{
+    int passed = 0;
+    int queueSum = 0;
+    g_dtor_count = 0;
+    {
+        queue<Tracked> q = default;
+        int i = 1;
+        while (i <= 10) { Tracked x = default; x._val = i; q.enqueue(move x); i++; }
+        while (!q.isEmpty()) { Tracked x = q.dequeue(); queueSum += x._val; }
+    }
+    int queueDtors = g_dtor_count;
+    passed += Test("queue tracked values after dequeue", queueSum, 55);
+    passed += Test("queue tracked slot destructors", queueDtors, 50);
+
+    int stackSum = 0;
+    g_dtor_count = 0;
+    {
+        stack<Tracked> s = default;
+        int i = 1;
+        while (i <= 10) { Tracked x = default; x._val = i; s.push(move x); i++; }
+        while (!s.isEmpty()) { Tracked x = s.pop(); stackSum += x._val; }
+    }
+    int stackDtors = g_dtor_count;
+    passed += Test("stack tracked values after pop", stackSum, 55);
+    passed += Test("stack tracked slot destructors", stackDtors, 50);
+
+    int listSum = 0;
+    g_dtor_count = 0;
+    {
+        list<Tracked> l = default;
+        int i = 1;
+        while (i <= 10) { Tracked x = default; x._val = i; l.add(move x); i++; }
+        while (l.count() > 0) { Tracked x = l.take(0); listSum += x._val; }
+    }
+    int listDtors = g_dtor_count;
+    passed += Test("list take tracked values", listSum, 55);
+    passed += Test("list take tracked destructor reference", listDtors, 50);
+    passed += Test("queue tracked destructors match list take", queueDtors, listDtors);
+    passed += Test("stack tracked destructors match list take", stackDtors, listDtors);
     return passed;
 }
 
@@ -1681,6 +1861,37 @@ class StringColor : IString
     }
 };
 
+string InterpcatMake() { return "m"; }
+int interpcatStringAllocCount = 0;
+void* interpcatStringAllocPtr = nullptr;
+int interpcatStringMatchedFreeCount = 0;
+void interpcatStringAuditAlloc(void* p, u64 size)
+{
+    if (p != nullptr) { interpcatStringAllocCount++; interpcatStringAllocPtr = p; }
+}
+void interpcatStringAuditFree(void* p)
+{
+    if (p == interpcatStringAllocPtr) interpcatStringMatchedFreeCount++;
+}
+
+struct InterpcatStringToken { int value = 0; };
+string operator+(InterpcatStringToken a, InterpcatStringToken b) { return "custom"; }
+
+struct InterpcatStringValue
+{
+    int value = 0;
+    InterpcatStringValue operator+(InterpcatStringValue other)
+    {
+        InterpcatStringValue result;
+        result.value = value + other.value;
+        return result;
+    }
+};
+string operator string(InterpcatStringValue value)
+{
+    return value.value == 3 ? "three" : "wrong";
+}
+
 int testStringInterpolation()
 {
     int passed = 0;
@@ -1697,6 +1908,13 @@ int testStringInterpolation()
 
     i32 n = 42;
     passed += Test("interp_int",       "n={n}",          "n=42");
+
+    u32 wideUnsigned = 4000000000;
+    passed += Test("interp u32 exact overload", "{wideUnsigned}", "4000000000");
+    long nativeSigned = 7;
+    passed += Test("interp long forwarder", "{nativeSigned}", "7");
+    ulong nativeUnsigned = 5;
+    passed += Test("interp ulong exact overload", "{nativeUnsigned}", "5");
 
     StringColor c;
     c.r = 255;
@@ -1721,6 +1939,39 @@ int testStringInterpolation()
     // is unchanged, and the empty pair stays ordinary text inside it.
     i32 seven = 7;
     passed += Test("interp_empty_pair_with_segment", "a {} b {seven}", "a {} b 7");
+
+    passed += Test("interp_concat_call_results",
+        "{InterpcatMake() + InterpcatMake()}", "mm");
+    string concatInner = "i";
+    passed += Test("interp_concat_string_locals", "{concatInner + concatInner}", "ii");
+    string concatA = "a";
+    string concatB = "b";
+    string concatC = "c";
+    passed += Test("interp_concat_string_locals_pair", "{concatA + concatB}", "ab");
+    passed += Test("interp_concat_string_chain", "{concatA + concatB + concatC}", "abc");
+    (const char)* concatLit = "lit";
+    passed += Test("interp_concat_string_cstr_right", "{concatA + concatLit}", "alit");
+    InterpcatStringToken tokenA;
+    InterpcatStringToken tokenB;
+    passed += Test("interp_user_concat_returns_string", "{tokenA + tokenB}", "custom");
+    InterpcatStringValue valueA;
+    valueA.value = 1;
+    InterpcatStringValue valueB;
+    valueB.value = 2;
+    passed += Test("interp_user_concat_returns_stringifiable_struct",
+        "{valueA + valueB}", "three");
+    interpcatStringAllocCount = 0;
+    interpcatStringAllocPtr = nullptr;
+    interpcatStringMatchedFreeCount = 0;
+    __alloc_audit_hook = interpcatStringAuditAlloc;
+    __free_audit_hook = interpcatStringAuditFree;
+    {
+        string temporary = "{InterpcatMake() + InterpcatMake()}";
+    }
+    __alloc_audit_hook = nullptr;
+    __free_audit_hook = nullptr;
+    passed += Test("interp_concat_operator_temp_freed_once",
+        interpcatStringAllocCount * 100 + interpcatStringMatchedFreeCount, 101);
 
     // Deliberate PRE->POST change: on the plain path an empty pair's trailing '}' now folds
     // with the next one per the '}}' escape rule (PRE read "a {}} b").
@@ -1995,6 +2246,38 @@ int testStringSwitch()
     return passed;
 }
 
+// A string switch compares like `==` (byte-exact, length-aware, default-safe). Pre-fix it
+// called strcmp on field 0: a default string crashed (NULL) and "a\0b" matched case "a".
+int testStringSwitchByteExact()
+{
+    int passed = 0;
+    string none = default;
+    int defaultEmpty = 0;
+    switch (none) { case "": defaultEmpty = 1; break; default: defaultEmpty = 2; break; }
+    passed += Test("switch_default_string_matches_empty_case", defaultEmpty, 1);
+    int defaultMiss = 0;
+    switch (none) { case "a": defaultMiss = 1; break; default: defaultMiss = 2; break; }
+    passed += Test("switch_default_string_misses_nonempty_case", defaultMiss, 2);
+    int defaultArm = 0;
+    switch (none) { case "a" => defaultArm = 1; case "" => defaultArm = 3; case _ => defaultArm = 2; }
+    passed += Test("switch_default_string_arm_matches_empty", defaultArm, 3);
+    string embedded = "a\0b";
+    int embeddedResult = 0;
+    switch (embedded) { case "a": embeddedResult = 1; break; case "a\0b": embeddedResult = 3; break; default: embeddedResult = 2; break; }
+    passed += Test("switch_embedded_nul_is_byte_exact", embeddedResult, 3);
+    string nul = "\0";
+    int nulResult = 0;
+    switch (nul) { case "": nulResult = 1; break; case "\0": nulResult = 3; break; default: nulResult = 2; break; }
+    passed += Test("switch_nul_byte_not_empty_case", nulResult, 3);
+    int literalScrutinee = 0;
+    switch ("a\0b") { case "a": literalScrutinee = 1; break; case "a\0b": literalScrutinee = 3; break; default: literalScrutinee = 2; break; }
+    passed += Test("switch_literal_scrutinee_byte_exact", literalScrutinee, 3);
+    int fallResult = 0;
+    switch (none) { default: fallResult += 10; case "x": fallResult += 1; break; case "y": fallResult += 100; break; }
+    passed += Test("switch_default_string_default_first_fallthrough", fallResult, 11);
+    return passed;
+}
+
 int testStringBuilder()
 {
     int passed = 0;
@@ -2121,6 +2404,102 @@ class BrCountImpl : BrCountIface
 };
 
 struct BrViewField { int[] values = default; };
+
+int TestDoubleRoundTripText(const char* name, double value, const char* expected)
+{
+    int passed = 0;
+    string toStringName = name + ".toString";
+    passed += Test(toStringName.data(), value.toString(), expected);
+    string interpolationName = name + ".interpolation";
+    string interpolationText = "{value}";
+    passed += Test(interpolationName.data(), interpolationText, expected);
+    string appendName = name + ".append";
+    stringbuilder builder;
+    builder.append(value);
+    string appendedText = builder.toString();
+    passed += Test(appendName.data(), appendedText, expected);
+    char* builderData = move builder._data;
+    delete[] builderData;
+    return passed;
+}
+
+int TestFloatRoundTripText(const char* name, float value, const char* expected)
+{
+    int passed = 0;
+    string toStringName = name + ".toString";
+    passed += Test(toStringName.data(), value.toString(), expected);
+    string interpolationName = name + ".interpolation";
+    string interpolationText = "{value}";
+    passed += Test(interpolationName.data(), interpolationText, expected);
+    string appendName = name + ".append";
+    stringbuilder builder;
+    builder.append(value);
+    string appendedText = builder.toString();
+    passed += Test(appendName.data(), appendedText, expected);
+    char* builderData = move builder._data;
+    delete[] builderData;
+    return passed;
+}
+
+// Each value is asserted through toString, interpolation, and stringbuilder append.
+int testNumericRoundTripFormatting()
+{
+    int passed = 0;
+    passed += TestDoubleRoundTripText("dbl_reported_1234567", 1234567.0, "1234567");
+    passed += TestDoubleRoundTripText("dbl_third", (double)1.0 / (double)3.0, "0.3333333333333333");
+    passed += TestDoubleRoundTripText("dbl_reported_9007199254740993", 9007199254740993.0, "9007199254740992");
+    passed += TestDoubleRoundTripText("dbl_reported_123456789125", 123456789.125, "123456789.125");
+    passed += TestDoubleRoundTripText("dbl_three_14", 3.14, "3.14");
+    passed += TestDoubleRoundTripText("dbl_tenth", 0.1, "0.1");
+    passed += TestDoubleRoundTripText("dbl_hundred", 100.0, "100");
+    passed += TestDoubleRoundTripText("dbl_one_e21", 1.0e21, "1e+21");
+    passed += TestDoubleRoundTripText("dbl_one_e16", 1.0e16, "1e+16");
+    passed += TestDoubleRoundTripText("dbl_small_1234e6", 1.234e-6, "1.234e-06");
+    passed += TestDoubleRoundTripText("dbl_negative_zero", -0.0, "-0");
+    passed += TestDoubleRoundTripText("dbl_negative_1234567", -1234567.0, "-1234567");
+    passed += TestDoubleRoundTripText("dbl_negative_third", (double)-1.0 / (double)3.0, "-0.3333333333333333");
+    passed += TestDoubleRoundTripText("dbl_negative_fraction", -123456789.125, "-123456789.125");
+    passed += TestDoubleRoundTripText("dbl_subnormal", 4.9406564584124654e-324, "4.94065645841247e-324");
+    passed += TestDoubleRoundTripText("dbl_double_max", 1.7976931348623157e308, "1.7976931348623157e+308");
+    passed += TestDoubleRoundTripText("dbl_sum_tenth_fifth", 0.1 + 0.2, "0.30000000000000004");
+    passed += TestDoubleRoundTripText("dbl_one_e7", 1.0e-7, "1e-07");
+    passed += TestDoubleRoundTripText("dbl_one_e14", 1.0e14, "100000000000000");
+    passed += TestDoubleRoundTripText("dbl_one_e15", 1.0e15, "1e+15");
+    passed += TestDoubleRoundTripText("dbl_one_e17", 1.0e17, "1e+17");
+    passed += TestDoubleRoundTripText("dbl_one_e4", 1.0e-4, "0.0001");
+    passed += TestDoubleRoundTripText("dbl_one_e5", 1.0e-5, "1e-05");
+    passed += TestDoubleRoundTripText("dbl_one_e6", 1.0e-6, "1e-06");
+    passed += TestDoubleRoundTripText("dbl_negative_one_e15", -1.0e15, "-1e+15");
+    passed += TestDoubleRoundTripText("dbl_positive_inf", strtod("inf", nullptr), "inf");
+    passed += TestDoubleRoundTripText("dbl_negative_inf", strtod("-inf", nullptr), "-inf");
+    passed += TestDoubleRoundTripText("dbl_nan", strtod("nan", nullptr), "nan");
+    passed += TestFloatRoundTripText("flt_reported_16777216", 16777216.0f, "16777216");
+    passed += TestFloatRoundTripText("flt_third", (float)(1.0 / 3.0), "0.33333334");
+    passed += TestFloatRoundTripText("flt_tenth", 0.1f, "0.1");
+    passed += TestFloatRoundTripText("flt_three_14", 3.14f, "3.14");
+    passed += TestFloatRoundTripText("flt_hundred", 100.0f, "100");
+    passed += TestFloatRoundTripText("flt_one_e21", 1.0e21f, "1e+21");
+    passed += TestFloatRoundTripText("flt_one_e16", 1.0e16f, "1e+16");
+    passed += TestFloatRoundTripText("flt_small_1234e6", 1.234e-6f, "1.234e-06");
+    passed += TestFloatRoundTripText("flt_negative_zero", -0.0f, "-0");
+    passed += TestFloatRoundTripText("flt_negative_16777216", -16777216.0f, "-16777216");
+    passed += TestFloatRoundTripText("flt_negative_third", (float)(-1.0 / 3.0), "-0.33333334");
+    passed += TestFloatRoundTripText("flt_subnormal", 1.40129846e-45f, "1.4013e-45");
+    passed += TestFloatRoundTripText("flt_float_max", 3.4028234663852886e38f, "3.4028235e+38");
+    passed += TestFloatRoundTripText("flt_sum_tenth_fifth", (float)(0.1 + 0.2), "0.3");
+    passed += TestFloatRoundTripText("flt_one_e7", 1.0e-7f, "1e-07");
+    passed += TestFloatRoundTripText("flt_one_e14", 1.0e14f, "1e+14");
+    passed += TestFloatRoundTripText("flt_one_e15", 1.0e15f, "1e+15");
+    passed += TestFloatRoundTripText("flt_one_e17", 1.0e17f, "1e+17");
+    passed += TestFloatRoundTripText("flt_one_e4", 1.0e-4f, "0.0001");
+    passed += TestFloatRoundTripText("flt_one_e5", 1.0e-5f, "1e-05");
+    passed += TestFloatRoundTripText("flt_one_e6", 1.0e-6f, "1e-06");
+    passed += TestFloatRoundTripText("flt_negative_one_e15", -1.0e15f, "-1e+15");
+    passed += TestFloatRoundTripText("flt_positive_inf", (float)strtod("inf", nullptr), "inf");
+    passed += TestFloatRoundTripText("flt_negative_inf", (float)strtod("-inf", nullptr), "-inf");
+    passed += TestFloatRoundTripText("flt_nan", (float)strtod("nan", nullptr), "nan");
+    return passed;
+}
 
 int testStringView()
 {
@@ -2840,6 +3219,40 @@ int testStringAPI()
 
     string hello = "hello";
     string empty = "";
+    string defaultText = default;
+    string defaultPeer = default;
+
+    passed += Test("default string length", defaultText.length(), 0);
+    passed += Test("default string data", defaultText.data(), "");
+    passed += Test("default string toInt", defaultText.toInt(), 0);
+    passed += Test("default string toLong", defaultText.toLong(), (i64)0);
+    passed += Test("default string toDouble", defaultText.toDouble() == 0.0, true);
+    passed += Test("default string toIntBase", defaultText.toIntBase(10), (i64)0);
+    passed += Test("default string equality", defaultText == defaultPeer, true);
+    passed += Test("default string compare equal", compare(defaultText, defaultPeer), 0);
+    passed += Test("default string compare text", compare(defaultText, "x") < 0, true);
+    passed += Test("default string indexOf", defaultText.indexOf("x"), -1);
+    passed += Test("default string indexOf char", defaultText.indexOf((i8)'x'), -1);
+    passed += Test("default string lastIndexOf", defaultText.lastIndexOf("x"), -1);
+    passed += Test("default string lastIndexOf char", defaultText.lastIndexOf((i8)'x'), -1);
+    passed += Test("default string contains", defaultText.contains("x"), false);
+    passed += Test("default string startsWith empty", defaultText.startsWith(defaultPeer), true);
+    passed += Test("default string endsWith empty", defaultText.endsWith(defaultPeer), true);
+    passed += Test("default string startsWith text", defaultText.startsWith("x"), false);
+    passed += Test("default string endsWith text", defaultText.endsWith("x"), false);
+    passed += Test("default string replace", defaultText.replace("x", "y"), "");
+    passed += Test("default string toUpper", defaultText.toUpper(), "");
+    passed += Test("default string toLower", defaultText.toLower(), "");
+    passed += Test("default string trim", defaultText.trim(), "");
+    passed += Test("default string trimStart", defaultText.trimStart(), "");
+    passed += Test("default string trimEnd", defaultText.trimEnd(), "");
+    passed += Test("default string substring", defaultText.substring(0, 1), "");
+    list<string> defaultParts = defaultText.split(",");
+    passed += Test("default string split count", defaultParts.count(), 1);
+    passed += Test("default string split item", defaultParts.get(0), "");
+    list<string> defaultCharParts = defaultText.split((i8)',');
+    passed += Test("default string split char count", defaultCharParts.count(), 1);
+    passed += Test("default string split char item", defaultCharParts.get(0), "");
 
     passed += Test("isEmpty false",     hello.isEmpty(), false);
     passed += Test("isEmpty true",      empty.isEmpty(), true);
@@ -2853,6 +3266,7 @@ int testStringAPI()
     string hay = "abcabc";
     passed += Test("indexOf found",     hay.indexOf("bc"), 1);
     passed += Test("indexOf from",      hay.indexOf("bc", 2), 4);
+    passed += Test("indexOf max start", hello.indexOf("h", 2147483647), -1);
     passed += Test("indexOf absent",    hay.indexOf("xyz"), -1);
     passed += Test("indexOf empty hay", empty.indexOf("x"), -1);
     passed += Test("indexOf char",      hay.indexOf((i8)'c'), 2);
@@ -2884,6 +3298,30 @@ int testStringAPI()
     passed += Test("operator< no",   sb < sa, false);
     passed += Test("operator> yes",  sb > sa, true);
     passed += Test("operator> no",   sa > sb, false);
+
+    string orderA = "abc";
+    string orderB = "abd";
+    passed += Test("operator<= less", orderA <= orderB, true);
+    passed += Test("operator>= less", orderA >= orderB, false);
+    passed += Test("operator<= greater", orderB <= orderA, false);
+    passed += Test("operator>= greater", orderB >= orderA, true);
+    string equalA = "abc";
+    string equalB = "abc";
+    passed += Test("operator<= equal", equalA <= equalB, true);
+    passed += Test("operator>= equal", equalA >= equalB, true);
+    string shortText = "ab";
+    string longText = "abc";
+    passed += Test("operator<= prefix", shortText <= longText, true);
+    passed += Test("operator>= prefix", longText >= shortText, true);
+    passed += Test("operator<= prefix reverse", longText <= shortText, false);
+    passed += Test("operator>= prefix reverse", shortText >= longText, false);
+    string emptyText = "";
+    passed += Test("operator<= empty", emptyText <= emptyText, true);
+    passed += Test("operator>= empty", emptyText >= emptyText, true);
+    passed += Test("operator>= empty below", emptyText >= "a", false);
+    passed += Test("operator<= empty above", "a" <= emptyText, false);
+    passed += Test("operator<= literal", orderA <= "abd", true);
+    passed += Test("operator>= literal", "abd" >= orderA, true);
 
     // sort a list<string> using < to verify ordering
     list<string> words;
@@ -2923,6 +3361,11 @@ int testStringAPI()
     passed += Test("substring clamp",   sub4, "");
     string sub5 = empty.substring(0);
     passed += Test("substring empty",   sub5, "");
+    string sub6 = hello.substring(1, 2147483647);
+    passed += Test("substring large length clamp", sub6, "ello");
+    passed += Test("substring negative start clamp", hello.substring(-2, 2), "he");
+    passed += Test("substring negative length clamp", hello.substring(1, -2), "");
+    passed += Test("substring start past end clamp", hello.substring(7, 1), "");
 
     string repSrc1 = "aabbcc";
     string rep1 = repSrc1.replace("bb", "XX");
@@ -3067,6 +3510,13 @@ int testStringAPI()
     string su64 = nu64.toString();
     passed += Test("toString u64", su64, "18446744073709551615");
 
+    u32 decimalU32 = 4000000000;
+    passed += Test("toString u32 decimal", decimalU32.toString(), "4000000000");
+    long decimalLong = -7;
+    passed += Test("toString long decimal", decimalLong.toString(), "-7");
+    ulong decimalULong = 5;
+    passed += Test("toString ulong decimal", decimalULong.toString(), "5");
+
     double dblVal = 3.14;
     string sdbl = dblVal.toString();
     passed += Test("toString double", sdbl, "3.14");
@@ -3082,6 +3532,20 @@ int testStringAPI()
     i64 hexVal = 255;
     string shex = hexVal.toString(16);
     passed += Test("toString base16", shex, "ff");
+
+    u64 bigHexVal = 18446744073709551615;
+    passed += Test("toString u64 base16", bigHexVal.toString(16), "ffffffffffffffff");
+    u32 bigHexVal32 = 4294967295;
+    passed += Test("toString u32 base16", bigHexVal32.toString(16), "ffffffff");
+    long longHexVal = -7;
+    passed += Test("toString long base16", longHexVal.toString(16), "-7");
+    ulong ulongHexVal = 255;
+    passed += Test("toString ulong base16", ulongHexVal.toString(16), "ff");
+    passed += Test("toString ulong direct base16", toString(ulongHexVal, 16), "ff");
+    passed += Test("toString ulong parenthesized base16", (ulongHexVal).toString(16), "ff");
+    passed += Test("toString signed base16", (-1).toString(16), "-1");
+    int signedHexVal = -1;
+    passed += Test("toString signed int base16", signedHexVal.toString(16), "-1");
 
     // interpolation with i64 / double / bool
     i64 bigN = 123456789012345;
@@ -6620,6 +7084,7 @@ class PDepthAcceptClass { int value = 9; };
 int* pdepthReturnOne(int* p) { return p; }
 int** pdepthReturnTwo(int** p) { return p; }
 int*** pdepthReturnThree(int*** p) { return p; }
+char nstrMakeChar() { return 'M'; }
 int pdepthTakeViewOne(int*[] values) { return values == nullptr ? 0 : 11; }
 int pdepthTakeViewTwo(int**[] values) { return values == nullptr ? 0 : 22; }
 int pdepthTakeViewThree(int***[] values) { return values == nullptr ? 0 : 33; }
@@ -6690,6 +7155,286 @@ int testPointerDepthAcceptSet()
     return passed;
 }
 
+int testNarrowstrAcceptSet()
+{
+    int passed = 0;
+    bool nstrBool = true;
+    char nstrChar = 'Q';
+    i8 nstrI8 = -5;
+    u8 nstrU8 = 200;
+    i8 nstrI8Pos = 122;
+    int nstrCastN = 68;
+    char[1] nstrCharArr = { 'R' };
+    i16 nstrI16 = -5;
+    u16 nstrU16 = 200;
+    short nstrShort = -5;
+    i32 nstrI32 = -5;
+    u32 nstrU32 = 200;
+    int nstrInt = 7;
+    long nstrLong = 7;
+    ulong nstrUlong = 7;
+    i64 nstrI64 = -5;
+    u64 nstrU64 = 200;
+    i128 nstrI128 = -5;
+    u128 nstrU128 = 200;
+    float nstrFloat = 0.1f;
+    NstrEU8 nstrEu8 = NstrEU8.G;
+    NstrEI16 nstrEi16 = NstrEI16.N;
+    NstrEInt nstrEint = NstrEInt.V;
+    NstrFields nstrFields = { boolValue = true, charValue = 'Q', i8Value = -5, u8Value = 200, i16Value = -5, u16Value = 200, shortValue = -5, i32Value = -5, u32Value = 200, intValue = 7, longValue = 7, ulongValue = 7, i64Value = -5, u64Value = 200, i128Value = -5, u128Value = 200, floatValue = 0.1f, eu8Value = NstrEU8.G, ei16Value = NstrEI16.N, eintValue = NstrEInt.V };
+    bool[1] nstrArrayBool = { true };
+    char[1] nstrArrayChar = { 'Q' };
+    i8[1] nstrArrayI8 = { -5 };
+    u8[1] nstrArrayU8 = { 200 };
+    i16[1] nstrArrayI16 = { -5 };
+    u16[1] nstrArrayU16 = { 200 };
+    short[1] nstrArrayShort = { -5 };
+    i32[1] nstrArrayI32 = { -5 };
+    u32[1] nstrArrayU32 = { 200 };
+    int[1] nstrArrayInt = { 7 };
+    long[1] nstrArrayLong = { 7 };
+    ulong[1] nstrArrayUlong = { 7 };
+    i64[1] nstrArrayI64 = { -5 };
+    u64[1] nstrArrayU64 = { 200 };
+    i128[1] nstrArrayI128 = { -5 };
+    u128[1] nstrArrayU128 = { 200 };
+    float[1] nstrArrayFloat = { 0.1f };
+    NstrEU8[1] nstrArrayEu8 = { NstrEU8.G };
+    NstrEI16[1] nstrArrayEi16 = { NstrEI16.N };
+    NstrEInt[1] nstrArrayEint = { NstrEInt.V };
+    passed += Test("nstr_accept_interp_bool_var", "{nstrBool}", "true");
+    passed += Test("nstr_accept_interp_bool_field", "{nstrFields.boolValue}", "true");
+    passed += Test("nstr_accept_interp_bool_array", "{nstrArrayBool[0]}", "true");
+    passed += Test("nstr_accept_interp_int_literal", "{7}", "7");
+    passed += Test("nstr_accept_interp_neg_literal", "{-3}", "-3");
+    passed += Test("nstr_accept_interp_bool_literal", "{true}", "true");
+    passed += Test("nstr_accept_interp_float_literal", "{0.1f}", "0.1");
+    passed += Test("nstr_accept_interp_char_literal", "{'z'}", "z");
+    passed += Test("nstr_accept_interp_char_field", "{nstrFields.charValue}", "Q");
+    passed += Test("nstr_accept_interp_char_var", "{nstrChar}", "Q");
+    passed += Test("nstr_accept_interp_char_array", "{nstrCharArr[0]}", "R");
+    passed += Test("nstr_accept_interp_char_result", "{nstrMakeChar()}", "M");
+    passed += Test("nstr_accept_tostring_char", nstrChar.toString(), "Q");
+    passed += Test("nstr_accept_tostring_char_result", nstrMakeChar().toString(), "M");
+    passed += Test("nstr_accept_interp_i8_122", "{nstrI8Pos}", "122");
+    passed += Test("nstr_accept_interp_u8_var", "{nstrU8}", "200");
+    passed += Test("nstr_accept_interp_cast_i8_literal", "{(i8)65}", "65");
+    passed += Test("nstr_accept_interp_cast_i8_var", "{(i8)nstrCastN}", "68");
+    passed += Test("nstr_accept_interp_cast_i8_neg", "{(i8)-5}", "-5");
+    passed += Test("nstr_accept_interp_cast_i8_expr", "{(i8)(nstrCastN + 1)}", "69");
+    passed += Test("nstr_accept_interp_cast_u8", "{(u8)200}", "200");
+    passed += Test("nstr_accept_interp_cast_i16", "{(i16)-3}", "-3");
+    passed += Test("nstr_accept_interp_cast_u16", "{(u16)65535}", "65535");
+    passed += Test("nstr_accept_interp_u8_rvalue", "{(u8)200}", "200");
+    passed += Test("nstr_accept_interp_i16_rvalue", "{(i16)-5}", "-5");
+    passed += Test("nstr_accept_interp_u16_var", "{nstrU16}", "200");
+    passed += Test("nstr_accept_interp_u16_field", "{nstrFields.u16Value}", "200");
+    passed += Test("nstr_accept_interp_u16_array", "{nstrArrayU16[0]}", "200");
+    passed += Test("nstr_accept_interp_u16_rvalue", "{(u16)200}", "200");
+    passed += Test("nstr_accept_interp_short_rvalue", "{(short)-5}", "-5");
+    passed += Test("nstr_accept_interp_i32_var", "{nstrI32}", "-5");
+    passed += Test("nstr_accept_interp_i32_field", "{nstrFields.i32Value}", "-5");
+    passed += Test("nstr_accept_interp_i32_array", "{nstrArrayI32[0]}", "-5");
+    passed += Test("nstr_accept_interp_i32_rvalue", "{(i32)-5}", "-5");
+    passed += Test("nstr_accept_interp_u32_rvalue", "{(u32)200}", "200");
+    passed += Test("nstr_accept_interp_int_var", "{nstrInt}", "7");
+    passed += Test("nstr_accept_interp_int_field", "{nstrFields.intValue}", "7");
+    passed += Test("nstr_accept_interp_int_array", "{nstrArrayInt[0]}", "7");
+    passed += Test("nstr_accept_interp_long_rvalue", "{(long)7}", "7");
+    passed += Test("nstr_accept_interp_ulong_rvalue", "{(ulong)7}", "7");
+    passed += Test("nstr_accept_interp_i64_var", "{nstrI64}", "-5");
+    passed += Test("nstr_accept_interp_i64_field", "{nstrFields.i64Value}", "-5");
+    passed += Test("nstr_accept_interp_i64_array", "{nstrArrayI64[0]}", "-5");
+    passed += Test("nstr_accept_interp_i64_rvalue", "{(i64)-5}", "-5");
+    passed += Test("nstr_accept_interp_u64_var", "{nstrU64}", "200");
+    passed += Test("nstr_accept_interp_u64_field", "{nstrFields.u64Value}", "200");
+    passed += Test("nstr_accept_interp_u64_array", "{nstrArrayU64[0]}", "200");
+    passed += Test("nstr_accept_interp_u64_rvalue", "{(u64)200}", "200");
+    passed += Test("nstr_accept_interp_i128_var", "{nstrI128}", "-5");
+    passed += Test("nstr_accept_interp_i128_field", "{nstrFields.i128Value}", "-5");
+    passed += Test("nstr_accept_interp_i128_array", "{nstrArrayI128[0]}", "-5");
+    passed += Test("nstr_accept_interp_i128_rvalue", "{(i128)-5}", "-5");
+    passed += Test("nstr_accept_interp_u128_var", "{nstrU128}", "200");
+    passed += Test("nstr_accept_interp_u128_field", "{nstrFields.u128Value}", "200");
+    passed += Test("nstr_accept_interp_u128_array", "{nstrArrayU128[0]}", "200");
+    passed += Test("nstr_accept_interp_u128_rvalue", "{(u128)200}", "200");
+    passed += Test("nstr_accept_interp_float_var", "{nstrFloat}", "0.1");
+    passed += Test("nstr_accept_interp_float_field", "{nstrFields.floatValue}", "0.1");
+    passed += Test("nstr_accept_interp_float_array", "{nstrArrayFloat[0]}", "0.1");
+    passed += Test("nstr_accept_interp_eint_var", "{nstrEint}", "7");
+    passed += Test("nstr_accept_interp_eint_field", "{nstrFields.eintValue}", "7");
+    passed += Test("nstr_accept_interp_eint_array", "{nstrArrayEint[0]}", "7");
+    passed += Test("nstr_accept_interp_eint_constant", "{NstrEInt.V}", "7");
+    passed += Test("nstr_accept_over_int_bool_var", NstrPickInt(nstrBool), 1001);
+    passed += Test("nstr_accept_over_int_bool_field", NstrPickInt(nstrFields.boolValue), 1001);
+    passed += Test("nstr_accept_over_int_bool_array", NstrPickInt(nstrArrayBool[0]), 1001);
+    passed += Test("nstr_accept_over_int_bool_literal", NstrPickInt(true), 1001);
+    passed += Test("nstr_accept_over_long_bool_var", NstrPickLong(nstrBool), 2001);
+    passed += Test("nstr_accept_over_long_bool_field", NstrPickLong(nstrFields.boolValue), 2001);
+    passed += Test("nstr_accept_over_long_bool_array", NstrPickLong(nstrArrayBool[0]), 2001);
+    passed += Test("nstr_accept_over_long_bool_literal", NstrPickLong(true), 2001);
+    passed += Test("nstr_accept_over_int_char_var", NstrPickInt(nstrChar), 1081);
+    passed += Test("nstr_accept_over_int_char_field", NstrPickInt(nstrFields.charValue), 1081);
+    passed += Test("nstr_accept_over_int_char_array", NstrPickInt(nstrArrayChar[0]), 1081);
+    passed += Test("nstr_accept_over_int_char_literal", NstrPickInt('z'), 1122);
+    passed += Test("nstr_accept_over_long_char_var", NstrPickLong(nstrChar), 2081);
+    passed += Test("nstr_accept_over_long_char_field", NstrPickLong(nstrFields.charValue), 2081);
+    passed += Test("nstr_accept_over_long_char_array", NstrPickLong(nstrArrayChar[0]), 2081);
+    passed += Test("nstr_accept_over_long_char_literal", NstrPickLong('z'), 2122);
+    passed += Test("nstr_accept_over_int_i8_var", NstrPickInt(nstrI8), 995);
+    passed += Test("nstr_accept_over_int_i8_field", NstrPickInt(nstrFields.i8Value), 995);
+    passed += Test("nstr_accept_over_int_i8_array", NstrPickInt(nstrArrayI8[0]), 995);
+    passed += Test("nstr_accept_over_int_i8_literal", NstrPickInt((i8)-5), 995);
+    passed += Test("nstr_accept_over_long_i8_var", NstrPickLong(nstrI8), 1995);
+    passed += Test("nstr_accept_over_long_i8_field", NstrPickLong(nstrFields.i8Value), 1995);
+    passed += Test("nstr_accept_over_long_i8_array", NstrPickLong(nstrArrayI8[0]), 1995);
+    passed += Test("nstr_accept_over_long_i8_literal", NstrPickLong((i8)-5), 1995);
+    passed += Test("nstr_accept_over_int_i16_var", NstrPickInt(nstrI16), 995);
+    passed += Test("nstr_accept_over_int_i16_field", NstrPickInt(nstrFields.i16Value), 995);
+    passed += Test("nstr_accept_over_int_i16_array", NstrPickInt(nstrArrayI16[0]), 995);
+    passed += Test("nstr_accept_over_int_i16_literal", NstrPickInt((i16)-5), 995);
+    passed += Test("nstr_accept_over_long_i16_var", NstrPickLong(nstrI16), 1995);
+    passed += Test("nstr_accept_over_long_i16_field", NstrPickLong(nstrFields.i16Value), 1995);
+    passed += Test("nstr_accept_over_long_i16_array", NstrPickLong(nstrArrayI16[0]), 1995);
+    passed += Test("nstr_accept_over_long_i16_literal", NstrPickLong((i16)-5), 1995);
+    passed += Test("nstr_accept_over_int_u16_var", NstrPickInt(nstrU16), 1200);
+    passed += Test("nstr_accept_over_int_u16_field", NstrPickInt(nstrFields.u16Value), 1200);
+    passed += Test("nstr_accept_over_int_u16_array", NstrPickInt(nstrArrayU16[0]), 1200);
+    passed += Test("nstr_accept_over_int_u16_literal", NstrPickInt((u16)200), 1200);
+    passed += Test("nstr_accept_over_long_u16_var", NstrPickLong(nstrU16), 2200);
+    passed += Test("nstr_accept_over_long_u16_field", NstrPickLong(nstrFields.u16Value), 2200);
+    passed += Test("nstr_accept_over_long_u16_array", NstrPickLong(nstrArrayU16[0]), 2200);
+    passed += Test("nstr_accept_over_long_u16_literal", NstrPickLong((u16)200), 2200);
+    passed += Test("nstr_accept_over_int_short_var", NstrPickInt(nstrShort), 995);
+    passed += Test("nstr_accept_over_int_short_field", NstrPickInt(nstrFields.shortValue), 995);
+    passed += Test("nstr_accept_over_int_short_array", NstrPickInt(nstrArrayShort[0]), 995);
+    passed += Test("nstr_accept_over_int_short_literal", NstrPickInt((short)-5), 995);
+    passed += Test("nstr_accept_over_long_short_var", NstrPickLong(nstrShort), 1995);
+    passed += Test("nstr_accept_over_long_short_field", NstrPickLong(nstrFields.shortValue), 1995);
+    passed += Test("nstr_accept_over_long_short_array", NstrPickLong(nstrArrayShort[0]), 1995);
+    passed += Test("nstr_accept_over_long_short_literal", NstrPickLong((short)-5), 1995);
+    passed += Test("nstr_accept_over_int_i32_var", NstrPickInt(nstrI32), 995);
+    passed += Test("nstr_accept_over_int_i32_field", NstrPickInt(nstrFields.i32Value), 995);
+    passed += Test("nstr_accept_over_int_i32_array", NstrPickInt(nstrArrayI32[0]), 995);
+    passed += Test("nstr_accept_over_int_i32_literal", NstrPickInt((i32)-5), 995);
+    passed += Test("nstr_accept_over_long_i32_var", NstrPickLong(nstrI32), 1995);
+    passed += Test("nstr_accept_over_long_i32_field", NstrPickLong(nstrFields.i32Value), 1995);
+    passed += Test("nstr_accept_over_long_i32_array", NstrPickLong(nstrArrayI32[0]), 1995);
+    passed += Test("nstr_accept_over_long_i32_literal", NstrPickLong((i32)-5), 1995);
+    passed += Test("nstr_accept_over_int_u32_var", NstrPickInt(nstrU32), 1200);
+    passed += Test("nstr_accept_over_int_u32_field", NstrPickInt(nstrFields.u32Value), 1200);
+    passed += Test("nstr_accept_over_int_u32_array", NstrPickInt(nstrArrayU32[0]), 1200);
+    passed += Test("nstr_accept_over_int_u32_literal", NstrPickInt((u32)200), 1200);
+    passed += Test("nstr_accept_over_long_u32_var", NstrPickLong(nstrU32), 2200);
+    passed += Test("nstr_accept_over_long_u32_field", NstrPickLong(nstrFields.u32Value), 2200);
+    passed += Test("nstr_accept_over_long_u32_array", NstrPickLong(nstrArrayU32[0]), 2200);
+    passed += Test("nstr_accept_over_long_u32_literal", NstrPickLong((u32)200), 2200);
+    passed += Test("nstr_accept_over_int_int_var", NstrPickInt(nstrInt), 1007);
+    passed += Test("nstr_accept_over_int_int_field", NstrPickInt(nstrFields.intValue), 1007);
+    passed += Test("nstr_accept_over_int_int_array", NstrPickInt(nstrArrayInt[0]), 1007);
+    passed += Test("nstr_accept_over_int_int_literal", NstrPickInt(7), 1007);
+    passed += Test("nstr_accept_over_long_int_var", NstrPickLong(nstrInt), 2007);
+    passed += Test("nstr_accept_over_long_int_field", NstrPickLong(nstrFields.intValue), 2007);
+    passed += Test("nstr_accept_over_long_int_array", NstrPickLong(nstrArrayInt[0]), 2007);
+    passed += Test("nstr_accept_over_long_int_literal", NstrPickLong(7), 2007);
+    passed += Test("nstr_accept_over_long_long_var", NstrPickLong(nstrLong), 2007);
+    passed += Test("nstr_accept_over_long_long_field", NstrPickLong(nstrFields.longValue), 2007);
+    passed += Test("nstr_accept_over_long_long_array", NstrPickLong(nstrArrayLong[0]), 2007);
+    passed += Test("nstr_accept_over_long_long_literal", NstrPickLong((long)7), 2007);
+    passed += Test("nstr_accept_over_long_ulong_var", NstrPickLong(nstrUlong), 2007);
+    passed += Test("nstr_accept_over_long_ulong_field", NstrPickLong(nstrFields.ulongValue), 2007);
+    passed += Test("nstr_accept_over_long_ulong_array", NstrPickLong(nstrArrayUlong[0]), 2007);
+    passed += Test("nstr_accept_over_long_ulong_literal", NstrPickLong((ulong)7), 2007);
+    passed += Test("nstr_accept_over_long_i64_var", NstrPickLong(nstrI64), 1995);
+    passed += Test("nstr_accept_over_long_i64_field", NstrPickLong(nstrFields.i64Value), 1995);
+    passed += Test("nstr_accept_over_long_i64_array", NstrPickLong(nstrArrayI64[0]), 1995);
+    passed += Test("nstr_accept_over_long_i64_literal", NstrPickLong((i64)-5), 1995);
+    passed += Test("nstr_accept_over_long_u64_var", NstrPickLong(nstrU64), 2200);
+    passed += Test("nstr_accept_over_long_u64_field", NstrPickLong(nstrFields.u64Value), 2200);
+    passed += Test("nstr_accept_over_long_u64_array", NstrPickLong(nstrArrayU64[0]), 2200);
+    passed += Test("nstr_accept_over_long_u64_literal", NstrPickLong((u64)200), 2200);
+    passed += Test("nstr_accept_over_double_float_var", NstrPickDouble(nstrFloat), 3000);
+    passed += Test("nstr_accept_over_double_float_field", NstrPickDouble(nstrFields.floatValue), 3000);
+    passed += Test("nstr_accept_over_double_float_array", NstrPickDouble(nstrArrayFloat[0]), 3000);
+    passed += Test("nstr_accept_over_double_float_literal", NstrPickDouble(0.1f), 3000);
+    passed += Test("nstr_accept_over_int_eint_var", NstrPickInt(nstrEint), 1007);
+    passed += Test("nstr_accept_over_int_eint_field", NstrPickInt(nstrFields.eintValue), 1007);
+    passed += Test("nstr_accept_over_int_eint_array", NstrPickInt(nstrArrayEint[0]), 1007);
+    passed += Test("nstr_accept_over_int_eint_literal", NstrPickInt(NstrEInt.V), 1007);
+    passed += Test("nstr_accept_tostring_bool", nstrBool.toString(), "true");
+    passed += Test("nstr_accept_tostring_i8", nstrI8.toString(), "-5");
+    passed += Test("nstr_accept_tostring_u16", nstrU16.toString(), "200");
+    passed += Test("nstr_accept_tostring_i32", nstrI32.toString(), "-5");
+    passed += Test("nstr_accept_tostring_u32", nstrU32.toString(), "200");
+    passed += Test("nstr_accept_tostring_int", nstrInt.toString(), "7");
+    passed += Test("nstr_accept_tostring_i64", nstrI64.toString(), "-5");
+    passed += Test("nstr_accept_tostring_u64", nstrU64.toString(), "200");
+    passed += Test("nstr_accept_tostring_i128", nstrI128.toString(), "-5");
+    passed += Test("nstr_accept_tostring_u128", nstrU128.toString(), "200");
+    passed += Test("nstr_accept_tostring_float", nstrFloat.toString(), "0.1");
+    passed += Test("nstr_accept_tostring_eint", nstrEint.toString(), "7");
+    stringbuilder nstrBuilder;
+    nstrBuilder.clear();
+    nstrBuilder.append(nstrBool);
+    passed += Test("nstr_accept_append_bool", nstrBuilder.toString(), "true");
+    nstrBuilder.clear();
+    nstrBuilder.append(nstrChar);
+    passed += Test("nstr_accept_append_char", nstrBuilder.toString(), "81");
+    nstrBuilder.clear();
+    nstrBuilder.append(nstrI8);
+    passed += Test("nstr_accept_append_i8", nstrBuilder.toString(), "-5");
+    nstrBuilder.clear();
+    nstrBuilder.append(nstrI16);
+    passed += Test("nstr_accept_append_i16", nstrBuilder.toString(), "-5");
+    nstrBuilder.clear();
+    nstrBuilder.append(nstrU16);
+    passed += Test("nstr_accept_append_u16", nstrBuilder.toString(), "200");
+    nstrBuilder.clear();
+    nstrBuilder.append(nstrShort);
+    passed += Test("nstr_accept_append_short", nstrBuilder.toString(), "-5");
+    nstrBuilder.clear();
+    nstrBuilder.append(nstrI32);
+    passed += Test("nstr_accept_append_i32", nstrBuilder.toString(), "-5");
+    nstrBuilder.clear();
+    nstrBuilder.append(nstrU32);
+    passed += Test("nstr_accept_append_u32", nstrBuilder.toString(), "200");
+    nstrBuilder.clear();
+    nstrBuilder.append(nstrInt);
+    passed += Test("nstr_accept_append_int", nstrBuilder.toString(), "7");
+    nstrBuilder.clear();
+    nstrBuilder.append(nstrLong);
+    passed += Test("nstr_accept_append_long", nstrBuilder.toString(), "7");
+    nstrBuilder.clear();
+    nstrBuilder.append(nstrUlong);
+    passed += Test("nstr_accept_append_ulong", nstrBuilder.toString(), "7");
+    nstrBuilder.clear();
+    nstrBuilder.append(nstrI64);
+    passed += Test("nstr_accept_append_i64", nstrBuilder.toString(), "-5");
+    nstrBuilder.clear();
+    nstrBuilder.append(nstrU64);
+    passed += Test("nstr_accept_append_u64", nstrBuilder.toString(), "200");
+    nstrBuilder.clear();
+    nstrBuilder.append(nstrFloat);
+    passed += Test("nstr_accept_append_float", nstrBuilder.toString(), "0.1");
+    nstrBuilder.clear();
+    nstrBuilder.append(nstrEint);
+    passed += Test("nstr_accept_append_eint", nstrBuilder.toString(), "7");
+    char[6] nstrChars = { 'h', 'e', 'l', 'l', 'o', 0 };
+    char* nstrPointer = nstrChars;
+    passed += Test("nstr_accept_literal_int", NstrPointerInt("hello"), 11);
+    passed += Test("nstr_accept_literal_long", NstrPointerLong("hello"), 21);
+    passed += Test("nstr_accept_literal_double", NstrPointerDouble("hello"), 31);
+    passed += Test("nstr_accept_charptr_int", NstrPointerInt(nstrPointer), 11);
+    passed += Test("nstr_accept_charptr_long", NstrPointerLong(nstrPointer), 21);
+    passed += Test("nstr_accept_charptr_double", NstrPointerDouble(nstrPointer), 31);
+    passed += Test("nstr_accept_nullptr_int", NstrPointerInt(nullptr), 11);
+    passed += Test("nstr_accept_nullptr_long", NstrPointerLong(nullptr), 21);
+    passed += Test("nstr_accept_nullptr_double", NstrPointerDouble(nullptr), 31);
+    passed += Test("nstr_accept_zero_int", NstrPointerInt(0), 12);
+    passed += Test("nstr_accept_zero_long", NstrPointerLong(0), 22);
+    passed += Test("nstr_accept_zero_double", NstrPointerDouble(0), 31);
+    return passed;
+}
 extern int main()
 {
     int passed = 0;
@@ -6712,6 +7457,7 @@ extern int main()
     r = testHashsetRehash();    passed += r; total += 9;
     r = testHashsetChurn();     passed += r; total += 6;
     r = testDictionary();       passed += r; total += 34;
+    r = testDictionaryMissingReset(); passed += r; total += 10;
     r = testDictNegative();     passed += r; total += 11;
     r = testDictTombstone();    passed += r; total += 7;
     r = testDictI64();          passed += r; total += 11;
@@ -6722,16 +7468,20 @@ extern int main()
     r = testStack();            passed += r; total += 8;
     r = testQueue();            passed += r; total += 8;
     r = testStackQueueOwning(); passed += r; total += 7;
+    r = testQueueStackTrackedRelease(); passed += r; total += 8;
     r = testListPtrOwnership(); passed += r; total += 4;
     r = testFor();              passed += r; total += 10;
     r = testString();           passed += r; total += 61;
     r = testStringConcat();     passed += r; total += 14;
     r = testStringIString();    passed += r; total += 4;
-    r = testStringInterpolation(); passed += r; total += 10;
+    r = testStringInterpolation(); passed += r; total += 21;
     r = testStringSwitch();     passed += r; total += 27;
+    r = testStringSwitchByteExact(); passed += r; total += 7;
     r = testStringBuilder();    passed += r; total += 24;
+    r = testNumericRoundTripFormatting(); passed += r; total += 159;
     r = testStringView();       passed += r; total += 73;
-    r = testStringAPI();        passed += r; total += 136;
+    r = testStringAPI();        passed += r; total += 197;
+    r = testNarrowstrAcceptSet(); passed += r; total += 198;
     r = testDiscard();          passed += r; total += 6;
     r = testDirectReturnOwnership(); passed += r; total += 6;
     r = testCLongWidth();       passed += r; total += 15;

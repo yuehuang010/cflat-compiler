@@ -110,6 +110,10 @@ LLVM_ATTRIBUTE_NOINLINE CFlatParser::AssignmentExpressionContext* UnwrapInitiali
 
 CFlatParser::PostfixExpressionContext* SolePostfixExpressionShape(
     antlr4::tree::ParseTree* node);
+// T58: an `auto` initializer whose top operator is arithmetic, bitwise, shift or unary ~ - +
+// takes its C++ arithmetic identity.
+bool AutoIdentityIsExpressionType(antlr4::tree::ParseTree* init, const std::string& identity,
+                                  const std::string& nativeName);
 bool PostfixExpressionEndsInCall(CFlatParser::PostfixExpressionContext* postfix);
 // True when the spelled `T(...)` callee names the target class but a function of that name wins lookup.
 bool SpelledCallShadowedByFunction(LLVMBackend* compiler,
@@ -123,8 +127,16 @@ struct StringLiteralExpressionInfo
     // True only for a real expression segment; Verbatim brace regions remain literal text.
     bool HasExpressionSegment = false;
 };
-std::string DecodeStringLiteralToken(const std::string& rawText, bool foldBraces);
+// A malformed escape (e.g. narrow \x above 0xFF) sets escapeError and stops the decode.
+std::string DecodeStringLiteralToken(const std::string& rawText, bool foldBraces, std::string& escapeError);
+// Compile-time value of a char literal token ('a', L'a', u'a', U'a'); nullopt for other text.
+std::optional<int64_t> ScannerCharLiteralLeaf(const std::string& text);
 bool HasInterpolationSegment(const std::string& rawText);
+// Re-parses each {expr} segment of a string-literal primary (ParseFormatString's splitter and
+// parse) and hands the expression tree to `visit`; the tree dies when `visit` returns.
+void ForEachInterpolationSegmentTree(CFlatParser::PrimaryExpressionContext* primary,
+                                     const LLVMBackend* compiler,
+                                     const std::function<void(antlr4::tree::ParseTree*)>& visit);
 CFlatParser::ArgumentExpressionListContext* SoleDirectNamedCallArguments(
     antlr4::tree::ParseTree* node, const std::string& functionName);
 
@@ -498,8 +510,22 @@ bool HasTernary(antlr4::tree::ParseTree* node);
 bool IsStructurallyGrouped(antlr4::tree::ParseTree* node);
 bool IsGroupedFoldCandidate(antlr4::tree::ParseTree* node);
 std::optional<int64_t> FoldCompileTimeInt(LLVMBackend* compiler, antlr4::tree::ParseTree* node);
+class QuietConstantIntegerFoldDiagnostics
+{
+public:
+    QuietConstantIntegerFoldDiagnostics();
+    ~QuietConstantIntegerFoldDiagnostics();
+    QuietConstantIntegerFoldDiagnostics(const QuietConstantIntegerFoldDiagnostics&) = delete;
+    QuietConstantIntegerFoldDiagnostics& operator=(const QuietConstantIntegerFoldDiagnostics&) = delete;
+
+private:
+    bool previous_;
+};
 // FoldCompileTimeInt for an `if const` condition: wide / unsigned operands fold only in sign-agnostic shapes.
 std::optional<int64_t> FoldIfConstChecked(LLVMBackend* compiler, antlr4::tree::ParseTree* node);
+// FoldCompileTimeInt with C++ integer typing: 64-bit and unsigned literals, consts and casts fold with
+// the usual arithmetic conversions; a signed overflow or a value beyond int64 is not a constant.
+std::optional<int64_t> FoldCompileTimeIntWide(LLVMBackend* compiler, antlr4::tree::ParseTree* node);
 std::optional<int64_t> ParseScannerIntegerLiteralCapped(const std::string& textIn, int64_t cap);
 bool HasUnfoldableCountofCall(LLVMBackend* compiler, antlr4::tree::ParseTree* node);
 void SeedScanTimeLocalVariableTypes(LLVMBackend* compiler,
@@ -1447,6 +1473,10 @@ template <> struct RuleIndexOf<CFlatParser::AssignmentExpressionContext>
 { static constexpr size_t value = CFlatParser::RuleAssignmentExpression; };
 template <> struct RuleIndexOf<CFlatParser::InitDeclaratorContext>
 { static constexpr size_t value = CFlatParser::RuleInitDeclarator; };
+template <> struct RuleIndexOf<CFlatParser::InitializerContext>
+{ static constexpr size_t value = CFlatParser::RuleInitializer; };
+template <> struct RuleIndexOf<CFlatParser::PostfixExpressionContext>
+{ static constexpr size_t value = CFlatParser::RulePostfixExpression; };
 template <> struct RuleIndexOf<CFlatParser::CompoundStatementContext>
 { static constexpr size_t value = CFlatParser::RuleCompoundStatement; };
 template <> struct RuleIndexOf<CFlatParser::ParameterDeclarationContext>
@@ -3240,6 +3270,15 @@ public:
         RequireStackHeadroom(ctx);
     }
 
+    // Annotation values are decoded by free helpers without a compiler; validate their escapes here.
+    void enterAnnotationArg(CFlatParser::AnnotationArgContext* ctx) override
+    {
+        if (ctx->StringLiteral() == nullptr) return;
+        std::string escapeError;
+        DecodeStringLiteralToken(ctx->StringLiteral()->getText(), /*foldBraces=*/true, escapeError);
+        ReportEscapeError(ctx, escapeError);
+    }
+
     void enterTranslationUnit(CFlatParser::TranslationUnitContext* ctx) override
     {
         cxxReferenceMemberProvenance_.clear();
@@ -3281,6 +3320,9 @@ private:
         llvm::Type* ElemType = nullptr;
         llvm::Type* LoadType = nullptr;
         std::vector<int> FloatingSteps;
+        // Bit-field ++/-- on the storage word this entry is keyed by: one masked RMW per step.
+        struct BitfieldStep { llvm::Type* StorageType; unsigned Offset; unsigned Width; bool IsBool; int Amount; };
+        std::vector<BitfieldStep> BitfieldSteps;
     };
     std::unordered_map<llvm::Value*, IncrementWork> PlusPlus;
     /*
@@ -3311,6 +3353,8 @@ private:
                 outer.Amount += w.Amount;
                 outer.FloatingSteps.insert(outer.FloatingSteps.end(),
                                            w.FloatingSteps.begin(), w.FloatingSteps.end());
+                outer.BitfieldSteps.insert(outer.BitfieldSteps.end(),
+                                           w.BitfieldSteps.begin(), w.BitfieldSteps.end());
                 if (outer.ElemType == nullptr) outer.ElemType = w.ElemType;
                 if (outer.LoadType == nullptr) outer.LoadType = w.LoadType;
             }
@@ -3417,6 +3461,11 @@ private:
     // function pointer. An immediately-invoked lambda literal reads its return type from here
     // instead of inheriting the enclosing literal's. Empty (and never "auto") when no context.
     LLVMBackend::TypeAndValue declExpectedType;
+    std::unordered_set<CFlatParser::PrimaryExpressionContext*> doubleContextFloatLiterals_;
+    std::unordered_set<CFlatParser::PrimaryExpressionContext*> foldContextFloatLiterals_;
+    std::unordered_set<CFlatParser::ConditionalExpressionContext*> floatLiteralContextSuppressed_;
+    std::unordered_set<CFlatParser::ConditionalExpressionContext*> floatLiteralContextFoldRoots_;
+    bool suppressExpectedFloatLiteralContext_ = false;
     CFlatParser::CastExpressionContext* pendingCxxCastInitContext_ = nullptr;
     // Parser ambiguity for `decl = () => _ = expr`: the outer assignment can claim the discard
     // tail, leaving the lambda body as `_`. The named-expression path temporarily hands that RHS
@@ -4620,9 +4669,12 @@ public:
         void Bind(const std::string& name, int64_t value)
         {
             Record(name);
-            auto* intType = llvm::Type::getInt32Ty(*compiler->context);
+            // A value outside int32 keeps all 64 bits; the "i64" tag lets the wide folder read it back.
+            const bool wide = value < INT32_MIN || value > INT32_MAX;
+            auto* intType = wide ? llvm::Type::getInt64Ty(*compiler->context)
+                                 : llvm::Type::getInt32Ty(*compiler->context);
             compiler->SetCompileTimeMacro(name,
-                llvm::ConstantInt::get(intType, (uint64_t)value, true), "int");
+                llvm::ConstantInt::get(intType, (uint64_t)value, true), wide ? "i64" : "int");
         }
 
         void Restore()
@@ -4704,6 +4756,11 @@ public:
         std::vector<std::string>* deducedTypeArgs, bool instantiate,
         std::vector<LLVMBackend::TypeAndValue>* deducedParameterValues = nullptr,
         bool rejectDeductionConflicts = false, bool literalsAdapt = false);
+    bool DeduceStructuralBindings(const std::string& funcName,
+        CFlatParser::FunctionDefinitionContext* funcCtx, const std::vector<std::string>& typeParams,
+        CFlatParser::TypeSpecifierContext* pattern, int paramStars, bool paramView,
+        const LLVMBackend::NamedVariable& argument,
+        std::vector<std::pair<std::string, std::string>>& bindings);
     std::string TryInferAndInstantiateFromFuncPtrCandidate(const std::string& funcName,
         size_t candidateIndex, const LLVMBackend::TypeAndValue& destSig,
         std::string& refusal);
@@ -5799,6 +5856,21 @@ public:
     bool CxxStorageValueFrameBound(llvm::Value* storage, const CxxFactPoint& at,
                                    unsigned depth) const;
     static bool PointsIntoStackFrame(llvm::Value* value);
+    // One reaching-store answer a return check took on a CFG still being emitted (a loop around
+    // the return may add stores and back edges): rechecked at body end (PendingReturnDangleCheck).
+    struct ReachingSlotSnapshot
+    {
+        llvm::AllocaInst* Slot = nullptr;
+        llvm::BasicBlock* Block = nullptr;
+        llvm::Instruction* Before = nullptr;
+        std::vector<llvm::Value*> Seen;
+    };
+    // While set, PointerValueRoot's local-alias arm appends each reaching-store answer. Returns the old sink.
+    static std::vector<ReachingSlotSnapshot>* SwapReachingSlotSink(std::vector<ReachingSlotSnapshot>* sink);
+    // Hands snapshots to the backend's body-end recheck: log at `ctx` (messages) or taint `boxFat`.
+    void RecordReachingSlotRechecks(const std::vector<ReachingSlotSnapshot>& snapshots,
+        antlr4::ParserRuleContext* ctx, const std::string& frameMessage, const std::string& aliasMessage,
+        llvm::Value* boxFat, bool rawPointerReturn);
     // What a non-escaping scalar pointer slot may hold just before `before` (end of `atBlock` when null).
     // Optional outputs identify stores reached only over a loop back edge and report whether such a store exists.
     static bool ReachingPointerSlotStores(llvm::AllocaInst* slot, llvm::BasicBlock* atBlock,
@@ -6185,9 +6257,11 @@ public:
      * Where the object a boxing site is about to box actually lives. `srcNV` decides the cases the
      * IR cannot: a borrowed pointer parameter and an owning local both arrive as a load.
      */
+    // `rechecks`: reaching-store answers a non-frame verdict rested on, for the body-end recheck.
     LLVMBackend::InterfaceBoxSource ClassifyInterfaceBoxSource(llvm::Value* dataPtr,
                                                               const LLVMBackend::NamedVariable* srcNV,
-                                                              bool ownershipTransferred);
+                                                              bool ownershipTransferred,
+                                                              std::vector<ReachingSlotSnapshot>* rechecks = nullptr);
 
     /*
      * Retire the OWNING source behind an already-boxed VALUE when the name-keyed transfer could
@@ -6594,6 +6668,10 @@ public:
         const LLVMBackend::NamedVariable& source, const LLVMBackend::TypeAndValue& element,
         size_t index, const std::string& arrayName);
     // #5: an implicit pointer conversion of `value` to `target` that discards const.
+    // PTRSTORE: a 2-D array stored into an element pointer (declarator, '=', field, return). True if refused.
+    bool RejectMultiDimArrayElementPointer(antlr4::ParserRuleContext* ctx,
+        const LLVMBackend::TypeAndValue& source, const LLVMBackend::TypeAndValue& target,
+        const std::string& sourceName);
     bool RejectConstDiscardingConversion(antlr4::ParserRuleContext* ctx,
         const LLVMBackend::NamedVariable& source, llvm::Value* value,
         const LLVMBackend::TypeAndValue& target);
@@ -6848,6 +6926,8 @@ public:
 
     LLVMBackend::TypedValue ParseConditionalExpression(CFlatParser::ConditionalExpressionContext* ctx,
                                                         ResultUse use = ResultUse::Value);
+    LLVMBackend::TypedValue ParseConditionalExpressionCore(CFlatParser::ConditionalExpressionContext* ctx,
+                                                            ResultUse use);
 
     LLVMBackend::TypedValue ParseLogicalOrExpression(CFlatParser::LogicalOrExpressionContext* ctx,
                                                       ResultUse use = ResultUse::Value);
@@ -7050,6 +7130,17 @@ public:
     // (member or free) instead of a primitive bit-shift.
     bool HasOperatorOverloadForFirstParam(const std::string& opName, const std::string& typeName);
     static bool CxxScalarPromotesTo(const std::string& parameter, const std::string& argument);
+    // COMMALV: a C++ `operator,` is declared for this class or enum (member, its namespace or global).
+    bool CxxCommaOperatorDeclared(const std::string& typeName, llvm::Value* value);
+    // The C++ class or one of its bases declares a member `operator,`.
+    bool CxxClassDeclaresMemberComma(const std::string& typeName, int depth = 0);
+    // The user `operator,` call for a C++ comma argument `(a, b)`; nullopt when none is viable or
+    // clang picks the built-in comma (*builtin set, nothing emitted).
+    std::optional<LLVMBackend::NamedVariable> TryCxxCommaOperator(antlr4::ParserRuleContext* ctx,
+        const LLVMBackend::NamedVariable& left, llvm::Value* leftValue,
+        const LLVMBackend::NamedVariable& right, llvm::Value* rightValue, bool& builtin);
+    // Set while TryCxxCommaOperator asks clang: a wrapper selecting the built-in comma returns this.
+    llvm::Value* cxxCommaBuiltinMarker_ = nullptr;
     bool HasCxxFreeOperatorForLeftClass(const std::string& typeName, const std::string& opName,
                                         size_t classParameter = 0);
 
@@ -7405,6 +7496,8 @@ public:
         CFlatLexer lexer;
         antlr4::CommonTokenStream tokens;
         CFlatParser parser;
+        // Start of the callee name when the fragment re-spells `(name)(args)`; npos otherwise.
+        size_t parenCallee = std::string::npos;
         explicit CallFragmentParse(const std::string& text)
             : input(text), lexer(&input), tokens(&lexer), parser(&tokens) {}
     };
@@ -7412,7 +7505,8 @@ public:
     // `(name)(args)` is a call, not a conversion to type `name`. Decided from the current scope; every
     // caller that would read the cast name as a type asks this first.
     bool CastIsCallSpelling(CFlatParser::CastExpressionContext* ctx);
-    std::string CastCallFragment(CFlatParser::CastExpressionContext* ctx);
+    std::string CastCallFragment(CFlatParser::CastExpressionContext* ctx, size_t* calleeAt = nullptr);
+    bool IsParenCallFragmentCallee(const antlr4::Token* name) const;
     LLVMBackend::NamedVariable ParseCastAssignmentTarget(
         CFlatParser::CastAssignmentTargetContext* ctx, ResultUse use = ResultUse::Value);
     CFlatParser::AssignmentExpressionContext* CastCallInitializer(CFlatParser::AssignmentExpressionContext* assign);
@@ -7422,7 +7516,8 @@ public:
     bool TryReparseParenthesizedGenericCallee(CFlatParser::PostfixExpressionContext* ctx, bool lValue,
                                               ResultUse use, LLVMBackend::NamedVariable& out);
     bool ReparseFragmentAsCast(LLVMBackend* compiler, const std::string& fragment, bool lvalue,
-                               ResultUse use, LLVMBackend::NamedVariable& out);
+                               ResultUse use, LLVMBackend::NamedVariable& out,
+                               size_t parenCallee = std::string::npos);
     LLVMBackend::NamedVariable ParseCastExpressionImpl(CFlatParser::CastExpressionContext* ctx, bool lvalue,
                                                        ResultUse use);
 
@@ -7493,6 +7588,11 @@ public:
 
     std::string ParseTypeSpecifierName(CFlatParser::TypeSpecifierContext* ctx,
                                        CFlatParser::MultiWordTypeSuffixContext* suffix = nullptr);
+    std::string ParseGenericTypeName(CFlatParser::GenericTypeParametersContext* params,
+                                     const std::string& base,
+                                     antlr4::ParserRuleContext* ctx,
+                                     CFlatParser::TypeSpecifierContext* typeSpec = nullptr,
+                                     bool processPending = false);
     std::string ParseTupleTypeSpecifier(CFlatParser::TupleTypeSpecifierContext* ctx);
     TupleTypeElementResolveContext TupleTypeElementContext(antlr4::ParserRuleContext* site);
     std::string ResolveTupleTypeElementSpecifier(
@@ -7555,6 +7655,12 @@ public:
         const std::string& fieldName,
         antlr4::ParserRuleContext* errCtx);
 
+    bool EmitCxxAggregateScalarInit(
+        const std::string& classTypeName,
+        llvm::Value* slot,
+        const LLVMBackend::NamedVariable& source,
+        llvm::Value* val,
+        antlr4::ParserRuleContext* errCtx);
     bool EmitOneFieldInit(
         llvm::Value* structPtr,
         const LLVMBackend::StructData& sd,
@@ -8463,7 +8569,10 @@ public:
 
     // foldBraces folds doubled braces outside Verbatim regions; raw strings keep their braces.
     // Pass false for accumulated literal text inside ParseFormatString.
-    std::string ProcessRawText(const std::string& rawText, bool foldBraces = false);
+    // node is the diagnostic anchor for a malformed escape (LogErrorContext, never returns).
+    std::string ProcessRawText(const std::string& rawText, antlr4::tree::ParseTree* node,
+                               bool foldBraces = false);
+    void ReportEscapeError(antlr4::tree::ParseTree* node, const std::string& escapeError);
     std::optional<StringLiteralExpressionInfo> StringLiteralExpressionValue(
         antlr4::tree::ParseTree* node);
 
@@ -8484,6 +8593,8 @@ public:
     bool IsSameTypeCastOfDefault(antlr4::ParserRuleContext* ctx,
                                  const std::string& typeName);
     bool HasDefaultOnlyTernaryArm(antlr4::ParserRuleContext* ctx) const;
+    // A call argument that is a comma list `(a, b)`, through parentheses.
+    bool IsCommaListArgument(antlr4::ParserRuleContext* ctx) const;
     // T418: the `?:` tree of a C++ call argument whose leaves are `default` or a live local of a
     // nontrivial C++ class; fills the place leaves' common type. False for any other shape.
     // T518: `allowCallArm` also admits a zero-argument CFlat call returning that class.
@@ -8616,6 +8727,9 @@ public:
         LLVMBackend::NamedVariable& argNV, const std::vector<CFlatParser::ArgumentNamedExpressionContext*>& args,
         size_t argIdx);
     LLVMBackend::TypeAndValue InferTernaryArmType(const LLVMBackend::TypedValue& value);
+    // The `?:` common type of two arms; shared by `??`. Replaces an enum arm by its promoted type.
+    LLVMBackend::TypeAndValue ConditionalArmCommonType(LLVMBackend::TypeAndValue& left,
+        LLVMBackend::TypeAndValue& right);
     void RecordGenericParameterTypeParams(const std::string& mangledName,
         CFlatParser::FunctionDefinitionContext* tmplCtx, const std::vector<std::string>& typeParams,
         const std::vector<std::string>& valueParams);
@@ -8667,6 +8781,7 @@ public:
                                     const std::string& functionName);
 
     void ProcessPlusPlus();
+    void QueueBitfieldIncrement(LLVMBackend::NamedVariable& namedVar, int amount);
 
     // Recursively walk any AST subtree and queue generic instantiations found anywhere
     // (declaration specifiers, initializer expressions, etc.).
@@ -8927,7 +9042,9 @@ public:
 
     std::vector<LLVMBackend::DeclTypeAndValue> ParseParameterTypeList(CFlatParser::ParameterTypeListContext* paramTypeList);
 
-    LLVMBackend::ConstantVariant ParseNumberConstant(const std::string& rawNumber);
+    LLVMBackend::ConstantVariant ParseNumberConstant(const std::string& rawNumber,
+                                                       bool forceUnsuffixedDouble = false,
+                                                       bool* isUnsuffixedFloat = nullptr);
     // Set by ParseNumberConstant: the last unsuffixed literal folded to a signed value with its bit
     // pattern kept (hex in [2^31, 2^32), anything past INT64_MAX), and that pattern's bits.
     bool lastNumberLiteralIsBitPattern = false;

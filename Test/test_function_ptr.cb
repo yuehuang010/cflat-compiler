@@ -8432,6 +8432,99 @@ bool testParenthesizedCalleeCalls()
     return result;
 }
 
+// ALIASFN3: pure-CFlat function aliases keep slot semantics - no C++ function-reference binding.
+int aliasFn3PureA1(int x) { return x + 1; }
+int aliasFn3PureA2(int x) { return x + 2; }
+int aliasFn3PurePick(int x) { return x; }
+bool testAliasFn3PureCFlatAliases()
+{
+    bool result = true;
+    function<int(int)> fp = aliasFn3PureA1;
+    alias function<int(int)> derefAssigned = *fp;
+    derefAssigned = aliasFn3PureA2;
+    result &= Test("aliasfn3_deref_assign_alias", derefAssigned(1), 3);
+    result &= Test("aliasfn3_deref_assign_source", fp(1), 3);
+    function<int(int)> fpA = aliasFn3PureA1;
+    function<int(int)> fpB = aliasFn3PureA1;
+    alias function<int(int)> joinAssigned = aliasFn3PurePick(1) == 1 ? *fpA : *fpB;
+    joinAssigned = aliasFn3PureA2;
+    result &= Test("aliasfn3_deref_join_assign", joinAssigned(1), 3);
+    alias function<int(int)> nameAssigned = aliasFn3PureA1;
+    nameAssigned = aliasFn3PureA2;
+    result &= Test("aliasfn3_name_assign", nameAssigned(1), 3);
+    function<int(int)> fpC = aliasFn3PureA1;
+    alias function<int(int)> derefRebound = *fpC;
+    fpC = aliasFn3PureA2;
+    result &= Test("aliasfn3_deref_source_rebound", derefRebound(1), 3);
+    return result;
+}
+
+// LAMCAP: a name used only inside an interpolated "{...}" segment is captured like any other use.
+struct LamcapHolder
+{
+    int n = 7;
+    int twiceN() { return n * 2; }
+    string fieldOnly() { Lambda<string()> f = () => { return "{n}"; }; return f(); }
+    string implicitThis() { Lambda<string()> f = () => { return "{n + 1}/{twiceN()}/{this.n}"; }; return f(); }
+};
+int lamcapTwice(int a) { return a * 2; }
+int lamcapApply0(Lambda<int()> g) { return g(); }
+string lamcapShow<T>(T v) { Lambda<string()> f = () => { return "<{v}>"; }; return f(); }
+Lambda<string()> lamcapMake(int x) { return () => { return "x={x}"; }; }
+
+bool testLamcapInterpolatedCaptures()
+{
+    bool result = true;
+    int x = 3;
+    Lambda<string()> local = () => { string t = "x={x}"; return t; };
+    result &= Test("lamcap_local", local(), "x=3");
+    LamcapHolder holder; holder.n = 12345;
+    result &= Test("lamcap_field", holder.fieldOnly(), "12345");
+    holder.n = 10;
+    result &= Test("lamcap_implicit_this", holder.implicitThis(), "11/20/10");
+    string loop = "";
+    for (int i = 0; i < 3; i++)
+    {
+        Lambda<string()> f = () => { return "i{i}"; };
+        loop = loop + f();
+    }
+    result &= Test("lamcap_loop_index", loop, "i0i1i2");
+    int y = 21;
+    Lambda<string()> call = () => { return "{lamcapTwice(y)}"; };
+    result &= Test("lamcap_call", call(), "42");
+    int m = 1;
+    Lambda<string()> mut = () => { m++; return "m={m}"; };
+    string first = mut();
+    result &= Test("lamcap_mut_first", first, "m=2");
+    result &= Test("lamcap_mut_second", mut(), "m=3");
+    result &= Test("lamcap_mut_outer", m, 1);
+    int k = 7;
+    Lambda<string()> outer = () => { Lambda<string()> inner = () => { return "k={k}"; }; return inner(); };
+    result &= Test("lamcap_nested", outer(), "k=7");
+    int w = 4;
+    Lambda<string()> seg = () => { return "{lamcapApply0(() => w * 3)}"; };
+    result &= Test("lamcap_lambda_in_segment", seg(), "12");
+    string name = "bob";
+    Lambda<string()> greet = () => { return "hi {name}!"; };
+    result &= Test("lamcap_string", greet(), "hi bob!");
+    result &= Test("lamcap_string_again", greet(), "hi bob!");
+    result &= Test("lamcap_generic_int", lamcapShow<int>(123), "<123>");
+    result &= Test("lamcap_generic_string", lamcapShow<string>("abc"), "<abc>");
+    Lambda<string()> made = lamcapMake(31);
+    result &= Test("lamcap_returned", made(), "x=31");
+    // Braces that are not a segment capture nothing: the lambda stays a bare code pointer.
+    function<int()> escaped = () => { string s = "{{x}}"; return s.length(); };
+    result &= Test("lamcap_escaped_free", escaped(), 3);
+    function<int()> verbatim = () => { string s = "{\"x\":1} {} { x"; return s.length(); };
+    result &= Test("lamcap_verbatim_free", verbatim(), 14);
+    function<int()> raw = () => { string s = r"{x}"; return s.length(); };
+    result &= Test("lamcap_raw_free", raw(), 3);
+    int z = 100;
+    function<int()> innerLocal = () => { string s = "{lamcapApply0(() => { int z = 2; return z; })}"; return s.length(); };
+    result &= Test("lamcap_segment_lambda_local", innerLocal(), 1);
+    return result;
+}
+
 extern int main(int argc, char** argv)
 {
     // The tooling regression harness passes one argument and calls this twice. The second call
@@ -8702,6 +8795,8 @@ extern int main(int argc, char** argv)
     total++; passed += testFntype2ExactOverloadBinding() ? 1 : 0;
     total++; passed += testFnviewstarPointerViewElement() ? 1 : 0;
     total++; passed += testFunctionValueByValueTempDestroyedOnce() ? 1 : 0;
+    total++; passed += testAliasFn3PureCFlatAliases() ? 1 : 0;
+    total++; passed += testLamcapInterpolatedCaptures() ? 1 : 0;
 
     printf("Function pointer / lambda tests: %d/%d passed.\n", passed, total);
     return passed == total ? 0 : 1;

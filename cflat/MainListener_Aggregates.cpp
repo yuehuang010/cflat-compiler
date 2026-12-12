@@ -48,6 +48,19 @@ bool ShouldWarnImplicitFieldNarrowing(llvm::Value* value, llvm::Type* destinatio
                       : !integer.isSignedIntN(bits);
 }
 
+// A scalar field default into simd<T,N> storage splats across the lanes like the declaration
+// 'simd<T,N> v = x;'; a bool converts as unsigned (true -> 1).
+llvm::Value* SplatFieldDefaultIntoSimd(LLVMBackend& compiler, llvm::Value* value, llvm::Type* destType,
+                                       bool srcUnsigned, bool destUnsigned)
+{
+    auto* vecType = llvm::dyn_cast_or_null<llvm::FixedVectorType>(destType);
+    if (vecType == nullptr || value == nullptr
+        || !(value->getType()->isIntegerTy() || value->getType()->isFloatingPointTy()))
+        return value;
+    return compiler.SplatScalarToVectorType(value, vecType,
+        srcUnsigned || value->getType()->isIntegerTy(1), destUnsigned);
+}
+
 std::string CppStructCxxName(const std::string& name)
 {
     return cflat_cinterop::GeneratedCflatStructCxxName(name);
@@ -466,6 +479,9 @@ llvm::Value* MainListener::EmitAggregateFieldInitialization(
         if (rvalue == nullptr)
             continue;
 
+        rvalue = SplatFieldDefaultIntoSimd(*compiler, rvalue, destType,
+            index < initializerUnsigned.size() && initializerUnsigned[index] != 0,
+            field.IsUnsignedInteger() != -1);
         rvalue = compiler->Upconvert(rvalue, destType,
             index < initializerUnsigned.size() && initializerUnsigned[index] != 0);
         if (rvalue->getType() != destType)
@@ -601,6 +617,8 @@ llvm::Value* MainListener::ResolveAggregateFieldValue(
         rvalue = llvm::Constant::getNullValue(destType);
     if (rvalue == nullptr)
         return nullptr;
+    rvalue = SplatFieldDefaultIntoSimd(*compiler, rvalue, destType, fieldSrcUnsigned,
+        typeValue.IsUnsignedInteger() != -1);
     rvalue = compiler->Upconvert(rvalue, destType, fieldSrcUnsigned);
     if (rvalue->getType() != destType)
     {
@@ -3508,7 +3526,7 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
                                     ? std::string::npos : spelling.find('"');
                                 const std::string prefix = rawLiteral || quote == std::string::npos
                                     ? std::string() : spelling.substr(0, quote);
-                                appendQuoted(ProcessRawText(spelling, /*foldBraces=*/true), prefix);
+                                appendQuoted(ProcessRawText(spelling, literal, /*foldBraces=*/true), prefix);
                             }
                         }
                         args.push_back(std::move(emittedText));
@@ -7479,7 +7497,7 @@ std::vector<std::string> MainListener::ParseGenericTypeParameters(
                     std::string defaultSpelling;
                     if (auto* defExpr = entry->valueParameterDeclaration()->shiftExpression())
                     {
-                        auto folded = FoldCompileTimeInt(Compiler(entry), defExpr);
+                        auto folded = FoldCompileTimeIntWide(Compiler(entry), defExpr);
                         if (!folded)
                             LogErrorContext(entry, std::format(
                                 "default for value parameter '{}' must be a compile-time constant "
@@ -8247,6 +8265,8 @@ void MainListener::ParseConstructorDefinition(CFlatParser::FunctionDefinitionCon
                 }
                 if (fieldVal != nullptr)
                 {
+                    fieldVal = SplatFieldDefaultIntoSimd(*compiler, fieldVal, destType,
+                        fieldValSrcUnsigned, field.IsUnsignedInteger() != -1);
                     if (!fromBraceList)
                         fieldVal = compiler->Upconvert(fieldVal, destType, fieldValSrcUnsigned);
                     // Same type-mismatch arms the synthetic default ctor runs (:342-369); without

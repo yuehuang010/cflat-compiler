@@ -1155,6 +1155,417 @@ expect_error("cannot return the address of a local through 'q'") {
     }
 }
 
+Thing ifacecastGlobalThing = default;
+struct IfaceCastHolder { Thing item = default; };
+
+// Box 19: an explicit interface box keeps the root of its data pointer.
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceCastLocalAs()
+    {
+        Thing x = default; Thing* a = &x;
+        return a as IThing;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceCastLocalFat()
+    {
+        Thing x = default; Thing* a = &x;
+        IThing r = a;
+        return r;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceCastLocalReassigned()
+    {
+        Thing x = default; Thing* a = &x;
+        IThing r = &ifacecastGlobalThing;
+        r = a;
+        return r;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceCastLocalTernaryAs(int choose)
+    {
+        Thing x = default; Thing* a = &x; Thing* b = &ifacecastGlobalThing;
+        return (choose != 0 ? a : b) as IThing;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceCastArrayAs()
+    {
+        Thing[1] items = default; Thing* a = &items[0];
+        return a as IThing;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceCastArrayFat()
+    {
+        Thing[1] items = default; Thing* a = &items[0];
+        IThing r = a;
+        return r;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceCastArrayReassigned()
+    {
+        Thing[1] items = default; Thing* a = &items[0];
+        IThing r = &ifacecastGlobalThing;
+        r = a;
+        return r;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceCastArrayTernaryAs(int choose)
+    {
+        Thing[1] items = default; Thing* a = &items[0]; Thing* b = &ifacecastGlobalThing;
+        return (choose != 0 ? a : b) as IThing;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceCastFieldAs()
+    {
+        IfaceCastHolder h = default; Thing* a = &h.item;
+        return a as IThing;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceCastFieldFat()
+    {
+        IfaceCastHolder h = default; Thing* a = &h.item;
+        IThing r = a;
+        return r;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceCastFieldReassigned()
+    {
+        IfaceCastHolder h = default; Thing* a = &h.item;
+        IThing r = &ifacecastGlobalThing;
+        r = a;
+        return r;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceCastFieldTernaryAs(int choose)
+    {
+        IfaceCastHolder h = default; Thing* a = &h.item; Thing* b = &ifacecastGlobalThing;
+        return (choose != 0 ? a : b) as IThing;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceCastArrayPointerTernary(int choose)
+    {
+        Thing[1] items = default; Thing* a = &items[0]; Thing* b = &ifacecastGlobalThing;
+        return choose != 0 ? a : b;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceCastFieldPointerTernary(int choose)
+    {
+        IfaceCastHolder h = default; Thing* a = &h.item; Thing* b = &ifacecastGlobalThing;
+        return choose != 0 ? a : b;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceCastFatTernary(int choose)
+    {
+        Thing x = default; Thing* a = &x; Thing* b = &ifacecastGlobalThing;
+        return choose != 0 ? (a as IThing) : (b as IThing);
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceCastFatTernaryFrameSecond(int choose)
+    {
+        Thing x = default; Thing* a = &ifacecastGlobalThing; Thing* b = &x;
+        return choose != 0 ? (a as IThing) : (b as IThing);
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceCastCallLocal()
+    {
+        Thing x = default; Thing* a = t522Idt(&x);
+        return a as IThing;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceCastCallDirect()
+    {
+        Thing x = default;
+        return t522Idt(&x) as IThing;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceCastTwoHopSlot()
+    {
+        Thing x = default; Thing* a = &ifacecastGlobalThing; Thing** pa = &a;
+        *pa = &x;
+        return a as IThing;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceCastCallSlotWrite()
+    {
+        Thing x = default; Thing* a = &ifacecastGlobalThing;
+        t522SetSlot(&a, &x);
+        return a as IThing;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceCastStructField()
+    {
+        Thing x = default; T522Holder h = default; h.p = &x;
+        return h.p as IThing;
+    }
+}
+
+// Box 19 IFACEREACH: reaching stores judge the slot; a frame address that survives one path dangles.
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceReachCondOverwriteAs(int c)
+    {
+        Thing x = default; Thing* a = &x;
+        if (c > 0) a = &ifacecastGlobalThing;
+        return a as IThing;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceReachCondOverwritePlain(int c)
+    {
+        Thing x = default; Thing* a = &x;
+        if (c > 0) a = &ifacecastGlobalThing;
+        return a;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceReachLoopOverwriteFat(int c)
+    {
+        Thing x = default; Thing* a = &x;
+        for (int i = 0; i < c; i++) { a = &ifacecastGlobalThing; }
+        IThing r = a;
+        return r;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceReachAliasAfterGlobal()
+    {
+        Thing x = default; Thing* a = &x;
+        a = &ifacecastGlobalThing;
+        Thing** pa = &a;
+        *pa = &x;
+        return a;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceReachCallAfterGlobal()
+    {
+        Thing x = default; Thing* a = &x;
+        a = &ifacecastGlobalThing;
+        t522SetSlot(&a, &x);
+        return a as IThing;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceReachBoxBeforeOverwrite()
+    {
+        Thing x = default; Thing* a = &x;
+        IThing r = a;
+        a = &ifacecastGlobalThing;
+        return r;
+    }
+}
+
+// Box 19 IFACEREACH r2: a return inside a loop is rechecked once the body is complete - a later
+// store and the back edge can still reach it.
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceReachBackEdgeAs()
+    {
+        Thing x = default; Thing* a = &x; a.n = 2; a = &ifacecastGlobalThing;
+        for (int i = 0; i < 2; i++) { if (i == 1) { return a as IThing; } a = &x; }
+        return &ifacecastGlobalThing;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceReachBackEdgeWhilePlain()
+    {
+        Thing x = default; Thing* a = &x; a.n = 2; a = &ifacecastGlobalThing; int k = 0;
+        while (k < 2) { if (k == 1) { return a; } a = &x; k++; }
+        return &ifacecastGlobalThing;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceReachLaterStoreAs()
+    {
+        Thing x = default; Thing* a = &ifacecastGlobalThing;
+        for (int i = 0; i < 2; i++) { if (i == 1) { return a as IThing; } a = &x; }
+        return &ifacecastGlobalThing;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceReachLaterStorePlain()
+    {
+        Thing x = default; Thing* a = &ifacecastGlobalThing;
+        for (int i = 0; i < 2; i++) { if (i == 1) { return a; } a = &x; }
+        return &ifacecastGlobalThing;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceReachLaterStoreFat()
+    {
+        Thing x = default; Thing* a = &ifacecastGlobalThing;
+        for (int i = 0; i < 2; i++) { IThing r = a; if (i == 1) { return r; } a = &x; }
+        return &ifacecastGlobalThing;
+    }
+}
+
+expect_error("cannot return the address of a local through 'a'") {
+    Thing* rawReachLaterStore()
+    {
+        Thing x = default; Thing* a = &ifacecastGlobalThing;
+        for (int i = 0; i < 2; i++) { if (i == 1) { return a; } a = &x; }
+        return &ifacecastGlobalThing;
+    }
+}
+
+expect_error("cannot return the address of a local through 'a'") {
+    Thing* rawReachBackEdge()
+    {
+        Thing x = default; Thing* a = &x; a.n = 2; a = &ifacecastGlobalThing;
+        for (int i = 0; i < 2; i++) { if (i == 1) { return a; } a = &x; }
+        return &ifacecastGlobalThing;
+    }
+}
+
+// r3: a box assigned into an existing interface local inside a loop, before a later frame store.
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceReachAssignedBoxLoop()
+    {
+        Thing x = default; Thing* a = &ifacecastGlobalThing; IThing r = ifacecastGlobalThing as IThing;
+        for (int i = 0; i < 2; i++) { r = a; a = &x; }
+        return r;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceReachAssignedCopyLoop()
+    {
+        Thing x = default; Thing* a = &ifacecastGlobalThing; IThing r = ifacecastGlobalThing as IThing;
+        for (int i = 0; i < 2; i++) { IThing t = a; r = t; a = &x; }
+        return r;
+    }
+}
+
+// A kill nested under a second guard runs only when that guard holds, so the frame store survives.
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceTripNestedGuardKill(int k, int d)
+    {
+        Thing x = default; IThing i = ifacecastGlobalThing as IThing;
+        for (int j = 0; j < 1; j++) { if (k == 2) { i = &x; } if (k == 2) { if (d == 1) { i = &ifacecastGlobalThing; } } }
+        return i;
+    }
+}
+
+// Constant two-trip form: the frame writer is not post-dominated by the global writer, so refuse.
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceTripPerIterConstTwo()
+    {
+        Thing x = default; IThing i = ifacecastGlobalThing as IThing;
+        for (int j = 0; j < 2; j++) { int m = j; if (m == 0) i = &x; if (m != 0) i = &ifacecastGlobalThing; }
+        return i;
+    }
+}
+
+// A loop's global writer must run after each frame writer in that same iteration.
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceTripPerIterOneTrip(int n)
+    {
+        Thing x = default; IThing i = ifacecastGlobalThing as IThing;
+        for (int j = 0; j < n; j++) { int m = j; if (m == 0) i = &x; if (m != 0) i = &ifacecastGlobalThing; }
+        return i;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceTripCrossOneTrip(int n)
+    {
+        Thing x = default; IThing i = ifacecastGlobalThing as IThing;
+        for (int j = 0; j < n; j++) { if (j == 1) i = &ifacecastGlobalThing; if (j == 0) i = &x; }
+        return i;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceTripFrameThenGlobal(int n)
+    {
+        Thing x = default; IThing i = ifacecastGlobalThing as IThing;
+        for (int j = 0; j < n; j++) { if (j == 0) i = &x; if (j != 0) i = &ifacecastGlobalThing; }
+        return i;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceTripGlobalThenFrame(int n)
+    {
+        Thing x = default; IThing i = ifacecastGlobalThing as IThing;
+        for (int j = 0; j < n; j++) { if (j != 0) i = &ifacecastGlobalThing; if (j == 0) i = &x; }
+        return i;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceTripIfElseFrameFirst(int n)
+    {
+        Thing x = default; IThing i = ifacecastGlobalThing as IThing;
+        for (int j = 0; j < n; j++) { if (j == 0) i = &x; else i = &ifacecastGlobalThing; }
+        return i;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceTripIfElseFrameLast(int n)
+    {
+        Thing x = default; IThing i = ifacecastGlobalThing as IThing;
+        for (int j = 0; j < n; j++) { if (j == 0) i = &ifacecastGlobalThing; else i = &x; }
+        return i;
+    }
+}
+
+expect_error("cannot return local value 'Thing' as interface 'IThing' - the interface fat pointer would dangle once this function returns") {
+    IThing ifaceTripNestedAlternate(int n)
+    {
+        Thing x = default; IThing i = ifacecastGlobalThing as IThing;
+        for (int j = 0; j < n; j++) { if (j == 0) { if (n > 0) i = &x; else i = &ifacecastGlobalThing; } }
+        return i;
+    }
+}
+
 extern int main()
 {
     return 0;

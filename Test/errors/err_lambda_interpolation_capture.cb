@@ -1,0 +1,71 @@
+// A name used only inside an interpolated "{...}" segment is a capture like any other use, so a
+// lambda doing so is not a bare code pointer (LAMCAP).
+
+expect_error("captured 1 variable [x]") {
+    int lamcapErrLocal()
+    {
+        int x = 3;
+        function<int()> f = () => { string s = "{x}"; return s.length(); };
+        return f();
+    }
+}
+
+expect_error("a capturing lambda cannot become a C function pointer") {
+    struct LamcapErrHolder
+    {
+        int n = 7;
+        int run()
+        {
+            function<int()> f = () => { string s = "{n}"; return s.length(); };
+            return f();
+        }
+    };
+}
+
+expect_error("captured 1 variable [x]") {
+    int lamcapErrOne() { return 1; }
+    int lamcapErrStored()
+    {
+        int x = 3;
+        Lambda<int()> f = lamcapErrOne;
+        f = () => { string s = "{x}{x}"; return s.length(); };
+        function<int()> fp = f;
+        return fp();
+    }
+}
+
+// The fewer-parameter adapter needs a provably env-free closure; the segment use is an env.
+expect_error("slot takes 'int(int)' but the value is 'int()'") {
+    int lamcapErrOneAdapt() { return 1; }
+    int lamcapErrAdapt()
+    {
+        int x = 3;
+        Lambda<int()> f = lamcapErrOneAdapt;
+        f = () => { string s = "{x}{x}"; return s.length(); };
+        Lambda<int(int)> g = f;
+        return g(5);
+    }
+}
+
+// A store after the use in a loop body: the scope-wide env-free proof must see the segment use.
+expect_error("slot takes 'int(int)' but the value is 'int()'") {
+    int lamcapErrOneLoop() { return 1; }
+    int lamcapErrLoop()
+    {
+        int x = 3;
+        int total = 0;
+        Lambda<int()> f = lamcapErrOneLoop;
+        for (int i = 0; i < 2; i++)
+        {
+            Lambda<int(int)> g = f;
+            total += g(5);
+            f = () => { string s = "{x}{x}"; return s.length(); };
+        }
+        return total;
+    }
+}
+
+extern int main()
+{
+    return 0;
+}

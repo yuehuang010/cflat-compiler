@@ -1,5 +1,6 @@
 // simd<T,N> exposes load/store plus the vector-math ops (sqrt, abs, min, fma, ...). Any
 // other member call on the type is a clean error (not a crash, not silent).
+struct SimdIntField { simd<i32,4> v = default; };
 extern int main()
 {
     double[] a = new double[4];
@@ -19,6 +20,14 @@ extern int main()
     }
     expect_error("cannot pass simd vector storage with 8 lanes to a variadic function") {
         printf("%d\n", reject);
+    }
+    // SIMDFIELD r2: a simd of another shape into a simd field brace-init refuses like '=' (was a raw store).
+    expect_error("cannot convert simd vector storage with 4 lanes to simd vector storage with 4 lanes") {
+        simd<float,4> w4 = 5.0;
+        SimdIntField sf = { v = w4 };
+    }
+    expect_error("cannot convert simd vector storage with 8 lanes to simd vector storage with 4 lanes") {
+        SimdIntField* sp = new SimdIntField{ v = reject };
     }
 
     // A simd type reaching EXPRESSION position with no '.method' is a pointer declaration the

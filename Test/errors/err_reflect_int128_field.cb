@@ -1,0 +1,36 @@
+// toJson / fromXml refuse 128-bit integer fields: reflection carries integers as 64-bit values, so
+// they used to be written truncated. Reported at the user's call, naming field and type.
+import "json.cb";
+import "xml.cb";
+import "list.cb";
+import "dictionary.cb";
+
+struct ErrWide { int i = 0; i128 q = 0; };
+struct ErrWideList { int i = 0; list<u128> uq = default; };
+struct ErrWideDict { int i = 0; dictionary<string, i128> m = default; };
+
+expect_error("128-bit integer field 'q' ('i128') of struct 'ErrWide'") {
+    void writeWide()
+    {
+        ErrWide w = default;
+        string s = JsonBuilder.toJson(w);
+    }
+}
+
+expect_error("128-bit integer field 'uq' ('u128') of struct 'ErrWideList'") {
+    void readWideList()
+    {
+        ErrWideList r = XmlBuilder.fromXml<ErrWideList>("<ErrWideList></ErrWideList>");
+    }
+}
+
+// A dictionary value names the user's field, not the dictionary's internals.
+expect_error("128-bit integer field 'm' ('i128') of struct 'ErrWideDict'") {
+    void writeWideDict()
+    {
+        ErrWideDict d = default;
+        string s = JsonBuilder.toJson(d);
+    }
+}
+
+extern int main() { return 0; }

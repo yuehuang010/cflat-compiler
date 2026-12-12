@@ -6,3 +6,15 @@ int g_a = 5;
 expect_error("global variable initializer must be a compile-time constant") {
     int g_b = g_a;
 }
+
+// A mutable wide or floating global is not a constant either (WIDEFOLD).
+i64 g_wide = 3000000000;
+double g_dbl = 1.5;
+
+expect_error("global variable initializer must be a compile-time constant") {
+    i64 g_wide2 = g_wide + 1;
+}
+
+expect_error("global variable initializer must be a compile-time constant") {
+    double g_dbl2 = g_dbl * 2;
+}

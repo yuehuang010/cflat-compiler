@@ -1,0 +1,18 @@
+// A unique loop variable over a C++ container would adopt an element the container still owns, so it is
+// refused at the foreach (RULED 2026-12-05). Covers the container itself and a pointer to it; the plain
+// pointer loop variable over the same container stays legal.
+import cpp "vector";
+
+extern int main()
+{
+    std.vector<int*> v;
+    expect_error("cannot adopt an element of a C++ container") {
+        for (unique int* p in v) { }
+    }
+    std.vector<int*>* pv = &v;
+    expect_error("cannot adopt an element of a C++ container") {
+        for (unique int* p in pv) { }
+    }
+    for (int* p in v) { }
+    return 0;
+}

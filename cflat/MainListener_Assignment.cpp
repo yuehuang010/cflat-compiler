@@ -991,6 +991,8 @@ LLVMBackend::NamedVariable MainListener::ParseAssignmentExpressionNamedBody(CFla
                 result.JoinClassPointee = tv.joinClassPointee;
                 result.JoinClassPointeeDepth = tv.joinClassPointeeDepth;
                 result.TypeAndValue.IsAlias = tv.isAlias;
+                result.IsCxxFunctionReferenceValue = tv.isCxxFunctionReferenceValue;
+                result.CxxFunctionReferenceStorageIsCode = tv.cxxFunctionReferenceStorageIsCode;
                 if (tv.hasSourceType && (tv.sourceTypeName == "std.strong_ordering"
                                          || tv.sourceTypeName == "std.partial_ordering"
                                          || tv.sourceTypeName == "std.weak_ordering"))
@@ -1004,6 +1006,7 @@ LLVMBackend::NamedVariable MainListener::ParseAssignmentExpressionNamedBody(CFla
                 result.StackCharBufferScopeDepth = tv.stackCharBufferScopeDepth;
                 result.JoinViewFieldBorrow = tv.viewFieldBorrow;
                 result.IsRvalue = tv.isRvalue;
+                result.IsBitfieldLvalue = tv.isBitfieldLvalue;
                 result.IsCxxPrvalueConditional = tv.isCxxPrvalueConditional;
                 result.IsPointerArithmeticResult = tv.isPointerArithmeticResult;
                 // An arm that is a macro constant is a prvalue, so the `?:` joins to a prvalue
@@ -1076,7 +1079,8 @@ LLVMBackend::NamedVariable MainListener::ParseAssignmentExpressionNamedBody(CFla
                         bool isUnsigned = tv.isUnsigned || tv.isUnsignedStorage;
                         // A `?:` of same-width arms keeps the arms' spelling: `c ? c : c` is `char`, not
                         // the width name `i8` that overload ranking reads as a promoted int.
-                        const bool ternaryJoin = condCtx->Question() != nullptr;
+                        const bool ternaryJoin = condCtx->Question() != nullptr
+                            || condCtx->QuestionQuestion() != nullptr;
                         llvm::Type* joinedArmType = ternaryJoin && joinShape.hasSourceType
                             && !joinShape.sourceType.Pointer && !joinShape.sourceType.TypeName.empty()
                             ? compilerLLVM->GetType(joinShape.sourceType) : nullptr;
@@ -1093,6 +1097,7 @@ LLVMBackend::NamedVariable MainListener::ParseAssignmentExpressionNamedBody(CFla
                         // A `?:` whose two arms are one enum type is that enum, as in C++.
                         if (std::string enumKey = compilerLLVM->ResolveEnumTypeName(tv.sourceTypeName);
                             !enumKey.empty() && (condCtx->Question() != nullptr
+                                || condCtx->QuestionQuestion() != nullptr
                                 || compilerLLVM->importedEnumTypes_.count(enumKey) != 0))
                         {
                             result.TypeAndValue.TypeName = enumKey;
@@ -1342,7 +1347,8 @@ bool MainListener::RejectPrimitiveShapedInterfaceUpcast(antlr4::ParserRuleContex
 
 LLVMBackend::InterfaceBoxSource MainListener::ClassifyInterfaceBoxSource(llvm::Value* dataPtr,
                                                               const LLVMBackend::NamedVariable* srcNV,
-                                                              bool ownershipTransferred) {
+                                                              bool ownershipTransferred,
+                                                              std::vector<ReachingSlotSnapshot>* rechecks) {
         using Source = LLVMBackend::InterfaceBoxSource;
         if (dataPtr == nullptr) return Source::Unknown;
         llvm::Value* base = dataPtr->stripPointerCasts();
@@ -1351,6 +1357,20 @@ LLVMBackend::InterfaceBoxSource MainListener::ClassifyInterfaceBoxSource(llvm::V
         // Storage shape decides the FRAME case before ownership does: a by-value class local with
         // an owning binding still lives in this frame, and a box over it dies with the frame.
         if (llvm::isa<llvm::AllocaInst>(base)) return Source::FrameStorage;
+        if (compilerLLVM->currentFunction != nullptr)
+        {
+            std::vector<LLVMBackend::DeferredCallBorrow> deferred;
+            std::vector<ReachingSlotSnapshot> snapshots;
+            auto* savedSink = SwapReachingSlotSink(
+                rechecks != nullptr && !loopBreakMovedStates_.empty() ? &snapshots : nullptr);
+            const PointerValueRootKind root = PointerRootKindDeferring(dataPtr, compilerLLVM, deferred);
+            SwapReachingSlotSink(savedSink);
+            const bool unproven = TakeUnprovenPointerRoot();
+            if (root == PointerValueRootKind::FrameLocal && !unproven)
+                return Source::FrameStorage;
+            if (rechecks != nullptr && root != PointerValueRootKind::FrameLocal)
+                rechecks->insert(rechecks->end(), snapshots.begin(), snapshots.end());
+        }
         if (ownershipTransferred || (srcNV != nullptr && srcNV->IsOwning)
             || compilerLLVM->IsOwningValue(dataPtr))
             return Source::Heap;
@@ -1432,7 +1452,8 @@ llvm::Value* MainListener::BoxConcreteIntoInterface(antlr4::ParserRuleContext* e
         record.DataPointer = dataPtr;
         record.SourceClassName = structName;
         record.InterfaceName = interfaceName;
-        record.Source = ClassifyInterfaceBoxSource(dataPtr, srcNV, transferred);
+        std::vector<ReachingSlotSnapshot> boxRechecks;
+        record.Source = ClassifyInterfaceBoxSource(dataPtr, srcNV, transferred, &boxRechecks);
         record.OwnershipTransferred = transferred;
         record.AliasOfOwnedLocal = !transferred
             && PointerRootKind(dataPtr, compiler) == PointerValueRootKind::AliasOfOwnedLocal;
@@ -1442,6 +1463,7 @@ llvm::Value* MainListener::BoxConcreteIntoInterface(antlr4::ParserRuleContext* e
             record.SourceDisplayName = DescribeBoxedSourceOwner(dataPtr, srcNV);
         }
         compiler->RegisterInterfaceBox(record);
+        RecordReachingSlotRechecks(boxRechecks, nullptr, {}, {}, fat, false);
         return fat;
     }
 
@@ -2315,6 +2337,40 @@ static thread_local std::vector<LLVMBackend::DeferredCallBorrow>* t_deferredBorr
 // True while the value being rooted is the returned interface's own object (its data pointer
 // flows unchanged): a fat call result there points at an implementer of the returned interface.
 static thread_local bool t_returnedObject = false;
+static thread_local std::vector<MainListener::ReachingSlotSnapshot>* t_reachingSlotSink = nullptr;
+
+std::vector<MainListener::ReachingSlotSnapshot>* MainListener::SwapReachingSlotSink(
+        std::vector<ReachingSlotSnapshot>* sink)
+{
+        auto* previous = t_reachingSlotSink;
+        t_reachingSlotSink = sink;
+        return previous;
+    }
+
+void MainListener::RecordReachingSlotRechecks(const std::vector<ReachingSlotSnapshot>& snapshots,
+        antlr4::ParserRuleContext* ctx, const std::string& frameMessage, const std::string& aliasMessage,
+        llvm::Value* boxFat, bool rawPointerReturn)
+{
+        for (const auto& snapshot : snapshots)
+        {
+            LLVMBackend::PendingReturnDangleCheck check;
+            check.Slot = snapshot.Slot;
+            check.Block = snapshot.Block;
+            check.Before = snapshot.Before;
+            check.Seen = snapshot.Seen;
+            check.FrameMessage = frameMessage;
+            check.AliasMessage = aliasMessage;
+            check.BoxFatValue = boxFat;
+            check.RawPointerReturn = rawPointerReturn;
+            if (ctx != nullptr)
+            {
+                check.Line = static_cast<int>(ctx->getStart()->getLine());
+                check.Col = static_cast<int>(ctx->getStart()->getCharPositionInLine());
+            }
+            compilerLLVM->RecordPendingReachingSlotCheck(std::move(check));
+        }
+    }
+
 struct DeferredBorrowCollector
 {
     std::vector<LLVMBackend::DeferredCallBorrow>* saved;
@@ -3431,6 +3487,25 @@ static PointerValueRootKind PointerValueRootImpl(llvm::Value* value, LLVMBackend
             return compiler->IsOwningStructField(snv->TypeAndValue.TypeName, 0)
                 ? K::Owned : rootFromAggregateSlot(addr);
         }
+        // A local alias whose address never escapes: the stores reaching this load decide, so an
+        // overwrite on every path kills a frame address. Escape or walk bound: every store below.
+        if (fn != nullptr && load->getPointerOperand() == slot)
+        {
+            std::vector<llvm::Value*> reaching;
+            if (MainListener::ReachingPointerSlotStores(slot, load->getParent(), load, reaching)
+                && !reaching.empty())
+            {
+                K kind = K::Borrowed;
+                for (llvm::Value* stored : reaching)
+                {
+                    K storedKind = rootForAlternative(stored);
+                    kind = worst(kind, storedKind == K::OwnedLocal ? K::AliasOfOwnedLocal : storedKind);
+                }
+                if (t_reachingSlotSink != nullptr)
+                    t_reachingSlotSink->push_back({ slot, load->getParent(), load, reaching });
+                return kind;
+            }
+        }
         // A local alias: every store into the slot decides. No store = undecided.
         K kind = K::Borrowed;
         bool anyStore = false;
@@ -3534,6 +3609,22 @@ int CallResultFrameBorrowKind(llvm::Value* call, LLVMBackend* compiler, llvm::Fu
         if (answer.Kind == PointerValueRootKind::AliasOfOwnedLocal) return 1;
         if (answer.Kind == PointerValueRootKind::FrameLocal) return TakeUnprovenPointerRoot() ? 3 : 2;
         return 0;
+    }
+
+int ReachingSlotValueDangleKind(llvm::Value* value, LLVMBackend* compiler, llvm::Function* fn)
+{
+        using K = PointerValueRootKind;
+        if (value == nullptr) return 0;
+        if (MainListener::PointsIntoStackFrame(value)) return 2;
+        DeferredBorrowCollector collector(nullptr);
+        auto* savedSink = MainListener::SwapReachingSlotSink(nullptr);
+        PointerValueRootQuery query;
+        query.MaxDepth = kInterfaceReturnMaxDepth;
+        const PointerValueRootAnswer answer = PointerValueRoot(value, compiler, fn, 0, query);
+        MainListener::SwapReachingSlotSink(savedSink);
+        if (query.Exhausted) return 0;
+        if (answer.Kind == K::FrameLocal) return 2;
+        return answer.Kind == K::AliasOfOwnedLocal || answer.Kind == K::OwnedLocal ? 1 : 0;
     }
 
 PointerValueRootKind MainListener::PointerRootKindDeferring(llvm::Value* value, LLVMBackend* compiler,
@@ -3915,7 +4006,9 @@ llvm::Value* MainListener::BoxInterfaceJoinArms(const std::vector<InterfaceJoinA
             record.DataPointer = armData;
             record.SourceClassName = armTypes[i];
             record.InterfaceName = interfaceName;
-            record.Source = ClassifyInterfaceBoxSource(armData, armSources[i], transferred);
+            std::vector<ReachingSlotSnapshot> armRechecks;
+            record.Source = ClassifyInterfaceBoxSource(armData, armSources[i], transferred, &armRechecks);
+            RecordReachingSlotRechecks(armRechecks, nullptr, {}, {}, boxed[i], false);
             record.OwnershipTransferred = transferred;
             record.AliasOfOwnedLocal = !transferred
                 && PointerRootKind(armData, compiler) == PointerValueRootKind::AliasOfOwnedLocal;
@@ -5664,6 +5757,8 @@ llvm::Value* MainListener::ParseAssignmentExpression(
             if (castTargetCtx != nullptr && namedVar.IsRvalue && namedVar.Storage != nullptr)
                 namedVar.IsRvalue = false;
             MaterializeCxxFunctionPointerReference(compiler, namedVar, true);
+            if (namedVar.IsCxxFunctionReferenceValue)
+                LogErrorContext(unaryCtx, "a C++ function reference is not assignable");
             const llvm::GlobalVariable* enumMemberGlobal = nullptr;
             if (compiler->IsEnumMemberStorage(namedVar.Storage, &enumMemberGlobal))
                 LogErrorContext(unaryCtx, std::format("cannot assign to enum member '{}'",
@@ -5896,7 +5991,8 @@ llvm::Value* MainListener::ParseAssignmentExpression(
             // A struct with a const field has no assignment (C++ deletes it): only construction
             // sets it. Init, copy/move construction and by-value passing stay legal.
             if (!constCxxCompoundCandidate
-                && !RefuseConstWrite(unaryCtx, namedVar, destination,
+                && !RefuseConstWrite(unaryCtx, namedVar,
+                                     destination != nullptr ? destination : namedVar.BitfieldStorage,
                                      operatorText == "=" ? "assign to" : "modify", "assign to")
                 && operatorText == "=" && !namedVar.TypeAndValue.Pointer
                 && !namedVar.TypeAndValue.IsArrayView)
@@ -8729,6 +8825,26 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                     return finishStore(rightNV.Primary);
                 }
             }
+            // Raw field/global middle into a raw outer: the split form (`h.raw = new T(); outer = h.raw;`).
+            // A raw field or global owns nothing, so the outer is a borrow and releases nothing.
+            if (operatorText == "=" && namedVar.TypeAndValue.Pointer && !namedVar.TypeAndValue.IsUnique
+                && !compiler->IsCoreUniqueType(namedVar.TypeAndValue.TypeName)
+                && !rightNV.TypeAndValue.IsUnique
+                && !compiler->IsCoreUniqueType(rightNV.TypeAndValue.TypeName)
+                && rightNV.ChainedAssignSlot != nullptr
+                && (llvm::isa<llvm::GetElementPtrInst>(rightNV.ChainedAssignSlot)
+                    || llvm::isa<llvm::GlobalVariable>(rightNV.ChainedAssignSlot)))
+            {
+                compiler->ConsumeOwnedNewTemp(rightNV.Primary);
+                for (llvm::Value* arm : compiler->JoinArmValues(rightNV.Primary))
+                    compiler->ConsumeOwnedNewTemp(arm);
+                rightNV.IsOwning = false;
+                rightNV.ChainedAssignJoinRhs = false;
+                rightNV.TypeAndValue.IsMove = false;
+                chainRhsIsJoin = false;
+                preStoreJoinOwns = false;
+                preStoreRhsOwned = false;
+            }
             // A raw outer over a raw field/global middle keeps the chain value (master leaves it
             // unrewritten): the rewrite would read the slot, which cannot adopt the fresh object.
             const bool rawOuterNonLocalMiddle = !namedVar.TypeAndValue.IsUnique
@@ -11330,7 +11446,17 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                     }
                     else if (!enumPointerBuiltin)
                     {
-                        right = compiler->CreateOperation(operatorText, left, right, lhsUnsigned, rhsUnsigned);
+                        // Bit-field operands are promoted as in `a op b` (C 6.3.1.1p2, clang).
+                        llvm::Value* operandLeft = left;
+                        bool operandLeftUnsigned = lhsUnsigned, operandRightUnsigned = rhsUnsigned;
+                        if (BitfieldPromotionPeerIsScalar(compiler, right, rightNV.TypeAndValue.TypeName))
+                            PromoteBitfieldOperand(compiler, operandLeft, operandLeftUnsigned,
+                                LLVMBackend::BitfieldArithPromotion(namedVar), namedVar.BitfieldUnsigned);
+                        if (BitfieldPromotionPeerIsScalar(compiler, left, namedVar.TypeAndValue.TypeName))
+                            PromoteBitfieldOperand(compiler, right, operandRightUnsigned,
+                                LLVMBackend::BitfieldArithPromotion(rightNV), rightNV.BitfieldUnsigned);
+                        right = compiler->CreateOperation(operatorText, operandLeft, right,
+                                                          operandLeftUnsigned, operandRightUnsigned);
                     }
                 }
             }

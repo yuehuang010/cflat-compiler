@@ -586,7 +586,8 @@ carries no length to infer.
 > **Element types and conversions.** Elements follow CFlat's normal conversion rules: widening
 > (e.g. `int` -> `i64`) is implicit, but there is **no implicit down-conversion**. The container
 > paths resolve `add`/`set` by overload, so a narrowing element literal does not match -
-> `list<float> = {1.5}` (the literal `1.5` is `double`) and `list<u8> = {255}` are rejected.
+> `list<float> = {0.1}` (the literal is `double`) and `list<u8> = {255}` are rejected. `1.5`
+> is exact in `float`, so `list<float> = {1.5}` is accepted.
 > String literals are the one special case: they are coerced to `string` for `string` elements.
 
 ---
@@ -3411,8 +3412,12 @@ double d   = 1e3;    // 1000.0
 ```
 
 **Default literal width.** A suffix-less literal is typed as the *smallest* type that
-holds its value exactly - the literal carries no width of its own, so context (the
-target type, an overload, an enclosing expression) can still widen it:
+holds its value exactly. A floating literal is `float` when it round-trips through f32,
+otherwise `double`; the `f` suffix always forces `float`. A double destination (including
+an assignment, return, parameter, field, or brace-list element) or a double-typed sibling
+operand gives unsuffixed floating literals under that arithmetic expression double width
+before evaluation. This flows through parentheses, unary `+`/`-`, and both `?:` arms.
+Overload ranking itself does not provide a destination context.
 
 The `L` suffix gives an integer literal the target C `long` type when it fits (32-bit
 on LLP64 and 64-bit on LP64); an `L` value too large for 32-bit `long` uses `i64`, and
@@ -3432,10 +3437,11 @@ on LLP64 and 64-bit on LP64); an `L` value too large for 32-bit `long` uses `i64
   different types widen to the larger one. C++ function-template deduction also uses `double`
   for built-in arithmetic expressions containing an unsuffixed floating literal, even when CFlat
   computes the expression as `float`.
-- **Floating point**: a no-suffix decimal is `float` (f32) when it round-trips through
-  float without loss of precision, otherwise `double` (f64). So `1.5` and `100.0` are
-  `float`, while `0.1` and `3.141592653589793` (which lose precision in float) are
-  `double`. The `f` suffix always forces `float`.
+- **Floating point**: without a double destination or double-typed sibling, an expression
+  made only of unsuffixed floating literals is folded in double, then has type `float` if
+  the folded value is exact in f32, otherwise `double`. Other expressions retain the
+  literal and operand widths described above. Thus `auto` gives `double` for `1.0 / 3.0`
+  and `float` for `1.0 / 4.0`.
 
 ```c
 auto a = 1.5;    // float  - exact in f32
@@ -3443,9 +3449,9 @@ auto b = 0.1;    // double - not exact in f32
 auto c = 1.5f;   // float  - explicit suffix
 ```
 
-> Because narrowing is never implicit, a literal that the compiler typed as the wider
-> form does not silently fit a narrower target: assigning `0.1` (double) to a `float`
-> needs an explicit cast, just as assigning `300` (i16) to an `i8` does.
+> A `float` destination supplies float context to an unsuffixed literal: `float f = 0.1;` is
+> accepted and rounds to f32, while `auto x = 0.1;` has type `double`. Assigning a `double`
+> variable to a `float` is also accepted and rounds to f32.
 
 ### Built-in Identifiers
 

@@ -1,6 +1,23 @@
 import cpp "cpp_interop_explicit.h";
 import cpp "cpp_interop_lastuse.h";
 
+struct CxxCtorEnumFieldHolder { cxxcall.CtorOverEnum x; };
+// NEWAGG2: a scalar into a C++ aggregate field narrows like clang's `f{v}` at every brace site.
+struct CxxCtorAggFieldNarrow { cxxcall.CtorAggDouble real = default; cxxcall.CtorAggChar ch = default; int n = 0; };
+int CxxCtorAggFieldNarrowArg(CxxCtorAggFieldNarrow h) { return h.n; }
+expect_error("constant expression evaluates to 300 which cannot be narrowed to type 'char'") {
+    int CxxCtorAggFieldNarrowDefault(CxxCtorAggFieldNarrow h = { ch = 300 }) { return h.n; }
+}
+expect_error("non-constant-expression cannot be narrowed from type 'int' to 'double'") {
+    CxxCtorAggFieldNarrow CxxCtorAggFieldNarrowReturn(int m) { return { real = m }; }
+}
+// AGGARR: a scalar into a fixed array of C++ aggregates narrows like clang's `arr[0]{v}`.
+struct CxxCtorAggArrNarrow { cxxcall.CtorAggDouble[2] real = default; cxxcall.CtorAggChar[2] ch = default; int n = 0; };
+int CxxCtorAggArrNarrowArg(CxxCtorAggArrNarrow h) { return h.n; }
+expect_error("non-constant-expression cannot be narrowed from type 'int' to 'double'") {
+    CxxCtorAggArrNarrow CxxCtorAggArrNarrowReturn(int m) { return { real = m }; }
+}
+
 extern int main()
 {
     expect_error("ambiguous") {
@@ -49,11 +66,36 @@ extern int main()
     expect_error("binding drops 'const' qualifier") {
         cxxcall.CtorEnumMut enumRef = { constructorConstEnum };
     }
+    const int constructorIntConst = 6;
+    expect_error("cannot initialize C++ class") {
+        CxxCtorEnumFieldHolder enumFieldConst = { x = constructorIntConst };
+    }
+    int constructorIntMutable = 6;
+    expect_error("cannot initialize C++ class") {
+        CxxCtorEnumFieldHolder enumFieldMutable = { x = constructorIntMutable };
+    }
     expect_error("binding drops 'const' qualifier") {
         cxxcall.CtorMut2 twoBrace { 1, constructorConst };
     }
     expect_error("binding drops 'const' qualifier") {
         cxxcall.CtorMut2 twoEqualBrace = { 1, constructorConst };
+    }
+    int aggregateMutable = 6;
+    expect_error("non-constant-expression cannot be narrowed from type 'int' to 'double'") {
+        CxxCtorAggFieldNarrowArg({ real = aggregateMutable });
+    }
+    const int aggregateBig = 300;
+    expect_error("constant expression evaluates to 300 which cannot be narrowed to type 'char'") {
+        CxxCtorAggFieldNarrowArg({ ch = aggregateBig });
+    }
+    expect_error("non-constant-expression cannot be narrowed from type 'int' to 'double'") {
+        CxxCtorAggArrNarrow arrayMutable = { real = aggregateMutable };
+    }
+    expect_error("constant expression evaluates to 300 which cannot be narrowed to type 'char'") {
+        CxxCtorAggArrNarrow* arrayBigHeap = new CxxCtorAggArrNarrow{ ch = aggregateBig };
+    }
+    expect_error("constant expression evaluates to 300 which cannot be narrowed to type 'char'") {
+        CxxCtorAggArrNarrowArg({ ch = aggregateBig });
     }
     return 0;
 }

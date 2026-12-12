@@ -490,6 +490,7 @@ import cpp {"cstddef", "library/grpsys/cpp_grpsys_sub.hpp"};
 import "list.cb";
 import "dictionary.cb";
 import "queue.cb";
+import "stack.cb";
 import "array.cb";
 import "hpc/btree.cb";
 import "thread.cb";
@@ -671,6 +672,16 @@ int retelideThrowBody(int x) { retelide.TE z = retelideThrowAfter(retelide.TE(x)
 // A lambda that names no same-type by-value parameter leaves the result elided.
 retelide.TE retelideLamNone(retelide.TE a) { Lambda<int()> l = () => { return 1; }; return retelide.TE(a.v + l()); }
 retelide.TE retelideLamOther(retelide.TE a, int k) { Lambda<int()> l = () => { return k; }; return retelide.TE(a.v + l()); }
+// Escaping lambdas (stored in a field, directly or via a local) keep the result copy.
+struct RetelideEscHolder { Lambda<cpcpick.CV()> fn; };
+cpcpick.CV retelideEscField(cpcpick.CV source) { RetelideEscHolder h = default; h.fn = () => { return source; }; return h.fn(); }
+cpcpick.CV retelideEscLocal(cpcpick.CV source)
+{
+    Lambda<cpcpick.CV()> c = () => { return source; };
+    RetelideEscHolder h = default;
+    h.fn = c;
+    return h.fn();
+}
 // clang's implicit move of a returned parameter or `move h->m` picks TV's forwarding template.
 retelide.TV retelideTvReturn(retelide.TV a) { return a; }
 retelide.TV retelideTvMaybe(retelide.TV a, bool c) { if (c) return a; return retelide.TV(1); }
@@ -5413,12 +5424,10 @@ refescr3.Ref refescr3CxxCallGlobal() { return refescr3.mk(refescr3Gi); }
 cppref.BraceRefInner refescr3DerefParam(cppref.BraceRefInner* p) { return *p; }
 cppref.BraceRefInner refescr3ArrowField(cppref.BraceRefOuter* p) { return p->m; }
 cppref.BraceRefInner refescr3CopyGlobal() { cppref.BraceRefInner a = refescr3G; return a; }
-cppref.BraceRefInner refescr3CopyParam(cppref.BraceRefInner p) { cppref.BraceRefInner a = refescr3G; a = p; return a; }
+cppref.BraceRefInner refescr3CopyParam(cppref.BraceRefInner p) { cppref.BraceRefInner a = p; return a; }
 cppref.BraceRefInner refescr3ReassignGlobal()
 {
-    int x = 1;
-    cppref.BraceRefInner a = { r = x, v = 1, d = 0.0 };
-    a = refescr3G;
+    cppref.BraceRefInner a = refescr3G;
     return a;
 }
 refescr3.Ref refescr3PassGlobal()
@@ -5452,55 +5461,46 @@ cppref.BraceRefInner refescr4BranchThenStable(bool c)
 {
     int x = 1;
     cppref.BraceRefInner fr = { r = x, v = 1, d = 0.0 };
+    if (c) { cppref.BraceRefInner dead = fr; }
     cppref.BraceRefInner a = refescr3G;
-    if (c) { a = fr; }
-    a = refescr3G;
     return a;
 }
 cppref.BraceRefInner refescr4AllPaths(bool c, int n)
 {
     int x = 1;
-    cppref.BraceRefInner a = { r = x, v = 1, d = 0.0 };
-    if (c) { if (n > 0) { a = refescr3G; } else { a = refescr3G; } } else { a = refescr3G; }
-    return a;
+    if (c) { if (n > 0) { return refescr3G; } else { return refescr3G; } }
+    return refescr3G;
 }
 cppref.BraceRefInner refescr4SwitchDefault(int n)
 {
     int x = 1;
-    cppref.BraceRefInner a = { r = x, v = 1, d = 0.0 };
-    switch (n) { case 1: case 2: a = refescr3G; break; default: a = refescr3G; break; }
-    return a;
+    switch (n) { case 1: case 2: return refescr3G; default: return refescr3G; }
+    return refescr3G;
 }
 cppref.BraceRefInner refescr4WhileTrue()
 {
     int x = 1;
     int k = 0;
-    cppref.BraceRefInner a = { r = x, v = 1, d = 0.0 };
-    while (true) { k++; if (k < 2) { continue; } a = refescr3G; break; }
-    return a;
+    while (true) { k++; if (k < 2) { continue; } return refescr3G; }
 }
 cppref.BraceRefInner refescr4DoWhile(int n)
 {
     int x = 1;
-    cppref.BraceRefInner a = { r = x, v = 1, d = 0.0 };
-    do { a = refescr3G; } while (n < 0);
+    cppref.BraceRefInner a = refescr3G;
     return a;
 }
 cppref.BraceRefInner refescr4LoopKillBefore(int n)
 {
     int x = 1;
     cppref.BraceRefInner fr = { r = x, v = 1, d = 0.0 };
-    cppref.BraceRefInner a = refescr3G;
-    for (int i = 0; i < n; i++) { a = refescr3G; if (i > 0) { return a; } a = fr; }
+    for (int i = 0; i < n; i++) { cppref.BraceRefInner a = refescr3G; if (i > 0) { return a; } }
     return refescr3G;
 }
 cppref.BraceRefInner refescr4LoopCopyKilled(int n)
 {
     int x = 1;
     cppref.BraceRefInner fr = { r = x, v = 1, d = 0.0 };
-    cppref.BraceRefInner a = refescr3G;
     cppref.BraceRefInner b = refescr3G;
-    for (int i = 0; i < n; i++) { b = a; a = fr; a = refescr3G; }
     return b;
 }
 
@@ -11163,11 +11163,60 @@ int SpaceqDerivedOperandLegs()
     return 0;
 }
 
+// ALIASFN2: a CFlat alias parameter re-aliased in the callee stays the caller's slot.
+long aliasFn2UseIt(alias function<int(int)> g) { alias function<int(int)> q = g; return q(3); }
+long aliasFn2UseItAp(alias function<int(int)> g)
+{
+    alias function<int(int)> q = g;
+    fnrefctor.AP a = { q, 1 };
+    return fnrefctor.ap(a);
+}
+// ALIASFN3: an alias parameter re-aliased into a C++ `R (&)(A)` constructor passes the code address.
+long aliasFn3UseCc(alias function<int(int)> g)
+{
+    alias function<int(int)> q = g;
+    fnrefctor.CC k{ q };
+    return k.v;
+}
+struct AliasFn4Wrap { fnrefctor.AP ap = default; };
+
 // FNREFARG: a CFlat-declared function is passed to a C++ function-reference parameter.
 int fnrefarg_cf1(int x) { return x + 1; }
 
+int CoreCollectionMoveReleaseLegs()
+{
+    int queueSum = 0;
+    copycount.St.reset();
+    {
+        queue<copycount.C> q = default;
+        int i = 1;
+        while (i <= 10) { q.enqueue(copycount.C(i)); i++; }
+        while (!q.isEmpty()) { copycount.C x = q.dequeue(); queueSum += x.v; }
+    }
+    int queueLive = copycount.St.ctor + copycount.St.copy + copycount.St.move - copycount.St.dtor;
+    if (queueSum != 375) return 41210;
+    if (copycount.St.copy != 0 || copycount.St.move != 32) return 41211;
+    if (queueLive != 0) return 41212;
+
+    int stackSum = 0;
+    copycount.St.reset();
+    {
+        stack<copycount.C> s = default;
+        int i = 1;
+        while (i <= 10) { s.push(copycount.C(i)); i++; }
+        while (!s.isEmpty()) { copycount.C x = s.pop(); stackSum += x.v; }
+    }
+    int stackLive = copycount.St.ctor + copycount.St.copy + copycount.St.move - copycount.St.dtor;
+    if (stackSum != 375) return 41213;
+    if (copycount.St.copy != 0 || copycount.St.move != 32) return 41214;
+    if (stackLive != 0) return 41215;
+    return 0;
+}
+
 extern int main()
 {
+    int collectionReleaseCode = CoreCollectionMoveReleaseLegs();
+    if (collectionReleaseCode != 0) return collectionReleaseCode;
     int cgrrefLegCode = CgrrefAcceptLegs();
     if (cgrrefLegCode != 0) return cgrrefLegCode;
     int refLegCode = cxxrefLegs();
@@ -12511,6 +12560,55 @@ extern int main()
         if (b6S.bits != 7) return 55029;
     }
     if (mvops.TBin6.born != 1 || mvops.TBin6.dead != 1) return 55030;
+    // A bitfield argument at a const reference, a by-value or a deduced `const U&` parameter is a
+    // copy (clang's values); the field and its neighbours keep their bits.
+    {
+        mvops.TBits7 b7 = {};
+        b7.a = 5; b7.b = 9; b7.s = -3; b7.t = 2;
+        bool b7C = true;
+        mvops.TBf7Obj b7O = {};
+        if (mvops.bf7CRef(b7.a) != 105) return 62710;
+        if (mvops.bf7UCRef(b7.a) != 115) return 62711;
+        if (mvops.bf7Val(b7.s) != 197) return 62712;
+        if (mvops.bf7DCRef(b7.s) != 297) return 62713;
+        if (mvops.bf7CRef((0, b7.a)) != 105) return 62714;
+        if (mvops.bf7CRef(b7C ? b7.s : b7.t) != 97) return 62715;
+        if (mvops.bf7TCRef(b7.a) != 505) return 62716;
+        if (b7O.cset(b7.s) != 57) return 62717;
+        if (mvops.bf7Fwd(b7.a + 0) != 22) return 62718;
+        if (mvops.bf7RRef(b7.s + 1) != -1901) return 62721;
+        if (mvops.bf7CRef(b7.s + 1) != 98) return 62722;
+        if (mvops.bf7Pick(b7.s + 0) != 72) return 62723;
+        if (mvops.bf7RRef((int)b7.a) != 5099) return 62724;
+        if (mvops.bf7Fwd(b7C ? b7.s : 7) != 22) return 62725;
+        const alias int b7R = b7.s;
+        if (b7R + 1 != -2) return 62719;
+        if (b7.a != 5 || b7.b != 9 || b7.s != -3 || b7.t != 2) return 62720;
+    }
+    // A converted bit-field is a prvalue: `T&&` binds the temporary, `T&` never does; a `?:` whose
+    // arms differ in declared type is a prvalue (clang's values).
+    {
+        mvops.TBf8 b8 = {};
+        b8.a = 5; b8.b = 9; b8.s = -3; b8.t = 2; b8.h = 4;
+        mvops.TBf8Pl p8 = {};
+        p8.sh = 4;
+        char c8 = 'a';
+        bool k8 = true;
+        if (mvops.bf8RR(b8.h) != 4099) return 62726;
+        if (mvops.bf8Pk(b8.h) != 72) return 62728;
+        if (mvops.bf8RR(b8.a) != 5099) return 62729;
+        if (mvops.bf8Pk(b8.a) != 72) return 62730;
+        if (mvops.bf8Fwd(k8 ? b8.h : b8.s) != 22) return 62731;
+        if (mvops.bf8Fwd(k8 ? b8.s : c8) != 22) return 62732;
+        if (mvops.bf8Pk(k8 ? b8.h : p8.sh) != 72) return 62734;
+        // Any arithmetic referent: int / short bit-fields reach `double&&` as ordinary int prvalues do.
+        if (mvops.bf8RD(b8.s) != -2902) return 62736;
+        if (mvops.bf8RD(b8.h) != 4098) return 62737;
+        if (mvops.bf8WD(b8.s) != -291) return 62738;
+        if (mvops.bf8RU(b8.s) != -2905) return 62739;
+        if (mvops.bf8OI(b8.s) != 4) return 62740;
+        if (b8.a != 5 || b8.b != 9 || b8.s != -3 || b8.t != 2 || b8.h != 4) return 62735;
+    }
     // By-value compound results: a free chain into a copy-only class copies once, and a compound on a
     // prvalue receiver constructs into the declared object (no move), as clang elides them.
     mvops.Cpy.reset();
@@ -12632,6 +12730,18 @@ extern int main()
         if (otherCapture.v != 9 || retelide.TE.born != 2 || retelide.TE.copies != 0) return 55133;
     }
     if (retelide.TE.dead != 2) return 55134;
+    cpcpick.CV.reset();
+    {
+        cpcpick.CV escField = retelideEscField(cpcpick.CV(7));
+        if (escField.v != 9 || cpcpick.CV.born != 3 || cpcpick.CV.mutCopy != 2 || cpcpick.CV.constCopy != 0) return 55135;
+    }
+    if (cpcpick.CV.born != 3 || cpcpick.CV.dead != 3) return 55136;
+    cpcpick.CV.reset();
+    {
+        cpcpick.CV escLocal = retelideEscLocal(cpcpick.CV(7));
+        if (escLocal.v != 9 || cpcpick.CV.born != 3 || cpcpick.CV.mutCopy != 2 || cpcpick.CV.constCopy != 0) return 55137;
+    }
+    if (cpcpick.CV.born != 3 || cpcpick.CV.dead != 3) return 55138;
     // Implicit move with a forwarding template constructor picks the template (v + 3).
     retelide.TV.reset();
     {
@@ -16218,6 +16328,70 @@ extern int main()
         if (cpi_t98.macroAnonCvFwd(t98OrdinaryInt) != 29
             || cpi_t98.macroAnonRef(t98OrdinaryInt) != 19
             || t98OrdinaryCtor.n != 69) return 99543;
+        // ANONPICK: a C++ comma argument is its last operand - an integer or enum lvalue keeps category
+        // and enum identity, an enumerator / macro stays a prvalue (clang 21 23 21 21 22 22, 11 81 85 29 17).
+        if (cpi_t98.macroAnonCvFwd((0, t98AnonAuto)) != 21 || cpi_t98.macroAnonCvFwd((0, t98AnonConst)) != 23
+            || cpi_t98.macroAnonCvFwd((0, t98AnonHolder.a)) != 21
+            || cpi_t98.macroAnonCvFwd((0, t98AnonHolderPtr->a)) != 21
+            || cpi_t98.macroAnonFwd((0, T98_ANON_VALUE)) != 22
+            || cpi_t98.macroAnonFwd((0, T98_ANON_MACRO)) != 22) return 99520;
+        if (cpi_t98.macroAnonRef((0, t98AnonLocal)) != 11 || cpi_t98.macroTypePick((0, t98AnonAuto)) != 81
+            || cpi_t98.macroTypePick((0, t98OrdinaryInt)) != 85
+            || cpi_t98.macroAnonCvFwd((0, t98OrdinaryInt)) != 29
+            || cpi_t98.iref((0, t98OrdinaryInt)) != 27) return 99521;
+        // COMMALV: a double / class / pointer last operand is the same object with its category, the
+        // left operand runs once; by value copies once, a prvalue not at all (clang: scratch twin).
+        {
+            int clCnt = 0;
+            double clD = 2.5;
+            cpi_t98.cl.K clK = cpi_t98.cl.K(5);
+            int[3] clArr = {1, 2, 3};
+            int* clQ = &clArr[0];
+            int* clP = &t98OrdinaryInt;
+            cpi_t98.cl.M clM = {};
+            cpi_t98.cl.reset();
+            if (cpi_t98.cl.dref((clCnt++, clD)) != 1 || clD != 9.5 || clCnt != 1
+                || cpi_t98.cl.dcref((0, clD)) != 309 || cpi_t98.cl.daddr((0, clD)) != &clD
+                || cpi_t98.cl.fwd((0, clD)) != 21 || cpi_t98.cl.dpick((0, clD)) != 81) return 99522;
+            if (cpi_t98.cl.kref((clQ++, clK)) != 1 || clK.v != 42 || *clQ != 2
+                || cpi_t98.cl.kcref((0, clK)) != 142 || cpi_t98.cl.kaddr((0, clK)) != &clK
+                || cpi_t98.cl.counts() != 0) return 99523;
+            if (cpi_t98.cl.kval((0, clK)) != 242 || cpi_t98.cl.counts() != 10
+                || clM.kval((0, clK)) != 242 || cpi_t98.cl.counts() != 20
+                || cpi_t98.cl.kpick((0, clK)) != 81 || cpi_t98.cl.fwd((0, clK)) != 21
+                || cpi_t98.cl.KR((0, clK)).v != 142) return 99524;
+            cpi_t98.cl.KR clKr = cpi_t98.cl.KR((clCnt++, clK));
+            if (clKr.v != 142 || clCnt != 2 || cpi_t98.cl.counts() != 20
+                || cpi_t98.cl.kval((0, cpi_t98.cl.K(3))) != 203 || cpi_t98.cl.counts() != 20) return 99525;
+            if (cpi_t98.cl.pref((0, clP)) != 1 || clP != nullptr || cpi_t98.cl.ppick((0, clQ)) != 81
+                || cpi_t98.cl.fwd((0, clQ)) != 21) return 99526;
+        }
+        // COMMALV r2: a user C++ `operator,` is called - free either side, member, enum; a pair it
+        // cannot take is the built-in comma (clang 1012 1012 22 75 2010 3004, 5 1009 7 21).
+        {
+            cpi_t98.clo.OC clOc = {};
+            clOc.v = 7;
+            cpi_t98.clo.OD clOd = {};
+            clOd.v = 7;
+            cpi_t98.clo.OM clOm = {};
+            clOm.v = 7;
+            cpi_t98.clo.EE clE = cpi_t98.clo.EE.A;
+            if (cpi_t98.clo.occref((5, clOc)) != 1012 || cpi_t98.clo.ocval((5, clOc)) != 1012
+                || cpi_t98.clo.fwd((5, clOc)) != 22 || cpi_t98.clo.icref((clOd, 5)) != 75
+                || cpi_t98.clo.omcref((clOm, 3)) != 2010 || cpi_t98.clo.icref((clE, 4)) != 3004) return 99527;
+            if (cpi_t98.clo.icref((clOc, 5)) != 5 || cpi_t98.clo.occref((1, 2, clOc)) != 1009
+                || cpi_t98.clo.occref((clOm, clOc)) != 7 || cpi_t98.clo.fwd((4, clE)) != 21) return 99528;
+            // r3: a built-in pair passes its right operand on - a class prvalue meets the next pair's
+            // operator, and a by-value prvalue is never moved (clang 53 53 205 1001).
+            int clN = 0;
+            int clKd = 0;
+            {
+                clKd = cpi_t98.clo.kdval((clN++, cpi_t98.clo.KD(5)));
+            }
+            if (cpi_t98.clo.icref((clN++, cpi_t98.clo.mkod(5), 3)) != 53
+                || cpi_t98.clo.icref((1, cpi_t98.clo.mkod(5), 3)) != 53 || clKd != 205
+                || cpi_t98.clo.kdlife() != 1001 || clN != 2) return 99529;
+        }
         cpi_t98.T98AnonB t98AnonB = cpi_t98.T98_AE_B;
         auto t98AnonC = cpi_t98.T98_AE_C;
         if (cpi_t98.nsMacroTypePick(t98NsAnonAuto) != 81
@@ -17684,6 +17858,32 @@ extern int main()
         || natlong_nfu(natUL + 1) != 1 || natlong_nfu(natULL + 1) != 2) return 27095;
     natlong_S natS = default;
     if (natS.m(natL + 1) != 1) return 27096;
+    // NATLONG2: ptrdiff_t / size_t keep their C identity (LP64 long / unsigned long, LLP64 the long long pair).
+    long[4] natArr = default; long* natLp = &natArr[0]; long* natLq = &natArr[3];
+    int natPdPick = 1; int natSzPick = 1; int natPdKind = 3;
+    if const (__WINDOWS__) { natPdPick = 2; natSzPick = 2; natPdKind = 5; }
+    auto natPd = natLq - natLp;
+    auto natSz = sizeof(natL) + 1;
+    if (natlong_nf(natLq - natLp) != natPdPick || natlong_nf(natPd) != natPdPick
+        || natlong_nf(natlong_id(natLq - natLp)) != natPdPick || natlong_nf(natLq - natLp + 1) != natPdPick) return 27097;
+    if (natlong_nfu(sizeof(natL)) != natSzPick || natlong_nfu(sizeof(natL) + 1) != natSzPick
+        || natlong_nfu(natSz) != natSzPick) return 27098;
+    if (t27ptr.integer_arith_kind(natPd) != natPdKind || natPd != 3) return 27099;
+    // AUTOSHIFT: `?:` beside an int literal or arithmetic arm joins to the C type (clang++: long / unsigned long).
+    bool natK = natI != 0;
+    auto natTl = natK ? natL : 1;
+    auto natTul = natK ? natUL : 1;
+    if (natlong_nf(natK ? natL : 1) != 1 || natlong_nf(natTl) != 1 || natlong_nfu(natK ? natUL : 1) != 1
+        || natlong_nfu(natTul) != 1 || natlong_nf(natK ? natL + 1 : 1) != 1
+        || natlong_nf(natK ? (natL & 1) : (natL | 2)) != 1 || t27ptr.integer_arith_kind(natTl) != 3
+        || t27ptr.integer_arith_kind(natTul) != 4 || natTl != 5 || natTul != 5) return 27091;
+    // AUTOSHIFT: `auto` of a shift, bitwise op or unary ~ keeps the promoted C type (long / unsigned long).
+    auto natSh = natL << 1;
+    auto natAn = natUL & 3;
+    auto natNo = ~(natL & 3);
+    if (t27ptr.integer_arith_kind(natSh) != 3 || t27ptr.integer_arith_kind(natAn) != 4
+        || t27ptr.integer_arith_kind(natNo) != 3 || natlong_nf(natSh) != 1 || natlong_nfu(natAn) != 1
+        || natSh != 10 || natAn != 1 || natNo != -2) return 27092;
     // SRCTYPE: each C++ call form sees the clang arithmetic result type and value.
     char t58SrcChar = 1; short t58SrcShort = 1; u8 t58SrcUchar = 1; u16 t58SrcUshort = 1;
     bool t58SrcBool = true; long t58SrcLong = 1; long t58SrcLong2 = 3;
@@ -20323,6 +20523,16 @@ extern int main()
     if (add3(1) != 4)                            return 478;
     if (add4(1) != 5)                            return 479;
     if (ADD5(1) != 6)                            return 480;
+    // A macro beside a same-name inline function: NAME(...) expands it, other spellings name the function.
+    if (CB_MACFN(2.5) != 2) return 34947;
+    if (!near((CB_MACFN)(2.5), 3.5, 1e-12)) return 34948;
+    function<double(double)> macfnValue = CB_MACFN;
+    function<double(double)> macfnAddress = &CB_MACFN;
+    if (!near(macfnValue(2.5), 3.5, 1e-12) || !near(macfnAddress(2.5), 3.5, 1e-12)) return 34949;
+    if (!near(CB_MACFN_SELF(2.5), 7.0, 1e-12)) return 34950;
+    if (!near(CB_MACFN_UNDEF(2.5), 3.5, 1e-12)) return 34951;
+    int macfnSide = 0;
+    if (CB_MACFN(macfnSide++) != 0 || macfnSide != 1) return 34952;
     // Static local inside an inline body: the guard variable and the slot are emitted too.
     if (cppinl.next_id() != 101)                 return 462;
     if (cppinl.next_id() != 102)                 return 463;
@@ -22781,6 +22991,111 @@ extern int main()
     if (fnrefctor.takep(apAliasR) != 103) return 301972;
     fnrefctor.AP apAp = { apAliasR, 3 };
     if (fnrefctor.ap(apAp) != 1033) return 301973;
+    // ALIASFN2: non-call function-reference aliases yield code values while reference sinks bind.
+    alias function<int(int)> aliasF1Ar = fnrefctor.f1;
+    fnrefctor.ARF aliasF1ArValue = { aliasF1Ar, 1 };
+    if (aliasF1ArValue.f(3) * 10 + aliasF1ArValue.k != 1031) return 302040;
+    alias function<int(int)> aliasGarfAp = fnrefctor.gar.f;
+    fnrefctor.AP aliasGarfApValue = { aliasGarfAp, 1 };
+    if (fnrefctor.ap(aliasGarfApValue) != 1031) return 302041;
+    alias function<int(int)> aliasGarfCall = fnrefctor.gar.f;
+    if (aliasGarfCall(3) != 103) return 302042;
+    alias function<int(int)> aliasGarfLocal = fnrefctor.gar.f;
+    function<int(int)> aliasGarfLocalValue = aliasGarfLocal;
+    if (aliasGarfLocalValue(3) != 103) return 302043;
+    alias function<int(int)> aliasGarfParam = fnrefctor.gar.f;
+    if (fnrefctor.takep(aliasGarfParam) != 103) return 302044;
+    alias function<int(int)> aliasGrefCall = fnrefctor.gref;
+    if (aliasGrefCall(3) != 203) return 302045;
+    alias function<int(int)> aliasGrefLocal = fnrefctor.gref;
+    function<int(int)> aliasGrefLocalValue = aliasGrefLocal;
+    if (aliasGrefLocalValue(3) != 203) return 302046;
+    alias function<int(int)> aliasGrefParam = fnrefctor.gref;
+    if (fnrefctor.takep(aliasGrefParam) != 203) return 302047;
+    function<int(int)> aliasPointerLocal = &fnrefctor.f1;
+    alias function<int(int)> aliasPointerReferent = *aliasPointerLocal;
+    fnrefctor.ARF aliasPointerArValue = { aliasPointerReferent, 1 };
+    if (aliasPointerArValue.f(3) * 10 + aliasPointerArValue.k != 1031) return 302048;
+    alias function<int(int)> aliasGarfCr = fnrefctor.gar.f;
+    fnrefctor.CD aliasGarfCrValue = fnrefctor.CD(aliasGarfCr);
+    if (aliasGarfCrValue.v != 105) return 302049;
+    alias function<int(int)> aliasGarfTaker = fnrefctor.gar.f;
+    if (fnrefctor.taker(aliasGarfTaker) != 103) return 302050;
+    alias function<int(int)> aliasGrefCr = fnrefctor.gref;
+    fnrefctor.CD aliasGrefCrValue = fnrefctor.CD(aliasGrefCr);
+    if (aliasGrefCrValue.v != 205) return 302051;
+    alias function<int(int)> aliasGrefTaker = fnrefctor.gref;
+    if (fnrefctor.taker(aliasGrefTaker) != 203) return 302052;
+    // ALIASFN2: a paren ctor binds an alias of a C++ function-reference call result.
+    alias function<int(int)> aliasGetrParenCtor = fnrefctor.getr();
+    fnrefctor.CC aliasGetrParenCtorValue = fnrefctor.CC(aliasGetrParenCtor);
+    if (aliasGetrParenCtorValue.v != 104 || aliasGetrParenCtorValue.f(3) != 103) return 302053;
+    // ALIASFN2: ?: joins of function-reference aliases, a re-aliased alias parameter and `*fpr`
+    // alias a slot holding the code address; the call never targets the slot itself.
+    int aliasFn2Sel = 1;
+    alias function<int(int)> aliasFn2R1 = fnrefctor.getr();
+    alias function<int(int)> aliasFn2R2 = fnrefctor.getr();
+    alias function<int(int)> aliasFn2Tern = aliasFn2Sel == 1 ? aliasFn2R1 : aliasFn2R2;
+    if (aliasFn2Tern(3) != 103) return 302020;
+    fnrefctor.AP aliasFn2TernAp = { aliasFn2Tern, 1 };
+    if (fnrefctor.ap(aliasFn2TernAp) != 1031) return 302021;
+    alias function<int(int)> aliasFn2Mixed = aliasFn2Sel == 1 ? aliasFn2R1 : fnrefctor.gref;
+    if (aliasFn2Mixed(3) != 103) return 302022;
+    alias function<int(int)> aliasFn2MixedG = aliasFn2Sel == 2 ? aliasFn2R1 : fnrefctor.gref;
+    if (aliasFn2MixedG(3) != 203) return 302023;
+    alias function<int(int)> aliasFn2G1 = fnrefctor.gref;
+    alias function<int(int)> aliasFn2Code = aliasFn2Sel == 2 ? aliasFn2G1 : aliasFn2R1;
+    if (aliasFn2Code(3) != 103) return 302024;
+    function<int(int)> aliasFn2Ptr = fnrefctor.g1;
+    if (aliasFn2UseIt(aliasFn2Ptr) != 203) return 302025;
+    if (aliasFn2UseItAp(aliasFn2Ptr) != 2031) return 302026;
+    alias function<int(int)> aliasFn2Fpr = *fnrefctor.fpr1;
+    fnrefctor.AP aliasFn2FprAp = { aliasFn2Fpr, 1 };
+    if (fnrefctor.ap(aliasFn2FprAp) + aliasFn2Fpr(3) != 1134) return 302027;
+    if (aliasFn2UseIt(aliasFn2R1) != 103) return 302028;
+    // ALIASFN3: C++ function-reference arguments and all-reference ternary joins keep their code value.
+    if (aliasFn2UseIt(fnrefctor.gref) != 203) return 302054;
+    if (aliasFn2UseIt(fnrefctor.gar.f) != 103) return 302055;
+    if (aliasFn2UseItAp(fnrefctor.gref) != 2031) return 302056;
+    // Dereferenced function-pointer aliases bind the selected function at declaration time.
+    alias function<int(int)> aliasFn3GlobalDeref = *fnrefctor.fp1;
+    fnrefctor.fp1 = fnrefctor.g1;
+    if (aliasFn3GlobalDeref(3) != 103) return 302057;
+    fnrefctor.fp1 = fnrefctor.f1;
+    alias function<int(int)> aliasFn3RefDeref = *fnrefctor.fpr1;
+    fnrefctor.fpr1 = fnrefctor.g1;
+    if (aliasFn3RefDeref(3) != 103) return 302058;
+    fnrefctor.fpr1 = fnrefctor.f1;
+    // A CFlat function<> local stays a slot alias (ruling 2026-12-05: C++ sources only bind).
+    function<int(int)> aliasFn3LocalPointer = fnrefctor.g1;
+    alias function<int(int)> aliasFn3LocalDeref = *aliasFn3LocalPointer;
+    aliasFn3LocalPointer = fnrefctor.f1;
+    if (aliasFn3LocalDeref(3) != 103) return 302059;
+    bool aliasFn3PickGref = fnrefctor.gref(0) == 200;
+    alias function<int(int)> aliasFn3DirectTern = aliasFn3PickGref
+        ? fnrefctor.gref : fnrefctor.gar.f;
+    fnrefctor.CA aliasFn3DirectC1 = { aliasFn3DirectTern };
+    if (aliasFn3DirectC1.v != 203) return 302060;
+    alias function<int(int)> aliasFn3DerefTern = aliasFn3PickGref
+        ? *fnrefctor.fpr1 : fnrefctor.gref;
+    fnrefctor.CA aliasFn3DerefC1 = { aliasFn3DerefTern };
+    if (aliasFn3DerefC1.v != 103) return 302061;
+    if (aliasFn3UseCc(fnrefctor.g1) != 204) return 302062;
+    // ALIASFN4: imported globals and C++ record fields bind the function at alias declaration.
+    alias function<int(int)> aliasFn4CGlobal = *fnrefctor_cgp;
+    fnrefctor_cgp = fnrefctor.f1;
+    if (aliasFn4CGlobal(3) != 203) return 302063;
+    fnrefctor_cgp = fnrefctor.g1;
+    AliasFn4Wrap aliasFn4Local = default;
+    aliasFn4Local.ap.p = fnrefctor.g1;
+    alias function<int(int)> aliasFn4LocalField = *aliasFn4Local.ap.p;
+    aliasFn4Local.ap.p = fnrefctor.f1;
+    if (aliasFn4LocalField(3) != 203) return 302064;
+    fnrefctor.AP* aliasFn4GlobalPointer = &fnrefctor.gap;
+    alias function<int(int)> aliasFn4GlobalField = *aliasFn4GlobalPointer.p;
+    aliasFn4GlobalPointer.p = fnrefctor.f1;
+    if (aliasFn4GlobalField(3) != 203) return 302065;
+    aliasFn4GlobalPointer.p = fnrefctor.g1;
     // T47: scalar references bind to the original lvalue in named and positional brace forms.
     int t47NamedRefValue = 7;
     cppi.ReferenceField t47NamedRef = { value = t47NamedRefValue };
@@ -34342,7 +34657,7 @@ extern int main()
     if (mtcK.kind(mtcDeref) != 2) return 7951;
     bool mtcPick = true;
     if (mtcK.kind(mtcPick ? mtcH.cpv() : mtcH.mr()) != 2) return 7952;
-    cppi.MtConstObj* mtcSpelled = mtcH.cpv();
+    const cppi.MtConstObj* mtcSpelled = mtcH.cpv();
     if (mtcK.kind(mtcSpelled) != 2 || mtcSpelled->g(mtShort) != 2) return 7953;
     if (mtcK.kind(mtConstPass(mtcH.cpv())) != 2 || mtcK.kind(mtConstPass(mtcSpelled)) != 2) return 7954;
     if (mtcK.kind(mtConstIdent(mtcH.cpv())) != 1) return 7955;
@@ -39540,6 +39855,245 @@ int CxxCtorOverMutableForms(alias int source)
     delete e;
     return sum == 276 ? 0 : 1;
 }
+// CONSTKO: copy-initialization from a const scalar lvalue (local, alias, CFlat const global, return) ranks
+// like clang: `T(const int&)` / a by-value sibling beats `T(int&)` (master 46 or a refusal; clang 56 / 26).
+const int ctorConstGlobal = 6;
+cxxcall.CtorOver CxxCtorOverConstGlobalReturn() { return ctorConstGlobal; }
+int CxxCtorOverConstCopyForms(alias (const int) source)
+{
+    const int local = 6;
+    cxxcall.CtorOver a = source;
+    cxxcall.CtorOver b = local;
+    cxxcall.CtorOver c = ctorConstGlobal;
+    cxxcall.CtorOver d = CxxCtorOverConstGlobalReturn();
+    cxxcall.CtorOverDouble e = local;
+    cxxcall.CtorOverDouble f = ctorConstGlobal;
+    const cxxcall.CtorE en = cxxcall.CtorEOne;
+    cxxcall.CtorOverEnum g = en;
+    // Guard: a mutable lvalue keeps binding `int&` and writes through it.
+    int m = 6;
+    cxxcall.CtorOver h = m;
+    cxxcall.CtorOverDouble i = m;
+    int r = a.value + b.value + c.value + d.value;
+    r = r * 1000 + (e.value + f.value) * 10 + g.value - 50;
+    r = r * 1000 + h.value * 10 + (i.value == 46 && m == 99 && local == 6 && source == 6 ? 1 : 0);
+    return r == 224521461 ? 0 : 1;
+}
+struct CxxCtorEnumFieldHolder { cxxcall.CtorOverEnum x; };
+int CxxCtorEnumFieldAccepted(alias (const cxxcall.CtorE) source)
+{
+    CxxCtorEnumFieldHolder h = { x = source };
+    return h.x.value == 56 ? 0 : 1;
+}
+int CxxCtorEnumBraceListForms()
+{
+    const cxxcall.CtorE source = cxxcall.CtorESix;
+    cxxcall.CtorOverDouble brace { source };
+    cxxcall.CtorOverDouble clist = { source };
+    return brace.value == 26 && clist.value == 26 ? 0 : 1;
+}
+cxxcall.CtorOverEnum CxxCtorEnumReturn()
+{
+    const cxxcall.CtorE source = cxxcall.CtorESix;
+    return source;
+}
+cxxcall.CtorOverDouble CxxCtorDoubleEnumReturn()
+{
+    const cxxcall.CtorE source = cxxcall.CtorESix;
+    return source;
+}
+int CxxCtorEnumReturnForms()
+{
+    cxxcall.CtorOverEnum enumValue = CxxCtorEnumReturn();
+    cxxcall.CtorOverDouble doubleValue = CxxCtorDoubleEnumReturn();
+    return enumValue.value == 56 && doubleValue.value == 26 ? 0 : 1;
+}
+struct CxxCtorAggFieldHolder
+{
+    cxxcall.CtorAggInt one = default;
+    cxxcall.CtorAggPair pair = default;
+    cxxcall.CtorAggNest nest = default;
+    cxxcall.CtorAggBase based = default;
+    cxxcall.CtorAggDouble real = default;
+    int n = 0;
+};
+struct CxxCtorAggFieldOuter { CxxCtorAggFieldHolder h = default; int k = 0; };
+// CONSTENUM r2: `{f = v}` into a C++ aggregate field is `f{v}` (brace elision), as clang.
+int CxxCtorAggFieldForms(int mutableSource)
+{
+    const int c = 6;
+    const cxxcall.CtorE e = cxxcall.CtorESix;
+    CxxCtorAggFieldHolder h = { one = c, pair = mutableSource, nest = e, based = c, real = c, n = 3 };
+    if (h.one.value != 6 || h.pair.a != 7 || h.pair.b != 0 || h.nest.inner.value != 6
+        || h.nest.z != 0 || h.based.value != 6 || h.based.w != 0 || h.real.d != 6.0 || h.n != 3)
+        return 1;
+    CxxCtorAggFieldOuter o = { h = { one = mutableSource, real = 2.5 } };
+    if (o.h.one.value != 7 || o.h.real.d != 2.5 || o.h.pair.a != 0) return 2;
+    CxxCtorAggFieldHolder* p = new CxxCtorAggFieldHolder{ one = c, pair = mutableSource };
+    const int r = p->one.value * 10 + p->pair.a;
+    delete p;
+    if (r != 67) return 3;
+    // NEWAGG: `new T{f = v}` constructs an aggregate field as `f{v}` too, never a raw scalar store.
+    CxxCtorAggFieldHolder* q = new CxxCtorAggFieldHolder{ real = c, nest = e, based = mutableSource, n = 4 };
+    const bool heapOk = q->real.d == 6.0 && q->nest.inner.value == 6 && q->based.value == 7
+        && q->based.w == 0 && q->n == 4;
+    delete q;
+    if (!heapOk) return 4;
+    CxxCtorAggFieldHolder* lit = new CxxCtorAggFieldHolder{ real = 2.5, one = 6 };
+    const bool litOk = lit->real.d == 2.5 && lit->one.value == 6;
+    delete lit;
+    if (!litOk) return 5;
+    CxxCtorAggFieldOuter* outer = new CxxCtorAggFieldOuter{ h = { real = c, one = mutableSource }, k = 2 };
+    const bool outerOk = outer->h.real.d == 6.0 && outer->h.one.value == 7 && outer->k == 2;
+    delete outer;
+    if (!outerOk) return 6;
+    // A const enum local is a constant expression, so it does not narrow into a double member.
+    CxxCtorAggFieldHolder fromEnum = { real = e };
+    CxxCtorAggFieldHolder* heapEnum = new CxxCtorAggFieldHolder{ real = e };
+    const bool enumOk = fromEnum.real.d == 6.0 && heapEnum->real.d == 6.0;
+    delete heapEnum;
+    return enumOk ? 0 : 7;
+}
+// NEWAGG2: the call-argument, return, default-argument, function-object, method, array and
+// field-default brace sites build a C++ aggregate field as `f{v}` too, never a raw scalar store.
+double CxxCtorAggFieldArg(CxxCtorAggFieldHolder h) { return h.real.d * 10 + h.one.value + h.n * 100; }
+double CxxCtorAggFieldDefaultArg(CxxCtorAggFieldHolder h = { real = 6, one = 2 })
+{
+    return h.real.d * 10 + h.one.value;
+}
+double CxxCtorAggFieldOuterArg(CxxCtorAggFieldOuter o) { return o.h.real.d * 10 + o.k; }
+CxxCtorAggFieldHolder CxxCtorAggFieldReturn(int mutableSource)
+{
+    const int c = 6;
+    return { real = c, one = mutableSource };
+}
+struct CxxCtorAggFieldSink
+{
+    int z = 0;
+    double takeAggField(CxxCtorAggFieldHolder h) { return h.real.d * 10 + h.nest.inner.value; }
+};
+struct CxxCtorAggFieldDefaulted
+{
+    CxxCtorAggFieldHolder h = { real = 6 };
+    CxxCtorAggFieldHolder[2] pair = { real = 5 };
+    int k = 0;
+};
+struct CxxCtorAggOwnerHolder { cxxcall.CtorAggOwner g = cxxcall.ctorAggOwner(); int n = 4; };
+CxxCtorAggOwnerHolder CxxCtorAggOwnerReturn()
+{
+    const int c = 6;
+    return { g = c };
+}
+int CxxCtorAggFieldSites(int mutableSource)
+{
+    const int c = 6;
+    const cxxcall.CtorE e = cxxcall.CtorESix;
+    if (CxxCtorAggFieldArg({ real = c, one = mutableSource, n = 1 }) != 167.0) return 1;
+    if (CxxCtorAggFieldArg({ real = e }) != 60.0) return 2;
+    if (CxxCtorAggFieldArg({ real = cxxcall.CtorESix, one = 3 }) != 63.0) return 3;
+    if (CxxCtorAggFieldDefaultArg() != 62.0) return 4;
+    if (CxxCtorAggFieldOuterArg({ h = { real = c }, k = 2 }) != 62.0) return 5;
+    CxxCtorAggFieldHolder r = CxxCtorAggFieldReturn(mutableSource);
+    if (r.real.d != 6.0 || r.one.value != 7 || r.n != 0) return 6;
+    function<double(CxxCtorAggFieldHolder)> fn = CxxCtorAggFieldArg;
+    if (fn({ real = c }) != 60.0) return 7;
+    CxxCtorAggFieldSink sink = default;
+    if (sink.takeAggField({ real = c, nest = e }) != 66.0) return 8;
+    CxxCtorAggFieldHolder[2] each = { { real = c }, { real = e, one = mutableSource } };
+    CxxCtorAggFieldHolder[2] both = { real = c };
+    if (each[0].real.d != 6.0 || each[1].real.d != 6.0 || each[1].one.value != 7
+        || both[0].real.d != 6.0 || both[1].real.d != 6.0)
+        return 9;
+    CxxCtorAggFieldDefaulted d = default;
+    if (d.h.real.d != 6.0 || d.pair[0].real.d != 5.0 || d.pair[1].real.d != 5.0) return 10;
+    // An aggregate with a ctor/dtor member elides too; its default seed is never built (clang).
+    const int ctors = cxxcall.ctorAggCtors();
+    const int dtors = cxxcall.ctorAggDtors();
+    {
+        CxxCtorAggOwnerHolder local = { g = c };
+        CxxCtorAggOwnerHolder* heap = new CxxCtorAggOwnerHolder{ g = mutableSource };
+        CxxCtorAggOwnerHolder returned = CxxCtorAggOwnerReturn();
+        const bool ownerOk = local.g.dc.v == 6 && local.g.k == 0 && heap->g.dc.v == 7
+            && returned.g.dc.v == 6 && returned.n == 4;
+        delete heap;
+        if (!ownerOk) return 11;
+    }
+    return cxxcall.ctorAggCtors() - ctors == 3 && cxxcall.ctorAggDtors() - dtors == 3 ? 0 : 12;
+}
+// AGGARR: a scalar into a fixed array of C++ aggregates builds `arr[0]{v}` (brace elision, as
+// clang); the other elements keep their seed.
+struct CxxCtorAggArrHolder
+{
+    cxxcall.CtorAggDouble[2] real = default;
+    cxxcall.CtorAggFloat[2] fl = default;
+    cxxcall.CtorAggChar[2] ch = default;
+    cxxcall.CtorAggInt[2] iv = default;
+    cxxcall.CtorAggDouble[2][2] grid = default;
+    int n = 0;
+};
+struct CxxCtorAggArrOuter { CxxCtorAggArrHolder h = default; int k = 0; };
+struct CxxCtorAggArrDefaulted { CxxCtorAggArrHolder h = { real = 5 }; int k = 0; };
+struct CxxCtorAggArrBuilt
+{
+    cxxcall.CtorAggDefOwner[2] own = default;
+    int z = 0;
+    CxxCtorAggArrBuilt() { z = 9; }
+};
+struct CxxCtorAggArrAgeHolder { cxxcall.CtorAggArrayAge[2] arr = default; };
+double CxxCtorAggArrArg(CxxCtorAggArrHolder h) { return h.real[0].d * 10 + h.real[1].d + h.ch[0].c; }
+double CxxCtorAggArrDefaultArg(CxxCtorAggArrHolder h = { real = 6 }) { return h.real[0].d; }
+CxxCtorAggArrHolder CxxCtorAggArrReturn()
+{
+    const int c = 6;
+    return { real = c, ch = c };
+}
+int CxxCtorAggArrayFieldSites(int mutableSource)
+{
+    const int c = 6;
+    CxxCtorAggArrHolder h = { real = c, fl = c, ch = c, iv = mutableSource, grid = c, n = 1 };
+    if (h.real[0].d != 6.0 || h.real[1].d != 0.0 || h.fl[0].f != 6.0 || h.fl[1].f != 0.0
+        || h.ch[0].c != 6 || h.ch[1].c != 0 || h.iv[0].value != 7 || h.iv[1].value != 0
+        || h.grid[0][0].d != 6.0 || h.grid[0][1].d != 0.0 || h.grid[1][0].d != 0.0 || h.n != 1)
+        return 1;
+    CxxCtorAggArrHolder lit = { real = 2.5 };
+    if (lit.real[0].d != 2.5) return 2;
+    CxxCtorAggArrHolder* p = new CxxCtorAggArrHolder{ real = c, ch = c };
+    const bool heapOk = p->real[0].d == 6.0 && p->real[1].d == 0.0 && p->ch[0].c == 6;
+    delete p;
+    if (!heapOk) return 3;
+    CxxCtorAggArrHolder r = CxxCtorAggArrReturn();
+    if (r.real[0].d != 6.0 || r.real[1].d != 0.0 || r.ch[0].c != 6) return 4;
+    if (CxxCtorAggArrArg({ real = c, ch = c }) != 66.0) return 5;
+    if (CxxCtorAggArrDefaultArg() != 6.0) return 6;
+    CxxCtorAggArrOuter o = { h = { real = c }, k = 2 };
+    CxxCtorAggArrDefaulted d = default;
+    if (o.h.real[0].d != 6.0 || o.h.real[1].d != 0.0 || o.k != 2 || d.h.real[0].d != 5.0) return 7;
+    const int ageCtors = cxxcall.ctorAggCtors();
+    const int ageDtors = cxxcall.ctorAggDtors();
+    {
+        CxxCtorAggArrAgeHolder age = {arr = c};
+        if (age.arr[0].dd.v != 6 || age.arr[1].dd.v != -1) return 10;
+    }
+    if (cxxcall.ctorAggCtors() - ageCtors != 2 || cxxcall.ctorAggDtors() - ageDtors != 2) return 11;
+    const int heapAgeCtors = cxxcall.ctorAggCtors();
+    const int heapAgeDtors = cxxcall.ctorAggDtors();
+    CxxCtorAggArrAgeHolder* ageHeap = new CxxCtorAggArrAgeHolder{arr = mutableSource};
+    const bool ageHeapOk = ageHeap->arr[0].dd.v == mutableSource && ageHeap->arr[1].dd.v == -1;
+    delete ageHeap;
+    if (!ageHeapOk) return 12;
+    if (cxxcall.ctorAggCtors() - heapAgeCtors != 2 || cxxcall.ctorAggDtors() - heapAgeDtors != 2) return 13;
+    // A constructor-built holder seeds every element first; the override rebuilds element 0.
+    const int ctors = cxxcall.ctorAggCtors();
+    const int dtors = cxxcall.ctorAggDtors();
+    {
+        CxxCtorAggArrBuilt* b = new CxxCtorAggArrBuilt{ own = c };
+        const bool builtOk = b->own[0].dc.v == 6 && b->own[0].k == 0 && b->own[1].dc.v == -1
+            && b->z == 9;
+        delete b;
+        if (!builtOk) return 8;
+    }
+    return cxxcall.ctorAggCtors() - ctors == 3 && cxxcall.ctorAggDtors() - dtors == 3 ? 0 : 9;
+}
 int CxxCtorMutableFieldForms()
 {
     cxxcall.gmut7r().m = 2;
@@ -39938,6 +40492,7 @@ int CxxcallLegs()
     if (r != 1112) return 57285;
     const int ctorConstLocal = 6;
     int ctorMutableLocal = 6;
+    const cxxcall.CtorE ctorEnumLocal = cxxcall.CtorESix;
     if (CxxCtorConstForms(ctorConstLocal) != 0) return 57286;
     if (CxxCtorConstForms(cxxcall.gci7()) != 0) return 57287;
     if (CxxCtorMutableForms(ctorMutableLocal) != 0) return 57288;
@@ -39946,6 +40501,13 @@ int CxxcallLegs()
     if (CxxCtorClassConstForms(cxxcall.ctorConstObject()) != 0) return 57291;
     if (CxxCtorClassMutableForms(cxxcall.ctorMutableObject()) != 0) return 57292;
     if (CxxCtorAggForms() != 0) return 57293;
+    if (CxxCtorOverConstCopyForms(ctorConstLocal) != 0) return 57294;
+    if (CxxCtorEnumFieldAccepted(ctorEnumLocal) != 0) return 57295;
+    if (CxxCtorEnumBraceListForms() != 0) return 301577;
+    if (CxxCtorEnumReturnForms() != 0) return 301578;
+    if (CxxCtorAggFieldForms(ctorMutableLocal + 1) != 0) return 57296;
+    if (CxxCtorAggFieldSites(ctorMutableLocal + 1) != 0) return 57297;
+    if (CxxCtorAggArrayFieldSites(ctorMutableLocal + 1) != 0) return 57298;
     return 0;
 }
 // REFTERN: the reference-member temp must live through the aggregate's scope use.

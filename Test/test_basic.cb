@@ -732,6 +732,12 @@ int t115GenericEnumCaller()
     return local + t115GenericEnum<int>(0);
 }
 
+// Unsuffixed decimal past INT64_MAX that fits u64 is unsigned long: zero-extends into 128 bits.
+u128 zxGlobalU = 18446744073709551615;
+const u128 zxGlobalConstU = 18446744073709551615;
+u128 zxRetU() { return 18446744073709551615; }
+u128 zxIdU(u128 a) { return a; }
+
 bool testEnum()
 {
     bool result = true;
@@ -879,6 +885,74 @@ bool testEnum()
         default: enumSwitchIntOperand = -1; break;
     }
     result &= Test("enum_u8_int_operand_case_label", enumSwitchIntOperand, 1);
+    // 128-bit operands: labels convert through a domain wider than the operand. Pre-fix a fixed
+    // 65-bit domain refused every i128 label and truncated u128 labels >= 2^64 (false duplicate).
+    i128 w128 = -5;
+    int switchI128 = 0;
+    switch (w128) { case 5: switchI128 = 1; break; case -5: switchI128 = 2; break; default: switchI128 = 9; break; }
+    result &= Test("switch_i128_negative_label", switchI128, 2);
+    u128 z128 = 0;
+    int switchU128 = 0;
+    switch (z128) { case 1267650600228229401496703205376: switchU128 = 1; break; case 0: switchU128 = 2; break; case 18446744073709551616: switchU128 = 3; break; default: switchU128 = 9; break; }
+    result &= Test("switch_u128_zero_beside_2_pow_100", switchU128, 2);
+    z128 = 1;
+    z128 = z128 << 100;
+    switch (z128) { case 1267650600228229401496703205376: switchU128 = 1; break; case 0: switchU128 = 2; break; case 18446744073709551616: switchU128 = 3; break; default: switchU128 = 9; break; }
+    result &= Test("switch_u128_2_pow_100_label", switchU128, 1);
+    i128 one128 = 1;
+    i128 max128 = (one128 << 126) - 1 + (one128 << 126);
+    switch (max128) { case 170141183460469231731687303715884105727: switchI128 = 1; break; case -170141183460469231731687303715884105727 - 1: switchI128 = 2; break; default: switchI128 = 9; break; }
+    result &= Test("switch_i128_max_label", switchI128, 1);
+    i128 min128 = -max128 - 1;
+    switch (min128) { case 170141183460469231731687303715884105727: switchI128 = 1; break; case -170141183460469231731687303715884105727 - 1: switchI128 = 2; break; default: switchI128 = 9; break; }
+    result &= Test("switch_i128_min_label", switchI128, 2);
+    u128 maxU128 = 0;
+    maxU128 = maxU128 - 1;
+    switch (maxU128) { case 340282366920938463463374607431768211455: switchU128 = 1; break; case 18446744073709551615: switchU128 = 2; break; default: switchU128 = 9; break; }
+    result &= Test("switch_u128_max_label", switchU128, 1);
+    // Unsuffixed decimal past INT64_MAX zero-extends at every 128-bit position (clang: unsigned long).
+    u128 zxInitU = 18446744073709551615;
+    result &= Test("u128_lit_u64max_init_hi", (u64)(zxInitU >> 64), (u64)0);
+    i128 zxInitI = 18446744073709551615;
+    result &= Test("i128_lit_u64max_init_hi", (u64)(zxInitI >> 64), (u64)0);
+    i128 zxInitI63 = 9223372036854775808;
+    result &= Test("i128_lit_2_pow_63_init_hi", (u64)(zxInitI63 >> 64), (u64)0);
+    result &= Test("i128_lit_2_pow_63_init_lo", (u64)zxInitI63, (u64)9223372036854775808);
+    u128 zxAssign = 0;
+    zxAssign = 18446744073709551615;
+    result &= Test("u128_lit_u64max_assign_hi", (u64)(zxAssign >> 64), (u64)0);
+    result &= Test("u128_lit_u64max_arg_hi", (u64)(zxIdU(18446744073709551615) >> 64), (u64)0);
+    result &= Test("u128_lit_u64max_ret_hi", (u64)(zxRetU() >> 64), (u64)0);
+    int zxCond = 1;
+    u128 zxTern = zxCond ? 18446744073709551615 : 0;
+    result &= Test("u128_lit_u64max_ternary_hi", (u64)(zxTern >> 64), (u64)0);
+    result &= Test("u128_lit_u64max_global_hi", (u64)(zxGlobalU >> 64), (u64)0);
+    result &= Test("u128_lit_u64max_const_global_hi", (u64)(zxGlobalConstU >> 64), (u64)0);
+    u128 zxSwitch = 18446744073709551615;
+    int zxSwitchR = 0;
+    switch (zxSwitch) { case 18446744073709551615: zxSwitchR = 1; break; case 0: zxSwitchR = 2; break; default: zxSwitchR = 9; }
+    result &= Test("u128_lit_u64max_switch_label", zxSwitchR, 1);
+    // Negated 2^63 is +2^63 (clang: unsigned long), alone and as a ?: arm beside an int arm.
+    i128 zxNeg63 = -9223372036854775808;
+    result &= Test("i128_neg_2_pow_63_init_hi", (u64)(zxNeg63 >> 64), (u64)0);
+    result &= Test("i128_neg_2_pow_63_init_lo", (u64)zxNeg63, (u64)9223372036854775808);
+    int zxFalse = 0;
+    int zxZeroN = 0;
+    i128 zxNegPlus = -9223372036854775808 + zxZeroN;
+    result &= Test("i128_neg_2_pow_63_plus_int_hi", (u64)(zxNegPlus >> 64), (u64)0);
+    i128 zxNegTrueArm = zxCond ? -9223372036854775808 : zxZeroN;
+    result &= Test("i128_ternary_neg_2_pow_63_true_arm_hi", (u64)(zxNegTrueArm >> 64), (u64)0);
+    i128 zxNegFalseArm = zxFalse ? zxZeroN : -9223372036854775808;
+    result &= Test("i128_ternary_neg_2_pow_63_false_arm_hi", (u64)(zxNegFalseArm >> 64), (u64)0);
+    result &= Test("i128_ternary_neg_2_pow_63_false_arm_lo", (u64)zxNegFalseArm, (u64)9223372036854775808);
+    i128 zxNegIntArm = zxCond ? zxZeroN : -9223372036854775808;
+    result &= Test("i128_ternary_int_arm_neg_2_pow_63_hi", (u64)(zxNegIntArm >> 64), (u64)0);
+    i128 zxPosArm = zxCond ? 9223372036854775808 : zxZeroN;
+    result &= Test("i128_ternary_2_pow_63_true_arm_hi", (u64)(zxPosArm >> 64), (u64)0);
+    i128 zxPosFalseArm = zxFalse ? zxZeroN : 9223372036854775808;
+    result &= Test("i128_ternary_2_pow_63_false_arm_hi", (u64)(zxPosFalseArm >> 64), (u64)0);
+    i128 zxNegBig = zxCond ? -18446744073709551615 : zxZeroN;
+    result &= Test("i128_ternary_neg_u64max_true_arm_lo", (u64)zxNegBig, (u64)1);
     // A cast result zero-extends like an enum variable (C semantics), outside case labels too.
     int castWidened = (WideU8)200;
     long castWidenedLong = (WideU16)40000;
@@ -2864,6 +2938,10 @@ struct TypedThing
     bool flag = false;
 };
 
+int typeofBumpCount = 0;
+int TypeofBump() { typeofBumpCount++; return 1; }
+double TypeofBumpD() { typeofBumpCount++; return 2.0; }
+
 bool testTypeof()
 {
     bool result = true;
@@ -2881,6 +2959,59 @@ bool testTypeof()
     result &= Test("typeof_type_int", typeof(int), "int");
     result &= Test("typeof_type_name", typeof(TypedThing), "TypedThing");
     result &= Test("typeof_local_enum", typeof(localEnum), "LocalTypeofEnum");
+
+    // A ternary / binary / cast operand is typed whole, as `auto v = <expr>;` deduces it.
+    int k = 1;
+    int n = 3;
+    double d = 2.0;
+    u32 uu = 2;
+    char c = 'a';
+    TypedThing t2 = TypedThing();
+    TypedThing* tp = &t;
+    result &= Test("typeof_tern_int", typeof(k ? n : 4), "int");
+    result &= Test("typeof_tern_int_double", typeof(k ? n : d), "double");
+    result &= Test("typeof_tern_struct", typeof(k ? t : t2), "TypedThing");
+    result &= Test("typeof_tern_ptr_null", typeof(k ? tp : nullptr), "TypedThing*");
+    result &= Test("typeof_bin_add", typeof(n + 1), "int");
+    result &= Test("typeof_bin_mul_double", typeof(n * d), "double");
+    result &= Test("typeof_bin_u32", typeof(uu + n), "u32");
+    result &= Test("typeof_bin_char_promote", typeof(c + c), "int");
+    result &= Test("typeof_bin_less", typeof(n < 4), "bool");
+    result &= Test("typeof_bin_andand", typeof(k && n), "bool");
+    result &= Test("typeof_cast_double", typeof((double)n), "double");
+    result &= Test("typeof_literal_int", typeof(100000), "int");
+    // Spelled as `auto v = <expr>;` deduces it (T58 identity), not by the LLVM width.
+    long lv = 7;
+    ulong ul = 3;
+    result &= Test("typeof_bin_long", typeof(lv + 1), "long");
+    result &= Test("typeof_bin_ulong", typeof(ul + 1), "ulong");
+    // Shifts, bitwise ops, unary ~ and a `?:` beside an int literal keep the C type too (clang decltype).
+    i64 gv = 4;
+    result &= Test("typeof_shl_long", typeof(lv << 1), "long");
+    result &= Test("typeof_and_ulong", typeof(ul & 3), "ulong");
+    result &= Test("typeof_xor_long_int", typeof(lv ^ n), "long");
+    result &= Test("typeof_not_paren_long", typeof(~(lv | 2)), "long");
+    result &= Test("typeof_tern_long_lit", typeof(k ? lv : 1), "long");
+    result &= Test("typeof_tern_ulong_lit", typeof(k ? ul : 1), "ulong");
+    short typeofShort = 3;
+    result &= Test("typeof_unary_plus_short", typeof(+typeofShort), "int");
+    result &= Test("typeof_unary_minus_short", typeof(-typeofShort), "int");
+    result &= Test("typeof_unary_not_short", typeof(~typeofShort), "int");
+    auto typeofUnaryPlus = +typeofShort;
+    result &= Test("typeof_auto_unary_plus_short", typeof(typeofUnaryPlus), "int");
+    result &= Test("typeof_shl_i64", typeof(gv << 1), "i64");
+    auto typeofShr = lv >> 1;
+    auto typeofTern = k ? lv : 1;
+    result &= Test("typeof_auto_shr_long", typeof(typeofShr), "long");
+    result &= Test("typeof_auto_tern_long", typeof(typeofTern), "long");
+    // Unevaluated: no call, no increment.
+    typeofBumpCount = 0;
+    result &= Test("typeof_call_plus", typeof(TypeofBump() + 1), "int");
+    result &= Test("typeof_tern_calls", typeof(k ? TypeofBump() : TypeofBumpD()), "double");
+    result &= Test("typeof_postinc_plus", typeof(n++ + 1), "int");
+    result &= typeofBumpCount == 0 && n == 3;
+    if (typeofBumpCount != 0 || n != 3)
+        printf("FAIL: typeof operand evaluated (calls %d, n %d)\n", typeofBumpCount, n);
     return result;
 }
 
@@ -4404,6 +4535,17 @@ const char* tryGetName(bool found)
     return nullptr;
 }
 
+int ncPick(int x) { return 1; }
+int ncPick(u16 x) { return 2; }
+int ncPick(u8 x) { return 3; }
+int ncKind(int x) { return 1; }
+int ncKind(long x) { return 2; }
+int ncKind(i64 x) { return 3; }
+int ncKind(ulong x) { return 4; }
+int ncKind(u64 x) { return 5; }
+int ncKind(char x) { return 6; }
+int ncKind(i8 x) { return 7; }
+int ncKind(u8 x) { return 8; }
 bool testNullCoalescing()
 {
     bool result = true;
@@ -4419,6 +4561,50 @@ bool testNullCoalescing()
     int five = 5;
     result &= Test("nullcoal_zero",    zero ?? 42, 42);
     result &= Test("nullcoal_nonzero", five ?? 42, 5);
+    // Unsigned and mixed-width arms join like '?:' (u8 200 is not sign-extended to -56).
+    u8 ncU8 = 200;
+    u16 ncU16 = 60000;
+    u32 ncU32 = 4000000000;
+    i8 ncS8 = -5;
+    result &= Test("nullcoal_u8_int",     (i64)(ncU8 ?? 3), 200);
+    result &= Test("nullcoal_u16_int",    (i64)(ncU16 ?? 3), 60000);
+    result &= Test("nullcoal_u32_int",    (i64)(ncU32 ?? 3), 4000000000);
+    result &= Test("nullcoal_u8_i8mixed", (i64)(ncU8 ?? ncS8), 200);
+    result &= Test("nullcoal_u8_dbl",     (i64)(ncU8 ?? 1.5), 200);
+    int ncDecl = ncU8 ?? 3;
+    result &= Test("nullcoal_u8_decl",    ncDecl, 200);
+    // Overload picks: '??' and '?:' over the same arms pick the same overload (C promotion to int).
+    i16 ncS16 = -300;
+    bool ncT = true;
+    result &= Test("nullcoal_pick_u8_u16",      ncPick(ncU8 ?? ncU16), 1);
+    result &= Test("nullcoal_pick_tern_u8_u16", ncPick(ncT ? ncU8 : ncU16), 1);
+    result &= Test("nullcoal_pick_i8_i16",      ncPick(ncS8 ?? ncS16), 1);
+    result &= Test("nullcoal_pick_tern_i8_i16", ncPick(ncT ? ncS8 : ncS16), 1);
+    result &= Test("nullcoal_pick_u8_same",     ncPick(ncU8 ?? ncU8), 3);
+    // Same-type named arms keep their declared C type in '??' as in '?:' (long, ulong, char, enum).
+    long ncL0 = 5;
+    long ncL1 = 6;
+    ulong ncUL0 = 5;
+    ulong ncUL1 = 6;
+    char ncC0 = 'A';
+    char ncC1 = 'B';
+    result &= Test("nullcoal_kind_long",       ncKind(ncL0 ?? ncL1), 2);
+    result &= Test("nullcoal_kind_tern_long",  ncKind(ncT ? ncL0 : ncL1), 2);
+    result &= Test("nullcoal_kind_ulong",      ncKind(ncUL0 ?? ncUL1), 4);
+    result &= Test("nullcoal_kind_tern_ulong", ncKind(ncT ? ncUL0 : ncUL1), 4);
+    result &= Test("nullcoal_kind_char",       ncKind(ncC0 ?? ncC1), 6);
+    result &= Test("nullcoal_kind_tern_char",  ncKind(ncT ? ncC0 : ncC1), 6);
+    // Unsigned arms beside a float arm convert unsigned in '?:' (uitofp), as '??' does.
+    u16 ncF16 = 60000;
+    u32 ncF32 = 4000000000;
+    u64 ncF64 = 5000000000000000000;
+    double ncD = 2.5;
+    float ncFl = 0.5f;
+    result &= Test("nullcoal_flt_tern_u8",   (i64)(ncT ? ncU8 : ncFl), 200);
+    result &= Test("nullcoal_flt_tern_u16",  (i64)(ncT ? ncF16 : 2.5), 60000);
+    result &= Test("nullcoal_flt_tern_u32",  (i64)(ncT ? ncF32 : 2.5), 4000000000);
+    result &= Test("nullcoal_flt_tern_u64",  (i64)(ncT ? ncF64 : ncD), 5000000000000000000);
+    result &= Test("nullcoal_flt_coal_u8",   (i64)(ncU8 ?? ncD), 200);
 
     return result;
 }
@@ -6413,6 +6599,23 @@ bool testStringLiteral()
     // String with escape sequences - \n counts as one character
     string s4 = "line1\nline2";
     result &= Test("str_lit_escape_length", s4.length(), 11);
+
+    // \x takes the maximal hex-digit run: "\x41YZ" is 'A','Y','Z'; "\x4g" is 0x04 then 'g'.
+    string hx1 = "\x41YZ";
+    result &= Test("str_lit_hex_maximal_length", hx1.length(), 3);
+    result &= Test("str_lit_hex_maximal_data", hx1.data(), "AYZ");
+    string hx2 = "\x4g";
+    result &= Test("str_lit_hex_short_length", hx2.length(), 2);
+    string hx3 = "\x41\x42";
+    result &= Test("str_lit_hex_pair_length", hx3.length(), 2);
+    string hx4 = "\x41\\x42";
+    result &= Test("str_lit_hex_backslash_length", hx4.length(), 5);
+    string hx5 = "\x0041";
+    result &= Test("str_lit_hex_leading_zero_data", hx5.data(), "A");
+    int hxn = 3;
+    string hx6 = "{hxn}\x41Z";
+    result &= Test("str_lit_hex_interp_length", hx6.length(), 3);
+    result &= Test("str_lit_hex_interp_data", hx6.data(), "3AZ");
 
     // Raw strings preserve escapes and braces, including quotes under a matching hash delimiter.
     const char* rawText = r"line\n{n}";
@@ -10826,6 +11029,48 @@ int ovdGenOv<T>(T* p) { return 2; }
 interface IOvdNs { int m(OvdNs** p); int m(OvdNs* p); };
 class OvdNsImpl : IOvdNs { int k = 0; int m(OvdNs** p) { return 1; } int m(OvdNs* p) { return p->v; } };
 
+// File-scope consts over wide or floating consts fold like their literal spellings (WIDEFOLD).
+const i64 WidefoldGC = 3000000000;
+const i64 WidefoldGD = WidefoldGC + 1;
+const i64 WidefoldGB = 1000000000;
+const i64 WidefoldGChain = WidefoldGB * 3 + 1;
+const u32 WidefoldGM = 3000000000;
+u32 WidefoldGHalf = WidefoldGM / 2;
+const u32 WidefoldGWrap = WidefoldGM + WidefoldGM;
+const u32 WidefoldGU5 = 5;
+const i64 WidefoldGUnder = WidefoldGU5 - 10;
+const double WidefoldGX = 1.5;
+const double WidefoldGY = WidefoldGX * 2;
+const float WidefoldGF = 1.5f;
+const float WidefoldGG = WidefoldGF * 2;
+const double WidefoldGMixed = WidefoldGX * WidefoldGC;
+const int WidefoldGK = 7;
+const double WidefoldGQ = WidefoldGK / 2;
+const i64 WidefoldGFloatOperand = 3000000000;
+const double WidefoldGFloatMixed = WidefoldGFloatOperand + 0.5;
+
+bool testWidefoldGlobalConsts()
+{
+    bool result = true;
+    result &= Test("widefold global i64 + 1", WidefoldGD, (i64)3000000001);
+    result &= Test("widefold global i64 chain", WidefoldGChain, (i64)3000000001);
+    result &= Test("widefold global u32 / 2", (i64)WidefoldGHalf, (i64)1500000000);
+    result &= Test("widefold global u32 wraps", (i64)WidefoldGWrap, (i64)1705032704);
+    // A read of the const and its storage agree (the folded value is what the initializer stores).
+    const i64* underSlot = &WidefoldGUnder;
+    result &= Test("widefold global u32 underflow", WidefoldGUnder, (i64)4294967291);
+    result &= Test("widefold global u32 underflow storage", *underSlot, (i64)4294967291);
+    result &= Test("widefold global double", WidefoldGY == 3.0, true);
+    result &= Test("widefold global float", WidefoldGG, 3.0f);
+    result &= Test("widefold global double * i64", WidefoldGMixed == 4500000000.0, true);
+    result &= Test("widefold global int division to double", WidefoldGQ == 3.0, true);
+    result &= Test("widefold global double mixed literal", WidefoldGFloatMixed == 3000000000.5, true);
+    i64 localFloatOperand = 3000000000;
+    double localFloatMixed = localFloatOperand + 0.5;
+    result &= Test("widefold local double mixed literal", localFloatMixed == 3000000000.5, true);
+    return result;
+}
+
 extern int main()
 {
     MyStruct my = MyStruct();
@@ -10837,6 +11082,7 @@ extern int main()
     total++; passed += testNovrvAliasRvalueRank() ? 1 : 0;
     total++; passed += testAliasWideRvalueRank() ? 1 : 0;
     total++; passed += testAliasScalarDoubleRank() ? 1 : 0;
+    total++; passed += testWidefoldGlobalConsts() ? 1 : 0;
     total++; passed += testAliasConstScalarRank() ? 1 : 0;
     total++; passed += testAliasWideCastTernaryRank() ? 1 : 0;
     total++; passed += testT118ConstFloatingDims() ? 1 : 0;
@@ -12224,6 +12470,36 @@ bool testBreakContinue()
     }
     result &= Test("for-in continue odd sum", oddSum, 25);
 
+    // --- break/continue bound by a switch, a lambda's own loop, or a dead if const arm in a loop ---
+    int swSum = 0;
+    for (int v = 0; v < 6; v++)
+    {
+        switch (v)
+        {
+            case 1: continue;
+            case 4: break;
+            default: swSum += v;
+        }
+        swSum += 10;
+    }
+    result &= Test("switch break and continue bind loop", swSum, 60);
+
+    int lamTotal = 0;
+    for (int v = 0; v < 3; v++)
+    {
+        Lambda<int()> f = () => { int k = 0; while (true) { k++; if (k == 4) break; } return k; };
+        lamTotal += f();
+    }
+    result &= Test("lambda own loop break in outer loop", lamTotal, 12);
+
+    int constCount = 0;
+    for (int v = 0; v < 5; v++)
+    {
+        if const (false) { break; }
+        constCount++;
+    }
+    result &= Test("if const dead break arm in loop", constCount, 5);
+
     return result;
 }
 
@@ -13060,6 +13336,20 @@ bool testConstFold()
 {
     bool result = true;
 
+    if const (__WINDOWS__)
+    {
+        result &= Test("int64 shift count under width", (i64)1 << 40, (i64)1099511627776);
+    }
+    else
+    {
+        result &= Test("long shift count under width", 1L << 40, (i64)1099511627776);
+    }
+    result &= Test("float division by zero remains infinity", (1.0 / 0.0) > 0.0, true);
+    result &= Test("u64 shift count under width", (u64)1 << 63, (u64)9223372036854775808);
+    result &= Test("i64 shift count under width", (i64)1 << 40, (i64)1099511627776);
+    result &= Test("i128 shift count under width", (i128)1 << 100,
+                   (i128)1267650600228229401496703205376);
+
     // Shifts that overflow the i8 source width.
     result &= Test("1 << 8",    1 << 8,    256);
     result &= Test("1 << 20",   1 << 20,   1048576);
@@ -13124,6 +13414,9 @@ bool testConstFold()
 // forces float. These overloads let the literal pick the matching parameter type.
 int whichFp(float x)  { return 1; }   // float  selected
 int whichFp(double x) { return 2; }   // double selected
+double takeFloatLiteralDouble(double x) { return x; }
+double floatLiteralInverse(int n) { return 1.0 / n; }
+struct FloatLiteralDoubleField { double value = 1.0 / 3.0; };
 
 bool testFloatLiteralWidth()
 {
@@ -13140,6 +13433,32 @@ bool testFloatLiteralWidth()
     // Not representable exactly in float -> f64.
     result &= Test("0.1 is double",   whichFp(0.1),                 2);
     result &= Test("pi is double",    whichFp(3.141592653589793),   2);
+
+    // Literal-only arithmetic folds in double, then keeps float only when exact.
+    auto autoThird = 1.0 / 3.0;
+    auto autoQuarter = 1.0 / 4.0;
+    int literalSibling = 3;
+    i64 literalLarge = 123456789012;
+    auto unparenthesizedLiteralSibling = literalSibling + 1.0 / 3.0;
+    auto parenthesizedLiteralSibling = literalSibling + (1.0 / 3.0);
+    auto unparenthesizedLiteralOverload = whichFp(literalSibling + 1.0 / 3.0);
+    auto parenthesizedLiteralOverload = whichFp(literalSibling + (1.0 / 3.0));
+    auto largeLiteralSibling = literalLarge * 1.0 + (1.0 / 3.0);
+    result &= Test("literal division overload is double", whichFp(1.0 / 3.0), 2);
+    result &= Test("exact literal division overload is float", whichFp(1.0 / 4.0), 1);
+    result &= Test("exact literal auto stays float", sizeof(autoQuarter), 4);
+    result &= Test("inexact literal auto is double", sizeof(autoThird), 8);
+    result &= Test("unparenthesized literal sibling auto is double", sizeof(unparenthesizedLiteralSibling), 8);
+    result &= Test("parenthesized literal sibling auto is double", sizeof(parenthesizedLiteralSibling), 8);
+    result &= Test("unparenthesized literal sibling value", unparenthesizedLiteralSibling == 3.3333333333333335, true);
+    result &= Test("parenthesized literal sibling value", parenthesizedLiteralSibling == 3.3333333333333335, true);
+    result &= Test("unparenthesized literal sibling overload", unparenthesizedLiteralOverload, 2);
+    result &= Test("parenthesized literal sibling overload", parenthesizedLiteralOverload, 2);
+    result &= Test("folded double sibling preserves large value", largeLiteralSibling == 123456789012.33333, true);
+    result &= Test("folded double sibling auto is double", sizeof(largeLiteralSibling), 8);
+    result &= Test("literal expression sizeof double", sizeof(1.0 / 3.0), 8);
+    result &= Test("exact literal expression sizeof float", sizeof(1.0 / 4.0), 4);
+    result &= Test("lone exact literal stays float", sizeof(1.5), 4);
 
     return result;
 }
@@ -13175,6 +13494,41 @@ bool testFloatDoubleWiden()
     double y = c ? 0.0 : (g_widenGlobal * 2.0);   // bare literal on taken branch
     result &= Test("widen_ternary_double_branch", x == 2.0, true);
     result &= Test("widen_ternary_literal_branch", y == 0.0, true);
+
+    int n = 3;
+    i64 large = 123456789012;
+    float fv = 2.0f;
+    double dd = 0.1;
+    float floatDest = 1.0 / 3.0;
+    float floatCompounded = 1.0f;
+    floatCompounded += 1.0 / 3.0;
+    double initialized = 1.0 / n;
+    double assigned = 0.0;
+    assigned = 1.0 / n;
+    double compounded = 1.0;
+    compounded += 1.0 / n;
+    double selected = c ? (1.0 / n) : (2.0 / n);
+    double floatSibling = fv / 3.0;
+    double doubleSibling = dd * 1.5 + 1.0 / 3.0;
+    double largeMixed = 100000000.0 + 0.5;
+    double integerMixed = large * 1.0;
+    FloatLiteralDoubleField field = default;
+    result &= Test("double return widens before division", floatLiteralInverse(n) == 0.33333333333333331, true);
+    result &= Test("double initializer widens before division", initialized == 0.33333333333333331, true);
+    result &= Test("double assignment widens before division", assigned == 0.33333333333333331, true);
+    result &= Test("double compound assignment widens rhs", compounded == 1.0 + 1.0 / 3.0, true);
+    result &= Test("double conditional arms widen", selected == 0.33333333333333331, true);
+    result &= Test("double field initializer widens", field.value == 0.33333333333333331, true);
+    result &= Test("float sibling widens in double destination", floatSibling == 0.66666666666666663, true);
+    result &= Test("double sibling widens arithmetic literals", doubleSibling == 0.48333333333333334, true);
+    result &= Test("double parameter widens expression",
+                   takeFloatLiteralDouble(n * 1.5 + 1.0 / 3.0) == 4.833333333333333, true);
+    result &= Test("double destination widens large mixed sum", largeMixed == 100000000.5, true);
+    result &= Test("i64 arithmetic keeps exact double product", integerMixed == 123456789012.0, true);
+    result &= Test("float destination keeps float division", floatDest, 0.3333333432674408f);
+    result &= Test("float compound assignment keeps float rhs", floatCompounded, 1.3333333730697632f);
+    result &= Test("float sibling keeps float arithmetic", sizeof(fv * 2.0), 4);
+    result &= Test("integer sibling keeps float arithmetic", sizeof(n * 1.5), 4);
 
     return result;
 }

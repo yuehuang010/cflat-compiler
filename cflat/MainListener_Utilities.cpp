@@ -388,8 +388,10 @@ std::vector<LLVMBackend::DeclTypeAndValue> MainListener::ParseParameterTypeList(
         return params;
     }
 
-LLVMBackend::ConstantVariant MainListener::ParseNumberConstant(const std::string& rawNumber) {
+LLVMBackend::ConstantVariant MainListener::ParseNumberConstant(
+        const std::string& rawNumber, bool forceUnsuffixedDouble, bool* isUnsuffixedFloat) {
         // Support suffixes: u/U, l/L, ll/LL, f/F, d/D and floating point forms with '.' or exponent.
+        if (isUnsuffixedFloat != nullptr) *isUnsuffixedFloat = false;
         lastNumberLiteralIsBitPattern = false;
         if (rawNumber.empty())
             return 0;
@@ -459,6 +461,8 @@ LLVMBackend::ConstantVariant MainListener::ParseNumberConstant(const std::string
         bool looksFloat = hexFloat || (numberPart.find('.') != std::string::npos) ||
             (!isHex && numberPart.find('e') != std::string::npos) ||
             (!isHex && numberPart.find('E') != std::string::npos);
+        const bool unsuffixedFloat = looksFloat && !hasF && !hasD && lCount == 0;
+        if (isUnsuffixedFloat != nullptr) *isUnsuffixedFloat = unsuffixedFloat;
 
 
         // Floating point handling
@@ -487,6 +491,8 @@ LLVMBackend::ConstantVariant MainListener::ParseNumberConstant(const std::string
             // l/L is long double (clang: 0.25l, 0x1p-2l), which lowers as double; the literal's
             // longdouble identity is its TypeName (ParseLiteralTypeAndValue). Unsuffixed hex -> double.
             if (lCount > 0 || hexFloat)
+                return dval;
+            if (forceUnsuffixedDouble)
                 return dval;
 
             // No suffix: mirror the integer rule (pick the smallest type that holds the
@@ -628,11 +634,14 @@ LLVMBackend::ConstantVariant MainListener::ParseNumberConstant(const std::string
             lastNumberLiteralWidth = 64;
             return static_cast<uint64_t>(uval);
         case LLVMBackend::IntegerLiteralRung::I64:
-        case LLVMBackend::IntegerLiteralRung::None:
-        default:
-            // None: a decimal past i64 max with no suffix (no row holds it). Keeps the bit pattern.
             lastNumberLiteralWidth = 64;
             return static_cast<int64_t>(uval);
+        case LLVMBackend::IntegerLiteralRung::None:
+        default:
+            // None: a decimal past i64 max with no suffix (no row holds it). Clang types it unsigned
+            // long, so it zero-extends when widened to 128 bits; a signed value would sign-extend.
+            lastNumberLiteralWidth = 64;
+            return static_cast<uint64_t>(uval);
         }
     }
 

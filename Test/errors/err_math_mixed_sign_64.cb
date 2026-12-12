@@ -1,0 +1,24 @@
+// Mixed signed / unsigned 64-bit operands are ambiguous for Math.max / min / clamp (ruling 2026-12-05):
+// the u64 overload and the i64 overload each win one argument, so the call is refused, like std::max.
+import "math.cb";
+
+extern int main()
+{
+    expect_error("no candidate ranks better than the others") {
+        u64 big = 18446744073709551615UL;
+        i64 small = -9000000000;
+        i64 r = Math.max(small, big);
+    }
+
+    expect_error("no candidate ranks better than the others") {
+        ulong ul = 18000000000000000000UL;
+        i64 q = 12000000000;
+        i64 r = Math.min(ul, q);
+    }
+
+    expect_error("no candidate ranks better than the others") {
+        long lg = 9000000000;
+        u64 big = 18446744073709551615UL;
+        i64 r = Math.clamp(lg, big, lg);
+    }
+}

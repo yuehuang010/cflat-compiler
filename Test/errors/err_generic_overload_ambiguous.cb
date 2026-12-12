@@ -76,3 +76,15 @@ expect_error("ambiguous") {
     int genovlrTestStaticConcreteFirst() { return GenOvlRNullStaticsConcreteFirst.pick(nullptr); }
 }
 
+
+// GENDEDUCE: a generic-struct argument deduces every parameter; two deductions that disagree
+// stay refused with the candidate list, as before structural deduction.
+struct GdePair<K, V> { K first = default; V second = default; };
+int gdeBoth<T>(GdePair<T, T> p) { return 1; }
+int gdeSame<K, V>(GdePair<K, V> a, GdePair<K, V> b) { return 1; }
+expect_error("no overload of 'gdeBoth' matches the given arguments; candidates: 'gdeBoth<T>(GdePair<T, T>)'") {
+    int gdeTestBoth() { GdePair<int, double> p = default; return gdeBoth(p); }
+}
+expect_error("no overload of 'gdeSame' matches the given arguments; candidates: 'gdeSame<K, V>(GdePair<K, V>, GdePair<K, V>)'") {
+    int gdeTestSame() { GdePair<int, double> a = default; GdePair<int, int> b = default; return gdeSame(a, b); }
+}

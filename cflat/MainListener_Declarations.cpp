@@ -240,6 +240,8 @@ static bool LambdaBodyIsEnvFree(CFlatParser::LambdaExpressionContext* lambda,
                     ? primary->genericIdentifier()->Identifier() : nullptr;
                 if (identifier == nullptr)
                 {
+                    // An interpolated literal's {expr} segments are body uses too.
+                    ForEachInterpolationSegmentTree(primary, nullptr, visit);
                     for (auto* child : node->children) visit(child);
                     return;
                 }
@@ -459,6 +461,8 @@ struct ClosureEnvStoreScan
                         InspectUse(primary);
                 }
                 if (primary->genericIdentifier() != nullptr) return;
+                ForEachInterpolationSegmentTree(primary, nullptr,
+                    [&](antlr4::tree::ParseTree* segment) { Visit(segment); });
             }
             for (auto* child : node->children) Visit(child);
         }
@@ -728,11 +732,14 @@ std::string MainListener::ResolveTypeArgEntryRaw(CFlatParser::TypeParameterEntry
         if (outUnresolvedTypeArgument != nullptr) *outUnresolvedTypeArgument = false;
         if (entry->shiftExpression() != nullptr && entry->typeSpecifier() == nullptr)
         {
-            auto folded = FoldCompileTimeInt(Compiler(entry), entry->shiftExpression());
+            auto folded = FoldCompileTimeIntWide(Compiler(entry), entry->shiftExpression());
             if (!folded)
             {
-                LogErrorContext(entry, std::format("value argument '{}' does not fold to an integer",
-                    entry->getText()));
+                if (outUnresolvedTypeArgument != nullptr)
+                    *outUnresolvedTypeArgument = true;
+                if (memberTypeSilentDepth_ == 0)
+                    LogErrorContext(entry, std::format("value argument '{}' does not fold to an integer",
+                        entry->getText()));
                 return "0";
             }
             return std::to_string(*folded);
@@ -821,8 +828,9 @@ std::string MainListener::ResolveTypeArgEntryRaw(CFlatParser::TypeParameterEntry
             innerCompiler->CompleteCxxTemplateTypeArgs(innerBase, innerArgs);
             ResolveEnumTypeArguments(innerArgs);
             resolved = MangledGenericName(innerBase, innerArgs);
-            const bool deferUnresolvedInner = memberTypeSilentDepth_ != 0
-                && unresolvedInnerArgument;
+            // A generic template's own signature (`Box<Box<T>>`) leaves T unbound: no instance yet.
+            const bool deferUnresolvedInner = (memberTypeSilentDepth_ != 0
+                && unresolvedInnerArgument) || MentionsSignatureTypeParam(resolved);
             // A foreign C++ specialization used as a type argument (`list<std.vector<int>>`, or
             // the inner `std.string` of `std.vector<std.string>`) must be registered before the
             // outer name is mangled around it.
@@ -1008,7 +1016,7 @@ std::string MainListener::ResolveTypeArgEntryRaw(CFlatParser::TypeParameterEntry
                                      return ParseDeclarationSpecifiers(d);
                                  };
                              LexicalConstParserScope lexicalScope(&parseType);
-                             return FoldCompileTimeInt(Compiler(entry), typeSpec->genericIdentifier());
+                             return FoldCompileTimeIntWide(Compiler(entry), typeSpec->genericIdentifier());
                          }())
                     return std::to_string(*folded);
                 else if ((typeSpec->qualifiedGenericIdentifier() != nullptr || forceRootType)
@@ -5102,7 +5110,7 @@ void MainListener::ParseExternalDeclaration(CFlatParser::ExternalDeclarationCont
                     if (!namespaceName.empty())
                     {
                         std::string rawText = expectErrDecl->StringLiteral()->getText();
-                        compilerLLVM->ArmExpectScope(ProcessRawText(rawText), compilerLLVM->stackNamedVariable.size());
+                        compilerLLVM->ArmExpectScope(ProcessRawText(rawText, expectErrDecl), compilerLLVM->stackNamedVariable.size());
                     }
                 }
             }
@@ -5110,7 +5118,7 @@ void MainListener::ParseExternalDeclaration(CFlatParser::ExternalDeclarationCont
             {
                 // Scoped block form at file scope: expect_error("msg") { functionDef / structDef / ... }
                 std::string rawText = expectErrDecl->StringLiteral()->getText();
-                size_t expectScope = compilerLLVM->ArmExpectScope(ProcessRawText(rawText), SIZE_MAX);
+                size_t expectScope = compilerLLVM->ArmExpectScope(ProcessRawText(rawText, expectErrDecl), SIZE_MAX);
                 auto ownedTempMark = compilerLLVM->MarkOwnedTemps();
                 std::unordered_set<std::string> typesBefore;
                 for (const auto& [name, _] : compilerLLVM->dataStructures)
@@ -10981,12 +10989,19 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                     const bool literalElement = literalShape != nullptr
                         && literalShape->primaryExpression() != nullptr
                         && literalShape->primaryExpression()->Constant() != nullptr;
+                    std::string importedEnumSpelling;
+                    const bool importedEnumElement = compiler->CxxImportedEnumElementSpelling(
+                        elementNV.TypeAndValue.TypeName, importedEnumSpelling);
                     // A const local with a fitting constant value stays a constant for clang's narrowing check.
                     if (!elementNV.ConstFoldInt.has_value() && !elementNV.IsExplicitMove
-                        && elementNV.TypeAndValue.IsInteger() != -1 && !literalElement
+                        && (elementNV.TypeAndValue.IsInteger() != -1
+                            || (importedEnumElement && !elementNV.IsRvalue
+                                && elementNV.CxxLvalueKind == 1
+                                && elementNV.TypeAndValue.IsConstObject()
+                                && !compiler->IsCxxEnumeratorPrvalueStorage(elementNV.Storage)))
+                        && !literalElement
                         && !llvm::isa<llvm::ConstantInt>(elementNV.Primary)
-                        && !llvm::isa_and_nonnull<llvm::GlobalVariable>(elementNV.Storage)
-                        && compiler->ResolveEnumTypeName(elementNV.TypeAndValue.TypeName).empty())
+                        && !llvm::isa_and_nonnull<llvm::GlobalVariable>(elementNV.Storage))
                         elementNV.ConstFoldInt = FoldCompileTimeInt(compiler, expression);
                     braceElements.push_back(std::move(elementNV));
                     braceElementParameterIndices.push_back(elementParameterIndex);
@@ -12015,6 +12030,11 @@ bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
                 && ctorVoidPointerDest.ValuePointerDepth() == 1
                 && !ctorVoidPointerDest.ElemPointer
                 && compiler->ResolveTypeAlias(ctorVoidPointerDest.TypeName) == "void";
+            // A comma list is a C++ comma expression here too (COMMALV), as in a call's argument list.
+            std::optional<CallArgumentScope> ctorCommaCallArgumentScope;
+            if (IsCommaListArgument(argAssign))
+                ctorCommaCallArgumentScope.emplace(inCallArgument_, ternaryCallArgumentDepth_,
+                    callArgDestinationUnique_, false);
             std::optional<CallArgumentScope> ctorVoidCallArgumentScope;
             std::optional<DeclExpectedTypeScope> ctorVoidExpectedScope;
             std::optional<CxxCallArgumentExpectedTypeScope> ctorVoidCxxExpectedScope;
@@ -13642,8 +13662,9 @@ cxx_dtor_ready:
                     }
                     std::string wrapperName;
                     std::string wrapperError;
+                    // CONSTKO: the proven lvalue keeps a const source `const T&` in the wrapper's ranking.
                     if (compiler->RequestCxxVariadicConstructor(
-                            typeName, { *srcNV }, wrapperName, wrapperError, /*copyInit*/ true))
+                            typeName, { cvCheckSource }, wrapperName, wrapperError, /*copyInit*/ true))
                     {
                         LLVMBackend::NamedVariable self;
                         self.Primary = slot;
@@ -14452,6 +14473,45 @@ llvm::Value* MainListener::EmitStructDefaultInto(llvm::Value* destination,
     return builtInPlace ? nullptr : value;
 }
 
+/*
+ * A file-scope initializer the emitter left as arithmetic over loads of const scalar globals
+ * (`X * 2` with `const double X = 1.5`): each load reads its global's initializer and LLVM folds the
+ * rest, exactly as it folds the literal-only spelling. Anything else (a call, a mutable global) fails.
+ */
+static llvm::Constant* FoldGlobalInitOverConstGlobals(llvm::Value* value,
+    const std::unordered_set<std::string>& constGlobals, const llvm::DataLayout& layout, unsigned depth = 0)
+{
+    if (auto* constant = llvm::dyn_cast<llvm::Constant>(value)) return constant;
+    if (depth > 256) return nullptr;
+    if (auto* load = llvm::dyn_cast<llvm::LoadInst>(value))
+    {
+        auto* global = llvm::dyn_cast<llvm::GlobalVariable>(load->getPointerOperand());
+        if (global == nullptr || load->isVolatile() || !global->isConstant()
+            || !global->hasDefinitiveInitializer() || constGlobals.count(global->getName().str()) == 0)
+            return nullptr;
+        auto* init = global->getInitializer();
+        const bool scalar = llvm::isa<llvm::ConstantInt>(init) || llvm::isa<llvm::ConstantFP>(init);
+        return scalar && init->getType() == load->getType() ? init : nullptr;
+    }
+    auto* inst = llvm::dyn_cast<llvm::Instruction>(value);
+    if (inst == nullptr || !(llvm::isa<llvm::BinaryOperator>(inst) || llvm::isa<llvm::UnaryOperator>(inst)
+            || llvm::isa<llvm::CastInst>(inst) || llvm::isa<llvm::CmpInst>(inst)
+            || llvm::isa<llvm::SelectInst>(inst)))
+        return nullptr;
+    llvm::SmallVector<llvm::Constant*, 4> operands;
+    for (llvm::Use& use : inst->operands())
+    {
+        auto* folded = FoldGlobalInitOverConstGlobals(use.get(), constGlobals, layout, depth + 1);
+        if (folded == nullptr) return nullptr;
+        operands.push_back(folded);
+    }
+    auto* result = llvm::ConstantFoldInstOperands(inst, operands, layout);
+    // Division by zero and similar undefined results are not values.
+    if (result == nullptr || llvm::isa<llvm::PoisonValue>(result) || llvm::isa<llvm::UndefValue>(result))
+        return nullptr;
+    return result;
+}
+
 bool MainListener::EmitNontrivialCxxDefaultAt(
     llvm::Value* destination, const LLVMBackend::DeclTypeAndValue& typeValue)
 {
@@ -14736,9 +14796,10 @@ bool MainListener::FoldApplicationLiteral(antlr4::ParserRuleContext* ctx, const 
 }
 
 // T58 rule for `auto`: the C++ identity becomes the local's CFlat type only when the initializer's
-// top operator is + - * / % and the identity has the native type's signedness. Walks single-child rules.
-static bool AutoIdentityIsExpressionType(antlr4::tree::ParseTree* init, const std::string& identity,
-                                         const std::string& nativeName)
+// top operator is + - * / % << >> & ^ | or unary ~ - + and the identity has the native type's
+// signedness. Walks single-child rules.
+bool AutoIdentityIsExpressionType(antlr4::tree::ParseTree* init, const std::string& identity,
+                                  const std::string& nativeName)
 {
     antlr4::tree::ParseTree* node = init;
     for (;;)
@@ -14752,8 +14813,20 @@ static bool AutoIdentityIsExpressionType(antlr4::tree::ParseTree* init, const st
         node = primary->children[1];
     }
     if (node == nullptr || node->children.size() <= 1) return false;
+    // Unary ~ - + (never sizeof / alignof / & / *): the operand's promoted C type.
+    auto* unary = dynamic_cast<CFlatParser::UnaryExpressionContext*>(node);
+    const size_t unaryToken = unary != nullptr && unary->Sizeof().empty()
+        && unary->unaryOperator() != nullptr && unary->castExpression() != nullptr
+        ? unary->unaryOperator()->getStart()->getType() : 0;
+    const bool arithmeticUnary = unaryToken == CFlatParser::Tilde
+        || unaryToken == CFlatParser::Minus || unaryToken == CFlatParser::Plus;
     if (dynamic_cast<CFlatParser::AdditiveExpressionContext*>(node) == nullptr
-        && dynamic_cast<CFlatParser::MultiplicativeExpressionContext*>(node) == nullptr)
+        && dynamic_cast<CFlatParser::MultiplicativeExpressionContext*>(node) == nullptr
+        && dynamic_cast<CFlatParser::ShiftExpressionContext*>(node) == nullptr
+        && dynamic_cast<CFlatParser::AndExpressionContext*>(node) == nullptr
+        && dynamic_cast<CFlatParser::ExclusiveOrExpressionContext*>(node) == nullptr
+        && dynamic_cast<CFlatParser::InclusiveOrExpressionContext*>(node) == nullptr
+        && !arithmeticUnary)
         return false;
     LLVMBackend::TypeAndValue id;
     id.TypeName = identity;
@@ -16705,6 +16778,12 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                     LogErrorContext(direct, std::format(
                                         "cannot take a mutable pointer to '{}': it is declared const",
                                         assignmentExpression->getText()));
+                                // A bitfield has no address: only a `const alias` binds it, as a copy (clang).
+                                if (!typeAndValue.Pointer && typeAndValue.IsAlias && !typeAndValue.IsConstObject()
+                                    && rightNV.BitfieldStorage != nullptr)
+                                    LogErrorContext(direct, std::format("a non-const alias cannot bind the bitfield "
+                                        "'{}': a bitfield has no address; use 'const alias' or a copy",
+                                        rightNV.FieldName));
                                 const bool aliasFunctionReferenceSource = !global_scope
                                     && typeAndValue.IsAlias
                                     && (typeAndValue.IsFunctionPointer
@@ -18175,6 +18254,11 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 right = llvm::ConstantInt::get(initType,
                                     llvm::APInt(initType->getIntegerBitWidth(), static_cast<uint64_t>(*folded),
                                                 false, true));
+                            else if (initType != nullptr && (initType->isIntegerTy() || initType->isFloatingPointTy()))
+                                if (auto* constant = FoldGlobalInitOverConstGlobals(
+                                        right, constFoldableGlobals_, compiler->module->getDataLayout());
+                                    constant != nullptr && constant->getType() == initType)
+                                    right = constant;
                         }
                     }
                     if (right != nullptr && llvm::dyn_cast_or_null<llvm::Constant>(right) == nullptr)
@@ -18941,16 +19025,48 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                     const LLVMBackend::FunctionSymbol* refReturnSymbol = refReturnCall != nullptr
                         && refReturnCall->getCalledFunction() != nullptr
                         ? compiler->FindSymbolForFunction(refReturnCall->getCalledFunction()) : nullptr;
+                    const bool functionDereferenceSource = haveInitializerSourceNV && initializer != nullptr
+                        && initializer->assignmentExpression() != nullptr
+                        && LeadingUnaryOperator(initializer->assignmentExpression()) == "*"
+                        && (initializerSourceNV.TypeAndValue.IsFunctionPointer
+                            || !initializerSourceNV.TypeAndValue.FuncPtrReturnTypeName.empty()
+                            || initializerSourceNV.TypeAndValue.TypeName == "__c_fn_ptr")
+                        && !initializerSourceNV.TypeAndValue.Pointer
+                        && !initializerSourceNV.TypeAndValue.IsCxxRefToPointer
+                        && compiler->IsCxxFunctionPointerStorage(initializerSourceNV);
                     if (!global_scope && !isStaticLocal && alloc != nullptr && typeAndValue.IsAlias
                         && typeAndValue.IsFunctionPointer && haveInitializerSourceNV
                         && refReturnSymbol != nullptr && refReturnSymbol->ReturnType.IsCxxRefToPointer)
                         compiler->GetOrCreateStackVariable(name).TypeAndValue.IsCxxRefToPointer = true;
-                    if (!global_scope && !isStaticLocal && alloc != nullptr && typeAndValue.IsAlias
+                    // ALIASFN2: the SOURCE decides - a C++ function name, `*` of a C++ fnptr, a C++ call result or
+                    // reference lvalue, or a marked alias. CFlat sources (and ?: joins over them) stay slot aliases.
+                    const bool functionAliasLocal = !global_scope && !isStaticLocal && alloc != nullptr
+                        && typeAndValue.IsAlias && haveInitializerSourceNV
                         && (typeAndValue.IsFunctionPointer
                             || !typeAndValue.FuncPtrReturnTypeName.empty()
-                            || typeAndValue.TypeName == "__c_fn_ptr") && haveInitializerSourceNV
-                        && compiler->IsCxxFunctionCallResultArgument(initializerSourceNV))
-                        compiler->GetOrCreateStackVariable(name).IsCxxFunctionReferenceValue = true;
+                            || typeAndValue.TypeName == "__c_fn_ptr");
+                    const bool referenceLvalueSource = functionAliasLocal
+                        && compiler->IsCxxFunctionReferenceLvalue(initializerSourceNV);
+                    if (functionAliasLocal
+                        && (initializerSourceNV.IsCxxFunctionReferenceValue || referenceLvalueSource
+                            || functionDereferenceSource
+                            || compiler->IsCxxDeclaredFunctionDesignator(initializerSourceNV)
+                            || compiler->IsCxxFunctionCallResultArgument(initializerSourceNV)))
+                    {
+                        auto& aliasVar = compiler->GetOrCreateStackVariable(name);
+                        aliasVar.IsCxxFunctionReferenceValue = true;
+                        // Bound to the source's Storage: code iff the source's Storage is code.
+                        aliasVar.CxxFunctionReferenceStorageIsCode = bindAliasReference
+                            && (initializerSourceNV.CxxFunctionReferenceStorageIsCode || referenceLvalueSource);
+                        if (functionDereferenceSource && bindAliasReference
+                            && !initializerSourceNV.CxxFunctionReferenceStorageIsCode
+                            && aliasStorage != nullptr)
+                        {
+                            aliasStorage = compiler->builder->CreateLoad(
+                                compiler->builder->getPtrTy(), aliasStorage, "fnref.bind");
+                            aliasVar.CxxFunctionReferenceStorageIsCode = true;
+                        }
+                    }
                     if (!global_scope && !isStaticLocal && alloc != nullptr
                         && llvm::isa<llvm::AllocaInst>(alloc)
                         && typeAndValue.Pointer && !typeAndValue.ElemPointer

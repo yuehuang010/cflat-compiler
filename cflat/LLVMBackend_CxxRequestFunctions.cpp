@@ -1,6 +1,7 @@
 #pragma warning(push)
 #pragma warning(disable: 4244 4267)
 #include <bit>
+#include <llvm/ADT/ScopeExit.h>
 #include <cctype>
 #include <thread>
 #include <fstream>
@@ -1890,6 +1891,19 @@ bool LLVMBackend::FindUnassignableCxxField(const std::string& typeName, uint8_t 
 std::string LLVMBackend::CxxSameClassAssignmentRefusal(const std::string& typeName, uint8_t kinds)
 {
         if (!CxxSameClassAssignmentRefused(typeName, kinds)) return {};
+        // Clang deletes the implicit copy assignment because of a reference member: cflat's own
+        // wording names the class and the first reference member (the reference is a pointer slot).
+        const auto record = cxxRecordEntries_.find(typeName);
+        if (record != cxxRecordEntries_.end()
+            && (record->second.assignRefusedMask & cflat_cinterop::CxxAssignRefusedReferenceMember) != 0)
+        {
+            std::string member;
+            if (auto it = dataStructures.find(ResolveTypeAlias(typeName)); it != dataStructures.end())
+                for (const auto& field : it->second.StructFields)
+                    if (member.empty() && field.IsAlias && field.Pointer) member = field.VariableName;
+            return std::format("cannot assign '{}': its copy assignment is deleted because member '{}' "
+                "is a reference; construct a new object instead", DisplayCxxClassName(typeName), member);
+        }
         const uint8_t kind = kinds & static_cast<uint8_t>(-kinds);
         const std::string key = typeName + "|" + std::to_string(kind);
         if (auto known = cxxAssignRefusals_.find(key); known != cxxAssignRefusals_.end())
@@ -2091,6 +2105,70 @@ bool LLVMBackend::IsCxxFunctionReferenceArgument(const NamedVariable& arg) const
         if ((arg.TypeAndValue.IsAlias || arg.TypeAndValue.IsCxxRef()) && !arg.TypeAndValue.IsCxxRefToPointer)
             return true;
         return IsCxxFunctionReferenceGlobalLoad(arg, false);
+}
+
+// A C++ function-reference lvalue read (reference global, static or member): its Storage is the referent's
+// code address (APGARF), never a pointer slot. A CFlat alias or a `R (*&)(A)` is no such lvalue.
+bool LLVMBackend::IsCxxFunctionReferenceLvalue(const NamedVariable& arg) const
+{
+        if (arg.Storage == nullptr || !arg.TypeAndValue.IsFunctionPointer || arg.TypeAndValue.Pointer
+            || arg.TypeAndValue.IsCxxRefToPointer)
+            return false;
+        return arg.Storage == arg.Primary || IsCxxFunctionReferenceGlobalLoad(arg, false);
+}
+
+bool LLVMBackend::IsCxxDeclaredFunctionDesignator(const NamedVariable& arg) const
+{
+        if (!IsCxxFunctionDesignatorArgument(arg))
+            return false;
+        const FunctionSymbol* symbol = FindSymbolForFunction(
+            llvm::cast<llvm::Function>(arg.Primary->stripPointerCasts()));
+        return symbol != nullptr && symbol->IsCxx;
+}
+
+// A function pointer read from C++ storage: an imported global, a member of a C++ class, or a C++
+// call result, also through a C++ `R (*&)(A)` reference load. CFlat slots are not.
+bool LLVMBackend::IsCxxFunctionPointerStorage(const NamedVariable& arg) const
+{
+        if (!arg.FieldName.empty() && !arg.OwningStructName.empty()
+            && IsCxxRecord(arg.OwningStructName))
+            return true;
+        const llvm::Value* at = arg.Storage;
+        for (int hops = 0; at != nullptr && hops < 16; hops++)
+        {
+            at = at->stripPointerCasts();
+            if (const auto* global = llvm::dyn_cast<llvm::GlobalVariable>(at))
+                return cxxHeaderGlobalSymbols_.count(global->getName().str()) != 0;
+            if (const auto* call = llvm::dyn_cast<llvm::CallBase>(at))
+            {
+                const llvm::Function* callee = call->getCalledFunction();
+                const FunctionSymbol* symbol = callee != nullptr ? FindSymbolForFunction(callee) : nullptr;
+                return symbol != nullptr && symbol->IsCxx;
+            }
+            if (const auto* slot = llvm::dyn_cast<llvm::AllocaInst>(at))
+            {
+                const auto* record = llvm::dyn_cast<llvm::StructType>(slot->getAllocatedType());
+                return record != nullptr && record->hasName() && IsCxxRecord(record->getName().str());
+            }
+            if (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(at))
+            {
+                if (const auto* instruction = llvm::dyn_cast<llvm::Instruction>(gep))
+                    if (const llvm::MDNode* field = instruction->getMetadata("cflat.cxx.field");
+                        field != nullptr && field->getNumOperands() == 2)
+                        if (const auto* owner = llvm::dyn_cast<llvm::MDString>(field->getOperand(0));
+                            owner != nullptr && IsCxxRecord(owner->getString().str()))
+                            return true;
+                const auto* record = llvm::dyn_cast<llvm::StructType>(gep->getSourceElementType());
+                if (record != nullptr && record->hasName() && IsCxxRecord(record->getName().str()))
+                    return true;
+                at = gep->getPointerOperand();
+            }
+            else if (const auto* load = llvm::dyn_cast<llvm::LoadInst>(at))
+                at = load->getPointerOperand();
+            else
+                return false;
+        }
+        return false;
 }
 
 // A C++ reference global binds a function: Storage is the load of a pointer global with a C++ (_Z) name
@@ -2984,7 +3062,11 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
             if (parameterIndex >= selected->forwardingReferenceTemplateParameterIndices.size()
                 || parameterIndex >= selected->forwardingReferenceParameters.size()
                 || !selected->forwardingReferenceParameters[parameterIndex]
-                || IsCxxRvalueReferenceArgument(arguments[i]))
+                // A bit-field skips only a const reference (a copy); a `U&&` / `U&` deduces `T&`.
+                || (arguments[i].IsBitfieldLvalue
+                    ? parameterIndex < selected->parameterTypes.size()
+                        && (CxxSpellingCv(selected->parameterTypes[parameterIndex]) & 1) != 0
+                    : IsCxxRvalueReferenceArgument(arguments[i])))
                 continue;
 
             const unsigned templateParameterIndex =
@@ -3471,14 +3553,18 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                 && selected->forwardingReferenceParameters[forwardingIndex] != 0;
             // A named bitfield is an addressless lvalue: a `U&&` / `U&` deduces `T&` and the binding
             // is refused if selected; a const reference or a value parameter copies it as a prvalue.
-            const bool bitfieldLvalue = !classArgument && arg.BitfieldStorage != nullptr
-                && arg.CxxLvalueKind == 1 && !arg.IsExplicitMove
+            // A `const U&` declared parameter copies the bit-field (its spelling is const).
+            const bool bitfieldConstDeclared = forwardingIndex < selected->parameterTypes.size()
+                && (CxxSpellingCv(selected->parameterTypes[forwardingIndex]) & 1) != 0;
+            const bool bitfieldLvalue = !classArgument
+                && (arg.IsBitfieldLvalue || arg.BitfieldStorage != nullptr)
+                && arg.CxxLvalueKind == 1 && !arg.IsExplicitMove && !bitfieldConstDeclared
                 && (forwardingPosition || anyLvalueReference);
             // A wrapped CFlat closure variable is its own caller-frame slot: an lvalue.
             const bool provenLvalue = (!arg.CxxClosureSignature.empty() ? arg.CxxClosureBorrowed
                 : decayedArray ? provenArrayLvalue
                 : classArgument ? !IsCxxRvalueReferenceArgument(arg)
-                : IsProvenCxxScalarLvalue(arg) || bitfieldLvalue)
+                : (IsProvenCxxScalarLvalue(arg) && !arg.IsBitfieldLvalue) || bitfieldLvalue)
                 && !cxxCharPointerJoinHasMixedPointeeConst(arg);
             // Any reference (`const T&` included) binds the CALLER's object: a returned
             // reference then aliases it, never a wrapper copy.
@@ -3506,6 +3592,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                     && !boundCxxSibling && IsCxxMovedScalarObject(arg))
                     arguments[i].CxxMovedPointerObject = arg.Storage;
                 arguments[i].IsRvalue = true;
+                arguments[i].IsBitfieldLvalue = false; // a copied bit-field is a prvalue
                 arguments[i].Storage = nullptr;
                 arguments[i].CallerName.clear();
             }
@@ -7452,7 +7539,8 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                 bool movedBraceElement = false;
                 for (const auto& [first, count] : braceGroups)
                     movedBraceElement = movedBraceElement || (i >= first && i < first + count);
-                if (movedBraceElement && IsCxxMovedScalarBraceObject(arg))
+                // DIRECTBR: so is a moved sibling beside a brace list (the callee's write reaches x).
+                if (!braceGroups.empty() && IsCxxMovedScalarBraceObject(arg))
                 {
                     parameterSpellings.push_back(spelling + " &&");
                     callArguments.push_back("static_cast<" + spelling + " &&>(p"
@@ -7460,7 +7548,8 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                     continue;
                 }
                 // `move` of a const scalar is `const T&&`: it binds `const T&` and never writes.
-                if (movedBraceElement && arg.IsExplicitMove && arg.Storage != nullptr
+                // DERIVBR: a moved sibling beside a brace list too.
+                if (!braceGroups.empty() && arg.IsExplicitMove && arg.Storage != nullptr
                     && !type.Pointer && type.IsConstObject() && !IsCxxRecord(type.TypeName)
                     && (type.IsInteger() != -1 || type.IsFloatingPoint() != -1))
                 {
@@ -7472,7 +7561,9 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                 }
                 const bool cxxRvalue = !IsProvenCxxScalarLvalue(arg);
                 // CREFID: a const scalar lvalue (a brace element of a C++ const object) binds as const.
-                if (movedBraceElement && !cxxRvalue && !spelling.ends_with(" &") && !type.Pointer
+                // DERIVBR: so does a plain sibling beside a brace list (CONSTBR, the inherited member route).
+                if ((movedBraceElement || (!braceGroups.empty() && !arg.IsExplicitMove))
+                    && !cxxRvalue && !spelling.ends_with(" &") && !type.Pointer
                     && !spelling.starts_with("const ")
                     && (IsCxxConstScalarSource(arg) || type.IsConstObject()))
                 {
@@ -8974,10 +9065,23 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
                                           const std::string& memberName,
                                           std::vector<NamedVariable>& arguments,
                                           std::vector<CxxBraceArgument>& braceArguments,
-                                          std::string& error)
+                                          std::string& error, bool inheritedLookup,
+                                          bool* inheritedSkipped)
 {
         error.clear();
+        lastCxxBraceFunctionWrapper_.clear();
+        if (inheritedSkipped != nullptr) *inheritedSkipped = false;
         if (braceArguments.empty()) return false;
+        // DIAGARG r2: a base-redirected member request that fails leaves master's miss state for the
+        // later routes (arguments, braces, error), as if the owner's own record had no candidate.
+        std::optional<std::pair<std::vector<NamedVariable>, std::vector<CxxBraceArgument>>> inheritedMiss;
+        std::string inheritedMissError;
+        auto restoreInheritedMiss = llvm::make_scope_exit([&] {
+            if (!inheritedMiss) return;
+            arguments = std::move(inheritedMiss->first);
+            braceArguments = std::move(inheritedMiss->second);
+            error = inheritedMissError;
+        });
 
         for (auto& brace : braceArguments)
             for (auto& element : brace.elements)
@@ -9352,10 +9456,23 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
                     if (auto* integer = llvm::dyn_cast_or_null<llvm::ConstantInt>(e.Primary);
                         integer != nullptr && !integer->isZero())
                         return kPlainArgumentNotViable;
+                    // OVBRACE: a runtime integer is no null pointer constant ([conv.ptr]); unfolded and
+                    // unimported, it never converts to a pointer (a call argument carries only its IR type).
+                    if (e.Primary != nullptr && !llvm::isa<llvm::Constant>(e.Primary)
+                        && !e.ConstFoldInt.has_value() && e.LiteralIdentity.empty()
+                        && e.CxxImportedLiteral.empty() && !e.IsCxxMacroGlobal && !e.IsCxxNullIntegerMacro)
+                        return kPlainArgumentNotViable;
+                    // OVBRACE2: only an integer literal 0 is one (C++11+): never a bool, nor a folded
+                    // read of an imported const / constexpr object.
+                    if ((sourceType != nullptr && sourceType->isIntegerTy(1))
+                        || (e.CxxFoldedConstGlobal != nullptr && !e.IsCxxMacroGlobal && !e.IsCxxNullIntegerMacro))
+                        return kPlainArgumentNotViable;
                     certain = false;
                     return 2;
                 }
-                if (tv.IsPrimitive()) return kPlainArgumentNotViable;
+                // OVBRACE: likewise a floating value, typed or known only by its IR type.
+                if (tv.IsPrimitive() || (sourceType != nullptr && sourceType->isFloatingPointTy()))
+                    return kPlainArgumentNotViable;
                 certain = false;
                 return 2;
             }
@@ -9572,6 +9689,22 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
                 element = CxxBraceTargetElementSpelling(target);
             else if (!CxxArrayReferenceParameter(target, element, extent))
             {
+                // OVBRACE2: an aggregate is not viable when an element cannot reach its pointer field
+                // ([over.ics.list]); its rank otherwise stays unmodelled.
+                if (!brace.hasNestedBraceElements && !CxxBraceParameterIsPointer(target))
+                    for (size_t k = 0; k < brace.elements.size(); ++k)
+                    {
+                        std::string field;
+                        TypeAndValue mappedField;
+                        bool fieldCertain = true;
+                        if (!CxxAggregateFieldCtype(StripCxxRefAndCv(target), k, field)
+                            || CxxBraceFieldIsReference(field))
+                            break;
+                        if (MapCTypeToTypeAndValue(field, mappedField, true)
+                            && (mappedField.Pointer || mappedField.ElemPointer)
+                            && elementRank(brace.elements[k], field, fieldCertain) == kPlainArgumentNotViable)
+                            return kPlainArgumentNotViable;
+                    }
                 certain = false;
                 return 0;
             }
@@ -9588,11 +9721,15 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
         // CVAMB: per-argument ranks from argument index `first` on ([over.best.ics]): a braced slot by its
         // worst element, a plain scalar by identity or promotion. Other plain arguments are uncertain.
         bool unranked = false;   // set per candidate by argumentRanks
+        // DIRECTBR: per plain argument, an identity reference binding: 0 `T&` / `T&&`, 1 `const T&`, -1 none.
+        std::vector<int> referenceBindings;
         auto argumentRanks = [&](const std::vector<std::string>& params, bool& certain, size_t first) {
             unranked = false;
+            referenceBindings.clear();
             std::vector<size_t> ranks;
             for (size_t k = first; k < arguments.size() && k < params.size(); ++k)
             {
+                referenceBindings.resize(k - first + 1, -1);
                 const CxxBraceArgument* braced = nullptr;
                 for (const auto& brace : braceArguments)
                     if (brace.parameterIndex == k) braced = &brace;
@@ -9627,18 +9764,31 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
                         && arguments[k].CxxLvalueKind != 3
                         && !IsCxxEnumeratorPrvalueStorage(arguments[k].Storage);
                     bool referentCertain = true;
-                    const size_t referentRank = elementRank(arguments[k], spelling, referentCertain);
+                    // DIRECTBR: a scalar or class referent ranks as itself (the reference maps to a pointer).
+                    const bool plainReferent = !mappedParameter.IsCxxRefToPointer
+                        && spelling.find('*') == std::string::npos && spelling.find('(') == std::string::npos;
+                    const size_t referentRank = elementRank(arguments[k],
+                        plainReferent ? StripCxxRefAndCv(spelling) : spelling, referentCertain);
+                    const TypeAndValue& source = arguments[k].TypeAndValue;
+                    const bool identity = plainReferent && referentCertain && referentRank == 0;
+                    const bool constSource = identity && !source.Pointer && !source.ElemPointer
+                        && (source.IsConstObject() || (IsCxxRecord(source.TypeName)
+                            ? CxxConstReceiverKind(arguments[k]) != 0 : IsCxxConstScalarSource(arguments[k])));
                     certain = false;
                     // CVTIE: `const T *&` does not bind an lvalue `T *` (a qualification conversion needs a temporary).
                     const bool pointeeConstMismatch = !constRef && !rvalueRef && mappedParameter.IsCxxRefToPointer
                         && arguments[k].TypeAndValue.Pointer
                         && (CxxSpellingPointeeConstMask(spelling, 1) & 1u) != 0
                         && arguments[k].TypeAndValue.PointeeConstMask() == 0;
-                    if ((!constRef && !rvalueRef && (!lvalueArg || (referentCertain && referentRank != 0)))
-                        || (rvalueRef && lvalueArg) || pointeeConstMismatch)
+                    if ((!constRef && !rvalueRef && (!lvalueArg || constSource
+                                                     || (referentCertain && referentRank != 0)))
+                        || (rvalueRef && (lvalueArg || constSource)) || pointeeConstMismatch)
                         ranks.push_back(kPlainArgumentNotViable);
                     else
+                    {
                         ranks.push_back(referentCertain ? referentRank : 0);
+                        if (identity) referenceBindings.back() = constRef ? 1 : 0;
+                    }
                     continue;
                 }
                 // Everything else ranks by identity or promotion (pointer arguments were judged above).
@@ -9665,6 +9815,19 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
             }
             if (aBetter && bBetter) return 2;
             return aBetter ? -1 : (bBetter ? 1 : 0);
+        };
+        // DIRECTBR [over.ics.rank] 3.2.3 / 3.2.6: on an otherwise equal pair, `T&&` (rvalue) or `T&`
+        // (mutable lvalue) binds better than `const T&`; -1 when `a` is better, 1 when `b` is, else 0.
+        auto compareReferenceBindings = [](const std::vector<int>& a, const std::vector<int>& b) {
+            bool aBetter = false;
+            bool bBetter = false;
+            for (size_t i = 0; i < a.size() && i < b.size(); ++i)
+            {
+                if (a[i] < 0 || b[i] < 0) continue;
+                aBetter |= a[i] < b[i];
+                bBetter |= b[i] < a[i];
+            }
+            return aBetter == bBetter ? 0 : (aBetter ? -1 : 1);
         };
         // Display of one candidate for the ambiguity refusal: name(params), C++ types shown as CFlat.
         auto displayCandidate = [&](const std::string& name, const std::vector<std::string>& params) {
@@ -9908,6 +10071,7 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
                 }
             int selectedBracePriority = 100;
             std::vector<size_t> selectedRanks;
+            std::vector<int> selectedReferenceBindings;
             size_t selectedExtraParameters = static_cast<size_t>(-1);
             bool selectedCertain = false;
             bool bracesTied = false;
@@ -9933,6 +10097,8 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
                                            sig.isTemplate, unranked });
                 const size_t extraParameters = sig.paramTypes.size() - arguments.size();
                 int order = selected.found ? compareRanks(ranks, selectedRanks) : -1;
+                if (selected.found && order == 0)
+                    order = compareReferenceBindings(referenceBindings, selectedReferenceBindings);
                 // CVAMB r1: an uncertain tie keeps master's fewer-defaulted-parameters preference.
                 if (selected.found && order == 0 && !(certain && selectedCertain))
                     order = extraParameters < selectedExtraParameters ? -1
@@ -9995,6 +10161,7 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
                 selected.hasConstListPattern = sig.hasConstListPattern;
                 selectedBracePriority = *bracePriority;
                 selectedRanks = ranks;
+                selectedReferenceBindings = referenceBindings;
                 selectedExtraParameters = extraParameters;
                 selectedCertain = certain;
                 selected.found = true;
@@ -10038,6 +10205,48 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
         {
             auto record = cxxRecordEntries_.find(ownerType);
             if (record == cxxRecordEntries_.end()) return false;
+            /*
+             * DIAGARG: a member the owner does not declare is found in its public bases ([class.member.lookup]:
+             * the nearest declaring class hides the rest); two distinct declaring classes keep the other routes.
+             */
+            auto declaresMember = [&](const CRecordEntry& entry) {
+                return std::any_of(entry.members.begin(), entry.members.end(),
+                    [&](const auto& member) { return member.name == memberName; });
+            };
+            if (!declaresMember(record->second))
+            {
+                const std::string missError = !initializerListRefusal.empty() ? initializerListRefusal
+                    : hasMixedBraceElements ? std::string("brace arguments must contain scalar values of one type")
+                    : std::string();
+                std::set<std::string> declaring;
+                std::set<std::string> seen;
+                std::function<void(const CRecordEntry&)> visitBases;
+                visitBases = [&](const CRecordEntry& entry) {
+                    const auto bases = entry.bases;
+                    for (const auto& base : bases)
+                    {
+                        if (base.access != cflat_cinterop::AccessPublic) continue;
+                        const std::string baseName = ResolveCxxBaseIdentity(base);
+                        if (baseName.empty() || !seen.insert(baseName).second) continue;
+                        EnsureCxxRecordProjected(baseName, false);
+                        auto baseRecord = cxxRecordEntries_.find(baseName);
+                        if (baseRecord == cxxRecordEntries_.end()) continue;
+                        if (declaresMember(baseRecord->second)) declaring.insert(baseName);
+                        else visitBases(baseRecord->second);
+                    }
+                };
+                visitBases(record->second);
+                record = declaring.size() == 1 ? cxxRecordEntries_.find(*declaring.begin())
+                                               : cxxRecordEntries_.end();
+                if (record == cxxRecordEntries_.end() || !inheritedLookup)
+                {
+                    if (inheritedSkipped != nullptr) *inheritedSkipped = record != cxxRecordEntries_.end();
+                    error = missError;
+                    return false;
+                }
+                inheritedMiss.emplace(arguments, braceArguments);
+                inheritedMissError = missError;
+            }
             const bool hasOverloadSet = std::count_if(
                 record->second.members.begin(), record->second.members.end(), [&](const auto& member) {
                     return member.name == memberName
@@ -10047,6 +10256,7 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
             const cflat_cinterop::RawCxxMember* fallback = nullptr;
             int fallbackBracePriority = 100;
             std::vector<size_t> fallbackRanks;
+            std::vector<int> fallbackReferenceBindings;
             size_t fallbackExtraParameters = static_cast<size_t>(-1);
             bool fallbackCertain = false;
             // CVAMB: the receiver's cv (bit 1 const, bit 2 volatile) and whether it is an lvalue. An
@@ -10109,6 +10319,8 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
                                            memberShownParams(member), false, unranked });
                 const size_t extraParameters = member.paramTypes.size() - arguments.size();
                 int order = fallback != nullptr ? compareRanks(ranks, fallbackRanks) : -1;
+                if (fallback != nullptr && order == 0)
+                    order = compareReferenceBindings(referenceBindings, fallbackReferenceBindings);
                 // CVAMB r1: an uncertain tie keeps master's fewer-defaulted-parameters preference.
                 if (fallback != nullptr && order == 0 && !(certain && fallbackCertain))
                     order = extraParameters < fallbackExtraParameters ? -1
@@ -10133,6 +10345,7 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
                 fallback = &member;
                 fallbackBracePriority = *bracePriority;
                 fallbackRanks = ranks;
+                fallbackReferenceBindings = referenceBindings;
                 fallbackExtraParameters = extraParameters;
                 fallbackCertain = certain;
             }
@@ -10675,6 +10888,23 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
                            && std::isspace((unsigned char)braceContainer.back()))
                         braceContainer.pop_back();
                 }
+                // OVBRACE2: an aggregate's thunk list keeps each element's own type and the wrapper's
+                // -Wno-everything hides clang's narrowing error, so check each element against its field.
+                if (!brace->hasNestedBraceElements && !CxxBraceParameterIsPointer(targetParameter)
+                    && CxxBraceTargetElementSpelling(braceContainer).empty())
+                    for (size_t element = 0; element < brace->elements.size(); ++element)
+                    {
+                        std::string field;
+                        if (!CxxAggregateFieldCtype(braceContainer, element, field)) break;
+                        if (CxxBraceFieldIsReference(field)) continue;
+                        CxxBraceArgument single;
+                        single.elements.push_back(brace->elements[element]);
+                        single.firstElementNumber = brace->firstElementNumber + element;
+                        if (!CheckCxxBraceNarrowing(single, StripCxxRefAndCv(field),
+                                ownerType.empty() ? functionName : ownerType + "." + memberName,
+                                "field", error))
+                            return false;
+                    }
                 std::string braceCall = CxxBraceTargetElementSpelling(braceContainer).empty()
                     ? "{" : braceContainer + "{";
                 for (size_t element = 0; element < brace->elements.size(); ++element)
@@ -10709,6 +10939,21 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
                     && paramSpelling.find('*') == std::string::npos
                     && (IsPrimitiveTypeName(referentName)
                         || (i < arguments.size() && CxxEnumArgumentMatchesReferent(arguments[i], referentName)));
+                // DIRECTBR: likewise a moved const scalar at a non-const `T&&` (a const xvalue never binds it).
+                const bool movedConstAtRvalue = paramSpelling.ends_with("&&") && !paramSpelling.starts_with("const ")
+                    && paramSpelling.find('*') == std::string::npos && i < arguments.size()
+                    && arguments[i].IsExplicitMove && !arguments[i].TypeAndValue.Pointer
+                    && !IsCxxRecord(arguments[i].TypeAndValue.TypeName)
+                    && (arguments[i].TypeAndValue.IsConstObject() || IsCxxConstScalarSource(arguments[i]));
+                if (movedConstAtRvalue)
+                {
+                    const std::string constSpelling = "const " + paramSpelling;
+                    parameterSpellings.push_back(constSpelling);
+                    callArguments.push_back("static_cast<" + constSpelling + ">(p"
+                        + std::to_string(flatParameterIndex++) + ")");
+                    recordDiagnosticSlots(diagnosticSlotStart, flatParameterIndex, i);
+                    continue;
+                }
                 if (mutableScalarRef && i < arguments.size() && !ConstSiblingSpelling(arguments[i]).empty())
                 {
                     parameterSpellings.push_back("const " + paramSpelling);
@@ -10721,7 +10966,10 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
                         || (MapCTypeToTypeAndValue(paramSpelling, mappedSlot, true)
                             && mappedSlot.IsFunctionPointer && !mappedSlot.IsAlias)
                         ? "__typeof__(" + paramSpelling + ")" : paramSpelling);
-                callArguments.push_back("p" + std::to_string(flatParameterIndex++));
+                // DIRECTBR: a named `T&&` parameter is an lvalue; forward it as the xvalue it binds.
+                const std::string parameterName = "p" + std::to_string(flatParameterIndex++);
+                callArguments.push_back(paramSpelling.ends_with("&&") && !CxxSpellingIsFunctionReference(paramSpelling)
+                    ? "static_cast<" + paramSpelling + ">(" + parameterName + ")" : parameterName);
             }
             recordDiagnosticSlots(diagnosticSlotStart, flatParameterIndex, i);
         }
@@ -10811,8 +11059,11 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
                                 FirstCxxErrorLine(wrapperError));
             return false;
         }
-        const std::string registeredName = ownerType.empty()
-            ? functionName : (selected.instance ? memberName : functionName);
+        /*
+         * DIRECTBR: registered under its own name, so the call binds this pick: CFlat's ranking cannot
+         * tell overloads that differ only by reference binding (`int&` / `const int&` / `int&&`) apart.
+         */
+        const std::string& registeredName = wrapperName;
         bound.name = registeredName;
         RegisterCSignatures({ bound }, selected.file.empty() ? group.headers.front() : selected.file);
         bool registered = false;
@@ -10996,6 +11247,8 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
                                           brace.elements.end());
         }
         ExpandCxxBraceArguments(arguments, braceArguments);
+        inheritedMiss.reset();
+        lastCxxBraceFunctionWrapper_ = wrapperName;
         return true;
 }
 

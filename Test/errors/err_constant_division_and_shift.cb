@@ -1,0 +1,64 @@
+expect_error("constant integer operation '/' is undefined for folded values 5 and 0") {
+    const int K = 5 / 0;
+}
+
+expect_error("constant integer operation '<<' is undefined for folded values 1 and 33") {
+    const int S = 1 << 33;
+}
+
+int constDivIdentity(int value) { return value; }
+
+int localConstantDivisionAndShiftErrors()
+{
+    expect_error("constant integer operation '/' is undefined for folded values 5 and 0") {
+        int value = constDivIdentity(5 / 0);
+    }
+    expect_error("constant integer operation '%' is undefined for folded values 5 and 0") {
+        int value = constDivIdentity(5 % 0);
+    }
+    expect_error("constant integer operation '%' is undefined for folded values 5 and 0") {
+        int x = 5 % 0;
+    }
+    expect_error("constant integer operation '<<' is undefined for folded values 1 and 32") {
+        int x = 1 << 32;
+    }
+    expect_error("constant integer operation '<<' is undefined for folded values 1 and -1") {
+        int x = 1 << -1;
+    }
+    expect_error("constant integer operation '<<' is undefined for folded values 1 and 40: use a wider left operand, e.g. '(i64)1 << 40'") {
+        i64 d = 1 << 40;
+    }
+    expect_error("constant integer operation '/' is undefined for folded values -2147483648 and -1") {
+        int x = (-2147483647 - 1) / -1;
+    }
+    expect_error("constant integer operation '%' is undefined for folded values -2147483648 and -1") {
+        int x = (-2147483647 - 1) % -1;
+    }
+    expect_error("constant integer operation '>>' is undefined for folded values 1 and 32") {
+        int x = 1 >> 32;
+    }
+    expect_error("constant integer operation '>>' is undefined for folded values 1 and -1") {
+        int x = 1 >> -1;
+    }
+    expect_error("constant integer operation '/' is undefined for folded values 5 and 0") {
+        if (false) { int x = 5 / 0; }
+    }
+    return 0;
+}
+
+expect_error("constant integer operation '/' is undefined for folded values 5 and 0") {
+    if const (5 / 0) { int selected = 1; }
+}
+
+expect_error("constant integer operation '/' is undefined for folded values 5 and 0") {
+    enum BadDivision : int { Value = 5 / 0 };
+}
+
+expect_error("constant integer operation '/' is undefined for folded values 5 and 0") {
+    int[5 / 0] values;
+}
+
+expect_error("constant integer operation '/' is undefined for folded values 5 and 0") {
+    struct BadValue<int N> { int get() { return N; } };
+    BadValue<5 / 0> value;
+}

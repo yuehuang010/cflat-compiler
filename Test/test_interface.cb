@@ -4111,6 +4111,18 @@ bool testGiNonGenericInterfaceAllPositions()
 // --- Leg 10: two type parameters: Pair<int, float> -----------------------------------------
 interface Pair<A, B> { A First(); B Second(); };
 class PairBox<A, B> : Pair<A, B> { A a = default; B b = default; A First() { return a; } B Second() { return b; } };
+class TswGen<T> : IShape { T data = default; int area() { return (int)sizeof(T); } };
+namespace TswNs { class TswGen<T> : IShape { T data = default; int area() { return (int)sizeof(T) + 10; } }; };
+
+int tswGenericTypeParam<T>(IShape value)
+{
+    switch (value)
+    {
+        case TswGen<T>: return 5;
+        default: return 0;
+    }
+}
+
 int sumPair_leg10(Pair<int, float> p) { return (int)(p.First() + p.Second()); }
 bool testGiMultiTypeArgPair()
 {
@@ -4119,6 +4131,84 @@ bool testGiMultiTypeArgPair()
     pb.b = 4.5f;
     Pair<int, float> p = pb;
     return Test("gen_iface_leg10_multi_typearg", sumPair_leg10(p), 7) == 1;
+}
+
+bool testGenericTypeSwitchLabels()
+{
+    bool ok = true;
+    TswGen<int> value = default;
+    IShape shape = value;
+    int hit = 0;
+
+    switch (shape)
+    {
+        case TswGen<int>: hit = 1; break;
+        case Circle: hit = 2; break;
+        default: hit = 0; break;
+    }
+    ok &= Test("typeswitch_generic_first", hit, 1);
+    switch (shape)
+    {
+        case Circle: hit = 2; break;
+        case TswGen<int>: hit = 1; break;
+        default: hit = 0; break;
+    }
+    ok &= Test("typeswitch_plain_first", hit, 1);
+
+    TswGen<double> other = default;
+    IShape otherShape = other;
+    switch (shape)
+    {
+        case TswGen<double>: hit = 3; break;
+        default: hit = 0; break;
+    }
+    ok &= Test("typeswitch_generic_no_match", hit, 0);
+
+    TswGen<GiStorage<int>> nested = default;
+    IShape nestedShape = nested;
+    switch (nestedShape)
+    {
+        case TswGen<GiStorage<int>>: hit = 4; break;
+        default: hit = 0; break;
+    }
+    ok &= Test("typeswitch_generic_nested_arg", hit, 4);
+
+    TswNs.TswGen<int> namespaced = default;
+    IShape namespacedShape = namespaced;
+    switch (namespacedShape)
+    {
+        case TswNs.TswGen<int>: hit = 6; break;
+        default: hit = 0; break;
+    }
+    ok &= Test("typeswitch_generic_namespaced", hit, 6);
+
+    PairBox<int, double> pairBox = default;
+    Pair<int, double> pair = pairBox;
+    switch (pair)
+    {
+        case PairBox<int, double>: hit = 7; break;
+        default: hit = 0; break;
+    }
+    ok &= Test("typeswitch_generic_two_args", hit, 7);
+
+    ok &= Test("typeswitch_generic_function_param", tswGenericTypeParam<int>(shape), 5);
+    ok &= Test("typeswitch_generic_is", (shape is TswGen<int>) ? 1 : 0, 1);
+    TswGen<int>* downcast = shape as TswGen<int>;
+    ok &= Test("typeswitch_generic_as", downcast == nullptr ? 0 : 1, 1);
+
+    switch (shape)
+    {
+        case TswGen<int> => hit = 8;
+        default => hit = 0;
+    }
+    ok &= Test("typeswitch_generic_arrow", hit, 8);
+    switch (shape)
+    {
+        case TswGen<int>* bound => hit = bound.area();
+        default => hit = 0;
+    }
+    ok &= Test("typeswitch_generic_pointer_arm", hit, 4);
+    return ok;
 }
 
 // --- Leg 11: non-primitive type argument: GiContainer<GiPoint> -----------------------------
@@ -5753,7 +5843,8 @@ bool testInterfaceReturnAcceptSet()
     IShape viaStructCopy = t198StructCopyOver();
     IShape manyIfs = t198ManyIfs(3);
     bool rebindHeapOk = (int)HeapAudit.reportLeaks() == base;
-    bool ok = heapOk && ownedArea == 4 && freshArea == 0 && callArea == 0
+    bool explicitHeapResourcesOk = testExplicitInterfaceHeapResourceRoundTrip();
+    bool ok = heapOk && explicitHeapResourcesOk && ownedArea == 4 && freshArea == 0 && callArea == 0
         && paramPlain.area() == 4 && paramElem.area() == 9 && globalElem.area() == 16
         && coalesced.area() == 4 && staticElem.area() == 9 && fieldElem.area() == 9
         && structGlobal.area() == 25 && structParam.area() == 9
@@ -6119,6 +6210,135 @@ IShape nbCoalesceGlobals(int k) { Square* a = k == 0 ? nullptr : &t91GArr[0]; Sq
 // A reassigned parameter that ends on caller-owned or global storage stays accepted.
 IShape nbParamResetBeforeReturn(Square* p) { Square* keep = p; Square x = default; p = &x; p->s = 1; p = keep; return p; }
 IShape nbParamDefaulted(Square* p) { if (p == nullptr) p = t522GlobalSquare; return p; }
+IShape nbExplicitGlobalCast() { return t522GlobalSquare as IShape; }
+IShape nbExplicitParamCast(Square* p) { return p as IShape; }
+IShape nbExplicitFieldParamCast(T522Wide w) { return w.sq as IShape; }
+IShape nbInterfaceParamLocal(IShape i) { IShape r = i; return r; }
+move IShape nbExplicitHeapCast() { Square* p = new Square(); p->s = 4; return p as IShape; }
+move IShape nbExplicitHeapNewCast() { return new Square() as IShape; }
+IShape nbExplicitHeapFatLocal()
+{
+    Square* p = new Square(); p->s = 6;
+    IShape r = p;
+    return r;
+}
+IShape nbExplicitHeapReassigned()
+{
+    IShape r = t522GlobalSquare;
+    Square* p = new Square(); p->s = 5;
+    r = p as IShape;
+    return r;
+}
+// Box 19 IFACEREACH: a frame address overwritten on every path before the return is no dangle.
+IShape nbFrameOverwrittenPlain() { Square x = default; Square* a = &x; a->s = 1; a = &t91GArr[1]; return a; }
+IShape nbFrameOverwrittenAs() { Square x = default; Square* a = &x; a->s = 1; a = &t91GArr[1]; return a as IShape; }
+IShape nbFrameOverwrittenFat() { Square x = default; Square* a = &x; a->s = 1; a = &t91GArr[0]; IShape r = a; return r; }
+IShape nbLoopFrameThenGlobalAs(int n)
+{
+    Square x = default; Square* a = &t91GArr[0];
+    for (int i = 0; i < n; i++) { a = &x; a->s = i; a = &t91GArr[1]; }
+    return a as IShape;
+}
+IShape nbLoopFrameThenGlobalPlain(int n)
+{
+    Square x = default; Square* a = &t91GArr[0];
+    for (int i = 0; i < n; i++) { a = &x; a->s = i; a = &t91GArr[1]; }
+    return a;
+}
+IShape nbLoopFrameThenGlobalFat(int n)
+{
+    Square x = default; Square* a = &t91GArr[0];
+    IShape r = a;
+    for (int i = 0; i < n; i++) { a = &x; a->s = i; a = &t91GArr[1]; }
+    r = a;
+    return r;
+}
+IShape nbBothArmsOverwrite(int c)
+{
+    Square x = default; Square* a = &x;
+    if (c > 0) { a->s = 2; a = &t91GArr[0]; } else { a = &t91GArr[1]; }
+    return a;
+}
+IShape nbLoopNestedFrameThenGlobal()
+{
+    Square x = default; x.s = 2; IShape r = &t91GArr[0];
+    for (int i = 0; i < 1; i++) { if (i == 0) { if (i == 0) r = &x; } r = &t91GArr[0]; }
+    return r;
+}
+// r2: a return inside a loop whose later stores are all global stays accepted.
+IShape nbLoopReturnGlobalAs()
+{
+    Square x = default; Square* a = &x; a->s = 2; a = &t91GArr[1];
+    for (int i = 0; i < 2; i++) { if (i == 1) { return a as IShape; } a = &t91GArr[1]; }
+    return &t91GArr[0];
+}
+IShape nbLoopReturnGlobalPlain()
+{
+    Square x = default; Square* a = &x; a->s = 2; a = &t91GArr[1];
+    for (int i = 0; i < 2; i++) { if (i == 1) { return a; } a = &t91GArr[1]; }
+    return &t91GArr[0];
+}
+IShape nbLoopReturnGlobalFat()
+{
+    Square x = default; Square* a = &x; a->s = 2; a = &t91GArr[1];
+    for (int i = 0; i < 2; i++) { IShape r = a; if (i == 1) { return r; } a = &t91GArr[1]; }
+    return &t91GArr[0];
+}
+Square* nbLoopReturnGlobalRaw()
+{
+    Square x = default; Square* a = &x; a->s = 2; a = &t91GArr[1];
+    for (int i = 0; i < 2; i++) { if (i == 1) { return a; } a = &t91GArr[1]; }
+    return &t91GArr[0];
+}
+int nbStackClobber(int n) { int[64] junk = default; int sum = 0; for (int i = 0; i < 64; i++) { junk[i] = n + i; sum += junk[i]; } return sum; }
+bool testFrameOverwrittenInterfaceReturns()
+{
+    IShape plain = nbFrameOverwrittenPlain();
+    IShape viaAs = nbFrameOverwrittenAs();
+    IShape fat = nbFrameOverwrittenFat();
+    IShape loopAs = nbLoopFrameThenGlobalAs(3);
+    IShape loopPlain = nbLoopFrameThenGlobalPlain(3);
+    IShape loopFat = nbLoopFrameThenGlobalFat(3);
+    IShape loopFatNone = nbLoopFrameThenGlobalFat(0);
+    IShape armsThen = nbBothArmsOverwrite(1);
+    IShape armsElse = nbBothArmsOverwrite(0);
+    IShape loopRetAs = nbLoopReturnGlobalAs();
+    IShape loopRetPlain = nbLoopReturnGlobalPlain();
+    IShape loopRetFat = nbLoopReturnGlobalFat();
+    IShape nestedLoopOverwrite = nbLoopNestedFrameThenGlobal();
+    Square* loopRetRaw = nbLoopReturnGlobalRaw();
+    bool clobbered = nbStackClobber(1000) > 0;
+    return clobbered && plain.area() == 16 && viaAs.area() == 16 && fat.area() == 25
+        && loopAs.area() == 16 && loopPlain.area() == 16 && loopFat.area() == 16
+        && loopFatNone.area() == 25 && armsThen.area() == 25 && armsElse.area() == 16
+        && loopRetAs.area() == 16 && loopRetPlain.area() == 16 && loopRetFat.area() == 16
+        && nestedLoopOverwrite.area() == 25
+        && loopRetRaw->s == 4;
+}
+bool testExplicitInterfaceHeapResourceRoundTrip()
+{
+    int base = (int)HeapAudit.reportLeaks();
+    int directArea = 0;
+    int newArea = 0;
+    int fatLocalArea = 0;
+    int reassignedArea = 0;
+    {
+        IShape direct = nbExplicitHeapCast();
+        directArea = direct.area();
+        delete direct;
+        IShape fromNew = nbExplicitHeapNewCast();
+        newArea = fromNew.area();
+        delete fromNew;
+        IShape fatLocal = nbExplicitHeapFatLocal();
+        fatLocalArea = fatLocal.area();
+        delete fatLocal;
+        IShape reassigned = nbExplicitHeapReassigned();
+        reassignedArea = reassigned.area();
+        delete reassigned;
+    }
+    return directArea == 16 && newArea == 0 && fatLocalArea == 36 && reassignedArea == 25
+        && (int)HeapAudit.reportLeaks() == base;
+}
 Square* nbRawParamResetBeforeReturn(Square* p) { Square* keep = p; Square x = default; p = &x; p->s = 1; p = keep; return p; }
 Square* nbRawParamToGlobal(Square* p) { p = &t91GArr[0]; return p; }
 Square* nbRawLocalAliasOfParam(Square* p) { Square x = default; Square* q = &x; q->s = 2; q = p; return q; }
@@ -6140,8 +6360,27 @@ bool testInterfaceReturnCallBorrowAcceptSet()
     IShape fresh = t522FreshThroughCall();
     int freshArea = fresh.area();
     delete fresh;
+    IShape explicitHeapCast = nbExplicitHeapCast();
+    int explicitHeapCastArea = explicitHeapCast.area();
+    delete explicitHeapCast;
+    IShape explicitHeapNewCast = nbExplicitHeapNewCast();
+    int explicitHeapNewCastArea = explicitHeapNewCast.area();
+    delete explicitHeapNewCast;
+    IShape explicitHeapFatLocal = nbExplicitHeapFatLocal();
+    int explicitHeapFatLocalArea = explicitHeapFatLocal.area();
+    delete explicitHeapFatLocal;
+    IShape explicitHeapReassigned = nbExplicitHeapReassigned();
+    int explicitHeapReassignedArea = explicitHeapReassigned.area();
+    delete explicitHeapReassigned;
+    T522Wide fieldArg = default;
+    fieldArg.sq = &sq;
+    IShape interfaceParam = nbInterfaceParamLocal(&sq as IShape);
     bool ok = t522GlobalThroughCall().area() == 16 && t522GlobalThroughLaterCall().area() == 16
         && t522GlobalThroughForward().area() == 16 && freshArea == 9
+        && explicitHeapCastArea == 16 && explicitHeapNewCastArea == 0
+        && explicitHeapFatLocalArea == 36 && explicitHeapReassignedArea == 25
+        && nbExplicitGlobalCast().area() == 16 && nbExplicitParamCast(&sq).area() == 9
+        && nbExplicitFieldParamCast(fieldArg).area() == 9 && interfaceParam.area() == 9
         && t522ParamThroughCall(&sq).area() == 9 && t522ParamThroughLocalMethod(&sq).area() == 9
         && t522UniqueParamGet(&u).area() == 36 && owner.get().area() == 49
         && t522DerefOfLocalSlot().area() == 25 && t522WrapThroughCall(&sq).area() == 9
@@ -6176,7 +6415,8 @@ bool testInterfaceReturnCallBorrowAcceptSet()
         && nbCoalesceGlobals(0).area() == 16 && nbCoalesceGlobals(1).area() == 25
         && nbParamResetBeforeReturn(&sq).area() == 9 && nbParamDefaulted(nullptr).area() == 16
         && nbParamDefaulted(up).area() == 36 && nbRawParamResetBeforeReturn(&sq)->s == 3
-        && nbRawParamToGlobal(&sq)->s == 5 && nbRawLocalAliasOfParam(up)->s == 6;
+        && nbRawParamToGlobal(&sq)->s == 5 && nbRawLocalAliasOfParam(up)->s == 6
+        && testFrameOverwrittenInterfaceReturns();
     printf("%s: interface return call-borrow accept set\n", ok ? "PASS" : "FAIL");
     return ok;
 }
@@ -6573,6 +6813,7 @@ extern int main()
     total++; passed += testGiGenericClassNonGenericInterfaceAllPositions() ? 1 : 0;
     total++; passed += testGiNonGenericInterfaceAllPositions()           ? 1 : 0;
     total++; passed += testGiMultiTypeArgPair()                          ? 1 : 0;
+    total++; passed += testGenericTypeSwitchLabels()                      ? 1 : 0;
     total++; passed += testGiNonPrimitiveTypeArg()                       ? 1 : 0;
     total++; passed += testGiPointerTypeArg()                            ? 1 : 0;
     total++; passed += testGiTwoInstantiationsLiveTogether()             ? 1 : 0;

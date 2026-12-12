@@ -3017,7 +3017,8 @@ void ForwardRefScanner::SeedConstIntGlobals(CFlatParser::TranslationUnitContext*
     if (tu == nullptr || compilerLLVM == nullptr) return;
 
     auto isConstIntDeclaration = [&](CFlatParser::DeclarationContext* decl,
-                                      std::vector<CFlatParser::InitDeclaratorContext*>& out) {
+                                      std::vector<CFlatParser::InitDeclaratorContext*>& out,
+                                      std::string& declaredType) {
         out.clear();
         auto* specs = decl != nullptr ? decl->declarationSpecifiers() : nullptr;
         auto* list = decl != nullptr ? decl->initDeclaratorList() : nullptr;
@@ -3039,13 +3040,15 @@ void ForwardRefScanner::SeedConstIntGlobals(CFlatParser::TranslationUnitContext*
         LLVMBackend::TypeAndValue tv{ .TypeName = typeName };
         if (tv.IsInteger() == -1 && tv.IsUnsignedInteger() == -1 && typeName != "bool") return false;
         for (auto* init : list->initDeclarator()) out.push_back(init);
+        declaredType = typeName;
         return true;
     };
 
     auto seedDeclaration = [&](CFlatParser::DeclarationContext* decl, bool& changed) {
         if (decl == nullptr) return;
         std::vector<CFlatParser::InitDeclaratorContext*> declarators;
-        if (isConstIntDeclaration(decl, declarators))
+        std::string declaredType;
+        if (isConstIntDeclaration(decl, declarators, declaredType))
         {
             for (auto* init : declarators)
             {
@@ -3066,9 +3069,13 @@ void ForwardRefScanner::SeedConstIntGlobals(CFlatParser::TranslationUnitContext*
                     || compilerLLVM->GetCompileTimeMacro(bare).value != nullptr
                     || compilerLLVM->TryGetConstGlobalInt(name, already))
                     continue;
-                auto folded = FoldCompileTimeInt(compilerLLVM, initializer->assignmentExpression());
-                if (!folded) continue;
-                compilerLLVM->SetConstGlobalInt(name, *folded);
+                // The C-typed fold converted to the declared type, exactly as the emitted initializer
+                // stores it: codegen substitutes this value for every read of the global.
+                auto folded = FoldCompileTimeIntWide(compilerLLVM, initializer->assignmentExpression());
+                int64_t converted = 0;
+                if (!folded || !compilerLLVM->TryGetScanTimeIntegerCast(declaredType, *folded, converted))
+                    continue;
+                compilerLLVM->SetConstGlobalInt(name, converted, declaredType);
                 changed = true;
             }
         }
@@ -3390,7 +3397,7 @@ LLVM_ATTRIBUTE_NOINLINE static void ResolveDefaultedCxxAliasTypeArgumentForScan(
 std::string ForwardRefScanner::ResolveForwardTypeArg(CFlatParser::TypeParameterEntryContext* entry) {
         if (entry->shiftExpression() != nullptr && entry->typeSpecifier() == nullptr)
         {
-            auto folded = FoldCompileTimeInt(Compiler(entry), entry->shiftExpression());
+            auto folded = FoldCompileTimeIntWide(Compiler(entry), entry->shiftExpression());
             if (!folded)
                 return "0";
             return std::to_string(*folded);
@@ -3547,7 +3554,7 @@ std::string ForwardRefScanner::ResolveForwardTypeArg(CFlatParser::TypeParameterE
                             return ParseDeclarationSpecifiers(d);
                         };
                     LexicalConstParserScope lexicalScope(&parseType);
-                    if (auto folded = FoldCompileTimeInt(Compiler(entry), typeSpec->genericIdentifier()))
+                    if (auto folded = FoldCompileTimeIntWide(Compiler(entry), typeSpec->genericIdentifier()))
                         return std::to_string(*folded);
                 }
             }
@@ -4129,7 +4136,7 @@ void ForwardRefScanner::CollectGenericTemplateDecls(antlr4::RuleContext* ctx, bo
                                 valueParams.push_back(ValueParameterTypeSpelling(entry));
                                 std::string defaultSpelling;
                                 if (auto* defExpr = entry->valueParameterDeclaration()->shiftExpression())
-                                    if (auto folded = FoldCompileTimeInt(compiler, defExpr))
+                                    if (auto folded = FoldCompileTimeIntWide(compiler, defExpr))
                                         defaultSpelling = std::to_string(*folded);
                                 valueDefaults.push_back(defaultSpelling);
                             }

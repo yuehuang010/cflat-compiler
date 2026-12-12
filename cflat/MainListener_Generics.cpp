@@ -124,7 +124,7 @@ bool MainListener::ValidateGenericArgumentKinds(const std::string& templateName,
         bool inRange = bits != 0;
         if (inRange && valueType == "bool") inRange = value == 0 || value == 1;
         else if (inRange && unsignedType)
-            inRange = value >= 0 && (bits == 64 || static_cast<uint64_t>(value) < (uint64_t{1} << bits));
+            inRange = value >= 0 && (bits >= 64 || static_cast<uint64_t>(value) < (uint64_t{1} << bits));
         else if (inRange && bits < 64)
         {
             int64_t minValue = -(int64_t{1} << (bits - 1));
@@ -1054,6 +1054,167 @@ static CFlatParser::TupleTypeSpecifierContext* ParameterTupleSpecifier(
     return nullptr;
 }
 
+/*
+ * Structural deduction for a generic-instance or callable parameter (`Pair<K, V>`, `Box<Box<T>>`,
+ * `Buf<T, N>`, `function<U(T)>`): match the parameter spelling against the argument's demangled
+ * type and bind every type / value parameter it names from the matching component. Returns false
+ * when the shapes disagree (the parameter then contributes no binding, as before).
+ */
+bool MainListener::DeduceStructuralBindings(const std::string& funcName,
+        CFlatParser::FunctionDefinitionContext* funcCtx, const std::vector<std::string>& typeParams,
+        CFlatParser::TypeSpecifierContext* pattern, int paramStars, bool paramView,
+        const LLVMBackend::NamedVariable& argument,
+        std::vector<std::pair<std::string, std::string>>& bindings)
+{
+        const auto& tv = argument.TypeAndValue;
+        const auto& sourceTV = argument.HasOriginalArgumentType ? argument.OriginalArgumentType : tv;
+        std::string mangled;
+        if (paramStars == 0 && !paramView && !sourceTV.Pointer && sourceTV.IsFunctionPointer
+            && !sourceTV.FuncPtrReturnTypeName.empty())
+            mangled = EncodeClosureFromSig(compilerLLVM, sourceTV);
+        else if (paramStars == 0 && !paramView && !sourceTV.Pointer
+            && compilerLLVM->GetEncodedClosureType(sourceTV.TypeName) != nullptr)
+            mangled = sourceTV.TypeName;
+        else if (const auto* fn = argument.Primary != nullptr && paramStars == 0 && !paramView
+                     ? llvm::dyn_cast<llvm::Function>(argument.Primary->stripPointerCasts()) : nullptr)
+        {
+            // A named function argument: its one free-function signature (an overload set
+            // deduces nothing, as in C++).
+            for (const auto& [name, symbols] : compilerLLVM->functionTable)
+            {
+                const LLVMBackend::FunctionSymbol* named = nullptr;
+                size_t freeFunctions = 0;
+                for (const auto& symbol : symbols)
+                {
+                    if (!symbol.IsMethod) ++freeFunctions;
+                    if (symbol.Function == fn) named = &symbol;
+                }
+                if (named == nullptr) continue;
+                if (freeFunctions == 1 && !named->IsMethod)
+                    mangled = EncodeClosureFromSig(compilerLLVM, compilerLLVM->FuncPtrSigOfSymbol(*named));
+                break;
+            }
+        }
+        else
+            mangled = tv.TypeName.empty() ? argument.InferSourceTypeName : tv.TypeName;
+        TypeSpelling argumentSpelling;
+        if (mangled.empty() || !DemangleType(*compilerLLVM, mangled, argumentSpelling)) return false;
+        // The parameter's own decoration is matched by overload scoring after instantiation;
+        // the argument's TypeName already names the element / pointee type.
+        argumentSpelling.pointerDepth = 0;
+        argumentSpelling.view = false;
+
+        const std::string declaringNamespace = DeclaringNamespaceOf(compilerLLVM, funcName);
+        auto resolvePatternBase = [&](const std::string& spelled)
+        {
+            std::string resolved;
+            if (spelled.find('.') == std::string::npos)
+                resolved = ResolveGenericTemplateBaseAtScope(
+                    compilerLLVM, spelled, declaringNamespace, funcCtx, spelled);
+            if (resolved.empty()) resolved = compilerLLVM->ResolveGenericTemplateBase(spelled);
+            return resolved;
+        };
+        std::function<bool(CFlatParser::TypeSpecifierContext*, int, bool, const TypeSpelling&)> match;
+        // A closure spelling is { return, params... }; a null `returnType` binds nothing from it.
+        auto matchSignature = [&](CFlatParser::TypeSpecifierContext* returnType,
+                                  CFlatParser::PointerContext* returnPointer,
+                                  CFlatParser::FunctionPointerParamListContext* parameterList,
+                                  const TypeSpelling& closure) -> bool
+        {
+            std::vector<CFlatParser::FunctionPointerParamContext*> parameters;
+            if (parameterList != nullptr) parameters = parameterList->functionPointerParam();
+            if (closure.pointerDepth != 0 || closure.view || closure.args.size() != parameters.size() + 1)
+                return false;
+            if (returnType != nullptr
+                && !match(returnType, PointerDepthOf(returnPointer), false, closure.args.front()))
+                return false;
+            for (size_t j = 0; j < parameters.size(); ++j)
+            {
+                auto* parameter = parameters[j];
+                if (parameter->multiWordTypeSuffix() != nullptr) continue;
+                const bool parameterView = parameter->arrayTypeSuffix() != nullptr
+                    && parameter->arrayTypeSuffix()->getText() == "[]";
+                if (parameter->arrayTypeSuffix() != nullptr && !parameterView) continue;
+                if (!match(parameter->typeSpecifier(), PointerDepthOf(parameter->pointer()),
+                           parameterView, closure.args[j + 1]))
+                    return false;
+            }
+            return true;
+        };
+        match = [&](CFlatParser::TypeSpecifierContext* type, int stars, bool view,
+                    const TypeSpelling& component) -> bool
+        {
+            if (type == nullptr) return true;
+            TypeSpelling stripped = component;
+            if (view)
+            {
+                if (!stripped.view) return false;
+                stripped.view = false;
+            }
+            if (stars > 0)
+            {
+                if (stripped.pointerDepth < stars) return false;
+                // A const pointee under stripped levels has no plain spelling; bind nothing.
+                if (stripped.constDepth > 0) return true;
+                stripped.pointerDepth -= stars;
+            }
+            if (auto* gid = type->genericIdentifier(); gid != nullptr && gid->Identifier() != nullptr
+                && gid->genericTypeParameters() == nullptr)
+            {
+                const std::string name = gid->Identifier()->getText();
+                if (std::find(typeParams.begin(), typeParams.end(), name) != typeParams.end())
+                    bindings.emplace_back(name, stripped.value
+                        ? stripped.base : GenericArgumentSubstitutionSpelling(*compilerLLVM, stripped));
+                return true;
+            }
+            // `function<R(Args)>` / `Lambda<R(Args)>`: unify the return and each parameter.
+            if (auto* callable = type->functionPointerSpecifier(); callable != nullptr)
+            {
+                if (callable->typeSpecifier() == nullptr) return true;
+                if (!stripped.closure) return false;
+                return matchSignature(callable->functionReturnQualifier() != nullptr
+                    || callable->multiWordTypeSuffix() != nullptr ? nullptr : callable->typeSpecifier(),
+                    callable->pointer(), callable->functionPointerParamList(), stripped);
+            }
+            std::string spelledBase;
+            auto* spec = GenericSpecOf(type, spelledBase);
+            if (spec == nullptr) return true;
+            const auto entries = spec->typeParameterList()->typeParameterEntry();
+            if (stripped.closure || stripped.value || stripped.args.size() != entries.size()
+                || stripped.base != resolvePatternBase(spelledBase))
+                return false;
+            for (size_t j = 0; j < entries.size(); ++j)
+            {
+                auto* entry = entries[j];
+                if (auto* signature = entry->functionTypeArgument(); signature != nullptr)
+                {
+                    if (!stripped.args[j].closure || !matchSignature(
+                            signature->multiWordTypeSuffix() != nullptr ? nullptr : signature->typeSpecifier(),
+                            signature->pointer(), signature->functionPointerParamList(), stripped.args[j]))
+                        return false;
+                    continue;
+                }
+                if (entry->typeSpecifier() == nullptr || entry->Identifier() != nullptr
+                    || entry->Const() != nullptr || entry->Ellipsis() != nullptr
+                    || entry->multiWordTypeSuffix() != nullptr)
+                    continue;
+                const bool entryView = entry->arrayTypeSuffix() != nullptr
+                    && entry->arrayTypeSuffix()->getText() == "[]";
+                if (entry->arrayTypeSuffix() != nullptr && !entryView) continue;
+                if (!match(entry->typeSpecifier(), PointerDepthOf(entry->pointer()), entryView,
+                           stripped.args[j]))
+                    return false;
+            }
+            return true;
+        };
+        if (!match(pattern, 0, false, argumentSpelling))
+        {
+            bindings.clear();
+            return false;
+        }
+        return true;
+}
+
 std::string MainListener::TryInferAndInstantiateFromArgsCandidate(const std::string& funcName,
                                                size_t candidateIndex,
                                                const std::vector<LLVMBackend::NamedVariable>& args,
@@ -1088,6 +1249,8 @@ std::string MainListener::TryInferAndInstantiateFromArgsCandidate(const std::str
         std::unordered_map<std::string, bool> declaredBinding;
         // True while a binding came from an unsuffixed literal's default type (not a declared name).
         std::unordered_map<std::string, bool> literalBinding;
+        // True while a binding came from a structural match (`Pair<K, V>`, `function<U(T)>`).
+        std::unordered_map<std::string, bool> structuralBinding;
         std::vector<CFlatParser::ArgumentNamedExpressionContext*> argumentExpressions;
         bool deductionConflict = false;
         if (argList != nullptr) argumentExpressions = argList->argumentNamedExpression();
@@ -1135,9 +1298,18 @@ std::string MainListener::TryInferAndInstantiateFromArgsCandidate(const std::str
             std::string nestedGenericBase;
             int paramStars = 0;
             bool paramView = false;
+            CFlatParser::TypeSpecifierContext* structuralPattern = nullptr;
             for (auto* ds : paramDecls[i]->declarationSpecifiers()->declarationSpecifier())
             {
                 auto* ts = ds->typeSpecifier();
+                if (ts != nullptr && ts->functionPointerSpecifier() != nullptr
+                    && ts->functionPointerSpecifier()->typeSpecifier() != nullptr)
+                {
+                    structuralPattern = ts;
+                    paramStars = PointerDepthOf(ds->pointer());
+                    paramView = IsArrayViewArg(ds);
+                    break;
+                }
                 if (!ts || !ts->genericIdentifier()) continue;
                 auto* gid = ts->genericIdentifier();
                 if (!gid->Identifier()) continue;
@@ -1150,11 +1322,11 @@ std::string MainListener::TryInferAndInstantiateFromArgsCandidate(const std::str
                     paramTypeName = candidateTypeName;
                 }
                 else if (auto* genericParams = GenericSpecOf(ts, nestedGenericBase);
-                         genericParams != nullptr
-                         && genericParams->typeParameterList()->typeParameterEntry().size() == 1)
+                         genericParams != nullptr)
                 {
-                    auto* entry = genericParams->typeParameterList()->typeParameterEntry().front();
-                    auto* nestedType = entry->typeSpecifier();
+                    const auto entries = genericParams->typeParameterList()->typeParameterEntry();
+                    auto* entry = entries.size() == 1 ? entries.front() : nullptr;
+                    auto* nestedType = entry != nullptr ? entry->typeSpecifier() : nullptr;
                     auto* nestedId = nestedType != nullptr ? nestedType->genericIdentifier() : nullptr;
                     if (nestedId != nullptr && nestedId->Identifier() != nullptr
                         && nestedId->genericTypeParameters() == nullptr
@@ -1167,6 +1339,15 @@ std::string MainListener::TryInferAndInstantiateFromArgsCandidate(const std::str
                             != typeParams.end())
                             nestedParamTypeName = candidateTypeName;
                     }
+                    // Any other generic spelling (`Pair<K, V>`, `Box<Box<T>>`, `function<U(int)>`)
+                    // deduces structurally below.
+                    if (nestedParamTypeName.empty())
+                    {
+                        structuralPattern = ts;
+                        paramStars = PointerDepthOf(ds->pointer());
+                        paramView = IsArrayViewArg(ds);
+                        break;
+                    }
                 }
                 if (paramTypeName.empty() && nestedParamTypeName.empty()) continue;
                 // The parameter's OWN decoration ('T[] v', 'T*[] v', 'T* p') is not part of
@@ -1174,6 +1355,41 @@ std::string MainListener::TryInferAndInstantiateFromArgsCandidate(const std::str
                 paramStars = PointerDepthOf(ds->pointer());
                 paramView = IsArrayViewArg(ds);
                 break;
+            }
+            if (structuralPattern != nullptr)
+            {
+                std::vector<std::pair<std::string, std::string>> bindings;
+                if (!DeduceStructuralBindings(funcName, funcCtx, typeParams, structuralPattern,
+                                              paramStars, paramView, argument, bindings))
+                    continue;
+                for (const auto& [tp, argType] : bindings)
+                {
+                    auto prev = inferred.find(tp);
+                    if (prev == inferred.end())
+                    {
+                        inferred[tp] = argType;
+                        declaredBinding[tp] = true;
+                        literalBinding[tp] = false;
+                        structuralBinding[tp] = true;
+                    }
+                    else if (prev->second == argType)
+                        declaredBinding[tp] = true;
+                    // Two structural bindings that disagree infer nothing (the overload error
+                    // stands); a bare-T declared binding keeps its spelling, as before.
+                    else if ((declaredBinding[tp] && (rejectDeductionConflicts || structuralBinding[tp]))
+                             || (rejectDeductionConflicts && literalBinding[tp] && !literalsAdapt))
+                    {
+                        deductionConflict = true;
+                        break;
+                    }
+                    else if (!declaredBinding[tp])
+                    {
+                        prev->second = argType;   // a declared spelling replaces the fallback
+                        declaredBinding[tp] = true;
+                        structuralBinding[tp] = true;
+                    }
+                }
+                continue;
             }
             for (const auto& tp : typeParams)
             {
@@ -1569,6 +1785,30 @@ static GenericTemplateTypePattern GenericTemplatePatternOfType(
                 pattern.arguments.push_back(std::move(child));
             }
             if (tuple->tupleTypePackEntry() != nullptr) pattern.valid = false;
+        }
+        else if (auto* callable = type->functionPointerSpecifier(); callable != nullptr
+                 && callable->typeSpecifier() != nullptr && callable->functionReturnQualifier() == nullptr
+                 && callable->multiWordTypeSuffix() == nullptr)
+        {
+            // `function<R(A)>` / `Lambda<R(A)>` order like a generic instance over { R, A... }.
+            pattern.base = callable->Lambda() != nullptr ? "@Lambda" : "@function";
+            auto returnPattern = GenericTemplatePatternOfType(callable->typeSpecifier(), typeParams, compiler);
+            returnPattern.pointerDepth += PointerDepthOf(callable->pointer());
+            pattern.valid &= returnPattern.valid;
+            pattern.arguments.push_back(std::move(returnPattern));
+            if (auto* parameters = callable->functionPointerParamList(); parameters != nullptr)
+                for (auto* parameter : parameters->functionPointerParam())
+                {
+                    if (parameter->Move() != nullptr || parameter->multiWordTypeSuffix() != nullptr)
+                        pattern.valid = false;
+                    auto child = GenericTemplatePatternOfType(parameter->typeSpecifier(), typeParams, compiler);
+                    child.pointerDepth += PointerDepthOf(parameter->pointer());
+                    child.arrayView = parameter->arrayTypeSuffix() != nullptr
+                        && parameter->arrayTypeSuffix()->getText() == "[]";
+                    if (parameter->arrayTypeSuffix() != nullptr && !child.arrayView) pattern.valid = false;
+                    pattern.valid &= child.valid;
+                    pattern.arguments.push_back(std::move(child));
+                }
         }
         else if (type->functionPointerSpecifier() != nullptr)
         {

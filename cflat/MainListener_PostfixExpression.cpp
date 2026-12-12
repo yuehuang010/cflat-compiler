@@ -7,6 +7,32 @@
 #include <functional>
 #include <limits>
 
+// The 128-bit integer type a reflected field of `typeName` holds - itself, an enum backing type or
+// a collection element - or "": reflection carries integers as 64-bit values.
+static std::string Reflect128BitType(LLVMBackend* compiler, const std::string& typeName)
+{
+    std::string name = compiler->GetEnumBackingType(typeName).empty()
+        ? typeName : compiler->GetEnumBackingType(typeName);
+    if (name == "i128" || name == "u128") return name;
+    // list<T> elements and dictionary<K, V> keys / values are reflected through the same visitors.
+    TypeSpelling spelling;
+    const std::string_view base = MangledBase(typeName);
+    if ((base == "list" || base == "dictionary") && DemangleType(*compiler, typeName, spelling))
+        for (const auto& arg : spelling.args)
+            if (std::string wide = Reflect128BitType(compiler, MangleType(*compiler, arg)); !wide.empty())
+                return wide;
+    return {};
+}
+
+// reflect / reflect_set: whether a builtin integer type is unsigned. c8 / c16 / c32 are unsigned;
+// wchar follows the target ABI (unsigned 16-bit on Windows, signed 32-bit elsewhere).
+static bool IsUnsignedReflectInt(const std::string& name, unsigned bits)
+{
+    if (name == "wchar") return bits == 16;
+    return name == "u8" || name == "u16" || name == "u32" || name == "u64" || name == "u128"
+        || name == "c8" || name == "c16" || name == "c32";
+}
+
 // True when the expression subtree calls, assigns, increments, decrements, allocates, deletes
 // or moves. Decided from the parse-tree shape only.
 static bool ArgumentHasSideEffect(antlr4::tree::ParseTree* tree)
@@ -2305,6 +2331,14 @@ bool MainListener::IsQuietCxxBraceElement(antlr4::tree::ParseTree* node) const
     return true;
 }
 
+// Hex digit value of c, or 16 when c is not a hex digit. Shared by every hex-escape reader.
+static unsigned HexDigitValue(char c)
+{
+    return c >= '0' && c <= '9' ? c - '0' :
+        c >= 'a' && c <= 'f' ? c - 'a' + 10 :
+        c >= 'A' && c <= 'F' ? c - 'A' + 10 : 16;
+}
+
 static uint32_t DecodeLiteralScalar(std::string::const_iterator& it,
                                     const std::string::const_iterator& end)
 {
@@ -2320,10 +2354,7 @@ static uint32_t DecodeLiteralScalar(std::string::const_iterator& it,
             uint32_t value = 0;
             while (it != end && (digits == 0 || digits-- > 0))
             {
-                char c = *it;
-                unsigned d = c >= '0' && c <= '9' ? c - '0' :
-                    c >= 'a' && c <= 'f' ? c - 'a' + 10 :
-                    c >= 'A' && c <= 'F' ? c - 'A' + 10 : 16;
+                unsigned d = HexDigitValue(*it);
                 if (d == 16) break;
                 value = value * 16 + d;
                 ++it;
@@ -5266,7 +5297,14 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         CheckGuardedWrite(ctx, namedVar);
                         llvm::Value* incrementStorage = namedVar.Storage
                             ? namedVar.Storage : parenthesizedPostfixStorage;
-                        RefuseConstWrite(ctx, namedVar, incrementStorage, "increment", "increment");
+                        // A bit-field has no address: its storage word is what const-ness is judged on.
+                        RefuseConstWrite(ctx, namedVar, incrementStorage != nullptr ? incrementStorage : namedVar.BitfieldStorage,
+                                         "increment", "increment");
+                        if (incrementStorage == nullptr && namedVar.BitfieldStorage != nullptr)
+                        {
+                            QueueBitfieldIncrement(namedVar, 1);
+                            break;
+                        }
                         if (incrementStorage)
                         {
                             if (TryImportedEnumPostfixOperator(
@@ -5363,7 +5401,14 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         CheckGuardedWrite(ctx, namedVar);
                         llvm::Value* decrementStorage = namedVar.Storage
                             ? namedVar.Storage : parenthesizedPostfixStorage;
-                        RefuseConstWrite(ctx, namedVar, decrementStorage, "decrement", "decrement");
+                        // A bit-field has no address: its storage word is what const-ness is judged on.
+                        RefuseConstWrite(ctx, namedVar, decrementStorage != nullptr ? decrementStorage : namedVar.BitfieldStorage,
+                                         "decrement", "decrement");
+                        if (decrementStorage == nullptr && namedVar.BitfieldStorage != nullptr)
+                        {
+                            QueueBitfieldIncrement(namedVar, -1);
+                            break;
+                        }
                         if (decrementStorage)
                         {
                             if (TryImportedEnumPostfixOperator(
@@ -7798,8 +7843,21 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         break;
                                     }
                                 }
+                                const std::string cMacroTemplate = followedByCall && !followedByDot
+                                        && !nameIsVariable && qualifiedName == idName
+                                        && prevPrimary->genericIdentifier()->genericTypeParameters() == nullptr
+                                        && !IsParenCallFragmentCallee(prevPrimary->start)
+                                    ? Compiler(ctx)->CMacroShadowTemplate(idName) : std::string();
                                 if (namesEnclosingMethod)
                                     namedVar = {};
+                                else if (!cMacroTemplate.empty()
+                                         && genericFunctionTemplates.count(cMacroTemplate) != 0)
+                                {
+                                    // `NAME(...)` expands the C macro; `(NAME)(...)` still calls the function.
+                                    primaryIdentifier = cMacroTemplate;
+                                    callDisplayName = idName;
+                                    namedVar = {};
+                                }
                                 else
                                 {
                                     namedVar.Primary = ParsePrimaryExpression(prevPrimary);
@@ -8011,6 +8069,16 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 // Nor its arithmetic identity (`(l + 1)` stays C++ `long`).
                                 namedVar.CxxArithIdentity = lastParenExprNamed.CxxArithIdentity;
                                 parenthesizedPostfixStorage = namedVar.Storage;
+                                // A parenthesized bit-field is still that bit-field (C, C++): keep its word.
+                                if (lastParenExprNamed.BitfieldStorage != nullptr)
+                                {
+                                    namedVar.BitfieldStorage = lastParenExprNamed.BitfieldStorage;
+                                    namedVar.BitfieldStorageType = lastParenExprNamed.BitfieldStorageType;
+                                    namedVar.BitfieldOffset = lastParenExprNamed.BitfieldOffset;
+                                    namedVar.BitfieldWidth = lastParenExprNamed.BitfieldWidth;
+                                    namedVar.BitfieldUnsigned = lastParenExprNamed.BitfieldUnsigned;
+                                    namedVar.IsBitfieldLvalue = lastParenExprNamed.IsBitfieldLvalue;
+                                }
                             }
                             // Parentheses change the spelling, never the value: hand the ownership
                             // arms the SAME provenance the bare operand would have carried.
@@ -8484,6 +8552,13 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 }
                                 if (idxIsUnsigned)
                                     idxNV.TypeAndValue.TypeName = idxNamed.TypeAndValue.TypeName;
+                                // A bitfield index stays one, so a non-const `int&` operand refuses it.
+                                if (idxNamed.BitfieldStorage != nullptr)
+                                {
+                                    idxNV.BitfieldStorage = idxNamed.BitfieldStorage;
+                                    idxNV.IsBitfieldLvalue = true;
+                                    idxNV.FieldName = idxNamed.FieldName;
+                                }
                             }
 
                             CheckMovedReceiver(structVar);
@@ -10317,6 +10392,53 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 break;
                             }
 
+                            // Diagnostic at the user's toJson / fromJson / ... call when this body is a generic
+                            // instantiation, else at the current position.
+                            auto logReflectError = [&](const std::string& message)
+                            {
+                                const auto& origin = compiler->gts.activeInstantiationOrigin;
+                                std::optional<LLVMBackend::ReportingFileScope> atOrigin;
+                                if (origin.valid)
+                                    atOrigin.emplace(compiler, origin.file, origin.line, origin.column);
+                                compiler->LogError(message);
+                            };
+                            // Visit an integer as i64: unsigned types zero-extend, and unsigned 64-bit values go
+                            // through IReflectorUInt.visitUInt when the visitor implements it.
+                            auto emitIntVisit = [&](llvm::Value* val, const std::string& intType,
+                                                    const LLVMBackend::NamedVariable& nameNV)
+                            {
+                                unsigned bits = val->getType()->getIntegerBitWidth();
+                                bool isUnsigned = IsUnsignedReflectInt(intType, bits);
+                                LLVMBackend::NamedVariable valNV;
+                                valNV.Primary = compiler->builder->CreateIntCast(val, compiler->builder->getInt64Ty(), !isUnsigned);
+                                valNV.TypeAndValue.TypeName = "i64";
+                                if (!isUnsigned || bits < 64 || !compiler->AnyTypeMayProvideInterface("IReflectorUInt"))
+                                {
+                                    compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "visitInt", {nameNV, valNV});
+                                    return;
+                                }
+                                auto* fatTy = compiler->GetFatPtrType();
+                                auto* uintA = compiler->builder->CreateAlloca(fatTy, nullptr, "reflect_uint_visitor");
+                                compiler->builder->CreateStore(compiler->RebuildInterfaceFatValue(
+                                    compiler->builder->CreateLoad(fatTy, visitorAlloca), "IReflectorUInt"), uintA);
+                                auto* data = compiler->builder->CreateExtractValue(
+                                    compiler->builder->CreateLoad(fatTy, uintA), { 1u });
+                                auto* uBB = compiler->CreateBasicBlock("reflect_uint");
+                                auto* iBB = compiler->CreateBasicBlock("reflect_int");
+                                auto* doneBB = compiler->CreateBasicBlock("reflect_int_done");
+                                compiler->builder->CreateCondBr(compiler->builder->CreateICmpNE(data,
+                                    llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(data->getType()))), uBB, iBB);
+                                compiler->builder->SetInsertPoint(uBB);
+                                LLVMBackend::NamedVariable uNV = valNV;
+                                uNV.TypeAndValue.TypeName = "u64";
+                                compiler->CallInterfaceMethod(uintA, "IReflectorUInt", "visitUInt", {nameNV, uNV});
+                                compiler->builder->CreateBr(doneBB);
+                                compiler->builder->SetInsertPoint(iBB);
+                                compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "visitInt", {nameNV, valNV});
+                                compiler->builder->CreateBr(doneBB);
+                                compiler->builder->SetInsertPoint(doneBB);
+                            };
+
                             // Define recursive lambda to emit fields for any struct
                             std::function<void(const LLVMBackend::StructData&, llvm::Value*)> emitFields;
                             emitFields = [&](const LLVMBackend::StructData& sd, llvm::Value* objPtr)
@@ -10349,6 +10471,14 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     std::string displayName = field.VariableName;
                                     for (const auto& ann : field.Annotations)
                                         if (ann.Name == "JsonName" && !ann.Value.empty()) { displayName = ann.Value; break; }
+                                    if (const std::string wide = Reflect128BitType(compiler, typeName); !field.Pointer && !wide.empty())
+                                    {
+                                        logReflectError(std::format(
+                                            "reflection does not support 128-bit integer field '{}' ('{}') of struct '{}'",
+                                            field.VariableName, wide, SpellType(*compiler, LLVMBackend::TypeAndValue{
+                                                .TypeName = sd.StructType->getName().str() })));
+                                        continue;
+                                    }
                                     auto* gep = compiler->CreateCxxFieldGEP(sd, objPtr, (unsigned)i,
                                         field.VariableName + "_ptr");
 
@@ -10358,13 +10488,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         && !field.Pointer)
                                     {
                                         auto* val = compiler->builder->CreateLoad(compiler->GetType(field), gep);
-                                        // Widen to i64: visitInt takes i64 so a 64-bit field is not truncated.
-                                        auto* widened = compiler->Upconvert(val, compiler->builder->getInt64Ty(), false);
-                                        auto nameNV = compiler->MakeStringLiteralNV(displayName);
-                                        intNV = {};
-                                        intNV.Primary = widened;
-                                        intNV.TypeAndValue.TypeName = "i64";
-                                        compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "visitInt", {nameNV, intNV});
+                                        emitIntVisit(val, typeName, compiler->MakeStringLiteralNV(displayName));
                                     }
                                     else if (typeName == "string" && !field.Pointer)
                                     {
@@ -10454,11 +10578,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                              || elemTypeName == "u8" || elemTypeName == "u16" || elemTypeName == "u32" || elemTypeName == "u64" || elemTypeName == "u128"
                                              || elemTypeName == "c8" || elemTypeName == "c16" || elemTypeName == "c32" || elemTypeName == "wchar"))
                                         {
-                                            auto* widened = compiler->Upconvert(elemNV, compiler->builder->getInt64Ty(), false);
-                                            LLVMBackend::NamedVariable elemIntNV;
-                                            elemIntNV.Primary = widened;
-                                            elemIntNV.TypeAndValue.TypeName = "i64";
-                                            compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "visitInt", {emptyNV, elemIntNV});
+                                            emitIntVisit(elemNV, elemTypeName, emptyNV);
                                         }
                                         else if (elemTypeName == "bool")
                                         {
@@ -10513,12 +10633,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     else if (!field.Pointer && !compiler->GetEnumBackingType(typeName).empty())
                                     {
                                         auto* val = compiler->builder->CreateLoad(compiler->GetType(field), gep);
-                                        auto* widened = compiler->Upconvert(val, compiler->builder->getInt64Ty(), false);
-                                        intNV = {};
-                                        intNV.Primary = widened;
-                                        intNV.TypeAndValue.TypeName = "i64";
-                                        auto nameNV = compiler->MakeStringLiteralNV(displayName);
-                                        compiler->CallInterfaceMethod(visitorAlloca, "IReflector", "visitInt", {nameNV, intNV});
+                                        emitIntVisit(val, compiler->GetEnumBackingType(typeName), compiler->MakeStringLiteralNV(displayName));
                                     }
                                     // ── nested struct (value type) ────────────────────────────
                                     else if (!field.Pointer && compiler->dataStructures.count(typeName))
@@ -10720,6 +10835,16 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
 
                             callArgumentPostfix.Flush();
 
+                            // Diagnostic at the user's toJson / fromJson / ... call when this body is a generic
+                            // instantiation, else at the current position.
+                            auto logReflectError = [&](const std::string& message)
+                            {
+                                const auto& origin = compiler->gts.activeInstantiationOrigin;
+                                std::optional<LLVMBackend::ReportingFileScope> atOrigin;
+                                if (origin.valid)
+                                    atOrigin.emplace(compiler, origin.file, origin.line, origin.column);
+                                compiler->LogError(message);
+                            };
                             // 4. Recursive lambda: populate fields of any struct from an IJSON alloca
                             std::function<void(const LLVMBackend::StructData&, llvm::Value*, llvm::Value*)> emitFieldSets;
                             emitFieldSets = [&](const LLVMBackend::StructData& sd, llvm::Value* objPtr, llvm::Value* srcA)
@@ -10733,6 +10858,25 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     return;
                                 }
                                 auto* fatTy = compiler->GetFatPtrType();
+                                // True when the IJSON / IJSONArray fat pointer stored at `slot` has a data object.
+                                auto ifaceNonNull = [&](llvm::Value* slot) -> llvm::Value*
+                                {
+                                    auto* data = compiler->builder->CreateExtractValue(
+                                        compiler->builder->CreateLoad(fatTy, slot), { 1u }, "rset_iface_data");
+                                    return compiler->builder->CreateICmpNE(data,
+                                        llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(data->getType())));
+                                };
+                                // A missing, null or wrong-kind object reads as {}: every field keeps its default.
+                                auto* fieldsBB = compiler->CreateBasicBlock("rset_fields");
+                                auto* fieldsDoneBB = compiler->CreateBasicBlock("rset_fields_done");
+                                compiler->builder->CreateCondBr(ifaceNonNull(srcA), fieldsBB, fieldsDoneBB);
+                                compiler->builder->SetInsertPoint(fieldsBB);
+                                // Kind queries go through IJSONKinds when the source implements it (null otherwise);
+                                // with no implementor in the program there is nothing to cast to.
+                                auto* kindsA = compiler->builder->CreateAlloca(fatTy, nullptr, "rset_kinds");
+                                compiler->builder->CreateStore(compiler->AnyTypeMayProvideInterface("IJSONKinds")
+                                    ? compiler->RebuildInterfaceFatValue(compiler->builder->CreateLoad(fatTy, srcA), "IJSONKinds")
+                                    : llvm::ConstantAggregateZero::get(fatTy), kindsA);
 
                                 for (size_t i = 0; i < sd.StructFields.size(); i++)
                                 {
@@ -10751,19 +10895,79 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     std::string displayName = field.VariableName;
                                     for (const auto& ann : field.Annotations)
                                         if (ann.Name == "JsonName" && !ann.Value.empty()) { displayName = ann.Value; break; }
+                                    if (const std::string wide = Reflect128BitType(compiler, typeName); !field.Pointer && !wide.empty())
+                                    {
+                                        logReflectError(std::format(
+                                            "reflection does not support 128-bit integer field '{}' ('{}') of struct '{}'",
+                                            field.VariableName, wide, SpellType(*compiler, LLVMBackend::TypeAndValue{
+                                                .TypeName = sd.StructType->getName().str() })));
+                                        continue;
+                                    }
 
                                     auto* gep = compiler->CreateCxxFieldGEP(sd, objPtr, (unsigned)i,
                                         field.VariableName + "_ptr");
                                     auto nameNV = compiler->MakeStringLiteralNV(displayName);
 
-                                    // ── int / sized integer ──────────────────────────────────
-                                    if ((typeName == "int" || typeName == "i8" || typeName == "i16" || typeName == "i32" || typeName == "i64" || typeName == "i128"
-                                         || typeName == "u8" || typeName == "u16" || typeName == "u32" || typeName == "u64" || typeName == "u128"
-                                         || typeName == "c8" || typeName == "c16" || typeName == "c32" || typeName == "wchar")
-                                        && !field.Pointer)
+                                    // IJSONKinds code of an integer / enum field: integral and in range for its type,
+                                    // 0x100 | bits signed, 0x200 | bits unsigned (128-bit fields use the 64-bit range).
+                                    auto intKindOf = [&](const std::string& name) -> int
                                     {
-                                        auto* intVal = compiler->CallInterfaceMethod(srcA, "IJSON", "getInt", {nameNV});
-                                        auto* narrowed = compiler->Upconvert(intVal, compiler->GetType(field), false);
+                                        LLVMBackend::TypeAndValue tv;
+                                        tv.TypeName = compiler->GetEnumBackingType(name).empty()
+                                            ? name : compiler->GetEnumBackingType(name);
+                                        auto* ty = compiler->GetType(tv);
+                                        if (!ty->isIntegerTy()) return 1;
+                                        unsigned bits = std::min(ty->getIntegerBitWidth(), 64u);
+                                        return (IsUnsignedReflectInt(tv.TypeName, bits) ? 0x200 : 0x100) | (int)bits;
+                                    };
+                                    const bool isIntField = typeName == "int" || typeName == "i8" || typeName == "i16" || typeName == "i32"
+                                        || typeName == "i64" || typeName == "i128" || typeName == "u8" || typeName == "u16"
+                                        || typeName == "u32" || typeName == "u64" || typeName == "u128" || typeName == "c8"
+                                        || typeName == "c16" || typeName == "c32" || typeName == "wchar";
+                                    const bool isScalarField = !field.Pointer && (isIntField || typeName == "bool"
+                                        || typeName == "float" || typeName == "double" || typeName == "longdouble"
+                                        || typeName == "string" || !compiler->GetEnumBackingType(typeName).empty());
+                                    // A scalar keeps its default unless the key holds a value of its kind
+                                    // (1 number, 2 bool, 3 string); missing, null and wrong-kind all skip.
+                                    llvm::BasicBlock* scalarDoneBB = nullptr;
+                                    if (isScalarField)
+                                    {
+                                        LLVMBackend::NamedVariable kindNV;
+                                        kindNV.Primary = compiler->builder->getInt32(
+                                            typeName == "bool" ? 2 : typeName == "string" ? 3 : intKindOf(typeName));
+                                        kindNV.TypeAndValue.TypeName = "int";
+                                        auto* kindBB = compiler->CreateBasicBlock("rset_kind");
+                                        auto* keyBB = compiler->CreateBasicBlock("rset_key");
+                                        auto* gateBB = compiler->CreateBasicBlock("rset_gate");
+                                        compiler->builder->CreateCondBr(ifaceNonNull(kindsA), kindBB, keyBB);
+                                        compiler->builder->SetInsertPoint(kindBB);
+                                        auto* kindVal = compiler->CallInterfaceMethod(kindsA, "IJSONKinds", "hasKind",
+                                            {nameNV, kindNV});
+                                        auto* kindEnd = compiler->builder->GetInsertBlock();
+                                        compiler->builder->CreateBr(gateBB);
+                                        compiler->builder->SetInsertPoint(keyBB);
+                                        auto* keyVal = compiler->CallInterfaceMethod(srcA, "IJSON", "hasField", {nameNV});
+                                        auto* keyEnd = compiler->builder->GetInsertBlock();
+                                        compiler->builder->CreateBr(gateBB);
+                                        compiler->builder->SetInsertPoint(gateBB);
+                                        auto* hasVal = compiler->builder->CreatePHI(kindVal->getType(), 2, "rset_present");
+                                        llvm::cast<llvm::PHINode>(hasVal)->addIncoming(kindVal, kindEnd);
+                                        llvm::cast<llvm::PHINode>(hasVal)->addIncoming(keyVal, keyEnd);
+                                        auto* setBB = compiler->CreateBasicBlock("rset_has");
+                                        scalarDoneBB = compiler->CreateBasicBlock("rset_has_done");
+                                        compiler->builder->CreateCondBr(hasVal, setBB, scalarDoneBB);
+                                        compiler->builder->SetInsertPoint(setBB);
+                                    }
+
+                                    // ── int / sized integer ──────────────────────────────────
+                                    if (isIntField && !field.Pointer)
+                                    {
+                                        // Widths up to 32 bits read through getInt, wider ones through getInt64.
+                                        auto* fieldTy = compiler->GetType(field);
+                                        auto* intVal = compiler->CallInterfaceMethod(srcA, "IJSON",
+                                            fieldTy->getIntegerBitWidth() <= 32 ? "getInt" : "getInt64", {nameNV});
+                                        auto* narrowed = compiler->builder->CreateIntCast(intVal, fieldTy,
+                                            !IsUnsignedReflectInt(typeName, fieldTy->getIntegerBitWidth()));
                                         compiler->builder->CreateStore(narrowed, gep);
                                     }
                                     // ── bool ─────────────────────────────────────────────────
@@ -10775,9 +10979,12 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     // ── float / double ────────────────────────────────────────
                                     else if ((typeName == "float" || typeName == "double" || typeName == "longdouble") && !field.Pointer)
                                     {
-                                        auto* fVal = compiler->CallInterfaceMethod(srcA, "IJSON", "getFloat", {nameNV});
-                                        if (typeName == "double")
-                                            fVal = compiler->builder->CreateFPCast(fVal, compiler->builder->getDoubleTy());
+                                        // double / longdouble read at double precision; only float narrows.
+                                        auto* fVal = compiler->CallInterfaceMethod(srcA, "IJSON",
+                                            typeName == "float" ? "getFloat" : "getDouble", {nameNV});
+                                        auto* fieldTy = compiler->GetType(field);
+                                        if (fVal->getType() != fieldTy)
+                                            fVal = compiler->builder->CreateFPCast(fVal, fieldTy);
                                         compiler->builder->CreateStore(fVal, gep);
                                     }
                                     // ── string ───────────────────────────────────────────────
@@ -10804,11 +11011,14 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     // Enum values use the same JSON integer representation as their backing type.
                                     else if (!field.Pointer && !compiler->GetEnumBackingType(typeName).empty())
                                     {
-                                        auto* intVal = compiler->CallInterfaceMethod(srcA, "IJSON", "getInt", {nameNV});
                                         auto backingType = compiler->GetEnumBackingType(typeName);
                                         LLVMBackend::TypeAndValue backingTV;
                                         backingTV.TypeName = backingType;
-                                        auto* narrowed = compiler->Upconvert(intVal, compiler->GetType(backingTV), false);
+                                        auto* backingTy = compiler->GetType(backingTV);
+                                        auto* intVal = compiler->CallInterfaceMethod(srcA, "IJSON",
+                                            backingTy->getIntegerBitWidth() <= 32 ? "getInt" : "getInt64", {nameNV});
+                                        auto* narrowed = compiler->builder->CreateIntCast(intVal, backingTy,
+                                            !IsUnsignedReflectInt(backingType, backingTy->getIntegerBitWidth()));
                                         compiler->builder->CreateStore(narrowed, gep);
                                     }
                                     // ── list<T> (value type) ──────────────────────────────────
@@ -10825,18 +11035,24 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         auto* arrVal = compiler->CallInterfaceMethod(srcA, "IJSON", "getArray", {nameNV});
                                         auto* arrAlloca = compiler->builder->CreateAlloca(fatTy, nullptr, "reflect_set_arr");
                                         compiler->builder->CreateStore(arrVal, arrAlloca);
-
-                                        // count = arr.count()
-                                        auto* countVal = compiler->CallInterfaceMethod(arrAlloca, "IJSONArray", "count", {});
-
-                                        // Loop i = 0..count
                                         auto* i32Ty = compiler->builder->getInt32Ty();
                                         auto* idxAlloca = compiler->builder->CreateAlloca(i32Ty, nullptr, "reflect_set_idx");
-                                        compiler->builder->CreateStore(compiler->builder->getInt32(0), idxAlloca);
 
+                                        auto* haveBB = compiler->CreateBasicBlock("rset_arr_have");
                                         auto* condBB = compiler->CreateBasicBlock("rset_arr_cond");
                                         auto* bodyBB = compiler->CreateBasicBlock("rset_arr_body");
                                         auto* afterBB = compiler->CreateBasicBlock("rset_arr_after");
+                                        // A missing, null or wrong-kind array keeps the list's default.
+                                        compiler->builder->CreateCondBr(ifaceNonNull(arrAlloca), haveBB, afterBB);
+                                        compiler->builder->SetInsertPoint(haveBB);
+
+                                        // count = arr.count(); loop i = 0..count
+                                        auto* countVal = compiler->CallInterfaceMethod(arrAlloca, "IJSONArray", "count", {});
+                                        compiler->builder->CreateStore(compiler->builder->getInt32(0), idxAlloca);
+                                        auto* arrKindsA = compiler->builder->CreateAlloca(fatTy, nullptr, "rset_arr_kinds");
+                                        compiler->builder->CreateStore(compiler->AnyTypeMayProvideInterface("IJSONKinds")
+                                            ? compiler->RebuildInterfaceFatValue(compiler->builder->CreateLoad(fatTy, arrAlloca), "IJSONKinds")
+                                            : llvm::ConstantAggregateZero::get(fatTy), arrKindsA);
                                         compiler->builder->CreateBr(condBB);
 
                                         compiler->builder->SetInsertPoint(condBB);
@@ -10855,12 +11071,42 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         listNV.Storage = gep;
                                         listNV.TypeAndValue.TypeName = typeName;
 
-                                        if (elemTypeName == "int" || elemTypeName == "i32")
+                                        LLVMBackend::TypeAndValue elemTV;
+                                        elemTV.TypeName = elemTypeName;
+                                        // Scalar elements follow the scalar field rule: one that is not of the element's
+                                        // kind (integral and in range for integers) is skipped, the rest still fill.
+                                        const bool scalarElem = elemTypeName == "bool" || elemTypeName == "string"
+                                            || elemTypeName == "float" || elemTypeName == "double" || elemTypeName == "longdouble"
+                                            || compiler->GetType(elemTV)->isIntegerTy();
+                                        llvm::BasicBlock* elemNextBB = nullptr;
+                                        if (scalarElem)
                                         {
-                                            auto* v = compiler->CallInterfaceMethod(arrAlloca, "IJSONArray", "getInt", {idxNV});
+                                            LLVMBackend::NamedVariable kindNV;
+                                            kindNV.Primary = compiler->builder->getInt32(elemTypeName == "bool" ? 2
+                                                : elemTypeName == "string" ? 3 : intKindOf(elemTypeName));
+                                            kindNV.TypeAndValue.TypeName = "int";
+                                            auto* kindBB = compiler->CreateBasicBlock("rset_elem_kind");
+                                            auto* setBB = compiler->CreateBasicBlock("rset_elem_set");
+                                            elemNextBB = compiler->CreateBasicBlock("rset_elem_next");
+                                            compiler->builder->CreateCondBr(ifaceNonNull(arrKindsA), kindBB, setBB);
+                                            compiler->builder->SetInsertPoint(kindBB);
+                                            auto* okVal = compiler->CallInterfaceMethod(arrKindsA, "IJSONKinds", "hasKindAt",
+                                                {idxNV, kindNV});
+                                            compiler->builder->CreateCondBr(okVal, setBB, elemNextBB);
+                                            compiler->builder->SetInsertPoint(setBB);
+                                        }
+                                        if (elemTypeName == "int" || elemTypeName == "i8" || elemTypeName == "i16" || elemTypeName == "i32"
+                                            || elemTypeName == "i64" || elemTypeName == "i128" || elemTypeName == "u8" || elemTypeName == "u16"
+                                            || elemTypeName == "u32" || elemTypeName == "u64" || elemTypeName == "u128" || elemTypeName == "c8"
+                                            || elemTypeName == "c16" || elemTypeName == "c32" || elemTypeName == "wchar")
+                                        {
+                                            // Every integer width the writer emits reads back; wider than 32 bits via getInt64.
+                                            auto* elemTy = compiler->GetType(elemTV);
+                                            auto* v = compiler->CallInterfaceMethod(arrAlloca, "IJSONArray",
+                                                elemTy->getIntegerBitWidth() <= 32 ? "getInt" : "getInt64", {idxNV});
                                             LLVMBackend::NamedVariable elemNV;
-                                            elemNV.Primary = v;
-                                            elemNV.TypeAndValue.TypeName = "int";
+                                            elemNV.Primary = compiler->builder->CreateIntCast(v, elemTy, true);
+                                            elemNV.TypeAndValue.TypeName = elemTypeName;
                                             compiler->CreateOverloadedFunctionCall("add", {listNV, elemNV});
                                         }
                                         else if (elemTypeName == "bool")
@@ -10873,10 +11119,14 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         }
                                         else if (elemTypeName == "float" || elemTypeName == "double" || elemTypeName == "longdouble")
                                         {
-                                            auto* v = compiler->CallInterfaceMethod(arrAlloca, "IJSONArray", "getFloat", {idxNV});
+                                            auto* v = compiler->CallInterfaceMethod(arrAlloca, "IJSONArray",
+                                                elemTypeName == "float" ? "getFloat" : "getDouble", {idxNV});
+                                            auto* elemTy = compiler->GetType(elemTV);
+                                            if (v->getType() != elemTy)
+                                                v = compiler->builder->CreateFPCast(v, elemTy);
                                             LLVMBackend::NamedVariable elemNV;
                                             elemNV.Primary = v;
-                                            elemNV.TypeAndValue.TypeName = "float";
+                                            elemNV.TypeAndValue.TypeName = elemTypeName;
                                             compiler->CreateOverloadedFunctionCall("add", {listNV, elemNV});
                                         }
                                         else if (elemTypeName == "string")
@@ -10932,6 +11182,11 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             elemNV.TypeAndValue.TypeName = elemTypeName;
                                             compiler->CreateOverloadedFunctionCall("add", {listNV, elemNV});
                                         }
+                                        if (elemNextBB != nullptr)
+                                        {
+                                            compiler->builder->CreateBr(elemNextBB);
+                                            compiler->builder->SetInsertPoint(elemNextBB);
+                                        }
 
                                         // i++
                                         compiler->builder->CreateStore(
@@ -10951,32 +11206,22 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     // ── nested struct pointer ─────────────────────────────────
                                     else if (field.Pointer && compiler->dataStructures.count(typeName))
                                     {
-                                        auto hasfieldNV = nameNV;
-                                        auto* hasVal = compiler->CallInterfaceMethod(srcA, "IJSON", "hasField", {hasfieldNV});
-                                        auto* thenBB = compiler->CreateBasicBlock("rset_ptr_then");
-                                        auto* mergeBB = compiler->CreateBasicBlock("rset_ptr_merge");
-                                        compiler->builder->CreateCondBr(hasVal, thenBB, mergeBB);
+                                        // No owner exists for a pointee read from JSON.
+                                        logReflectError(std::format(
+                                            "JSON / XML deserialization cannot fill pointer field '{}' of struct '{}'; "
+                                            "only value fields are read",
+                                            field.VariableName, SpellType(*compiler, LLVMBackend::TypeAndValue{
+                                                .TypeName = sd.StructType->getName().str() })));
+                                    }
 
-                                        compiler->builder->SetInsertPoint(thenBB);
-                                        auto* subVal = compiler->CallInterfaceMethod(srcA, "IJSON", "getObject", {nameNV});
-                                        auto* subAlloca = compiler->builder->CreateAlloca(fatTy, nullptr, "reflect_set_subp");
-                                        compiler->builder->CreateStore(subVal, subAlloca);
-
-                                        auto nestedData = compiler->GetDataStructure(typeName);
-                                        auto* newObj = compiler->builder->CreateCall(
-                                            compiler->module->getFunction("__alloc_" + typeName) ?
-                                                compiler->module->getFunction("__alloc_" + typeName) : nullptr,
-                                            {});
-                                        // Simpler: just zero-init an alloca and store pointer
-                                        auto* ptrAlloca = compiler->builder->CreateAlloca(nestedData.StructType, nullptr, "rset_ptr_obj");
-                                        compiler->builder->CreateStore(llvm::Constant::getNullValue(nestedData.StructType), ptrAlloca);
-                                        emitFieldSets(nestedData, ptrAlloca, subAlloca);
-                                        compiler->builder->CreateStore(ptrAlloca, gep);
-                                        compiler->builder->CreateBr(mergeBB);
-
-                                        compiler->builder->SetInsertPoint(mergeBB);
+                                    if (scalarDoneBB)
+                                    {
+                                        compiler->builder->CreateBr(scalarDoneBB);
+                                        compiler->builder->SetInsertPoint(scalarDoneBB);
                                     }
                                 }
+                                compiler->builder->CreateBr(fieldsDoneBB);
+                                compiler->builder->SetInsertPoint(fieldsDoneBB);
                             };
 
                             // 5. Get obj pointer
@@ -11794,7 +12039,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             // offset 0), so the load needs the FIELD type or it reads the union.
                             // APGARF: a C++ function reference member's Storage IS the code address
                             // (its referent), not the address of a pointer slot; loading it reads code.
-                            if (namedVar.Storage != nullptr && namedVar.Storage == namedVar.Primary
+                            if (namedVar.CxxFunctionReferenceStorageIsCode && namedVar.Storage != nullptr)
+                                funcPtr = namedVar.Storage;
+                            else if (namedVar.Storage != nullptr && namedVar.Storage == namedVar.Primary
                                 && namedVar.TypeAndValue.IsFunctionPointer && !namedVar.TypeAndValue.Pointer)
                                 funcPtr = namedVar.Storage;
                             else if (namedVar.Storage != nullptr && namedVar.UnionFieldType != nullptr)
@@ -11818,7 +12065,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 && namedVar.TypeAndValue.Pointer
                                 && !namedVar.TypeAndValue.IsCxxRefToPointer
                                 && !namedVar.TypeAndValue.ElemPointer
-                                && !Compiler(ctx)->IsCxxFunctionCallResultArgument(namedVar))
+                                && !Compiler(ctx)->IsCxxFunctionCallResultArgument(namedVar)
+                                && !namedVar.IsCxxFunctionReferenceValue)
                                 funcPtr = Compiler(ctx)->CreateLoad(
                                     Compiler(ctx)->BuildThinFnPtrType(funcPtrTV), funcPtr);
 
@@ -13059,6 +13307,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     argVar.OriginalArgumentType = argNV.TypeAndValue;
                                     argVar.HasOriginalArgumentType = true;
                                     argVar.IsCxxFunctionReferenceValue = argNV.IsCxxFunctionReferenceValue;
+                                    argVar.CxxFunctionReferenceStorageIsCode =
+                                        argNV.CxxFunctionReferenceStorageIsCode;
                                     argVar.IsTopLevelConst = argNV.IsTopLevelConst;
                                     // Named-argument binding uses the INTERFACE's declared parameter
                                     // names, not the implementor's - matches virtual dispatch.
@@ -13080,6 +13330,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     argVar.TernaryTempAlreadyRegistered = argNV.TernaryTempAlreadyRegistered;
                                     argVar.ConditionalMoveSources = argNV.ConditionalMoveSources;
                                     argVar.Storage = argNV.Storage;
+                                    // A bitfield lvalue has no Storage: keep its word so a non-const reference refuses it.
+                                    argVar.BitfieldStorage = argNV.BitfieldStorage;
                                     argVar.IsStaticLocal = argNV.IsStaticLocal;
                                     argVar.MoveSourcePathKey = argNV.MoveSourcePathKey;
                                     argVar.AddressedUniqueSlot = argNV.AddressedUniqueSlot;
@@ -13119,6 +13371,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     argVar.UncopyableStructLastUse = argNV.UncopyableStructLastUse;
                                     argVar.CxxLvalueKind =
                                         CxxArgumentLvalueKind(namedArgument->assignmentExpression());
+                                    // Syntax lvalue plus a bit-field word (or a join of bit-field arms): no address.
+                                    argVar.IsBitfieldLvalue = argVar.CxxLvalueKind == 1
+                                        && (argNV.IsBitfieldLvalue || argNV.BitfieldStorage != nullptr);
                                     auto stringLiteral = StringLiteralExpressionValue(
                                         namedArgument->assignmentExpression());
                                     argVar.IsStringLiteral = argNV.IsStringLiteral
@@ -15242,7 +15497,14 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         cxxTernaryCallPrefixIncompatible_,
                                         !priorArgsHaveValidConversions);
                                     std::optional<DeclExpectedTypeScope> argExpectedScope;
+                                    const std::string expectedArgType =
+                                        Compiler(ctx)->ResolveTypeAlias(ternaryArgDest.TypeName);
+                                    const bool suppressFloatLiteralContext = !uniqueResolvedCallCandidate
+                                        && !ternaryArgDest.Pointer
+                                        && (expectedArgType == "float" || expectedArgType == "double");
                                     argExpectedScope.emplace(&declExpectedType, ternaryArgDest, true);
+                                    llvm::SaveAndRestore<bool> expectedFloatLiteralContextScope(
+                                        suppressExpectedFloatLiteralContext_, suppressFloatLiteralContext);
                                     // One candidate: its parameter is the argument's proven destination.
                                     CallArgumentScope callArgumentScope(inCallArgument_, ternaryCallArgumentDepth_,
                                         callArgDestinationUnique_, uniqueResolvedCallCandidate
@@ -15274,9 +15536,11 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         cxxDirectConstructionArgument_ != nullptr
                                         && SoleCxxConstructionPostfix(cxxDirectConstructionArgument_) == ctx
                                         && Compiler(ctx)->IsForeignCxxClassWithConstructors(functionName);
-                                    // T418: an unbound C++ free wrapper is a C++ call too, so a `default` arm joins as it does bound.
+                                    // T418: an unbound C++ free wrapper is a C++ call too, so a `default` arm joins as it
+                                    // does bound, and a comma list is a C++ comma expression (COMMALV).
                                     const bool cxxCallArgument = funcSym != nullptr ? funcSym->IsCxx
-                                        : (cxxFreeWrapper && HasDefaultOnlyTernaryArm(argumentExpression))
+                                        : (cxxFreeWrapper && (HasDefaultOnlyTernaryArm(argumentExpression)
+                                            || IsCommaListArgument(argumentExpression)))
                                             || Compiler(ctx)->HasCxxFunctionTemplate(functionName)
                                             || (structVar.BaseType != nullptr
                                                 && Compiler(ctx)->HasCxxFunctionTemplateMember(
@@ -16531,6 +16795,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     argVar.OriginalArgumentType = argNV.TypeAndValue;
                                     argVar.HasOriginalArgumentType = true;
                                     argVar.IsCxxFunctionReferenceValue = argNV.IsCxxFunctionReferenceValue;
+                                    argVar.CxxFunctionReferenceStorageIsCode =
+                                        argNV.CxxFunctionReferenceStorageIsCode;
                                     argVar.ArithNarrowWidth = argNV.ArithNarrowWidth;
                                     argVar.AddressedUniqueSlot = argNV.AddressedUniqueSlot;
                                     argVar.AddressedUniqueTypeName = argNV.AddressedUniqueTypeName;
@@ -16588,6 +16854,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     argVar.MovedFields = argNV.MovedFields;
                                     // Propagate storage and ownership so move-param zeroing works at the call site.
                                     argVar.Storage = argNV.Storage;
+                                    // A bitfield lvalue has no Storage: keep its word so a non-const reference refuses it.
+                                    argVar.BitfieldStorage = argNV.BitfieldStorage;
                                     argVar.IsStaticLocal = argNV.IsStaticLocal;
                                     argVar.MoveSourcePathKey = argNV.MoveSourcePathKey;
                                     argVar.IsOwning = argNV.IsOwning;
@@ -16617,6 +16885,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     argVar.UncopyableStructLastUse = argNV.UncopyableStructLastUse;
                                     argVar.CxxLvalueKind =
                                         CxxArgumentLvalueKind(namedArgument->assignmentExpression());
+                                    // Syntax lvalue plus a bit-field word (or a join of bit-field arms): no address.
+                                    argVar.IsBitfieldLvalue = argVar.CxxLvalueKind == 1
+                                        && (argNV.IsBitfieldLvalue || argNV.BitfieldStorage != nullptr);
                                     auto stringLiteral = StringLiteralExpressionValue(
                                         namedArgument->assignmentExpression());
                                     argVar.IsStringLiteral = argNV.IsStringLiteral
@@ -17730,6 +18001,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 std::string templateError;
                                 std::string registeredName;
                                 bool requested = false;
+                                bool inheritedBraceMember = false;
                                 decltype(arguments) memberBraceFallbackArguments;
                                 decltype(cxxBraceArguments) memberBraceFallbackBraces;
                                 if (isTemplate && !owner.empty() && cxxExplicitTemplateArgs.empty()
@@ -17763,7 +18035,11 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         requested = compiler->RequestCxxBraceFunction(
                                             functionName, owner, memberName, arguments,
                                             cxxBraceArguments, templateError);
-                                        if (requested) templateError.clear();
+                                        if (requested)
+                                        {
+                                            templateError.clear();
+                                            registeredName = compiler->LastCxxBraceFunctionWrapper();
+                                        }
                                     }
                                     const bool hasCxxEnumIdentityArgument = std::any_of(
                                         arguments.begin(), arguments.end(), [&](const auto& arg) {
@@ -17823,6 +18099,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             arguments = std::move(memberBraceFallbackArguments);
                                             cxxBraceArguments = std::move(memberBraceFallbackBraces);
                                             templateError.clear();
+                                            registeredName = compiler->LastCxxBraceFunctionWrapper();
                                         }
                                         else templateError = templateFailure;
                                     }
@@ -17831,9 +18108,13 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 {
                                     if (cxxExplicitTemplateArgs.empty())
                                     {
+                                        // DIAGARG r2: an inherited member tries the clang-picked member route below first.
                                         requested = compiler->RequestCxxBraceFunction(
                                             functionName, owner, memberName, arguments,
-                                            cxxBraceArguments, templateError);
+                                            cxxBraceArguments, templateError, false,
+                                            &inheritedBraceMember);
+                                        // DIRECTBR: the call binds the wrapper this request registered.
+                                        if (requested) resolvedName = compiler->LastCxxBraceFunctionWrapper();
                                     }
                                     if (!requested && freeBraceCall && templateError.empty())
                                     {
@@ -17866,6 +18147,20 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     // Any other refusal keeps the member path's own diagnostic.
                                     else if (compiler->LastCxxBraceLifetimeRefused())
                                         templateError = memberBraceError;
+                                }
+                                // DIAGARG r2: that route failing, the base's declared member names the refusal.
+                                if (!requested && inheritedBraceMember && !compiler->LastCxxBraceLifetimeRefused())
+                                {
+                                    std::string inheritedError;
+                                    requested = compiler->RequestCxxBraceFunction(
+                                        functionName, owner, memberName, arguments,
+                                        cxxBraceArguments, inheritedError);
+                                    if (requested)
+                                    {
+                                        templateError.clear();
+                                        if (!isTemplate) resolvedName = compiler->LastCxxBraceFunctionWrapper();
+                                        else registeredName = compiler->LastCxxBraceFunctionWrapper();
+                                    }
                                 }
                                 if (!requested && isTemplate && cxxFreeFunction
                                     && cxxBraceArguments.empty())
@@ -19917,6 +20212,37 @@ std::vector<FormatPart> WalkFormatStringLiteral(const std::string& rawText, size
     return parts;
 }
 
+// One {expr} interpolation segment re-parsed as an assignmentExpression. ParseFormatString and
+// ForEachInterpolationSegmentTree build it the same way, so codegen and the capture scans agree.
+struct InterpolationSegmentParse
+{
+    antlr4::ANTLRInputStream input;
+    CFlatLexer lexer;
+    antlr4::CommonTokenStream tokens;
+    CFlatParser parser;
+    CFlatParser::AssignmentExpressionContext* expr = nullptr;
+
+    InterpolationSegmentParse(const std::string& text, const LLVMBackend* compiler, bool quietLexer)
+        : input(text), lexer(&input), tokens(&lexer), parser(&tokens)
+    {
+        if (quietLexer) lexer.removeErrorListeners();
+        parser.removeErrorListeners(); // callers emit their own targeted diagnostic
+        auto localize = compiler != nullptr ? compiler->MakeDiagnosticLocalizer()
+            : std::function<std::string(std::string, std::vector<std::string>)>(
+                [](std::string message, std::vector<std::string>) { return message; });
+        parser.setErrorHandler(std::make_shared<CFlatErrorStrategy>(std::move(localize)));
+        expr = parser.assignmentExpression();
+        NormalizeForInitTree(parser, expr);
+    }
+
+    // The braces enclose exactly one complete expression.
+    bool Complete()
+    {
+        return parser.getNumberOfSyntaxErrors() == 0
+            && parser.getCurrentToken()->getType() == cflat::kTokenEOF;
+    }
+};
+
 } // namespace
 
 bool MainListener::HasInterpolation(const std::string& rawText) {
@@ -19964,6 +20290,28 @@ bool HasInterpolationSegment(const std::string& rawText) {
         return false;
     }
 
+void ForEachInterpolationSegmentTree(CFlatParser::PrimaryExpressionContext* primary,
+                                     const LLVMBackend* compiler,
+                                     const std::function<void(antlr4::tree::ParseTree*)>& visit)
+{
+    if (primary == nullptr) return;
+    for (auto* literal : primary->StringLiteral())
+    {
+        const std::string rawText = literal->getText();
+        // A literal without '{' has no segment: no walk, no re-parse.
+        if (rawText.find('{') == std::string::npos || IsRawStringLiteralText(rawText)) continue;
+        const size_t quote = rawText.find('"');
+        if (quote == std::string::npos || rawText.size() <= quote + 1) continue;
+        for (const auto& part : WalkFormatStringLiteral(rawText, quote + 1, rawText.size() - 1))
+        {
+            if (part.kind != FormatPartKind::Segment) continue;
+            InterpolationSegmentParse segment(
+                rawText.substr(part.begin + 1, part.end - part.begin - 2), compiler, true);
+            if (segment.Complete()) visit(segment.expr);
+        }
+    }
+}
+
 llvm::Value* MainListener::ParseFormatString(CFlatParser::PrimaryExpressionContext* ctx, const std::string& rawText) {
         return ParseFormatString(ctx, std::vector<std::string>{ rawText });
     }
@@ -20006,7 +20354,7 @@ llvm::Value* MainListener::ParseFormatString(CFlatParser::PrimaryExpressionConte
             {
                 if (litAccum.empty()) return;
                 std::string quoted = "\"" + litAccum + "\"";
-                std::string text = ProcessRawText(quoted);
+                std::string text = ProcessRawText(quoted, ctx);
                 auto* gv = compiler->CreateGlobalString("fmtlit", text);
                 auto* len = compiler->builder->getInt32(static_cast<int32_t>(text.size()));
                 segments.push_back({ gv, len });
@@ -20040,24 +20388,15 @@ llvm::Value* MainListener::ParseFormatString(CFlatParser::PrimaryExpressionConte
                 const std::string exprText = rawText.substr(part.begin + 1, part.end - part.begin - 2);
                 flushLiteral();
 
-                // Re-parse the expression text
-                antlr4::ANTLRInputStream exprInput(exprText);
-                CFlatLexer exprLexer(&exprInput);
-                antlr4::CommonTokenStream exprTokens(&exprLexer);
-                CFlatParser exprParser(&exprTokens);
-                exprParser.removeErrorListeners(); // we emit our own targeted diagnostic
-                auto localizeMessage = compilerLLVM->MakeDiagnosticLocalizer();
-                exprParser.setErrorHandler(std::make_shared<CFlatErrorStrategy>(localizeMessage));
-                auto* exprCtx = exprParser.assignmentExpression();
-                NormalizeForInitTree(exprParser, exprCtx);
+                InterpolationSegmentParse segment(exprText, compilerLLVM, false);
+                auto* exprCtx = segment.expr;
 
                 // The braces must enclose exactly one complete expression. Leftover tokens
                 // or syntax errors mean this was almost certainly not meant as interpolation
                 // (e.g. embedded HLSL/JSON/code with literal braces). Emit a targeted hint
                 // instead of letting the partial parse fail later as a confusing
                 // "undefined variable" at a synthetic location.
-                if (exprParser.getNumberOfSyntaxErrors() > 0
-                    || exprParser.getCurrentToken()->getType() != cflat::kTokenEOF)
+                if (!segment.Complete())
                 {
                     std::string shown = exprText.size() > 40 ? exprText.substr(0, 40) + "..." : exprText;
                     LogErrorContext(ctx, std::format(
@@ -20089,11 +20428,40 @@ llvm::Value* MainListener::ParseFormatString(CFlatParser::PrimaryExpressionConte
                     // Call operator string to convert to string struct
                     LLVMBackend::NamedVariable arg = nv;
                     arg.TypeAndValue.VariableName = "";
-                    auto* strVal = compiler->CreateOverloadedFunctionCall("operator string", { arg });
-                    if (!strVal)
+                    // An untyped rvalue (`{7}`, `{true}`, `{-3}`) arrives with no BaseType or identity,
+                    // so scoring cannot width-rank it; a typed operand (`{(ulong)7}`) is left as is.
+                    if (arg.TypeAndValue.TypeName.empty() && arg.BaseType == nullptr
+                        && arg.Primary != nullptr
+                        && (arg.Primary->getType()->isIntegerTy()
+                            || arg.Primary->getType()->isFloatingPointTy()))
+                        arg.BaseType = arg.Primary->getType();
+                    // An untyped integer narrower than int is C's int (`-3` lowers as i8).
+                    if (arg.TypeAndValue.TypeName.empty() && arg.LiteralIdentity.empty()
+                        && arg.InferSourceTypeName.empty() && arg.BaseType != nullptr
+                        && arg.BaseType->isIntegerTy() && !arg.BaseType->isIntegerTy(1)
+                        && arg.BaseType->getIntegerBitWidth() < 32)
+                        arg.LiteralIdentity = "int";
+                    llvm::Value* strVal = nullptr;
                     {
-                        compiler->LogError("no operator string for expression in format string: " + exprText);
-                        return nullptr;
+                        const auto* literalStart = ctx->getStart();
+                        LLVMBackend::ReportingFileScope formatSite(
+                            compiler, {}, literalStart->getLine(), literalStart->getCharPositionInLine());
+                        // char and the 8/16-bit integers take one-overload core hooks: a shared
+                        // overload set ties on their identity-less prvalues and picks the first one.
+                        const std::string& argTypeName = arg.TypeAndValue.TypeName;
+                        const char* narrowHook = argTypeName == "char" ? "_fmtChar"
+                            : argTypeName == "i8" ? "_fmtI8"
+                            : argTypeName == "u8" ? "_fmtU8"
+                            : (argTypeName == "i16" || argTypeName == "short") ? "_fmtI16"
+                            : (argTypeName == "u16" || argTypeName == "ushort") ? "_fmtU16"
+                            : nullptr;
+                        strVal = compiler->CreateOverloadedFunctionCall(
+                            narrowHook != nullptr ? narrowHook : "operator string", { arg });
+                        if (!strVal)
+                        {
+                            compiler->LogError("no operator string for expression in format string: " + exprText);
+                            return nullptr;
+                        }
                     }
                     ptr = compiler->builder->CreateExtractValue(strVal, { 0u });
                     len = compiler->builder->CreateAnd(
@@ -20251,6 +20619,9 @@ std::vector<MainListener::CaptureInfo> MainListener::CollectLambdaCaptures(
         for (antlr4::tree::ParseTree* node = bodyCtx;
              node != nullptr && rootLambda == nullptr; node = node->parent)
             rootLambda = dynamic_cast<CFlatParser::LambdaExpressionContext*>(node);
+        // Set while walking a re-parsed {expr} segment: the string literal that holds it, which
+        // stands in for the segment's position in the lambda body (its tree has no parent link).
+        CFlatParser::PrimaryExpressionContext* segmentHost = nullptr;
         std::function<void(antlr4::tree::ParseTree*, const std::set<std::string>&)> walk =
             [&](antlr4::tree::ParseTree* node, const std::set<std::string>& shadowed)
         {
@@ -20284,7 +20655,9 @@ std::vector<MainListener::CaptureInfo> MainListener::CollectLambdaCaptures(
                     std::string name = gi->Identifier()->getText();
                     bool localBinding = lambdaParamNames.count(name) || shadowed.count(name);
                     if (!localBinding && !seenNames.count(name))
-                        localBinding = LambdaLocallyBindsName(rootLambda, primary, name);
+                        localBinding = LambdaLocallyBindsName(rootLambda, primary, name)
+                            || (segmentHost != nullptr
+                                && LambdaLocallyBindsName(rootLambda, segmentHost, name));
                     // NOTE: functionTable / dataStructures are deliberately NOT excluded
                     // here. A local variable or parameter shadows a same-named function,
                     // method, or struct, so the enclosing-scope binding lookup below is the
@@ -20345,7 +20718,8 @@ std::vector<MainListener::CaptureInfo> MainListener::CollectLambdaCaptures(
                                             const auto thisPtr = compiler->GetThisPointer();
                                             const std::string owner = !thisPtr.TypeAndValue.TypeName.empty()
                                                 ? thisPtr.TypeAndValue.TypeName
-                                                : EnclosingAggregateScopeFromContext(compiler, primary);
+                                                : EnclosingAggregateScopeFromContext(compiler,
+                                                    segmentHost != nullptr ? segmentHost : primary);
                                             auto hasInstanceMethod = [&](const std::string& key)
                                             {
                                                 auto methods = compiler->functionTable.find(key);
@@ -20374,6 +20748,13 @@ std::vector<MainListener::CaptureInfo> MainListener::CollectLambdaCaptures(
                             captureThis();
                     }
                 }
+                // An interpolated literal's {expr} segments are uses of this body too.
+                ForEachInterpolationSegmentTree(primary, compiler, [&](antlr4::tree::ParseTree* segment) {
+                    auto* savedHost = segmentHost;
+                    if (segmentHost == nullptr) segmentHost = primary;
+                    walk(segment, shadowed);
+                    segmentHost = savedHost;
+                });
             }
 
             for (size_t i = 0; i < node->children.size(); i++)
@@ -21336,6 +21717,16 @@ LLVMBackend::NamedVariable MainListener::ParseTupleExpression(CFlatParser::Tuple
             // C++ parses `(a, b)` as a comma expression in a call argument. The grammar uses
             // tupleExpression for that shape, so lower it to the last operand in this context.
             LLVMBackend::NamedVariable result;
+            // A C++ class or enum operand may select a user `operator,` ([over.match.oper]).
+            auto commaOverloadable = [&](const LLVMBackend::NamedVariable& nv, llvm::Value* v) {
+                return !nv.TypeAndValue.Pointer && !nv.TypeAndValue.IsArrayView
+                    && CxxCommaOperatorDeclared(nv.TypeAndValue.TypeName, v);
+            };
+            // `(a, b, c)` is `((a, b), c)`: the running left operand stays live until the next one
+            // shows whether a user `operator,` takes it.
+            LLVMBackend::NamedVariable left;
+            llvm::Value* leftValue = nullptr;
+            bool leftBare = false;
             for (size_t i = 0; i < entries.size(); ++i)
             {
                 auto* assignment = entries[i]->assignmentExpression();
@@ -21347,19 +21738,60 @@ LLVMBackend::NamedVariable MainListener::ParseTupleExpression(CFlatParser::Tuple
                     ? operand.Primary : LoadNamedVariable(operand);
                 if (value == nullptr) return {};
                 ProcessPlusPlus();
+                if (leftValue != nullptr)
+                {
+                    std::optional<LLVMBackend::NamedVariable> overloaded;
+                    if (commaOverloadable(left, leftValue) || commaOverloadable(operand, value))
+                    {
+                        // Clang decides every pair with a class operand; its built-in pick and an enum-only
+                        // pair with no viable operator take the native lowering below.
+                        bool builtin = false;
+                        overloaded = TryCxxCommaOperator(ctx, left, leftValue, operand, value, builtin);
+                        if (!overloaded && !builtin
+                            && (leftValue->getType()->isStructTy() || value->getType()->isStructTy()))
+                        {
+                            LogErrorContext(entries[i], "cannot resolve the C++ 'operator,' of this comma "
+                                "expression in a C++ call argument; evaluate it before the call");
+                            return {};
+                        }
+                    }
+                    if (overloaded)
+                    {
+                        if (!discarded) return *overloaded;
+                        left = *overloaded;
+                        leftValue = left.Primary != nullptr ? left.Primary : LoadNamedVariable(left);
+                        leftBare = false;
+                        if (leftValue == nullptr) return {};
+                        continue;
+                    }
+                    RegisterDiscardedOwningStructTemp(left, leftBare);
+                }
                 if (discarded)
                 {
-                    RegisterDiscardedOwningStructTemp(operand, bareExpr);
+                    left = operand;
+                    leftValue = value;
+                    leftBare = bareExpr;
                     continue;
                 }
-                // A comma ending in an lvalue or an anonymous-enum value (enumerator or macro of
-                // one) keeps master's refusal: this lowering carries no C++ category or enum identity.
-                if ((operand.Storage != nullptr && !operand.IsRvalue && !operand.IsCxxMacroGlobal)
-                    || compiler->IsUnnamedEnumValue(operand) || compiler->IsUnnamedEnumMacro(operand))
+                const bool lvalueOperand = operand.Storage != nullptr && !operand.IsRvalue
+                    && !operand.IsCxxMacroGlobal;
+                const bool anonEnumOperand = compiler->IsUnnamedEnumValue(operand)
+                    || compiler->IsUnnamedEnumMacro(operand);
+                // An lvalue / unnamed-enum prvalue is the comma's result as is (clang: same object,
+                // category and enum identity), so `T&` writes through and `const T&` binds it uncopied.
+                if (lvalueOperand || anonEnumOperand)
                 {
-                    LogErrorContext(ctx, "a comma expression ending in a variable or an anonymous-enum "
-                        "value cannot be passed to a C++ call");
-                    return {};
+                    // A class object stays addressed by its slot, like a direct argument.
+                    if (operand.Primary == nullptr && !value->getType()->isAggregateType())
+                        operand.Primary = value;
+                    result = std::move(operand);
+                    continue;
+                }
+                // A class prvalue keeps its temporary, so a by-value parameter takes it uncopied as clang does.
+                if (operand.Storage != nullptr && value->getType()->isAggregateType())
+                {
+                    result = std::move(operand);
+                    continue;
                 }
                 operand.Primary = value;
                 operand.BaseType = value->getType();
@@ -22106,7 +22538,7 @@ llvm::Value* MainListener::ParseElementExpression(CFlatParser::ElementExpression
             {
                 // attr="literal" is a static string; use attr={expr} for interpolation
                 // or any dynamic value.
-                std::string processed = ProcessRawText(sl->getText(), /*foldBraces=*/true);
+                std::string processed = ProcessRawText(sl->getText(), sl, /*foldBraces=*/true);
                 llvm::Value* litVal = compiler->CreateGlobalString("", processed);
                 rightNV.Primary = litVal;
                 rightNV.BaseType = litVal ? litVal->getType() : nullptr;
@@ -22708,11 +23140,33 @@ llvm::Value* MainListener::ParsePrimaryExpression(CFlatParser::PrimaryExpression
 
             if (type.TypeName.empty())
             {
-                if (auto* ue = tryGetUnaryExpression(expressionCtx))
+                auto* ue = tryGetUnaryExpression(expressionCtx);
+                if (ue != nullptr || expressionCtx->assignmentExpression() != nullptr)
                 {
-                    // The operand is unevaluated: its type only, no calls or side effects.
-                    auto namedVar = EvaluateOperandTypeOnly([&]() { return ParseUnaryExpression(ue); });
+                    // The operand is unevaluated: its type only, no calls or side effects. A ternary,
+                    // binary or cast operand is typed whole, as `auto v = <expr>;` deduces it.
+                    std::string arithIdentity;
+                    auto namedVar = EvaluateOperandTypeOnly([&]() {
+                        auto value = ue != nullptr ? ParseUnaryExpression(ue)
+                            : ParseAssignmentExpressionNamed(expressionCtx->assignmentExpression());
+                        arithIdentity = value.CxxArithIdentity;
+                        return value;
+                    });
                     type = namedVar.Type;
+                    // T58, as the auto declaration: `l + 1` on a `long` spells `long`, not `i64`.
+                    if (!arithIdentity.empty() && namedVar.ValueType != nullptr
+                        && namedVar.ValueType->isIntegerTy()
+                        && AutoIdentityIsExpressionType(expressionCtx->assignmentExpression(),
+                                                        arithIdentity, type.TypeName))
+                    {
+                        LLVMBackend::TypeAndValue probe;
+                        probe.TypeName = arithIdentity;
+                        if (compiler->GetType(probe) == namedVar.ValueType)
+                        {
+                            type = LLVMBackend::TypeAndValue{};
+                            type.TypeName = arithIdentity;
+                        }
+                    }
                     // A narrow string literal carries no type name; it is a `(const char)*` (R11).
                     if (type.TypeName.empty() && namedVar.IsStringLiteral)
                     {
@@ -22729,6 +23183,10 @@ llvm::Value* MainListener::ParsePrimaryExpression(CFlatParser::PrimaryExpression
                 // for u32, "i8" for char) - the signedness is not recoverable here.
                     if ((type.TypeName == "auto" || type.TypeName.empty()) && namedVar.BaseType != nullptr)
                         type.TypeName = LLVMTypeToTypeName(namedVar.BaseType);
+                    // A bare scalar literal carries only its value type (`2` is an i8, as auto deduces).
+                    if ((type.TypeName == "auto" || type.TypeName.empty()) && namedVar.ValueType != nullptr
+                        && !namedVar.ValueType->isPointerTy())
+                        type.TypeName = LLVMTypeToTypeName(namedVar.ValueType);
                 }
             }
 
@@ -22901,7 +23359,7 @@ llvm::Value* MainListener::ParsePrimaryExpression(CFlatParser::PrimaryExpression
                 {
                     std::string processed;
                     for (const auto& text : literalTexts)
-                        processed += ProcessRawText(text, /*foldBraces=*/true);
+                        processed += ProcessRawText(text, ctx, /*foldBraces=*/true);
                     return compiler->CreateGlobalString("", processed);
                 }
 
@@ -22952,7 +23410,7 @@ llvm::Value* MainListener::ParsePrimaryExpression(CFlatParser::PrimaryExpression
             {
                 if (HasInterpolation(rawText))
                     return ParseFormatString(ctx, rawText);
-                std::string processed = ProcessRawText(rawText, /*foldBraces=*/true);
+                std::string processed = ProcessRawText(rawText, ctx, /*foldBraces=*/true);
                 return compiler->CreateGlobalString("", processed);
             }
             if (HasInterpolation(rawText))
@@ -23008,7 +23466,9 @@ llvm::Value* MainListener::ParsePrimaryExpression(CFlatParser::PrimaryExpression
             else
             {
                 std::string constantRaw = constant->getText();
-                auto number = ParseNumberConstant(constantRaw);
+                const bool forceDouble = doubleContextFloatLiterals_.count(ctx) != 0
+                    || foldContextFloatLiterals_.count(ctx) != 0;
+                auto number = ParseNumberConstant(constantRaw, forceDouble);
                 auto value = compiler->CreateConstant(number);
                 return value;
             }
@@ -23882,7 +24342,9 @@ LLVMBackend::NamedVariable MainListener::ParseIdentifier(antlr4::tree::TerminalN
                             llvm::APInt(intTy->getBitWidth(), static_cast<uint64_t>(constValue),
                                         false, true));
                         // A native const keeps its storage: '&G' and the write refusal need it.
-                        if (!compiler->IsNativeConstGlobal(globalNV))
+                        // A C header static const keeps its private copy for '&G' as well.
+                        if (!compiler->IsNativeConstGlobal(globalNV)
+                            && !compiler->IsCHeaderStaticGlobal(globalNV.Storage))
                         {
                             globalNV.CxxFoldedConstGlobal = llvm::dyn_cast<llvm::GlobalVariable>(globalNV.Storage);
                             globalNV.Storage = nullptr;
@@ -24190,18 +24652,23 @@ LLVMBackend::NamedVariable MainListener::ParseIdentifier(antlr4::tree::TerminalN
         return {};
     }
 
+// C17 6.4.4.4: a hex escape takes the maximal run of hex digits. The value saturates above
+// 0xFF so a long run cannot overflow; the caller refuses an out-of-range value.
+static size_t ReadHexEscapeDigits(std::string::const_iterator& itr, const std::string::const_iterator& end,
+                                  uint32_t& value)
+{
+    size_t count = 0;
+    value = 0;
+    for (; itr != end && HexDigitValue(*itr) < 16; ++itr, ++count)
+        if (value <= 0xFF) value = value * 16 + HexDigitValue(*itr);
+    return count;
+}
+
 static char ProcessEscapeChar(std::string::const_iterator& itr, const std::string::const_iterator& end) {
         if (itr == end)
             return '\\';
 
         char esc = *itr++;
-        if (esc == 'x' || esc == 'X')
-        {
-            std::string hex;
-            while (itr != end && *itr != '\'' && *itr != '"')
-                hex += *itr++;
-            return static_cast<char>(std::stoi(hex, nullptr, 16));
-        }
         // Octal escape: 1-3 octal digits (\0, \033, \177, etc.).
         if (esc >= '0' && esc <= '7')
         {
@@ -24237,12 +24704,35 @@ uint32_t MainListener::ParseCharLiteral(const std::string& text) {
         return DecodeLiteralScalar(begin, end);
     }
 
-std::string DecodeStringLiteralToken(const std::string& rawText, bool foldBraces) {
+// Plain char is 8-bit signed, as codegen truncates it; a code point above 0xff is refused.
+// Prefixed forms keep the decoded code point.
+std::optional<int64_t> ScannerCharLiteralLeaf(const std::string& text)
+{
+        const bool plain = !text.empty() && text.front() == '\'';
+        const bool prefixed = text.size() > 1 && text[1] == '\''
+            && (text[0] == 'L' || text[0] == 'u' || text[0] == 'U');
+        if (!plain && !prefixed) return std::nullopt;
+        auto begin = text.begin() + text.find('\'') + 1;
+        auto end = text.end() - 1;
+        const uint32_t code = DecodeLiteralScalar(begin, end);
+        if (plain)
+        {
+            if (code > 0xff) return std::nullopt;
+            return static_cast<int8_t>(static_cast<uint8_t>(code));
+        }
+        if (code > static_cast<uint32_t>(INT32_MAX)) return std::nullopt;
+        return static_cast<int64_t>(code);
+    }
+
+std::string DecodeStringLiteralToken(const std::string& rawText, bool foldBraces, std::string& escapeError) {
         if (IsRawStringLiteralText(rawText))
             return RawStringContents(rawText);
 
         const size_t quote = rawText.find('"');
         if (quote == std::string::npos || rawText.empty()) return {};
+        // Narrow (no prefix or u8) hex escapes must fit one byte; wide keep their prior value.
+        const std::string prefix = rawText.substr(0, quote);
+        const bool narrow = prefix.empty() || prefix == "u8";
         const size_t end = rawText.size() - 1;
         const auto endIter = rawText.cbegin() + end;
         std::string output;
@@ -24265,8 +24755,8 @@ std::string DecodeStringLiteralToken(const std::string& rawText, bool foldBraces
                     output.clear();
                     auto appendDecodedSpan = [&](size_t begin, size_t stop)
                     {
-                        std::string quoted = "\"" + rawText.substr(begin, stop - begin) + "\"";
-                        output += DecodeStringLiteralToken(quoted, /*foldBraces=*/false);
+                        std::string quoted = prefix + "\"" + rawText.substr(begin, stop - begin) + "\"";
+                        output += DecodeStringLiteralToken(quoted, /*foldBraces=*/false, escapeError);
                     };
                     for (const auto& part : parts)
                     {
@@ -24285,6 +24775,7 @@ std::string DecodeStringLiteralToken(const std::string& rawText, bool foldBraces
                             output += '}';
                             break;
                         }
+                        if (!escapeError.empty()) return output;
                     }
                     return output;
                 }
@@ -24298,6 +24789,22 @@ std::string DecodeStringLiteralToken(const std::string& rawText, bool foldBraces
                     auto escape = itr - 1;
                     AppendUtf8Scalar(output, DecodeLiteralScalar(escape, endIter));
                     itr = escape;
+                }
+                else if (itr != endIter && *itr == 'x')
+                {
+                    ++itr;
+                    uint32_t value = 0;
+                    if (ReadHexEscapeDigits(itr, endIter, value) == 0)
+                    {
+                        escapeError = "\\x used with no following hex digits";
+                        return output;
+                    }
+                    if (narrow && value > 0xFF)
+                    {
+                        escapeError = "hex escape sequence out of range";
+                        return output;
+                    }
+                    output += static_cast<char>(value);
                 }
                 else output += ProcessEscapeChar(itr, endIter);
             }
@@ -24317,8 +24824,21 @@ std::string DecodeStringLiteralToken(const std::string& rawText, bool foldBraces
         return output;
     }
 
-std::string MainListener::ProcessRawText(const std::string& rawText, bool foldBraces) {
-        return DecodeStringLiteralToken(rawText, foldBraces);
+std::string MainListener::ProcessRawText(const std::string& rawText, antlr4::tree::ParseTree* node,
+                                         bool foldBraces) {
+        std::string escapeError;
+        std::string decoded = DecodeStringLiteralToken(rawText, foldBraces, escapeError);
+        ReportEscapeError(node, escapeError);
+        return decoded;
+    }
+
+void MainListener::ReportEscapeError(antlr4::tree::ParseTree* node, const std::string& escapeError) {
+        if (escapeError.empty()) return;
+        if (auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node))
+            LogErrorContext(rule, escapeError);
+        else if (auto* term = dynamic_cast<antlr4::tree::TerminalNode*>(node))
+            LogErrorContext(term, escapeError);
+        else compilerLLVM->LogError(escapeError);
     }
 
 void MainListener::EnsureOperatorBoolForValue(llvm::Value* value) {
@@ -24690,11 +25210,32 @@ void MainListener::RegisterOwningTempReceiver(antlr4::ParserRuleContext* ctx,
         thisArg.Storage = tempAlloca;   // the call and the destructor address the same temp
     }
 
+/*
+ * Postfix ++/-- on a bit-field: it has no address, so queue a masked read-modify-write of its
+ * storage word (flushed with the other postfix work). The result is the old value, a prvalue of
+ * the declared type - no longer a bit-field, so it takes no bit-field promotion (clang).
+ */
+void MainListener::QueueBitfieldIncrement(LLVMBackend::NamedVariable& namedVar, int amount) {
+        PlusPlus[namedVar.BitfieldStorage].BitfieldSteps.push_back({ namedVar.BitfieldStorageType,
+            namedVar.BitfieldOffset, namedVar.BitfieldWidth, namedVar.TypeAndValue.TypeName == "bool",
+            amount });
+        namedVar.BitfieldStorage = nullptr;
+        namedVar.IsBitfieldLvalue = false;
+        namedVar.Storage = nullptr;
+        namedVar.CallerName.clear();
+        namedVar.IsRvalue = true;
+    }
+
 void MainListener::ProcessPlusPlus() {
         if (PlusPlus.size() > 0)
         {
             for (auto& [destination, w] : PlusPlus)
             {
+                for (const auto& step : w.BitfieldSteps)
+                    Compiler()->EmitBitfieldIncrement(destination, step.StorageType, step.Offset,
+                                                      step.Width, step.IsBool, step.Amount);
+                if (!w.BitfieldSteps.empty() && w.Amount == 0 && w.FloatingSteps.empty())
+                    continue;
                 if (w.FloatingSteps.empty())
                     Compiler()->CreateIncrement(destination, w.Amount, w.ElemType, w.LoadType);
                 else
@@ -24710,6 +25251,7 @@ void MainListener::ScanAndQueueGenericTypeUses(antlr4::RuleContext* ctx, bool to
     const std::unordered_set<std::string>* localEnumNames, bool insideScopedExpectation,
     bool afterBareExpectation) {
         if (!ctx) return;
+        QuietConstantIntegerFoldDiagnostics quietConstantFolds;
         if (auto* context = dynamic_cast<antlr4::ParserRuleContext*>(ctx))
             RequireStackHeadroom(context);
         std::unordered_set<std::string> discoveredLocalEnumNames;

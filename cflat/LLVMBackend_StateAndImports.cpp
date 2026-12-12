@@ -338,6 +338,19 @@ bool LLVMBackend::IsCurrentBlockUnreachable()
         return llvm::pred_empty(bb);
     }
 
+bool LLVMBackend::HasJumpTargetInCurrentFunction(bool isContinue) const
+{
+        // Walk outward; the function frame itself carries a placeholder target, so stop there.
+        for (const auto& stackFrame : std::ranges::reverse_view(stackNamedVariable))
+        {
+            if (stackFrame.isFunction)
+                return false;
+            if (isContinue ? stackFrame.continueBlock != nullptr : stackFrame.resumeBlock != nullptr)
+                return true;
+        }
+        return false;
+    }
+
 void LLVMBackend::CreateBreakCall()
 {
         if (!IsInsertBlockLive())
@@ -2755,6 +2768,7 @@ nlohmann::json LLVMBackend::SigToJson(const CSigEntry& e, CCachePathTable* files
         if (!e.conditionalArgumentKinds.empty()) j["pcond"] = e.conditionalArgumentKinds;
         if (!e.closureKeptParams.empty()) j["pckeep"] = e.closureKeptParams;
         if (!e.ctorSelectedParams.empty()) j["cpsel"] = e.ctorSelectedParams;
+        if (e.builtinComma) j["bico"] = true;
         if (!e.selectedCalleeType.empty())
         {
             j["scty"] = e.selectedCalleeType;
@@ -2845,6 +2859,7 @@ LLVMBackend::CSigEntry LLVMBackend::SigFromJson(const SjVal& j, const CCachePath
         e.selectedCalleeTemplateArgs = j.value("scta", std::string());
         e.selectedCalleeSymbol = j.value("scs", std::string());
         e.selectedCalleeOperator = j.value("scop", std::string());
+        e.builtinComma = j.value("bico", false);
         e.selectedBodyCalleeSymbol = j.value("sbs", std::string());
         e.selectedStaticCalleeType = j.value("ssct", std::string());
         e.selectedStaticCalleeIsTemplate = j.value("sscti", false);
@@ -2962,9 +2977,10 @@ nlohmann::json LLVMBackend::GlobalToJson(const CGlobalEntry& g)
         if (!g.qualifiedName.empty()) j["qn"] = g.qualifiedName;
         if (!g.linkageName.empty()) j["lk"] = g.linkageName;
         if (g.isConst) j["cq"] = true;
-        if (g.isCompileTimeConstant)
+        // A C header static's storage value is written even when it is not folded (CHSTATIC).
+        if (g.isCompileTimeConstant) j["cn"] = true;
+        if (g.isCompileTimeConstant || g.hasStaticInit)
         {
-            j["cn"] = true;
             if (g.isFloatConstant)
             {
                 uint64_t fvbits = 0;
@@ -2981,6 +2997,17 @@ nlohmann::json LLVMBackend::GlobalToJson(const CGlobalEntry& g)
         if (!g.bindRefusal.empty()) j["br"] = g.bindRefusal;
         if (!g.file.empty()) j["fl"] = g.file;
         if (g.isInternalLinkage) j["il"] = true;
+        if (g.isCHeaderStatic) j["chs"] = true;
+        if (g.hasStaticInit) j["si"] = true;
+        if (g.isStringInit)
+        {
+            // Hex, not raw: a C literal's bytes need not be valid UTF-8.
+            static const char kHex[] = "0123456789abcdef";
+            std::string hex;
+            for (unsigned char c : g.stringValue) { hex += kHex[c >> 4]; hex += kHex[c & 15]; }
+            j["sis"] = true;
+            j["sv"] = hex;
+        }
         if (g.constInitHash != 0) j["ci"] = g.constInitHash;
         if (g.isDllImport) j["dli"] = true;
         if (g.isThreadLocal) j["tls"] = true;
@@ -3010,6 +3037,15 @@ LLVMBackend::CGlobalEntry LLVMBackend::GlobalFromJson(const SjVal& j)
         g.bindRefusal = j.value("br", std::string{});
         g.file = j.value("fl", std::string{});
         g.isInternalLinkage = j.value("il", false);
+        g.isCHeaderStatic = j.value("chs", false);
+        g.hasStaticInit = j.value("si", false);
+        g.isStringInit = j.value("sis", false);
+        if (g.isStringInit)
+        {
+            const std::string hex = j.value("sv", std::string{});
+            for (size_t i = 0; i + 1 < hex.size(); i += 2)
+                g.stringValue += static_cast<char>(std::stoi(hex.substr(i, 2), nullptr, 16));
+        }
         g.constInitHash = j.value("ci", uint64_t{0});
         g.isDllImport = j.value("dli", false);
         g.isThreadLocal = j.value("tls", false);
@@ -3259,6 +3295,7 @@ nlohmann::json LLVMBackend::RecordToJson(const CRecordEntry& r, CCachePathTable*
         if (!r.declHeader.empty()) j["dh"] = r.declHeader;
         if (r.isOpaqueForward) j["of"] = true;
         if (r.isPacked) j["pk"] = true;
+        if (r.fallbackToBlobOnLayoutMismatch) j["fbm"] = true;
         if (r.isTrivial) j["tv"] = true;
         if (r.isTriviallyCopyable) j["tc"] = true;
         if (r.isTriviallyRelocatable) j["tr"] = true;
@@ -3423,6 +3460,7 @@ LLVMBackend::CRecordEntry LLVMBackend::RecordFromJson(const SjVal& j, const CCac
         r.declHeader = j.value("dh", std::string{});
         r.isOpaqueForward = j.value("of", r.isCxx && j.value("sz", uint64_t{0}) == 0);
         r.isPacked = j.value("pk", false);
+        r.fallbackToBlobOnLayoutMismatch = j.value("fbm", false);
         r.isTrivial = j.value("tv", false);
         r.isTriviallyCopyable = j.value("tc", false);
         r.isTriviallyRelocatable = j.value("tr", false);

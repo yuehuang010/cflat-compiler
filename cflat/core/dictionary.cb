@@ -26,7 +26,7 @@ struct dictionary<K, V>
     int   _count    = 0;
     int   _capacity = 0;
     int   _tombstones = 0;       // number of deleted (status==2) slots
-    V     _missing  = default;   // value returned by get() on a miss
+    V     _missing  = default;   // value returned by get() on a miss (never reset; see get)
 
     // Hash key to a starting bucket index in [0, _capacity).
     int _slot(alias K key)
@@ -345,13 +345,8 @@ struct dictionary<K, V>
     // destructed by the caller (it aliases the slot's buffers) - same contract as list.get.
     alias V get(alias K key)
     {
-        if (_capacity == 0) return _missing;
-        int slot = _slot(key);
-        while (_status[slot] != 0)
-        {
-            if (_status[slot] == 1 && _keys[slot] == key) return _values[slot];
-            slot = (slot + 1) % _capacity;
-        }
+        int slot = _findSlot(key);
+        if (slot >= 0) return _values[slot];
         return _missing;
     }
 
@@ -472,10 +467,23 @@ struct dictionary<K, V>
         _tombstones = 0;
     }
 
-    // d[key] - same semantics as get(key): returns default(V) on miss (alias borrow, see get).
+    // d[key]: C++ find-or-insert. On a miss the key is inserted with default(V) and the alias of
+    // the new slot is returned, so `d[key] = v` stores and `d[key]` alone leaves the key present.
     alias V operator[](alias K key)
     {
-        return get(key);
+        int slot = _findSlot(key);
+        if (slot < 0)
+        {
+            if const (!is_movable(K) || !is_movable(V))
+                compile_error("dictionary<K, V>: key or value type is [immovable] - the container relocates entries; use dictionary<K*, V*>");
+            else
+            {
+                V fresh = default;
+                set(key, move fresh);
+                slot = _findSlot(key);
+            }
+        }
+        return _values[slot];
     }
 
     // Return a copy of this dictionary; the copy owns its own backing arrays. Element handling:

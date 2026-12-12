@@ -24,6 +24,11 @@ bool IsNaN(double value)
 {
     return value != value;
 }
+// Math u64 twins: a long / ulong / uint argument ranks as its fixed-width twin (ruling 2026-12-05).
+int MathPickTwin(i64 p) { return 1; }
+int MathPickTwin(u64 p) { return 2; }
+int MathPickNarrow(int x) { return 1; }
+int MathPickNarrow(long long x) { return 2; }
 // p2 REGRESSION LEG: `main` is deliberately declared WITHOUT `extern` here. A file-scope
 // `int main()` is the program entry point by definition, so the compiler exports it
 // implicitly. Pre-fix this file compiled clean and then failed in the linker with
@@ -41,6 +46,32 @@ int main()
     total++; passed += Test("b_less_than_c",     b < c, true);
     total++; passed += Test("min(3,7)=3",        Math.min(b, c), b);
     total++; passed += Test("max(3,7)=7",        Math.max(b, c), c);
+
+    // u64 overloads: the repro (u64 max beside a literal cast), ulong / uint twins, uint/uint stays i64.
+    u64 ubig = 18446744073709551615UL;
+    ulong ulA = 18000000000000000000UL;
+    ulong ulB = 2000000000000000000UL;
+    long lgA = 9000000000;
+    uint uiA = 4000000000;
+    uint uiB = 3000000000;
+    i64 i64A = 12000000000;
+    total++; passed += Test("math_u64_max_big_5",    Math.max(ubig, (u64)5) == ubig, true);
+    total++; passed += Test("math_u64_min_big_5",    Math.min(ubig, (u64)5) == (u64)5, true);
+    total++; passed += Test("math_u64_clamp_big",    Math.clamp(ubig, (u64)5, ubig) == ubig, true);
+    total++; passed += Test("math_ulong_max_ulong",  Math.max(ulA, ulB) == ulA, true);
+    total++; passed += Test("math_ulong_min_ulong",  Math.min(ulA, ulB) == ulB, true);
+    total++; passed += Test("math_uint_uint_max_i64", Math.max(uiA, uiB), 4000000000);
+    total++; passed += Test("math_uint_u64_max",     Math.max(uiA, ubig) == ubig, true);
+    total++; passed += Test("math_uint_i64_max",     Math.max(uiA, i64A), 12000000000);
+    total++; passed += Test("pick_long_i64",         MathPickTwin(lgA), 1);
+    total++; passed += Test("pick_ulong_u64",        MathPickTwin(ulA), 2);
+    total++; passed += Test("pick_uint_i64",         MathPickTwin(uiA), 1);
+    // LP64 only: a long argument resolves as its i64 twin, so `long + 1` picks long long (ruling 2026-12-05).
+    if const (!__WINDOWS__)
+    {
+        long lgB = 3;
+        total++; passed += Test("long_plus1_picks_long_long", MathPickNarrow(lgB + 1), 2);
+    }
 
     // float methods
     float f = 3.7f;

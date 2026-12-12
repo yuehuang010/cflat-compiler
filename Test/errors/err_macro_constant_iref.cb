@@ -13,14 +13,19 @@ extern int main()
     expect_error("cannot bind") {
         int r = cpi_t98.iref(c ? T98_N5 : T98_N5);
     }
-    // A comma argument ending in an unnamed-enum variable or macro keeps master's refusal: the
-    // lowering carries no C++ category or enum identity (clang: T&& = T98AnonEnum& 21, T98AnonEnum 22).
-    expect_error("a comma expression ending in a variable or an anonymous-enum value") {
-        auto x = T98_ANON_VALUE;
-        int r = cpi_t98.macroAnonFwd((0, x));
+    // ANONPICK: a comma argument is its last operand - an enumerator stays a prvalue (clang: no T&
+    // match) and an int lvalue does not bind `int&&` (clang refuses both).
+    expect_error("is a non-const lvalue reference and cannot bind an rvalue") {
+        int r = cpi_t98.macroAnonRef((0, T98_ANON_VALUE));
     }
-    expect_error("a comma expression ending in a variable or an anonymous-enum value") {
-        int r = cpi_t98.macroAnonFwd((0, T98_ANON_MACRO));
+    expect_error("is an rvalue reference; pass 'move <arg>' or a temporary") {
+        int i = 3;
+        int r = cpi_t98.irr((0, i));
+    }
+    // COMMALV: a class lvalue stays an lvalue, so `K&&` refuses it as it does `krr(k)` (clang refuses).
+    expect_error("of 'cpi_t98.cl.krr' is an rvalue reference; pass 'move <arg>'") {
+        cpi_t98.cl.K k = cpi_t98.cl.K(3);
+        int r = cpi_t98.cl.krr((0, k));
     }
     return 0;
 }

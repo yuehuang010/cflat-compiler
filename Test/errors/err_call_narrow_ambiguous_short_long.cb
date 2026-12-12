@@ -2,12 +2,26 @@
 // f(long) are ambiguous, as in clang. No exact int overload is declared here.
 int f(short x) { return 1; }
 int f(long x) { return 2; }
+// An integer arithmetic result wider than int converts to int and to long long alike (clang:
+// ambiguous). CFlat refuses the int narrowing, but that refused candidate still ties the pick.
+int g(int x) { return 1; }
+int g(long long x) { return 2; }
+struct GNarrow { int m(int x) { return 1; } int m(long long x) { return 2; } };
 
 extern int main()
 {
     expect_error("ambiguous call to 'f'") {
         short s = 3;
         int r = f(s + 1);
+    }
+    expect_error("ambiguous call to 'g'") {
+        u64 u = 3;
+        int r = g(u + 1);
+    }
+    expect_error("ambiguous call to 'm'") {
+        u64 u = 3;
+        GNarrow gn = default;
+        int r = gn.m(u + 1);
     }
     return 0;
 }
