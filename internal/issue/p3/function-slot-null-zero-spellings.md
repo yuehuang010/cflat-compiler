@@ -30,3 +30,21 @@ declaration form `rv.G value{0};` and copy-init form `rv.G value = 0;` are cover
 ```cflat
 extern int main() { rv.G{0}; return 0; }
 ```
+
+RULED 2026-12-05 (maintainer, accepted the rule-issues pick; PARENT MEANING - C++ gives `T{...}` in expression position the
+meaning "a temporary built like `T tmp{...}`" - plus the 2026-09-17 bridge transparency direction; proposed 2026-11-23): ACCEPT
+`T{...}` as a value expression for every class type (CFlat struct, generic instance, imported C++ class), meaning exactly the
+declaration form as a temporary; CFlat structs keep named-field rules; grammar by rules only, no predicate. Rejected: keeping it
+unparsed and closing by design (C-like, declaration form only). New surface, so PLAN FIRST: internal/plan/brace-value-expression.md
+(phases: grammar ambiguity proof, C++ classes, CFlat structs, scanner). Test consequence: `extern int main() { rv.G{0}; return 0;
+}` compiles and the FNBRACE cells equal clang; no existing leg moves. NOT decided: `int{3}` / pointer types; deduction `Box{..}`.
+
+Measured basis (box 16 resume 2026-11-23, FNBRACE Phase A on master; run stopped before any code): `T{...}` as a VALUE
+expression does not parse for ANY type today - namespaced C++ `fnzero.G{0}`, plain C++ `G0{0}`, CFlat struct
+`S{a = 1}`, generic `Box<int>{1}`, in statement / initializer (`auto g = T{..}`, `S v = S{..}`) / argument / return
+position. Working forms: declarations `T v{..};`, `new T{..}`, bare `{..}` args / returns. So closing `rv.G{0}` means a
+new language surface (C++ functional brace cast / compound-literal expression), which waited for the maintainer.
+Pick as proposed: accept `T{...}` as a value expression for every class type (bridge transparency: a use site does not know CFlat
+vs C++), meaning exactly the declaration form `T tmp{...}` as a temporary; CFlat structs keep named-field rules. Planned
+grammar: `braceConstruction : typeSpecifier '{' initializerList ','? '}'` in primaryExpression (no predicate).
+Other option: keep it unparsed (C-like; use the declaration form) and close this item by design.

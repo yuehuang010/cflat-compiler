@@ -27,32 +27,36 @@ Fixture first stops (rc 1 = compile refused), master -> fix:
 - `Test/test_cpp_interop_template.cb`: 423 enable_shared_from_this -> 431 (below).
 - `Test/test_cpp_interop.cb`: calloc (reported as application.cb 48,31) -> 282 (below).
 
-## Open (measured 2026-11-19 on the NOINC exe)
+Fixed by NOINC2 (e3d008aa9, 2026-11-24), each measured on master and the fix under noinc: the four 2026-11-19 open
+items. Eager broken inline bodies (interop 282) are tolerated in the one-shot import and requests; a free function or a
+polymorphic class whose final overrider reaches a tolerated broken body is refused with clang's text (never emitted as
+an empty body); CRTP over the incomplete [cpp] struct (template 431) binds; one-shot wrapper TUs declare the [cpp]
+structs they name (bridge 3504, make_shared + shared_from_this); static_assert text keeps the "clang: " prefix.
 
-- `Test/test_cpp_interop.cb` 282: "C++ header 'cpp_interop_demand_fail.h' does not compile (clang: use of undeclared
-  identifier 'undefined_x' at cpp_interop_demand_fail.h:97)". Master noinc fails the same way on a one-line probe
-  (`import cpp "cpp_interop_demand_fail.h"; int main() { return 0; }`); default mode exit 0. Root cause: the import
-  harvest uses demand-only definitions (`req.demandOnlyDefinitions`, LLVMBackend_CHeaderDemand.cpp) only when the
-  incremental executor is on, so the fallback parses the header's broken inline bodies (T424Demand) eagerly and
-  refuses the whole header. Fix needs a deferred-body path for the one-shot import.
-- `Test/test_cpp_interop_template.cb` 431: "the base 'cppi_crtpf.Base' of struct 'CrtpFieldSelf' is not a C++ class".
-  Probe: `import cpp "cpp_interop_crtp_field.h"; [cpp] struct S : cppi_crtpf.Base<S> { int value = default; };`
-  (master and fix noinc refuse, default exit 0). `-v`: "could not be parsed: field has incomplete type
-  '__cflat_user::cf13x...'" - the stage-1 request over the still-incomplete [cpp] struct completes a member signature
-  naming it by value (`std::pair<D, D> makep()`); the incremental path defers incomplete-argument codegen.
-- `Test/test_cpp_interop_bridge.cb` 3504,0 (`struct SharedHolderNet : cppt.ModuleBase` with a
-  `std.shared_ptr<SharedHolderBlock>` field): "use of undeclared identifier '__cflat_user'" - same gap as the
-  make_shared item below (a one-shot TU that names a [cpp] struct it does not declare). The earlier 1013 stop
-  (std.list<int> field copy-assign, "no usable assignment operator") is fixed by the operator= retry.
-- enable_shared_from_this probe (`std.make_shared<E>()` then `shared_from_this()`): the base binds now; the next stop
-  is "C++ free function 'std.make_shared' could not be bound (clang: use of undeclared identifier '__cflat_user')" -
-  the fallback's wrapper TU (RequestGeneratedCxxWrapper) does not declare the [cpp] struct the wrapper names; the
-  incremental TU has it from an earlier chunk.
-- static_assert item: the filed accept case (`int v = (fail<T>(), 42);`) does not reproduce. Five variants (plain
-  and class-template default member initializer, user ctor, CFlat field holder, function template) refuse in both
-  modes on master and fix. Remaining divergence is wording only: the fallback relays the static_assert text without
-  the "clang: " prefix (`sa_dmi.cb(2,21): static assertion failed ...` vs `clang: static assertion failed ...`).
+## Open (measured 2026-11-24 on the NOINC2 exe, fresh cache, -o)
+
+- `std::map<int,S>` over a CRTP [cpp] struct (`makem`): "no matching function for call to '__construct_at'" under
+  noinc; default mode recovers through the incremental dropped-declaration retry, which the one-shot path lacks.
+- Fixture first stops under noinc (each the same or later than master noinc, which stops earlier):
+  `Test/test_cpp_interop_template.cb` 628,28 "unknown generic function 'T358Gate'";
+  `Test/test_cpp_interop_bridge.cb` 4047,4 "no operator '!=' for type 'cpptw.PrivateIterSeq<int.Iter<false>>'"
+  (master noinc: "cannot range-for ... begin");
+  `Test/test_cpp_interop.cb` 2987,22 "(t138.P<int, int>) struct and class is not initialized on the stack.", then
+  3696,14 (t161.Tpl<int>.m).
+- Wording: a static member reaching a broken body says "member 'sbad' of C++ class 'rb.KS' cannot be instantiated ...
+  (clang: ...)" under noinc vs "clang: ..." by default (accepted by review: binding it would leave the emptied body
+  callable); in a multi-error header the refusal cause can name a different broken body than default mode does.
+- Errors raised during template instantiation inside header bodies are tolerated for the import only, not for
+  requests.
 
 RULED 2026-10-31 (maintainer): KEEP the non-incremental switch; the divergence is a real defect to FIX, not a path to
 delete - the fallback must bind what the incremental executor binds. Severity: p3 while the fallback only refuses; a
 CRASH in the fallback is p2.
+
+## Box 19 NOINC3 re-measure (2026-12-06, stack180, not landed)
+Full fixtures in no-inc mode hit a 60 s timeout before a first diagnostic, so whole-fixture first stops are unmeasured. Reduced stops
+(incremental passes each): T358Gate<> direct construction "unknown generic function" (one-line fix in ParseGenericCall classification,
+guarded by !UseCxxIncrementalRequests(), kept as scratch/repro_keep/noinc3/noinc3_t358gate.patch, not landed); then T358GP<> "type was
+not present in request result" (one-shot request keeps the <> spelling but returns no record; 3 attempts failed); PrivateIterSeq<int>
+range loop "no operator '!=' ... Iter<false>" (clang 6); std::map<int, CrtpFieldSelf> "no matching function for call to
+'__construct_at'" (clang 73). Probes scratch/repro_keep/noinc3/scratch/.

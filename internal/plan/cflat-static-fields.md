@@ -39,5 +39,7 @@ constexpr / const statics; runtime reads go through the C++ symbol).
   - in scope, or a later phase?
 - Phase 3: when does a non-constant initializer run - before `main` in declaration order (C++), or on first use
   (C#)? The parents disagree; the skill's rule says C++ wins, not confirmed for this case.
+  ANSWERED 2026-12-05 (ruling in internal/issue/p3/cpp-capturing-closure-to-std-function.md, plan
+  global-dynamic-initializers.md): before `main`, in declaration order, as for file-scope globals.
 - Phase 3: thread-local static members (`thread_local static`) - wanted?
 - Static member FUNCTIONS are not part of this ruling.

@@ -17,26 +17,41 @@ Test/test_move.cb `ms_*`. The 2026-10-15 `??` ruling leg conversion was already 
 (coalesceJoinRightArmThenRead).
 
 Open (measured on the MOVESINK exe, all PRE-EXISTING on master):
-1. Move-sink (movedf, "use of moved variable") false refusals through an indirect root: after
-   `mvP(ps->p)` a re-init through an alias pointer (`q->p = new P()`), the root (`s.p = new P()`), a
-   call (`reinit(ps)`, `reinit(&s)`), a method (`ps->reset()`), or a rebind (`ps = &s2`) still refuses
-   `ps->p->v`; same for `mvP(s.p); reinit(&s); s.p->v`, and for elements after `move a[0].p` /
-   `mvP(a[0].p)` followed by `a[i].p = ...` or `S* q = &a[0]; q->p = ...`. Repro:
-   ```
-   struct P { int v = 0; ~P() { } }; struct S { unique P* p = nullptr; }; void mvP(move P* p) { delete p; }
-   int main() { S s = default; S* ps = &s; S* q = ps; ps->p = new P(); mvP(ps->p); q->p = new P();
-                return ps->p->v; }   // refused "use of moved variable 'ps.p'", valid program
-   ```
-   Fix direction: give movedf field marks on non-local roots the same clobber rule nulldf now uses.
-2. Implicit `t.p = g.p` / `t.p = s.p` from a global or static local is not refused with the q11
+1. FIXED 2026-11-23 (NUFIELD 5673af676): move-sink field marks on a reachable root clear on a covering
+   write (alias, root, reinit(ps)/reinit(&s), ps->reset(), rebind, a[i].p, param, this, static); two
+   provably different identified objects never clobber each other. Legs test_move.cb ms_sk_*.
+2. CLOSED (already fixed by NBORROW 57a203b37; verified 2026-12-07 by box 19 UQGLOB, legs err_unique_field_consume_read.cb
+   nbGlobal*/static). Was: Implicit `t.p = g.p` / `t.p = s.p` from a global or static local is not refused with the q11
    "out of storage that outlives this function" diagnostic the sink form gets (`mvP(g.p)`); only a
    later deref is refused now.
-3. Known conservative misses (no diagnostic, never a false refusal): a call between consume and use,
-   including the scope-end destructor of a destination declared inside the branch / loop body; a
-   consume whose destination may alias the source; a dynamic-index element source.
-4. A same-statement re-init through an overloaded OPERATOR call (not a postfix call) after the
+3. Known conservative misses (no diagnostic; nulldf's may-re-initialize rule, kept by design per the
+   NUFIELD review 2026-11-23): a call between consume and use, including the scope-end destructor of a
+   destination declared inside the branch / loop body; a consume whose destination may alias the source;
+   a dynamic-index element source. Since NUFIELD the same rule also covers field kills, so these crash at
+   run time instead of being refused (master refused them via movedf): a call handed a pointer that may
+   reach the root (`reinitQ(ps)` writing only a sibling field; same-statement `peekI(ps)`; `reinitQ(&s)`
+   on a struct value local); a self rebind (`ps = q`, `ps = &s`); a dynamic index i != 0; a two-level
+   load (`S** h = &p2; (*h)->p = ...`); `q`'s address escaping to a call (`setPtr(&q, &s2)`) before a
+   `q->p` write. Repros: scratch/repro_keep/nufield/ (g1 j2 G1 R1 R2 R7 R8 X01 Y04b Y04c). Narrowing the
+   call rule loses 14 of the 28 fixed item-1 cells - needs interprocedural effect analysis.
+4. LIKELY CLOSED: NBORROW 57a203b37's subject says "operator calls re-initialize like postfix calls"; verify before any run.
+   Was: A same-statement re-init through an overloaded OPERATOR call (not a postfix call) after the
    consume is not counted: only postfix call expressions drop the pending mark (possible false
-   refusal, not observed).
-5. do-while condition consume, deref in the body on the next iteration is missed (run-time 139; the
-   direct `s.p` form is refused). Same on master. MOVESINK review 2:
-   `int i = 0; int r = 0; do { r += ps->p->v; i++; } while (i < 3 && (t.p = move ps->p) != nullptr);`
+   refusal; OBSERVED 2026-11-23 by NUFIELD: a re-init through an overloaded `+` result after the consume is
+   refused on master and NUFIELD alike. Fix needs a seq mark at the ~20 TryBinaryOperatorOverload sites plus
+   the unary and compound ones, not the single postfix site).
+5. FIXED 2026-11-23 (NUFIELD 5673af676): a loop-condition consume (do-while / while / for) is live in the next
+   body iteration; err_unique_field_consume_read.cb arms.
+
+## Box 18 NBORROW 57a203b37 (2026-11-27)
+Item 2 FIXED: implicit `t.p = g.p` / `t.p = s.p` (and brace field init) from a global or static-local root get the q11
+"out of storage that outlives this function" refusal (RejectImplicitUniqueFieldConsumeOfGlobalRoot); `move g.p` stays
+accepted; global-to-global / static-to-static stay legal (test_move uim_global). A static-local POINTER root `sp->p` is refused
+too (sink-form parity); text fixed by DIAGLEAK 57a203b37 ("through static pointer 'sp'" / "reached through a pointer out of
+static storage"). Still the old "outlives this function" text: the SINK form `mvP(sp->p)` (argument check never sees the
+pointer flag; repro scratch/repro_keep/diagleak/rev_diagleak/c/n_sink.cb).
+Item 4 FIXED: overloaded operator calls (binary, unary, compound, shift, direct C++ assign) drop the pending mark like a postfix
+call (OperatorCallReinitScope -> DropIndirectNullSetsBefore). Consequence, same as the postfix rule in item 3: an operator handed
+`ps` that writes nothing (`noop_op_sink`, `noop_op_setnull`) was refused on master and now crashes at run time - add to the
+item 3 list of known conservative misses. Tripwires in err_unique_field_consume_read.cb.
+Item 3 unchanged (interprocedural effect analysis).

@@ -2,9 +2,6 @@
 
 Remaining:
 
-- `Test/errors/err_cpp_header_leaves_scope_open.cb` still asserts in
-  `clang::IncrementalParser::Parse` (`Lexer must be EOF when starting incremental parse!`).
-  Three focused boundary/EOF changes did not resolve it; stop rule reached for this assert.
 - `Test/test_cpp_interop.cb` Debug compilation exceeded 900 seconds three times after the mangle
   fix. The first attempt stopped near line 3820; later attempts reached line 8694 in the pointer
   overload negative cases before timeout. The final attempt used the parser code restored to its
@@ -20,3 +17,19 @@ Repro: run each Test/*.cb with x64/Debug/cflat -B (one at a time, gtimeout 900).
   overflow of test_operators / test_collection_leaks, but REJECTED: err_ternary_nesting_depth is calibrated to the 8 MB
   stack (Release then compiles the 100-deep ternary and the expect_error fails), and Debug still SIGBUSes inside ANTLR's
   unguarded `TerminalNodeImpl::getText` recursion. A Debug-only fix must keep Release acceptance identical.
+
+## Box 19 DBGSWEEP a65bb3ce0 (2026-11-29)
+FIXED: the `err_cpp_header_leaves_scope_open` IncrementalParser EOF assert (removed sentinel forceEof in
+CxxIncrementalGroup.cpp); lazy-core use-list asserts under `--check` (materialized_users / materialized_uses in
+FunctionPointerTarget(s)FromStorage and PointerValueRootImpl; `--check` links C inline demand bodies only when some
+are requested and skips C++ companion linking / routing / deferred gates); getTerminator on unterminated blocks
+(getTerminatorOrNull at 8 sites); `cflat.const.cast` levels metadata i8 -> i32; RejectUnsizedCxxLayout before the
+return-ABI alignment query (opaque virtual base). Debug sweep (rounds 1-3, scratch/repro_keep/dbgsweep/): top-level
+Test/*.cb except test_cpp_interop 38/48 pass, Test/errors 990/995, examples 35/44 - every remaining failure is the
+stack overflow below or Windows / sandbox / vcpkg only.
+Stack overflow (macOS Debug) PARKED after two rounds: 1/2/4 MB headroom does not help; a 64 MB compile thread with
+16/32/36 MiB caps fails because test_operators needs > 38 MB and the ternary depth test reaches ~39 MB in Debug -
+no safe margin under the 8 MB-calibrated err_ternary_nesting_depth. Debug stack overflows: test_collection_leaks,
+test_function_ptr, test_generics, test_math, test_operators, err_const_pointer_write, err_ternary_nesting_depth,
+9 examples (cocoa_native_settings, fedit, fedit_jsx, gallery, map, mempress, charts, pead, chart_export).
+Cost note (review): `--check` now materializes the core whenever any inline C signature is registered, used or not.

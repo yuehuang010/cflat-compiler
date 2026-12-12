@@ -1,5 +1,11 @@
 # `q = g ?? new T(x);` assignment with `g` null only at runtime leaks the fallback (p3)
 
+## Fixed by NRAWOWN (5673af676, 2026-11-24)
+Assignment `q = g ?? new T(x);` into an existing same-frame local frees each fallback once (hidden owner in q's frame,
+nulled at q's declaration, off when q escapes or is deleted; legs Test/test_collection_leaks.cb NRAWOWN block).
+Still open: `return g ?? new T(x);` (the caller would need runtime owned-or-borrowed ownership) and the
+delete-through-call diagnostic below.
+
 Bucket: p3 (bounded leak, never an early free). The declaration shape `T* q = g ?? new T(x);` is
 fixed: the RHS allocation has a hidden owner (LLVMBackend::NullCoalesceFallback) bound to the
 declaration's scope, released at scope exit unless a copy of `q` escapes.

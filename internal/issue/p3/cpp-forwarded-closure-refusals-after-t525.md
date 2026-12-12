@@ -36,3 +36,37 @@ A by-value owner such as `OwnedBox<F>` is accepted. A holder in a scope that has
 created in a disjoint branch, no longer blocks `move f`.
 
 Found by: t28 sibling audit (2026-10-03); T56, T69, T419, T525 rounds; FNWRAP (2026-11-05).
+
+## Box 18 CLOSURE run (2026-11-27): nothing was fixable before the 2026-12-05 rulings
+Measured (master = fix, clang++ -std=c++20 oracle; corpus scratch/repro_keep/closure/closure_tmp/, report
+scratch/repro_keep/closure/briefs/closure_report.md). Every open item is a kept refusal pinned by
+err_cpp_forwarded_closure_dangles.cb / err_cpp_closure_fnwrap_refusals.cb, or needed a surface answer (given 2026-12-05 below):
+moved temp into a keeping result (caller-frame temp rule), `move f` while a keeper holds it (clang accepts because it
+does not null), owning capture implicitly copied into C++ (no-implicit-copy ruling), return-type inference of an inline
+literal at a deduced `F&&` parameter, file-scope `std.function` dynamic init (also `gf = addone;`, misleading
+"pointer of type" message). Rulings 2026-12-05 below.
+
+RULED 2026-12-05 (maintainer, accepted the rule-issues pick; PRECEDENT 2026-09-24 &ref() gate (frame-rooted results), the
+explicit-move ruling (`move f` nulls its source) and 2026-09-30 "no implicit copy of non-trivial types"): the three safety
+refusals STAY, by design - a moved temporary into a result that keeps a reference, `move f` while a keeper holds it (clang
+accepts only because C++ move does not empty the source), an owning capture implicitly copied into C++. No leg moves;
+err_cpp_forwarded_closure_dangles.cb / err_cpp_closure_fnwrap_refusals.cb keep pinning them.
+
+RULED 2026-12-05 (maintainer, accepted the rule-issues pick; PARENT MEANING, C++ and C# both deduce a lambda's return type from
+its body): an inline lambda literal with no `Lambda<...>` / `function<...>` target (a deduced C++ `F&&` parameter, a CFlat
+generic callable parameter, `auto`) takes its return type from its return statements - all must agree after the usual literal
+rule, none means void, a disagreement is an error naming both types. Rejected: keeping "needs a target" (the spelling parses and
+both parents give it a meaning). PLAN FIRST: internal/plan/lambda-return-type-inference.md. Test consequence: the literal-at-`F&&`
+cells of the CLOSURE corpus and the GENDEDUCE "lambda literal as callable" residue become value legs. NOT decided: recursive
+lambdas; a lambda whose returns differ only by ownership (owned vs borrowed).
+
+RULED 2026-12-05 (maintainer, accepted the rule-issues pick; PARENT MEANING, C++ over C# / C - the static-fields plan, ruled
+2026-11-18, already expects non-constant initializers and asked exactly this): a file-scope CFlat global whose initializer is
+not a compile-time constant (`std.function<int(int)> gf = addone;`, `RvI gi = 5;`, `RvR gr = &ga;`, a call) gets a DYNAMIC
+initializer that runs once before `main`, in declaration order, an imported file's globals before its importer's; a constant
+initializer still folds. Nothing is destroyed at exit (2026-08-11 globals ruling, item 4). Rejected: constant-only globals
+(Rust / C; today's "must be a compile-time constant" refusal); first-use initialization (C#). PLAN FIRST:
+internal/plan/global-dynamic-initializers.md. Test consequence: the file-scope `std.function` cells and item 1 of
+cpp-class-converting-ctor-global-init-and-interface-copy.md (clang 3 / 5 / 9) become value legs; `gf = addone;` inside a function
+on a default-initialized global is a bug to fix with it (misleading "pointer of type" text). NOT decided: thread_local globals;
+a global initializer that reads a LATER global (stays the existing forward-reference error).

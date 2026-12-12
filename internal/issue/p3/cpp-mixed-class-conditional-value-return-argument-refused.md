@@ -87,3 +87,34 @@ struct W12 { int v; W12(BV b) noexcept : v(b.v + 1000) {} W12(int x) noexcept : 
   `--platform win64 -o x.exe` on macOS.
 - MIXRES legs check exact order on Itanium only; on Windows they check value and ctor/dtor balance (the MS ABI
   destroys by-value parameters in the callee, so the order differs by design).
+
+## Box 18 TERNARY 57a203b37 (2026-11-27)
+FIXED: count/order of `move a` into a by-value converting-ctor parameter (declaration, call argument, return, plain
+`ctakeBV(move a)`): master copied bitwise with no move ctor and no parameter dtor - legs 93164-93170. Newly refused, consistent
+with the plain-move rule: reading `a` after `tw(move a)` ("use of moved variable").
+Already matching clang on master (stale entries, drop on the next edit): S1, S2, W2, W12, W6, `new W{(BV)(...)}`.
+Still open (master = fix): S3 std::string nested join with non-class leaves (clang 3 5 2); `W w{k ? mkBV(9) : mkA(3)}`;
+`new rv.W10(...)` one extra BV move via the __cflat_ctor wrapper; paren `rv.W10(...)` refused; --platform win64 mixed call
+argument "no common C++ type". Corpus: scratch/repro_keep/ternary/.
+
+## Box 19 MIXRES2 (2026-11-29, parked, no commit)
+Re-measured on master a65bb3ce0 (clang++ -std=c++20, trace digits as above): already = clang, so struck from the lists
+above - the nested mixed `?:` into a generic CFlat callee `gg<T>` (3/57, 3/57, 102/1674, 1/57) and
+`new t513mix.W{(t513mix.BV)(k ? ...)}` (1103/1674, 1009/57; legs 95343-95356 pin the paren W2/W12/W6 forms).
+Root cause of the remaining brace / converting-ctor cells (IR-verified): local brace init and converting-ctor arguments
+go through generated C++ wrappers (`__cflat_dbrace_*` from RequestCxxDirectBraceConstructor, `__cflat_ctor_*`) that take
+the prvalue by pointer and forward it BY NAME, so the by-value class parameter is move-constructed (one extra move +
+dtor). Direct calls (paren exact-class overloads, `new` brace) build in place and match clang. Not ternary-specific:
+`W w{mkBV(9)}` gives 1009/5977 (clang 57), `W2 w{mkA(3)}` 2003/1344 (clang 14), `W10(mkBV(9))` 20009/5977 (clang 57),
+`W10(mkA(3))` 10003/1344 (clang 14). A fix needs the wrapper to construct the prvalue inside (the producer evaluated in
+the wrapper), or the brace-to-paren declaration path to call the constructor directly. Luna attempt 3 accepted the
+ternary forms with that same extra move (backed out: values right, counts wrong). Corpus scratch/repro_keep/mixres2/.
+
+## Box 19 MIXRES3 14244fd41 (2026-11-30, landed)
+CLOSED (= clang, value + trace, warm = cold): `W w{k ? mkBV(9) : mkA(3)}` and every brace mixed `?:`; `new rv.W10(...)` extra BV
+move; paren `rv.W10(...)` mixed `?:` (was refused) in declarations, `new`, return, call argument, assignment and `.v`; the MIXRES2
+cells `W w{mkBV(9)}` (57), `W2 w{mkA(3)}` (14), `W10(mkBV(9))` (57), `W10(mkA(3))` (14) - the converted call / mixed `?:` now
+builds the by-value parameter in place. Still open: S3 std::string nested join with non-class leaves; --platform win64 mixed
+call argument "no common C++ type"; `takeW({mkBV(9)})` (brace argument to a by-value parameter); `return {..}` into a
+non-aggregate class (needs a ruling); a `?:` nested inside the mixed `?:` refused in every position (master-equal).
+Corpus scratch/repro_keep/mixres3/scratch/.

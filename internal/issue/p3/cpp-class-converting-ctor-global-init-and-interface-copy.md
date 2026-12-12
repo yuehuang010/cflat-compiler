@@ -24,8 +24,13 @@ struct RvPP { int value; RvPP(const RvFoo* const* p) : value(9) {} };
    CFlat declaration. Fix direction: a CFlat global dynamic-initializer path (ordered like C++
    dynamic initialization) - a design question for the global/static storage ruling, not a
    conversion gap.
-2. **Interface call, CFlat struct prvalue holding a C++ class field refused** (IFACECOPY review, same on master):
-   with `RvRN` above, `struct H { RvRN value = nullptr; }; interface IH { int n(H h); }` implemented by a CFlat
-   class, `ih.n(mkH(fp))` (mkH returns an H by value) is refused "cannot pass C++ class 'H' through interface
-   method 'IH.n': the argument must have addressable storage ..."; clang (virtual-base twin) accepts. Site:
-   CallInterfaceMethod (LLVMBackend_WinRT.cpp ~6576) - the holder call result has no Storage.
+
+Fixed by GLOBINIT (6e9c57ecb): an interface call with a CFlat struct prvalue holding a C++ class field
+(`ih.n(mkH(fp))`) passes the owned call result in place, as a direct call does (CallInterfaceMethod;
+values + counts = clang, 0 leaks; leg IFACEHOLD). Pre-existing, same on master: `ih.n(mkO(fp).h)` copies the
+field where clang moves it; `ih.n(c ? h : h2)` with named holders is still refused "must have addressable storage".
+
+RULED 2026-12-05 (maintainer, accepted the rule-issues pick; PARENT MEANING, C++): item 1 is answered by the dynamic-initializer
+ruling recorded in internal/issue/p3/cpp-capturing-closure-to-std-function.md - a file-scope global with a non-constant
+initializer runs it once before `main` in declaration order; plan internal/plan/global-dynamic-initializers.md (phase 2 covers
+`RvR gr = &ga;` 3, `RvI gi = 5;` 5, `RvPP gq = &gfp;` 9). Plan first; nothing else in this file was ruled.

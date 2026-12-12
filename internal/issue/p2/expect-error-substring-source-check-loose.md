@@ -68,7 +68,32 @@ Probes: 3/4 refused; `expected ';' at 'string'` still matches `OS returned '{}',
 placeholder absorbs `';' at 'string`). One-word `zzqq` mutations of 265 accepted prose substrings: head 100%,
 middle 61%, tail 100% refused. Static phase 11.4 -> 15.7 s (loaded machine).
 
-NEEDS RULING (maintainer): (1) keep the literal reading and re-pin ~370 legs so they end on literal text, or (2) let
+Question as asked 2026-11-18 (answered by the RULED 2026-12-05 paragraph below): (1) keep the literal reading and re-pin ~370 legs so they end on literal text, or (2) let
 an end placeholder absorb one value atom (number, identifier, quoted name, type spelling; no free prose) while the
 substring must still contain a literal run with letters - refuses the `{} {}` / `{}, {}` / `{}.{}` probes, keeps
 `got 1`. Either way probe 4 needs a middle rule too (a placeholder may not absorb a quoted span with spaces).
+
+RULED 2026-12-05 (maintainer, accepted the rule-issues pick; SPIKE - the 2026-11-18 attempt measured above - then DEFAULT;
+proposed 2026-11-23, narrows the 2026-11-18 maintainer ruling "anchor BOTH ends on literal text"): option
+(2). An END placeholder may absorb exactly one value atom (number, identifier, quoted name, type spelling), never
+free prose; the substring must still contain a literal run with letters; a MIDDLE placeholder may not absorb a
+quoted span containing spaces (probe 4). Measured basis: the literal reading refuses 386 legitimate substrings in
+183 fixtures, 365 of them only because they end or start in a runtime value. Rejected: re-pinning ~370 legs (they
+would stop asserting the value the diagnostic printed). Test consequence: 4/4 nonsense probes refused, the 3
+relayed-clang legs re-pinned as ruled, no other leg edited.
+
+## Attempt 2026-12-05 (box 19 LINTANCHOR, Claude Haiku; not landed - option 2 as worded refuses 972 legs, NEEDS RULING on scope)
+
+Implemented option 2 literally (end placeholder = one value atom, literal run with letters, middle placeholder may not absorb a
+quoted span with spaces). Patch + classify / mutate / timing scripts: scratch/repro_keep/lintanchor/ (main checkout). Probes 4/4
+refused. Corpus: 972 failing legs over 586 distinct substrings - 514 refused ONLY by the end-atom rule because the end placeholder
+absorbs multi-word runtime text (`...: it is declared const`, `anonymous struct in 'X.Y'`), which the 2026-11-18 measurement counted
+as "value at the end" but which is free prose by the ruling's atom list; the rest are middle-rule refusals and index misses (e.g.
+`narrows in list-initialization`, a plain literal assigned to lastError, not a format call - the index must learn non-format
+diagnostic literals). Relayed-clang legs: many more than the 3 named (7+ `invokes a deleted function` in
+err_cpp_deleted_rvalue_converting_ctor.cb alone). Mutation (300 zzqq): head 94.7%, middle 79.0%, tail 83.0% refused. Static phase
+18 s -> 69 s (rechecking rules at every absorption step; needs a linear matcher).
+Question for the maintainer: (a) widen the end rule to "one placeholder expansion whose text matches what the format argument can
+print at that site" (e.g. allow multi-word text when the placeholder's argument is a message / reason string), or (b) re-pin the ~514
+legs to end on literal text, or (c) drop the end rule and keep only the middle rule + literal-run-with-letters (probe 4 needs only
+the middle rule). Also: which relayed-clang legs are in scope.

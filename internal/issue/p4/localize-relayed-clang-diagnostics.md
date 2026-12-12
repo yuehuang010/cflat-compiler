@@ -32,7 +32,18 @@ arguments already substituted. By the time cflat's `PrereqDiagConsumer` sees the
 is one formatted English string with no id and no argument list, so there is nothing to
 key a translation off. LLVM upstream has never carried i18n for this and is unlikely to.
 
-## Proposed surface (needs a maintainer ruling before any build)
+## Surface: RULED 2026-12-05 - option 1, no translation
+
+RULED 2026-12-05 (maintainer, accepted the rule-issues pick; PRECEDENT 2026-09-27 ruling 2 (maintainer) "relayed clang
+diagnostics: no translation; every message whose text comes from clang / clang-cl gets a `clang: ` prefix"): option 1 below is
+the surface - the localized cflat sentence plus the English clause marked `clang: `. Rejected: option 3 (a curated translated
+subset keyed on clang diagnostic ids - ages with every LLVM bump, and the precedent already says no translation), option 4
+(drops the actionable text), option 2 as a separate project (moving file:line into the localized half is allowed wherever a
+relay site is touched anyway). Test consequence: none. What stays open in this file is work, not a question: the audit of
+relay sites that still print clang text without the prefix. NOT decided: nothing; linker / dsymutil text keeps the 2026-11-18
+`linker: ` ruling in this file.
+
+Options as proposed (kept for the record):
 
 The user-visible question is what a non-English build should show. Options, roughly in
 order of cost:

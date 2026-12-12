@@ -19,7 +19,10 @@ Open:
 2. (P3, Windows) test.bat has no `// cflat-twin-args:` equivalent, so test_operators.cb runs only at -O0 there.
 3. (P3, pre-existing) a NAMED alias local stored through a raw `*p` (`Box y = pick(a,b); *p = y;`) is
    still accepted: core hpc/btree.cb lookup's `*out = found` relies on that (out is an alias by contract),
-   so T212 refuses only a direct alias-call result there. Needs a ruling on the btree contract first.
+   so T212 refuses only a direct alias-call result there.
+   RULED 2026-11-23 (main session, PRECEDENT 2026-09-24 &ref() gate "laundering via a local stays accepted";
+   maintainer may veto): the named-local store through `*p` STAYS ACCEPTED; core hpc/btree.cb is unchanged and
+   this item is closed as a record. No leg flips.
 4. (P3) The '.copy()' steer in the alias diagnostic does not compile for a type with a unique field (BaT).
 5. (Needs ratification) V2 made an extern (C linkage) callee own its by-value owning params (C ABI, ruling
    2026-09-30), so the call site moves the argument: `ef(a)` then reading `a` is refused "use of moved
@@ -39,3 +42,69 @@ RULED 2026-10-01 (maintainer): item 5 RATIFIED - an extern "C" callee owns its b
 - (item 3, btree `*p = namedAlias`) ON HOLD: no btree work until the maintainer reopens it. Leave the named-local form
   accepted as today.
 
+
+## Box 18 ALIASRET 57a203b37 (2026-11-28)
+
+Closed: item 1 - a read of an alias local `x` (whole, passed to a call, a field passed by value, an owning / pointer
+field, a method on a field) after an owning store into its origin (`a.u = ...`, `a = ...`, holder paths) is refused
+"cannot read 'x' after 'a.u' was reassigned at line N"; reads of by-value scalar fields (`x.n`) stay accepted. Item 4 -
+the alias steers suggest `.copy()` only for copyable types. Item 6 - an alias local carries a runtime owner flag, so a
+conditional rebind frees its new value and `x = default` no longer double-frees; the function-value-with-temp leak no
+longer reproduces on master (83ef536b0). Open: item 2 (Windows twin-args). Conservative refusals master ran correctly:
+c07 (mixed call, temp selected), r11 (store under if), q05 (raw pointer field `x.p` passed after `a.u = ...`), q06
+(sibling owning field `x.inner` passed after `a.u = ...`) - follow-ups: exempt raw pointer fields like scalars; per-field
+kills like `move y.u`. Needs a ruling: c02 `x.u = nr(9)` through the alias double-frees (master too). Master-equal:
+n6 `T x = f(f(a));` double-frees; `G<T> gpass(G<T> w) { return w; }` module verify (x08.cb); alias return of a struct
+holding a C++ class field module verify (s17b.cb). Corpus scratch/repro_keep/aliasret/ (rev_aliasret/c/, aliasret_tmp/).
+
+Box 18 NESC 57a203b37 (2026-11-28): n6 `T x = f(f(a));` double free CLOSED (alias slots own only the temps that flowed in).
+
+## Box 18 ALIASRET2 57a203b37 (2026-11-28)
+
+Closed: x08 (`G<T> gpass(G<T> w) { return w; }` module verify - the generic pre-scan runs before the alias-return check;
+every generic cell = its non-generic twin, nested `G<G<T>>` too); s17b (alias return of a struct holding a C++ class field
+- the re-plan rebuilds the call plan, the handed-back param is never a C++ copy; value 5, `c` built once / destroyed once
+= clang `Q& qpass(Q& w)`); q05 / q06 (an origin store kills only the bytes it freed; a raw pointer field reads like a scalar
+only when no struct on its path has a destructor - AliasOriginPathMayFreeRawField). New refusal: an alias local passed to a
+by-value param of an owning struct with a C++ field (`useQ(x)`, "cannot store an 'alias' value into an owning
+parameter"); the CFlat-field twin `useQS(x)` stays a borrow (rule A: the by-value param moves `u`). Open: item 2
+(Windows twin-args); c02 needs a ruling; master-equal (review): a store at a runtime index `a.arr[i].u = ...` records no
+kill (c/a4.cb), a pointer taken before the store `I2* ip = &x.inner;` reads freed memory (c/n2.cb). Corpus
+scratch/repro_keep/aliasret2/.
+
+## Box 18 ALIASRET3 57a203b37 (2026-11-28)
+
+FIXED: a4 - an owning store at a run-time index kills the whole indexed array field (`a.arr[i].u = ...`, nested arrays,
+loop indexes); a run-time-index read takes only that array field, so a store into a disjoint field no longer refuses it.
+n2 - a pointer local whose every reaching value (resolved on the finished CFG, so loop back edges count) is `&x` + a
+constant offset stands for those bytes of x: reads, calls, copies and escapes through it after an overlapping origin
+store refuse; a dereference of a scalar x owns itself stays readable; the escape range clamps to the whole alias local
+(`ip + 1` / `ip - 1`). Also: a store into the origin through a pointer to it (`ap->inner.u = ...`, `*ap = ...`) kills like
+the direct store and names the origin; an alias argument with a run-time index gets its whole range killed. Ruled cost:
+the whole-array kill refuses `x.arr[0].u` after a store at `i = 1` (master ran it correctly; no leg pins it so a precise
+fix stays open). Still open (master-equal, read freed memory): f02h (ap's reaching targets {&a, &o} at the store equal
+f02, which is correct - telling them apart needs k's value); a `?:` pointer between x and another local; `ip = &x.arr[i]`
+(run-time offset); `ip = ip`; a helper returning its argument (`idp(&x.inner)`); pointer-to-pointer and pointers stored in
+struct fields; a lambda capturing ip. Items c02 and 2 (Windows) still open. Corpus scratch/repro_keep/aliasret3/.
+
+## Box 19 ALIASRET4 a65bb3ce0 (2026-11-29)
+
+FIXED from the list above: a `?:` of address-of arms (each arm its own byte range; an arm on another local, a global or
+a static is another object), `ip = &x.arr[i]` (whole array field), `jp = ip` / `ip = ip` copies, and a visibly-identity
+helper (`return <param>;`, also when defined later - recorded by ForwardRefScanner). Still open (master-equal, read freed
+memory): f02h; an if/else rebind of the same pointer (`if (k) ip = &x.f; else ip = &y;`) and a copy re-pointed in a loop -
+plain reassignment stays untracked (same rule as the loop mix); `n0 ?? &x.inner` (temp-slot join); a later helper written
+`return (p);` or with a default argument; pointer-to-pointer, pointers in struct fields, lambda capture. Corpus
+scratch/repro_keep/aliasret4/.
+ALIASRET5 a65bb3ce0 FIXED: a later helper `return (p);` / with a default argument; `??` temp-slot stores are join arms
+(null arm holds no bytes, another object skipped). Ruled join cost (same as `?:` on master): `n0 ?? &x.inner` with a
+tracked non-null n0 and a mid-chain `??` refuse correct programs. Still open: a STORE through a `??` / `?:` pointer
+(`pp = n0 ?? &a; pp->inner.u = ...`); parameter / global / call-result left sides. Corpus scratch/repro_keep/aliasret5/.
+ALIASRET6 a65bb3ce0 FIXED: a store through a `??` / `?:` join, a copied pointer or a helper result kills each span, not
+the hull; global and chain left sides. ALIASRET7 a65bb3ce0 FIXED the acyclic plain two-place rebind (`ap = &a; if (..) ap = &o;` then a store
+through ap kills each reaching place; per-store-instruction tracking; a use in a loop that stores the slot keeps
+master's unknown). ALIASLP a65bb3ce0 FIXED the rebind in a loop across the back edge (o_lp3; loop-carried store targets).
+Left: the first-pass place set is path-insensitive, so unioning it with the back-edge places falsely refuses test_move
+`arf_origin_pointer_repointed_in_loop` (store guarded by `k==1`) - needs path sensitivity, tried and reverted. Still open: copy-carried multi-place
+sets, read-side multi-place pointers (scratch/repro_keep/aliasret7/); parameter / call-result left sides (use-after-free, needs a ruling); `c_store_through_o` is a
+conservative refusal. Corpus scratch/repro_keep/aliasret6/.

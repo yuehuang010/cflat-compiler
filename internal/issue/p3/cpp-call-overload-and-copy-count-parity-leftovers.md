@@ -7,7 +7,16 @@ candidate binds, a tie is refused as ambiguous and a stand-in's win keeps the CF
 function templates and hidden friends; a CFlat generic stands in with its own `template <class T0> f(T0)` shape;
 legs CallresTake..CallresGenericShape, Test/errors/err_cpp_adl_visible_ambiguous.cb).
 
-Header for the repros below (import it directly; see item 3):
+COPYCOUNT (6e9c57ecb, 2026-11-24) fixed items 1 (member set beside a member template, `?:` and prvalue arguments),
+2 (non-final reference pack deduces empty: 1010) and 6 (classes without a destructor: defaulted class parameter and
+`?:` prvalue arms build in place), legs 13640-13655. Item 3 measured at parity on 6e9c57ecb (6 / 7 11020) and is
+dropped. Still open: items 4 and 5 below; `Host2.mr(const C&)` beside a template (37/1 vs clang 137/102); a ternary into
+`hov(H)` / `hov(long)` refused "no overload"; PRE-EXISTING (COPYCOUNT review): `ddefp(D a, int k = dprobe())` 250/1023
+vs clang 50/1001, an lvalue derived slice with a later write 20506/200 vs 10506/100, unbound by-value functions in a
+nested namespace or taking another namespace's class refused, lambda and `const H&` class defaults keep one extra move.
+Repros: scratch/repro_keep/copycount/.
+
+Header for the repros below (import it directly):
 
 ```cpp
 #include "cpp_interop_lastuse.h"
@@ -35,22 +44,6 @@ namespace rv   // item 4
 }
 ```
 
-1. Member set holding a non-template and a member template, `?:` argument: one extra move per arm. The set
-   always routes through the clang wrapper (deduceBesideSpecializations), which receives the joined slot as
-   `T&&` and moves it on. Deferring the `?:` into the wrapper (as template-only sets now do) reaches the
-   non-template by-value binder instead and refuses ("cannot pass C++ class ... by value").
-   `cp.Host h = default; cpptw.Twin x = cpptw.Twin(7); h.mix(false ? default : x)`: 17 11130, clang 17 11020;
-   `h.mix(true ? default : x)`: 10 20130, clang 10 20020. (T418TemplateSingle/Competing legs are this shape.)
-
-2. Ctor `S(A&... rest, int a, int b)` (non-final reference pack) reads the by-value int late:
-   `int x = 0; cp.pack_lead_value(cp.PackLead(x, cp.bump(&x)))` gives 1110, clang 1010 (T416 keeps the
-   conservative slot rule; see fix-issue-lessons digest T416).
-
-3. ADL only knows names from a DIRECTLY imported header: when cpp_interop_lastuse.h is reached through
-   another header's `#include` (`import cpp "h.h";` with `h.h` including it), a bare
-   `callpar.adl.A a = default; adlf(a)` is "Undefined variable adlf." and a bare `take(x)` beside a CFlat
-   `int take(int z)` keeps the CFlat pick (1 10010); clang 6 / 7 11020. IsCxxNamespaceFunctionName and the
-   associated-namespace check read only registered names.
 
 4. A visible CFlat overload whose parameter has no C++ spelling (a CFlat struct) disables the joint ranking for
    the whole set, so the CFlat-only pick stays: `int take(RS s) { return 3; }` and `int take(int z) { return z; }`
@@ -63,22 +56,12 @@ namespace rv   // item 4
    `template <class T> int rv::gd(const T&)`: CFlat pick 1, clang ambiguous) and a generic not yet instantiated for the call (`g1<T>(T* a)` called
    with a value beside `template <class T> int rv::g1(T)`: refused "no overload", clang 2) are skipped too.
 
-5. ADL through a conversion operator ends the converted class temporary before the caller's full-expression.
-   With `T::live` incremented by construction and decremented by destruction, `U::operator T()` returning
-   `T(5100)`, `int cv(T value) { return value.value; }`, and
-   `int observe(int value) { return value * 10 + T::live; }`, both
-   `observe(cv(u))` for an lvalue `U u(1)` and `observe(cv(U(1)))` produce `51000` in CFlat and `51001`
-   with clang++ -std=c++20. Copies and moves are zero; `T::live` is zero after the full-expression in both.
-   The repro was measured as packed values `51000000` vs `51001000` for each source category.
-   Root cause: `EmitCxxImplicitArgumentConversions` registers a `__cflat_udc_*` wrapper taking `U&` or
-   `U&&` and returning `cv(p0)`. The implicit conversion to by-value `T` happens in that wrapper, so its
-   temporary ends before a following call in the caller's full-expression. Fix direction: preserve the
-   selected `cv(T)` candidate but materialize its conversion result in caller-owned full-expression storage,
-   then call the native by-value target with matching cleanup and unwind handling.
+5. ADL through a conversion operator: ADLCONV 14244fd41 (box 19) - when the `__cflat_udc_*` wrapper has exactly one fitting
+   C++ target and the by-value class parameter is reached only through a by-value `operator T()`, the caller builds T with the
+   copy-init ctor wrapper, destroys it at its own full-expression end (and on unwind) and calls the target directly:
+   `observe(cv(u))` = clang 51001 (legs 69901-69913). Left: an `operator T&()` referent into a by-value T still dies in the
+   wrapper (71 vs clang 72); two fitting overloads sharing one wrapper (`cs(T)` + `cs(TB)`) and a same-arity template overload
+   (`template<class X> int tp(X, X)` beside `tp(T, int)`: 51020 vs 51021; `ts(X*)` beside `ts(T)`) turn the redirect off.
+   Pre-existing: `pl(T, long)` called `pl(u, 2)` refused "no overload matches" (literal typed i8), clang accepts;
+   `mixr(T, const V&)` with an `operator V&()` argument refused, clang accepts. Corpus scratch/repro_keep/adlconv/scratch/.
 
-6. Two by-value prvalue shapes still move once more than clang (ADLMIX review 1, master same). Header:
-   `struct H { int v; H(int x) : v(x) {} H(const H& o) : v(o.v + 100) {} H(H&& o) : v(o.v + 10) {} };` (no dtor).
-   - Defaulted class parameter: `inline int def(H a, H b = H(1)) { return a.v * 10000 + b.v; }`, `def(H(5))` gives
-     150010, clang 50010 (the explicit prvalue takes one extra move when a default fills a later parameter).
-   - `?:` argument with prvalue arms: `inline int one(H a) { return a.v; }`, `one(t ? H(3) : H(4))` gives 13, clang 3;
-     `mix(t ? H(3) : lv, H(6))` gives 13006, clang 3006 (the joined prvalue is materialized then moved; see item 1).

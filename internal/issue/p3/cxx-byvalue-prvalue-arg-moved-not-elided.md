@@ -6,22 +6,35 @@ function template's parameter when every argument already has its selected param
 later arguments (narrowing, derived-to-base, `?:` of a derived class) keeps the wrapper, so C++
 converts it; that path is correct in value but still makes the one extra move master made.
 
-Still one extra move (clang++ -std=c++20 makes none; probes in scratch/prvarg_tmp/shapes*.cb,
-fixed build = master):
+Fixed by PRVARG2 (6e9c57ecb, 2026-11-24; legs bridge PRVARG block 44697-44720): non-constant scalar default
+`int z = side()`, class default `Ev z = Ev(3)` (both built at the call site, after the explicit arguments and after any
+converted later argument), string literal bound to `U&&`, operator-named templates (clang's selected-is-operator fact,
+cached as "scop", replaces the `.operator` text gate), narrowing / scalar conversions of a later argument, derived-to-base
+as the LAST explicit argument, function-pointer / array-pointer defaults (helper type spelled through an alias), and a
+repeated call to an already-registered template wrapper. `Sm` (trivial dtor, non-trivial move) already matched clang.
+A failed helper request falls back to the wrapper (CxxIncrementalGroup MaterializeReachable lends the TU as CurContext).
 
-- C variadic template `cvv(T x, int n, ...)` with a later call: `p.cvv(p.Ev(1), 2, p.side())`
-  (fixed m1 d2; clang m0 d1).
-- Non-constant default `int z = side()`: `p.d2(p.Ev(1), p.side())` (fixed c1 m1 d2; clang c1 m0 d1).
-  Without a later call argument the default case matches clang.
-- Class default `Ev z = Ev(3)`: `p.d4(p.Ev(1), p.side())` (fixed c2 m1 d3; clang c2 m0 d2).
-- String literal bound to `U&&`: `p.pa(p.Ev(1), "ab", p.side())` (fixed m1 d2; clang m0 d1).
-- Trivial dtor with a non-trivial move (`Sm`): `p.f1(p.Sm(7), p.side())` (fixed m1 d0; clang m0 d0).
-- Name containing `.operator`: `p.operator_tmpl(p.Ev(1), p.side())` (fixed m1 d2; clang m0 d1);
-  the symbolNamed text gate at LLVMBackend_CxxRequestFunctions.cpp:3815 falls back safely.
-- Later argument that converts (round 2 finding; value correct, see Status): `p.narrow_long(p.Ev(1), q)`
-  with `long q` (clang m0 d1; fixed m1 d2).
-- Derived-to-base by-value later argument: `p.ctb(p.Ev(1), e)` with `Dt : Tb` (fixed m1 d2;
-  clang m0 d1).
+Fixed by TDEF (35ae11e32, 2026-11-26; legs Test/test_cpp_interop.cb 13674-13688): a T-dependent class default
+(`const T& r = T(8)`, `T r = T(8)`, `T&& r = T(8)`, `T{}` whose ctor has its own default), free or member template, is
+captured as the selected specialization's instantiated default; a later same-class argument bound to `const T&` counts
+as exact. A ctor default holding `__builtin_LINE()` / source_location stays on the wrapper (re-evaluation would move it).
+
+Still one extra move or open (clang++ -std=c++20 oracle; probes scratch/repro_keep/prvarg/):
+
+- C variadic template `cvv(T x, int n, ...)` with a later call (m1 d2; clang m0 d1). Blocked: the direct route would
+  pass a non-trivial class by value to a C variadic, and the NON-template `nt_cvv(Ev(1), 2, side())` already segfaults
+  on master (Ev passed as i32) - that crash needs its own fix first. Scout 2026-12-05 (master 3014e9be2): `nt_cvv` no longer
+  segfaults, = clang 112/304 (repro scratch/scout1205/cvvabi/cv.cb) - the template route may be unblocked; re-probe `cvv`.
+- Member-template calls with a converting later argument stay on the wrapper (m1 d2): legs
+  Test/test_cpp_interop.cb 47155 / 47157 pin m1 d2; dropping the `memberTemplate` hold in directConversion gives m0 d1
+  but changes those pinned counts (maintainer call).
+- Derived-to-base at a NON-last position stays on the wrapper; with a later argument writing the same object it
+  gives r=1771 / 1501 vs clang 1051 (order bug, master same). A base with a non-trivial copy ctor stays on the wrapper.
+- Member-pointer and reference-to-array defaults, and dependent defaults (`sizeof(T)`, `U::count()`), stay on the
+  wrapper (one extra move, values right).
+- Converting C++ ctor / `operator int` with side effects as the later argument's conversion stays on the wrapper.
+- Non-template twins (pre-existing, not this route): `nt_d2` m2 d3, `nt_ctb` m1 d2, `nt_long` refused where the
+  template converts.
 
 Repro for the free template shape (clang m0 d1, fixed m0 d1 when the arguments are exact):
 
@@ -35,7 +48,8 @@ template) beside a later call argument, is built in the callee's parameter as cl
 wrapper cannot compile (deleted/private ctor), the call is re-requested with a probe wrapper whose
 prvalue is a never-called helper, and the selected callee is called on its by-value ABI with the
 prvalue storage as the parameter. A later argument that converts is refused with a located error.
-Still open: that refusal is a gap, not clang's answer - `free_tmpl(Del(7), longVar)` with an `int`
+Still open (PRVARG2 2026-11-24: the call-site conversion works, r=7009 with clang counts, but
+Test/errors/err_prvarg_deleted_conversion.cb pins the refusal - retiring that err test is a maintainer call): that refusal is a gap, not clang's answer - `free_tmpl(Del(7), longVar)` with an `int`
 parameter (clang converts the later argument and accepts) is refused "converts argument 2 at the call";
 the wrapper is required for the conversion and the wrapper cannot move Del. Fix direction: spell the
 conversion at the CFlat call site (convert the later argument before the direct by-value call).

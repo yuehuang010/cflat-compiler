@@ -87,7 +87,7 @@ non-bitwise-copyable so `ThreadPool.resize` moves instead of copies. BLOCKER: CF
 syntax for a deleted copy, so that is a language-design task in its own right (grammar, both
 `ParseDeclarationSpecifiers` copies, diagnostics at every copy site, interaction with
 move/borrow inference) and must not be smuggled in as part of a `Thread` fix. Pool
-quiescence-as-typestate was NOT selected (see `pools-no-destructor-shutdown-ordering.md`,
+quiescence-as-typestate was NOT selected (see the pools record in internal/fix-issue-lessons.md "Design records 2026-11-27",
 same ruling). Any RAII decision must settle `Thread` and the pools TOGETHER - a destructor on
 one and not the other leaves the same footgun. The planned concurrent B-tree needs
 hand-over-hand locking, so raw mutex acquire/release must remain legal; do not propose an
@@ -97,4 +97,4 @@ RAII-only lock story here.
 
 - `internal/plan/unique-ownership.md` NEXT item 4 - the ruling and the copy-suppression
   problem it is working around.
-- `pools-no-destructor-shutdown-ordering.md` - the other half of the same 2026-08-11 ruling.
+- The pools record in internal/fix-issue-lessons.md "Design records 2026-11-27" - the other half of the same 2026-08-11 ruling.

@@ -9,3 +9,8 @@ Found: TERNADDR r4 (box 7 run 2, 2026-10-31), PRE-EXISTING. Stopgap in TERNADDR:
 threads 64 MB on Windows, nesting legs sized for Windows.
 Fix direction: split cold branches of ParsePostfixExpressionInner (and the next largest frames) into noinline helpers until
 the Windows per-level cost is within ~2x of Mac; measure with dumpbin /unwindinfo before and after.
+
+macOS side (box 19, STACK12M 8101973c9): the main thread now links with a 12 MB stack (`-Wl,-stack_size,0xC00000`),
+because one `?:` level costs ~200 KB and any recursive-frame growth (TYPEOFTERN, ALIASFN3 r1) pushed test_operators' 30-deep
+chains past 8 MB. err_ternary_nesting_depth's unary-minus block was deepened to 300 so it still hits the headroom guard. The
+frame-size fix direction above still applies; a bigger stack only buys margin.

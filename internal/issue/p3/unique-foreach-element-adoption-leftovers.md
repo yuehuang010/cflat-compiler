@@ -65,3 +65,30 @@ for (unique R* p in c) { for (int i = 0; i < 64; i++) c.add(new R()); x = p->id;
 Fix direction (superseded for 2-3 by the ruling above): for 2-3 the borrow rule says a container must not be mutated while a binding into it is live -
 refuse growth/removal of the iterated container inside the body (Rust's borrow of the iterator), or re-find the
 element by value.
+
+## Item 5 probe 2026-11-23 (rule-issues run): a wrong value comes first
+
+Header fe.h: `namespace fe { struct R { int id; static inline int dtors = 0; R(int i) : id(i) {} ~R() { dtors++; } };
+inline std::vector<R*> mk() { std::vector<R*> v; v.push_back(new R(1)); v.push_back(new R(2)); return v; }
+inline int dt() { return R::dtors; } }` (`#include <vector>`).
+
+```cflat
+import cpp "fe.h";
+extern int main() { auto v = fe.mk(); int s = 0; for (fe.R* p in v) { s += p->id; } printf("s=%d dt=%d\n", s, fe.dt()); return 0; }
+```
+
+Master e1306e5d0 (Release, macOS): compiles; prints a garbage `s` (115389600; expected 3), dt=0. Same garbage with
+`for (auto p in v)` and `for (unique fe.R* p in v)`; the loop runs twice, and the index form `v[i]->id` gives 3. So
+a POINTER element of a C++ begin()/end() container is bound wrong (int elements work, test_cpp_interop t22 legs).
+That is a bug, not a ruling: fix it first (expected s=3 for the plain and `auto` forms).
+FIXED 2026-11-23 (FOREACHPTR 6e9c57ecb): T*& / const T*& / Fn& operator* results bind the element (s=3, clang parity
+across vector/list/deque/set/map/user iterators; legs Test/test_cpp_interop_bridge.cb bridge_rfp_*). `unique` loop var
+post-fix: s=3, dt=0 (nothing adopted) - the refusal below is RULED 2026-12-05 and buildable.
+
+CLOSED (Box 19 UNIQFE 8101973c9, landed 2026-12-06): the refusal below is implemented (err_unique_foreach_cpp_container.cb).
+RULED 2026-12-05 (maintainer, accepted the rule-issues pick; COMPILER SAFETY - an adopting loop variable would release an element
+the C++ container still owns - on top of PRECEDENT 2026-09-07 "std:: imports as plain foreign types, no CFlat sugar"; proposed
+2026-11-23): a `unique` loop variable over a C++ container is REFUSED ("cannot adopt an element of a C++ container; bind it as a
+plain pointer") - the container cannot be told its slot was emptied. Rejected: silently binding without adoption (today: s=3,
+dt=0, the keyword means nothing). Test consequence: one err_ leg (`for (unique fe.R* p in v)`); the plain and `auto` forms stay
+s=3. Turns a compiling loop into an error. NOT decided: `unique` over a CFlat container (item 5 history above, unchanged).

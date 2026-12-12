@@ -25,16 +25,10 @@ new StructData field goes through the `--init` cache round-trip in the same chan
 Plan: `internal/plan/cflat-static-fields.md` (phases, open questions). Until phase 1 lands the silent
 per-instance storage stays.
 
-## 2. `if const` refuses a C++ static above the int32 range
+## 2. `if const` on a C++ static above the int32 range - FIXED by IFC64 (stack71)
 
-`if const (cppt.U<int>.v > 0)` with `static constexpr unsigned long long v = 1ull << 62;` (or
-`unsigned v = 4000000000u;`) is refused "'if const' condition must be a compile-time constant
-expression"; clang takes the branch. Cause: the scanner fallback in EvalIfConstConstant accepts only
-values in InScannerInt32Range (cflat/MainListener_Support.cpp ~1950). Refuses, never miscompiles.
-A static at or above 2^63 (`~0ull`) is deliberately not constant (FoldableStaticValue) and must stay
-refused until values carry signedness. Fix direction: carry 64-bit + signedness through the scanner
-fold. Repro: header `namespace cppt { template<class T> struct U { static constexpr unsigned long long v
-= 1ull << 62; }; }`, then `int main() { if const (cppt.U<int>.v > 0) { return 1; } return 0; }`.
+Wide C++ statics fold; a sign-sensitive operand folds only as a bare (parenthesis-transparent) leaf, else defers to codegen.
+Still refused (clang accepts): `>>` on statics; `v > -1` style mixed-sign comparisons over unsigned statics.
 
 ## 3. A fixed-array bound that is not a compile-time constant is silently one element
 

@@ -2,7 +2,13 @@
 
 Status: RULED 2026-09-26. Phases 1 + 3 landed (shared resolver
 `LLVMBackend::ConvertThroughCxxConvertingCtor`, C++ class targets at init, assignment, field /
-element store, return, brace element); phase 2 (native CFlat positions) and phase 4 (docs) open.
+element store, return, brace element); phase 2 part A (native CFlat init, `=`, field / element store,
+brace element, field default, return) landed 5673af676 (CONVCTOR2); phase 2 part B (native call arguments:
+user-defined conversion ranked below every standard one, position-aware ambiguity, function values / lambdas, param
+defaults; unconvertible struct defaults refused) landed 5673af676 (CONVCTOR3); phase 4 (docs) open. Known CONVCTOR3
+divergences from clang, all from point 4 (CFlat call rules): os/od/om/on cells in the CONVCTOR3 matrix
+(scratch/repro_keep/convctor3/); a constant-zero struct DEFAULT (`Meters m = 0`) is refused pending the native
+constant zero ruling below (master emitted invalid IR).
 Replaces the p4 issue `cpp-converting-constructor-at-copy-init-and-assignment.md` (deleted; its
 repro is below).
 
@@ -154,3 +160,21 @@ extern int main()
 - Local only, never in the suite: `bash scratch/probe3/run.sh` - f05 (fmt `std.string = "..."`)
   and j03 (nlohmann `j["x"] = 3`) pass. Eigen `c = a * 3.0` also needs
   `internal/issue/p3/cpp-operator-returning-unrequested-specialization-not-bound.md`.
+
+## PROPOSED 2026-11-23 (needs maintainer ruling): native constant zero
+
+Phase 2 review (CONVCTOR2) found: a native one-arg ctor target fed a CONSTANT zero
+(`A a = 0;`, folded `A a = 1 - 1;`, `D d = 0.0;` with `D(double)`) zero-fills the slot without
+running the ctor; a runtime zero (`int z = 0; A a = z;`) and `A(0)` run it (100). Master behaves
+the same; phase 2 keeps it and asserts nothing about it.
+Pick: constant zero converts like any other value (`A a = 0;` == `A(0)`), per point 4 "every
+one-arg ctor converts"; zero-fill stays only for types WITHOUT a one-arg ctor taking the zero.
+Alternative: keep `= 0` as the zero-init spelling for every struct (document it; C++ differs).
+C++ targets already follow clang (`P1 p = 0;` runs `P1(0)`).
+
+Known gap (CONVCTOR2 review 2, 2026-11-23, pre-existing): once a C++ class's `operator=` has been
+projected (e.g. by an earlier `Amb x = 5;`), `x = 0` / `h.a = 0` take the C++ `operator=` argument
+path (MainListener_Assignment.cpp ~5791-7076), which does not stamp the literal-0 identity, so
+`Amb(long)` is picked where clang reports ambiguous (`take(0)` already refuses). Also pre-existing:
+a P1 `= nullptr` store zero-fills where clang refuses; the ambiguity message calls a non-variadic
+ctor "variadic".

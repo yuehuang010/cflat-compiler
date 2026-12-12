@@ -40,3 +40,9 @@ inaccessible; (5) run test_cpp_interop on Windows.
     clang 1; the sret slot does not survive the wrapper (NESTCAST residue, no worse than master).
   - Bare `Sx(...)` inside a reopened namespace that also sees a global function `Sx` is refused; clang accepts (pre-existing).
 - Not reproduced 2026-11-09: `new CVA(4)` through a `using` alias (master and fix both run 8, clang 8).
+
+## Box 19 NEWALIAS (2026-11-28): the `using`-alias bullet above does not reproduce
+
+20 cells (CFlat `using`, header `using` / typedef / alias chain / namespace / nested / template alias, paren, brace, default,
+`new[]`) plus the stack and temporary references match clang on 57a203b37's base (ctor pick and ctor/copy/move/dtor counts).
+No code change. Corpus scratch/repro_keep/newalias/. Remaining here: the `volatile` bullet (needs a ruling), items 1 and 5.

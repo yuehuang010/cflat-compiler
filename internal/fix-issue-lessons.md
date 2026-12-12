@@ -3643,3 +3643,150 @@ Probes in scratch/rulings_1027/; the veto list is scratch/rulings_1027/maintaine
 `void f(S s) { S y = s; }` with `s` dead afterwards MOVES (copy 1 + move 1), typed and `auto` alike, ruled 2026-10-15: the
 compiler infers copy vs move (design north star); clang's copy here is not a parity target. Legs Test/test_cpp_interop.cb
 7340/7341 pin it. The rest of the issue (R2 `f(S(5))`, R3 `S w = S(S(6))` typed and `auto`) matches clang (1/0/0/1).
+
+## Design record 2026-11-23: const is transitive through pointer fields (trailing-const issue retired with CACHEHYG)
+`T Read() const { return v; }` with T = int* is refused: const is transitive through pointer fields (const plan phase 2);
+C++ is shallow. Kept by design unless the maintainer rules otherwise. The issue's remaining LSP item landed in e3d008aa9.
+
+## Design record 2026-11-23: discarding a moved raw owning field frees nothing (discard-ternary issue retired with CONVCTOR2)
+`_ = move o.raw;` where `~O()` deletes the raw `Val*` field leaks the Val, by design: a raw pointer owns nothing
+(memory-safety-at-function-boundaries ruling), the move nulls the field so ~O deletes nothing, and a non-owning discard
+has no drop. clang's twin also frees nothing. Owning spelling: `Val* p = move o.raw; delete p;`. The issue's last open
+item (native converting ctor `A a = mkB();`) landed in 5673af676.
+
+## Design record 2026-11-24: literal 0 into a DATA pointer stays accepted (pointer-depth carrier issue retired with PTRDEPTH)
+CONFIRMED 2026-11-18 (maintainer: "land the rest"): `int* z = 0;` stays accepted, as C and C++; the data-pointer
+literal-0 legs in Test/test_basic.cb are value legs. The function-slot refusals (`(void*)0`, `(int*)0`, `(int*)nullptr`)
+do not reach data pointers. The carrier (RULED 2026-11-04, depth like C up to 31 levels) is complete with 5673af676.
+
+## Design records 2026-11-27: record-only issues retired in the box 18 RECORDS run
+- C++ class with a virtual base: `new VB()`, `new VB[2]`, `VB v;` stay REFUSED (RULED 2026-10-25, plan M6, pinned by
+  err_cpp_virtual_base.cb; `new` reports the real layout refusal, err_cpp_new_virtual_base.cb). Templates are sized as clang
+  blobs and work. Reopen only for a real user program: blob storage + ctor thunk + lifting the by-value gate.
+- `?.` / `->` chains on an owned temp whose result is a pointer INTO the receiver (`(new T())?.pv()`, `make(3)->pv()`,
+  `(new T())?.self()?.next?.v`, `(move p)?.v`) leak the root by design: freeing at the merge or full-expression end is a
+  use-after-free while the result is bound. Fix needs a lifetime view of the bound local; legs pin values only (T222).
+- C++ assignment result as a value (B9): `a = (mkR(4)).get()`, discarded `-=`, move-only discarded `+=`, by-value param
+  elision, brace-list element order, global destination, trivial `operator=(int)` rows are out of scope by ruling.
+- Char-only C++ ctor with an int argument (`r.SCo(300)`, `takeSCo(0 | 300)`) is refused by the no-implicit-narrowing-at-calls
+  rule; clang accepts. By design (T132 item 3).
+- Dynamic-index field moves (`consume(boxes[i].item)`) are untracked on purpose: no `[*]` wildcard family (it rejects valid
+  drain/rehash loops), no runtime check; constant indices keep exact paths.
+- block_pool / arena_channel / page_pool keep manual teardown: destroy() needs "all producers finished", which a dtor cannot
+  check (same shape as thread-cannot-go-raii); g_page_pool dtor would only add import-order shutdown coupling. Revisit only
+  with an outstanding-arena counter the dtor asserts.
+- C flexible / zero-length array members: `move a->data` refused (array member); address-of provenance move refused
+  (UQRAW); borrowed-param move into plain `T*` is a copy (RULED 2026-11-04). `auto row = m[0];` decaying to `int*` for
+  `int[2][3] m` is out of scope; the C++ class method + anonymous struct report never reproduced.
+- Array-view element gate: the element-spelled message fires with several overload candidates too (verified 2026-11-27,
+  two `f(int[])` / `f(double[])` overloads with a `u8[]` argument). Never re-model the scorer for a post-resolution hint.
+
+## Design record 2026-11-27: `move p->v` of a borrowed view field copies into non-owning destinations (VIEWMOVE)
+RULED 2026-11-23 (main session, precedent 2026-10-25 / 2026-11-04; maintainer may veto): `move p->v` as a NON-MOVE
+parameter argument or as the RHS of an assignment to a LOCAL view copies the view, source intact (like the local
+declaration and the spelling without `move`). Move-sink argument, global, field and `return` stay refused. A local that
+took a borrowed field keeps that provenance until a dominating owned store (top-level statement of its declaring block);
+stores under if / loop / switch never clear it. Conditional RHS `r = c ? p->v : mk3()` (and `??`)
+closed by VIEWTERN 57a203b37: each arm's codegen-resolved field borrow is interned as a 4-byte id on the join and
+stamped on assignment (a text-based arm re-model was rejected). Still open, master-equal: a join passed straight to a
+move-sink argument, a copy of a declared join, `this->v` reads (not marked borrowed), a view-PARAMETER arm.
+
+## Design record 2026-11-27: pointer stores follow the call rule (PTRCONST, two p2 issues retired)
+RULED 2026-11-23 (main session, precedents 2026-09-27 C++ const, 2026-09-30 late batch "different pointees: BLOCK,
+explicit cast is the workaround"; maintainer may veto) and landed: a C++ `const T*` result passed DIRECTLY to a CFlat
+`T*` parameter, function value or interface method parameter is refused ("the conversion discards const"); generic
+parameters spelled with a type parameter stay exempt (deduced), others are checked by declared position. At stores,
+`char* q = &s` (string*), `NS* r = &u` (unique<NS>*), view-vs-pointer compares, a `string` from a non-char data
+pointer, and `int** q = &i` are refused exactly as the call is. Open questions moved to
+p3/pointer-store-questions-after-ptrconst.md.
+
+## Design record 2026-11-27: tuple leftovers retired (L-TUPLE)
+A non-literal tuple into a generic needs an exact type (`t = idg((3,4))` refused, ruled 2026-11-01). A tuple literal that is
+a ternary arm of a call argument types its nullptr element as void* like the direct call literal (RULED 2026-11-27 from
+precedent, maintainer may veto): into a generic / `(void*, string)` / nested `((void*, string), int)` it is ACCEPTED
+(legs in test_generics testTupleLiteralElementConversions); into `(O*, string)` / `(unique O*, string)` it stays refused,
+located at the call with demangled tuple names (err_tuple_ternary_arg_refused.cb). By-value tuple parameter dtors balance
+(tdp_* legs). Pre-existing, not built: `auto t = (nullptr, "b");` still prints "cannot find the type ''" at the function line.
+
+## Design record 2026-11-27: const levels of auto copies and C imports (NCONST 57a203b37)
+`auto q = e` takes its pointee ConstMask from the SAME predicate the typed copy uses (ConversionSourceConstLevels /
+ConstCheckedConversionDepth, extracted from ConversionDiscardsConst), so auto == typed by construction. Never retry the parked
+T348 shapes (merge ValueConstLevels under a native-cause gate; always merge - regresses C++ shallow const). C globals, results
+and record fields keep their EXACT clang mask (R11: a level with no CFlat spelling stays enforced through ConstMask). A const
+field of a C record is SHALLOW like a C++ one (cRecords_ registry, by origin): it refuses writes to its own storage only, and
+FindConstWriteCause keeps walking past it so a native const holder above still refuses. `delete` of a `(const T)*` is accepted
+(clang). CARR 57a203b37 closed the three open items: an array GEP element keeps exactly the array's levels, so pointee writes
+through `int* const garr[N]` are accepted and `garr[0] = p` refused (clang); `data()` takes the cv-twin matching the receiver;
+an unknown-extent C global (`extern int x[];`) binds as `[0 x T]`, decays to its address constant (file-scope initializers
+work), is completed by a later redeclaration or the .c definition (RAUW), refuses sizeof / length / assignment. Open,
+master-equal: sizeof after one-TU completion, C++ header incomplete arrays, foreach over an auto view of an `int*` array
+(module verify), `auto v = pb[1]` on a 2-D pointer array loses a level, class-type `inline` C++ globals undefined.
+
+## Design record 2026-11-28: frame views stored into longer-lived slots (NESC 57a203b37)
+
+A view of a frame local (local array, row, view local, view field, a relaying call that borrows frame storage, or a
+view field of a local struct copied whole - nested structs and fixed arrays of structs up to 64 elements walked) stored
+into a slot that outlives the frame is refused: globals, global fields, statics (assignment and initializer), memory
+behind a global's address or a pointer read from a global, and a pointer local whose every reaching store is one of
+those. `g = move v;` stays legal (the view is moved back out). A fresh `new` holder is deliberately NOT treated as
+outliving the frame (main-session veto, box 18: test_core brHeap deletes it before the frame ends; needs a lifetime
+analysis). Out of scope, accepted: heap destinations, `this.v = m`, `out->v = m` through a pointer param, raw pointers,
+an inner-block local stored into an outer local view, return-gate holes `return m;` / `return h.v;` as `int[]`.
+Same commit: `T x = f(f(a));` owns only the temps that flowed down the chain (n6 double free closed).
+RETVIEW 57a203b37 (2026-11-28) extends the same rule to returns: a `T[]` return of frame storage (`return m;`, a row `m[1]`,
+a view or fixed-array field of a local or of a by-value struct param, nested fields, `alias int[]`, generic `T[] f<T>()`)
+and a struct returned by value whose view field points into the frame (`h.v = m; return h;`, `return move h;`, brace
+returns, one-branch stores) are refused through NESC's FrameRootOfView; static / global / heap / view-param sources stay
+accepted. Open, master-equal (review): a whole-struct copy before the view read (`H h2 = h; return h2.v;`, and NESC's
+`gview = h2.v;`), a store through a pointer to the local (`H* hp = &h; hp.v = m; return h;`), call-result false refusals
+(`return s.data()` on a local span over a heap view, `return h.getv()`, `return passthru(n)` of a heap view), and the
+misleading "heap array from 'new'" text for `return k ? m : g;`.
+VIEWESC2 57a203b37 (2026-11-28): the frame-view root walk follows whole-struct copies (`H h2 = h;`, `h2 = h;`, chains,
+`hs[0] = h`, `*hp = h`) and a store through an address-only pointer whose every reaching value is `&h` + constant offset
+counts as a store into `h` (a mixed `k ? &h : &gh` is unknown and accepted); a guarded store through the alias refuses
+exactly like the same store written on `h`. Open, master-equal: `return k ? g : g2;` of two globals refused with the
+heap-array text; a copy through a by-value call `H h2 = idH(h);`, a pointer-to-pointer `(*pp).v = m` and a pointer kept in a
+field `w.hp.v = m` stay unknown (accepted); `hs[1].v` is named 'hs.v'; reassigned alias `hp = &h2; hp = &h;` accepted.
+
+VIEWESC3 57a203b37 (2026-11-29 box 19 landing): a call result is frame-rooted only when an argument it may return is
+frame-rooted; frame views follow each field through by-value struct calls and member reads off them; an alias merged
+across a branch or loop is a weak update; a `?:` of fixed arrays is not a heap array. An unproven or invisible callee may
+move any field to any other, so every field of each struct argument is walked (a shortcut that matched the same field of a
+same-typed struct was a hole, review r3). Ruled costs (main session, refused although runtime-safe): a correlated branch
+(`if (k) hp = &h; ... if (!k) read`), `lateMk2(m, g).w`, `lateId(h).w` beside a frame-rooted sibling field. Open,
+master-equal: a raw `int*` struct field returned through a call (incl. a C extern); an owning local passed to a
+later-defined callee; a run-time index `a.e[i].v`; `return passthru(h.v)` with a heap field the dtor frees; an owning
+local's view stored into a global; `h.getw()` / span-over-global `s.data()` refused on both; `hs[1].v` named 'hs.v'
+(blocked by the leg rvAliasElement). Corpus scratch/repro_keep/viewesc3/.
+
+- RELGEN relational call args (landed 8101973c9, 2026-12-06; issue relational-call-args-parsed-as-generic-args deleted):
+RULED 2026-12-05 (maintainer, accepted the rule-issues pick; PARENT MEANING - C++ decides `a < b, c > (d)` by looking the name up,
+a variable makes `<` relational; C has only the relational reading; C# alone keeps the generic reading before `(`, and C++ wins):
+RATIFIED - the `(` half of RELGEN (fix/relgen 20cc76726, stack131) stands and the commit lands whole. A two-or-more-entry
+generic-looking list in expression position is re-read as relational when the token after its `>` cannot follow a generic name, or
+when that token is `(` and the name is a variable declared in an enclosing scope. This does not narrow the 2026-08-27
+no-parser-predicates ruling: CFlat.g4 stays rules only (one `tokens {}` entry + one relational alternative; no predicate, action or
+members block); the lookup is a post-parse normalizer step. Rejected: dropping the `(` half (`f(a < b, d > (c))` stays refused with
+"cannot find the type 'b'" where clang runs it); a grammar predicate. Test consequence: none beyond the commit - `rel_args_paren` in
+Test/test_c.cb stays a value leg (review cell L1: `h2(a < b, c > (d))` 11 beside `k(g<int, int>(1), 2)` 72). NOT decided: names the
+scope walk cannot see (an implicit-this field, a member path `S.a < b, c > (d)`) still read generic - pre-existing, parenthesize;
+closing it later uses the same lookup, never a predicate.
+
+**`delete[_]` keeps its no-destructor contract (RULED 2026-12-05, closed raw-delete-string-array-skips-element-dtors).**
+`delete[_]` frees memory only and runs no element destructor, for CFlat and C++ element types alike (doc/LANGUAGE.md,
+test_cpp_interop.cb `delete[_] onRaw; // frees, runs no dtor`); an owned element still alive at a `delete[_]` is a user leak and
+`delete[n]` is the fix. Rejected: running destructors when the count is known (splits the rule by whether the count happens to be
+known; a count-known variant was implemented and reverted at N-COPY), refusing `delete[_]` of a destructor-bearing array (turns
+documented programs into errors). NOT decided: an optional diagnostic when the element type has a destructor and the count is
+statically known (not owed).
+
+## Design record 2026-12-07: char formats as a character; narrow ints never bind char* (narrow-int-overload-binds-char-ptr retired)
+
+RULED 2026-12-05 (maintainer): a `char` value formatted to text is the CHARACTER (`"{'z'}"`, `"{c}"` give `z`, `c.toString()` is the
+one-character string); `i8` / `u8` stay numbers (`"{k}"` for `i8 k = 122` is `122`). Prior art: C++ std::format, C# interpolation, Rust
+format! all print the character; precedent 2026-09-20 "char literal is char everywhere". Rejected: printing the code (122). NOT decided:
+c8/c16/c32/wchar formatting, a stringbuilder.append(char) overload. Landed: NARROWSTR 8101973c9 (an integer / float is never viable for
+a char* parameter), CHARFMT 8101973c9 + FMTLOOKUP 8c40a467a (the ruling), NARROWRES 8101973c9 (u32/ulong ambiguities), NARROWMSG
+13ff3daa5 (no-viable message names the real argument type and the narrowing-only candidate, verified by re-running the resolver with
+that argument at the parameter type). Calls still never narrow implicitly (2026-09-04 ruling); f(3000000000u) into f(int) is accepted
+as a same-width sign change (= master, not filed).

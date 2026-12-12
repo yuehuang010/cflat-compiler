@@ -44,6 +44,10 @@ slot when every return names it. T224 (2026-10-14) landed the single-local cases
 
 ## Still open
 
+COPYCOUNT (2026-11-24) measured every cell unchanged and left them: side / addr / global need an ownership or
+escape-proof rule, loop / loopk a declared-in-loop-body proof, cfcallee is a CFlat callee inside a C++ wrapper, fp
+failed once (CxxThinFunctionPointerSpelling cannot spell a nested function-pointer parameter).
+
 1. Order rule declines, measured 2026-11-19 (clang 1001 for all; fix 1012):
    - `{ mk(1), side() }` (leg 13611 pins it) and `{ mk(BS(note(3)).v), note(4) }`: a later element
      with a side effect; parity needs the later element evaluated inside the wrapper in order.
@@ -66,3 +70,57 @@ clang parity). (By-value argument temp extra move fixed by T231.)
   `construct_at(bslot, D(3))`: 4/3, clang 3/2 (extra copy before the slice).
   `construct_at(ps, MkP(3))` with ps a CFlat struct pointer is refused "cannot assign a struct value to a pointer
   variable" (master too).
+
+## Box 18 AGGELIDE 57a203b37 (2026-11-28)
+
+Closed: "Still open" item 3 (function-pointer parameter `{ mkfp(f), 1 }`, C++ / CFlat function / non-capturing lambda /
+function value: 2/1001 = clang; the wrapper takes the callable as `void *`) and item 4 (CFlat callee taking a C++ class by
+value as an aggregate element, `{ rb(BS(1)), 1 }` 2002 = clang; the prvalue temp is passed by address when the target ABI
+has the caller destroy params - MS ABI keeps the eager path). Still open: items 1 and 2; `rb(lv)` / `rb(move lv)` (no prvalue
+temp); `{ C(3), rb(C(1)), 1 }` order rule; `CHHolder{ CHolder(mkfp(inc)) }` (function-name arg in the nested capture);
+`mkhi(int (*)(int (*)(int)))` not importable. Pre-existing (review): `rv.UNC u{ rv.mknc(5) }` deleted copy/move by-value
+param refused (clang 5/2002); `{ keep(C(1)), 1 }` with a moving callee 22/2024 (clang 12/2013); interface `{ ip.rb(C(1)), 1 }`
+not captured 12/2013 (clang 2/2002). Corpus scratch/repro_keep/aggelide/.
+
+## Box 18 AGGELIDE2 57a203b37 (2026-11-28)
+
+Closed (= clang): interface callee as an aggregate element `{ ip.rb(C(1)), 1 }` 2/2002 (CallInterfaceMethod captures into the
+brace wrapper; receiver not a temporary, not `?.`); a moving CFlat callee `{ keep(C(1)), 1 }` 12/2013; a deleted copy/move
+by-value param `UNC u{ mknc(5) }` / `= { }` 5/2002 (the capture targets the by-value class every one-arg ctor shares, only when
+the call returns exactly that type); a function name inside the nested capture `CHHolder{ CHolder(mkfp(inc)) }` 12/1012.
+Still open (master-equal): a method call as the SOLE element `Holder h = { r3.rb(C(1)) }` / `{ ip.rb(C(1)) }` 12/2013 vs
+clang 2/2002; a CFlat / interface callee nested in a ctor argument `CHolder(rb(C(1)))` / `CHolder(keep(...))` /
+`CHolder(ip.rb(...))`; a lambda / function-pointer variable in a nested ctor argument (26/1023, 22/1023 vs 16/1012, 12/1012);
+a plain call `ncv(mknc(5))` with a deleted copy/move param refused (clang 5/1001); a receiver that is a call
+`getI(ra).rb(nt(3))` not captured; `{ ip.rb(C(1)), setg(50) }` not captured (11/2013 vs 1/2002). Corpus
+scratch/repro_keep/aggelide2/.
+
+## Box 18 AGGELIDE3 57a203b37 (2026-11-28)
+
+FIXED (the four AGGELIDE2 residue items): a method call as the sole brace element through a variable root's CFlat struct /
+interface type; a CFlat / struct-method / interface callee nested in a C++ ctor argument (first argument of the first
+element only, so order is unchanged); a capture-free lambda or never-address-taken function-pointer local into a
+function-pointer parameter; a call returning a non-movable class into a deleted-copy by-value parameter is made by the
+generated C++ wrapper in the argument position. Review rounds widened it: the captured callee may take a class temp, a
+class lvalue by value (only when every later argument is quiet - a literal, a quiet construction or a plain variable read;
+otherwise refused as on master, guard blocks in Test/errors/err_cpp_unbound_mixed_conditional_nonconst_lref.cb) or by
+reference; immovable siblings run in source order; an implicit-`this` same-struct method callee, arity-filtered overloads
+and a capture-free lambda in a method body. A free function is no longer hidden from the capture plan by a same-named
+CFlat method outside its own bodies. Legs 13701-13707. Still open (master-equal): q4 `nnv(pass(mknn(4)))` refused (needs a
+capture nested in a capture; clang 5/2002/745); o7 function-pointer local read in a loop (246/2046 vs clang 136/2024, loop
+read rule); `rb(lv)` with an lvalue argument 112/2113 vs 102/2102; `fp` whose address was taken earlier 22/1023 vs 12/1012;
+a later argument with side effects / a variable read (`ncv2(mknc(5), side())`), a second element with side effects (243/4048
+vs 133/4026), a class temp in a later element; a static method alone, a C++ base method; class lvalue by value with a
+writing later argument (refused, clang accepts). Corpus scratch/repro_keep/aggelide3/.
+
+## Box 19 AGGELIDE4 landing (2026-11-28)
+
+FIXED: a captured call nested in a captured call goes through its own free wrapper (`nnv(pass(mknn(4)))`, was refused);
+`rb(lv)` / `ip.rb(lv)` copy a class lvalue once at the capture (never into an inferred sink); later brace elements are
+captured in order when every earlier element is wrapper-built (C++ class calls run in the wrapper); a function-pointer
+local whose address escaped is read in place when nothing can run before the brace - legs 13708-13712.
+Still open (master-equal): a later element that builds a class CONSTRUCTION argument (`CHolder(rbn(C(1)))` second) stays
+uncaptured with extra copies (building it in the caller ran the constructor ahead of earlier elements - review r1); a
+later argument with side effects after a nested capture stays refused (e1_side); earlier element not captured (o_side_first);
+a C++ callee or class lvalue in a later element; interface receiver read in the caller; generic and function-value callees
+make one extra copy; win64 IR check not runnable here (the l11 probe fails on both). Corpus scratch/repro_keep/aggelide4/.

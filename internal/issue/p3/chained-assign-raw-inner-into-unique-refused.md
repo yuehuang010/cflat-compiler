@@ -2,7 +2,22 @@ Bucket: p3 (usable-surface gap) + one silent leak (see item 2)
 
 # Chained assignment - remaining parameter ownership gap
 
-Still open:
+Status 2026-12-06: the RULED 2026-12-05 model below is fully built. (a) a pointer parameter adopts (2026-11-18); (b) raw fields /
+globals never own (by design, the split-form leaks below are the user's leak), and the chain `outer = h.raw = new PS()` follows its
+split form - CLOSED (Box 19 CHAINRAW 8101973c9: raw field / global middle chain 1 / 1 -> 1 / 0, HolderD twin 1 / 1, no double free).
+Still open (the one bug the ruling leaves): a by-value lambda capture of an adopted parameter drops the adoption and leaks:
+```cflat
+import "cruntime.cb";
+int constructs = 0; int destructs = 0;
+struct PS { int value = 7; PS() { constructs = constructs + 1; } ~PS() { destructs = destructs + 1; } };
+int use(PS* p) { return p->value; }
+void f(PS* p) { p = new PS(); Lambda<int()> l = () => { return use(p); }; int x = l(); }
+extern int main() { PS x; f(&x); printf("%d / %d\n", constructs, destructs); return 0; }
+```
+master 8c40a467a (`--run`) prints 2 / 0; expected 2 / 1 (the adopted object released at f's exit; `x` dies after the print).
+Without the lambda (`int x = use(p);`) it prints 2 / 1.
+
+History (pre-ruling text, kept as record):
 
 2. Parameter destination leak (master has the same behavior):
    `void f(PS* raw, bool c) { PS* other = new PS(); raw = (c ? new PS() : other); }`
@@ -61,7 +76,24 @@ Still open:
    `delete h.raw;` from outside Holder is already refused: "cannot delete field 'Holder.raw' from outside
    'Holder'. Extract it first with 'T* p = move expr; delete p;' so the ownership transfer is explicit."
 
-   PROPOSED 2026-11-18 (main session, PARENT MEANING + COMPILER SAFETY; replaces the earlier pick): (a) a pointer
+   RULED 2026-12-05 (maintainer, accepted the rule-issues pick; PRECEDENT "memory safety is OWNERSHIP at function boundaries"
+   (design direction) + PARENT MEANING, C++ raw members + COMPILER SAFETY for the chain): the model is the 2026-11-18 proposal
+   below, both halves. (a) stands as implemented: a pointer parameter is a local that starts as a borrow and adopts a fresh
+   object. (b) a RAW field and a RAW global NEVER own implicitly - no owner flag, no compiler-inserted delete, no layout change;
+   the owner is spelled: a `unique` field / global, the struct's destructor, or a `move` extraction. `h.raw = new PS();` with
+   nobody freeing is the user's leak (rows 3, 4, 7 stay 1 / 0), not a compile error. The chain `outer = h.raw = new PS()`
+   follows its SPLIT form: `outer` becomes a borrow of the field and releases nothing (1 / 0 instead of today's 1 / 1) - the
+   release through `outer` is a compiler-inserted free that double-frees as soon as the struct's destructor or a later `move
+   h.raw` also frees. Rejected: delete-on-non-null (double frees `h.raw = &x`), a runtime owned flag in the struct (layout
+   change, breaks C / C++ records), refusing `h.raw = new PS()` (valid C++ program). Test consequence: one leg changes
+   meaning - the chain with a raw field in the middle goes 1 / 1 -> 1 / 0 with the split-form twin beside it, and a
+   destructor-owning twin (HolderD) stays 1 / 1 with no double free. NOT decided: a diagnostic for a raw field that is
+   assigned `new` and never freed (not owed); the by-value lambda capture residue of (a) (2 / 1) stays a bug.
+   Probe 2026-12-05 on master 8101973c9 (counting PS ctor / dtor; `struct HolderD { PS* raw = nullptr; ~HolderD() { if (raw !=
+   nullptr) { delete raw; } } }`): `PS* outer = nullptr; Holder h; outer = h.raw = new PS();` 1 / 1; split `h.raw = new PS();
+   outer = h.raw;` 1 / 0; the chain with `HolderD h` aborts at scope exit (exit code 133, the object is freed twice).
+
+   Proposal as written 2026-11-18 (main session, PARENT MEANING + COMPILER SAFETY; replaces the earlier pick): (a) a pointer
    parameter is a local that starts as a borrow, so a fresh object stored into it is adopted and released at
    function exit exactly as the local in row 2 - no refusal, because row 9 is a valid program; `prm` prints 2 / 2.
    (b) raw fields and globals stay manual as C++: no owner flag, no implicit delete; the owner is the struct's

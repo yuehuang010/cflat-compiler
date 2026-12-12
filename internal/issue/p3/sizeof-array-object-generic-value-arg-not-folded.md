@@ -1,0 +1,31 @@
+# sizeof of a local / field path / pointer object does not fold in a generic value argument (residue after SIZEOFARR)
+
+Severity: p3 LOW (false refusal). Found by SCOUTARR scout 2026-12-07. Box 19 SIZEOFARR (13ff3daa5, 2026-12-07) folds
+`sizeof(object)` for globals (also declared after the use) and nested-array globals; the main pass folds only when the
+ForwardRefScanner folded the same node to the same size. Legs: Test/test_basic.cb (sizeof object generic value legs).
+
+## Open (still refused with "value argument ... does not fold to an integer", same as master)
+
+```cflat
+struct Q { int[4] a = default; };
+Q q = default;
+struct Buffer<int N> { int[N] items = default; int capacity() { return N; } };
+struct B<int N> { int[6] items = default; int f() { Buffer<(int)sizeof(items) / 4> b = default; return b.capacity(); } };
+extern int main()
+{
+    int[4] loc = default;
+    Buffer<(int)sizeof(q.a) / 4> x = default;   // field path on a global: refused
+    Buffer<(int)sizeof(loc) / 4> y = default;   // local: refused
+    return 0;
+}
+```
+
+Also refused: a pointer object, an implicit-this field inside a method (`sizeof(items)` above), a `T[3]` local in a generic
+body, struct-typed objects, `sizeof(src[0])`.
+
+## Fix direction
+
+Teach the ForwardRefScanner to resolve these operands (scan-time locals, field paths, implicit-this field via the
+FindImplicitThisField outStruct/outIndex out-params - NOT its return value, which is the `this` argument) so both passes
+fold the same size. Never fold in the main pass alone: an instantiation the scanner did not register gives "cannot find
+the type 'B<8>'" (SIZEOFARR r1 review).

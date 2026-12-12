@@ -13,14 +13,28 @@ Test/test_cpp_interop_template.cb (int Leaf, 57150) and Test/test_cpp_interop_br
 Leaf, 44750). The originally filed `true == bits[0]` wrapper was already keyed sfinae + vector on
 e1c9f2121.
 
-## Still open: the refusal guard
-
-A wrapper can still compile against more than its key names when the incremental TU of its
-primary group holds headers an earlier request (or a served replay chunk) added. Nothing refuses
-such a wrapper yet. Direction: walk the wrapper body (RecursiveASTVisitor) and refuse a use whose
-declaring file `ReachFromRoots` of the request group does not reach (CxxIncrementalGroup has the
-include graph). Acceptance: test.sh green with the guard live.
+## Fixed by CACHE2 (e3d008aa9, 2026-11-24): the refusal guard
+CxxIncrementalGroup::UsesOutsideRequestIncludes refuses a wrapper (and the chunk-text functions it calls) whose body
+uses a declaration the request's own includes do not reach, at RequestGeneratedCxxWrapperUncached and in
+ReplayCxxDemandChunks (a refusal fails the whole replay, then the cache-bypassed retry runs). Negative-cached only when
+no declaration of the name is reachable and the use is not an ADL result. Leg Test/errors/
+err_cpp_wrapper_outside_request_includes.cb (master bound `pick(1.5)` to the unreached overload, 100; clang 1).
+Residue (pre-existing class, CACHE2 review): accept/refuse can depend on what another compile left in the shared
+cache - `xe2.cb` (leg shape) compiled after r1only + z fails its expect_error because analysis serves z's cached r2
+and the guard only runs at link-time replay (master gave wrong values instead). Needs a ruling: re-resolving in a
+clean TU costs a parse against the cold = 1 budget. Repros scratch/repro_keep/cache2/.
 
 Also unrecorded: `cxxFunctionOwnerGroup_` keeps only the primary group of the request that
 registered a free function. Import harvests (no dependency groups) register nearly all of them;
 no repro of a function registered under a request with dependency groups.
+
+## Carried from cpp-check-mode-cannot-repopulate-type-request-cache (closed by CACHE3 e3d008aa9)
+
+CACHE3 made --check persist type-request entries (warm --check on test_cpp_interop.cb parses 3 headers, was 96) and
+keys warm-served refusals by (failure scope, error location, mangled innermost instantiation, error line) so a warm
+compile reports the cold diagnostics. Not done, out of that run's scope:
+- re-keying the cache off the compiler build stamp (build-stamp ruling T397 governs);
+- warm --check still runs clang in CxxRequestStage1 / EnsureCxxRequestPch; batching the stage-1 requests per import
+  group was not attempted.
+Repros: scratch/repro_keep/cache3/.
+

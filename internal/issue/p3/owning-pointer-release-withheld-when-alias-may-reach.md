@@ -1,5 +1,10 @@
 Bucket: p3 (leak, no unsafety; measured 2026-09-23 on fix/raw-owning-pointer-runtime-flag)
 
+## Fixed by NRAWOWN (5673af676, 2026-11-24)
+Swap through a temporary (`tmp = s; s = t; t = tmp;`, leg 3446 now 6 dtors / no leak), 3-way rotation (3466) and swap
+with a read-only copy (3467) adopt the orphaned block through a per-owner orphan slot; swap-then-`s = new` leaks one
+block less. Still leaking (safe direction): leg 3464, the loop swap, and the C++-method / local-borrow shapes below.
+
 # An owning pointer/view reassignment releases nothing when an alias of the old block may reach it
 
 Reassigning an owning `T*` / `T[]` local releases the old block only when a post-walk scan

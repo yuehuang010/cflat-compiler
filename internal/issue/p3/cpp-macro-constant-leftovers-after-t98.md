@@ -33,7 +33,23 @@ State after macroleft r7:
   remembered by name (`RememberCxxAnonymousEnumAlias`) and stays the plain integer master maps it to.
   Proof: `scratch/macroleft_r7_tmp/master_parity.sh` (empty output = parity).
 
-Open (clang value vs master/branch behaviour, all lvalues):
+ANONENUM a65bb3ce0 FIXED (40/40 matrix cells = clang, scratch/repro_keep/anonenum/): typed / const / auto / field /
+dereference / pointer-copy lvalues keep the enum identity, cv and reference category into C++ free functions, methods,
+templates and constructors, namespaced aliases included; free `macroTypePick` overloads pick the enum one; a CFlat
+function with an unnamed-enum parameter gets an internal-linkage thunk for clang's `$_N` mangling; display shows the
+enum type. ANONVIRT a65bb3ce0
+fixed virtual and pure virtual overloads (vtable dispatch kept); PURECOMBO a65bb3ce0 stops the incremental vtable
+walk odr-using pure virtuals (a pure-virtual unnamed-enum base plus a second C++ class linked only with incremental
+off). ANONOVR a65bb3ce0 spells a `[cpp]` override's unnamed-enum
+parameter / result as `decltype(enumerator)` (anonymous namespaces skipped). EMPTYENUM a65bb3ce0 imports an
+enumerator-less enum and a class-template member enum (type-only record), spells override wrappers and the "does not
+override" text by the alias. Left, pre-existing: an override of an unnamed-enum method declared in an anonymous namespace
+is refused; ANONINT a65bb3ce0 fixed an int into
+`pc(decltype(C1))` / `pc(int)` (cold header parse mapped signatures before the unnamed-enum key; a long lvalue stays refused by
+the no-narrowing-at-calls ruling); `SUMAX` displays type 'int' where master showed 'i64'.
+The `?:` join and comma bullets below were out of its scope and stay open.
+
+Open before ANONENUM (clang value vs master/branch behaviour, all lvalues; only the `?:` join and comma bullets remain):
 - `?:` join of two lvalues (`auto a = A; AT b = B; f(true ? a : b)`): clang `T&&` = `AT&` (21); master
   refuses (namespaced alias) or deduces int. Constructor / `T` / `T&` / variadic twins: clang 61/31/41/51.
 - Int deduction through a dereference or pointer copy (`auto p = &x; auto q = p; f(*q)`, `h->a`, `*p`):
@@ -61,3 +77,23 @@ Fix direction: an unnamed-enum lvalue needs its enum identity, cv and reference 
 storage in every wrapper (the int it is lowered to cannot carry them). r2-r6 tried to track auto slots and
 respell wrappers; each round left a shape silently wrong, so that work was backed out in r7. A function with
 an unnamed-enum parameter and C++ linkage also needs a generated C++ thunk (clang mangles the type `$_0`).
+
+## Box 19 ANONPICK (landed 8101973c9, 2026-12-05)
+CLOSED: comma arguments into C++ calls take their last operand's category (`f((0, x))` T&& = AT& 21, const AT& 23, enumerator /
+macro AT 22, T& 11, `int&` writes through, sequencing kept); `macroTypePick` picks already matched clang (81 / 85). Still open:
+the `?:` join bullet above (a typed + auto unnamed-enum lvalue join stays a temporary; 29 on base, clang 21 - one attempt made it
+22 and was backed out). Residue CLOSED by box 19 COMMALV (8101973c9): floating-point / class / pointer comma lvalues into C++ calls pass
+through like the direct form (58 of 66 cells = clang; rest = direct-form refusals). Still open: brace-init `C c{(0, x)}` / `int y = (0, x)` are CFlat tuples (refused; clang 61 / 51 / 17);
+`(k = 5, x)` refused by the assignment-in-arguments ruling (by design). C++ bit-field into `int&` crash: BITREF run (box 19).
+
+
+## Box 19 BITREF (landed 8101973c9) + BITREF2 (landed 8101973c9) - residue, LOW
+
+BITREF2 CLOSED the three BITREF leftovers: a bit-field no longer binds `int&&` (`br.rr(b.s)`), an `int&` / `int&&`
+pair ranks it as a non-const lvalue and refuses like clang (`br.pk(b.s)`), and the forwarding ternary of bit-fields
+(`br.fwd(k ? b.s : b.t)`) is refused. Remaining, both LOW:
+- text only: a narrow-word bit-field passed to a forwarding template `U&&` (`rb.fw(n.s)`) says "no overload" instead of
+  the bit-field-at-reference message.
+- PRE-EXISTING: a C header signed `int s : 4` bit-field argument against an `f(int)` / `f(u32)` pair picks `f(u32)`;
+  clang promotes a bit-field narrower than int to int and picks `f(int)`. Related: p3/unsigned-bitfield-no-int-promotion (file closed by Box 19 BITPROM 8101973c9).
+Design question (not filed): a native `alias` param binds an rvalue (`malias(f.mode + 1)` gives 30, write to a temporary).

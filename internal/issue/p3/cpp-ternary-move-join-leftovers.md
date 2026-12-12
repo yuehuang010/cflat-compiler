@@ -57,7 +57,13 @@ storage. Fixing the full path requires threading the final tuple destination thr
 initialization. The inferred `auto` forms above also need an element destination before tuple type
 inference and remain open with this design work.
 
-## Return of a pointer / conversion-operator class join (needs a maintainer ruling)
+## Return of a pointer / conversion-operator class join (ruled 2026-11-23: stays refused)
+RULED 2026-11-23 (main session, PRECEDENT 2026-09-24 &ref() gate "refuse when the receiver or any pointer / reference
+argument is frame-rooted; over-refusal accepted, escape is `alias`"; maintainer may veto): `return k ? px : PC(y);`
+STAYS REFUSED - a conversion-operator result on a frame-owned receiver is a borrow of that receiver, the same as
+`HG(4).get()`. Rejected: exempting conversion operators (TERNLEFT5 r2, a real dangling return for `HT`). No leg
+flips; the user writes `return k ? px : y;` or converts before the join. This section is a record, not open work.
+
 With `struct T { int v; }; struct PC { T* p; PC(T* q) : p(q) {} operator T*() const { return p; } };`,
 `T* f(bool k, T* px, T* y) { return k ? px : PC(y); }` is refused ("cannot return the address of a '?:' arm" /
 points into this function's own frame); clang accepts (PC returns the parameter). It cannot be told apart from
@@ -66,3 +72,75 @@ temporary (and `return k ? y : h;` into a local), the same way `h.get()` / `HG(4
 (IsFrameOwnedBorrowingMemberCall, MainListener_Statements.cpp). TERNLEFT5 r2 tried exempting every conversion
 operator there and was backed out as a safety hole. Accepting the PC form needs a ruling on borrowed results of
 conversion operators on frame-owned receivers.
+
+## Box 18 TERNARY 57a203b37 (2026-11-27)
+FIXED: TernaryCnt call-argument joins ts1/ts3/ts4/ts7 (were refused) and ts2/cr3 (wrong counts) - legs 93133-93140;
+TERNLEFT5 typed tuple elements (15 of 17 forms copied / extra dtor) now build in place - legs 93141-93163;
+parenthesized call-base arms `(mk()).a` - legs 93175-93179; const by-value parameter pinned 93171-93174.
+Still open (measured, master = fix): `auto` tuple forms copy (needs an element destination before inference - design);
+`_ = move w.lu` on a [cpp] field (CFlat release design, needs a ruling); mv12 (`T&&` param) and cr1 refused;
+a `?:` as the parenthesized base `((j ? mkH(3) : mkH(4))).a` refused. Take2 argument order is not join-specific (plain
+by-value calls order the same). Corpus: scratch/repro_keep/ternary/ (tern_matrix.md, briefs/ternary_report.md, rev_ternary/).
+
+## Box 18 TERNARY2 57a203b37 (2026-11-28)
+
+FIXED: mv12 `rrefTc(k ? move h1 : mkTc(5))` into a `T&&` param binds the join temp like `const T&` (+ r6-r19 neighbours);
+a parenthesized `?:` call base `((j ? mkH(3) : mkH(4))).a` is accepted when every leaf call is proven to return a class by
+value (CallLeafJoinIsPrvalue) - reference-returning leaves (q13, q3) keep master's refusal (guard
+Test/errors/err_cpp_ternary_ref_leaf_paren_base.cb); z8 `move ((j ? refH() : refH2())).a` into `T&&` = clang; the Take2
+argument order for DIRECT native callees (a by-value lvalue argument with an observable copy is copied before later
+arguments run) - legs 93180-93194. Still open: interface and function-pointer callees copy late (53 vs clang 23, separate
+argument loops ~12083 / ~11195); q13 / q3 / q7 refused (need the leaf's return category feeding the join, clang moves);
+declaration forms `T z = mk().t` / `auto z = mk().t` copy (p4, p12-p14, v4, q12, p24-p26); overload sets and last-use moves
+keep the late copy; the second by-value copy throwing leaks the first (a5, out of scope above); lowered `k ? move h1 : h3`
+argument refused (a7). Corpus scratch/repro_keep/ternary2/.
+
+## Box 18 TERNARY3 57a203b37 (2026-11-28)
+
+FIXED: interface and function-value callees copy a by-value argument with an observable copy before later arguments
+run (shared helpers with the TERNARY2 direct-callee rule; receiver side effect, then copy, then later argument = clang;
+throwing copies destroy what clang does) - legs 93195-93202; q13 / q3 / q7: a parenthesized `?:` call base with
+reference / place leaves - leaf value categories decide whether the join is a prvalue, a member through an all-owned-temp
+join moves, a reference to a live object is never moved from or destroyed; declaration (qk), `auto` and return forms move
+like clang - legs 93203-93212. The TERNARY2 stopgap guard Test/errors/err_cpp_ternary_ref_leaf_paren_base.cb is deleted
+(main-session decision: superseded by legs 93203 / 93204, the exact guard expression with clang's counts). Still open
+(master-equal): a later argument throwing before the member moves into the parameter (114/1014 vs clang 103/1003);
+`rv3.C z = ((j ? mkH(4) : refH())).a;` with no outer `?:` copies; an xvalue leaf `((j ? mkHH(6).h : refH())).a` copies and
+`(j ? mkHH(6).h : mkH(4))` is refused; refused where clang accepts: a `T&&` leaf, the assignment form `z = k ? ((...)).a :
+C(2)`, a native CFlat struct place leaf; function value `f3(rv3.C(9), h2, Mut(&h2))` one extra move (1115 vs 1104); CFlat
+struct ctor `WC(h2, Mut(&h2))` and generic callee `TakeG<T>(HT a, T x)` copy late (53), `new WC(h2, ...)` refused; the
+earlier declaration forms, overload sets / last-use moves, a5, a7. Corpus scratch/repro_keep/ternary3/.
+
+## Box 19 TERNARY4 57a203b37 (2026-11-28)
+
+FIXED: CFlat struct constructors (direct and `new`) and generic callees copy a lowered-holder lvalue argument before later
+arguments run; `T&&` and `mk().h` xvalue leaves of a `?:` join move; a member of an owned temporary initializes or assigns
+a C++ class by move. Legs 93213-93237, refusals in Test/errors/err_cpp_ternary_mixed_ownership.cb.
+Still open (types and helpers in Test/library/cpp_t231_byvalue.hpp; counts against clang++ -std=c++20):
+- Refused again, as before the run: `new WC(move h2, Side())` (an explicit `move` into `new` with a later call; needs an
+  early-move argument slot for a CFlat constructor parameter). The direct-call twins of that shape copy or move late.
+- A native CFlat struct place leaf is refused ("'?:' arms handle ownership differently"); needs a ruling.
+- Both leaves `T&&` with no outer `?:` stay refused; joins with a `const T&&` leaf, or only `T&&` leaves, under a member
+  chain (`.h.a`) keep the pre-run copy or refusal.
+- `TakeTT<T>(T a, ...)` copies the first argument late.
+- One extra move on `((j ? rrefH() : mkH(4))).a`-style assignment (r9); `rrefH().a` copies where clang copies or moves
+  differently (r11 / r12); a discarded join (xm7) differs from clang.
+- A throwing second by-value copy leaks the first (a5); field defaults and static locals initialized from `mk().a` copy.
+Corpus: scratch/repro_keep/ternary4/.
+TUPJOIN a65bb3ce0 passes lowered holder prvalue arguments through a function pointer, Lambda and closure like the
+direct call. Left, pre-existing: a temp leaks when a later argument's copy throws; a member of a call result is copied
+instead of moved; `move Mk()` through a function value is refused. Corpus scratch/repro_keep/tupjoin/.
+PRVMEMBER a65bb3ce0 moves a member of a CFlat-holder prvalue into a by-value call argument (xvalue, like clang); PRVDECL
+a65bb3ce0 does the same for declaration init, return, assignment and brace elements (per-case clang table TupJPrvIs).
+Left, pre-existing: a throwing later copy loses destructors on unwind; event order with a later prvalue argument; a
+ternary arm copies; PRVARR a65bb3ce0 moves an array element of a prvalue member (`HT x = MkA(9).a[1];`,
+`return MkA(9).a[1];`, C++ holder, `?:` of two holders) and destroys it once, like clang; default member init `HT h = Mk(9).h;`
+differs from clang; `MO x = w.m;` copies a `[unique]` field out of a named lvalue. Corpus scratch/repro_keep/prvmember/,
+scratch/repro_keep/prvdecl/.
+
+## Box 19 TERNRES re-measure (2026-12-06, stack181)
+The queue-row residue (argument order, const leaf in nested join, [cpp] mixed return, no-move discard of place + prvalue, const
+by-value params) all match clang and master now - no code change. Still open: auto tuple joins (`ta` k1 h1 / `ua` copy counts differ
+from clang; needs the tuple-element-destination-before-inference design) and `_ = move w.lu` on a [cpp] field (cflat v0 0/0/0/2,
+clang v-1 0/0/1/2) - proposed rule for a ruling: materialize and destroy the moved temporary, leaving the field moved-from, as for a
+local. Table: scratch/repro_keep/ternres/scratch/briefs/ternres_report.md.

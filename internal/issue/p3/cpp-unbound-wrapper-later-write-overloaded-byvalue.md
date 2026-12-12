@@ -49,3 +49,9 @@ Bound wrapper divergences (pinned as current behaviour, not clang; cflat value/s
 - bound overloaded `refs(true ? default : x, ...)`: 20002/20020 [clang 10002/20020]; leg 51904.
 - bound overloaded `refs(false ? x : default, ...)`: 20002/20020 [clang 10002/20020]; leg 51905.
 - bound rvalue-ref `rref(c ? default : x / x : default, ...)`: refused "takes ownership" [clang 11702/11020, 11002/20020]; err_cpp_unbound_mixed_conditional_nonconst_lref.cb cases 3-4.
+
+CLOSED (Box 19 UNBRES 8c40a467a, landed 2026-12-06): `ld` and `mx` - a trailing `default` is retried as `{}` behind a proxy gate
+(= clang 104 / 70). `o1` stays refused (needs the ruling below).
+COPYCOUNT (2026-11-24): o1 / ld / mx are refused "'default' needs a known target type" (clang 100 / 104 / 70;
+o2 is ambiguous in clang). Accepting them needs a ruling on `default` against an overloaded by-value target, which
+this file does not give - OUT until ruled.
