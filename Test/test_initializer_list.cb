@@ -20,6 +20,8 @@ import "dictionary.cb";
 import "function.cb";
 import "test_helper.cb";
 import cpp "library/cpp_krseg.hpp";
+import cpp "library/cpp_xhdr_unguarded.hpp";
+import cpp "library/cpp_xhdr_ctor.hpp";
 
 // Seed struct for the empty-brace legs below. Its fields default to NON-ZERO values on purpose:
 // that is what distinguishes a real default-construction from a zero-fill or an undef read.
@@ -1734,6 +1736,254 @@ int TestNewEmptyBraceNative()
     return passed;
 }
 
+// NBCONST: a non-const or mutable scalar still binds the nested `int&` member; a const source still
+// copies into a by-value or `const int&` member (only the const-dropping binding is refused).
+int TestNbconstNestedBraceAcceptSet()
+{
+    int passed = 0;
+    int x = 3;
+    nbconst.Ctor a = nbconst.Ctor({x});
+    passed += Test("nbconst ctor nested brace binds a mutable lvalue", a.v, 3);
+    passed += Test("nbconst template nested brace binds a mutable lvalue", nbconst.ttake<nbconst.Ref>({x}), 3);
+    passed += Test("nbconst overloaded call nested brace binds a mutable lvalue", nbconst.take2({x}), 3);
+    nbconst.Ctor m = nbconst.Ctor({nbconst.get().m});
+    passed += Test("nbconst ctor nested brace binds a mutable member of a const object", m.v, 6);
+    passed += Test("nbconst template nested brace binds a mutable member of a const object",
+                   nbconst.ttake<nbconst.Ref>({nbconst.get().m}), 6);
+    nbconst.PairCtor p = nbconst.PairCtor({nbconst.get().value, 2});
+    passed += Test("nbconst ctor nested brace copies a const source by value", p.s, 52);
+    passed += Test("nbconst template nested brace copies a const source by value",
+                   nbconst.tpair<nbconst.Pair>({nbconst.get().value, 2}), 52);
+    const int c = 4;
+    nbconst.PairCtor q = nbconst.PairCtor({c, 1});
+    passed += Test("nbconst ctor nested brace copies a const local by value", q.s, 41);
+    nbconst.CRefCtor r = nbconst.CRefCtor({nbconst.get().value});
+    passed += Test("nbconst ctor nested brace binds a const source to a const int& member", r.v, 5);
+    return passed;
+}
+
+// KTPAR: paren C++ ctor wrappers spell a CFlat record pointer as `void *` for a non-template void* ctor
+// (clang++ -std=c++20 binds Hf* to void*); a template `T*` ctor refuses it (see err_cpp_forwarding_ctor_cflat_struct_arg).
+struct KtparHf { int f = 0; };
+
+int TestKtparOpaquePointerParen()
+{
+    int passed = 0;
+    KtparHf hb;
+    KtparHf* ph = &hb;
+    cpp_krseg.KrsegKtparVp paren = cpp_krseg.KrsegKtparVp(ph, {1});
+    passed += Test("ktpar void* paren ctor", paren.v, 1);
+    passed += Test("ktpar void* temporary argument", cpp_krseg.KrsegKtparVpTake(cpp_krseg.KrsegKtparVp(ph, {1})), 1);
+    cpp_krseg.KrsegKtparVp* heap = new cpp_krseg.KrsegKtparVp(ph, {1});
+    passed += Test("ktpar void* new paren ctor", heap->v, 1);
+    delete heap;
+    cpp_krseg.KrsegKtparOv1 overload = cpp_krseg.KrsegKtparOv1(ph, {1});
+    passed += Test("ktpar void* overload over int* picks void*", overload.v, 1);
+    return passed;
+}
+
+// CREFID: a nested brace element initializing a `const int&` / `int&` aggregate member binds the
+// caller's object (10 * identity + value), not the wrapper's by-value copy; a prvalue still reads.
+int TestCgsibBraceSiblingControls()
+{
+    int passed = 0;
+    int x = 5;
+    passed += Test("cgsib mutable local binds int& beside a brace list", cgsib.fb({1}, x), 6);
+    int y = 5;
+    passed += Test("cgsib mutable local is written through int& beside a brace list",
+                   cgsib.fbw({1}, y) + y, 12);
+    passed += Test("cgsib ctor mutable local binds int& beside a brace list", cgsib.C2({1}, x).v, 6);
+    cgsib.C2 direct = {{1}, x};
+    passed += Test("cgsib direct brace mutable local binds int&", direct.v, 6);
+    cgsib.MR mr = {};
+    passed += Test("cgsib method mutable local binds int& beside a brace list", mr.m({1}, x), 6);
+    passed += Test("cgsib const int& param keeps a const C++ global", cgsib.fbc({1}, cgsib.kc), 6);
+    passed += Test("cgsib const int& ctor param keeps a const C++ global", cgsib.C2c({1}, cgsib.kc).v, 6);
+    passed += Test("cgsib template T& deduces const for a const C++ global", cgsib.tb({1}, cgsib.kc), 6);
+    const int cl = 5;
+    passed += Test("cgsib const int& param keeps a const CFlat local", cgsib.fbc({1}, cl), 6);
+    passed += Test("cgsib template T& deduces const for a const CFlat local", cgsib.tb({1}, cl), 6);
+    cgsib.E me = cgsib.E.B;
+    passed += Test("cgsib mutable enum local binds E& beside a brace list", cgsib.fe({1}, me), 2);
+    cgsib.E wm = cgsib.E.B;
+    int wr = cgsib.few({1}, wm);
+    passed += Test("cgsib mutable enum local is written through E& beside a brace list", wr * 10 + (int)wm, 10);
+    passed += Test("cgsib const E& param keeps a const C++ enum global", cgsib.fec({1}, cgsib.ce), 2);
+    passed += Test("cgsib template T& deduces const for a const C++ enum", cgsib.fte({1}, cgsib.ce), 2);
+    cgsib.C2c dc = cgsib.C2c({1}, x);
+    passed += Test("cgsib const int& ctor declaration binds a mutable local beside a brace list", dc.v, 6);
+    cgsib.C2c* nc = new cgsib.C2c({1}, x);
+    passed += Test("cgsib const int& ctor new binds a mutable local beside a brace list", nc->v, 6);
+    cgsib.C2cb sb = cgsib.C2cb(x, {1});
+    passed += Test("cgsib const int& ctor sibling before a brace list binds a mutable local", sb.v, 6);
+    double dv = 2.0;
+    cgsib.C2d dd = cgsib.C2d({1}, dv);
+    passed += Test("cgsib const double& ctor declaration binds a double local beside a brace list", dd.v, 3);
+    cgsib.C2c dk = cgsib.C2c({1}, cgsib.kc);
+    passed += Test("cgsib const int& ctor declaration keeps a const C++ global beside a brace list", dk.v, 6);
+    cgsib.C2c* nk = new cgsib.C2c({1}, cgsib.kc);
+    passed += Test("cgsib const int& ctor new keeps a const C++ global beside a brace list", nk->v, 6);
+    int px = 3;
+    const int* pq = &px;
+    int* pmq = &px;
+    (const int)* pcq = &px;
+    const char* pcs = "A";
+    cgsib.PtrLast pl = cgsib.PtrLast({1}, px, pq);
+    passed += Test("cgsib const int* last sibling declaration keeps a const pointee", pl.v, 7);
+    cgsib.PtrLast* pln = new cgsib.PtrLast({1}, px, pq);
+    passed += Test("cgsib const int* last sibling new keeps a const pointee", pln->v, 7);
+    passed += Test("cgsib const int* last sibling temporary keeps a const pointee",
+                   cgsib.PtrLast({1}, px, pq).v, 7);
+    passed += Test("cgsib (const int)* last sibling temporary keeps a const pointee",
+                   cgsib.PtrLast({1}, px, pcq).v, 7);
+    cgsib.PtrFirst pf = cgsib.PtrFirst(pq, {1}, px);
+    passed += Test("cgsib const int* first sibling declaration keeps a const pointee", pf.v, 7);
+    cgsib.PtrMid* pm = new cgsib.PtrMid({1}, pq, px);
+    passed += Test("cgsib const int* middle sibling new keeps a const pointee", pm->v, 7);
+    cgsib.PtrChar pc = cgsib.PtrChar({1}, pcs, px);
+    passed += Test("cgsib const char* sibling declaration keeps a const pointee", pc.v, 4);
+    cgsib.PtrLast pk = cgsib.PtrLast({1}, cgsib.kc, &cgsib.kc);
+    passed += Test("cgsib const int* to a const C++ global beside a brace list", pk.v, 11);
+    cgsib.PtrLast pmd = cgsib.PtrLast({1}, px, pmq);
+    passed += Test("cgsib mutable int* converts to a const int* sibling declaration", pmd.v, 7);
+    cgsib.C2ci directRef{{1}, x, &x};
+    passed += Test("cgsib direct brace const int& sibling preserves mutable caller identity", directRef.v, 105);
+    cgsib.C2ci globalRef{{1}, cgsib.kc, &cgsib.kc};
+    passed += Test("cgsib direct brace const int& sibling preserves C++ global identity", globalRef.v, 105);
+    const int constRefLocal = 5;
+    cgsib.C2ci localRef{{1}, constRefLocal, &constRefLocal};
+    passed += Test("cgsib direct brace const int& sibling preserves CFlat local identity", localRef.v, 105);
+    // XHDR: the brace sibling is a header global (or enumerator) of a second header, not the class's own.
+    xhdr_ctor.CI xhdrDirect{{1}, cgsib.kc, &cgsib.kc};
+    passed += Test("xhdr direct brace takes a cross-header const int& global identity", xhdrDirect.v, 105);
+    passed += Test("xhdr paren brace takes a cross-header const int& global identity",
+                   xhdr_ctor.CI({1}, cgsib.kc, &cgsib.kc).v, 105);
+    passed += Test("xhdr free-function brace takes a cross-header const int& global identity",
+                   xhdr_ctor.fbrace({1}, cgsib.kc, &cgsib.kc), 105);
+    xhdr_ctor.MH xhdrHost = {};
+    // XHDR r2: an unguarded header the class header includes, imported on its own too (two groups see it).
+    xhdr_ctor.CI xhdrUnguardedDirect{{1}, xhdr_unguarded.ku, &xhdr_unguarded.ku};
+    passed += Test("xhdr direct brace takes an unguarded-header global when the class header includes it",
+                   xhdrUnguardedDirect.v, 104);
+    passed += Test("xhdr paren brace takes an unguarded-header global when the class header includes it",
+                   xhdr_ctor.CI({1}, xhdr_unguarded.ku, &xhdr_unguarded.ku).v, 104);
+    passed += Test("xhdr free-function brace takes an unguarded-header global",
+                   xhdr_ctor.fbrace({1}, xhdr_unguarded.ku, &xhdr_unguarded.ku), 104);
+    passed += Test("xhdr paren brace takes an unguarded-header enumerator",
+                   xhdr_ctor.CVE({1}, xhdr_unguarded.U2).v, 2);
+    xhdr_ctor.CVE xhdrUnguardedEnum{{1}, xhdr_unguarded.U2};
+    passed += Test("xhdr direct brace takes an unguarded-header enumerator", xhdrUnguardedEnum.v, 2);
+    passed += Test("xhdr method brace takes a cross-header const int& global identity",
+                   xhdrHost.m({1}, cgsib.kc, &cgsib.kc), 105);
+    passed += Test("xhdr paren brace takes a cross-header enumerator by const int&",
+                   xhdr_ctor.CI({1}, cpp_krseg.KrsegE1.KA7, nullptr).v, 7);
+    cgsib.C2c literalRef{{1}, 5};
+    passed += Test("cgsib direct brace const int& sibling accepts a literal temporary", literalRef.v, 6);
+    cgsib.C2c expressionRef{{1}, x + 1};
+    passed += Test("cgsib direct brace const int& sibling accepts an expression temporary", expressionRef.v, 7);
+    int mutableRefValue = 5;
+    cgsib.C2mi mutableRef{{1}, mutableRefValue, &mutableRefValue};
+    passed += Test("cgsib direct brace int& sibling writes through caller identity",
+                   mutableRef.v * 10 + mutableRefValue, 10666);
+    cgsib.E localEnumRef = cgsib.E.B;
+    cgsib.C2ei enumLocalRef{{1}, localEnumRef, &localEnumRef};
+    passed += Test("cgsib direct brace enum const-ref sibling preserves local identity", enumLocalRef.v, 101);
+    cgsib.C2e enumGlobalRef{{1}, cgsib.ce};
+    passed += Test("cgsib direct brace enum const-ref sibling preserves global identity", enumGlobalRef.v, 101);
+    cgsib.RefObj refObject = cgsib.RefObj();
+    refObject.v = 7;
+    cgsib.C2obj structRef{{1}, refObject, &refObject};
+    passed += Test("cgsib direct brace struct const-ref sibling preserves identity", structRef.v, 107);
+    cgsib.C2first firstRef{x, {1}, {2}, &x};
+    passed += Test("cgsib direct brace const-ref sibling first of two braces", firstRef.v, 10512);
+    cgsib.C2middle middleRef{{1}, x, {2}, &x};
+    passed += Test("cgsib direct brace const-ref sibling middle of two braces", middleRef.v, 10512);
+    cgsib.C2last lastRef{{1}, {2}, x, &x};
+    passed += Test("cgsib direct brace const-ref sibling last of two braces", lastRef.v, 10512);
+    cgsib.C2plain plainRef{x, &x};
+    passed += Test("cgsib direct brace const-ref sibling without a nested brace", plainRef.v, 105);
+    return passed;
+}
+
+int TestCrefidNestedBraceReferenceMember()
+{
+    int passed = 0;
+    passed += Test("crefid ctor const source binds a const int& member",
+                   nbconst.CRefSame({nbconst.get().value}, &nbconst.get().value).r, 15);
+    passed += Test("crefid template const source binds a const int& member",
+                   nbconst.tsame<nbconst.CRef>({nbconst.get().value}, &nbconst.get().value), 15);
+    passed += Test("crefid overloaded call const source binds a const int& member",
+                   nbconst.ocsame({nbconst.get().value}, &nbconst.get().value), 15);
+    int x = 3;
+    passed += Test("crefid ctor mutable local binds an int& member", nbconst.RefSame({x}, &x).r, 13);
+    passed += Test("crefid ctor mutable local binds a const int& member", nbconst.CRefSame({x}, &x).r, 13);
+    int[3] arr = { 1, 2, 3 };
+    passed += Test("crefid template array element binds an int& member",
+                   nbconst.tsame<nbconst.Ref>({arr[1]}, &arr[1]), 12);
+    passed += Test("crefid overloaded call header global binds an int& member",
+                   nbconst.osame({nbconst.src.value}, &nbconst.src.value), 15);
+    const int c = 4;
+    passed += Test("crefid ctor const local binds a const int& member", nbconst.CRefSame({c}, &c).r, 14);
+    passed += Test("crefid ctor literal prvalue reads through a const int& member",
+                   nbconst.CRefSame({5}, nullptr).r, 5);
+    short s = 3;
+    passed += Test("crefid ctor short lvalue converts into a const int& member",
+                   nbconst.CRefSame({s}, nullptr).r, 3);
+    return passed;
+}
+
+int TestNestaggNestedBraceAggregate()
+{
+    int passed = 0;
+    passed += Test("nestagg nested list into aggregate takes a const int leaf",
+                   nestagg.takeOutI({{nestagg.kcn}, 1}), 71);
+    int x = 3;
+    passed += Test("nestagg nested list into aggregate takes a mutable local leaf",
+                   nestagg.takeOutI({{x}, 2}), 32);
+    const int c = 4;
+    passed += Test("nestagg nested list into aggregate takes a const local leaf",
+                   nestagg.takeOutI({{c}, 2}), 42);
+    passed += Test("nestagg nested list into aggregate takes a const member read",
+                   nestagg.takeOutI({{nestagg.getro().value}, 1}), 51);
+    passed += Test("nestagg nested list into aggregate takes literal leaves",
+                   nestagg.takeOutI({{1}, 2}), 12);
+    passed += Test("nestagg nested list mixes a double member beside an int leaf",
+                   nestagg.takeOutD({{1}, 2.5}), 12);
+    passed += Test("nestagg nested list mixed double member takes a mutable local",
+                   nestagg.takeOutD({{x}, 2}), 32);
+    nestagg.OutI o = {{1}, 2};
+    passed += Test("nestagg typed declaration takes a nested list", o.a.value * 10 + o.k, 12);
+    passed += Test("nestagg paren constructor takes a nested list", nestagg.COut({{1}, 2}).v, 12);
+    nestagg.COut made = nestagg.COut({{1}, 2});
+    passed += Test("nestagg declaration constructor takes a nested list", made.v, 12);
+    nestagg.COut* heap = new nestagg.COut({{1}, 2});
+    passed += Test("nestagg new constructor takes a nested list", heap->v, 12);
+    passed += Test("nestagg initializer_list constructor takes nested aggregates",
+                   nestagg.LRI({{nestagg.kcn}, {nestagg.kcn}}).n, 27);
+    passed += Test("nestagg initializer_list parameter takes nested aggregates",
+                   nestagg.takeIL({{nestagg.kcn}, {nestagg.kcn}}), 27);
+    passed += Test("nestagg initializer_list parameter takes mutable locals",
+                   nestagg.takeIL({{x}, {x}}), 23);
+    passed += Test("nestagg const int& member binds a mutable caller object",
+                   nestagg.sameR({{x}, 2}, &x), 1);
+    passed += Test("nestagg const int& member takes a literal by value",
+                   nestagg.sameR({{3}, 2}, &x), 0);
+    int w = 3;
+    nestagg.setM({{w}, 2}, 9);
+    passed += Test("nestagg int& member writes the caller object", w, 9);
+    passed += Test("nestagg nested list initializes a public base before derived fields",
+                   nestagg.takeDerivedI({{1, 2}, 3}), 123);
+    passed += Test("nestagg nested list initializes an array member",
+                   nestagg.takeArrayI({{1, 2}, 3}), 123);
+    passed += Test("nestagg nested list initializes a non-explicit class member",
+                   nestagg.takeCtorI({{1}, 2}), 12);
+    passed += Test("nestagg empty nested braces value-initialize an aggregate member",
+                   nestagg.takeOutI({{}, 2}), 2);
+    passed += Test("nestagg three nested brace levels preserve each field",
+                   nestagg.takeDeepI({{{1, 2}, 3}, 4}), 1234);
+    return passed;
+}
+
 extern int main()
 {
     int passed = 0;
@@ -1752,7 +2002,7 @@ extern int main()
     passed += TestLvrefBraceCtorBinding();
     total += 7;
     passed += TestEmptyBraceLvalueWrites();
-    total += 17;
+    total += 22;
     passed += TestNewNativeBraceArgs();
     total += 10;
     passed += TestConstScalarBraceNarrowing();
@@ -2861,6 +3111,16 @@ extern int main()
     passed += TestDbmoveBorrowedPointerSinks();
     total += 3;
     passed += TestNewEmptyBraceNative();
+    total += 9;
+    passed += TestNbconstNestedBraceAcceptSet();
+    total += 4;
+    passed += TestKtparOpaquePointerParen();
+    total += 10;
+    passed += TestCrefidNestedBraceReferenceMember();
+    total += 17;
+    passed += TestNestaggNestedBraceAggregate();
+    passed += TestCgsibBraceSiblingControls();
+    total += 52;
     if (passed == total)
     {
         printf("ALL %d initializer-list tests passed.\n", total);

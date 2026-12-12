@@ -5514,6 +5514,7 @@ namespace cflat_cinterop
                         RawRecord nested;
                         nested.name = synTag;
                         nested.isUnion = isUnion;
+                        nested.isCxx = st.req.cxxMode;
                         nested.inScope = false;
                         std::string nf; int nl = 1, nc = 0;
                         if (LocOfRaw(nrd, nf, nl, nc))

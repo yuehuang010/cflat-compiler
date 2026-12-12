@@ -2,6 +2,8 @@
 // synthesized `.copy()` shallow-copies pointer fields (there is no generic deep-clone for a
 // raw pointer), which would hand one pointee to two synthesized destructors. Refused at the
 // synthesis site instead. `Holder b = a;` still works - that MOVES, leaving one owner.
+import cpp "cpp_t253_brace_move.hpp";
+
 struct Node { int v = 0; };
 
 [unique] struct Handle
@@ -52,6 +54,18 @@ expect_error("cannot copy 'unique<IShape>': unique<T> owns its pointee and has n
 }
 
 struct Holder { unique Node* slot = nullptr; };
+
+[unique] struct UPlain { t253.Counted f; };
+using UPlainAlias = UPlain;
+int operator*(int a, UPlain b) { return a * b.f.value; }
+int operator<<(UPlain a, int b) { return a.f.value << b; }
+int operator<<(int a, UPlain b) { return a << b.f.value; }
+struct LongMoveHolder { t253.Counted f; };
+int operator*(int a, LongMoveHolder b) { return a * b.f.value; }
+[unique] struct UGeneric<T> { T f; };
+int operator*(int a, UGeneric<t253.Counted> b) { return a * b.f.value; }
+int operator<<(UGeneric<t253.Counted> a, int b) { return a.f.value << b; }
+int operator<<(int a, UGeneric<t253.Counted> b) { return a << b.f.value; }
 
 // `.copy()` on a Holder VALUE dispatches its memberwise copy, which is refused at the synthesis
 // site. (A `.copy()` on a `Holder*` is a pointer-identity borrow copy, so it must be a value here.)
@@ -112,4 +126,101 @@ expect_error("cannot overwrite collection storage while range-for variable 's' b
 extern int main()
 {
     return 0;
+}
+
+// A namespaced [unique] holder with a C++ field is refused like the global one when moved into a by-value
+// operator (it used to be accepted and lose a destructor: the operand was copied bitwise into a temp).
+namespace Q
+{
+    [unique] struct UHolder { t253.Counted f; };
+    int operator-(UHolder a, int b) { return a.f.value * 10 + b; }
+    int operator*(int a, UHolder b) { return a * b.f.value; }
+}
+
+expect_error("cannot pass struct 'Q.UHolder' by value to parameter 'a' of 'Q.operator-'") {
+    int movedNamespacedUniqueHolder()
+    {
+        Q.UHolder a = { f = t253.Counted(3) };
+        return move a - 5;
+    }
+}
+
+expect_error("cannot pass struct") {
+    int movedScalarIntoUnique()
+    {
+        UPlain a = { f = t253.Counted(3) };
+        return 2 * move a;
+    }
+}
+
+expect_error("cannot pass struct") {
+    int movedScalarIntoUniqueAlias()
+    {
+        UPlainAlias a = { f = t253.Counted(3) };
+        return 2 * move a;
+    }
+}
+
+expect_error("cannot pass struct") {
+    int movedScalarIntoUniqueGeneric()
+    {
+        UGeneric<t253.Counted> a = { f = t253.Counted(3) };
+        return 2 * move a;
+    }
+}
+
+expect_error("cannot pass struct") {
+    int movedScalarIntoNamespacedUnique()
+    {
+        Q.UHolder a = { f = t253.Counted(3) };
+        return 2 * move a;
+    }
+}
+
+expect_error("cannot pass struct 'UPlain' by value") {
+    int plainUniqueHolderLeftShift()
+    {
+        UPlain a = { f = t253.Counted(3) };
+        return a << 2;
+    }
+}
+
+expect_error("cannot pass struct 'UPlain' by value") {
+    int plainUniqueHolderAliasLeftShift()
+    {
+        UPlainAlias a = { f = t253.Counted(3) };
+        return a << 2;
+    }
+}
+
+expect_error("cannot pass struct") {
+    int plainUniqueHolderGenericLeftShift()
+    {
+        UGeneric<t253.Counted> a = { f = t253.Counted(3) };
+        return a << 2;
+    }
+}
+
+expect_error("no operator '*' for type 'LongMoveHolder'") {
+    int longScalarHolderMove()
+    {
+        LongMoveHolder a = { f = t253.Counted(3) };
+        long l = 2;
+        return l * move a;
+    }
+}
+
+namespace Q
+{
+    struct ReadHolder { t253.Counted f; };
+    int operator*(int a, ReadHolder b) { return a * b.f.value; }
+}
+
+expect_error("use of moved variable 'a'") {
+    int readAfterScalarRightMove()
+    {
+        Q.ReadHolder a = { f = t253.Counted(3) };
+        int result = 2 * move a;
+        return a.f.value + result;
+    }
 }

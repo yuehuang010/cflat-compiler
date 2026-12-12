@@ -21,4 +21,18 @@ expect_error("'++' is not allowed on a simd<bool, N> mask") {
     }
 }
 
+expect_error("simd supports + - * / and comparisons") {
+    void shift_float_simd() {
+        simd<float, 4> sf = 3.0;
+        int got = (int)((sf << 1)[0]);
+    }
+}
+
+expect_error("simd supports + - * / and comparisons") {
+    void modulo_assign_float_simd() {
+        simd<float, 4> sf = 3.0;
+        sf %= 2.0;
+    }
+}
+
 extern int main() { return 0; }

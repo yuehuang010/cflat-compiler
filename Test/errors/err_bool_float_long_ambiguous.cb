@@ -1,0 +1,61 @@
+// BOOLFL: bool-to-floating and bool-to-long are conversions of the same rank.
+int hld(double x) { return 1; }
+int hld(long x) { return 2; }
+int hfl(float x) { return 1; }
+int hfl(long x) { return 2; }
+int hdu(double x) { return 1; }
+int hdu(unsigned int x) { return 2; }
+int hfd(float x) { return 1; }
+int hfd(double x) { return 2; }
+
+class Mhld { int f(double x) { return 1; } int f(long x) { return 2; } };
+class Mhfl { int f(float x) { return 1; } int f(long x) { return 2; } };
+struct L { int v = 0; };
+int operator+(L l, double x) { return 1; }
+int operator+(L l, long x) { return 2; }
+
+int hmulti(double x, int y) { return 1; }
+int hmulti(long x, int y) { return 2; }
+int h2(double x, long y) { return 1; }
+int h2(long x, long y) { return 2; }
+int h4(int x, double y) { return 1; }
+int h4(int x, long y) { return 2; }
+int gmix<T>(T x) { return 1; }
+int gmix(double x, int y) { return 2; }
+int gmix(long x, int y) { return 3; }
+int hboth(double x, double y) { return 1; }
+int hboth(long x, long y) { return 2; }
+int hboolsecond(double x, int y) { return 1; }
+int hboolsecond(long x, int y) { return 2; }
+int hshortsecond(double x, int y) { return 1; }
+int hshortsecond(long x, int y) { return 2; }
+
+extern int main()
+{
+    bool b = true;
+    expect_error("hld(double), hld(long)") { int r = hld(true); }
+    expect_error("hld(double), hld(long)") { int r = hld(b); }
+    expect_error("hld(double), hld(long)") { int r = hld(3 < 4); }
+    expect_error("hfl(float), hfl(long)") { int r = hfl(true); }
+    expect_error("hfl(float), hfl(long)") { int r = hfl(b); }
+    expect_error("hfl(float), hfl(long)") { int r = hfl(3 < 4); }
+    expect_error("hdu(double), hdu(u32)") { int r = hdu(true); }
+    expect_error("no overload of 'hfd' matches the given arguments.") { int r = hfd(true); }
+    Mhld a = default;
+    expect_error("f(double), f(long)") { int r = a.f(true); }
+    Mhfl c = default;
+    expect_error("f(float), f(long)") { int r = c.f(true); }
+    L l = default;
+    expect_error("operator+(L, double), operator+(L, long)") { int r = l + true; }
+    int i = 1;
+    bool bv = true;
+    short sv = 1;
+    expect_error("hmulti(double, int), hmulti(long, int)") { int r = hmulti(true, i); }
+    expect_error("h2(double, long), h2(long, long)") { int r = h2(true, 1L); }
+    expect_error("h4(int, double), h4(int, long)") { int r = h4(i, true); }
+    expect_error("gmix(double, int), gmix(long, int)") { int r = gmix(true, 1); }
+    expect_error("hboth(double, double), hboth(long, long)") { int r = hboth(true, true); }
+    expect_error("hboolsecond(double, int), hboolsecond(long, int)") { int r = hboolsecond(true, bv); }
+    expect_error("hshortsecond(double, int), hshortsecond(long, int)") { int r = hshortsecond(true, sv); }
+    return 0;
+}

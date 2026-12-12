@@ -1848,10 +1848,11 @@ bool MainListener::EmitOneFieldInit(
                 return false;
             }
         }
-        // Numeric field brace-init: convert to the field type; C++ bool fields keep truth-test handling.
+        // Numeric field brace-init: convert to the field type (a bool source zero-extends / uitofp's
+        // like '='); bool fields keep truth-test handling below.
         bool rightIsUnsigned = (val != nullptr && val->getType()->isIntegerTy(1))
             || rightNV.TypeAndValue.IsUnsignedInteger() != -1;
-        if (val != nullptr && (!val->getType()->isIntegerTy(1) || compiler->IsCxxRecord(typeName))
+        if (val != nullptr
             && (val->getType()->isIntegerTy() || val->getType()->isFloatingPointTy())
             && !fieldType.Pointer && fieldType.ConstArraySize == 0)
         {

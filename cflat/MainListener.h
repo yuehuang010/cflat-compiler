@@ -6101,6 +6101,9 @@ public:
     // Returns a NamedVariable (preserving TypeName) for simple single-child expression chains.
     // Used by ParseDeclaration to get the struct TypeName for struct->interface upcasting.
     // Falls back to value-only for complex expressions (ternary, binary ops, etc.).
+    // NESTAGG: one flat nested brace list of a C++ brace argument as an element carrying its leaves.
+    bool BuildCxxNestedBraceElement(CFlatParser::FieldInitContext* nestedField,
+                                    LLVMBackend::NamedVariable& nestedElement);
     LLVMBackend::NamedVariable ParseAssignmentExpressionNamed(CFlatParser::AssignmentExpressionContext* ctx,
                                                               ResultUse use = ResultUse::Value);
     bool ConvertBoundDefaultFormal(LLVMBackend::NamedVariable& bound,
@@ -7046,6 +7049,7 @@ public:
     // typeName. Used to decide whether a shift operator should dispatch to an overload
     // (member or free) instead of a primitive bit-shift.
     bool HasOperatorOverloadForFirstParam(const std::string& opName, const std::string& typeName);
+    static bool CxxScalarPromotesTo(const std::string& parameter, const std::string& argument);
     bool HasCxxFreeOperatorForLeftClass(const std::string& typeName, const std::string& opName,
                                         size_t classParameter = 0);
 
@@ -7268,6 +7272,15 @@ public:
     // Set when the last reversed C++20 rewrite (`y <=> x` for `x op y`) produced the result, so
     // rewriteFromSpaceship mirrors its relation: `x > y` reversed is `0 > (y <=> x)`.
     bool lastRewriteWasReversed_ = false;
+    // ICP4: a class operand's selected pointer conversion for `<=>`, stored only while
+    // ParseSpaceshipExpression asks (spaceshipProbeDepth_ > 0); it clears on that scope's exit.
+    std::optional<std::pair<llvm::Value*, LLVMBackend::TypeAndValue>> spaceshipPointerOperand_;
+    std::optional<std::pair<llvm::Value*, LLVMBackend::TypeAndValue>> spaceshipPointerRightOperand_;
+    // ENUMOPS: operand signedness the caller knows (values are signless); consumed on entry to the overload path.
+    struct OverloadOperandSign { bool valid = false; bool lhs = false; bool rhs = false; };
+    OverloadOperandSign overloadOperandSign_;
+    int spaceshipProbeDepth_ = 0;
+    int defaultedSpaceshipFieldDepth_ = 0;
     // > 0 while a compound assignment tries CFlat's `a = a op b` desugaring: that fallback keeps
     // the registered-operator / builtin-conversion resolution and never asks clang.
     int cxxAdlSuppressDepth_ = 0;
@@ -8525,6 +8538,19 @@ public:
      * constructor wrapper, so clang converts the selected arm in place. `requireConversion`: only
      * when no constructor of T takes J itself. Returns as TryEmitCxxCtorConvertedSoleCall.
      */
+    /*
+     * AGSMOVE: `T(M(a), 2)` / `new T(..)` on a C++20 paren aggregate where an element builds its
+     * nontrivial class member: the wrapper spells `T(M(p1), p2)`, so clang builds the member in
+     * place (no moved temporary). Every element is a simple evaluation (literal, name, or a
+     * construction over them), so running M's constructor in the wrapper keeps C++'s order.
+     * CanEmit answers without parsing; TryEmit returns as TryEmitCxxCtorConvertedSoleCall.
+     */
+    bool CanEmitCxxParenAggregateMembers(const std::string& typeName,
+                                         CFlatParser::ArgumentExpressionListContext* arguments);
+    int TryEmitCxxParenAggregateMembers(const std::string& typeName,
+                                        CFlatParser::ArgumentExpressionListContext* arguments,
+                                        llvm::Value* destination, antlr4::ParserRuleContext* errorContext,
+                                        const std::function<void()>& beforeCall);
     int TryEmitCxxCtorMixedTernary(const std::string& typeName,
                                    CFlatParser::AssignmentExpressionContext* argument,
                                    llvm::Value* destination, antlr4::ParserRuleContext* errorContext,

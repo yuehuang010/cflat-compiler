@@ -174,6 +174,10 @@ struct KrsegCvp { int v; KrsegCvp(const void* p, std::initializer_list<int>) : v
 struct KrsegVpRef { int v; KrsegVpRef(void*& r, std::initializer_list<int>) : v(7) { r = nullptr; } };
 struct KrsegVpRr { int v; KrsegVpRr(void*&& r, std::initializer_list<int>) : v(11) {} };
 struct KrsegVpOv { int v; KrsegVpOv(void*&, std::initializer_list<int>) : v(1) {} KrsegVpOv(void*&&, std::initializer_list<int>) : v(2) {} };
+struct KrsegKtpar { int v; template<class T> KrsegKtpar(T* p, std::initializer_list<int>) : v(p ? 4 : 0) {} };
+struct KrsegKtparVp { int v; KrsegKtparVp(void* p, std::initializer_list<int>) : v(p ? 1 : 0) {} };
+struct KrsegKtparOv1 { int v; KrsegKtparOv1(void* p, std::initializer_list<int>) : v(p ? 1 : 0) {} KrsegKtparOv1(int* p, std::initializer_list<int>) : v(p ? 2 : 0) {} };
+inline int KrsegKtparVpTake(KrsegKtparVp value) { return value.v; }
 }
 namespace cpp_krseg {
 // CNARROW: a free function taking a class with an initializer_list ctor, and a forwarding ctor over an enum.
@@ -196,4 +200,138 @@ struct Holder {
     template<class U> int by_rref(U&&) { return 4; }
 };
 inline Holder holder;
+}
+
+namespace cpp_dbname {
+struct ReadOnlyValue { int value; };
+inline ReadOnlyValue read_only_value{5};
+inline const ReadOnlyValue& get_read_only_value() { return read_only_value; }
+
+struct RefAggregate { int& value; };
+inline int take_ref_aggregate(RefAggregate value) { return value.value; }
+struct RefAggregate2 { int k; int& value; };
+}
+
+// NBCONST: a const scalar through a nested brace into a by-value aggregate with a reference member.
+namespace nbconst {
+struct Src { int value; mutable int m; };
+inline Src src{5, 6};
+inline const Src& get() { return src; }
+struct Ref { int& value; };
+struct CRef { const int& value; };
+struct Pair { int a; int b; };
+struct Ctor { int v; Ctor(Ref r) : v(r.value) {} };
+struct PairCtor { int s; PairCtor(Pair p) : s(p.a * 10 + p.b) {} };
+struct CRefCtor { int v; CRefCtor(CRef r) : v(r.value) {} };
+template <class T> inline int ttake(T a) { return a.value; }
+template <class T> inline int tpair(T p) { return p.a * 10 + p.b; }
+inline int take2(Ref r) { return r.value; }
+inline int take2(const char* s) { return -1; }
+// CREFID: a reference member bound through a nested brace element: 10 * (binds *p) + value.
+inline int same(const int& v, const int* p) { return (&v == p) * 10 + v; }
+struct CRefSame { int r; CRefSame(CRef a, const int* p) : r(same(a.value, p)) {} };
+struct RefSame { int r; RefSame(Ref a, const int* p) : r(same(a.value, p)) {} };
+template <class T> inline int tsame(T a, const int* p) { return same(a.value, p); }
+inline int osame(Ref a, const int* p) { return same(a.value, p); }
+inline int osame(const char* s, const int* p) { return -1; }
+inline int ocsame(CRef a, const int* p) { return same(a.value, p); }
+inline int ocsame(const char* s, const int* p) { return -1; }
+}
+namespace nestagg {
+struct RI { int value; };
+struct OutI { RI a; int k; };
+struct OutD { RI a; double k; };
+struct RO { int value; double d; };
+inline RO gro{5, 2.5};
+inline const RO& getro() { return gro; }
+inline const int kcn = 7;
+struct RefI { const int& r; };
+struct OutR { RefI a; int k; };
+struct MutRef { int& value; };
+struct OutM { MutRef a; int k; };
+struct COut { int v; COut(OutI o) : v(o.a.value * 10 + o.k) {} };
+struct LRI { int n; LRI(std::initializer_list<RI> l) : n((int)l.size() * 10 + l.begin()->value) {} };
+struct BaseI { int value; };
+struct DerivedI : BaseI { int tail; };
+struct OutDerivedI { DerivedI value; int tail; };
+struct ArrayI { int values[2]; };
+struct OutArrayI { ArrayI value; int tail; };
+struct PadI { char c; double d; };
+struct OutPadI { PadI value; int tail; };
+struct M3I { char c; long l; short s; };
+struct OutM3I { M3I value; int tail; };
+struct CtorI { int value; CtorI(int x) : value(x) {} };
+struct OutCtorI { CtorI value; int tail; };
+struct PairI { int first; int second; };
+struct MidI { PairI value; int tail; };
+struct DeepI { MidI value; int tail; };
+struct ExplicitCtorI { int value; explicit ExplicitCtorI(int x) : value(x) {} };
+struct OutExplicitCtorI { ExplicitCtorI value; int tail; };
+inline int takeOutI(OutI o) { return o.a.value * 10 + o.k; }
+inline int takeOutD(OutD o) { return o.a.value * 10 + (int)o.k; }
+inline int takeIL(std::initializer_list<RI> l) { return (int)l.size() * 10 + l.begin()->value; }
+inline int sameR(OutR o, const int* p) { return &o.a.r == p ? 1 : 0; }
+inline void setM(OutM o, int v) { o.a.value = v; }
+inline int takeDerivedI(OutDerivedI o) { return o.value.value * 100 + o.value.tail * 10 + o.tail; }
+inline int takeArrayI(OutArrayI o) { return o.value.values[0] * 100 + o.value.values[1] * 10 + o.tail; }
+inline int takePadI(OutPadI o) { return (o.value.c == 'a') * 1000 + (int)(o.value.d * 10) * 10 + o.tail; }
+inline int takeM3I(OutM3I o) { return (o.value.c == 'x') * 1000 + (int)o.value.l * 100 + o.value.s * 10 + o.tail; }
+inline int takeCtorI(OutCtorI o) { return o.value.value * 10 + o.tail; }
+inline int takeDeepI(DeepI o) { return o.value.value.first * 1000 + o.value.value.second * 100 + o.value.tail * 10 + o.tail; }
+inline int takeExplicitCtorI(OutExplicitCtorI o) { return o.value.value * 10 + o.tail; }
+}
+
+namespace tplname {
+struct IP { int v; IP(int* p, std::initializer_list<int> l) : v(static_cast<int>(l.size())) { (void)p; } };
+struct RI { int v; };
+struct C2 { int v; C2(RI a, int& k) : v(a.v + k) {} };
+struct Q { int v; Q(std::initializer_list<int> l, int& k) : v(static_cast<int>(l.size()) + k) {} };
+}
+
+namespace cgsib {
+struct RI { int v; };
+const int kc = 5;
+struct C2 { int v; C2(RI a, int& k) : v(a.v + k) {} };
+struct C2c { int v; C2c(RI a, const int& k) : v(a.v + k) {} };
+struct C2ci { int v; C2ci(RI a, const int& k, const int* p) : v((&k == p) * 100 + k) {} };
+struct C2mi { int v; C2mi(RI a, int& k, int* p) : v((&k == p) * 1000 + ++k * 10 + *p) {} };
+struct C2cb { int v; C2cb(const int& k, RI a) : v(a.v + k) {} };
+struct C2d { int v; C2d(RI a, const double& k) : v(a.v + (int)k) {} };
+struct PtrFirst { int v; PtrFirst(const int* p, RI a, const int& k) : v(a.v + k + (p ? *p : 0)) {} };
+struct PtrMid { int v; PtrMid(RI a, const int* p, const int& k) : v(a.v + k + (p ? *p : 0)) {} };
+struct PtrLast { int v; PtrLast(RI a, const int& k, const int* p) : v(a.v + k + (p ? *p : 0)) {} };
+struct PtrChar { int v; PtrChar(RI a, const char* s, const int& k) : v(a.v + k + s[0] - 'A') {} };
+struct PtrMut { int v; PtrMut(RI a, const int& k, int* p) : v(a.v + k + (p ? *p : 0)) {} };
+struct MR { int m(RI a, int& k) { return a.v + k; } };
+struct MRPointer { int m(RI a, int* p) { return a.v + *p; } };
+struct MRMiddle { int m(int x, RI a, int* p) { return x + a.v + *p; } };
+struct MRLast { int m(int* p, RI a) { return *p + a.v; } };
+struct MRTwo { int m(RI a, int* p, RI b) { return a.v + *p + b.v; } };
+struct MRStatic { static int m(RI a, int* p) { return a.v + *p; } };
+struct MRUnnamed { int m(RI a, int*) { return a.v + 3; } };
+inline int fb(RI a, int& k) { return a.v + k; }
+inline int fbp(RI a, int* p) { return a.v + *p; }
+inline int fbc(RI a, const int& k) { return a.v + k; }
+inline int fbw(RI a, int& k) { k = a.v + k; return k; }
+template <class T> inline int tb(RI a, T& k) { return a.v + k; }
+template <class U> inline int tk(RI a, int& k) { return a.v + k; }
+struct CF { int v; template <class T> CF(RI a, T&& k) : v(a.v + k) {} };
+enum E { A, B };
+enum class SE { X, Y };
+inline const E ce = B;
+inline const SE sce = SE::Y;
+struct C2e { int v; C2e(RI a, const E& e) : v((&e == &ce) * 100 + (int)e) {} };
+struct C2ei { int v; C2ei(RI a, const E& e, const void* p) : v((&e == p) * 100 + (int)e) {} };
+struct RefObj { int v; };
+struct C2obj { int v; C2obj(RI a, const RefObj& k, const RefObj* p) : v((&k == p) * 100 + k.v) {} };
+struct C2first { int v; C2first(const int& k, RI a, RI b, const int* p) : v((&k == p) * 10000 + k * 100 + a.v * 10 + b.v) {} };
+struct C2middle { int v; C2middle(RI a, const int& k, RI b, const int* p) : v((&k == p) * 10000 + k * 100 + a.v * 10 + b.v) {} };
+struct C2last { int v; C2last(RI a, RI b, const int& k, const int* p) : v((&k == p) * 10000 + k * 100 + a.v * 10 + b.v) {} };
+struct C2plain { int v; C2plain(const int& k, const int* p) : v((&k == p) * 100 + k) {} };
+inline int fe(RI a, E& e) { return a.v + (int)e; }
+inline int fec(RI a, const E& e) { return a.v + (int)e; }
+inline int few(RI a, E& e) { e = A; return a.v + (int)e; }
+inline int fse(RI a, SE& e) { return a.v + (int)e; }
+template <class T> inline int fte(RI a, T& e) { return a.v + (int)e; }
+struct CEn { int v; CEn(RI a, E& e) : v(a.v + (int)e) {} };
 }

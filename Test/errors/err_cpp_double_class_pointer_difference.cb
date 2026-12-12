@@ -1,6 +1,10 @@
 // A C++ class with operator double and operator const char* against a pointer: clang ties the
 // floating conversion with the pointer pair for `p - d`, so the difference is ambiguous and refused.
 import cpp "cpp_spaceq.hpp";
+// SPENUM3: an error inside a `return` conversion must close the scoped-enum gate (the `e + 1` refusal below).
+expect_error("is deleted") {
+    int spenumLeak(spenum.SDel t) { return t; }
+}
 extern int main()
 {
     expect_error("use of overloaded operator '-' is ambiguous") {
@@ -63,5 +67,403 @@ extern int main()
         int* p = spaceqo.arrIdxArr + 3;
         int v = *(p - d);
     }
+    // TPSS: unrelated pointer targets and tied conversions remain refused.
+    expect_error("no operator '==' for type 'spaceqicp4.TpssTP'") {
+        spaceqicp4.TpssTP a = spaceqicp4.TpssTP();
+        spaceqicp4.TpssLongPtr b = spaceqicp4.TpssLongPtr();
+        bool value = (a == b);
+    }
+    expect_error("no operator '==' for type 'spaceqicp4.TpssBothPtr'") {
+        spaceqicp4.TpssBothPtr a = spaceqicp4.TpssBothPtr();
+        spaceqicp4.TpssTV b = spaceqicp4.TpssTV();
+        bool value = (a == b);
+    }
+    expect_error("no overload of 'operator==' matches operands 'pointer' and 'spaceqicp4.TpssFunctionPtr'") {
+        spaceqicp4.TpssFunction p = spaceqicp4.tpssFunction;
+        spaceqicp4.TpssFunctionPtr f = spaceqicp4.TpssFunctionPtr();
+        bool value = (p == f);
+    }
+    expect_error("no operator '<=>' for type 'spaceqicp4.TpssTP'") {
+        spaceqicp4.TpssTP a = spaceqicp4.TpssTP();
+        spaceqicp4.TpssLongPtr b = spaceqicp4.TpssLongPtr();
+        auto value = (a <=> b);
+    }
+    expect_error("no operator '<=>' for type 'spaceqicp4.TpssBothPtr'") {
+        spaceqicp4.TpssBothPtr a = spaceqicp4.TpssBothPtr();
+        spaceqicp4.TpssTV b = spaceqicp4.TpssTV();
+        auto value = (a <=> b);
+    }
+    expect_error("no overload of 'operator<=>' matches operands 'pointer' and 'spaceqicp4.TpssFunctionPtr'") {
+        spaceqicp4.TpssFunction p = spaceqicp4.tpssFunction;
+        spaceqicp4.TpssFunctionPtr f = spaceqicp4.TpssFunctionPtr();
+        auto value = (p <=> f);
+    }
+    expect_error("no operator '<=>' for type 'spaceqicp4.TpssFunctionPtr'") {
+        spaceqicp4.TpssFunctionPtr a = spaceqicp4.TpssFunctionPtr();
+        spaceqicp4.TpssFunctionPtr b = spaceqicp4.TpssFunctionPtr();
+        auto value = (a <=> b);
+    }
     return 0;
+}
+// ICP4: a pointer comparison through a class conversion must not leak its <=> probe into later diagnostics.
+int leakedProbeNoOperator()
+{
+    int* gp = spaceqo.ptrOnlyNumbers;
+    spaceqicp4.IntStarHead t = spaceqicp4.IntStarHead();
+    long a = gp < t;
+    spaceqicp4.NoOps n = spaceqicp4.NoOps();
+    expect_error("no operator '+' for type") {
+        long r = n + 1;
+    }
+    // SPINT: both operands {int, int*}: the int and pointer `<=>` candidates tie (clang ambiguous), refused.
+    expect_error("ambiguous built-in '<=>'") {
+        spint.SIP sa = spint.SIP(1);
+        spint.SIP sb = spint.SIP(2);
+        int c = ((sa <=> sb) < 0) ? 1 : 0;
+    }
+    // SPINT r2: a bool-converting class against a non-bool operand is refused (expr.spaceship).
+    expect_error("invalid operands to '<=>': 'bool' and 'int'") {
+        spint.SB sbool = spint.SB(true);
+        spint.SI sint = spint.SI(2);
+        int c = ((sbool <=> sint) < 0) ? 1 : 0;
+    }
+    expect_error("invalid operands to '<=>': 'bool' and 'int'") {
+        spint.SB sbool = spint.SB(true);
+        int c = ((sbool <=> 1) == 0) ? 1 : 0;
+    }
+    // SPINT r3: operands print in source order (left first), clang's ('int' and 'bool').
+    expect_error("invalid operands to '<=>': 'int' and 'bool'") {
+        spint.SI sint = spint.SI(2);
+        spint.SB sbool = spint.SB(true);
+        int c = ((sint <=> sbool) > 0) ? 1 : 0;
+    }
+    expect_error("invalid operands to '<=>': 'bool' and 'int'") {
+        bool nb = false;
+        spint.SI sint = spint.SI(2);
+        int c = ((nb <=> sint) < 0) ? 1 : 0;
+    }
+    // SPENUM: unscoped enum at its backing type; clang refuses an unsigned-backed enum against int.
+    expect_error("invalid operands to '<=>': 'spenum.Color' and 'int'") {
+        spenum.SEC e = spenum.SEC(5);
+        int c = ((e <=> 3) < 0) ? 1 : 0;
+    }
+    expect_error("invalid operands to '<=>': 'spenum.Color' and 'spenum.Neg'") {
+        spenum.SEC e = spenum.SEC(5);
+        spenum.SEN f = spenum.SEN(3);
+        int c = ((e <=> f) > 0) ? 1 : 0;
+    }
+    expect_error("invalid operands to '<=>': 'spenum.Neg' and 'u32'") {
+        spenum.SEN g = spenum.SEN(2);
+        int c = ((g <=> 3u) < 0) ? 1 : 0;
+    }
+    // SPENUM r2: two different enum types never meet in `<=>` (clang: no builtin candidate).
+    expect_error("invalid operands to '<=>': 'spenum.ES' and 'spenum.EU8'") {
+        spenum.SSH s = spenum.SSH(7);
+        spenum.SU8 u = spenum.SU8(1);
+        int c = ((s <=> u) > 0) ? 1 : 0;
+    }
+    // SPENUM2: the newly admitted cells must not widen unrelated enum pairs.
+    expect_error("invalid operands to '<=>': 'spenum.Color' and 'int'") {
+        spenum.SEC e = spenum.SEC(5);
+        int i = 3;
+        int c = ((e <=> i) > 0) ? 1 : 0;
+    }
+    expect_error("invalid operands to '<=>': 'spenum.Color' and 'double'") {
+        spenum.SEC e = spenum.SEC(5);
+        double d = 3.0;
+        int c = ((e <=> d) > 0) ? 1 : 0;
+    }
+    expect_error("invalid operands to '<=>': 'spenum.Color' and 'bool'") {
+        spenum.SEC e = spenum.SEC(5);
+        bool b = true;
+        int c = ((e <=> b) > 0) ? 1 : 0;
+    }
+    expect_error("invalid operands to '<=>': 'spenum.Color' and 'int'") {
+        spenum.SEC e = spenum.SEC(5);
+        spenum.SEI i = spenum.SEI(3);
+        int c = ((e <=> i) > 0) ? 1 : 0;
+    }
+    expect_error("invalid operands to '<=>': 'spenum.Neg' and 'u32'") {
+        spenum.SEN e = spenum.SEN(-1);
+        unsigned int u = 3;
+        int c = ((e <=> u) < 0) ? 1 : 0;
+    }
+    expect_error("invalid operands to '<=>': 'spenum.ES8' and 'u32'") {
+        spenum.SS8 e = spenum.SS8(7);
+        unsigned int u = 3;
+        int c = ((e <=> u) > 0) ? 1 : 0;
+    }
+    expect_error("invalid operands to '<=>': 'spenum.EL' and 'ulong'") {
+        spenum.SEL e = spenum.SEL(7);
+        unsigned long u = 3;
+        int c = ((e <=> u) > 0) ? 1 : 0;
+    }
+    expect_error("invalid operands to '<=>': 'spenum.SE' and 'int'") {
+        spenum.SSE e = spenum.SSE(1);
+        int i = 3;
+        int c = ((e <=> i) < 0) ? 1 : 0;
+    }
+    expect_error("invalid operands to '<=>': 'spenum.SE' and 'int'") {
+        spenum.SSE e = spenum.SSE(1);
+        spint.SI i = spint.SI(3);
+        int c = ((e <=> i) < 0) ? 1 : 0;
+    }
+    expect_error("invalid operands to '<=>': 'spenum.SE' and 'spenum.SE2'") {
+        spenum.SSE e = spenum.SSE(1);
+        spenum.SSEOther f = spenum.SSEOther(2);
+        int c = ((e <=> f) < 0) ? 1 : 0;
+    }
+    expect_error("builtin '<=>' would narrow a signed operand to unsigned") {
+        spenum.SUI e = spenum.SUI(7);
+        int c = ((e <=> -1) < 0) ? 1 : 0;
+    }
+    // SPENUM3 (F1): a scoped-enum conversion never feeds arithmetic or an int comparison (clang refuses).
+    expect_error("no operator '+' for type 'spenum.SSE'") {
+        spenum.SSE e = spenum.SSE(1);
+        int c = e + 1;
+    }
+    expect_error("no operator '==' for type 'spenum.SSE'") {
+        spenum.SSE e = spenum.SSE(1);
+        int c = (e == 5) ? 1 : 0;
+    }
+    expect_error("no operator '<' for type 'spenum.SSE'") {
+        spenum.SSE e = spenum.SSE(1);
+        int c = (e < 3) ? 1 : 0;
+    }
+    expect_error("operator '%' requires integer operands") {
+        spint.SI c = spint.SI(5);
+        double d = 3.0;
+        int n = c % d;
+    }
+    expect_error("operator '%' requires integer operands") {
+        spint.SI c = spint.SI(5);
+        double d = 3.0;
+        int n = d % c;
+    }
+    expect_error("operator '%' requires integer operands") {
+        spenum.SEC c = spenum.SEC(5);
+        double d = 3.0;
+        int n = c % d;
+    }
+    expect_error("operator '%' requires integer operands") {
+        spenum.Color c = spenum.Green;
+        double d = 3.0;
+        int n = c % d;
+    }
+    expect_error("operator '%' requires integer operands") {
+        spenum.Color c = spenum.Green;
+        double d = 3.0;
+        int n = d % c;
+    }
+    expect_error("operator '&' requires integer operands") {
+        spenum.SEC c = spenum.SEC(5);
+        double d = 3.0;
+        int n = c & d;
+    }
+    expect_error("operator '|' requires integer operands") {
+        spenum.SEC c = spenum.SEC(5);
+        double d = 3.0;
+        int n = c | d;
+    }
+    expect_error("operator '^' requires integer operands") {
+        spenum.SEC c = spenum.SEC(5);
+        double d = 3.0;
+        int n = c ^ d;
+    }
+    expect_error("operator '<<' requires integer operands") {
+        spenum.SEC c = spenum.SEC(5);
+        double d = 3.0;
+        int n = c << d;
+    }
+    expect_error("operator '>>' requires integer operands") {
+        spenum.SEC c = spenum.SEC(5);
+        double d = 3.0;
+        int n = c >> d;
+    }
+    expect_error("operator '&' requires integer operands") {
+        spenum.Color c = spenum.Green;
+        double d = 3.0;
+        int n = c & d;
+    }
+    expect_error("operator '|' requires integer operands") {
+        spenum.Color c = spenum.Green;
+        double d = 3.0;
+        int n = c | d;
+    }
+    expect_error("operator '^' requires integer operands") {
+        spenum.Color c = spenum.Green;
+        double d = 3.0;
+        int n = c ^ d;
+    }
+    expect_error("operator '<<' requires integer operands") {
+        spenum.Color c = spenum.Green;
+        double d = 3.0;
+        int n = c << d;
+    }
+    expect_error("operator '>>' requires integer operands") {
+        spenum.Color c = spenum.Green;
+        double d = 3.0;
+        int n = c >> d;
+    }
+    expect_error("operator '%' requires integer operands") {
+        double d = 7.5;
+        double remainder = d % 2.0;
+    }
+    expect_error("operator '%' requires integer operands") {
+        double d = 7.5;
+        int iv = 4;
+        double remainder = d % iv;
+    }
+    expect_error("operator '%' requires integer operands") {
+        int iv = 7;
+        double dv = 2.0;
+        double remainder = iv % dv;
+    }
+    expect_error("operator '%' requires integer operands") {
+        double d = 7.5;
+        d %= 2.0;
+    }
+    expect_error("operator '%' requires integer operands") {
+        double d = 7.5;
+        int iv = 4;
+        d %= iv;
+    }
+    expect_error("operator '%' requires integer operands") {
+        int iv = 7;
+        double dv = 2.0;
+        iv %= dv;
+    }
+    expect_error("operator '&' requires integer operands") {
+        double d = 3.0;
+        d &= 2.0;
+    }
+    expect_error("operator '|' requires integer operands") {
+        double d = 3.0;
+        d |= 2.0;
+    }
+    expect_error("operator '^' requires integer operands") {
+        double d = 3.0;
+        d ^= 2.0;
+    }
+    expect_error("operator '<<' requires integer operands") {
+        double d = 3.0;
+        d <<= 2.0;
+    }
+    expect_error("operator '>>' requires integer operands") {
+        double d = 3.0;
+        d >>= 2.0;
+    }
+    expect_error("operator '<<' requires integer operands") {
+        spenum.Color c = spenum.Green;
+        double d = 1.0;
+        int n = c << d;
+    }
+    expect_error("operator '>>' requires integer operands") {
+        spenum.Color c = spenum.Green;
+        double d = 1.0;
+        int n = c >> d;
+    }
+    expect_error("invalid operands to '<=>': 'spenum.Color' and 'int'") {
+        spenum.Color c = spenum.Green;
+        int n = ((c <=> 3) < 0) ? 1 : 0;
+    }
+    expect_error("invalid operands to '<=>'") {
+        spenum.Color c = spenum.Green;
+        int n = ((3 <=> c) < 0) ? 1 : 0;
+    }
+    expect_error("invalid operands to '<=>'") {
+        spenum.Color c = spenum.Green;
+        double d = 3.0;
+        int n = ((c <=> d) < 0) ? 1 : 0;
+    }
+    expect_error("invalid operands to '<=>'") {
+        spenum.Color c = spenum.Green;
+        double d = 3.0;
+        int n = ((d <=> c) < 0) ? 1 : 0;
+    }
+    expect_error("invalid operands to '<=>'") {
+        spenum.Neg e = spenum.NA;
+        double d = 3.0;
+        int n = ((e <=> d) < 0) ? 1 : 0;
+    }
+    expect_error("invalid operands to '<=>'") {
+        spenum.Neg e = spenum.NA;
+        double d = 3.0;
+        int n = ((d <=> e) < 0) ? 1 : 0;
+    }
+    expect_error("invalid operands to '<=>'") {
+        spenum.EUI e = spenum.UI7;
+        double d = 3.0;
+        int n = ((e <=> d) < 0) ? 1 : 0;
+    }
+    expect_error("invalid operands to '<=>'") {
+        spenum.EUI e = spenum.UI7;
+        double d = 3.0;
+        int n = ((d <=> e) < 0) ? 1 : 0;
+    }
+    expect_error("invalid operands to '<=>'") {
+        spenum.EUI e = spenum.UI7;
+        spenum.EUL f = spenum.UL7;
+        int n = ((e <=> f) < 0) ? 1 : 0;
+    }
+    expect_error("invalid operands to '<=>'") {
+        spenum.EUL e = spenum.UL7;
+        spenum.EUI f = spenum.UI7;
+        int n = ((e <=> f) < 0) ? 1 : 0;
+    }
+    expect_error("invalid operands to '<=>'") {
+        spenum.EU8 e = spenum.U7;
+        double d = 3.0;
+        int n = ((e <=> d) < 0) ? 1 : 0;
+    }
+    expect_error("invalid operands to '<=>'") {
+        spenum.EU8 e = spenum.U7;
+        double d = 3.0;
+        int n = ((d <=> e) < 0) ? 1 : 0;
+    }
+    expect_error("invalid operands to '<=>'") {
+        spenum.EU8 e = spenum.U7;
+        spenum.EL f = spenum.L7;
+        int n = ((e <=> f) < 0) ? 1 : 0;
+    }
+    expect_error("invalid operands to '<=>'") {
+        spenum.EL e = spenum.L7;
+        spenum.EU8 f = spenum.U7;
+        int n = ((e <=> f) < 0) ? 1 : 0;
+    }
+    expect_error("invalid operands to '<=>'") {
+        spenum.SE e = spenum.SE.B;
+        int n = ((e <=> 3) < 0) ? 1 : 0;
+    }
+    expect_error("invalid operands to '<=>'") {
+        spenum.SE e = spenum.SE.B;
+        int i = 3;
+        int n = ((e <=> i) < 0) ? 1 : 0;
+    }
+    expect_error("invalid operands to '<=>'") {
+        spenum.SE e = spenum.SE.B;
+        int i = 3;
+        int n = ((i <=> e) < 0) ? 1 : 0;
+    }
+    expect_error("invalid operands to '<=>'") {
+        spenum.SE e = spenum.SE.B;
+        long l = 3;
+        int n = ((e <=> l) < 0) ? 1 : 0;
+    }
+    expect_error("invalid operands to '<=>'") {
+        spenum.SE e = spenum.SE.B;
+        long l = 3;
+        int n = ((l <=> e) < 0) ? 1 : 0;
+    }
+    expect_error("invalid operands to '<=>'") {
+        spenum.SE e = spenum.SE.B;
+        double d = 3.0;
+        int n = ((e <=> d) < 0) ? 1 : 0;
+    }
+    expect_error("invalid operands to '<=>'") {
+        spenum.SE e = spenum.SE.B;
+        double d = 3.0;
+        int n = ((d <=> e) < 0) ? 1 : 0;
+    }
+    return (int)a;
 }

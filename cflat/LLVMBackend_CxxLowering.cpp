@@ -725,7 +725,8 @@ bool LLVMBackend::EmitCxxStructorCall(const std::string& typeName,
                     if (source.TypeAndValue.IsFunctionPointer && source.Storage != nullptr)
                         a = source.Storage;
                     // FNREFCTOR: a named function or a returned C++ function reference is its code address.
-                    else if ((IsCxxFunctionDesignatorArgument(source) || IsCxxFunctionCallResultArgument(source))
+                    else if ((IsCxxFunctionDesignatorArgument(source) || IsCxxFunctionCallResultArgument(source)
+                            || source.IsCxxFunctionReferenceValue)
                         && i + 1 < st.paramSpellings.size()
                         && CxxBraceFieldIsFunctionReference(st.paramSpellings[i + 1])) {}
                     else
@@ -8200,8 +8201,11 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
             || dest.IsArrayView || dest.IsInterface
             || dest.IsFunctionPointer)
             return {};
+        // SPENUM3: a scoped enum target is admitted only inside a `<=>` probe (never arithmetic).
+        const bool scopedEnumTarget = scopedEnumTargetOpen > 0 && !dest.Pointer
+            && !dest.ElemPointer && !dest.IsAlias && IsScopedEnumTypeName(dest.TypeName);
         if (!dest.IsPrimitive() && !ordinaryPointerTarget && !dest.Pointer
-            && !classReferenceTarget && !classValueTarget)
+            && !classReferenceTarget && !classValueTarget && !scopedEnumTarget)
             return {};
         if (IsPrimitiveTypeName(sourceTypeName)) return {};
         // A CFlat-native `operator T` is EXPLICIT-only by ruling (Test/errors/err_operator_

@@ -528,6 +528,467 @@ int OpUnwStructCtorFields(int x)
 import cpp "library/cpp_interop_override_abi.h";
 import cpp "library/cpp_t78_scalar_table.h";
 import cpp "library/cpp_spaceship_bases.h";
+namespace Moveop {
+    struct Holder { moveopcpp.Counted f; };
+    int operator+(int a, Holder b) { return a + b.f.v; }
+    int operator-(int a, Holder b) { return a - b.f.v; }
+    int operator*(int a, Holder b) { return a * b.f.v; }
+    int operator/(int a, Holder b) { return a / b.f.v; }
+    int operator%(int a, Holder b) { return a % b.f.v; }
+    int operator&(int a, Holder b) { return a & b.f.v; }
+    int operator|(int a, Holder b) { return a | b.f.v; }
+    int operator^(int a, Holder b) { return a ^ b.f.v; }
+    bool operator<(int a, Holder b) { return a < b.f.v; }
+    bool operator<=(int a, Holder b) { return a <= b.f.v; }
+    bool operator>(int a, Holder b) { return a > b.f.v; }
+    bool operator>=(int a, Holder b) { return a >= b.f.v; }
+    bool operator==(int a, Holder b) { return a == b.f.v; }
+    bool operator!=(int a, Holder b) { return a != b.f.v; }
+    int operator<=>(int a, Holder b) { return a * 10 + b.f.v; }
+    int operator-(Holder a, int b) { return a.f.v * 10 + b; }
+    int operator+(Holder a, Holder b) { return a.f.v * 10 + b.f.v; }
+    int operator*(Holder a, int b) { return a.f.v * b; }
+    int operator*(Holder a, Holder b) { return a.f.v * b.f.v; }
+    int operator/(Holder a, int b) { return a.f.v / b; }
+    int operator%(Holder a, int b) { return a.f.v % b; }
+    int operator&(Holder a, int b) { return a.f.v & b; }
+    int operator|(Holder a, int b) { return a.f.v | b; }
+    int operator^(Holder a, int b) { return a.f.v ^ b; }
+    bool operator<(Holder a, int b) { return a.f.v < b; }
+    bool operator<(Holder a, Holder b) { return a.f.v < b.f.v; }
+    bool operator<=(Holder a, int b) { return a.f.v <= b; }
+    bool operator>(Holder a, int b) { return a.f.v > b; }
+    bool operator>=(Holder a, int b) { return a.f.v >= b; }
+    bool operator==(Holder a, int b) { return a.f.v == b; }
+    bool operator!=(Holder a, int b) { return a.f.v != b; }
+    int operator<=>(Holder a, int b) { return a.f.v * 10 + b; }
+}
+int operator<<(int a, Moveop.Holder b) { return a << b.f.v; }
+int operator>>(int a, Moveop.Holder b) { return a >> b.f.v; }
+int operator<<(Moveop.Holder a, int b) { return a.f.v << b; }
+int operator<<(Moveop.Holder a, Moveop.Holder b) { return a.f.v << b.f.v; }
+int operator>>(Moveop.Holder a, int b) { return a.f.v >> b; }
+int operator>>(Moveop.Holder a, Moveop.Holder b) { return a.f.v >> b.f.v; }
+[unique] struct MoveopUnique { moveopcpp.Counted f; };
+int operator-(MoveopUnique a, int b) { return a.f.v * 10 + b; }
+int operator+(MoveopUnique a, MoveopUnique b) { return a.f.v * 10 + b.f.v; }
+int MoveopCounts(int actual, int expected, int copies, int dtors, int moves)
+{
+    return actual == expected && moveopcpp.copyCount() == copies
+        && moveopcpp.dtorCount() == dtors && moveopcpp.moveCount() == moves;
+}
+int MoveopReturnMinus()
+{
+    Moveop.Holder a = { f = moveopcpp.Counted(3) };
+    moveopcpp.reset();
+    return move a - 5;
+}
+int SpaceqMoveopLegs()
+{
+    int got = 0;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset();
+        got = move a - 5;
+        if (!MoveopCounts(got, 35, 0, 1, 1)) return 301640;
+    }
+    if (!MoveopCounts(got, 35, 0, 2, 1)) return 301641;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        Moveop.Holder b = { f = moveopcpp.Counted(4) };
+        moveopcpp.reset();
+        got = move a + b;
+        if (!MoveopCounts(got, 34, 1, 2, 1)) return 301642;
+    }
+    if (!MoveopCounts(got, 34, 1, 4, 1)) return 301643;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        Moveop.Holder b = { f = moveopcpp.Counted(4) };
+        moveopcpp.reset();
+        got = a + move b;
+        if (!MoveopCounts(got, 34, 1, 2, 1)) return 301644;
+    }
+    if (!MoveopCounts(got, 34, 1, 4, 1)) return 301645;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        Moveop.Holder b = { f = moveopcpp.Counted(4) };
+        moveopcpp.reset();
+        got = move a + move b;
+    }
+    if (!MoveopCounts(got, 34, 0, 4, 2)) return 301646;
+    got = MoveopReturnMinus();
+    if (!MoveopCounts(got, 35, 0, 2, 1)) return 301647;
+    expect_error("use of moved variable 'a'") {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        got = move a + a;
+    }
+    expect_error("by value to parameter 'a' of 'operator-'") {
+        MoveopUnique a = { f = moveopcpp.Counted(3) };
+        got = move a - 5;
+    }
+    expect_error("by value to parameter 'a' of 'operator+'") {
+        MoveopUnique a = { f = moveopcpp.Counted(3) };
+        MoveopUnique b = { f = moveopcpp.Counted(4) };
+        got = move a + b;
+    }
+    return 0;
+}
+int Moveop2Legs()
+{
+    int got = 0;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset();
+        got = move a * 2;
+        if (!MoveopCounts(got, 6, 0, 1, 1)) return 301660;
+    }
+    if (!MoveopCounts(got, 6, 0, 2, 1)) return 301660;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset();
+        got = move a / 2;
+        if (!MoveopCounts(got, 1, 0, 1, 1)) return 301661;
+    }
+    if (!MoveopCounts(got, 1, 0, 2, 1)) return 301661;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset();
+        got = move a % 2;
+        if (!MoveopCounts(got, 1, 0, 1, 1)) return 301662;
+    }
+    if (!MoveopCounts(got, 1, 0, 2, 1)) return 301662;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset();
+        got = move a << 2;
+        if (!MoveopCounts(got, 12, 0, 1, 1)) return 301663;
+    }
+    if (!MoveopCounts(got, 12, 0, 2, 1)) return 301663;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset();
+        got = move a >> 2;
+        if (!MoveopCounts(got, 0, 0, 1, 1)) return 301664;
+    }
+    if (!MoveopCounts(got, 0, 0, 2, 1)) return 301664;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset();
+        got = move a & 2;
+        if (!MoveopCounts(got, 2, 0, 1, 1)) return 301665;
+    }
+    if (!MoveopCounts(got, 2, 0, 2, 1)) return 301665;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset();
+        got = move a | 2;
+        if (!MoveopCounts(got, 3, 0, 1, 1)) return 301666;
+    }
+    if (!MoveopCounts(got, 3, 0, 2, 1)) return 301666;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset();
+        got = move a ^ 2;
+        if (!MoveopCounts(got, 1, 0, 1, 1)) return 301667;
+    }
+    if (!MoveopCounts(got, 1, 0, 2, 1)) return 301667;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset();
+        got = move a < 2;
+        if (!MoveopCounts(got, 0, 0, 1, 1)) return 301668;
+    }
+    if (!MoveopCounts(got, 0, 0, 2, 1)) return 301668;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset();
+        got = move a <= 2;
+        if (!MoveopCounts(got, 0, 0, 1, 1)) return 301669;
+    }
+    if (!MoveopCounts(got, 0, 0, 2, 1)) return 301669;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset();
+        got = move a > 2;
+        if (!MoveopCounts(got, 1, 0, 1, 1)) return 301670;
+    }
+    if (!MoveopCounts(got, 1, 0, 2, 1)) return 301670;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset();
+        got = move a >= 2;
+        if (!MoveopCounts(got, 1, 0, 1, 1)) return 301671;
+    }
+    if (!MoveopCounts(got, 1, 0, 2, 1)) return 301671;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset();
+        got = move a == 2;
+        if (!MoveopCounts(got, 0, 0, 1, 1)) return 301672;
+    }
+    if (!MoveopCounts(got, 0, 0, 2, 1)) return 301672;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset();
+        got = move a != 2;
+        if (!MoveopCounts(got, 1, 0, 1, 1)) return 301673;
+    }
+    if (!MoveopCounts(got, 1, 0, 2, 1)) return 301673;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset();
+        got = move a <=> 2;
+        if (!MoveopCounts(got, 32, 0, 1, 1)) return 301674;
+    }
+    if (!MoveopCounts(got, 32, 0, 2, 1)) return 301674;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        Moveop.Holder b = { f = moveopcpp.Counted(4) };
+        moveopcpp.reset();
+        got = move a * move b;
+        if (!MoveopCounts(got, 12, 0, 2, 2)) return 301675;
+    }
+    if (!MoveopCounts(got, 12, 0, 4, 2)) return 301675;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        Moveop.Holder b = { f = moveopcpp.Counted(4) };
+        moveopcpp.reset();
+        got = move a << b;
+        if (!MoveopCounts(got, 48, 1, 2, 1)) return 301676;
+    }
+    if (!MoveopCounts(got, 48, 1, 4, 1)) return 301676;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        Moveop.Holder b = { f = moveopcpp.Counted(4) };
+        moveopcpp.reset();
+        got = a * move b;
+        if (!MoveopCounts(got, 12, 1, 2, 1)) return 301677;
+    }
+    if (!MoveopCounts(got, 12, 1, 4, 1)) return 301677;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset();
+        got = move a * 2 + 1;
+        if (!MoveopCounts(got, 7, 0, 1, 1)) return 301678;
+    }
+    if (!MoveopCounts(got, 7, 0, 2, 1)) return 301678;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset();
+        got = move (a) * 2;
+        if (!MoveopCounts(got, 6, 0, 1, 1)) return 301679;
+    }
+    if (!MoveopCounts(got, 6, 0, 2, 1)) return 301679;
+    return 0;
+}
+int ShiftcpLegs()
+{
+    int got = 0;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset(); got = 2 + move a;
+        if (!MoveopCounts(got, 5, 0, 1, 1)) return 301870;
+    }
+    if (!MoveopCounts(got, 5, 0, 2, 1)) return 301870;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset(); got = 2 - move a;
+        if (!MoveopCounts(got, -1, 0, 1, 1)) return 301871;
+    }
+    if (!MoveopCounts(got, -1, 0, 2, 1)) return 301871;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset(); got = 2 * move a;
+        if (!MoveopCounts(got, 6, 0, 1, 1)) return 301872;
+    }
+    if (!MoveopCounts(got, 6, 0, 2, 1)) return 301872;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset(); got = 2 * a;
+        if (!MoveopCounts(got, 6, 1, 1, 0)) return 301872;
+    }
+    if (!MoveopCounts(got, 6, 1, 2, 0)) return 301872;
+    {
+        int b = 2;
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset(); got = b * b * move a;
+        if (!MoveopCounts(got, 12, 0, 1, 1)) return 301872;
+    }
+    if (!MoveopCounts(got, 12, 0, 2, 1)) return 301872;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset(); got = 2 / move a;
+        if (!MoveopCounts(got, 0, 0, 1, 1)) return 301873;
+    }
+    if (!MoveopCounts(got, 0, 0, 2, 1)) return 301873;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset(); got = 2 % move a;
+        if (!MoveopCounts(got, 2, 0, 1, 1)) return 301874;
+    }
+    if (!MoveopCounts(got, 2, 0, 2, 1)) return 301874;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset(); got = 2 << move a;
+        if (!MoveopCounts(got, 16, 0, 1, 1)) return 301875;
+    }
+    if (!MoveopCounts(got, 16, 0, 2, 1)) return 301875;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset(); got = 2 >> move a;
+        if (!MoveopCounts(got, 0, 0, 1, 1)) return 301876;
+    }
+    if (!MoveopCounts(got, 0, 0, 2, 1)) return 301876;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset(); got = 2 & move a;
+        if (!MoveopCounts(got, 2, 0, 1, 1)) return 301877;
+    }
+    if (!MoveopCounts(got, 2, 0, 2, 1)) return 301877;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset(); got = 2 | move a;
+        if (!MoveopCounts(got, 3, 0, 1, 1)) return 301878;
+    }
+    if (!MoveopCounts(got, 3, 0, 2, 1)) return 301878;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset(); got = 2 ^ move a;
+        if (!MoveopCounts(got, 1, 0, 1, 1)) return 301879;
+    }
+    if (!MoveopCounts(got, 1, 0, 2, 1)) return 301879;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset(); got = 2 < move a ? 1 : 0;
+        if (!MoveopCounts(got, 1, 0, 1, 1)) return 301880;
+    }
+    if (!MoveopCounts(got, 1, 0, 2, 1)) return 301880;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset(); got = 2 <= move a ? 1 : 0;
+        if (!MoveopCounts(got, 1, 0, 1, 1)) return 301881;
+    }
+    if (!MoveopCounts(got, 1, 0, 2, 1)) return 301881;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset(); got = 2 > move a ? 1 : 0;
+        if (!MoveopCounts(got, 0, 0, 1, 1)) return 301882;
+    }
+    if (!MoveopCounts(got, 0, 0, 2, 1)) return 301882;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset(); got = 2 >= move a ? 1 : 0;
+        if (!MoveopCounts(got, 0, 0, 1, 1)) return 301883;
+    }
+    if (!MoveopCounts(got, 0, 0, 2, 1)) return 301883;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset(); got = 2 == move a ? 1 : 0;
+        if (!MoveopCounts(got, 0, 0, 1, 1)) return 301884;
+    }
+    if (!MoveopCounts(got, 0, 0, 2, 1)) return 301884;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset(); got = 2 != move a ? 1 : 0;
+        if (!MoveopCounts(got, 1, 0, 1, 1)) return 301885;
+    }
+    if (!MoveopCounts(got, 1, 0, 2, 1)) return 301885;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset(); got = 2 <=> move a;
+        if (!MoveopCounts(got, 23, 0, 1, 1)) return 301886;
+    }
+    if (!MoveopCounts(got, 23, 0, 2, 1)) return 301886;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset();
+        got = a << 2;
+        if (got != 12) return 301887;
+        got = a >> 2;
+        if (got != 0) return 301887;
+        got = (a << 2) + 1;
+        if (got != 13) return 301887;
+        got = (a >> 2) + 1;
+        if (got != 1) return 301887;
+        got = a << 2 << 1;
+        if (got != 24) return 301887;
+        got = a >> 2 >> 1;
+        if (got != 0) return 301887;
+        if (!MoveopCounts(got, 0, 6, 6, 0)) return 301887;
+    }
+    if (!MoveopCounts(got, 0, 6, 7, 0)) return 301887;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset();
+        got = 2 << a;
+        if (got != 16) return 301888;
+        got = 2 >> a;
+        if (got != 0) return 301888;
+        got = (2 << a) + 1;
+        if (got != 17) return 301888;
+        got = (2 >> a) + 1;
+        if (got != 1) return 301888;
+        got = 2 << a << 1;
+        if (got != 32) return 301888;
+        got = 2 >> a >> 1;
+        if (got != 0) return 301888;
+        if (!MoveopCounts(got, 0, 6, 6, 0)) return 301888;
+    }
+    if (!MoveopCounts(got, 0, 6, 7, 0)) return 301888;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        Moveop.Holder b = { f = moveopcpp.Counted(4) };
+        moveopcpp.reset();
+        got = a << b;
+        if (got != 48) return 301889;
+        got = a >> b;
+        if (got != 0) return 301889;
+        got = (a << b) + 1;
+        if (got != 49) return 301889;
+        got = (a >> b) + 1;
+        if (got != 1) return 301889;
+        got = a << b << 1;
+        if (got != 96) return 301889;
+        got = a >> b >> 1;
+        if (got != 0) return 301889;
+        if (!MoveopCounts(got, 0, 12, 12, 0)) return 301889;
+    }
+    if (!MoveopCounts(got, 0, 12, 14, 0)) return 301889;
+    return 0;
+}
+struct ShiftcpNative { int v = 0; };
+int operator<<(int a, ShiftcpNative b) { return a << b.v; }
+int operator>>(int a, ShiftcpNative b) { return a >> b.v; }
+namespace ShiftcpNs
+{
+    struct Holder { moveopcpp.Counted f; };
+    int operator<<(Holder a, int b) { return a.f.v << b; }
+}
+int ShiftcpR2Legs()
+{
+    int got = 0;
+    {
+        Moveop.Holder a = { f = moveopcpp.Counted(3) };
+        char c = 2;
+        moveopcpp.reset(); got = c * move a;
+        if (!MoveopCounts(got, 6, 0, 1, 1)) return 301910;
+    }
+    if (!MoveopCounts(got, 6, 0, 2, 1)) return 301910;
+    {
+        ShiftcpNative n = { v = 3 };
+        got = 2 << n;
+        if (got != 16) return 301911;
+        got = 2 >> n;
+        if (got != 0) return 301912;
+    }
+    {
+        ShiftcpNs.Holder a = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset(); got = a << 2;
+        if (!MoveopCounts(got, 12, 1, 1, 0)) return 301913;
+    }
+    if (!MoveopCounts(got, 12, 1, 2, 0)) return 301913;
+    return 0;
+}
 [cpp] struct OpUnwOverride : cppoa.Base
 {
     int k = 0;
@@ -637,8 +1098,272 @@ struct SpaceshipForwardDefault
     auto operator<=>(SpaceshipForwardDefault other) = default;
 };
 
+// USHL: scalar-left shift with a [unique] struct rhs refuses an explicit move like '*' does.
+[unique] struct ShiftuHolder { moveopcpp.Counted f; };
+int operator<<(int a, ShiftuHolder b) { return a << b.f.v; }
+int operator>>(int a, ShiftuHolder b) { return a >> b.f.v; }
+[unique] struct ShiftuGen<T> { T f; };
+int operator<<(int a, ShiftuGen<moveopcpp.Counted> b) { return a << b.f.v; }
+namespace Shiftu {
+    [unique] struct UQ { moveopcpp.Counted f; };
+    int operator<<(int a, UQ b) { return a << b.f.v; }
+}
+int ShiftuLegs()
+{
+    int got = 0;
+    {
+        ShiftuHolder u = { f = moveopcpp.Counted(3) };
+        moveopcpp.reset();
+        expect_error("by value to parameter 'b' of 'operator<<'") {
+            got = 2 << move u;
+        }
+    }
+    {
+        ShiftuHolder u = { f = moveopcpp.Counted(3) };
+        expect_error("by value to parameter 'b' of 'operator>>'") {
+            got = 2 >> move u;
+        }
+    }
+    {
+        ShiftuGen<moveopcpp.Counted> g = { f = moveopcpp.Counted(3) };
+        expect_error("by value to parameter 'b' of 'operator<<'") {
+            got = 2 << move g;
+        }
+    }
+    {
+        Shiftu.UQ q = { f = moveopcpp.Counted(3) };
+        expect_error("by value to parameter 'b' of 'Shiftu.operator<<'") {
+            got = 2 << move q;
+        }
+    }
+    return 0;
+}
+
+// OPNS: a struct-left operator ranks the global and the operand-namespace operators as ONE set
+// (clang picks the exact namespace operator over a global that needs a conversion).
+namespace Opns {
+    struct QH { int v = 64; };
+    int operator>>(QH a, int b) { return a.v >> b; }
+    int operator%(QH a, int b) { return 100; }
+    int operator+(QH a, int b) { return 100; }
+    int operator&(QH a, int b) { return 100; }
+    int operator<<(QH a, int b) { return 100; }
+    int operator==(QH a, int b) { return 0; }
+}
+int operator>>(Opns.QH a, Opns.QH b) { return 77; }
+int operator%(Opns.QH a, long b) { return 200; }
+int operator+(Opns.QH a, long b) { return 200; }
+int operator&(Opns.QH a, long b) { return 200; }
+int operator<<(Opns.QH a, long b) { return 200; }
+int operator==(Opns.QH a, long b) { return 1; }
+// OPNS r2: a pointer-parameter operator in the operand namespace never ties an exact global one.
+namespace Opns1 { struct QP { int v = 1; }; int operator%(QP* a, int b) { return 300; } }
+int operator%(Opns1.QP a, int b) { return 400; }
+namespace OpnsCompound {
+    struct QH { int v = 0; };
+    QH operator+(QH a, long b) { a.v = 100; return a; }
+    QH operator-(QH a, long b) { a.v = 100; return a; }
+    QH operator*(QH a, long b) { a.v = 100; return a; }
+    QH operator/(QH a, long b) { a.v = 100; return a; }
+    QH operator%(QH a, long b) { a.v = 100; return a; }
+    QH operator&(QH a, long b) { a.v = 100; return a; }
+    QH operator|(QH a, long b) { a.v = 100; return a; }
+    QH operator^(QH a, long b) { a.v = 100; return a; }
+    QH operator<<(QH a, long b) { a.v = 100; return a; }
+    QH operator>>(QH a, long b) { a.v = 100; return a; }
+    QH operator<<(long a, QH b) { b.v = 100; return b; }
+    QH operator>>(long a, QH b) { b.v = 100; return b; }
+}
+OpnsCompound.QH operator+(OpnsCompound.QH a, int b) { a.v = 200; return a; }
+OpnsCompound.QH operator-(OpnsCompound.QH a, int b) { a.v = 200; return a; }
+OpnsCompound.QH operator*(OpnsCompound.QH a, int b) { a.v = 200; return a; }
+OpnsCompound.QH operator/(OpnsCompound.QH a, int b) { a.v = 200; return a; }
+OpnsCompound.QH operator%(OpnsCompound.QH a, int b) { a.v = 200; return a; }
+OpnsCompound.QH operator&(OpnsCompound.QH a, int b) { a.v = 200; return a; }
+OpnsCompound.QH operator|(OpnsCompound.QH a, int b) { a.v = 200; return a; }
+OpnsCompound.QH operator^(OpnsCompound.QH a, int b) { a.v = 200; return a; }
+OpnsCompound.QH operator<<(OpnsCompound.QH a, int b) { a.v = 200; return a; }
+OpnsCompound.QH operator>>(OpnsCompound.QH a, int b) { a.v = 200; return a; }
+OpnsCompound.QH operator<<(int a, OpnsCompound.QH b) { b.v = 200; return b; }
+OpnsCompound.QH operator>>(int a, OpnsCompound.QH b) { b.v = 200; return b; }
+namespace OpnsConvAccept {
+    struct QH { int v = 0; };
+    QH operator%(QH a, long b) { a.v = 100; return a; }
+}
+OpnsConvAccept.QH operator%(OpnsConvAccept.QH a, long b) { a.v = 200; return a; }
+OpnsConvAccept.QH operator%(OpnsConvAccept.QH a, int b) { a.v = 300; return a; }
+namespace OpnsMemberTie {
+    struct QH {
+        int v = 0;
+        int operator+(int b) { return 201; }
+        int operator%(int b) { return 202; }
+        int operator<<(int b) { return 203; }
+        bool operator==(int b) { return true; }
+        QH operator+=(int b) { QH r = { v = 205 }; return r; }
+    };
+}
+int operator+(OpnsMemberTie.QH a, long b) { return 211; }
+int operator%(OpnsMemberTie.QH a, long b) { return 212; }
+int operator<<(OpnsMemberTie.QH a, long b) { return 213; }
+bool operator==(OpnsMemberTie.QH a, long b) { return false; }
+OpnsMemberTie.QH operator+=(OpnsMemberTie.QH a, long b) { OpnsMemberTie.QH r = { v = 215 }; return r; }
+namespace OpnsMemberTieFalseRefusal {
+    struct QH { int v = 0; int operator%(int b) { return 400; } };
+    int operator%(QH a, int b) { return 200; }
+    struct QJ { int v = 0; };
+    int operator%(QJ a, int b) { return 600; }
+    struct QK {
+        int v = 0;
+        int operator%(int b) { return 400; }
+        int operator%(QK b) { return 500; }
+    };
+    int operator%(QK a, int b) { return 200; }
+}
+int OpnsLegs2()
+{
+    Opns1.QP qp = default;
+    if (qp % 2 != 400) return 310007;
+    OpnsCompound.QH qa = default;
+    int k = 2;
+    // Direct and variable controls preserve the accepted int overload; compound literals distinguish int from long.
+    if ((qa + 2).v != 200) return 310008;
+    if ((qa += k).v != 200) return 310009;
+    if ((qa += 2).v != 200) return 310010;
+    if ((qa -= 2).v != 200) return 310011;
+    if ((qa *= 2).v != 200) return 310012;
+    if ((qa /= 2).v != 200) return 310013;
+    if ((qa %= 2).v != 200) return 310014;
+    if ((qa &= 2).v != 200) return 310015;
+    if ((qa |= 2).v != 200) return 310016;
+    if ((qa ^= 2).v != 200) return 310017;
+    if ((qa <<= 2).v != 200) return 310018;
+    if ((qa >>= 2).v != 200) return 310019;
+    if ((qa << 2).v != 200) return 310020;
+    if ((qa >> 2).v != 200) return 310021;
+    if ((qa << k).v != 200) return 310022;
+    if ((2 << qa).v != 200) return 310023;
+    if ((2 >> qa).v != 200) return 310024;
+    if ((qa + -2).v != 200) return 310025;
+    if ((qa += -2).v != 200) return 310026;
+    if ((qa + (2)).v != 200) return 310027;
+    if ((qa += (2)).v != 200) return 310028;
+    if ((qa + 2L).v != 100) return 310029;
+    if ((qa += 2L).v != 100) return 310030;
+    if ((qa + 'a').v != 200) return 310031;
+    if ((qa += 'a').v != 200) return 310032;
+    OpnsConvAccept.QH qc = default;
+    if ((qc % 2).v != 300) return 310033;
+    return 0;
+}
+
+int OpnsMemberTieLegs()
+{
+    OpnsMemberTie.QH qa = default;
+    if (qa + 2 != 201) return 310051;
+    if (qa % 2 != 202) return 310052;
+    if (qa << 2 != 203) return 310053;
+    if (!(qa == 2)) return 310054;
+    if ((qa += 2).v != 205) return 310055;
+    OpnsMemberTieFalseRefusal.QJ qj = default;
+    if (qj % 2 != 600) return 310056;
+    OpnsMemberTieFalseRefusal.QK qk = default;
+    OpnsMemberTieFalseRefusal.QK ql = default;
+    if (qk % ql != 500) return 310057;
+    return 0;
+}
+
+namespace OpnsMemberRank {
+    struct QBetter { int v = 0; int operator%(long b) { return 400; } };
+    int operator%(QBetter a, int b) { return 200; }
+    struct QTie { int v = 0; int operator%(long b) { return 400; } };
+    int operator%(QTie a, long b) { return 200; }
+    int operator%(QTie a, int b) { return 300; }
+    struct QStruct { int v = 0; int operator%(int b) { return 400; } };
+    int operator%(QStruct a, int b) { return 200; }
+    int operator%(QStruct a, QStruct b) { return 300; }
+    struct QStructOnly { int v = 0; int operator%(int b) { return 400; } };
+    int operator%(QStructOnly a, QStructOnly b) { return 300; }
+    struct QCmp { int v = 0; QCmp operator-=(int b) { QCmp r = { v = 420 }; return r; } };
+    QCmp operator-=(QCmp a, int b) { QCmp r = { v = 220 }; return r; }
+    QCmp operator-=(QCmp a, long b) { QCmp r = { v = 320 }; return r; }
+    struct QDouble { int v = 0; int operator%(int b) { return 400; } };
+    int operator%(QDouble a, int b) { return 200; }
+    int operator%(QDouble a, double b) { return 300; }
+    struct QLong { int v = 0; int operator%(int b) { return 400; } };
+    int operator%(QLong a, int b) { return 200; }
+    int operator%(QLong a, long b) { return 300; }
+    // Compound literal operands rank by source identity (int) against member and free together.
+    struct QCmpFe { int v = 0; QCmpFe operator-=(long b) { QCmpFe r = { v = 420 }; return r; } };
+    QCmpFe operator-=(QCmpFe a, int b) { QCmpFe r = { v = 220 }; return r; }
+    struct QCmpMe { int v = 0; QCmpMe operator*=(int b) { QCmpMe r = { v = 420 }; return r; } };
+    QCmpMe operator*=(QCmpMe a, long b) { QCmpMe r = { v = 320 }; return r; }
+    struct QCmpCh { int v = 0; QCmpCh operator|=(char b) { QCmpCh r = { v = 420 }; return r; } };
+    QCmpCh operator|=(QCmpCh a, long b) { QCmpCh r = { v = 320 }; return r; }
+}
+
+int OpnsMemberRankLegs()
+{
+    int k = 2;
+    OpnsMemberRank.QBetter qb = default;
+    if (qb % 2 != 200) return 310058;
+    if (qb % k != 200) return 310059;
+    OpnsMemberRank.QTie qt = default;
+    if (qt % k != 300) return 310060;
+    OpnsMemberRank.QStruct qs = default;
+    OpnsMemberRank.QStruct qr = default;
+    if (qs % qr != 300) return 310061;
+    OpnsMemberRank.QStructOnly qso = default;
+    OpnsMemberRank.QStructOnly qsr = default;
+    if (qso % qsr != 300) return 310062;
+    OpnsMemberRank.QCmp qc = default;
+    long lv = 2;
+    OpnsMemberRank.QCmp cmpResult = qc -= lv;
+    if (cmpResult.v != 320) return 310063;
+    OpnsMemberRank.QDouble qd = default;
+    if (qd % 2.5 != 300) return 310064;
+    OpnsMemberRank.QLong ql = default;
+    if (ql % lv != 300) return 310065;
+    OpnsMemberRank.QCmpFe qfe = default;
+    if ((qfe -= 2).v != 220) return 310066;
+    OpnsMemberRank.QCmpMe qme = default;
+    if ((qme *= 2).v != 420) return 310067;
+    OpnsMemberRank.QCmpCh qch = default;
+    if ((qch |= 2).v != 320) return 310068;
+    return 0;
+}
+
+int OpnsLegs()
+{
+    Opns.QH qa = default;
+    if (qa >> 2 != 16) return 310001;
+    if (qa % 2 != 100) return 310002;
+    if (qa + 2 != 100) return 310003;
+    if ((qa & 2) != 100) return 310004;
+    if ((qa << 2) != 100) return 310005;
+    if ((qa == 2) != 0) return 310006;
+    return 0;
+}
+
 extern int main()
 {
+    int opnsCode = OpnsLegs();
+    if (opnsCode != 0) return opnsCode;
+    int opnsCode2 = OpnsLegs2();
+    if (opnsCode2 != 0) return opnsCode2;
+    int opnsMemberTieCode = OpnsMemberTieLegs();
+    if (opnsMemberTieCode != 0) return opnsMemberTieCode;
+    int opnsMemberRankCode = OpnsMemberRankLegs();
+    if (opnsMemberRankCode != 0) return opnsMemberRankCode;
+    int moveopCode = SpaceqMoveopLegs();
+    if (moveopCode != 0) return moveopCode;
+    int moveop2Code = Moveop2Legs();
+    if (moveop2Code != 0) return moveop2Code;
+    int shiftcpCode = ShiftcpLegs();
+    if (shiftcpCode != 0) return shiftcpCode;
+    int shiftcpR2Code = ShiftcpR2Legs();
+    if (shiftcpR2Code != 0) return shiftcpR2Code;
+    int shiftuCode = ShiftuLegs();
+    if (shiftuCode != 0) return shiftuCode;
     long srctypeLong = 3; ulong srctypeULong = 6; uint srctypeUInt = 6;
     int srctypePassed = 0;
     auto srctypeSize = sizeof(int);
@@ -831,6 +1556,20 @@ extern int main()
     int primitiveMod = 5;
     primitiveMod %= 4;
     Test("primitive %=", primitiveMod, 1);
+
+    int builtinBitCompound = 12;
+    builtinBitCompound &= 10; Test("primitive &=", builtinBitCompound, 8);
+    builtinBitCompound |= 2; Test("primitive |=", builtinBitCompound, 10);
+    builtinBitCompound ^= 3; Test("primitive ^=", builtinBitCompound, 9);
+    int builtinShiftCompound = 3;
+    builtinShiftCompound <<= 2; Test("primitive <<=", builtinShiftCompound, 12);
+    builtinShiftCompound >>= 1; Test("primitive >>=", builtinShiftCompound, 6);
+    double builtinFloatCompound = 1.5;
+    builtinFloatCompound += 2.0;
+    builtinFloatCompound -= 1.0;
+    builtinFloatCompound *= 2.0;
+    builtinFloatCompound /= 2.0;
+    Test("primitive floating arithmetic compounds", builtinFloatCompound == 2.5, true);
 
     // Bitwise: binary overload used directly, and reached through the compound spelling.
     BitBox bitA; bitA.value = 12;

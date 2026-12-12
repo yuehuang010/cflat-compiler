@@ -10159,6 +10159,438 @@ int SpaceqIcpComparisonLegs()
     return 0;
 }
 
+// ICP4: `<=>` and string-literal comparisons, and composite pointer types, through a class's pointer conversion.
+int SpaceqIcp4Legs()
+{
+    const char* p = spaceqo.ptrOnlyText + 1;
+    spaceqicp4.OneChar one = spaceqicp4.OneChar();
+    spaceqo.ptrIcpSelected = 0;
+    if (((p <=> one) < 0) != 1) return 301700;
+    if (spaceqo.ptrIcpSelected != 2) return 301701;
+    // The class on the left: clang orders the converted pointers the same way (`t <=> p` > 0).
+    if (((one <=> p) > 0) != 1) return 301702;
+    if (((p <=> one) == 0) != 0) return 301703;
+    // Two conversions: only the const char* one is a built-in pointer candidate for `<=>`.
+    spaceqicp4.TwoChar two = spaceqicp4.TwoChar();
+    spaceqo.ptrIcpSelected = 0;
+    if (((p <=> two) < 0) != 1) return 301704;
+    if (spaceqo.ptrIcpSelected != 2) return 301705;
+    // An int* pointer-left ordering through a converting class.
+    int* ip = spaceqo.ptrOnlyNumbers + 1;
+    spaceqicp4.IntPtrConv ic = spaceqicp4.IntPtrConv();
+    if (((ip <=> ic) < 0) != 1) return 301706;
+    // A string literal on the left compares as const char* through the class's conversion.
+    spaceqo.ptrIcpSelected = 0;
+    if ("abc" == two) { }
+    if (spaceqo.ptrIcpSelected != 2) return 301707;
+    spaceqo.ptrIcpSelected = 0;
+    if ("abc" < two) { }
+    if (spaceqo.ptrIcpSelected != 2) return 301708;
+    // Composite pointer type: `int**` against a class converting to `const int* const*`.
+    int** pp = spaceqo.ptrOnlyRows;
+    spaceqicp4.ConstRows rows = spaceqicp4.ConstRows();
+    if ((pp == rows) != 1) return 301709;
+    spaceqicp4.ConstRowsNext next = spaceqicp4.ConstRowsNext();
+    if ((pp < next) != 1) return 301710;
+    if (((pp <=> rows) == 0) != 1) return 301711;
+    if (((pp <=> next) < 0) != 1) return 301712;
+    // Reversed composite cells: the class on either side, const/void composite pointer types (clang).
+    const int** gcpp = spaceqicp4.icpCRows;
+    spaceqo.PtrRowsConv tpp = spaceqo.PtrRowsConv();
+    if ((gcpp == tpp) != 1) return 301713;
+    auto gcc = spaceqicp4.icpCCRows;
+    if ((gcc == tpp) != 1) return 301714;
+    if (((gcc <=> tpp) == 0) != 1) return 301715;
+    void* gv = spaceqicp4.icpVoidNumbers;
+    spaceqicp4.IntStarHead ih = spaceqicp4.IntStarHead();
+    if ((gv == ih) != 1) return 301716;
+    spaceqicp4.IntRowsNext rn = spaceqicp4.IntRowsNext();
+    if ((gcc < rn) != 1) return 301717;
+    if (((rn <=> gcc) > 0) != 1) return 301718;
+    if ((ih == gv) != 1) return 301719;
+    // ICP4 r3: each comparison calls the class conversion exactly once (clang), in any operand order.
+    int* gpo = spaceqo.ptrOnlyNumbers;
+    spaceqicp4.CountPtr cp = spaceqicp4.CountPtr();
+    spaceqicp4.convCountP = 0;
+    if ((gpo < cp) != 0) return 301780;
+    if (spaceqicp4.convCountP != 1) return 301781;
+    spaceqicp4.convCountP = 0;
+    if ((gpo <= cp) != 1) return 301782;
+    if (spaceqicp4.convCountP != 1) return 301783;
+    spaceqicp4.convCountP = 0;
+    if ((cp == gpo) != 1) return 301784;
+    if (spaceqicp4.convCountP != 1) return 301785;
+    spaceqicp4.convCountP = 0;
+    if (((gpo <=> cp) == 0) != 1) return 301786;
+    if (spaceqicp4.convCountP != 1) return 301787;
+    // A void* conversion beats an int* one on the class (clang picks the exact void* conversion).
+    void* gvo = spaceqicp4.icpVoidNumbers;
+    spaceqicp4.TIV tv = spaceqicp4.TIV();
+    spaceqicp4.tivSel = 0;
+    if ((gvo == tv) != 1) return 301788;
+    if (spaceqicp4.tivSel != 2) return 301789;
+    return 0;
+}
+
+struct TpssDefaultOrder
+{
+    spaceqicp4.TpssTP member;
+    auto operator<=>(TpssDefaultOrder other) = default;
+    bool operator==(TpssDefaultOrder other) = default;
+};
+
+struct TpssDefaultScalarOrder
+{
+    spint.SI member;
+    auto operator<=>(TpssDefaultScalarOrder other) = default;
+};
+
+// SPINT: `<=>` through one scalar conversion per class; conv counts = clang (once per comparison).
+int SpaceqSpintLegs()
+{
+    spint.SI a = spint.SI(1);
+    spint.SI b = spint.SI(2);
+    spint.conv = 0;
+    if (((a <=> b) < 0) != 1 || spint.conv != 2) return 301830;
+    spint.conv = 0;
+    if (((a <=> 2) < 0) != 1 || spint.conv != 1) return 301831;
+    spint.conv = 0;
+    if (((5 <=> b) > 0) != 1 || spint.conv != 1) return 301832;
+    spint.conv = 0;
+    if (((a <=> b) == 0) != 0 || spint.conv != 2) return 301833;
+    spint.conv = 0;
+    if (((b <=> a) > 0) != 1 || spint.conv != 2) return 301834;
+
+    spint.SD2 d = spint.SD2(1.5);
+    spint.conv = 0;
+    if (((d <=> b) < 0) != 1 || spint.conv != 2) return 301835;
+    spint.SL l = spint.SL(1);
+    spint.conv = 0;
+    if (((l <=> b) < 0) != 1 || spint.conv != 2) return 301836;
+    spint.SB f = spint.SB(false);
+    spint.SB t = spint.SB(true);
+    spint.conv = 0;
+    if (((f <=> t) < 0) != 1 || spint.conv != 2) return 301837;
+    spint.SIP p = spint.SIP(1);
+    spint.conv = 0;
+    if (((p <=> 1) < 0) != 0 || spint.conv != 1) return 301838;
+    spint.SDI x = spint.SDI(1);
+    spint.SDL y = spint.SDL(2.0);
+    spint.conv = 0;
+    if (((x <=> y) < 0) != 1 || spint.conv != 2) return 301839;
+    spint.conv = 0;
+    if (((d <=> 1.0) > 0) != 1 || spint.conv != 1) return 301840;
+    spint.SL l2 = spint.SL(2);
+    spint.conv = 0;
+    if (((a <=> l2) < 0) != 1 || spint.conv != 2) return 301841;
+    spint.conv = 0;
+    if (((a <=> b) >= 0) != 0 || spint.conv != 2) return 301842;
+    spint.SU u = spint.SU(1);
+    spint.conv = 0;
+    if (((u <=> 2) < 0) != 1 || spint.conv != 1) return 301843;
+    spint.SI a1 = spint.SI(1);
+    spint.conv = 0;
+    if (((a <=> a1) != 0) != 0 || spint.conv != 2) return 301844;
+    spint.SP pp = spint.SP(1);
+    spint.SIP qq = spint.SIP(2);
+    spint.conv = 0;
+    if (((pp <=> qq) < 0) != 0 || spint.conv != 2) return 301845;
+    spint.conv = 0;
+    if (((qq <=> pp) < 0) != 1 || spint.conv != 2) return 301846;
+    return 0;
+}
+
+// SPENUM3: defaulted `<=>` over a field converting to an unsigned-backed scoped enum.
+struct SpaceqSueDefault
+{
+    spenum.SUEC member;
+    auto operator<=>(SpaceqSueDefault other) = default;
+};
+
+// ENUMOPS: built-in operators through an unscoped enum conversion follow clang.
+int SpaceqEnumopsLegs()
+{
+    unsigned int uv = 3;
+    spint.SI right = spint.SI(5);
+    spint.conv = 0;
+    double unsignedResult = (double)(uv - right);
+    if (unsignedResult != 4294967294.0 || spint.conv != 1) return 301920;
+    spint.SI left = spint.SI(3);
+    spenum.Color stale = spenum.makeColor(9);
+    spint.conv = 0;
+    double signedResult = (double)(left - 5);
+    if (signedResult != -2.0 || spint.conv != 1) return 301921;
+    spenum.SEC c = spenum.SEC(5);
+    spenum.conv = 0;
+    int sumLeft = c + 3;
+    int sumRight = 3 + c;
+    if (sumLeft != 8 || sumRight != 8 || spenum.conv != 2) return 301922;
+    spenum.conv = 0;
+    int diffLeft = c - 3;
+    double diffRight = (double)(3 - c);
+    if (diffLeft != 2 || diffRight != -2.0 || spenum.conv != 2) return 301923;
+    spenum.conv = 0;
+    int product = c * 3;
+    int quotient = c / 3;
+    if (product != 15 || quotient != 1 || spenum.conv != 2) return 301924;
+    spenum.conv = 0;
+    int remainder = c % 3;
+    int masked = c & 3;
+    if (remainder != 2 || masked != 1 || spenum.conv != 2) return 301925;
+    spenum.conv = 0;
+    int combined = c | 3;
+    int toggled = c ^ 3;
+    if (combined != 7 || toggled != 6 || spenum.conv != 2) return 301926;
+    spenum.conv = 0;
+    int shiftedLeft = c << 1;
+    int shiftedRight = 16 >> c;
+    if (shiftedLeft != 10 || shiftedRight != 0 || spenum.conv != 2) return 301927;
+    spenum.conv = 0;
+    bool less = c < 7;
+    bool lessEqual = c <= 5;
+    if (!less || !lessEqual || spenum.conv != 2) return 301928;
+    spenum.conv = 0;
+    bool greater = c > 3;
+    bool greaterEqual = c >= 5;
+    if (!greater || !greaterEqual || spenum.conv != 2) return 301929;
+    spenum.conv = 0;
+    bool equal = c == 5;
+    bool notEqual = c != 3;
+    if (!equal || !notEqual || spenum.conv != 2) return 301930;
+    spenum.Color color = spenum.Green;
+    spenum.conv = 0;
+    if (((color <=> uv) > 0) != 1 || ((uv <=> color) < 0) != 1) return 301931;
+    long lv = 3;
+    if (((color <=> lv) > 0) != 1 || ((lv <=> color) < 0) != 1) return 301932;
+    spenum.Neg neg = spenum.NA;
+    spenum.EUI eui = spenum.UI7;
+    spenum.EU8 eu8 = spenum.U7;
+    spenum.SE scoped = spenum.SE.B;
+    if (((color <=> color) == 0) != 1 || ((neg <=> neg) == 0) != 1
+        || ((eui <=> eui) == 0) != 1 || ((eu8 <=> eu8) == 0) != 1
+        || ((scoped <=> scoped) == 0) != 1) return 301933;
+    int iv = 3;
+    if (((neg <=> iv) < 0) != 1 || ((iv <=> neg) > 0) != 1) return 301934;
+    if (((eui <=> uv) > 0) != 1 || ((uv <=> eui) < 0) != 1) return 301935;
+    if (((eu8 <=> iv) > 0) != 1 || ((iv <=> eu8) < 0) != 1) return 301936;
+    if (((eu8 <=> uv) > 0) != 1 || ((uv <=> eu8) < 0) != 1) return 301937;
+    spenum.Color raw = spenum.makeColor(5);
+    double rawDifference = (double)(3 - raw);
+    if (rawDifference != -2.0) return 301938;
+    spenum.conv = 0;
+    spenum.SEC small = spenum.SEC(3);
+    double enumDifference = (double)(small - 5);
+    if (enumDifference != -2.0 || spenum.conv != 1) return 301939;
+    return 0;
+}
+
+// SPENUM: `<=>` through an unscoped enum conversion (value and conversion count = clang).
+int SpaceqSpenumLegs()
+{
+    spenum.SEC a = spenum.SEC(0);
+    spenum.SEC b = spenum.SEC(5);
+    spenum.conv = 0;
+    if (((a <=> b) < 0) != 1 || spenum.conv != 2) return 301850;
+    spenum.conv = 0;
+    if (((b <=> spenum.Green) == 0) != 1 || spenum.conv != 1) return 301851;
+    spenum.SEN n = spenum.SEN(2);
+    spenum.SEN m = spenum.SEN(3);
+    spenum.conv = 0;
+    if (((n <=> m) < 0) != 1 || spenum.conv != 2) return 301852;
+    spenum.conv = 0;
+    if (((n <=> 3) < 0) != 1 || spenum.conv != 1) return 301853;
+    spenum.conv = 0;
+    if (((n <=> spenum.NB) < 0) != 1 || spenum.conv != 1) return 301854;
+    spenum.SEI si = spenum.SEI(3);
+    spenum.conv = 0;
+    if (((n <=> si) < 0) != 1 || spenum.conv != 2) return 301855;
+    spenum.SEIN sin = spenum.SEIN(3);
+    spenum.conv = 0;
+    if (((n <=> sin) < 0) != 1 || spenum.conv != 2) return 301856;
+    spenum.conv = 0;
+    if (((b <=> 3u) > 0) != 1 || spenum.conv != 1) return 301857;
+    spenum.SEU su = spenum.SEU(3u);
+    spenum.conv = 0;
+    if (((b <=> su) > 0) != 1 || spenum.conv != 2) return 301858;
+    // F1: sub-int backing promotes to int; F2: enum promotes, then usual arithmetic conversions.
+    spenum.SU8 u7 = spenum.SU8(7);
+    spenum.SU8 u1 = spenum.SU8(1);
+    spenum.conv = 0;
+    if (((u7 <=> u1) > 0) != 1 || spenum.conv != 2) return 301859;
+    spenum.SU8 u200 = spenum.SU8(200);
+    spenum.conv = 0;
+    if (((u200 <=> u7) > 0) != 1 || spenum.conv != 2) return 301860;
+    long lv = 3;
+    spenum.conv = 0;
+    if (((n <=> lv) < 0) != 1 || spenum.conv != 1) return 301861;
+    short sv = 3;
+    spenum.conv = 0;
+    if (((n <=> sv) < 0) != 1 || spenum.conv != 1) return 301862;
+    spenum.SEL el = spenum.SEL(7);
+    spenum.conv = 0;
+    if (((el <=> lv) > 0) != 1 || spenum.conv != 1) return 301863;
+    int iv = 3;
+    spenum.conv = 0;
+    if (((el <=> iv) > 0) != 1 || spenum.conv != 1) return 301864;
+    spenum.conv = 0;
+    if (((u7 <=> 3) > 0) != 1 || spenum.conv != 1) return 301865;
+    spenum.conv = 0;
+    if (((u7 <=> iv) > 0) != 1 || spenum.conv != 1) return 301866;
+    spenum.SSH sh7 = spenum.SSH(7);
+    spenum.conv = 0;
+    if (((sh7 <=> 3) > 0) != 1 || spenum.conv != 1) return 301867;
+    spenum.SSH sh1 = spenum.SSH(1);
+    spenum.conv = 0;
+    if (((sh1 <=> sh7) < 0) != 1 || spenum.conv != 2) return 301868;
+    spenum.SEL el1 = spenum.SEL(1);
+    spenum.conv = 0;
+    if (((el <=> el1) > 0) != 1 || spenum.conv != 2) return 301869;
+    spenum.SU8 u = spenum.SU8(7);
+    unsigned int ui = 3;
+    spenum.conv = 0;
+    if (((u <=> ui) > 0) != 1 || spenum.conv != 1) return 301890;
+    spenum.conv = 0;
+    if (((ui <=> u) < 0) != 1 || spenum.conv != 1) return 301891;
+    unsigned long ul = 3;
+    spenum.conv = 0;
+    if (((u <=> ul) > 0) != 1 || spenum.conv != 1) return 301892;
+    spenum.conv = 0;
+    if (((ul <=> u) < 0) != 1 || spenum.conv != 1) return 301893;
+    spenum.SW w = spenum.SW(7);
+    spenum.conv = 0;
+    if (((w <=> ui) > 0) != 1 || spenum.conv != 1) return 301894;
+    spenum.conv = 0;
+    if (((ui <=> w) < 0) != 1 || spenum.conv != 1) return 301895;
+    spenum.SUI eui = spenum.SUI(7);
+    spenum.conv = 0;
+    if (((eui <=> 3) > 0) != 1 || spenum.conv != 1) return 301896;
+    spenum.SUL eul = spenum.SUL(7);
+    spenum.conv = 0;
+    if (((eul <=> 3) > 0) != 1 || spenum.conv != 1) return 301897;
+    spenum.conv = 0;
+    if (((eui <=> 0) > 0) != 1 || spenum.conv != 1) return 301898;
+    spenum.conv = 0;
+    if (((eul <=> 7) == 0) != 1 || spenum.conv != 1) return 301899;
+    spenum.SSE se1 = spenum.SSE(1);
+    spenum.SSEPeer se5 = spenum.SSEPeer(5);
+    spenum.conv = 0;
+    if (((se1 <=> se5) < 0) != 1 || spenum.conv != 2) return 301900;
+    spenum.conv = 0;
+    if (((se5 <=> se1) > 0) != 1 || spenum.conv != 2) return 301901;
+    spenum.SSE se2 = spenum.SSE(2);
+    spenum.conv = 0;
+    if (((se1 <=> se2) < 0) != 1 || spenum.conv != 2) return 301902;
+    spenum.SSEPeer se5b = spenum.SSEPeer(5);
+    spenum.conv = 0;
+    if (((se5 <=> se5b) == 0) != 1 || spenum.conv != 2) return 301903;
+    TpssDefaultScalarOrder d7 = default;
+    TpssDefaultScalarOrder d3 = default;
+    d7.member = spint.SI(7);
+    d3.member = spint.SI(3);
+    spint.conv = 0;
+    if (((d7 <=> d3) > 0) != 1 || spint.conv != 2) return 301904;
+    TpssDefaultScalarOrder d3b = default;
+    TpssDefaultScalarOrder d7b = default;
+    d3b.member = spint.SI(3);
+    d7b.member = spint.SI(7);
+    spint.conv = 0;
+    if (((d3b <=> d7b) < 0) != 1 || spint.conv != 2) return 301905;
+    TpssDefaultScalarOrder d3c = default;
+    TpssDefaultScalarOrder d3d = default;
+    d3c.member = spint.SI(3);
+    d3d.member = spint.SI(3);
+    spint.conv = 0;
+    if (((d3c <=> d3d) == 0) != 1 || spint.conv != 2) return 301906;
+    TpssDefaultScalarOrder d9 = default;
+    d9.member = spint.SI(9);
+    spint.conv = 0;
+    if (((d9 <=> d3d) > 0) != 1 || spint.conv != 2) return 301907;
+    spenum.SUI eui5 = spenum.SUI(5);
+    spenum.conv = 0;
+    if (((eui5 <=> 4) > 0) != 1 || spenum.conv != 1) return 301908;
+    spenum.SUL eul5 = spenum.SUL(5);
+    spenum.conv = 0;
+    if (((eul5 <=> 0) > 0) != 1 || spenum.conv != 1) return 301909;
+    // SPENUM3 (F2): unsigned-backed enums compare unsigned (clang: 0x80000000u > 1).
+    spenum.SUEC big = spenum.SUEC(2147483648u);
+    spenum.SUEC one = spenum.SUEC(1u);
+    spenum.conv = 0;
+    if (((big <=> one) > 0) != 1 || spenum.conv != 2) return 301940;
+    spenum.UBC ubig = spenum.UBC(2147483648u);
+    spenum.UBC ub1 = spenum.UBC(1u);
+    spenum.conv = 0;
+    if (((ubig <=> ub1) > 0) != 1 || spenum.conv != 2) return 301941;
+    SpaceqSueDefault fbig = default;
+    SpaceqSueDefault fone = default;
+    fbig.member = big;
+    fone.member = one;
+    spenum.conv = 0;
+    if (((fbig <=> fone) > 0) != 1 || spenum.conv != 2) return 301942;
+    // SPENUM3 (F4): a class converting to a scoped enum compares with a value of that enum.
+    spenum.SSE e4 = spenum.SSE(1);
+    spenum.conv = 0;
+    if (((e4 <=> spenum.SE.B) < 0) != 1 || spenum.conv != 1) return 301943;
+    return 0;
+}
+
+// TPSS: both class operands convert once each; mixed targets use the builtin composite pointer.
+int SpaceqTpssLegs()
+{
+    spaceqicp4.TpssTP tp1 = spaceqicp4.TpssTP();
+    spaceqicp4.TpssTP tp2 = spaceqicp4.TpssTP();
+    spaceqicp4.tpssConvTP = 0;
+    if ((tp1 == tp2) != 1 || spaceqicp4.tpssConvTP != 2) return 301800;
+    spaceqicp4.tpssConvTP = 0;
+    if ((tp1 < tp2) != 0 || spaceqicp4.tpssConvTP != 2) return 301801;
+    spaceqicp4.tpssConvTP = 0;
+    if ((tp1 <= tp2) != 1 || spaceqicp4.tpssConvTP != 2) return 301802;
+    spaceqicp4.tpssConvTP = 0;
+    if (((tp1 <=> tp2) == 0) != 1 || spaceqicp4.tpssConvTP != 2) return 301803;
+
+    spaceqicp4.TpssTCP tcp = spaceqicp4.TpssTCP();
+    spaceqicp4.tpssConvTP = 0; spaceqicp4.tpssConvTCP = 0;
+    if ((tp1 == tcp) != 0 || spaceqicp4.tpssConvTP != 1 || spaceqicp4.tpssConvTCP != 1) return 301804;
+    spaceqicp4.tpssConvTP = 0; spaceqicp4.tpssConvTCP = 0;
+    if ((tp1 < tcp) != 1 || spaceqicp4.tpssConvTP != 1 || spaceqicp4.tpssConvTCP != 1) return 301805;
+    spaceqicp4.tpssConvTP = 0; spaceqicp4.tpssConvTCP = 0;
+    if ((tp1 <= tcp) != 1 || spaceqicp4.tpssConvTP != 1 || spaceqicp4.tpssConvTCP != 1) return 301806;
+    spaceqicp4.tpssConvTP = 0; spaceqicp4.tpssConvTCP = 0;
+    if (((tp1 <=> tcp) < 0) != 1 || spaceqicp4.tpssConvTP != 1 || spaceqicp4.tpssConvTCP != 1) return 301807;
+
+    spaceqicp4.TpssTV tv = spaceqicp4.TpssTV();
+    spaceqicp4.tpssConvTP = 0; spaceqicp4.tpssConvTV = 0;
+    if ((tp1 == tv) != 0 || spaceqicp4.tpssConvTP != 1 || spaceqicp4.tpssConvTV != 1) return 301808;
+    spaceqicp4.tpssConvTP = 0; spaceqicp4.tpssConvTV = 0;
+    if ((tp1 < tv) != 1 || spaceqicp4.tpssConvTP != 1 || spaceqicp4.tpssConvTV != 1) return 301809;
+    spaceqicp4.tpssConvTP = 0; spaceqicp4.tpssConvTV = 0;
+    if ((tp1 <= tv) != 1 || spaceqicp4.tpssConvTP != 1 || spaceqicp4.tpssConvTV != 1) return 301810;
+    spaceqicp4.tpssConvTP = 0; spaceqicp4.tpssConvTV = 0;
+    if (((tp1 <=> tv) < 0) != 1 || spaceqicp4.tpssConvTP != 1 || spaceqicp4.tpssConvTV != 1) return 301811;
+
+    TpssDefaultOrder d1 = default; TpssDefaultOrder d2 = default;
+    spaceqicp4.tpssConvTP = 0;
+    if (((d1 <=> d2) == 0) != 1 || spaceqicp4.tpssConvTP != 2) return 301812;
+    spaceqicp4.tpssConvTP = 0;
+    if ((d1 == d2) != 1 || spaceqicp4.tpssConvTP != 2) return 301813;
+
+    void* rows = spaceqicp4.tpssRowsVoid;
+    spaceqicp4.TpssRows rowClass = spaceqicp4.TpssRows();
+    spaceqicp4.tpssConvRows = 0;
+    if ((rows == rowClass) != 1 || spaceqicp4.tpssConvRows != 1) return 301814;
+
+    spaceqicp4.tpssConvTCP = 0; spaceqicp4.tpssConvTP = 0;
+    if (((tcp <=> tp1) > 0) != 1 || spaceqicp4.tpssConvTCP != 1 || spaceqicp4.tpssConvTP != 1) return 301815;
+    spaceqicp4.tpssConvTV = 0; spaceqicp4.tpssConvTP = 0;
+    if (((tv <=> tp1) > 0) != 1 || spaceqicp4.tpssConvTV != 1 || spaceqicp4.tpssConvTP != 1) return 301816;
+    spaceqicp4.tpssConvTCP = 0; spaceqicp4.tpssConvTP = 0;
+    if ((tcp == tp1) != 0 || spaceqicp4.tpssConvTCP != 1 || spaceqicp4.tpssConvTP != 1) return 301817;
+    spaceqicp4.tpssConvTV = 0; spaceqicp4.tpssConvTP = 0;
+    if ((tv < tp1) != 0 || spaceqicp4.tpssConvTV != 1 || spaceqicp4.tpssConvTP != 1) return 301818;
+    spaceqicp4.tpssConvTV = 0; spaceqicp4.tpssConvTP = 0;
+    if ((tv <= tp1) != 0 || spaceqicp4.tpssConvTV != 1 || spaceqicp4.tpssConvTP != 1) return 301819;
+    return 0;
+}
+
 int SpaceqPointerConversionLegs()
 {
     spaceqo.PtrConstOnly c = spaceqo.PtrConstOnly();
@@ -10450,6 +10882,10 @@ int SpaceqRelunAcceptedLegs()
     if (rb + bi != 1) return 301325;
     if (rb2 < bi) return 301326;
     if (rb2 + bi != 1) return 301327;
+    // BOOLLIT: a bool LITERAL promotes to the int operator parameter as well (clang picks int).
+    if (rb < true) return 301740;
+    if (rb + true != 1) return 301741;
+    if (rb2 < true) return 301742;
     if (!(a < 2.5)) return 301150;
     if (!(a <= 2.5)) return 301151;
     if (!(a > 4.5)) return 301152;
@@ -22085,6 +22521,78 @@ extern int main()
     delete refdiagNewAgs;
     if (refdiagq.tr_ctors() != 1 || refdiagq.tr_moves() != 0 || refdiagq.tr_dtors() != 1) return 301481;
 
+    // AGSMOVE: the paren-aggregate forms build the class member in place too (clang++ -std=c++20:
+    // one construction, no move; the member's destruction only when the aggregate dies).
+    refdiagq.tr_reset();
+    refdiagq.Ags* agsmoveNew = new refdiagq.Ags(refdiagq.Tr(3), 2);
+    if (agsmoveNew->k != 2 || agsmoveNew->t.v != 3 || refdiagq.tr_ctors() != 1
+        || refdiagq.tr_moves() != 0 || refdiagq.tr_dtors() != 0) return 301720;
+    delete agsmoveNew;
+    if (refdiagq.tr_ctors() != 1 || refdiagq.tr_moves() != 0 || refdiagq.tr_dtors() != 1) return 301721;
+    refdiagq.tr_reset();
+    {
+        auto agsmoveAuto = refdiagq.Ags(refdiagq.Tr(4), 5);
+        if (agsmoveAuto.t.v != 4 || agsmoveAuto.k != 5 || refdiagq.tr_ctors() != 1
+            || refdiagq.tr_moves() != 0 || refdiagq.tr_dtors() != 0) return 301722;
+    }
+    if (refdiagq.tr_ctors() != 1 || refdiagq.tr_moves() != 0 || refdiagq.tr_dtors() != 1) return 301723;
+    refdiagq.tr_reset();
+    {
+        int agsmoveN = 6;
+        refdiagq.Ags agsmoveDecl = refdiagq.Ags(refdiagq.Tr(agsmoveN), agsmoveN);
+        if (agsmoveDecl.t.v != 6 || agsmoveDecl.k != 6 || refdiagq.tr_ctors() != 1
+            || refdiagq.tr_moves() != 0 || refdiagq.tr_dtors() != 0) return 301724;
+    }
+    if (refdiagq.tr_dtors() != 1) return 301725;
+    refdiagq.tr_reset();
+    int agsmoveTempK = refdiagq.Ags(refdiagq.Tr(3), 8).k;
+    if (agsmoveTempK != 8 || refdiagq.tr_ctors() != 1 || refdiagq.tr_moves() != 0
+        || refdiagq.tr_dtors() != 1) return 301726;
+    // A narrowing literal is accepted as clang's paren-init accepts it (master-equal value).
+    refdiagq.tr_reset();
+    refdiagq.Ags* agsmoveNarrow = new refdiagq.Ags(refdiagq.Tr(3), 2.5);
+    if (agsmoveNarrow->k != 2 || refdiagq.tr_moves() != 0) return 301727;
+    delete agsmoveNarrow;
+    // Two class members, a default member initializer and a nested paren aggregate.
+    agsmoveq.reset();
+    {
+        auto agsmoveTwo = agsmoveq.Ags2(refdiagq.Tr(3), refdiagq.Tr(4));
+        if (agsmoveTwo.a.v * 10 + agsmoveTwo.b.v != 34 || refdiagq.tr_ctors() != 2
+            || refdiagq.tr_moves() != 0 || refdiagq.tr_dtors() != 0) return 301728;
+    }
+    if (refdiagq.tr_dtors() != 2) return 301729;
+    agsmoveq.reset();
+    agsmoveq.Dm agsmoveDm = agsmoveq.Dm(refdiagq.Tr(5));
+    if (agsmoveDm.t.v != 5 || agsmoveDm.k != 9 || refdiagq.tr_ctors() != 1
+        || refdiagq.tr_moves() != 0) return 301730;
+    agsmoveq.reset();
+    agsmoveq.Out* agsmoveOut = new agsmoveq.Out(refdiagq.Ags(refdiagq.Tr(3), 2), 1);
+    if (agsmoveOut->a.t.v * 100 + agsmoveOut->a.k * 10 + agsmoveOut->z != 321
+        || refdiagq.tr_ctors() != 1 || refdiagq.tr_moves() != 0 || refdiagq.tr_dtors() != 0) return 301731;
+    delete agsmoveOut;
+    if (refdiagq.tr_dtors() != 1) return 301732;
+    // A named class sibling is still copied (one copy construction, as in clang).
+    agsmoveq.reset();
+    {
+        refdiagq.Tr agsmoveLv = refdiagq.Tr(6);
+        auto agsmoveCopy = agsmoveq.Ags2(refdiagq.Tr(3), agsmoveLv);
+        if (agsmoveCopy.a.v * 10 + agsmoveCopy.b.v != 36 || agsmoveLv.v != 6 || refdiagq.tr_ctors() != 3
+            || refdiagq.tr_moves() != 0) return 301733;
+    }
+    // Order: a construction sibling after a built member still runs second (clang: seq 12, b 20).
+    agsmoveq.reset();
+    int agsmoveConvB = agsmoveq.AgC(agsmoveq.Lg(1), agsmoveq.Conv(2)).b;
+    if (agsmoveConvB != 20 || agsmoveq.order() != 12) return 301734;
+    agsmoveq.reset();
+    {
+        agsmoveq.AgC agsmoveConvDecl = agsmoveq.AgC(agsmoveq.Lg(3), agsmoveq.Conv(4));
+        if (agsmoveConvDecl.b != 40 || agsmoveConvDecl.a.v != 3 || agsmoveq.order() != 34) return 301735;
+    }
+    agsmoveq.reset();
+    agsmoveq.AgC2* agsmoveConvNew = new agsmoveq.AgC2(agsmoveq.Conv(5), agsmoveq.Lg(6));
+    if (agsmoveConvNew->b != 50 || agsmoveConvNew->a.v != 6 || agsmoveq.order() != 56) return 301736;
+    delete agsmoveConvNew;
+
     // REFFN: bare nullptr is emitted in the C++ list so clang applies the target field type.
     cppref.TextPointerAgg reffnNullPlain = { "ab", nullptr, 65, 2 };
     if (cppref.read_text(reffnNullPlain) != 174
@@ -22184,7 +22692,95 @@ extern int main()
     if (fnrefctor.CD(fnrefctor.gout0.in.f).v != 205 || fnrefarg.take(fnrefctor.gout0.in.f, 3) != 203) return 301691;
     if (fnrefctor.CA(fnrefctor.garr[1].f).v != 203 || fnrefctor.CA(fnrefctor.garr[0].f).v != 103) return 301692;
     if (fnrefctor.CA(fnrefctor.gch.m.f).v != 203) return 301693;
-
+    fnrefctor.AP fcApGarBrace = { fnrefctor.gar.f, 1 };
+    if (fnrefctor.ap(fcApGarBrace) != 1031) return 301950;
+    fnrefctor.AP fcApGar2Brace = { fnrefctor.gar2.f, 1 };
+    if (fnrefctor.ap(fcApGar2Brace) != 2031) return 301951;
+    fnrefctor.AP fcApGrefBrace = { fnrefctor.gref, 2 };
+    if (fnrefctor.ap(fcApGrefBrace) != 2032) return 301952;
+    fnrefctor.AP fcApGetrBrace = { fnrefctor.getr(), 3 };
+    if (fnrefctor.ap(fcApGetrBrace) != 1033) return 301953;
+    fnrefctor.AP fcApGarAssign = default;
+    fcApGarAssign.p = fnrefctor.gar.f;
+    fcApGarAssign.k = 5;
+    if (fnrefctor.ap(fcApGarAssign) != 1035) return 301955;
+    fnrefctor.AP fcApGarParenAssign = default;
+    fcApGarParenAssign.p = (fnrefctor.gar.f);
+    fcApGarParenAssign.k = 6;
+    if (fnrefctor.ap(fcApGarParenAssign) != 1036) return 301956;
+    fnrefctor.AP fcApGarParen = fnrefctor.AP(fnrefctor.gar.f, 7);
+    if (fnrefctor.ap(fcApGarParen) != 1037) return 301957;
+    function<int(int)> fcGarFn = fnrefctor.gar.f;
+    if (fcGarFn(3) != 103) return 301958;
+    if (fnrefctor.gar.f(3) != 103) return 301959;
+    if (fnrefctor.takep(fnrefctor.gar.f) != 103) return 301960;
+    if (fnrefctor.taker(fnrefctor.gar.f) != 103) return 301961;
+    // APGARF r3: the global function reference fnrefctor.gref (g1) into every sink; object and fn-pointer refs unchanged.
+    if (fnrefctor.gref(3) != 203) return 301962;
+    fnrefctor.AP fcGrAssign = default;
+    fcGrAssign.p = fnrefctor.gref;
+    fcGrAssign.k = 2;
+    if (fnrefctor.ap(fcGrAssign) != 2032) return 301963;
+    if (fnrefctor.takep(fnrefctor.gref) != 203) return 301964;
+    if (fnrefctor.taker(fnrefctor.gref) != 203) return 301965;
+    function<int(int)> fcGrFn = fnrefctor.gref;
+    if (fcGrFn(3) != 203) return 301966;
+    if (fnrefctor.takep(1 ? fnrefctor.gref : fnrefctor.f1) != 203) return 301967;
+    fnrefctor.gobjref = 9;
+    if (fnrefctor.gobjint != 9 || fnrefctor.gobjref * 10 + 1 != 91) return 301968;
+    fnrefctor.AP fcPrGlobal = { fnrefctor.fpr1, 2 };
+    if (fnrefctor.ap(fcPrGlobal) != 1032) return 301969;
+    // FNREFMEM: function-reference fields stay callable and bind into each supported sink.
+    if (fnrefctor.ghrr.f(3) != 203) return 301980;
+    function<int(int)> fnrefmemHrrLocal = fnrefctor.ghrr.f;
+    if (fnrefmemHrrLocal(3) != 203) return 301982;
+    if (fnrefctor.takep(fnrefctor.ghrr.f) != 203) return 301983;
+    fnrefctor.AP fnrefmemHrrAP = { fnrefctor.ghrr.f, 7 };
+    if (fnrefctor.ap(fnrefmemHrrAP) != 2037) return 301984;
+    fnrefctor.CA fnrefmemHrrC1 = fnrefctor.CA(fnrefctor.ghrr.f);
+    if (fnrefmemHrrC1.v != 203) return 301985;
+    fnrefctor.CD fnrefmemHrrCR = fnrefctor.CD(fnrefctor.ghrr.f);
+    if (fnrefmemHrrCR.v != 205) return 301986;
+    if (fnrefctor.takep(1 ? fnrefctor.ghrr.f : fnrefctor.f1) != 203) return 301987;
+    if (fnrefctor.gdv.f(3) != 203) return 301988;
+    function<int(int)> fnrefmemDvLocal = fnrefctor.gdv.f;
+    if (fnrefmemDvLocal(3) != 203) return 301990;
+    if (fnrefctor.takep(fnrefctor.gdv.f) != 203) return 301991;
+    if (fnrefarg.take(fnrefctor.gdv.f, 3) != 203) return 302004;
+    fnrefctor.AP fnrefmemDvAP = { fnrefctor.gdv.f, 7 };
+    if (fnrefctor.ap(fnrefmemDvAP) != 2037) return 301992;
+    fnrefctor.CA fnrefmemDvC1 = fnrefctor.CA(fnrefctor.gdv.f);
+    if (fnrefmemDvC1.v != 203) return 301993;
+    fnrefctor.CD fnrefmemDvCR = fnrefctor.CD(fnrefctor.gdv.f);
+    if (fnrefmemDvCR.v != 205) return 301994;
+    if (fnrefctor.takep(1 ? fnrefctor.gdv.f : fnrefctor.f1) != 203) return 301995;
+    if (fnrefctor.gan.s.f(3) != 203) return 301996;
+    function<int(int)> fnrefmemAnLocal = fnrefctor.gan.s.f;
+    if (fnrefmemAnLocal(3) != 203) return 301998;
+    if (fnrefctor.takep(fnrefctor.gan.s.f) != 203) return 301999;
+    fnrefctor.AP fnrefmemAnAP = { fnrefctor.gan.s.f, 7 };
+    if (fnrefctor.ap(fnrefmemAnAP) != 2037) return 302000;
+    fnrefctor.CA fnrefmemAnC1 = fnrefctor.CA(fnrefctor.gan.s.f);
+    if (fnrefmemAnC1.v != 203) return 302001;
+    fnrefctor.CD fnrefmemAnCR = fnrefctor.CD(fnrefctor.gan.s.f);
+    if (fnrefmemAnCR.v != 205) return 302002;
+    if (fnrefctor.takep(1 ? fnrefctor.gan.s.f : fnrefctor.f1) != 203) return 302003;
+    // FNREFMEM r4: a prvalue object's function-reference member binds the code, not a stack slot.
+    if (fnrefctor.CA(fnrefctor.mkin().f).v != 203) return 302010;
+    if (fnrefctor.CA(fnrefctor.mkan().s.f).v != 203) return 302011;
+    if (fnrefctor.CD(fnrefctor.mkin().f).v != 205) return 302012;
+    if (fnrefctor.CD(fnrefctor.mkan().s.f).v != 205) return 302013;
+    if (fnrefctor.mkin().f(3) != 203) return 302014;
+    if (fnrefctor.takep(fnrefctor.mkan().s.f) != 203) return 302015;
+    // APALIAS: an alias function local bound to a C++ function reference binds like the reference it came from.
+    alias function<int(int)> apAliasR = fnrefctor.getr();
+    fnrefctor.ARF apArf = { apAliasR, 1 };
+    if (apArf.f(3) * 10 + apArf.k != 1031) return 301970;
+    fnrefctor.CA apCa = { apAliasR };
+    if (apCa.v != 103) return 301971;
+    if (fnrefctor.takep(apAliasR) != 103) return 301972;
+    fnrefctor.AP apAp = { apAliasR, 3 };
+    if (fnrefctor.ap(apAp) != 1033) return 301973;
     // T47: scalar references bind to the original lvalue in named and positional brace forms.
     int t47NamedRefValue = 7;
     cppi.ReferenceField t47NamedRef = { value = t47NamedRefValue };
@@ -36766,6 +37362,16 @@ extern int main()
     if (spaceqPointerConvCode != 0) return spaceqPointerConvCode;
     int spaceqIcpCode = SpaceqIcpComparisonLegs();
     if (spaceqIcpCode != 0) return spaceqIcpCode;
+    int spaceqIcp4Code = SpaceqIcp4Legs();
+    if (spaceqIcp4Code != 0) return spaceqIcp4Code;
+    int spaceqTpssCode = SpaceqTpssLegs();
+    if (spaceqTpssCode != 0) return spaceqTpssCode;
+    int spaceqSpintCode = SpaceqSpintLegs();
+    if (spaceqSpintCode != 0) return spaceqSpintCode;
+    int spaceqEnumopsCode = SpaceqEnumopsLegs();
+    if (spaceqEnumopsCode != 0) return spaceqEnumopsCode;
+    int spaceqSpenumCode = SpaceqSpenumLegs();
+    if (spaceqSpenumCode != 0) return spaceqSpenumCode;
     int spaceqRelCFlatRelCode = SpaceqRelCFlatRelationalLegs();
     if (spaceqRelCFlatRelCode != 0) return spaceqRelCFlatRelCode;
     int spaceqRelCFlatUnaryCode = SpaceqRelCFlatUnaryLegs();
@@ -47865,6 +48471,31 @@ int Tdconst2OverloadLegs()
     if (refcv.pv(refcv.cp) != 2) return 301611;
     if (refcv.vq(refcv.gp) != 2) return 301612;
     if (refcv.vq(refcv.cp) != 2) return 301613;
+    // REFCV2: non-viable reference candidates drop out; the viable one is chosen (clang-verified).
+    if (refcv.dd(refcv.vpp) != 2) return 301660;
+    if (refcv.dd(refcv.cgpp) != 1) return 301661;
+    if (refcv.de(refcv.cgpp) != 2) return 301662;
+    if (refcv.de(refcv.vpp) != 2) return 301663;
+    if (refcv.rm.f(refcv.vp) != 2) return 301664;
+    if (refcv.rm.f(refcv.gp) != 1) return 301665;
+    if (refcv.rm2.f(refcv.gp) != 1) return 301666;
+    if (refcv.rm2.f(refcv.vp) != 2) return 301667;
+    if (refcv.vq1(refcv.vgp) != 1) return 301668;
+    // A CFlat local initialized from a volatile pointee keeps that volatile for the binding checks.
+    auto q = refcv.vgp;
+    if (refcv.vq1(q) != 1) return 301669;
+    if (refcv.m7.f(q) != 1) return 301670;
+    // M2CV: a const pointer object drops `int* volatile&` before ranking (clang picks the const volatile& one).
+    if (refcv.m2cvA.f(refcv.cp) != 2) return 301770;
+    if (refcv.m2cvA.f(refcv.cvp) != 2) return 301771;
+    if (refcv.m2cvA.f(refcv.vp) != 1) return 301772;
+    if (refcv.m2cvA.f(refcv.gp) != 1) return 301773;
+    if (refcv.m2cvB.f(refcv.gp) != 1) return 301774;
+    if (refcv.m2cvB.f(refcv.vp) != 1) return 301775;
+    if (refcv.m2cvB.f(refcv.cp) != 2) return 301776;
+    if (refcv.m2cvFree(refcv.cp) != 2) return 301777;
+    if (refcv.m2cvFree(refcv.cvp) != 2) return 301778;
+    if (refcv.m2cvFree(refcv.vp) != 1) return 301779;
     return 0;
 }
 

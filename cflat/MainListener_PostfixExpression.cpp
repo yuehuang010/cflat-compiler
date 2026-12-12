@@ -2079,6 +2079,126 @@ std::string MainListener::CxxSimpleConstructionClassOf(CFlatParser::AssignmentEx
         return compiler->ResolveTypeAlias(compiler->ResolveQualifiedName(sourceType));
 }
 
+bool MainListener::CanEmitCxxParenAggregateMembers(const std::string& typeName,
+        CFlatParser::ArgumentExpressionListContext* arguments)
+{
+        auto* compiler = Compiler();
+        if (arguments == nullptr) return false;
+        const auto named = arguments->argumentNamedExpression();
+        bool memberBuilt = false;
+        for (size_t i = 0; i < named.size(); ++i)
+        {
+            auto* expression = named[i]->assignmentExpression();
+            if (named[i]->Identifier() != nullptr || expression == nullptr
+                || !IsSimpleCxxBraceEvaluation(*compiler, expression))
+                return false;
+            // Every element initializes a value (non-reference) member.
+            LLVMBackend::TypeAndValue member;
+            if (!compiler->CxxParenAggregateValueMember(typeName, i, named.size(), member)) return false;
+            const bool deferred = compiler->IsForeignNontrivialCxxClass(member.TypeName)
+                && CxxSimpleConstructionClassOf(expression) == member.TypeName;
+            // An eager construction after a deferred one would run its constructor first.
+            if (!deferred && memberBuilt && IsSimpleCxxClassConstruction(*compiler, expression)) return false;
+            memberBuilt = memberBuilt || deferred;
+        }
+        return memberBuilt;
+}
+
+int MainListener::TryEmitCxxParenAggregateMembers(const std::string& sourceTypeName,
+        CFlatParser::ArgumentExpressionListContext* arguments, llvm::Value* destination,
+        antlr4::ParserRuleContext* errorContext, const std::function<void()>& beforeCall)
+{
+        auto* compiler = Compiler();
+        const std::string typeName = compiler->ResolveTypeAlias(sourceTypeName);
+        if (destination == nullptr || !CanEmitCxxParenAggregateMembers(typeName, arguments)) return 0;
+        const auto named = arguments->argumentNamedExpression();
+        std::vector<LLVMBackend::NamedVariable> elements;
+        std::string initializer = "(";
+        for (size_t i = 0; i < named.size(); ++i)
+        {
+            auto* expression = named[i]->assignmentExpression();
+            LLVMBackend::TypeAndValue member;
+            const bool deferred = compiler->CxxParenAggregateValueMember(typeName, i, named.size(), member)
+                && compiler->IsForeignNontrivialCxxClass(member.TypeName)
+                && CxxSimpleConstructionClassOf(expression) == member.TypeName;
+            LLVMBackend::NamedVariable element = [&] {
+                CxxCallArgumentScope cxxArgumentScope(inCxxCallArgument_, true);
+                CxxCallArgumentParseStateScope argumentState(compiler);
+                llvm::SaveAndRestore<CFlatParser::AssignmentExpressionContext*> argument(
+                    cxxDirectConstructionArgument_, deferred ? expression : nullptr);
+                llvm::SaveAndRestore<bool> canDefer(cxxDirectConstructionCanDefer_, deferred);
+                llvm::SaveAndRestore<bool> laterSibling(cxxDirectConstructionHasLaterSibling_, false);
+                llvm::SaveAndRestore<bool*> orderSafe(cxxDirectConstructionCallOrderSafe_, nullptr);
+                llvm::SaveAndRestore<LLVMBackend::TypeAndValue> target(cxxDirectConstructionTargetType_,
+                    deferred ? member : LLVMBackend::TypeAndValue{});
+                llvm::SaveAndRestore<bool> braceElement(cxxDirectConstructionBraceElement_, deferred);
+                return ParseAssignmentExpressionNamed(expression);
+            }();
+            // Not deferred (its arguments cannot cross): the evaluated temporary moves in.
+            if (!element.IsCxxDirectConstruction && compiler->lastCxxRetTemp_ != nullptr
+                && (element.Storage == compiler->lastCxxRetTemp_
+                    || element.Primary == compiler->lastCxxRetValue_))
+            {
+                element.Storage = compiler->lastCxxRetTemp_;
+                element.IsRvalue = true;
+                element.IsCxxPrvalueTemp = !element.IsExplicitMove;
+            }
+            // A value element is prepared as on the brace path (a primitive arrives untyped).
+            if (!element.IsCxxDirectConstruction)
+            {
+                llvm::Value* value = element.Primary != nullptr ? element.Primary : LoadNamedVariable(element);
+                if (value == nullptr) return -1; // the parse reported it
+                if (element.TypeAndValue.TypeName.empty())
+                {
+                    bool suffixedLiteral = false;
+                    if (element.LiteralIdentity.empty())
+                        element.LiteralIdentity = LLVMBackend::LiteralIdentityForOverload(
+                            expression->getText(), &suffixedLiteral);
+                    TypeUntypedCtorArg(element.TypeAndValue, value,
+                        suffixedLiteral ? element.LiteralIdentity : std::string());
+                }
+                element.CxxLvalueKind = CxxArgumentLvalueKind(expression);
+                std::vector<std::string> unusedTargetTypes;
+                PrepareCxxBraceElement(element, value, false, false, std::string(), unusedTargetTypes);
+            }
+            elements.push_back(std::move(element));
+            initializer += (i != 0 ? ", __cflat_arg_" : "__cflat_arg_") + std::to_string(i) + "__";
+        }
+        initializer += ")";
+        std::vector<size_t> forwarded;
+        std::vector<std::vector<LLVMBackend::NamedVariable>> deferredArguments;
+        std::string wrapperName;
+        std::string error;
+        if (!compiler->RequestCxxDirectBraceConstructor(typeName, elements, initializer, false,
+                wrapperName, error, true, &forwarded, nullptr, &deferredArguments))
+        {
+            LogErrorContext(errorContext, error.empty()
+                ? std::format("cannot construct C++ class '{}' from these arguments",
+                              compiler->DisplayCxxClassName(typeName))
+                : error);
+            return -1;
+        }
+        LLVMBackend::NamedVariable self;
+        self.Primary = destination;
+        self.BaseType = destination->getType();
+        self.TypeAndValue.TypeName = typeName;
+        self.TypeAndValue.Pointer = true;
+        self.IsRvalue = true;
+        std::vector<LLVMBackend::NamedVariable> wrapperArguments{ self };
+        for (size_t index : forwarded)
+        {
+            if (index >= elements.size()) continue;
+            if (!elements[index].IsCxxDirectConstruction)
+                wrapperArguments.push_back(elements[index]);
+            else if (index < deferredArguments.size())
+                wrapperArguments.insert(wrapperArguments.end(), deferredArguments[index].begin(),
+                                        deferredArguments[index].end());
+        }
+        if (beforeCall) beforeCall();
+        compiler->CreateOverloadedFunctionCall(wrapperName, wrapperArguments);
+        return 1;
+}
+
 bool MainListener::IsCxxSimpleBraceCopyElement(CFlatParser::AssignmentExpressionContext* expression)
 {
         auto* compiler = Compiler(expression);
@@ -6029,6 +6149,105 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 fieldIndex++;
                             }
 
+                            // Virtual bases have no static member offset. Resolve inherited function-reference
+                            // fields to their declaring base, then let clang adjust the object pointer at runtime.
+                            if (fieldIndex >= dataStructure.StructFields.size()
+                                && !structVar.TypeAndValue.TypeName.empty()
+                                && Compiler(ctx)->IsCxxRecord(structVar.TypeAndValue.TypeName))
+                            {
+                                const std::string derived = Compiler(ctx)->ResolveTypeAlias(
+                                    structVar.TypeAndValue.TypeName);
+                                if (!Compiler(ctx)->CxxRecordDeclaresMember(derived, primaryIdentifier))
+                                {
+                                    std::vector<std::string> fieldOwners;
+                                    std::function<void(const std::string&, bool,
+                                                       std::unordered_set<std::string>)> findOwner =
+                                        [&](const std::string& owner, bool throughVirtual,
+                                            std::unordered_set<std::string> active) {
+                                        if (!active.insert(owner).second) return;
+                                        if (Compiler(ctx)->CxxRecordDeclaresMember(owner, primaryIdentifier))
+                                        {
+                                            std::string spelling;
+                                            if (throughVirtual
+                                                && Compiler(ctx)->CxxDirectRecordFieldTypeSpelling(
+                                                    owner, primaryIdentifier, spelling))
+                                                fieldOwners.push_back(owner);
+                                            return;
+                                        }
+                                        const auto* info = Compiler(ctx)->GetCxxClassInfo(owner);
+                                        if (info == nullptr) return;
+                                        for (const auto& base : info->bases)
+                                        {
+                                            const std::string baseName =
+                                                Compiler(ctx)->ResolveCxxBaseIdentity(base);
+                                            if (!baseName.empty())
+                                                findOwner(baseName, throughVirtual || base.isVirtual, active);
+                                        }
+                                    };
+                                    findOwner(derived, false, {});
+                                    std::sort(fieldOwners.begin(), fieldOwners.end());
+                                    fieldOwners.erase(std::unique(fieldOwners.begin(), fieldOwners.end()),
+                                                      fieldOwners.end());
+                                    if (fieldOwners.size() == 1)
+                                    {
+                                        const std::string& owner = fieldOwners.front();
+                                        auto baseData = Compiler(ctx)->GetDataStructure(owner);
+                                        auto baseField = std::find_if(baseData.StructFields.begin(),
+                                            baseData.StructFields.end(), [&](const auto& field) {
+                                                return field.VariableName == primaryIdentifier;
+                                            });
+                                        if (baseData.StructType != nullptr
+                                            && baseField != baseData.StructFields.end())
+                                        {
+                                            const auto& candidate = *baseField;
+                                            if (candidate.IsFunctionPointer
+                                                && (candidate.IsAlias || candidate.IsRvalueRef
+                                                    || candidate.IsCxxRef())
+                                                && !candidate.IsCxxRefToPointer)
+                                            {
+                                                llvm::Value* objectPointer = structVar.TypeAndValue.Pointer
+                                                    ? structVar.Primary : structVar.Storage;
+                                                if (objectPointer == nullptr && structVar.Primary != nullptr
+                                                    && structVar.BaseType != nullptr
+                                                    && structVar.BaseType->isStructTy())
+                                                {
+                                                    auto* spill = Compiler(ctx)->AllocaAtEntry(
+                                                        structVar.BaseType, nullptr, "vbase.member.owner");
+                                                    Compiler(ctx)->builder->CreateStore(structVar.Primary, spill);
+                                                    objectPointer = spill;
+                                                }
+                                                std::string conversionError;
+                                                const std::string baseSpelling =
+                                                    Compiler(ctx)->CxxRecordCanonicalSpelling(owner);
+                                                auto* adjusted = Compiler(ctx)->EmitCxxClangBaseConversion(
+                                                    derived, baseSpelling, objectPointer, conversionError);
+                                                if (adjusted == nullptr)
+                                                {
+                                                    LogErrorContext(ctx, std::format(
+                                                        "cannot read member '{}' through virtual base '{}': {}",
+                                                        primaryIdentifier, owner, conversionError));
+                                                    return {};
+                                                }
+                                                const auto baseFieldIndex = static_cast<uint32_t>(
+                                                    std::distance(baseData.StructFields.begin(), baseField));
+                                                structVar.Storage = adjusted;
+                                                structVar.Primary = nullptr;
+                                                structVar.BaseType = baseData.StructType;
+                                                structVar.TypeAndValue.TypeName = owner;
+                                                structVar.TypeAndValue.Pointer = false;
+                                                structVar.TypeAndValue.ElemPointer = false;
+                                                structVar.TypeAndValue.PointerDepth = 0;
+                                                structVar.TypeAndValue.IsAlias = false;
+                                                structVar.TypeAndValue.IsRvalueRef = false;
+                                                structVar.TypeAndValue.DropCxxRef();
+                                                dataStructure = std::move(baseData);
+                                                fieldIndex = baseFieldIndex;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
                             // C++ permits an object expression to name a static data member.
                             // These live in the global table under the owning class path,
                             // rather than in the instance field layout.
@@ -6120,7 +6339,32 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 }
                             if (fieldIndex < dataStructure.StructFields.size())
                             {
-                                const auto& fieldType = dataStructure.StructFields[fieldIndex];
+                                auto& storedFieldType = dataStructure.StructFields[fieldIndex];
+                                std::string functionReferenceSpelling;
+                                if (Compiler(ctx)->CxxRecordFieldTypeSpelling(
+                                        structVar.TypeAndValue.TypeName, primaryIdentifier,
+                                        functionReferenceSpelling)
+                                    && CxxBraceFieldIsFunctionReference(functionReferenceSpelling))
+                                {
+                                    LLVMBackend::TypeAndValue mappedFieldType;
+                                    if (Compiler(ctx)->MapCTypeToTypeAndValue(
+                                            functionReferenceSpelling, mappedFieldType, true)
+                                        && mappedFieldType.IsFunctionPointer
+                                        && (mappedFieldType.IsAlias || mappedFieldType.IsRvalueRef
+                                            || mappedFieldType.IsCxxRef())
+                                        && !mappedFieldType.IsCxxRefToPointer)
+                                    {
+                                        mappedFieldType.VariableName = storedFieldType.VariableName;
+                                        mappedFieldType.ParentVariableName = storedFieldType.ParentVariableName;
+                                        mappedFieldType.GuardedBy = storedFieldType.GuardedBy;
+                                        mappedFieldType.IsCxxMutableField = storedFieldType.IsCxxMutableField;
+                                        mappedFieldType.IsUnique = storedFieldType.IsUnique;
+                                        mappedFieldType.AllocAlignValue = storedFieldType.AllocAlignValue;
+                                        static_cast<LLVMBackend::TypeAndValue&>(storedFieldType) =
+                                            std::move(mappedFieldType);
+                                    }
+                                }
+                                const auto& fieldType = storedFieldType;
 
                                 // Lock-set check: if this field is guarded, verify the lock is held.
                                 guardLockKeyHeld.clear();
@@ -6182,6 +6426,11 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         }
                                     }
                                     namedVar.TypeAndValue = fieldType;
+                                    namedVar.IsCxxFunctionReferenceValue = fieldType.IsFunctionPointer
+                                        && (fieldType.IsAlias || fieldType.IsRvalueRef || fieldType.IsCxxRef())
+                                        && !fieldType.IsCxxRefToPointer
+                                        && Compiler(ctx)->IsCxxRecord(
+                                            Compiler(ctx)->ResolveTypeAlias(structVar.TypeAndValue.TypeName));
                                     PropagateParentConstToField(namedVar,
                                         structVar.TypeAndValue, fieldType);
                                     namedVar.TypeAndValue.ParentVariableName = structVar.TypeAndValue.VariableName;
@@ -6359,6 +6608,11 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         }
                                     }
                                     namedVar.TypeAndValue = fieldType;
+                                    namedVar.IsCxxFunctionReferenceValue = fieldType.IsFunctionPointer
+                                        && (fieldType.IsAlias || fieldType.IsRvalueRef || fieldType.IsCxxRef())
+                                        && !fieldType.IsCxxRefToPointer
+                                        && Compiler(ctx)->IsCxxRecord(
+                                            Compiler(ctx)->ResolveTypeAlias(structVar.TypeAndValue.TypeName));
                                     PropagateParentConstToField(namedVar,
                                         structVar.TypeAndValue, fieldType);
                                     namedVar.TypeAndValue.ParentVariableName = structVar.TypeAndValue.VariableName;
@@ -6474,6 +6728,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         || fieldType.PointerDepth > 0;
                                     PropagateCxxPrvalueSubobject(namedVar, structVar,
                                         fieldType, fieldIsPointer);
+                                    if (namedVar.IsCxxFunctionReferenceValue)
+                                        namedVar.IsRvalue = !structVar.TypeAndValue.Pointer && structVar.IsRvalue;
                                     namedVar.MovePathHasDynamicIndex = structVar.MovePathHasDynamicIndex;
                                     namedVar.MovePathDynamicPrefix = structVar.MovePathDynamicPrefix;
                                     namedVar.MovePathDynamicSuffix = structVar.MovePathHasDynamicIndex
@@ -6559,20 +6815,27 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     // result so `delete obj->field` / scope-exit free via __delete_aligned.
                                     // [PFX-2c-ref] A C++ reference member: the slot holds the referent's
                                     // address, so re-base on it; the referent's depth is the recorded one.
-                                    if (fieldType.IsAlias && fieldType.Pointer && namedVar.Primary != nullptr)
+                                    if (((fieldType.IsAlias && fieldType.Pointer)
+                                            || namedVar.IsCxxFunctionReferenceValue)
+                                        && namedVar.Primary != nullptr)
                                     {
                                         LLVMBackend::TypeAndValue referent = fieldType;
                                         referent.Pointer = fieldType.PointerDepth >= 1;
                                         referent.ElemPointer = fieldType.PointerDepth >= 2;
                                         referent.IsAlias = false;
+                                        referent.IsRvalueRef = false;
                                         referent.IsCxxRefToPointer = false;
                                         auto* referentLLVM = Compiler(ctx)->GetType(referent);
                                         namedVar.Storage = namedVar.Primary;
                                         // An incomplete referent has no loadable value: an lvalue at
                                         // Storage with no Primary, the `*p` shape (never a pointer value).
+                                        // APGARF: a C++ function reference's slot already loaded the code address
+                                        // (Primary); a function has no value to load, so keep it.
+                                        const bool functionReferent = fieldType.IsFunctionPointer
+                                            && !fieldType.IsCxxRefToPointer;
                                         if (referentLLVM->isStructTy() && !referentLLVM->isSized())
                                             namedVar.Primary = nullptr;
-                                        else
+                                        else if (!functionReferent)
                                             namedVar.Primary = Compiler(ctx)->CreateLoad(referentLLVM, namedVar.Storage);
                                         namedVar.BaseType = referentLLVM;
                                         namedVar.TypeAndValue.DropCxxRef();
@@ -11529,7 +11792,12 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             llvm::Value* funcPtr = nullptr;
                             // A union member's Storage is the union alloca (all fields alias at
                             // offset 0), so the load needs the FIELD type or it reads the union.
-                            if (namedVar.Storage != nullptr && namedVar.UnionFieldType != nullptr)
+                            // APGARF: a C++ function reference member's Storage IS the code address
+                            // (its referent), not the address of a pointer slot; loading it reads code.
+                            if (namedVar.Storage != nullptr && namedVar.Storage == namedVar.Primary
+                                && namedVar.TypeAndValue.IsFunctionPointer && !namedVar.TypeAndValue.Pointer)
+                                funcPtr = namedVar.Storage;
+                            else if (namedVar.Storage != nullptr && namedVar.UnionFieldType != nullptr)
                                 funcPtr = Compiler(ctx)->CreateLoad(namedVar.UnionFieldType, namedVar.Storage);
                             else if (namedVar.Storage != nullptr)
                                 funcPtr = namedVar.BaseType != nullptr
@@ -12790,6 +13058,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     LLVMBackend::NamedVariable argVar;
                                     argVar.OriginalArgumentType = argNV.TypeAndValue;
                                     argVar.HasOriginalArgumentType = true;
+                                    argVar.IsCxxFunctionReferenceValue = argNV.IsCxxFunctionReferenceValue;
                                     argVar.IsTopLevelConst = argNV.IsTopLevelConst;
                                     // Named-argument binding uses the INTERFACE's declared parameter
                                     // names, not the implementor's - matches virtual dispatch.
@@ -13921,7 +14190,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                     auto* element = list->fieldInit()[braceIndex];
                                                     if (element->Identifier() != nullptr
                                                         || element->Colon() != nullptr
-                                                        || (element->initializerList() == nullptr
+                                                        || (element->LeftBrace() == nullptr
                                                             && element->assignmentExpression().size() != 1))
                                                     {
                                                         LogErrorContext(element,
@@ -13929,61 +14198,10 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                         valid = false;
                                                         break;
                                                     }
-                                                    if (auto* nestedList = element->initializerList())
+                                                    if (element->LeftBrace() != nullptr)
                                                     {
                                                         LLVMBackend::NamedVariable nestedElement;
-                                                        nestedElement.IsRvalue = true;
-                                                        nestedElement.IsCxxDirectConstruction = true;
-                                                        nestedElement.CxxDirectConstructionUsesBraces = true;
-                                                        nestedElement.CxxDirectConstructionCopyListInit = true;
-                                                        bool nestedValid = true;
-                                                        for (auto* nestedField : nestedList->fieldInit())
-                                                        {
-                                                            if (nestedField->initializerList() != nullptr
-                                                                || nestedField->Identifier() != nullptr
-                                                                || nestedField->Colon() != nullptr
-                                                                || nestedField->assignmentExpression().size() != 1)
-                                                            {
-                                                                LogErrorContext(nestedField,
-                                                                    "nested C++ brace-list elements must be flat expressions");
-                                                                nestedValid = false;
-                                                                break;
-                                                            }
-                                                            auto* nestedExpression = nestedField->assignmentExpression(0);
-                                                            llvm::SaveAndRestore<bool> nestedCallArgument(
-                                                                inCxxCallArgument_, false);
-                                                            auto nestedValue = ParseAssignmentExpressionNamed(
-                                                                nestedExpression);
-                                                            if (nestedValue.TypeAndValue.TypeName.empty())
-                                                                if (auto* literalPostfix =
-                                                                        SolePostfixExpressionShape(nestedExpression);
-                                                                    literalPostfix != nullptr
-                                                                        && literalPostfix->children.size() == 1
-                                                                        && literalPostfix->primaryExpression() != nullptr)
-                                                                    if (auto* literal = literalPostfix->primaryExpression()->Constant())
-                                                                    {
-                                                                        const auto literalType =
-                                                                            ParseLiteralTypeAndValue(literal->getText());
-                                                                        nestedValue.TypeAndValue = literalType;
-                                                                        nestedValue.LiteralIdentity =
-                                                                            LLVMBackend::LiteralIdentityForOverload(
-                                                                                literal->getText(),
-                                                                                &nestedValue.LiteralIdentitySuffixed);
-                                                                    }
-                                                            llvm::Value* nestedPrimary = nestedValue.Primary
-                                                                ? nestedValue.Primary
-                                                                : LoadNamedVariable(nestedValue);
-                                                            if (nestedPrimary == nullptr)
-                                                            {
-                                                                nestedValid = false;
-                                                                break;
-                                                            }
-                                                            nestedValue.Primary = nestedPrimary;
-                                                            nestedValue.BaseType = nestedPrimary->getType();
-                                                            nestedValue.TypeAndValue.VariableName.clear();
-                                                            nestedElement.CxxDirectConstructionArguments.push_back(
-                                                                std::move(nestedValue));
-                                                        }
+                                                        bool nestedValid = BuildCxxNestedBraceElement(element, nestedElement);
                                                         if (!nestedValid)
                                                         {
                                                             valid = false;
@@ -14207,7 +14425,12 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                         && !elementNV.IsRvalue
                                                         && !elementNV.IsExplicitMove
                                                         && (!elementNV.TypeAndValue.IsConstObject()
-                                                            || topLevelCvPointer)
+                                                            || topLevelCvPointer
+                                                            // CREFID: a C++ const object (not a folded constant) keeps its object.
+                                                            || (Compiler(ctx)->IsCxxConstScalarSource(elementNV)
+                                                                && !elementNV.IsTopLevelConst
+                                                                && !Compiler(ctx)->IsCxxFoldedConstObject(elementNV)
+                                                                && !llvm::isa<llvm::Constant>(elementValue)))
                                                         && !elementNV.IsCxxMacroGlobal
                                                         && !elementNV.IsCxxMacroJoin
                                                         && !Compiler(ctx)->IsNullPointerConstantArgument(
@@ -15157,6 +15380,11 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             && self(self, rule->children.front());
                                     };
                                     auto laterParameterIsByValue = [&](size_t parameterIndex) {
+                                        // AGSMOVE: a deferred paren aggregate takes its value members as by-value slots.
+                                        LLVMBackend::TypeAndValue aggregateMember;
+                                        if (directConstructionParent && Compiler(ctx)->CxxParenAggregateValueMember(
+                                                functionName, parameterIndex, namedArgCtx.size(), aggregateMember))
+                                            return true;
                                         const std::string ownerType = structVar.BaseType != nullptr
                                             ? structVar.TypeAndValue.TypeName : std::string();
                                         if (cxxTemplateWrapper)
@@ -16302,6 +16530,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     LLVMBackend::NamedVariable argVar;
                                     argVar.OriginalArgumentType = argNV.TypeAndValue;
                                     argVar.HasOriginalArgumentType = true;
+                                    argVar.IsCxxFunctionReferenceValue = argNV.IsCxxFunctionReferenceValue;
                                     argVar.ArithNarrowWidth = argNV.ArithNarrowWidth;
                                     argVar.AddressedUniqueSlot = argNV.AddressedUniqueSlot;
                                     argVar.AddressedUniqueTypeName = argNV.AddressedUniqueTypeName;
@@ -16729,7 +16958,19 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             }
                             // MIXRES3: `T(f(args))` / `T(c ? f() : g())` converting f's class result: the
                             // constructor wrapper runs the call, so the parameter is built in place.
-                            if (functionArgCounter == 0 && !newFunctionalElisionHere
+                            // AGSMOVE: `T(M(a), 2)` on a C++20 paren aggregate builds the member in the wrapper.
+                            const bool parenAggregateMembers = functionArgCounter == 0 && !newFunctionalElisionHere
+                                && structVar.BaseType == nullptr && namedVar.Primary == nullptr
+                                && namedVar.Storage == nullptr && argumentList.size() == 1
+                                && Compiler(ctx)->IsForeignCxxClassWithConstructors(functionName)
+                                // An enclosing wrapper that defers this whole construction spells it itself.
+                                && !(cxxDirectConstructionArgument_ != nullptr
+                                    && SoleCxxConstructionPostfix(cxxDirectConstructionArgument_) == ctx
+                                    && cxxDirectConstructionCanDefer_ && !cxxDirectConstructionHasLaterSibling_
+                                    && (cxxDirectConstructionCallOrderSafe_ == nullptr
+                                        || *cxxDirectConstructionCallOrderSafe_))
+                                && CanEmitCxxParenAggregateMembers(functionName, argumentList.front());
+                            if (parenAggregateMembers || (functionArgCounter == 0 && !newFunctionalElisionHere
                                 && structVar.BaseType == nullptr && namedVar.Primary == nullptr
                                 && namedVar.Storage == nullptr && argumentList.size() == 1
                                 && argumentList.front()->argumentNamedExpression().size() == 1
@@ -16739,10 +16980,11 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 && (SoleTernaryExpression(UnwrapInitializerParens(argumentList.front()
                                         ->argumentNamedExpression().front()->assignmentExpression())) != nullptr
                                     || !CxxSoleCallResultClass(UnwrapInitializerParens(argumentList.front()
-                                        ->argumentNamedExpression().front()->assignmentExpression()), functionName).empty()))
+                                        ->argumentNamedExpression().front()->assignmentExpression()), functionName).empty())))
                             {
                                 auto* compiler = Compiler(ctx);
-                                auto* sole = argumentList.front()->argumentNamedExpression().front()->assignmentExpression();
+                                auto* sole = parenAggregateMembers ? nullptr
+                                    : argumentList.front()->argumentNamedExpression().front()->assignmentExpression();
                                 auto* objectType = compiler->GetType(LLVMBackend::TypeAndValue{ .TypeName = functionName });
                                 const bool directSret = (compiler->pendingCxxSretForFixedArray_
                                         || compiler->pendingCxxSretReturn_)
@@ -16754,8 +16996,11 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     compiler->SetCurrentDebugLocation(primaryCtx->getStart()->getLine());
                                     callArgumentPostfix.Flush();
                                 };
-                                int built = TryEmitCxxCtorConvertedSoleCall(functionName, sole, slot, primaryCtx, beforeCall);
-                                if (built == 0)
+                                int built = parenAggregateMembers
+                                    ? TryEmitCxxParenAggregateMembers(functionName, argumentList.front(), slot,
+                                                                      primaryCtx, beforeCall)
+                                    : TryEmitCxxCtorConvertedSoleCall(functionName, sole, slot, primaryCtx, beforeCall);
+                                if (built == 0 && !parenAggregateMembers)
                                     built = TryEmitCxxCtorMixedTernary(functionName, sole, slot, primaryCtx, beforeCall,
                                                                        false, false, true);
                                 if (built != 0)
@@ -24849,3 +25094,67 @@ void MainListener::ScanAndQueueGenericTypeUses(antlr4::RuleContext* ctx, bool to
                 insideScopedExpectation, afterBareExpectation);
         }
     }
+
+// NESTAGG2: recursively preserves nested C++ brace-list shape and expression leaves.
+bool MainListener::BuildCxxNestedBraceElement(CFlatParser::FieldInitContext* nestedField,
+                                              LLVMBackend::NamedVariable& nestedElement)
+{
+    if (nestedField == nullptr || nestedField->LeftBrace() == nullptr
+        || nestedField->Identifier() != nullptr || nestedField->Colon() != nullptr)
+        return false;
+    nestedElement.IsRvalue = true;
+    nestedElement.IsCxxDirectConstruction = true;
+    nestedElement.CxxDirectConstructionUsesBraces = true;
+    nestedElement.CxxDirectConstructionCopyListInit = true;
+    auto* nestedList = nestedField->initializerList();
+    if (nestedList == nullptr) return true;
+    for (auto* field : nestedList->fieldInit())
+    {
+        if (field->Identifier() != nullptr
+            || field->Colon() != nullptr
+            || (field->LeftBrace() == nullptr && field->assignmentExpression().size() != 1))
+        {
+            LogErrorContext(field,
+                "nested C++ brace-list elements must be expressions or nested lists");
+            return false;
+        }
+        if (field->LeftBrace() != nullptr)
+        {
+            LLVMBackend::NamedVariable child;
+            if (!BuildCxxNestedBraceElement(field, child)) return false;
+            nestedElement.CxxDirectConstructionArguments.push_back(std::move(child));
+            continue;
+        }
+        auto* nestedExpression = field->assignmentExpression(0);
+        llvm::SaveAndRestore<bool> nestedCallArgument(
+            inCxxCallArgument_, false);
+        auto nestedValue = ParseAssignmentExpressionNamed(
+            nestedExpression);
+        // The literal shape decides, whatever type the parse already gave it (decl and call routes).
+            if (auto* literalPostfix =
+                    SolePostfixExpressionShape(nestedExpression);
+                literalPostfix != nullptr
+                    && literalPostfix->children.size() == 1
+                    && literalPostfix->primaryExpression() != nullptr)
+                if (auto* literal = literalPostfix->primaryExpression()->Constant())
+                {
+                    const auto literalType =
+                        ParseLiteralTypeAndValue(literal->getText());
+                    nestedValue.TypeAndValue = literalType;
+                    nestedValue.LiteralIdentity =
+                        LLVMBackend::LiteralIdentityForOverload(
+                            literal->getText(),
+                            &nestedValue.LiteralIdentitySuffixed);
+                }
+        llvm::Value* nestedPrimary = nestedValue.Primary
+            ? nestedValue.Primary
+            : LoadNamedVariable(nestedValue);
+        if (nestedPrimary == nullptr) return false;
+        nestedValue.Primary = nestedPrimary;
+        nestedValue.BaseType = nestedPrimary->getType();
+        nestedValue.TypeAndValue.VariableName.clear();
+        nestedElement.CxxDirectConstructionArguments.push_back(
+            std::move(nestedValue));
+    }
+    return true;
+}

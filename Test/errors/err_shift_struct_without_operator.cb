@@ -1,4 +1,5 @@
 struct ShiftNoOp { int value = 0; };
+[unique] struct ShiftNoOpUnique { int value = 0; };
 ShiftNoOp shiftNoOpMake() { ShiftNoOp n; return n; }
 extern int main()
 {
@@ -8,5 +9,12 @@ extern int main()
     }
     expect_error("no operator '<<' for type 'ShiftNoOp'") {
         ShiftNoOp x = shiftNoOpMake() << 2;
+    }
+    ShiftNoOpUnique uy;
+    expect_error("no operator '<<' for type 'ShiftNoOpUnique'") {
+        int ux = 2 << uy;
+    }
+    expect_error("no operator '<<' for type 'ShiftNoOpUnique'") {
+        int ux = 2 << move uy;
     }
 }

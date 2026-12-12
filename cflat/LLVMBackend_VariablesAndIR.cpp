@@ -2994,6 +2994,29 @@ llvm::Value* LLVMBackend::CreateOperation(Operation op, llvm::Value* left, llvm:
         right = Upconvert(right, left);
 
         // Note: NSW (No Signed Wrap) and NUS(No Unsigned Wrap)
+        const char* integerOnlyOperator = nullptr;
+        switch (op)
+        {
+        case Operation::Modulo:
+        case Operation::ModAssignment: integerOnlyOperator = "%"; break;
+        case Operation::BitwiseAnd:
+        case Operation::AndAssignment: integerOnlyOperator = "&"; break;
+        case Operation::BitwiseOr:
+        case Operation::OrAssignment: integerOnlyOperator = "|"; break;
+        case Operation::BitwiseXor:
+        case Operation::XorAssignment: integerOnlyOperator = "^"; break;
+        case Operation::ShiftLeft:
+        case Operation::LeftShiftAssignment: integerOnlyOperator = "<<"; break;
+        case Operation::ShiftRight:
+        case Operation::RightShiftAssignment: integerOnlyOperator = ">>"; break;
+        default: break;
+        }
+        if (integerOnlyOperator != nullptr
+            && (left->getType()->isFloatingPointTy() || right->getType()->isFloatingPointTy()))
+        {
+            LogError(std::format("operator '{}' requires integer operands", integerOnlyOperator));
+            return nullptr;
+        }
         if (left->getType()->isFloatingPointTy() || right->getType()->isFloatingPointTy())
         {
             switch (op)

@@ -5091,6 +5091,11 @@ llvm::Value* LLVMBackend::LowerAliasByPointerArg(const NamedVariable& arg,
                     LogError(std::format("the parameter '{}' is a non-const reference to a pointer and "
                         "cannot bind a pointer whose pointee const would need to be removed",
                         param.VariableName));
+                else if (((param.CxxVolatileMask & 1u) != 0 || param.IsCxxPointeeVolatile)
+                    && !((sourcePointerType.CxxVolatileMask & 1u) != 0 || sourcePointerType.IsCxxPointeeVolatile))
+                    LogError(std::format("the parameter '{}' is a non-const reference to a pointer and "
+                        "cannot bind a pointer whose pointee volatile would need to be added",
+                        param.VariableName));
                 else
                     LogError(std::format("the parameter '{}' is a non-const reference to a pointer and "
                         "cannot bind a pointer conversion", param.VariableName));

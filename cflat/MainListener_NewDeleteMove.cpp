@@ -356,6 +356,24 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
                     ctorArgNodes.push_back(named);
                     ctorArgExprs.push_back(named->assignmentExpression());
                 }
+            // AGSMOVE: `new T(M(a), 2)` on a C++20 paren aggregate builds the member in the wrapper.
+            if (!braceCxxArgs && ctx->argumentExpressionList() != nullptr)
+                if (int built = TryEmitCxxParenAggregateMembers(typeName, ctx->argumentExpressionList(),
+                        newBlock, ctx, [&] { newCallPostfix.Flush(); });
+                    built != 0)
+                {
+                    if (built < 0) return {};
+                    newBlockScope.Release();
+                    LLVMBackend::NamedVariable result;
+                    result.TypeAndValue = LLVMBackend::TypeAndValue{ .TypeName = typeName, .Pointer = true };
+                    result.TypeAndValue.NewAllocAlignment =
+                        compiler->GetEffectiveAlignmentForType(typeName, elemType);
+                    result.Primary = newBlock;
+                    result.BaseType = newBlock->getType();
+                    compiler->lastOwningResult = true;
+                    compiler->RegisterOwnedNewTemp(newBlock, typeName, 0);
+                    return result;
+                }
             // MIXRES3: `new T(f(args))` converting f's class result: the wrapper runs the call.
             if (ctorArgExprs.size() == 1 && (braceCxxArgs
                     || ctx->argumentExpressionList()->argumentNamedExpression().front()->Identifier() == nullptr))
@@ -3763,12 +3781,193 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
             result.IsRvalue = true;
             return result;
         }
-        const bool deferLoweredBraceMove = ctx == loweredBraceMoveSite_
-            && argNV.Storage != nullptr && argNV.Storage != loweredBraceMoveDestination_
+        struct BinaryOperatorOperand
+        {
+            std::string Name;
+            size_t ParameterIndex;
+            bool IsAdditive;
+            antlr4::ParserRuleContext* OtherOperand;
+        };
+        const auto binaryOperandAt = [&](antlr4::ParserRuleContext* binary,
+                                         antlr4::tree::ParseTree* operand)
+            -> std::optional<BinaryOperatorOperand> {
+            enum class RuleKind { Multiplicative, Additive, Shift, Spaceship, Relational,
+                                  Equality, BitAnd, BitXor, BitOr };
+            std::vector<antlr4::ParserRuleContext*> operands;
+            RuleKind kind;
+            auto appendOperands = [&](const auto& contexts) {
+                for (auto* context : contexts) operands.push_back(context);
+            };
+            if (auto* rule = dynamic_cast<CFlatParser::MultiplicativeExpressionContext*>(binary))
+            { kind = RuleKind::Multiplicative; appendOperands(rule->castExpression()); }
+            else if (auto* rule = dynamic_cast<CFlatParser::AdditiveExpressionContext*>(binary))
+            { kind = RuleKind::Additive; appendOperands(rule->multiplicativeExpression()); }
+            else if (auto* rule = dynamic_cast<CFlatParser::ShiftExpressionContext*>(binary))
+            { kind = RuleKind::Shift; appendOperands(rule->additiveExpression()); }
+            else if (auto* rule = dynamic_cast<CFlatParser::SpaceshipExpressionContext*>(binary))
+            { kind = RuleKind::Spaceship; appendOperands(rule->shiftExpression()); }
+            else if (auto* rule = dynamic_cast<CFlatParser::RelationalExpressionContext*>(binary))
+            { kind = RuleKind::Relational; appendOperands(rule->spaceshipExpression()); }
+            else if (auto* rule = dynamic_cast<CFlatParser::EqualityExpressionContext*>(binary))
+            { kind = RuleKind::Equality; appendOperands(rule->typeCheckExpression()); }
+            else if (auto* rule = dynamic_cast<CFlatParser::AndExpressionContext*>(binary))
+            { kind = RuleKind::BitAnd; appendOperands(rule->equalityExpression()); }
+            else if (auto* rule = dynamic_cast<CFlatParser::ExclusiveOrExpressionContext*>(binary))
+            { kind = RuleKind::BitXor; appendOperands(rule->andExpression()); }
+            else if (auto* rule = dynamic_cast<CFlatParser::InclusiveOrExpressionContext*>(binary))
+            { kind = RuleKind::BitOr; appendOperands(rule->exclusiveOrExpression()); }
+            else return {};
+
+            if (operands.size() <= 1) return {};
+            auto foundOperand = std::find(operands.begin(), operands.end(), operand);
+            if (foundOperand == operands.end()) return {};
+            const size_t operandIndex = static_cast<size_t>(foundOperand - operands.begin());
+            const size_t operatorIndex = operandIndex == 0 ? 0 : operandIndex - 1;
+            auto left = std::find(binary->children.begin(), binary->children.end(), operands[operatorIndex]);
+            auto right = std::find(binary->children.begin(), binary->children.end(), operands[operatorIndex + 1]);
+            if (left == binary->children.end() || right == binary->children.end() || left >= right)
+                return {};
+            std::vector<size_t> tokenTypes;
+            for (auto child = left + 1; child != right; ++child)
+                if (auto* terminal = dynamic_cast<antlr4::tree::TerminalNode*>(*child))
+                    tokenTypes.push_back(terminal->getSymbol()->getType());
+
+            std::string op;
+            const size_t token = tokenTypes.size() == 1 ? tokenTypes[0] : 0;
+            switch (kind)
+            {
+                case RuleKind::Multiplicative:
+                    if (token == CFlatLexer::Star) op = "*";
+                    else if (token == CFlatLexer::Div) op = "/";
+                    else if (token == CFlatLexer::Mod) op = "%";
+                    break;
+                case RuleKind::Additive:
+                    if (token == CFlatLexer::Plus) op = "+";
+                    else if (token == CFlatLexer::Minus) op = "-";
+                    break;
+                case RuleKind::Shift:
+                    if (token == CFlatLexer::LeftShift) op = "<<";
+                    else if (tokenTypes.size() == 2 && tokenTypes[0] == CFlatLexer::Greater
+                             && tokenTypes[1] == CFlatLexer::Greater) op = ">>";
+                    break;
+                case RuleKind::Spaceship:
+                    if (token == CFlatLexer::Spaceship) op = "<=>";
+                    break;
+                case RuleKind::Relational:
+                    if (token == CFlatLexer::Less) op = "<";
+                    else if (token == CFlatLexer::LessEqual) op = "<=";
+                    else if (token == CFlatLexer::Greater) op = ">";
+                    else if (token == CFlatLexer::GreaterEqual) op = ">=";
+                    break;
+                case RuleKind::Equality:
+                    if (token == CFlatLexer::Equal) op = "==";
+                    else if (token == CFlatLexer::NotEqual) op = "!=";
+                    break;
+                case RuleKind::BitAnd:
+                    if (token == CFlatLexer::And) op = "&";
+                    break;
+                case RuleKind::BitXor:
+                    if (token == CFlatLexer::Caret) op = "^";
+                    break;
+                case RuleKind::BitOr:
+                    if (token == CFlatLexer::Or) op = "|";
+                    break;
+            }
+            if (op.empty()) return {};
+            return BinaryOperatorOperand{ "operator" + op,
+                operandIndex == 0 ? size_t{ 0 } : size_t{ 1 }, kind == RuleKind::Additive,
+                operands[operandIndex == 0 ? operatorIndex + 1 : operatorIndex] };
+        };
+        const auto binaryOperatorOperand = [&]() -> std::optional<BinaryOperatorOperand> {
+            antlr4::tree::ParseTree* child = ctx;
+            for (auto* node = ctx->parent; node != nullptr; )
+            {
+                auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node);
+                if (rule == nullptr) return {};
+                if (auto operandAt = binaryOperandAt(rule, child); operandAt.has_value())
+                    return operandAt;
+                if (rule->children.size() != 1) return {};
+                child = node;
+                node = rule->parent;
+            }
+            return {};
+        }();
+        bool hasByValueOperatorParam = false;
+        bool hasReferenceOperatorParam = false;
+        std::string otherOperandType;
+        // Resolve simple operands by type; a compound scalar operand is checked against the parameter.
+        if (binaryOperatorOperand.has_value() && !binaryOperatorOperand->IsAdditive
+            && binaryOperatorOperand->ParameterIndex == 1)
+        {
+            antlr4::tree::ParseTree* node = binaryOperatorOperand->OtherOperand;
+            while (node != nullptr)
+            {
+                if (auto* move = dynamic_cast<CFlatParser::MoveExpressionContext*>(node))
+                {
+                    otherOperandType = TryGetSimpleIdentifier(move->unaryExpression());
+                    break;
+                }
+                auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node);
+                if (rule == nullptr || rule->children.size() != 1) break;
+                node = rule->children.front();
+            }
+            if (otherOperandType.empty())
+                otherOperandType = TryGetSimpleIdentifier(binaryOperatorOperand->OtherOperand);
+            if (!otherOperandType.empty())
+            {
+                auto other = compiler->GetLocalVariable(otherOperandType);
+                if (other.Storage == nullptr) other = compiler->GetGlobalVariableNV(otherOperandType);
+                otherOperandType = other.TypeAndValue.TypeName.empty() ? std::string()
+                    : compiler->ResolveTypeAlias(other.TypeAndValue.TypeName);
+            }
+        }
+        if (binaryOperatorOperand.has_value()
+            && argNV.Storage != nullptr && !argNV.IsRvalue
+            && !argNV.TypeAndValue.IsConstObject()
             && !argNV.TypeAndValue.Pointer
-            && compiler->ResolveTypeAlias(argNV.TypeAndValue.TypeName)
-                == compiler->ResolveTypeAlias(loweredBraceMoveTypeName_)
-            && compiler->NeedsCxxLoweringType(argNV.TypeAndValue.TypeName);
+            && argNV.FieldName.empty() && argNV.OwningStructName.empty()
+            && !argNV.IsElementAccess && !argNV.CallerName.empty()
+            && !compiler->HasTypeAnnotation(argNV.TypeAndValue.TypeName, "unique")
+            && compiler->IsLoweredCFlatOnlyStruct(argNV.TypeAndValue.TypeName)
+            && compiler->HasForeignNontrivialCxxField(argNV.TypeAndValue.TypeName))
+            for (const auto& [name, candidates] : compiler->functionTable)
+            {
+                const std::string qualifiedOperator = "." + binaryOperatorOperand->Name;
+                if (name != binaryOperatorOperand->Name && !name.ends_with(qualifiedOperator))
+                    continue;
+                for (const auto& candidate : candidates)
+                {
+                    if (candidate.IsCxx || candidate.IsMethod || candidate.Parameters.size() != 2)
+                        continue;
+                    const auto& param = candidate.Parameters[binaryOperatorOperand->ParameterIndex];
+                    if (compiler->ResolveTypeAlias(param.TypeName)
+                        != compiler->ResolveTypeAlias(argNV.TypeAndValue.TypeName))
+                        continue;
+                    if (!binaryOperatorOperand->IsAdditive && binaryOperatorOperand->ParameterIndex == 1)
+                    {
+                        const auto& leftParam = candidate.Parameters[0];
+                        const std::string leftParamType = compiler->ResolveTypeAlias(leftParam.TypeName);
+                        const bool leftParamMatches = !otherOperandType.empty()
+                            ? leftParamType == otherOperandType
+                                || CxxScalarPromotesTo(leftParamType, otherOperandType)
+                            : leftParam.IsPrimitive() && !leftParam.Pointer && !leftParam.ElemPointer
+                                && !leftParam.IsAlias && !leftParam.IsCxxRef() && !leftParam.IsRvalueRef;
+                        if (!leftParamMatches) continue;
+                    }
+                    if (param.Pointer || param.IsAlias || param.IsCxxRef() || param.IsRvalueRef)
+                        hasReferenceOperatorParam = true;
+                    else
+                        hasByValueOperatorParam = true;
+                }
+            }
+        const bool deferLoweredOperatorMove = hasByValueOperatorParam
+            && !hasReferenceOperatorParam;
+        const bool deferLoweredBraceMove = ctx == loweredBraceMoveSite_
+                && argNV.Storage != nullptr && argNV.Storage != loweredBraceMoveDestination_
+                && !argNV.TypeAndValue.Pointer
+                && compiler->ResolveTypeAlias(argNV.TypeAndValue.TypeName)
+                    == compiler->ResolveTypeAlias(loweredBraceMoveTypeName_)
+                && compiler->NeedsCxxLoweringType(argNV.TypeAndValue.TypeName);
 
         // move on a named struct value type: capture the value, then zero the source storage
         // to leave it in a "moved-from" (default) state - enables safe delete[n] on the source.
@@ -3871,6 +4070,21 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
                         LogErrorContext(ctx, refusal);
                         return {};
                     }
+                }
+
+                if (deferLoweredOperatorMove)
+                {
+                    // The infix by-value path needs the live slot to move its C++ fields after selection.
+                    // Mark now so a later use of the same name (move a + a) is diagnosed. Clear the
+                    // identifier position so the returned live slot is not re-checked as a moved read.
+                    compiler->MarkVariableMoved(argNV.CallerName);
+                    argNV.IdentifierLine = 0;
+                    argNV.IdentifierColumn = 0;
+                    argNV.Primary = ptrVal;
+                    argNV.TypeAndValue.IsMove = true;
+                    argNV.IsExplicitMove = true;
+                    argNV.IsRvalue = true;
+                    return argNV;
                 }
 
                 if (deferLoweredBraceMove)
@@ -4798,6 +5012,24 @@ bool MainListener::ResolveTransparentAnonField(
             }
         }
         out.TypeAndValue = leafField;
+        out.IsCxxFunctionReferenceValue = leafField.IsFunctionPointer
+            && (leafField.IsAlias || leafField.IsRvalueRef || leafField.IsCxxRef())
+            && !leafField.IsCxxRefToPointer
+            && compiler->IsCxxRecord(compiler->ResolveTypeAlias(structVar.TypeAndValue.TypeName));
+        if (out.IsCxxFunctionReferenceValue && out.Primary != nullptr)
+        {
+            LLVMBackend::TypeAndValue referent = leafField;
+            referent.Pointer = leafField.PointerDepth >= 1;
+            referent.ElemPointer = leafField.PointerDepth >= 2;
+            referent.IsAlias = false;
+            referent.IsRvalueRef = false;
+            referent.IsCxxRefToPointer = false;
+            referent.DropCxxRef();
+            out.Storage = out.Primary;
+            out.BaseType = compiler->GetType(referent);
+            out.UnionFieldType = nullptr;
+            out.TypeAndValue = referent;
+        }
         out.TypeAndValue.ParentVariableName = structVar.TypeAndValue.VariableName;
         out.OwningStructName = structVar.TypeAndValue.TypeName;
         out.FieldName = fieldName;

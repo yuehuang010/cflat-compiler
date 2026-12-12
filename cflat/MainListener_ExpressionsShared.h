@@ -340,6 +340,15 @@ inline std::string CxxLiteralOperandIdentity(antlr4::ParserRuleContext* operand)
         return std::string();
     return LLVMBackend::LiteralIdentityForOverload(operand->getText());
 }
+inline void StampOverloadLiteralIdentity(LLVMBackend::NamedVariable& argument,
+                                         antlr4::ParserRuleContext* operand)
+{
+    if (operand == nullptr) return;
+    const std::string text = operand->getText();
+    argument.LiteralIdentity = LLVMBackend::LiteralIdentityForOverload(
+        text, &argument.LiteralIdentitySuffixed);
+    argument.LiteralSigned = LLVMBackend::LiteralTextHasSign(text);
+}
 // A float literal operand keeps its spelling type (2.5f float, 2.5 double): CFlat stores both as float.
 inline void StampFloatLiteralIdentity(LLVMBackend::TypedValue& lv, antlr4::ParserRuleContext* operand)
 {

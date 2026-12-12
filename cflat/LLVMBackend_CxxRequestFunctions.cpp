@@ -2062,11 +2062,14 @@ bool LLVMBackend::IsCxxFunctionDesignatorArgument(const NamedVariable& arg) cons
 // A value-producing call whose C++ result is a function reference: Primary is the code address.
 bool LLVMBackend::IsCxxFunctionCallResultArgument(const NamedVariable& arg) const
 {
-        if (arg.Storage != nullptr || !llvm::isa_and_nonnull<llvm::CallBase>(arg.Primary))
-            return false;
+        const llvm::CallBase* call = llvm::dyn_cast_or_null<llvm::CallBase>(arg.Primary);
+        if (call == nullptr)
+            if (const auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(arg.Primary))
+                call = llvm::dyn_cast<llvm::CallBase>(load->getPointerOperand());
+        if (call == nullptr) return false;
         // The callee's declared return decides: a C++ `R (&)(A)` return (a pointer-typed function
         // value marked as a reference), never a CFlat function<> or a `R (*)(A)` return.
-        const auto* callee = llvm::cast<llvm::CallBase>(arg.Primary)->getCalledFunction();
+        const auto* callee = call->getCalledFunction();
         const FunctionSymbol* symbol = callee != nullptr ? FindSymbolForFunction(callee) : nullptr;
         // A reference to a function POINTER (`R (*&)(A)`) is no function reference.
         return symbol != nullptr && symbol->IsCxx && symbol->ReturnType.IsFunctionPointer
@@ -2079,6 +2082,8 @@ bool LLVMBackend::IsCxxFunctionCallResultArgument(const NamedVariable& arg) cons
 bool LLVMBackend::IsCxxFunctionReferenceArgument(const NamedVariable& arg) const
 {
         if (IsCxxFunctionDesignatorArgument(arg) || IsCxxFunctionCallResultArgument(arg))
+            return true;
+        if (arg.IsCxxFunctionReferenceValue)
             return true;
         if (arg.Storage == nullptr)
             return false;
@@ -3628,12 +3633,26 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                     continue;
                 }
                 if (braceType.empty()) return noMatch("brace arguments must contain scalar values of one type");
+                // CREFID: the aggregate this list initializes - the parameter's own type, or an
+                // explicit type argument naming the parameter's template parameter.
+                std::string braceAggregate = rawParameter != nullptr ? StripCxxRefAndCv(*rawParameter)
+                                                                     : std::string();
+                for (size_t k = 0; k < selected->typeParameterNames.size() && !braceAggregate.empty(); ++k)
+                    if (selected->typeParameterNames[k] == braceAggregate)
+                    {
+                        std::string explicitSpelling;
+                        braceAggregate = k < explicitArgs.size() && !explicitArgs[k].starts_with("#")
+                                && CxxTemplateArgSpellingForCflatType(explicitArgs[k], explicitSpelling)
+                            ? explicitSpelling : std::string();
+                        break;
+                    }
                 std::string braceCall = "{";
                 for (size_t element = 0; element < brace->elements.size(); ++element)
                 {
                     if (element != 0) braceCall += ", ";
                     const std::string parameter = "p" + std::to_string(flatParameterIndex++);
-                    parameterSpellings.push_back(braceType);
+                    parameterSpellings.push_back(CxxBraceElementParameterSpelling(
+                        brace->elements[element], braceType, braceAggregate, element));
                     braceCall += parameter;
                 }
                 braceCall += "}";
@@ -4115,7 +4134,9 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                 hashKey += std::to_string(brace.elements.size());
                 hashKey += braceElementSpelling(brace, {});
             }
-            return std::format("__cflat_tpl_{:016x}", HashWrapperKey(hashKey));
+            const std::string name = std::format("__cflat_tpl_{:016x}", HashWrapperKey(hashKey));
+            cxxDiagnosticWrappers_[name] = { lookupName, std::string() };  // diagnostics only
+            return name;
         };
         auto makeWrapperInput = [&](const std::string& name, const std::vector<std::string>& calls,
                                     const std::string& helperPreamble = std::string()) {
@@ -7450,6 +7471,14 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                     continue;
                 }
                 const bool cxxRvalue = !IsProvenCxxScalarLvalue(arg);
+                // CREFID: a const scalar lvalue (a brace element of a C++ const object) binds as const.
+                if (movedBraceElement && !cxxRvalue && !spelling.ends_with(" &") && !type.Pointer
+                    && !spelling.starts_with("const ")
+                    && (IsCxxConstScalarSource(arg) || type.IsConstObject()))
+                {
+                    spelling = "const " + spelling;
+                    constSpelled = true;
+                }
                 if (!cxxRvalue && !spelling.ends_with(" &")) spelling += " &";
                 const bool xvalue = cxxRvalue && !spelling.ends_with(" &");
                 const std::string parameter = "p" + std::to_string(parameterIndex);
@@ -8695,7 +8724,8 @@ LLVMBackend::CxxPointerArgumentFit LLVMBackend::ClassifyCxxPointerArgument(const
     };
     if (functionReference)
     {
-        if (!designator) return notViable;
+        if (!designator && !IsCxxFunctionCallResultArgument(arg)
+            && !arg.IsCxxFunctionReferenceValue) return notViable;
         return functionSignatureFit();
     }
     if (nestedReturn) return functionSignatureFit();
@@ -9172,7 +9202,13 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
                     }
                 }
                 // A backed list converts each element itself, so mixed scalars are fine.
-                if (!brace.elements.empty()
+                // NESTAGG: a nested list into a by-value aggregate is formed per leaf (wrapper).
+                std::string nestedProbe;
+                const bool nestedAggregate = brace.hasNestedBraceElements
+                    && effectiveKind == CxxBraceContainerKind::PointerPairClass && !brace.elements.empty()
+                    && CxxAggregateFieldCtype(StripCxxRefAndCv(targetParameter), brace.elements.size() - 1,
+                                              nestedProbe);
+                if (!brace.elements.empty() && !nestedAggregate
                     && !classElementsNeedConversion(brace, targetParameter)
                     && CxxBraceElementSpelling(brace, targetParameter).empty()
                     && scalarBackedElement(brace, targetParameter).empty())
@@ -10275,6 +10311,16 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
         };
         std::vector<std::string> parameterSpellings;
         std::vector<std::string> callArguments;
+        std::vector<CxxDiagnosticWrapper::Slot> diagnosticSlots;
+        auto recordDiagnosticSlots = [&](size_t first, size_t last, size_t argumentIndex) {
+            if (first == last) return;
+            if (diagnosticSlots.size() < last) diagnosticSlots.resize(last);
+            const size_t userArgument = argumentIndex + (selected.instance ? 0u : 1u);
+            const std::string parameterName = argumentIndex < selected.paramNames.size()
+                ? selected.paramNames[argumentIndex] : std::string();
+            for (size_t index = first; index < last; ++index)
+                diagnosticSlots[index] = { userArgument, parameterName };
+        };
         std::map<size_t, std::pair<size_t, size_t>> classWrapperParams;
         // Backed scalar lists: argument index -> (thunk parameter index, element spelling).
         std::map<size_t, std::pair<size_t, std::string>> scalarBackedParams;
@@ -10304,6 +10350,7 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
         }
         for (size_t i = selected.instance ? 1u : 0u; i < arguments.size(); ++i)
         {
+            const size_t diagnosticSlotStart = flatParameterIndex;
             const auto* brace = braceForArgument(i);
             if (brace != nullptr)
             {
@@ -10360,8 +10407,37 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
                             listType, il, "p" + std::to_string(dataIndex),
                             std::to_string(brace->elements.size()));
                         callArguments.push_back(listType + "(" + il + ")");
+                        recordDiagnosticSlots(diagnosticSlotStart, flatParameterIndex, i);
                         continue;
                     }
+                }
+                // NESTAGG: a nested brace list into a by-value aggregate: each leaf is a wrapper
+                // parameter, and the wrapper's braces nest as the source's do.
+                if (brace->hasNestedBraceElements
+                    && CxxBraceContainerKindOf(targetParameter) == CxxBraceContainerKind::Unsupported)
+                {
+                    std::string nestedError;
+                    std::string nestedCall;
+                    std::vector<NamedVariable> leaves;
+                    const size_t paramsBefore = parameterSpellings.size();
+                    const size_t indexBefore = flatParameterIndex;
+                    if (CxxNestedBraceAggregateCall(brace->elements, StripCxxRefAndCv(targetParameter),
+                            flatParameterIndex, parameterSpellings, leaves, nestedCall, nestedError))
+                    {
+                        for (auto& owned : braceArguments)
+                            if (owned.argumentIndex == brace->argumentIndex) owned.wrapperArguments = std::move(leaves);
+                        callArguments.push_back(std::move(nestedCall));
+                        recordDiagnosticSlots(diagnosticSlotStart, flatParameterIndex, i);
+                        continue;
+                    }
+                    if (!nestedError.empty())
+                    {
+                        error = nestedError;
+                        return false;
+                    }
+                    // Not provable as a per-leaf aggregate: the existing route decides, unchanged.
+                    parameterSpellings.resize(paramsBefore);
+                    flatParameterIndex = indexBefore;
                 }
                 if (brace->hasCxxClassElements)
                 {
@@ -10398,6 +10474,7 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
                                 listType, il, "p" + std::to_string(dataIndex),
                                 "p" + std::to_string(countIndex));
                             callArguments.push_back(listType + "(" + il + ")");
+                            recordDiagnosticSlots(diagnosticSlotStart, flatParameterIndex, i);
                             continue;
                         }
                         std::string braceContainer = StripCxxRefAndCv(targetParameter);
@@ -10488,6 +10565,7 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
                             callArguments.push_back(braceContainer + "(" + arrayName + ", "
                                                     + std::to_string(brace->elements.size()) + ")");
                         }
+                        recordDiagnosticSlots(diagnosticSlotStart, flatParameterIndex, i);
                         continue;
                     }
                     if (brace->hasMixedElements
@@ -10516,6 +10594,7 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
                             listType, il, "p" + std::to_string(dataIndex),
                             "p" + std::to_string(countIndex));
                         callArguments.push_back(listType + "(" + il + ")");
+                        recordDiagnosticSlots(diagnosticSlotStart, flatParameterIndex, i);
                         continue;
                     }
                     std::string braceType = CxxBraceElementSpelling(*brace, targetParameter);
@@ -10545,6 +10624,7 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
                         braceCall += "p" + std::to_string(countIndex);
                     braceCall += ")";
                     callArguments.push_back(std::move(braceCall));
+                    recordDiagnosticSlots(diagnosticSlotStart, flatParameterIndex, i);
                     continue;
                 }
                 if (const std::string element = scalarBackedElement(*brace, targetParameter);
@@ -10569,6 +10649,7 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
                         callArguments.push_back((CxxBraceTargetElementSpelling(container).empty()
                             ? std::string() : container) + "{" + il + "}");
                     scalarBackedParams[brace->argumentIndex] = { dataIndex, element };
+                    recordDiagnosticSlots(diagnosticSlotStart, flatParameterIndex, i);
                     continue;
                 }
                 std::string braceType = CxxBraceElementSpelling(
@@ -10599,7 +10680,10 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
                 for (size_t element = 0; element < brace->elements.size(); ++element)
                 {
                     if (element != 0) braceCall += ", ";
-                    parameterSpellings.push_back(braceType);
+                    parameterSpellings.push_back(CxxBraceElementParameterSpelling(
+                        brace->elements[element], braceType,
+                        CxxBraceTargetElementSpelling(braceContainer).empty() ? braceContainer : std::string(),
+                        element));
                     braceCall += "p" + std::to_string(flatParameterIndex++);
                 }
                 braceCall += "}";
@@ -10614,13 +10698,32 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
                 }
                 // CVTIE: a function-pointer spelling has no room for a trailing parameter name.
                 TypeAndValue mappedSlot;
+                const std::string& paramSpelling = selected.paramTypes[i];
+                /*
+                 * CONSTBR: a const scalar lvalue beside a brace list keeps its const at a non-const scalar `T&`
+                 * (NBCONST's rule for brace elements), so clang refuses the binding inside the wrapper.
+                 */
+                const std::string referentName = StripCxxRefAndCv(paramSpelling);
+                const bool mutableScalarRef = !paramSpelling.starts_with("const ")
+                    && paramSpelling.ends_with("&") && !paramSpelling.ends_with("&&")
+                    && paramSpelling.find('*') == std::string::npos
+                    && (IsPrimitiveTypeName(referentName)
+                        || (i < arguments.size() && CxxEnumArgumentMatchesReferent(arguments[i], referentName)));
+                if (mutableScalarRef && i < arguments.size() && !ConstSiblingSpelling(arguments[i]).empty())
+                {
+                    parameterSpellings.push_back("const " + paramSpelling);
+                    callArguments.push_back("p" + std::to_string(flatParameterIndex++));
+                    recordDiagnosticSlots(diagnosticSlotStart, flatParameterIndex, i);
+                    continue;
+                }
                 parameterSpellings.push_back(
-                    CxxSpellingIsFunctionReference(selected.paramTypes[i])
-                        || (MapCTypeToTypeAndValue(selected.paramTypes[i], mappedSlot, true)
+                    CxxSpellingIsFunctionReference(paramSpelling)
+                        || (MapCTypeToTypeAndValue(paramSpelling, mappedSlot, true)
                             && mappedSlot.IsFunctionPointer && !mappedSlot.IsAlias)
-                        ? "__typeof__(" + selected.paramTypes[i] + ")" : selected.paramTypes[i]);
+                        ? "__typeof__(" + paramSpelling + ")" : paramSpelling);
                 callArguments.push_back("p" + std::to_string(flatParameterIndex++));
             }
+            recordDiagnosticSlots(diagnosticSlotStart, flatParameterIndex, i);
         }
 
         std::string targetCall = selected.instance
@@ -10645,6 +10748,10 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
                                                        ? selected.paramTypes[brace.parameterIndex] : std::string());
         }
         const std::string wrapperName = std::format("__cflat_tpl_{:016x}", HashWrapperKey(hashKey));
+        // Diagnostics only: a function wrapper has no hidden destination, so ownerType stays empty.
+        cxxDiagnosticWrappers_[wrapperName] = { ownerType.empty()
+            ? SpellFunctionSymbol(*this, functionName) : DisplayCxxClassName(ownerType) + "." + memberName,
+            std::string(), std::move(diagnosticSlots) };
         std::string wrapperSource = classWrapperParams.empty() && wrapperBodyPrefix.empty()
             && !wrapperNeedsInitializerList && !wrapperNeedsPlacementNew
             ? std::string() : "#include <cstddef>\n";
@@ -10748,7 +10855,9 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
                 == CxxBraceContainerKind::InitializerList;
             if (!brace.hasCxxClassElements
                 || (classElementsNeedConversion(brace, targetParameter)
-                    && !initializerListTarget))
+                    && !initializerListTarget)
+                || (brace.hasNestedBraceElements
+                    && CxxBraceContainerKindOf(targetParameter) == CxxBraceContainerKind::Unsupported))
                 continue;
             auto params = classWrapperParams.find(brace.argumentIndex);
             if (params == classWrapperParams.end()

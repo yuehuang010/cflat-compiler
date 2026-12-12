@@ -2206,6 +2206,8 @@ public:
         LLVMBackend::TypeAndValue TypeAndValue;
         LLVMBackend::TypeAndValue OriginalArgumentType;
         bool HasOriginalArgumentType = false;
+        // A C++ function-reference field read has become a function-pointer value.
+        bool IsCxxFunctionReferenceValue = false;
         // Monotonic local declaration order used for lifetime checks and cleanup order.
         uint64_t DeclSequence = 0;
         llvm::Type* BaseType = nullptr;  // The type of the value, even if it is a pointer.
@@ -2263,6 +2265,9 @@ public:
         // C++ identity of a built-in arithmetic result (`l + 1` is C++ `long`, typed i64 here),
         // for C++ template deduction only; native typing never reads it. Transient.
         std::string CxxArithIdentity;
+        // Compound operator literal identity used only when CFlat global and namespace sets join.
+        std::string CFlatOperatorLiteralIdentity;
+        bool CFlatOperatorLiteralIdentitySuffixed = false;
         // compile-time: the C++ literal identity before lowering narrows it (including int and
         // double for suffix-less literals). Not part of the --init cache round-trip.
         std::string LiteralIdentity;
@@ -2278,6 +2283,8 @@ public:
         // Transient: the C++ header const global whose read folded to its initializer (Storage is
         // nulled); the value still designates that named const object (CONSTREST).
         llvm::GlobalVariable* CxxFoldedConstGlobal = nullptr;
+        // Transient (CGSIB3): a ctor brace-wrapper value whose address twin the own const check proves const.
+        bool CxxOwnConstSource = false;
         // Transient: the object a `move p` pointer argument names, kept when a template request
         // marks the argument an rvalue and drops Storage (CONSTREST).
         llvm::Value* CxxMovedPointerObject = nullptr;
@@ -2552,6 +2559,7 @@ public:
         // CONSUMING param (sink/`move`/unique) or moving it out would launder ownership and double-free.
         bool IsBorrowedOwningValue = false;
         bool IsAliasBorrow = false;      // compile-time: local bound from an `alias` return - shallow-aliases storage it does not own, so its scope-exit destructor is suppressed
+        bool IsCxxFunctionReferenceValue = false; // alias local initialized by a C++ function-reference call result
         bool IsAliasReturnBorrow = false; // compile-time: alias borrow originated from an alias-return call
         // The block/function the borrow BINDING was created in. A rebind emitted in that same block
         // runs on every path that reaches scope exit, which is the only case the borrow may retire.
@@ -4692,6 +4700,8 @@ private:
     friend class CrossThreadEscapeScanner;
 
 public:
+    // SPENUM3: open only while a `<=>` probe or a `return` converts a class to a scoped enum (CxxConversionOperatorTo gate).
+    int scopedEnumTargetOpen = 0;
     bool FieldSatisfiesThreadDiscipline(const TypeAndValue& field) const;
     // Every same-name, same-arity CFlat overload whose forwarded parameter matches. Overloads
     // are not resolved yet, so the caller merges their moved paths (conservative union).
@@ -5500,6 +5510,7 @@ private:
     // CXXCALL7: a non-const arithmetic `T&` of a C++ candidate cannot bind a const T lvalue.
     // A scalar argument that is a const lvalue to C++ (a `mutable` subobject is not).
     bool IsCxxConstScalarSource(const NamedVariable& arg) const;
+    bool IsOwnConstBindingProven(const NamedVariable& arg) const;
     LLVM_ATTRIBUTE_NOINLINE bool CxxScalarReferenceDropsConst(
         const FunctionSymbol& candidate, size_t index, const NamedVariable& arg) const;
     // LREFOP: a non-const scalar `T&` of a C++ candidate cannot bind a scalar lvalue of another type.
@@ -5514,6 +5525,9 @@ private:
     bool IsCxxFoldedConstObject(const NamedVariable& arg) const;
     std::string CxxFoldedConstLvalueText(const NamedVariable& arg, const std::string& spelling,
                                          std::string constant) const;
+    void AddCxxFoldedOwnerGroup(const NamedVariable& arg, size_t owner, std::vector<size_t>& groups) const;
+    void AddCxxSymbolOwnerGroup(const std::string& name, size_t owner, std::vector<size_t>& groups) const;
+    void NoteCxxSymbolGroup(const std::string& name, size_t group);
     llvm::GlobalVariable* CxxFoldedObjectStorage(llvm::GlobalVariable* shadow);
     llvm::GlobalVariable* CxxFoldedJoinShadow(const llvm::Value* storage) const;
     bool SameCxxFoldedObjectType(llvm::GlobalVariable* a, llvm::GlobalVariable* b) const;
@@ -6267,6 +6281,8 @@ private:
     // C++ wrappers spell these constant macros by name, so clang expands them to their own type.
     std::unordered_set<std::string> cxxConstantMacroNames_;
     std::unordered_map<std::string, size_t> cxxConstantMacroOwnerGroup_;
+    // XHDR: every import group that registered a C++ header global or enum, by CFlat name.
+    std::unordered_map<std::string, std::vector<size_t>> cxxSymbolGroups_;
     bool foldingArrayDim_ = false;   // see IsFoldingArrayDim (set only around a dimension fold)
     std::unordered_set<std::string> cxxZeroIntegerMacroNames_;
     std::unordered_set<std::string> cxxLiteralZeroIntegerMacroNames_;
@@ -8942,10 +8958,28 @@ private:
         std::string probeClass;
     };
     std::unordered_map<std::string, CxxDirectRoute> cxxDirectRoutedTemplateWrappers_;
+    // Generated brace wrappers -> original argument slots and C++ type, for diagnostics only.
+    struct CxxDiagnosticWrapper
+    {
+        // Per wrapper parameter, the user argument and C++ parameter it fills (empty name if unknown).
+        struct Slot
+        {
+            size_t argument = 0;
+            std::string parameter;
+        };
+        std::string shownName;
+        std::string ownerType;
+        std::vector<Slot> slots;
+    };
+    std::unordered_map<std::string, CxxDiagnosticWrapper> cxxDiagnosticWrappers_;
     std::unordered_map<std::string, std::string> cxxDirectCalleeGetters_;
     std::unordered_map<std::string, uint64_t> cxxDirectCalleeThisAdjust_;
     // Operator selections called by the selected callee's symbol; the getter stays demanded.
     std::unordered_map<std::string, std::string> cxxDirectCalleeSymbols_;
+    // Diagnostics only: the 1-based position the user wrote for parameter i, and the name to show
+    // for it. A registered wrapper's p0 is the hidden destination; its element names are never pN.
+    size_t CxxShownArgumentPosition(const FunctionSymbol& callee, size_t paramIndex) const;
+    std::string CxxShownParameterName(const FunctionSymbol& callee, size_t paramIndex) const;
     std::string CxxConstPointerArgumentError(size_t argumentIndex,
                                              const std::string& argumentName,
                                              const std::string& parameterName,
@@ -9017,6 +9051,25 @@ private:
     bool CxxClassHasNoConversion(const std::string& type);
     // The C++ type a braced scalar element is ranked as (literal/declared type, enum promotion).
     std::string CxxBraceElementIdentity(const NamedVariable& element) const;
+    // NBCONST: the by-value wrapper parameter for one scalar brace element; a const source stays `const T`.
+    // CREFID: an lvalue element of element `index` of `aggregate` whose member is `T&` / `const T&` is `T &`.
+    std::string CxxBraceElementParameterSpelling(const NamedVariable& element, const std::string& spelling,
+                                                 const std::string& aggregate = {}, size_t index = 0) const;
+    // CONSTBR: "const " when a plain sibling argument is a const scalar lvalue (NBCONST's source test), else empty.
+    std::string ConstSiblingSpelling(const NamedVariable& arg) const;
+    // CONSTBR: an enum argument whose C++ spelling is the declared referent `referent` (enum referents are not primitive).
+    bool CxxEnumArgumentMatchesReferent(const NamedVariable& arg, const std::string& referent) const;
+    // CREFID: element `index` of the C++ aggregate spelled `aggregate` initializes an lvalue reference
+    // member; `referent` is its unqualified referent spelling. False when not provable.
+    bool CxxAggregateElementLvalueReference(const std::string& aggregate, size_t index,
+                                            std::string& referent) const;
+    // NESTAGG2: the C++ spelling of subobject `index`, with bases before fields; false if unprovable.
+    bool CxxAggregateFieldCtype(const std::string& aggregate, size_t index, std::string& ctype,
+                                bool allowBases = true) const;
+    // NESTAGG2: recursively maps nested aggregate leaves to wrapper parameters.
+    bool CxxNestedBraceAggregateCall(const std::vector<NamedVariable>& elements, const std::string& aggregate,
+                                     size_t& parameterCounter, std::vector<std::string>& parameterSpellings,
+                                     std::vector<NamedVariable>& leaves, std::string& braceCall, std::string& error);
     bool CxxRecordHasForwardingCtorTemplate(const std::string& typeName) const;
     // FWDTPL: no non-template constructor fits this paren brace call; a constructor template is the shape.
     bool CxxBraceCtorUsesTemplateShape(const std::string& typeName, size_t argumentCount,
@@ -9027,7 +9080,8 @@ private:
                                     std::vector<NamedVariable>& arguments,
                                     std::vector<CxxBraceArgument>& braceArguments,
                                     std::string& wrapperName,
-                                    std::string& error);
+                                    std::string& error,
+                                    bool ownConstChecked = false);
     // An imported unscoped enumerator or integer macro as a bare integer literal, else empty.
     std::string CxxImportedConstantLiteral(const NamedVariable& element) const;
     void RecordCxxConstantBraceElement(NamedVariable& element, llvm::Value* value);
@@ -9054,6 +9108,8 @@ private:
                                           size_t sourceArgumentCount = 0);
     bool CxxBraceDeferredParameterSpelling(const TypeAndValue& type,
                                            std::string& spelling) const;
+    bool CxxOpaqueCflatPointerSpelling(const TypeAndValue& type,
+                                       std::string& spelling) const;
     bool CxxPointerTypeSpelling(const TypeAndValue& type, std::string& spelling) const;
     bool SpellCxxBraceDeferredConstruction(const NamedVariable& construction, size_t& nextParameter,
                                            std::vector<std::string>& parameterTypes,
@@ -9076,7 +9132,14 @@ private:
                                     const std::string& fieldName,
                                     std::string& spelling,
                                     bool* isReference = nullptr) const;
+    bool CxxRecordDeclaresMember(const std::string& typeName, const std::string& memberName) const;
+    bool CxxDirectRecordFieldTypeSpelling(const std::string& typeName,
+                                          const std::string& fieldName,
+                                          std::string& spelling) const;
     size_t CxxAggregateBaseCount(const std::string& typeName) const;
+    // AGSMOVE: the by-value member a C++20 paren-aggregate `T(args)` element `index` initializes.
+    bool CxxParenAggregateValueMember(const std::string& typeName, size_t index, size_t arity,
+                                      TypeAndValue& member);
     std::string CxxAggregateBaseTypeAt(const std::string& typeName, size_t index) const;
     size_t CxxAggregateBaseFieldCountAt(const std::string& typeName, size_t index) const;
     std::string CxxAggregateFlattenedFieldNameAt(const std::string& typeName,
@@ -9835,7 +9898,7 @@ private:
     static std::string ConstIntValueSuffix(const std::string& typeName, long long value);
 
     void RegisterCEnums(const std::vector<CEnumEntry>& enums, const std::string& fileForLsp,
-                        bool cxxBoundary);
+                        bool cxxBoundary, size_t ownerGroup = static_cast<size_t>(-1));
     // One C++ namespace-member name as bound by an import: what it denotes and which header
     // bound it. Separately imported headers are separate TUs, so clang never sees a cross-header
     // `using` conflict; CheckCxxNamespaceConflicts diagnoses it at registration instead.
@@ -9861,7 +9924,8 @@ private:
                                     const std::string& fileForLsp);
     bool MakeOpaqueFieldBlob(const CRecordFieldEntry& f, DeclTypeAndValue& out) const;
 
-    void RegisterCGlobals(const std::vector<CGlobalEntry>& globals, const std::string& fileForLsp);
+    void RegisterCGlobals(const std::vector<CGlobalEntry>& globals, const std::string& fileForLsp,
+        size_t ownerGroup = static_cast<size_t>(-1));
     bool CompleteIncompleteCArrayGlobal(const CGlobalEntry& e);
     bool RefuseCxxAnonEnumeratorClash(const std::string& name, const std::string& anonFile,
                                       const std::string& otherFile);
@@ -14660,7 +14724,8 @@ public:
         const std::vector<std::pair<std::vector<NamedVariable>, FunctionSymbol>>& candidates,
         std::vector<FunctionSymbol>* tiedOut = nullptr, CxxPreferredOverload* preferredOut = nullptr,
         bool* selectedPerfectOut = nullptr, bool reportNullPointerTemplateAmbiguity = false,
-        bool rankEnumToIntegerAsConversion = false);
+        bool rankEnumToIntegerAsConversion = false,
+        bool rankNativeMemberFreeOperators = false);
     bool ConvertTupleArgument(NamedVariable& argument, const TypeAndValue& parameter);
     std::optional<int> TupleLiteralElementCost(const NamedVariable& argument,
                                                const TypeAndValue& parameter, bool cxx);
@@ -14780,7 +14845,13 @@ public:
                                               const std::vector<antlr4::ParserRuleContext*>* argumentContexts = nullptr,
                                               const std::string& writtenOperatorForDiagnostic = {},
                                               const std::string& rewrittenCandidateOperatorForDiagnostic = {},
-                                              const FunctionSymbol* requiredCandidate = nullptr);
+                                              const FunctionSymbol* requiredCandidate = nullptr,
+                                              bool detectNativeMemberFreeOperatorTie = false,
+                                              const std::string& nativeOperatorForDiagnostic = {},
+                                              const NamedVariable* nativeOperatorFreeReceiver = nullptr);
+    llvm::Value* CreateOverloadedNativeOperatorCall(const std::string& functionName,
+                                                     const std::vector<NamedVariable>& arguments,
+                                                     const std::string& op);
 
     llvm::Function* GetFunction(const std::string& functionName);
 
@@ -17034,7 +17105,14 @@ public:
     // 404: a const pointer object keeps its const on the direct-brace ctor wrapper (VOLCV4).
     // 405: VOLCV4 (404) and TDCONST (403) wrapper spellings combined.
     // 410: C++ `R (&)(A)` constructor parameters take the FNREFARG whitelist on brace, paren and temp wrappers (FNREFCTOR).
-    static constexpr int kCHeaderCacheVersion = 410;
+    // 421: paren C++ constructor brace-list wrappers spell unmapped CFlat record pointers as void* (KTPAR).
+    // 423: a nested brace element bound to an aggregate's `T&` / `const T&` member crosses by reference (CREFID).
+    // 424: a const scalar sibling beside a brace list keeps its const at a mutable scalar `T&` wrapper parameter (CONSTBR).
+    // 429: ctor wrappers leave a source the own const check proves (folded/const global) at `T&` (CGSIB3).
+    // 430: ctor wrapper sibling after a brace skipped its parameter slot (DECLREF).
+    // 433: direct-brace ctor wrappers preserve const-ref sibling object identity (DBRREF).
+    // 436: folded header const globals bind by reference, and their owner groups join the TU (XHDR).
+    static constexpr int kCHeaderCacheVersion = 436;
     static std::string CompilerBuildStamp();
     static std::string EffectiveBuildStamp();
     // THE switch for "the compiler build is part of cache entry validity": header/request

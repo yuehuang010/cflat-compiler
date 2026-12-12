@@ -2,6 +2,33 @@
 // one candidate set and clang reports the call ambiguous; CFlat refuses it too.
 import cpp "cpp_mix7_operator_rank.hpp";
 
+namespace OpnsTie { struct QT { int v = 1; }; int operator%(QT a, int b) { return 1; }
+int operator&(int a, QT b) { return 1; }
+int operator<<(int a, QT b) { return 1; }
+int operator>>(int a, QT b) { return 1; }
+int operator==(int a, QT b) { return 1; }
+}
+int operator%(OpnsTie.QT a, int b) { return 2; }
+int operator&(int a, OpnsTie.QT b) { return 2; }
+int operator<<(int a, OpnsTie.QT b) { return 2; }
+int operator>>(int a, OpnsTie.QT b) { return 2; }
+int operator==(int a, OpnsTie.QT b) { return 2; }
+namespace OpnsConvTie { struct QT { int v = 1; }; QT operator%(QT a, long b) { return a; } }
+OpnsConvTie.QT operator%(OpnsConvTie.QT a, long b) { return a; }
+namespace OpnsMemberFreeTie {
+    struct QT {
+        int v = 0;
+        int operator%(int b) { return 400; }
+        int operator<<(int b) { return 410; }
+        QT operator+=(int b) { QT r = { v = 420 }; return r; }
+        bool operator==(int b) { return true; }
+    };
+}
+int operator%(OpnsMemberFreeTie.QT a, int b) { return 200; }
+int operator<<(OpnsMemberFreeTie.QT a, int b) { return 210; }
+OpnsMemberFreeTie.QT operator+=(OpnsMemberFreeTie.QT a, int b) { return a; }
+bool operator==(OpnsMemberFreeTie.QT a, int b) { return false; }
+
 extern int main()
 {
     mix7op.X mix7X = default;
@@ -14,6 +41,40 @@ extern int main()
     mix7T.v = 1;
     expect_error("use of overloaded operator '+=' is ambiguous") {
         int r = mix7T += 1;
+    }
+    // CFlat: a struct-left operator in the operand's namespace and one at global scope tie the same way.
+    OpnsTie.QT tq = default;
+    expect_error("use of overloaded operator '%' is ambiguous") {
+        int r = tq % 2;
+    }
+    OpnsConvTie.QT qct = default;
+    expect_error("use of overloaded operator '%' is ambiguous") {
+        int r = qct % 2;
+    }
+    OpnsMemberFreeTie.QT mft = default;
+    expect_error("use of overloaded operator '%' is ambiguous") {
+        int r = mft % 2;
+    }
+    expect_error("use of overloaded operator '<<' is ambiguous") {
+        int r = mft << 2;
+    }
+    expect_error("use of overloaded operator '+=' is ambiguous") {
+        OpnsMemberFreeTie.QT r = mft += 2;
+    }
+    expect_error("use of overloaded operator '==' is ambiguous") {
+        bool r = mft == 2;
+    }
+    // Literal-left identical (int, QT) pair: the literal ranks as int in both sets (clang: ambiguous).
+    expect_error("use of overloaded operator '&' is ambiguous") {
+        int r = 2 & tq;
+    }
+    // Literal-left identical (int, QT) pair: the literal ranks as int in both sets (clang: ambiguous).
+    expect_error("use of overloaded operator '<<' is ambiguous") {
+        int r = 2 << tq;
+    }
+    // Literal-left identical (int, QT) pair: the literal ranks as int in both sets (clang: ambiguous).
+    expect_error("use of overloaded operator '>>' is ambiguous") {
+        int r = 2 >> tq;
     }
     return 0;
 }

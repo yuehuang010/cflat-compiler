@@ -274,6 +274,24 @@ inline int tr_moves() { return trMoves; }
 inline int tr_dtors() { return trDtors; }
 }
 
+// AGSMOVE (301720-301739): C++20 paren-aggregate elements build their class members in place.
+namespace agsmoveq
+{
+inline int seq = 0;
+struct Ags2 { refdiagq::Tr a; refdiagq::Tr b; };
+struct Out { refdiagq::Ags a; int z; };
+struct Dm { refdiagq::Tr t; int k = 9; };
+inline int f() { seq = seq * 10 + 2; return 3; }
+inline int g() { seq = seq * 10 + 3; return 4; }
+inline void reset() { seq = 0; refdiagq::tr_reset(); }
+inline int order() { return seq; }
+// A construction sibling runs its constructor in element order ([dcl.init.aggr]).
+struct Lg { int v; Lg(int i) : v(i) { seq = seq * 10 + i; } Lg(const Lg& o) : v(o.v) {} Lg(Lg&& o) : v(o.v) {} ~Lg() {} };
+struct Conv { int x; Conv(int v) : x(v) { seq = seq * 10 + v; } operator int() const { return x * 10; } };
+struct AgC { Lg a; int b; };
+struct AgC2 { int b; Lg a; };
+}
+
 // REFDIAG: brace elision (`{ 1, 2, 5 }`) gives one element per scalar, so the int& member is element 3.
 struct RefdiagIn { int a; int b; };
 struct RefdiagOE { RefdiagIn in; int& r; int z; };
@@ -312,6 +330,14 @@ struct HR { int (*&pr)(int); };
 inline HR ghr{ fp1 };
 inline int (*&getpr())(int) { return fp1; }
 inline int ap(const AP& a) { return a.p(3) * 10 + a.k; }
+inline int takep(int (*p)(int)) { return p(3); }
+inline int taker(int (&r)(int)) { return r(3); }
+// APGARF: a function-reference member at offset zero of a C++ global; its read must not load code bytes.
+struct ARF { int (&f)(int); int k; };
+inline ARF gar{ f1, 1 };
+// APGARF r3: an object-reference global (not a function reference) for the write-through leg.
+inline int gobjint = 5;
+inline int& gobjref = gobjint;
 // A function-reference member at a non-zero offset of a C++ global is a stored function reference (FNREFCTOR r3).
 struct AR2 { int k; int (&f)(int); };
 inline AR2 gar2{ 1, g1 };
@@ -327,4 +353,14 @@ inline OUT0 gout0{ { g1 } };
 inline AR2 garr[2]{ { 1, f1 }, { 2, g1 } };
 struct CH { char c; CC m; };
 inline CH gch{ 'x', CC(g1) };
+struct HRR { int k; int (&&f)(int); };
+inline HRR ghrr{ 1, g1 };
+struct VB { int (&f)(int); };
+struct DV : virtual VB { int k; DV() : VB{ g1 }, k(1) {} };
+inline DV gdv;
+struct AN { int k; struct { int (&f)(int); } s; };
+inline AN gan{ 1, { g1 } };
+// Function-reference members of prvalue objects (FNREFMEM r4).
+inline IN mkin() { return { 2, g1 }; }
+inline AN mkan() { return gan; }
 }

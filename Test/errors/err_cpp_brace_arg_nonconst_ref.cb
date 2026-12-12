@@ -1,5 +1,7 @@
 import cpp "cpp_krseg.hpp";
+struct TplPh { int x; };
 struct Hf { int f = 0; };
+const int cgsibDeclGlobal = 5;
 
 // A braced list is a temporary: it never binds a non-const lvalue reference parameter.
 extern int main()
@@ -7,6 +9,21 @@ extern int main()
     expect_error("cannot bind to an initializer list temporary") {
         int y = 5;
         int r = cpp_krseg.KrsegBaFreeLr({y, {1, 2}});
+    }
+    expect_error("argument 1 of 'cpp_dbname.RefAggregate': the const 'int' value cannot bind the non-const reference parameter 'value'") {
+        cpp_dbname.RefAggregate value{cpp_dbname.get_read_only_value().value};
+    }
+    expect_error("argument 1 of 'cpp_dbname.RefAggregate': the const 'int' value cannot bind the non-const reference parameter 'value'") {
+        cpp_dbname.RefAggregate* value = new cpp_dbname.RefAggregate{cpp_dbname.get_read_only_value().value};
+    }
+    expect_error("argument 1 of 'cpp_dbname.RefAggregate': the const 'int' value cannot bind the non-const reference parameter 'value'") {
+        int value = cpp_dbname.take_ref_aggregate({cpp_dbname.get_read_only_value().value});
+    }
+    expect_error("argument 1 of 'nestagg.OutM': the const 'int' value cannot bind the non-const reference parameter") {
+        nestagg.setM({{nestagg.getro().value}, 2}, 9);
+    }
+    expect_error("argument 2 of 'cpp_dbname.RefAggregate2': the const 'int' value cannot bind the non-const reference parameter 'value'") {
+        cpp_dbname.RefAggregate2 v{1, cpp_dbname.get_read_only_value().value};
     }
     // BRREF r2: a CFlat pointer converted to void* is a prvalue; it never binds a `void *&` parameter.
     expect_error("C++ brace constructor call 'cpp_krseg.KrsegVpRef' does not match") {
@@ -27,5 +44,125 @@ extern int main()
     expect_error("argument types (initializer list)") {
         int r = bracename.by_value({bracename.owner.value});
     }
+    // TPLNAME: the generated __cflat_tpl_ ctor wrapper is shown as its owner class.
+    expect_error("no overload of 'tplname.IP' matches the given arguments") {
+        TplPh* ph = new TplPh{x = 1};
+        tplname.IP ip = tplname.IP(ph, {1});
+    }
+    expect_error("tplname.IP(<generated wrapper: parameters omitted>)") {
+        TplPh* ph = new TplPh{x = 1};
+        tplname.IP ip = tplname.IP(ph, {1});
+    }
+    // R2: a constructor wrapper names the constructor's parameter and the user's argument position.
+    expect_error("'k' of 'tplname.C2' is a non-const lvalue reference and cannot bind an rvalue") {
+        tplname.C2 c = tplname.C2({1}, 5);
+    }
+    expect_error("argument 2 of C++ constructor 'tplname.C2': binding drops 'const' qualifier for reference type 'int&'") {
+        const int ck = 5;
+        tplname.C2 c = tplname.C2({1}, ck);
+    }
+    // CGSIB3: the declaration route words the refusal for a folded C++ const global and a CFlat const global too.
+    expect_error("argument 2 of C++ constructor 'cgsib.C2': binding drops 'const' qualifier for reference type 'int&'") {
+        cgsib.C2 c = cgsib.C2({1}, cgsib.kc);
+    }
+    expect_error("argument 2 of C++ constructor 'cgsib.C2': binding drops 'const' qualifier for reference type 'int&'") {
+        cgsib.C2 c = cgsib.C2({1}, cgsibDeclGlobal);
+    }
+    // CANDLIST: a generated wrapper candidate never lists its own parameters (hidden destination, flattened slots).
+    expect_error("tplname.C2(<generated wrapper: parameters omitted>)") {
+        long cl = 5;
+        int cv = tplname.C2({1}, cl).v;
+    }
+    expect_error("tplname.Q(<generated wrapper: parameters omitted>)") {
+        long ql = 5;
+        int qv = tplname.Q({1, 2}, ql).v;
+    }
+    expect_error("cgsib.fb(<generated wrapper: parameters omitted>)") {
+        long fl = 5;
+        int fv = cgsib.fb({1}, fl);
+    }
     return 0;
+}
+
+// NBCONST: a const scalar through a nested brace never binds the by-value aggregate's `int&` member
+// (clang: binding drops 'const'), on the constructor, template, overloaded-call and new routes alike.
+expect_error("C++ brace constructor call 'nbconst.Ctor' does not match") {
+    int NbconstCtor() { nbconst.Ctor v = nbconst.Ctor({nbconst.get().value}); return v.v; }
+}
+expect_error("C++ brace constructor call 'nbconst.Ctor' does not match") {
+    int NbconstCtorConstLocal() { const int c = 5; nbconst.Ctor v = nbconst.Ctor({c}); return v.v; }
+}
+expect_error("C++ brace constructor call 'nbconst.Ctor' does not match") {
+    int NbconstNew() { nbconst.Ctor* p = new nbconst.Ctor({nbconst.get().value}); return p.v; }
+}
+expect_error("no instantiation of C++ function template 'nbconst.ttake<nbconst.Ref>'") {
+    int NbconstTemplate() { return nbconst.ttake<nbconst.Ref>({nbconst.get().value}); }
+}
+expect_error("C++ brace argument call 'nbconst.take2' does not match") {
+    int NbconstOverloaded() { return nbconst.take2({nbconst.get().value}); }
+}
+
+// CONSTBR: a const scalar PLAIN sibling beside a brace list never binds a non-const `T&` of the callee
+// (clang: binding drops 'const'); the wrapper keeps the const so clang refuses inside it.
+const int cgsibCflatGlobal = 5;
+struct CgsibConstMember { const int m; };
+expect_error("C++ brace argument call 'cgsib.fb' does not match") {
+    int CgsibFreeCppGlobal() { return cgsib.fb({1}, cgsib.kc); }
+}
+expect_error("C++ brace argument call 'cgsib.fb' does not match") {
+    int CgsibFreeCflatLocal() { const int c = 5; return cgsib.fb({1}, c); }
+}
+expect_error("C++ brace argument call 'cgsib.fb' does not match") {
+    int CgsibFreeCflatGlobal() { return cgsib.fb({1}, cgsibCflatGlobal); }
+}
+expect_error("C++ brace argument call 'cgsib.fb' does not match") {
+    int CgsibFreeConstMember() { CgsibConstMember s = {m = 5}; return cgsib.fb({1}, s.m); }
+}
+expect_error("C++ brace argument call 'cgsib.MR.m' does not match") {
+    int CgsibMethod() { cgsib.MR mr = {}; return mr.m({1}, cgsib.kc); }
+}
+expect_error("C++ brace constructor call 'cgsib.C2' does not match") {
+    int CgsibParenCpp() { return cgsib.C2({1}, cgsib.kc).v; }
+}
+expect_error("C++ brace constructor call 'cgsib.C2' does not match") {
+    int CgsibParenCflatLocal() { const int c = 5; return cgsib.C2({1}, c).v; }
+}
+expect_error("argument 2 of C++ constructor 'cgsib.C2': binding drops 'const' qualifier for reference type 'int&'") {
+    int CgsibNew() { cgsib.C2* p = new cgsib.C2({1}, cgsib.kc); return p.v; }
+}
+
+// CONSTBR r2: a const ENUM sibling beside a brace list never binds a non-const `E&` (unscoped or scoped).
+expect_error("C++ brace argument call 'cgsib.fe' does not match") {
+    int CgsibEnumCppGlobal() { return cgsib.fe({1}, cgsib.ce); }
+}
+expect_error("C++ brace argument call 'cgsib.fe' does not match") {
+    int CgsibEnumCflatLocal() { const cgsib.E ec = cgsib.E.B; return cgsib.fe({1}, ec); }
+}
+expect_error("C++ brace argument call 'cgsib.fse' does not match") {
+    int CgsibEnumScoped() { return cgsib.fse({1}, cgsib.sce); }
+}
+expect_error("C++ brace constructor call 'cgsib.CEn' does not match") {
+    int CgsibEnumCtor() { return cgsib.CEn({1}, cgsib.ce).v; }
+}
+
+// NESTAGG2: retain C++ list-initialization narrowing and aggregate bounds refusals.
+expect_error("narrows to the C++ member's 'int'") {
+    int nestagg2DoubleNarrow = nestagg.takeOutI({{1.5}, 2});
+}
+expect_error("brace arguments must contain values of one C++ class type") {
+    long nestagg2Long = 1;
+    int nestagg2LongResult = nestagg.takeOutI({{nestagg2Long}, 2});
+}
+expect_error("brace arguments must contain values of one C++ class type") {
+    int nestagg2Int = 2;
+    int nestagg2IntResult = nestagg.takePadI({{'a', nestagg2Int}, 3});
+}
+expect_error("narrows to the C++ member's 'short'") {
+    int nestagg2ShortNarrow = nestagg.takeM3I({{'x', 5, 70000}, 3});
+}
+expect_error("too many elements in nested C++ aggregate initialization") {
+    int nestagg2TooMany = nestagg.takeOutI({{1, 2}, 3});
+}
+expect_error("only an explicit single-argument constructor") {
+    int nestagg2ExplicitCtor = nestagg.takeExplicitCtorI({{1}, 2});
 }

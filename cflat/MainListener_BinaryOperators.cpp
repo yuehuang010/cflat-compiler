@@ -563,6 +563,156 @@ static llvm::Value* WrapOrderingCodeLike(llvm::IRBuilderBase& builder, llvm::Val
         return nullptr;
 }
 
+// SPENUM: an unscoped imported C++ enum takes part in `<=>` at its backing type (clang: unsigned-backed
+// enums refuse int, signed-backed take int); scoped and non-enum names give "".
+static std::string SpaceshipEnumPromotedName(LLVMBackend* compiler, const std::string& name)
+{
+    if (name.empty() || compiler->IsScopedEnumTypeName(name)) return std::string();
+    if (compiler->CxxEnumPromotedTypeName(name).empty()) return std::string();
+    const std::string key = compiler->ResolveEnumTypeName(name);
+    const std::string backing = compiler->GetEnumBackingType(key.empty() ? name : key);
+    if (backing.empty()) return std::string();
+    // [conv.prom]: a backing type narrower than int promotes to int.
+    LLVMBackend::TypeAndValue backingType;
+    backingType.TypeName = backing;
+    llvm::Type* backingLlvm = compiler->GetType(backingType, nullptr, false);
+    if (backingLlvm != nullptr && backingLlvm->isIntegerTy() && backingLlvm->getIntegerBitWidth() < 32)
+        return std::string("int");
+    return backing;
+}
+
+static bool IsEnumScalarBuiltinOperator(const std::string& op)
+{
+    return op == "+" || op == "-" || op == "*" || op == "/" || op == "%"
+        || op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>"
+        || op == "<" || op == "<=" || op == ">" || op == ">="
+        || op == "==" || op == "!=" || op == "<=>";
+}
+
+static std::string SpaceshipEnumTypeName(LLVMBackend* compiler, const std::string& name,
+                                         bool scopedEnumResult = false)
+{
+    if (name.empty()) return std::string();
+    if (!scopedEnumResult && !compiler->IsScopedEnumTypeName(name)
+        && compiler->CxxEnumPromotedTypeName(name).empty())
+        return std::string();
+    const std::string key = compiler->ResolveEnumTypeName(name);
+    return key.empty() ? compiler->ResolveTypeAlias(name) : key;
+}
+
+static bool SpaceshipUnsignedNarrowEnum(LLVMBackend* compiler, const std::string& name)
+{
+    if (SpaceshipEnumPromotedName(compiler, name).empty()) return false;
+    const std::string key = compiler->ResolveEnumTypeName(name);
+    LLVMBackend::TypeAndValue backingType;
+    backingType.TypeName = compiler->GetEnumBackingType(key.empty() ? name : key);
+    llvm::Type* backingLlvm = compiler->GetType(backingType, nullptr, false);
+    return backingLlvm != nullptr && backingLlvm->isIntegerTy()
+        && backingLlvm->getIntegerBitWidth() < 32 && backingType.IsUnsignedInteger() != -1;
+}
+
+static bool SpaceshipEnumUsesFixedBacking(LLVMBackend* compiler, const std::string& name)
+{
+    if (SpaceshipEnumPromotedName(compiler, name).empty()) return false;
+    const std::string key = compiler->ResolveEnumTypeName(name);
+    const std::string resolved = key.empty() ? name : key;
+    return compiler->CxxEnumPromotedTypeName(resolved) == compiler->GetEnumBackingType(resolved);
+}
+
+// SPENUM2 r2: an enum whose promoted type is unsigned (clang: only then a non-negative constant is exempt).
+static bool SpaceshipEnumUnsignedPromoted(LLVMBackend* compiler, const std::string& name)
+{
+    const std::string promoted = SpaceshipEnumPromotedName(compiler, name);
+    if (promoted.empty()) return false;
+    LLVMBackend::TypeAndValue promotedType;
+    promotedType.TypeName = promoted;
+    return promotedType.IsUnsignedInteger() != -1;
+}
+
+static bool SpaceshipEnumScalarCompatible(LLVMBackend* compiler,
+    const std::string& lhsScalar, const std::string& rhsScalar,
+    const std::string& lhsEnum, const std::string& rhsEnum)
+{
+    auto promoted = [&](const std::string& name, unsigned& width, bool& isUnsigned) {
+        LLVMBackend::TypeAndValue type;
+        type.TypeName = name;
+        llvm::Type* llvmType = compiler->GetType(type, nullptr, false);
+        if (llvmType == nullptr || !llvmType->isIntegerTy() || name == "bool") return false;
+        width = llvmType->getIntegerBitWidth();
+        isUnsigned = type.IsUnsignedInteger() != -1;
+        if (width < 32) { width = 32; isUnsigned = false; }
+        return true;
+    };
+    unsigned lhsWidth = 0, rhsWidth = 0;
+    bool lhsUnsigned = false, rhsUnsigned = false;
+    if (!promoted(lhsScalar, lhsWidth, lhsUnsigned)
+        || !promoted(rhsScalar, rhsWidth, rhsUnsigned)) return false;
+    if (SpaceshipUnsignedNarrowEnum(compiler, lhsEnum)
+        || SpaceshipUnsignedNarrowEnum(compiler, rhsEnum)) return true;
+    const bool commonUnsigned = lhsWidth == rhsWidth ? (lhsUnsigned || rhsUnsigned)
+        : lhsWidth > rhsWidth ? lhsUnsigned : rhsUnsigned;
+    return !(commonUnsigned && (!lhsUnsigned || !rhsUnsigned));
+}
+
+static bool SpaceshipFixedEnumConstantOperand(LLVMBackend* compiler,
+    const std::string& lhsEnum, const std::string& rhsEnum, llvm::Value* other,
+    bool requireNonnegative = true)
+{
+    const auto* constant = llvm::dyn_cast_or_null<llvm::ConstantInt>(other);
+    return constant != nullptr && (!requireNonnegative || !constant->isNegative())
+        && ((SpaceshipEnumUsesFixedBacking(compiler, lhsEnum)
+                && SpaceshipEnumUnsignedPromoted(compiler, lhsEnum))
+            || (SpaceshipEnumUsesFixedBacking(compiler, rhsEnum)
+                && SpaceshipEnumUnsignedPromoted(compiler, rhsEnum)));
+}
+
+// SPENUM3: holds the scoped-enum conversion gate open for one `<=>` probe conversion.
+struct SpaceshipScopedEnumOpen
+{
+    LLVMBackend* compiler;
+    bool on;
+    SpaceshipScopedEnumOpen(LLVMBackend* c, bool enable) : compiler(c), on(enable)
+    {
+        if (on) ++compiler->scopedEnumTargetOpen;
+    }
+    ~SpaceshipScopedEnumOpen()
+    {
+        if (on) --compiler->scopedEnumTargetOpen;
+    }
+};
+
+// SPENUM3: the backing type a scoped enum compares at (sub-int promotes to int); "" for other names.
+static std::string ScopedEnumBackingName(LLVMBackend* compiler, const std::string& name)
+{
+    if (name.empty() || !compiler->IsScopedEnumTypeName(name)) return std::string();
+    const std::string key = compiler->ResolveEnumTypeName(name);
+    const std::string backing = compiler->GetEnumBackingType(key.empty() ? name : key);
+    if (backing.empty()) return std::string();
+    LLVMBackend::TypeAndValue backingType;
+    backingType.TypeName = backing;
+    llvm::Type* backingLlvm = compiler->GetType(backingType, nullptr, false);
+    if (backingLlvm != nullptr && backingLlvm->isIntegerTy() && backingLlvm->getIntegerBitWidth() < 32)
+        return std::string("int");
+    return backing;
+}
+
+static llvm::Value* BuildSpaceshipOrdering(LLVMBackend* compiler, llvm::IRBuilderBase& builder,
+                                            llvm::LLVMContext& context, llvm::Value* less,
+                                            llvm::Value* greater, llvm::Value* unordered,
+                                            const std::string& category) {
+        auto* i8 = llvm::Type::getInt8Ty(context);
+        llvm::Value* code = builder.CreateSelect(
+            less, llvm::ConstantInt::getSigned(i8, -1),
+            builder.CreateSelect(greater, llvm::ConstantInt::get(i8, 1),
+                                 llvm::ConstantInt::get(i8, 0)));
+        if (unordered != nullptr)
+            code = builder.CreateSelect(unordered, llvm::ConstantInt::getSigned(i8, -127), code);
+        if (llvm::StructType* shape = MainListener::OrderingCategoryStruct(compiler, category))
+            if (llvm::Value* wrapped = WrapOrderingCodeLike(builder, code, shape))
+                code = wrapped;
+        return code;
+}
+
 /*
  * A compare operand's type for the C++ class-pointer rules. A `?:` / `??` join names its class
  * and depth only on the TypedValue (JoinTernaryClassPointee), so a bare joined pointer takes it.
@@ -783,6 +933,7 @@ LLVMBackend::TypedValue MainListener::ParseEqualityExpression(CFlatParser::Equal
             lowerCoreUniqueValue(lv);
             lowerCoreUniqueValue(rv);
 
+            overloadOperandSign_ = { true, lv.isUnsigned, rv.isUnsigned };
             auto* overload = TryBinaryOperatorOverload(lv, op, rv, ctx, lv.elemType,
                                                        rv.pointerDepth, rv.elemPointer,
                                                        lv.receiverStorage, rv.receiverStorage,
@@ -845,7 +996,20 @@ LLVMBackend::TypedValue MainListener::TypedValueOfNamedOperand(LLVMBackend::Name
         // that binds the signature check.
         ResolveGenericFunctionValueOperand(namedVar, ctx);
         MaterializeNullConditionalOwningValue(namedVar, ctx);
+        llvm::Value* loaded = LoadNamedVariable(namedVar);
         bool isUnsigned = namedVar.TypeAndValue.IsUnsignedInteger() != -1;
+        if (loaded != nullptr && loaded->getType()->isIntegerTy()
+            && loaded->getType()->getIntegerBitWidth() >= 32)
+        {
+            const std::string promoted = Compiler(ctx)->CxxEnumPromotedTypeName(
+                namedVar.TypeAndValue.TypeName);
+            if (!promoted.empty())
+            {
+                LLVMBackend::TypeAndValue promotedType;
+                promotedType.TypeName = promoted;
+                isUnsigned = promotedType.IsUnsignedInteger() != -1;
+            }
+        }
         llvm::Type* elemType = nullptr;
         if (namedVar.TypeAndValue.Pointer)
         {
@@ -858,7 +1022,7 @@ LLVMBackend::TypedValue MainListener::TypedValueOfNamedOperand(LLVMBackend::Name
             if (auto* arrayType = llvm::dyn_cast_or_null<llvm::ArrayType>(namedVar.BaseType))
                 elemType = arrayType->getElementType();
         }
-        LLVMBackend::TypedValue result{ LoadNamedVariable(namedVar), isUnsigned };
+        LLVMBackend::TypedValue result{ loaded, isUnsigned };
         result.arithNarrowWidth = namedVar.ArithNarrowWidth;
         result.cxxBraceInvalidConstant = namedVar.CxxBraceInvalidConstant;
         result.isAlias = namedVar.TypeAndValue.IsAlias || namedVar.IsAliasBorrow;
@@ -1681,6 +1845,7 @@ LLVMBackend::TypedValue MainListener::ParseRelationalExpression(CFlatParser::Rel
             Compiler(ctx)->AdjustCxxClassPointerCompare(CxxCompareOperandType(lv), lv.value,
                                                         CxxCompareOperandType(rv), rv.value);
 
+            overloadOperandSign_ = { true, lv.isUnsigned, rv.isUnsigned };
             auto* overload = TryBinaryOperatorOverload(lv, op, rv, ctx, lv.elemType,
                                                        rv.pointerDepth, rv.elemPointer,
                                                        lv.receiverStorage, rv.receiverStorage,
@@ -1752,7 +1917,31 @@ LLVMBackend::TypedValue MainListener::ParseSpaceshipExpression(
         RegisterBorrowedStringOperandTemp(compiler, right.value);
         compiler->RegisterOwnedPtrTemp(right.value);
 
+        auto preserveSpaceshipEnumSign = [&](LLVMBackend::TypedValue& operand) {
+            if (operand.pointerDepth != 0 || operand.value == nullptr
+                || !operand.value->getType()->isIntegerTy())
+                return;
+            std::string backing = SpaceshipEnumPromotedName(compiler, operand.sourceTypeName);
+            if (backing.empty()) backing = ScopedEnumBackingName(compiler, operand.sourceTypeName);
+            if (backing.empty()) return;
+            LLVMBackend::TypeAndValue backingType;
+            backingType.TypeName = backing;
+            operand.isUnsigned = backingType.IsUnsignedInteger() != -1;
+        };
+        preserveSpaceshipEnumSign(left);
+        preserveSpaceshipEnumSign(right);
+
         lastRewriteWasReversed_ = false;
+        // ICP4: only this call stores a class operand's pointer; the scope clears it on every exit.
+        struct SpaceshipProbeScope
+        {
+            int& depth;
+            std::optional<std::pair<llvm::Value*, LLVMBackend::TypeAndValue>>& leftSlot;
+            std::optional<std::pair<llvm::Value*, LLVMBackend::TypeAndValue>>& rightSlot;
+            SpaceshipProbeScope(int& d, decltype(leftSlot)& l, decltype(rightSlot)& r)
+                : depth(d), leftSlot(l), rightSlot(r) { ++depth; leftSlot.reset(); rightSlot.reset(); }
+            ~SpaceshipProbeScope() { --depth; leftSlot.reset(); rightSlot.reset(); }
+        } spaceshipScope(spaceshipProbeDepth_, spaceshipPointerOperand_, spaceshipPointerRightOperand_);
         llvm::Value* ordering = TryBinaryOperatorOverload(
             left, "<=>", right, ctx, left.elemType, right.pointerDepth, right.elemPointer,
             left.receiverStorage, right.receiverStorage, true, true, left.isRvalue, right.isRvalue,
@@ -1762,6 +1951,101 @@ LLVMBackend::TypedValue MainListener::ParseSpaceshipExpression(
             left.hasSourceType && left.sourceType.IsCxxNullptrT,
             right.hasSourceType && right.sourceType.IsCxxNullptrT,
             false, left.cxxPointeeConst, left.cxxObjectCv, right.cxxObjectCv);
+
+        // ICP4: the class operand's selected pointer conversion is the builtin path's operand.
+        const bool classScalarSelected = ordering == nullptr
+            && (spaceshipPointerOperand_ || spaceshipPointerRightOperand_);
+        if (classScalarSelected)
+        {
+            auto installPointer = [](LLVMBackend::TypedValue& operand,
+                                     const std::pair<llvm::Value*, LLVMBackend::TypeAndValue>& selected) {
+                operand.value = selected.first;
+                operand.isRvalue = true;
+                operand.hasSourceType = true;
+                operand.sourceType = selected.second;
+                operand.sourceTypeName = selected.second.TypeName;
+                operand.pointerDepth = selected.second.ValuePointerDepth();
+                // SPINT: a scalar conversion result carries its own signedness.
+                operand.isUnsigned = operand.pointerDepth == 0 && selected.second.IsUnsignedInteger() != -1;
+            };
+            if (spaceshipPointerOperand_ && spaceshipPointerRightOperand_)
+            {
+                installPointer(left, *spaceshipPointerOperand_);
+                installPointer(right, *spaceshipPointerRightOperand_);
+            }
+            else
+            {
+                const auto& selected = spaceshipPointerOperand_
+                    ? *spaceshipPointerOperand_ : *spaceshipPointerRightOperand_;
+                LLVMBackend::TypedValue& side = left.value->getType()->isStructTy() ? left : right;
+                installPointer(side, selected);
+                // SPENUM: the enum operand that stays as-is compares at its backing type.
+                LLVMBackend::TypedValue& other = &side == &left ? right : left;
+                std::string backing = SpaceshipEnumPromotedName(compiler, other.sourceTypeName);
+                if (backing.empty()) backing = ScopedEnumBackingName(compiler, other.sourceTypeName);
+                if (!backing.empty())
+                {
+                    LLVMBackend::TypeAndValue backingType;
+                    backingType.TypeName = backing;
+                    other.isUnsigned = backingType.IsUnsignedInteger() != -1;
+                }
+            }
+            spaceshipPointerOperand_.reset();
+            spaceshipPointerRightOperand_.reset();
+        }
+
+        if (ordering == nullptr && !classScalarSelected
+            && left.value != nullptr && right.value != nullptr)
+        {
+            const bool leftScoped = compiler->IsScopedEnumTypeName(left.sourceTypeName);
+            const bool rightScoped = compiler->IsScopedEnumTypeName(right.sourceTypeName);
+            const std::string leftEnum = SpaceshipEnumTypeName(compiler, left.sourceTypeName, leftScoped);
+            const std::string rightEnum = SpaceshipEnumTypeName(compiler, right.sourceTypeName, rightScoped);
+            if (!leftEnum.empty() || !rightEnum.empty())
+            {
+                const std::string leftPromoted = SpaceshipEnumPromotedName(compiler, left.sourceTypeName);
+                const std::string rightPromoted = SpaceshipEnumPromotedName(compiler, right.sourceTypeName);
+                const std::string leftScalar = leftPromoted.empty()
+                    ? (!left.sourceTypeName.empty() ? left.sourceTypeName
+                        : ScalarTypeNameForValue(left.value->getType())) : leftPromoted;
+                const std::string rightScalar = rightPromoted.empty()
+                    ? (!right.sourceTypeName.empty() ? right.sourceTypeName
+                        : ScalarTypeNameForValue(right.value->getType())) : rightPromoted;
+                const bool bothEnums = !leftEnum.empty() && !rightEnum.empty();
+                const bool sameEnum = bothEnums && leftEnum == rightEnum;
+                bool compatible = leftScoped || rightScoped
+                    ? sameEnum
+                    : ((!bothEnums || sameEnum)
+                        && (SpaceshipEnumScalarCompatible(compiler, leftScalar, rightScalar,
+                                left.sourceTypeName, right.sourceTypeName)
+                            || (!bothEnums && SpaceshipFixedEnumConstantOperand(compiler,
+                                left.sourceTypeName, right.sourceTypeName,
+                                leftEnum.empty() ? left.value : right.value))));
+                if (!compatible)
+                {
+                    auto diagnosticOperandName = [&](const LLVMBackend::TypedValue& operand,
+                                                     CFlatParser::ShiftExpressionContext* expression) {
+                        if (!operand.sourceTypeName.empty()) return operand.sourceTypeName;
+                        auto* postfix = SolePostfixExpressionShape(expression);
+                        if (postfix != nullptr && postfix->children.size() == 1
+                            && postfix->primaryExpression() != nullptr
+                            && postfix->primaryExpression()->Constant() != nullptr)
+                        {
+                            const std::string literalType = LLVMBackend::LiteralIdentityForOverload(
+                                postfix->primaryExpression()->Constant()->getText());
+                            if (!literalType.empty()) return literalType;
+                        }
+                        return operand.value != nullptr
+                            ? ScalarTypeNameForValue(operand.value->getType()) : std::string();
+                    };
+                    const std::string lhsName = diagnosticOperandName(left, operands[0]);
+                    const std::string rhsName = diagnosticOperandName(right, operands[1]);
+                    LogErrorContext(ctx, std::format(
+                        "invalid operands to '<=>': '{}' and '{}'", lhsName, rhsName));
+                    return {};
+                }
+            }
+        }
 
         LLVMBackend::TypedValue result;
         if (ordering != nullptr)
@@ -1869,6 +2153,9 @@ LLVMBackend::TypedValue MainListener::ParseSpaceshipExpression(
                 unsigned rhsBits = rhs->getType()->getIntegerBitWidth();
                 bool lhsUnsigned = left.isUnsigned;
                 bool rhsUnsigned = right.isUnsigned;
+                const bool unsignedNarrowEnum = SpaceshipUnsignedNarrowEnum(
+                    compiler, left.sourceTypeName)
+                    || SpaceshipUnsignedNarrowEnum(compiler, right.sourceTypeName);
                 if (lhsBits < 32) { lhs = compiler->Upconvert(lhs, compiler->builder->getInt32Ty(), lhsUnsigned); lhsBits = 32; lhsUnsigned = false; }
                 if (rhsBits < 32) { rhs = compiler->Upconvert(rhs, compiler->builder->getInt32Ty(), rhsUnsigned); rhsBits = 32; rhsUnsigned = false; }
                 unsigned commonBits = std::max(lhsBits, rhsBits);
@@ -1884,7 +2171,7 @@ LLVMBackend::TypedValue MainListener::ParseSpaceshipExpression(
                 {
                     if (lhsBits >= rhsBits)
                     {
-                        if (!representableConstant(rhs))
+                        if (!unsignedNarrowEnum && !representableConstant(rhs))
                         {
                             LogErrorContext(ctx, "builtin '<=>' would narrow a signed operand to unsigned");
                             return {};
@@ -1896,7 +2183,7 @@ LLVMBackend::TypedValue MainListener::ParseSpaceshipExpression(
                 {
                     if (rhsBits >= lhsBits)
                     {
-                        if (!representableConstant(lhs))
+                        if (!unsignedNarrowEnum && !representableConstant(lhs))
                         {
                             LogErrorContext(ctx, "builtin '<=>' would narrow a signed operand to unsigned");
                             return {};
@@ -1965,31 +2252,8 @@ LLVMBackend::TypedValue MainListener::ParseSpaceshipExpression(
             return {};
         }
 
-        auto* i8 = llvm::Type::getInt8Ty(*compiler->context);
-        llvm::Value* code = compiler->builder->CreateSelect(
-            less, llvm::ConstantInt::getSigned(i8, -1),
-            compiler->builder->CreateSelect(greater, llvm::ConstantInt::get(i8, 1),
-                                             llvm::ConstantInt::get(i8, 0)));
-        if (unordered != nullptr)
-            code = compiler->builder->CreateSelect(unordered, llvm::ConstantInt::getSigned(i8, -127), code);
-        // The C++ ordering is the one-field named struct (`%std.strong_ordering`) and C++ calls
-        // bind by that type; a bare i8 would be spelled `signed char` at the call.
-        {
-            // The same named struct the C++ return slot uses (ControlFlowAndFunctions recipe).
-            if (llvm::StructType* st = OrderingCategoryStruct(compiler, orderingType);
-                st != nullptr && st->getNumElements() == 1)
-            {
-                // libc++ holds `{ [1 x i8] }`; wrap the code in the same element layout.
-                llvm::Value* element = code;
-                if (auto* arrayTy = llvm::dyn_cast<llvm::ArrayType>(st->getElementType(0));
-                    arrayTy != nullptr && arrayTy->getNumElements() == 1)
-                    element = compiler->builder->CreateInsertValue(
-                        llvm::UndefValue::get(arrayTy), code, { 0 }, "spaceship.array");
-                if (element->getType() == st->getElementType(0))
-                    code = compiler->builder->CreateInsertValue(
-                        llvm::UndefValue::get(st), element, { 0 }, "spaceship.value");
-            }
-        }
+        llvm::Value* code = BuildSpaceshipOrdering(compiler, *compiler->builder, *compiler->context,
+                                                   less, greater, unordered, orderingType);
         result.value = code;
         result.isRvalue = true;
         result.sourceTypeName = orderingType;
@@ -2788,8 +3052,93 @@ MainListener::ShiftPairResult MainListener::ParseShiftPair(
             std::string opName = "operator" + op;
             // A call-result lhs has no declared type: its class comes from the loaded struct value.
             const std::string nativeLhsType = lhsType.empty() ? lhsClass : lhsType;
+            const std::string nativeRhsType = rhsType.empty() ? rhsClass : rhsType;
+            const bool loweredHolderLhs = compiler->IsLoweredCFlatOnlyStruct(nativeLhsType)
+                && compiler->HasForeignNontrivialCxxField(nativeLhsType);
+            const bool loweredHolderRhs = compiler->IsLoweredCFlatOnlyStruct(nativeRhsType)
+                && compiler->HasForeignNontrivialCxxField(nativeRhsType);
+            const bool uniqueHolderLhs = compiler->HasTypeAnnotation(nativeLhsType, "unique");
+            auto callLoweredHolderShift = [&]() -> ShiftPairResult {
+                FlushCallPostfix();
+                llvm::Value* overload = TryBinaryOperatorOverload(
+                    lv.value, op, rv.value, ctx, lv.elemType, rv.pointerDepth,
+                    rv.elemPointer, lhsNV.Storage != nullptr ? lhsNV.Storage : lv.receiverStorage,
+                    rhsNV.Storage != nullptr ? rhsNV.Storage : rv.receiverStorage,
+                    true, true, lv.isRvalue, rv.isRvalue,
+                    lv.sourceTypeName, rv.sourceTypeName,
+                    lv.pointerDepth, lv.elemPointer,
+                    lv.sourceCallerName, lv.sourceFieldName, lv.sourceIsElementAccess,
+                    rv.sourceCallerName, rv.sourceFieldName, rv.sourceIsElementAccess,
+                    lv.conditionalMoveSources, rv.conditionalMoveSources,
+                    rv.cxxPointeeConst, lv.cxxArithIdentity, rv.cxxArithIdentity,
+                    rv.isExplicitMove, lv.isExplicitMove,
+                    lv.hasSourceType && lv.sourceType.IsCxxNullptrT,
+                    rv.hasSourceType && rv.sourceType.IsCxxNullptrT,
+                    false, lv.cxxPointeeConst, lv.cxxObjectCv, rv.cxxObjectCv,
+                    false, false, nullptr, rhs.expr, rv.bitfieldStorage,
+                    nullptr, {}, nullptr, {}, OperandVolatileMask(lv), OperandVolatileMask(rv));
+                if (overload == nullptr) return {};
+                LLVMBackend::NamedVariable resultNV;
+                resultNV.Primary = overload;
+                resultNV.TypeAndValue = compiler->lastCallReturnType;
+                if (compiler->lastCxxRetValue_ == overload)
+                    resultNV.Storage = compiler->lastCxxRetTemp_;
+                PrepareAliasCallResult(ctx, resultNV, false);
+                DiagnoseVoidResultConsumed(ctx, resultNV, use,
+                                           std::format("'operator{}'", op));
+                llvm::Value* carriedValue = nullptr;
+                llvm::Value* carriedStorage = nullptr;
+                bool carriedIsRvalue = false;
+                llvm::Type* carriedRefType = nullptr;
+                std::string carriedSourceType;
+                CarryCxxOperatorResult(ctx, overload, moreOperands, carriedValue,
+                    carriedStorage, carriedIsRvalue, carriedRefType, carriedSourceType);
+                ShiftPairResult result;
+                result.value = { carriedValue,
+                    resultNV.TypeAndValue.IsUnsignedInteger() != -1 };
+                result.value.receiverStorage = carriedStorage;
+                result.value.isRvalue = carriedIsRvalue;
+                result.value.cxxRefValueType = carriedRefType;
+                result.value.sourceTypeName = carriedSourceType;
+                result.value.isAlias = resultNV.TypeAndValue.IsAlias;
+                result.named = resultNV;
+                return result;
+            };
+            const bool scalarLhs = lv.value != nullptr
+                && (lv.value->getType()->isIntegerTy() || lv.value->getType()->isFloatingPointTy());
+            auto typeNamespace = [](const std::string& typeName) {
+                const std::string base = typeName.substr(0, typeName.find('$'));
+                const size_t dot = base.rfind('.');
+                return dot == std::string::npos ? std::string() : base.substr(0, dot);
+            };
+            auto hasByValueRhsOperator = [&](const std::string& name) {
+                auto found = compiler->functionTable.find(name);
+                if (found == compiler->functionTable.end()) return false;
+                return std::any_of(found->second.begin(), found->second.end(), [&](const auto& candidate) {
+                    if (candidate.IsCxx || candidate.IsMethod || candidate.Parameters.size() != 2)
+                        return false;
+                    const auto& param = candidate.Parameters[1];
+                    return !param.Pointer && !param.IsAlias && !param.IsCxxRef() && !param.IsRvalueRef
+                        && compiler->ResolveTypeAlias(param.TypeName)
+                            == compiler->ResolveTypeAlias(nativeRhsType);
+                });
+            };
+            const std::string namespacedRhsOperator = typeNamespace(nativeRhsType).empty()
+                ? std::string() : typeNamespace(nativeRhsType) + "." + opName;
+            const bool nativeScalarRhsOperator = scalarLhs && !loweredHolderRhs
+                && !nativeRhsType.empty() && !compiler->IsCxxRecord(nativeRhsType)
+                && compiler->IsDataStructure(nativeRhsType)
+                && (hasByValueRhsOperator(opName)
+                    || (!namespacedRhsOperator.empty() && hasByValueRhsOperator(namespacedRhsOperator)));
+            if (scalarLhs && (loweredHolderRhs || nativeScalarRhsOperator))
+                return callLoweredHolderShift();
+            const std::string namespacedLhsOperator = typeNamespace(nativeLhsType).empty()
+                ? std::string() : typeNamespace(nativeLhsType) + "." + opName;
+            const bool hasGlobalLhsOperator = HasOperatorOverloadForFirstParam(opName, nativeLhsType);
+            const bool hasNamespacedLhsOperator = !namespacedLhsOperator.empty()
+                && HasOperatorOverloadForFirstParam(namespacedLhsOperator, nativeLhsType);
             if (!nativeLhsType.empty() && compiler->IsDataStructure(nativeLhsType)
-                && HasOperatorOverloadForFirstParam(opName, nativeLhsType))
+                && (hasGlobalLhsOperator || hasNamespacedLhsOperator))
             {
                 LLVMBackend::NamedVariable la;
                 la.TypeAndValue = lhsNV.TypeAndValue;
@@ -2805,8 +3154,17 @@ MainListener::ShiftPairResult MainListener::ParseShiftPair(
                 ra.Primary      = rv.value;
                 ra.BaseType     = rv.value ? rv.value->getType() : nullptr;
                 ra.CallerName   = rhsName;
-                FlushCallPostfix();
-                auto* res = compiler->CreateOverloadedFunctionCall(opName, { la, ra });
+                StampOverloadLiteralIdentity(ra, rhs.expr);
+                llvm::Value* res = nullptr;
+                if (loweredHolderLhs && !uniqueHolderLhs) return callLoweredHolderShift();
+                else
+                {
+                    FlushCallPostfix();
+                    const std::string& selectedName = hasGlobalLhsOperator
+                        ? opName : namespacedLhsOperator;
+                    res = compiler->CreateOverloadedNativeOperatorCall(selectedName, { la, ra }, op);
+                }
+                if (res == nullptr) return {};
                 LLVMBackend::NamedVariable resultNV;
                 resultNV.Primary = res;
                 resultNV.TypeAndValue = compiler->lastCallReturnType;
@@ -2831,6 +3189,25 @@ MainListener::ShiftPairResult MainListener::ParseShiftPair(
                 LogErrorContext(ctx, std::format("no operator '{}' for type '{}'", op, shown));
                 return {};
             }
+        }
+        // A struct / array operand reaching the builtin shift has no operator: refuse here, not in the verifier.
+        auto aggregateOperand = [](const LLVMBackend::TypedValue& operand) {
+            // Only aggregates are refused here; scalars, pointers and vectors keep CreateOperation's diagnostics.
+            return operand.value == nullptr || !operand.value->getType()->isAggregateType();
+        };
+        if (!aggregateOperand(lv) || !aggregateOperand(rv))
+        {
+            const bool lhsBad = !aggregateOperand(lv);
+            const LLVMBackend::TypedValue& badOperand = lhsBad ? lv : rv;
+            std::string badType = lhsBad ? lhsType : rhsType;
+            if (badType.empty() && badOperand.value != nullptr)
+                if (auto* st = llvm::dyn_cast<llvm::StructType>(badOperand.value->getType());
+                    st != nullptr && st->hasName())
+                    badType = st->getName().str();
+            std::string shown = SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName = badType });
+            if (shown.empty()) shown = badType;
+            LogErrorContext(ctx, std::format("no operator '{}' for type '{}'", op, shown));
+            return {};
         }
 
         // C 6.5.7: the result is the promoted LEFT operand, so a sub-int unsigned left is a signed int.
@@ -3393,6 +3770,24 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
                                                                lvalue == lv.value ? OperandVolatileMask(lv)
                                                                    : pointerArithmeticSourceType.CxxVolatileMask,
                                                                OperandVolatileMask(rv));
+
+                    auto markLoweredOperatorMove = [&](const LLVMBackend::TypedValue& operand) {
+                        if (!operand.isExplicitMove || !operand.hasSourceType
+                            || !operand.sourceType.IsMove || operand.receiverStorage == nullptr
+                            || operand.sourceCallerName.empty())
+                            return;
+                        const std::string typeName = Compiler(ctx)->ResolveTypeAlias(
+                            operand.sourceTypeName.empty() ? operand.sourceType.TypeName
+                                                           : operand.sourceTypeName);
+                        if (Compiler(ctx)->IsLoweredCFlatOnlyStruct(typeName)
+                            && Compiler(ctx)->HasForeignNontrivialCxxField(typeName))
+                            Compiler(ctx)->MarkVariableMoved(operand.sourceCallerName);
+                    };
+                    if (overload != nullptr)
+                    {
+                        if (i == 1 && lvalue == lv.value) markLoweredOperatorMove(lv);
+                        markLoweredOperatorMove(rv);
+                    }
 
                     std::string enumPointerKey;
                     llvm::Value* enumPointerValue = nullptr;
@@ -5530,6 +5925,14 @@ static int CxxScalarBuiltinRank(const std::string& argCanon)
     return CxxScalarPromotedName(argCanon).empty() ? -1 : 1;
 }
 
+bool MainListener::CxxScalarPromotesTo(const std::string& parameter, const std::string& argument)
+{
+    return (parameter == "int"
+            && (argument == "char" || argument == "i8" || argument == "u8" || argument == "short"
+                || argument == "i16" || argument == "u16" || argument == "ushort" || argument == "bool"))
+        || (parameter == "double" && argument == "float");
+}
+
 std::optional<LLVMBackend::TypeAndValue> MainListener::SelectCxxPtrdiffIndex(
     antlr4::ParserRuleContext* ctx, const std::string& className, const LLVMBackend::NamedVariable* source,
     const char* tieOp)
@@ -5627,6 +6030,8 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
         const std::string& enumCompoundOperator, bool* cxxFreeOperatorSelected,
         const std::string& writtenOperatorForDiagnostic,
         uint32_t lhsCxxVolatileMask, uint32_t rhsCxxVolatileMask) {
+        // ENUMOPS: the caller's operand signedness applies to this call only.
+        const OverloadOperandSign signHint = std::exchange(overloadOperandSign_, OverloadOperandSign{});
         auto* compiler = Compiler(ctx);
         if (cxxFreeOperatorSelected != nullptr) *cxxFreeOperatorSelected = false;
         if (!lvalue) return nullptr;
@@ -5673,13 +6078,14 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
             }
             const std::string lhsCanon = canonScalar(lhsScalar);
             const std::string operatorName = "operator" + op;
-            auto table = compiler->functionTable.find(operatorName);
             const std::string rhsBaseName = rhsTypeName.substr(0, rhsTypeName.find('$'));
             const size_t rhsNamespaceDot = rhsBaseName.rfind('.');
             const std::string rhsNamespace = rhsNamespaceDot == std::string::npos
                 ? std::string() : rhsBaseName.substr(0, rhsNamespaceDot);
-            const bool hasCFlatOperatorName = table != compiler->functionTable.end()
-                && std::any_of(table->second.begin(), table->second.end(), [&](const auto& candidate) {
+            const auto hasCFlatOperatorNameFor = [&](const std::string& name) {
+                const auto found = compiler->functionTable.find(name);
+                return found != compiler->functionTable.end()
+                    && std::any_of(found->second.begin(), found->second.end(), [&](const auto& candidate) {
                     if (candidate.IsCxx || candidate.IsMethod || candidate.Variadic
                         || candidate.Parameters.size() != 2)
                         return false;
@@ -5688,6 +6094,10 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                         && (rhsParam.TypeName == rhsTypeName
                             || compiler->IsCxxBaseOf(rhsParam.TypeName, rhsTypeName));
                 });
+            };
+            const bool hasCFlatOperatorName = hasCFlatOperatorNameFor(operatorName)
+                || (!rhsNamespace.empty()
+                    && hasCFlatOperatorNameFor(rhsNamespace + "." + operatorName));
             if (hasCFlatOperatorName)
             {
                 compiler->TryBindCxxFunction(operatorName);
@@ -5726,10 +6136,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                     continue;
                 const std::string p0Canon = canonScalar(p0.TypeName);
                 // Integral promotion to int (C++ [conv.prom]) and float to double.
-                const bool promotes = (p0Canon == "int"
-                        && (lhsCanon == "char" || lhsCanon == "i8" || lhsCanon == "u8" || lhsCanon == "short"
-                            || lhsCanon == "i16" || lhsCanon == "u16" || lhsCanon == "ushort" || lhsCanon == "bool"))
-                    || (p0Canon == "double" && lhsCanon == "float");
+                const bool promotes = CxxScalarPromotesTo(p0Canon, lhsCanon);
                 const bool scalarParameter = !p0.Pointer && !p0.IsRvalueRef && !p0.IsAlias
                     && LLVMBackend::IsPrimitiveTypeName(p0.TypeName);
                 int r0 = 3;
@@ -5764,7 +6171,9 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                 ra.BaseType = rvalue->getType();
                 ra.Storage = rhsStorage;
                 ra.IsRvalue = rhsIsRvalue;
-                return compiler->CreateOverloadedFunctionCall("operator" + op, { la, ra }, false,
+                const std::string selectedName = dominant->c->SourceName.empty()
+                    ? operatorName : dominant->c->SourceName;
+                return compiler->CreateOverloadedFunctionCall(selectedName, { la, ra }, false,
                     {}, {}, false, {}, false, nullptr, nullptr, {}, nullptr, false, nullptr, {}, {}, dominant->c);
             }
             if (dominant == nullptr && hasScalarFreeCandidate)
@@ -5937,9 +6346,23 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                     }
                     if (left->getType()->isStructTy())
                     {
+                        struct DefaultedFieldScope
+                        {
+                            int& depth;
+                            explicit DefaultedFieldScope(int& value) : depth(value) { ++depth; }
+                            ~DefaultedFieldScope() { --depth; }
+                        } defaultedFieldScope(defaultedSpaceshipFieldDepth_);
+                        auto savedLeft = std::move(spaceshipPointerOperand_);
+                        auto savedRight = std::move(spaceshipPointerRightOperand_);
+                        spaceshipPointerOperand_.reset();
+                        spaceshipPointerRightOperand_.reset();
                         auto* nested = TryBinaryOperatorOverload(left, "<=>", right, ctx, nullptr,
                             0, false, nullptr, nullptr, false, false, false, false,
                             fieldType, fieldType);
+                        auto scalarLeft = std::move(spaceshipPointerOperand_);
+                        auto scalarRight = std::move(spaceshipPointerRightOperand_);
+                        spaceshipPointerOperand_ = std::move(savedLeft);
+                        spaceshipPointerRightOperand_ = std::move(savedRight);
                         if (nested != nullptr)
                         {
                             const std::string nestedCategory = compiler->lastCallReturnType.DiagnosticTypeName.empty()
@@ -5952,6 +6375,49 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                                      && category == "std.strong_ordering")
                                 category = "std.weak_ordering";
                             return nested;
+                        }
+                        if (scalarLeft && scalarRight
+                            && scalarLeft->first->getType()->isIntegerTy()
+                            && scalarRight->first->getType()->isIntegerTy())
+                        {
+                            llvm::Value* lhs = scalarLeft->first;
+                            llvm::Value* rhs = scalarRight->first;
+                            LLVMBackend::TypeAndValue lhsType = scalarLeft->second;
+                            LLVMBackend::TypeAndValue rhsType = scalarRight->second;
+                            unsigned lhsBits = lhs->getType()->getIntegerBitWidth();
+                            unsigned rhsBits = rhs->getType()->getIntegerBitWidth();
+                            bool lhsUnsigned = lhsType.IsUnsignedInteger() != -1;
+                            bool rhsUnsigned = rhsType.IsUnsignedInteger() != -1;
+                            if (lhsBits < 32)
+                            {
+                                lhs = compiler->Upconvert(lhs, compiler->builder->getInt32Ty(), lhsUnsigned);
+                                lhsBits = 32;
+                                lhsUnsigned = false;
+                            }
+                            if (rhsBits < 32)
+                            {
+                                rhs = compiler->Upconvert(rhs, compiler->builder->getInt32Ty(), rhsUnsigned);
+                                rhsBits = 32;
+                                rhsUnsigned = false;
+                            }
+                            const unsigned commonBits = std::max(lhsBits, rhsBits);
+                            const bool commonUnsigned = lhsUnsigned == rhsUnsigned
+                                ? lhsUnsigned : lhsUnsigned ? lhsBits >= rhsBits : rhsBits >= lhsBits;
+                            llvm::Type* commonType = llvm::IntegerType::get(*compiler->context, commonBits);
+                            lhs = compiler->Upconvert(lhs, commonType, lhsUnsigned);
+                            rhs = compiler->Upconvert(rhs, commonType, rhsUnsigned);
+                            llvm::Value* less = commonUnsigned
+                                ? compiler->builder->CreateICmpULT(lhs, rhs, "field.scalar.lt")
+                                : compiler->builder->CreateICmpSLT(lhs, rhs, "field.scalar.lt");
+                            llvm::Value* greater = commonUnsigned
+                                ? compiler->builder->CreateICmpUGT(lhs, rhs, "field.scalar.gt")
+                                : compiler->builder->CreateICmpSGT(lhs, rhs, "field.scalar.gt");
+                            auto* i8 = llvm::Type::getInt8Ty(*compiler->context);
+                            return compiler->builder->CreateSelect(less,
+                                llvm::ConstantInt::getSigned(i8, -1),
+                                compiler->builder->CreateSelect(greater, llvm::ConstantInt::get(i8, 1),
+                                    llvm::ConstantInt::get(i8, 0), "field.scalar.order"),
+                                "field.scalar.order");
                         }
                     }
                     LogErrorContext(ctx, std::format(
@@ -6612,11 +7078,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                         compiler, {}, sourceTypeName, value);
                 }
                 if (operands.size() == 2 && side < operands.size())
-                {
-                    arg.LiteralIdentity = LLVMBackend::LiteralIdentityForOverload(
-                        operands[side]->getText(), &arg.LiteralIdentitySuffixed);
-                    arg.LiteralSigned = LLVMBackend::LiteralTextHasSign(operands[side]->getText());
-                }
+                    StampOverloadLiteralIdentity(arg, operands[side]);
                 // A suffixed literal (`2L`, `2LL`) is named by its ladder rung, not the i64 machine
                 // name "long long", which no integer parameter matches by name.
                 if (arg.LiteralIdentitySuffixed && !arg.TypeAndValue.Pointer && arg.BaseType != nullptr
@@ -7741,10 +8203,13 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                     continue;
                 }
 
+                // lvalueOperand: a named (non-prvalue) operand. Its storage is null only when it was moved
+                // from, and a bitwise temp would drop the C++ fields' ctor/dtor; leave it storage-less so
+                // CreateOverloadedFunctionCall refuses it as it does the global spelling.
                 auto makeArgument = [&](llvm::Value* value, llvm::Value* storage,
                                         llvm::StructType* structType, const std::string& typeName,
                                         bool reference, int pointerDepth, bool cxxNullptrT,
-                                        bool byValueSame) {
+                                        bool byValueSame, bool lvalueOperand) {
                     LLVMBackend::NamedVariable result;
                     result.Primary = value;
                     result.Storage = storage;
@@ -7783,7 +8248,10 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                         result.BaseType = structType;
                         result.IsCxxOperatorObjectAddress = structType != nullptr;
                     }
-                    else if (structType != nullptr && storage == nullptr)
+                    else if (structType != nullptr && storage == nullptr
+                        && !(lvalueOperand && !compiler->IsForeignNontrivialCxxClass(typeName)
+                             && compiler->HasForeignNontrivialCxxField(typeName)
+                             && compiler->HasTypeAnnotation(typeName, "unique")))
                     {
                         // A C++ class prvalue still needs storage for a by-value copy or move.
                         auto* temp = compiler->CreateAlloca(structType);
@@ -7823,10 +8291,12 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
 
                 auto leftArg = makeArgument(lvalue, leftXvalue ? lhsStorage : freeLhsStorage,
                                              leftInfo.first, leftInfo.second, leftReference,
-                                             lhsPointerDepth, lhsCxxNullptrT, leftByValueSame);
+                                             lhsPointerDepth, lhsCxxNullptrT, leftByValueSame,
+                                             !lhsIsRvalue);
                 auto rightArg = makeArgument(rvalue, rightXvalue ? rhsStorage : freeRhsStorage,
                                               rightInfo.first, rightInfo.second, rightReference,
-                                              rhsPointerDepth, rhsCxxNullptrT, rightByValueSame);
+                                              rhsPointerDepth, rhsCxxNullptrT, rightByValueSame,
+                                              !rhsIsRvalue);
                 setLiteralIdentity(leftArg, 0);
                 setLiteralIdentity(rightArg, 1);
                 // The floating operand rule (C++ binary operator scalar parameters) applies to both sides.
@@ -8680,11 +9150,56 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                     "+", "-", "*", "/", "%", "<<", ">>", "&", "|", "^",
                     "==", "!=", "<", "<=", ">", ">=", "&&", "||"
                 };
-                if (builtinOperators.count(op) == 0) return nullptr;
+                if (builtinOperators.count(op) == 0 && op != "<=>") return nullptr;
+                // SPINT: `<=>` records a scalar side only inside the deferred probe; the caller installs it.
+                const bool spaceshipScalar = op == "<=>";
+                // A reversed probe ranks only the pointer pick (no scalar), so it stays refused as before.
+                if (spaceshipScalar && reversedPointerProbeDepth_ > 0) return nullptr;
+                // Only the scalar recording is gated; the pointer path below keeps its own deferred checks.
+                auto scalarProbeOpen = [&] {
+                    return spaceshipScalar && spaceshipProbeDepth_ > 0
+                        && reversedPointerProbeDepth_ == 0
+                        && !spaceshipPointerOperand_ && !spaceshipPointerRightOperand_;
+                };
+                auto isScopedEnumConversionResult = [&](const std::string& name) {
+                    if (compiler->IsScopedEnumTypeName(name)) return true;
+                    const std::string key = compiler->ResolveEnumTypeName(name);
+                    const std::string identity = key.empty() ? compiler->ResolveTypeAlias(name) : key;
+                    for (const auto& className : { lhsTypeName, rhsTypeName })
+                    {
+                        if (!compiler->IsCxxRecord(className)) continue;
+                        compiler->EnsureCxxConversionOperatorsProjected(className);
+                        const auto* info = compiler->GetCxxClassInfo(className);
+                        if (info == nullptr) continue;
+                        for (const auto& method : info->directMethods)
+                        {
+                            if (!method.raw.isConversion || !method.ret.IsScopedEnum) continue;
+                            const std::string methodKey = compiler->ResolveEnumTypeName(method.ret.TypeName);
+                            const std::string methodIdentity = methodKey.empty()
+                                ? compiler->ResolveTypeAlias(method.ret.TypeName) : methodKey;
+                            if (methodIdentity == identity)
+                                return true;
+                        }
+                    }
+                    return false;
+                };
+                // SPENUM2: `<=>` admits matching scoped enum results only for two class operands.
+                // ENUMOPS: an unscoped enum result takes the built-in arithmetic/relational path at its promoted type.
+                auto spaceshipResultScalar = [&](const auto& method) {
+                    return method.ret.IsPrimitive()
+                        || (!method.ret.Pointer && IsEnumScalarBuiltinOperator(op)
+                            && !SpaceshipEnumPromotedName(compiler, method.ret.TypeName).empty())
+                        || (spaceshipScalar && !method.ret.Pointer
+                            && (!SpaceshipEnumPromotedName(compiler, method.ret.TypeName).empty()
+                                || !compiler->ResolveEnumTypeName(method.ret.TypeName).empty()
+                                || !SpaceshipEnumTypeName(compiler, method.ret.TypeName,
+                                    method.ret.IsScopedEnum).empty()));
+                };
                 auto trySide = [&](llvm::Value* value, llvm::Value* other,
                                    const std::string& sourceName,
                                    const std::string& otherName,
                                    bool convertLeft, bool sourceIsRvalue) -> llvm::Value* {
+                    if (spaceshipScalar && !scalarProbeOpen()) return nullptr;
                     if (value == nullptr || other == nullptr || sourceName.empty()
                         || (!compiler->IsCxxRecord(sourceName)
                             && compiler->generatedCxxRecords_.count(sourceName) == 0)
@@ -8693,7 +9208,16 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                         return nullptr;
                     std::string targetName = otherName.empty()
                         ? ScalarTypeNameForValue(other->getType()) : otherName;
-                    if (targetName.empty() || !LLVMBackend::IsPrimitiveTypeName(targetName))
+                    // SPENUM: an enum operand of `<=>` is judged at its promoted type.
+                    if (!SpaceshipEnumPromotedName(compiler, targetName).empty())
+                        targetName = SpaceshipEnumPromotedName(compiler, targetName);
+                    const bool enumTarget = spaceshipScalar
+                        && (!SpaceshipEnumPromotedName(compiler, targetName).empty()
+                            || !compiler->ResolveEnumTypeName(targetName).empty()
+                            || !SpaceshipEnumTypeName(compiler, targetName,
+                                isScopedEnumConversionResult(targetName)).empty());
+                    if (targetName.empty()
+                        || (!LLVMBackend::IsPrimitiveTypeName(targetName) && !enumTarget))
                         return nullptr;
                     compiler->EnsureCxxConversionOperatorsProjected(sourceName);
                     if (const auto* info = compiler->GetCxxClassInfo(sourceName))
@@ -8703,7 +9227,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                         for (const auto& method : info->directMethods)
                             if (method.spellable && method.raw.isConversion && !method.raw.isExplicit
                                 && !method.raw.isDeleted && method.raw.bindRefusal.empty()
-                                && method.ret.IsPrimitive())
+                                && spaceshipResultScalar(method))
                             {
                                 // Any arithmetic result competes for `%` and the bitwise operators too (clang).
                                 const bool pointerResult = method.ret.Pointer
@@ -8745,7 +9269,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                         for (const auto& method : convInfo->directMethods)
                             if (method.spellable && method.raw.isConversion && !method.raw.isExplicit
                                 && !method.raw.isDeleted && method.raw.bindRefusal.empty()
-                                && method.ret.IsPrimitive()
+                                && spaceshipResultScalar(method)
                                 && (!method.ret.Pointer || method.raw.retType.ends_with('&')))
                             {
                                 // A scalar `T&` return is a pointer until ApplyCxxConversionOperator loads it.
@@ -8753,12 +9277,18 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                                 break;
                             }
                     LLVMBackend::TypeAndValue target;
-                    target.TypeName = convertedName;
+                    // SPENUM: an enum result converts to its promoted type (`int x = a;` reaches it too).
+                    const std::string arithmeticPromotion = spaceshipScalar
+                        ? std::string() : compiler->CxxEnumPromotedTypeName(convertedName);
+                    target.TypeName = !arithmeticPromotion.empty() ? arithmeticPromotion
+                        : !SpaceshipEnumPromotedName(compiler, convertedName).empty()
+                            ? SpaceshipEnumPromotedName(compiler, convertedName) : convertedName;
                     // HJBUILT: a prvalue operand takes its `operator T&&() &&` (clang), an lvalue its `&`.
                     LLVMBackend::NamedVariable conversionSource;
                     conversionSource.IsRvalue = sourceIsRvalue;
                     conversionSource.TypeAndValue.TypeName = sourceName;
                     conversionSource.Storage = compiler->StorageOfLoadedCxxObject(value);
+                    SpaceshipScopedEnumOpen scopedOpen(compiler, spaceshipScalar);
                     llvm::Value* converted = compiler->ConvertViaImplicitConversionOperator(
                         value, target, sourceIsRvalue ? &conversionSource : nullptr);
                     if (converted == nullptr) return nullptr;
@@ -8775,47 +9305,171 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                     }
                     LLVMBackend::TypeAndValue otherType;
                     otherType.TypeName = targetName;
-                    const bool otherUnsigned = otherType.IsUnsignedInteger() != -1;
-                    if (convertLeft)
-                        return compiler->CreateOperation(op, converted, other,
-                            target.IsUnsignedInteger() != -1, otherUnsigned);
-                    return compiler->CreateOperation(op, other, converted,
-                        otherUnsigned, target.IsUnsignedInteger() != -1);
+                    // ENUMOPS: a plain integer operand's signedness comes from the caller (name may be empty).
+                    const bool useSignHint = !spaceshipScalar && signHint.valid
+                        && other->getType()->isIntegerTy()
+                        && SpaceshipEnumPromotedName(compiler, otherName).empty();
+                    const bool otherUnsigned = useSignHint
+                        ? (convertLeft ? signHint.rhs : signHint.lhs)
+                        : otherType.IsUnsignedInteger() != -1;
+                    if (spaceshipScalar)
+                    {
+                        // SPINT: a pointer result is ICP4's pointer selection, not a scalar.
+                        if (converted->getType()->isPointerTy()) return nullptr;
+                        // SPINT r2 (F2): bool meets only bool (expr.spaceship); clang refuses bool vs int.
+                        // SPINT r3: an untyped integer literal reads as 'int' (bool for a 1-bit constant).
+                        const auto* otherConst = llvm::dyn_cast<llvm::ConstantInt>(other);
+                        const std::string otherScalar = !otherName.empty() ? otherName
+                            : otherConst != nullptr
+                                ? (otherConst->getBitWidth() == 1 ? std::string("bool") : std::string("int"))
+                                : ScalarTypeNameForValue(other->getType());
+                        const bool unsignedNarrowEnumResult =
+                            SpaceshipUnsignedNarrowEnum(compiler, convertedName);
+                        // SPENUM2: an enum side compares after promotion; scoped enums only pair by type.
+                        const bool convertedScopedEnum = isScopedEnumConversionResult(convertedName);
+                        const bool otherScopedEnum = isScopedEnumConversionResult(otherScalar);
+                        const std::string convertedEnum = SpaceshipEnumTypeName(
+                            compiler, convertedName, convertedScopedEnum);
+                        const std::string otherEnum = SpaceshipEnumTypeName(
+                            compiler, otherScalar, otherScopedEnum);
+                        const std::string convertedPromoted = SpaceshipEnumPromotedName(compiler, convertedName);
+                        const std::string otherPromoted = SpaceshipEnumPromotedName(compiler, otherScalar);
+                        if (!convertedEnum.empty() || !otherEnum.empty())
+                        {
+                            const std::string lhsScalar = convertedPromoted.empty() ? convertedName : convertedPromoted;
+                            const std::string rhsScalar = otherPromoted.empty() ? otherScalar : otherPromoted;
+                            const bool bothEnums = !convertedEnum.empty() && !otherEnum.empty();
+                            const bool sameEnum = bothEnums && convertedEnum == otherEnum;
+                            const bool scopedEnum = convertedScopedEnum || otherScopedEnum;
+                            const bool fixedEnumConstantOperand = SpaceshipFixedEnumConstantOperand(
+                                compiler, convertedName, otherScalar, other, false);
+                            const bool compatible = scopedEnum ? sameEnum
+                                : ((!bothEnums || sameEnum)
+                                    && (SpaceshipEnumScalarCompatible(compiler, lhsScalar, rhsScalar,
+                                            convertedName, otherScalar)
+                                        || fixedEnumConstantOperand));
+                            if (!compatible)
+                            {
+                                const std::string leftName = convertLeft ? convertedName : otherScalar;
+                                const std::string rightName = convertLeft ? otherScalar : convertedName;
+                                LogErrorContext(ctx, std::format(
+                                    "invalid operands to '<=>': '{}' and '{}'", leftName, rightName));
+                                return nullptr;
+                            }
+                            if (scopedEnum)
+                            {
+                                convertedName = convertedEnum;
+                                // SPENUM3: a scoped enum compares at its backing type (F2: unsigned stays unsigned).
+                                target.TypeName = ScopedEnumBackingName(compiler, convertedEnum).empty()
+                                    ? convertedEnum : ScopedEnumBackingName(compiler, convertedEnum);
+                            }
+                            else
+                            {
+                                convertedName = lhsScalar;
+                                target.TypeName = lhsScalar;
+                            }
+                        }
+                        if ((convertedName == "bool") != (otherScalar == "bool"))
+                        {
+                            // Source order: the left operand's type first.
+                            const std::string leftName = convertLeft ? convertedName : otherScalar;
+                            const std::string rightName = convertLeft ? otherScalar : convertedName;
+                            LogErrorContext(ctx, std::format(
+                                "invalid operands to '<=>': '{}' and '{}'", leftName, rightName));
+                            return nullptr;
+                        }
+                        LLVMBackend::TypeAndValue selectedType = target;
+                        if (unsignedNarrowEnumResult
+                            && SpaceshipEnumTypeName(compiler, otherScalar,
+                                isScopedEnumConversionResult(otherScalar)).empty()
+                            && otherUnsigned && other->getType()->isIntegerTy()
+                            && other->getType()->getIntegerBitWidth() >= 32)
+                            selectedType.TypeName = "u32";
+                        (convertLeft ? spaceshipPointerOperand_ : spaceshipPointerRightOperand_)
+                            .emplace(converted, selectedType);
+                        return nullptr;
+                    }
+                    const bool convertedUnsigned = target.IsUnsignedInteger() != -1;
+                    llvm::Value* builtinResult = convertLeft
+                        ? compiler->CreateOperation(op, converted, other, convertedUnsigned, otherUnsigned)
+                        : compiler->CreateOperation(op, other, converted, otherUnsigned, convertedUnsigned);
+                    LLVMBackend::TypeAndValue builtinResultType;
+                    if (builtinResult != nullptr)
+                    {
+                        if (builtinResult->getType()->isIntegerTy(1))
+                            builtinResultType.TypeName = "bool";
+                        else
+                        {
+                            const std::string leftScalar = convertLeft ? target.TypeName : targetName;
+                            const std::string rightScalar = convertLeft ? targetName : target.TypeName;
+                            builtinResultType.TypeName = (op == "<<" || op == ">>")
+                                ? ScalarArithmeticResultName(compiler, leftScalar, {}, builtinResult->getType())
+                                : ScalarArithmeticResultName(compiler, leftScalar, rightScalar,
+                                                             builtinResult->getType());
+                            if (builtinResultType.TypeName.empty() && builtinResult->getType()->isIntegerTy())
+                            {
+                                const unsigned leftBits = BinaryOperandBits(convertLeft ? converted : other);
+                                const unsigned rightBits = BinaryOperandBits(convertLeft ? other : converted);
+                                const bool resultUnsigned = (op == "<<" || op == ">>")
+                                    ? leftBits >= 32 && (convertLeft ? convertedUnsigned : otherUnsigned)
+                                    : BinaryJoinIsUnsigned(
+                                        convertLeft ? convertedUnsigned : otherUnsigned, leftBits,
+                                        convertLeft ? otherUnsigned : convertedUnsigned, rightBits);
+                                const unsigned bits = builtinResult->getType()->getIntegerBitWidth();
+                                builtinResultType.TypeName = bits > 64
+                                    ? (resultUnsigned ? "u128" : "i128")
+                                    : bits > 32 ? (resultUnsigned ? "u64" : "i64")
+                                    : (resultUnsigned ? "u32" : "int");
+                            }
+                        }
+                    }
+                    compiler->lastCallReturnType = builtinResultType;
+                    compiler->lastCallReturnsOwned = false;
+                    compiler->lastOwningResult = false;
+                    return builtinResult;
                 };
                 /*
                  * Both operands C++ records and clang not asked: the right one takes its single
                  * primitive conversion, then the left meets that scalar in trySide.
                  */
+                // SPINT r2: the scalar (non-pointer) conversion results of a C++ class, decided from types only.
+                auto primitiveConversionNames = [&](const std::string& name) -> std::vector<std::string> {
+                    std::vector<std::string> primitives;
+                    if (!compiler->IsCxxRecord(name)) return primitives;
+                    compiler->EnsureCxxConversionOperatorsProjected(name);
+                    const auto* info = compiler->GetCxxClassInfo(name);
+                    if (info == nullptr) return primitives;
+                    for (const auto& method : info->directMethods)
+                        if (method.spellable && method.raw.isConversion && !method.raw.isExplicit
+                            && !method.raw.isDeleted && method.raw.bindRefusal.empty()
+                            && spaceshipResultScalar(method)
+                            && (!method.ret.Pointer || method.raw.retType.ends_with('&')))
+                            primitives.push_back(method.ret.TypeName);
+                    return primitives;
+                };
                 auto convertRecordOperand = [&](llvm::Value* value, const std::string& name,
                                                 bool isRvalue)
                     -> std::pair<llvm::Value*, std::string> {
                     if (value == nullptr || !value->getType()->isStructTy()
                         || !compiler->IsCxxRecord(name))
                         return {nullptr, std::string()};
-                    compiler->EnsureCxxConversionOperatorsProjected(name);
-                    const auto* info = compiler->GetCxxClassInfo(name);
-                    if (info == nullptr) return {nullptr, std::string()};
-                    std::vector<std::string> primitives;
-                    for (const auto& method : info->directMethods)
-                        if (method.spellable && method.raw.isConversion && !method.raw.isExplicit
-                            && !method.raw.isDeleted && method.raw.bindRefusal.empty()
-                            && method.ret.IsPrimitive()
-                            && (!method.ret.Pointer || method.raw.retType.ends_with('&')))
-                            primitives.push_back(method.ret.TypeName);
+                    const auto primitives = primitiveConversionNames(name);
                     if (primitives.size() != 1) return {nullptr, std::string()};
                     LLVMBackend::TypeAndValue target;
-                    target.TypeName = primitives.front();
+                    target.TypeName = SpaceshipEnumPromotedName(compiler, primitives.front()).empty()
+                        ? primitives.front() : SpaceshipEnumPromotedName(compiler, primitives.front());
                     LLVMBackend::NamedVariable source;
                     source.IsRvalue = isRvalue;
                     source.TypeAndValue.TypeName = name;
                     source.Storage = compiler->StorageOfLoadedCxxObject(value);
+                    SpaceshipScopedEnumOpen scopedOpen(compiler, op == "<=>");
                     llvm::Value* converted = compiler->ConvertViaImplicitConversionOperator(
                         value, target, isRvalue ? &source : nullptr);
                     return {converted, primitives.front()};
                 };
                 llvm::Value* scalarRight = rvalue;
                 std::string scalarRightName = rhsTypeName;
-                if (compiler->IsCxxRecord(lhsTypeName) && compiler->IsCxxRecord(rhsTypeName))
+                if (op != "<=>" && compiler->IsCxxRecord(lhsTypeName) && compiler->IsCxxRecord(rhsTypeName))
                 {
                     /*
                      * Both operands C++ records: user operators and the built-in through the
@@ -8840,16 +9494,21 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                 if (llvm::Value* converted = trySide(rvalue, lvalue, rhsTypeName,
                                                      lhsTypeName, false, rhsIsRvalue))
                     return converted;
+                if (spaceshipScalar && (spaceshipPointerOperand_ || spaceshipPointerRightOperand_))
+                    return nullptr;
                 auto tryPointerBuiltinConversion = [&]() -> llvm::Value* {
-                    const bool comparisonOp = IsComparisonOperatorText(op) && op != "<=>";
-                    if (op != "+" && op != "-" && !comparisonOp) return nullptr;
+                    const bool spaceshipOp = op == "<=>";
+                    const bool comparisonOp = IsComparisonOperatorText(op) && !spaceshipOp;
+                    if (op != "+" && op != "-" && !comparisonOp && !spaceshipOp) return nullptr;
                     const bool classOnLeft = !lhsTypeName.empty()
                         && (compiler->IsCxxRecord(lhsTypeName)
                             || compiler->generatedCxxRecords_.count(lhsTypeName) != 0);
                     const bool classOnRight = !rhsTypeName.empty()
                         && (compiler->IsCxxRecord(rhsTypeName)
                             || compiler->generatedCxxRecords_.count(rhsTypeName) != 0);
-                    if (classOnLeft == classOnRight) return nullptr;
+                    if (!classOnLeft && !classOnRight) return nullptr;
+                    const bool twoClassOperands = classOnLeft && classOnRight;
+                    if (twoClassOperands && !spaceshipOp) return nullptr;
                     llvm::Value* classValue = classOnLeft ? lvalue : rvalue;
                     llvm::Value* other = classOnLeft ? rvalue : lvalue;
                     const std::string& className = classOnLeft ? lhsTypeName : rhsTypeName;
@@ -8867,47 +9526,59 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                     }
                     const bool classIsRvalue = classOnLeft ? lhsIsRvalue : rhsIsRvalue;
                     if (classValue == nullptr || other == nullptr
-                        || (!other->getType()->isPointerTy() && !other->getType()->isIntegerTy()))
+                        || (!twoClassOperands && !other->getType()->isPointerTy()
+                            && !other->getType()->isIntegerTy()))
                         return nullptr;
 
-                    compiler->EnsureCxxConversionOperatorsProjected(className);
-                    const auto* info = compiler->GetCxxClassInfo(className);
-                    if (info == nullptr) return nullptr;
-                    std::vector<LLVMBackend::TypeAndValue> pointerTargets;
-                    std::vector<LLVMBackend::TypeAndValue> integerTargets;
-                    std::vector<std::string> integerTargetNames;
-                    bool floatingTarget = false;
-                    for (const auto& method : info->directMethods)
+                    struct BuiltinConversionTargets
                     {
-                        if (!method.spellable || !method.raw.isConversion || method.raw.isExplicit
-                            || method.raw.isDeleted || !method.raw.bindRefusal.empty()
-                            || method.raw.retType.ends_with('&'))
-                            continue;
-                        auto target = method.ret;
-                        if (!compiler->MapCTypeToTypeAndValue(method.raw.retType, target, true))
-                            continue;
-                        // directMethods drop the pointee const the operator's overload entry carries.
-                        target.ConstMask |= CxxSpellingPointeeConstMask(method.raw.retType,
-                                                                        target.ValuePointerDepth());
-                        target.IsCxxPointeeVolatile = CxxSpellingHasVolatileTarget(method.raw.retType);
-                        target.CxxVolatileMask = CxxSpellingVolatileMask(method.raw.retType);
-                        // Any data-pointer depth: a multi-level `int**` result carries ElemPointer.
-                        if (target.ValuePointerDepth() > 0 && !target.IsArrayView
-                            && !target.IsFunctionPointer && !target.IsInterfacePointer)
-                            pointerTargets.push_back(target);
-                        else if (target.IsPrimitive() && !target.Pointer && !target.ElemPointer)
+                        std::vector<LLVMBackend::TypeAndValue> pointers;
+                        std::vector<LLVMBackend::TypeAndValue> integers;
+                        std::vector<std::string> integerNames;
+                        bool floating = false;
+                    };
+                    auto collectBuiltinConversionTargets = [&](const std::string& sourceName) {
+                        BuiltinConversionTargets targets;
+                        compiler->EnsureCxxConversionOperatorsProjected(sourceName);
+                        const auto* classInfo = compiler->GetCxxClassInfo(sourceName);
+                        if (classInfo == nullptr) return targets;
+                        for (const auto& method : classInfo->directMethods)
                         {
-                            auto scalar = target;
-                            auto* scalarType = compiler->GetType(scalar);
-                            if (scalarType != nullptr && scalarType->isIntegerTy())
+                            if (!method.spellable || !method.raw.isConversion || method.raw.isExplicit
+                                || method.raw.isDeleted || !method.raw.bindRefusal.empty()
+                                || method.raw.retType.ends_with('&'))
+                                continue;
+                            auto target = method.ret;
+                            if (!compiler->MapCTypeToTypeAndValue(method.raw.retType, target, true))
+                                continue;
+                            // directMethods drop the pointee const the operator's overload entry carries.
+                            target.ConstMask |= CxxSpellingPointeeConstMask(method.raw.retType,
+                                                                            target.ValuePointerDepth());
+                            target.IsCxxPointeeVolatile = CxxSpellingHasVolatileTarget(method.raw.retType);
+                            target.CxxVolatileMask = CxxSpellingVolatileMask(method.raw.retType);
+                            if (target.ValuePointerDepth() > 0 && !target.IsArrayView
+                                && !target.IsFunctionPointer && !target.IsInterfacePointer)
+                                targets.pointers.push_back(target);
+                            else if (target.IsPrimitive() && !target.Pointer && !target.ElemPointer)
                             {
-                                integerTargets.push_back(target);
-                                integerTargetNames.push_back(method.raw.name);
+                                auto scalar = target;
+                                auto* scalarType = compiler->GetType(scalar);
+                                if (scalarType != nullptr && scalarType->isIntegerTy())
+                                {
+                                    targets.integers.push_back(target);
+                                    targets.integerNames.push_back(method.raw.name);
+                                }
+                                else if (scalarType != nullptr && scalarType->isFloatingPointTy())
+                                    targets.floating = true;
                             }
-                            else if (scalarType != nullptr && scalarType->isFloatingPointTy())
-                                floatingTarget = true;
                         }
-                    }
+                        return targets;
+                    };
+                    BuiltinConversionTargets selectedTargets = collectBuiltinConversionTargets(className);
+                    auto& pointerTargets = selectedTargets.pointers;
+                    auto& integerTargets = selectedTargets.integers;
+                    auto& integerTargetNames = selectedTargets.integerNames;
+                    bool floatingTarget = selectedTargets.floating;
 
                     LLVMBackend::NamedVariable source;
                     source.IsRvalue = classIsRvalue;
@@ -8933,6 +9604,9 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                         const uint32_t inner = LLVMBackend::TypeAndValue::ConstBitsBelow(depth) & ~1u;
                         const uint32_t otherVolatileMask = classOnLeft
                             ? rhsCxxVolatileMask : lhsCxxVolatileMask;
+                        // ICP4: similar pointers always have a composite type for a comparison, in either
+                        // direction (`const int**` == `int**`); the pointee cv ranking below picks the target.
+                        if (comparisonOp || spaceshipOp) return true;
                         if ((pointerType.CxxVolatileMask & inner) != (otherVolatileMask & inner))
                             return false;
                         std::string otherConstName;
@@ -8970,21 +9644,179 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                         | (((classOnLeft ? rhsCxxVolatileMask : lhsCxxVolatileMask) & 1u) != 0 ? 2 : 0);
                     auto pointeeRank = [&](const LLVMBackend::TypeAndValue& pointerType) -> int {
                         if (!other->getType()->isPointerTy() || otherName.empty()
-                            || pointerType.TypeName.empty()
-                            || pointerType.ValuePointerDepth() != std::max(1, otherDepth)
-                            || !sameInnerQualification(pointerType))
+                            || pointerType.TypeName.empty())
                             return 0;
                         const std::string targetName = CanonicalPrimitiveTypeName(
                             compiler->ResolveTypeAlias(pointerType.TypeName));
                         const std::string otherCanon = CanonicalPrimitiveTypeName(
                             compiler->ResolveTypeAlias(otherName));
+                        const bool compositeVoid = (comparisonOp || spaceshipOp)
+                            && ((targetName == "void" && pointerType.ValuePointerDepth() == 1
+                                 && otherCanon != "void" && otherDepth > 0)
+                                || (targetName != "void" && otherCanon == "void"
+                                    && otherDepth == 1 && pointerType.ValuePointerDepth() > 0));
+                        if (pointerType.ValuePointerDepth() != std::max(1, otherDepth) && !compositeVoid)
+                            return 0;
+                        if (!sameInnerQualification(pointerType)) return 0;
                         if (targetName == "void" && otherCanon != "void" && pointerType.ValuePointerDepth() == 1)
+                            return 1;
+                        // Any data pointer converts to the comparison's composite void* type.
+                        // This is the lowest tier, so an exact void* conversion of the class wins.
+                        if ((comparisonOp || spaceshipOp) && targetName != "void"
+                            && otherCanon == "void" && otherDepth == 1)
                             return 1;
                         if (targetName != otherCanon) return 0;
                         const int targetCv = pointeeCv(pointerType);
                         if (targetCv == otherCv) return 4;
                         return (targetCv & ~otherCv) == 0 ? 3 : 2;
                     };
+                    if (twoClassOperands)
+                    {
+                        BuiltinConversionTargets rightTargets = collectBuiltinConversionTargets(rhsTypeName);
+                        struct PointerPairCandidate
+                        {
+                            const LLVMBackend::TypeAndValue* leftTarget;
+                            const LLVMBackend::TypeAndValue* rightTarget;
+                            LLVMBackend::TypeAndValue composite;
+                            int leftRank;
+                            int rightRank;
+                        };
+                        std::vector<PointerPairCandidate> candidates;
+                        auto sameTarget = [&](const LLVMBackend::TypeAndValue& leftTarget,
+                                              const LLVMBackend::TypeAndValue& rightTarget) {
+                            return CanonicalPrimitiveTypeName(compiler->ResolveTypeAlias(leftTarget.TypeName))
+                                    == CanonicalPrimitiveTypeName(compiler->ResolveTypeAlias(rightTarget.TypeName))
+                                && leftTarget.ValuePointerDepth() == rightTarget.ValuePointerDepth()
+                                && leftTarget.ConstMask == rightTarget.ConstMask
+                                && leftTarget.CxxVolatileMask == rightTarget.CxxVolatileMask
+                                && leftTarget.IsFunctionPointer == rightTarget.IsFunctionPointer;
+                        };
+                        auto compositePointer = [&](const LLVMBackend::TypeAndValue& leftTarget,
+                                                    const LLVMBackend::TypeAndValue& rightTarget)
+                            -> std::optional<std::pair<LLVMBackend::TypeAndValue, std::pair<int, int>>> {
+                            const int leftDepth = leftTarget.ValuePointerDepth();
+                            const int rightDepth = rightTarget.ValuePointerDepth();
+                            const std::string leftBase = CanonicalPrimitiveTypeName(
+                                compiler->ResolveTypeAlias(leftTarget.TypeName));
+                            const std::string rightBase = CanonicalPrimitiveTypeName(
+                                compiler->ResolveTypeAlias(rightTarget.TypeName));
+                            if (leftDepth < 1 || rightDepth < 1 || leftTarget.IsFunctionPointer
+                                || rightTarget.IsFunctionPointer || leftTarget.IsInterfacePointer
+                                || rightTarget.IsInterfacePointer || leftTarget.IsArrayView || rightTarget.IsArrayView)
+                                return std::nullopt;
+                            const uint32_t firstConst = LLVMBackend::TypeAndValue::ConstBitAt(0);
+                            const uint32_t leftVolatile = leftTarget.CxxVolatileMask & 1u;
+                            const uint32_t rightVolatile = rightTarget.CxxVolatileMask & 1u;
+                            const uint32_t commonConst = (leftTarget.ConstMask | rightTarget.ConstMask) & firstConst;
+                            const uint32_t commonVolatile = leftVolatile | rightVolatile;
+                            LLVMBackend::TypeAndValue common;
+                            int leftRank = 0;
+                            int rightRank = 0;
+                            if (leftBase == rightBase && leftDepth == rightDepth)
+                            {
+                                const uint32_t inner = LLVMBackend::TypeAndValue::ConstBitsBelow(leftDepth) & ~1u;
+                                if ((leftTarget.ConstMask & inner) != (rightTarget.ConstMask & inner)
+                                    || (leftTarget.CxxVolatileMask & inner)
+                                        != (rightTarget.CxxVolatileMask & inner))
+                                    return std::nullopt;
+                                common = leftTarget;
+                                common.ConstMask |= rightTarget.ConstMask;
+                                common.CxxVolatileMask |= rightTarget.CxxVolatileMask;
+                                common.IsCxxPointeeVolatile = leftTarget.IsCxxPointeeVolatile
+                                    || rightTarget.IsCxxPointeeVolatile;
+                                common.Pointer = true;
+                                common.PointerDepth = leftDepth;
+                                common.ElemPointer = leftDepth > 1;
+                                leftRank = leftTarget.ConstMask == common.ConstMask
+                                        && leftTarget.CxxVolatileMask == common.CxxVolatileMask ? 4 : 3;
+                                rightRank = rightTarget.ConstMask == common.ConstMask
+                                        && rightTarget.CxxVolatileMask == common.CxxVolatileMask ? 4 : 3;
+                            }
+                            else if ((leftBase == "void" && leftDepth == 1)
+                                     || (rightBase == "void" && rightDepth == 1))
+                            {
+                                common.TypeName = "void";
+                                common.Pointer = true;
+                                common.PointerDepth = 1;
+                                common.ConstMask = commonConst;
+                                common.CxxVolatileMask = commonVolatile;
+                                common.IsCxxPointeeVolatile = commonVolatile != 0;
+                                leftRank = leftBase == "void" && leftDepth == 1
+                                    ? ((leftTarget.ConstMask & firstConst) == commonConst
+                                        && leftVolatile == commonVolatile ? 4 : 3) : 1;
+                                rightRank = rightBase == "void" && rightDepth == 1
+                                    ? ((rightTarget.ConstMask & firstConst) == commonConst
+                                        && rightVolatile == commonVolatile ? 4 : 3) : 1;
+                            }
+                            else return std::nullopt;
+                            return std::pair{common, std::pair{leftRank, rightRank}};
+                        };
+                        for (const auto& leftTarget : pointerTargets)
+                            for (const auto& rightTarget : rightTargets.pointers)
+                            {
+                                auto composite = compositePointer(leftTarget, rightTarget);
+                                if (!composite) continue;
+                                const bool duplicate = std::any_of(candidates.begin(), candidates.end(),
+                                    [&](const PointerPairCandidate& candidate) {
+                                        return sameTarget(*candidate.leftTarget, leftTarget)
+                                            && sameTarget(*candidate.rightTarget, rightTarget)
+                                            && candidate.composite.TypeName == composite->first.TypeName
+                                            && candidate.composite.ValuePointerDepth()
+                                                == composite->first.ValuePointerDepth();
+                                    });
+                                if (!duplicate)
+                                    candidates.push_back({&leftTarget, &rightTarget, composite->first,
+                                        composite->second.first, composite->second.second});
+                            }
+                        const PointerPairCandidate* selected = nullptr;
+                        int minimalCount = 0;
+                        for (const auto& candidate : candidates)
+                        {
+                            const bool dominated = std::any_of(candidates.begin(), candidates.end(),
+                                [&](const PointerPairCandidate& rival) {
+                                    return rival.leftRank >= candidate.leftRank
+                                        && rival.rightRank >= candidate.rightRank
+                                        && (rival.leftRank > candidate.leftRank
+                                            || rival.rightRank > candidate.rightRank);
+                                });
+                            if (!dominated) { selected = &candidate; ++minimalCount; }
+                        }
+                        if (minimalCount != 1 || selected == nullptr) return nullptr;
+                        const bool deferredSpaceship = spaceshipProbeDepth_ > 0
+                            && defaultedSpaceshipFieldDepth_ == 0
+                            && reversedPointerProbeDepth_ == 0;
+                        if (deferredSpaceship
+                            && (spaceshipPointerOperand_ || spaceshipPointerRightOperand_))
+                            return nullptr;
+                        if (!deferredSpaceship
+                            && !OrderingCategoryAvailable(compiler, "std.strong_ordering"))
+                            return nullptr;
+                        llvm::Value* leftPointer = convert(*selected->leftTarget);
+                        LLVMBackend::NamedVariable rightSource;
+                        rightSource.IsRvalue = rhsIsRvalue;
+                        rightSource.TypeAndValue.TypeName = rhsTypeName;
+                        rightSource.BaseType = rvalue->getType();
+                        rightSource.Storage = compiler->StorageOfLoadedCxxObject(rvalue);
+                        llvm::Value* rightPointer = compiler->ConvertViaImplicitConversionOperator(
+                            rvalue, *selected->rightTarget, rhsIsRvalue ? &rightSource : nullptr);
+                        if (leftPointer == nullptr || rightPointer == nullptr) return nullptr;
+                        if (deferredSpaceship)
+                        {
+                            spaceshipPointerOperand_.emplace(leftPointer, selected->composite);
+                            spaceshipPointerRightOperand_.emplace(rightPointer, selected->composite);
+                            return nullptr;
+                        }
+                        llvm::Value* less = compiler->builder->CreateICmpULT(
+                            leftPointer, rightPointer, "spaceship.lt");
+                        llvm::Value* greater = compiler->builder->CreateICmpUGT(
+                            leftPointer, rightPointer, "spaceship.gt");
+                        LLVMBackend::TypeAndValue orderingType;
+                        orderingType.TypeName = "std.strong_ordering";
+                        orderingType.DiagnosticTypeName = orderingType.TypeName;
+                        setResultType(orderingType);
+                        return BuildSpaceshipOrdering(compiler, *compiler->builder, *compiler->context,
+                            less, greater, nullptr, orderingType.TypeName);
+                    }
                     /*
                      * The built-in candidate `T*` for cv set C (C covers the operand and some target)
                      * ranks by C: a proper cv subset is the better operand conversion, so the unique
@@ -9096,7 +9928,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                         return bytes;
                     };
 
-                    if (comparisonOp)
+                    if (comparisonOp || spaceshipOp)
                     {
                         // clang: the `T*` comparison candidate takes the one pointer conversion whose
                         // pointee matches; two matching conversions tie (ambiguous), so refuse.
@@ -9104,8 +9936,18 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                         int matchRank = 0;
                         const LLVMBackend::TypeAndValue* match = bestPointerTarget(matchRank);
                         if (match == nullptr) return nullptr;
+                        // ICP4 r3: a `<=>` probe outside ParseSpaceshipExpression, or a repeat probe, never converts.
+                        if (spaceshipOp && (spaceshipProbeDepth_ == 0 || spaceshipPointerOperand_
+                                            || spaceshipPointerRightOperand_)) return nullptr;
                         llvm::Value* pointer = convert(*match);
                         if (pointer == nullptr) return nullptr;
+                        // ICP4: `<=>` compares the converted pointer in ParseSpaceshipExpression's builtin path.
+                        if (spaceshipOp)
+                        {
+                            if (spaceshipProbeDepth_ > 0)
+                                spaceshipPointerOperand_.emplace(pointer, *match);
+                            return nullptr;
+                        }
                         return classOnLeft ? compiler->CreateOperation(op, pointer, other)
                                            : compiler->CreateOperation(op, other, pointer);
                     }
@@ -9174,6 +10016,43 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                     return compiler->MarkCastQualification(result, pointerTargets.front(),
                                                            ctx != nullptr ? ctx->getText() : className);
                 };
+                // SPINT: both class operands for `<=>`: the scalar pick needs the right's single conversion
+                // too; a viable pointer candidate as well is ambiguous (clang), so it is refused here.
+                // SPINT r2 (F1): viability from types first; a pointer-only side never emits the scalar pick.
+                if (scalarProbeOpen() && primitiveConversionNames(lhsTypeName).size() == 1
+                    && primitiveConversionNames(rhsTypeName).size() == 1)
+                {
+                    if (auto [converted, name] = convertRecordOperand(rvalue, rhsTypeName, rhsIsRvalue);
+                        converted != nullptr)
+                    {
+                        trySide(lvalue, converted, lhsTypeName, name, true, lhsIsRvalue);
+                        if (spaceshipPointerOperand_)
+                        {
+                            LLVMBackend::TypeAndValue rightType;
+                            // SPENUM: an enum result records its backing type (the scalar the compare uses).
+                            rightType.TypeName = SpaceshipEnumPromotedName(compiler, name).empty()
+                                ? (ScopedEnumBackingName(compiler, name).empty() ? name
+                                    : ScopedEnumBackingName(compiler, name))
+                                : SpaceshipEnumPromotedName(compiler, name);
+                            auto scalarLeft = spaceshipPointerOperand_;
+                            spaceshipPointerOperand_.reset();
+                            tryPointerBuiltinConversion();
+                            const bool pointerViable = spaceshipPointerOperand_ || spaceshipPointerRightOperand_;
+                            spaceshipPointerOperand_ = scalarLeft;
+                            spaceshipPointerRightOperand_.reset();
+                            if (pointerViable)
+                            {
+                                spaceshipPointerOperand_.reset();
+                                LogErrorContext(ctx, std::format(
+                                    "ambiguous built-in '<=>': the pointer and '{}' conversions of both operands are viable",
+                                    name));
+                                return nullptr;
+                            }
+                            spaceshipPointerRightOperand_.emplace(converted, rightType);
+                            return nullptr;
+                        }
+                    }
+                }
                 return tryPointerBuiltinConversion();
             };
             if (conversionOnly) return tryImplicitBuiltinConversion();
@@ -9185,6 +10064,8 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
              */
             if (llvm::Value* adl = tryFreeOperator(true)) return adl;
             if (llvm::Value* converted = tryImplicitBuiltinConversion()) return converted;
+            if (spaceshipProbeDepth_ > 0
+                && (spaceshipPointerOperand_ || spaceshipPointerRightOperand_)) return nullptr;
             if (!reportMissing || typeName.empty()
                 || typeName == "__iface_fat_ptr" || typeName == "__closure_fat_ptr")
                 return nullptr;
@@ -9247,8 +10128,11 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                 }
                 else if (llvm::Value* freeResult = tryFreeOperator()) return freeResult;
                 // `"xy" - c` has no string meaning: the pointer difference through a conversion.
-                if (op == "-")
+                // ICP4: the literal compares as `const char*` through the class's pointer conversion.
+                if (op == "-" || IsComparisonOperatorText(op))
                     if (llvm::Value* converted = reportNoOperator(rhsTypeName, true)) return converted;
+                if (spaceshipProbeDepth_ > 0
+                    && (spaceshipPointerOperand_ || spaceshipPointerRightOperand_)) return nullptr;
                 return TryBinaryOperatorOverload(
                     compiler->WrapStringLiteralAsString(lvalue), op, rvalue, ctx, lhsElemType,
                     rhsPointerDepth, rhsElemPointer, lhsStorage, rhsStorage, reportMissing,
@@ -9283,6 +10167,13 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                         if (llvm::Value* converted = reportNoOperator(rhsTypeName, true))
                             return converted;
                 }
+            }
+            // ICP4: `p <=> t` compares through the class's selected pointer conversion (ParseSpaceshipExpression).
+            if (op == "<=>" && isCxxRecordValue(rvalue))
+            {
+                reportNoOperator(rhsTypeName, true);
+                if (spaceshipProbeDepth_ > 0
+                    && (spaceshipPointerOperand_ || spaceshipPointerRightOperand_)) return nullptr;
             }
             if (auto* bound = TryPointerLhsOperatorOverload(lvalue, op, rvalue, ctx, lhsElemType))
                 return bound;
@@ -9898,6 +10789,12 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                 rightNV.LiteralSigned = LLVMBackend::LiteralTextHasSign(
                     operandContexts[1]->getText());
             }
+            if (ctx->children.size() == 3 && operandContexts.size() == 3
+                && dynamic_cast<CFlatParser::AssignmentOperatorContext*>(ctx->children[1]) != nullptr)
+            {
+                rightNV.CFlatOperatorLiteralIdentity = LLVMBackend::LiteralIdentityForOverload(
+                    operandContexts[2]->getText(), &rightNV.CFlatOperatorLiteralIdentitySuffixed);
+            }
             rightNV.CallerName = rhsCallerName;
             rightNV.FieldName = rhsFieldName;
             rightNV.IsElementAccess = rhsIsElementAccess;
@@ -9920,6 +10817,14 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                 auto* rst = llvm::cast<llvm::StructType>(rvalue->getType());
                 if (!rst->isLiteral() && rst->hasName())
                     rightNV.TypeAndValue.TypeName = rst->getName().str();
+                if (rhsExplicitMove && rhsStorage != nullptr
+                    && compiler->IsLoweredCFlatOnlyStruct(rightNV.TypeAndValue.TypeName)
+                    && compiler->HasForeignNontrivialCxxField(rightNV.TypeAndValue.TypeName))
+                {
+                    rightNV.Storage = rhsStorage;
+                    rightNV.TypeAndValue.IsMove = true;
+                    rightNV.IsRvalue = true;
+                }
                 // A C++ derived operand binds to a `const Base&` parameter (an operator==
                 // inherited from a base) from its own storage, adjusted to the base subobject. A
                 // temporary (`it != m.end()`) is materialized first, as C++ does for a reference.
@@ -10391,6 +11296,50 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
             rightNV.TernaryTempAlreadyRegistered = true;
         }
 
+        auto makeValueOperatorReceiver = [&]() {
+            LLVMBackend::NamedVariable thisNV;
+            thisNV.TypeAndValue.TypeName = typeName;
+            thisNV.TypeAndValue.Pointer = false;
+            thisNV.TypeAndValue.IsCxxMutableField = lhsMutableFieldReceiver;
+            thisNV.Primary = lvalue;
+            thisNV.BaseType = structTy;
+            thisNV.TernaryTempAlreadyRegistered = receiverTempAlreadyRegistered;
+            if (compiler->IsCxxRecord(typeName) || compiler->NeedsCxxLoweringType(typeName))
+                thisNV.Storage = lhsStorage;
+            thisNV.CallerName = lhsCallerName;
+            if (lhsExplicitMove)
+            {
+                thisNV.Storage = lhsStorage;
+                if (thisNV.CallerName.empty())
+                    thisNV.CallerName = compiler->FindVariableNameByStorage(lhsStorage);
+                thisNV.IsExplicitMove = true;
+                thisNV.IsRvalue = true;
+            }
+            if ((lhsObjectCv & 1) != 0) thisNV.TypeAndValue.SetPointeeConstBit(true);
+            thisNV.FieldName = lhsFieldName;
+            thisNV.IsElementAccess = lhsIsElementAccess;
+            thisNV.ConditionalMoveSources = lhsConditionalMoves;
+            if (receiverSinkConsumes && !lhsIsRvalue && lhsStorage != nullptr
+                && !llvm::isa<llvm::PHINode>(lvalue) && !compiler->IsCxxRecord(typeName))
+            {
+                std::string source = lhsCallerName.empty()
+                    ? compiler->FindVariableNameByStorage(lhsStorage) : lhsCallerName;
+                if (!source.empty())
+                {
+                    thisNV.Storage = lhsStorage;
+                    thisNV.CallerName = source;
+                    thisNV.ForceOperatorConsume = true;
+                }
+            }
+            thisNV.CxxPinnedMemberNames = cxxPinnedMembers;
+            if (receiverCategory >= 0)
+            {
+                thisNV.CxxLvalueKind = receiverCategory;
+                thisNV.IsRvalue = receiverRvalue;
+            }
+            return thisNV;
+        };
+
         if (usePointer)
         {
             // By-pointer dispatch: conventional user-defined struct operators (T* this).
@@ -10474,11 +11423,13 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
             FlushCallPostfix();
             // The operator expression is the site key codegen's choice is recorded under.
             compiler->pendingCallSite_ = ctx;
+            auto freeReceiverNV = makeValueOperatorReceiver();
             auto* result = compiler->CreateOverloadedFunctionCall(opName, { thisNV, rightNV },
                 false, {}, {}, false, {}, /*allowOperatorAliasReturnStringTemp*/ true, lhsStorage,
                 nullptr, {}, nullptr, false, nullptr,
                 hasWrittenOperatorRewrite ? operatorForDiagnostic : std::string(),
-                hasWrittenOperatorRewrite ? rewrittenCandidateOperator : std::string());
+                hasWrittenOperatorRewrite ? rewrittenCandidateOperator : std::string(),
+                nullptr, !compiler->IsCxxRecord(typeName), op, &freeReceiverNV);
             compiler->pendingCallSite_ = nullptr;
             // A void compound overload picked beside value-returning ones wrote the copy: write it back.
             if (result != nullptr && result->getType()->isVoidTy() && tempAlloca != lhsStorage
@@ -10543,7 +11494,8 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                 false, {}, {}, false, {}, /*allowOperatorAliasReturnStringTemp*/ true,
                 nullptr, nullptr, {}, nullptr, false, nullptr,
                 hasWrittenOperatorRewrite ? operatorForDiagnostic : std::string(),
-                hasWrittenOperatorRewrite ? rewrittenCandidateOperator : std::string());
+                hasWrittenOperatorRewrite ? rewrittenCandidateOperator : std::string(),
+                nullptr, !compiler->IsCxxRecord(typeName), op);
             compiler->pendingCallSite_ = nullptr;
             TrackOwnedStringOperatorResult(compiler, result);
             return result;

@@ -158,3 +158,16 @@ expect_error("ambiguous call to 'refcv.amb'") {
 expect_error("ambiguous call to 'refcv.vr'") {
     int refused = refcv.vr(refcv.gp);
 }
+
+expect_error("cannot bind a pointer whose pointee volatile would need to be added") {
+    int refused = refcv.vq1(refcv.gp);
+}
+
+int refusedVolatileLocal()
+{
+    expect_error("cannot bind a pointer whose pointee volatile would need to be added") {
+        int* refusedQ = refcv.gp;
+        int refused = refcv.vq1(refusedQ);
+    }
+    return 0;
+}

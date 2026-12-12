@@ -2125,8 +2125,11 @@ std::string LLVMBackend::ConstIntValueSuffix(const std::string& typeName, long l
     }
 
 void LLVMBackend::RegisterCEnums(const std::vector<CEnumEntry>& enums, const std::string& fileForLsp,
-                                 bool cxxBoundary)
+                                 bool cxxBoundary, size_t ownerGroup)
 {
+    if (ownerGroup < cxxImportGroups_.size())
+        for (const CEnumEntry& e : enums)
+            if (!e.enumType.empty()) NoteCxxSymbolGroup(e.enumType, ownerGroup);
         // An enum's enumerators arrive as one run sharing type, backing and promotion, so the
         // per-type work (backing mapping, owner group, resolved LLVM type) is done once per run.
         const CEnumEntry* runHead = nullptr;
@@ -2678,11 +2681,15 @@ bool LLVMBackend::CompleteIncompleteCArrayGlobal(const CGlobalEntry& e)
         return true;
 }
 
-void LLVMBackend::RegisterCGlobals(const std::vector<CGlobalEntry>& globals, const std::string& fileForLsp)
+void LLVMBackend::RegisterCGlobals(const std::vector<CGlobalEntry>& globals, const std::string& fileForLsp,
+        size_t ownerGroup)
 {
         for (const CGlobalEntry& e : globals)
         {
             if (e.name.empty()) continue;
+            // XHDR: note the group before any skip below, so a later group that declares the name joins it.
+            if (e.fromCxxHeader && ownerGroup < cxxImportGroups_.size())
+                NoteCxxSymbolGroup(e.name, ownerGroup);
             // FNREFARG: a C++ reference to a function POINTER is no function reference (NEW-1).
             if (e.type.IsCxxRefToPointer && !e.linkageName.empty())
                 cxxRefToPointerGlobalSymbols_.insert(e.linkageName);
@@ -2751,6 +2758,8 @@ void LLVMBackend::RegisterCGlobals(const std::vector<CGlobalEntry>& globals, con
                 global->setDLLStorageClass(llvm::GlobalValue::DLLImportStorageClass);
             if (global != nullptr && !e.fromCxxHeader) cGlobalSymbols_.insert(global->getName().str());
             if (global != nullptr && e.fromCxxHeader) cxxHeaderGlobalSymbols_.insert(global->getName().str());
+            if (global != nullptr && e.fromCxxHeader && ownerGroup < cxxImportGroups_.size())
+                NoteCxxSymbolGroup(global->getName().str(), ownerGroup);
             if (global != nullptr && e.fromCxxHeader && isConstant && !e.foldedObjectSymbol.empty())
                 cxxFoldedObjectSymbols_[global->getName().str()] = e.foldedObjectSymbol;
             if (global != nullptr && e.isCxxConstexpr && e.isCompileTimeConstant && e.isFloatConstant)
@@ -5778,6 +5787,12 @@ LLVM_ATTRIBUTE_NOINLINE bool LLVMBackend::CxxPointerReferenceNeedsConversion(
             return false;
         if (from.PointeeConstMask() != param.PointeeConstMask())
             return true;
+        // [dcl.init.ref]: a non-const lvalue reference to `volatile T*` cannot bind a `T*` lvalue.
+        // The source's depth-1 volatile is read as CxxSourceVolatileMask reads it: a CFlat local keeps only the mask bit.
+        const bool fromVolatile = (from.CxxVolatileMask & 1u) != 0 || from.IsCxxPointeeVolatile;
+        const bool paramVolatile = (param.CxxVolatileMask & 1u) != 0 || param.IsCxxPointeeVolatile;
+        if (param.ValuePointerDepth() == 1 && paramVolatile && !fromVolatile)
+            return true;
         const auto relation = CxxRecordPointeeConstRelation(from, param);
         return relation == CxxPointeeConstRelation::Adds
             || relation == CxxPointeeConstRelation::Drops
@@ -7197,7 +7212,11 @@ void LLVMBackend::RegisterCxxClassMembers(const CRecordEntry& r, const std::stri
                 else if (refKind == CxxReferenceKind::RefToPointer)
                 {
                     // `T*&` and `T*const&` are distinct overloads once the cv under the ref is gone.
-                    t += CxxParamIsConstRefToPointer(m.paramTypes[p]) ? "|constrefptr" : "|refptr";
+                    // `int* const volatile&` names the object const too: it must not collide with `int* volatile&`.
+                    t += CxxParamIsConstRefToPointer(m.paramTypes[p])
+                        || CxxSpellingHasTopLevelObjectConst(m.paramTypes[p]) ? "|constrefptr" : "|refptr";
+                    // The reference's own volatile (`int* volatile&`) is a distinct overload from `int*&`.
+                    if (CxxSpellingHasTopLevelObjectVolatile(m.paramTypes[p])) t += "|volatile-object";
                 }
                 key += "|" + t;
             }
@@ -11373,7 +11392,7 @@ bool LLVMBackend::CompileCHeaderGroup(const std::vector<std::string>& headerPath
             // The C++ definitions this header needed were emitted on the cold run; relink the very
             // same bitcode instead of running CodeGen again.
             AdoptCxxCompanionBitcode(hitCxxBitcode);
-            RegisterCEnums(hitEnums, fileForLsp, cppMode);
+            RegisterCEnums(hitEnums, fileForLsp, cppMode, cxxGroupIndex);
             // Records before sigs so struct-by-value signatures resolve to the same types.
             RegisterCRecords(hitRecords, fileForLsp);
             // After the enum backings and records, so an alias maps to its CFlat name.
@@ -11400,11 +11419,11 @@ bool LLVMBackend::CompileCHeaderGroup(const std::vector<std::string>& headerPath
             else
                 RequestCxxSignatureTypes(hitSigs);
             RegisterCSignatures(hitSigs, fileForLsp);
-            RegisterCEnums(hitEnums, fileForLsp, cppMode);
+            RegisterCEnums(hitEnums, fileForLsp, cppMode, cxxGroupIndex);
             RegisterCMacros(hitMacros);
             std::vector<CFunctionMacroEntry> retryMacros;
             RegisterCFunctionMacros(hitFuncMacros, fileForLsp, &retryMacros);
-            RegisterCGlobals(hitGlobals, fileForLsp);
+            RegisterCGlobals(hitGlobals, fileForLsp, cxxGroupIndex);
             RegisterCMacroAliases(hitMacros, hitFuncMacros, fileForLsp);
             std::vector<CFunctionMacroEntry> aliasRetries;
             for (const auto& m : retryMacros)
@@ -11491,7 +11510,7 @@ bool LLVMBackend::CompileCHeaderGroup(const std::vector<std::string>& headerPath
                 SetCInteropTargetFacts(diskEntry.longDoubleWidth,
                                        diskEntry.longDoubleIsIEEEDouble,
                                        diskEntry.targetTriple);
-                { llvm::TimeTraceScope chrStep("CHR:RegisterCEnums"); RegisterCEnums(diskEntry.enums, fileForLsp, cppMode); }
+                { llvm::TimeTraceScope chrStep("CHR:RegisterCEnums"); RegisterCEnums(diskEntry.enums, fileForLsp, cppMode, cxxGroupIndex); }
                 { llvm::TimeTraceScope chrStep("CHR:RegisterCRecords"); RegisterCRecords(diskEntry.records, fileForLsp); }
                 if (cppMode)
                     { llvm::TimeTraceScope chrStep("CHR:CheckCxxNamespaceConflicts"); CheckCxxNamespaceConflicts(diskEntry.sigs, diskEntry.enums,
@@ -11542,11 +11561,11 @@ bool LLVMBackend::CompileCHeaderGroup(const std::vector<std::string>& headerPath
                         }
                 }
                 { llvm::TimeTraceScope chrStep("CHR:RegisterCSignatures"); RegisterCSignatures(diskEntry.sigs, fileForLsp); }
-                { llvm::TimeTraceScope chrStep("CHR:RegisterCEnums"); RegisterCEnums(diskEntry.enums, fileForLsp, cppMode); }
+                { llvm::TimeTraceScope chrStep("CHR:RegisterCEnums"); RegisterCEnums(diskEntry.enums, fileForLsp, cppMode, cxxGroupIndex); }
                 { llvm::TimeTraceScope chrStep("CHR:RegisterCMacros"); RegisterCMacros(diskEntry.macros); }
                 std::vector<CFunctionMacroEntry> retryMacros;
                 { llvm::TimeTraceScope chrStep("CHR:RegisterCFunctionMacros"); RegisterCFunctionMacros(diskEntry.funcMacros, fileForLsp, &retryMacros); }
-                { llvm::TimeTraceScope chrStep("CHR:RegisterCGlobals"); RegisterCGlobals(diskEntry.globals, fileForLsp); }
+                { llvm::TimeTraceScope chrStep("CHR:RegisterCGlobals"); RegisterCGlobals(diskEntry.globals, fileForLsp, cxxGroupIndex); }
                 { llvm::TimeTraceScope chrStep("CHR:RegisterCMacroAliases"); RegisterCMacroAliases(diskEntry.macros, diskEntry.funcMacros, fileForLsp); }
                 std::vector<CFunctionMacroEntry> aliasRetries;
                 for (const auto& m : retryMacros)
@@ -11784,11 +11803,11 @@ bool LLVMBackend::CompileCHeaderGroup(const std::vector<std::string>& headerPath
             }
             { llvm::TimeTraceScope chrStep("CHR:RegisterCSignatures"); RegisterCSignatures(sigs, fileForLsp); }
             if (!cppMode) { llvm::TimeTraceScope chrStep("CHR:RegisterTypeAliasSymbols"); RegisterTypeAliasSymbols(typeAliases, false); }
-            { llvm::TimeTraceScope chrStep("CHR:RegisterCEnums"); RegisterCEnums(enums, fileForLsp, cppMode); }
+            { llvm::TimeTraceScope chrStep("CHR:RegisterCEnums"); RegisterCEnums(enums, fileForLsp, cppMode, cxxGroupIndex); }
             { llvm::TimeTraceScope chrStep("CHR:RegisterCMacros"); RegisterCMacros(macros); }
             std::vector<CFunctionMacroEntry> retryMacros;
             { llvm::TimeTraceScope chrStep("CHR:RegisterCFunctionMacros"); RegisterCFunctionMacros(funcMacros, fileForLsp, &retryMacros); }
-            { llvm::TimeTraceScope chrStep("CHR:RegisterCGlobals"); RegisterCGlobals(globals, fileForLsp); }
+            { llvm::TimeTraceScope chrStep("CHR:RegisterCGlobals"); RegisterCGlobals(globals, fileForLsp, cxxGroupIndex); }
             { llvm::TimeTraceScope chrStep("CHR:RegisterCMacroAliases"); RegisterCMacroAliases(macros, funcMacros, fileForLsp); }
             std::vector<CFunctionMacroEntry> aliasRetries;
             for (const auto& m : retryMacros)

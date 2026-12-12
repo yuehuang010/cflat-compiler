@@ -6199,8 +6199,17 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
         {
             LLVMBackend::TypeAndValue retDest;
             retDest.TypeName = compiler->currentFunctionReturnTypeName;
-            if (auto* converted =
-                    compiler->ConvertViaImplicitConversionOperator(right, retDest, &returnNV))
+            // SPENUM3: `return c;` into a scoped enum return type converts like an initializer (clang).
+            // LogError throws: the guard closes the gate on every exit path.
+            struct ScopedEnumOpen
+            {
+                LLVMBackend* backend;
+                explicit ScopedEnumOpen(LLVMBackend* b) : backend(b) { ++backend->scopedEnumTargetOpen; }
+                ~ScopedEnumOpen() { --backend->scopedEnumTargetOpen; }
+            } scopedEnumOpen(compiler);
+            llvm::Value* converted =
+                compiler->ConvertViaImplicitConversionOperator(right, retDest, &returnNV);
+            if (converted != nullptr)
             {
                 right = converted;
                 returnConvertedByOperator = true;

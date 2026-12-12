@@ -37,6 +37,11 @@ extern int main()
     expect_error("C++ brace constructor call 'cpp_krseg.KrsegRLC' does not match") {
         cpp_krseg.KrsegRLC ec = cpp_krseg.KrsegRLC(cpp_krseg.KrsegEC8.KC7, {1, 2});
     }
+    // DBRREF: a direct brace call still refuses a const lvalue for a mutable `int&` parameter.
+    expect_error("C++ brace constructor call 'cpp_krseg.KrsegRef' does not match") {
+        const int cl = 7;
+        cpp_krseg.KrsegRef k{cl, {1, 2}};
+    }
     expect_error("C++ brace constructor call 'cpp_krseg.KrsegRef' does not match") {
         int lp = 7;
         cpp_krseg.KrsegRef k{lp + 1, {1, 2}};
@@ -44,6 +49,11 @@ extern int main()
     expect_error("C++ brace constructor call 'cpp_krseg.KrsegRef' does not match") {
         int lm = 7;
         cpp_krseg.KrsegRef k{move lm, {1, 2}};
+    }
+    expect_error("cannot pass const pointer argument 2 ('q') to mutable C++ pointer parameter 'p'") {
+        int px = 3;
+        const int* q = &px;
+        cgsib.fbp({1}, q);
     }
     expect_error("C++ brace constructor call 'cpp_krseg.KrsegEI' does not match") {
         const cpp_krseg.KrsegEnum ce = cpp_krseg.KrsegEnum.KE7;
@@ -93,6 +103,60 @@ extern int main()
     // LVBRACE: a CFlat const global never binds an `int&&`-only constructor on brace forms.
     expect_error("C++ brace constructor call 'cpp_krseg.KrsegLpRo' does not match") {
         cpp_krseg.KrsegLpRo br{lvpErrCfg};
+    }
+    // DECLREF r2: a const pointee at a mutable `int*` ctor parameter names the user's argument and C++ parameter.
+    expect_error("cannot pass C++ const pointer argument 3 ('ppq') to mutable C++ pointer parameter 'p'") {
+        int ppx = 3;
+        (const int)* ppq = &ppx;
+        cgsib.PtrMut dm = cgsib.PtrMut({1}, ppx, ppq);
+    }
+    expect_error("cannot pass C++ const pointer argument 3 ('ppq') to mutable C++ pointer parameter 'p'") {
+        int ppx = 3;
+        (const int)* ppq = &ppx;
+        cgsib.PtrMut* nm = new cgsib.PtrMut({1}, ppx, ppq);
+    }
+    // MBRNAME: method brace wrappers show the declared user argument and parameter.
+    expect_error("cannot pass const pointer argument 2 ('q') to mutable C++ pointer parameter 'p'") {
+        int x = 3;
+        (const int)* q = &x;
+        cgsib.MRPointer m;
+        m.m({1}, q);
+    }
+    expect_error("cannot pass const pointer argument 3 ('q') to mutable C++ pointer parameter 'p'") {
+        int x = 3;
+        (const int)* q = &x;
+        cgsib.MRMiddle m;
+        m.m(5, {1}, q);
+    }
+    expect_error("cannot pass const pointer argument 1 ('q') to mutable C++ pointer parameter 'p'") {
+        int x = 3;
+        (const int)* q = &x;
+        cgsib.MRLast m;
+        m.m(q, {1});
+    }
+    expect_error("cannot pass const pointer argument 2 ('q') to mutable C++ pointer parameter 'p'") {
+        int x = 3;
+        (const int)* q = &x;
+        cgsib.MRTwo m;
+        m.m({1}, q, {2});
+    }
+    expect_error("cannot pass const pointer argument 2 ('q') to mutable C++ pointer parameter 'p'") {
+        int x = 3;
+        (const int)* q = &x;
+        cgsib.MRStatic.m({1}, q);
+    }
+    expect_error("cannot pass const pointer argument 2 ('q') to mutable C++ pointer parameter 'p'") {
+        int x = 3;
+        (const int)* q = &x;
+        cgsib.MRPointer m;
+        cgsib.MRPointer* pm = &m;
+        pm->m({1}, q);
+    }
+    expect_error("cannot pass const pointer argument 2 ('q') to mutable C++ pointer parameter 'argument 2'") {
+        int x = 3;
+        (const int)* q = &x;
+        cgsib.MRUnnamed m;
+        m.m({1}, q);
     }
     return 0;
 }

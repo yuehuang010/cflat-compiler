@@ -26,4 +26,9 @@ extern int main()
         CsErrS* po = &o;
         cpp_krseg.KrsegFb2 k = cpp_krseg.KrsegFb2(po, {1});
     }
+    // KTPAR: a template `T*` paren ctor refuses a CFlat record pointer (T would deduce as void).
+    expect_error("has no C++ spelling") {
+        CsErrS* pk = &o;
+        int ktv = cpp_krseg.KrsegKtpar(pk, {1}).v;
+    }
 }

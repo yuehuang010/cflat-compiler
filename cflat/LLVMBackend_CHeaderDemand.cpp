@@ -2,6 +2,7 @@
 #pragma warning(disable: 4244 4267)
 #include <bit>
 #include <cctype>
+#include <functional>
 #include <thread>
 #include <fstream>
 #include <iterator>
@@ -5419,6 +5420,369 @@ std::string LLVMBackend::CxxBraceElementIdentity(const NamedVariable& element) c
             type = backing;
         if (type.empty()) type = DeclaredPrimitiveIdentityForCxxArgument(element, valueType);
         return type;
+}
+
+/*
+ * NBCONST: [dcl.init.ref] - a nested brace element arrives by value, and the wrapper's copy is a mutable
+ * lvalue: an `int&` member of the braced aggregate would bind it although the source is const (clang
+ * refuses `RA{cref}`). A const scalar source keeps its const on the by-value copy (`const T`), the
+ * direct-brace route's LVCLV test, so clang judges the binding; a non-const source is unchanged.
+ */
+std::string LLVMBackend::CxxBraceElementParameterSpelling(const NamedVariable& element,
+                                                          const std::string& spelling,
+                                                          const std::string& aggregate, size_t index) const
+{
+        const TypeAndValue& type = element.TypeAndValue;
+        llvm::Type* valueType = element.Primary != nullptr ? element.Primary->getType() : element.BaseType;
+        /*
+         * CREFID: [dcl.init.ref] - a reference member of the braced aggregate binds the caller's
+         * object, so an lvalue element of exactly the referent type crosses by reference (as the
+         * direct-brace route's `T&` does); the read happens in the callee either way.
+         */
+        std::string referent;
+        std::string own;
+        if (!aggregate.empty() && !spelling.empty() && !spelling.starts_with("const ")
+            && spelling.find_first_of("&*[(") == std::string::npos && valueType != nullptr
+            && (valueType->isIntegerTy() || valueType->isFloatingPointTy()) && !element.IsExplicitMove
+            && element.CxxImportedLiteral.empty() && !type.Pointer && !type.ElemPointer
+            && !IsCxxRecord(type.TypeName) && element.Storage != nullptr && IsProvenCxxScalarLvalue(element)
+            && CxxSpellingForCflatType(CxxBraceElementIdentity(element), own)
+            && SqueezeCxxSpelling(own) == SqueezeCxxSpelling(spelling)
+            && CxxAggregateElementLvalueReference(aggregate, index, referent)
+            && SqueezeCxxSpelling(referent) == SqueezeCxxSpelling(spelling))
+            return (IsCxxConstScalarSource(element) || type.IsConstObject() ? "const " : "") + spelling + " &";
+        if (spelling.empty() || spelling.starts_with("const ") || spelling.find_first_of("&*[(") != std::string::npos
+            || valueType == nullptr || (!valueType->isIntegerTy() && !valueType->isFloatingPointTy())
+            || element.IsExplicitMove || !element.CxxImportedLiteral.empty() || type.Pointer || type.ElemPointer
+            || IsCxxRecord(type.TypeName) || !(IsCxxConstScalarSource(element) || type.IsConstObject()))
+            return spelling;
+        return "const " + spelling;
+}
+
+/*
+ * CONSTBR: a plain sibling beside a brace list keeps its const at a non-const scalar `T&` parameter of a
+ * wrapper, as NBCONST keeps it on brace elements: clang then judges the binding inside the wrapper.
+ */
+std::string LLVMBackend::ConstSiblingSpelling(const NamedVariable& arg) const
+{
+        const TypeAndValue& type = arg.TypeAndValue;
+        if (type.Pointer || type.ElemPointer || IsCxxRecord(type.TypeName) || arg.IsExplicitMove)
+                return {};
+        return IsCxxConstScalarSource(arg) || type.IsConstObject() ? "const " : std::string();
+}
+
+/*
+ * CONSTBR: an enum argument matches a declared referent only by its own resolved spelling; a template
+ * `T&` names no such spelling, so it never matches (it deduces const in C++ and is left alone).
+ */
+bool LLVMBackend::CxxEnumArgumentMatchesReferent(const NamedVariable& arg, const std::string& referent) const
+{
+        const TypeAndValue& type = arg.TypeAndValue;
+        if (type.Pointer || type.ElemPointer || arg.IsExplicitMove || IsCxxRecord(type.TypeName)
+            || (ResolveEnumTypeName(type.TypeName).empty() && !type.IsScopedEnum && type.EnumBacking.empty()))
+                return false;
+        // An unscoped enum binds by its own type, not its promoted integer (FWDBR).
+        const std::string enumKey = ResolveEnumTypeName(type.TypeName);
+        TypeAndValue enumIdentity;
+        enumIdentity.TypeName = enumKey;
+        std::string own;
+        const bool spelled = !enumKey.empty() ? RankedCxxParameterBaseSpelling(enumIdentity, own)
+            : CxxSpellingForCflatType(CxxBraceElementIdentity(arg), own);
+        return spelled && SqueezeCxxSpelling(own) == SqueezeCxxSpelling(StripCxxRefAndCv(referent));
+}
+
+/* NESTAGG2: aggregate clauses initialize direct bases first, then declared fields. */
+bool LLVMBackend::CxxAggregateFieldCtype(const std::string& aggregate, size_t index,
+                                         std::string& ctype, bool allowBases) const
+{
+        ctype.clear();
+        auto unqualified = [](const std::string& spelling) {
+            std::string squeezed = SqueezeCxxSpelling(StripCxxRefAndCv(spelling));
+            return squeezed.starts_with("::") ? squeezed.substr(2) : squeezed;
+        };
+        const std::string target = unqualified(aggregate);
+        if (target.empty() || target.find_first_of("*[(") != std::string::npos) return false;
+        for (const auto& [cflatName, cxxSpelling] : cxxCflatToCxxSpelling_)
+        {
+            if (unqualified(cxxSpelling) != target) continue;
+            const std::string recordName = ResolveTypeAlias(cflatName);
+            if (!IsForeignCxxAggregateClass(recordName)) return false;
+            auto record = cxxRecordEntries_.find(recordName);
+            if (record == cxxRecordEntries_.end() || record->second.isUnion
+                || (!allowBases && !record->second.bases.empty()))
+                return false;
+
+            if (index < record->second.bases.size())
+            {
+                const cflat_cinterop::RawCxxBase& base = record->second.bases[index];
+                if (base.isVirtual || base.access != cflat_cinterop::AccessPublic) return false;
+                ctype = base.canonicalType;
+                if (ctype.empty())
+                {
+                    const std::string baseName = ResolveCxxBaseRecordName(base);
+                    if (baseName.empty() || !CxxSpellingForCflatType(baseName, ctype)) return false;
+                }
+                return true;
+            }
+
+            const size_t wantedField = index - record->second.bases.size();
+            size_t fieldIndex = 0;
+            for (const CRecordFieldEntry& entry : record->second.fields)
+            {
+                if (entry.inherited) continue;
+                if (entry.isBitfield || entry.isAnonymousMember || entry.name.empty())
+                    return false;
+                if (fieldIndex++ != wantedField) continue;
+                ctype = entry.ctype;
+                return !ctype.empty();
+            }
+            return false;
+        }
+        return false;
+}
+
+bool LLVMBackend::CxxAggregateElementLvalueReference(const std::string& aggregate, size_t index,
+                                                     std::string& referent) const
+{
+        referent.clear();
+        std::string member;
+        if (!CxxAggregateFieldCtype(aggregate, index, member, false)) return false;
+        if (!CxxBraceFieldIsReference(member) || CxxBraceFieldIsRvalueReference(member)
+            || CxxBraceFieldIsFunctionReference(member) || IsCxxArrayReferenceSpelling(member))
+            return false;
+        referent = StripCxxRefAndCv(member);
+        return !referent.empty();
+}
+
+/* NESTAGG2: recursively expands nested aggregates while keeping each source leaf a wrapper parameter. */
+bool LLVMBackend::CxxNestedBraceAggregateCall(const std::vector<NamedVariable>& elements,
+                                              const std::string& aggregate, size_t& parameterCounter,
+                                              std::vector<std::string>& parameterSpellings,
+                                              std::vector<NamedVariable>& leaves, std::string& braceCall, std::string& error)
+{
+        auto trim = [](std::string spelling) {
+            while (!spelling.empty() && std::isspace((unsigned char)spelling.front())) spelling.erase(0, 1);
+            while (!spelling.empty() && std::isspace((unsigned char)spelling.back())) spelling.pop_back();
+            return spelling;
+        };
+        auto unqualified = [&](const std::string& spelling) {
+            std::string result = SqueezeCxxSpelling(StripCxxRefAndCv(spelling));
+            return result.starts_with("::") ? result.substr(2) : result;
+        };
+        auto recordNameFor = [&](const std::string& spelling) {
+            const std::string target = unqualified(spelling);
+            for (const auto& [cflatName, cxxSpelling] : cxxCflatToCxxSpelling_)
+                if (unqualified(cxxSpelling) == target) return ResolveTypeAlias(cflatName);
+            return std::string();
+        };
+        auto arrayElement = [&](const std::string& spelling, std::string& element, size_t& extent) {
+            const size_t open = spelling.find('[');
+            if (open == std::string::npos) return false;
+            const size_t close = spelling.find(']', open + 1);
+            if (close == std::string::npos) return false;
+            const std::string count = trim(spelling.substr(open + 1, close - open - 1));
+            if (count.empty()) return false;
+            size_t parsed = 0;
+            for (char digit : count)
+            {
+                if (digit < '0' || digit > '9') return false;
+                const size_t value = (size_t)(digit - '0');
+                if (parsed > (static_cast<size_t>(-1) - value) / 10) return false;
+                parsed = parsed * 10 + value;
+            }
+            if (parsed == 0) return false;
+            element = trim(spelling.substr(0, open) + spelling.substr(close + 1));
+            if (element.empty()) return false;
+            extent = parsed;
+            return true;
+        };
+        auto addScalar = [&](const NamedVariable& element, const std::string& fieldType,
+                             const std::string& owner, size_t index) {
+            const std::string scalar = StripCxxRefAndCv(fieldType);
+            if (element.IsExplicitMove || scalar.empty() || scalar.find_first_of("*[(&") != std::string::npos
+                || CxxBraceFieldIsRvalueReference(fieldType) || CxxBraceFieldIsFunctionReference(fieldType)
+                || IsCxxArrayReferenceSpelling(fieldType) || element.TypeAndValue.Pointer
+                || element.TypeAndValue.ElemPointer || IsCxxRecord(element.TypeAndValue.TypeName))
+                return false;
+            const bool literal = !element.LiteralIdentity.empty();
+            if (!literal)
+            {
+                std::string own;
+                if (!CxxSpellingForCflatType(CxxBraceElementIdentity(element), own)
+                    || SqueezeCxxSpelling(own) != SqueezeCxxSpelling(scalar))
+                    return false;
+            }
+            else
+            {
+                CxxBraceArgument single;
+                single.elements.push_back(element);
+                single.firstElementNumber = index + 1;
+                if (!CheckCxxBraceNarrowing(single, scalar, owner, "member", error)) return false;
+            }
+            const std::string parameter = CxxBraceElementParameterSpelling(element, scalar, owner, index);
+            if (CxxBraceFieldIsReference(fieldType)
+                && !fieldType.starts_with("const ")
+                && (parameter.starts_with("const ") || parameter.find('&') == std::string::npos))
+                return false;
+            parameterSpellings.push_back(parameter);
+            leaves.push_back(element);
+            return true;
+        };
+
+        std::function<bool(const std::vector<NamedVariable>&, size_t&, const std::string&, bool, bool,
+                           std::string&)> build;
+        build = [&](const std::vector<NamedVariable>& source, size_t& cursor, const std::string& target,
+                    bool exact, bool nestedMember, std::string& result) {
+            std::string elementType;
+            size_t extent = 0;
+            if (arrayElement(target, elementType, extent))
+            {
+                result = "{";
+                size_t arrayIndex = 0;
+                while (cursor < source.size() && arrayIndex < extent)
+                {
+                    if (arrayIndex != 0) result += ", ";
+                    const NamedVariable& element = source[cursor];
+                    if (element.IsCxxDirectConstruction && element.CxxDirectConstructionUsesBraces
+                        && element.TypeAndValue.TypeName.empty())
+                    {
+                        size_t childCursor = 0;
+                        std::string child;
+                        if (!build(element.CxxDirectConstructionArguments, childCursor, elementType,
+                                   true, true, child)
+                            || childCursor != element.CxxDirectConstructionArguments.size())
+                            return false;
+                        result += child;
+                        ++cursor;
+                    }
+                    else
+                    {
+                        const size_t before = cursor;
+                        const std::string nestedRecord = recordNameFor(elementType);
+                        if (nestedRecord.size() != 0 && IsForeignCxxAggregateClass(nestedRecord))
+                        {
+                            std::string child;
+                            if (!build(source, cursor, elementType, false, false, child) || cursor == before)
+                                return false;
+                            result += child;
+                        }
+                        else if (!addScalar(element, elementType, target, arrayIndex))
+                            return false;
+                        else
+                        {
+                            result += "p" + std::to_string(parameterCounter++);
+                            ++cursor;
+                        }
+                    }
+                    ++arrayIndex;
+                }
+                if (exact && cursor < source.size())
+                {
+                    error = "too many elements in nested C++ array initialization";
+                    return false;
+                }
+                result += "}";
+                return true;
+            }
+
+            const std::string recordName = recordNameFor(target);
+            auto record = cxxRecordEntries_.find(recordName);
+            if (record == cxxRecordEntries_.end()) return false;
+            if (record->second.isAggregate)
+            {
+                result = "{";
+                size_t fieldIndex = 0;
+                while (cursor < source.size())
+                {
+                    std::string member;
+                    if (!CxxAggregateFieldCtype(target, fieldIndex, member)) break;
+                    if (fieldIndex != 0) result += ", ";
+                    const NamedVariable& element = source[cursor];
+                    if (element.IsCxxDirectConstruction && element.CxxDirectConstructionUsesBraces
+                        && element.TypeAndValue.TypeName.empty())
+                    {
+                        size_t childCursor = 0;
+                        std::string child;
+                        if (!build(element.CxxDirectConstructionArguments, childCursor, member,
+                                   true, true, child)
+                            || childCursor != element.CxxDirectConstructionArguments.size())
+                            return false;
+                        result += child;
+                        ++cursor;
+                    }
+                    else
+                    {
+                        const size_t before = cursor;
+                        std::string arrayMember;
+                        size_t arrayExtent = 0;
+                        const std::string memberRecord = recordNameFor(member);
+                        if (arrayElement(member, arrayMember, arrayExtent)
+                            || (!memberRecord.empty() && IsForeignCxxAggregateClass(memberRecord)))
+                        {
+                            std::string child;
+                            if (!build(source, cursor, member, false, false, child) || cursor == before)
+                                return false;
+                            result += child;
+                        }
+                        else if (!addScalar(element, member, target, fieldIndex))
+                            return false;
+                        else
+                        {
+                            result += "p" + std::to_string(parameterCounter++);
+                            ++cursor;
+                        }
+                    }
+                    ++fieldIndex;
+                }
+                if (exact && cursor < source.size())
+                {
+                    error = "too many elements in nested C++ aggregate initialization";
+                    return false;
+                }
+                result += "}";
+                return true;
+            }
+
+            if (!nestedMember || !exact || !record->second.hasTrivialDtor || source.size() != 1)
+                return false;
+            const bool hasNonExplicitScalarCtor = std::any_of(record->second.members.begin(),
+                record->second.members.end(), [](const cflat_cinterop::RawCxxMember& member) {
+                    return member.kind == cflat_cinterop::RawCxxMember::Constructor
+                        && member.access == cflat_cinterop::AccessPublic && !member.isDeleted
+                        && !member.isExplicit && !member.isCopyCtor && !member.isMoveCtor
+                        && !member.isDefaultCtor && member.paramTypes.size() == 2;
+                });
+            if (!hasNonExplicitScalarCtor)
+            {
+                const bool hasExplicitScalarCtor = std::any_of(record->second.members.begin(),
+                    record->second.members.end(), [](const cflat_cinterop::RawCxxMember& member) {
+                        return member.kind == cflat_cinterop::RawCxxMember::Constructor
+                            && member.access == cflat_cinterop::AccessPublic && !member.isDeleted
+                            && member.isExplicit && !member.isCopyCtor && !member.isMoveCtor
+                            && !member.isDefaultCtor && member.paramTypes.size() == 2;
+                    });
+                if (hasExplicitScalarCtor)
+                    error = "nested C++ class member has only an explicit single-argument constructor";
+                return false;
+            }
+            const NamedVariable& element = source[0];
+            if ((element.IsCxxDirectConstruction && element.CxxDirectConstructionUsesBraces)
+                || element.IsExplicitMove || element.TypeAndValue.Pointer || element.TypeAndValue.ElemPointer
+                || IsCxxRecord(element.TypeAndValue.TypeName))
+                return false;
+            std::string own;
+            if (!CxxSpellingForCflatType(CxxBraceElementIdentity(element), own)) return false;
+            result = "{p" + std::to_string(parameterCounter++) + "}";
+            parameterSpellings.push_back(CxxBraceElementParameterSpelling(element, own, {}, 0));
+            leaves.push_back(element);
+            cursor = 1;
+            return true;
+        };
+
+        size_t cursor = 0;
+        if (!build(elements, cursor, aggregate, true, false, braceCall) || cursor != elements.size())
+            return false;
+        return true;
 }
 
 std::string LLVMBackend::CxxBraceSelectorElement(

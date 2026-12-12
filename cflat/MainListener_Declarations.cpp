@@ -11694,6 +11694,13 @@ bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
         // A direct local C++ constructor initializes the declaration slot without passing
         // through postfix-call dispatch; isolate and flush only its argument postfix work.
         BranchPostfixScope ctorArgumentPostfix(this);
+        // AGSMOVE: `T a = T(M(x), 2)` on a C++20 paren aggregate builds the member in the wrapper.
+        if (int built = TryEmitCxxParenAggregateMembers(typeName, ctorArgs, slotValue, direct, [&] {
+                compiler->SetCurrentDebugLocation(line);
+                ctorArgumentPostfix.Flush();
+            });
+            built != 0)
+            return true;
         if (auto sole = ctorArgs->argumentNamedExpression();
             sole.size() == 1 && sole.front()->Identifier() == nullptr
             && sole.front()->assignmentExpression() != nullptr)
@@ -11805,12 +11812,32 @@ bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
                         continue;
                     }
                 }
+                // NESTAGG: literals beside a nested list take their literal identity (as its leaves do).
+                const auto besideFields = list != nullptr ? list->fieldInit()
+                                                          : decltype(list->fieldInit()){};
+                const bool besideNestedList = std::any_of(besideFields.begin(), besideFields.end(),
+                    [](auto* field) { return field->initializerList() != nullptr; });
                 bool valid = true;
                 if (list != nullptr)
                     for (auto* element : list->fieldInit())
                     {
-                        if (element->initializerList() != nullptr
-                            || element->Identifier() != nullptr
+                        // NESTAGG: a flat nested list is one element that carries its leaves.
+                        if (element->LeftBrace() != nullptr && element->Identifier() == nullptr
+                            && element->Colon() == nullptr)
+                        {
+                            LLVMBackend::NamedVariable nestedElement;
+                            if (!BuildCxxNestedBraceElement(element, nestedElement))
+                            {
+                                valid = false;
+                                break;
+                            }
+                            brace.hasCxxClassElements = true;
+                            brace.hasNestedBraceElements = true;
+                            brace.allIntegerLiterals = false;
+                            brace.elements.push_back(std::move(nestedElement));
+                            continue;
+                        }
+                        if (element->Identifier() != nullptr
                             || element->Colon() != nullptr
                             || element->assignmentExpression().size() != 1)
                         {
@@ -11836,9 +11863,23 @@ bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
                         elementVar.CxxImportedLiteral =
                             compiler->CxxImportedConstantLiteral(elementNV);
                         elementVar.TypeAndValue.VariableName.clear();  // positional, see below
-                        elementVar.Storage = nullptr;
+                        // CREFID: a scalar lvalue keeps its object (a reference member binds it), as the call route does.
+                        const bool scalarLvalue = !elementNV.TypeAndValue.Pointer
+                            && (elementValue->getType()->isIntegerTy() || elementValue->getType()->isFloatingPointTy())
+                            && elementNV.Storage != nullptr && compiler->IsProvenCxxScalarLvalue(elementVar);
+                        elementVar.Storage = scalarLvalue ? elementNV.Storage : nullptr;
                         elementVar.BaseType = elementValue->getType();
-                        elementVar.IsRvalue = true;
+                        elementVar.IsRvalue = !scalarLvalue;
+                        if (besideNestedList)
+                            if (auto* literalPostfix = SolePostfixExpressionShape(expression);
+                                literalPostfix != nullptr && literalPostfix->children.size() == 1
+                                && literalPostfix->primaryExpression() != nullptr)
+                                if (auto* literal = literalPostfix->primaryExpression()->Constant())
+                                {
+                                    elementVar.LiteralIdentity = LLVMBackend::LiteralIdentityForOverload(
+                                        literal->getText(), &elementVar.LiteralIdentitySuffixed);
+                                    elementVar.TypeAndValue = ParseLiteralTypeAndValue(literal->getText());
+                                }
                         brace.elements.push_back(std::move(elementVar));
                         ctorArgumentPostfix.Flush();
                     }
@@ -12289,6 +12330,7 @@ bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
             argVar.Storage = nullptr;
             argVar.BaseType = argValue ? argValue->getType() : nullptr;
             argVar.IsRvalue = nv.IsRvalue;
+            argVar.CxxOwnConstSource = compiler->IsOwnConstBindingProven(addressVar);
             argVar.CxxLvalueKind = CxxArgumentLvalueKind(argAssign);
             // A positional argument keeps its source variable's name here; the wrapper call
             // would read it as a named argument (`T(l1, l2)` -> "named argument 'l1'").
@@ -12324,7 +12366,7 @@ bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
                         ctorArguments[ai].Storage = ctorArgumentAddresses[ai].Storage;
             if (!compiler->RequestCxxBraceConstructor(
                     typeName, ctorArguments, braceArguments,
-                    wrapperName, constructorError))
+                    wrapperName, constructorError, true))
             {
                 if (constructorError.empty())
                     constructorError = std::format(
@@ -12397,11 +12439,10 @@ bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
                     if (!param.IsAlias || !param.Pointer || param.ElemPointer
                         || param.IsRvalueRef || param.CxxConstRef())
                         continue;
-                    if (compiler->IsCxxConstScalarSource(address)
-                        && compiler->IsProvenCxxScalarLvalue(address))
+                    if (compiler->IsOwnConstBindingProven(address))
                         LogErrorContext(direct, std::format(
                             "argument {} of C++ constructor '{}': binding drops 'const' qualifier "
-                            "for reference type '{}&'", i + 1,
+                            "for reference type '{}&'", j + 1,
                             compiler->DisplayCxxClassName(typeName), param.TypeName));
                     if (address.Storage == nullptr || address.IsRvalue || address.IsExplicitMove
                         || address.TypeAndValue.Pointer || arg.IsRvalue
@@ -12426,7 +12467,7 @@ bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
                     {
                         LogErrorContext(direct, std::format(
                             "argument {} of C++ constructor '{}': cannot bind '{}' lvalue "
-                            "to non-const reference type '{}&'", i + 1,
+                            "to non-const reference type '{}&'", j + 1,
                             compiler->DisplayCxxClassName(typeName), sourceType, referentType));
                         continue;
                     }
@@ -16664,9 +16705,15 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                     LogErrorContext(direct, std::format(
                                         "cannot take a mutable pointer to '{}': it is declared const",
                                         assignmentExpression->getText()));
+                                const bool aliasFunctionReferenceSource = !global_scope
+                                    && typeAndValue.IsAlias
+                                    && (typeAndValue.IsFunctionPointer
+                                        || !typeAndValue.FuncPtrReturnTypeName.empty()
+                                        || typeAndValue.TypeName == "__c_fn_ptr")
+                                    && compiler->IsCxxFunctionCallResultArgument(rightNV);
                                 if (!global_scope && !typeAndValue.Pointer
                                     && (rightNV.Storage != nullptr || foldedConstAlias)
-                                    && typeAndValue.IsAlias)
+                                    && typeAndValue.IsAlias && !aliasFunctionReferenceSource)
                                 {
                                     if (AliasResultMayBorrowOwnedTemp(compiler, rightNV, ownedTemps.mark))
                                         LogErrorContext(direct,
@@ -16694,7 +16741,17 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 if (!typeAndValue.IsFunctionPointer && rightNV.GenericFunctionValue
                                     && rightNV.Primary == nullptr && !rightNV.CallerName.empty())
                                     rightNV.Primary = compiler->GetFunctionForFuncPtr(rightNV.CallerName);
-                                right = LoadNamedVariable(rightNV);
+                                if (aliasFunctionReferenceSource)
+                                {
+                                    auto* refReturnLoad =
+                                        llvm::dyn_cast_or_null<llvm::LoadInst>(rightNV.Primary);
+                                    auto* refReturnCall = refReturnLoad != nullptr
+                                        ? llvm::dyn_cast<llvm::CallBase>(refReturnLoad->getPointerOperand())
+                                        : llvm::dyn_cast_or_null<llvm::CallBase>(rightNV.Primary);
+                                    right = refReturnCall != nullptr ? refReturnCall : rightNV.Primary;
+                                }
+                                else
+                                    right = LoadNamedVariable(rightNV);
                                 const bool uniquePointerDestination =
                                     (typeAndValue.IsUnique && typeAndValue.Pointer
                                         && !typeAndValue.ElemPointer && !typeAndValue.IsArrayView)
@@ -18878,6 +18935,22 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                     auto alloc = compiler->CreateLocalVariable(typeAndValue,
                         right ? right->getType() : nullptr, arraySize, line,
                         typeAndValue.UserAlignValue, localTargetStorage);
+                    auto* refReturnLoad = llvm::dyn_cast_or_null<llvm::LoadInst>(initializerSourceNV.Primary);
+                    auto* refReturnCall = refReturnLoad != nullptr
+                        ? llvm::dyn_cast<llvm::CallBase>(refReturnLoad->getPointerOperand()) : nullptr;
+                    const LLVMBackend::FunctionSymbol* refReturnSymbol = refReturnCall != nullptr
+                        && refReturnCall->getCalledFunction() != nullptr
+                        ? compiler->FindSymbolForFunction(refReturnCall->getCalledFunction()) : nullptr;
+                    if (!global_scope && !isStaticLocal && alloc != nullptr && typeAndValue.IsAlias
+                        && typeAndValue.IsFunctionPointer && haveInitializerSourceNV
+                        && refReturnSymbol != nullptr && refReturnSymbol->ReturnType.IsCxxRefToPointer)
+                        compiler->GetOrCreateStackVariable(name).TypeAndValue.IsCxxRefToPointer = true;
+                    if (!global_scope && !isStaticLocal && alloc != nullptr && typeAndValue.IsAlias
+                        && (typeAndValue.IsFunctionPointer
+                            || !typeAndValue.FuncPtrReturnTypeName.empty()
+                            || typeAndValue.TypeName == "__c_fn_ptr") && haveInitializerSourceNV
+                        && compiler->IsCxxFunctionCallResultArgument(initializerSourceNV))
+                        compiler->GetOrCreateStackVariable(name).IsCxxFunctionReferenceValue = true;
                     if (!global_scope && !isStaticLocal && alloc != nullptr
                         && llvm::isa<llvm::AllocaInst>(alloc)
                         && typeAndValue.Pointer && !typeAndValue.ElemPointer

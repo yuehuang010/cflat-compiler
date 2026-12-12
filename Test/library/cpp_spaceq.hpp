@@ -322,6 +322,53 @@ template <class T> int operator-(T*, const TplRight&) { return 41; }
 template <class T> int operator-(const T*, const TplRight&) { return 40; }
 struct TplConstConv { operator const char*() const { return tplText + 2; } };
 }
+// ICP4: pointer-left / class-left `<=>`, string-literal left, and composite `int**` comparisons through a conversion.
+namespace spaceqicp4 {
+struct OneChar { operator const char*() const { spaceqo::ptrIcpSelected = 2; return spaceqo::ptrOnlyText + 2; } };
+struct TwoChar {
+    operator const char*() const { spaceqo::ptrIcpSelected = 2; return spaceqo::ptrOnlyText + 2; }
+    operator int() const { spaceqo::ptrIcpSelected = 1; return 5; }
+};
+struct IntPtrConv { operator int*() const { return spaceqo::ptrOnlyNumbers + 2; } };
+struct ConstRows { operator const int* const*() const { return spaceqo::ptrOnlyRows; } };
+struct ConstRowsNext { operator const int* const*() const { return spaceqo::ptrOnlyRows + 1; } };
+// ICP4 round 2: reversed composite cells (the class on either side), void* composite, and a no-operator probe.
+inline const int** icpCRows = (const int**)spaceqo::ptrOnlyRows;
+inline const int* const* icpCCRows = (const int* const*)spaceqo::ptrOnlyRows;
+inline void* icpVoidNumbers = spaceqo::ptrOnlyNumbers;
+struct IntStarHead { operator int*() const { return spaceqo::ptrOnlyNumbers; } };
+struct IntRowsNext { operator int**() const { return spaceqo::ptrOnlyRows + 1; } };
+struct NoOps { int k = 0; };
+// ICP4 round 3: a side-effect counter on the conversion (clang calls it once per comparison), and a
+// class with int* and void* conversions that records which one the comparison took.
+inline int convCountP = 0;
+struct CountPtr { operator int*() const { convCountP = convCountP + 1; return spaceqo::ptrOnlyNumbers; } };
+inline int tivSel = 0;
+struct TIV {
+    operator int*() const { tivSel = 1; return spaceqo::ptrOnlyNumbers; }
+    operator void*() const { tivSel = 2; return spaceqo::ptrOnlyNumbers; }
+};
+// TPSS: class/class comparison values and conversion counts for the builtin pointer path.
+inline int tpssConvTP = 0;
+inline int tpssConvTCP = 0;
+inline int tpssConvTV = 0;
+inline int tpssConvRows = 0;
+struct TpssTP { operator int*() const { ++tpssConvTP; return spaceqo::ptrOnlyNumbers + 1; } };
+struct TpssTCP { operator const int*() const { ++tpssConvTCP; return spaceqo::ptrOnlyNumbers + 2; } };
+struct TpssTV { operator void*() const { ++tpssConvTV; return spaceqo::ptrOnlyNumbers + 3; } };
+struct TpssRows { operator int**() const { ++tpssConvRows; return spaceqo::PointerRows(); } };
+inline void* tpssRowsVoid = spaceqo::PointerRows();
+inline long tpssLongs[] = { 1, 2, 3, 4 };
+struct TpssLongPtr { operator long*() const { return tpssLongs; } };
+struct TpssBothPtr {
+    operator int*() const { return spaceqo::ptrOnlyNumbers; }
+    operator long*() const { return tpssLongs; }
+};
+using TpssFunction = void(*)();
+inline void TpssFunctionTarget() {}
+inline TpssFunction tpssFunction = TpssFunctionTarget;
+struct TpssFunctionPtr { operator TpssFunction() const { return tpssFunction; } };
+}
 namespace spaceqrelun {
 struct RelunRN {
     int v;
@@ -469,4 +516,58 @@ inline int operator-(int lhs, const rdamb::C& rhs) { return lhs + rhs.v; }
 namespace slnat {
 struct NC { int v; explicit NC(int value) : v(value) {} };
 struct NI { int v; explicit NI(int value) : v(value) {} };
+}
+// SPINT: `<=>` through one scalar conversion per class; conv counts the conversion calls (clang: once each).
+namespace spint {
+inline int conv = 0;
+struct SI { int v; SI() : v(0) {} SI(int x) : v(x) {} operator int() const { ++conv; return v; } };
+struct SD2 { double v; SD2(double x) : v(x) {} operator double() const { ++conv; return v; } };
+struct SL { long v; SL(long x) : v(x) {} operator long() const { ++conv; return v; } };
+struct SDI { int v; SDI(int x) : v(x) {} operator double() const { ++conv; return v; } };
+struct SDL { double v; SDL(double x) : v(x) {} operator int() const { ++conv; return (int)v; } };
+struct SB { bool b; SB(bool x) : b(x) {} operator bool() const { ++conv; return b; } };
+struct SU { unsigned v; SU(unsigned x) : v(x) {} operator unsigned() const { ++conv; return v; } };
+struct SIP { int v; SIP(int x) : v(x) {} operator int() const { ++conv; return v; } operator int*() const { ++conv; return nullptr; } };
+// SPINT r2: pointer-only class (no scalar) against {int, int*}; the right converts once per comparison.
+inline int spintArr[3] = {10, 20, 30};
+struct SP { int k; SP(int x) : k(x) {} operator int*() const { ++conv; return spintArr + k; } };
+}
+// SPENUM: unscoped enum conversions in `<=>` (clang: same enum, or the enum's backing type; conv counts calls).
+namespace spenum {
+inline int conv = 0;
+enum Color { Red = 0, Green = 5, Blue = 9 };
+enum Neg { NA = -1, NB = 3 };
+inline Color makeColor(int value) { return (Color)value; }
+struct SEC { int v; SEC(int x) : v(x) {} operator Color() const { ++conv; return (Color)v; } };
+struct SEN { int v; SEN(int x) : v(x) {} operator Neg() const { ++conv; return (Neg)v; } };
+struct SEI { int v; SEI(int x) : v(x) {} operator int() const { ++conv; return v; } };
+struct SEIN { int v; SEIN(int x) : v(x) {} operator int() const { ++conv; return v; } };
+struct SEU { unsigned v; SEU(unsigned x) : v(x) {} operator unsigned() const { ++conv; return v; } };
+struct SEB { bool b; SEB(bool x) : b(x) {} operator bool() const { ++conv; return b; } };
+// SPENUM r2: sub-int and long backings (C++ promotion; clang refuses mixed enum types).
+enum EL : long { L1 = 1, L7 = 7 };
+enum EU8 : unsigned char { U1 = 1, U7 = 7, U200 = 200 };
+enum ES : short { S1 = 1, S7 = 7 };
+enum EUI : unsigned { UI1 = 1, UI7 = 7 };
+enum EUL : unsigned long { UL1 = 1, UL7 = 7 };
+enum EU16 : unsigned short { W1 = 1, W7 = 7 };
+enum ES8 : signed char { Q1 = -1, Q7 = 7 };
+enum class SE { A = 1, B = 5 };
+enum class SE2 { A = 2, B = 7 };
+struct SEL { int v; SEL(int x) : v(x) {} operator EL() const { ++conv; return (EL)v; } };
+struct SU8 { int v; SU8(int x) : v(x) {} operator EU8() const { ++conv; return (EU8)v; } };
+struct SSH { int v; SSH(int x) : v(x) {} operator ES() const { ++conv; return (ES)v; } };
+struct SUI { int v; SUI(int x) : v(x) {} operator EUI() const { ++conv; return (EUI)v; } };
+struct SUL { int v; SUL(int x) : v(x) {} operator EUL() const { ++conv; return (EUL)v; } };
+struct SW { int v; SW(int x) : v(x) {} operator EU16() const { ++conv; return (EU16)v; } };
+struct SS8 { int v; SS8(int x) : v(x) {} operator ES8() const { ++conv; return (ES8)v; } };
+struct SSE { int v; SSE(int x) : v(x) {} operator SE() const { ++conv; return (SE)v; } };
+struct SSEPeer { int v; SSEPeer(int x) : v(x) {} operator SE() const { ++conv; return (SE)v; } };
+struct SSEOther { int v; SSEOther(int x) : v(x) {} operator SE2() const { ++conv; return (SE2)v; } };
+struct SDel { int v; template <class T> operator T() const = delete; };
+// SPENUM3: unsigned-backed scoped and unscoped enums compare unsigned (0x80000000u > 1).
+enum class SUE : unsigned { One = 1, Big = 0x80000000u };
+struct SUEC { unsigned v; SUEC(unsigned x = 0) : v(x) {} operator SUE() const { ++conv; return (SUE)v; } };
+enum UBig : unsigned { UB1 = 1, UB2 = 0x80000000u };
+struct UBC { unsigned v; UBC(unsigned x) : v(x) {} operator UBig() const { ++conv; return (UBig)v; } };
 }

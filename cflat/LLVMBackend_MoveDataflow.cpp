@@ -1825,8 +1825,14 @@ void LLVMBackend::RebaseCxxReferenceGlobal(NamedVariable& nv)
         referent.IsCxxRefToPointer = false;
         llvm::Type* referentLLVM = GetType(referent);
         nv.Storage = CreateLoad(builder->getPtrTy(), nv.Storage);
-        nv.Primary = referentLLVM->isStructTy() && !referentLLVM->isSized()
-            ? nullptr : CreateLoad(referentLLVM, nv.Storage);
+        // APGARF: a C++ function reference's Storage is already its code address; a function has no value to load.
+        const bool functionReferent = slot.IsFunctionPointer && !slot.IsCxxRefToPointer;
+        if (referentLLVM->isStructTy() && !referentLLVM->isSized())
+            nv.Primary = nullptr;
+        else if (functionReferent)
+            nv.Primary = nv.Storage;
+        else
+            nv.Primary = CreateLoad(referentLLVM, nv.Storage);
         nv.BaseType = referentLLVM;
         nv.TypeAndValue = CxxReferenceReferentType(slot);
 }

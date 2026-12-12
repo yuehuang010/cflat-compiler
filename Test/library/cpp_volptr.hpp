@@ -506,4 +506,26 @@ inline int vr(int* volatile&) { return 2; }
 inline int vq(volatile int*&) { return 1; }
 inline int vq(int* const&) { return 2; }
 inline int vq1(volatile int*&) { return 1; }
+// REFCV2: a non-viable C++ reference candidate drops out of a set; a lone volatile& pointee refuses a plain T*.
+inline int** volatile vpp = &gp;
+inline int** const cgpp = &gp;
+inline volatile int vval = 9;
+inline volatile int* vgp = &vval;
+inline int dd(int** const&) { return 1; }
+inline int dd(int** volatile&) { return 2; }
+inline int de(int**&) { return 1; }
+inline int de(int** const volatile&) { return 2; }
+struct RefcvM { int f(int*&) { return 1; } int f(int* volatile&) { return 2; } };
+struct RefcvM2 { int f(int* volatile&) { return 2; } int f(int*&) { return 1; } };
+inline RefcvM rm;
+inline RefcvM2 rm2;
+struct RefcvM7 { int f(volatile int*&) { return 1; } int f(int* const&) { return 2; } };
+inline RefcvM7 m7;
+// M2CV: a const pointer object drops the non-viable `int* volatile&` candidate; both spelling orders agree with clang.
+struct M2cvA { int f(int* volatile&) { return 1; } int f(int* const volatile&) { return 2; } };
+struct M2cvB { int f(int* const volatile&) { return 2; } int f(int* volatile&) { return 1; } };
+inline M2cvA m2cvA;
+inline M2cvB m2cvB;
+inline int m2cvFree(int* volatile&) { return 1; }
+inline int m2cvFree(int* const volatile&) { return 2; }
 }

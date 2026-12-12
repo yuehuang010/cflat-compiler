@@ -2439,6 +2439,16 @@ struct BoolBraceInit
     int g = 7;
 };
 
+// BOOLFIELD: a bool source into a float/double field converts like '=' (true -> 1.0, never a raw
+// i1 byte over the slot); the 5.0 seeds make a skipped conversion visible for false too.
+struct BoolBraceFloat
+{
+    float f = 5.0;
+    double d = 5.0;
+    int i = 5;
+};
+bool boolBraceFlag(int k) { return k > 0; }
+
 bool testNoArgCtorFieldSeedingCasts()
 {
     bool result = true;
@@ -2556,6 +2566,21 @@ bool testNoArgCtorFieldSeedingCasts()
     result &= Test("boolbrace_double", bbf.f ? 1 : 0, 1);         // pre-fix: 0
     result &= Test("boolbrace_zero", bb0.f ? 1 : 0, 0);
     result &= Test("boolbrace_neighbour_intact", bbf.g, 7);       // pin: padding absorbed the wide store
+    bool bbOn = boolBraceFlag(3);
+    bool bbOff = boolBraceFlag(0);
+    BoolBraceFloat bbfT = { .f = bbOn, .d = bbOn, .i = bbOn };
+    BoolBraceFloat bbfF = { f = bbOff, d = bbOff, i = bbOff };
+    BoolBraceFloat bbfC = { .f = true, .d = true };
+    BoolBraceFloat* bbfN = new BoolBraceFloat{ .f = bbOn, .d = bbOn };
+    result &= Test("boolfield_float_true", bbfT.f == 1.0, true);     // pre-fix: raw i1 byte, ~0
+    result &= Test("boolfield_double_true", bbfT.d == 1.0, true);    // pre-fix: raw i1 byte, ~0
+    result &= Test("boolfield_int_true", bbfT.i, 1);
+    result &= Test("boolfield_float_false", bbfF.f == 0.0, true);    // pre-fix: 5.0 seed kept
+    result &= Test("boolfield_double_false", bbfF.d == 0.0, true);   // pre-fix: 5.0 seed kept
+    result &= Test("boolfield_int_false", bbfF.i, 0);
+    result &= Test("boolfield_const_true", bbfC.f == 1.0 && bbfC.d == 1.0 && bbfC.i == 5, true);
+    result &= Test("boolfield_new_true", bbfN.f == 1.0 && bbfN.d == 1.0 && bbfN.i == 5, true);
+    delete bbfN;
 
     // T151 accept-set (frozen before the guard): explicit casts, implicit int->float, any->bool,
     // and integer constants that fit their element type inside a native brace initializer.
@@ -7492,6 +7517,21 @@ int oiSufA(long x) { return 1; }
 int oiSufA(u64 x)  { return 2; }
 // A lone 'wchar' parameter still takes a 'c16' (a same-width conversion on Windows).
 int oiWide(wchar x) { return 7; }
+// BOOLLIT: a bool argument promotes to int (clang picks int over long / short); declared in both orders.
+int oiBoolA(int x)   { return 1; }
+int oiBoolA(long x)  { return 2; }
+int oiBoolB(long x)  { return 2; }
+int oiBoolB(int x)   { return 1; }
+int oiBoolC(short x) { return 2; }
+int oiBoolC(int x)   { return 1; }
+// BOOLFL: the int promotion beats the bool-to-floating conversion.
+int oiBoolDI(double x) { return 2; }
+int oiBoolDI(int x)    { return 1; }
+int oiBoolDLI(double x) { return 3; }
+int oiBoolDLI(long x)   { return 2; }
+int oiBoolDLI(int x)    { return 1; }
+int oiBoolDB(double x) { return 1; }
+int oiBoolDB(bool x)   { return 2; }
 
 // Allocation results retain their substituted and aliased pointer depth.
 int nd2pick(int* p) { return 1; }
@@ -7856,6 +7896,18 @@ bool testOverloadResolution()
     }
     u16 oiU16 = 1;
     c16 oiC16 = (c16)1;
+    bool oiBoolT = true;
+    result &= Test("oi_bool_lit_a", oiBoolA(true), 1);
+    result &= Test("oi_bool_lit_b", oiBoolB(true), 1);
+    result &= Test("oi_bool_var_a", oiBoolA(oiBoolT), 1);
+    result &= Test("oi_bool_var_b", oiBoolB(oiBoolT), 1);
+    result &= Test("oi_bool_cmp_a", oiBoolA(3 < 4), 1);
+    result &= Test("oi_bool_short_c", oiBoolC(oiBoolT), 1);
+    result &= Test("oi_bool_double_int_lit", oiBoolDI(true), 1);
+    result &= Test("oi_bool_double_int_var", oiBoolDI(oiBoolT), 1);
+    result &= Test("oi_bool_double_int_cmp", oiBoolDI(3 < 4), 1);
+    result &= Test("oi_bool_double_long_int", oiBoolDLI(true), 1);
+    result &= Test("oi_bool_double_bool", oiBoolDB(true), 2);
     result &= Test("oi_u16_exact_a", oiCharA(oiU16), 1);
     result &= Test("oi_u16_exact_b", oiCharB(oiU16), 1);
     result &= Test("oi_c16_exact_a", oiCharA(oiC16), 2);

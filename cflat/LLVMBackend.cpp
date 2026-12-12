@@ -5940,6 +5940,7 @@ void LLVMBackend::ResetForReanalysis()
     cxxTemplateOwnerGroup_.clear();
     cxxFreeWrapperGroups_.clear();
     cxxDirectRoutedTemplateWrappers_.clear();
+    cxxDiagnosticWrappers_.clear();
     cxxDirectCalleeGetters_.clear();
     cxxDirectCalleeThisAdjust_.clear();
     cxxDirectCalleeSymbols_.clear();
@@ -6137,6 +6138,7 @@ void LLVMBackend::ResetForReanalysis()
     cxxMacroGlobalNames_.clear();
     cxxConstantMacroNames_.clear();
     cxxConstantMacroOwnerGroup_.clear();
+    cxxSymbolGroups_.clear();
     cAbiFunctionThunkCache_.clear();
     dataStructures.clear();
     // C++ record identity/triviality follows dataStructures: a survivor would let the next file
@@ -6466,6 +6468,7 @@ void LLVMBackend::ResetForReanalysis()
     pendingInitAllocAlign = 0;
     lastCallReturnsAllocAlign = 0;
     lastCallIsBonded = false;
+    scopedEnumTargetOpen = 0;
     cxxOperatorClassRefConversion = false;
     cxxEarlyMovedSources_.clear();
     lastCxxRequestClangRejected_ = false;
