@@ -15223,11 +15223,22 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                 && typeAndValue.ConstArraySize == 0 && typeAndValue.ArraySize == nullptr
                 && !compiler->IsDataStructure(typeAndValue.TypeName))
             {
-                const std::string base = NativeConstructorDeductionBase(ResolveGenericTemplateBaseAtScope(
+                // A reserved type word (`int x`) names no template: every template key is an Identifier.
+                // Not `string`: `using string = Box;` may name a generic base.
+                static const std::unordered_set<std::string_view> kReservedTypeWords = { "void", "char",
+                    "short", "int", "long", "float", "double", "bool", "i8", "i16", "i32", "i64",
+                    "i128", "u8", "u16", "u32", "u64", "u128" };
+                const bool reservedWord = !compiler->SpellingMayHaveSideEffects()
+                    && kReservedTypeWords.contains(typeAndValue.TypeName);
+                const std::string base = reservedWord ? std::string()
+                    : NativeConstructorDeductionBase(ResolveGenericTemplateBaseAtScope(
                     compiler, typeAndValue.TypeName,
                     !structScopeStack.empty() ? structScopeStack.back()
                         : EnclosingAggregateScopeFromContext(compiler, declSpec),
                     declSpec, typeAndValue.TypeName));
+                // Every deduction below needs a template base.
+                if (!base.empty())
+                {
                 // A bare `Box` inside Box's own members is the current instance (injected class name).
                 bool bareSpelling = false;
                 for (auto* spec : declSpec->declarationSpecifier())
@@ -15281,6 +15292,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                         continue;
                     }
                     typeAndValue.TypeName = operand.Type.TypeName;
+                }
                 }
             }
             const LLVMBackend::TypeAndValue declaredTypeAndValue = typeAndValue;

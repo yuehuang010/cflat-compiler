@@ -1757,7 +1757,8 @@ bool TryGetKnownIfConstBranch(CFlatParser::SelectionStatementContext* sel,
 // its live branch is straight-line code, so `evalIfConst` lets us descend into it.
 void CollectUnconditionalMovedNames(antlr4::tree::ParseTree* node, std::unordered_set<std::string>& out,
                                            const IfConstEvaluator& evalIfConst = {},
-                                           ReturnScanMemo* returnScanMemo = nullptr);
+                                           ReturnScanMemo* returnScanMemo = nullptr,
+                                           bool underExpression = false);
 
 // Collect the bare source name of each POSITIONAL element of a brace list (`{ p, q }`). The
 // fixed-array lowering consumes an owning element source exactly as a slot store does
@@ -2280,7 +2281,8 @@ private:
     void Walk(antlr4::tree::ParseTree* node)
     {
         auto* ctx = TreeAs<antlr4::ParserRuleContext>(node);
-        if (ctx == nullptr) return;
+        // Every rule WalkNode records spans two or more tokens; a one-token chain records nothing.
+        if (ctx == nullptr || SpansOneToken(ctx)) return;
         const size_t rule = ctx->getRuleIndex();
         if (rule != CFlatParser::RuleCompoundStatement && rule != CFlatParser::RuleIterationStatement)
         {

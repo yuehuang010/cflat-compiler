@@ -4257,8 +4257,8 @@ void LLVMBackend::ApplyMoveParamTransfer(const std::string& functionName,
             // A fat closure (Lambda<...>) is an OWNING VALUE like string: it owns its captured env.
             // Admit __closure_fat_ptr and any encoded closure element type; a thin C fn ptr owns
             // nothing and never reaches here as a sink (ParamIsOwningSinkEligible rejects it).
-            bool paramOwnsResource = IsOwningValueOrClosureType(params[i].TypeName)
-                || IsCoreUniqueType(params[i].TypeName);
+            const bool paramOwningValue = IsOwningValueOrClosureType(params[i].TypeName);
+            bool paramOwnsResource = paramOwningValue || IsCoreUniqueType(params[i].TypeName);
             bool foreignCxxPointerSink = calleeIsCxx && args[i].IsExplicitMove
                 && params[i].Pointer && !params[i].IsAlias
                 && !params[i].IsRvalueRef && !params[i].IsCxxRefToPointer
@@ -4294,7 +4294,9 @@ void LLVMBackend::ApplyMoveParamTransfer(const std::string& functionName,
                 && argIsOwner && (paramOwnsResource || foreignCxxPointerSink);
             const bool sourceIsOwning = args[i].TypeAndValue.IsUnique
                 || IsCoreUniqueType(args[i].TypeAndValue.TypeName)
-                || (!args[i].TypeAndValue.Pointer && IsOwningValueOrClosureType(args[i].TypeAndValue.TypeName))
+                || (!args[i].TypeAndValue.Pointer
+                    && (args[i].TypeAndValue.TypeName == params[i].TypeName
+                        ? paramOwningValue : IsOwningValueOrClosureType(args[i].TypeAndValue.TypeName)))
                 || args[i].IsOwning || args[i].IsOwningString || args[i].IsOwningStruct;
             const bool sourceBindingOwns = sourceIsOwning
                 || (!sourceName.empty() && IsVariableOwning(sourceName));

@@ -5536,8 +5536,12 @@ bool MainListener::RefuseCxxConstReferentWrite(antlr4::ParserRuleContext* ctx,
                                                bool constElement,
                                                bool fallback,
                                                bool wholeObject) {
-        std::string target = ctx != nullptr ? ctx->getText() : std::string();
-        if (target.ends_with("++") || target.ends_with("--")) target.resize(target.size() - 2);
+        // The target's spelling appears only in the errors below, so it is made when one fires.
+        auto target = [ctx] {
+            std::string text = ctx != nullptr ? ctx->getText() : std::string();
+            if (text.ends_with("++") || text.ends_with("--")) text.resize(text.size() - 2);
+            return text;
+        };
         auto* compiler = Compiler(ctx);
         if (compiler->IsCxxMutableFieldAccess(destination)) return false;
         if (fallback)
@@ -5551,12 +5555,12 @@ bool MainListener::RefuseCxxConstReferentWrite(antlr4::ParserRuleContext* ctx,
             {
                 LogErrorContext(ctx, std::format(
                     "cannot {} '{}': it is a {} const variable, so its storage is read-only",
-                    operation, target, compiler->IsCHeaderStaticGlobal(destination) ? "C" : "C++"));
+                    operation, target(), compiler->IsCHeaderStaticGlobal(destination) ? "C" : "C++"));
                 return true;
             }
             LogErrorContext(ctx, std::format(
                 "cannot {} '{}': it is an element of a C++ const reference, so its storage is "
-                "read-only", operation, target));
+                "read-only", operation, target()));
             return true;
         }
         if (destination != nullptr) {
@@ -5609,17 +5613,17 @@ bool MainListener::RefuseCxxConstReferentWrite(antlr4::ParserRuleContext* ctx,
                 {
                     LogErrorContext(ctx, std::format(
                         "cannot {} '{}': it is reached through a const C++ pointee, so it is "
-                        "read-only. {}", operation, target, advice));
+                        "read-only. {}", operation, target(), advice));
                     return true;
                 }
                 if (isCConstObject())
                     LogErrorContext(ctx, std::format(
                         "cannot {} '{}': it is a const C object, so its storage is read-only. {}",
-                        operation, target, advice));
+                        operation, target(), advice));
                 else
                     LogErrorContext(ctx, std::format(
                         "cannot {} '{}': it is a const C++ object, so its storage is read-only. {}",
-                        operation, target, advice));
+                        operation, target(), advice));
                 return true;
             }
         }
@@ -5628,7 +5632,7 @@ bool MainListener::RefuseCxxConstReferentWrite(antlr4::ParserRuleContext* ctx,
         {
             LogErrorContext(ctx, std::format(
                 "cannot {} '{}': it is reached through a C++ const reference result or const pointer result, so it is "
-                "read-only. Copy it into a local and modify that instead.", operation, target));
+                "read-only. Copy it into a local and modify that instead.", operation, target()));
             return true;
         }
         // `++` / `--` on a const namespace object; `=` has its own check in the assignment path.
@@ -5639,11 +5643,11 @@ bool MainListener::RefuseCxxConstReferentWrite(antlr4::ParserRuleContext* ctx,
         if (constGlobalSymbol && compiler->cGlobalSymbols_.count(constGlobal->getName().str()) != 0)
             LogErrorContext(ctx, std::format(
                 "cannot {} '{}': it is a const C object, so its storage is read-only. "
-                "Copy it into a local and modify that instead.", operation, target));
+                "Copy it into a local and modify that instead.", operation, target()));
         else if (constGlobalSymbol)
             LogErrorContext(ctx, std::format(
                 "cannot {} '{}': it is a const C++ object, so its storage is read-only. "
-                "Copy it into a local and modify that instead.", operation, target));
+                "Copy it into a local and modify that instead.", operation, target()));
         return constGlobalSymbol;
 }
 

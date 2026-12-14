@@ -480,9 +480,16 @@ bool HasSoftDeclarationSpecifier(CFlatParser::DeclarationSpecifiersContext* spec
                                         const std::string& name)
 {
     if (specs == nullptr) return false;
-    for (auto* spec : specs->declarationSpecifier())
-        if (spec->typeSpecifier() != nullptr && spec->typeSpecifier()->getText() == name)
-            return true;
+    for (auto* child : specs->children)
+    {
+        auto* spec = RuleAs<CFlatParser::DeclarationSpecifierContext>(child);
+        auto* type = spec != nullptr ? spec->typeSpecifier() : nullptr;
+        if (type == nullptr) continue;
+        // A rule's text begins with its first token's: spell the whole specifier only on a match.
+        if (type->getStart() != nullptr && !std::string_view(name).starts_with(type->getStart()->getText()))
+            continue;
+        if (type->getText() == name) return true;
+    }
     return false;
 }
 std::string ImportProgramAlias(CFlatParser::ImportDeclarationContext* imp)
@@ -3585,6 +3592,8 @@ std::vector<EnclosingAggregateLookupScope> EnclosingAggregateTypeScopesFromConte
 {
     if (compiler == nullptr) return {};
     const auto definitions = EnclosingAggregateDefinitionsFromContext(node);
+    // The namespace only prefixes entries built from the definitions.
+    if (definitions.empty()) return {};
     std::string scope = NamespaceNameFromContext(compiler, node);
     std::vector<EnclosingAggregateLookupScope> scopes;
     for (auto it = definitions.rbegin(); it != definitions.rend(); ++it)
@@ -6064,6 +6073,7 @@ static void FindFunctionDefinitionsNamed(antlr4::tree::ParseTree* root, const st
     if (inserted) IndexFunctionDefinitions(root, it->second);
     if (auto found = it->second.find(name); found != it->second.end()) out = found->second;
 }
+static bool BodyMayContain(antlr4::tree::ParseTree* body, std::string_view word);
 static ReturnOwnershipFacts ReadReturnOwnership(CFlatParser::FunctionDefinitionContext* func,
                                                 const IfConstEvaluator& evalIfConst)
 {
@@ -6081,7 +6091,10 @@ static ReturnOwnershipFacts ReadReturnOwnership(CFlatParser::FunctionDefinitionC
         }
         const std::string name = DirectReturnIdentifier(expr);
         std::vector<CFlatParser::InitDeclaratorContext*> decls;
-        if (!name.empty()) CollectLocalInitDeclarators(func->compoundStatement(), name, decls);
+        // A local initialized by `new` needs that keyword in the body: without it no declarator
+        // can qualify, so the declarator walk is skipped.
+        if (!name.empty() && BodyMayContain(func->compoundStatement(), "new"))
+            CollectLocalInitDeclarators(func->compoundStatement(), name, decls);
         // The return must name a local declared in an enclosing block; a parameter, field or
         // global with the same name is never owned.
         const bool allNew = !decls.empty() && std::all_of(decls.begin(), decls.end(), [](auto* init) {
@@ -6258,6 +6271,25 @@ bool IsSimpleLockPath(const std::string& text)
 }
 std::string LockPathForOperandText(const std::string& operandText)
 {
+    // IsSimpleLockPath over the normalized characters, read in place: a reject copies nothing.
+    bool first = true;
+    for (size_t i = !operandText.empty() && operandText.front() == '&' ? 1 : 0;
+         i < operandText.size(); )
+    {
+        char c = operandText[i];
+        if (c == '-' && i + 1 < operandText.size() && operandText[i + 1] == '>')
+        {
+            c = '.';
+            i += 2;
+        }
+        else
+            ++i;
+        const unsigned char u = (unsigned char)c;
+        if (first && !(std::isalpha(u) || c == '_')) return std::string();
+        first = false;
+        if (!(std::isalnum(u) || c == '_' || c == '.' || c == '[' || c == ']')) return std::string();
+    }
+    if (first) return std::string();
     std::string text = operandText;
     if (!text.empty() && text.front() == '&') text.erase(0, 1);
     text = ArrowNormalizeLockText(text);
@@ -6335,14 +6367,14 @@ bool TryGetKnownIfConstBranch(CFlatParser::SelectionStatementContext* sel,
 }
 void CollectUnconditionalMovedNames(antlr4::tree::ParseTree* node, std::unordered_set<std::string>& out,
                                            const IfConstEvaluator& evalIfConst,
-                                           ReturnScanMemo* returnScanMemo)
+                                           ReturnScanMemo* returnScanMemo, bool underExpression)
 {
     if (node == nullptr) return;
     if (auto* sel = AsRuleCtx<CFlatParser::SelectionStatementContext>(node))
     {
         antlr4::tree::ParseTree* liveBranch = nullptr;
         if (TryGetKnownIfConstBranch(sel, evalIfConst, liveBranch) && liveBranch != nullptr)
-            CollectUnconditionalMovedNames(liveBranch, out, evalIfConst, returnScanMemo);
+            CollectUnconditionalMovedNames(liveBranch, out, evalIfConst, returnScanMemo, underExpression);
         // A runtime `if`/`switch` (or an undecidable if-const) is conditional - stop descending.
         return;
     }
@@ -6358,13 +6390,16 @@ void CollectUnconditionalMovedNames(antlr4::tree::ParseTree* node, std::unordere
     if (auto* mv = AsRuleCtx<CFlatParser::MoveExpressionContext>(node))
         if (auto* u = mv->unaryExpression())
             out.insert(BareSourceText(u));
+    // Below an expression or declaration a return sits only in a lambda, which the return scan
+    // never enters: no child there can return, so the scan is skipped.
+    const bool childUnderExpression = underExpression || HoldsNoOwnStatement(node);
     for (auto* child : node->children)
     {
-        CollectUnconditionalMovedNames(child, out, evalIfConst, returnScanMemo);
+        CollectUnconditionalMovedNames(child, out, evalIfConst, returnScanMemo, childUnderExpression);
         // A statement that can return from the function makes every LATER sibling conditional,
         // so a `move` after an early exit (e.g. `if (b) return; g = move v;`) is not a sink -
         // consuming the caller there would leak on the not-moved path.
-        if (SubtreeContainsFunctionReturn(child, returnScanMemo)) break;
+        if (!childUnderExpression && SubtreeContainsFunctionReturn(child, returnScanMemo)) break;
     }
 }
 void CollectPositionalBraceElementNames(CFlatParser::InitializerListContext* list,
@@ -6383,15 +6418,24 @@ bool NameShadowedByEnclosingLocal(antlr4::tree::ParseTree* use, const std::strin
     auto* useCtx = TreeAs<antlr4::ParserRuleContext>(use);
     if (useCtx == nullptr || useCtx->getStart() == nullptr || name.empty()) return false;
     const size_t token = (size_t)useCtx->getStart()->getTokenIndex();
+    // A token spanning more characters than `name` has bytes cannot spell it: skip its text.
+    auto spellsName = [&](antlr4::tree::TerminalNode* id) {
+        const antlr4::Token* tok = id->getSymbol();
+        if (tok->getStopIndex() >= tok->getStartIndex()
+            && tok->getStopIndex() - tok->getStartIndex() + 1 > name.size())
+            return false;
+        return id->getText() == name;
+    };
     auto declares = [&](CFlatParser::InitDeclaratorListContext* list) {
         if (list == nullptr) return false;
-        for (auto* init : list->initDeclarator())
+        for (auto* child : list->children)
         {
+            auto* init = RuleAs<CFlatParser::InitDeclaratorContext>(child);
+            if (init == nullptr) continue;
             auto* declarator = init->declarator();
             auto* direct = declarator != nullptr ? declarator->directDeclarator() : nullptr;
-            if (direct != nullptr && direct->Identifier() != nullptr
-                && direct->Identifier()->getText() == name)
-                return true;
+            auto* id = direct != nullptr ? direct->Identifier() : nullptr;
+            if (id != nullptr && spellsName(id)) return true;
         }
         return false;
     };
@@ -6448,7 +6492,8 @@ void CollectConsumedStoreNames(antlr4::tree::ParseTree* node, std::unordered_set
                                       std::unordered_set<std::string>* explicitMoves,
                                       const IfConstEvaluator& evalIfConst)
 {
-    if (node == nullptr) return;
+    // Every case below needs an operator, a keyword or an initializer: two tokens at least.
+    if (node == nullptr || !antlr4::RuleContext::is(*node) || SpansOneToken(node)) return;
     if (AsRuleCtx<CFlatParser::LambdaExpressionContext>(node)) return;
     if (AsRuleCtx<CFlatParser::FunctionDefinitionContext>(node)) return;
     if (auto* sel = AsRuleCtx<CFlatParser::SelectionStatementContext>(node))
@@ -6486,9 +6531,10 @@ void CollectConsumedStoreNames(antlr4::tree::ParseTree* node, std::unordered_set
     // `construct_at(slot, value)` is the explicit raw-slot spelling of the same native
     // owning sink as `_data[i] = value`; its second argument must participate in inference.
     if (auto* call = RuleAs<CFlatParser::PostfixExpressionContext>(node))
-        if (call->primaryExpression() != nullptr
-            && call->primaryExpression()->getText() == "construct_at"
-            && call->argumentExpressionList().size() == 1)
+        // The call shape first: spelling the primary of every postfix node is the costly test.
+        if (call->children.size() >= 4 && call->primaryExpression() != nullptr
+            && call->argumentExpressionList().size() == 1
+            && call->primaryExpression()->getText() == "construct_at")
         {
             auto args = call->argumentExpressionList(0)->argumentNamedExpression();
             if (args.size() == 2 && args[1]->assignmentExpression() != nullptr)
@@ -6524,7 +6570,8 @@ void CollectWholeNameStoreDestinations(antlr4::tree::ParseTree* node,
                                               bool skipLambdas,
                                               const CFlatParser::LambdaExpressionContext* functionLambda)
 {
-    if (node == nullptr) return;
+    // An assignment spans three tokens at least: a terminal or a one-token node holds none.
+    if (node == nullptr || !antlr4::RuleContext::is(*node) || SpansOneToken(node)) return;
     if (AsRuleCtx<CFlatParser::FunctionDefinitionContext>(node)) return;
     if (skipLambdas && AsRuleCtx<CFlatParser::LambdaExpressionContext>(node)) return;
     if (auto* asn = AsRuleCtx<CFlatParser::AssignmentExpressionContext>(node))
@@ -6543,7 +6590,6 @@ char FirstSourceChar(antlr4::ParserRuleContext* ctx)
     const std::string first = ctx->getStart()->getText();
     return first.empty() ? '\0' : first[0];
 }
-static bool BodyMayContain(antlr4::tree::ParseTree* body, std::string_view word);
 void CollectAddressAliasWholeNameStores(
         antlr4::tree::ParseTree* body,
         const std::vector<LLVMBackend::TypeAndValue>& params,
@@ -6967,7 +7013,8 @@ bool NameIsImplicitThisField(antlr4::tree::ParseTree* bodyRoot,
     if (aggregate == nullptr) return false;
     bool found = false;
     auto scan = [&](auto&& self, antlr4::tree::ParseTree* node) -> void {
-        if (found || node == nullptr) return;
+        // A declaration spans two tokens at least.
+        if (found || node == nullptr || !antlr4::RuleContext::is(*node) || SpansOneToken(node)) return;
         if (node != aggregate
             && (AsRuleCtx<CFlatParser::FunctionDefinitionContext>(node)
                 || AsRuleCtx<CFlatParser::StructDefinitionContext>(node)
@@ -7188,7 +7235,8 @@ void InferViewFieldMovePaths(antlr4::tree::ParseTree* node,
         const IfConstEvaluator& evalIfConst,
         const CFlatParser::LambdaExpressionContext* functionLambda)
 {
-    if (node == nullptr) return;
+    // A selection, a move and a call each span two or more tokens.
+    if (node == nullptr || !antlr4::RuleContext::is(*node) || SpansOneToken(node)) return;
     if (auto* selection = AsRuleCtx<CFlatParser::SelectionStatementContext>(node))
     {
         // No branch can name a path: skip deciding an if-const condition, which compiles it.

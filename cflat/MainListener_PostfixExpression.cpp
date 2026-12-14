@@ -3234,8 +3234,10 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpression(CFlatParser::Pos
         LLVMBackend::NamedVariable rerouted;
         if (dropTrailingChildren == 0 && TryReparseParenthesizedGenericCallee(ctx, lValue, use, rerouted))
             return rerouted;
-        for (auto* argumentList : ctx->argumentExpressionList())
-            DiagnoseAssignmentArguments(argumentList);
+        // A bare operand (one child) has no argument list.
+        if (ctx->children.size() > 1)
+            for (auto* argumentList : ctx->argumentExpressionList())
+                DiagnoseAssignmentArguments(argumentList);
         const size_t arrowTempMark = arrowOwnedTemps_.size();
         const uint64_t indirectNullSetMark = Compiler(ctx)->IndirectNullSetSeq();
         const auto callAnchor = Compiler(ctx)->InsertAnchor();
@@ -3548,6 +3550,16 @@ void MainListener::DecayFlexibleArrayMember(LLVMBackend::NamedVariable& namedVar
  */
 void MainListener::DiagnoseAssignmentArguments(CFlatParser::ArgumentExpressionListContext* list) {
         if (list == nullptr) return;
+        // Both walks report only an assignment operator (each spells '='), '++' or '--'.
+        if (list->start != nullptr && list->stop != nullptr)
+            if (auto* source = dynamic_cast<SourceInputStream*>(list->start->getInputStream());
+                source != nullptr && source == list->stop->getInputStream())
+            {
+                const size_t from = list->start->getStartIndex(), to = list->stop->getStopIndex();
+                if (!source->Contains(from, to, "=") && !source->Contains(from, to, "++")
+                    && !source->Contains(from, to, "--"))
+                    return;
+            }
         DiagnoseSameVariableModified(list, "argument list");
         std::vector<antlr4::tree::ParseTree*> pending(list->children.rbegin(), list->children.rend());
         while (!pending.empty())
@@ -7865,10 +7877,11 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 auto* compiler = Compiler(ctx);
                                 const auto scopes = EnclosingAggregateScopesForCall(compiler, parseTree);
                                 const auto thisVar = compiler->GetThisPointer();
+                                // The innermost scope of `scopes` is EnclosingAggregateScopeFromContext.
                                 const std::string preferredOwner =
                                     !thisVar.TypeAndValue.TypeName.empty()
                                     ? thisVar.TypeAndValue.TypeName
-                                    : EnclosingAggregateScopeFromContext(compiler, parseTree);
+                                    : scopes.empty() ? std::string() : scopes.front().Name;
                                 const std::string owner = LexicalAggregateMemberOwner(
                                     compiler, scopes, idName, preferredOwner,
                                     TreeAs<antlr4::ParserRuleContext>(parseTree));
@@ -10367,8 +10380,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             const auto aggregateScopes = EnclosingAggregateScopesForCall(compiler, primaryCtx);
                             auto thisVariable = compiler->GetThisPointer();
                             std::string methodOwner = thisVariable.TypeAndValue.TypeName;
-                            if (methodOwner.empty())
-                                methodOwner = EnclosingAggregateScopeFromContext(compiler, primaryCtx);
+                            if (methodOwner.empty() && !aggregateScopes.empty())
+                                methodOwner = aggregateScopes.front().Name;
                             methodOwner = LexicalAggregateMemberOwner(
                                 compiler, aggregateScopes, functionName, methodOwner, primaryCtx);
                             const bool hasImplicitMemberFunction = !methodOwner.empty()
@@ -23563,14 +23576,23 @@ llvm::Value* MainListener::ParsePrimaryExpression(CFlatParser::PrimaryExpression
             return ParseElementExpression(elemCtx);
 
         auto expressionCtx = ctx->expression();
-        auto constant = ctx->Constant();
-        auto nullPtrConstant = ctx->NullPtrConstant();
-        auto stringLiteral = ctx->StringLiteral();
+        // Each keyword or literal token below starts its alternative (CFlat.g4 primaryExpression):
+        // read the first child's type once. A tree with an error node keeps the child scans.
+        const bool errorFree = std::none_of(ctx->children.begin(), ctx->children.end(),
+            [](antlr4::tree::ParseTree* child) { return antlr4::tree::ErrorNode::is(*child); });
+        const auto* firstToken = ctx->children.empty() ? nullptr
+            : TreeAs<antlr4::tree::TerminalNode>(ctx->children.front());
+        const size_t firstType = firstToken != nullptr ? firstToken->getSymbol()->getType() : 0;
+        auto startsWith = [&](size_t type) { return !errorFree || firstType == type; };
+        auto constant = startsWith(CFlatParser::Constant) ? ctx->Constant() : nullptr;
+        auto nullPtrConstant = startsWith(CFlatParser::NullPtrConstant) ? ctx->NullPtrConstant() : nullptr;
+        auto stringLiteral = startsWith(CFlatParser::StringLiteral) ? ctx->StringLiteral()
+                                                                    : std::vector<antlr4::tree::TerminalNode*>{};
 
         // `default` as an expression: the value is the destination type's default. Without a
         // known destination there is nothing to default TO, so say that rather than emitting
         // a parser mismatch on the token that follows.
-        if (ctx->Default() != nullptr)
+        if (startsWith(CFlatParser::Default) && ctx->Default() != nullptr)
         {
             if (declExpectedType.TypeName.empty() || declExpectedType.TypeName == "auto")
             {
@@ -23585,7 +23607,7 @@ llvm::Value* MainListener::ParsePrimaryExpression(CFlatParser::PrimaryExpression
             return GenerateDefaultValue(dtv, ctx);
         }
 
-        if (ctx->TypeOf())
+        if (startsWith(CFlatParser::TypeOf) && ctx->TypeOf() != nullptr)
         {
             // typeof(int), typeof(bool), typeof(MyStruct) - type specifier used directly
             if (auto* ts = ctx->typeSpecifier())
@@ -23692,7 +23714,7 @@ llvm::Value* MainListener::ParsePrimaryExpression(CFlatParser::PrimaryExpression
                 spelling += std::format("[{}]", array->getNumElements());
             return compiler->CreateGlobalString("typeof", spelling);
         }
-        else if (ctx->NameOf())
+        else if (startsWith(CFlatParser::NameOf) && ctx->NameOf() != nullptr)
         {
             std::string fullText = expressionCtx->getText();
             // Return just the last identifier after any '.' or '->'
@@ -23704,7 +23726,7 @@ llvm::Value* MainListener::ParsePrimaryExpression(CFlatParser::PrimaryExpression
             std::string name = fullText.substr(lastSep);
             return compiler->CreateGlobalString("nameof", name);
         }
-        else if (ctx->IidOf())
+        else if (startsWith(CFlatParser::IidOf) && ctx->IidOf() != nullptr)
         {
             // iidof(IReference<int>) / iidof(ISomeInterface) -> a REFIID-shaped pointer to a
             // static 16-byte GUID. For a parameterized type the IID is the derived PIID (the type
@@ -23749,7 +23771,7 @@ llvm::Value* MainListener::ParsePrimaryExpression(CFlatParser::PrimaryExpression
                                "' (only [winrt]/imported interfaces and parameterized WinRT interfaces have one)");
             return llvm::Constant::getNullValue(compiler->builder->getPtrTy());
         }
-        else if (ctx->WinrtDelegate())
+        else if (startsWith(CFlatParser::WinrtDelegate) && ctx->WinrtDelegate() != nullptr)
         {
             // winrtDelegate(DelegateType, closure) -> a COM-callable delegate object (i8*) whose
             // Invoke forwards the WinRT ABI args to the closure. The delegate type resolves the
@@ -24531,11 +24553,13 @@ LLVMBackend::NamedVariable MainListener::ParseIdentifier(antlr4::tree::TerminalN
                 && FindPendingCallVisibleLocal(compiler, name, bareCallPrimary) == nullptr)
             {
                 const auto thisVar = compiler->GetThisPointer();
+                // One scope walk: its innermost entry is EnclosingAggregateScopeFromContext.
+                const auto callScopes = EnclosingAggregateScopesForCall(compiler, bareCallPrimary);
                 const std::string preferredOwner = !thisVar.TypeAndValue.TypeName.empty()
                     ? thisVar.TypeAndValue.TypeName
-                    : EnclosingAggregateScopeFromContext(compiler, bareCallPrimary);
+                    : callScopes.empty() ? std::string() : callScopes.front().Name;
                 std::vector<EnclosingAggregateLookupScope> lexicalAggregateScopes;
-                for (const auto& scope : EnclosingAggregateScopesForCall(compiler, bareCallPrimary))
+                for (const auto& scope : callScopes)
                     if (scope.Definition != nullptr)
                         lexicalAggregateScopes.push_back(scope);
                 const std::string methodOwner = LexicalAggregateMemberOwner(
@@ -25854,6 +25878,8 @@ void MainListener::ScanAndQueueGenericTypeUses(antlr4::RuleContext* ctx, bool to
         {
             auto* ruleCtx = TreeAs<antlr4::RuleContext>(child);
             if (!ruleCtx) continue;
+            // Every case below needs two or more tokens, in the node or under it.
+            if (SpansOneToken(ruleCtx)) continue;
 
             // Use getRuleIndex() (integer compare) instead of dynamic_cast for each node type.
             switch (ruleCtx->getRuleIndex())

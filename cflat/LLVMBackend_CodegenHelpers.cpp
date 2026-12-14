@@ -1382,8 +1382,9 @@ llvm::Function* LLVMBackend::GetOrCreateFullDestructor(const std::string& typeNa
 
         // Only synthesized wrappers are cached - they are stable once built. Direct lookups
         // are resolved live so forward-declared types (e.g. generic ~list) aren't frozen as null.
-        const std::string cacheKey = membersOnly ? typeName + "#members" : typeName;
-        if (auto it = fullDestructorCache_.find(cacheKey); it != fullDestructorCache_.end())
+        // The full-destructor key is the name itself: the members-only key is built only for it.
+        if (auto it = fullDestructorCache_.find(membersOnly ? typeName + "#members" : typeName);
+            it != fullDestructorCache_.end())
             return it->second;
 
         auto dsIt = dataStructures.find(typeName);
@@ -1449,7 +1450,7 @@ llvm::Function* LLVMBackend::GetOrCreateFullDestructor(const std::string& typeNa
                                           typeName + (membersOnly ? ".dtormembers" : ".dtorfull"),
                                           *module);
         fn->arg_begin()->setName("self");
-        fullDestructorCache_[cacheKey] = fn;   // memoize before body emission
+        fullDestructorCache_[membersOnly ? typeName + "#members" : typeName] = fn;   // memoize before body
 
         auto* entry = llvm::BasicBlock::Create(*context, "entry", fn);
         llvm::IRBuilder<> b(entry);

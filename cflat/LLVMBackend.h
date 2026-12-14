@@ -4389,6 +4389,9 @@ private:
         bool External = false;
         bool Varargs = false;
         bool IsCxx = false;
+        // The proto was first created by this declaration: no body of the (possibly lazy) core
+        // bitcode can use it, so its uses are all materialized.
+        bool ProtoCreatedHere = false;
         // Alias frames open at park time; re-derivation resolves the signature in THIS scope,
         // so a body's `using P = T*` cannot rename a file-scope `P` under a later flush.
         std::vector<AliasScopeFrame> AliasScope;
@@ -5139,6 +5142,9 @@ private:
     // Per function: the smallest indirectNullSetSeq_ seen when an expression starting at a token
     // began (NoteExpressionEntrySeq). Dropped with the function's pending sets; cleared by ResetForReanalysis.
     llvm::DenseMap<const llvm::Function*, llvm::DenseMap<const void*, uint64_t>> expressionEntrySeqs_;
+    // Mirror of the last expressionEntrySeqs_ entry noted; reset with the map.
+    struct LastEntrySeqNote { const llvm::Function* fn = nullptr; const void* token = nullptr; uint64_t seq = 0; };
+    LastEntrySeqNote lastEntrySeqNote_;
     // A move-sink field mark (MovedFields) and its KillField in moveEventLog_: anchored at the end
     // of the consuming statement, then cleared by the IR clobber rule (FieldMoveClobbered).
     // Dropped with the function's pending null sets; cleared by ResetForReanalysis.
@@ -5375,6 +5381,15 @@ private:
         std::string alias;
     };
     EmptyFastMap<std::string, std::string> genericBaseAliases_;
+    // Leaves of the keys of the three maps above (see enumLeafNames_), noted at every key write
+    // and cleared only with their map. A miss skips the scoped probe unless spelling is effectful.
+    LeafNameSet manglingAliasLeafNames_;
+    LeafNameSet manglingPointerAliasLeafNames_;
+    LeafNameSet genericBaseAliasLeafNames_;
+    bool LeafMayBeIn(const LeafNameSet& leaves, const std::string& name) const
+    {
+        return SpellingMayHaveSideEffects() || leaves.contains(LeafName(name));
+    }
     // C++ alias templates only: the target's own argument pattern, keyed the same way.
     EmptyFastMap<std::string, CxxAliasPattern> cxxAliasPatterns_;
     // Use-site spellings retained while an alias pattern is expanded. The type request sends the
@@ -5435,6 +5450,8 @@ private:
         cflatDefaultArgumentEvaluator;
     EmptyFastMap<const llvm::Function*, bool> cxxNoexceptByFunction_;
     EmptyFastMap<std::string, std::vector<InterfaceMethod>> interfaceTable;
+    // Leaves of the interfaceTable keys (see enumLeafNames_); every key write notes its leaf.
+    LeafNameSet interfaceLeafNames_;
     // Interface fields (parents' fields first, then own), parallel to interfaceTable. Each entry's
     // VariableName is the field name; every implementor must expose a field of the same name/type.
     EmptyFastMap<std::string, std::vector<TypeAndValue>> interfaceFields;
@@ -10767,6 +10784,9 @@ public:
     void RegisterFunctionTypeAlias(const std::string& alias, const TypeAndValue& target);
 
     std::string ResolveTypeAlias(const std::string& name) const;
+    // True when ResolveTypeAlias(name) is `name` with nothing materialized: every stage misses.
+    // `leaf` is LeafName(name). Keep in step with ResolveTypeAlias.
+    bool TypeAliasLeavesUnchanged(const std::string& name, std::string_view leaf) const;
     bool IsGenericDerivedTypeAlias(const std::string& name) const;
     uint32_t ResolveTypeAliasConstMask(const std::string& name) const;
     /*

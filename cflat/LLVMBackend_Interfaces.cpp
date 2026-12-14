@@ -160,6 +160,7 @@ void LLVMBackend::CreateInterfaceDefinition(const std::string& name, const std::
         inherited.insert(inherited.end(), methods.begin(), methods.end());
         inheritedFields.insert(inheritedFields.end(), fields.begin(), fields.end());
         interfaceTable[name] = std::move(inherited);
+        interfaceLeafNames_.emplace(LeafName(name));
         interfaceFields[name] = std::move(inheritedFields);
         interfaceParents[name] = parentNames;
     }
@@ -222,6 +223,15 @@ void LLVMBackend::RegisterFunctionTypeAlias(const std::string& alias, const Type
             return;
         }
         RegisterScopedName(functionTypeAliases, alias, target);
+    }
+
+bool LLVMBackend::TypeAliasLeavesUnchanged(const std::string& name, std::string_view leaf) const
+{
+        return !typeAliasLeafNames_.contains(leaf)
+            && (cxxLazyGlobalTypedefs_.empty() || cxxLazyGlobalTypedefs_.count(name) == 0)
+            && (aggregateAliasScopes_.empty() || !aggregateAliasMemberNames_.contains(leaf))
+            && std::ranges::none_of(aliasScopeStack_, [&](const AliasScopeFrame& frame) {
+                   return !frame.typeAliases.empty() && frame.typeAliases.count(name) != 0; });
     }
 
 std::string LLVMBackend::ResolveTypeAlias(const std::string& name) const
@@ -534,6 +544,7 @@ void LLVMBackend::RegisterManglingAlias(const std::string& alias, const std::str
             return;
         }
         RegisterScopedName(manglingAliases_, alias, target);
+        manglingAliasLeafNames_.emplace(LeafName(alias));   // the scoped key keeps alias's last segment
     }
 
 std::string LLVMBackend::ResolveManglingAlias(const std::string& name) const
@@ -559,7 +570,8 @@ std::string LLVMBackend::ResolveManglingAlias(const std::string& name) const
                 break;
             }
             if (shadowed) { if (found) continue; return cur; }
-            if (const std::string* target = FindFirstVisibleScoped(manglingAliases_, cur))
+            if (const std::string* target = LeafMayBeIn(manglingAliasLeafNames_, cur)
+                    ? FindFirstVisibleScoped(manglingAliases_, cur) : nullptr)
             {
                 if (*target == cur) return cur;
                 cur = *target;
@@ -580,6 +592,7 @@ void LLVMBackend::RegisterManglingPointerAlias(const std::string& alias, const s
             return;
         }
         RegisterScopedName(manglingPointerAliases_, alias, target);
+        manglingPointerAliasLeafNames_.emplace(LeafName(alias));
     }
 
 std::string LLVMBackend::ResolveManglingPointerAlias(const std::string& name) const
@@ -591,6 +604,7 @@ std::string LLVMBackend::ResolveManglingPointerAlias(const std::string& name) co
             if (it != frame.typeAliases.end())
                 return it->second != name ? it->second : std::string{};
         }
+        if (!LeafMayBeIn(manglingPointerAliasLeafNames_, name)) return {};
         if (const std::string* target = FindFirstVisibleScoped(manglingPointerAliases_, name))
             if (*target != name) return *target;
         return {};
@@ -599,19 +613,22 @@ std::string LLVMBackend::ResolveManglingPointerAlias(const std::string& name) co
 void LLVMBackend::RegisterGenericBaseAlias(const std::string& alias, const std::string& target)
 {
         RegisterScopedName(genericBaseAliases_, alias, target);
+        genericBaseAliasLeafNames_.emplace(LeafName(alias));
     }
 
 bool LLVMBackend::IsGenericBaseAlias(const std::string& name) const
 {
-        return FindFirstVisibleScoped(genericBaseAliases_, name) != nullptr;
+        return LeafMayBeIn(genericBaseAliasLeafNames_, name)
+            && FindFirstVisibleScoped(genericBaseAliases_, name) != nullptr;
     }
 
 std::string LLVMBackend::ResolveGenericBaseAlias(const std::string& base) const
 {
         // An alias TARGET is explicit and already resolved at its declaration site: returning it
         // verbatim is what stops a global `using GBox = Box;` naming NS.Box inside `namespace NS`.
-        if (const std::string* target = FindFirstVisibleScoped(genericBaseAliases_, base))
-            return *target;
+        if (LeafMayBeIn(genericBaseAliasLeafNames_, base))
+            if (const std::string* target = FindFirstVisibleScoped(genericBaseAliases_, base))
+                return *target;
         return ResolveGenericTemplateBase(base);
     }
 

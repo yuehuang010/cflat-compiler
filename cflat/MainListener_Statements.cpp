@@ -6953,7 +6953,8 @@ void MainListener::WalkFile(antlr4::tree::ParseTree* root)
             pending.pop_back();
             if (unit != nullptr && node != nullptr && node->parent == unit) ReleaseCompiledBodies();
             if (node == nullptr || !antlr4::RuleContext::is(*node)) continue;
-            switch (static_cast<antlr4::RuleContext*>(node)->getRuleIndex())
+            const size_t rule = static_cast<antlr4::RuleContext*>(node)->getRuleIndex();
+            switch (rule)
             {
             case CFlatParser::RuleTranslationUnit:
                 unit = static_cast<CFlatParser::TranslationUnitContext*>(node);
@@ -6971,7 +6972,10 @@ void MainListener::WalkFile(antlr4::tree::ParseTree* root)
             default:
                 break;
             }
-            pending.insert(pending.end(), node->children.rbegin(), node->children.rend());
+            // Under one token only a lone annotation argument needs dispatch: a lone `;` external
+            // declaration (a `;`-only file, `if const {;}`) has nothing left to enter.
+            if (rule == CFlatParser::RuleAnnotationArgList || !SpansOneToken(node))
+                pending.insert(pending.end(), node->children.rbegin(), node->children.rend());
         }
         if (unit != nullptr) exitTranslationUnit(unit);
 }

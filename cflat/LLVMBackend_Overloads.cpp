@@ -1761,7 +1761,8 @@ LLVMBackend::ScalarArgConversion LLVMBackend::ClassifyScalarArgConversion(
             return ScalarArgConversion::NotScalar;
         // Enum identity: an unscoped enum converts to no other enum type, scoped one included.
         // Both rules need an enum parameter, so a non-enum parameter skips the argument's lookup.
-        if (const std::string paramEnum = ResolveEnumTypeName(param.TypeName); !paramEnum.empty())
+        const std::string paramEnum = ResolveEnumTypeName(param.TypeName);
+        if (!paramEnum.empty())
         {
             std::string argEnum = arg.TypeAndValue.IsScopedEnum ? std::string()
                 : ResolveEnumTypeName(arg.TypeAndValue.TypeName);
@@ -1776,7 +1777,10 @@ LLVMBackend::ScalarArgConversion LLVMBackend::ClassifyScalarArgConversion(
 
         // Copy the parameter only to swap an enum for its backing type; otherwise read it in place.
         std::optional<TypeAndValue> enumParam;
-        if (auto it = enumBackingTypes.find(param.TypeName); it != enumBackingTypes.end())
+        // An enum key always resolves (ResolveEnumTypeName ends on its own key test): no probe on a miss.
+        if (auto it = paramEnum.empty() && !param.TypeName.empty() ? enumBackingTypes.end()
+                : enumBackingTypes.find(param.TypeName);
+            it != enumBackingTypes.end())
         {
             enumParam.emplace(param);
             enumParam->TypeName = it->second;
@@ -9448,6 +9452,8 @@ bool LLVMBackend::CxxRvalueReferenceDropsObjectCv(const FunctionSymbol& candidat
 bool LLVMBackend::CxxCandidateReferenceDropsCv(const std::vector<NamedVariable>& arguments,
                                                const FunctionSymbol& candidate) const
 {
+        // Each of the three answers false at once for a native candidate.
+        if (candidate.IsCxx)
         for (size_t i = 0; i < arguments.size(); ++i)
             if (CxxRvalueReferenceDropsObjectCv(candidate, i, arguments[i])
                 || CxxLvalueReferenceDropsObjectCv(candidate, i, arguments[i])
@@ -10815,7 +10821,8 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
         auto funcSym = originalFuncSym;
         std::vector<FunctionSymbol> receiverMemberCandidates;
         std::vector<FunctionSymbol> receiverCflatOwnCandidates;
-        std::vector<FunctionSymbol> lexicalMethodCandidates;
+        // Names only (and emptiness): every entry is also copied into lexicalAggregateCandidates.
+        std::vector<const FunctionSymbol*> lexicalMethodCandidates;
         std::vector<FunctionSymbol> lexicalAggregateCandidates;
         const auto bareMemberSet = functionTable.find(bareMemberName);
         for (const auto& scope : lexicalAggregateScopes)
@@ -10826,7 +10833,7 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                     if (candidate.IsMethod && !candidate.Parameters.empty()
                         && candidate.Parameters.front().TypeName == scope)
                     {
-                        lexicalMethodCandidates.push_back(candidate);
+                        lexicalMethodCandidates.push_back(&candidate);
                         lexicalAggregateCandidates.push_back(candidate);
                     }
             }
@@ -10846,11 +10853,11 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                 if (ownerType == lexicalType
                     || (candidate.IsCxx && IsCxxBaseOf(ownerType, lexicalType)))
                     if (std::none_of(lexicalMethodCandidates.begin(), lexicalMethodCandidates.end(),
-                            [&](const FunctionSymbol& existing) {
-                                return existing.UniqueName == candidate.UniqueName;
+                            [&](const FunctionSymbol* existing) {
+                                return existing->UniqueName == candidate.UniqueName;
                             }))
                     {
-                        lexicalMethodCandidates.push_back(candidate);
+                        lexicalMethodCandidates.push_back(&candidate);
                         lexicalAggregateCandidates.push_back(candidate);
                     }
             }
@@ -10873,10 +10880,11 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
                         || (candidate.IsCxx && !receiverType.empty()
                             && IsCxxBaseOf(ownerType, receiverType)))
                         receiverMemberCandidates.push_back(candidate);
-                    if (!candidate.IsCxx && ownerType == receiverType)
+                    // Read only for a CFlat arrow receiver.
+                    if (receiverHasCflatArrowMember && !candidate.IsCxx && ownerType == receiverType)
                         receiverCflatOwnCandidates.push_back(candidate);
                 }
-                else if (!candidate.IsMethod && !candidate.IsCxx
+                else if (receiverHasCflatArrowMember && !candidate.IsMethod && !candidate.IsCxx
                     && !candidate.UniqueName.starts_with("__cflat_tpl_")
                     && !candidate.UniqueName.starts_with("__cflat_free_")
                     && !candidate.Parameters.empty()
@@ -10931,8 +10939,6 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
         const std::vector<FunctionSymbol>* candidateSet = &funcSym->second;
         if (!lexicalAggregateCandidates.empty())
             candidateSet = &lexicalAggregateCandidates;
-        else if (!lexicalMethodCandidates.empty())
-            candidateSet = &lexicalMethodCandidates;
         const bool cxxReceiverHasMember = !cxxMemberReceiver.empty()
             && CxxClassHasMemberNamed(cxxMemberReceiver, bareMemberName);
         if ((postfixMemberCall || cxxReceiverHasMember) && !arguments.empty())
@@ -11188,46 +11194,56 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
             const bool cxxOperatorReceiver = IsCxxRecord(operatorReceiver);
             // The unary caller already ranked member against free and kept only the member(s).
             const auto& pinnedMembers = arguments.front().RareFields.get().CxxPinnedMemberNames;
-            for (const FunctionSymbol& candidate : *candidateSet)
+            // Every filter below needs a pin, a C++ receiver or a C++ candidate: with none, the
+            // filtered copy would equal the set, so the set is read as it is. With any C++ record it
+            // is still copied: ranking may project one, adding to the table's operator set.
+            const bool operatorFilters = HasCxxImportGroup() || !cxxRecordEntries_.empty()
+                || cxxOperatorReceiver || !pinnedMembers.empty()
+                || std::any_of(candidateSet->begin(), candidateSet->end(),
+                               [](const FunctionSymbol& candidate) { return candidate.IsCxx; });
+            if (operatorFilters)
             {
-                if (!pinnedMembers.empty()
-                    && std::find(pinnedMembers.begin(), pinnedMembers.end(), candidate.UniqueName)
-                        == pinnedMembers.end())
-                    continue;
-                if (cxxOperatorReceiver && candidate.IsCxx && !candidate.IsMethod
-                    && !candidate.Parameters.empty()
-                    && IsCxxRecord(candidate.Parameters.front().TypeName)
-                    && candidate.Parameters.front().TypeName != operatorReceiver
-                    && !IsCxxBaseOf(candidate.Parameters.front().TypeName, operatorReceiver))
+                for (const FunctionSymbol& candidate : *candidateSet)
                 {
-                    NamedVariable receiverValue = arguments.front();
-                    receiverValue.TypeAndValue.TypeName = operatorReceiver;
-                    receiverValue.TypeAndValue.Pointer = false;
-                    receiverValue.TypeAndValue.IsAlias = false;
-                    receiverValue.BaseType = GetType(receiverValue.TypeAndValue);
-                    if (!CanImplicitlyConstructCxxClass(receiverValue,
-                                                        candidate.Parameters.front()))
-                    {
-                        if ((CxxReceiverCv(arguments.front()) & 1) != 0)
-                            refusedCxxOperatorCandidates.push_back(candidate);
+                    if (!pinnedMembers.empty()
+                        && std::find(pinnedMembers.begin(), pinnedMembers.end(), candidate.UniqueName)
+                            == pinnedMembers.end())
                         continue;
+                    if (cxxOperatorReceiver && candidate.IsCxx && !candidate.IsMethod
+                        && !candidate.Parameters.empty()
+                        && IsCxxRecord(candidate.Parameters.front().TypeName)
+                        && candidate.Parameters.front().TypeName != operatorReceiver
+                        && !IsCxxBaseOf(candidate.Parameters.front().TypeName, operatorReceiver))
+                    {
+                        NamedVariable receiverValue = arguments.front();
+                        receiverValue.TypeAndValue.TypeName = operatorReceiver;
+                        receiverValue.TypeAndValue.Pointer = false;
+                        receiverValue.TypeAndValue.IsAlias = false;
+                        receiverValue.BaseType = GetType(receiverValue.TypeAndValue);
+                        if (!CanImplicitlyConstructCxxClass(receiverValue,
+                                                            candidate.Parameters.front()))
+                        {
+                            if ((CxxReceiverCv(arguments.front()) & 1) != 0)
+                                refusedCxxOperatorCandidates.push_back(candidate);
+                            continue;
+                        }
                     }
+                    if (candidate.IsCxx && candidate.IsMethod && !candidate.Parameters.empty()
+                        && candidate.Parameters.front().TypeName != operatorReceiver)
+                        continue;
+                    // A native member operator of another type is never a C++ receiver's operator; left
+                    // in, it still matched (list<string>::operator[]) and switched off the all-C++ ranking.
+                    if (cxxOperatorReceiver && !candidate.IsCxx && candidate.IsMethod
+                        && !candidate.Parameters.empty()
+                        && candidate.Parameters.front().TypeName != operatorReceiver)
+                        continue;
+                    if (candidate.IsCxx && candidate.IsMethod
+                        && !inheritedOperatorIsVisible(candidate))
+                        continue;
+                    cxxOperatorCandidates.push_back(candidate);
                 }
-                if (candidate.IsCxx && candidate.IsMethod && !candidate.Parameters.empty()
-                    && candidate.Parameters.front().TypeName != operatorReceiver)
-                    continue;
-                // A native member operator of another type is never a C++ receiver's operator; left
-                // in, it still matched (list<string>::operator[]) and switched off the all-C++ ranking.
-                if (cxxOperatorReceiver && !candidate.IsCxx && candidate.IsMethod
-                    && !candidate.Parameters.empty()
-                    && candidate.Parameters.front().TypeName != operatorReceiver)
-                    continue;
-                if (candidate.IsCxx && candidate.IsMethod
-                    && !inheritedOperatorIsVisible(candidate))
-                    continue;
-                cxxOperatorCandidates.push_back(candidate);
+                candidateSet = &cxxOperatorCandidates;
             }
-            candidateSet = &cxxOperatorCandidates;
         }
         std::vector<FunctionSymbol> defaultCandidates;
         const size_t overloadArity = arguments.size() + (lexicalMethodCandidates.empty() ? 0 : 1);
@@ -17149,11 +17165,10 @@ llvm::Value* LLVMBackend::CreateOverloadedFunctionCall(const std::string& functi
             if (!borrowedView)
                 DisarmNonLocalViewFieldsForEscape(matched[i].Storage, false);
         }
-        bool receiverMayHandOut = false;
-        if (candidate.IsMethod && !candidate.IsCxx)
-            receiverMayHandOut = ReceiverMayHandOutViewOrPointer(candidate);
+        // ReceiverMayHandOutViewOrPointer is a const query: asked only when its answer decides.
         if (candidate.IsMethod && !arguments.empty()
-            && (!IsReadOnlyMethod(candidate) || receiverMayHandOut))
+            && (!IsReadOnlyMethod(candidate)
+                || (!candidate.IsCxx && ReceiverMayHandOutViewOrPointer(candidate))))
         {
             const llvm::Value* receiverStorage = arguments[0].Storage;
             if (receiverStorage == nullptr && !matched.empty())

@@ -2969,8 +2969,9 @@ void LLVMBackend::FlushPendingFunctionDeclarations(bool force)
                 if (provisional == nullptr || wanted == nullptr
                     || provisional->getFunctionType() == wanted)
                     continue;
-                // users() asserts while --check keeps the cached core module lazy.
-                MaterializeCoreIfLazy();
+                // users() asserts while --check keeps the cached core module lazy; a proto this
+                // compile created has no use in a lazy core body, so it reads materialized uses.
+                if (!d.ProtoCreatedHere) MaterializeCoreIfLazy();
                 // Taking the address (`fp = f`) is ABI-neutral under opaque pointers. A direct call
                 // emitted against the provisional type is repaired only when the one change is a
                 // classified return turning into sret (the parameter list is otherwise identical).
@@ -2988,7 +2989,7 @@ void LLVMBackend::FlushPendingFunctionDeclarations(bool force)
                     && wanted->getReturnType()->isVoidTy()
                     && wanted->getNumParams() == provisional->getFunctionType()->getNumParams() + 1
                     && !provisional->getFunctionType()->getReturnType()->isVoidTy();
-                for (auto* user : provisional->users())
+                for (auto* user : provisional->materialized_users())
                     if (auto* call = llvm::dyn_cast<llvm::CallBase>(user);
                         call != nullptr && call->getCalledOperand() == provisional
                         && (oldShim == nullptr || call->getFunction() != oldShim))
@@ -3006,7 +3007,7 @@ void LLVMBackend::FlushPendingFunctionDeclarations(bool force)
                 if (FunctionHasDefinition(provisional) || unrepairableCall)
                 {
                     if (FunctionHasDefinition(provisional))
-                        for (auto* user : provisional->users())
+                        for (auto* user : provisional->materialized_users())
                             if (auto* call = llvm::dyn_cast<llvm::CallBase>(user);
                                 call != nullptr && call->getCalledOperand() == provisional)
                                 markFixupFailed(call);
@@ -3283,6 +3284,7 @@ void LLVMBackend::CreateFunctionDeclaration(const std::string& functionName, con
             }
         }
 
+        const bool protoCreatedHere = module->getFunction(mangledName) == nullptr;
         auto funcCallee = module->getOrInsertFunction(mangledName, functionType);
         llvm::Value* calleeValue = funcCallee.getCallee();
 
@@ -3338,6 +3340,7 @@ void LLVMBackend::CreateFunctionDeclaration(const std::string& functionName, con
                     .External = external,
                     .Varargs = varargs,
                     .IsCxx = isCxx,
+                    .ProtoCreatedHere = protoCreatedHere,
                     .AliasScope = aliasScopeStack_,
                 }));
         }
@@ -3473,7 +3476,10 @@ llvm::StructType* LLVMBackend::IncompleteByValueReturn(const TypeAndValue& retur
 {
         const bool returnIsAlias = returnType.IsAlias && !externAbiReturn;
         if (returnType.Pointer || returnIsAlias || returnType.IsArrayView) return nullptr;
-        const std::string returnName = ResolveTypeAlias(returnType.TypeName);
+        // An identity alias hop needs no copy of the name.
+        std::string resolved;
+        const std::string& returnName = TypeAliasLeavesUnchanged(returnType.TypeName, LeafName(returnType.TypeName))
+            ? returnType.TypeName : (resolved = ResolveTypeAlias(returnType.TypeName));
         auto found = dataStructures.find(returnName);
         if (MangledBase(returnName) != "unique"
             && found != dataStructures.end() && found->second.StructType != nullptr
@@ -3554,7 +3560,6 @@ bool LLVMBackend::PendingDeclarationIsBlocked(PendingFunctionDeclaration& declar
                 llvm::report_fatal_error(llvm::Twine("a skipped check would complete ") + declaration.FunctionName);
             return true;
         }
-        aliasScopeStack_ = declaration.AliasScope;
         const bool externC = declaration.External;
         auto blocks = [&](size_t at)
         {
@@ -3563,6 +3568,16 @@ bool LLVMBackend::PendingDeclarationIsBlocked(PendingFunctionDeclaration& declar
                 : IncompleteByValueArgument(declaration.Arguments[at], externC);
             return declaration.BlockingType != nullptr;
         };
+        // A return blocker is probed under the parked frames swapped in, not copied: the probe only
+        // reads them (no C++ typedef to materialize), and a caller reads no frames after `true`.
+        if (declaration.Blocker == PendingFunctionDeclaration::kBlockedByReturn && !SpellingMayHaveSideEffects())
+        {
+            aliasScopeStack_.swap(declaration.AliasScope);
+            const bool stillBlocked = blocks(declaration.Blocker);
+            aliasScopeStack_.swap(declaration.AliasScope);
+            if (stillBlocked) return true;
+        }
+        aliasScopeStack_ = declaration.AliasScope;
         if (declaration.Blocker != PendingFunctionDeclaration::kBlockerUnknown && blocks(declaration.Blocker))
             return true;
         declaration.Blocker = PendingFunctionDeclaration::kBlockedByReturn;

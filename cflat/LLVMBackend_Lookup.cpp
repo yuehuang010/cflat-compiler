@@ -390,7 +390,8 @@ llvm::Type* LLVMBackend::GetType(const LLVMBackend::TypeAndValue& typeAndValue, 
         // OR it onto the typeAndValue pointer flags below (storage stays string-shaped).
         int aliasPtrDepth = 0;
         std::vector<uint64_t> aliasArrayDims;  // outer dimension first, from an array alias
-        if (!resolvedTypeName.empty() && !plainPrimitive)
+        if (!resolvedTypeName.empty() && !plainPrimitive
+            && !TypeAliasLeavesUnchanged(resolvedTypeName, LeafName(resolvedTypeName)))
         {
             std::string aliasedName = ResolveTypeAlias(resolvedTypeName);
             if (aliasedName != resolvedTypeName)
@@ -2084,6 +2085,8 @@ void LLVMBackend::LogGenericTypeArgsRequired(const std::string& displayName,
 bool LLVMBackend::IsCxxNamespaceFunctionName(const std::string& simpleName) const
 {
         if (simpleName.empty() || simpleName.find('.') != std::string::npos) return false;
+        // Every loop accepts only through IsCxxNamespace, a probe of cxxForeignNamespaces_.
+        if (cxxForeignNamespaces_.empty()) return false;
         const std::string suffix = "." + simpleName;
         // Only a namespace member is an ADL target; a class's member (template) never is.
         auto inNamespace = [&](const std::string& name) {

@@ -44,3 +44,11 @@ std::conditional_t<std::is_const_v<From>, const Base, Base>* TreeAs(From* node)
     if (tree == nullptr || !Base::is(*tree)) return nullptr;
     return const_cast<Result*>(static_cast<const Base*>(tree));
 }
+
+// A rule node whose whole span is one token (an identifier or literal operand chain). No
+// construct a pre-scan acts on fits in one token; an empty rule (start after stop) is not one.
+inline bool SpansOneToken(const antlr4::tree::ParseTree* node)
+{
+    const auto* rule = TreeAs<antlr4::ParserRuleContext>(node);
+    return rule != nullptr && rule->getStart() != nullptr && rule->getStart() == rule->getStop();
+}

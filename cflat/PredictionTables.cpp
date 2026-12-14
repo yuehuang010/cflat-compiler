@@ -9,6 +9,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 
@@ -101,7 +102,9 @@ public:
             const auto at = nodes.find(identity);
             return at == nodes.end() ? kNone : at->second;
         };
-        const Identities nodesA = byIdentity(a);
+        // nodesA answers only for a `b` node `a` does not reach: built on first need, which a
+        // converged cache never has.
+        std::optional<Identities> nodesA;
         const Identities nodesB = byIdentity(b);
 
         PredictionTables merged;
@@ -110,7 +113,11 @@ public:
         auto number = [&](uint32_t inA, uint32_t inB) -> uint32_t
         {
             if (inA == kNone && inB == kNone) return kNone;
-            if (inA == kNone && inB < b.identities.size()) inA = counterpart(nodesA, b.identities[inB]);
+            if (inA == kNone && inB < b.identities.size())
+            {
+                if (!nodesA) nodesA = byIdentity(a);
+                inA = counterpart(*nodesA, b.identities[inB]);
+            }
             else if (inB == kNone && inA < a.identities.size()) inB = counterpart(nodesB, a.identities[inA]);
             auto [at, isNew] = numbers.try_emplace((uint64_t{ inA } << 32) | inB,
                                                    static_cast<uint32_t>(pairs.size()));

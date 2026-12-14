@@ -343,16 +343,23 @@ void LLVMBackend::DropIndirectNullSets(const llvm::Function* F)
         std::erase_if(pendingIndirectNullSets_, [&](const auto& pending) { return pending.first == F; });
         std::erase_if(fieldMoveSites_, [&](const FieldMoveSite& site) { return site.function == F; });
         expressionEntrySeqs_.erase(F);
+        lastEntrySeqNote_ = {};
     }
 
 void LLVMBackend::NoteExpressionEntrySeq(const void* startToken, uint64_t seq)
 {
         if (startToken == nullptr || !builder || !builder->GetInsertBlock()) return;
-        auto& seqs = expressionEntrySeqs_[builder->GetInsertBlock()->getParent()];
+        const llvm::Function* fn = builder->GetInsertBlock()->getParent();
+        // A repeat of the last note with no smaller seq changes nothing.
+        if (lastEntrySeqNote_.fn == fn && lastEntrySeqNote_.token == startToken
+            && seq >= lastEntrySeqNote_.seq)
+            return;
+        auto& seqs = expressionEntrySeqs_[fn];
         // The smallest wins: a re-parse of the same operand later in the statement must not
         // move its start past a consume the operand itself performed.
         auto [it, inserted] = seqs.try_emplace(startToken, seq);
         if (!inserted) it->second = std::min(it->second, seq);
+        lastEntrySeqNote_ = { fn, startToken, it->second };
     }
 
 std::optional<uint64_t> LLVMBackend::ExpressionEntrySeq(const void* startToken) const
@@ -1791,6 +1798,7 @@ void LLVMBackend::RunMoveDataflow()
         pendingIndirectNullSets_.clear();
         fieldMoveSites_.clear();
         expressionEntrySeqs_.clear();
+        lastEntrySeqNote_ = {};
 
         // Leftover pending return-dangle checks belong to a function this pass never saw
         // consumed at end-of-body - by module end interfaceBoxRecords_ no longer describes

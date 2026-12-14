@@ -1088,7 +1088,10 @@ bool MainListener::GenericMemberNeedsDeferredBody(antlr4::ParserRuleContext* mem
         bool incompleteLocal = false;
         std::function<void(antlr4::tree::ParseTree*)> scanLocals = [&](antlr4::tree::ParseTree* node)
         {
-            if (node == nullptr || incompleteLocal) return;
+            // Blocks, using and declarations all span two or more tokens.
+            if (node == nullptr || incompleteLocal || !antlr4::RuleContext::is(*node)
+                || SpansOneToken(node))
+                return;
             if (RuleAs<CFlatParser::ExpectErrorStatementContext>(node) != nullptr
                 || RuleAs<CFlatParser::ExpectErrorDeclarationContext>(node) != nullptr)
                 return;
@@ -1915,6 +1918,8 @@ void MainListener::PreparseAggregateDefinitions(
                     {
                         antlr4::tree::ParseTree* node = pending.back();
                         pending.pop_back();
+                        // A declaration and a postfix chain with a member both span two tokens at least.
+                        if (!antlr4::RuleContext::is(*node) || SpansOneToken(node)) continue;
                         if (auto* declaration = RuleAs<CFlatParser::DeclarationContext>(node))
                         {
                             if (declaration->declarationSpecifiers() != nullptr)
@@ -1936,7 +1941,9 @@ void MainListener::PreparseAggregateDefinitions(
                                                             localPointerAggregateTypes[name] = typeName;
                                         }
                         }
-                        if (auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(node))
+                        // A bare primary (one child) has no member: all three checks need one.
+                        if (auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(node);
+                            postfix != nullptr && postfix->children.size() > 1)
                         {
                             auto* primary = postfix->primaryExpression();
                             auto* base = primary != nullptr ? primary->genericIdentifier() : nullptr;

@@ -314,7 +314,8 @@ CFlatParser::GenericTypeParametersContext* FindMisparsedRelationalGeneric(
     {
         antlr4::tree::ParseTree* node = pending.back();
         pending.pop_back();
-        if (IsRelationalReparseUnit(node) || RuleAs<CFlatParser::CompoundStatementContext>(node) != nullptr)
+        if (SpansOneToken(node) || IsRelationalReparseUnit(node)
+            || RuleAs<CFlatParser::CompoundStatementContext>(node) != nullptr)
             continue;
         if (auto* params = RuleAs<CFlatParser::GenericTypeParametersContext>(node);
             params != nullptr && std::find(tried.begin(), tried.end(), params->start) == tried.end()
@@ -404,7 +405,8 @@ void NormalizeForInitTree(CFlatParser& parser, antlr4::tree::ParseTree* root)
     {
         antlr4::tree::ParseTree* node = pending.back();
         pending.pop_back();
-        if (!antlr4::RuleContext::is(*node)) continue;
+        // A misparsed generic list and a for declaration both span two or more tokens.
+        if (!antlr4::RuleContext::is(*node) || SpansOneToken(node)) continue;
         // One rule-index read per node: a re-parsed unit keeps its rule, which is not a for declaration.
         const size_t rule = static_cast<antlr4::RuleContext*>(node)->getRuleIndex();
         if (rule == CFlatParser::RuleArgumentExpressionList || rule == CFlatParser::RuleInitializerList)
@@ -6587,10 +6589,14 @@ void LLVMBackend::ResetForReanalysis()
     manglingAliases_.clear();
     manglingPointerAliases_.clear();
     genericBaseAliases_.clear();
+    manglingAliasLeafNames_.clear();
+    manglingPointerAliasLeafNames_.clear();
+    genericBaseAliasLeafNames_.clear();
     cxxAliasPatterns_.clear();
     cxxAliasUseSpellings_.clear();
     functionTypeAliases.clear();
     interfaceTable.clear();
+    interfaceLeafNames_.clear();
     interfaceFields.clear();
     interfaceParents.clear();
     interfaceDefSites.clear();
@@ -6768,6 +6774,7 @@ void LLVMBackend::ResetForReanalysis()
     pendingIndirectNullSets_.clear();
     fieldMoveSites_.clear();
     expressionEntrySeqs_.clear();
+    lastEntrySeqNote_ = {};
     // Same hazard as nullEventLog_: a pending check from an aborted compile keys off a slot
     // in the module being discarded and must not survive into the next file's analysis.
     pendingReturnDangleChecks_.clear();
@@ -9939,6 +9946,7 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
     cRecordClashRefusals_.clear();
     DropModuleEscapeMemo();   // every llvm::Function* just died with the old module
     interfaceTable.clear();
+    interfaceLeafNames_.clear();
     interfaceFields.clear();
     interfaceParents.clear();
     interfaceDefSites.clear();
@@ -10045,13 +10053,21 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
     // manglingAliases_ - pure-rename aliases the mangler folds (see the write side).
     if (auto obj = root->getObject("mangling_aliases"))
         obj->forEachObjectMember([&](llvm::StringRef key, const CoreJsonView& value) {
-            if (auto v = value.getAsString()) manglingAliases_[key.str()] = v->str();
+            if (auto v = value.getAsString())
+            {
+                manglingAliases_[key.str()] = v->str();
+                manglingAliasLeafNames_.emplace(LeafName(key));
+            }
         });
 
     // manglingPointerAliases_ - pointer aliases the mangler folds (see the write side).
     if (auto obj = root->getObject("mangling_pointer_aliases"))
         obj->forEachObjectMember([&](llvm::StringRef key, const CoreJsonView& value) {
-            if (auto v = value.getAsString()) manglingPointerAliases_[key.str()] = v->str();
+            if (auto v = value.getAsString())
+            {
+                manglingPointerAliases_[key.str()] = v->str();
+                manglingPointerAliasLeafNames_.emplace(LeafName(key));
+            }
         });
 
     // enumBackingTypes
@@ -10263,6 +10279,7 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
                 for (auto& me : *ms)
                     if (auto mo = me.getAsObject()) methods.push_back(DeserializeIfaceMethod(*mo));
             interfaceTable[iname] = std::move(methods);
+            interfaceLeafNames_.emplace(LeafName(iname));
 
             // Interface FIELDS (byte-offset vtable slots). Parents' fields were already
             // flattened into the list at definition time, so restore it verbatim.

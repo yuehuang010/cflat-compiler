@@ -1506,8 +1506,10 @@ void LLVMBackend::RegisterEnumSpecifier(CFlatParser::EnumSpecifierContext* ctx,
 std::string LLVMBackend::ResolveEnumTypeName(const std::string& spelled) const
 {
         if (spelled.empty()) return {};
-        if (!enumLeafNames_.contains(LeafName(spelled)))
+        if (const std::string_view leaf = LeafName(spelled); !enumLeafNames_.contains(leaf))
         {
+            // An identity alias hop materializes nothing, so the final probe below misses too.
+            if (TypeAliasLeavesUnchanged(spelled, leaf)) return {};
             // No probe of `spelled` itself can match; replay only the alias hops and the final
             // probe below (ResolveTypeAlias can materialize a C++ typedef, so the calls stay).
             if (const std::string aliased = ResolveTypeAlias(spelled); aliased != spelled)
@@ -1843,6 +1845,21 @@ std::vector<std::string> LLVMBackend::ScopedNameCandidatesIn(const std::string& 
 std::string LLVMBackend::ResolveInterfaceName(const std::string& spelled) const
 {
         std::string name = ResolveTypeAlias(spelled);
+        /*
+         * Every scoped candidate and every ResolveQualifiedName answer keeps the leaf of `name`
+         * (with C++ directives and lazy typedefs inert). With no interface key on that leaf and no
+         * alias that could rename it (global, scoped frame, aggregate member), nothing is found.
+         */
+        if (const std::string_view leaf = LeafName(name);
+            !interfaceLeafNames_.contains(leaf) && !SpellingMayHaveSideEffects()
+            && !typeAliasLeafNames_.contains(leaf)
+            && (aggregateAliasScopes_.empty() || !aggregateAliasMemberNames_.contains(leaf))
+            && std::ranges::none_of(aliasScopeStack_, [&](const AliasScopeFrame& frame) {
+                   return std::ranges::any_of(frame.typeAliases, [&](const auto& entry) {
+                       return LeafName(entry.first) == leaf;
+                   });
+               }))
+            return name;
         if (std::string key = FirstVisibleScopedKey(name,
                 [this](const std::string& c) { return interfaceTable.count(c) != 0; },
                 ScopedLookupOptions{ .PrefixDottedNames = true });

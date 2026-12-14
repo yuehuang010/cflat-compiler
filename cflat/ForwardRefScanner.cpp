@@ -1408,7 +1408,8 @@ void ForwardRefScanner::ScanFunctionDefinition(CFlatParser::FunctionDefinitionCo
                 }
                 for (antlr4::tree::ParseTree* child : node->children) self(self, child);
             };
-            scanLoops(scanLoops, func->compoundStatement());
+            // Its one effect needs a view parameter named by a loop.
+            if (!viewParams.empty()) scanLoops(scanLoops, func->compoundStatement());
         }
         if (!returnType.external
             && std::any_of(allParams.begin(), allParams.end(), [](const auto& param) {
@@ -2417,7 +2418,8 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
         std::unordered_set<std::string> candidateStatics;
         std::vector<CFlatParser::AssignmentExpressionContext*> candidateAssignments;
         auto collectCandidates = [&](auto&& self, antlr4::tree::ParseTree* node) -> void {
-            if (node == nullptr) return;
+            // A declaration and an assignment both span two or more tokens.
+            if (node == nullptr || !antlr4::RuleContext::is(*node) || SpansOneToken(node)) return;
             if (auto* declaration = RuleAs<CFlatParser::DeclarationContext>(node))
             {
                 bool isStatic = false;
@@ -4254,6 +4256,8 @@ void ForwardRefScanner::ScanGenericTypeUses(antlr4::RuleContext* ctx,
         {
             auto* ruleCtx = TreeAs<antlr4::RuleContext>(child);
             if (!ruleCtx) continue;
+            // Every case below needs two or more tokens, in the node or under it.
+            if (SpansOneToken(ruleCtx)) continue;
 
             auto tryPreDeclare = [&](const std::string& spelledBase, CFlatParser::GenericTypeParametersContext* genericParams)
             {

@@ -5022,17 +5022,28 @@ void LLVMBackend::DropRetainedJoinArmPtrTemps(llvm::Value* callResult,
         // whole function table, so a call into a finished CFlat body skips it.
         const bool needsSymbol = callee != nullptr && ((!bodyProven && gateSite)
             || (callee->isDeclaration() && callee->hasName() && !callee->isVarArg()));
-        const FunctionSymbol* calleeSymbol = needsSymbol ? FindSymbolForFunction(callee) : nullptr;
+        // Looked up on first need: only a pending temp or a derived argument reads it, and
+        // nothing below writes the function table.
+        std::optional<const FunctionSymbol*> calleeSymbolMemo;
+        auto calleeSymbol = [&]() -> const FunctionSymbol* {
+            if (!calleeSymbolMemo) calleeSymbolMemo = needsSymbol ? FindSymbolForFunction(callee) : nullptr;
+            return *calleeSymbolMemo;
+        };
         // A CFlat function declared ahead of its body: an llvm declaration, not a C prototype.
-        const bool cflatLaterBody = callee != nullptr && !bodyProven && calleeSymbol != nullptr
-            && gateSite && !calleeSymbol->IsCxx
-            && !calleeSymbol->IsCInteropDeclaration
-            && (!calleeSymbol->External || calleeSymbol->HasCFlatBody);
-        const bool cxxDeclaration = callee != nullptr && callee->isDeclaration()
-            && calleeSymbol != nullptr && calleeSymbol->IsCxx
-            && callee->hasName() && !callee->isVarArg();
+        auto cflatLaterBody = [&] {
+            if (callee == nullptr || bodyProven || !gateSite) return false;
+            const FunctionSymbol* symbol = calleeSymbol();
+            return symbol != nullptr && !symbol->IsCxx && !symbol->IsCInteropDeclaration
+                && (!symbol->External || symbol->HasCFlatBody);
+        };
+        auto cxxDeclaration = [&] {
+            if (callee == nullptr || !callee->isDeclaration() || !callee->hasName() || callee->isVarArg())
+                return false;
+            const FunctionSymbol* symbol = calleeSymbol();
+            return symbol != nullptr && symbol->IsCxx;
+        };
         // A C++ declaration (body linked later) takes the same gate on a derived argument (B).
-        const bool cxxLaterBody = cxxDeclaration && gateSite && !bodyProven;
+        auto cxxLaterBody = [&] { return gateSite && !bodyProven && cxxDeclaration(); };
         auto hasCallGate = [&](llvm::Value* value, unsigned argIndex) {
             if (callee == nullptr) return false;
             for (const auto& temp : pendingOwnedPtrTemps)
@@ -5075,7 +5086,7 @@ void LLVMBackend::DropRetainedJoinArmPtrTemps(llvm::Value* callResult,
                 {
                     // The deferred answer controls both normal and unwind cleanup for this temp.
                 }
-                else if (cxxDeclaration && hasPendingTemp)
+                else if (hasPendingTemp && cxxDeclaration())
                 {
                     // The pre-call walk already gave join arms this gate so the invoke's
                     // exceptional pad sees it. Do not replace it with a later gate.
@@ -5096,7 +5107,7 @@ void LLVMBackend::DropRetainedJoinArmPtrTemps(llvm::Value* callResult,
                 else if (llvm::Value* base = PtrDerivationBase(cur))
                 {
                     if (bodyProven) work.push_back(base);
-                    else if (cflatLaterBody || cxxLaterBody)
+                    else if (cflatLaterBody() || cxxLaterBody())
                     {
                         const bool pending = std::any_of(
                             pendingOwnedPtrTemps.begin(), pendingOwnedPtrTemps.end(),
@@ -5106,9 +5117,9 @@ void LLVMBackend::DropRetainedJoinArmPtrTemps(llvm::Value* callResult,
                             if (!hasCallGate(base, i))
                                 RegisterCxxGatedOwningPtrArg(base, *callee, i);
                         }
-                        else if (cxxLaterBody && IsOwningPtrTempValue(base))
+                        else if (cxxLaterBody() && IsOwningPtrTempValue(base))
                             RegisterCxxGatedOwningPtrArg(base, *callee, i);
-                        else if (cxxLaterBody)
+                        else if (cxxLaterBody())
                             work.push_back(base);
                     }
                 }
@@ -5287,6 +5298,8 @@ void LLVMBackend::RegisterDirectOwningPtrArgsBeforeCall(const llvm::Function* ca
                                                         llvm::ArrayRef<llvm::Value*> args)
     {
         if (callee == nullptr) return;
+        // Every effect below needs IsOwningPtrTempValue, which reads only these two ledgers.
+        if (ownedReturnReleaseTemps_.empty() && ownedNewTemps_.empty()) return;
         // Both symbol questions are about a declaration: a defined callee needs no lookup.
         const FunctionSymbol* calleeSymbol = callee->isDeclaration() ? FindSymbolForFunction(callee) : nullptr;
         const bool unknownExternal = calleeSymbol != nullptr
