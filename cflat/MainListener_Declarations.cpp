@@ -9,12 +9,6 @@
 #include "llvm/Analysis/ConstantFolding.h"
 #include "llvm/Support/SaveAndRestore.h"
 
-LLVMBackend* MainListener::Compiler(antlr4::ParserRuleContext* ctx) {
-        if (ctx)
-            compilerLLVM->SetSourceLocation(ctx->getStart()->getLine(), ctx->getStart()->getCharPositionInLine());
-        return compilerLLVM;
-    }
-
 static bool IsFunctionBodyDeclaration(
     CFlatParser::DeclarationSpecifiersContext* declSpecs)
 {
@@ -1250,7 +1244,7 @@ void MainListener::QueueGenericInstantiation(const std::string& baseName,
             compiler->gts.genericInterfaceInstances.insert(resolvedName);
         if (isStructOrClass)
         {
-            if (!compiler->GetDataStructure(resolvedName).StructType)
+            if (!compiler->GetDataStructureType(resolvedName))
             {
                 compiler->CreateStructType(resolvedName, {});
                 LLVMBackend::TypeAndValue rt{ .TypeName = resolvedName };
@@ -1877,7 +1871,7 @@ LLVMBackend::DeclTypeAndValue MainListener::ParseDeclarationSpecifiers(CFlatPars
                         QueuePendingInstantiation("tuple", typeArgs, mangledName);
                         instantiatedGenerics.insert(mangledName);
                         auto* c = Compiler();
-                        if (!c->GetDataStructure(mangledName).StructType)
+                        if (!c->GetDataStructureType(mangledName))
                         {
                             c->CreateStructType(mangledName, {});
                             LLVMBackend::TypeAndValue rt{ .TypeName = mangledName };
@@ -2198,7 +2192,7 @@ LLVMBackend::DeclTypeAndValue MainListener::ParseDeclarationSpecifiers(CFlatPars
                                                       IsPointerOnlyTypeUse(typeSpec));
                             instantiatedGenerics.insert(mangledName);
                             auto* c = Compiler();
-                            if (!c->GetDataStructure(mangledName).StructType)
+                            if (!c->GetDataStructureType(mangledName))
                             {
                                 c->CreateStructType(mangledName, {});
                                 LLVMBackend::TypeAndValue rt{ .TypeName = mangledName };
@@ -3148,7 +3142,7 @@ bool MainListener::DefaultConstructionIsZero(const LLVMBackend::DeclTypeAndValue
 {
         auto* compiler = Compiler();
         if (typeValue.ConstArraySize > 0 || typeValue.Pointer
-            || compiler->GetDataStructure(typeValue.TypeName).StructType == nullptr
+            || compiler->GetDataStructureType(typeValue.TypeName) == nullptr
             || compiler->GetFunction(typeValue.TypeName) == nullptr)
             return false;
         auto savedState = compiler->SaveBuilderState();
@@ -3592,7 +3586,7 @@ llvm::Constant* MainListener::TryFoldGlobalDefaultConstruction(
     const LLVMBackend::DeclTypeAndValue& typeValue, FoldConstructedValueState& foldState)
 {
         auto* compiler = Compiler();
-        if (compiler->GetDataStructure(typeValue.TypeName).StructType == nullptr) return nullptr;
+        if (compiler->GetDataStructureType(typeValue.TypeName) == nullptr) return nullptr;
         if (compiler->GetFunction(typeValue.TypeName) == nullptr)
             return StructuralDefaultConstant(typeValue, typeValue.TypeName, nullptr, foldState, 0);
 
@@ -4106,7 +4100,7 @@ llvm::Value* MainListener::GenerateDefaultValue(const LLVMBackend::DeclTypeAndVa
             auto* element = llvmType;
             while (element->isArrayTy()) element = element->getArrayElementType();
             if (element->isStructTy() && !compiler->IsCxxRecord(resolved.TypeName)
-                && compiler->GetDataStructure(resolved.TypeName).StructType != nullptr
+                && compiler->GetDataStructureType(resolved.TypeName) != nullptr
                 && compiler->GetFunction(resolved.TypeName) != nullptr)
             {
                 LLVMBackend::DeclTypeAndValue elemValue = resolved;
@@ -4140,7 +4134,7 @@ llvm::Value* MainListener::GenerateDefaultValue(const LLVMBackend::DeclTypeAndVa
             // A C++-class element has no CFlat constructor function; its nontrivial default
             // constructor is the one EmitFixedArrayDefaultInit calls per slot.
             if (element->isStructTy()
-                && compiler->GetDataStructure(resolved.TypeName).StructType != nullptr
+                && compiler->GetDataStructureType(resolved.TypeName) != nullptr
                 && (compiler->GetFunction(resolved.TypeName) != nullptr
                     || compiler->CxxElementNeedsDefaultConstruction(resolved.TypeName)))
             {
@@ -4916,14 +4910,14 @@ void MainListener::ParseUsingDeclaration(CFlatParser::UsingDeclarationContext* c
         // If the target names a known type (interface, struct, primitive, or an imported winmd
         // type - delegates/enums/runtime classes have no CFlat struct but are nameable), register a
         // type alias. Otherwise treat it as a namespace alias.
-        if (compiler->IsInterfaceType(targetBase) || compiler->GetDataStructure(targetBase).StructType != nullptr
+        if (compiler->IsInterfaceType(targetBase) || compiler->GetDataStructureType(targetBase) != nullptr
             || LLVMBackend::IsPrimitiveTypeName(targetBase) || compiler->IsWinrtFullName(targetBase))
         {
             // A winmd projection must never silently displace a CFlat type of the same short name -
             // that is the collision the qualified registration exists to prevent. An alias is the
             // user explicitly claiming the name, so an outright clash is an error, not a shadow.
             if (compiler->IsWinrtFullName(targetBase) && alias != targetBase
-                && (compiler->IsInterfaceType(alias) || compiler->GetDataStructure(alias).StructType != nullptr))
+                && (compiler->IsInterfaceType(alias) || compiler->GetDataStructureType(alias) != nullptr))
             {
                 compiler->LogError(std::format(
                     "using alias '{}' = '{}': '{}' already names a type in this program; "
@@ -15891,7 +15885,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                         EmitPositionalFixedArrayInit(name, typeAndValue, arrInitList, arraySize, line, allocList);
                     }
                     else if (emptyArrInit && (typeAndValue.Pointer
-                             || compiler->GetDataStructure(typeAndValue.TypeName).StructType == nullptr))
+                             || compiler->GetDataStructureType(typeAndValue.TypeName) == nullptr))
                     {
                         // Empty `{}` on a primitive/pointer element type is zero-init,
                         // equivalent to `= default`. (Struct empty-{} still seeds below.)
@@ -18224,7 +18218,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 && !globalXvalueInit
                                 && !(typeAndValue.ConstArraySize > 0 && srcIsArrayShaped)
                                 && right->getType()->isPointerTy()
-                                && compiler->GetDataStructure(typeAndValue.TypeName).StructType != nullptr)
+                                && compiler->GetDataStructureType(typeAndValue.TypeName) != nullptr)
                             {
                                 // A source of another pointee (`&foo`) is no `new T`: name its real type.
                                 const bool otherPointee = haveInitializerSourceNV
@@ -18258,7 +18252,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                         // type, skipping every field initializer the element declares.
                         bool fixedArrayOfStruct = !global_scope && !typeAndValue.Pointer
                             && typeAndValue.ConstArraySize > 0
-                            && compiler->GetDataStructure(typeAndValue.TypeName).StructType != nullptr;
+                            && compiler->GetDataStructureType(typeAndValue.TypeName) != nullptr;
                         // A C++-class element is default-CONSTRUCTED per slot by
                         // EmitFixedArrayDefaultInit below; leaving `right` null routes there
                         // instead of storing a zeroinitializer over every constructed element.
@@ -18436,7 +18430,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                 // default is written through the array's slots rather than into `right`.
                 bool needsArrayDefaultInit = right == nullptr && !typeAndValue.Pointer
                     && typeAndValue.ConstArraySize > 0 && !externDeclOnly
-                    && compiler->GetDataStructure(typeAndValue.TypeName).StructType != nullptr
+                    && compiler->GetDataStructureType(typeAndValue.TypeName) != nullptr
                     && (!global_scope || compiler->GetFunction(typeAndValue.TypeName) != nullptr
                         || compiler->CxxElementNeedsDefaultConstruction(typeAndValue.TypeName));
                 if (global_scope && needsArrayDefaultInit)
@@ -18775,7 +18769,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                             || MangledBase(scalarTypeName) == "array"
                             || MangledBase(scalarTypeName) == "dictionary";
                         bool scalarIsAggregate =
-                            compiler->GetDataStructure(scalarTypeName).StructType != nullptr;
+                            compiler->GetDataStructureType(scalarTypeName) != nullptr;
                         const bool cxxReferenceAggregate = !typeAndValue.Pointer
                             && !typeAndValue.ElemPointer && !typeAndValue.IsArrayView
                             && compiler->IsForeignCxxAggregateClass(scalarTypeName)
@@ -18945,7 +18939,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                         && !typeAndValue.Pointer && !typeAndValue.IsArrayView
                         && !typeAndValue.IsInterface && !typeAndValue.IsAlias
                         && !compiler->IsCxxRecord(typeAndValue.TypeName)
-                        && compiler->GetDataStructure(typeAndValue.TypeName).StructType != nullptr;
+                        && compiler->GetDataStructureType(typeAndValue.TypeName) != nullptr;
                     if (nativeStructDefault && HasGlobalCxxFieldDefaultConstruction(typeAndValue))
                     {
                         if (typeAndValue.threadLocal)
@@ -20421,7 +20415,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                             bool localIsContainer = MangledBase(typeAndValue.TypeName) == "list"
                                 || MangledBase(typeAndValue.TypeName) == "array"
                                 || MangledBase(typeAndValue.TypeName) == "dictionary";
-                            if (!localIsContainer && compiler->GetDataStructure(typeAndValue.TypeName).StructType == nullptr)
+                            if (!localIsContainer && compiler->GetDataStructureType(typeAndValue.TypeName) == nullptr)
                             {
                                 // A brace list with values on a non-struct, non-container declaration
                                 // ('int x {5};' / 'int x = {5};' / 'bool b {true};') - EmitFieldInitializer's

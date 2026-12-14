@@ -233,7 +233,8 @@ std::string LLVMBackend::ResolveTypeAlias(const std::string& name) const
             if (it != frame.typeAliases.end()) return it->second;
         }
         // A leaf no typeAliases key has cannot match any scoped candidate of `name`.
-        if (typeAliasLeafNames_.contains(LeafName(name)))
+        const std::string_view leaf = LeafName(name);
+        if (typeAliasLeafNames_.contains(leaf))
             if (const std::string* found = FindFirstVisibleScoped(typeAliases, name)) return *found;
         if (!cxxLazyGlobalTypedefs_.empty() && cxxLazyGlobalTypedefs_.count(name) != 0
             && const_cast<LLVMBackend*>(this)->MaterializeCxxGlobalTypedef(name))
@@ -241,8 +242,8 @@ std::string LLVMBackend::ResolveTypeAlias(const std::string& name) const
         // `Owner.name` naming a `using` member of a CFlat aggregate (`Plain.Id`, `ns.Box$int.T`).
         // Only an owner that saved an alias frame qualifies, so a C++ or namespace path is a miss.
         if (!aggregateAliasScopes_.empty())
-            if (size_t dot = name.rfind('.'); dot != std::string::npos && dot > 0 && dot + 1 < name.size()
-                && aggregateAliasMemberNames_.contains(std::string_view(name).substr(dot + 1)))
+            if (const size_t dot = name.size() - leaf.size() - 1; leaf.size() + 1 < name.size() && !leaf.empty()
+                && aggregateAliasMemberNames_.contains(leaf))
             {
                 std::string owner = name.substr(0, dot);
                 auto frame = aggregateAliasScopes_.find(owner);
@@ -3529,8 +3530,10 @@ bool LLVMBackend::TypeMayProvideInterface(const std::string& typeName, const std
 
 bool LLVMBackend::AnyTypeMayProvideInterface(const std::string& ifaceName) const
 {
+        // A struct naming no interface can still provide one through a program or a scanned base
+        // clause; the two loops after this one visit exactly those names.
         for (const auto& [name, sd] : dataStructures)
-            if (StructMayProvideSomeInterface(name, sd) && TypeMayProvideInterface(name, ifaceName)) return true;
+            if (!sd.Interfaces.empty() && TypeMayProvideInterface(name, ifaceName)) return true;
         for (const auto& [name, pd] : programTable)
             if (TypeMayProvideInterface(name, ifaceName)) return true;
         for (const auto& [name, ifaces] : scannedInterfaceImpls)
@@ -3570,7 +3573,7 @@ bool LLVMBackend::EnumerateInterfaceImplementors(const std::string& ifaceNameIn,
             if (seen.insert(name).second) out.push_back(name);
         };
         for (const auto& [name, sd] : dataStructures)
-            if (StructMayProvideSomeInterface(name, sd)) consider(name);
+            if (!sd.Interfaces.empty()) consider(name);  // the other names: the two loops below
         for (const auto& [name, pd] : programTable)              consider(name);
         for (const auto& [name, ifaces] : scannedInterfaceImpls) consider(name);
         // Deterministic order: the diagnostic below names implementors, and a map walk is not.
@@ -3598,7 +3601,7 @@ bool LLVMBackend::InterfaceConversionIsProvablyImpossible(const std::string& src
             return !TypeMayProvideInterface(name, dstIface);
         };
         for (const auto& [name, sd] : dataStructures)
-            if (StructMayProvideSomeInterface(name, sd) && !consider(name)) return false;
+            if (!sd.Interfaces.empty() && !consider(name)) return false;  // others: loops below
         for (const auto& [name, pd] : programTable)           if (!consider(name)) return false;
         for (const auto& [name, ifaces] : scannedInterfaceImpls) if (!consider(name)) return false;
         // No implementor at all means the registry cannot answer the question - stay silent.

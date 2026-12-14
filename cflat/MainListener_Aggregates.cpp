@@ -2963,7 +2963,7 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
                                                                    padded - size));
             }
             literalType = llvm::StructType::get(*compiler->context, literalFields);
-            structType = compiler->GetDataStructure(structName).StructType;
+            structType = compiler->GetDataStructureType(structName);
         }
         else
         {
@@ -6159,7 +6159,7 @@ void MainListener::ParseImportedProgramDefinition(const std::string& name) {
             // _out / _in = nullptr (only when stream.cb is imported)
             if (outFieldIndex != (unsigned)-1)
             {
-                auto* streamTy = compiler->GetDataStructure("stream").StructType;
+                auto* streamTy = compiler->GetDataStructureType("stream");
                 auto* nullStream = llvm::Constant::getNullValue(cflat_llvm::PointerTo(streamTy));
                 structVal = compiler->CreateInsertValue(structVal, nullStream, outFieldIndex);
                 structVal = compiler->CreateInsertValue(structVal, nullStream, inStreamFieldIndex);
@@ -6169,8 +6169,8 @@ void MainListener::ParseImportedProgramDefinition(const std::string& name) {
             // but a non-null `this` prevents crashes if recv/send is called before `>>` wires the channel.
             if (inboxArenaFieldIndex != (unsigned)-1)
             {
-                auto* arenaTy = compiler->GetDataStructure(
-                    ArenaChannelTypeName(*compiler)).StructType;
+                auto* arenaTy = compiler->GetDataStructureType(
+                    ArenaChannelTypeName(*compiler));
                 llvm::Value* shell = EmitArenaChannelShellAlloc(compiler);
                 if (!shell) shell = llvm::Constant::getNullValue(cflat_llvm::PointerTo(arenaTy));
                 structVal = compiler->CreateInsertValue(structVal, shell, inboxArenaFieldIndex);
@@ -6442,7 +6442,7 @@ void MainListener::ParseProgramDefinition(CFlatParser::ProgramDefinitionContext*
             // Synthetic fields: _out = nullptr, _in = nullptr (stream*; only present when stream.cb is imported)
             if (outFieldIndex != (unsigned)-1)
             {
-                auto* streamTy = compiler->GetDataStructure("stream").StructType;
+                auto* streamTy = compiler->GetDataStructureType("stream");
                 auto* nullStream = llvm::Constant::getNullValue(cflat_llvm::PointerTo(streamTy));
                 setSynthetic(outFieldIndex, nullStream);
                 setSynthetic(inStreamFieldIndex, nullStream);
@@ -6452,8 +6452,8 @@ void MainListener::ParseProgramDefinition(CFlatParser::ProgramDefinitionContext*
             // but a non-null `this` prevents crashes if recv/send is called before `>>` wires the channel.
             if (inboxArenaFieldIndex != (unsigned)-1)
             {
-                auto* arenaTy = compiler->GetDataStructure(
-                    ArenaChannelTypeName(*compiler)).StructType;
+                auto* arenaTy = compiler->GetDataStructureType(
+                    ArenaChannelTypeName(*compiler));
                 llvm::Value* shell = EmitArenaChannelShellAlloc(compiler);
                 if (!shell) shell = llvm::Constant::getNullValue(cflat_llvm::PointerTo(arenaTy));
                 setSynthetic(inboxArenaFieldIndex, shell);
@@ -7771,7 +7771,7 @@ void MainListener::EmitCppStructConstructorThunk(
         GlobalScopeGuard functionScope(global_scope);
         global_scope = false;
 
-        auto* structType = compiler->GetDataStructure(structName).StructType;
+        auto* structType = compiler->GetDataStructureType(structName);
         auto* dstArg = compiler->FindLiveNamedVariable(structName + "__");
         llvm::Value* dst = nullptr;
         if (dstArg != nullptr)
@@ -7905,7 +7905,7 @@ void MainListener::EmitCppStructDestructorThunk(
             ? (dstArg->Storage != nullptr
                 ? compiler->CreateLoad(dstArg->BaseType, dstArg->Storage) : dstArg->Primary)
             : nullptr;
-        auto* structType = compiler->GetDataStructure(structName).StructType;
+        auto* structType = compiler->GetDataStructureType(structName);
         if (dst == nullptr || structType == nullptr)
             compiler->LogErrorMessage("C++ struct destructor thunk has no destination storage");
         else
@@ -7950,7 +7950,7 @@ void MainListener::EmitCppStructMoveThunk(antlr4::ParserRuleContext* ctx,
         };
         auto* dst = getPointer("dst");
         auto* src = getPointer("src");
-        auto* structType = compiler->GetDataStructure(structName).StructType;
+        auto* structType = compiler->GetDataStructureType(structName);
         if (dst == nullptr || src == nullptr || structType == nullptr)
         {
             compiler->LogErrorMessage("C++ struct move thunk has no source or destination storage");

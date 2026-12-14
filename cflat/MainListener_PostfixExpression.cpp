@@ -2890,7 +2890,7 @@ std::optional<std::string> MainListener::FoldConstLiteral(
         if (nested == nullptr && values.empty() && isEmptyNestedBrace(fieldInit))
         {
             if (MangledBase(fieldType) == "list") return xmlConst ? "" : "[]";
-            if (compiler->GetDataStructure(fieldType).StructType != nullptr)
+            if (compiler->GetDataStructureType(fieldType) != nullptr)
                 return xmlConst ? emitXmlElement(elementName, fieldType, nullptr)
                                 : foldStruct(fieldType, nullptr, false);
             literalError(fieldInit);
@@ -2908,7 +2908,7 @@ std::optional<std::string> MainListener::FoldConstLiteral(
                     return {};
                 }
                 std::string elementType = MangleType(*compiler, listSpelling.args[0]);
-                if (xmlConst && compiler->GetDataStructure(elementType).StructType == nullptr)
+                if (xmlConst && compiler->GetDataStructureType(elementType) == nullptr)
                 {
                     LogErrorContext(fieldInit, std::format(
                         "xml_const list field '{}' must contain struct elements",
@@ -2946,7 +2946,7 @@ std::optional<std::string> MainListener::FoldConstLiteral(
                 if (!xmlConst) result += "]";
                 return result;
             }
-            if (compiler->GetDataStructure(fieldType).StructType != nullptr)
+            if (compiler->GetDataStructureType(fieldType) != nullptr)
                 return xmlConst ? emitXmlElement(elementName, fieldType, nested)
                                 : foldStruct(fieldType, nested, false);
             literalError(fieldInit);
@@ -3046,7 +3046,7 @@ std::optional<std::string> MainListener::FoldConstLiteral(
             if (field.IsBitfieldStorage || field.IsPadding) continue;
             if (hasAnnotation(field, "Private")) continue;
             const bool isList = !field.Pointer && MangledBase(field.TypeName) == "list";
-            const bool isStruct = !field.Pointer && compiler->GetDataStructure(field.TypeName).StructType != nullptr;
+            const bool isStruct = !field.Pointer && compiler->GetDataStructureType(field.TypeName) != nullptr;
             const bool isScalar = !field.Pointer && isScalarType(field.TypeName);
             const bool jsonText = hasAnnotation(field, "JsonText");
             const std::string displayName = fieldDisplayName(field);
@@ -3064,8 +3064,8 @@ std::optional<std::string> MainListener::FoldConstLiteral(
                 TypeSpelling listSpelling;
                 if (!DemangleType(*compiler, field.TypeName, listSpelling)
                     || listSpelling.args.size() != 1
-                    || compiler->GetDataStructure(
-                        MangleType(*compiler, listSpelling.args[0])).StructType == nullptr)
+                    || compiler->GetDataStructureType(
+                        MangleType(*compiler, listSpelling.args[0])) == nullptr)
                 {
                     LogErrorContext(nestedInit, std::format(
                         "xml_const list field '{}' must contain struct elements", field.VariableName));
@@ -3478,6 +3478,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpression(CFlatParser::Pos
             DecayFlexibleArrayMember(namedVar);
         if (namedVar.FromOwningTempField && !namedVar.OwningTempParent)
             Compiler(ctx)->RegisterTempFieldValue(namedVar.Primary);
+        if (!IsConsumedVoidResult(ctx, namedVar, use)) return namedVar;
         // Name the callee from the spelling: the chain up to its LAST top-level '(', so a call
         // on another call's result names the callee consumed here, not the first one in the chain.
         std::string text = ctx->getText();
@@ -3495,7 +3496,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpression(CFlatParser::Pos
         std::string name = paren == std::string::npos ? text : text.substr(0, paren);
         std::string subject = (name.empty() || name.size() > 40)
             ? std::string("the call") : std::format("'{}'", name);
-        DiagnoseVoidResultConsumed(ctx, namedVar, use, subject);
+        ReportVoidResultConsumed(ctx, subject);
         return namedVar;
     }
 
@@ -3981,18 +3982,25 @@ void MainListener::DiagnoseBraceListsUnder(antlr4::ParserRuleContext* ctx)
 void MainListener::DiagnoseVoidResultConsumed(antlr4::ParserRuleContext* ctx,
                                               const LLVMBackend::NamedVariable& nv,
                                               ResultUse use, const std::string& subject) {
+        if (IsConsumedVoidResult(ctx, nv, use)) ReportVoidResultConsumed(ctx, subject);
+    }
+
+bool MainListener::IsConsumedVoidResult(antlr4::ParserRuleContext* ctx,
+                                        const LLVMBackend::NamedVariable& nv, ResultUse use) {
         // Discard positions want exactly this result, and `return <call>;` is settled by
         // EmitReturnExpression (a void crossing out of a void function is legal) - both defer.
-        if (use != ResultUse::Value || nv.TypeAndValue.Pointer) return;
+        if (use != ResultUse::Value || nv.TypeAndValue.Pointer) return false;
         for (const auto& leaf : discardedNestedArmLeaves_)
-            if (ctx->getSourceInterval().a == leaf.a && ctx->getSourceInterval().b == leaf.b) return;
+            if (ctx->getSourceInterval().a == leaf.a && ctx->getSourceInterval().b == leaf.b) return false;
         // Resolve through `using V = void;` - the spelling is aliasable, so matching the
         // literal "void" would leave the alias reaching the verifier.
-        if (Compiler(ctx)->ResolveTypeAlias(nv.TypeAndValue.TypeName) != "void") return;
+        if (Compiler(ctx)->ResolveTypeAlias(nv.TypeAndValue.TypeName) != "void") return false;
         // The NAME alone is not proof: a stale lastCallReturnType can spell 'void' over a
         // result that really carries a value (an i1 from a bool method). Require value-lessness.
-        if (nv.Storage != nullptr || (nv.Primary != nullptr && !nv.Primary->getType()->isVoidTy()))
-            return;
+        return nv.Storage == nullptr && (nv.Primary == nullptr || nv.Primary->getType()->isVoidTy());
+    }
+
+void MainListener::ReportVoidResultConsumed(antlr4::ParserRuleContext* ctx, const std::string& subject) {
         LogErrorContext(ctx, std::format(
             "call to {} returns 'void', so it produces no value to consume - "
             "call it as a statement", subject));
@@ -4846,7 +4854,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                 if (receiver.TypeAndValue.Pointer
                     || receiver.TypeAndValue.IsInterface
                     || receiver.TypeAndValue.TypeName.empty()
-                    || compiler->GetDataStructure(receiver.TypeAndValue.TypeName).StructType == nullptr)
+                    || compiler->GetDataStructureType(receiver.TypeAndValue.TypeName) == nullptr)
                     return false;
 
                 std::string memberName = NextMemberName(ctx, memberToken);
@@ -8538,7 +8546,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             interfaceVar.Reset();
                         }
                         else if (!namedVar.TypeAndValue.TypeName.empty() && namedVar.TypeAndValue.Pointer
-                                 && Compiler(ctx)->GetDataStructure(namedVar.TypeAndValue.TypeName).StructType != nullptr)
+                                 && Compiler(ctx)->GetDataStructureType(namedVar.TypeAndValue.TypeName) != nullptr)
                         {
                             // Opaque pointer to a known struct (e.g. string* a) - track as structVar
                             // so member call dispatch can dereference it correctly.
@@ -8773,7 +8781,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 // the element is a struct the next member access must see.
                                 else if (!namedVar.TypeAndValue.TypeName.empty()
                                          && (namedVar.TypeAndValue.Pointer || namedVar.Storage != nullptr)
-                                         && Compiler(ctx)->GetDataStructure(namedVar.TypeAndValue.TypeName).StructType != nullptr)
+                                         && Compiler(ctx)->GetDataStructureType(namedVar.TypeAndValue.TypeName) != nullptr)
                                 {
                                     structVar = namedVar;
                                     interfaceVar.Reset();
@@ -14177,14 +14185,14 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 // The method may re-initialize any field under its receiver path.
                                 Compiler(ctx)->RecordNullEvent(nulldf::EventKind::ClearFields,
                                     structVar.FieldPathText.empty() ? structVar.CallerName : structVar.FieldPathText, 0, 0);
-                                LLVMBackend::NamedVariable argumentNamedVar = structVar; // Copy;
+                                // Copy, built in place: nothing below touches `arguments`.
+                                LLVMBackend::NamedVariable& argumentNamedVar = arguments.emplace_back(structVar);
                                 argumentNamedVar.TypeAndValue.VariableName = "";
                                 // An owning-value rvalue temp receiver is dropped after the call - destruct it.
                                 RegisterOwningTempReceiver(ctx, structVar, argumentNamedVar, functionName);
                                 // A UFCS receiver is the callee's first parameter, so give it the same
                                 // canonical lock path the explicit-argument door records.
                                 argumentNamedVar.CallerLockPath = LockPathForOperandText(lastMemberReceiverPath);
-                                arguments.push_back(argumentNamedVar);
                             }
                             else if (!globalScopeCall && !callWasQualified && namespaceContext.empty())
                             {
@@ -14249,15 +14257,17 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         auto it = Compiler(ctx)->functionTable.find(functionName);
                                         const bool noCandidates = it == Compiler(ctx)->functionTable.end()
                                             || it->second.empty();
+                                        // Only a call with no candidate asks; the scan walks each argument tree.
                                         bool hasDefaultArgument = false;
-                                        for (auto* namedArgument : namedArgCtx)
-                                            if (namedArgument->assignmentExpression() != nullptr
-                                                && IsDefaultOnlyExpression(
-                                                    namedArgument->assignmentExpression(), false))
-                                            {
-                                                hasDefaultArgument = true;
-                                                break;
-                                            }
+                                        if (noCandidates)
+                                            for (auto* namedArgument : namedArgCtx)
+                                                if (namedArgument->assignmentExpression() != nullptr
+                                                    && IsDefaultOnlyExpression(
+                                                        namedArgument->assignmentExpression(), false))
+                                                {
+                                                    hasDefaultArgument = true;
+                                                    break;
+                                                }
                                         if (noCandidates && hasDefaultArgument)
                                             if (std::string refusal = Compiler(ctx)->GetCxxBindingRefusal(functionName);
                                                 !refusal.empty())
@@ -14517,7 +14527,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         {
                                             const std::string braceType =
                                                 Compiler(ctx)->ResolveTypeAlias(braceParam->TypeName);
-                                            auto* braceStruct = Compiler(ctx)->GetDataStructure(braceType).StructType;
+                                            auto* braceStruct = Compiler(ctx)->GetDataStructureType(braceType);
                                             if (braceStruct != nullptr)
                                             {
                                                 auto* braceSlot = Compiler(ctx)->CreateAlloca(braceStruct);
@@ -16056,8 +16066,12 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                      * emission and must name addressable, non-const storage of exactly the
                                      * referent type (no bitfield or union view).
                                      */
-                                    std::unordered_map<antlr4::tree::ParseTree*, std::string> lvaluePathTypes;
-                                    std::unordered_set<antlr4::tree::ParseTree*> provenLvaluePathArguments;
+                                    // Engaged on first use: an empty MSVC unordered container still
+                                    // allocates, and these are built for every argument of every call.
+                                    std::optional<std::unordered_map<antlr4::tree::ParseTree*, std::string>>
+                                        lvaluePathTypesStorage;
+                                    std::optional<std::unordered_set<antlr4::tree::ParseTree*>>
+                                        provenLvaluePathArguments;
                                     auto exactMutableLvaluePathBinding = [&](
                                         CFlatParser::AssignmentExpressionContext* expression,
                                         const std::string& referent) {
@@ -16096,6 +16110,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         };
                                         if (expression == nullptr || !isPathShape(isPathShape, expression, false))
                                             return false;
+                                        auto& lvaluePathTypes = lvaluePathTypesStorage
+                                            ? *lvaluePathTypesStorage : lvaluePathTypesStorage.emplace();
                                         auto memo = lvaluePathTypes.find(expression);
                                         if (memo == lvaluePathTypes.end())
                                         {
@@ -16136,7 +16152,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                 : std::string()).first;
                                         }
                                         if (memo->second.empty() || memo->second != referent) return false;
-                                        provenLvaluePathArguments.insert(expression);
+                                        if (!provenLvaluePathArguments) provenLvaluePathArguments.emplace();
+                                        provenLvaluePathArguments->insert(expression);
                                         return true;
                                     };
                                     /*
@@ -16292,7 +16309,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                 if (!nonSimpleArguments.empty()
                                                     && std::all_of(nonSimpleArguments.begin(), nonSimpleArguments.end(),
                                                         [&](antlr4::tree::ParseTree* argument) {
-                                                            return provenLvaluePathArguments.contains(argument);
+                                                            return provenLvaluePathArguments
+                                                                && provenLvaluePathArguments->contains(argument);
                                                         }))
                                                     directConstructionHasNonSimpleArgument = false;
                                             }
@@ -19377,7 +19395,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     else
                                     {
                                         auto* b = compiler->builder.get();
-                                        auto* srcSD = compiler->GetDataStructure(hresultChainType).StructType;
+                                        auto* srcSD = compiler->GetDataStructureType(hresultChainType);
                                         auto* hr = b->CreateLoad(b->getInt32Ty(),
                                             b->CreateStructGEP(srcSD, hresultChainStorage, 0), "chain.hr");
                                         auto* failed = b->CreateICmpSLT(hr, b->getInt32(0), "chain.failed");
@@ -20132,7 +20150,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 interfaceVar.Reset();
                             }
                             else if (!namedVar.TypeAndValue.TypeName.empty() && namedVar.TypeAndValue.Pointer
-                                     && Compiler(primaryCtx)->GetDataStructure(namedVar.TypeAndValue.TypeName).StructType != nullptr)
+                                     && Compiler(primaryCtx)->GetDataStructureType(namedVar.TypeAndValue.TypeName) != nullptr)
                             {
                                 structVar = namedVar;
                                 interfaceVar.Reset();
@@ -21498,7 +21516,7 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
             for (const auto& cap : captures)
             {
                 if (cap.ByReference)
-                    closureFields.push_back(cflat_llvm::PointerTo(compiler->GetDataStructure(cap.TV.TypeName).StructType));
+                    closureFields.push_back(cflat_llvm::PointerTo(compiler->GetDataStructureType(cap.TV.TypeName)));
                 else
                     closureFields.push_back(compiler->GetType(cap.TV));
             }
@@ -21744,7 +21762,7 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
                 if (cap.ByReference)
                 {
                     // Load pointer to the outer struct (the address stored in the closure).
-                    auto* structTy  = compiler->GetDataStructure(cap.TV.TypeName).StructType;
+                    auto* structTy  = compiler->GetDataStructureType(cap.TV.TypeName);
                     auto* outerPtr  = compiler->builder->CreateLoad(
                         cflat_llvm::PointerTo(structTy), fieldGEP, cap.Name + "_ref");
 
@@ -22327,7 +22345,7 @@ LLVMBackend::NamedVariable MainListener::ParseTupleExpression(CFlatParser::Tuple
         std::vector<bool> inPlaceElement(entries.size(), false);
         if (!expectedFields.empty() && tupleTargetUse == TupleLiteralTargetUse::Declaration
             && compiler->currentFunction != nullptr
-            && compiler->GetDataStructure(stageTupleName).StructType != nullptr)
+            && compiler->GetDataStructureType(stageTupleName) != nullptr)
         {
             bool anyClass = false, eligible = true;
             for (size_t i = 0; i < expectedFields.size() && eligible; ++i)
@@ -22348,7 +22366,7 @@ LLVMBackend::NamedVariable MainListener::ParseTupleExpression(CFlatParser::Tuple
             }
             if (anyClass && eligible)
                 inPlaceStage = compiler->CreateAlloca(
-                    compiler->GetDataStructure(stageTupleName).StructType);
+                    compiler->GetDataStructureType(stageTupleName));
             else
                 std::fill(inPlaceElement.begin(), inPlaceElement.end(), false);
         }
@@ -22741,7 +22759,7 @@ LLVMBackend::NamedVariable MainListener::ParseTupleExpression(CFlatParser::Tuple
         {
             QueuePendingInstantiation("tuple", typeArgs, mangledName);
             instantiatedGenerics.insert(mangledName);
-            if (!compiler->GetDataStructure(mangledName).StructType)
+            if (!compiler->GetDataStructureType(mangledName))
             {
                 compiler->CreateStructType(mangledName, {});
                 LLVMBackend::TypeAndValue rt{ .TypeName = mangledName };
@@ -22758,7 +22776,7 @@ LLVMBackend::NamedVariable MainListener::ParseTupleExpression(CFlatParser::Tuple
 
         // Allocate the tuple struct and store each element into item_i field
         LLVMBackend::TypeAndValue tupleType{ .TypeName = mangledName };
-        auto* structType = compiler->GetDataStructure(mangledName).StructType;
+        auto* structType = compiler->GetDataStructureType(mangledName);
         stageBuilding.reset();
         // The stage was laid out from the declared type; the literal must name that same tuple.
         if (inPlaceStage != nullptr && mangledName != stageTupleName)
@@ -23582,7 +23600,7 @@ llvm::Value* MainListener::ParsePrimaryExpression(CFlatParser::PrimaryExpression
             if (primitiveName && !NamesVisibleVariable(compiler, expressionText))
                 type.TypeName = compiler->ResolveTypeAlias(
                     compiler->ResolveQualifiedName(primitiveType));
-            else if (compiler->GetDataStructure(expressionText).StructType != nullptr)
+            else if (compiler->GetDataStructureType(expressionText) != nullptr)
                 type.TypeName = expressionText;
             // `Spec<args>.name` / `Owner.name` naming a member type (lookup decides, not syntax).
             if (type.TypeName.empty())
@@ -25752,13 +25770,14 @@ void MainListener::ScanAndQueueGenericTypeUses(antlr4::RuleContext* ctx, bool to
         QuietConstantIntegerFoldDiagnostics quietConstantFolds;
         if (auto* context = TreeAs<antlr4::ParserRuleContext>(ctx))
             RequireStackHeadroom(context);
-        std::unordered_set<std::string> discoveredLocalEnumNames;
+        // Engaged only on a lookup: an empty MSVC unordered_set still allocates, once per node.
+        std::optional<std::unordered_set<std::string>> discoveredLocalEnumNames;
         if (localEnumNames == nullptr)
             for (antlr4::tree::ParseTree* parent = ctx; parent != nullptr; parent = parent->parent)
                 if (auto* function = RuleAs<CFlatParser::FunctionDefinitionContext>(parent))
                 {
-                    discoveredLocalEnumNames = CollectFunctionLocalEnumNames(function);
-                    localEnumNames = &discoveredLocalEnumNames;
+                    discoveredLocalEnumNames.emplace(CollectFunctionLocalEnumNames(function));
+                    localEnumNames = &*discoveredLocalEnumNames;
                     break;
                 }
         // Scratch frame: a body-scope `using` this pre-scan meets binds HERE, in source order, and

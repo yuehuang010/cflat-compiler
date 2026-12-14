@@ -3169,6 +3169,11 @@ LLVMBackend::CxxArgConversion LLVMBackend::ClassifyCxxImplicitArgument(
             return param.IsAlias && !param.IsRvalueRef && !param.CxxConstRef()
                     && !param.ElemPointer && !cxxByValueParam
                 ? CxxArgConversion::NonConstLvalueRef : CxxArgConversion::Convertible;
+        // Every remaining answer other than NotApplicable needs a C++ class with constructors
+        // (IsForeignCxxClassWithConstructors), and none can exist while no C++ record is known.
+        if (cxxNontrivialRecords_.empty() && cxxRecords_.empty() && cxxRecordEntries_.empty()
+            && pendingCxxRecordProjections_.empty() && pendingCxxMemberProjections_.empty())
+            return CxxArgConversion::NotApplicable;
         // A CFlat closure handed to C++ constructs the class from its owning __cflat_closure<>;
         // clang decides at the generated constructor wrapper (std::function's template ctor).
         if (!arg.RareFields.get().CxxClosureSignature.empty())

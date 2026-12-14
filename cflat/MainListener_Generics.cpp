@@ -522,7 +522,7 @@ std::string MainListener::InstantiateGenericFunction(const std::string& baseName
         FillGenericValueDefaults(*Compiler(), candidateKey, typeParams.size(), typeArgs);
         if (templateIt->second.size() > 1)
             mangledName += "__genovl" + std::to_string(candidateIndex);
-        compilerLLVM->gts.mangledArityHints[mangledName] = typeArgs.size();
+        compilerLLVM->gts.NoteMangledArityHint(mangledName, typeArgs.size());
         if (instantiatedGenericFunctions.count(mangledName)) return mangledName;
         instantiatedGenericFunctions.insert(mangledName);
         ActiveEnumSpecializationScope enumSpecializationScope(
@@ -3055,7 +3055,7 @@ const std::unordered_set<std::string>& MainListener::FunctionLocalEnumNames(
     CFlatParser::FunctionDefinitionContext* function)
 {
         auto [it, inserted] = functionLocalEnumNamesCache_.try_emplace(function);
-        if (inserted) it->second = CollectFunctionLocalEnumNames(function);
+        if (inserted) it->second = CollectFunctionLocalEnumNames(function, GetTokens());
         return it->second;
 }
 

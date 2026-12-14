@@ -4875,6 +4875,9 @@ bool LLVMBackend::IsCxxAnonymousNamespaceClassName(const std::string& name) cons
 std::string LLVMBackend::ResolveCxxFunctionTemplateName(const std::string& owner,
                                                         const std::string& memberName) const
 {
+        // Every hit is a cxxFunctionTemplates_ key. With none and no lazy typedef to materialize
+        // (CxxSpellingForCflatType resolves aliases), the walk below finds nothing and changes nothing.
+        if (cxxFunctionTemplates_.empty() && cxxLazyGlobalTypedefs_.empty()) return {};
         auto direct = [&](const std::string& candidate) -> std::string {
             std::string exact = candidate + "." + memberName;
             auto exactIt = cxxFunctionTemplates_.find(exact);

@@ -2745,6 +2745,8 @@ void LLVMBackend::RecordOpaqueReturnCall(llvm::Value* value, const std::string& 
 void LLVMBackend::MarkOpaqueReturnDiscard(llvm::Value* value, const std::string& functionName,
                                           bool bare)
 {
+        // The walk only updates recorded sites; with none it would allocate and visit for nothing.
+        if (opaqueReturnDiscardSites_.empty()) return;
         std::vector<llvm::Value*> work{ value };
         std::unordered_set<llvm::Value*> visited;
         while (!work.empty())

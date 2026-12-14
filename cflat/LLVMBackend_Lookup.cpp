@@ -259,6 +259,39 @@ static bool IsKeywordPrimitiveSpelling(const std::string& name)
     return name.size() <= 6 && keywords.count(std::string_view(name)) != 0;
 }
 
+// The primitive keyword GetType lowers `name` to. Dispatches on the length first, so a
+// struct name costs one switch and every compare has a constant size.
+enum class PrimitiveKeyword : uint8_t { None, Void, I8, I16, I32, I64, I128, Long, WChar, Float, Double, Bool, VaList, Auto };
+static PrimitiveKeyword ClassifyPrimitiveKeyword(std::string_view n)
+{
+    using K = PrimitiveKeyword;
+    switch (n.size())
+    {
+    case 2: return n == "i8" || n == "u8" || n == "c8" ? K::I8 : K::None;
+    case 3:
+        if (n == "int" || n == "i32" || n == "u32" || n == "c32") return K::I32;
+        if (n == "i16" || n == "u16" || n == "c16") return K::I16;
+        return n == "i64" || n == "u64" ? K::I64 : K::None;
+    case 4:
+        if (n == "void") return K::Void;
+        if (n == "char") return K::I8;
+        if (n == "uint") return K::I32;
+        if (n == "i128" || n == "u128") return K::I128;
+        if (n == "long") return K::Long;
+        if (n == "bool") return K::Bool;
+        return n == "auto" ? K::Auto : K::None;
+    case 5:
+        if (n == "short") return K::I16;
+        if (n == "ulong") return K::Long;
+        if (n == "wchar") return K::WChar;
+        return n == "float" ? K::Float : K::None;
+    case 6: return n == "double" ? K::Double : K::None;
+    case 7: return n == "va_list" ? K::VaList : K::None;
+    case 10: return n == "longdouble" ? K::Double : K::None;
+    default: return K::None;
+    }
+}
+
 void LLVMBackend::TouchWaitingInstance(const std::string& name) const
 {
         if (!gts.drainWaitingInstance || gts.pendingInstantiations.empty() || name.empty())
@@ -405,37 +438,40 @@ llvm::Type* LLVMBackend::GetType(const LLVMBackend::TypeAndValue& typeAndValue, 
 
         const bool isComparisonCategory = !StdOrderingCategoryOf(resolvedTypeName).empty();
         // Type lookup needs imported layout, while members are demanded at their use sites.
-        if (!registeringCxxProjection_ && !typeAndValue.Pointer && !typeAndValue.ElemPointer
-            && aliasPtrDepth == 0
-            && dataStructures.find(resolvedTypeName) != dataStructures.end())
-            const_cast<LLVMBackend*>(this)->EnsureCxxRecordProjected(resolvedTypeName, false);
         // resolvedTypeName is final; hoist the struct/interface map lookups once.
         auto dsIt = dataStructures.find(resolvedTypeName);
+        if (!registeringCxxProjection_ && !typeAndValue.Pointer && !typeAndValue.ElemPointer
+            && aliasPtrDepth == 0 && dsIt != dataStructures.end())
+        {
+            const_cast<LLVMBackend*>(this)->EnsureCxxRecordProjected(resolvedTypeName, false);
+            dsIt = dataStructures.find(resolvedTypeName); // the projection may rehash the table
+        }
         // A generic interface instantiation lowers to a fat pointer even before its interfaceTable
         // entry exists (the forward-ref scan materializes signatures first).
         bool isInterface = !plainPrimitive
                         && ((resolvedIsInterface >= 0 ? resolvedIsInterface == 1
                                                       : HasInterface(resolvedTypeName))
-                            || gts.genericInterfaceInstances.count(resolvedTypeName) > 0);
+                            || (!gts.genericInterfaceInstances.empty()
+                                && gts.genericInterfaceInstances.count(resolvedTypeName) > 0));
         bool skipPointerWrap = false;
 
-        if (resolvedTypeName == "void") { type = builder->getVoidTy(); }
-        else if (resolvedTypeName == "char" || resolvedTypeName == "i8" || resolvedTypeName == "u8" || resolvedTypeName == "c8") { type = builder->getInt8Ty(); }
-        else if (resolvedTypeName == "short" || resolvedTypeName == "i16" || resolvedTypeName == "u16" || resolvedTypeName == "c16") { type = builder->getInt16Ty(); }
-        else if (resolvedTypeName == "int" || resolvedTypeName == "i32" || resolvedTypeName == "u32"
-            || resolvedTypeName == "uint" || resolvedTypeName == "c32") { type = builder->getInt32Ty(); }
-        else if (resolvedTypeName == "i64" || resolvedTypeName == "u64") { type = builder->getInt64Ty(); }
-        else if (resolvedTypeName == "i128" || resolvedTypeName == "u128") { type = builder->getInt128Ty(); }
+        const PrimitiveKeyword primitive = ClassifyPrimitiveKeyword(resolvedTypeName);
+        if (primitive == PrimitiveKeyword::Void) { type = builder->getVoidTy(); }
+        else if (primitive == PrimitiveKeyword::I8) { type = builder->getInt8Ty(); }
+        else if (primitive == PrimitiveKeyword::I16) { type = builder->getInt16Ty(); }
+        else if (primitive == PrimitiveKeyword::I32) { type = builder->getInt32Ty(); }
+        else if (primitive == PrimitiveKeyword::I64) { type = builder->getInt64Ty(); }
+        else if (primitive == PrimitiveKeyword::I128) { type = builder->getInt128Ty(); }
         // `long`/`ulong` are the target's native C long: i32 on Windows (LLP64), i64 on LP64.
-        else if (resolvedTypeName == "long" || resolvedTypeName == "ulong")
+        else if (primitive == PrimitiveKeyword::Long)
             { type = (longBits_ == 32) ? builder->getInt32Ty() : builder->getInt64Ty(); }
-        else if (resolvedTypeName == "wchar")
+        else if (primitive == PrimitiveKeyword::WChar)
             { type = (wcharBits_ == 16) ? builder->getInt16Ty() : builder->getInt32Ty(); }
-        else if (resolvedTypeName == "float") { type = builder->getFloatTy(); }
-        else if (resolvedTypeName == "double" || resolvedTypeName == "longdouble") { type = builder->getDoubleTy(); }
-        else if (resolvedTypeName == "bool") { type = builder->getInt1Ty(); }
-        else if (resolvedTypeName == "va_list") { type = llvm::PointerType::getUnqual(*context); }
-        else if (resolvedTypeName == "auto" && autoType != nullptr) { type = autoType; }
+        else if (primitive == PrimitiveKeyword::Float) { type = builder->getFloatTy(); }
+        else if (primitive == PrimitiveKeyword::Double) { type = builder->getDoubleTy(); }
+        else if (primitive == PrimitiveKeyword::Bool) { type = builder->getInt1Ty(); }
+        else if (primitive == PrimitiveKeyword::VaList) { type = llvm::PointerType::getUnqual(*context); }
+        else if (primitive == PrimitiveKeyword::Auto && autoType != nullptr) { type = autoType; }
         else
         {
             // Check if it is an interface type first
@@ -1307,10 +1343,11 @@ bool LLVMBackend::ComponentsProvablyDiffer(const FuncPtrComponent& a, const Func
 
 bool LLVMBackend::FuncPtrSignatureOf(const LLVMBackend::TypeAndValue& tv, std::vector<FuncPtrComponent>& out) const
 {
-        TypeAndValue signature = tv;
-        if (signature.Rare.get().FuncPtrReturnTypeName.empty() && !signature.Pointer)
-            if (const auto* encoded = GetEncodedClosureType(signature.TypeName))
-                signature = *encoded;
+        const TypeAndValue* selected = &tv;
+        if (tv.Rare.get().FuncPtrReturnTypeName.empty() && !tv.Pointer)
+            if (const auto* encoded = GetEncodedClosureType(tv.TypeName))
+                selected = encoded;
+        const TypeAndValue& signature = *selected;
         if (signature.Rare.get().FuncPtrReturnTypeName.empty()) return false;
         out.clear();
         if (signature.Rare.get().FuncPtrReturnFunctionType)
@@ -1336,13 +1373,16 @@ static bool IsUnknownFatClosureSignature(const LLVMBackend::TypeAndValue& tv)
 bool LLVMBackend::FuncPtrSignaturesProvablyDiffer(const LLVMBackend::TypeAndValue& a,
         const LLVMBackend::TypeAndValue& b) const
 {
-        TypeAndValue left = a, right = b;
-        if (left.Rare.get().FuncPtrReturnTypeName.empty() && !left.Pointer)
-            if (const auto* encoded = GetEncodedClosureType(left.TypeName))
-                left = *encoded;
-        if (right.Rare.get().FuncPtrReturnTypeName.empty() && !right.Pointer)
-            if (const auto* encoded = GetEncodedClosureType(right.TypeName))
-                right = *encoded;
+        const TypeAndValue* leftSelected = &a;
+        const TypeAndValue* rightSelected = &b;
+        if (a.Rare.get().FuncPtrReturnTypeName.empty() && !a.Pointer)
+            if (const auto* encoded = GetEncodedClosureType(a.TypeName))
+                leftSelected = encoded;
+        if (b.Rare.get().FuncPtrReturnTypeName.empty() && !b.Pointer)
+            if (const auto* encoded = GetEncodedClosureType(b.TypeName))
+                rightSelected = encoded;
+        const TypeAndValue& left = *leftSelected;
+        const TypeAndValue& right = *rightSelected;
         std::vector<FuncPtrComponent> sa, sb;
         if (!FuncPtrSignatureOf(left, sa))
             return IsUnknownFatClosureSignature(left)

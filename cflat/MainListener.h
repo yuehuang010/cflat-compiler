@@ -411,7 +411,7 @@ struct TupleTypeElementResolveContext
     LLVMBackend* Compiler = nullptr;
     const std::unordered_map<std::string, std::string>* Substitutions = nullptr;
     std::string Namespace;
-    std::unordered_set<std::string> LocalTypes;
+    EmptyFastSet<std::string> LocalTypes;
     std::function<std::string(CFlatParser::TypeSpecifierContext*,
                               CFlatParser::MultiWordTypeSuffixContext*)> ResolveType;
     std::function<void(antlr4::ParserRuleContext*, std::string)> ReportError;
@@ -891,7 +891,7 @@ public:
         else constDepths_.erase(name);
     }
 private:
-    std::unordered_map<std::string, int> constDepths_;
+    EmptyFastMap<std::string, int> constDepths_;
 };
 
 // Strip the leading `alias ` qualifier off a resolved type-arg string. It is a generic
@@ -1113,7 +1113,7 @@ std::string ResolveCastTypeNameForScanner(
     LLVMBackend* compiler, CFlatParser::CastTypeNameContext* castTypeName);
 
 std::unordered_set<std::string> CollectFunctionLocalEnumNames(
-    CFlatParser::FunctionDefinitionContext* function);
+    CFlatParser::FunctionDefinitionContext* function, antlr4::BufferedTokenStream* tokens = nullptr);
 
 bool TypeArgumentNamesFunctionLocalEnum(
     CFlatParser::TypeParameterEntryContext* entry,
@@ -2570,9 +2570,9 @@ private:
     const IfConstEvaluator& eval_;
     Facts facts_;
     std::vector<std::string> returnedParams_;
-    std::unordered_set<std::string> assigned_;
-    std::unordered_set<std::string> params_;
-    std::unordered_map<std::string, AliasEntry> aliases_;
+    EmptyFastSet<std::string> assigned_;
+    EmptyFastSet<std::string> params_;
+    EmptyFastMap<std::string, AliasEntry> aliases_;
     int depth_ = 0;
 };
 
@@ -2615,10 +2615,10 @@ private:
     antlr4::BufferedTokenStream* tokens_ = nullptr;
     std::vector<ViewFieldMoveInferenceEntry> viewFieldMoveInferenceEntries_;
     std::vector<DeferredFunctionDefinition> deferredIncompleteFunctionDefinitions_;
-    std::unordered_set<std::string> foreignCxxNrvoReturnFunctionNames_;
-    std::unordered_set<std::string> namespaceFunctionValueNames_;
-    std::unordered_map<std::string, size_t> functionSourceOrder_;
-    std::unordered_map<std::string, size_t> forwardDeclaredStructTypeSourceOrder_;
+    EmptyFastSet<std::string> foreignCxxNrvoReturnFunctionNames_;
+    EmptyFastSet<std::string> namespaceFunctionValueNames_;
+    EmptyFastMap<std::string, size_t> functionSourceOrder_;
+    EmptyFastMap<std::string, size_t> forwardDeclaredStructTypeSourceOrder_;
     // The eager generic-use scan runs before scoped expect_error handlers are armed.
     unsigned genericTypeUseScanDepth_ = 0;
 
@@ -3140,21 +3140,21 @@ public:
     bool ScanTemplateAggregateAliases(const std::string& owner, const std::string& base,
                                       const std::vector<std::string>& args, bool scanSignatures = false);
     // Template parameter -> argument while ScanTemplateAggregateAliases evaluates a body's aliases.
-    std::unordered_map<std::string, std::string> scanTypeSubstitutions_;
+    EmptyFastMap<std::string, std::string> scanTypeSubstitutions_;
     // CollectFunctionLocalEnumNames walks the whole body; every generic argument in it asks.
     std::unordered_map<CFlatParser::FunctionDefinitionContext*,
-        std::unordered_set<std::string>> functionLocalEnumNamesCache_;
+        EmptyFastSet<std::string>> functionLocalEnumNamesCache_;
     const std::unordered_set<std::string>& FunctionLocalEnumNames(
         CFlatParser::FunctionDefinitionContext* function)
     {
         auto [it, inserted] = functionLocalEnumNamesCache_.try_emplace(function);
-        if (inserted) it->second = CollectFunctionLocalEnumNames(function);
+        if (inserted) it->second = CollectFunctionLocalEnumNames(function, tokens_);
         return it->second;
     }
     // Generic struct/class templates of this file by qualified name, from the name scan, and
     // the namespace each is declared in (its alias targets resolve there).
-    std::unordered_map<std::string, antlr4::ParserRuleContext*> scannedGenericAggregates_;
-    std::unordered_map<std::string, std::string> scannedGenericAggregateNs_;
+    EmptyFastMap<std::string, antlr4::ParserRuleContext*> scannedGenericAggregates_;
+    EmptyFastMap<std::string, std::string> scannedGenericAggregateNs_;
     // Owners given a provisional alias frame during ScanGenericTypeUses, before record shells
     // exist; RefreshProvisionalAggregateAliases re-collects them once every shell is registered.
     struct ProvisionalAliasOwner { std::string owner, base; std::vector<std::string> args; };
@@ -3248,17 +3248,17 @@ private:
         bool HasPendingCallValue = false;
     };
     std::vector<ArrowOwnedTemp> arrowOwnedTemps_;
-    std::unordered_set<CFlatParser::DirectDeclaratorContext*> thisReceiverAliasDeclarators_;
+    EmptyFastSet<CFlatParser::DirectDeclaratorContext*> thisReceiverAliasDeclarators_;
     std::unordered_map<CFlatParser::FunctionDefinitionContext*,
-        std::unordered_set<std::string>> functionLocalEnumNamesCache_;
+        EmptyFastSet<std::string>> functionLocalEnumNamesCache_;
     struct ReturnedStructFrameCandidate
     {
         antlr4::ParserRuleContext* Context = nullptr;
         LLVMBackend::NamedVariable Value;
         llvm::ReturnInst* Return = nullptr;
-        std::unordered_map<std::string, std::string> RootNames;
+        EmptyFastMap<std::string, std::string> RootNames;
     };
-    std::unordered_map<llvm::Function*, std::vector<ReturnedStructFrameCandidate>> returnedStructFrameCandidates_;
+    EmptyFastMap<llvm::Function*, std::vector<ReturnedStructFrameCandidate>> returnedStructFrameCandidates_;
     enum class CxxReferenceMemberLifetime : uint8_t { Frame, Stable, Unknown };
     struct CxxReferenceMemberProvenance
     {
@@ -3316,13 +3316,21 @@ private:
     CxxFactGroup lastPoppedCxxFactRegion_;
     std::unordered_map<llvm::Function*, std::vector<CxxReferenceMemberProvenance>>
         cxxReferenceMemberProvenance_;
-    std::unordered_map<llvm::Function*, std::vector<CxxFactRegion>> cxxFactRegions_;
+    EmptyFastMap<llvm::Function*, std::vector<CxxFactRegion>> cxxFactRegions_;
     std::vector<bool> cxxFactRegionIsLoop_;
     uint64_t cxxFactSeq_ = 0;
-    std::unordered_map<llvm::Function*, std::vector<std::pair<uint64_t, uint32_t>>> cxxFactJumps_;
+    EmptyFastMap<llvm::Function*, std::vector<std::pair<uint64_t, uint32_t>>> cxxFactJumps_;
     bool rejectCxxReferenceMemberReturnBrace_ = false;
 
-    LLVMBackend* Compiler(antlr4::ParserRuleContext* ctx);
+    LLVMBackend* Compiler(antlr4::ParserRuleContext* ctx)
+    {
+        if (ctx != nullptr)
+        {
+            const antlr4::Token* start = ctx->getStart();
+            compilerLLVM->SetSourceLocation(start->getLine(), start->getCharPositionInLine());
+        }
+        return compilerLLVM;
+    }
     inline LLVMBackend* Compiler() { return compilerLLVM; }
     std::string BorrowedParameterCallName(
         const LLVMBackend::NamedVariable& source, llvm::Value* value);
@@ -3535,10 +3543,10 @@ private:
     // function pointer. An immediately-invoked lambda literal reads its return type from here
     // instead of inheriting the enclosing literal's. Empty (and never "auto") when no context.
     LLVMBackend::TypeAndValue declExpectedType;
-    std::unordered_set<CFlatParser::PrimaryExpressionContext*> doubleContextFloatLiterals_;
-    std::unordered_set<CFlatParser::PrimaryExpressionContext*> foldContextFloatLiterals_;
-    std::unordered_set<CFlatParser::ConditionalExpressionContext*> floatLiteralContextSuppressed_;
-    std::unordered_set<CFlatParser::ConditionalExpressionContext*> floatLiteralContextFoldRoots_;
+    EmptyFastSet<CFlatParser::PrimaryExpressionContext*> doubleContextFloatLiterals_;
+    EmptyFastSet<CFlatParser::PrimaryExpressionContext*> foldContextFloatLiterals_;
+    EmptyFastSet<CFlatParser::ConditionalExpressionContext*> floatLiteralContextSuppressed_;
+    EmptyFastSet<CFlatParser::ConditionalExpressionContext*> floatLiteralContextFoldRoots_;
     bool suppressExpectedFloatLiteralContext_ = false;
     CFlatParser::CastExpressionContext* pendingCxxCastInitContext_ = nullptr;
     // Parser ambiguity for `decl = () => _ = expr`: the outer assignment can claim the discard
@@ -3584,20 +3592,20 @@ private:
 
     // Variadic forwarding: true when the current function being codegen'd accepts '...'
     bool currentFunctionIsVariadic = false;
-    std::unordered_set<const antlr4::tree::ParseTree*> namespaceFunctionIdentifierNodes_;
-    std::unordered_set<std::string> namespaceLambdaFunctionNames_;
+    EmptyFastSet<const antlr4::tree::ParseTree*> namespaceFunctionIdentifierNodes_;
+    EmptyFastSet<std::string> namespaceLambdaFunctionNames_;
 
     // Lock-set analysis: the canonical lock expressions currently held, and HOW each is held.
     // Cleared at function entry, seeded from the function's lock clause, and pushed/popped
     // around lock statement bodies. Membership grants a read of a guarded field; only
     // LockMode::Exclusive grants a write (see CheckGuardedWrite).
-    std::unordered_map<std::string, LockMode> currentLockSet;
+    EmptyFastMap<std::string, LockMode> currentLockSet;
 
     // State a failed parse can leave behind when LogError unwinds out of a nested lambda.
     // Scoped expect_error recovery restores this checkpoint before resuming the outer walk.
     struct ExpectErrorRecoveryMark
     {
-        std::unordered_set<llvm::Function*> openFunctions;
+        EmptyFastSet<llvm::Function*> openFunctions;
         LLVMBackend::TypeAndValue lambdaExpectedType;
         LLVMBackend::TypeAndValue lastLambdaType;
         LLVMBackend::TypeAndValue declExpectedType;
@@ -3605,7 +3613,7 @@ private:
         CFlatParser::AssignmentExpressionContext* lambdaDiscardRhs = nullptr;
         std::string lambdaLockThisReceiver;
         LockMode lambdaLockThisMode = LockMode::Exclusive;
-        std::unordered_map<std::string, LockMode> currentLockSet;
+        EmptyFastMap<std::string, LockMode> currentLockSet;
         llvm::Function* lambdaReturnInferredFn = nullptr;
         std::string lambdaReturnInferredName;
         bool straightLineReturned = false;
@@ -3653,7 +3661,7 @@ private:
 
     std::unordered_map<std::string, CFlatParser::StructDefinitionContext*>&     genericStructTemplates;
     std::unordered_map<std::string, CFlatParser::ClassDefinitionContext*>&      genericClassTemplates;
-    std::unordered_map<std::string, std::vector<LLVMBackend::AliasScopeFrame>> genericLexicalAliasScopes_;
+    EmptyFastMap<std::string, std::vector<LLVMBackend::AliasScopeFrame>> genericLexicalAliasScopes_;
     std::unordered_map<std::string, std::vector<std::string>>&                  genericStructTypeParams;
     std::unordered_map<std::string, std::vector<std::string>>&                  genericStructValueParams;
     std::unordered_set<std::string>&                                            instantiatedGenerics;
@@ -3670,12 +3678,12 @@ private:
         return activeTypeSubstitutions.find(name) != activeTypeSubstitutions.end();
     }
     // Active compile-time value substitutions during generic instantiation (e.g. "N" -> "8").
-    std::unordered_map<std::string, std::string> activeValueSubstitutions;
+    EmptyFastMap<std::string, std::string> activeValueSubstitutions;
     // >0 while a generic free-function template's signature is parsed at its definition: its own
     // type parameters are unbound there, so a tuple return/param naming one must not instantiate.
     // Names holds exactly that template's type parameter names (suppressed only when mentioned).
     int genericTemplateSignatureDepth_ = 0;
-    std::unordered_set<std::string> genericTemplateSignatureNames_;
+    EmptyFastSet<std::string> genericTemplateSignatureNames_;
 
     // Pack param index per template: index of the variadic param, or npos if not variadic
     std::unordered_map<std::string, size_t>& genericStructPackIndex;
@@ -3684,7 +3692,7 @@ private:
     std::unordered_map<std::string, size_t>& genericInterfacePackIndex;
 
     // Active pack substitutions during instantiation: pack-param-name -> ["int", "float", "string"]
-    std::unordered_map<std::string, std::vector<std::string>> activePackSubstitutions;
+    EmptyFastMap<std::string, std::vector<std::string>> activePackSubstitutions;
 
     enum class DeferredGenericMemberKind : uint8_t { Function, Constructor, Destructor };
     struct DeferredGenericMemberBody
@@ -3701,8 +3709,8 @@ private:
         bool hasExplicitNoArgCtor = false;
         bool waitForEnclosingLayout = false;
         TypeSubstitutionMap typeSubstitutions;
-        std::unordered_map<std::string, std::string> valueSubstitutions;
-        std::unordered_map<std::string, std::vector<std::string>> packSubstitutions;
+        EmptyFastMap<std::string, std::string> valueSubstitutions;
+        EmptyFastMap<std::string, std::vector<std::string>> packSubstitutions;
     };
     std::vector<DeferredGenericMemberBody> deferredGenericMemberBodies_;
     bool GenericMemberNeedsDeferredBody(antlr4::ParserRuleContext* member);
@@ -3729,16 +3737,16 @@ private:
     // Struct scope stack: pushed when parsing fields/methods of a struct/class so that
     // unqualified nested type names (e.g. "Inner") resolve to "Outer.Inner".
     std::vector<std::string> structScopeStack;
-    std::unordered_map<std::string, std::string> aggregateParentScopes_;
-    std::unordered_map<std::string, antlr4::ParserRuleContext*> aggregateDefinitionContexts_;
+    EmptyFastMap<std::string, std::string> aggregateParentScopes_;
+    EmptyFastMap<std::string, antlr4::ParserRuleContext*> aggregateDefinitionContexts_;
 
     std::vector<std::string> EnclosingAggregateScopesForType(
         CFlatParser::TypeSpecifierContext* typeSpec)
     {
         auto* compiler = Compiler(typeSpec);
         const auto contextScopes = EnclosingAggregateTypeScopesFromContext(compiler, typeSpec);
-        std::unordered_map<antlr4::ParserRuleContext*, std::string> activeByDefinition;
-        std::unordered_set<std::string> visited;
+        EmptyFastMap<antlr4::ParserRuleContext*, std::string> activeByDefinition;
+        EmptyFastSet<std::string> visited;
         for (auto it = structScopeStack.rbegin(); it != structScopeStack.rend(); ++it)
         {
             std::string scope = *it;
@@ -3765,11 +3773,11 @@ private:
 
     // C++ struct definitions parsed early so their generated C++ is available to later member
     // bodies, while the current struct's fields still observe source-order completeness.
-    std::unordered_set<const CFlatParser::StructDefinitionContext*> preparsedCppStructDefinitions_;
+    EmptyFastSet<const CFlatParser::StructDefinitionContext*> preparsedCppStructDefinitions_;
     // Source aggregate definitions whose layout/template registration is completed before codegen.
-    std::unordered_set<const CFlatParser::StructDefinitionContext*> preparsedAggregateDefinitions_;
-    std::unordered_set<const CFlatParser::ClassDefinitionContext*> preparsedAggregateClassDefinitions_;
-    std::unordered_set<const CFlatParser::InterfaceDefinitionContext*> preparsedInterfaceDefinitions_;
+    EmptyFastSet<const CFlatParser::StructDefinitionContext*> preparsedAggregateDefinitions_;
+    EmptyFastSet<const CFlatParser::ClassDefinitionContext*> preparsedAggregateClassDefinitions_;
+    EmptyFastSet<const CFlatParser::InterfaceDefinitionContext*> preparsedInterfaceDefinitions_;
 
     // Set only while ParseDeclarationList parses a field's declarationSpecifiers. Pointer-form
     // `unique` fields desugar to core unique<T>; unique void* remains builtin.
@@ -3890,7 +3898,7 @@ private:
         LLVMBackend::DeclTypeAndValue Field;
         antlr4::ParserRuleContext* Context = nullptr;
         antlr4::ParserRuleContext* UnionContext = nullptr;
-        std::unordered_set<std::string> IncompleteTypes;
+        EmptyFastSet<std::string> IncompleteTypes;
     };
     // Recheck only after one of the member's opaque by-value types completes.
     std::vector<PendingNontrivialCxxUnionMember> pendingNontrivialCxxUnionMembers_;
@@ -3946,7 +3954,7 @@ private:
             llvm::AllocaInst* ownFlag = nullptr;
             llvm::Value* conditionalDropFlag = nullptr;
         };
-        std::unordered_map<CFlatParser::LabeledStatementContext*, SwitchCaseEntry> caseMap;
+        EmptyFastMap<CFlatParser::LabeledStatementContext*, SwitchCaseEntry> caseMap;
         llvm::BasicBlock* defaultBlock = nullptr;
         llvm::BasicBlock* resumeBlock = nullptr;
         llvm::BasicBlock* dispatchBlock = nullptr;
@@ -4007,7 +4015,7 @@ private:
         std::vector<CFlatParser::DirectDeclaratorContext*> declarators;
         llvm::Value* sretStorage = nullptr;
     } namedReturnElision_;
-    std::unordered_set<std::string> foreignCxxNrvoReturnFunctionNames_;
+    EmptyFastSet<std::string> foreignCxxNrvoReturnFunctionNames_;
 
     struct NamedReturnElisionScope
     {
@@ -4207,7 +4215,7 @@ private:
     bool cxxDirectConstructionBraceElement_ = false;
     // A later brace element's captured CFlat call: these C++ call arguments (to their class) are
     // captured too and built in the wrapper. Set only while that element parses.
-    std::unordered_map<CFlatParser::AssignmentExpressionContext*, std::string> cxxBraceWrapperBuiltArguments_;
+    EmptyFastMap<CFlatParser::AssignmentExpressionContext*, std::string> cxxBraceWrapperBuiltArguments_;
     // The one postfix expression whose flexible-array member stays an array (the direct operand
     // of `sizeof` or unary `&`); every other value context decays it to `T*`, as C does.
     std::vector<antlr4::ParserRuleContext*> flexibleArrayKeep_;
@@ -4732,7 +4740,7 @@ public:
         LLVMBackend* compiler = nullptr;
         std::vector<std::pair<std::string, LLVMBackend::CompileTimeMacro>> shadowed;
         std::vector<std::string> introduced;
-        std::unordered_set<std::string> touched;
+        EmptyFastSet<std::string> touched;
 
         explicit GenericValueMacroScope(LLVMBackend* c) : compiler(c) {}
         ~GenericValueMacroScope() { Restore(); }
@@ -4924,7 +4932,7 @@ public:
     // Collects the `using` members of a queued generic struct/class instantiation `owner` under
     // its template substitutions (the backend's ensureAggregateAliases_ hook).
     bool EnsureAggregateAliases(const std::string& owner);
-    std::unordered_set<std::string> aggregateAliasesInProgress_;
+    EmptyFastSet<std::string> aggregateAliasesInProgress_;
     // > 0 inside the generic-use pre-scan: member-type misses stay silent there, the real
     // walk reports them inside whatever expect_error scope the spelling sits in.
     int memberTypeSilentDepth_ = 0;
@@ -4945,8 +4953,8 @@ public:
     // LLVM names of globals whose initializer is a true compile-time constant for `if const`:
     // const-qualified global scalars and enum members. A plain mutable global is excluded, so
     // its initializer is never folded into an if-const decision (it stays a runtime value).
-    std::unordered_set<std::string> constFoldableGlobals_;
-    std::unordered_set<std::string> explicitNoArgConstructors_;
+    EmptyFastSet<std::string> constFoldableGlobals_;
+    EmptyFastSet<std::string> explicitNoArgConstructors_;
 
     // True when a global declaration carries the `const` type qualifier.
     static bool DeclSpecHasConst(CFlatParser::DeclarationSpecifiersContext* declSpec);
@@ -4997,7 +5005,7 @@ public:
             ~AggregateNameScope() { scopes.pop_back(); }
         } aggregateNameScope(structScopeStack, aggregateName);
         const auto& members = ResolveAggregateMembers(ctx);
-        std::unordered_set<std::string> typeParams;
+        EmptyFastSet<std::string> typeParams;
         if (auto* generic = ctx->genericTypeParameters())
             for (auto* entry : generic->typeParameterList()->typeParameterEntry())
                 if (entry->valueParameterDeclaration() == nullptr && entry->typeSpecifier() != nullptr)
@@ -5005,7 +5013,7 @@ public:
                         if (gid->Identifier() != nullptr && gid->genericTypeParameters() == nullptr)
                             typeParams.insert(gid->Identifier()->getText());
 
-        std::unordered_set<std::string> membersByName;
+        EmptyFastSet<std::string> membersByName;
         for (auto* member : members)
         {
             if (auto* decl = member->declaration())
@@ -5046,7 +5054,7 @@ public:
     void ValidateGenericAggregateAliasNames(TCtx* ctx, const std::string& aggregateName)
     {
         auto* compiler = Compiler(ctx);
-        std::unordered_set<std::string> typeParams;
+        EmptyFastSet<std::string> typeParams;
         if (auto* generic = ctx->genericTypeParameters())
             for (auto* entry : generic->typeParameterList()->typeParameterEntry())
                 if (entry->valueParameterDeclaration() == nullptr && entry->typeSpecifier() != nullptr)
@@ -7091,7 +7099,7 @@ public:
         CFlatParser::CastExpressionContext* hazard = nullptr;
         std::string text;   // the original and-expression text, guards a recycled ctx address
     };
-    std::unordered_map<const antlr4::ParserRuleContext*, std::unique_ptr<ValueCastReparse>> valueCastReparses_;
+    EmptyFastMap<const antlr4::ParserRuleContext*, std::unique_ptr<ValueCastReparse>> valueCastReparses_;
     CFlatParser::CastExpressionContext* FindValueCastHazard(antlr4::tree::ParseTree* node);
     bool CastTypeNameNamesValue(CFlatParser::CastTypeNameContext* typeName);
     CFlatParser::AndExpressionContext* ReparseValueCast(CFlatParser::AndExpressionContext* ctx,
@@ -8612,6 +8620,9 @@ public:
     std::vector<antlr4::ParserRuleContext*> discardedNestedArms_;
     void DiagnoseVoidResultConsumed(antlr4::ParserRuleContext* ctx, const LLVMBackend::NamedVariable& nv,
                                     ResultUse use, const std::string& subject);
+    bool IsConsumedVoidResult(antlr4::ParserRuleContext* ctx, const LLVMBackend::NamedVariable& nv,
+                              ResultUse use);
+    void ReportVoidResultConsumed(antlr4::ParserRuleContext* ctx, const std::string& subject);
 
     // Ruling 2026-09-27: an assignment anywhere inside a call argument is refused, any callee.
     void DiagnoseAssignmentArguments(CFlatParser::ArgumentExpressionListContext* list);

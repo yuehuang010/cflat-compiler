@@ -1574,12 +1574,6 @@ void LLVMBackend::DiscardPendingNullIfaceDispatch(llvm::Function* F)
         });
     }
 
-void LLVMBackend::SetSourceLocation(size_t line, size_t column)
-{
-        currentLine = line;
-        currentColumn = column;
-}
-
 void LLVMBackend::LogErrorMessage(const std::string& englishTemplate,
                                   const std::vector<std::string>& arguments) const
 {
@@ -5796,6 +5790,11 @@ bool LLVMBackend::IsOwningValueStructValue(llvm::Value* value)
         if (st->hasName() && (st->getName() == "string" || st->getName() == "__iface_fat_ptr"
                               || st->getName() == "__closure_fat_ptr"))
             return false;
+        // The registry key is normally the struct's own name (GetDataStructure's fast path).
+        if (st->hasName())
+            if (auto it = dataStructures.find(st->getName().str());
+                it != dataStructures.end() && it->second.StructType == st)
+                return IsOwningValueType(it->first);
         for (const auto& [name, ds] : dataStructures)
             if (ds.StructType == st) return IsOwningValueType(name);
         return false;
@@ -8727,7 +8726,8 @@ const LLVMBackend::TypeAndValue* LLVMBackend::FindDeclaredTypeAndValueForStorage
 
 const LLVMBackend::TypeAndValue* LLVMBackend::FindDeclaredGlobalTypeAndValueForStorage(const llvm::Value* storage) const
 {
-        if (storage == nullptr) return nullptr;
+        // Every registered global is a GlobalVariable; a field or element address never matches.
+        if (storage == nullptr || !llvm::isa<llvm::GlobalVariable>(storage)) return nullptr;
         for (const auto& [name, gVar] : globalNamedVariable)
         {
             if (gVar != storage) continue;

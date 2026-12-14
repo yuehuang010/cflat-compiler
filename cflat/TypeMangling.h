@@ -9,7 +9,6 @@
 struct TypeSpelling
 {
     std::string base;
-    std::string canonicalPrimitive;
     std::vector<TypeSpelling> args;
     int pointerDepth = 0;
     bool view = false;

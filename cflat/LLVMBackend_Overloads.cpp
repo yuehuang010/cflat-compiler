@@ -1220,70 +1220,100 @@ bool LLVMBackend::IsUnrelatedPointeeArgument(const NamedVariable& arg,
     if (index >= candidate.Parameters.size()
         || (!candidate.Parameters[index].Pointer && !candidate.Parameters[index].IsFunctionPointer))
         return false;
-    TypeAndValue from;
-    TypeAndValue to;
-    return UnrelatedPointeePair(arg, candidate, index, from, to);
+    std::optional<TypeAndValue> fromStorage;
+    std::optional<TypeAndValue> toStorage;
+    const TypeAndValue* fromShape = nullptr;
+    const TypeAndValue* toShape = nullptr;
+    return UnrelatedPointeeShapes(arg, candidate, index, fromStorage, toStorage, fromShape, toShape);
 }
 
 bool LLVMBackend::UnrelatedPointeePair(const NamedVariable& arg, const FunctionSymbol& candidate,
                                        size_t index, TypeAndValue& from, TypeAndValue& to) const
 {
     if (index >= candidate.Parameters.size()) return false;
-    from = RowAsFixedArray(arg.HasOriginalArgumentType ? arg.OriginalArgumentType.get() : arg.TypeAndValue);
-    if ((from.Pointer || from.ConstArraySize > 0) && from.TypeName.empty()
+    std::optional<TypeAndValue> fromStorage;
+    std::optional<TypeAndValue> toStorage;
+    const TypeAndValue* fromShape = nullptr;
+    const TypeAndValue* toShape = nullptr;
+    const bool unrelated = UnrelatedPointeeShapes(arg, candidate, index, fromStorage, toStorage,
+                                                  fromShape, toShape);
+    from = *fromShape;
+    to = *toShape;
+    if (unrelated) from = DecayedPointeeSource(from, to);
+    return unrelated;
+}
+
+bool LLVMBackend::UnrelatedPointeeShapes(const NamedVariable& arg, const FunctionSymbol& candidate,
+        size_t index, std::optional<TypeAndValue>& fromStorage, std::optional<TypeAndValue>& toStorage,
+        const TypeAndValue*& fromShape, const TypeAndValue*& toShape) const
+{
+    const TypeAndValue* from = &RowAsFixedArrayRef(
+        arg.HasOriginalArgumentType ? arg.OriginalArgumentType.get() : arg.TypeAndValue, fromStorage);
+    // RowAsFixedArrayRef engages the storage only when it returns it.
+    const auto editFrom = [&]() -> TypeAndValue& {
+        if (!fromStorage) fromStorage.emplace(*from);
+        from = &*fromStorage;
+        return *fromStorage;
+    };
+    if ((from->Pointer || from->ConstArraySize > 0) && from->TypeName.empty()
         && !arg.InferSourceTypeName.empty())
-        from.TypeName = arg.InferSourceTypeName;
+        editFrom().TypeName = arg.InferSourceTypeName.get();
     // A plain "..." argument is a char array: its decayed pointer is char* whatever the lowered
     // type says. Only the literal's own text counts, not a variable initialized from one.
-    const bool stringLiteral = arg.IsStringLiteral;
-    if (stringLiteral)
+    if (arg.IsStringLiteral)
     {
-        from.Pointer = true;
-        from.TypeName = "char";
-        from.ElemPointer = false;
-        from.PointerDepth = 1;
-        from.IsArrayView = false;
-        from.ConstArraySize = 0;
-        if (from.Rare.engaged()) from.Rare.mut().ConstInnerDimensions.clear();
+        TypeAndValue& literal = editFrom();
+        literal.Pointer = true;
+        literal.TypeName = "char";
+        literal.ElemPointer = false;
+        literal.PointerDepth = 1;
+        literal.IsArrayView = false;
+        literal.ConstArraySize = 0;
+        if (literal.Rare.engaged()) literal.Rare.mut().ConstInnerDimensions.clear();
     }
     // A reference-returning call is already stored at the referred pointer's depth.
-    if (from.IsCxxRefToPointer)
+    if (from->IsCxxRefToPointer)
     {
-        from.DropCxxRef();
-        from.IsCxxRefToPointer = false;
-        from.IsRvalueRef = false;
+        TypeAndValue& referred = editFrom();
+        referred.DropCxxRef();
+        referred.IsCxxRefToPointer = false;
+        referred.IsRvalueRef = false;
     }
-    to = candidate.Parameters[index];
+    const TypeAndValue* to = &candidate.Parameters[index];
+    fromShape = from;
+    toShape = to;
     if (candidate.IsCxx && IsCxxReferenceParameter(candidate, index))
     {
         if (!CxxSpellingHasPointerTarget(CxxReferenceParameterSpelling(candidate, index)))
             return false;
-        to.DropCxxRef();
+        TypeAndValue& referent = toStorage.emplace(*to);
+        referent.DropCxxRef();
         // `T*&&` carries the reference as its second level; a flagged `T**&&` is at referent depth.
-        if (to.IsRvalueRef && to.ElemPointer && !to.IsCxxRefToPointer)
+        if (referent.IsRvalueRef && referent.ElemPointer && !referent.IsCxxRefToPointer)
         {
-            to.ElemPointer = false;
-            to.PointerDepth = 1;
+            referent.ElemPointer = false;
+            referent.PointerDepth = 1;
         }
-        to.IsRvalueRef = false;
-        to.IsCxxRefToPointer = false;
+        referent.IsRvalueRef = false;
+        referent.IsCxxRefToPointer = false;
+        to = &referent;
+        toShape = to;
     }
-    if (IsImplicitIntegerPointeePointerConversion(from, to, /*includeDepthMismatch*/ false))
+    if (IsImplicitIntegerPointeePointerConversion(*from, *to, /*includeDepthMismatch*/ false))
         return true;
-    if (IsFixedArrayPointerDepthMismatch(from, to)) return true;
+    if (IsFixedArrayPointerDepthMismatch(*from, *to)) return true;
     // A `D[2][2]` decays to a row pointer: no other C++ class pointer parameter takes it.
-    if (IsCxxMultiDimArrayClassPointerConversion(to, from)) return true;
+    if (IsCxxMultiDimArrayClassPointerConversion(*to, *from)) return true;
     // Native callees take the store rule's struct pointee arm; C++ callees its C++ record arms.
-    if (from.IsSimd || to.IsSimd
-        || !IsImplicitUnrelatedStructPointeeConversion(from, to, candidate.IsCxx))
+    if (from->IsSimd || to->IsSimd
+        || !IsImplicitUnrelatedStructPointeeConversion(*from, *to, candidate.IsCxx))
         return false;
     // A C++ record arm needs one proven source pointee: an original type that disagrees with
     // the lowered one (a `?:` of literals typed for a converting ctor) proves nothing.
     if (arg.HasOriginalArgumentType && !arg.IsStringLiteral && !arg.TypeAndValue.TypeName.empty()
             && arg.TypeAndValue.TypeName != arg.OriginalArgumentType.get().TypeName
-        && IsImplicitUnrelatedStructPointeeConversion(from, to, true))
+        && IsImplicitUnrelatedStructPointeeConversion(*from, *to, true))
         return false;
-    from = DecayedPointeeSource(from, to);
     return true;
 }
 
@@ -1727,16 +1757,19 @@ LLVMBackend::ScalarArgConversion LLVMBackend::ClassifyScalarArgConversion(
         if (arg.TypeAndValue.Pointer || arg.TypeAndValue.ElemPointer || param.Pointer || param.ElemPointer)
             return ScalarArgConversion::NotScalar;
         // Enum identity: an unscoped enum converts to no other enum type, scoped one included.
-        std::string argEnum = arg.TypeAndValue.IsScopedEnum ? std::string()
-            : ResolveEnumTypeName(arg.TypeAndValue.TypeName);
-        if (argEnum.empty() && arg.CxxArithIdentity.empty())
-            argEnum = ResolveEnumTypeName(arg.InferSourceTypeName);
-        const std::string paramEnum = ResolveEnumTypeName(param.TypeName);
-        if (!argEnum.empty() && !IsScopedEnumTypeName(argEnum) && !paramEnum.empty())
-            return argEnum == paramEnum ? ScalarArgConversion::Exact : ScalarArgConversion::EnumMismatch;
-        // bool -> enum is no implicit conversion at a call (clang: h(E) is not viable for `true`).
-        if (!paramEnum.empty() && argEnum.empty() && CallArgumentIntegerBits(arg) == 1)
-            return ScalarArgConversion::EnumMismatch;
+        // Both rules need an enum parameter, so a non-enum parameter skips the argument's lookup.
+        if (const std::string paramEnum = ResolveEnumTypeName(param.TypeName); !paramEnum.empty())
+        {
+            std::string argEnum = arg.TypeAndValue.IsScopedEnum ? std::string()
+                : ResolveEnumTypeName(arg.TypeAndValue.TypeName);
+            if (argEnum.empty() && arg.CxxArithIdentity.empty())
+                argEnum = ResolveEnumTypeName(arg.InferSourceTypeName);
+            if (!argEnum.empty() && !IsScopedEnumTypeName(argEnum))
+                return argEnum == paramEnum ? ScalarArgConversion::Exact : ScalarArgConversion::EnumMismatch;
+            // bool -> enum is no implicit conversion at a call (clang: h(E) is not viable for `true`).
+            if (argEnum.empty() && CallArgumentIntegerBits(arg) == 1)
+                return ScalarArgConversion::EnumMismatch;
+        }
 
         TypeAndValue paramType = param;
         if (auto it = enumBackingTypes.find(param.TypeName); it != enumBackingTypes.end())
@@ -5133,17 +5166,20 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
             int nativeAliasValuePenalties = 0;
             // Per argument: RankIntegerConversion cost, or -1 where no integer identity judged it.
             std::vector<int> integerCosts;
-            // Per argument: a native conversion between an enum and its backing scalar.
-            std::vector<bool> enumBackingConversions;
+            // Per argument, ArgumentFlag bits: a native conversion between an enum and its backing
+            // scalar; a declared argument converted through a user conversion or a bool coercion.
+            enum : uint8_t { kEnumBacking = 1, kUserConversion = 2, kBoolCoercion = 4 };
+            std::vector<uint8_t> argumentFlags;
+            bool ArgumentFlag(size_t i, uint8_t bit) const
+            {
+                return i < argumentFlags.size() && (argumentFlags[i] & bit) != 0;
+            }
             // Per argument: standard conversion cost, including a literal zero to a pointer.
             std::vector<int> standardCosts;
             // Per argument: native pointer conversion cost, or -1 when pointer rank is unjudged.
             std::vector<int> pointerCosts;
             // Native arguments past the declared list receive ellipsis conversion sequences.
             std::vector<bool> ellipsisArguments;
-            // Declared arguments converted through a user conversion or bool coercion.
-            std::vector<bool> userConversionArguments;
-            std::vector<bool> boolCoercionArguments;
             // Per declared argument: the user conversion's standard-tail cost (-1 when none) and its
             // "op@" key. Same key = same conversion function, so the tails compare per argument.
             std::vector<int> userConversionCostArguments;
@@ -5399,9 +5435,10 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
             std::string userConversionNames;
             std::vector<int> integerCosts;
             std::vector<int> pointerCosts;
-            std::vector<bool> enumBackingConversions(arguments.size(), false);
-            std::vector<bool> userConversionArguments(arguments.size(), false);
-            std::vector<bool> boolCoercionArguments(arguments.size(), false);
+            std::vector<uint8_t> argumentFlags(arguments.size(), 0);
+            const auto setArgumentFlag = [&argumentFlags](size_t i, uint8_t bit, bool on) {
+                argumentFlags[i] = static_cast<uint8_t>(on ? argumentFlags[i] | bit : argumentFlags[i] & ~bit);
+            };
             std::vector<int> userConversionCostArguments(arguments.size(), -1);
             std::vector<std::string> userConversionKeyArguments(arguments.size());
             bool enumToIntegerConversion = false;
@@ -5802,16 +5839,24 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                 else if (arg.TypeAndValue.TypeName != "")
                 {
                     // Resolve enum types for comparison: if either arg or param is an enum, use its backing type
-                    auto resolveName = [&](const std::string& tn) -> std::string
+                    auto resolveName = [&](const std::string& tn) -> const std::string&
                         {
                             if (tn.empty()) return tn;
                             if (IsScopedEnumTypeName(tn)) return tn;
                             auto it = enumBackingTypes.find(tn);
                             return (it != enumBackingTypes.end()) ? it->second : tn;
                         };
-
-                    LLVMBackend::TypeAndValue tmpArg = arg.TypeAndValue;
-                    LLVMBackend::TypeAndValue tmpParam = *candidateParamItr;
+                    // Both stay read-only; one is copied only when its name resolves to another.
+                    const auto withTypeName = [](std::optional<LLVMBackend::TypeAndValue>& storage,
+                        const LLVMBackend::TypeAndValue& from, const std::string& name)
+                        -> const LLVMBackend::TypeAndValue&
+                        {
+                            if (&name == &from.TypeName) return from;
+                            storage.emplace(from).TypeName = name;
+                            return *storage;
+                        };
+                    std::optional<LLVMBackend::TypeAndValue> tmpArgStorage;
+                    std::optional<LLVMBackend::TypeAndValue> tmpParamStorage;
                     const size_t paramIndex = std::distance(candidate.Parameters.begin(), candidateParamItr);
 
                     CxxPointerReferenceInfo tmpParamPointerRef;
@@ -5820,8 +5865,10 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                         tmpParamPointerRef = CxxPointerReferenceProperties(
                             candidate, paramIndex, *candidateParamItr);
 
-                    tmpArg.TypeName = resolveName(tmpArg.TypeName);
-                    tmpParam.TypeName = resolveName(tmpParam.TypeName);
+                    const LLVMBackend::TypeAndValue& tmpArg = withTypeName(tmpArgStorage, arg.TypeAndValue,
+                        resolveName(arg.TypeAndValue.TypeName));
+                    const LLVMBackend::TypeAndValue& tmpParam = withTypeName(tmpParamStorage, *candidateParamItr,
+                        resolveName(candidateParamItr->TypeName));
 
                     bool coreUniqueValueReceiver = !tmpArg.Pointer && tmpParam.Pointer
                         && tmpArg.TypeName == tmpParam.TypeName;
@@ -6728,7 +6775,10 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                     && !(candidate.IsMethod && candidateParamItr == candidate.Parameters.begin()))
                 {
                     std::string from, to;
-                    if (ConversionDiscardsConst(ArgumentPointerValue(arg), originalArgType,
+                    // ConstCheckedConversionDepth is 0 for any other target, so nothing can be discarded.
+                    if ((candidateParamItr->Pointer || candidateParamItr->IsArrayView)
+                        && !candidateParamItr->IsFunctionPointer && !candidateParamItr->IsInterface
+                        && ConversionDiscardsConst(ArgumentPointerValue(arg), originalArgType,
                             *candidateParamItr, from, to,
                             ParameterHasExactLevels(candidate, *candidateParamItr),
                             !IsTypeParameterSpelledParameter(candidate, *candidateParamItr)))
@@ -6774,7 +6824,7 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                 // C++ has no implicit conversion from void* to an object pointer. The generic
                 // type matcher treats two unrecognized pointer spellings as equivalent, so close
                 // that path after all standard-conversion arms have been considered.
-                const std::string argumentPointerName = arg.TypeAndValue.TypeName.empty()
+                const std::string& argumentPointerName = arg.TypeAndValue.TypeName.empty()
                     ? arg.InferSourceTypeName.get() : arg.TypeAndValue.TypeName;
                 const bool argumentIsPointer = arg.TypeAndValue.Pointer
                     || (arg.BaseType != nullptr && arg.BaseType->isPointerTy());
@@ -6787,22 +6837,22 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                     && argumentPointerName == "void" && candidateParamItr->Pointer
                     && candidateParamItr->TypeName != "void")
                     result = 1;
-                const std::string sourceEnum = !arg.TypeAndValue.TypeName.empty()
+                const std::string& sourceEnum = !arg.TypeAndValue.TypeName.empty()
                     ? arg.TypeAndValue.TypeName : arg.InferSourceTypeName.get();
+                // A scoped enum name always resolves (IsScopedEnumTypeName tests the resolved
+                // key), so a non-empty ResolveEnumTypeName answers both spellings of the test.
+                const std::string sourceEnumKey = ResolveEnumTypeName(sourceEnum);
                 const bool sourceIsEnum = arg.TypeAndValue.IsScopedEnum
                     || !arg.TypeAndValue.Rare.get().EnumBacking.empty()
-                    || IsScopedEnumTypeName(sourceEnum) || !ResolveEnumTypeName(sourceEnum).empty()
-                    || IsScopedEnumTypeName(arg.InferSourceTypeName)
-                    || !ResolveEnumTypeName(arg.InferSourceTypeName).empty()
+                    || !sourceEnumKey.empty()
+                    || (sourceEnum != arg.InferSourceTypeName.get()
+                        && !ResolveEnumTypeName(arg.InferSourceTypeName).empty())
                     || (arg.HasOriginalArgumentType
                         && (arg.OriginalArgumentType.get().IsScopedEnum
                             || !arg.OriginalArgumentType.get().Rare.get().EnumBacking.empty()
-                            || IsScopedEnumTypeName(arg.OriginalArgumentType.get().TypeName)
                             || !ResolveEnumTypeName(arg.OriginalArgumentType.get().TypeName).empty()));
-                const std::string sourceEnumKey = ResolveEnumTypeName(sourceEnum);
                 const std::string targetEnumKey = ResolveEnumTypeName(candidateParamItr->TypeName);
                 const bool targetIsEnum = !targetEnumKey.empty()
-                    || IsScopedEnumTypeName(candidateParamItr->TypeName)
                     || enumBackingTypes.count(candidateParamItr->TypeName) != 0;
                 auto hasEnumBackingType = [&](const std::string& enumKey, const std::string& scalarType) {
                     auto backing = enumBackingTypes.find(enumKey);
@@ -6816,8 +6866,8 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                         || (!sourceIsEnum && targetIsEnum
                             && hasEnumBackingType(targetEnumKey, sourceEnum)));
                 enumBackingConversion |= argumentEnumBackingConversion;
-                if (paramIndex < enumBackingConversions.size())
-                    enumBackingConversions[paramIndex] = argumentEnumBackingConversion;
+                if (paramIndex < argumentFlags.size())
+                    setArgumentFlag(paramIndex, Ranked::kEnumBacking, argumentEnumBackingConversion);
                 // C++: judged at a reference's referent (`const int&`, `int&&`), and an
                 // `enum : bool` value to a bool parameter is a promotion too, not identity.
                 if (sourceIsEnum && !targetIsEnum)
@@ -6858,7 +6908,7 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                     // only; native overloads keep CFlat's own pointer rules (i8* into char*).
                     const TypeAndValue& pointerParam = *candidateParamItr;
                     const TypeAndValue& pointerArg = arg.TypeAndValue;
-                    const std::string pointerArgName = !pointerArg.TypeName.empty()
+                    const std::string& pointerArgName = !pointerArg.TypeName.empty()
                         ? pointerArg.TypeName : arg.InferSourceTypeName.get();
                     if (candidate.IsCxx && pointerArg.Pointer && !pointerArg.ElemPointer
                         && pointerArg.PointerDepth <= 1
@@ -7191,10 +7241,11 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                 integerCosts.push_back(integerCost);
                 standardCosts.push_back(integerCost);
                 pointerCosts.push_back(pointerCost);
-                if (paramIndex < userConversionArguments.size())
+                if (paramIndex < argumentFlags.size())
                 {
-                    userConversionArguments[paramIndex] = userConversions > userConversionsBeforeArgument;
-                    boolCoercionArguments[paramIndex] = boolCoercions > boolCoercionsBeforeArgument;
+                    setArgumentFlag(paramIndex, Ranked::kUserConversion,
+                                    userConversions > userConversionsBeforeArgument);
+                    setArgumentFlag(paramIndex, Ranked::kBoolCoercion, boolCoercions > boolCoercionsBeforeArgument);
                     userConversionCostArguments[paramIndex] = userConversionCost - userConversionCostBeforeArgument;
                     userConversionKeyArguments[paramIndex] = userConversions > userConversionsBeforeArgument
                         ? userConversionNames.substr(userConversionNamesBeforeArgument) : std::string();
@@ -7292,11 +7343,9 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                 ranked.userConversionNames = userConversionNames;
                 ranked.moveScore = ScoreMoveAgreement(arguments, candidate);
                 ranked.integerCosts = std::move(integerCosts);
-                ranked.enumBackingConversions = std::move(enumBackingConversions);
+                ranked.argumentFlags = std::move(argumentFlags);
                 ranked.standardCosts = std::move(standardCosts);
                 ranked.pointerCosts = std::move(pointerCosts);
-                ranked.userConversionArguments = std::move(userConversionArguments);
-                ranked.boolCoercionArguments = std::move(boolCoercionArguments);
                 ranked.userConversionCostArguments = std::move(userConversionCostArguments);
                 ranked.userConversionKeyArguments = std::move(userConversionKeyArguments);
                 ranked.ellipsisArguments.resize(arguments.size(), false);
@@ -7385,10 +7434,8 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                         strictlyBetter = true;
                     if (!aEllipsis && !bEllipsis)
                     {
-                        const bool aUserConversion = i < a.userConversionArguments.size()
-                            && a.userConversionArguments[i];
-                        const bool aBoolCoercion = i < a.boolCoercionArguments.size()
-                            && a.boolCoercionArguments[i];
+                        const bool aUserConversion = a.ArgumentFlag(i, Ranked::kUserConversion);
+                        const bool aBoolCoercion = a.ArgumentFlag(i, Ranked::kBoolCoercion);
                         if (aUserConversion || aBoolCoercion)
                         {
                             const bool bStandardKnown = i < b.standardCosts.size()
@@ -7417,10 +7464,8 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                         continue;
                     if (rankEnumBacking)
                     {
-                        const bool aEnumBacking = i < a.enumBackingConversions.size()
-                            && a.enumBackingConversions[i];
-                        const bool bEnumBacking = i < b.enumBackingConversions.size()
-                            && b.enumBackingConversions[i];
+                        const bool aEnumBacking = a.ArgumentFlag(i, Ranked::kEnumBacking);
+                        const bool bEnumBacking = b.ArgumentFlag(i, Ranked::kEnumBacking);
                         if (aEnumBacking || bEnumBacking)
                         {
                             if (aEnumBacking && !bEnumBacking)
@@ -7525,10 +7570,8 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                     && a.standardCosts[sourceArgumentIndex] >= 0
                     && b.standardCosts[sourceArgumentIndex] >= 0;
                 const bool enumBackingRanked =
-                    (sourceArgumentIndex < a.enumBackingConversions.size()
-                        && a.enumBackingConversions[sourceArgumentIndex])
-                    || (sourceArgumentIndex < b.enumBackingConversions.size()
-                        && b.enumBackingConversions[sourceArgumentIndex]);
+                    a.ArgumentFlag(sourceArgumentIndex, Ranked::kEnumBacking)
+                    || b.ArgumentFlag(sourceArgumentIndex, Ranked::kEnumBacking);
                 const bool nativeNullptrPointerPair = !a.pair->second.IsCxx
                     && !b.pair->second.IsCxx
                     && sourceArgumentIndex < a.pair->first.size()
@@ -18391,6 +18434,8 @@ bool LLVMBackend::IsCoreUniqueTemplate(const std::string& templateName) const
 
 bool LLVMBackend::IsCoreUniqueType(const std::string& typeName) const
 {
+        // Without a leading '.', MangledBase is the text before the first '$'.
+        if (!typeName.starts_with('.') && !typeName.starts_with("unique$")) return false;
         std::string_view base = MangledBase(typeName);
         if (base == typeName || base != "unique" || typeName.size() <= base.size() + 1)
             return false;

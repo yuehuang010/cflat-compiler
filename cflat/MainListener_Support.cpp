@@ -4173,10 +4173,26 @@ std::string ResolveCastTypeNameForScanner(
     return ResolveConstCastTypeSyntax(compiler, castTypeName, shape) ? shape.TypeName : std::string();
 }
 std::unordered_set<std::string> CollectFunctionLocalEnumNames(
-    CFlatParser::FunctionDefinitionContext* function)
+    CFlatParser::FunctionDefinitionContext* function, antlr4::BufferedTokenStream* tokens)
 {
     std::unordered_set<std::string> names;
     if (function == nullptr || function->compoundStatement() == nullptr) return names;
+    // A body without an 'enum' token declares none: scan its tokens instead of walking the tree,
+    // trusted only when the stream provably holds this body's own tokens.
+    if (tokens != nullptr)
+    {
+        antlr4::Token* start = function->compoundStatement()->getStart();
+        antlr4::Token* stop = function->compoundStatement()->getStop();
+        if (start != nullptr && stop != nullptr && start->getTokenIndex() <= stop->getTokenIndex()
+            && stop->getTokenIndex() < tokens->size()
+            && tokens->get(start->getTokenIndex()) == start && tokens->get(stop->getTokenIndex()) == stop)
+        {
+            bool anyEnum = false;
+            for (size_t i = start->getTokenIndex(); i <= stop->getTokenIndex() && !anyEnum; ++i)
+                anyEnum = tokens->get(i)->getType() == CFlatLexer::Enum;
+            if (!anyEnum) return names;
+        }
+    }
     auto visit = [&](auto&& self, antlr4::tree::ParseTree* node) -> void
     {
         if (auto* enumSpec = RuleAs<CFlatParser::EnumSpecifierContext>(node);
@@ -7170,6 +7186,10 @@ void InferViewFieldMovePaths(antlr4::tree::ParseTree* node,
     if (node == nullptr) return;
     if (auto* selection = AsRuleCtx<CFlatParser::SelectionStatementContext>(node))
     {
+        // No branch can name a path: skip deciding an if-const condition, which compiles it.
+        if (selection->If() != nullptr && selection->Const() != nullptr
+            && !BodyMayMoveViewField(selection, compiler))
+            return;
         antlr4::tree::ParseTree* liveBranch = nullptr;
         if (TryGetKnownIfConstBranch(selection, evalIfConst, liveBranch))
         {

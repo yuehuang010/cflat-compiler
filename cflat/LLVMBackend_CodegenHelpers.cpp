@@ -1855,7 +1855,7 @@ bool LLVMBackend::IsStringLiteralIntoStructPointer(const TypeAndValue& destTV, l
     const bool literal = (c != nullptr && IsStringLiteralConstant(c))
         || JoinIsAllStringLiterals(right);
     if (!literal) return false;
-    return GetDataStructure(destTV.TypeName).StructType != nullptr;
+    return GetDataStructureType(destTV.TypeName) != nullptr;
 }
 
 bool LLVMBackend::IsImplicitPrimitiveToPointer(const TypeAndValue& destTV,
@@ -2238,6 +2238,9 @@ bool LLVMBackend::CFlatExternOwnsByValueParam(const TypeAndValue& p)
 
 bool LLVMBackend::HasForeignNontrivialCxxField(const std::string& typeName) const
 {
+        // Only IsForeignNontrivialCxxClass answers true, and with no such record and none pending
+        // projection it answers false for every name without side effects: skip the field walk.
+        if (cxxNontrivialRecords_.empty() && pendingCxxRecordProjections_.empty()) return false;
         std::unordered_set<std::string> seen;
         std::function<bool(const std::string&)> contains = [&](const std::string& name) {
             if (IsForeignNontrivialCxxClass(name)) return true;
@@ -2264,8 +2267,9 @@ bool LLVMBackend::TypeOwnsUniquePointer(const std::string& typeName, std::string
             if (outPath) outPath->clear();
             return true;
         }
-        std::unordered_set<std::string> localSeen;
-        if (seen == nullptr) seen = &localSeen;
+        // Only the outermost call owns the set; a recursive call (seen != nullptr) builds none.
+        std::optional<std::unordered_set<std::string>> localSeen;
+        if (seen == nullptr) seen = &localSeen.emplace();
         if (!seen->insert(typeName).second) return false;
         auto it = dataStructures.find(typeName);
         if (it == dataStructures.end()) return false;

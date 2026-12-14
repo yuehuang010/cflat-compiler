@@ -5187,7 +5187,7 @@ void MainListener::ClassifyPostfixCallResult(
             interfaceVar = {};
         }
         else if (!result.TypeAndValue.TypeName.empty() && result.TypeAndValue.Pointer
-                 && Compiler(ctx)->GetDataStructure(result.TypeAndValue.TypeName).StructType != nullptr)
+                 && Compiler(ctx)->GetDataStructureType(result.TypeAndValue.TypeName) != nullptr)
         {
             structVar = result;
             interfaceVar = {};

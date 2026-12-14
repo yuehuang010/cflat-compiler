@@ -27,6 +27,7 @@
 #include <bitset>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <string_view>
 #include <deque>
 #include <functional>
@@ -434,6 +435,24 @@ struct GenericTemplateState
     mutable std::vector<size_t>                                                 arityHintLengths;
     mutable std::vector<size_t>                                                 plainArityHintLengths; // keys without a '$'
     mutable size_t                                                              arityHintLengthsFor = SIZE_MAX;
+    // Every mangledArityHints write. A new key extends the length indexes in place while they are
+    // current, so lookups between instantiations no longer rescan every hint.
+    void NoteMangledArityHint(std::string key, size_t arity) const
+    {
+        const size_t length = key.size();
+        const bool plain = key.find('$') == std::string::npos;
+        const auto [it, inserted] = mangledArityHints.insert_or_assign(std::move(key), arity);
+        (void)it;
+        if (!inserted || arityHintLengthsFor + 1 != mangledArityHints.size()) return;
+        arityHintLengthsFor = mangledArityHints.size();
+        if (length == 0) return;
+        const auto add = [length](std::vector<size_t>& lengths) {
+            auto at = std::lower_bound(lengths.begin(), lengths.end(), length, std::greater<size_t>());
+            if (at == lengths.end() || *at != length) lengths.insert(at, length);
+        };
+        add(arityHintLengths);
+        if (plain) add(plainArityHintLengths);
+    }
     // Nested generic keys (`Outer$T.Inner`) of genericStructTypeParams + genericInterfaceTypeParams.
     mutable std::vector<std::string>                                            nestedGenericKeys;
     mutable std::pair<size_t, size_t>                                           nestedGenericKeysFor{ SIZE_MAX, SIZE_MAX };
@@ -963,6 +982,38 @@ struct ScopedLookupOptions
     bool ResolveFirstComponentAlias = true;
 };
 
+
+/*
+ * Hash containers that answer find/count/contains on an empty container without hashing the key.
+ * Both MSVC and libc++ hash first and look at the buckets after, and many registries below stay
+ * empty for a whole compile (every C++-import table in a pure CFlat program) while name lookups
+ * probe them. The lookups forward their key type, so heterogeneous lookup is unchanged.
+ */
+template <class Base>
+class EmptyFastHash : public Base
+{
+public:
+    using Base::Base;
+    using Base::operator=;
+    EmptyFastHash() = default;
+    EmptyFastHash(const Base& other) : Base(other) {}
+    EmptyFastHash(Base&& other) noexcept(std::is_nothrow_move_constructible_v<Base>)
+        : Base(std::move(other)) {}
+    template <class Key>
+    auto find(const Key& key) -> decltype(std::declval<Base&>().find(key))
+    { return this->empty() ? this->end() : Base::find(key); }
+    template <class Key>
+    auto find(const Key& key) const -> decltype(std::declval<const Base&>().find(key))
+    { return this->empty() ? this->end() : Base::find(key); }
+    template <class Key>
+    size_t count(const Key& key) const { return this->empty() ? 0 : Base::count(key); }
+    template <class Key>
+    bool contains(const Key& key) const { return !this->empty() && Base::contains(key); }
+};
+template <class K, class V, class H = std::hash<K>, class E = std::equal_to<K>>
+using EmptyFastMap = EmptyFastHash<std::unordered_map<K, V, H, E>>;
+template <class K, class H = std::hash<K>, class E = std::equal_to<K>>
+using EmptyFastSet = EmptyFastHash<std::unordered_set<K, H, E>>;
 
 class LLVMBackend
 {
@@ -1875,10 +1926,10 @@ public:
 
     struct AliasScopeFrame
     {
-        std::unordered_map<std::string, std::string> typeAliases;
-        std::unordered_map<std::string, uint32_t> typeAliasConstMasks;
-        std::unordered_map<std::string, TypeAndValue> functionTypeAliases;
-        std::unordered_set<std::string> genericDerivedTypeAliases;
+        EmptyFastMap<std::string, std::string> typeAliases;
+        EmptyFastMap<std::string, uint32_t> typeAliasConstMasks;
+        EmptyFastMap<std::string, TypeAndValue> functionTypeAliases;
+        EmptyFastSet<std::string> genericDerivedTypeAliases;
     };
 
     struct AnnotationValue
@@ -2239,8 +2290,8 @@ public:
         CFlatParser::InitializerContext* Initializer = nullptr;
         std::string NamespaceName;
         std::vector<TypeAndValue> Parameters;
-        std::unordered_map<std::string, std::string> TypeSubstitutions;
-        std::unordered_map<std::string, int> TypeConstDepths;
+        EmptyFastMap<std::string, std::string> TypeSubstitutions;
+        EmptyFastMap<std::string, int> TypeConstDepths;
         // An inline-only call-site default (no factory) that names an earlier formal.
         bool InlineReadsFormal = false;
     };
@@ -3099,7 +3150,7 @@ public:
         // Statically-conformed interfaces from [Capability(...)]. The shape is checked at compile
         // time; the type is NEVER convertible to an interface fat pointer through this list.
         std::vector<std::string> StaticInterfaces;
-        std::unordered_map<std::string, llvm::GlobalVariable*> VTables; // Only used by classes
+        EmptyFastMap<std::string, llvm::GlobalVariable*> VTables; // Only used by classes
         llvm::GlobalVariable* typeDescriptor = nullptr; // unique per-struct global for type identity
         bool IsUnion : 1 = false;
         bool HasDefaultedEquality : 1 = false;
@@ -3144,16 +3195,20 @@ public:
         unsigned OutboxFieldIndex     = (unsigned)-1;   // struct field index of outbox (arena_channel*); -1 when arena_channel.cb not imported. Producer handle bound by `>>` to a consumer's inbox.
         bool IsImportedProgram      = false;            // true when created via 'import program "file.cb" as Name'
         std::vector<std::string> Interfaces;            // interfaces declared with ': IFoo, IBar'
-        std::unordered_map<std::string, llvm::GlobalVariable*> VTables; // cached vtables keyed by interface name
+        EmptyFastMap<std::string, llvm::GlobalVariable*> VTables; // cached vtables keyed by interface name
         llvm::GlobalVariable* typeDescriptor = nullptr; // unique type-identity global for 'is'/'as' checks
     };
+
+    // Scope frames: every name lookup probes each enclosing frame, and most frames hold none of it.
+    template <class Value>
+    using FrameNameMap = EmptyFastMap<std::string, Value>;
 
     class StackState
     {
     public:
         std::map<std::string, NamedVariable> functionArgument;
-        std::unordered_map<std::string, NamedVariable> namedVariable;
-        std::unordered_map<std::string, std::string> namespaceAliases;
+        FrameNameMap<NamedVariable> namedVariable;
+        FrameNameMap<std::string> namespaceAliases;
         llvm::BasicBlock* continueBlock = nullptr; // continue;
         llvm::BasicBlock* resumeBlock = nullptr; // break;
         llvm::BasicBlock* elseBlock = nullptr; // short-circuit condition.
@@ -3391,7 +3446,7 @@ public:
     // so expression values carry it cheaply; id - 1 indexes viewFieldBorrows_, 0 means none.
     struct ViewFieldBorrow { std::string Struct; std::string Field; std::string Origin; };
     std::vector<ViewFieldBorrow> viewFieldBorrows_;
-    std::unordered_map<std::string, uint32_t> viewFieldBorrowIds_;
+    EmptyFastMap<std::string, uint32_t> viewFieldBorrowIds_;
     uint32_t InternViewFieldBorrow(const std::string& owner, const std::string& field,
                                    const std::string& origin)
     {
@@ -3725,7 +3780,7 @@ public:
     };
     std::vector<AliasReturnTempSlot> aliasReturnTempSlots_;
     std::vector<llvm::Value*> tempFieldValues_;
-    std::unordered_map<const llvm::Value*, std::vector<std::string>> bondedValues_;
+    EmptyFastMap<const llvm::Value*, std::vector<std::string>> bondedValues_;
 
     std::vector<NullCoalesceJoin> nullCoalesceJoins_;
 
@@ -4253,7 +4308,7 @@ private:
         llvm::Value* BoxFatValue = nullptr;
         bool RawPointerReturn = false;
     };
-    std::unordered_map<llvm::Function*, std::vector<PendingReturnDangleCheck>> pendingReturnDangleChecks_;
+    EmptyFastMap<llvm::Function*, std::vector<PendingReturnDangleCheck>> pendingReturnDangleChecks_;
 
     void RecordPendingReturnDangleCheck(llvm::AllocaInst* slot, llvm::LoadInst* returnedLoad,
                                         int line, int col, const std::string& ifaceName);
@@ -4308,7 +4363,7 @@ private:
         int Line = 0;
         int Col = 0;
     };
-    std::unordered_map<llvm::Function*, std::vector<PendingNullIfaceDispatch>> pendingNullIfaceDispatch_;
+    EmptyFastMap<llvm::Function*, std::vector<PendingNullIfaceDispatch>> pendingNullIfaceDispatch_;
 
     /*
      * A function signature that mentions a still-opaque aggregate BY VALUE has no legal LLVM
@@ -4432,7 +4487,7 @@ private:
     // laundered spelling is rejected exactly like the direct one. Retired with ownedNewTemps_.
     std::vector<std::pair<llvm::Value*, std::string>> movedBorrowedPtrValues_;
     // Value of `p = e = new T()` whose middle cannot own (parameter, alias, other pointee), to its name.
-    std::unordered_map<const llvm::Value*, std::string> chainBorrowMiddleValues_;
+    EmptyFastMap<const llvm::Value*, std::string> chainBorrowMiddleValues_;
     struct StoredPointerJoinOwner
     {
         std::string Source;
@@ -4440,8 +4495,8 @@ private:
         llvm::BasicBlock* StoreBlock = nullptr;
         bool IsFieldOwnerValue = false;
     };
-    std::unordered_map<std::string, StoredPointerJoinOwner> storedPointerJoinOwners_;
-    std::unordered_map<const llvm::Value*, StoredPointerJoinOwner> storedPointerJoinOwnerValues_;
+    EmptyFastMap<std::string, StoredPointerJoinOwner> storedPointerJoinOwners_;
+    EmptyFastMap<const llvm::Value*, StoredPointerJoinOwner> storedPointerJoinOwnerValues_;
     // Pointer values produced by ADDRESS-OF (`&x`, `&a[i]`, `&s.f`). Such a value can never own
     // its pointee, so it is positive proof of a borrow. Live compile-time state keyed by
     // llvm::Value identity - never part of the --init cache round-trip.
@@ -4514,14 +4569,14 @@ private:
 
     // Functions whose live `if const` branch hit compile_error("msg") during eager instantiation.
     // The error fires later only if the function is actually called (CheckPoisonedFunctionCalls).
-    std::unordered_map<std::string, std::string> poisonedFunctions;
+    EmptyFastMap<std::string, std::string> poisonedFunctions;
 
     // Source location of the FIRST emitted call to each function, by mangled name. Lets an
     // end-of-module diagnostic (CheckPoisonedFunctionCalls) point at the real call site.
     struct FirstCallSite { size_t Line = 0; size_t Column = 0; size_t Order = 0; };
-    std::unordered_map<std::string, FirstCallSite> firstCallLocation_;
+    EmptyFastMap<std::string, FirstCallSite> firstCallLocation_;
     // Functions of eagerly instantiated generic struct/class bodies that emitted a call: not live roots.
-    std::unordered_set<const llvm::Function*> genericBodyFunctions_;
+    EmptyFastSet<const llvm::Function*> genericBodyFunctions_;
     struct AliasReturnAddressUse
     {
         std::string File;
@@ -4529,7 +4584,7 @@ private:
         size_t Column = 0;
         std::string InterfaceName;
     };
-    std::unordered_map<std::string, AliasReturnAddressUse> firstAliasReturnAddressUse_;
+    EmptyFastMap<std::string, AliasReturnAddressUse> firstAliasReturnAddressUse_;
 
     /*
      * A call that handed a temp's `unique` field to a PLAIN `T*` parameter, recorded where the
@@ -4578,7 +4633,7 @@ private:
     // A blessed unique<X> argument reaches a raw-pointer parameter through get()/release(), so the
     // value the callee receives is not the argument NamedVariable's Primary. Map it back so the
     // temp-field diagnostics keep naming the source field.
-    std::unordered_map<const llvm::Value*, const llvm::Value*> coreUniqueGetterSource_;
+    EmptyFastMap<const llvm::Value*, const llvm::Value*> coreUniqueGetterSource_;
     // True when the value is a unique<T>::release() call result. A unique never holds a heap
     // array, so the count its count-carrying `move T*` return reports is not an array count.
     bool IsCoreUniqueReleaseResult(const llvm::Value* value) const;
@@ -4671,7 +4726,7 @@ private:
     };
     std::vector<UniqueAdoptionForwardEdge> uniqueAdoptionForwardEdges_;
     std::vector<UniqueAdoptionArrayCall> uniqueAdoptionArrayCalls_;
-    std::unordered_map<llvm::Function*, std::unordered_set<unsigned>> uniqueAdoptedParameterFacts_;
+    EmptyFastMap<llvm::Function*, EmptyFastSet<unsigned>> uniqueAdoptedParameterFacts_;
     std::vector<UniqueAdoptionFactRef> uniqueAdoptionFactInsertions_;
     std::vector<UniqueAdoptionFactRef> uniqueAdoptionSummaryInsertions_;
     UniqueAdoptionRecoveryMark MarkUniqueAdoptionRecovery() const;
@@ -4722,14 +4777,14 @@ private:
      * slot (`tmp = s; s = t; t = tmp;`) adopts it, behind an entry-block i1 that stays false unless
      * the post-walk scan proves every copy of the slot is a plain local that is only read.
      */
-    std::unordered_map<const llvm::AllocaInst*, llvm::AllocaInst*> ownOrphanSlots_;
+    EmptyFastMap<const llvm::AllocaInst*, llvm::AllocaInst*> ownOrphanSlots_;
     struct OwnOrphanAdoptGate
     {
         llvm::WeakVH Owner;    // the slot that abandoned the block
         llvm::WeakVH Dest;     // the adopter
         llvm::WeakVH Init;
         llvm::WeakVH Site;     // the adopting load of the borrow slot
-        std::unordered_set<const llvm::Value*> OuterSlots;  // locals that outlive the adopter
+        EmptyFastSet<const llvm::Value*> OuterSlots;  // locals that outlive the adopter
     };
     std::vector<OwnOrphanAdoptGate> ownOrphanAdoptGates_;
     bool CollectOrphanCopySlots(const llvm::AllocaInst* owner, const llvm::LoadInst* site,
@@ -4840,7 +4895,7 @@ private:
     std::vector<VariadicDiagnostic> CxxRequestVariadicDiagnostics(
         const std::vector<NamedVariable>& arguments) const;
 
-    void SetSourceLocation(size_t line, size_t column);
+    void SetSourceLocation(size_t line, size_t column) { currentLine = line; currentColumn = column; }
 
     void LogError(const std::string& message) const;
     void LogRawError(const std::string& message) const;
@@ -4962,7 +5017,7 @@ public:
     }
     // Keys of functionTable that have or had a parameter with ViewFieldMovePaths: the only names
     // HasViewFieldMoveParam can accept.
-    std::unordered_set<std::string> viewFieldMoveCallees_;
+    EmptyFastSet<std::string> viewFieldMoveCallees_;
     void NoteViewFieldMoves(const std::string& functionName, const std::vector<TypeAndValue>& parameters)
     {
         for (const auto& parameter : parameters)
@@ -5049,7 +5104,7 @@ private:
     bool optimizedViewWasIncremental_ = false;
     // Names present when a core bitcode cache was loaded; later functions are user IR.
     std::optional<std::unordered_set<std::string>> cachedFunctionNames_;
-    std::unordered_set<std::string> companionFunctionNames_;
+    EmptyFastSet<std::string> companionFunctionNames_;
 
     std::vector<StackState> stackNamedVariable;
     std::unordered_map<const antlr4::ParserRuleContext*, std::unordered_set<std::string>>
@@ -5057,14 +5112,14 @@ private:
     uint64_t nextDeclSequence = 1;
     // Per-llvm::Function move-event log (move-dataflow). Appended in emission
     // order; consumed and cleared by RunMoveDataflow. Cleared by ResetForReanalysis.
-    std::unordered_map<llvm::Function*, std::vector<movedf::Event>> moveEventLog_;
+    EmptyFastMap<llvm::Function*, std::vector<movedf::Event>> moveEventLog_;
     // Per-llvm::Function explicit-move null-state event log. Separate stream from moveEventLog_
     // on purpose (see the nulldf namespace comment); consumed per function by
     // RunNullDerefDataflow and swept by RunMoveDataflow. Cleared by ResetForReanalysis.
-    std::unordered_map<llvm::Function*, std::vector<nulldf::Event>> nullEventLog_;
+    EmptyFastMap<llvm::Function*, std::vector<nulldf::Event>> nullEventLog_;
     // Null-state keys of indirect `unique` field paths (UniqueFieldNullKey) -> root storage;
     // a SetNull on one is cleared by any possibly-aliasing write. Cleared by ResetForReanalysis.
-    mutable std::unordered_map<std::string, const llvm::Value*> indirectNullRoots_;
+    mutable EmptyFastMap<std::string, const llvm::Value*> indirectNullRoots_;
     // Indirect SetNull events waiting for their statement to end. Cleared by ResetForReanalysis.
     struct PendingIndirectNullSet
     {
@@ -5076,7 +5131,7 @@ private:
     uint64_t indirectNullSetSeq_ = 0;
     // Per function: the smallest indirectNullSetSeq_ seen when an expression starting at a token
     // began (NoteExpressionEntrySeq). Dropped with the function's pending sets; cleared by ResetForReanalysis.
-    std::unordered_map<const llvm::Function*, std::unordered_map<const void*, uint64_t>> expressionEntrySeqs_;
+    llvm::DenseMap<const llvm::Function*, llvm::DenseMap<const void*, uint64_t>> expressionEntrySeqs_;
     // A move-sink field mark (MovedFields) and its KillField in moveEventLog_: anchored at the end
     // of the consuming statement, then cleared by the IR clobber rule (FieldMoveClobbered).
     // Dropped with the function's pending null sets; cleared by ResetForReanalysis.
@@ -5091,30 +5146,30 @@ private:
     // Functions proven to never return, so a `if (cond) { die(); }` guard suppresses like an
     // inline exit() would. Populated as each body completes; cleared by ResetForReanalysis.
     nulldf::NoReturnSet provenNoReturn_;
-    std::unordered_map<std::string, llvm::GlobalVariable*> globalNamedVariable;
-    std::unordered_map<std::string, TypeAndValue> globalVariableTypes;
+    EmptyFastMap<std::string, llvm::GlobalVariable*> globalNamedVariable;
+    EmptyFastMap<std::string, TypeAndValue> globalVariableTypes;
     struct ScannedDefaultGlobal
     {
         DeclTypeAndValue Type;
         size_t SourceIndex = 0;
         std::string SourceName;
     };
-    std::unordered_map<std::string, ScannedDefaultGlobal> scannedDefaultGlobals_;
+    EmptyFastMap<std::string, ScannedDefaultGlobal> scannedDefaultGlobals_;
     struct ArrayViewFieldLength
     {
         llvm::Value* Storage = nullptr;
         bool Known = false;
     };
-    std::unordered_map<std::string, ArrayViewFieldLength> arrayViewFieldLengths_;
+    EmptyFastMap<std::string, ArrayViewFieldLength> arrayViewFieldLengths_;
     // Length facts of stack-binding array views, keyed by the binding's Storage.
-    std::unordered_map<const llvm::Value*, RawArrayLengthState> rawArrayLengthStates_;
+    EmptyFastMap<const llvm::Value*, RawArrayLengthState> rawArrayLengthStates_;
     // Storages whose binding another pointer may write fields through (was NamedVariable state).
-    std::unordered_set<const llvm::Value*> arrayViewFieldRootAliased_;
-    std::unordered_set<llvm::GlobalVariable*> escapedGlobalArrayViewRoots_;
-    std::unordered_set<std::string> globalArrayViewNonInitializerStores_;
-    std::unordered_set<std::string> globalArrayViewUnknownLengthStores_;
-    std::unordered_set<std::string> globalArrayViewStoreScans_;
-    std::unordered_set<std::string> globalArrayViewKnownGlobalNames_;
+    EmptyFastSet<const llvm::Value*> arrayViewFieldRootAliased_;
+    EmptyFastSet<llvm::GlobalVariable*> escapedGlobalArrayViewRoots_;
+    EmptyFastSet<std::string> globalArrayViewNonInitializerStores_;
+    EmptyFastSet<std::string> globalArrayViewUnknownLengthStores_;
+    EmptyFastSet<std::string> globalArrayViewStoreScans_;
+    EmptyFastSet<std::string> globalArrayViewKnownGlobalNames_;
     std::vector<std::pair<std::string, std::string>> globalArrayViewStoreEdges_;
     std::vector<std::pair<std::string, std::string>> staticArrayViewGlobalStoreEdges_;
     // Static declarators with an unknown-count store in their function body.
@@ -5124,11 +5179,11 @@ private:
         staticArrayViewUnknownLengthFieldStorePaths_;
     std::unordered_map<std::string, std::unordered_set<std::string>>
         globalArrayViewUnknownLengthFieldStorePaths_;
-    std::unordered_set<std::string> arrayViewFieldUnknownLengthStores_;
-    std::unordered_map<std::string, std::unordered_set<size_t>> arrayViewCountParamRequirements_;
+    EmptyFastSet<std::string> arrayViewFieldUnknownLengthStores_;
+    EmptyFastMap<std::string, EmptyFastSet<size_t>> arrayViewCountParamRequirements_;
     // Module-level liveness for C++ globals explicitly released by a move. Keyed by the LLVM
     // global symbol so imported declarations share the same flag.
-    std::unordered_map<std::string, llvm::GlobalVariable*> globalCxxLiveFlags_;
+    EmptyFastMap<std::string, llvm::GlobalVariable*> globalCxxLiveFlags_;
     // Declaration LINE of each global, for same-scope redeclaration detection. A true in-source
     // duplicate is the same name at DIFFERENT lines (`int g=1; int g=2;`). The same name at the
     // SAME line is benign re-registration of one declaration: a core file analyzed as a root (via a
@@ -5136,7 +5191,7 @@ private:
     // register twice from the same source line - the temp copy preserves line numbers, but its path
     // differs from the real file, so line (not path) is the stable identity. Cleared by
     // ResetForReanalysis like the maps above.
-    std::unordered_map<std::string, int> globalDeclSite;
+    EmptyFastMap<std::string, int> globalDeclSite;
     /*
      * q11: borrow taint recorded on a GLOBAL pointer destination (`g = p;`), so a later
      * `delete g` in the SAME function is rejected the way the local spelling already is.
@@ -5146,29 +5201,29 @@ private:
      * delete therefore stays accepted - unknown accepts, per the governing rule. Transient
      * per-call state, so it is NOT part of the --init cache round-trip.
      */
-    std::unordered_map<const llvm::Value*, std::string> globalAssignBorrowOrigin_;
+    EmptyFastMap<const llvm::Value*, std::string> globalAssignBorrowOrigin_;
     // Twin of globalAssignBorrowOrigin_ for `g = &x;` - an address-of RHS names no origin
     // binding, so the fact is a plain set. Same per-function lifetime and the same rationale.
-    std::unordered_set<const llvm::Value*> globalAssignBorrowedAddress_;
+    EmptyFastSet<const llvm::Value*> globalAssignBorrowedAddress_;
     // May-borrow twin (`g = c ? u : &x;`): read only by MoveSourceIsAddressBorrow, never by delete,
     // whose wording claims a PROVEN address-of. Same per-function lifetime.
-    std::unordered_set<const llvm::Value*> globalAssignMayBorrowedAddress_;
+    EmptyFastSet<const llvm::Value*> globalAssignMayBorrowedAddress_;
     // NoteBraceSlotBorrow ledgers (one declaration's lifetime).
     std::vector<std::pair<const llvm::Value*, std::string>> braceSlotBorrows_;
     std::unordered_map<const llvm::Value*, std::pair<const llvm::Value*, std::string>>
         braceSlotParents_;
-    std::unordered_map<std::string, StructData> dataStructures;
+    EmptyFastMap<std::string, StructData> dataStructures;
 
     // Maps annotation name -> field names declared in its body (empty vector = no-arg annotation).
     // Field name "" means the annotation accepts a single unnamed positional arg.
-    std::unordered_map<std::string, std::vector<std::string>> annotationRegistry;
+    EmptyFastMap<std::string, std::vector<std::string>> annotationRegistry;
 
     // Tracks which __reflect_T functions have been synthesized (lazy, per struct type).
     // Pattern mirrors instantiatedGenerics.
-    std::unordered_set<std::string> synthesizedReflectFunctions;
+    EmptyFastSet<std::string> synthesizedReflectFunctions;
 
-    std::unordered_map<std::string, ProgramData> programTable;
-    std::unordered_map<std::string, std::string> enumBackingTypes;
+    EmptyFastMap<std::string, ProgramData> programTable;
+    EmptyFastMap<std::string, std::string> enumBackingTypes;
     // Last dotted segment of every enumBackingTypes key. Every key ResolveEnumTypeName probes for
     // one spelling shares that spelling's last segment (ScopedNameCandidatesIn only changes the
     // prefix), so a miss here skips all of them. typeAliasLeafNames_ does the same for typeAliases.
@@ -5196,35 +5251,38 @@ private:
             return (s.size() * 131 + at(0) * 31 + at(s.size() / 2) * 7 + at(s.size() - 1) * 257) % kKeys;
         }
         std::bitset<kKeys> seen_;
-        std::unordered_set<std::string, LeafNameHash, std::equal_to<>> names_;
+        EmptyFastSet<std::string, LeafNameHash, std::equal_to<>> names_;
     };
     LeafNameSet enumLeafNames_;
     static std::string_view LeafName(std::string_view key)
     {
-        const size_t dot = key.rfind('.');
-        return dot == std::string_view::npos ? key : key.substr(dot + 1);
+        // Most keys have no dot: one vectorized memchr settles them; else an inline backward scan.
+        if (key.empty() || std::memchr(key.data(), '.', key.size()) == nullptr) return key;
+        for (size_t i = key.size(); i-- > 0;)
+            if (key[i] == '.') return key.substr(i + 1);
+        return key;
     }
-    std::unordered_set<std::string> scopedEnumTypes_;
+    EmptyFastSet<std::string> scopedEnumTypes_;
     // Bare enumerator name -> its imported C++ scoped enum; diagnostic hint only, never bound.
-    std::unordered_map<std::string, std::string> scopedCppEnumeratorHints_;
+    EmptyFastMap<std::string, std::string> scopedCppEnumeratorHints_;
     // Globals created for imported C/C++ enumerators: named constants, foldable like enum members.
-    std::unordered_set<std::string> importedEnumeratorGlobals_;
+    EmptyFastSet<std::string> importedEnumeratorGlobals_;
     // Bound "Enum.Enumerator" names of unnamed-namespace enums -> declaring header.
-    std::unordered_map<std::string, std::string> cxxAnonEnumeratorFiles_;
+    EmptyFastMap<std::string, std::string> cxxAnonEnumeratorFiles_;
     // Enum name of an unnamed-namespace enum -> declaring header (B4 whole-name clash check).
-    std::unordered_map<std::string, std::string> cxxAnonEnumHeaders_;
+    EmptyFastMap<std::string, std::string> cxxAnonEnumHeaders_;
     // Unnamed-namespace enum names refused as ambiguous -> the reason every enumerator reports.
-    std::unordered_map<std::string, std::string> cxxClashedAnonEnums_;
+    EmptyFastMap<std::string, std::string> cxxClashedAnonEnums_;
     // C++ enumerators from unnamed enums have no TypeAndValue spelling; retain their resolved
     // global identity so constructor wrappers can pass the original enum expression to Clang.
-    std::unordered_map<const llvm::GlobalVariable*, std::string> cxxUnnamedEnumExpressions_;
+    EmptyFastMap<const llvm::GlobalVariable*, std::string> cxxUnnamedEnumExpressions_;
     // Typedef/alias names of unnamed enums and their C++-usable spelling by canonical enum key.
-    std::unordered_set<std::string> cxxUnnamedEnumAliases_;
-    std::unordered_map<std::string, std::string> cxxUnnamedEnumAliasByType_;
+    EmptyFastSet<std::string> cxxUnnamedEnumAliases_;
+    EmptyFastMap<std::string, std::string> cxxUnnamedEnumAliasByType_;
     // `decltype(<first enumerator>)` per unnamed-enum key: the spelling when no alias names it.
-    std::unordered_map<std::string, std::string> cxxUnnamedEnumDecltypeByType_;
+    EmptyFastMap<std::string, std::string> cxxUnnamedEnumDecltypeByType_;
     // Constant macro globals whose clang-evaluated type is an unnamed enum (CMacroEntry::isUnnamedEnum).
-    std::unordered_set<std::string> cxxUnnamedEnumMacros_;
+    EmptyFastSet<std::string> cxxUnnamedEnumMacros_;
     // Set only while a failed request is retried with unnamed-enum macros passed as int (master's path).
     bool cxxMacroIdentitySuppressed_ = false;
     bool HasUnnamedEnumMacroArgument(const std::vector<NamedVariable>& arguments) const;
@@ -5247,26 +5305,26 @@ public:
     std::string CxxUnnamedEnumDiagnosticName(const std::string& typeName) const;
 private:
     // Same-class copy request per class and constness: one wrapper and clang's pick, not per site.
-    std::unordered_map<std::string, SameClassCopyRequest> sameClassCopyRequests_;
+    EmptyFastMap<std::string, SameClassCopyRequest> sameClassCopyRequests_;
     // Unscoped C++ enum -> CFlat name of its integral promotion type ([conv.prom]/3-4).
-    std::unordered_map<std::string, std::string> enumPromotedTypes_;
+    EmptyFastMap<std::string, std::string> enumPromotedTypes_;
     bool RankedCxxParameterBaseSpelling(const TypeAndValue& parameter, std::string& spelling) const;
     // Enum keys read from a clang declaration (imported C/C++). A registered enum key outside this
     // set is CFlat-declared: C++ sees its values as its backing integers.
-    std::unordered_set<std::string> importedEnumTypes_;
+    EmptyFastSet<std::string> importedEnumTypes_;
     // Declaration sites (file:line:col) an enum key was registered from. Both passes and a
     // re-import replay the same site, which is the no-op; a second, different site is a
     // redefinition. Transient per compile, never serialized.
-    std::unordered_map<std::string, std::unordered_set<std::string>> enumDeclSites_;
-    std::unordered_map<std::string, std::string> typeAliases;
+    EmptyFastMap<std::string, EmptyFastSet<std::string>> enumDeclSites_;
+    EmptyFastMap<std::string, std::string> typeAliases;
     // Leaves of the typeAliases keys (see enumLeafNames_). Every typeAliases write goes through
     // NoteTypeAliasKey.
     LeafNameSet typeAliasLeafNames_;
     void NoteTypeAliasKey(const std::string& key) { typeAliasLeafNames_.emplace(LeafName(key)); }
-    std::unordered_map<std::string, uint32_t> typeAliasConstMasks;
+    EmptyFastMap<std::string, uint32_t> typeAliasConstMasks;
     // C++ aliases of std::nullptr_t (std.nullptr_t, `using Nil = std::nullptr_t`): typeAliases
     // spells them void*, this keeps their identity for IsCxxNullptrT. Cleared with typeAliases.
-    std::unordered_set<std::string> cxxNullptrTAliases_;
+    EmptyFastSet<std::string> cxxNullptrTAliases_;
 public:
     bool IsCxxNullptrTAlias(const std::string& name) const { return cxxNullptrTAliases_.count(name) != 0; }
     // A value of the C++ null type: marked std::nullptr_t, or the bare `nullptr` constant.
@@ -5281,9 +5339,9 @@ public:
                                                 const std::vector<NamedVariable>& args) const;
     // __cflat_tpl_ wrappers RequestCxxFunctionTemplate made from deduced argument spellings (a
     // brace constructor / brace function bridge shares the prefix but keeps fixed parameters).
-    std::unordered_set<std::string> cxxDeductionWrappers_;
+    EmptyFastSet<std::string> cxxDeductionWrappers_;
     // RequestCxxFunctionTemplateValueType: a specialization's own function type, per probe name.
-    std::unordered_map<std::string, TypeAndValue> cxxTemplateValueTypes_;
+    EmptyFastMap<std::string, TypeAndValue> cxxTemplateValueTypes_;
 private:
     // FILE-scope pure-rename `using` aliases (`using MyInt = int;`) - alias -> bare target name.
     // Written by ForwardRefScanner::PreRegisterRenameAliases before either pass walks the file, and
@@ -5291,10 +5349,10 @@ private:
     // each pass reaches the `using`, which happens at different points in the two passes. A BODY
     // alias never lands here: it binds in the alias frame the two pre-scans open (see
     // RegisterPureRenameAlias), so it shadows this map instead of poisoning it for the whole file.
-    std::unordered_map<std::string, std::string> manglingAliases_;
+    EmptyFastMap<std::string, std::string> manglingAliases_;
     // FILE-scope simple POINTER `using` aliases (`using IP = int*;`) - alias -> starred target.
     // Same pre-registration and read-only-by-the-mangler contract as manglingAliases_.
-    std::unordered_map<std::string, std::string> manglingPointerAliases_;
+    EmptyFastMap<std::string, std::string> manglingPointerAliases_;
     // `using IReference = Windows.Foundation.IReference;` - alias -> generic BASE name. Separate
     // from typeAliases because a base is not a type until its <...> arguments are supplied.
     // An alias template's recorded target pattern: `using NBdef = NBox<T, 7>` keeps both the
@@ -5309,17 +5367,17 @@ private:
         std::vector<uint64_t> expressionArgFlags;
         std::string alias;
     };
-    std::unordered_map<std::string, std::string> genericBaseAliases_;
+    EmptyFastMap<std::string, std::string> genericBaseAliases_;
     // C++ alias templates only: the target's own argument pattern, keyed the same way.
-    std::unordered_map<std::string, CxxAliasPattern> cxxAliasPatterns_;
+    EmptyFastMap<std::string, CxxAliasPattern> cxxAliasPatterns_;
     // Use-site spellings retained while an alias pattern is expanded. The type request sends the
     // original alias specialization to clang, which substitutes and canonicalizes its target.
-    mutable std::unordered_map<std::string, std::string> cxxAliasUseSpellings_;
+    mutable EmptyFastMap<std::string, std::string> cxxAliasUseSpellings_;
     // Closure type aliases (`using Cb = function<R(Args)>;`). Cannot live in string-shaped
     // typeAliases because a closure type carries a full call signature, not a plain type name.
-    std::unordered_map<std::string, TypeAndValue> functionTypeAliases;
+    EmptyFastMap<std::string, TypeAndValue> functionTypeAliases;
     std::vector<AliasScopeFrame> aliasScopeStack_;
-    std::unordered_map<std::string, AliasScopeFrame> aggregateAliasScopes_;
+    EmptyFastMap<std::string, AliasScopeFrame> aggregateAliasScopes_;
     // Source spellings for instantiated generic types used only by diagnostics. The mangled key
     // remains the identity; this side map keeps user-facing text independent of MangleTypeArg.
     // Closure types used as generic arguments (e.g. list<Lambda<int(int)>>) are encoded into a
@@ -5327,21 +5385,21 @@ private:
     // call descriptor (signature + fat/thin) is recoverable at the invoke site. The encoded name
     // is also a real dataStructures entry (fat -> owning closure struct; thin -> {i8*} POD) so it
     // behaves as an ordinary value-type element for storage / pointer-wrap / element destruction.
-    std::unordered_map<std::string, TypeAndValue> encodedClosureTypes_;
+    EmptyFastMap<std::string, TypeAndValue> encodedClosureTypes_;
     // Fallback typedef map (HANDLE->void*, etc.) for the type mapper when canonical spellings
     // don't resolve. Process-wide, first-writer-wins.
-    std::unordered_map<std::string, std::string> cTypedefMap_;
+    EmptyFastMap<std::string, std::string> cTypedefMap_;
     struct CxxFunctionPointerAbiPlan
     {
         TypeAndValue ret;
         std::vector<TypeAndValue> params;
         AbiRecipe recipe;
     };
-    std::unordered_map<std::string, CxxFunctionPointerAbiPlan> cxxFunctionPointerAbiPlans_;
+    EmptyFastMap<std::string, CxxFunctionPointerAbiPlan> cxxFunctionPointerAbiPlans_;
     // Callback shapes whose clang ABI plan could not be rebuilt, keyed the same way as the
     // plans above. Consulted where the heuristic lowering would otherwise be used silently.
-    std::unordered_map<std::string, std::string> cxxFunctionPointerAbiRefusals_;
-    std::unordered_map<std::string, std::vector<FunctionSymbol>> functionTable;
+    EmptyFastMap<std::string, std::string> cxxFunctionPointerAbiRefusals_;
+    EmptyFastMap<std::string, std::vector<FunctionSymbol>> functionTable;
 
     /*
      * llvm::Function -> its symbol in functionTable, built by the first FindSymbolForFunction. An
@@ -5355,7 +5413,7 @@ private:
         size_t Index = 0;
         bool Several = false; // in more than one place: a lookup scans, and takes the first
     };
-    mutable std::unordered_map<const llvm::Function*, FunctionSymbolPlace> functionSymbolPlaces_;
+    mutable EmptyFastMap<const llvm::Function*, FunctionSymbolPlace> functionSymbolPlaces_;
     mutable bool functionSymbolPlacesBuilt_ = false;
     void RecordFunctionSymbolPlace(const std::string& key, size_t index) const;
     // These parse trees live for the current analysis only and are never cache-serialized.
@@ -5364,46 +5422,46 @@ private:
     std::set<std::pair<std::string, size_t>> activeCFlatDefaultArgumentEvaluations;
     // Free functions whose whole body is `return <param>;` (ForwardRefScanner, from the parse tree),
     // keyed by the declared callee: an alias-origin read may run before that callee's body exists.
-    std::unordered_map<const llvm::Function*, int> aliasIdentityParams;
+    EmptyFastMap<const llvm::Function*, int> aliasIdentityParams;
     std::function<NamedVariable(const std::string&, size_t, const TypeAndValue&,
                                 std::vector<NamedVariable>&)>
         cflatDefaultArgumentEvaluator;
-    std::unordered_map<const llvm::Function*, bool> cxxNoexceptByFunction_;
-    std::unordered_map<std::string, std::vector<InterfaceMethod>> interfaceTable;
+    EmptyFastMap<const llvm::Function*, bool> cxxNoexceptByFunction_;
+    EmptyFastMap<std::string, std::vector<InterfaceMethod>> interfaceTable;
     // Interface fields (parents' fields first, then own), parallel to interfaceTable. Each entry's
     // VariableName is the field name; every implementor must expose a field of the same name/type.
-    std::unordered_map<std::string, std::vector<TypeAndValue>> interfaceFields;
-    std::unordered_map<std::string, std::vector<std::string>> interfaceParents;
+    EmptyFastMap<std::string, std::vector<TypeAndValue>> interfaceFields;
+    EmptyFastMap<std::string, std::vector<std::string>> interfaceParents;
     // Interface name -> "file(line,col)" of the definition that registered it. The forward scan
     // and the codegen walk both register the SAME definition, so the guard compares sites rather
     // than mere presence; a second definition at a different site is a redefinition.
-    std::unordered_map<std::string, std::string> interfaceDefSites;
+    EmptyFastMap<std::string, std::string> interfaceDefSites;
     // A duplicate definition is visited by both passes. Remember rejected definition sites so
     // the same source definition emits its diagnostic only once.
-    std::unordered_set<std::string> rejectedInterfaceDefSites_;
-    std::unordered_map<std::string, std::string> rejectedInterfaceDefMessages_;
+    EmptyFastSet<std::string> rejectedInterfaceDefSites_;
+    EmptyFastMap<std::string, std::string> rejectedInterfaceDefMessages_;
     // Subset of interfaceDefSites keys whose recorded definition came from a core library file
     // (currentSourceIsCore_ was true when the site was recorded). Lets the redefinition guard in
     // CreateInterfaceDefinition tell a core/user name collision apart from a user/user one.
-    std::unordered_set<std::string> coreInterfaceDefs_;
+    EmptyFastSet<std::string> coreInterfaceDefs_;
     // Aggregate definition sites are transient: forward scanning and codegen both visit a type.
-    std::unordered_map<std::string, std::string> aggregateDefSites_;
-    std::unordered_set<std::string> coreAggregateDefs_;
-    std::unordered_set<std::string> rejectedAggregateDefSites_;
+    EmptyFastMap<std::string, std::string> aggregateDefSites_;
+    EmptyFastSet<std::string> coreAggregateDefs_;
+    EmptyFastSet<std::string> rejectedAggregateDefSites_;
     // Class name -> base-clause interface names, scanned before codegen so a conversion site sees
     // classes declared LATER. STATIC-CHECK ONLY: driving vtable emission off it would cache a
     // vtable built against a still-opaque StructType (null field offsets, empty destructor).
-    std::unordered_map<std::string, std::vector<std::string>> scannedInterfaceImpls;
+    EmptyFastMap<std::string, std::vector<std::string>> scannedInterfaceImpls;
     // Interfaces whose real implementor set is a main-pass fact: named in a generic class's base
     // clause, or spelled generically. Never prove a conversion impossible against one of these.
-    std::unordered_set<std::string> uncertainInterfaceImpls;
-    std::unordered_set<std::string> uncertainGenericClassInterfaceImpls_;
-    std::unordered_set<std::string> uncertainOtherInterfaceImpls_;
+    EmptyFastSet<std::string> uncertainInterfaceImpls;
+    EmptyFastSet<std::string> uncertainGenericClassInterfaceImpls_;
+    EmptyFastSet<std::string> uncertainOtherInterfaceImpls_;
     // Concrete INSTANCES of a generic interface (the mangled name) that have actually been
     // instantiated. Every implementor of such an instance registers under that mangled name, so
     // the instance HAS a closed world of its own even though its template never can. Only trusted
     // once instantiation is drained - see interfaceInstancesSettled_.
-    std::unordered_set<std::string> certainInstantiatedInterfaces_;
+    EmptyFastSet<std::string> certainInstantiatedInterfaces_;
     // True only inside the end-of-module resolves, where every generic instantiation has been
     // drained and an instantiated interface's implementor set can no longer grow.
     bool interfaceInstancesSettled_ = false;
@@ -5428,7 +5486,7 @@ private:
     int importCompileDepth_ = 0;
     // Type-level annotations keyed by type/interface name ([winrt] on a class, [uuid("...")] on an
     // interface, ...). Field annotations are separate (StructData.StructFields[].Annotations).
-    std::unordered_map<std::string, std::vector<AnnotationValue>> typeAnnotations_;
+    EmptyFastMap<std::string, std::vector<AnnotationValue>> typeAnnotations_;
 
     // Set (or, when empty, clear) the annotations recorded for a type/interface. Empty erases so a
     // re-analysis where a type loses its annotations does not keep the stale entry.
@@ -5448,48 +5506,48 @@ private:
         llvm::StructType* VtableType = nullptr;
         llvm::GlobalVariable* VtableInstance = nullptr;
     };
-    std::unordered_map<std::string, WinrtClassInfo> winrtClasses;
+    EmptyFastMap<std::string, WinrtClassInfo> winrtClasses;
     // Mangled HResult<T> type name for each value-returning [winrt] vtable slot, keyed by
     // "className::methodName". Populated when the [winrt] class is parsed (MainListener primes the
     // HResult<T> instantiation there); read by EmitWinrtSlotCall to build the sugar's result.
-    std::unordered_map<std::string, std::string> winrtSlotHResultType_;
+    EmptyFastMap<std::string, std::string> winrtSlotHResultType_;
     // Consume-side (imported .winmd) bookkeeping. Keyed by WinRT full name. Underlying scalar
     // for each imported enum (so an enum-typed param maps to its integer); the set of imported
     // value structs (so a struct-typed field/param can pass by value when we have registered it).
-    std::unordered_map<std::string, std::string> winrtEnumUnderlying_;
-    std::unordered_set<std::string> winrtValueStructs_;
+    EmptyFastMap<std::string, std::string> winrtEnumUnderlying_;
+    EmptyFastSet<std::string> winrtValueStructs_;
     // Parameterized (generic) interface templates from imported .winmd, keyed by WinRT FULL name
     // (Windows.Foundation.Collections.IVector, ...). Kept so a qualified `IVector<int>` can be
     // instantiated on demand into a concrete COM vtable + thin pointer + derived PIID.
-    std::unordered_map<std::string, cflat_winmd::Interface> winrtGenericTemplates_;
+    EmptyFastMap<std::string, cflat_winmd::Interface> winrtGenericTemplates_;
     // Derived per-instantiation IID (PIID) keyed by mangled name (e.g. "IVector$int"), used for
     // QueryInterface identity and the `iidof(...)` builtin.
-    std::unordered_map<std::string, std::array<uint8_t, 16>> winrtInstanceIid_;
+    EmptyFastMap<std::string, std::array<uint8_t, 16>> winrtInstanceIid_;
     // Thin COM interface pointer structs built by BuildWinrtInterfaceStructs (both non-generic
     // imports and concrete generic instantiations). Used to route foreach over a winmd interface
     // through the IIterable<T>/IIterator<T> protocol instead of the count()/get() index path.
-    std::unordered_set<std::string> winrtThinInterfaces_;
+    EmptyFastSet<std::string> winrtThinInterfaces_;
     // Projected delegate objects built by EmitWinrtDelegateObject, keyed by mangled instance name
     // (e.g. "AsyncOperationCompletedHandler$string"). Caches the COM object struct type and the
     // static vtable so repeated winrtDelegate(...) sites reuse one type/vtable per instantiation.
-    std::unordered_map<std::string, llvm::StructType*> winrtDelegateObjTy_;
-    std::unordered_map<std::string, llvm::GlobalVariable*> winrtDelegateVtbl_;
+    EmptyFastMap<std::string, llvm::StructType*> winrtDelegateObjTy_;
+    EmptyFastMap<std::string, llvm::GlobalVariable*> winrtDelegateVtbl_;
     // All imported winmd types accumulated across every imported file, so the signature encoder
     // can resolve nested named type args (enums/structs/interfaces) when deriving a PIID.
     cflat_winmd::Model winrtConsumedModel_;
     std::string winrtConsumedLspFile_;
-    std::unordered_map<std::string, llvm::Constant*> stringPool;
-    std::unordered_set<std::string> namespaceTable;
+    EmptyFastMap<std::string, llvm::Constant*> stringPool;
+    EmptyFastSet<std::string> namespaceTable;
     // Set/restored around a namespace member's body so unqualified sibling references
     // (e.g. "helper" inside "N") resolve to the enclosing-namespace symbol "N.helper".
     std::string currentNamespace_;
-    std::unordered_map<std::string, std::unordered_set<std::string>> importAliasMembers;
-    std::unordered_set<std::string> importedFiles;
+    EmptyFastMap<std::string, EmptyFastSet<std::string>> importAliasMembers;
+    EmptyFastSet<std::string> importedFiles;
     // Core files imported by user code, and the core symbols they registered (key -> file).
     // Feeds the T268 redefinition rule; runtime.cb-graph symbols are never recorded.
-    std::unordered_set<std::string> explicitCoreImportFiles_;
-    std::unordered_map<std::string, std::string> explicitCoreFunctionFile_;
-    std::unordered_map<std::string, std::string> explicitCoreTemplateFile_;
+    EmptyFastSet<std::string> explicitCoreImportFiles_;
+    EmptyFastMap<std::string, std::string> explicitCoreFunctionFile_;
+    EmptyFastMap<std::string, std::string> explicitCoreTemplateFile_;
     bool compilingExplicitCoreFile_ = false;  // true while an explicit core import compiles
     std::vector<std::string> importStack;  // DFS stack for circular import detection
     std::vector<std::string> importSearchDirs;  // -i dirs, searched in order (first match wins)
@@ -5569,14 +5627,14 @@ private:
         cflat_cinterop::CxxImportOrder importOrder;
         std::vector<std::string> headers;
         std::vector<std::string> defines;
-        std::unordered_set<std::string> namespaces;
-        std::unordered_set<std::string> anonymousNamespaceClassNames;
-        std::unordered_set<std::string> publishedNames;
-        std::unordered_set<std::string> specializedTemplates;
+        EmptyFastSet<std::string> namespaces;
+        EmptyFastSet<std::string> anonymousNamespaceClassNames;
+        EmptyFastSet<std::string> publishedNames;
+        EmptyFastSet<std::string> specializedTemplates;
         std::unordered_map<std::string, std::unordered_set<std::string>>
             variableTemplateDependencies;
         // Own headers plus their transitive includes, normalized: what a probe may claim to own.
-        std::unordered_set<std::string> reachableFiles;
+        EmptyFastSet<std::string> reachableFiles;
         unsigned headerParseCount = 0;
         /*
          * The ruled lookup-taint recovery: at most one re-parse of this group per compile,
@@ -5598,7 +5656,7 @@ private:
         std::vector<std::string> headers;
         std::vector<std::string> defines;
         std::vector<std::string> dependencyFiles;
-        std::unordered_set<std::string> macroNames;
+        EmptyFastSet<std::string> macroNames;
         bool macroNamesScanned = false;
     };
     std::vector<CHeaderMacroGroup> cHeaderMacroGroups_;
@@ -5637,7 +5695,7 @@ private:
     {
         std::set<uint64_t> hashes;   // content hash x full cache key of every entry noted
         std::vector<cflat_cinterop::RawDynamicInitializer> dynamicInitializerSymbols;
-        std::unordered_set<std::string> dynamicInitializerSeen;
+        EmptyFastSet<std::string> dynamicInitializerSeen;
         cflat_cinterop::CxxImportOrder importOrder;
         std::vector<cflat_cinterop::ExtractResult::DemandReplayChunk> replayChunks;
         std::vector<std::string> noDeferBodyKeys;
@@ -5649,8 +5707,8 @@ private:
     };
     std::map<std::string, CxxDemandGroupUse> cxxDemandGroups_;
     cflat_cinterop::DynamicInitializerOwnerMap cxxDynamicInitializerOwners_;
-    std::unordered_map<std::string, CxxRequestGroup> cxxDemandRequestGroups_;
-    std::unordered_set<std::string> cxxDemandLiveKeys_;   // entries this compile stored
+    EmptyFastMap<std::string, CxxRequestGroup> cxxDemandRequestGroups_;
+    EmptyFastSet<std::string> cxxDemandLiveKeys_;   // entries this compile stored
     std::string pendingCxxDemandGroupKey_;                 // set by a recorded header harvest
     cflat_cinterop::ExtractResult::DemandReplayChunk pendingCxxDemandReplayChunk_;
     // Set by CompileCHeaderGroup around its one extraction: the C++ namespace scan adds the
@@ -5663,7 +5721,7 @@ private:
     // then does a new live request replay the served chunks ahead of itself.
     bool cxxDemandLinks_ = false;
     // Chunk numbers taken in this compile, live or replayed (see RunCxxTypeRequests).
-    std::unordered_set<unsigned> cxxDemandUsedChunkNumbers_;
+    EmptyFastSet<unsigned> cxxDemandUsedChunkNumbers_;
     std::string CxxIncrementalGroupKey(const CxxRequestGroup& group) const;
     // `entryKey` is the entry's full cache key (clang args, -I/-D, source, std, target), so a
     // companion never outlives the inputs of any entry it was generated beside.
@@ -5686,38 +5744,38 @@ private:
     bool RecoverCxxLookupTaint(const std::string& groupKey, const std::vector<std::string>& tainted,
                                CxxIncrementalGroup*& group, std::string& error);
     // Base C++ spelling -> the import group that answered in this compile.
-    std::unordered_map<std::string, size_t> cxxTemplateOwnerGroup_;
+    EmptyFastMap<std::string, size_t> cxxTemplateOwnerGroup_;
     std::unordered_map<std::string, std::vector<cflat_cinterop::RawFunctionTemplate>>
         cxxFunctionTemplates_;
     // Member name -> the entries of cxxFunctionTemplates_ with a template of that name, oldest first.
     using CxxFunctionTemplateNode = decltype(cxxFunctionTemplates_)::value_type;
-    std::unordered_map<std::string, std::vector<const CxxFunctionTemplateNode*>> cxxFunctionTemplatesByMember_;
+    EmptyFastMap<std::string, std::vector<const CxxFunctionTemplateNode*>> cxxFunctionTemplatesByMember_;
     const std::vector<const CxxFunctionTemplateNode*>& CxxFunctionTemplatesOfMember(const std::string& memberName) const;
-    std::unordered_map<std::string, size_t> cxxFunctionTemplateOwnerGroup_;
+    EmptyFastMap<std::string, size_t> cxxFunctionTemplateOwnerGroup_;
     // Free function templates by name: unnamed-namespace declaration sites (file:line:col) with the
     // import groups reaching each, and per import group the header of a named one. A call to a name
     // in cxxAmbiguousAnonTemplates_ is refused with the stored reason.
-    std::unordered_map<std::string, std::map<std::string, std::set<size_t>>> cxxAnonTemplateSites_;
-    std::unordered_map<std::string, std::map<size_t, std::string>> cxxNamedTemplateFiles_;
-    std::unordered_map<std::string, std::string> cxxAmbiguousAnonTemplates_;
+    EmptyFastMap<std::string, std::map<std::string, std::set<size_t>>> cxxAnonTemplateSites_;
+    EmptyFastMap<std::string, std::map<size_t, std::string>> cxxNamedTemplateFiles_;
+    EmptyFastMap<std::string, std::string> cxxAmbiguousAnonTemplates_;
     // Dotted names of protected / private member operator templates (never callable from CFlat).
-    std::unordered_set<std::string> cxxNonPublicMemberOperatorTemplates_;
-    std::unordered_map<std::string, size_t> cxxFunctionOwnerGroup_;
-    std::unordered_set<std::string> importedCxxFunctionMacros_;
-    std::unordered_map<std::string, std::pair<bool, std::string>> cxxMacroExpansionZeroCache_;
-    std::unordered_set<CFlatParser::FunctionDefinitionContext*> cxxMacroTemplateContexts_;
+    EmptyFastSet<std::string> cxxNonPublicMemberOperatorTemplates_;
+    EmptyFastMap<std::string, size_t> cxxFunctionOwnerGroup_;
+    EmptyFastSet<std::string> importedCxxFunctionMacros_;
+    EmptyFastMap<std::string, std::pair<bool, std::string>> cxxMacroExpansionZeroCache_;
+    EmptyFastSet<CFlatParser::FunctionDefinitionContext*> cxxMacroTemplateContexts_;
     // "<name>\x1f<linkage>" of every C++ free declaration RegisterCSignatures fully bound.
-    std::unordered_set<std::string> cxxBoundSignatureKeys_;
+    EmptyFastSet<std::string> cxxBoundSignatureKeys_;
     // CFlat foreign type name -> the import group index whose request registered it.
-    std::unordered_map<std::string, size_t> cxxTypeOwnerGroup_;
+    EmptyFastMap<std::string, size_t> cxxTypeOwnerGroup_;
     struct DeferredCxxPointerPointee
     {
         size_t ownerGroup = 0;
         std::string spelling;
     };
-    std::unordered_map<std::string, DeferredCxxPointerPointee> deferredCxxPointerPointees_;
+    EmptyFastMap<std::string, DeferredCxxPointerPointee> deferredCxxPointerPointees_;
     // The dependency groups of that registering request: a request derived from the type needs them too.
-    std::unordered_map<std::string, std::vector<size_t>> cxxTypeOwnerDependencyGroups_;
+    EmptyFastMap<std::string, std::vector<size_t>> cxxTypeOwnerDependencyGroups_;
     /*
      * Leading namespace segments a C++ import group actually brought in ("std" for a standard
      * header, plus every namespace a walked C++ header declared a class in). A dotted type name
@@ -5725,25 +5783,25 @@ private:
      * requested: the request costs two clang parses of the standard library, and a name a CFlat
      * struct is about to define could otherwise be captured by a same-named foreign record.
      */
-    std::unordered_set<std::string> cxxForeignNamespaces_;
+    EmptyFastSet<std::string> cxxForeignNamespaces_;
     // Keep class leads separate so expression lookup does not mistake them for namespaces.
-    std::unordered_set<std::string> cxxAnonymousNamespaceClassNames_;
+    EmptyFastSet<std::string> cxxAnonymousNamespaceClassNames_;
     // Namespace names spelled inside an imported C++ header, INCLUDING a system header whose
     // own namespaces are otherwise not harvested. Used only to recognize a namespace path.
-    std::unordered_set<std::string> cxxNestedNamespaceNames_;
+    EmptyFastSet<std::string> cxxNestedNamespaceNames_;
     // Emitted symbols of globals a C++ header declares, plus CFlat const globals of C++ class
     // type (any constness). Origin only: it picks the C/C++ wording; ConstMask decides const.
-    std::unordered_set<std::string> cxxHeaderGlobalSymbols_;
+    EmptyFastSet<std::string> cxxHeaderGlobalSymbols_;
     // Folded C++ const shadow global name -> the C++ object symbol a reference binds.
-    std::unordered_map<std::string, std::string> cxxFoldedObjectSymbols_;
+    EmptyFastMap<std::string, std::string> cxxFoldedObjectSymbols_;
     // Object returned by CxxFoldedObjectStorage -> its shadow (a nested ?: join recognizes its arms).
-    std::unordered_map<const llvm::Value*, llvm::GlobalVariable*> cxxFoldedObjectShadows_;
+    EmptyFastMap<const llvm::Value*, llvm::GlobalVariable*> cxxFoldedObjectShadows_;
     // Emitted symbols of globals declared by a C header (any constness). Wording only, as above.
-    std::unordered_set<std::string> cGlobalSymbols_;
+    EmptyFastSet<std::string> cGlobalSymbols_;
     // A C/C++ header global (or CFlat const C++ class global) whose ConstMask object level is const.
     bool IsConstHeaderGlobal(const llvm::GlobalVariable* global) const;
     const TypeAndValue* GlobalTypeOf(const llvm::GlobalVariable* global) const;
-    mutable std::unordered_map<const llvm::GlobalVariable*, const TypeAndValue*> globalTypeCache_;
+    mutable EmptyFastMap<const llvm::GlobalVariable*, const TypeAndValue*> globalTypeCache_;
     // Operator candidates hidden for one call by the const/rvalue reference filter; the
     // no-overload diagnostic names them. Set and cleared around that call only.
     std::vector<FunctionSymbol> cxxFilteredOperatorCandidates_;
@@ -5761,7 +5819,7 @@ private:
     // Storage a C++ const reference produced (a const-reference call result or member), derived
     // from the callee's / member's ConstMask; a store whose underlying object is it writes through it.
     bool IsCxxConstReferent(llvm::Value* destination) const;
-    mutable std::unordered_map<const llvm::Function*, bool> constRefReturnCache_;
+    mutable EmptyFastMap<const llvm::Function*, bool> constRefReturnCache_;
     // A CFlat-declared const global of C++ class type joins cxxHeaderGlobalSymbols_ (C++ wording).
     void MarkCxxConstGlobal(llvm::GlobalVariable* global);
     bool IsCxxMutableFieldAccess(llvm::Value* fieldAddress) const;
@@ -5874,24 +5932,24 @@ private:
     // Clang's CANONICAL spelling of a requested foreign type (spaces squeezed) -> the CFlat name it
     // is registered under. This is what maps a member signature's types back to CFlat identities,
     // and what makes two spellings of one specialization resolve to a single registration.
-    std::unordered_map<std::string, std::string> cxxForeignTypeSpellings_;
+    EmptyFastMap<std::string, std::string> cxxForeignTypeSpellings_;
     // Only generated-wrapper replay needs this fallback; rebuild it once per record-table change.
-    mutable std::unordered_map<std::string, std::string> cxxRecordSpellingIndex_;
+    mutable EmptyFastMap<std::string, std::string> cxxRecordSpellingIndex_;
     mutable bool cxxRecordSpellingIndexDirty_ = true;
     // CFlat name -> the C++ source spelling it was requested with, for nested template arguments.
-    std::unordered_map<std::string, std::string> cxxCflatToCxxSpelling_;
+    EmptyFastMap<std::string, std::string> cxxCflatToCxxSpelling_;
     // Clang's class-template declarations, including their trailing default arguments.
-    std::unordered_map<std::string, cflat_cinterop::RawClassTemplate> cxxClassTemplateParameters_;
+    EmptyFastMap<std::string, cflat_cinterop::RawClassTemplate> cxxClassTemplateParameters_;
     // A C++ alias of a specialization CFlat cannot spell itself (`using json = basic_json<>;`):
     // alias name -> the C++ spelling, requested under the alias's own name on first use.
-    std::unordered_map<std::string, std::string> cxxLazyAliasSpecializations_;
-    std::unordered_set<std::string> cxxTopLevelConstTypeAliases_;
+    EmptyFastMap<std::string, std::string> cxxLazyAliasSpecializations_;
+    EmptyFastSet<std::string> cxxTopLevelConstTypeAliases_;
     // Preserve C++ import provenance after a lazy typedef is materialized. Cast-assignment
     // syntax accepts imported record aliases, while CFlat `using` aliases remain refused.
-    std::unordered_set<std::string> cxxImportedTypeAliases_;
+    EmptyFastSet<std::string> cxxImportedTypeAliases_;
     // A global-scope C++-import typedef of a non-record type (DWORD, a function pointer): name ->
     // clang's canonical spelling, mapped and bound as an alias on first lookup of the name.
-    std::unordered_map<std::string, std::string> cxxLazyGlobalTypedefs_;
+    EmptyFastMap<std::string, std::string> cxxLazyGlobalTypedefs_;
     bool MaterializeCxxGlobalTypedef(const std::string& name);
     /*
      * While non-null, a C++ external declaration whose lowering does not match clang's own
@@ -5902,7 +5960,7 @@ private:
      */
     std::string* cxxAbiMismatchSink_ = nullptr;
     // CFlat name -> outcome of its one type request ("" = registered, else the diagnostic text).
-    std::unordered_map<std::string, std::string> cxxForeignRequests_;
+    EmptyFastMap<std::string, std::string> cxxForeignRequests_;
     struct GeneratedCxxRecord
     {
         llvm::StructType* literalType = nullptr;
@@ -5913,26 +5971,26 @@ private:
     };
     // Temporary layout recipe used while RegisterCRecords replaces __cflat_fields with the
     // original CFlat fields. It is populated before the generated class request is harvested.
-    std::unordered_map<std::string, GeneratedCxxRecord> generatedCxxRecords_;
+    EmptyFastMap<std::string, GeneratedCxxRecord> generatedCxxRecords_;
     // [cpp] struct -> its clang record-move wrapper ("" = unavailable, today's move stands).
-    std::unordered_map<std::string, std::string> cppStructRecordMoves_;
+    EmptyFastMap<std::string, std::string> cppStructRecordMoves_;
     // Brace-constructor overload selector namespaces, deduplicated in an incremental TU by text.
-    std::unordered_set<std::string> cxxBraceSelectorSources_;
-    std::unordered_set<std::string> cppStructNames_;
+    EmptyFastSet<std::string> cxxBraceSelectorSources_;
+    EmptyFastSet<std::string> cppStructNames_;
     // A layout-only nested type may be upgraded later when CFlat calls one of its methods.
-    std::unordered_set<std::string> cxxForeignDefinitions_;
+    EmptyFastSet<std::string> cxxForeignDefinitions_;
     // Linkage name of an inline member a layout-only request bound without a body -> the CFlat
     // identity whose definition request emits it (LinkCxxCompanionModules upgrades on demand).
-    std::unordered_map<std::string, std::string> cxxAssumedBodyOwners_;
+    EmptyFastMap<std::string, std::string> cxxAssumedBodyOwners_;
     bool UpgradeCxxAssumedBodyOwners(const llvm::Module& companions);
     // Class-template requests made against a generated struct's forward declaration are retried
     // when that struct's definition becomes available.
-    std::unordered_set<std::string> cxxTentativeTypes_;
+    EmptyFastSet<std::string> cxxTentativeTypes_;
     // Owner-group search first pass: a declaration-only (opaque) type result is refused.
     bool rejectOpaqueCxxTypeResults_ = false;
     // A forward-only specialization shell re-requested so a defining group completes it: the
     // import-group count at the last attempt, and the flag letting RequestCxxType past the shell.
-    std::unordered_map<std::string, size_t> cxxOpaqueShellCompletionTries_;
+    EmptyFastMap<std::string, size_t> cxxOpaqueShellCompletionTries_;
     bool completingCxxOpaqueShell_ = false;
     bool retryingTentativeCxxType_ = false;
     /*
@@ -5946,7 +6004,7 @@ private:
     // `module`, when set, is the blob already in this context (a live demand pass).
     struct CxxCompanionBlob { std::string bitcode; std::unique_ptr<llvm::Module> module; };
     std::vector<CxxCompanionBlob> cxxCompanionBitcode_;
-    std::unordered_set<uint64_t> cxxCompanionSeen_;   // FNV-1a of an adopted blob, for dedup
+    EmptyFastSet<uint64_t> cxxCompanionSeen_;   // FNV-1a of an adopted blob, for dedup
     // Set when a companion link internalized definitions, so the DCE that removes the dead
     // ones runs whatever -O level the program is built at.
     bool cxxCompanionInternalized_ = false;
@@ -5972,8 +6030,8 @@ public:
      * initializer lazily per thread in clang's TLS wrapper. Route replaces every CFlat use of the
      * symbol by an accessor call before the companion link.
      */
-    std::unordered_map<std::string, std::string> cxxThreadLocalAccessors_;
-    std::unordered_map<std::string, std::string> cxxThreadLocalNames_;  // symbol -> CFlat name
+    EmptyFastMap<std::string, std::string> cxxThreadLocalAccessors_;
+    EmptyFastMap<std::string, std::string> cxxThreadLocalNames_;  // symbol -> CFlat name
     void RouteCxxThreadLocalAccesses();
     // The CFlat name of a routed C++ thread_local `init` refers to (empty when none): a constant
     // initializer cannot call its accessor.
@@ -5998,7 +6056,7 @@ private:
     // --error-on-cpp-reparse: at most 1 clang parse (or cache load in its place) per translation unit.
     std::optional<unsigned> tuParseBudget_;
     // Parses per non-header-group TU in this compile, keyed "<kind>|<key>".
-    std::unordered_map<std::string, unsigned> tuParseCounts_;
+    EmptyFastMap<std::string, unsigned> tuParseCounts_;
     int cOptLevel_ = 0;        // optimization level applied to clang C compiles
     bool cDebugInfo_ = false;  // emit CodeView for clang C compiles
     // Off by default; when off, codegen/linking is byte-for-byte identical (no overhead).
@@ -6009,14 +6067,14 @@ private:
     // alloca to a hidden i64 "move origin" slot (0 = live, ((i64)line<<32)|col = moved-at-site).
     // Module-bound values - cleared by ResetForReanalysis.
     bool sanitizeOwnership_ = false;
-    std::unordered_map<llvm::Value*, llvm::Value*> ownOriginSlots_;
+    EmptyFastMap<llvm::Value*, llvm::Value*> ownOriginSlots_;
     std::vector<uint64_t> ownFlagControlPath_;
     // Parallel to ownFlagControlPath_: the OwnFlagLoopFrame/OwnFlagSwitchFrame bits of each frame.
     std::vector<uint8_t> ownFlagControlKind_;
     uint64_t nextOwnFlagControlFrameId_ = 1;
-    std::unordered_set<const llvm::Value*> ownFlagDefinitelyReowned_;
-    std::unordered_set<const llvm::Value*> loopIterationAssigned_;
-    std::unordered_map<const llvm::Value*, size_t> assignBorrowLoopDepth_;
+    EmptyFastSet<const llvm::Value*> ownFlagDefinitelyReowned_;
+    EmptyFastSet<const llvm::Value*> loopIterationAssigned_;
+    EmptyFastMap<const llvm::Value*, size_t> assignBorrowLoopDepth_;
     bool AssignedSinceLoopEntry(size_t frameIndex, const llvm::Value* storage) const;
     struct OwnFlagLoopReownFrame
     {
@@ -6050,14 +6108,14 @@ private:
             size_t Line = 0;
             size_t Column = 0;
         };
-        std::unordered_set<const llvm::Value*> entrySnapshot;
-        std::unordered_set<const llvm::Value*> exitIntersection;
-        std::unordered_set<const llvm::Value*> entryAssigned;
-        std::unordered_set<const llvm::Value*> exitAssignedIntersection;
-        std::unordered_set<const llvm::Value*> borrowedContinueStorages;
+        EmptyFastSet<const llvm::Value*> entrySnapshot;
+        EmptyFastSet<const llvm::Value*> exitIntersection;
+        EmptyFastSet<const llvm::Value*> entryAssigned;
+        EmptyFastSet<const llvm::Value*> exitAssignedIntersection;
+        EmptyFastSet<const llvm::Value*> borrowedContinueStorages;
         // Sources that may hold an address borrow on some `continue` edge (LoopSinkSourceMayBorrowAddress).
-        std::unordered_set<const llvm::Value*> mayBorrowContinueSources;
-        std::unordered_map<const llvm::Value*, std::string> borrowedExitSources;
+        EmptyFastSet<const llvm::Value*> mayBorrowContinueSources;
+        EmptyFastMap<const llvm::Value*, std::string> borrowedExitSources;
         bool isDoWhile = false;
         bool hasIncrement = false;
         bool hasExitState = false;
@@ -6065,9 +6123,9 @@ private:
         // Scope-stack depth at loop entry: a view slot in a deeper frame is declared per iteration.
         size_t scopeDepth = 0;
         // Names the loop body rebinds by anything other than a bare `new` (may carry a borrow).
-        std::unordered_set<std::string> nonNewViewAssigns;
+        EmptyFastSet<std::string> nonNewViewAssigns;
         // The subset also rebound by something other than a bare `nullptr`.
-        std::unordered_set<std::string> borrowRebindNames;
+        EmptyFastSet<std::string> borrowRebindNames;
         // A generic instantiated inside this loop swaps the scope stack, so scopeDepth means nothing there.
         const llvm::Function* function = nullptr;
         std::vector<MoveSinkView> moveSinkViews;
@@ -6085,8 +6143,8 @@ private:
     // The unique-field borrow provenance (see RecordUniqueFieldBorrowReturn). Both are keyed by
     // module-bound pointers - a CallInst is one value per CALL SITE, never a shared constant, so
     // value identity is safe here. Cleared by ResetForReanalysis with the module.
-    std::unordered_map<const llvm::Function*, UniqueFieldBorrowReturn> uniqueFieldBorrowReturns_;
-    std::unordered_map<const llvm::Value*, UniqueFieldBorrowReturn> uniqueFieldBorrowResults_;
+    EmptyFastMap<const llvm::Function*, UniqueFieldBorrowReturn> uniqueFieldBorrowReturns_;
+    EmptyFastMap<const llvm::Value*, UniqueFieldBorrowReturn> uniqueFieldBorrowResults_;
 
     // --heap-audit: when set, force-import diagnostic/heap_audit.cb and instrument main
     // with HeapAudit.enable()/reportLeaks() (see InjectHeapAuditIntoMain). Report-only.
@@ -6102,29 +6160,29 @@ private:
     // --xthread-scan N state. Findings go to stdout (not the diagnostic sink) and never
     // affect the exit code or LSP. Cleared by ResetForReanalysis.
     int xthreadScanLevel_ = 0;
-    std::unordered_set<std::string> threadSharedTypes_;
+    EmptyFastSet<std::string> threadSharedTypes_;
 
     // Gathered at codegen time (AST available); matched to failed loops by source line in
     // `!llvm.loop` metadata to produce precise diagnostics. Cleared by ResetForReanalysis.
     std::vector<VectorizeLoopInfo> vectorizeLoops_;
     // Dedupe set so each [xthread] finding prints at most once. Cleared by ResetForReanalysis.
-    std::unordered_set<std::string> xthreadReported_;
+    EmptyFastSet<std::string> xthreadReported_;
     // --c-include dirs and --c-lib import libraries. A sibling runtime DLL of each lib
     // is copied next to the output exe after a successful link.
     std::vector<std::string> cIncludeDirs_;
     std::vector<std::string> cLinkLibs_;
     std::vector<std::string> cDefines_;
     std::vector<std::string> dependencyFiles_;
-    std::unordered_map<std::string, std::string> dependencyPathMemo_;
+    EmptyFastMap<std::string, std::string> dependencyPathMemo_;
     struct DependencyDir { std::string canonical; std::unordered_set<std::string> names; };
-    std::unordered_map<std::string, DependencyDir> dependencyDirMemo_;
-    std::unordered_set<std::string> dependencyFileSet_;
+    EmptyFastMap<std::string, DependencyDir> dependencyDirMemo_;
+    EmptyFastSet<std::string> dependencyFileSet_;
     // Assets folded in by `embed("...")`, in first-seen order. Cleared per compile and per
     // re-analysis alongside the dependency lists.
     std::vector<std::string> embeddedAssets_;
     // Bytes of each embedded asset, keyed on the resolved path, so an asset named by several
     // sites is read once. Cleared with embeddedAssets_.
-    std::unordered_map<std::string, std::vector<uint8_t>> embedFileCache_;
+    EmptyFastMap<std::string, std::vector<uint8_t>> embedFileCache_;
     void RecordDependency(const std::string& path);
     // Lists, a few directories at a time, every directory RecordDependency would list for
     // `paths` and has not memoized yet; RecordDependency then only reads the memo.
@@ -6234,7 +6292,7 @@ private:
     // Raw C++ free-function signatures are retained because a brace-capable wrapper may be
     // needed even when the ordinary CFlat signature was refused as unmappable.
     std::map<std::string, std::vector<CSigEntry>> cxxFunctionSignatures_;
-    std::unordered_map<std::string, std::vector<std::string>> cxxFunctionParameterSpellingsByLinkage_;
+    EmptyFastMap<std::string, std::vector<std::string>> cxxFunctionParameterSpellingsByLinkage_;
     struct CxxDefaultWrapperRequest
     {
         std::string owner;
@@ -6250,7 +6308,7 @@ private:
         bool forceWrapper = false;
     };
     // Per linkage name: 1 the default initializer compiled, -1 it did not.
-    std::unordered_map<std::string, int> cxxDefaultInitHelpers_;
+    EmptyFastMap<std::string, int> cxxDefaultInitHelpers_;
     bool TryCxxDirectDefaultInit(const std::string& wrapperName, const CxxDefaultWrapperRequest& request,
                                  const std::vector<cflat_cinterop::RawSig>& sigs,
                                  const std::vector<cflat_cinterop::RawRecord>& records);
@@ -6263,13 +6321,13 @@ private:
                                     const std::vector<std::string>& spellings, bool member,
                                     const std::string& owner, const CxxRequestGroup& group);
     void SwitchCxxDefaultWrapperToDirect(FunctionSymbol& candidate, std::vector<NamedVariable>& matched);
-    std::unordered_map<std::string, CxxDefaultWrapperRequest> cxxDefaultWrapperRequests_;
+    EmptyFastMap<std::string, CxxDefaultWrapperRequest> cxxDefaultWrapperRequests_;
     // Constructor ranking can re-enter clang for the same target and argument shape.
-    std::unordered_set<std::string> cxxVariadicCtorRequestsInProgress_;
+    EmptyFastSet<std::string> cxxVariadicCtorRequestsInProgress_;
     // `X&& r = source;` verdicts from clang, keyed "<source param spelling>|<X spelling>".
-    std::unordered_map<std::string, std::pair<bool, std::string>> cxxRvalueRefBindVerdicts_;
+    EmptyFastMap<std::string, std::pair<bool, std::string>> cxxRvalueRefBindVerdicts_;
     // CFlat-callee copy-init verdicts through a C++ ctor template, keyed "<source>|<target>|<cv>".
-    std::unordered_map<std::string, bool> cflatParamCtorTemplateVerdicts_;
+    EmptyFastMap<std::string, bool> cflatParamCtorTemplateVerdicts_;
     void RememberCxxDefaultWrapper(const std::string& owner, const std::string& linkage,
                                   size_t arity, bool member);
     bool EnsureCxxDefaultWrapper(const std::string& name);
@@ -6593,15 +6651,15 @@ private:
     // Unresolved object-like aliases are retried after later C imports. Unknown aliases stay
     // here until the compile ends and are intentionally never diagnosed.
     std::vector<CMacroEntry> pendingCInteropAliases_;
-    std::unordered_set<std::string> cxxMacroGlobalNames_;
+    EmptyFastSet<std::string> cxxMacroGlobalNames_;
     // C++ wrappers spell these constant macros by name, so clang expands them to their own type.
-    std::unordered_set<std::string> cxxConstantMacroNames_;
-    std::unordered_map<std::string, size_t> cxxConstantMacroOwnerGroup_;
+    EmptyFastSet<std::string> cxxConstantMacroNames_;
+    EmptyFastMap<std::string, size_t> cxxConstantMacroOwnerGroup_;
     // XHDR: every import group that registered a C++ header global or enum, by CFlat name.
-    std::unordered_map<std::string, std::vector<size_t>> cxxSymbolGroups_;
+    EmptyFastMap<std::string, std::vector<size_t>> cxxSymbolGroups_;
     bool foldingArrayDim_ = false;   // see IsFoldingArrayDim (set only around a dimension fold)
-    std::unordered_set<std::string> cxxZeroIntegerMacroNames_;
-    std::unordered_set<std::string> cxxLiteralZeroIntegerMacroNames_;
+    EmptyFastSet<std::string> cxxZeroIntegerMacroNames_;
+    EmptyFastSet<std::string> cxxLiteralZeroIntegerMacroNames_;
     static inline std::mutex cFileSigCacheMutex_;
     // Key: canonical .c path, or for bound headers "<canonical .h>|<include dirs>" so the
     // same header under different --c-include roots does not collide.
@@ -6645,7 +6703,7 @@ private:
     // unreferenced keys fall under the row budget. All of it mutates under cFileSigCacheMutex_.
     struct ActiveRoot
     {
-        std::unordered_set<std::string> headerKeys;
+        EmptyFastSet<std::string> headerKeys;
         uint64_t lastUse = 0;
     };
     static constexpr size_t kMaxActiveRoots = 16;
@@ -6805,14 +6863,14 @@ private:
         llvm::Constant* value;
         std::string type;  // "int", "string", etc.
     };
-    std::unordered_map<std::string, CompileTimeMacro> compileTimeMacros;
+    EmptyFastMap<std::string, CompileTimeMacro> compileTimeMacros;
 
     // Fold-only view of file-scope `const` integer globals (see SetConstGlobalInt).
-    std::unordered_map<std::string, int64_t> constGlobalInts_;
+    EmptyFastMap<std::string, int64_t> constGlobalInts_;
     // Declared integer type of a seeded const global; absent = the int32-capped legacy view.
-    std::unordered_map<std::string, std::string> constGlobalIntTypes_;
+    EmptyFastMap<std::string, std::string> constGlobalIntTypes_;
     // Fixed-array global types seeded before generic type shells are scanned.
-    std::unordered_map<std::string, TypeAndValue> scanTimeGlobalVariableTypes_;
+    EmptyFastMap<std::string, TypeAndValue> scanTimeGlobalVariableTypes_;
     std::vector<std::unordered_map<std::string, TypeAndValue>> scanTimeVariableTypeScopes_;
     // Import discovery records decisions so later passes select the same file-scope arm.
     std::unordered_map<const CFlatParser::IfConstDeclarationContext*, int>
@@ -6849,7 +6907,7 @@ private:
     // Every tree this backend has imported, validated by mtime and size before reuse. A user
     // import is owned here alone; a core import is a pin on the process-wide entry below, so
     // its ctx pointers stay valid for this backend however the shared map turns over.
-    std::unordered_map<std::string, std::shared_ptr<CachedParseTree>> parseTreeCache_;
+    EmptyFastMap<std::string, std::shared_ptr<CachedParseTree>> parseTreeCache_;
     // Core trees are identical for every backend, so an LSP pool of N holds each ONCE here
     // instead of N times (the whole core set is ~500 MB of tree per copy). A parse happens
     // under the mutex so a cold pool never builds duplicate copies.
@@ -6869,7 +6927,7 @@ private:
         std::string hash;
     };
     // Hashes are per-backend except in batch mode, where ResetForReanalysis preserves them.
-    mutable std::unordered_map<std::string, CoreHashCacheEntry> coreHashCache_;
+    mutable EmptyFastMap<std::string, CoreHashCacheEntry> coreHashCache_;
 
     struct CoreJsonCacheEntry
     {
@@ -6882,8 +6940,8 @@ private:
     };
     // Core metadata and symbol DOMs are validated by path, hash, mtime, and size and deliberately
     // survive ResetForReanalysis like parseTreeCache_.
-    std::unordered_map<std::string, CoreJsonCacheEntry> coreMetaJsonCache_;
-    std::unordered_map<std::string, CoreJsonCacheEntry> coreSymbolsJsonCache_;
+    EmptyFastMap<std::string, CoreJsonCacheEntry> coreMetaJsonCache_;
+    EmptyFastMap<std::string, CoreJsonCacheEntry> coreSymbolsJsonCache_;
     // isCore selects the process-wide shared cache; a user import is cached per backend.
     // [cpp] struct names of `tu` and its .cb import closure, before any `import cpp` registers.
     void PreRegisterCppStructNamesInImportClosure(const std::string& path,
@@ -6906,26 +6964,26 @@ private:
     struct PendingMacroSource { std::string label; std::string source; };
     std::vector<PendingMacroSource> pendingMacroSources_;
     void ProcessPendingMacroSources();
-    std::unordered_map<std::string, std::string> namespaceAliasTable;
+    EmptyFastMap<std::string, std::string> namespaceAliasTable;
     // Namespace -> ordered namespaces nominated by C++ using-directives. The declarations remain
     // registered only under their real namespace; qualified lookup follows this map on a miss.
-    std::unordered_map<std::string, std::vector<std::string>> cxxUsingDirectives_;
-    std::unordered_map<std::string, ReturnBlockEntry> returnBlockTable;
-    std::unordered_set<const CFlatParser::CompoundStatementContext*> heldBodies_;
+    EmptyFastMap<std::string, std::vector<std::string>> cxxUsingDirectives_;
+    EmptyFastMap<std::string, ReturnBlockEntry> returnBlockTable;
+    EmptyFastSet<const CFlatParser::CompoundStatementContext*> heldBodies_;
     std::optional<std::vector<AutoReturnSite>> autoReturnCapture; // active when emitting an 'auto' generic instantiation
-    std::unordered_map<llvm::Constant*, int32_t> stringLiteralLenByPtr;
+    EmptyFastMap<llvm::Constant*, int32_t> stringLiteralLenByPtr;
     // Globals backing string literals (narrow and wide): their characters are read-only (R11).
-    std::unordered_set<const llvm::Value*> stringLiteralGlobals_;
+    EmptyFastSet<const llvm::Value*> stringLiteralGlobals_;
     bool strConcatRegistered = false;
     bool stringDtorRegistered = false;
     bool closureLifetimeRegistered = false;   // closure dtor + copy registered (lazy; needs function.cb)
     // nullptr entry means "type needs no destruction"; non-null may be the plain user dtor
     // or a synthesized wrapper that also runs dtor-bearing members.
-    std::unordered_map<std::string, llvm::Function*> fullDestructorCache_;
-    std::unordered_set<std::string> fullDestructorInProgress_;
+    EmptyFastMap<std::string, llvm::Function*> fullDestructorCache_;
+    EmptyFastSet<std::string> fullDestructorInProgress_;
     // Deferred `delete`-site destructor wrappers (see GetFullDestructorForDelete): bound at
     // a delete site when the element type is not yet complete; bodies emitted at finalization.
-    std::unordered_map<std::string, llvm::Function*> deferredFullDtor_;
+    EmptyFastMap<std::string, llvm::Function*> deferredFullDtor_;
     std::vector<std::string> deferredFullDtorOrder_;
     // One conversion site that needed a rebox thunk. Finalization has no parse context and no
     // meaningful scanner state of its own, so everything the zero-implementor diagnostic needs
@@ -6951,12 +7009,12 @@ private:
         std::vector<InterfaceReboxSite> Sites;
     };
     std::vector<DeferredInterfaceRebox> deferredIfaceRebox_;
-    std::unordered_map<std::string, size_t> deferredIfaceReboxIndex_;
+    EmptyFastMap<std::string, size_t> deferredIfaceReboxIndex_;
     // Set once EmitDeferredInterfaceReboxBodies has run. A thunk handed out after that would
     // reach the verifier bodyless (internal linkage), so it is emitted on the spot instead.
     bool deferredIfaceReboxDrained_ = false;
-    std::unordered_map<std::string, llvm::Function*> memberwiseCopyCache_;
-    std::unordered_map<std::string, llvm::Function*> cAbiFunctionThunkCache_;
+    EmptyFastMap<std::string, llvm::Function*> memberwiseCopyCache_;
+    EmptyFastMap<std::string, llvm::Function*> cAbiFunctionThunkCache_;
     std::function<void(const std::string&, size_t, size_t, const std::string&, int)> diagnosticSink_;
     DiagnosticLocalization diagnosticLocalization_;
     std::function<void(int, int, int, int, const std::string&)> hintRegionSink_;
@@ -6964,7 +7022,7 @@ private:
     // Core symbols are restored from the bitcode-cache metadata for LSP analyses.
     LspSymbolIndex coreSymbolIndex_;
     // Basenames under runtimeDir/core, built lazily for the root-is-core cache guard.
-    mutable std::unordered_set<std::string> coreFileNames_;
+    mutable EmptyFastSet<std::string> coreFileNames_;
 
     llvm::Function* currentFunction = nullptr;
     // The function whose `return` operand is being parsed (nullptr outside). A call in it keeps
@@ -6992,7 +7050,7 @@ private:
     std::optional<cflat::appres::AppInfoData> applicationInfo_;
     std::string applicationSourceFile_;
     size_t applicationLine_ = 0;
-    std::unordered_map<std::string, std::string> compileTimeStringConstants_;
+    EmptyFastMap<std::string, std::string> compileTimeStringConstants_;
     // True while the file being scanned/walked lives under runtimeDir/core (set by CompileImportedFile).
     bool currentSourceIsCore_ = false;
     struct FunctionBodyOrigin
@@ -7005,10 +7063,10 @@ private:
     };
     // Keyed by LLVM overload name; logical source leaf and line/column identify one body across rewalks.
     // Per-compile; cleared by ResetForReanalysis with the module it describes.
-    std::unordered_map<std::string, FunctionBodyOrigin> functionBodyOrigin_;
+    EmptyFastMap<std::string, FunctionBodyOrigin> functionBodyOrigin_;
     // Same rewalk identity for generic function templates, keyed by name plus parameter types.
-    std::unordered_map<std::string, FunctionBodyOrigin> genericTemplateOrigin_;
-    std::unordered_set<std::string> isolatedCoreFunctions_;
+    EmptyFastMap<std::string, FunctionBodyOrigin> genericTemplateOrigin_;
+    EmptyFastSet<std::string> isolatedCoreFunctions_;
     llvm::AllocaInst* autoVaListAlloca = nullptr;
 
     std::unique_ptr<llvm::DIBuilder> diBuilder;
@@ -7017,10 +7075,10 @@ private:
     llvm::DISubprogram* currentSubprogram = nullptr;
     // Base type name -> DIType (no pointer/array wrapper). Wrappers built on demand so
     // the key stays simple.
-    std::unordered_map<std::string, llvm::DIType*> diTypeCache;
+    EmptyFastMap<std::string, llvm::DIType*> diTypeCache;
     // Without this, all imported-file functions are attributed to the primary diFile, causing
     // line-number collisions (a breakpoint at line N fires on any imported function at line N).
-    std::unordered_map<std::string, llvm::DIFile*> diFileCache_;
+    EmptyFastMap<std::string, llvm::DIFile*> diFileCache_;
 
     // Deferred so a generic struct is not opaque when DI is emitted; FinalizeDebugInfo
     // runs after all layouts are complete.
@@ -7125,7 +7183,7 @@ private:
         int Line = 0;
         int Column = 0;
     };
-    std::unordered_map<llvm::Function*, std::vector<DeferredOwnedElementDelete>> deferredOwnedElementDeletes_;
+    EmptyFastMap<llvm::Function*, std::vector<DeferredOwnedElementDelete>> deferredOwnedElementDeletes_;
     void DeferOwnedElementDelete(const NamedVariable& nv, int line, int column);
     // Open loops, innermost last: (function, record count when the loop opened).
     std::vector<std::pair<llvm::Function*, size_t>> openDeferredLoops_;
@@ -7179,7 +7237,7 @@ private:
         bool AnyDeleteConsumes = false;
     };
     std::vector<FallbackOwnerGate> fallbackOwnerGates_;
-    std::unordered_set<const llvm::Value*> fallbackDeletedRoots_;   // slots any `delete` freed through
+    EmptyFastSet<const llvm::Value*> fallbackDeletedRoots_;   // slots any `delete` freed through
     // The uses of `slot` after which a copy of the block it holds may live on elsewhere.
     std::vector<const llvm::Instruction*> OwnedSlotAliasPoints(
         const llvm::AllocaInst* slot, const std::unordered_set<const llvm::Value*>& leavingLoads);
@@ -7963,7 +8021,7 @@ private:
     // value can retarget the copies of that slot to itself (`view = n; P* m = move n;`).
     void RegisterMovedOutSourceSlot(const llvm::Value* moved, llvm::Value* slot);
     llvm::Value* FindMovedOutSourceSlot(const llvm::Value* moved) const;
-    std::unordered_map<const llvm::Value*, llvm::Value*> movedOutSourceSlots_;
+    EmptyFastMap<const llvm::Value*, llvm::Value*> movedOutSourceSlots_;
 
     bool IsMovedOutPtrValue(llvm::Value* value) const;
 
@@ -8172,7 +8230,7 @@ private:
     std::map<std::string, AliasOriginKill> aliasOriginKills_;   // ordered: "<key>." prefix lookup
     size_t aliasOriginKeyCounter_ = 0;
     // Functions holding an alias-origin binding; stores and reads elsewhere skip the analysis.
-    std::unordered_set<const llvm::Function*> aliasOriginFunctions_;
+    EmptyFastSet<const llvm::Function*> aliasOriginFunctions_;
     bool AliasOriginActiveHere() const;
     std::vector<llvm::Value*> AliasOriginRootsOfArgument(const NamedVariable& arg) const;
     void RegisterAliasOriginCall(llvm::Value* result, const std::vector<llvm::Value*>& roots,
@@ -8813,7 +8871,7 @@ private:
     void ValidateCxxDemand(const std::string& symbol);
     void ValidateCxxStaticMemberDemandAtUseSite(const std::string& symbol);
     void RefuseCxxDemandMember(const std::string& symbol, const std::string& error);
-    std::unordered_map<std::string, std::string> cxxBodyChecks_;
+    EmptyFastMap<std::string, std::string> cxxBodyChecks_;
     /*
      * The FailureKey (CxxIncrementalGroup::DiagnosticGroup::key) of each error an earlier failed
      * C++ request or body verdict of this compile reported inside an instantiation, whether clang
@@ -8821,7 +8879,7 @@ private:
      * later request in a cold TU never reports it again; DropKnownCxxInstantiationFailures hides
      * it the same way when warm. cxxBodyCheckKeys_: the keys of each cxxBodyChecks_ refusal.
      */
-    std::unordered_set<std::string> cxxFailedInstantiations_;
+    EmptyFastSet<std::string> cxxFailedInstantiations_;
     // Its digest for `cxxFailedInstantiationsDigestCount_` keys; the set only grows in one compile.
     std::string cxxFailedInstantiationsDigest_;
     size_t cxxFailedInstantiationsDigestCount_ = 0;
@@ -8832,14 +8890,14 @@ private:
     std::vector<std::pair<std::string, std::string>> pendingServedBodyFailures_;
     void DrainServedBodyFailures(const std::string& groupKey);
     bool servedFailureDrain_ = false;
-    std::unordered_map<std::string, std::vector<std::string>> cxxBodyCheckKeys_;
+    EmptyFastMap<std::string, std::vector<std::string>> cxxBodyCheckKeys_;
     void NoteCxxFailedInstantiations(const std::vector<std::string>& keys);
     // Drops the error groups whose own failure is a known one (never all of them) from
     // `diagnostics`, re-pointing `firstError` / `noViableAtRequest` at the first kept group.
     void DropKnownCxxInstantiationFailures(
         const std::vector<CxxIncrementalGroup::DiagnosticGroup>& groups, std::string& diagnostics,
         std::string& firstError, std::string& resultFirstError, bool& noViableAtRequest) const;
-    std::unordered_set<std::string> cxxStaticMemberSymbols_;
+    EmptyFastSet<std::string> cxxStaticMemberSymbols_;
     // Body verdicts persisted per request group and per import cohort. One file each holds every
     // verdict of a compile (keys carry no symbol) and is written once by FlushCxxDemandVerdicts.
     struct CxxVerdictFile
@@ -8855,7 +8913,7 @@ private:
         bool dirty = false;
     };
     std::map<std::string, CxxVerdictFile> cxxVerdictFiles_;                     // by request key
-    std::unordered_map<std::string, CxxVerdictFile*> cxxVerdictFileMemo_;        // by group shape
+    EmptyFastMap<std::string, CxxVerdictFile*> cxxVerdictFileMemo_;        // by group shape
     CxxVerdictFile* GetCxxVerdictFile(const CxxRequestGroup& group, bool cohortFile,
                                       const std::string& groupKey,
                                       const std::string& generatedSource);
@@ -8876,7 +8934,7 @@ private:
     // whose body provably cannot unwind. Returns the number marked.
     size_t InferCoreNoUnwind();
     // Linkage names given an `extern` CFlat body in this compile (NoteCFlatExternBody).
-    std::unordered_set<std::string> cflatExternBodyNames_;
+    EmptyFastSet<std::string> cflatExternBodyNames_;
     // True when an exception unwinding out of the current point would skip a cleanup this
     // CFlat frame owes: an owning local or parameter, a held lock, or a pending struct temp.
     bool FrameOwesUnwindCleanup();
@@ -8903,18 +8961,18 @@ private:
         llvm::WeakVH ResumeBlock;
         // A cached region: its blocks plus the entry-block scratch allocas it alone uses.
         struct Region { std::vector<llvm::WeakVH> Blocks; std::vector<llvm::WeakVH> Scratch; };
-        std::unordered_map<uint64_t, std::vector<Region>> Regions;
+        EmptyFastMap<uint64_t, std::vector<Region>> Regions;
         // Emission memo: a unit's input fingerprint + continuation -> the region it produced,
         // so a repeat skips emitting (and hashing) instead of emitting then deduping.
         struct MemoEntry { llvm::WeakVH Result; llvm::WeakVH Target; };
         // std::hash<std::string> is a byte-at-a-time FNV loop; keys are long and looked up per link.
         struct MemoKeyHash { size_t operator()(const std::string& key) const; };
-        std::unordered_map<std::string, MemoEntry, MemoKeyHash> Memo;
+        EmptyFastMap<std::string, MemoEntry, MemoKeyHash> Memo;
         // Normal-path chain (CreateReturnCall): returns store a destination id and their value,
         // run the shared chain, and the dispatch switch resumes each return's own tail.
         llvm::WeakVH DestSlot;
         llvm::WeakVH Dispatch;
-        std::unordered_map<llvm::Type*, llvm::WeakVH> ReturnSlots;
+        EmptyFastMap<llvm::Type*, llvm::WeakVH> ReturnSlots;
         uint32_t NextDest = 0;
     };
     UnwindChainState& ChainStateFor(llvm::Function* fn);
@@ -8929,7 +8987,7 @@ private:
     // Set while a chain region is emitted: AllocaAtEntry records the scratch slots it creates
     // (loop counters, spills) so two emissions of the same cleanup compare equal.
     std::vector<llvm::AllocaInst*>* unwindScratchAllocas_ = nullptr;
-    std::unordered_map<llvm::Function*, UnwindChainState> unwindChains_;
+    EmptyFastMap<llvm::Function*, UnwindChainState> unwindChains_;
     // Owning-argument destructors and lock releases of one scope (EmitDestructorsForScope tail).
     void EmitScopeArgumentAndLockCleanups(const StackState& frame);
     // Emit `emit` as a region ending in `br target`, reuse an identical cached region instead.
@@ -9034,7 +9092,7 @@ private:
         std::string prefixSource;
     };
     std::vector<PendingServedOwnerProbe> pendingServedOwnerProbes_;
-    std::unordered_set<std::string> servedOwnerProbeKeys_;
+    EmptyFastSet<std::string> servedOwnerProbeKeys_;
     void DrainServedOwnerProbes(const std::string& groupKey);
     bool servedOwnerProbeDrain_ = false;
     // Spelling of the specialization RequestCxxType is requesting over an incomplete argument.
@@ -9326,7 +9384,7 @@ private:
     // T518: the free wrapper the newest successful RequestCxxFreeFunctionImpl bound (linkage name),
     // each free wrapper's request group (primary, dependencies), and by-address callee getters.
     std::string lastCxxFreeWrapperLinkage_;
-    std::unordered_map<std::string, std::pair<size_t, std::vector<size_t>>> cxxFreeWrapperGroups_;
+    EmptyFastMap<std::string, std::pair<size_t, std::vector<size_t>>> cxxFreeWrapperGroups_;
     // A template wrapper whose call took the direct by-value route: its repeat calls take it too.
     struct CxxDirectRoute
     {
@@ -9334,7 +9392,7 @@ private:
         std::vector<size_t> probeArguments;
         std::string probeClass;
     };
-    std::unordered_map<std::string, CxxDirectRoute> cxxDirectRoutedTemplateWrappers_;
+    EmptyFastMap<std::string, CxxDirectRoute> cxxDirectRoutedTemplateWrappers_;
     // Generated brace wrappers -> original argument slots and C++ type, for diagnostics only.
     struct CxxDiagnosticWrapper
     {
@@ -9348,11 +9406,11 @@ private:
         std::string ownerType;
         std::vector<Slot> slots;
     };
-    std::unordered_map<std::string, CxxDiagnosticWrapper> cxxDiagnosticWrappers_;
-    std::unordered_map<std::string, std::string> cxxDirectCalleeGetters_;
-    std::unordered_map<std::string, uint64_t> cxxDirectCalleeThisAdjust_;
+    EmptyFastMap<std::string, CxxDiagnosticWrapper> cxxDiagnosticWrappers_;
+    EmptyFastMap<std::string, std::string> cxxDirectCalleeGetters_;
+    EmptyFastMap<std::string, uint64_t> cxxDirectCalleeThisAdjust_;
     // Operator selections called by the selected callee's symbol; the getter stays demanded.
-    std::unordered_map<std::string, std::string> cxxDirectCalleeSymbols_;
+    EmptyFastMap<std::string, std::string> cxxDirectCalleeSymbols_;
     // Diagnostics only: the 1-based position the user wrote for parameter i, and the name to show
     // for it. A registered wrapper's p0 is the hidden destination; its element names are never pN.
     size_t CxxShownArgumentPosition(const FunctionSymbol& callee, size_t paramIndex) const;
@@ -9555,7 +9613,7 @@ private:
         bool allowExplicit = false;
         bool lvalueReference = false;
     };
-    std::unordered_map<std::string, CxxConversionTemplateRequest> cxxConversionTemplateRequests_;
+    EmptyFastMap<std::string, CxxConversionTemplateRequest> cxxConversionTemplateRequests_;
     std::vector<size_t> CandidateCxxGroupsFor(const std::string& cxxBase);
     void CollectCxxTypeOwnerGroups(const std::string& cflatTypeName,
                                    std::vector<size_t>& groups,
@@ -9806,13 +9864,13 @@ private:
     // `ns.v` (dotted) names a class-typed C++ namespace-scope object (std.chrono.February,
     // std.nullopt), binding it on first ask: an lvalue of its class, never an enumerator.
     bool IsCxxNamespaceClassObject(const std::string& qualifiedName);
-    std::unordered_set<std::string> cxxNotConstantVariables_;
+    EmptyFastSet<std::string> cxxNotConstantVariables_;
     // Bare names already asked of the import groups' preprocessors this compile.
-    std::unordered_set<std::string> cxxSystemMacroLookups_;
+    EmptyFastSet<std::string> cxxSystemMacroLookups_;
     bool TryBindCxxSystemMacro(const std::string& name);
     bool TryBindCHeaderMacro(const std::string& name);
     // Function-like system macros (`assert`) bound per call by RequestCxxFreeFunction.
-    std::unordered_set<std::string> cxxFunctionMacros_;
+    EmptyFastSet<std::string> cxxFunctionMacros_;
     bool IsCxxFunctionMacro(const std::string& name) const { return cxxFunctionMacros_.count(name) != 0; }
     bool IsCHeaderFunctionMacro(const std::string& name) const
     {
@@ -9824,14 +9882,14 @@ private:
     bool IsCxxMacroFunctionTemplate(const std::string& name) const;
     // Variadic function-like macros: no template at registration; EnsureVariadicMacroArity emits
     // one overload per call arity ("name/extras"), __VA_ARGS__ replaced by that many arguments.
-    std::unordered_map<std::string, CFunctionMacroEntry> cxxVariadicMacros_;
-    std::unordered_set<std::string> cxxVariadicArityEmitted_;
+    EmptyFastMap<std::string, CFunctionMacroEntry> cxxVariadicMacros_;
+    EmptyFastSet<std::string> cxxVariadicArityEmitted_;
     void EnsureVariadicMacroArity(const std::string& name, size_t totalArgs);
     // Accepted non-variadic function-like macros: the definition CMacroArgumentError reads.
-    std::unordered_map<std::string, CFunctionMacroEntry> cMacroDefs_;
+    EmptyFastMap<std::string, CFunctionMacroEntry> cMacroDefs_;
     // Function-like macro sharing its name with a same-header inline function: name -> the
     // internal template a call spelled `NAME(...)` expands to; other uses name the function.
-    std::unordered_map<std::string, std::string> cMacroShadowTemplates_;
+    EmptyFastMap<std::string, std::string> cMacroShadowTemplates_;
     std::string CMacroShadowTemplate(const std::string& name) const
     {
         auto found = cMacroShadowTemplates_.find(name);
@@ -9848,7 +9906,7 @@ private:
                                          const std::string& invocation,
                                          CMacroEntry& out);
     // Those whose replacement list names no parameter: a call evaluates no argument.
-    std::unordered_set<std::string> cxxArgumentFreeMacros_;
+    EmptyFastSet<std::string> cxxArgumentFreeMacros_;
     bool IsCxxArgumentFreeMacro(const std::string& name) const { return cxxArgumentFreeMacros_.count(name) != 0; }
     std::string RequestCxxArgumentFreeMacroCall(const std::string& name, size_t argc, std::string& error);
     // Lvalue system macros (`errno`) -> the wrapper returning their address.
@@ -9857,7 +9915,7 @@ private:
         std::string wrapper;
         TypeAndValue type;   // the lvalue's own type (the wrapper returns a pointer to it)
     };
-    std::unordered_map<std::string, CxxLvalueMacro> cxxLvalueMacros_;
+    EmptyFastMap<std::string, CxxLvalueMacro> cxxLvalueMacros_;
     bool BindCxxLvalueMacro(const CxxRequestGroup& group, const std::string& name,
                             const std::string& file);
     const CxxLvalueMacro* GetCxxLvalueMacro(const std::string& name) const
@@ -9866,7 +9924,7 @@ private:
         return it == cxxLvalueMacros_.end() ? nullptr : &it->second;
     }
     // Names IsCxxNamespaceClassObject re-asked as an object after a failed type request.
-    std::unordered_set<std::string> cxxNamespaceObjectProbed_;
+    EmptyFastSet<std::string> cxxNamespaceObjectProbed_;
     std::string GeneratedCxxPrefixForSpelling(const std::string& cxxSpelling) const;
     bool DecodeCxxIncompleteTemplateError(const std::string& error,
                                           std::string& spelling, std::string& typeName,
@@ -10168,12 +10226,12 @@ private:
                                          bool force = false);
     // CxxGroupHeaderHash: header hash per path for the analysis in progress, so each type
     // request does not re-stat every group header. Cleared by ResetForReanalysis.
-    mutable std::unordered_map<std::string, uint64_t> cxxGroupHeaderHashMemo_;
+    mutable EmptyFastMap<std::string, uint64_t> cxxGroupHeaderHashMemo_;
     // CxxGroupHeaderStamp: the same per-analysis memo for header mtimes (nullopt = stat failed).
-    mutable std::unordered_map<std::string, std::optional<std::filesystem::file_time_type>> cxxGroupHeaderStampMemo_;
+    mutable EmptyFastMap<std::string, std::optional<std::filesystem::file_time_type>> cxxGroupHeaderStampMemo_;
     // Type-request disk keys with no cache file this analysis: each later miss skips the probe.
     // This analysis's own stores land in cFileSigCache_ first, so the memory lookup still hits.
-    std::unordered_set<uint64_t> cxxTypeRequestDiskAbsent_;
+    EmptyFastSet<uint64_t> cxxTypeRequestDiskAbsent_;
     bool HashFileContents(const std::string& path, uint64_t& outHash) const;
 
     void RegisterCSignatures(const std::vector<CSigEntry>& sigs, const std::string& fileForLsp,
@@ -10310,8 +10368,8 @@ private:
         std::string describe;
         const std::string* file = nullptr;   // interned in cxxNamespaceFiles_
     };
-    std::unordered_map<std::string, CxxNamespaceEntity> cxxNamespaceEntities_;
-    std::unordered_set<std::string> cxxNamespaceFiles_;
+    EmptyFastMap<std::string, CxxNamespaceEntity> cxxNamespaceEntities_;
+    EmptyFastSet<std::string> cxxNamespaceFiles_;
     void CheckCxxNamespaceConflicts(const std::vector<CSigEntry>& sigs,
                                     const std::vector<CEnumEntry>& enums,
                                     const std::vector<CTypeAliasEntry>& aliases,
@@ -10600,7 +10658,7 @@ public:
         // per-function reset, and this restores the outer one when we return to it.
         size_t savedCastOccurrence = 0;
         std::vector<llvm::Value*> movedOutPtrValues;
-        std::unordered_map<const llvm::Value*, llvm::Value*> movedOutSourceSlots;
+        EmptyFastMap<const llvm::Value*, llvm::Value*> movedOutSourceSlots;
         std::vector<std::pair<llvm::Value*, std::string>> movedBorrowedPtrValues;
         llvm::DenseSet<llvm::Value*> borrowedAddressValues;
         llvm::DenseSet<const llvm::Value*> slotReadMayBorrowValues;
@@ -10613,9 +10671,9 @@ public:
         std::vector<AliasReturnTempSlot> aliasReturnTempSlots;
         std::vector<llvm::Value*> tempFieldValues;
         // Per-function global ledgers: a nested emission's function entry clears them.
-        std::unordered_map<const llvm::Value*, std::string> globalAssignBorrowOrigin;
-        std::unordered_set<const llvm::Value*> globalAssignBorrowedAddress;
-        std::unordered_set<const llvm::Value*> globalAssignMayBorrowedAddress;
+        EmptyFastMap<const llvm::Value*, std::string> globalAssignBorrowOrigin;
+        EmptyFastSet<const llvm::Value*> globalAssignBorrowedAddress;
+        EmptyFastSet<const llvm::Value*> globalAssignMayBorrowedAddress;
     };
 
     BuilderState SaveBuilderState();
@@ -10721,7 +10779,7 @@ public:
     std::function<bool(const std::string&)> ensureAggregateAliases_;
     // Field / method names of an aggregate collected by that hook before its body is walked, so a
     // value member still reads "not a type" rather than "no member type".
-    std::unordered_map<std::string, std::unordered_set<std::string>> aggregateValueMembers_;
+    EmptyFastMap<std::string, EmptyFastSet<std::string>> aggregateValueMembers_;
     bool IsImplicitIntegerPointeePointerConversion(const TypeAndValue& from,
                                                     const TypeAndValue& to,
                                                     bool includeDepthMismatch = true) const;
@@ -10776,6 +10834,12 @@ public:
     // Returns the predicate verdict; `from` and `to` feed RejectImplicitIntegerPointeePointerConversion.
     bool UnrelatedPointeePair(const NamedVariable& arg, const FunctionSymbol& candidate,
                               size_t index, TypeAndValue& from, TypeAndValue& to) const;
+    // Its verdict on borrowed shapes: a side is copied into its storage only when adjusted.
+    // Precondition: index < candidate.Parameters.size(). `fromShape` / `toShape` are always set;
+    // `from` is not yet decayed.
+    bool UnrelatedPointeeShapes(const NamedVariable& arg, const FunctionSymbol& candidate, size_t index,
+                                std::optional<TypeAndValue>& fromStorage, std::optional<TypeAndValue>& toStorage,
+                                const TypeAndValue*& fromShape, const TypeAndValue*& toShape) const;
     bool CxxOperatorDropsUnrelatedPointee(const std::string& lookupName, const NamedVariable& arg,
                                           size_t index, const std::string& receiverType) const;
 
@@ -10835,7 +10899,7 @@ public:
     // `provisional`: saved by the forward-ref scan; ResolveMemberType re-collects it through
     // ensureAggregateAliases_ when the main pass can (an authoritative save clears the mark).
     void SaveAggregateAliasScope(const std::string& aggregateName, bool provisional = false);
-    std::unordered_set<std::string> provisionalAggregateAliasScopes_;
+    EmptyFastSet<std::string> provisionalAggregateAliasScopes_;
     // Every member name some saved aggregate frame defines: the dotted ResolveTypeAlias fallback
     // runs only for those, so ordinary dotted misses (C++ paths) stay as cheap as before.
     LeafNameSet aggregateAliasMemberNames_;
@@ -11308,13 +11372,6 @@ public:
     // independent - unlike RebuildInterfaceFatValue's case loop, which additionally needs a
     // typedesc global and so can only see classes already emitted.
     bool TypeMayProvideInterface(const std::string& typeName, const std::string& ifaceName) const;
-    // False when TypeMayProvideInterface(name, any interface) must be false: the struct declares no
-    // interface and neither a program nor a scanned base clause names it. Skips the per-name lookups.
-    bool StructMayProvideSomeInterface(const std::string& name, const StructData& data) const
-    {
-        return !data.Interfaces.empty() || (!programTable.empty() && programTable.contains(name))
-            || scannedInterfaceImpls.contains(name);
-    }
 
     // Shared by the static check and RebuildInterfaceFatValue's zero-case backstop, so the two
     // can never disagree about whether an implementor exists.
@@ -12836,13 +12893,13 @@ public:
     // completes a shell that a CFlat struct of the same name owns.
     std::set<std::string> cflatStructNames_;
     // First completed C definition of each tag. A later C definition of the tag must match it.
-    std::unordered_map<std::string, CRecordLayoutDef> cRecordLayoutDefs_;
+    EmptyFastMap<std::string, CRecordLayoutDef> cRecordLayoutDefs_;
     // First C enum definition of each tag: its file and enumerator signature (underlying type + name=value list).
     // values: name -> value text, compared across C and C++ views (whose underlying spellings differ
     // for one definition, C int vs C++ unsigned int) by shared enumerator only; a C++ projection may be partial.
     struct CEnumLayoutDef { std::string file; std::string signature; bool isCxx = false; bool scoped = false;
         std::unordered_map<std::string, std::string> values; uint64_t bytes = 0; };
-    std::unordered_map<std::string, CEnumLayoutDef> cEnumDefs_;
+    EmptyFastMap<std::string, CEnumLayoutDef> cEnumDefs_;
     // Simple names of every friend function of a stored C++ record: the ADL-only candidates.
     std::set<std::string> cxxFriendNames_;
     // Synthetic anonymous-member records whose clang-offset layout failed verification;
@@ -12850,7 +12907,7 @@ public:
     std::map<std::string, std::string> cxxAnonLayoutRefusals_;
     std::map<std::string, std::string> cxxBindingRefusals_;
     // Mangled C++ globals declared as a reference to a function pointer (`R (*&)(A)`): never a function reference.
-    std::unordered_set<std::string> cxxRefToPointerGlobalSymbols_;
+    EmptyFastSet<std::string> cxxRefToPointerGlobalSymbols_;
     std::set<std::string> cxxByValueRefusedNames_;
     // Per-import-group C++ statics (folded or __cflat_sv_) bound by name: where the bound one is
     // declared and which import brought it. A second, different one makes the name ambiguous.
@@ -12867,17 +12924,17 @@ public:
         uint64_t constInitHash = 0;
         std::string importHeader;
     };
-    std::unordered_map<std::string, CxxGroupStaticOrigin> cxxGroupStatics_;
+    EmptyFastMap<std::string, CxxGroupStaticOrigin> cxxGroupStatics_;
     // Registration refusal of the LAST implicit-conversion wrapper attempted by the current
     // TryBindCxxImplicitArgumentConversions call; cleared on entry, taken by the caller.
     std::string cxxImplicitConversionRefusal_;
     // Implicit-conversion wrappers with one C++ target whose by-value class parameter is reached
     // through the source's by-value `operator T()`: wrapper name -> (argument index, T).
-    std::unordered_map<std::string, std::vector<std::pair<size_t, std::string>>> cxxUdcByValueClassArgs_;
+    EmptyFastMap<std::string, std::vector<std::pair<size_t, std::string>>> cxxUdcByValueClassArgs_;
     // Set while a call re-resolves onto the direct C++ target after those arguments were built.
     bool cxxUdcByValueRedirect_ = false;
     // HasImplicitClassPointerConversion answers, keyed "source|pointee|const".
-    std::unordered_map<std::string, bool> cxxXvaluePointerConversions_;
+    EmptyFastMap<std::string, bool> cxxXvaluePointerConversions_;
     // clang's verdict on `c ? A : B` for two C++ class arms (see ClassifyCxxTernary).
     struct CxxTernaryVerdict
     {
@@ -12891,7 +12948,7 @@ public:
     // Value category of one `?:` arm, read from the arm expression itself.
     enum class CxxArmCategory { Lvalue, Xvalue, Prvalue };
     // ClassifyCxxTernary verdicts, keyed by both arms' names, cv and category.
-    std::unordered_map<std::string, CxxTernaryVerdict> cxxTernaryVerdicts_;
+    EmptyFastMap<std::string, CxxTernaryVerdict> cxxTernaryVerdicts_;
     // clang's pick for `c op= r` on a C++ class lvalue beside a `T&` conversion (built-in candidate).
     struct CxxCompoundVerdict
     {
@@ -12899,9 +12956,9 @@ public:
         Kind kind = Kind::Unknown;
         std::string error; // clang's relayed text for Ambiguous
     };
-    std::unordered_map<std::string, CxxCompoundVerdict> cxxCompoundVerdicts_;
+    EmptyFastMap<std::string, CxxCompoundVerdict> cxxCompoundVerdicts_;
     // CxxSameClassAssignmentRefusal results, keyed "<type>|<kind bit>".
-    std::unordered_map<std::string, std::string> cxxAssignRefusals_;
+    EmptyFastMap<std::string, std::string> cxxAssignRefusals_;
     std::string cppStructAccessContext_;
 
     /*
@@ -13028,7 +13085,7 @@ public:
         std::vector<Structor> copyAssignOverloads;
         std::vector<Structor> moveAssignOverloads;
     };
-    std::unordered_map<std::string, std::string> cxxConstructorBodyRefusals_;
+    EmptyFastMap<std::string, std::string> cxxConstructorBodyRefusals_;
     // Clang's canonical spelling of a registered C++ record (`struct ns::C<int, void (*)(int *)>`);
     // empty when the name is not a registered record. Equal spellings = one C++ type.
     std::string CxxRecordCanonicalSpelling(const std::string& typeName) const
@@ -13199,9 +13256,9 @@ public:
     }
     // Built-in structs whose fields carry no initializers (the compiler declares them, nothing to
     // walk). Kept across ResetForReanalysis, unlike the walk facts above.
-    std::unordered_set<std::string> builtinStructDefaults_;
-    std::unordered_set<std::string> walkedStructDefinitions_;
-    std::unordered_set<std::string> userNoArgCtorTypes_;
+    EmptyFastSet<std::string> builtinStructDefaults_;
+    EmptyFastSet<std::string> walkedStructDefinitions_;
+    EmptyFastSet<std::string> userNoArgCtorTypes_;
 
     // T272: true when a CFlat struct declares no constructor that takes parameters (only the
     // synthesized no-arg one, or none): a constructor call with arguments can never bind to it.
@@ -13351,7 +13408,7 @@ public:
                                                            std::string& base,
                                                            bool& bySpelling) const;
     // "derived spelling|base spelling" -> generated wrapper name, or {"", clang's refusal}.
-    std::unordered_map<std::string, std::pair<std::string, std::string>> cxxBaseConversionWrappers_;
+    EmptyFastMap<std::string, std::pair<std::string, std::string>> cxxBaseConversionWrappers_;
     bool IsCxxBaseOf(const std::string& base, const std::string& derived) const
     {
         uint64_t off = 0; bool inacc = false;
@@ -13557,7 +13614,7 @@ public:
         // a negative answer until the field list and its by-value dependencies are complete.
         if (found->second.StructType == nullptr || found->second.StructType->isOpaque())
             return false;
-        std::unordered_set<std::string> seen;
+        EmptyFastSet<std::string> seen;
         bool complete = true;
         std::function<bool(const std::string&)> contains = [&](const std::string& name) {
             if (generatedCxxRecords_.count(name) == 0 && IsForeignNontrivialCxxClass(name))
@@ -13930,11 +13987,11 @@ public:
                                   bool allowTemplateClassConversion);
     // CXXCALL2: the same for a scalar parameter reached through x's conversion operator.
     bool RetargetCxxEarlyMoveSlotToScalar(NamedVariable& argument, const TypeAndValue& parameter);
-    std::unordered_map<llvm::AllocaInst*, llvm::BranchInst*> cxxEarlyMoveBranches_;
+    EmptyFastMap<llvm::AllocaInst*, llvm::BranchInst*> cxxEarlyMoveBranches_;
     // CXXCALL: retargeted slots: the parameter object is built in place, no parameter copy/move runs.
-    std::unordered_set<llvm::Value*> cxxInPlaceConvertedSlots_;
+    EmptyFastSet<llvm::Value*> cxxInPlaceConvertedSlots_;
     // CXXCALL: the early slot of a `move x` shift operand (keyed by x's storage), taken by the operator call.
-    std::unordered_map<llvm::Value*, NamedVariable> cxxOperatorEarlyMoves_;
+    EmptyFastMap<llvm::Value*, NamedVariable> cxxOperatorEarlyMoves_;
     void TakeCxxOperatorEarlyMove(NamedVariable& operand, llvm::Value* storage);
     // REFPARAM: retire the source of an early-moved `move x` (whole binding or conditional arms).
     // Finalize queues the sources; the caller flushes after its structor call (argument uses first).
@@ -14301,7 +14358,7 @@ public:
     void RepairOpaqueReturnIndirectCalls();
     // Imported C++ classes, keyed by the CFlat dotted type name.
     std::map<std::string, CxxClassInfo> cxxClasses_;
-    std::unordered_map<std::string, std::string> cppStructBases_;
+    EmptyFastMap<std::string, std::string> cppStructBases_;
     std::map<std::string, std::string> cppStructOverrideNames_;
     // Retained extractor records let a refused member be rebound when its specialization is used.
     std::map<std::string, CRecordEntry> cxxRecordEntries_;
@@ -14356,7 +14413,7 @@ public:
     // Pending records: the group whose header harvest deferred them, and their by-value
     // field spelling (ValueFieldRecordKey) -> CFlat name, for batching a record's closure.
     std::map<std::string, size_t> cxxSpecialMemberOwner_;
-    std::unordered_map<std::string, std::string> cxxPendingSpecialBySpelling_;
+    EmptyFastMap<std::string, std::string> cxxPendingSpecialBySpelling_;
     void EnsureCxxConversionOperatorsProjected(const std::string& typeName);
     void StoreCxxRecordEntry(const std::string& name, const CRecordEntry& record);
     void EnsureCxxRecordLayoutsForMemberSignatures(const CRecordEntry& record,
@@ -14370,15 +14427,15 @@ public:
     {
         const std::vector<CRecordEntry>* records = nullptr;
         std::vector<bool> registered;
-        std::unordered_map<std::string, size_t> index;   // ValueFieldRecordKey spelling -> record
+        EmptyFastMap<std::string, size_t> index;   // ValueFieldRecordKey spelling -> record
         std::string file;
     };
     SyntheticCRecordBatch* syntheticCRecordBatch_ = nullptr;
     void RegisterPendingSyntheticCRecord(const std::string& ctype);
     // C++ records laid out with an opaque-bytes field, keyed by LLVM type (BindLazyCxxStdField).
-    std::unordered_map<llvm::StructType*, std::string> cxxOpaqueFieldOwners_;
+    EmptyFastMap<llvm::StructType*, std::string> cxxOpaqueFieldOwners_;
     // Fields of imported records too deep to carry (opaque bytes): a read is refused, layout stays.
-    std::unordered_map<llvm::StructType*, std::set<std::string>> tooDeepOpaqueFields_;
+    EmptyFastMap<llvm::StructType*, std::set<std::string>> tooDeepOpaqueFields_;
     bool IsTooDeepOpaqueField(llvm::StructType* owner, const std::string& field) const
     {
         auto it = tooDeepOpaqueFields_.find(owner);
@@ -15874,7 +15931,7 @@ public:
     // and whether that store leaves the location provably null.
     struct NullIfaceLocFacts
     {
-        std::unordered_map<const llvm::BasicBlock*, std::pair<const llvm::StoreInst*, bool>> ByBlock;
+        EmptyFastMap<const llvm::BasicBlock*, std::pair<const llvm::StoreInst*, bool>> ByBlock;
         bool AnyNullWrite = false;
     };
 
@@ -15886,7 +15943,7 @@ public:
     struct NullIfaceCfgInfo
     {
         llvm::Function* Fn = nullptr;
-        std::unordered_map<llvm::BasicBlock*, int> Rpo;
+        EmptyFastMap<llvm::BasicBlock*, int> Rpo;
         std::vector<llvm::BasicBlock*> Blocks;
         bool HaveCd = false;
         nulldf::ControlDependence Cd;
@@ -16013,11 +16070,11 @@ public:
         // Per-field and provenance state: set on few variables, so an entry without any has none.
         struct VariableState
         {
-            std::unordered_set<std::string> movedFields;
+            EmptyFastSet<std::string> movedFields;
             StackCharBufferBorrowState stackCharBufferBorrow;
             // Address-of provenance on some path; joins union both (MoveSourceIsAddressBorrow).
             bool mayPointToBorrowedAddress = false;
-            std::unordered_set<std::string> borrowedAddressFields;
+            EmptyFastSet<std::string> borrowedAddressFields;
         };
         struct Entry
         {
@@ -16075,14 +16132,14 @@ public:
             std::string BorrowedUniqueField;
             std::string OwningLocalOrigin;
         };
-        std::unordered_map<const llvm::Value*, BorrowProvenance> borrowProvenance;
-        std::unordered_map<const llvm::Value*, std::vector<uint64_t>> mayBeFalsePaths;
-        std::unordered_set<const llvm::Value*> definitelyReowned;
-        std::unordered_set<const llvm::Value*> loopIterationAssigned;
+        EmptyFastMap<const llvm::Value*, BorrowProvenance> borrowProvenance;
+        EmptyFastMap<const llvm::Value*, std::vector<uint64_t>> mayBeFalsePaths;
+        EmptyFastSet<const llvm::Value*> definitelyReowned;
+        EmptyFastSet<const llvm::Value*> loopIterationAssigned;
         // Array-view slots owned on this arm without a re-own event (e.g. an owning declaration).
-        std::unordered_set<const llvm::Value*> ownedViewSlots;
+        EmptyFastSet<const llvm::Value*> ownedViewSlots;
         // Subset of ownedViewSlots declared inside the innermost loop's current iteration.
-        std::unordered_set<const llvm::Value*> iterationOwnedViewSlots;
+        EmptyFastSet<const llvm::Value*> iterationOwnedViewSlots;
         std::vector<NonLocalViewOwnershipState> nonLocalViews;
     };
 
@@ -16188,6 +16245,13 @@ public:
     StructData GetDataStructure(const std::string& structName);
 
     StructData GetDataStructure(llvm::StructType* structType);
+
+    // GetDataStructure(x).StructType without copying the whole entry (same lookup, same
+    // C++ record projection); nullptr when no entry is registered.
+    llvm::StructType* GetDataStructureType(const std::string& structName);
+    llvm::StructType* GetDataStructureType(llvm::StructType* structType);
+    const StructData* FindDataStructure(const std::string& structName);
+    const StructData* FindDataStructure(llvm::StructType* structType);
 
     // Mirror of ApplyAbiAttributes but for a CallInst. LLVM's verifier requires that the
     // sret / byval attributes appear on both the function declaration AND every call site.
@@ -16479,10 +16543,10 @@ public:
                                           const InterfaceMethod* matchingNonConst = nullptr);
     // Settle every recorded method into FunctionSymbol::ConstMethodState before the cache is written.
     void ResolveConstMethodStates();
-    std::unordered_map<std::string, ReceiverScanFacts> receiverScanFacts_;
-    std::unordered_map<std::string, bool> readOnlyMethodMemo_;
+    EmptyFastMap<std::string, ReceiverScanFacts> receiverScanFacts_;
+    EmptyFastMap<std::string, bool> readOnlyMethodMemo_;
     // What a mutating method's body writes, first cause found ("n", "&n", "Set()"); #10 wording.
-    std::unordered_map<std::string, std::string> readOnlyCauseMemo_;
+    EmptyFastMap<std::string, std::string> readOnlyCauseMemo_;
     /*
      * Codegen's own overload choice per call site of a native method body: method unique name ->
      * site ('(' token) -> (functionTable key, callee unique name). A body is "emitted" once its
@@ -16490,7 +16554,7 @@ public:
      */
     std::unordered_map<std::string, std::unordered_map<const void*, std::pair<std::string, std::string>>>
         receiverCallResolution_;
-    std::unordered_set<std::string> receiverBodiesEmitted_;
+    EmptyFastSet<std::string> receiverBodiesEmitted_;
     // Counts call sites answered by the no-body fallback (settling an aborted module).
     size_t receiverFallbackConsults_ = 0;
     std::vector<std::string> receiverBodyStack_;
@@ -16617,7 +16681,7 @@ public:
         std::string StructName;
         llvm::Value* This = nullptr;
         // The ctor function and the invokers of lambdas nested in it.
-        std::unordered_set<const llvm::Function*> Family;
+        EmptyFastSet<const llvm::Function*> Family;
         // Envs of lambdas in Family that captured `this`.
         std::vector<llvm::Value*> Sources;
     };
@@ -16666,7 +16730,7 @@ public:
     }
     // Ctor functions returning their object by value: their CtorReturn site stands for every
     // relocation inside them.
-    std::unordered_map<const llvm::Function*, std::string> byValueCtorStructs_;
+    EmptyFastMap<const llvm::Function*, std::string> byValueCtorStructs_;
     bool MakeThisClosureCopySite(const std::string& typeName, ThisClosureCopyKind kind,
                                  ThisClosureCopySite& site);
     void NoteThisClosureCopySite(const std::string& typeName, ThisClosureCopyKind kind);
@@ -16844,7 +16908,7 @@ public:
     std::string DeferredCalleeStoreMessage(const DeferredRawPointerCalleeStore& entry);
     std::unordered_map<const llvm::Function*,
                        std::pair<bool, std::vector<std::pair<unsigned, unsigned>>>> returnBorrowMemo_;
-    std::unordered_set<const llvm::Function*> returnBorrowInProgress_;
+    EmptyFastSet<const llvm::Function*> returnBorrowInProgress_;
     // Recursive groups: provisional answers per function until the outermost summary converges.
     std::unordered_map<const llvm::Function*,
                        std::pair<bool, std::vector<std::pair<unsigned, unsigned>>>> returnBorrowApprox_;
@@ -16853,7 +16917,7 @@ public:
     int returnBorrowIterations_ = 0;
     // Interface call results stored into an interface local, classified at the `return` while the
     // owners' scopes are live (CallResultFrameBorrowKind); read by RunInterfaceReturnDangleCheck.
-    std::unordered_map<const llvm::Value*, int> fatCallBorrowKinds_;
+    EmptyFastMap<const llvm::Value*, int> fatCallBorrowKinds_;
 
     // `returnedLocalStorage`, when provided, is the alloca of the named local being
     // returned (the return expression's NamedVariable.Storage). It lets the struct-return
@@ -17059,7 +17123,7 @@ public:
     // Find a member through lvalue PHIs/selects and the slot ledger used by `??` joins.
     const llvm::GlobalVariable* FindEnumMemberStorage(const llvm::Value* storage) const
     {
-        std::unordered_set<const llvm::Value*> visited;
+        EmptyFastSet<const llvm::Value*> visited;
         auto find = [&](auto&& self, const llvm::Value* value, unsigned depth)
             -> const llvm::GlobalVariable* {
             if (value == nullptr || depth > 8) return nullptr;
@@ -17162,6 +17226,7 @@ public:
     bool IsImportAliasMember(const std::string& alias, const std::string& member) const;
     bool IsDataStructure(const std::string& name) const;
     std::string ResolveNamespace(const std::string& name, bool rootOnly = false) const;
+    std::string ResolveNamespaceFallback(const std::string& name, bool rootOnly) const;
     // Exact alias hop only - no using-directive rewrite. A dotted C++ namespace path with no
     // alias entry of its own comes back unchanged.
     std::string ResolveNamespaceAliasExact(const std::string& name) const;
@@ -17851,7 +17916,7 @@ public:
         mutable bool kidsBuilt_ = false;
         struct KeyIndex
         {
-            std::unordered_map<std::string_view, simdjson::dom::element> values;
+            EmptyFastMap<std::string_view, simdjson::dom::element> values;
         };
         mutable std::shared_ptr<KeyIndex> index_;
 
@@ -17985,7 +18050,7 @@ public:
     struct CCachePathTable
     {
         std::vector<std::string> paths;
-        std::unordered_map<std::string, size_t> index;
+        EmptyFastMap<std::string, size_t> index;
 
         size_t Intern(const std::string& path);
     };
@@ -18014,7 +18079,7 @@ public:
         std::vector<CSigEntry> sigs;
         // Writer side only: compact JSON of each signature -> its index. Built on demand, under
         // the baseline cache mutex, because only a store needs to match against it.
-        std::unordered_map<std::string, size_t> byText;
+        EmptyFastMap<std::string, size_t> byText;
         bool byTextBuilt = false;
     };
 

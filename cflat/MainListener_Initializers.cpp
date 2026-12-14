@@ -3102,7 +3102,7 @@ llvm::Value* MainListener::ParseFieldDefaultInitializer(
             && !field.IsFunctionPointer && !field.IsFatInterfaceValue()
             && !compiler->IsCoreUniqueType(field.TypeName)
             && val->getType() == cflat_llvm::PointerTo(compiler->builder->getInt8Ty())
-            && compiler->GetDataStructure(field.TypeName).StructType != nullptr
+            && compiler->GetDataStructureType(field.TypeName) != nullptr
             && !compiler->VisibleOperatorCandidates(
                 "operator " + field.TypeName, "char").empty())
         {
@@ -3306,7 +3306,7 @@ llvm::Value* MainListener::ParseFieldDefaultBraceInitializer(
                 || (list == nullptr && FieldHasEmptyCxxBraceInitializer(field)));
         if (emptyCxxBrace)
         {
-            auto* fieldType = compiler->GetDataStructure(field.TypeName).StructType;
+            auto* fieldType = compiler->GetDataStructureType(field.TypeName);
             if (fieldType == nullptr) return nullptr;
             const bool constructInPlace = inPlaceDest != nullptr
                 && compiler->pendingCxxSretDest_ == inPlaceDest
@@ -3333,7 +3333,7 @@ llvm::Value* MainListener::ParseFieldDefaultBraceInitializer(
             && compiler->IsForeignCxxAggregateClass(field.TypeName)
             && HasForeignCxxAggregateReferenceMember(field.TypeName, braceContext))
         {
-            auto* fieldType = compiler->GetDataStructure(field.TypeName).StructType;
+            auto* fieldType = compiler->GetDataStructureType(field.TypeName);
             if (fieldType == nullptr) return nullptr;
             const bool constructInPlace = inPlaceDest != nullptr
                 && compiler->pendingCxxSretDest_ == inPlaceDest
@@ -3394,7 +3394,7 @@ llvm::Value* MainListener::ParseFieldDefaultBraceInitializer(
         bool isContainer = MangledBase(field.TypeName) == "list"
             || MangledBase(field.TypeName) == "array"
             || MangledBase(field.TypeName) == "dictionary";
-        auto* fieldType = compiler->GetDataStructure(field.TypeName).StructType;
+        auto* fieldType = compiler->GetDataStructureType(field.TypeName);
         // Mirrors the two declarator scopes, in their order: a non-struct non-container type
         // first (a POINTER's TypeName is the pointee, so it is a struct and falls through).
         if (!isContainer && fieldType == nullptr)
@@ -3831,7 +3831,7 @@ bool MainListener::RejectImplicitPointerToNumber(
 
 bool MainListener::CanSuggestAllocation(antlr4::ParserRuleContext* ctx, const LLVMBackend::TypeAndValue& tv) {
         return !tv.ElemPointer && tv.TypeName != "void"
-            && Compiler(ctx)->GetDataStructure(tv.TypeName).StructType != nullptr;
+            && Compiler(ctx)->GetDataStructureType(tv.TypeName) != nullptr;
     }
 
 void MainListener::LogEmptyBraceOnPointerReject(
@@ -4214,7 +4214,7 @@ void MainListener::EmitFieldInitializer(
                 std::string unavailableType;
                 if (!emptyField.Pointer && !emptyField.ElemPointer && !emptyField.IsAlias
                     && !emptyField.IsArrayView
-                    && compiler->GetDataStructure(emptyField.TypeName).StructType != nullptr
+                    && compiler->GetDataStructureType(emptyField.TypeName) != nullptr
                     && compiler->HasUnavailableNestedCxxDefault(emptyField.TypeName, &unavailableType))
                 {
                     const auto* info = compiler->GetCxxClassInfo(unavailableType);
@@ -4854,7 +4854,7 @@ void MainListener::EmitPositionalFixedArrayIntoSlot(
         // A STRUCT element type is the only one a braced element can construct.
         auto* elemStructTy = (FixedArrayElementStars(tv) == 0 && !tv.IsArrayView
                               && !compiler->IsInterfaceType(tv.TypeName))
-            ? compiler->GetDataStructure(tv.TypeName).StructType
+            ? compiler->GetDataStructureType(tv.TypeName)
             : nullptr;
         uint64_t n = tv.ConstArraySize;
         for (uint64_t d : tv.Rare.get().ConstInnerDimensions) n *= d;

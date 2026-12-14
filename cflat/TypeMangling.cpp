@@ -26,7 +26,7 @@ struct TypeManglingAccess
             || base == "float" || base == "double" || base == "longdouble" || base == "bool"
             || base == "char" || base == "string" || base == "void")
             return;
-        compiler.gts.mangledArityHints[std::string(mangled)] = arity;
+        compiler.gts.NoteMangledArityHint(std::string(mangled), arity);
     }
 
     static const std::vector<std::string>* ValueDefaults(const LLVMBackend& compiler,
@@ -541,7 +541,6 @@ TypeParseCandidates ComputeMangledCandidates(const LLVMBackend& compiler,
 
     TypeSpelling simple;
     simple.base = CanonicalPrimitiveTypeName(token);
-    simple.canonicalPrimitive = simple.base;
     auto arity = TypeManglingAccess::GenericArity(compiler, token, text, basePosition);
     if (!arity && token == "tuple")
         arity = TypeManglingAccess::TupleArity(compiler, text, position);
@@ -1042,16 +1041,16 @@ bool DemangleType(const LLVMBackend& compiler, std::string_view mangled, TypeSpe
             || (mangled == "tuple" && TypeManglingAccess::TupleArity(compiler, mangled, 0)))
             return false;
         out.base = CanonicalPrimitiveTypeName(mangled);
-        out.canonicalPrimitive = out.base;
         return true;
     }
 
+    // The root list is never asked for again: compute it unmemoized and move the winner out.
     TypeParseMemo memo;
-    for (const auto& candidate : ParseMangledCandidates(compiler, mangled, 0, memo))
+    for (auto& candidate : ComputeMangledCandidates(compiler, mangled, 0, memo))
     {
         if (candidate.position == mangled.size())
         {
-            out = candidate.spelling;
+            out = std::move(candidate.spelling);
             return true;
         }
     }

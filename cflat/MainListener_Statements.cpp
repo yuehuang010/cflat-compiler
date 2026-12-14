@@ -1491,7 +1491,7 @@ void MainListener::ParseDestructuringDeclaration(CFlatParser::DestructuringDecla
         if (compiler->GetDataStructure(rhsType).StructFields.empty())
             EnsureTupleInstantiated(rhsType);
 
-        auto* structType = compiler->GetDataStructure(rhsType).StructType;
+        auto* structType = compiler->GetDataStructureType(rhsType);
         if (!structType)
         {
             LogErrorContext(ctx, std::format("Tuple type '{}' is not fully instantiated",
@@ -4308,7 +4308,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                 && !returnNV.TypeAndValue.Pointer
                 && returnNV.TypeAndValue.TypeName == returnTypeName)
                 if (auto* sourceSlot = compiler->LoweredSretTempOf(returnNV.Primary,
-                        compiler->GetDataStructure(returnTypeName).StructType))
+                        compiler->GetDataStructureType(returnTypeName)))
                 {
                     auto sourceNV = returnNV;
                     sourceNV.Storage = sourceSlot;
@@ -4370,7 +4370,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                 compiler->returnedStructDtorShellAlloca = prevShellStorage;
                 compiler->returnedStructDtorShellFunction = prevShell;
             };
-            auto* structType = compiler->GetDataStructure(returnTypeName).StructType;
+            auto* structType = compiler->GetDataStructureType(returnTypeName);
             auto& nrvo = namedReturnElision_;
             // Identity, not text: the returned operand's storage IS the candidate's sret storage.
             const bool nrvoReturn = !defaultValue && nrvo.function == compiler->currentFunction
@@ -6910,8 +6910,25 @@ void MainListener::NoteCompiledBody(CFlatParser::FunctionDefinitionContext* func
 {
         auto* body = function->compoundStatement();
         if (body == nullptr || !parser->IsReleasableBody(body) || DefaultArgumentNamesValue(function)) return;
+        // Only these rules hold genericTypeParameters directly; the others (the translation unit's
+        // thousands of declarations above all) need no scan.
+        const auto mayHoldTypeParameters = [](antlr4::tree::ParseTree* node) {
+            auto* rule = TreeAs<antlr4::RuleContext>(node);
+            if (rule == nullptr) return false;
+            switch (rule->getRuleIndex())
+            {
+            case CFlatParser::RuleFunctionDefinition: case CFlatParser::RuleStructDefinition:
+            case CFlatParser::RuleClassDefinition: case CFlatParser::RulePostfixExpression:
+            case CFlatParser::RuleBaseSpecifier: case CFlatParser::RuleGenericIdentifier:
+            case CFlatParser::RuleQualifiedGenericIdentifier: case CFlatParser::RuleMemberTypeOwner:
+            case CFlatParser::RuleMemberTypeMember:
+                return true;
+            default:
+                return false;
+            }
+        };
         for (antlr4::tree::ParseTree* node = function; node != nullptr; node = node->parent)
-            if (std::ranges::any_of(node->children, [](auto* child) {
+            if (mayHoldTypeParameters(node) && std::ranges::any_of(node->children, [](auto* child) {
                     return RuleAs<CFlatParser::GenericTypeParametersContext>(child) != nullptr; }))
                 return;
         FunctionDefinitionIndexScope::NoteReturnOwnership(function, SinkIfConstEvaluator());

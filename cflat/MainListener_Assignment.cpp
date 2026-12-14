@@ -5422,8 +5422,8 @@ llvm::Value* MainListener::ParseAssignmentOperatorExpression(
             // result, and - like a bare-statement temp - destruct an owning-struct rvalue at the
             // end of the full expression. `_` is never an lvalue, so only the plain `=` form is
             // meaningful; a compound op (`_ += x`) would have to read `_` and is rejected.
-            if ((unaryCtx != nullptr && unaryCtx->getText() == "_")
-                || ctx->getText().starts_with("_="))
+            // With a unary target the text starts with the target's, so "_=" means it is `_`.
+            if (unaryCtx != nullptr ? unaryCtx->getText() == "_" : ctx->getText().starts_with("_="))
             {
                 if (operatorText != "=")
                     LogErrorContext(unaryCtx,

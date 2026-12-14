@@ -931,6 +931,7 @@ void LLVMBackend::RegisterScopedEnumType(const std::string& enumName)
 
 bool LLVMBackend::IsScopedEnumTypeName(const std::string& name) const
 {
+        if (scopedEnumTypes_.empty()) return false;
         const std::string key = ResolveEnumTypeName(name);
         return !key.empty() && scopedEnumTypes_.count(key) != 0;
 }
@@ -1518,7 +1519,9 @@ std::string LLVMBackend::ResolveEnumTypeName(const std::string& spelled) const
                     return enumKey;
                 (void)ResolveTypeAlias(aliased);
             }
-            return enumBackingTypes.count(spelled) != 0 ? spelled : std::string();
+            // A materialized `typedef E E;` can register `spelled` itself; every key's leaf is noted.
+            return enumLeafNames_.contains(LeafName(spelled)) && enumBackingTypes.count(spelled) != 0
+                ? spelled : std::string();
         }
         for (auto it = activeLocalEnumScopes_.rbegin(); it != activeLocalEnumScopes_.rend(); ++it)
         {
@@ -1649,8 +1652,9 @@ bool LLVMBackend::IsNamespace(const std::string& name, bool rootOnly) const
 {
         for (const auto& frame : std::ranges::reverse_view(stackNamedVariable))
             if (frame.namespaceAliases.count(name)) return true;
+        // Every probe ResolveNamespace makes before its fallback has just missed.
         return namespaceTable.count(name) > 0 || namespaceAliasTable.count(name) > 0
-            || ResolveNamespace(name, rootOnly) != name;
+            || ResolveNamespaceFallback(name, rootOnly) != name;
     }
 
 bool LLVMBackend::IsImportAlias(const std::string& name) const
@@ -1731,7 +1735,12 @@ std::string LLVMBackend::ResolveNamespace(const std::string& name, bool rootOnly
         if (it != namespaceAliasTable.end()) return it->second;
 
         if (namespaceTable.count(name) != 0) return name;
+        return ResolveNamespaceFallback(name, rootOnly);
+    }
 
+// ResolveNamespace past its alias and exact probes, which the caller has made and missed.
+std::string LLVMBackend::ResolveNamespaceFallback(const std::string& name, bool rootOnly) const
+{
         // rootOnly (global::B): never fall back to an enclosing namespace's nested B.
         if (!rootOnly && name.find('.') == std::string::npos && !currentNamespace_.empty())
             for (const auto& candidate : ScopedNameCandidates(
@@ -1740,7 +1749,8 @@ std::string LLVMBackend::ResolveNamespace(const std::string& name, bool rootOnly
 
         // A using-directive can expose a nested namespace through a parent namespace, as in
         // `namespace torch { using namespace at; }` followed by `torch::indexing::Slice`.
-        if (name.find('.') == std::string::npos) return name;
+        // With no directive the worklist below cannot rewrite anything.
+        if (name.find('.') == std::string::npos || cxxUsingDirectives_.empty()) return name;
         // A rewrite may only fire at or past the end of the head the previous rewrite wrote
         // (headEnd). Otherwise a directive that nominates its own child re-matches its own
         // output forever: `namespace N { using namespace detail; }` gives N.x -> N.detail.x -> ...
@@ -1791,20 +1801,24 @@ std::vector<std::string> LLVMBackend::ScopedNameCandidatesIn(const std::string& 
 {
         const bool forceRoot = opts.ForceRoot;
         std::vector<std::string> candidates;
-        auto add = [&](const std::string& candidate) {
+        auto add = [&](std::string candidate) {
             if (std::find(candidates.begin(), candidates.end(), candidate) == candidates.end())
-                candidates.push_back(candidate);
+                candidates.push_back(std::move(candidate));
         };
 
         if (!forceRoot && !fromNamespace.empty()
             && (opts.PrefixDottedNames || name.find('.') == std::string::npos))
         {
-            std::string prefix = fromNamespace;
+            // Each candidate is built once at its final size; the prefix shrinks as a view.
+            std::string_view prefix = fromNamespace;
             while (true)
             {
-                add(prefix + "." + name);
+                std::string candidate;
+                candidate.reserve(prefix.size() + 1 + name.size());
+                candidate.append(prefix).append(1, '.').append(name);
+                add(std::move(candidate));
                 auto dot = prefix.rfind('.');
-                if (dot == std::string::npos) break;
+                if (dot == std::string_view::npos) break;
                 prefix = prefix.substr(0, dot);
             }
         }
@@ -1846,6 +1860,7 @@ std::string LLVMBackend::ResolveQualifiedName(const std::string& name) const
 std::string LLVMBackend::ResolveQualifiedName(const std::string& name, bool forceRoot) const
 {
         const auto isPublishedCxxName = [this](const std::string& candidate) {
+            if (cxxImportGroups_.empty()) return false;
             std::string cxxName = candidate;
             for (size_t pos = 0;
                  (pos = cxxName.find('.', pos)) != std::string::npos; pos += 2)
@@ -1952,17 +1967,20 @@ std::string LLVMBackend::ResolveQualifiedName(const std::string& name, bool forc
                 return name;
             }
 
-            // Enclosing-scope directives precede root lookup; exact members still hide directives
-            // attached to the qualified namespace itself.
-            if (!currentNamespace_.empty())
+            // Enclosing-scope directives precede root lookup; exact members hide the qualified
+            // namespace's own directives. No directive or lazy typedef: both walks are no-ops.
+            const bool directivesInert = cxxUsingDirectives_.empty() && cxxLazyGlobalTypedefs_.empty();
+            if (!currentNamespace_.empty() && !directivesInert)
             {
                 const std::string relativeQualified = currentNamespace_ + "." + name;
                 const std::string relativeThrough = ResolveThroughUsingDirectives(
                     relativeQualified, isKnownQualified);
                 if (relativeThrough != relativeQualified) return relativeThrough;
             }
-            const std::string through = ResolveThroughUsingDirectives(qualified, isKnownQualified);
-            if (through != qualified) return through;
+            if (!directivesInert)
+                if (const std::string through = ResolveThroughUsingDirectives(qualified, isKnownQualified);
+                    through != qualified)
+                    return through;
         }
 
         // Root-scope file alias lookup follows the enclosing-namespace pass above.

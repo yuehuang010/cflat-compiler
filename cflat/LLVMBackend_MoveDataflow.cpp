@@ -1203,7 +1203,7 @@ void LLVMBackend::TrimMoveEvents(llvm::Function* F)
         if (log == moveEventLog_.end()) return;
         auto& events = log->second;
         constexpr int kUsed = 1, kMoved = 2;
-        std::unordered_map<std::string_view, int> names;
+        llvm::DenseMap<llvm::StringRef, int> names;
         for (const auto& event : events)
         {
             if (event.kind == movedf::EventKind::Use) names[event.name] |= kUsed;
@@ -2493,34 +2493,47 @@ LLVMBackend::CompileTimeMacro LLVMBackend::GetCompileTimeMacro(const std::string
         return {"", nullptr, ""};
     }
 
-LLVMBackend::StructData LLVMBackend::GetDataStructure(const std::string& structName)
+const LLVMBackend::StructData* LLVMBackend::FindDataStructure(const std::string& structName)
 {
         EnsureCxxRecordProjected(structName, false);
         auto result = dataStructures.find(structName);
-        if (result != dataStructures.end())
-        {
-            return result->second;
-        }
-
-        return {};
+        return result != dataStructures.end() ? &result->second : nullptr;
     }
 
-LLVMBackend::StructData LLVMBackend::GetDataStructure(llvm::StructType* structType)
+const LLVMBackend::StructData* LLVMBackend::FindDataStructure(llvm::StructType* structType)
 {
         // The registry key is normally the struct's own name.
         if (structType != nullptr && structType->hasName())
             if (auto it = dataStructures.find(structType->getName().str());
                 it != dataStructures.end() && it->second.StructType == structType)
-                return it->second;
+                return &it->second;
         for (const auto& [_, structData] : dataStructures)
-        {
-            if (structData.StructType == structType)
-            {
-                return structData;
-            }
-        }
+            if (structData.StructType == structType) return &structData;
+        return nullptr;
+    }
 
-        return {};
+LLVMBackend::StructData LLVMBackend::GetDataStructure(const std::string& structName)
+{
+        const StructData* data = FindDataStructure(structName);
+        return data != nullptr ? *data : StructData{};
+    }
+
+LLVMBackend::StructData LLVMBackend::GetDataStructure(llvm::StructType* structType)
+{
+        const StructData* data = FindDataStructure(structType);
+        return data != nullptr ? *data : StructData{};
+    }
+
+llvm::StructType* LLVMBackend::GetDataStructureType(const std::string& structName)
+{
+        const StructData* data = FindDataStructure(structName);
+        return data != nullptr ? data->StructType : nullptr;
+    }
+
+llvm::StructType* LLVMBackend::GetDataStructureType(llvm::StructType* structType)
+{
+        const StructData* data = FindDataStructure(structType);
+        return data != nullptr ? data->StructType : nullptr;
     }
 
 void LLVMBackend::ApplyAbiCallAttributes(llvm::CallBase* ci, const AbiRecipe& recipe,

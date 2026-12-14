@@ -1686,40 +1686,26 @@ llvm::Value* MainListener::GenerateSafeCast(llvm::Value* interfaceValue, const s
             auto* afterBlock = compiler->CreateBasicBlock("as_iface_after");
 
             // For each class that implements the target interface,
-            // check if the concrete type matches and build the appropriate fat pointer
+            // check if the concrete type matches and build the appropriate fat pointer.
+            // Snapshot the implementors first: GetOrCreateVTable can register further types and
+            // invalidate an iterator over dataStructures / programTable.
+            std::vector<std::pair<std::string, llvm::GlobalVariable*>> impls;
             for (auto& [sName, sd] : compiler->dataStructures)
-            {
-                if (!compiler->StructImplementsInterface(sName, targetTypeName)) continue;
-                if (!sd.typeDescriptor) continue;
-
-                auto* matchBlock = compiler->CreateBasicBlock("as_iface_match");
-                auto* nextBlock = compiler->CreateBasicBlock("as_iface_next");
-
-                auto* cmp = compiler->builder->CreateICmpEQ(loadedDesc, sd.typeDescriptor);
-                compiler->builder->CreateCondBr(cmp, matchBlock, nextBlock);
-
-                compiler->SwitchToBlock(matchBlock);
-                auto* vtable = compiler->GetOrCreateVTable(sName, targetTypeName);
-                auto fatVal = compiler->BuildInterfaceFatValue(vtable, dataPtr);
-                compiler->builder->CreateStore(fatVal, resultAlloca);
-                compiler->builder->CreateBr(afterBlock);
-
-                compiler->SwitchToBlock(nextBlock);
-            }
-            // Also check programs that implement the target interface
+                if (compiler->StructImplementsInterface(sName, targetTypeName) && sd.typeDescriptor)
+                    impls.emplace_back(sName, sd.typeDescriptor);
             for (auto& [pName, pd] : compiler->programTable)
+                if (compiler->StructImplementsInterface(pName, targetTypeName) && pd.typeDescriptor)
+                    impls.emplace_back(pName, pd.typeDescriptor);
+            for (const auto& [implName, typeDesc] : impls)
             {
-                if (!compiler->StructImplementsInterface(pName, targetTypeName)) continue;
-                if (!pd.typeDescriptor) continue;
-
                 auto* matchBlock = compiler->CreateBasicBlock("as_iface_match");
                 auto* nextBlock = compiler->CreateBasicBlock("as_iface_next");
 
-                auto* cmp = compiler->builder->CreateICmpEQ(loadedDesc, pd.typeDescriptor);
+                auto* cmp = compiler->builder->CreateICmpEQ(loadedDesc, typeDesc);
                 compiler->builder->CreateCondBr(cmp, matchBlock, nextBlock);
 
                 compiler->SwitchToBlock(matchBlock);
-                auto* vtable = compiler->GetOrCreateVTable(pName, targetTypeName);
+                auto* vtable = compiler->GetOrCreateVTable(implName, targetTypeName);
                 auto fatVal = compiler->BuildInterfaceFatValue(vtable, dataPtr);
                 compiler->builder->CreateStore(fatVal, resultAlloca);
                 compiler->builder->CreateBr(afterBlock);
@@ -2356,7 +2342,7 @@ void MainListener::EmitProgramToStreamWire(const std::string& progName,
                 "__stream_write_shim", *compiler->module);
             auto* bb = llvm::BasicBlock::Create(*compiler->context, "entry", shim);
             llvm::IRBuilder<> b(bb);
-            auto* streamTy = compiler->GetDataStructure("stream").StructType;
+            auto* streamTy = compiler->GetDataStructureType("stream");
             auto* selfPtr  = b.CreateBitCast(shim->getArg(2), cflat_llvm::PointerTo(streamTy), "stream_self");
             b.CreateCall(writeBytesFn->getFunctionType(), writeBytesFn,
                 {selfPtr, shim->getArg(0), shim->getArg(1)});
@@ -2408,7 +2394,7 @@ void MainListener::EmitStreamToProgramWire(llvm::Value* streamStorage,
                 "__stream_read_shim", *compiler->module);
             auto* bb = llvm::BasicBlock::Create(*compiler->context, "entry", shim);
             llvm::IRBuilder<> b(bb);
-            auto* streamTy = compiler->GetDataStructure("stream").StructType;
+            auto* streamTy = compiler->GetDataStructureType("stream");
             auto* selfPtr  = b.CreateBitCast(shim->getArg(0), cflat_llvm::PointerTo(streamTy), "stream_self");
             auto* result   = b.CreateCall(readFn->getFunctionType(), readFn, {selfPtr}, "line");
             b.CreateRet(result);
@@ -2442,7 +2428,7 @@ void MainListener::EmitStreamToProgramWire(llvm::Value* streamStorage,
                     "__stream_return_buffer_shim", *compiler->module);
                 auto* bb = llvm::BasicBlock::Create(*compiler->context, "entry", returnShim);
                 llvm::IRBuilder<> b(bb);
-                auto* streamTy = compiler->GetDataStructure("stream").StructType;
+                auto* streamTy = compiler->GetDataStructureType("stream");
                 auto* selfPtr  = b.CreateBitCast(returnShim->getArg(1), cflat_llvm::PointerTo(streamTy), "stream_self");
                 b.CreateCall(returnFn->getFunctionType(), returnFn, {selfPtr, returnShim->getArg(0)});
                 b.CreateRetVoid();
@@ -2970,7 +2956,7 @@ MainListener::ShiftPairResult MainListener::ParseShiftPair(
                 llvm::Value* streamPtr = lhsStorage;
                 if (!streamPtr)
                 {
-                    auto* streamTy = compiler->GetDataStructure("stream").StructType;
+                    auto* streamTy = compiler->GetDataStructureType("stream");
                     streamPtr = compiler->AllocaAtEntry(streamTy, nullptr, "stream_spill");
                     compiler->builder->CreateStore(lv.value, streamPtr);
                 }

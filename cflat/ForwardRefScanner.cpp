@@ -3306,7 +3306,7 @@ void ForwardRefScanner::PreRegisterRenameAliases(antlr4::RuleContext* ctx) {
                                 compilerLLVM->ResolveTypeAlias(
                                     compilerLLVM->ResolveQualifiedName(targetBase)));
                             const bool namesType = compilerLLVM->IsInterfaceType(targetBase)
-                                || compilerLLVM->GetDataStructure(targetBase).StructType != nullptr
+                                || compilerLLVM->GetDataStructureType(targetBase) != nullptr
                                 || LLVMBackend::IsPrimitiveTypeName(targetBase)
                                 || compilerLLVM->IsWinrtFullName(targetBase);
                             if (!namesType)
@@ -5663,7 +5663,7 @@ std::string ForwardRefScanner::ResolveMemberTypeSpecifier(CFlatParser::MemberTyp
         // pass queues the instantiation), a C++ specialization is requested for its layout.
         if (compiler->AnyGenericTypeTemplateNamed(base))
         {
-            if (compiler->GetDataStructure(owner).StructType == nullptr)
+            if (compiler->GetDataStructureType(owner) == nullptr)
             {
                 compiler->CreateStructType(owner, {});
                 LLVMBackend::TypeAndValue returnType{ .TypeName = owner };
@@ -5763,7 +5763,7 @@ std::string ForwardRefScanner::ResolveMemberTypeSpecifier(CFlatParser::MemberTyp
                                     nestedType, nestedBase, memberArgs, false))
                             {
                                 next = nestedType;
-                                if (compiler->GetDataStructure(nestedType).StructType == nullptr)
+                                if (compiler->GetDataStructureType(nestedType) == nullptr)
                                 {
                                     compiler->CreateStructType(nestedType, {});
                                     LLVMBackend::TypeAndValue returnType{ .TypeName = nestedType };

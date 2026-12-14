@@ -2852,8 +2852,10 @@ void LLVMBackend::InsertCxxLayoutPadding(const CRecordEntry& r, std::vector<Decl
 {
         if (fields.size() != r.fields.size()) return;   // shape changed; the verifier reports it
         const llvm::DataLayout& dl = module->getDataLayout();
-        std::vector<DeclTypeAndValue> out;
-        out.reserve(fields.size());
+        // Size every gap first: any bail-out leaves `fields` untouched, and a record that needs
+        // no padding (the usual case) is left as it is instead of being copied field by field.
+        std::vector<uint64_t> gaps(fields.size(), 0);
+        bool padded = false;
         uint64_t at = 0;
         for (size_t i = 0; i < fields.size(); ++i)
         {
@@ -2866,26 +2868,34 @@ void LLVMBackend::InsertCxxLayoutPadding(const CRecordEntry& r, std::vector<Decl
             if (want < natural) return;                 // cannot be reached by padding; verifier reports
             if (want > natural)
             {
-                DeclTypeAndValue pad;
-                pad.TypeName = "u8";
-                pad.ConstArraySize = want - natural;
-                out.push_back(pad);
+                gaps[i] = want - natural;
+                padded = true;
                 at = want;
             }
             else
                 at = natural;
             at += (uint64_t)dl.getTypeAllocSize(ft);
-            out.push_back(fields[i]);
         }
         // Clang's data can end past the last stored field: an empty [[no_unique_address]]
         // member that may not share its address with a same-typed one (join_view's caches).
-        if (!r.isPacked && r.alignBytes != 0 && r.sizeBytes > llvm::alignTo(at, r.alignBytes))
-        {
+        const uint64_t tail = !r.isPacked && r.alignBytes != 0
+                && r.sizeBytes > llvm::alignTo(at, r.alignBytes)
+            ? r.sizeBytes - at : 0;
+        if (!padded && tail == 0) return;
+        auto padding = [](uint64_t bytes) {
             DeclTypeAndValue pad;
             pad.TypeName = "u8";
-            pad.ConstArraySize = r.sizeBytes - at;
-            out.push_back(pad);
+            pad.ConstArraySize = bytes;
+            return pad;
+        };
+        std::vector<DeclTypeAndValue> out;
+        out.reserve(fields.size() + 1);
+        for (size_t i = 0; i < fields.size(); ++i)
+        {
+            if (gaps[i] != 0) out.push_back(padding(gaps[i]));
+            out.push_back(std::move(fields[i]));
         }
+        if (tail != 0) out.push_back(padding(tail));
         fields.swap(out);
     }
 

@@ -1278,7 +1278,7 @@ LLVMBackend::TypeAndValue MainListener::ParseTypeNameParts(
                     // A deferred winmd generic interface named directly in a cast (no `using` or
                     // forward-ref scan reached it) is instantiated on demand here. Idempotent/cached,
                     // and a no-op false for CFlat generics (already queued by the scanner).
-                    if (compilerLLVM->GetDataStructure(typeValue.TypeName).StructType == nullptr)
+                    if (compilerLLVM->GetDataStructureType(typeValue.TypeName) == nullptr)
                         compilerLLVM->InstantiateWinrtGenericInterface(baseName, typeArgs, typeValue.TypeName);
                 }
                 else if (auto* memberType = typeSpec->memberTypeSpecifier())
