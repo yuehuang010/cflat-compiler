@@ -437,6 +437,10 @@ int veciter_direct_array_param(std.array<int, 4> value)
 }
 [cpp] struct AlnPatBase : alna.NBdef<int> { };
 [cpp] struct CrtpCounted : cppi_crtp.Counted<CrtpCounted> { int tag() { return 13; } };
+// A use of EarlyHolder lays out LateMember too; its methods are still compiled in full afterwards.
+int earlyHolderTag() { EarlyHolder h = default; return h.tag(); }
+[cpp] struct EarlyHolder : cppi_crtp.Counted<LateMember> { int tag() { return 11; } };
+[cpp] struct LateMember : cppi_crtp.Counted<LateMember> { int x = 3; void set() { x = 9; } int get() { return x; } };
 // A CRTP base naming its own derived type in a field and in by-value returns. The explicit
 // spelling `WeakHandle<CrtpSelfHandles>` and the base's `WeakHandle<Self>` are ONE type.
 [cpp] struct CrtpSelfHandles : cppi_crtp.SelfHandles<CrtpSelfHandles> { int value = default; };
@@ -2852,6 +2856,10 @@ extern int main()
         // The alias as the base of a [cpp] struct (both copies of the base-clause path).
         AlnPatBase alnBase = default;
         if (alnBase.v != 7)                                                  return 2229;  // was 4
+
+        LateMember lateMember = default;
+        lateMember.set();
+        if (earlyHolderTag() != 11 || lateMember.get() != 9)                 return 76016;
 
         int crtpDestroyedBefore = cppi_crtp.destruction_count();
         {

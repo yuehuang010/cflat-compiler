@@ -22,6 +22,7 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#include "ColdField.h"
 
 namespace clang
 {
@@ -174,7 +175,7 @@ namespace cflat_cinterop
                     CoerceAndExpand, InAlloca, TargetSpecific, Unknown };
         int kind = Direct;
         std::string coerceType;
-        std::string paddingType;
+        ColdField<std::string> paddingType;
         bool signExt = false;
         bool zeroExt = false;
         bool inReg = false;
@@ -497,10 +498,10 @@ namespace cflat_cinterop
         std::vector<std::string> paramTypes;
         // Spellings a generated C++ override uses where the canonical one names an unnamed enum
         // ("" = use retType / paramTypes). overrideParamTypes is aligned with paramTypes.
-        std::string overrideRetType;
-        std::vector<std::string> overrideParamTypes;
+        ColdField<std::string> overrideRetType;
+        ColdField<std::vector<std::string>> overrideParamTypes;
         std::vector<std::string> paramNames;
-        std::vector<RawDefaultArg> defaultArgs; // aligned with paramTypes; entry 0 is `this`
+        ColdField<std::vector<RawDefaultArg>> defaultArgs; // aligned with paramTypes; entry 0 is `this`
         bool variadic = false;
         bool isInline = false;          // has an inline definition in the imported header
         // The constructor is inherited from a base through a using-declaration, or has a
@@ -534,15 +535,15 @@ namespace cflat_cinterop
          * classifier reads such a type's layout, so the member must be refused before the
          * arrangement is even attempted.
          */
-        std::string bindRefusal;
+        ColdField<std::string> bindRefusal;
         /*
          * Set with an incomplete-by-value bindRefusal when that type is a member class (or member
          * class template specialization) clang has a definition to instantiate on demand (MSVC
          * bitset<N>::reference): its clang spelling, so the use site can request just it.
          */
-        std::string lazyNestedSpelling;
+        ColdField<std::string> lazyNestedSpelling;
         // The clang diagnostic lines behind a refusal, when one is known (never displayed).
-        std::string refusalCause;
+        ColdField<std::string> refusalCause;
         // Copy / move constructor and copy / move assignment recognition, so the backend can
         // bind `T y = x;`, `y = x;` and `T y = move x;` without re-deriving it from the params.
         bool isCopyCtor = false;

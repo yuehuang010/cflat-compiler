@@ -840,74 +840,23 @@ LLVMBackend::NamedVariable MainListener::ParseAssignmentExpressionNamedBody(CFla
         if (condCtx && !ctx->assignmentOperator()
             && !condCtx->Question() && !condCtx->QuestionQuestion())
         {
-            auto* lor = condCtx->logicalOrExpression();
-            if (lor)
+            // Pure single-child passthrough all the way down. A `(value) op y` cast hazard re-parses
+            // at the and-expression level, below.
+            auto* cast = condCtx->children.empty() ? nullptr : SoleCastOperandOf(condCtx->children.front());
+            if (cast != nullptr && FindValueCastHazard(cast) == nullptr)
             {
-                auto las = lor->logicalAndExpression();
-                if (las.size() == 1)
-                {
-                    auto ios = las[0]->inclusiveOrExpression();
-                    if (ios.size() == 1)
-                    {
-                        auto eos = ios[0]->exclusiveOrExpression();
-                        if (eos.size() == 1)
-                        {
-                            auto ands = eos[0]->andExpression();
-                            if (ands.size() == 1)
-                            {
-                                auto eqs = ands[0]->equalityExpression();
-                                if (eqs.size() == 1)
-                                {
-                                    auto tcs = eqs[0]->typeCheckExpression();
-                                    // Guard: skip the fast path if the typeCheckExpression has 'is'/'as'
-                                    // operators - those must be handled by ParseConditionalExpression.
-                                    if (tcs.size() == 1 && tcs[0]->typeSpecifier().empty())
-                                    {
-                                        auto* relCtx = tcs[0]->relationalExpression();
-                                        auto rels = relCtx ? relCtx->spaceshipExpression()
-                                                           : std::vector<CFlatParser::SpaceshipExpressionContext*>{};
-                                        if (rels.size() == 1 && rels[0]->Spaceship() == nullptr
-                                            && rels[0]->shiftExpression().size() == 1)
-                                        {
-                                            auto shs = rels[0]->shiftExpression(0)->additiveExpression();
-                                            if (shs.size() == 1)
-                                            {
-                                                auto adds = shs[0]->multiplicativeExpression();
-                                                if (adds.size() == 1)
-                                                {
-                                                    auto muls = adds[0]->castExpression();
-                                                    // A `(value) op y` cast hazard re-parses at the
-                                                    // and-expression level, below.
-                                                    if (muls.size() == 1 && FindValueCastHazard(muls[0]) == nullptr)
-                                                    {
-                                                        auto* cast = muls[0];
-                                                        if (auto* tuple = BareTupleLiteralCast(cast))
-                                                            return FinishAssignmentExpressionNamed(
-                                                                ParseTupleExpression(tuple), savedOwned);
-                                                        // Pure single-child passthrough all the way down:
-                                                        // this fast path IS the only shape where a bare
-                                                        // return-block call reaches the inliner, so forward
-                                                        // the use unchanged. Any operator/value context
-                                                        // takes the fallback below with ResultUse::Value.
-                                                        auto passthrough = ParseCastExpression(muls[0], false, use);
-                                                        auto stringLiteral = StringLiteralExpressionValue(ctx);
-                                                        passthrough.IsStringLiteral = stringLiteral.has_value()
-                                                            && stringLiteral->IsNarrow;
-                                                        passthrough.CxxParamLastUse = IsLastUseOfForeignCxxParam(
-                                                            compilerLLVM, ctx, passthrough);
-                                                        passthrough.UncopyableStructLastUse =
-                                                            IsLastUseOfUncopyableStruct(compilerLLVM, ctx, passthrough);
-                                                        return FinishAssignmentExpressionNamed(passthrough, savedOwned);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                if (auto* tuple = BareTupleLiteralCast(cast))
+                    return FinishAssignmentExpressionNamed(ParseTupleExpression(tuple), savedOwned);
+                // This fast path IS the only shape where a bare return-block call reaches the
+                // inliner, so forward the use unchanged. Any operator/value context takes the
+                // fallback below with ResultUse::Value.
+                auto passthrough = ParseCastExpression(cast, false, use);
+                auto stringLiteral = StringLiteralExpressionValue(ctx);
+                passthrough.IsStringLiteral = stringLiteral.has_value() && stringLiteral->IsNarrow;
+                passthrough.CxxParamLastUse = IsLastUseOfForeignCxxParam(compilerLLVM, ctx, passthrough);
+                passthrough.UncopyableStructLastUse =
+                    IsLastUseOfUncopyableStruct(compilerLLVM, ctx, passthrough);
+                return FinishAssignmentExpressionNamed(passthrough, savedOwned);
             }
         }
         // The statement parser has a dedicated `_ = expr` discard arm, but a lambda expression
@@ -924,57 +873,10 @@ LLVMBackend::NamedVariable MainListener::ParseAssignmentExpressionNamedBody(CFla
         if (!HasAssignmentOperator(ctx))
         {
             auto* cond = ctx->conditionalExpression();
-            auto* ors = cond != nullptr ? cond->logicalOrExpression() : nullptr;
-            if (cond != nullptr && cond->Question() == nullptr && cond->QuestionQuestion() == nullptr
-                && ors != nullptr && ors->logicalAndExpression().size() == 1)
-            {
-                auto* andExpr = ors->logicalAndExpression(0);
-                if (andExpr->inclusiveOrExpression().size() == 1)
-                {
-                    auto* inclusive = andExpr->inclusiveOrExpression(0);
-                    if (inclusive->exclusiveOrExpression().size() == 1)
-                    {
-                        auto* exclusive = inclusive->exclusiveOrExpression(0);
-                        if (exclusive->andExpression().size() == 1)
-                        {
-                            auto* andBit = exclusive->andExpression(0);
-                            if (andBit->equalityExpression().size() == 1)
-                            {
-                                auto* equality = andBit->equalityExpression(0);
-                                if (equality->typeCheckExpression().size() == 1)
-                                {
-                                    auto* typeCheck = equality->typeCheckExpression(0);
-                                    if (typeCheck->Is().empty() && typeCheck->As().empty())
-                                    {
-                                        auto* relational = typeCheck->relationalExpression();
-                                        if (relational->spaceshipExpression().size() == 1
-                                            && relational->spaceshipExpression(0)->Spaceship() == nullptr
-                                            && relational->spaceshipExpression(0)->shiftExpression().size() == 1)
-                                        {
-                                            auto* shift = relational->spaceshipExpression(0)->shiftExpression(0);
-                                            if (shift->additiveExpression().size() == 1)
-                                            {
-                                                auto* additive = shift->additiveExpression(0);
-                                                if (additive->multiplicativeExpression().size() == 1)
-                                                {
-                                                    auto* multiplicative = additive->multiplicativeExpression(0);
-                                                    if (multiplicative->castExpression().size() == 1)
-                                                    {
-                                                        auto* cast = multiplicative->castExpression(0);
-                                                        if (auto* tuple = BareTupleLiteralCast(cast))
-                                                            return FinishAssignmentExpressionNamed(
-                                                                ParseTupleExpression(tuple), savedOwned);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            if (cond != nullptr && cond->children.size() == 1)
+                if (auto* cast = SoleCastOperandOf(cond->children.front()))
+                    if (auto* tuple = BareTupleLiteralCast(cast))
+                        return FinishAssignmentExpressionNamed(ParseTupleExpression(tuple), savedOwned);
         }
         // Fall back: call ParseConditionalExpression directly (when no assignment) so we can
         // recover the isUnsigned flag from TypedValue and synthesize the TypeName for Upconvert.
@@ -1040,17 +942,17 @@ LLVMBackend::NamedVariable MainListener::ParseAssignmentExpressionNamedBody(CFla
                     result.BaseType = result.Primary->getType();
                     const bool voidCompositeJoin = (inCallArgument_ || inCxxCallArgument_)
                         && joinShape.hasSourceType
-                        && joinShape.sourceType.Pointer
-                        && joinShape.sourceType.TypeName == "void"
-                        && joinShape.sourceType.ValuePointerDepth() == 1;
+                        && joinShape.sourceType.get().Pointer
+                        && joinShape.sourceType.get().TypeName == "void"
+                        && joinShape.sourceType.get().ValuePointerDepth() == 1;
                     if (joinShape.value == result.Primary && joinShape.hasSourceType
                         && (result.TypeAndValue.TypeName.empty() || voidCompositeJoin))
                         result.TypeAndValue = joinShape.sourceType;
                     // A C enumerator (or a join of them) keeps its own int reading (RegisterCEnums).
                     auto enumBackingOf = [&](const std::string& enumKey) {
-                        return tv.hasSourceType && !tv.sourceType.EnumBacking.empty()
-                                && compilerLLVM->ResolveEnumTypeName(tv.sourceType.TypeName) == enumKey
-                            ? tv.sourceType.EnumBacking : compilerLLVM->GetEnumBackingType(enumKey);
+                        return tv.hasSourceType && !tv.sourceType.get().EnumBacking.get().empty()
+                                && compilerLLVM->ResolveEnumTypeName(tv.sourceType.get().TypeName) == enumKey
+                            ? tv.sourceType.get().EnumBacking.get() : compilerLLVM->GetEnumBackingType(enumKey);
                     };
                     if (std::string enumKey = compilerLLVM->ResolveEnumTypeName(tv.sourceTypeName);
                         !enumKey.empty() && compilerLLVM->importedEnumTypes_.count(enumKey) != 0)
@@ -1083,7 +985,7 @@ LLVMBackend::NamedVariable MainListener::ParseAssignmentExpressionNamedBody(CFla
                         const bool ternaryJoin = condCtx->Question() != nullptr
                             || condCtx->QuestionQuestion() != nullptr;
                         llvm::Type* joinedArmType = ternaryJoin && joinShape.hasSourceType
-                            && !joinShape.sourceType.Pointer && !joinShape.sourceType.TypeName.empty()
+                            && !joinShape.sourceType.get().Pointer && !joinShape.sourceType.get().TypeName.empty()
                             ? compilerLLVM->GetType(joinShape.sourceType) : nullptr;
                         const bool armNamed = joinedArmType != nullptr && joinedArmType->isIntegerTy()
                             && joinedArmType->getIntegerBitWidth() == bits;
@@ -1272,14 +1174,14 @@ LLVMBackend::NamedVariable MainListener::ParseAssignmentExpressionNamedBody(CFla
                 if (pointerDepth == 0 && declExpectedType.Pointer)
                     pointerDepth = declExpectedType.ValuePointerDepth();
                 if (pointerDepth == 0 && joinShape.hasSourceType)
-                    pointerDepth = joinShape.sourceType.ValuePointerDepth();
+                    pointerDepth = joinShape.sourceType.get().ValuePointerDepth();
                 if (pointerDepth == 0) pointerDepth = joinShape.pointerDepth;
                 const uint32_t pointeeBits = pointerDepth > 0
                     ? LLVMBackend::TypeAndValue::ConstBitsBelow(pointerDepth)
                     : joinShape.cxxPointeeConstMask;
                 int sourceDepth = joinShape.pointerDepth;
-                if (sourceDepth == 0 && joinShape.hasSourceType && joinShape.sourceType.Pointer)
-                    sourceDepth = joinShape.sourceType.ValuePointerDepth();
+                if (sourceDepth == 0 && joinShape.hasSourceType && joinShape.sourceType.get().Pointer)
+                    sourceDepth = joinShape.sourceType.get().ValuePointerDepth();
                 if (sourceDepth == 0) sourceDepth = pointerDepth;
                 const uint32_t rebasedMask = LLVMBackend::TypeAndValue::RebasePointeeConstMask(
                     joinShape.cxxPointeeConstMask, sourceDepth, pointerDepth);
@@ -1309,9 +1211,9 @@ LLVMBackend::NamedVariable MainListener::ParseAssignmentExpressionNamedBody(CFla
                 AdoptWrapperProvenance(result, lastRedundantAsNamed_);
             }
             if (joinShape.value == result.Primary && joinShape.hasSourceType
-                && !joinShape.sourceType.Pointer && CxxTernaryArmConst(joinShape.sourceType))
-                result.TypeAndValue.ConstMask |= joinShape.sourceType.ConstMask != 0
-                    ? joinShape.sourceType.ConstMask : 1u;
+                && !joinShape.sourceType.get().Pointer && CxxTernaryArmConst(joinShape.sourceType.get()))
+                result.TypeAndValue.ConstMask |= joinShape.sourceType.get().ConstMask != 0
+                    ? joinShape.sourceType.get().ConstMask : 1u;
             result.CxxParamLastUse = IsLastUseOfForeignCxxParam(compilerLLVM, ctx, result);
             result.UncopyableStructLastUse = IsLastUseOfUncopyableStruct(compilerLLVM, ctx, result);
             lastRedundantAsCtx_ = nullptr;
@@ -1512,7 +1414,7 @@ std::string MainListener::DescribeBoxedSourceOwner(llvm::Value* dataPtr,
             || nv->TypeAndValue.IsUnique || isCoreUniqueValue)
         {
             std::string field = nv->TypeAndValue.VariableName.empty()
-                ? nv->CallerName : nv->TypeAndValue.VariableName;
+                ? nv->CallerName.get() : nv->TypeAndValue.VariableName;
             std::string owner = compilerLLVM->GetCurrentFunctionName();
             if (auto dot = owner.find('.'); dot != std::string::npos) owner = owner.substr(0, dot);
             else if (!owner.empty() && owner[0] == '~') owner = owner.substr(1);
@@ -1580,7 +1482,7 @@ std::string MainListener::JoinArmsKeepOwner(llvm::Value* joined,
                 LLVMBackend::NamedVariable fieldOwner = fieldRead->Variable;
                 fieldOwner.JoinKeepsOwner = true;
                 fieldOwner.JoinKeepsOwnerSource = owner;
-                fieldOwner.JoinKeepsOwnerSlots = { arm };
+                fieldOwner.JoinKeepsOwnerSlots.mut() = { arm };
                 compilerLLVM->RegisterStoredPointerJoinOwnerValue(arm, fieldOwner);
                 proved = true;
                 continue;
@@ -4508,7 +4410,7 @@ bool MainListener::RejectUniqueArrayMoveIntoPointer(antlr4::ParserRuleContext* c
             return false;
         if (!(rhs.IsMove || rhsNV.IsExplicitMove)) return false;
         if (!(rhs.IsUnique || Compiler()->IsCoreUniqueType(rhs.TypeName))) return false;
-        const std::string name = rhsNV.CallerName.empty() ? rhs.VariableName : rhsNV.CallerName;
+        const std::string name = rhsNV.CallerName.get().empty() ? rhs.VariableName : rhsNV.CallerName.get();
         LogErrorContext(ctx, std::format(
             "cannot move unique array '{}' into a pointer - a pointer does not own the array; "
             "borrow its first element with '&{}[0]'", name, name));
@@ -4645,7 +4547,7 @@ bool MainListener::RejectArrayViewElementMismatch(antlr4::ParserRuleContext* ctx
         std::string srcElement;
         // The function-value flag lives on the original argument; a loaded view does not carry it.
         auto source = rhsNV.TypeAndValue;
-        if (rhsNV.HasOriginalArgumentType && rhsNV.OriginalArgumentType.IsFunctionPointer)
+        if (rhsNV.HasOriginalArgumentType && rhsNV.OriginalArgumentType.get().IsFunctionPointer)
             source.IsFunctionPointer = true;
         if (!Compiler()->ArrayViewElementMismatch(target, source, destElement, srcElement))
             return false;
@@ -4768,7 +4670,7 @@ static bool OwnedOrNullArms(antlr4::tree::ParseTree* node, bool& sawNew)
         if (conditional->Question() != nullptr)
             return OwnedOrNullArms(conditional->expression(), sawNew)
                 && OwnedOrNullArms(conditional->conditionalExpression(), sawNew);
-        return OwnedOrNullArms(conditional->logicalOrExpression(), sawNew);
+        return OwnedOrNullArms(operatorlevel::FirstOperand(conditional), sawNew);
     }
     if (auto* ctx = TreeAs<antlr4::ParserRuleContext>(node))
     {
@@ -6237,7 +6139,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                             operatorRightNV.TypeAndValue.TypeName,
                             0, false,
                             namedVar.CallerName.empty() ? namedVar.TypeAndValue.VariableName
-                                : namedVar.CallerName,
+                                : namedVar.CallerName.get(),
                             namedVar.FieldName, namedVar.IsElementAccess,
                             {}, {}, false, namedVar.ConditionalMoveSources, {},
                             operatorRightNV.TypeAndValue.PointeeConstBit()
@@ -6253,7 +6155,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                     std::set<std::string> declaredLinkages;
                     if (auto record = compiler->cxxRecordEntries_.find(prvalueTypeName);
                         record != compiler->cxxRecordEntries_.end())
-                        for (const auto& member : record->second.members)
+                        for (const auto& member : Pin(record->second.members))
                             if (member.name == "operator=" && !member.isImplicit
                                 && !member.isDeleted && member.bindRefusal.empty())
                                 declaredLinkages.insert(member.linkageName);
@@ -6268,6 +6170,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                     // Restored by key: the overload call may insert and rehash the table.
                     auto restore = [&]() {
                         compiler->functionTable[lookupName] = std::move(original);
+                        compiler->RecordFunctionSymbols(lookupName);
                     };
                     try
                     {
@@ -7871,7 +7774,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                         const std::string movePath = LLVMBackend::FieldMoveKey(namedVar);
                         if (!movePath.empty())
                         {
-                            movedf::ReviveFieldPath(namedVar.MovedFields, movePath);
+                            movedf::ReviveFieldPath(namedVar.MovedFields.mut(), movePath);
                             if (!namedVar.CallerName.empty())
                                 compiler->MarkVariableFieldUnmoved(namedVar.CallerName, movePath);
                         }
@@ -8027,7 +7930,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                 // The LHS as written, not CallerName - on a field receiver ('u.a') CallerName is
                 // just the base variable, and the suggested remedy would name the wrong thing.
                 std::string lhsName = unaryCtx != nullptr && !unaryCtx->getText().empty()
-                    ? unaryCtx->getText() : namedVar.CallerName;
+                    ? unaryCtx->getText() : namedVar.CallerName.get();
                 if (auto stringLiteral = StringLiteralExpressionValue(assignCtx);
                     stringLiteral.has_value() && stringLiteral->IsNarrow)
                     LogErrorContext(unaryCtx, std::format(
@@ -8078,7 +7981,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                 && !compiler->IsCxxMutableFieldAccess(destination))
             {
                 std::string lhsName = unaryCtx != nullptr && !unaryCtx->getText().empty()
-                    ? unaryCtx->getText() : namedVar.CallerName;
+                    ? unaryCtx->getText() : namedVar.CallerName.get();
                 if (compiler->cGlobalSymbols_.count(constGlobal->getName().str()) != 0)
                     LogErrorContext(unaryCtx, std::format(
                         "cannot assign to '{}': it is a const C object, so its storage is read-only. "
@@ -8263,7 +8166,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                 const std::string movePath = LLVMBackend::FieldMoveKey(namedVar);
                 if (operatorText != "=" || coalesceResume != nullptr || movePath.empty())
                     return;
-                movedf::ReviveFieldPath(namedVar.MovedFields, movePath);
+                movedf::ReviveFieldPath(namedVar.MovedFields.mut(), movePath);
                 if (!namedVar.CallerName.empty())
                     compiler->MarkVariableFieldUnmoved(namedVar.CallerName, movePath);
             };
@@ -8508,8 +8411,8 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                     {
                         assignmentResult->ChainedAssignSlot = destination;
                         assignmentResult->ChainedAssignName = !namedVar.CallerName.empty()
-                            ? namedVar.CallerName
-                            : !namedVar.FieldName.empty() ? namedVar.FieldName
+                            ? namedVar.CallerName.get()
+                            : !namedVar.FieldName.get().empty() ? namedVar.FieldName.get()
                             : namedVar.TypeAndValue.VariableName;
                         if (llvm::isa<llvm::GetElementPtrInst>(destination))
                         {
@@ -8533,7 +8436,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                             assignmentResult->IsAliasBorrow = namedVar.IsAliasBorrow;
                             assignmentResult->PointsToBorrowedAddress = namedVar.PointsToBorrowedAddress;
                             assignmentResult->ChainedAssignThisPath = namedVar.RootIsBorrowedThisField
-                                ? namedVar.ThisFieldPath : std::string();
+                                ? namedVar.ThisFieldPath.get() : std::string();
                         }
                     }
                     if (chainMiddleAdoptsInConditionalArm && assignmentResult != nullptr)
@@ -8642,8 +8545,8 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                 && IsNullptrLiteralExpressionTree(assignCtx))
             {
                 const std::string targetName = !namedVar.FieldName.empty()
-                    ? namedVar.FieldName
-                    : !namedVar.CallerName.empty() ? namedVar.CallerName
+                    ? namedVar.FieldName.get()
+                    : !namedVar.CallerName.get().empty() ? namedVar.CallerName.get()
                     : namedVar.TypeAndValue.VariableName;
                 LogErrorContext(assignCtx, std::format(
                     "cannot initialize string '{}' from nullptr", targetName));
@@ -8816,7 +8719,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
             {
                 const std::string parameter = rightNV.ChainedAssignName.empty()
                     ? compiler->FindVariableNameByStorage(rightNV.ChainedAssignSlot)
-                    : rightNV.ChainedAssignName;
+                    : rightNV.ChainedAssignName.get();
                 LogErrorContext(assignCtx, std::format(
                     "cannot store borrowed parameter '{}' into unique field '{}'",
                     parameter, DescribeUniqueFieldOwner(namedVar)));
@@ -9074,7 +8977,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                         : compiler->FindLiveNamedVariable(rightNV.CallerName);
                 const std::string sourceName = rightNV.CallerName.empty()
                     ? compiler->FindVariableNameByStorage(rightNV.Storage)
-                    : rightNV.CallerName;
+                    : rightNV.CallerName.get();
                 compiler->RecordUniqueOwnerLoopSink(rightNV,
                     SpellType(*compiler, namedVar.TypeAndValue), namedVar.CallerName, true, false);
                 rightNV.IsOwning = false;
@@ -9088,7 +8991,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                 assignmentBorrowOrigin = sourceBinding != nullptr
                     && sourceBinding->BorrowsOwningLocal
                     && !sourceBinding->OwningLocalOrigin.empty()
-                    ? sourceBinding->OwningLocalOrigin : sourceName;
+                    ? sourceBinding->OwningLocalOrigin.get() : sourceName;
                 assignmentBorrowStorage = sourceBinding != nullptr
                     && sourceBinding->BorrowsOwningLocal
                     && sourceBinding->OwningLocalStorage != nullptr
@@ -9145,9 +9048,9 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                 // Same door, C++ axis: a const C++ object's address into a mutable record pointer slot.
                 if (const std::string slotKind = ConstPointeeSlotKind(destination); !slotKind.empty())
                     RejectConstRecordPointeeStore(ctx, namedVar.TypeAndValue, rightNV, slotKind,
-                        !namedVar.FieldName.empty() ? namedVar.FieldName
+                        !namedVar.FieldName.get().empty() ? namedVar.FieldName.get()
                             : !namedVar.TypeAndValue.VariableName.empty()
-                                ? namedVar.TypeAndValue.VariableName : namedVar.CallerName);
+                                ? namedVar.TypeAndValue.VariableName : namedVar.CallerName.get());
                 const bool stackBorrowValueSlot = NamedVarIsString(namedVar)
                     || NamedVarIsStringView(namedVar);
                 const bool sameScopeStackBorrowLocal = stackBorrowValueSlot
@@ -9198,7 +9101,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                         compiler->NoteDynamicSlotBorrow(namedVar.CallerName, namedVar, nullptr);
                     else if (structSource != nullptr && !structSource->BorrowedAddressFields.empty())
                         compiler->NoteDynamicSlotBorrow(namedVar.CallerName, namedVar,
-                            &structSource->BorrowedAddressFields);
+                            &structSource->BorrowedAddressFields.get());
                 }
                 else if (slotStore && !namedVar.CallerName.empty())
                 {
@@ -9885,7 +9788,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                             return finishStore(right);
                     }
                     const std::string fieldName = namedVar.FieldName.empty()
-                        ? namedVar.TypeAndValue.VariableName : namedVar.FieldName;
+                        ? namedVar.TypeAndValue.VariableName : namedVar.FieldName.get();
                     RejectRawHeapArrayIntoUniqueField(
                         rightNV, namedVar.TypeAndValue, fieldName, ctx);
                 }
@@ -9904,7 +9807,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                 {
                     const std::string uniqueType = SpellType(*compiler, namedVar.TypeAndValue);
                     const std::string destName = namedVar.CallerName.empty()
-                        ? namedVar.TypeAndValue.VariableName : namedVar.CallerName;
+                        ? namedVar.TypeAndValue.VariableName : namedVar.CallerName.get();
                     if (destinationIsField)
                         LogErrorContext(ctx, std::format(
                             "cannot assign borrowed value '{}' to unique field '{}' - the source "
@@ -9931,7 +9834,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                     {
                         const std::string uniqueType = SpellType(*compiler, namedVar.TypeAndValue);
                         const std::string destName = namedVar.CallerName.empty()
-                            ? namedVar.TypeAndValue.VariableName : namedVar.CallerName;
+                            ? namedVar.TypeAndValue.VariableName : namedVar.CallerName.get();
                         LogErrorContext(ctx, std::format(
                             "cannot reset {} '{}' from a borrowed value - the source still owns it; "
                             "use 'new', a 'move' expression, or a move-returning call",
@@ -9970,7 +9873,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                     std::string uniqueType = SpellType(*compiler, namedVar.TypeAndValue);
                     while (uniqueType.ends_with("*")) uniqueType.pop_back();
                     const std::string destName = namedVar.CallerName.empty()
-                        ? namedVar.TypeAndValue.VariableName : namedVar.CallerName;
+                        ? namedVar.TypeAndValue.VariableName : namedVar.CallerName.get();
                     LogErrorContext(ctx, std::format(
                         "cannot initialize {} '{}' from borrowed value '{}' - the source still owns it; "
                         "use 'new', a 'move' expression, or a move-returning call",
@@ -10084,7 +9987,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                     // A slot of a desugared `unique T* f[N]` keeps the ARRAY wording the builtin
                     // array leg gives, so the element is still named as an element.
                     std::string slot = namedVar.FieldName.empty() && !namedVar.CallerName.empty()
-                        ? namedVar.CallerName : DescribeUniqueFieldOwner(namedVar);
+                        ? namedVar.CallerName.get() : DescribeUniqueFieldOwner(namedVar);
                     RejectNonHeapAddressIntoUnique(
                         namedVar.IsElementAccess
                             ? std::format("an element of unique array '{}'", slot)
@@ -10112,7 +10015,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                         && compiler->OwningLocalCopyStillAliases(rightNV)))
                     {
                         const std::string copyName = joinCopy != nullptr
-                            ? compiler->FindVariableNameByStorage(joinCopy->Storage) : rightNV.CallerName;
+                            ? compiler->FindVariableNameByStorage(joinCopy->Storage) : rightNV.CallerName.get();
                         const std::string ownerName = joinCopy != nullptr
                             ? joinCopy->OwningLocalOrigin : rightNV.OwningLocalOrigin;
                         LogErrorContext(ctx, std::format(
@@ -10133,10 +10036,10 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                     {
                         // A field source is named by its path (`hp->raw`), not by the holder it hangs off.
                         std::string sourceName = !rightNV.FieldName.empty() && !rightNV.FieldPathText.empty()
-                            ? rightNV.FieldPathText
+                            ? rightNV.FieldPathText.get()
                             : !rightNV.CallerName.empty()
-                            ? rightNV.CallerName
-                            : !rightNV.FieldName.empty() ? rightNV.FieldName
+                            ? rightNV.CallerName.get()
+                            : !rightNV.FieldName.get().empty() ? rightNV.FieldName.get()
                             : rightNV.TypeAndValue.VariableName;
                         const std::string& ownerSource = sourceJoinKeepsOwner
                             ? rightNV.JoinKeepsOwnerSource : source->JoinKeepsOwnerSource;
@@ -10207,7 +10110,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                     std::string uniqueType = SpellType(*compiler, namedVar.TypeAndValue);
                     while (uniqueType.ends_with("*")) uniqueType.pop_back();
                     const std::string srcName = rightNV.CallerName.empty()
-                        ? std::string() : rightNV.CallerName;
+                        ? std::string() : rightNV.CallerName.get();
                     if (srcName.empty())
                         LogErrorContext(ctx, std::format(
                             "cannot reset {} '{}' from a borrowed value - the source still owns it; "
@@ -10387,7 +10290,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                         RejectRawHeapArrayIntoUniqueLocal(
                             rightNV, namedVar.TypeAndValue,
                             namedVar.CallerName.empty() ? namedVar.TypeAndValue.VariableName
-                                                        : namedVar.CallerName, ctx);
+                                                        : namedVar.CallerName.get(), ctx);
                     if (uniquePointerJoinOwns)
                         compiler->ConsumeOwningLocalJoinArms(right, true, destination);
                     if (destinationIsField && rightNV.IsOwning
@@ -10435,7 +10338,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                     std::string uniqueType = SpellType(*compiler, namedVar.TypeAndValue);
                     while (uniqueType.ends_with("*")) uniqueType.pop_back();
                     std::string name = namedVar.CallerName.empty()
-                        ? namedVar.TypeAndValue.VariableName : namedVar.CallerName;
+                        ? namedVar.TypeAndValue.VariableName : namedVar.CallerName.get();
                     if (name.empty() && unaryCtx != nullptr)
                         name = unaryCtx->getText();
                     if (destinationIsField)
@@ -10607,7 +10510,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                 std::string funcName = assignCtx->getText();
                 int expectedParams = (int)namedVar.TypeAndValue.FuncPtrParams.size();
                 if (llvm::isa<llvm::Function>(right))
-                    if (auto* correctFn = compiler->GetFunctionForFuncPtr(funcName, expectedParams, &namedVar.TypeAndValue.FuncPtrParams, &namedVar.TypeAndValue, /*compareReturnOwnership*/ true))
+                    if (auto* correctFn = compiler->GetFunctionForFuncPtr(funcName, expectedParams, &namedVar.TypeAndValue.FuncPtrParams.get(), &namedVar.TypeAndValue, /*compareReturnOwnership*/ true))
                         right = correctFn;
                 if (auto* fn = llvm::dyn_cast<llvm::Function>(right))
                 {
@@ -10629,7 +10532,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                 && !rightNV.CallerName.empty())
             {
                 int expectedParams = (int)namedVar.TypeAndValue.FuncPtrParams.size();
-                llvm::Function* genericFn = compiler->GetFunctionForFuncPtr(rightNV.CallerName, expectedParams, &namedVar.TypeAndValue.FuncPtrParams, &namedVar.TypeAndValue, /*compareReturnOwnership*/ true);
+                llvm::Function* genericFn = compiler->GetFunctionForFuncPtr(rightNV.CallerName.get(), expectedParams, &namedVar.TypeAndValue.FuncPtrParams.get(), &namedVar.TypeAndValue, /*compareReturnOwnership*/ true);
                 if (genericFn)
                 {
                     VerifyFuncPtrAssignmentMoveFlags(rightNV.CallerName, namedVar.TypeAndValue, ctx);
@@ -10770,7 +10673,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
             if (operatorText == "=" && (rightNV.IsBonded || rightNV.ContainsBondedClosure
                                           || compiler->lastCallIsBonded))
             {
-                const auto& bondedSources = rightNV.IsBonded ? rightNV.BondedSources : compiler->lastCallBondedSources;
+                const auto& bondedSources = rightNV.IsBonded ? rightNV.BondedSources.get() : compiler->lastCallBondedSources;
                 if (rightNV.ContainsBondedClosure)
                     LogErrorContext(ctx,
                         "bonded value cannot be stored in a struct field or through a pointer - bond lifetime would be untrackable");
@@ -11310,7 +11213,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                     // `*this op= x` in a derived [cpp] struct: the protected member check sees the
                     // current object, as the binary operand path reports it.
                     const std::string& lhsSource = namedVar.CallerName.empty()
-                        ? namedVar.TypeAndValue.VariableName : namedVar.CallerName;
+                        ? namedVar.TypeAndValue.VariableName : namedVar.CallerName.get();
                     auto emitCompound = [&]() {
                         return TryBinaryOperatorOverload(
                             left, operatorText, right, ctx, namedVar.BaseType,
@@ -12346,7 +12249,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
             {
                 const auto* copyBind = compiler->FindVariableByStorage(rightNV.Storage);
                 std::string srcName = rightNV.CallerName.empty()
-                    ? rightNV.TypeAndValue.VariableName : rightNV.CallerName;
+                    ? rightNV.TypeAndValue.VariableName : rightNV.CallerName.get();
                 if (srcName.empty()) srcName = "<expr>";
                 if (copyBind != nullptr && compiler->OwningLocalCopyStillAliases(*copyBind))
                 {
@@ -12668,9 +12571,9 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                 if (rawPointerDestinationType != nullptr)
                 {
                     std::string destinationName = !namedVar.FieldName.empty()
-                        ? namedVar.FieldName
+                        ? namedVar.FieldName.get()
                         : namedVar.IsElementAccess ? "array element"
-                        : !namedVar.CallerName.empty() ? namedVar.CallerName
+                        : !namedVar.CallerName.get().empty() ? namedVar.CallerName.get()
                         : !rawPointerDestinationType->VariableName.empty()
                             ? rawPointerDestinationType->VariableName : std::string();
                     if (destinationName.empty())
@@ -13215,7 +13118,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                 if (destIsStructField || destIsUniqueFieldSlot)
                 {
                     const std::string fieldName = namedVar.FieldName.empty()
-                        ? namedVar.TypeAndValue.VariableName : namedVar.FieldName;
+                        ? namedVar.TypeAndValue.VariableName : namedVar.FieldName.get();
                     RejectRawHeapArrayIntoUniqueField(
                         rightNV, namedVar.TypeAndValue, fieldName, ctx);
                 }
@@ -13345,7 +13248,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                 && LLVMBackend::IsProvableNonHeapAddress(right))
             {
                 std::string slot = namedVar.FieldName.empty() && !namedVar.CallerName.empty()
-                    ? namedVar.CallerName : DescribeUniqueFieldOwner(namedVar);
+                    ? namedVar.CallerName.get() : DescribeUniqueFieldOwner(namedVar);
                 RejectNonHeapAddressIntoUnique(
                     std::format("an element of unique array '{}'", slot), ctx);
                 return finishStore(right);
@@ -13405,7 +13308,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                             .TypeName = namedVar.TypeAndValue.TypeName }));
                     const std::string destName = namedVar.CallerName.empty()
                         ? unaryCtx == nullptr ? std::string("array element") : unaryCtx->getText()
-                        : namedVar.CallerName;
+                        : namedVar.CallerName.get();
                     const std::string sourceName = borrowedParamCall.empty()
                         ? compiler->BorrowedSourceDiagnosticName(rightNV) : borrowedParamCall;
                     if (sourceName.empty())
@@ -13501,14 +13404,14 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                     // frames, so recover its SOURCE spelling by storage identity, never the
                     // llvm value name (which carries uniquifying suffixes).
                     std::string destName = namedVar.CallerName.empty()
-                        ? compiler->FindVariableNameByStorage(destination) : namedVar.CallerName;
+                        ? compiler->FindVariableNameByStorage(destination) : namedVar.CallerName.get();
                     if (destName.empty())
                         for (const auto& [gName, gVar] : compiler->globalNamedVariable)
                             if (gVar == destination) { destName = gName; break; }
                     RejectBorrowIntoUniqueLocal(srcDesc, BorrowedOriginRoot(origin), srcIsField,
                                                 destName, false, ctx,
                                                 rightNV.BorrowedUniqueFieldViaCall
-                                                    ? rightNV.BorrowedUniqueField : std::string());
+                                                    ? rightNV.BorrowedUniqueField.get() : std::string());
                     return finishStore(right);
                 }
 
@@ -13529,7 +13432,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                         SpellType(*compiler, LLVMBackend::TypeAndValue{
                             .TypeName = namedVar.TypeAndValue.TypeName }));
                     const std::string destName = namedVar.CallerName.empty()
-                        ? namedVar.TypeAndValue.VariableName : namedVar.CallerName;
+                        ? namedVar.TypeAndValue.VariableName : namedVar.CallerName.get();
                     LogErrorContext(ctx, std::format(
                         "cannot reset {} '{}' from a borrowed value - the source still owns it; "
                         "use 'new', a 'move' expression, or a move-returning call",
@@ -13776,12 +13679,12 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                     || rawResult != nullptr;
                 if (namedVar.FieldName.empty() && !namedVar.RootIsBorrowedThisField)
                     compiler->SetViewOfFixedArrayStorage(namedVar.CallerName.empty()
-                        ? namedVar.TypeAndValue.VariableName : namedVar.CallerName, false);
+                        ? namedVar.TypeAndValue.VariableName : namedVar.CallerName.get(), false);
                 if (compiler->HasArrayViewFieldLengthKey(namedVar))
                     compiler->SetArrayViewFieldLengthKnown(namedVar, known);
                 else if (namedVar.FieldName.empty() && !namedVar.RootIsBorrowedThisField)
                     compiler->SetRawArrayLengthState(namedVar.CallerName.empty()
-                        ? namedVar.TypeAndValue.VariableName : namedVar.CallerName,
+                        ? namedVar.TypeAndValue.VariableName : namedVar.CallerName.get(),
                         known, available, rightState.SourceParams);
             }
 
@@ -14047,7 +13950,7 @@ llvm::Value* MainListener::ParseAssignmentExpression(
                     || llvm::isa<llvm::GlobalVariable>(destination)))
             {
                 std::string sinkName = namedVar.CallerName.empty()
-                    ? compiler->FindVariableNameByStorage(destination) : namedVar.CallerName;
+                    ? compiler->FindVariableNameByStorage(destination) : namedVar.CallerName.get();
                 if (sinkName.empty())
                     for (const auto& [globalName, globalStorage] : compiler->globalNamedVariable)
                         if (globalStorage == destination) { sinkName = globalName; break; }

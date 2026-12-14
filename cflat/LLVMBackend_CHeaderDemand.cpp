@@ -690,7 +690,7 @@ std::string LLVMBackend::CxxArithIdentityForArgument(const NamedVariable& arg,
         const bool floating = identityType != nullptr && identityType->isFloatingPointTy()
             && valueType->isFloatingPointTy()
             && identityType->getPrimitiveSizeInBits() > valueType->getPrimitiveSizeInBits();
-        return identityType == valueType || floating ? arg.CxxArithIdentity : std::string();
+        return identityType == valueType || floating ? arg.CxxArithIdentity.get() : std::string();
 }
 
 /*
@@ -1251,23 +1251,22 @@ std::vector<std::pair<std::string, std::string>> LLVMBackend::RetryTentativeCxxT
         return failures;
 }
 
-bool LLVMBackend::HasTentativeCxxTypeFor(const std::string& generatedTypeName) const
+std::unordered_set<std::string> LLVMBackend::TentativeCxxTypeNames() const
 {
+        std::unordered_set<std::string> names;
         for (const std::string& cflatName : cxxTentativeTypes_)
         {
             TypeSpelling type;
             if (!DemangleType(*this, cflatName, type)) continue;
-            std::function<bool(const TypeSpelling&)> containsGenerated =
-                [&](const TypeSpelling& current) {
-                    std::string name = MangleType(*this, current);
-                    while (!name.empty() && name.back() == '*') name.pop_back();
-                    if (name == generatedTypeName) return true;
-                    return std::any_of(current.args.begin(), current.args.end(),
-                                       containsGenerated);
-                };
-            if (containsGenerated(type)) return true;
+            std::function<void(const TypeSpelling&)> collect = [&](const TypeSpelling& current) {
+                std::string name = MangleType(*this, current);
+                while (!name.empty() && name.back() == '*') name.pop_back();
+                names.insert(std::move(name));
+                for (const auto& arg : current.args) collect(arg);
+            };
+            collect(type);
         }
-        return false;
+        return names;
 }
 
 /*
@@ -1604,6 +1603,22 @@ void LLVMBackend::DropKnownCxxInstantiationFailures(
         noViableAtRequest = kept.front()->noViableAtRequest;
 }
 
+// "|P<hash>" of the failed instantiations so far, empty while there are none.
+const std::string& LLVMBackend::CxxFailedInstantiationsDigest()
+{
+        if (cxxFailedInstantiationsDigestCount_ == cxxFailedInstantiations_.size())
+            return cxxFailedInstantiationsDigest_;
+        std::vector<const std::string*> sorted;
+        sorted.reserve(cxxFailedInstantiations_.size());
+        for (const std::string& key : cxxFailedInstantiations_) sorted.push_back(&key); // order-free: sorted next
+        std::ranges::sort(sorted, {}, [](const std::string* key) -> const std::string& { return *key; });
+        std::string joined;
+        for (const std::string* key : sorted) (joined += *key) += '\x1f';
+        cxxFailedInstantiationsDigest_ = "|P" + std::to_string(HashWrapperKey(joined));
+        cxxFailedInstantiationsDigestCount_ = cxxFailedInstantiations_.size();
+        return cxxFailedInstantiationsDigest_;
+    }
+
 std::string LLVMBackend::CheckCxxDemand(const std::string& symbol)
 {
         if (symbol.empty()) return {};
@@ -1634,14 +1649,8 @@ std::string LLVMBackend::CheckCxxDemand(const std::string& symbol)
         // symbol that keeps the same name in another program, so it is part of the file key.
         std::string generatedSource;
         if (!generatedCxxRecords_.empty())
-            for (const auto& [name, record] : cxxRecordEntries_)
-                if (std::any_of(record.members.begin(), record.members.end(), [&](const auto& member) {
-                        return member.linkageName == symbol;
-                    }))
-                {
-                    generatedSource = GeneratedCxxPrefixForSpelling(record.canonicalCtype);
-                    break;
-                }
+            if (const auto records = CxxRecordsWithMemberLinkage(symbol); !records.empty())
+                generatedSource = GeneratedCxxPrefixForSpelling(records.front()->second.canonicalCtype);
         struct VerdictEntry
         {
             std::string groupKey;
@@ -1654,15 +1663,7 @@ std::string LLVMBackend::CheckCxxDemand(const std::string& symbol)
          * (priorDigest): an earlier failure can drop an overload and change what the body selects.
          * Only a failure-free "ok" or refusal lives under the bare symbol.
          */
-        auto priorDigest = [&]() -> std::string {
-            if (cxxFailedInstantiations_.empty()) return {};
-            std::vector<std::string> sorted(cxxFailedInstantiations_.begin(),
-                                            cxxFailedInstantiations_.end());
-            std::sort(sorted.begin(), sorted.end());
-            std::string joined;
-            for (const std::string& key : sorted) joined += key + '\x1f';
-            return "|P" + std::to_string(HashWrapperKey(joined));
-        };
+        auto priorDigest = [&]() -> const std::string& { return CxxFailedInstantiationsDigest(); };
         auto adopt = [&](const CxxVerdictFile& file, const std::string& slot,
                          const std::string& verdict) {
             cxxBodyChecks_[symbol] = verdict;
@@ -1688,7 +1689,7 @@ std::string LLVMBackend::CheckCxxDemand(const std::string& symbol)
                     return true;
                 }
             }
-            const std::string digest = priorDigest();
+            const std::string& digest = priorDigest();
             if (digest.empty()) return false;
             auto found = file.known.find(symbol + digest);
             if (found == file.known.end() || found->second.empty()) return false;
@@ -2035,7 +2036,7 @@ void LLVMBackend::RefuseCxxDemandMember(const std::string& symbol, const std::st
             "(clang reported an error inside the body it generated)";
         const std::string cause = error.starts_with("clang: ") ? error.substr(7) : error;
         for (auto& [name, record] : cxxRecordEntries_)
-            for (auto& member : record.members)
+            for (auto& member : record.members.mut())
                 if (member.linkageName == symbol
                     && member.kind == cflat_cinterop::RawCxxMember::Constructor)
                 {
@@ -2046,7 +2047,7 @@ void LLVMBackend::RefuseCxxDemandMember(const std::string& symbol, const std::st
                     return;
                 }
         for (auto& [name, record] : cxxRecordEntries_)
-            for (auto& member : record.members)
+            for (auto& member : record.members.mut())
                 if (member.linkageName == symbol)
                 {
                     member.bindRefusal = reason;
@@ -4255,7 +4256,11 @@ void LLVMBackend::RegisterCxxFunctionTemplates(
             }
             if (t.kind == cflat_cinterop::RawFunctionTemplate::Free && group < cxxImportGroups_.size())
                 NoteCxxAnonTemplateClash(t, group);
-            auto& entries = cxxFunctionTemplates_[t.name];
+            auto& node = *cxxFunctionTemplates_.try_emplace(t.name).first;
+            auto& entries = node.second;
+            if (!t.memberName.empty()
+                && std::ranges::find(entries, t.memberName, &cflat_cinterop::RawFunctionTemplate::memberName) == entries.end())
+                cxxFunctionTemplatesByMember_[t.memberName].push_back(&node);
             /*
              * A named top-level ::tz hides an unnamed-namespace tz from qualified lookup. When the
              * name has an unnamed-namespace template, the wrapper calls it unqualified so both overload.
@@ -4675,7 +4680,7 @@ bool LLVMBackend::IsCxxMemberFunctionParameterByValue(const std::string& ownerTy
         auto record = cxxRecordEntries_.find(ownerType);
         if (record == cxxRecordEntries_.end()) return false;
         bool sawCandidate = false;
-        for (const auto& member : record->second.members)
+        for (const auto& member : Pin(record->second.members))
         {
             if (member.name != memberName
                 || member.kind != cflat_cinterop::RawCxxMember::Instance
@@ -4705,7 +4710,7 @@ bool LLVMBackend::IsCxxConstructorParameterByValue(const std::string& typeName,
         auto record = cxxRecordEntries_.find(typeName);
         if (record == cxxRecordEntries_.end() || !record->second.ctorTemplates.empty()) return false;
         bool sawCandidate = false;
-        for (const auto& member : record->second.members)
+        for (const auto& member : Pin(record->second.members))
         {
             if (member.kind != cflat_cinterop::RawCxxMember::Constructor
                 || member.variadic || member.requiresConstructorWrapper
@@ -4898,18 +4903,18 @@ std::string LLVMBackend::ResolveCxxFunctionTemplateName(const std::string& owner
             // when the CFlat owner is a concrete specialization such as `Owner$void`.
             const size_t specialization = candidate.find('$');
             const std::string ownerBase = candidate.substr(0, specialization);
-            for (const auto& [templateName, entries] : cxxFunctionTemplates_)
-                if (std::any_of(entries.begin(), entries.end(), [&](const auto& entry) {
+            for (const auto* node : CxxFunctionTemplatesOfMember(memberName))
+                if (std::any_of(node->second.begin(), node->second.end(), [&](const auto& entry) {
                         return entry.owner == ownerBase && entry.memberName == memberName;
                     }))
-                    return templateName;
+                    return node->first;
             if (ownerBase == "std.weak_ptr" && memberName == "owner_before")
-                for (const auto& [templateName, entries] : cxxFunctionTemplates_)
-                    if (std::any_of(entries.begin(), entries.end(), [&](const auto& entry) {
+                for (const auto* node : CxxFunctionTemplatesOfMember(memberName))
+                    if (std::any_of(node->second.begin(), node->second.end(), [&](const auto& entry) {
                             return entry.owner == "std.shared_ptr"
                                 && entry.memberName == memberName;
                         }))
-                        return templateName;
+                        return node->first;
             return {};
         };
 
@@ -4974,13 +4979,21 @@ bool LLVMBackend::HasCxxMemberOperatorTemplateAnyAccess(const std::string& owner
 
 bool LLVMBackend::HasCxxFunctionTemplateMemberName(const std::string& memberName) const
 {
-        for (const auto& item : cxxFunctionTemplates_)
-            if (std::any_of(item.second.begin(), item.second.end(), [&](const auto& entry) {
+        for (const auto* node : CxxFunctionTemplatesOfMember(memberName))
+            if (std::any_of(node->second.begin(), node->second.end(), [&](const auto& entry) {
                     return entry.kind != cflat_cinterop::RawFunctionTemplate::Free
                         && entry.memberName == memberName;
                 }))
                 return true;
         return false;
+}
+
+const std::vector<const LLVMBackend::CxxFunctionTemplateNode*>& LLVMBackend::CxxFunctionTemplatesOfMember(
+    const std::string& memberName) const
+{
+        static const std::vector<const CxxFunctionTemplateNode*> none;
+        const auto found = cxxFunctionTemplatesByMember_.find(memberName);
+        return found != cxxFunctionTemplatesByMember_.end() ? found->second : none;
 }
 
 bool LLVMBackend::IsCxxStaticOnlyFunctionTemplateMember(const std::string& owner,
@@ -5043,7 +5056,7 @@ std::string LLVMBackend::CxxBraceContainerElementSpelling(const std::string& par
         auto record = cxxRecordEntries_.find(containerType.TypeName);
         if (record == cxxRecordEntries_.end()) return {};
 
-        for (const auto& member : record->second.members)
+        for (const auto& member : Pin(record->second.members))
         {
             if (member.kind != cflat_cinterop::RawCxxMember::Constructor) continue;
             for (size_t i = 1; i < member.paramTypes.size(); ++i)
@@ -5087,7 +5100,7 @@ std::string LLVMBackend::CxxClassBraceListElement(const std::string& parameter)
         auto record = cxxRecordEntries_.find(containerType.TypeName);
         if (record == cxxRecordEntries_.end()) return {};
         std::string found;
-        for (const auto& member : record->second.members)
+        for (const auto& member : Pin(record->second.members))
         {
             if (member.kind != cflat_cinterop::RawCxxMember::Constructor
                 || member.paramTypes.size() < 2
@@ -5195,7 +5208,7 @@ bool LLVMBackend::CxxClassHasInitializerListConstructor(const std::string& typeN
         // Deleted or inaccessible constructors count too: the list path refuses them as clang does.
         const auto raw = cxxRecordEntries_.find(typeName);
         if (raw == cxxRecordEntries_.end()) return false;
-        for (const auto& m : raw->second.members)
+        for (const auto& m : Pin(raw->second.members))
             if (m.kind == cflat_cinterop::RawCxxMember::Constructor)
                 for (size_t parameter = 1; parameter < m.paramTypes.size(); ++parameter)
                     if (CxxBraceContainerKindOf(m.paramTypes[parameter]) == CxxBraceContainerKind::InitializerList)
@@ -5324,7 +5337,7 @@ std::string LLVMBackend::CxxBraceElementSpelling(const CxxBraceArgument& brace,
         auto cflatTypeOf = [&](const NamedVariable& arg) {
             if (IsCxxNullTypedArgument(arg)) return std::string("std.nullptr_t");
             std::string type = !arg.LiteralIdentity.empty()
-                ? arg.LiteralIdentity : arg.TypeAndValue.TypeName;
+                ? arg.LiteralIdentity.get() : arg.TypeAndValue.TypeName;
             bool pointer = arg.TypeAndValue.Pointer;
             llvm::Type* valueType = arg.Primary != nullptr ? arg.Primary->getType() : arg.BaseType;
             const std::string enumKey = ResolveEnumTypeName(arg.TypeAndValue.TypeName);
@@ -5410,7 +5423,7 @@ std::string LLVMBackend::CxxBraceElementIdentity(const NamedVariable& element) c
 {
         llvm::Type* valueType = element.Primary != nullptr ? element.Primary->getType()
                                                            : element.BaseType;
-        std::string type = !element.LiteralIdentity.empty() ? element.LiteralIdentity
+        std::string type = !element.LiteralIdentity.empty() ? element.LiteralIdentity.get()
                                                             : element.TypeAndValue.TypeName;
         const std::string enumKey = ResolveEnumTypeName(element.TypeAndValue.TypeName);
         const bool importedEnum = !enumKey.empty() && !IsCflatOnlyUnscopedEnum(enumKey);

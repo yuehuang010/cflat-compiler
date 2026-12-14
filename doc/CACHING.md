@@ -83,6 +83,8 @@ run, symbol, and LSP modes do not read or write these manifests.
   compiler_path.txt
   linker_paths_x64.json
   linker_paths_x86.json
+  parser_tables.bin
+  parser_tables.core.bin
   runtime\
     <hash>\
       core_win64.bc
@@ -91,6 +93,15 @@ run, symbol, and LSP modes do not read or write these manifests.
 
 The hash is derived from the modification times of the core `.cb` files. Any change to a
 core file produces a new hash and the old directory is ignored - it can be deleted safely.
+
+`parser_tables.bin` holds the parser's prediction tables, learned by parsing the core `.cb` files
+once. Without it every compile learns them again, about half of the compile time of an ordinary
+program. The file depends on the grammar only: one written by a compiler with another grammar, or a
+damaged one, is ignored, and the parser then learns as it goes. Re-run `--init` to write it again.
+
+A compile of a source that the tables do not cover adds what it learned to `parser_tables.bin`,
+so later compiles of that source are faster. Once the file has passed about 1.5 MB, the next one starts
+over from `parser_tables.core.bin`, the tables as `--init` wrote them. `--no-cache` never adds to it.
 
 ## `--init-local`: a cache next to the executable
 
@@ -319,7 +330,7 @@ before a result is stored, every declaration whose real file (where its text, or
 produced it, was expanded; a `#line` name does not count) the request's own includes - its headers
 plus the prologue's `<new>` - do not reach is dropped, so a type-request entry holds only what its
 key's headers declare.
-Each request entry has a `<key>.rq` marker naming its owner group and what the entry is valid
+Each request entry has a `<owner hash>-<key>.rq` marker naming its owner group and what the entry is valid
 for (header mtime and content hash). Storing a request prunes only the group's entries that no
 compile could load any more - other header contents - and only once their marker is ten minutes
 old, so a live entry is never deleted under a concurrent compile reading it, whichever cflat

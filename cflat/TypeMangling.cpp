@@ -58,10 +58,17 @@ struct TypeManglingAccess
             for (const auto& entry : g.mangledArityHints)
                 if (!entry.first.empty()) lengths.insert(entry.first.size());
             g.arityHintLengths.assign(lengths.begin(), lengths.end());
+            lengths.clear();
+            for (const auto& entry : g.mangledArityHints)
+                if (!entry.first.empty() && entry.first.find('$') == std::string::npos)
+                    lengths.insert(entry.first.size());
+            g.plainArityHintLengths.assign(lengths.begin(), lengths.end());
             g.arityHintLengthsFor = g.mangledArityHints.size();
         }
         std::string probe;
-        for (const size_t length : g.arityHintLengths)
+        // Only a '$'-free hint can prefix a '$'-free name.
+        const bool plain = remaining.find('$') == std::string_view::npos;
+        for (const size_t length : plain ? g.plainArityHintLengths : g.arityHintLengths)
         {
             if (length > remaining.size()) continue;
             probe.assign(remaining.substr(0, length));
@@ -702,7 +709,7 @@ std::string MangleFunctionType(const LLVMBackend& compiler,
         for (int i = 0; i < std::max(type.ValuePointerDepth(), 1); i++) result += ".p$";
     result += type.IsThinFnPtr() ? "cfn" : "fatfn";
     result += "$." + std::to_string(type.FuncPtrParams.size()) + "$"
-           + MangleFunctionComponent(compiler, type.FuncPtrReturnTypeName,
+    + MangleFunctionComponent(compiler, type.FuncPtrReturnTypeName.get(),
                                      type.FuncPtrReturnPointer,
                                      type.FuncPtrReturnPointerDepth,
                                      type.FuncPtrReturnAlias, type.FuncPtrReturnConstMask);
@@ -1027,6 +1034,18 @@ bool DemangleType(const LLVMBackend& compiler, std::string_view mangled, TypeSpe
         return true;
     }
 
+    // A plain name parses to at most one candidate: every other form needs a '$' or a leading '.'.
+    if (mangled.front() != '.' && mangled.find('$') == std::string_view::npos)
+    {
+        if (mangled.find_first_of("*[]") != std::string_view::npos
+            || TypeManglingAccess::GenericArity(compiler, mangled, mangled, 0)
+            || (mangled == "tuple" && TypeManglingAccess::TupleArity(compiler, mangled, 0)))
+            return false;
+        out.base = CanonicalPrimitiveTypeName(mangled);
+        out.canonicalPrimitive = out.base;
+        return true;
+    }
+
     TypeParseMemo memo;
     for (const auto& candidate : ParseMangledCandidates(compiler, mangled, 0, memo))
     {
@@ -1164,7 +1183,7 @@ std::string SpellDiagnosticType(const LLVMBackend& compiler,
     const std::string displayName = DisplayTypeNameForDiagnostic(type.TypeName);
     if (displayName != type.TypeName) return displayName;
     return type.DiagnosticTypeName.empty() ? SpellType(compiler, type)
-                                           : type.DiagnosticTypeName;
+                                          : type.DiagnosticTypeName.get();
 }
 
 std::string MangleFunctionSymbol(const LLVMBackend& compiler, std::string_view name,
@@ -1333,6 +1352,19 @@ std::string SpellQualifiedFunctionName(const LLVMBackend& compiler, std::string_
 std::string LLVMBackend::TypeAndValue::ToUniqueString(const LLVMBackend& compiler) const
 {
     return MangleType(compiler, *this);
+}
+
+bool LLVMBackend::TypeAndValue::SameUniqueString(const TypeAndValue& other,
+                                                 const LLVMBackend& compiler) const
+{
+    // MangleType reads only these inputs of a type that is not a function pointer.
+    if (!IsFunctionPointer && !other.IsFunctionPointer && TypeName == other.TypeName
+        && IsAlias == other.IsAlias && IsArrayView == other.IsArrayView
+        && (IsArrayView ? ElementPointerDepth() == other.ElementPointerDepth()
+                        : Pointer == other.Pointer
+                            && (!Pointer || ValuePointerDepth() == other.ValuePointerDepth())))
+        return true;
+    return ToUniqueString(compiler) == other.ToUniqueString(compiler);
 }
 
 bool SplitConstTypeArgument(std::string_view arg, std::string& plain, int& constDepth)

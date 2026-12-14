@@ -1042,7 +1042,7 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
                     && argument.FieldName.empty())
                 {
                     const std::string sourceName = argument.CallerName.empty()
-                        ? argument.TypeAndValue.VariableName : argument.CallerName;
+                        ? argument.TypeAndValue.VariableName : argument.CallerName.get();
                     MarkVariableMoved(sourceName);
                 }
                 if (prepared.size() < params.size()) prepared.resize(params.size(), nullptr);
@@ -1569,7 +1569,7 @@ bool LLVMBackend::HasOnlyLValueQualifiedConversions(llvm::StructType* type) cons
         {
             const auto record = cxxRecordEntries_.find(pending[i]);
             if (record == cxxRecordEntries_.end()) continue;
-            for (const auto& member : record->second.members)
+            for (const auto& member : Pin(record->second.members))
             {
                 if (!member.isConversion) continue;
                 // A const (non-volatile) & conversion binds an xvalue. A deleted & one counts too:
@@ -2851,11 +2851,11 @@ void LLVMBackend::RepairOpaqueReturnIndirectCalls()
         }
     }
 
-void LLVMBackend::FlushPendingFunctionDeclarations()
+void LLVMBackend::FlushPendingFunctionDeclarations(bool force)
 {
         RepairOpaqueReturnIndirectCalls();
         if (flushingPendingDeclarations_) return;
-        if (pendingFunctionDeclarations_.empty())
+        if (pendingFunctionDeclarations_.empty() || (!force && PendingDeclarationsUnchanged()))
         {
             RepairOpaqueReturnDiscardSites();
             return;
@@ -2863,8 +2863,6 @@ void LLVMBackend::FlushPendingFunctionDeclarations()
         flushingPendingDeclarations_ = true;
         auto parked = std::move(pendingFunctionDeclarations_);
         pendingFunctionDeclarations_.clear();
-        // Most parked declarations stay parked: size the list once instead of regrowing it.
-        pendingFunctionDeclarations_.reserve(parked.size());
         // Each declaration is re-derived under the alias frames it was parked with; the flush
         // caller's frames (possibly another aggregate's body) are restored by the guard on every
         // exit, including a LogError throw that a file-scope expect_error catches.
@@ -2876,26 +2874,49 @@ void LLVMBackend::FlushPendingFunctionDeclarations()
                 ~FlushFlagReset() { flag = false; }
             } flushFlagReset{ flushingPendingDeclarations_ };
             // `next` is one past the declaration being processed. A LogError unwinding the loop
-            // re-parks only the unprocessed suffix; the failing declaration is dropped as before.
+            // re-parks the `kept` blocked prefix and the unprocessed suffix; the failing one is dropped.
             size_t next = 0;
+            size_t kept = 0;
+            const bool sameNames = SameNamesAsLastFlush();
             struct ReparkUnprocessed
             {
-                std::vector<PendingFunctionDeclaration>& parked;
+                PendingDeclarationList& parked;
                 const size_t& next;
-                std::vector<PendingFunctionDeclaration>& pending;
+                const size_t& kept;
+                PendingDeclarationList& pending;
                 ~ReparkUnprocessed()
                 {
+                    for (size_t i = 0; i < kept; ++i) pending.push_back(std::move(parked[i]));
                     for (size_t i = next; i < parked.size(); ++i) pending.push_back(std::move(parked[i]));
                 }
-            } reparkUnprocessed{ parked, next, pendingFunctionDeclarations_ };
+            } reparkUnprocessed{ parked, next, kept, pendingFunctionDeclarations_ };
+            // Usually nothing became complete, and the whole list goes back as it is.
+            while (kept < parked.size())
+            {
+                next = kept + 1;
+                if (!PendingDeclarationIsBlocked(*parked[kept], sameNames)) break;
+                ++kept;
+            }
+            if (kept == parked.size() && pendingFunctionDeclarations_.empty())
+            {
+                pendingFunctionDeclarations_ = std::move(parked);
+                parked.clear();
+            }
+            else
+            {
+                pendingFunctionDeclarations_.reserve(parked.size());
+                for (size_t i = 0; i < kept; ++i)
+                    pendingFunctionDeclarations_.push_back(std::move(parked[i]));
+            }
+            next = parked.empty() ? 0 : kept;
+            kept = 0;
             while (next < parked.size())
             {
-                auto& d = parked[next++];
-                aliasScopeStack_ = d.AliasScope;
+                auto& d = *parked[next++];
                 // Still incomplete: park it again, untouched.
-                if (FindIncompleteByValueAggregate(d.ReturnType, d.Arguments, d.External, d.External && !d.IsCxx) != nullptr)
+                if (PendingDeclarationIsBlocked(d, sameNames))
                 {
-                    pendingFunctionDeclarations_.push_back(std::move(d));
+                    pendingFunctionDeclarations_.push_back(std::move(parked[next - 1]));
                     continue;
                 }
 
@@ -3006,6 +3027,7 @@ void LLVMBackend::FlushPendingFunctionDeclarations()
                         if (sym.UniqueName == d.MangledName)
                         {
                             sym.Function = repaired;
+                            RecordFunctionSymbols(d.FunctionName);
                             sym.Recipe = recipe;
                         }
                 if (oldShim != nullptr)
@@ -3015,6 +3037,11 @@ void LLVMBackend::FlushPendingFunctionDeclarations()
                 }
             }
         }
+        lastPendingFlush_ = CurrentPendingFlushState();
+        pendingBlockers_.clear();
+        for (const auto& d : pendingFunctionDeclarations_)
+            if (std::ranges::find(pendingBlockers_, d->BlockingType) == pendingBlockers_.end())
+                pendingBlockers_.push_back(d->BlockingType);
         RepairOpaqueReturnDiscardSites();
     }
 
@@ -3025,8 +3052,9 @@ void LLVMBackend::ReportUnresolvedProvisionalDeclarations()
         FlushPendingFunctionDeclarations();
         auto leftovers = std::move(pendingFunctionDeclarations_);
         pendingFunctionDeclarations_.clear();
-        for (const auto& d : leftovers)
+        for (const auto& leftover : leftovers)
         {
+            const PendingFunctionDeclaration& d = *leftover;
             llvm::Function* fn = module ? module->getFunction(d.MangledName) : nullptr;
             if (fn == nullptr || (!FunctionHasDefinition(fn) && fn->materialized_use_empty())) continue;
             auto* incomplete = FindIncompleteByValueAggregate(d.ReturnType, d.Arguments, d.External);
@@ -3052,9 +3080,11 @@ void LLVMBackend::CreateFunctionDeclaration(const std::string& functionName, con
         {
             auto it = functionTable.find(functionName);
             if (it != functionTable.end())
+            {
                 std::erase_if(it->second, [](const FunctionSymbol& sym) {
                     return sym.IsCInteropAlias;
                 });
+            }
         }
 
         // For extern C declarations, compute an ABI recipe so struct-by-value params/returns
@@ -3146,7 +3176,7 @@ void LLVMBackend::CreateFunctionDeclaration(const std::string& functionName, con
             // against it means nothing - keep the plain no-op for those.
             bool existingProvisional = provisional;
             for (const auto& d : pendingFunctionDeclarations_)
-                if (d.MangledName == mangledName) existingProvisional = true;
+                if (d->MangledName == mangledName) existingProvisional = true;
 
             auto sameTypeAndValue = [](const TypeAndValue& a, const TypeAndValue& b) {
                 return a.TypeName == b.TypeName && a.Pointer == b.Pointer
@@ -3282,9 +3312,11 @@ void LLVMBackend::CreateFunctionDeclaration(const std::string& functionName, con
             }
 
             symList.push_back(funcSym);
+            RecordLastFunctionSymbol(functionName);
+            NoteViewFieldMoves(functionName, arguments);
 
             if (provisional)
-                pendingFunctionDeclarations_.push_back(PendingFunctionDeclaration{
+                pendingFunctionDeclarations_.push_back(std::make_unique<PendingFunctionDeclaration>(PendingFunctionDeclaration{
                     .FunctionName = functionName,
                     .MangledName = mangledName,
                     .ReturnType = returnType,
@@ -3293,17 +3325,17 @@ void LLVMBackend::CreateFunctionDeclaration(const std::string& functionName, con
                     .Varargs = varargs,
                     .IsCxx = isCxx,
                     .AliasScope = aliasScopeStack_,
-                });
+                }));
         }
     }
 
 const LLVMBackend::FunctionSymbol* LLVMBackend::GetFunctionSymbol(llvm::Function* fn) const
 {
-        for (const auto& [key, syms] : functionTable)
-            for (const auto& sym : syms)
-                if (sym.Function == fn)
-                    return &sym;
-        return nullptr;
+        if (fn == nullptr)
+            for (const auto& [_, symbols] : functionTable)
+                for (const auto& symbol : symbols)
+                    if (symbol.Function == nullptr) return &symbol;
+        return FindSymbolForFunction(fn);
     }
 
 void LLVMBackend::SetFunctionRequiredLocks(const std::string& functionName, std::vector<std::string> locks)
@@ -3421,29 +3453,110 @@ llvm::Type* LLVMBackend::GetCCompatibleType(const TypeAndValue& tv) const
         return GetType(tv);
     }
 
+// These two mirror the type selection in GetFunctionType below, including the return type. While
+// opaque, a return can be represented in LLVM, but its C++ ABI cannot be classified yet.
+llvm::StructType* LLVMBackend::IncompleteByValueReturn(const TypeAndValue& returnType, bool externAbiReturn)
+{
+        const bool returnIsAlias = returnType.IsAlias && !externAbiReturn;
+        if (returnType.Pointer || returnIsAlias || returnType.IsArrayView) return nullptr;
+        const std::string returnName = ResolveTypeAlias(returnType.TypeName);
+        auto found = dataStructures.find(returnName);
+        if (MangledBase(returnName) != "unique"
+            && found != dataStructures.end() && found->second.StructType != nullptr
+            && found->second.StructType->isOpaque())
+            return found->second.StructType;
+        return nullptr;
+    }
+
+llvm::StructType* LLVMBackend::IncompleteByValueArgument(const TypeAndValue& argument, bool externC)
+{
+        if (!externC && ParameterIsAliasByPointer(argument)) return nullptr;
+        return AsOpaqueStruct(externC ? GetCCompatibleType(argument) : GetType(argument));
+    }
+
 llvm::StructType* LLVMBackend::FindIncompleteByValueAggregate(
         const TypeAndValue& returnType, const std::vector<LLVMBackend::TypeAndValue>& arguments,
         bool externC, bool externAbiReturn)
 {
-        // Mirror the type selection in GetFunctionType below, including the return type. While
-        // opaque, a return can be represented in LLVM, but its C++ ABI cannot be classified yet.
-        const bool returnIsAlias = returnType.IsAlias && !externAbiReturn;
-        if (!returnType.Pointer && !returnIsAlias && !returnType.IsArrayView)
-        {
-            const std::string returnName = ResolveTypeAlias(returnType.TypeName);
-            auto found = dataStructures.find(returnName);
-            if (MangledBase(returnName) != "unique"
-                && found != dataStructures.end() && found->second.StructType != nullptr
-                && found->second.StructType->isOpaque())
-                return found->second.StructType;
-        }
+        if (auto* opaque = IncompleteByValueReturn(returnType, externAbiReturn)) return opaque;
         for (const LLVMBackend::TypeAndValue& arg : arguments)
-        {
-            if (!externC && ParameterIsAliasByPointer(arg)) continue;
-            if (auto* opaque = AsOpaqueStruct(externC ? GetCCompatibleType(arg) : GetType(arg)))
-                return opaque;
-        }
+            if (auto* opaque = IncompleteByValueArgument(arg, externC)) return opaque;
         return nullptr;
+    }
+
+LLVMBackend::PendingFlushState LLVMBackend::CurrentPendingFlushState() const
+{
+        PendingFlushState state;
+        state.TableSizes = { dataStructures.size(), typeAliases.size(), aggregateAliasScopes_.size(),
+            aggregateAliasMemberNames_.size(), cxxLazyGlobalTypedefs_.size(), namespaceTable.size(),
+            namespaceAliasTable.size(), cxxForeignNamespaces_.size(), interfaceTable.size(),
+            gts.genericInterfaceInstances.size(), gts.scannedTypeNames.size(), scopedEnumTypes_.size() };
+        state.Namespace = currentNamespace_;
+        state.Parked = pendingFunctionDeclarations_.size();
+        return state;
+    }
+
+// Whether a skipped check is made anyway and compared: always in Debug, on request in Release.
+static bool VerifyPendingFlush()
+{
+#if defined(NDEBUG)
+        static const bool verify = std::getenv("CFLAT_VERIFY_PENDFLUSH") != nullptr;
+        return verify;
+#else
+        return true;
+#endif
+    }
+
+bool LLVMBackend::SameNamesAsLastFlush() const
+{
+        const PendingFlushState now = CurrentPendingFlushState();
+        return now.TableSizes == lastPendingFlush_.TableSizes && now.Namespace == lastPendingFlush_.Namespace;
+    }
+
+// True when a flush would park every declaration again: no type was registered since the last one
+// and each blocking type is still opaque. A declaration parked since then has no blocker yet.
+bool LLVMBackend::PendingDeclarationsUnchanged()
+{
+        const bool unchanged = CurrentPendingFlushState() == lastPendingFlush_
+            && std::ranges::all_of(pendingBlockers_,
+                   [](const llvm::StructType* type) { return type != nullptr && type->isOpaque(); });
+        if (unchanged && VerifyPendingFlush())
+        {
+            AliasStackParkGuard callerFrames(this);
+            for (auto& d : pendingFunctionDeclarations_)
+                if (!PendingDeclarationIsBlocked(*d))
+                    llvm::report_fatal_error(llvm::Twine("a skipped flush would complete ") + d->FunctionName);
+        }
+        return unchanged;
+    }
+
+// FindIncompleteByValueAggregate for a parked declaration, under the alias frames it was parked with.
+bool LLVMBackend::PendingDeclarationIsBlocked(PendingFunctionDeclaration& declaration, bool sameNames)
+{
+        // No name can resolve differently since the last flush: the type that blocked it still does.
+        if (sameNames && declaration.BlockingType != nullptr && declaration.BlockingType->isOpaque())
+        {
+            if (VerifyPendingFlush() && !PendingDeclarationIsBlocked(declaration))
+                llvm::report_fatal_error(llvm::Twine("a skipped check would complete ") + declaration.FunctionName);
+            return true;
+        }
+        aliasScopeStack_ = declaration.AliasScope;
+        const bool externC = declaration.External;
+        auto blocks = [&](size_t at)
+        {
+            declaration.BlockingType = at == PendingFunctionDeclaration::kBlockedByReturn
+                ? IncompleteByValueReturn(declaration.ReturnType, externC && !declaration.IsCxx)
+                : IncompleteByValueArgument(declaration.Arguments[at], externC);
+            return declaration.BlockingType != nullptr;
+        };
+        if (declaration.Blocker != PendingFunctionDeclaration::kBlockerUnknown && blocks(declaration.Blocker))
+            return true;
+        declaration.Blocker = PendingFunctionDeclaration::kBlockedByReturn;
+        if (blocks(declaration.Blocker)) return true;
+        for (declaration.Blocker = 0; declaration.Blocker < declaration.Arguments.size(); ++declaration.Blocker)
+            if (blocks(declaration.Blocker)) return true;
+        declaration.Blocker = PendingFunctionDeclaration::kBlockerUnknown;
+        return false;
     }
 
 llvm::FunctionType* LLVMBackend::GetFunctionType(const LLVMBackend::TypeAndValue& returnType, const std::vector<LLVMBackend::TypeAndValue>& arguments, bool varargs, bool externC, bool allowIncomplete)
@@ -3636,7 +3749,7 @@ llvm::Function* LLVMBackend::CreateFunctionDefinition(const std::string& functio
 {
         // A signature parked during the scan must reach the function table before this body
         // (and its call sites) are emitted.
-        FlushPendingFunctionDeclarations();
+        FlushPendingFunctionDeclarations(false);
         const TypeAndValue abiRet = ExternAbiReturnShape(returnType, external);
         AbiRecipe recipe;
         bool useRecipe = false;
@@ -3703,6 +3816,7 @@ llvm::Function* LLVMBackend::CreateFunctionDefinition(const std::string& functio
                         if (sym.UniqueName == mangledName)
                         {
                             sym.Function = fn;
+                            RecordFunctionSymbols(functionName);
                             sym.Recipe = recipe;
                         }
             }
@@ -3908,6 +4022,8 @@ llvm::Function* LLVMBackend::CreateFunctionDefinition(const std::string& functio
             }
 
             symList.push_back(funcSym);
+            RecordLastFunctionSymbol(functionName);
+            NoteViewFieldMoves(functionName, arguments);
         }
         else
         {
@@ -3925,6 +4041,7 @@ llvm::Function* LLVMBackend::CreateFunctionDefinition(const std::string& functio
                         sym.ReturnsOwned = returnsOwned;
                         sym.ReturnsAlias = returnType.IsAlias;
                         sym.Parameters = arguments;
+                        NoteViewFieldMoves(functionName, arguments);
                         if (isMethod) sym.IsMethod = true;
                         break;
                     }

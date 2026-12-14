@@ -966,7 +966,7 @@ int LLVMBackend::CxxConstReceiverKind(const NamedVariable& receiver) const
             if (!t.PointeeConstBit() || (field != nullptr && !pointerField)) return 0;
         }
         const bool functionPointer = t.IsFunctionPointer
-            || (receiver.HasOriginalArgumentType && receiver.OriginalArgumentType.IsFunctionPointer);
+        || (receiver.HasOriginalArgumentType && receiver.OriginalArgumentType.get().IsFunctionPointer);
         if (receiver.IsTopLevelConst && (!t.Pointer || functionPointer)) return 1;
         if (IsCxxFoldedConstObject(receiver)) return 2;
         for (llvm::Value* v : { receiver.Storage, receiver.Primary })
@@ -2758,10 +2758,14 @@ llvm::Value* LLVMBackend::ConvertScalarToType(llvm::Value* scalar, llvm::Type* t
 
 std::string LLVMBackend::FindFunctionSourceName(const llvm::Function* fn) const
 {
-        for (const auto& [name, overloads] : functionTable)
-            for (const auto& sym : overloads)
-                if (sym.Function == fn)
-                    return sym.SourceName.empty() ? name : sym.SourceName;
+        if (fn == nullptr)
+            for (const auto& [name, overloads] : functionTable)
+                for (const auto& sym : overloads)
+                    if (sym.Function == nullptr)
+                        return sym.SourceName.empty() ? name : sym.SourceName;
+        std::string key;
+        if (const FunctionSymbol* sym = FindSymbolForFunction(fn, &key))
+            return sym->SourceName.empty() ? key : sym->SourceName;
         return fn->getName().str();
     }
 

@@ -123,16 +123,7 @@ bool LLVMBackend::RequestGeneratedCxxWrapper(const CxxRequestGroup& group,
         const std::vector<std::string> negativeArgs = BuildCxxRequestClangArgs(group);
         // Once this compile holds failures, a refusal can read differently (an earlier failure drops
         // an overload): the key names the whole failure set, so only the same context reuses it.
-        std::string priorFailures;
-        if (!cxxFailedInstantiations_.empty())
-        {
-            std::vector<std::string> sorted(cxxFailedInstantiations_.begin(),
-                                            cxxFailedInstantiations_.end());
-            std::sort(sorted.begin(), sorted.end());
-            std::string joined;
-            for (const std::string& key : sorted) joined += key + '\x1f';
-            priorFailures = "|P" + std::to_string(HashWrapperKey(joined));
-        }
+        const std::string priorFailures = CxxFailedInstantiationsDigest();
         // An owner probe refused in this TU earlier (a failed chunk) can change this refusal.
         const std::string failureGroupsContentKey = CxxFailureGroupsContentKey()
             + CxxRequestGroupsContentKey(group, "RG", {}) + CxxRejectedOwnerProbesKey(group);
@@ -602,7 +593,8 @@ bool LLVMBackend::RequestGeneratedCxxWrapperUncached(const CxxRequestGroup& grou
             {
                 pendingCxxWrapperSelectedSymbol_ = finalSig->selectedBodyCalleeSymbol.empty()
                     ? finalSig->selectedCalleeSymbol : finalSig->selectedBodyCalleeSymbol;
-                error = FirstCxxErrorLine(raw.firstError.empty() ? mapped.bindRefusal : raw.firstError);
+                error = FirstCxxErrorLine(raw.firstError.empty()
+                    ? mapped.bindRefusal.get() : raw.firstError);
                 return false;
             }
             requestSigs.push_back(std::move(mapped));
@@ -851,7 +843,7 @@ LLVMBackend::CollectCxxImplicitArgumentCandidates(
                 if (record == cxxRecordEntries_.end()) return;
                 std::string ownerSpelling;
                 if (!CxxSpellingForCflatType(owner, ownerSpelling)) return;
-                for (const auto& member : record->second.members)
+                for (const auto& member : Pin(record->second.members))
                 {
                     // A using-declaration lists the base member here too; one candidate per member.
                     if (member.name == memberName && !member.linkageName.empty()
@@ -965,7 +957,7 @@ bool LLVMBackend::EmitCxxImplicitArgumentConversions(
             -> std::optional<ActualArgument> {
             // A `D[2][2]` decays to `D(*)[2]`, not to the `D*` its flattened decay spells.
             TypeAndValue multiDim = RowAsFixedArray(
-                arg.HasOriginalArgumentType ? arg.OriginalArgumentType : arg.TypeAndValue);
+                arg.HasOriginalArgumentType ? arg.OriginalArgumentType.get() : arg.TypeAndValue);
             if (multiDim.TypeName.empty()) multiDim.TypeName = arg.InferSourceTypeName;
             if (multiDim.ConstArraySize > 0 && !multiDim.ConstInnerDimensions.empty()
                 && !multiDim.Pointer && IsCxxRecord(multiDim.TypeName))
@@ -2268,7 +2260,7 @@ std::string LLVMBackend::CxxConstructorRvalueRefBindRefusal(
             bool hasExactNonRvalueParameter = false;
             bool hasExactRvalueReference = false;
             std::string parameterName = "argument";
-            for (const auto& member : record->second.members)
+            for (const auto& member : Pin(record->second.members))
             {
                 if (member.kind != cflat_cinterop::RawCxxMember::Constructor
                     || index + 1 >= member.paramTypes.size())
@@ -2741,7 +2733,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
             const bool unnamedEnumAlias = !type.empty();
             if (type.empty())
                 type = !arg.LiteralIdentity.empty()
-                    ? arg.LiteralIdentity : arg.TypeAndValue.TypeName;
+                    ? arg.LiteralIdentity.get() : arg.TypeAndValue.TypeName;
             const bool arrayBaseType = llvm::isa_and_nonnull<llvm::ArrayType>(arg.BaseType);
             bool pointer = arg.TypeAndValue.Pointer && !arrayBaseType;
             llvm::Type* valueType = arg.Primary != nullptr ? arg.Primary->getType() : arg.BaseType;
@@ -2877,7 +2869,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
             return CxxSpellingForCflatType(type, spelling);
         };
         auto displayTypeOf = [&](const NamedVariable& arg) {
-            if (!arg.CxxClosureDisplay.empty()) return arg.CxxClosureDisplay;
+            if (!arg.CxxClosureDisplay.empty()) return arg.CxxClosureDisplay.get();
             const std::string displayName = DisplayTypeNameForDiagnostic(arg.TypeAndValue.TypeName);
             if (displayName != arg.TypeAndValue.TypeName) return displayName;
             if (arg.TypeAndValue.IsFunctionPointer && arg.TypeAndValue.IsThinFnPtr())
@@ -2975,7 +2967,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                 {
                     const cflat_cinterop::RawCxxMember* only = nullptr;
                     size_t withCause = 0;
-                    for (const auto& member : record->second.members)
+                    for (const auto& member : Pin(record->second.members))
                     {
                         if (member.name != bareName) continue;
                         ++sameName;
@@ -3260,7 +3252,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                                                    bool rvalueReference = false) {
                 auto record = cxxRecordEntries_.find(construction.CxxDirectConstructionType);
                 if (record == cxxRecordEntries_.end()) return false;
-                for (const auto& member : record->second.members)
+                for (const auto& member : Pin(record->second.members))
                 {
                     if (member.kind != cflat_cinterop::RawCxxMember::Constructor
                         || member.paramTypes.size()
@@ -3307,7 +3299,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                 if (classInfo == nullptr || classInfo->hasCtorTemplate
                     || record == cxxRecordEntries_.end() || !record->second.ctorTemplates.empty())
                     return fallback();
-                for (const auto& member : record->second.members)
+                for (const auto& member : Pin(record->second.members))
                     if (member.kind == cflat_cinterop::RawCxxMember::Constructor
                         && (member.variadic || member.requiresConstructorWrapper))
                         return fallback();
@@ -3359,7 +3351,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                         || selectedParam.IsRvalueRef;
                 if (!selectedReference)
                     return false;
-                for (const auto& member : record->second.members)
+                for (const auto& member : Pin(record->second.members))
                 {
                     if (member.kind != cflat_cinterop::RawCxxMember::Constructor
                         || member.linkageName != selectedCtor->linkageName
@@ -4066,7 +4058,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
             else if (IsNullPointerConstantArgument(arg, true))
             {
                 const std::string& identity = arg.IsCxxMacroGlobal
-                    ? arg.TypeAndValue.TypeName : arg.LiteralIdentity;
+                    ? arg.TypeAndValue.TypeName : arg.LiteralIdentity.get();
                 if (std::string zero = CxxZeroLiteralSpelling(identity); !zero.empty())
                     literalCallArguments.emplace_back(callArguments.size() - 1, std::move(zero));
             }
@@ -4285,7 +4277,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                     return 0;
                 TypeAndValue source;
                 source.TypeName = !argument.TypeAndValue.EnumBacking.empty()
-                    ? argument.TypeAndValue.EnumBacking : cflatTypeOf(argument);
+                    ? argument.TypeAndValue.EnumBacking.get() : cflatTypeOf(argument);
                 sourceUnsigned = source.TypeName == "bool" || source.IsUnsignedInteger() != -1;
                 return 2;
             }
@@ -4592,7 +4584,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                 if (!argument.CxxClosureSignature.empty())
                 {
                     closureResultType = argument.HasOriginalArgumentType
-                        ? argument.OriginalArgumentType : argument.TypeAndValue;
+                        ? argument.OriginalArgumentType.get() : argument.TypeAndValue;
                     closureResultType.TypeName = "__closure_fat_ptr";
                     closureResultType.Pointer = false;
                     closureResultType.ElemPointer = false;
@@ -4850,8 +4842,8 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
              * copy clang blames is in its body. Relay that body diagnostic, not the argument copy.
              */
             const std::string selectedSymbol = !bound.selectedCalleeSymbol.empty()
-                ? bound.selectedCalleeSymbol
-                : !bound.selectedBodyCalleeSymbol.empty() ? bound.selectedBodyCalleeSymbol
+                ? bound.selectedCalleeSymbol.get()
+                : !bound.selectedBodyCalleeSymbol.empty() ? bound.selectedBodyCalleeSymbol.get()
                 : lastCxxWrapperSelectedSymbol_;
             auto calleeTakesConstRefAt = [&](size_t index, const std::string& typeName,
                                              const std::string& spelling) {
@@ -5397,11 +5389,11 @@ bool LLVMBackend::RequestCxxFunctionTemplateValue(const std::string& templateNam
                 symbol.SourceName = sourceName;
                 if (bound.selectedCalleeSymbol.empty() || symbol.Function == nullptr) continue;
                 llvm::Function* forwarder = symbol.Function;
-                llvm::Function* own = module->getFunction(bound.selectedCalleeSymbol);
+                llvm::Function* own = module->getFunction(bound.selectedCalleeSymbol.get());
                 if (own == nullptr)
                 {
                     own = llvm::Function::Create(forwarder->getFunctionType(), llvm::Function::ExternalLinkage,
-                                                 bound.selectedCalleeSymbol, module.get());
+                                                 bound.selectedCalleeSymbol.get(), module.get());
                     own->setAttributes(forwarder->getAttributes());
                     own->setCallingConv(forwarder->getCallingConv());
                 }
@@ -5409,6 +5401,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateValue(const std::string& templateNam
                     continue;
                 llvm::appendToCompilerUsed(*module, { forwarder });
                 symbol.Function = own;
+                RecordFunctionSymbols(it->first);
             }
         return true;
 }
@@ -6861,7 +6854,7 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                 auto record = cxxRecordEntries_.find(memberOwnerType);
                 if (record == cxxRecordEntries_.end() || index == 0) return false;
                 const size_t userIndex = index - 1;
-                for (const auto& member : record->second.members)
+                for (const auto& member : Pin(record->second.members))
                 {
                     if (member.name != memberName
                         || member.kind != cflat_cinterop::RawCxxMember::Instance
@@ -7061,7 +7054,7 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                                                    bool rvalueReference = false) {
                 auto record = cxxRecordEntries_.find(construction.CxxDirectConstructionType);
                 if (record == cxxRecordEntries_.end()) return false;
-                for (const auto& member : record->second.members)
+                for (const auto& member : Pin(record->second.members))
                 {
                     if (member.kind != cflat_cinterop::RawCxxMember::Constructor
                         || member.paramTypes.size()
@@ -7108,7 +7101,7 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                 if (classInfo == nullptr || classInfo->hasCtorTemplate
                     || record == cxxRecordEntries_.end() || !record->second.ctorTemplates.empty())
                     return fallback();
-                for (const auto& member : record->second.members)
+                for (const auto& member : Pin(record->second.members))
                     if (member.kind == cflat_cinterop::RawCxxMember::Constructor
                         && (member.variadic || member.requiresConstructorWrapper))
                         return fallback();
@@ -7151,7 +7144,7 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                         || selectedParam.IsRvalueRef;
                 if (!selectedReference)
                     return false;
-                for (const auto& member : record->second.members)
+                for (const auto& member : Pin(record->second.members))
                 {
                     if (member.kind != cflat_cinterop::RawCxxMember::Constructor
                         || member.linkageName != selectedCtor->linkageName
@@ -8688,7 +8681,7 @@ bool LLVMBackend::CxxFunctionSymbolSpellings(const FunctionSymbol& symbol, std::
     if (dot == std::string::npos) return false;
     auto record = cxxRecordEntries_.find(symbol.SourceName.substr(0, dot));
     if (record == cxxRecordEntries_.end()) return false;
-    for (const auto& member : record->second.members)
+    for (const auto& member : Pin(record->second.members))
         if (member.linkageName == symbol.UniqueName
             && member.kind == cflat_cinterop::RawCxxMember::StaticMethod)
         {
@@ -8870,7 +8863,7 @@ LLVMBackend::CxxPointerArgumentFit LLVMBackend::ClassifyCxxPointerArgument(const
             && (CxxSpellingPointeeConstMask(spelling, 1) & 1u) == 0;
         if (parameter.TypeName == "void" && toDepth == 1)
             return dropsPointeeConst ? notViable : CxxPointerArgumentFit{ Kind::Viable, 2, false };
-        const std::string fromName = ResolveTypeAlias(tv.TypeName.empty() ? arg.InferSourceTypeName : tv.TypeName);
+        const std::string fromName = ResolveTypeAlias(tv.TypeName.empty() ? arg.InferSourceTypeName.get() : tv.TypeName);
         const std::string toName = ResolveTypeAlias(parameter.TypeName);
         if (fromName.empty() || IsCxxRecord(fromName) || IsCxxRecord(toName)
             || fromName == "void" || toName == "void")
@@ -8977,7 +8970,7 @@ bool LLVMBackend::CxxClassHasNoConversion(const std::string& type)
             auto record = cxxRecordEntries_.find(name);
             if (record == cxxRecordEntries_.end() || record->second.hasConversionTemplate)
                 return false;
-            for (const auto& member : record->second.members)
+            for (const auto& member : Pin(record->second.members))
                 if (member.isConversion) return false;
             for (const auto& base : record->second.bases)
                 if (!self(self, base.name)) return false;
@@ -9019,7 +9012,7 @@ bool LLVMBackend::GetUniqueCxxBraceMethodClassElementType(
         auto record = cxxRecordEntries_.find(ownerType);
         if (record == cxxRecordEntries_.end()) return false;
         std::string found;
-        for (const auto& member : record->second.members)
+        for (const auto& member : Pin(record->second.members))
         {
             if (member.name != memberName) continue;
             if (member.kind != cflat_cinterop::RawCxxMember::Instance || member.variadic) return false;
@@ -9051,7 +9044,7 @@ bool LLVMBackend::GetUniqueCxxBraceConstructorClassElementType(
         auto record = cxxRecordEntries_.find(typeName);
         if (record == cxxRecordEntries_.end()) return false;
         std::string found;
-        for (const auto& member : record->second.members)
+        for (const auto& member : Pin(record->second.members))
         {
             if (member.kind != cflat_cinterop::RawCxxMember::Constructor) continue;
             if (member.variadic) return false;
@@ -10282,6 +10275,7 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
                         && (member.kind == cflat_cinterop::RawCxxMember::Instance
                             || member.kind == cflat_cinterop::RawCxxMember::StaticMethod);
                 }) > 1;
+            const auto pinnedMembers = record->second.members; // `fallback` points into it after the loop
             const cflat_cinterop::RawCxxMember* fallback = nullptr;
             int fallbackBracePriority = 100;
             std::vector<size_t> fallbackRanks;
@@ -10318,7 +10312,7 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
             std::vector<std::string> fallbackShownParams;
             // CVTIE: as in the free scan, pass 1 runs only when no candidate is viable.
             for (int pass = 0; pass < 2 && fallback == nullptr; ++pass)
-            for (const auto& member : record->second.members)
+            for (const auto& member : pinnedMembers)
             {
                 if (member.name != memberName
                     || (member.kind != cflat_cinterop::RawCxxMember::Instance
@@ -10479,7 +10473,7 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
         };
         auto cflatTypeOf = [&](const NamedVariable& arg) {
             std::string type = !arg.LiteralIdentity.empty()
-                ? arg.LiteralIdentity : arg.TypeAndValue.TypeName;
+                ? arg.LiteralIdentity.get() : arg.TypeAndValue.TypeName;
             bool pointer = arg.TypeAndValue.Pointer;
             const bool fixedArray = IsCxxFixedArrayArgument(arg);
             llvm::Type* valueType = arg.Primary != nullptr ? arg.Primary->getType() : arg.BaseType;
@@ -10542,7 +10536,7 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
             // value uses a narrower storage type. This lets a converting constructor choose the
             // natural `int` overload while named CFlat integers retain their declared width.
             const std::string& spellingType = !element.TypeAndValue.Pointer
-                && !element.LiteralIdentity.empty() ? element.LiteralIdentity : cflatType;
+                && !element.LiteralIdentity.empty() ? element.LiteralIdentity.get() : cflatType;
             if (!CxxSpellingForCflatType(spellingType, spelling)) return std::string();
             if (!element.TypeAndValue.Pointer && IsCxxRecord(element.TypeAndValue.TypeName))
             {

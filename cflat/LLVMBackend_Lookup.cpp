@@ -562,7 +562,7 @@ llvm::Type* LLVMBackend::GetType(const LLVMBackend::TypeAndValue& typeAndValue, 
         // array alias's dims (using Vec3 = float[3]) for call sites that pass only the alias name
         // (sizeof(Vec3), a parameter of type Vec3) and never run the per-declarator finalization.
         uint64_t outerDim = typeAndValue.ConstArraySize;
-        const std::vector<uint64_t>* innerDims = &typeAndValue.ConstInnerDimensions;
+        const std::vector<uint64_t>* innerDims = &typeAndValue.ConstInnerDimensions.get();
         std::vector<uint64_t> aliasInner;
         if (outerDim == 0 && !aliasArrayDims.empty())
         {
@@ -646,7 +646,7 @@ bool LLVMBackend::FindRefusedCxxCopySink(const std::string& receiverType,
             std::string argSpelling;
             if (!CxxSpellingForCflatType(args[i].TypeAndValue.TypeName, argSpelling)) continue;
             const std::string wanted = "const " + argSpelling + " &";
-            for (const auto& member : record->second.members)
+            for (const auto& member : Pin(record->second.members))
             {
                 if (member.name != memberName
                     || (requireRefusal && !member.bindRefusal.starts_with("cannot be instantiated")
@@ -768,7 +768,7 @@ bool LLVMBackend::IsCxxElementCopySinkRefusal(const std::string& receiverType,
         const size_t open = owner.find('<');
         if (open == std::string::npos || !owner.ends_with(">")) return false;
         const std::string ownerArgs = owner.substr(open + 1, owner.size() - open - 2);
-        for (const auto& member : record->second.members)
+        for (const auto& member : Pin(record->second.members))
         {
             if (member.name != memberName
                 || !member.bindRefusal.starts_with("cannot be instantiated"))
@@ -944,25 +944,11 @@ std::string LLVMBackend::CxxReferenceParameterSpelling(const FunctionSymbol& can
                 spelling != cxxFunctionParameterSpellingsByLinkage_.end()
                 && index < spelling->second.size())
                 return spelling->second[index];
-            if (auto memo = cxxMethodLinkageMemo_.find(*linkage); memo != cxxMethodLinkageMemo_.end())
-                if (auto record = cxxRecordEntries_.find(memo->second.first);
-                    record != cxxRecordEntries_.end() && memo->second.second < record->second.members.size())
-                {
-                    const auto& method = record->second.members[memo->second.second];
-                    if (method.linkageName == *linkage && index < method.paramTypes.size())
-                        return method.paramTypes[index];
-                }
-            for (const auto& [className, record] : cxxRecordEntries_)
-                for (size_t mi = 0; mi < record.members.size(); ++mi)
-                {
-                    const auto& method = record.members[mi];
+            for (const auto* record : CxxRecordsWithMemberLinkage(*linkage))
+                for (const auto& method : Pin(record->second.members))
                     if (method.linkageName == *linkage
                         && index < method.paramTypes.size())
-                    {
-                        cxxMethodLinkageMemo_[*linkage] = { className, mi };
                         return method.paramTypes[index];
-                    }
-                }
             for (const auto& [className, info] : cxxClasses_)
                 for (const auto& ctor : info.constructors)
                 {
@@ -1436,33 +1422,27 @@ LLVMBackend::TypeAndValue LLVMBackend::FuncPtrSigOfBoundFunction(const std::stri
 
 bool LLVMBackend::HasOverloadSetForFunction(const llvm::Function* fn) const
 {
-        const FunctionSymbol* resolved = FindSymbolForFunction(fn);
+        std::string name;
+        const FunctionSymbol* resolved = FindSymbolForFunction(fn, &name);
         if (resolved == nullptr || resolved->IsMethod) return false;
-        for (const auto& entry : functionTable)
+        auto entry = functionTable.find(name);
+        if (entry == functionTable.end()) return false;
+        const auto& overloads = entry->second;
+        if (gts.genericFunctionTemplates.contains(name)
+            && (gts.coreGenericTemplates.count(name) == 0
+                || IsExplicitCoreFunction(name, true)))
+            return true;
+        std::vector<const FunctionSymbol*> distinct;
+        for (const auto& sym : overloads)
         {
-            const auto& overloads = entry.second;
-            if (std::none_of(overloads.begin(), overloads.end(), [&](const auto& sym) {
-                    return &sym == resolved;
-                }))
-                continue;
-            const auto& name = entry.first;
-            if (gts.genericFunctionTemplates.contains(name)
-                && (gts.coreGenericTemplates.count(name) == 0
-                    || IsExplicitCoreFunction(name, true)))
-                return true;
-            std::vector<const FunctionSymbol*> distinct;
-            for (const auto& sym : overloads)
-            {
-                if (sym.IsMethod) continue;
-                const bool duplicate = std::any_of(distinct.begin(), distinct.end(), [&](const auto* prior) {
-                    return (sym.Function != nullptr && sym.Function == prior->Function)
-                        || (sym.Function == nullptr && prior->Function == nullptr
-                            && sym.UniqueName == prior->UniqueName);
-                });
-                if (!duplicate && distinct.size() < 2) distinct.push_back(&sym);
-                if (distinct.size() > 1) return true;
-            }
-            return false;
+            if (sym.IsMethod) continue;
+            const bool duplicate = std::any_of(distinct.begin(), distinct.end(), [&](const auto* prior) {
+                return (sym.Function != nullptr && sym.Function == prior->Function)
+                    || (sym.Function == nullptr && prior->Function == nullptr
+                        && sym.UniqueName == prior->UniqueName);
+            });
+            if (!duplicate && distinct.size() < 2) distinct.push_back(&sym);
+            if (distinct.size() > 1) return true;
         }
         return false;
     }

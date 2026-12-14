@@ -957,17 +957,6 @@ static std::string DequotePriClause(CFlatParser::ImportDeclarationContext* imp)
     return literals.empty() ? "" : DequoteStringLiteral(literals.front()->getText());
 }
 
-static std::vector<std::string> ReadFileToLines(std::ifstream& stream)
-{
-    std::vector<std::string> lines;
-    std::string line;
-    while (std::getline(stream, line))
-        lines.push_back(line);
-    stream.clear();
-    stream.seekg(0);
-    return lines;
-}
-
 bool LLVMBackend::LoadIsolatedPolicy(const std::string& path)
 {
     IsolatedPolicy policy;
@@ -2339,13 +2328,14 @@ bool LLVMBackend::CheckGrammar(const std::string& filename)
         std::cout << std::format("Error: cannot open input file '{}'.\n", filename);
         return false;
     }
-    auto sourceLines = ReadFileToLines(stream);
+    SourceLines sourceLines(stream);
 
-    antlr4::ANTLRInputStream input(stream);
+    SourceInputStream input(stream);
     input.name = filename;  // per-file token source name (declarator keys)
-    CFlatLexer lexer(&input);
+    SourceLexer lexer(&input);
     antlr4::CommonTokenStream tokens(&lexer);
     CFlatParser parser(&tokens);
+    MemoizedParserATNSimulator::Install(parser);
 
     auto localizeMessage = MakeDiagnosticLocalizer();
     CFlatErrorListener errorListener(filename, sourceLines, localizeMessage);
@@ -2373,7 +2363,7 @@ bool LLVMBackend::CheckGrammar(const std::string& filename)
 
     if (errorListener.hasErrors())
     {
-        ReportParseErrors(errorListener.getDiagnostics(), sourceLines);
+        ReportParseErrors(errorListener.getDiagnostics(), sourceLines.Get());
         std::cout << std::format("GRAMMAR FAIL: {} ({} error(s))\n",
                                  filename, errorListener.getDiagnostics().size());
         return false;
@@ -3111,13 +3101,14 @@ bool LLVMBackend::Compile(const ArgParser& args, const std::string& inputOverrid
         if (verbose) std::cout << std::format("[verbose] parsing {}\n", filename);
         std::ifstream stream;
         stream.open(filename);
-        auto sourceLines = ReadFileToLines(stream);
+        SourceLines sourceLines(stream);
 
-        antlr4::ANTLRInputStream input(stream);
+        SourceInputStream input(stream);
         input.name = filename;
-        CFlatLexer lexer(&input);
+        SourceLexer lexer(&input);
         antlr4::CommonTokenStream tokens(&lexer);
         CFlatParser parser(&tokens);
+        MemoizedParserATNSimulator::Install(parser);
 
         auto localizeMessage = MakeDiagnosticLocalizer();
         CFlatErrorListener errorListener(filename, sourceLines, localizeMessage);
@@ -3132,6 +3123,7 @@ bool LLVMBackend::Compile(const ArgParser& args, const std::string& inputOverrid
             llvm::TimeTraceScope parseScope("Parse", sourceFileName);
             tokens.fill();
             if (CheckParseNestingDepth(tokens, filename)) return true;
+            parser.releasesBodies = true;
             computeUnit = parser.compilationUnit();
             NormalizeForInitTree(parser, computeUnit);
         }
@@ -3255,7 +3247,7 @@ bool LLVMBackend::Compile(const ArgParser& args, const std::string& inputOverrid
                 }
                 return true;
             }
-            ReportParseErrors(errorListener.getDiagnostics(), sourceLines);
+            ReportParseErrors(errorListener.getDiagnostics(), sourceLines.Get());
             return false;
         }
 
@@ -3560,6 +3552,12 @@ bool LLVMBackend::Compile(const ArgParser& args, const std::string& inputOverrid
         if (verbose) std::cout << std::format("[verbose] code-gen walk ({})\n", sourceFileName);
         {
             llvm::TimeTraceScope codegenScope("CodeGeneration", sourceFileName);
+            // Every file is parsed; codegen re-parses only snippets. 55 MB on a 1.4 MB source.
+            if (!KeepsCachesForNextFile())
+            {
+                if (!noCache_) PredictionTables::Learn();
+                MemoizedParserATNSimulator::ReleaseTables(parser);
+            }
             auto myListener = std::make_unique<MainListener>(&parser, this, sourceFileName);
             myListener->RegisterForeignCxxNrvoReturnFunctionNames(
                 scanner.ForeignCxxNrvoReturnFunctionNames());
@@ -3567,8 +3565,7 @@ bool LLVMBackend::Compile(const ArgParser& args, const std::string& inputOverrid
                 scanner.DeferredFunctionDefinitionContexts());
             myListener->PrepareDeferredFunctionDefinitions(scanner.DeferredFunctionDefinitionContexts());
             scanner.FinalizeDeferredFunctionDefinitions();
-            auto walker = antlr4::tree::ParseTreeWalker();
-            walker.walk(myListener.get(), computeUnit);
+            myListener->WalkFile(computeUnit);
             {
                 NoCurrentFunctionScope noCurrent(this);
                 myListener->EmitPendingGlobalCxxConstructions(
@@ -3739,10 +3736,9 @@ bool LLVMBackend::Compile(const ArgParser& args, const std::string& inputOverrid
         }
     }
 
-    // Drop unreachable core before the O0 baseline passes, rather than optimizing it first.
+    // Drop unreachable core before the baseline passes, rather than optimizing it first.
     // Companions also need DCE with --no-opt so unused inline references cannot reach the linker.
-    if (!checkOnly && (cxxCompanionInternalized_
-        || (!args.hasFlag("no-opt") && args.getOptimizationLevel() == 0)))
+    if (!checkOnly && (cxxCompanionInternalized_ || !args.hasFlag("no-opt")))
     {
         llvm::TimeTraceScope dceScope("GlobalDCE", "pre-baseline");
         if (verbose) std::cout << "[verbose] dropping unreached definitions before baseline passes\n";
@@ -4159,13 +4155,14 @@ std::shared_ptr<LLVMBackend::CachedParseTree> LLVMBackend::ParseFileForCache(con
         std::cout << std::format("Error: failed to open imported file '{}'.\n", canonicalPath);
         return nullptr;
     }
-    auto sourceLines = ReadFileToLines(stream);  // also rewinds the stream to the start
+    SourceLines sourceLines(stream);
 
-    entry->input  = std::make_unique<antlr4::ANTLRInputStream>(stream);
+    entry->input  = std::make_unique<SourceInputStream>(stream);
     entry->input->name = canonicalPath;  // per-file token source name (declarator keys)
-    entry->lexer  = std::make_unique<CFlatLexer>(entry->input.get());
+    entry->lexer  = std::make_unique<SourceLexer>(entry->input.get());
     entry->tokens = std::make_unique<antlr4::CommonTokenStream>(entry->lexer.get());
     entry->parser = std::make_unique<CFlatParser>(entry->tokens.get());
+    MemoizedParserATNSimulator::Install(*entry->parser);
 
     auto localizeMessage = MakeDiagnosticLocalizer();
     CFlatErrorListener errorListener(canonicalPath, sourceLines, localizeMessage);
@@ -4186,7 +4183,7 @@ std::shared_ptr<LLVMBackend::CachedParseTree> LLVMBackend::ParseFileForCache(con
 
     if (errorListener.hasErrors())
     {
-        ReportParseErrors(errorListener.getDiagnostics(), sourceLines);
+        ReportParseErrors(errorListener.getDiagnostics(), sourceLines.Get());
         return nullptr;
     }
 
@@ -4906,7 +4903,7 @@ bool LLVMBackend::CompileImportedFile(const std::string& importingFilePath, cons
                 scanner.DeferredFunctionDefinitionContexts());
             myListener->PrepareDeferredFunctionDefinitions(scanner.DeferredFunctionDefinitionContexts());
             scanner.FinalizeDeferredFunctionDefinitions();
-            antlr4::tree::ParseTreeWalker().walk(myListener.get(), computeUnit);
+            myListener->WalkFile(computeUnit);
             {
                 NoCurrentFunctionScope noCurrent(this);
                 myListener->EmitPendingGlobalCxxConstructions(
@@ -4971,10 +4968,11 @@ void LLVMBackend::ProcessPendingMacroSources()
         PendingMacroSource p = std::move(drain[di]);
         SyntheticParseState state;
         state.label  = p.label;
-        state.input  = std::make_unique<antlr4::ANTLRInputStream>(p.source);
-        state.lexer  = std::make_unique<CFlatLexer>(state.input.get());
+        state.input  = std::make_unique<SourceInputStream>(p.source);
+        state.lexer  = std::make_unique<SourceLexer>(state.input.get());
         state.tokens = std::make_unique<antlr4::CommonTokenStream>(state.lexer.get());
         state.parser = std::make_unique<CFlatParser>(state.tokens.get());
+        MemoizedParserATNSimulator::Install(*state.parser);
 
         // Suppress lexer/parser console spam. Translation errors here indicate a bug in
         // our generator (since the source we synthesized is malformed); user-facing
@@ -5157,7 +5155,7 @@ void LLVMBackend::RunBaselinePasses()
 // into codegen - including the whole core library the program never calls. GlobalDCE
 // deletes those unreachable internals; main and the extern/auto-extern surface stay
 // external, so they remain roots and the linker entry + C-interop ABI are preserved.
-// O1+ already get this via buildPerModuleDefaultPipeline, so this is the -O0-only path.
+// Runs before the baseline passes at every level except --no-opt, and again after them at -O0.
 void LLVMBackend::RunGlobalDCE()
 {
     MaterializeCoreIfLazy();
@@ -5775,13 +5773,14 @@ bool LLVMBackend::Analyze(const std::string& filePath,
     {
         std::ifstream stream;
         stream.open(filePath);
-        auto analyzeSourceLines = ReadFileToLines(stream);
+        SourceLines analyzeSourceLines(stream);
 
-        antlr4::ANTLRInputStream input(stream);
+        SourceInputStream input(stream);
         input.name = filePath;
-        CFlatLexer lexer(&input);
+        SourceLexer lexer(&input);
         antlr4::CommonTokenStream tokens(&lexer);
         CFlatParser parser(&tokens);
+        MemoizedParserATNSimulator::Install(parser);
 
         // Use the display name (real document) for parse diagnostics, not the temp copy.
         auto localizeMessage = MakeDiagnosticLocalizer();
@@ -5807,7 +5806,7 @@ bool LLVMBackend::Analyze(const std::string& filePath,
 
         if (analyzeErrorListener.hasErrors())
         {
-            ReportParseErrors(analyzeErrorListener.getDiagnostics(), analyzeSourceLines);
+            ReportParseErrors(analyzeErrorListener.getDiagnostics(), analyzeSourceLines.Get());
             return false;
         }
 
@@ -5948,8 +5947,7 @@ bool LLVMBackend::Analyze(const std::string& filePath,
                 scanner.DeferredFunctionDefinitionContexts());
             myListener->PrepareDeferredFunctionDefinitions(scanner.DeferredFunctionDefinitionContexts());
             scanner.FinalizeDeferredFunctionDefinitions();
-            auto walker = antlr4::tree::ParseTreeWalker();
-            walker.walk(myListener.get(), computeUnit);
+            myListener->WalkFile(computeUnit);
             {
                 NoCurrentFunctionScope noCurrent(this);
                 myListener->EmitPendingGlobalCxxConstructions(
@@ -6173,6 +6171,8 @@ void LLVMBackend::ResetForReanalysis()
     cxxDynamicInitializerOwners_.clear();
     cxxBodyChecks_.clear();
     cxxFailedInstantiations_.clear();
+    cxxFailedInstantiationsDigest_.clear();
+    cxxFailedInstantiationsDigestCount_ = 0;
     cxxFailureGroupsKeyMemo_ = {};
     cxxRejectedOwnerProbes_.clear();
     pendingServedBodyFailures_.clear();
@@ -6204,6 +6204,7 @@ void LLVMBackend::ResetForReanalysis()
     cxxDirectCalleeGetters_.clear();
     cxxDirectCalleeThisAdjust_.clear();
     cxxDirectCalleeSymbols_.clear();
+    cxxFunctionTemplatesByMember_.clear();
     cxxFunctionTemplates_.clear();
     cxxFunctionTemplateOwnerGroup_.clear();
     cxxAmbiguousAnonTemplates_.clear();
@@ -6347,6 +6348,7 @@ void LLVMBackend::ResetForReanalysis()
     pendingReturnDangleChecks_.clear();
     pendingNullIfaceDispatch_.clear();
     pendingFunctionDeclarations_.clear();
+    lastPendingFlush_ = {};
     flushingPendingDeclarations_ = false;
     pendingNullIfaceGlobal_.clear();
     DropModuleEscapeMemo();
@@ -6390,7 +6392,9 @@ void LLVMBackend::ResetForReanalysis()
     returnedStructDtorShellAlloca = nullptr;
     returnedStructDtorShellFunction = nullptr;
 
+    functionSymbolPlacesBuilt_ = false;
     functionTable.clear();
+    viewFieldMoveCallees_.clear();
     annotationRegistry.clear();
     synthesizedReflectFunctions.clear();
     pendingCInteropAliases_.clear();
@@ -6429,7 +6433,8 @@ void LLVMBackend::ResetForReanalysis()
     cxxClasses_.clear();
     cxxRecordEntries_.clear();
     cxxFriendNames_.clear();
-    cxxMethodLinkageMemo_.clear();
+    cxxRecordsByMemberLinkage_.clear();
+    cxxRecordsToIndex_.clear();
     cxxGroupHeaderHashMemo_.clear();
     cxxGroupHeaderStampMemo_.clear();
     cxxTypeRequestDiskAbsent_.clear();
@@ -6605,6 +6610,7 @@ void LLVMBackend::ResetForReanalysis()
     nextDeclSequence = 1;
     namespaceAliasTable.clear();
     returnBlockTable.clear();
+    heldBodies_.clear();
     compileTimeMacros.clear();
     constGlobalInts_.clear();
     constGlobalIntTypes_.clear();
@@ -8271,6 +8277,15 @@ static bool PerUserCompilerRecordIsStale(const std::filesystem::path& userRecord
     return !present;
 }
 
+// The parser works without the tables, only slower, so a failure is no error of --init.
+static void TrainPredictionTables(const std::string& runtimeDir)
+{
+    std::cout << "Building parser tables...\n";
+    std::cout << (PredictionTables::Train(std::filesystem::path(runtimeDir) / "core")
+                      ? "  Saved parser_tables.bin\n"
+                      : "  Warning: could not write parser_tables.bin\n");
+}
+
 bool LLVMBackend::RunInit(const std::string& runtimeDir, bool verbose)
 {
     std::string cacheDir = GetCflatCacheDir();
@@ -8368,6 +8383,7 @@ bool LLVMBackend::RunInit(const std::string& runtimeDir, bool verbose)
         std::cout << "Error: no core bitcode cache could be written; the cache is incomplete.\n";
         return false;
     }
+    TrainPredictionTables(runtimeDir);
     return true;
 #else
 
@@ -8440,6 +8456,7 @@ bool LLVMBackend::RunInit(const std::string& runtimeDir, bool verbose)
         std::cout << "Error: no core bitcode cache could be written; the cache is incomplete.\n";
         return false;
     }
+    TrainPredictionTables(runtimeDir);
     return true;
 #endif
 }
@@ -8731,7 +8748,7 @@ static llvm::json::Object SerializeTav(const TAV& t)
     return o;
 }
 
-static TAV DeserializeTav(const llvm::json::Object& o)
+static TAV DeserializeTav(const LLVMBackend::CoreJsonView& o)
 {
     LLVMBackend::SerializedTav s;
     if (auto v = o.getString("t"))   s.TypeName = v->str();
@@ -8766,7 +8783,7 @@ static TAV DeserializeTav(const llvm::json::Object& o)
     if (auto v = o.getBoolean("cis")) s.IsConsumeInferredSink = *v;
     if (auto v = o.getBoolean("ris")) s.IsReturnInferredSink = *v;
     if (auto v = o.getBoolean("wis")) s.IsWriteInferredSink = *v;
-    if (auto* paths = o.getArray("vfmp"))
+    if (auto paths = o.getArray("vfmp"))
         for (const auto& path : *paths)
             if (auto value = path.getAsString())
                 s.ViewFieldMovePaths.push_back(value->str());
@@ -8785,7 +8802,7 @@ static TAV DeserializeTav(const llvm::json::Object& o)
     {
         if (auto v = o.getString("fpr"))   s.FuncPtrReturnTypeName = v->str();
         if (auto v = o.getString("fpras")) s.FuncPtrReturnAliasSpelling = v->str();
-        if (auto* nested = o.getObject("fprft"))
+        if (auto nested = o.getObject("fprft"))
             s.FuncPtrReturnFunctionType = std::make_shared<LLVMBackend::SerializedTav>(
                 LLVMBackend::SerializedTav::From(DeserializeTav(*nested)));
         if (auto v = o.getBoolean("fprp")) s.FuncPtrReturnPointer = *v;
@@ -8796,9 +8813,9 @@ static TAV DeserializeTav(const llvm::json::Object& o)
         if (auto v = o.getInteger("fprd")) s.FuncPtrReturnPointerDepth = static_cast<int>(*v);
         if (auto v = o.getString("fprk")) s.FuncPtrReturnResolvedKey = v->str();
         if (auto v = o.getInteger("fprc")) s.FuncPtrReturnConstMask = static_cast<int64_t>(*v);
-        if (auto* fps = o.getArray("fpp"))
+        if (auto fps = o.getArray("fpp"))
             for (auto& elem : *fps)
-                if (auto* po = elem.getAsObject())
+                if (auto po = elem.getAsObject())
                 {
                     LLVMBackend::SerializedTav::FuncPtrParam p;
                     if (auto v = po->getString("t"))  p.TypeName = v->str();
@@ -8821,14 +8838,14 @@ static TAV DeserializeTav(const llvm::json::Object& o)
                     if (auto v = po->getString("rk")) p.ResolvedTypeKey = v->str();
                     if (auto v = po->getInteger("cm")) p.ConstMask = static_cast<int64_t>(*v);
                     if (auto v = po->getString("as")) p.AliasSpelling = v->str();
-                    if (auto* nested = po->getObject("fts"))
+                    if (auto nested = po->getObject("fts"))
                         p.FunctionTypeSignature = std::make_shared<LLVMBackend::SerializedTav>(
                             LLVMBackend::SerializedTav::From(DeserializeTav(*nested)));
                     s.FuncPtrParams.push_back(std::move(p));
                 }
     }
     if (auto v = o.getInteger("as")) s.ConstArraySize = static_cast<uint64_t>(*v);
-    if (auto* dims = o.getArray("aid"))
+    if (auto dims = o.getArray("aid"))
         for (auto& d : *dims)
             if (auto v = d.getAsInteger()) s.ConstInnerDimensions.push_back(static_cast<uint64_t>(*v));
     if (auto v = o.getBoolean("sd")) s.IsSimd = *v;
@@ -8863,17 +8880,18 @@ static llvm::json::Array SerializeAnnotations(const std::vector<ANN>& anns)
     return arr;
 }
 
-static std::vector<ANN> DeserializeAnnotations(const llvm::json::Array* arr)
+static std::vector<ANN> DeserializeAnnotations(
+    const std::optional<LLVMBackend::CoreJsonView>& arr)
 {
     std::vector<ANN> out;
     if (!arr) return out;
     for (auto& elem : *arr)
-        if (auto* ao = elem.getAsObject())
+        if (auto ao = elem.getAsObject())
         {
             ANN a;
             if (auto v = ao->getString("n")) a.Name = v->str();
             if (auto v = ao->getString("v")) a.Value = v->str();
-            if (auto* vs = ao->getArray("vs"))
+            if (auto vs = ao->getArray("vs"))
             {
                 for (auto& ve : *vs)
                     if (auto v = ve.getAsString()) a.Values.push_back(v->str());
@@ -8908,7 +8926,7 @@ static llvm::json::Object SerializeDtav(const DTAV& d)
     return o;
 }
 
-static DTAV DeserializeDtav(const llvm::json::Object& o)
+static DTAV DeserializeDtav(const LLVMBackend::CoreJsonView& o)
 {
     DTAV d;
     static_cast<TAV&>(d) = DeserializeTav(o);
@@ -8945,7 +8963,7 @@ static llvm::json::Object SerializeBfi(const BFI& b)
     return o;
 }
 
-static BFI DeserializeBfi(const llvm::json::Object& o)
+static BFI DeserializeBfi(const LLVMBackend::CoreJsonView& o)
 {
     BFI b;
     if (auto v = o.getString("n"))   b.Name = v->str();
@@ -8966,7 +8984,7 @@ static llvm::json::Object SerializeCxxAbiSlot(const cflat_cinterop::RawAbiSlot& 
     llvm::json::Object o;
     o["k"] = sl.kind;
     if (!sl.coerceType.empty())  o["ct"] = sl.coerceType;
-    if (!sl.paddingType.empty()) o["pt"] = sl.paddingType;
+    if (!sl.paddingType.empty()) o["pt"] = sl.paddingType.get();
     if (sl.signExt)         o["se"] = true;
     if (sl.zeroExt)         o["ze"] = true;
     if (sl.inReg)           o["ir"] = true;
@@ -8981,7 +8999,7 @@ static llvm::json::Object SerializeCxxAbiSlot(const cflat_cinterop::RawAbiSlot& 
     return o;
 }
 
-static cflat_cinterop::RawAbiSlot DeserializeCxxAbiSlot(const llvm::json::Object& o)
+static cflat_cinterop::RawAbiSlot DeserializeCxxAbiSlot(const LLVMBackend::CoreJsonView& o)
 {
     cflat_cinterop::RawAbiSlot sl;
     if (auto v = o.getInteger("k"))  sl.kind = (int)*v;
@@ -9013,14 +9031,14 @@ static llvm::json::Object SerializeCxxAbi(const cflat_cinterop::RawAbi& a)
     return o;
 }
 
-static cflat_cinterop::RawAbi DeserializeCxxAbi(const llvm::json::Object& o)
+static cflat_cinterop::RawAbi DeserializeCxxAbi(const LLVMBackend::CoreJsonView& o)
 {
     cflat_cinterop::RawAbi a;
     a.valid = true;
-    if (auto* r = o.getObject("r")) a.ret = DeserializeCxxAbiSlot(*r);
-    if (auto* ps = o.getArray("ps"))
+    if (auto r = o.getObject("r")) a.ret = DeserializeCxxAbiSlot(*r);
+    if (auto ps = o.getArray("ps"))
         for (auto& pe : *ps)
-            if (auto* po = pe.getAsObject()) a.params.push_back(DeserializeCxxAbiSlot(*po));
+            if (auto po = pe.getAsObject()) a.params.push_back(DeserializeCxxAbiSlot(*po));
     if (auto v = o.getInteger("cc")) a.callingConv = (unsigned)*v;
     if (auto v = o.getString("ft"))  a.fnTypeText = v->str();
     return a;
@@ -9102,14 +9120,14 @@ static llvm::json::Object SerializeIfaceMethod(const IM& m)
     return o;
 }
 
-static IM DeserializeIfaceMethod(const llvm::json::Object& o)
+static IM DeserializeIfaceMethod(const LLVMBackend::CoreJsonView& o)
 {
     IM m;
     if (auto v = o.getString("n")) m.Name = v->str();
-    if (auto* r = o.getObject("r")) m.ReturnType = DeserializeTav(*r);
-    if (auto* ps = o.getArray("ps"))
+    if (auto r = o.getObject("r")) m.ReturnType = DeserializeTav(*r);
+    if (auto ps = o.getArray("ps"))
         for (auto& elem : *ps)
-            if (auto* po = elem.getAsObject()) m.Parameters.push_back(DeserializeTav(*po));
+            if (auto po = elem.getAsObject()) m.Parameters.push_back(DeserializeTav(*po));
     if (auto c = o.getBoolean("c")) m.IsConst = *c;
     if (auto dw = o.getString("dw")) m.DefaultWrapperName = dw->str();
     return m;
@@ -9129,18 +9147,18 @@ static llvm::json::Object SerializeConstraints(
 }
 
 static std::unordered_map<std::string, std::vector<std::string>>
-DeserializeConstraints(const llvm::json::Object* o)
+DeserializeConstraints(const std::optional<LLVMBackend::CoreJsonView>& o)
 {
     std::unordered_map<std::string, std::vector<std::string>> out;
     if (!o) return out;
-    for (auto& kv : *o)
+    o->forEachObjectMember([&](llvm::StringRef key, const LLVMBackend::CoreJsonView& value)
     {
         std::vector<std::string> ifaces;
-        if (auto* arr = kv.second.getAsArray())
+        if (auto arr = value.getAsArray())
             for (auto& elem : *arr)
                 if (auto v = elem.getAsString()) ifaces.push_back(v->str());
-        out[kv.first.str()] = std::move(ifaces);
-    }
+        out[key.str()] = std::move(ifaces);
+    });
     return out;
 }
 
@@ -9163,7 +9181,9 @@ bool LLVMBackend::CompileCoreOnly(const std::string& platform)
         builder.reset();
         module.reset();
         coreBitcodeBuffer_.reset();
+        functionSymbolPlacesBuilt_ = false;
         functionTable.clear();
+        viewFieldMoveCallees_.clear();
         cAbiFunctionThunkCache_.clear();
         dataStructures.clear();
         DropModuleEscapeMemo();   // every llvm::Function* just died with the module
@@ -9795,7 +9815,7 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
 
     auto loadJson = [&](const std::string& path,
                         std::unordered_map<std::string, CoreJsonCacheEntry>& cache,
-                        const char* traceName) -> llvm::json::Value*
+                        const char* traceName) -> CoreJsonCacheEntry*
     {
         std::error_code ec;
         auto writeTime = std::filesystem::last_write_time(path, ec);
@@ -9808,34 +9828,36 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
             && cached->second.coreHash == coreHash
             && cached->second.writeTime == writeTime
             && cached->second.fileSize == fileSize
-            && cached->second.buffer && cached->second.value)
-            return &*cached->second.value;
+            && cached->second.buffer && cached->second.parser && cached->second.value)
+            return &cached->second;
 
-        auto jsonBuf = llvm::MemoryBuffer::getFile(path);
-        if (!jsonBuf) return nullptr;
-        auto parsed = [&] {
-            llvm::TimeTraceScope jsonScope(traceName, path);
-            return llvm::json::parse((*jsonBuf)->getBuffer());
-        }();
-        if (!parsed) return nullptr;
+        auto jsonBuf = simdjson::padded_string::load(path);
+        if (jsonBuf.error()) return nullptr;
 
         CoreJsonCacheEntry entry;
         entry.coreHash = coreHash;
         entry.writeTime = writeTime;
         entry.fileSize = fileSize;
-        entry.buffer = std::move(*jsonBuf);
-        entry.value = std::move(*parsed);
+        entry.buffer = std::make_unique<simdjson::padded_string>(std::move(jsonBuf.value()));
+        entry.parser = std::make_unique<simdjson::dom::parser>();
+        simdjson::dom::element document;
+        const auto parseError = [&] {
+            llvm::TimeTraceScope jsonScope(traceName, path);
+            return entry.parser->parse(*entry.buffer).get(document);
+        }();
+        if (parseError != simdjson::SUCCESS) return nullptr;
+        entry.value = document;
         auto inserted = cache.insert_or_assign(path, std::move(entry));
-        return &*inserted.first->second.value;
+        return &inserted.first->second;
     };
 
+    {
     // Load and validate JSON metadata. Scope the read+parse separately from the
     // bitcode parse and the deserialization walk so -ftime-trace shows each slice.
     auto* parsed = loadJson(jsonPath, coreMetaJsonCache_, "CoreCacheJsonParse");
-    if (!parsed) return false;
-    auto* root = parsed->getAsObject();
+    if (!parsed || !parsed->value) return false;
+    auto root = CoreJsonView{*parsed->value}.getAsObject();
     if (!root) return false;
-
     auto ver      = root->getInteger("version");
     auto storedPl = root->getString("platform");
     auto storedH  = root->getString("core_hash");
@@ -9860,11 +9882,15 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
     // will use it. Every failure exit in this function must precede that swap: returning false
     // afterwards reports a cache miss on an already-deserialized backend, and the caller then
     // re-imports core on top of it. The parse itself is ~68% of the metadata, hence the gate.
-    llvm::json::Value* symbolsJson = nullptr;
+    CoreJsonView symbolsJson;
+    bool hasSymbolsJson = false;
     if (symbolSink_ != nullptr)
     {
-        symbolsJson = loadJson(symbolsPath, coreSymbolsJsonCache_, "CoreCacheSymbolsParse");
-        if (!symbolsJson || !symbolsJson->getAsObject()) return false;
+        auto* symbolsEntry = loadJson(symbolsPath, coreSymbolsJsonCache_, "CoreCacheSymbolsParse");
+        if (!symbolsEntry || !symbolsEntry->value) return false;
+        symbolsJson = CoreJsonView{*symbolsEntry->value};
+        if (!symbolsJson.getAsObject()) return false;
+        hasSymbolsJson = true;
     }
 
     // Load bitcode into a FRESH LLVMContext so named types (e.g. %string) from
@@ -9894,7 +9920,9 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
 
     // Clear tables populated by Init()/RegisterBuiltinString() whose LLVM pointers
     // now dangle (they pointed into the old module/context we just destroyed).
+    functionSymbolPlacesBuilt_ = false;
     functionTable.clear();
+    viewFieldMoveCallees_.clear();
     cAbiFunctionThunkCache_.clear();
     dataStructures.clear();
     cTagsShadowedByCFlat_.clear();
@@ -9969,7 +9997,7 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
     // absolute (old format). Resolve relative paths against current runtimeDir
     // so the dedup check works even when Debug and Release builds share a cache.
     { llvm::TimeTraceScope s("CoreDes:Metadata", jsonPath);
-    if (auto* arr = root->getArray("imported_files"))
+    if (auto arr = root->getArray("imported_files"))
         for (auto& elem : *arr)
             if (auto v = elem.getAsString())
             {
@@ -9982,66 +10010,73 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
             }
 
     // namespaceTable
-    if (auto* arr = root->getArray("namespaces"))
+    if (auto arr = root->getArray("namespaces"))
         for (auto& elem : *arr)
             if (auto v = elem.getAsString()) namespaceTable.insert(v->str());
 
     // typeAliases
-    if (auto* obj = root->getObject("type_aliases"))
-        for (auto& kv : *obj)
-            if (auto v = kv.second.getAsString())
+    if (auto obj = root->getObject("type_aliases"))
+        obj->forEachObjectMember([&](llvm::StringRef key, const CoreJsonView& value) {
+            if (auto v = value.getAsString())
             {
-                typeAliases[kv.first.str()] = v->str();
-                NoteTypeAliasKey(kv.first.str());
+                typeAliases[key.str()] = v->str();
+                NoteTypeAliasKey(key.str());
             }
-    if (auto* obj = root->getObject("type_alias_const_masks"))
-        for (auto& kv : *obj)
-            if (auto v = kv.second.getAsInteger())
-                typeAliasConstMasks[kv.first.str()] = static_cast<uint32_t>(*v);
-    if (auto* arr = root->getArray("cxx_nullptr_t_aliases"))
+        });
+    if (auto obj = root->getObject("type_alias_const_masks"))
+        obj->forEachObjectMember([&](llvm::StringRef key, const CoreJsonView& value) {
+            if (auto v = value.getAsInteger())
+                typeAliasConstMasks[key.str()] = static_cast<uint32_t>(*v);
+        });
+    if (auto arr = root->getArray("cxx_nullptr_t_aliases"))
         for (auto& elem : *arr)
             if (auto v = elem.getAsString()) cxxNullptrTAliases_.insert(v->str());
 
     // manglingAliases_ - pure-rename aliases the mangler folds (see the write side).
-    if (auto* obj = root->getObject("mangling_aliases"))
-        for (auto& kv : *obj)
-            if (auto v = kv.second.getAsString()) manglingAliases_[kv.first.str()] = v->str();
+    if (auto obj = root->getObject("mangling_aliases"))
+        obj->forEachObjectMember([&](llvm::StringRef key, const CoreJsonView& value) {
+            if (auto v = value.getAsString()) manglingAliases_[key.str()] = v->str();
+        });
 
     // manglingPointerAliases_ - pointer aliases the mangler folds (see the write side).
-    if (auto* obj = root->getObject("mangling_pointer_aliases"))
-        for (auto& kv : *obj)
-            if (auto v = kv.second.getAsString()) manglingPointerAliases_[kv.first.str()] = v->str();
+    if (auto obj = root->getObject("mangling_pointer_aliases"))
+        obj->forEachObjectMember([&](llvm::StringRef key, const CoreJsonView& value) {
+            if (auto v = value.getAsString()) manglingPointerAliases_[key.str()] = v->str();
+        });
 
     // enumBackingTypes
-    if (auto* obj = root->getObject("enum_backing_types"))
-        for (auto& kv : *obj)
-            if (auto v = kv.second.getAsString()) RegisterEnumBackingType(kv.first.str(), v->str());
+    if (auto obj = root->getObject("enum_backing_types"))
+        obj->forEachObjectMember([&](llvm::StringRef key, const CoreJsonView& value) {
+            if (auto v = value.getAsString()) RegisterEnumBackingType(key.str(), v->str());
+        });
 
     // annotationRegistry - annotation name -> declared field names.
-    if (auto* obj = root->getObject("annotation_decls"))
-        for (auto& kv : *obj)
-            if (auto* arr = kv.second.getAsArray())
+    if (auto obj = root->getObject("annotation_decls"))
+        obj->forEachObjectMember([&](llvm::StringRef key, const CoreJsonView& value) {
+            if (auto arr = value.getAsArray())
             {
                 std::vector<std::string> fields;
                 for (auto& f : *arr)
                     if (auto v = f.getAsString()) fields.push_back(v->str());
-                annotationRegistry[kv.first.str()] = std::move(fields);
+                annotationRegistry[key.str()] = std::move(fields);
             }
+        });
 
     // typeAnnotations_ - type/interface name -> annotations attached to it.
-    if (auto* obj = root->getObject("type_annotations"))
-        for (auto& kv : *obj)
-            if (auto* arr = kv.second.getAsArray())
-                typeAnnotations_[kv.first.str()] = DeserializeAnnotations(arr);
+    if (auto obj = root->getObject("type_annotations"))
+        obj->forEachObjectMember([&](llvm::StringRef key, const CoreJsonView& value) {
+            if (auto arr = value.getAsArray())
+                typeAnnotations_[key.str()] = DeserializeAnnotations(arr);
+        });
 
     } // end CoreDes:Metadata
 
     // functionTable
     { llvm::TimeTraceScope s("CoreDes:Functions", jsonPath);
-    if (auto* arr = root->getArray("functions"))
+    if (auto arr = root->getArray("functions"))
         for (auto& elem : *arr)
         {
-            auto* fo = elem.getAsObject();
+            auto fo = elem.getAsObject();
             if (!fo) continue;
             auto key  = fo->getString("k");
             auto uniq = fo->getString("u");
@@ -10052,13 +10087,13 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
             sym.Function   = module->getFunction(sym.UniqueName);
             if (!sym.Function) continue;
             sym.External = sym.Function->hasExternalLinkage();
-            if (auto* r = fo->getObject("r")) sym.ReturnType = DeserializeTav(*r);
-            if (auto* ps = fo->getArray("ps"))
+            if (auto r = fo->getObject("r")) sym.ReturnType = DeserializeTav(*r);
+            if (auto ps = fo->getArray("ps"))
                 for (auto& pe : *ps)
-                    if (auto* po = pe.getAsObject()) sym.Parameters.push_back(DeserializeTav(*po));
-            if (auto* da = fo->getArray("defaults"))
+                    if (auto po = pe.getAsObject()) sym.Parameters.push_back(DeserializeTav(*po));
+            if (auto da = fo->getArray("defaults"))
                 for (auto& de : *da)
-                    if (auto* d = de.getAsObject())
+                    if (auto d = de.getAsObject())
                     {
                         cflat_cinterop::RawDefaultArg arg;
                         if (auto v = d->getString("k")) arg.kind = v->str();
@@ -10080,7 +10115,7 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
             if (auto v = fo->getBoolean("cxxconst")) sym.CxxConst = *v;
             if (auto v = fo->getInteger("cms")) sym.ConstMethodState = static_cast<uint8_t>(*v);
             if (auto v = fo->getBoolean("nx")) sym.IsNoexcept = !*v;
-            if (auto* ab = fo->getObject("cxxabi")) sym.CxxAbi = DeserializeCxxAbi(*ab);
+            if (auto ab = fo->getObject("cxxabi")) sym.CxxAbi = DeserializeCxxAbi(*ab);
             if (auto v = fo->getBoolean("ra")) sym.ReturnsAlias = *v;
             if (auto v = fo->getBoolean("rabv")) sym.ReturnsAliasOfByValueParam = *v;
             if (auto v = fo->getBoolean("rdbv")) sym.ReturnsDirectByValueParam = *v;
@@ -10094,24 +10129,26 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
                 sym.ReturnsSingleParameterIndex = static_cast<int>(*v);
             if (auto v = fo->getBoolean("cb")) sym.HasCFlatBody = *v;
             if (auto v = fo->getBoolean("nu")) sym.CannotUnwind = *v;
-            if (auto* nd = fo->getArray("nud"))
+            if (auto nd = fo->getArray("nud"))
                 for (auto& ne : *nd)
                     if (auto v = ne.getAsString()) sym.NoUnwindExternDeps.push_back(v->str());
             if (auto v = fo->getBoolean("m"))  sym.IsMethod = *v;
-            if (auto* rl = fo->getArray("rl"))
+            if (auto rl = fo->getArray("rl"))
                 for (auto& le : *rl)
                     if (auto v = le.getAsString()) sym.RequiredLocks.push_back(v->str());
+            NoteViewFieldMoves(key->str(), sym.Parameters);
             functionTable[key->str()].push_back(std::move(sym));
+            RecordLastFunctionSymbol(key->str());
         }
 
     } // end CoreDes:Functions
 
     // dataStructures
     { llvm::TimeTraceScope s("CoreDes:Structs", jsonPath);
-    if (auto* arr = root->getArray("structs"))
+    if (auto arr = root->getArray("structs"))
         for (auto& elem : *arr)
         {
-            auto* so = elem.getAsObject();
+            auto so = elem.getAsObject();
             if (!so) continue;
             auto name = so->getString("name");
             if (!name) continue;
@@ -10124,10 +10161,10 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
             if (auto v = so->getBoolean("is_union"))    sd.IsUnion = *v;
             if (auto v = so->getBoolean("needs_cxx_lowering")) sd.NeedsCxxLowering = *v;
             if (auto v = so->getBoolean("cxx_offset_layout")) sd.CxxOffsetLayout = *v;
-            if (auto* offsets = so->getArray("cxx_field_offsets"))
+            if (auto offsets = so->getArray("cxx_field_offsets"))
                 for (auto& offset : *offsets)
                     if (auto n = offset.getAsInteger()) sd.CxxFieldOffsets.push_back(static_cast<uint64_t>(*n));
-            if (auto* elements = so->getArray("cxx_field_elements"))
+            if (auto elements = so->getArray("cxx_field_elements"))
                 for (auto& element : *elements)
                     if (auto n = element.getAsInteger()) sd.CxxFieldElements.push_back(static_cast<unsigned>(*n));
             if (auto v = so->getInteger("user_align"))  sd.UserRequestedAlignment = static_cast<uint64_t>(*v);
@@ -10138,27 +10175,28 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
             if (auto v = so->getString("destructor"))   sd.Destructor = module->getFunction(v->str());
             if (auto v = so->getString("type_desc"))    sd.typeDescriptor = module->getNamedGlobal(v->str());
 
-            if (auto* fields = so->getArray("fields"))
+            if (auto fields = so->getArray("fields"))
                 for (auto& fe : *fields)
-                    if (auto* fo = fe.getAsObject()) sd.StructFields.push_back(DeserializeDtav(*fo));
+                    if (auto fo = fe.getAsObject()) sd.StructFields.push_back(DeserializeDtav(*fo));
 
-            if (auto* ifaces = so->getArray("interfaces"))
+            if (auto ifaces = so->getArray("interfaces"))
                 for (auto& ie : *ifaces)
                     if (auto v = ie.getAsString()) sd.Interfaces.push_back(v->str());
 
-            if (auto* sifaces = so->getArray("static_interfaces"))
+            if (auto sifaces = so->getArray("static_interfaces"))
                 for (auto& ie : *sifaces)
                     if (auto v = ie.getAsString()) sd.StaticInterfaces.push_back(v->str());
 
-            if (auto* vtabs = so->getObject("vtables"))
-                for (auto& kv : *vtabs)
-                    if (auto v = kv.second.getAsString())
+            if (auto vtabs = so->getObject("vtables"))
+                vtabs->forEachObjectMember([&](llvm::StringRef key, const CoreJsonView& value) {
+                    if (auto v = value.getAsString())
                         if (auto* gv = module->getNamedGlobal(v->str()))
-                            sd.VTables[kv.first.str()] = gv;
+                            sd.VTables[key.str()] = gv;
+                });
 
-            if (auto* bfs = so->getArray("bitfields"))
+            if (auto bfs = so->getArray("bitfields"))
                 for (auto& be : *bfs)
-                    if (auto* bo = be.getAsObject()) sd.Bitfields.push_back(DeserializeBfi(*bo));
+                    if (auto bo = be.getAsObject()) sd.Bitfields.push_back(DeserializeBfi(*bo));
 
             dataStructures[sname] = std::move(sd);
         }
@@ -10191,10 +10229,10 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
 
     // interfaceTable + interfaceParents
     { llvm::TimeTraceScope s("CoreDes:Interfaces", jsonPath);
-    if (auto* arr = root->getArray("interfaces"))
+    if (auto arr = root->getArray("interfaces"))
         for (auto& elem : *arr)
         {
-            auto* io = elem.getAsObject();
+            auto io = elem.getAsObject();
             if (!io) continue;
             auto name = io->getString("name");
             if (!name) continue;
@@ -10203,7 +10241,7 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
                 interfaceDefSites[iname] = site->str();
             if (auto isCore = io->getBoolean("defsite_is_core"); isCore && *isCore)
                 coreInterfaceDefs_.insert(iname);
-            if (auto* parents = io->getArray("parents"))
+            if (auto parents = io->getArray("parents"))
             {
                 std::vector<std::string> plist;
                 for (auto& pe : *parents)
@@ -10211,17 +10249,17 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
                 interfaceParents[iname] = std::move(plist);
             }
             std::vector<IM> methods;
-            if (auto* ms = io->getArray("methods"))
+            if (auto ms = io->getArray("methods"))
                 for (auto& me : *ms)
-                    if (auto* mo = me.getAsObject()) methods.push_back(DeserializeIfaceMethod(*mo));
+                    if (auto mo = me.getAsObject()) methods.push_back(DeserializeIfaceMethod(*mo));
             interfaceTable[iname] = std::move(methods);
 
             // Interface FIELDS (byte-offset vtable slots). Parents' fields were already
             // flattened into the list at definition time, so restore it verbatim.
             std::vector<TAV> fields;
-            if (auto* fs = io->getArray("fields"))
+            if (auto fs = io->getArray("fields"))
                 for (auto& fe : *fs)
-                    if (auto* fo = fe.getAsObject()) fields.push_back(DeserializeTav(*fo));
+                    if (auto fo = fe.getAsObject()) fields.push_back(DeserializeTav(*fo));
             interfaceFields[iname] = std::move(fields);
         }
 
@@ -10229,10 +10267,10 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
 
     // globalNamedVariable + globalVariableTypes
     { llvm::TimeTraceScope s("CoreDes:Globals", jsonPath);
-    if (auto* arr = root->getArray("globals"))
+    if (auto arr = root->getArray("globals"))
         for (auto& elem : *arr)
         {
-            auto* go = elem.getAsObject();
+            auto go = elem.getAsObject();
             if (!go) continue;
             auto gname = go->getString("name");
             auto llvmn = go->getString("llvm_name");
@@ -10240,10 +10278,10 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
             auto* gv = module->getNamedGlobal(llvmn->str());
             if (!gv) continue;
             globalNamedVariable[gname->str()] = gv;
-            if (auto* to = go->getObject("type"))
+            if (auto to = go->getObject("type"))
                 globalVariableTypes[gname->str()] = DeserializeTav(*to);
         }
-    if (auto* arr = root->getArray("const_global_fp_names"))
+    if (auto arr = root->getArray("const_global_fp_names"))
         for (auto& elem : *arr)
             if (auto name = elem.getAsString()) constGlobalFPs_.insert(name->str());
 
@@ -10251,9 +10289,9 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
 
     // Restore symbol-sink entries only for LSP and symbol-query consumers. SetSymbolSink is
     // installed before Analyze() on both paths, so CLI cache loads skip this sidecar entirely.
-    if (symbolsJson)
+    if (hasSymbolsJson)
     {
-        auto* symbolsRoot = symbolsJson->getAsObject();
+        auto symbolsRoot = symbolsJson.getAsObject();
 
         std::unordered_map<std::string, std::string> rejoinRuntimeMemo;
         auto rejoinRuntime = [&](llvm::StringRef file) -> std::string
@@ -10270,10 +10308,10 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
             return rejoinRuntimeMemo.emplace(std::move(raw), std::move(result)).first->second;
         };
         { llvm::TimeTraceScope s("CoreDes:Symbols", symbolsPath);
-        if (auto* arr = symbolsRoot->getArray("core_symbols"))
+        if (auto arr = symbolsRoot->getArray("core_symbols"))
             for (auto& elem : *arr)
             {
-                auto* so = elem.getAsObject();
+                auto so = elem.getAsObject();
                 if (!so) continue;
                 auto name = so->getString("name");
                 auto kind = so->getInteger("kind");
@@ -10294,10 +10332,10 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
                 def.column = static_cast<int>(*column);
                 def.signatureMarkdown = signature->str();
                 if (auto doc = so->getString("doc")) def.docComment = doc->str();
-                if (auto* members = so->getArray("members"))
+                if (auto members = so->getArray("members"))
                     for (auto& member : *members)
                         if (auto value = member.getAsString()) def.memberNames.push_back(value->str());
-                if (auto* overloads = so->getArray("overloads"))
+                if (auto overloads = so->getArray("overloads"))
                     for (auto& overload : *overloads)
                         if (auto value = overload.getAsString()) def.overloadSignatures.push_back(value->str());
                 coreSymbolIndex_.RegisterDefinition(def);
@@ -10305,10 +10343,10 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
         } // end CoreDes:Symbols
 
         { llvm::TimeTraceScope s("CoreDes:Variables", symbolsPath);
-        if (auto* arr = symbolsRoot->getArray("core_variables"))
+        if (auto arr = symbolsRoot->getArray("core_variables"))
             for (auto& elem : *arr)
             {
-                auto* vo = elem.getAsObject();
+                auto vo = elem.getAsObject();
                 if (!vo) continue;
                 auto name = vo->getString("name");
                 auto type = vo->getString("type");
@@ -10326,10 +10364,10 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
 
     // Manifest fragments and their [JsonText] leaf records.
     { llvm::TimeTraceScope s("CoreDes:Manifest", jsonPath);
-    if (auto* arr = root->getArray("manifest_fragments"))
+    if (auto arr = root->getArray("manifest_fragments"))
         for (auto& elem : *arr)
         {
-            auto* fo = elem.getAsObject();
+            auto fo = elem.getAsObject();
             if (!fo) continue;
             auto source = fo->getString("source_file");
             auto xml = fo->getString("xml");
@@ -10338,10 +10376,10 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
             fragment.SourceFile = source->str();
             if (auto line = fo->getInteger("line")) fragment.Line = static_cast<size_t>(*line);
             fragment.Xml = xml->str();
-            if (auto* leaves = fo->getArray("leaves"))
+            if (auto leaves = fo->getArray("leaves"))
                 for (auto& elem : *leaves)
                 {
-                    auto* lo = elem.getAsObject();
+                    auto lo = elem.getAsObject();
                     if (!lo) continue;
                     auto ns = lo->getString("namespace");
                     auto local = lo->getString("local_name");
@@ -10368,11 +10406,11 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
         auto& templateMap, auto& typeParamsMap, auto& valueParamsMap,
         auto& valueDefaultsMap, auto& constraintsMap, auto& packIndexMap)
     {
-        auto* arr = root->getArray(key);
+        auto arr = root->getArray(key);
         if (!arr) return;
         for (auto& elem : *arr)
         {
-            auto* to = elem.getAsObject();
+            auto to = elem.getAsObject();
             if (!to) continue;
             auto tname   = to->getString("name");
             auto tsource = to->getString("source");
@@ -10380,23 +10418,23 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
             std::string name = tname->str();
 
             std::vector<std::string> tps;
-            if (auto* tpsArr = to->getArray("type_params"))
+            if (auto tpsArr = to->getArray("type_params"))
                 for (auto& tp : *tpsArr)
                     if (auto v = tp.getAsString()) tps.push_back(v->str());
 
             templateMap[name] = nullptr;            // parsed on first use (MaterializeGeneric*)
             typeParamsMap[name] = std::move(tps);
             std::vector<std::string> vps;
-            if (auto* vpsArr = to->getArray("value_param_types"))
+            if (auto vpsArr = to->getArray("value_param_types"))
                 for (auto& vp : *vpsArr)
                     if (auto v = vp.getAsString()) vps.push_back(v->str());
             valueParamsMap[name] = std::move(vps);
             std::vector<std::string> vds;
-            if (auto* vdsArr = to->getArray("value_param_defaults"))
+            if (auto vdsArr = to->getArray("value_param_defaults"))
                 for (auto& vd : *vdsArr)
                     if (auto v = vd.getAsString()) vds.push_back(v->str());
             valueDefaultsMap[name] = std::move(vds);
-            if (auto* cobj = to->getObject("constraints"))
+            if (auto cobj = to->getObject("constraints"))
                 constraintsMap[name] = DeserializeConstraints(cobj);
             if (auto v = to->getInteger("pack_index"))
                 packIndexMap[name] = static_cast<size_t>(*v);
@@ -10425,11 +10463,11 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
         gts.genericInterfaceValueParams, gts.genericInterfaceValueDefaults,
         ifaceConstraintsDummy, gts.genericInterfacePackIndex);
 
-    if (auto* arr = root->getArray("generic_functions"))
+    if (auto arr = root->getArray("generic_functions"))
         for (auto& elem : *arr)
         {
-            auto* record = elem.getAsObject();
-            if (record == nullptr) continue;
+            auto record = elem.getAsObject();
+            if (!record) continue;
             auto nameValue = record->getString("name");
             auto sourceValue = record->getString("source");
             if (!nameValue || !sourceValue) continue;
@@ -10444,7 +10482,7 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
             overloads[index] = nullptr;
 
             std::vector<std::string> typeParams;
-            if (auto* values = record->getArray("type_params"))
+            if (auto values = record->getArray("type_params"))
                 for (auto& value : *values)
                     if (auto text = value.getAsString()) typeParams.push_back(text->str());
             gts.genericFunctionTypeParams[candidateKey] = typeParams;
@@ -10452,7 +10490,7 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
 
             auto readStringArray = [&](llvm::StringRef field) {
                 std::vector<std::string> values;
-                if (auto* array = record->getArray(field))
+                if (auto array = record->getArray(field))
                     for (auto& value : *array)
                         if (auto text = value.getAsString()) values.push_back(text->str());
                 return values;
@@ -10466,7 +10504,7 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
                 gts.genericFunctionValueParams[name] = valueParams;
                 gts.genericFunctionValueDefaults[name] = valueDefaults;
             }
-            if (auto* constraints = record->getObject("constraints"))
+            if (auto constraints = record->getObject("constraints"))
             {
                 auto parsed = DeserializeConstraints(constraints);
                 gts.genericFunctionConstraints[candidateKey] = parsed;
@@ -10494,26 +10532,28 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
 
     // Restore pre-instantiated generic sets.
     { llvm::TimeTraceScope s("CoreDes:Instantiated", jsonPath);
-    if (auto* arr = root->getArray("instantiated_generics"))
+    if (auto arr = root->getArray("instantiated_generics"))
         for (auto& elem : *arr)
             if (auto v = elem.getAsString()) gts.instantiatedGenerics.insert(v->str());
-    if (auto* arr = root->getArray("instantiated_interfaces"))
+    if (auto arr = root->getArray("instantiated_interfaces"))
         for (auto& elem : *arr)
             if (auto v = elem.getAsString()) gts.instantiatedInterfaces.insert(v->str());
-    if (auto* arr = root->getArray("instantiated_generic_functions"))
+    if (auto arr = root->getArray("instantiated_generic_functions"))
         for (auto& elem : *arr)
             if (auto v = elem.getAsString()) gts.instantiatedGenericFunctions.insert(v->str());
-    if (auto* obj = root->getObject("generic_function_param_type_params"))
-        for (auto& [name, flags] : *obj)
-            if (auto v = flags.getAsString()) gts.genericFunctionParamTypeParams[name.str()] = v->str();
-    if (auto* arr = root->getArray("generic_aggregate_instances"))
+    if (auto obj = root->getObject("generic_function_param_type_params"))
+        obj->forEachObjectMember([&](llvm::StringRef name, const CoreJsonView& flags) {
+            if (auto v = flags.getAsString())
+                gts.genericFunctionParamTypeParams[name.str()] = v->str();
+        });
+    if (auto arr = root->getArray("generic_aggregate_instances"))
         for (auto& elem : *arr)
-            if (auto* record = elem.getAsObject())
+            if (auto record = elem.getAsObject())
             {
                 auto name = record->getString("name");
                 auto templateName = record->getString("template");
-                auto* args = record->getArray("args");
-                if (!name || !templateName || args == nullptr) continue;
+                auto args = record->getArray("args");
+                if (!name || !templateName || !args) continue;
                 GenericTemplateState::GenericAggregateInstance instance;
                 instance.templateName = templateName->str();
                 for (auto& arg : *args)
@@ -10527,6 +10567,15 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
     // duplicate LLVM functions that conflict with the ones already in the loaded bitcode.
     if (!functionTable["__strconcat"].empty()) strConcatRegistered = true;
     if (dataStructures.count("string") && dataStructures["string"].Destructor) stringDtorRegistered = true;
+    }
+
+    // Batch and LSP backends re-enter this loader after ResetForReanalysis. A one-shot compile
+    // has no later reader, so release its parser DOMs after every view above has expired.
+    if (!KeepsCachesForNextFile() && symbolSink_ == nullptr)
+    {
+        coreMetaJsonCache_.erase(jsonPath);
+        coreSymbolsJsonCache_.erase(symbolsPath);
+    }
 
     return true;
 }
@@ -10595,10 +10644,11 @@ CFlatParser::FunctionDefinitionContext* LLVMBackend::MaterializeGenericFunction(
     llvm::TimeTraceScope materializeScope("GenericMaterialize", name);
     SyntheticParseState state;
     state.label = "cached:" + name;
-    state.input = std::make_unique<antlr4::ANTLRInputStream>(source->second);
-    state.lexer = std::make_unique<CFlatLexer>(state.input.get());
+    state.input = std::make_unique<SourceInputStream>(source->second);
+    state.lexer = std::make_unique<SourceLexer>(state.input.get());
     state.tokens = std::make_unique<antlr4::CommonTokenStream>(state.lexer.get());
     state.parser = std::make_unique<CFlatParser>(state.tokens.get());
+    MemoizedParserATNSimulator::Install(*state.parser);
     state.parser->removeErrorListeners();
     auto localizeMessage = MakeDiagnosticLocalizer();
     state.parser->setErrorHandler(std::make_shared<CFlatErrorStrategy>(localizeMessage));

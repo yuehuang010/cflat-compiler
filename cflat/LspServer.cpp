@@ -3175,6 +3175,7 @@ std::string FindEnclosingNamespaceName(const std::string& text, int line, int ch
 
 int RunLspServer(int argc, char* argv[])
 {
+    operatorlevel::keepAll = true;
     int protocolFd = _dup(_fileno(stdout));
     _setmode(protocolFd, _O_BINARY);
     _setmode(_fileno(stdin), _O_BINARY);

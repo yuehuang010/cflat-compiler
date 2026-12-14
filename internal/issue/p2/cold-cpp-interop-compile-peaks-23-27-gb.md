@@ -320,3 +320,11 @@ and the four single-line runs; the full grouping waited on those two fixes.
 Reverted 2026-11-18: the grouped layout failed the cold header-parse budget (the dependency prelude
 re-parse, since fixed). Regrouped with that fix in e1c9f2121: 85 import lines (32 grouped), cold `-o` with a fresh
 CFLAT_CACHE_DIR peaks at 9.51 GB, 88 header groups, budget cold 1 / warm 0 met.
+
+## 2026-12-12 - the unattributed share is clang AST and source locations, no waste to reclaim
+
+Every malloc of a cold `Test/test_cpp_interop_template.cb` compile sampled (Mac Release, 64 KB rate): 5.9 of the 6.9 GB
+footprint is attributed. 67% is BumpPtrAllocator blocks, spread over hundreds of AST creation sites (largest:
+ParmVarDecl 3.4%); 10% is growing arrays, two thirds of it SourceManager macro-expansion entries; file buffers 2%.
+CFlat's own data is under 8%. So neither the allocator nor a CFlat structure hides the "about 4.2 GB not in clang's
+counters": the cost is the repeated closures, and only `internal/plan/cpp-import-module-reuse.md` lowers it.

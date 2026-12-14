@@ -436,6 +436,7 @@ void LLVMBackend::RegisterCSignatures(const std::vector<CSigEntry>& sigs, const 
                         FunctionSymbol alias = sym;
                         alias.IsCInteropAlias = true;
                         aliases.push_back(std::move(alias));
+                        RecordLastFunctionSymbol(aliasName);
                     }
                 }
             }
@@ -460,6 +461,7 @@ void LLVMBackend::RegisterCSignatures(const std::vector<CSigEntry>& sigs, const 
                         alias.SourceName = e.name;
                         alias.IsCInteropAlias = true;
                         aliases.push_back(std::move(alias));
+                        RecordLastFunctionSymbol(freeOperatorLookupName);
                     }
                 }
             }
@@ -581,7 +583,7 @@ bool LLVMBackend::CxxArgumentsSpellMatch(const std::vector<NamedVariable>& argum
                 std::string spelling;
                 // A primitive argument carries no TypeName; its source spelling is the type.
                 std::string argumentType = argument.TypeName.empty()
-                    ? arguments[i].InferSourceTypeName : argument.TypeName;
+            ? arguments[i].InferSourceTypeName.get() : argument.TypeName;
                 // A suffix-less literal is narrowed by lowering; its C++ identity (`1` is int) is the type.
                 if (argumentType.empty()) argumentType = arguments[i].LiteralIdentity;
                 if (argument.Pointer || argument.ElemPointer
@@ -620,7 +622,7 @@ std::string LLVMBackend::RefusedMethodOverloadRefusal(const std::string& typeNam
         // arguments[0] is the receiver; the refused member's paramTypes[0] is this.
         if (arguments.empty()) return {};
         const std::vector<NamedVariable> callArguments(arguments.begin() + 1, arguments.end());
-        for (const auto& member : record->second.members)
+        for (const auto& member : Pin(record->second.members))
             if (member.name == name && !member.bindRefusal.empty()
                 && (member.kind == cflat_cinterop::RawCxxMember::Instance
                     || member.kind == cflat_cinterop::RawCxxMember::StaticMethod)
@@ -719,8 +721,8 @@ std::optional<int> LLVMBackend::CxxByValueOverloadRank(const std::vector<std::st
                         return SqueezeCxxSpelling(spelling);
                 }
             }
-            if (CxxScalarSpelling(arg.LiteralIdentity)) return arg.LiteralIdentity;
-            if (CxxScalarSpelling(arg.CxxArithIdentity)) return arg.CxxArithIdentity;
+        if (CxxScalarSpelling(arg.LiteralIdentity.get())) return arg.LiteralIdentity.get();
+            if (CxxScalarSpelling(arg.CxxArithIdentity.get())) return arg.CxxArithIdentity.get();
             if (!tv.TypeName.empty())
             {
                 const std::string spelling = classOf(arg);
@@ -2144,7 +2146,7 @@ bool LLVMBackend::CxxCtorDefaultsDirect(const std::string& typeName, const CxxCl
             || primary >= cxxImportGroups_.size())
             return false;
         const std::string owner = CxxRecordOwnerSpelling(record->second);
-        for (const auto& member : record->second.members)
+        for (const auto& member : Pin(record->second.members))
             if (member.kind == cflat_cinterop::RawCxxMember::Constructor
                 && member.linkageName == st.linkageName)
             {

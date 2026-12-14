@@ -1874,6 +1874,7 @@ void LLVMBackend::StoreCxxRecordEntry(const std::string& name, const CRecordEntr
 {
         cxxFriendNames_.insert(record.friendNames.begin(), record.friendNames.end());
         auto [it, inserted] = cxxRecordEntries_.try_emplace(name, record);
+        cxxRecordsToIndex_.push_back(&it->first);
         if (!inserted)
         {
             if (it->second.canonicalCtype == record.canonicalCtype)
@@ -1884,6 +1885,34 @@ void LLVMBackend::StoreCxxRecordEntry(const std::string& name, const CRecordEntr
             it->second = record;
         }
         cxxRecordSpellingIndexDirty_ = true;
+}
+
+std::vector<const std::pair<const std::string, LLVMBackend::CRecordEntry>*>
+LLVMBackend::CxxRecordsWithMemberLinkage(const std::string& linkage) const
+{
+        const std::hash<std::string> hash;
+        for (const std::string* name : cxxRecordsToIndex_)
+            for (const auto& member : cxxRecordEntries_.at(*name).members)
+            {
+                if (member.linkageName.empty()) continue;
+                const size_t key = hash(member.linkageName);
+                const auto [first, last] = cxxRecordsByMemberLinkage_.equal_range(key);
+                if (std::none_of(first, last, [&](const auto& item) { return item.second == name; }))
+                    cxxRecordsByMemberLinkage_.emplace(key, name);
+            }
+        cxxRecordsToIndex_.clear();
+
+        std::vector<const std::pair<const std::string, CRecordEntry>*> found;
+        const auto [first, last] = cxxRecordsByMemberLinkage_.equal_range(hash(linkage));
+        for (auto it = first; it != last; ++it)
+        {
+            const auto& record = *cxxRecordEntries_.find(*it->second);
+            if (std::any_of(record.second.members.begin(), record.second.members.end(),
+                            [&](const auto& member) { return member.linkageName == linkage; }))
+                found.push_back(&record);
+        }
+        std::ranges::sort(found, {}, [](const auto* record) -> const std::string& { return record->first; });
+        return found;
 }
 
 /*
@@ -2635,7 +2664,7 @@ bool LLVMBackend::CxxThinFunctionPointerSpelling(const TypeAndValue& type, std::
         };
         std::string ret;
         const std::string retName = type.FuncPtrReturnTypeName.empty()
-            ? std::string("void") : type.FuncPtrReturnTypeName;
+        ? std::string("void") : type.FuncPtrReturnTypeName.get();
         if (!spell(retName, type.FuncPtrReturnPointer, type.FuncPtrReturnPointerDepth, ret))
             return false;
         if (type.FuncPtrReturnAlias) ret += " &";
@@ -3475,7 +3504,7 @@ std::string LLVMBackend::CxxClosureArgumentRefusal(NamedVariable& arg, const std
         if (!IsUnwrappedFatClosure(arg)) return {};
         // Explicitly moved closure arguments no longer have storage to recover their binding type from.
         if (!arg.TypeAndValue.IsFunctionPointer && arg.HasOriginalArgumentType
-            && arg.OriginalArgumentType.IsFunctionPointer)
+            && arg.OriginalArgumentType.get().IsFunctionPointer)
         {
             const std::string typeName = arg.TypeAndValue.TypeName;
             arg.TypeAndValue = arg.OriginalArgumentType;
@@ -3622,7 +3651,7 @@ std::string LLVMBackend::CxxClosureArgumentRefusal(NamedVariable& arg, const std
                 return std::format(
                     "a closure that may own non-trivial captures cannot be copied into C++ '{}' "
                     "implicitly; pass 'move {}' to hand it over", target,
-                    arg.CallerName.empty() ? std::string("<closure>") : arg.CallerName);
+        arg.CallerName.empty() ? std::string("<closure>") : arg.CallerName.get());
             // The variable's own slot is the C++ closure object (same layout): C++ binds `F &` to
             // it as clang binds the caller's lambda. The marked GEP is a reference, not a store.
             auto* reference = llvm::GetElementPtrInst::CreateInBounds(

@@ -228,6 +228,7 @@ std::string LLVMBackend::ResolveTypeAlias(const std::string& name) const
 {
         for (const auto& frame : std::ranges::reverse_view(aliasScopeStack_))
         {
+            if (frame.typeAliases.empty()) continue;
             auto it = frame.typeAliases.find(name);
             if (it != frame.typeAliases.end()) return it->second;
         }
@@ -2492,7 +2493,7 @@ llvm::Value* LLVMBackend::CoerceToFuncPtrReturn(llvm::Value* val, const TypeAndV
             {
                 int expectedCount = (int)retTV.FuncPtrParams.size();
                 if (auto* correctFn = GetFunctionForFuncPtr(returnNV.CallerName, expectedCount,
-                        &retTV.FuncPtrParams, &retTV, /*compareReturnOwnership*/ true))
+                        &retTV.FuncPtrParams.get(), &retTV, /*compareReturnOwnership*/ true))
                     val = correctFn;
             }
             // A single named function has no overload to re-select, but its signature is part of
@@ -2515,7 +2516,7 @@ llvm::Value* LLVMBackend::CoerceToFuncPtrReturn(llvm::Value* val, const TypeAndV
             if (const FunctionSymbol* fnSym = FindSymbolForFunction(fnVal))
             {
                 const std::string& functionName = returnNV.CallerName.empty()
-                    ? fnSym->UniqueName : returnNV.CallerName;
+            ? fnSym->UniqueName : returnNV.CallerName.get();
                 RejectExternMoveCountFuncPtrBind(functionName, *fnSym, &retTV);
                 RejectAliasParamFuncPtrBind(
                     functionName, *fnSym);

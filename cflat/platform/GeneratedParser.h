@@ -17,3 +17,5 @@
 #include <CFlatLexer.h>
 #include <CFlatBaseListener.h>
 #pragma pop_macro("EOF")
+#include "../PredictionMemo.h"
+#include "../SourceLexer.h"

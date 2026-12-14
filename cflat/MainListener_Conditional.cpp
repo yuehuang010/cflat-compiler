@@ -226,7 +226,7 @@ static std::string NativeIntegerArmTypeName(LLVMBackend* compiler,
     identity.TypeName = shape.cxxArithIdentity;
     llvm::Type* identityType = compiler->GetType(identity);
     return identityType != nullptr && identityType->isIntegerTy() && identityType == shape.value->getType()
-        ? shape.cxxArithIdentity : std::string();
+        ? shape.cxxArithIdentity.get() : std::string();
 }
 
 // Overwrites `type` with the native C type of an integer arm (NativeIntegerArmTypeName), if any.
@@ -615,7 +615,7 @@ static bool IsJoinOperandOfExplicitCast(antlr4::ParserRuleContext* ctx)
                     && (child == conditional->expression()
                         || child == conditional->conditionalExpression());
                 const bool coalesceArm = conditional->QuestionQuestion() != nullptr
-                    && (child == conditional->logicalOrExpression()
+                    && (child == conditional->children.front()
                         || child == conditional->conditionalExpression());
                 if (ternaryArm || coalesceArm) continue;
             }
@@ -673,7 +673,7 @@ bool MainListener::IsTernaryArmOfCallArgument(antlr4::ParserRuleContext* ctx)
         {
             auto* conditional = RuleAs<CFlatParser::ConditionalExpressionContext>(node);
             if (conditional != nullptr && conditional->Question() != nullptr
-                && child != static_cast<antlr4::tree::ParseTree*>(conditional->logicalOrExpression()))
+                && child != conditional->children.front())
                 break;
         }
         if (node == nullptr) return false;
@@ -1631,11 +1631,11 @@ bool MainListener::IsCxxInertCallArgument(antlr4::ParserRuleContext* ctx, bool c
             auto safeBranch = [&](auto&& self, antlr4::tree::ParseTree* branch) -> bool {
                 auto* nested = DeferrableTernaryNode(branch);
                 if (nested == nullptr) return true; // its leaf shape was checked above
-                return IsCxxInertCallArgument(nested->logicalOrExpression(), true)
+                return IsCxxInertCallArgument(operatorlevel::FirstOperand(nested), true)
                     && self(self, nested->expression())
                     && self(self, nested->conditionalExpression());
             };
-            return IsCxxInertCallArgument(conditional->logicalOrExpression(), true)
+            return IsCxxInertCallArgument(operatorlevel::FirstOperand(conditional), true)
                 && safeBranch(safeBranch, conditional->expression())
                 && safeBranch(safeBranch, conditional->conditionalExpression());
         }
@@ -1717,8 +1717,8 @@ bool MainListener::IsCxxSideEffectFreeScalarExpression(antlr4::tree::ParseTree* 
             {
                 if (conditional->expression() != nullptr || conditional->QuestionQuestion() != nullptr)
                     return false;
-                return conditional->logicalOrExpression() != nullptr
-                    && self(self, conditional->logicalOrExpression());
+                return operatorlevel::FirstOperand(conditional) != nullptr
+                    && self(self, operatorlevel::FirstOperand(conditional));
             }
             if (auto* unary = RuleAs<CFlatParser::UnaryExpressionContext>(expression))
             {
@@ -1932,7 +1932,7 @@ bool MainListener::BuildCxxDeferredDefaultTernary(antlr4::ParserRuleContext* ctx
                 std::optional<BranchPostfixScope> condPostfix;
                 condPostfix.emplace(this);
                 const auto mark = compiler->MarkOwnedTemps();
-                auto condTv = ParseLogicalOrExpression(conditional->logicalOrExpression(), ResultUse::Value);
+                auto condTv = ParseConditionOperand(conditional, ResultUse::Value);
                 condPostfix->Flush();
                 condPostfix.reset();
                 if (condTv.value == nullptr) { ok = false; return {}; }
@@ -2226,7 +2226,7 @@ LLVMBackend::TypeAndValue MainListener::InferTernaryArmType(llvm::Value* value) 
 
 LLVMBackend::TypeAndValue MainListener::InferTernaryArmType(
         const LLVMBackend::TypedValue& value) {
-        if (value.hasSourceType) return value.sourceType;
+        if (value.hasSourceType) return value.sourceType.get();
         auto result = InferTernaryArmType(value.value);
         if (result.Pointer && !value.sourceTypeName.empty())
         {
@@ -2362,9 +2362,9 @@ static bool TernaryJoinIsUnsigned(bool trueUnsigned, unsigned trueBits,
 // ([conv.prom]: int when the values fit), so the join takes the promoted type's signedness.
 static std::string UnscopedEnumArmPromotedType(LLVMBackend* compiler, const LLVMBackend::TypedValue& shape)
 {
-    if (!shape.hasSourceType || shape.sourceType.IsScopedEnum) return {};
+    if (!shape.hasSourceType || shape.sourceType.get().IsScopedEnum) return {};
     const std::string identity = !shape.cxxArithIdentity.empty()
-        ? shape.cxxArithIdentity : shape.sourceType.TypeName;
+        ? shape.cxxArithIdentity.get() : shape.sourceType.get().TypeName;
     return compiler->CxxEnumPromotedTypeName(identity);
 }
 
@@ -2404,7 +2404,7 @@ LLVMBackend::TypeAndValue MainListener::ConditionalArmCommonType(
             else if (auto promoted = compiler->enumPromotedTypes_.find(enumKey);
                      promoted != compiler->enumPromotedTypes_.end())
                 left.TypeName = promoted->second;
-            else left.TypeName = !left.EnumBacking.empty() ? left.EnumBacking
+            else left.TypeName = !left.EnumBacking.get().empty() ? left.EnumBacking.get()
                 : compiler->GetEnumBackingType(enumKey);
         }
         if (isEnum(right))
@@ -2414,7 +2414,7 @@ LLVMBackend::TypeAndValue MainListener::ConditionalArmCommonType(
             else if (auto promoted = compiler->enumPromotedTypes_.find(enumKey);
                      promoted != compiler->enumPromotedTypes_.end())
                 right.TypeName = promoted->second;
-            else right.TypeName = !right.EnumBacking.empty() ? right.EnumBacking
+            else right.TypeName = !right.EnumBacking.get().empty() ? right.EnumBacking.get()
                 : compiler->GetEnumBackingType(enumKey);
         }
         auto promoted = [](std::string type) {
@@ -2668,7 +2668,7 @@ static bool ConstVoidPointerJoinNeedsContext(LLVMBackend* compiler,
             return false;
         auto hasPointeeConst = [](const LLVMBackend::TypedValue& shape) {
             uint32_t mask = shape.cxxPointeeConstMask;
-            if (shape.hasSourceType) mask |= shape.sourceType.PointeeConstMask();
+            if (shape.hasSourceType) mask |= shape.sourceType.get().PointeeConstMask();
             if (shape.cxxPointeeConst) mask |= 1u;
             return mask != 0;
         };
@@ -2801,9 +2801,9 @@ bool MainListener::UnifyTernaryArmTypes(CFlatParser::ConditionalExpressionContex
             const auto falseNamed = literalAsChar(falseValue,
                 shapePointee(falseShape, falseValue, InferTernaryArmType(falseShape)), trueValue);
             const bool trueNullArm = llvm::isa_and_nonnull<llvm::ConstantPointerNull>(trueValue)
-                || (trueShape.hasSourceType && trueShape.sourceType.IsCxxNullptrT);
+                || (trueShape.hasSourceType && trueShape.sourceType.get().IsCxxNullptrT);
             const bool falseNullArm = llvm::isa_and_nonnull<llvm::ConstantPointerNull>(falseValue)
-                || (falseShape.hasSourceType && falseShape.sourceType.IsCxxNullptrT);
+                || (falseShape.hasSourceType && falseShape.sourceType.get().IsCxxNullptrT);
             const bool voidDataDestination = IsVoidDataPointerJoinDestination(compiler, storeDestination);
             const bool carriesCode = ConditionalArmCarriesCodeValue(compiler, trueNamed,
                     trueValue, trueOccurrence)
@@ -2943,10 +2943,10 @@ bool MainListener::UnifyTernaryArmTypes(CFlatParser::ConditionalExpressionContex
             }
         }
         const bool trueNullptr = (trueShape.hasSourceType
-                && trueShape.sourceType.IsCxxNullptrT)
+                && trueShape.sourceType.get().IsCxxNullptrT)
             || llvm::isa_and_nonnull<llvm::ConstantPointerNull>(trueValue);
         const bool falseNullptr = (falseShape.hasSourceType
-                && falseShape.sourceType.IsCxxNullptrT)
+                && falseShape.sourceType.get().IsCxxNullptrT)
             || llvm::isa_and_nonnull<llvm::ConstantPointerNull>(falseValue);
         if (inCxxCallArgument_ && trueNullptr && falseValue->getType()->isPointerTy())
             trueValue = llvm::ConstantPointerNull::get(
@@ -2964,7 +2964,7 @@ bool MainListener::UnifyTernaryArmTypes(CFlatParser::ConditionalExpressionContex
         {
             auto objectType = [&](const LLVMBackend::TypedValue& shape, llvm::Value* value) {
                 LLVMBackend::TypeAndValue type = shape.hasSourceType
-                    ? shape.sourceType : InferTernaryArmType(shape);
+                    ? shape.sourceType.get() : InferTernaryArmType(shape);
                 if (type.TypeName.empty()) type.TypeName = shape.sourceTypeName;
                 auto* record = llvm::dyn_cast<llvm::StructType>(value->getType());
                 if (type.TypeName.empty() && record != nullptr && record->hasName())
@@ -3066,17 +3066,17 @@ bool MainListener::UnifyTernaryArmTypes(CFlatParser::ConditionalExpressionContex
 
         // A C++ scoped enum converts to no other type, so it joins only with the same enum ([expr.cond]).
         {
-            const bool trueScopedArm = trueShape.hasSourceType && trueShape.sourceType.IsScopedEnum;
-            const bool falseScopedArm = falseShape.hasSourceType && falseShape.sourceType.IsScopedEnum;
+            const bool trueScopedArm = trueShape.hasSourceType && trueShape.sourceType.get().IsScopedEnum;
+            const bool falseScopedArm = falseShape.hasSourceType && falseShape.sourceType.get().IsScopedEnum;
             const bool sameScopedEnum = trueScopedArm && falseScopedArm
-                && trueShape.sourceType.TypeName == falseShape.sourceType.TypeName;
+                && trueShape.sourceType.get().TypeName == falseShape.sourceType.get().TypeName;
             if ((trueScopedArm || falseScopedArm) && !sameScopedEnum
                 && (trueValue->getType()->isIntegerTy() || trueValue->getType()->isFloatingPointTy())
                 && (falseValue->getType()->isIntegerTy() || falseValue->getType()->isFloatingPointTy()))
             {
                 auto armSpelling = [&](const LLVMBackend::TypedValue& shape) {
-                    const bool named = shape.hasSourceType && !shape.sourceType.TypeName.empty();
-                    return SpellType(*compiler, named ? shape.sourceType
+                    const bool named = shape.hasSourceType && !shape.sourceType.get().TypeName.empty();
+                    return SpellType(*compiler, named ? shape.sourceType.get()
                         : LLVMBackend::TypeAndValue{ .TypeName = "int" });
                 };
                 LogErrorContext(ctx, std::format(
@@ -3095,7 +3095,7 @@ bool MainListener::UnifyTernaryArmTypes(CFlatParser::ConditionalExpressionContex
             auto isCxxClassValue = [&](const LLVMBackend::TypedValue& shape, llvm::Value* value,
                                        LLVMBackend::TypeAndValue& type) {
                 if (value == nullptr || !value->getType()->isStructTy()) return false;
-                type = shape.hasSourceType ? shape.sourceType : InferTernaryArmType(shape);
+                type = shape.hasSourceType ? shape.sourceType.get() : InferTernaryArmType(shape);
                 auto* record = llvm::cast<llvm::StructType>(value->getType());
                 if (type.TypeName.empty() && record->hasName()) type.TypeName = record->getName().str();
                 return compiler->IsCxxRecord(type.TypeName);
@@ -3105,8 +3105,8 @@ bool MainListener::UnifyTernaryArmTypes(CFlatParser::ConditionalExpressionContex
                                       LLVMBackend::TypeAndValue& type) {
                 if (value == nullptr) return false;
                 const std::string identity = !shape.cxxArithIdentity.empty()
-                    ? shape.cxxArithIdentity
-                    : shape.hasSourceType ? shape.sourceType.TypeName : std::string();
+                    ? shape.cxxArithIdentity.get()
+                    : shape.hasSourceType ? shape.sourceType.get().TypeName : std::string();
                 if (value->getType()->isFloatingPointTy())
                 {
                     const bool single = value->getType()->isFloatTy();
@@ -3116,7 +3116,7 @@ bool MainListener::UnifyTernaryArmTypes(CFlatParser::ConditionalExpressionContex
                     return true;
                 }
                 if (!value->getType()->isIntegerTy()) return false;
-                if (shape.hasSourceType && shape.sourceType.IsScopedEnum)
+                if (shape.hasSourceType && shape.sourceType.get().IsScopedEnum)
                 {
                     LLVMBackend::TypeAndValue scopedEnum = shape.sourceType;
                     if (compiler->GetType(scopedEnum) != value->getType()) return false;
@@ -3146,7 +3146,7 @@ bool MainListener::UnifyTernaryArmTypes(CFlatParser::ConditionalExpressionContex
                 }
                 // An unscoped enum arm joins as its backing integer (clang promotes the enumerator).
                 const std::string enumName = identity.empty() ? std::string() : compiler->ResolveEnumTypeName(identity);
-                if (!enumName.empty() && !(shape.hasSourceType && shape.sourceType.IsScopedEnum))
+                if (!enumName.empty() && !(shape.hasSourceType && shape.sourceType.get().IsScopedEnum))
                 {
                     LLVMBackend::TypeAndValue backing{ .TypeName = compiler->GetEnumBackingType(enumName) };
                     // The promoted type (clang's [conv.prom] target) wins when the arm already has its width.
@@ -3285,7 +3285,7 @@ bool MainListener::UnifyTernaryArmTypes(CFlatParser::ConditionalExpressionContex
                 LLVMBackend::NamedVariable enumSource;
                 enumSource.Primary = enumValue;
                 enumSource.BaseType = enumValue->getType();
-                enumSource.TypeAndValue = enumShape.hasSourceType ? enumShape.sourceType : enumType;
+                enumSource.TypeAndValue = enumShape.hasSourceType ? enumShape.sourceType.get() : enumType;
                 enumSource.Storage = enumShape.storage != nullptr ? enumShape.storage : enumStorage;
                 enumSource.IsRvalue = enumShape.isRvalue;
                 enumSource.IsExplicitMove = enumShape.isExplicitMove;
@@ -3693,18 +3693,18 @@ bool MainListener::UnifyTernaryArmTypes(CFlatParser::ConditionalExpressionContex
                     && compiler->IsCxxRecord(falseName))
                 {
                     auto trueType = trueShape.hasSourceType
-                        ? trueShape.sourceType : InferTernaryArmType(trueShape);
+                        ? trueShape.sourceType.get() : InferTernaryArmType(trueShape);
                     auto falseType = falseShape.hasSourceType
-                        ? falseShape.sourceType : InferTernaryArmType(falseShape);
+                        ? falseShape.sourceType.get() : InferTernaryArmType(falseShape);
                     trueType.TypeName = trueName;
                     falseType.TypeName = falseName;
                     auto category = [](const LLVMBackend::TypedValue& shape) {
                         using CxxArmCategory = LLVMBackend::CxxArmCategory;
                         if (shape.isExplicitMove) return CxxArmCategory::Xvalue;
                         if (!shape.isRvalue) return CxxArmCategory::Lvalue;
-                        if (shape.hasSourceType && shape.sourceType.IsRvalueRef)
+                        if (shape.hasSourceType && shape.sourceType.get().IsRvalueRef)
                             return CxxArmCategory::Xvalue;
-                        if (shape.hasSourceType && shape.sourceType.IsCxxRef())
+                        if (shape.hasSourceType && shape.sourceType.get().IsCxxRef())
                             return CxxArmCategory::Lvalue;
                         return CxxArmCategory::Prvalue;
                     };
@@ -3800,7 +3800,7 @@ bool MainListener::UnifyTernaryArmTypes(CFlatParser::ConditionalExpressionContex
             // A literal zero or a closure beside a function-slot arm is the slot rule, not a type
             // clash (rulings 2026-10-20, 2026-10-31). Decided from the arm values, not their text.
             auto armType = [&](const LLVMBackend::TypedValue& shape) {
-                return shape.hasSourceType ? shape.sourceType : InferTernaryArmType(shape);
+                return shape.hasSourceType ? shape.sourceType.get() : InferTernaryArmType(shape);
             };
             const auto trueArm = armType(trueShape);
             const auto falseArm = armType(falseShape);
@@ -3936,32 +3936,32 @@ static void CarryCommonFunctionSignature(LLVMBackend* compiler, LLVMBackend::Typ
     if (result.value == nullptr) return;
     auto isFunctionValue = [](const LLVMBackend::TypedValue& shape) {
         return shape.hasSourceType
-            && (shape.sourceType.TypeName == "__closure_fat_ptr" || shape.sourceType.IsThinFnPtr())
-            && shape.sourceType.IsFunctionPointer && !shape.sourceType.Pointer;
+            && (shape.sourceType.get().TypeName == "__closure_fat_ptr" || shape.sourceType.get().IsThinFnPtr())
+            && shape.sourceType.get().IsFunctionPointer && !shape.sourceType.get().Pointer;
     };
     if (!isFunctionValue(trueShape) || !isFunctionValue(falseShape)) return;
-    const bool fatClosure = trueShape.sourceType.TypeName == "__closure_fat_ptr";
-    if ((fatClosure && (falseShape.sourceType.TypeName != "__closure_fat_ptr"
+    const bool fatClosure = trueShape.sourceType.get().TypeName == "__closure_fat_ptr";
+    if ((fatClosure && (falseShape.sourceType.get().TypeName != "__closure_fat_ptr"
             || result.value->getType() != compiler->GetClosureFatPtrType()))
-        || (!fatClosure && (!falseShape.sourceType.IsThinFnPtr()
+        || (!fatClosure && (!falseShape.sourceType.get().IsThinFnPtr()
             || !result.value->getType()->isPointerTy()))) return;
-    const auto& t = trueShape.sourceType;
+    const auto& t = trueShape.sourceType.get();
     if (!SameClosureSignature(t, falseShape.sourceType)) return;
     LLVMBackend::TypeAndValue type;
     type.TypeName = t.TypeName;
     type.IsFunctionPointer = true;
-    type.FuncPtrReturnTypeName = t.FuncPtrReturnTypeName;
-    type.FuncPtrReturnAliasSpelling = t.FuncPtrReturnAliasSpelling;
+    type.FuncPtrReturnTypeName.mut() = t.FuncPtrReturnTypeName.get();
+    type.FuncPtrReturnAliasSpelling.mut() = t.FuncPtrReturnAliasSpelling.get();
     type.FuncPtrReturnHasStrippedInnerDimensions = t.FuncPtrReturnHasStrippedInnerDimensions;
     type.FuncPtrReturnPointer = t.FuncPtrReturnPointer;
     type.FuncPtrReturnOwned = t.FuncPtrReturnOwned;
     type.FuncPtrReturnAlias = t.FuncPtrReturnAlias;
     type.FuncPtrReturnPointerDepth = t.FuncPtrReturnPointerDepth;
     type.FuncPtrReturnConstMask = t.FuncPtrReturnConstMask;
-    type.FuncPtrReturnResolvedKey = t.FuncPtrReturnResolvedKey;
+    type.FuncPtrReturnResolvedKey.mut() = t.FuncPtrReturnResolvedKey.get();
     type.FuncPtrVariadic = t.FuncPtrVariadic;
     type.FuncPtrNoPrototype = t.FuncPtrNoPrototype;
-    type.FuncPtrParams = t.FuncPtrParams;
+    type.FuncPtrParams.mut() = t.FuncPtrParams.get();
     result.sourceType = std::move(type);
     result.sourceTypeName = "__closure_fat_ptr";
     result.hasSourceType = true;
@@ -3977,29 +3977,29 @@ void MainListener::JoinTernaryPointerShape(LLVMBackend::TypedValue& result,
                                            const LLVMBackend::TypedValue& falseArm,
                                            bool inCallArgument, bool preserveVolatileMask) {
         auto armDepth = [](const LLVMBackend::TypedValue& arm) {
-            if (arm.hasSourceType && arm.sourceType.Pointer)
-                return arm.sourceType.ValuePointerDepth();
+            if (arm.hasSourceType && arm.sourceType.get().Pointer)
+                return arm.sourceType.get().ValuePointerDepth();
             if (arm.pointerDepth > 0) return arm.pointerDepth;
             if (arm.elemPointer) return 2;
             return arm.value != nullptr && arm.value->getType()->isPointerTy() ? 1 : 0;
         };
         auto armTypeName = [](const LLVMBackend::TypedValue& arm) -> const std::string& {
-            if (arm.hasSourceType && arm.sourceType.Pointer) return arm.sourceType.TypeName;
+            if (arm.hasSourceType && arm.sourceType.get().Pointer) return arm.sourceType.get().TypeName;
             return arm.sourceTypeName;
         };
         auto isVoidPointer = [&](const LLVMBackend::TypedValue& arm) {
             return armDepth(arm) == 1 && !arm.elemPointer
-                && !(arm.hasSourceType && arm.sourceType.ElemPointer)
+                && !(arm.hasSourceType && arm.sourceType.get().ElemPointer)
                 && armTypeName(arm) == "void"
-                && !(arm.hasSourceType && (arm.sourceType.IsFunctionPointer
-                    || arm.sourceType.IsArrayView || arm.sourceType.IsInterface));
+                && !(arm.hasSourceType && (arm.sourceType.get().IsFunctionPointer
+                    || arm.sourceType.get().IsArrayView || arm.sourceType.get().IsInterface));
         };
         auto isDataPointer = [&](const LLVMBackend::TypedValue& arm) {
             return arm.value != nullptr && arm.value->getType()->isPointerTy()
-                && arm.hasSourceType && arm.sourceType.Pointer
-                && !arm.sourceType.IsFunctionPointer && !arm.sourceType.IsArrayView
-                && !arm.sourceType.IsInterface && !arm.sourceType.IsInterfacePointer
-                && !arm.sourceType.IsSimd;
+                && arm.hasSourceType && arm.sourceType.get().Pointer
+                && !arm.sourceType.get().IsFunctionPointer && !arm.sourceType.get().IsArrayView
+                && !arm.sourceType.get().IsInterface && !arm.sourceType.get().IsInterfacePointer
+                && !arm.sourceType.get().IsSimd;
         };
         const bool hasVoidComposite = (isVoidPointer(trueArm) && isDataPointer(falseArm)
                 && armTypeName(falseArm) != "void")
@@ -4007,11 +4007,11 @@ void MainListener::JoinTernaryPointerShape(LLVMBackend::TypedValue& result,
                 && armTypeName(trueArm) != "void");
         const bool bothVoidPointers = isVoidPointer(trueArm) && isVoidPointer(falseArm);
         const bool trueNull = llvm::isa_and_nonnull<llvm::ConstantPointerNull>(trueArm.value)
-            || (trueArm.hasSourceType && trueArm.sourceType.IsCxxNullptrT);
+            || (trueArm.hasSourceType && trueArm.sourceType.get().IsCxxNullptrT);
         const bool falseNull = llvm::isa_and_nonnull<llvm::ConstantPointerNull>(falseArm.value)
-            || (falseArm.hasSourceType && falseArm.sourceType.IsCxxNullptrT);
-        int resultDepth = result.hasSourceType && result.sourceType.Pointer
-            ? result.sourceType.ValuePointerDepth() : result.pointerDepth;
+            || (falseArm.hasSourceType && falseArm.sourceType.get().IsCxxNullptrT);
+        int resultDepth = result.hasSourceType && result.sourceType.get().Pointer
+            ? result.sourceType.get().ValuePointerDepth() : result.pointerDepth;
         if (resultDepth <= 0)
         {
             if (trueNull != falseNull)
@@ -4023,7 +4023,7 @@ void MainListener::JoinTernaryPointerShape(LLVMBackend::TypedValue& result,
         }
         auto pointeeConstMask = [&](const LLVMBackend::TypedValue& arm) {
             uint32_t mask = arm.cxxPointeeConstMask;
-            if (arm.hasSourceType) mask |= arm.sourceType.PointeeConstMask();
+            if (arm.hasSourceType) mask |= arm.sourceType.get().PointeeConstMask();
             if (arm.cxxPointeeConst) mask |= 1u;
             return LLVMBackend::TypeAndValue::RebasePointeeConstMask(
                 mask, armDepth(arm), resultDepth);
@@ -4032,10 +4032,10 @@ void MainListener::JoinTernaryPointerShape(LLVMBackend::TypedValue& result,
         {
             result.cxxPointeeConstMask = pointeeConstMask(trueArm) | pointeeConstMask(falseArm);
             result.cxxPointeeConst = (result.cxxPointeeConstMask & 1u) != 0;
-            if (result.hasSourceType && result.sourceType.Pointer)
+            if (result.hasSourceType && result.sourceType.get().Pointer)
             {
                 const uint32_t pointeeBits = LLVMBackend::TypeAndValue::ConstBitsBelow(resultDepth);
-                result.sourceType.ConstMask = (result.sourceType.ConstMask & ~pointeeBits)
+                result.sourceType.mut().ConstMask = (result.sourceType.mut().ConstMask & ~pointeeBits)
                     | result.cxxPointeeConstMask;
             }
             if (resultDepth > 0) result.pointerDepth = resultDepth;
@@ -4043,10 +4043,10 @@ void MainListener::JoinTernaryPointerShape(LLVMBackend::TypedValue& result,
                 && ((hasVoidComposite && !result.hasSourceType)
                     || (inCallArgument && (hasVoidComposite || bothVoidPointers))))
             {
-                result.sourceType.TypeName = "void";
-                result.sourceType.Pointer = true;
-                result.sourceType.PointerDepth = 1;
-                result.sourceType.ConstMask = result.cxxPointeeConstMask;
+                result.sourceType.mut().TypeName = "void";
+                result.sourceType.mut().Pointer = true;
+                result.sourceType.mut().PointerDepth = 1;
+                result.sourceType.mut().ConstMask = result.cxxPointeeConstMask;
                 result.sourceTypeName = "void";
                 result.hasSourceType = true;
             }
@@ -4087,22 +4087,22 @@ void MainListener::JoinTernaryPointerShape(LLVMBackend::TypedValue& result,
         result.elemPointer = trueArm.elemPointer;
         result.sourceTypeName = trueArm.sourceTypeName;
         if (preserveVolatileMask && trueArm.hasSourceType && falseArm.hasSourceType
-            && trueArm.sourceType.Pointer && falseArm.sourceType.Pointer
-            && trueArm.sourceType.TypeName == falseArm.sourceType.TypeName
-            && trueArm.sourceType.ValuePointerDepth() == falseArm.sourceType.ValuePointerDepth())
+            && trueArm.sourceType.get().Pointer && falseArm.sourceType.get().Pointer
+            && trueArm.sourceType.get().TypeName == falseArm.sourceType.get().TypeName
+            && trueArm.sourceType.get().ValuePointerDepth() == falseArm.sourceType.get().ValuePointerDepth())
         {
-            const uint32_t volatileMask = trueArm.sourceType.CxxVolatileMask
-                | falseArm.sourceType.CxxVolatileMask;
-            if (volatileMask != 0 || trueArm.sourceType.IsCxxPointeeVolatile
-                || falseArm.sourceType.IsCxxPointeeVolatile)
+            const uint32_t volatileMask = trueArm.sourceType.get().CxxVolatileMask
+                | falseArm.sourceType.get().CxxVolatileMask;
+            if (volatileMask != 0 || trueArm.sourceType.get().IsCxxPointeeVolatile
+                || falseArm.sourceType.get().IsCxxPointeeVolatile)
             {
-                auto sourceType = trueArm.sourceType;
+                auto sourceType = trueArm.sourceType.get();
                 sourceType.CxxVolatileMask = volatileMask;
                 sourceType.CxxTopLevelVolatile = false;
-                sourceType.IsCxxPointeeVolatile = trueArm.sourceType.IsCxxPointeeVolatile
-                    || falseArm.sourceType.IsCxxPointeeVolatile;
-                sourceType.CxxSpelledCvrQualifier = trueArm.sourceType.CxxSpelledCvrQualifier
-                    || falseArm.sourceType.CxxSpelledCvrQualifier;
+                sourceType.IsCxxPointeeVolatile = trueArm.sourceType.get().IsCxxPointeeVolatile
+                    || falseArm.sourceType.get().IsCxxPointeeVolatile;
+                sourceType.CxxSpelledCvrQualifier = trueArm.sourceType.get().CxxSpelledCvrQualifier
+                    || falseArm.sourceType.get().CxxSpelledCvrQualifier;
                 const uint32_t pointeeBits = LLVMBackend::TypeAndValue::ConstBitsBelow(resultDepth);
                 sourceType.ConstMask = (sourceType.ConstMask & ~pointeeBits)
                     | result.cxxPointeeConstMask;
@@ -4127,7 +4127,7 @@ void MainListener::JoinTernaryClassPointee(LLVMBackend::TypedValue& result,
         // The arm's class pointee and pointer depth; an empty name = no class pointer.
         auto armClass = [&](const LLVMBackend::TypedValue& arm, bool& isNull, int& depth) -> std::string {
             isNull = llvm::isa_and_nonnull<llvm::ConstantPointerNull>(arm.value)
-                || (arm.hasSourceType && arm.sourceType.IsCxxNullptrT);
+                || (arm.hasSourceType && arm.sourceType.get().IsCxxNullptrT);
             depth = 0;
             if (isNull || arm.value == nullptr) return {};
             // A borrowed `unique<T>` arm joins as its `T*` (the join converts it).
@@ -4229,7 +4229,7 @@ static CFlatParser::ConditionalExpressionContext* OutermostArmJoin(
         auto* up = RuleAs<CFlatParser::ConditionalExpressionContext>(p);
         if (up != nullptr && up->expression() != nullptr && up->conditionalExpression() != nullptr)
         {
-            if (from == up->logicalOrExpression()) break;
+            if (from == up->children.front()) break;
             top = up;
             continue;
         }
@@ -4249,7 +4249,7 @@ bool MainListener::CollectOwningLocalPointerArm(const LLVMBackend::TypedValue& s
 {
     if (storage == nullptr) storage = shape.receiverStorage;
     if (value == nullptr || storage == nullptr || armBlock == nullptr) return false;
-    std::string sourceName = shape.sourceCallerName;
+    std::string sourceName = shape.sourceCallerName.get();
     if (sourceName.empty()) sourceName = Compiler()->FindVariableNameByStorage(storage);
     if (sourceName.empty() || !value->getType()->isPointerTy() || !shape.sourceFieldName.empty()
         || shape.sourceIsElementAccess || sourceName.find('.') != std::string::npos
@@ -4293,26 +4293,26 @@ bool MainListener::CollectBorrowedPointerArm(const LLVMBackend::TypedValue& shap
 {
     if (!inCallArgument_) return false;
     if (storage == nullptr) storage = shape.receiverStorage;
-    std::string sourceName = shape.sourceCallerName;
+    std::string sourceName = shape.sourceCallerName.get();
     if (sourceName.empty() && storage != nullptr)
         sourceName = Compiler()->FindVariableNameByStorage(storage);
     if (sourceName.empty() && shape.hasSourceType)
-        sourceName = shape.sourceType.VariableName;
+        sourceName = shape.sourceType.get().VariableName;
     if (storage == nullptr && !sourceName.empty())
         storage = Compiler()->FindVariableStorage(sourceName).Storage;
     if (value == nullptr || storage == nullptr || armBlock == nullptr
         || !value->getType()->isPointerTy() || shape.sourceIsElementAccess)
         return false;
     if (sourceName.empty()) return false;
-    const bool plainPointerSource = shape.hasSourceType && shape.sourceType.Pointer
-        && !shape.sourceType.IsUnique && !shape.sourceType.IsArrayView;
+    const bool plainPointerSource = shape.hasSourceType && shape.sourceType.get().Pointer
+        && !shape.sourceType.get().IsUnique && !shape.sourceType.get().IsArrayView;
     auto recordBorrowedArm = [&]() {
         const bool borrowedThisField = shape.sourceRootIsBorrowedThisField
             && !shape.sourceFieldName.empty();
         const std::string recordedName = borrowedThisField
             ? "this." + shape.sourceFieldName : sourceName;
         out.push_back({ storage, value->getType(), armBlock, recordedName,
-            borrowedThisField ? std::string() : shape.sourceFieldName, false });
+            borrowedThisField ? std::string() : shape.sourceFieldName.get(), false });
         auto& recorded = out.back();
         recorded.MoveParamSinkArgument = true;
         recorded.BorrowedPointer = true;
@@ -4366,7 +4366,7 @@ bool MainListener::CollectBorrowedPointerArm(const LLVMBackend::TypedValue& shap
     auto& recorded = out.back();
     recorded.MoveParamSinkArgument = true;
     recorded.BorrowedPointer = true;
-    recorded.BorrowedOrigin = directBorrowParam ? sourceName : source->BorrowedOrigin;
+    recorded.BorrowedOrigin = directBorrowParam ? sourceName : source->BorrowedOrigin.get();
     recorded.IsExplicitMove = shape.isExplicitMove;
     return true;
 }
@@ -4386,8 +4386,8 @@ void MainListener::UnifyTernaryFunctionArms(antlr4::ParserRuleContext* ctx,
         auto* compiler = Compiler(ctx);
         auto armSignature = [&](antlr4::ParserRuleContext* arm, const LLVMBackend::TypedValue& shape,
                                 LLVMBackend::TypeAndValue& out) {
-            if (shape.hasSourceType && shape.sourceType.IsFunctionPointer
-                && !shape.sourceType.FuncPtrReturnTypeName.empty())
+            if (shape.hasSourceType && shape.sourceType.get().IsFunctionPointer
+                && !shape.sourceType.get().FuncPtrReturnTypeName.empty())
             {
                 out = shape.sourceType;
                 return true;
@@ -4513,8 +4513,8 @@ bool MainListener::LiftTernaryFunctionArmToClosure(antlr4::ParserRuleContext* ct
         auto* closureTy = compiler->GetClosureFatPtrType();
         bool lifted = false;
         auto signatureOf = [](const LLVMBackend::TypedValue& shape) -> const LLVMBackend::TypeAndValue* {
-            return shape.hasSourceType && shape.sourceType.IsFunctionPointer
-                && !shape.sourceType.FuncPtrReturnTypeName.empty() ? &shape.sourceType : nullptr;
+            return shape.hasSourceType && shape.sourceType.get().IsFunctionPointer
+                && !shape.sourceType.get().FuncPtrReturnTypeName.empty() ? &shape.sourceType.get() : nullptr;
         };
         auto liftArm = [&](llvm::Value*& arm, LLVMBackend::TypedValue& armShape,
                            const LLVMBackend::TypedValue& closureShape,
@@ -4584,7 +4584,7 @@ static LLVMBackend::TypeAndValue TernaryLambdaArmHint(const LLVMBackend::TypeAnd
     const LLVMBackend::TypedValue* other)
 {
     if (slot.IsFunctionPointer || other == nullptr || !other->hasSourceType) return slot;
-    if (other->sourceType.IsFunctionPointer && !other->sourceType.Pointer) return other->sourceType;
+    if (other->sourceType.get().IsFunctionPointer && !other->sourceType.get().Pointer) return other->sourceType.get();
     return slot;
 }
 
@@ -4594,7 +4594,7 @@ static bool ArmBorrowsOwnedElement(LLVMBackend* compiler, const LLVMBackend::Typ
 {
     if (shape.borrowsOwnedElement) return true;
     if (!shape.hasSourceType) return false;
-    const auto& type = shape.sourceType;
+    const auto& type = shape.sourceType.get();
     if (type.IsBorrowOfAliasElement) return true;
     return type.IsAlias && !type.IsMove && compiler->IsCoreUniqueType(type.TypeName);
 }
@@ -4609,9 +4609,9 @@ static void JoinElementBorrow(LLVMBackend* compiler, LLVMBackend::TypedValue& re
     const auto& elem = firstElem ? first : second;
     result.borrowsOwnedElement = true;
     result.borrowedElementExternallyOwned = elem.borrowedElementExternallyOwned
-        || (elem.hasSourceType && elem.sourceType.IsBorrowOfAliasElement);
+        || (elem.hasSourceType && elem.sourceType.get().IsBorrowOfAliasElement);
     result.ownedElementContainer = elem.borrowsOwnedElement ? elem.ownedElementContainer
-        : !elem.sourceType.ParentVariableName.empty() ? elem.sourceType.ParentVariableName
+        : !elem.sourceType.get().ParentVariableName.empty() ? elem.sourceType.get().ParentVariableName
         : elem.sourceCallerName;
 }
 
@@ -4725,7 +4725,7 @@ bool MainListener::JoinMoveLeafConst(CFlatParser::ConditionalExpressionContext* 
         auto* up = RuleAs<CFlatParser::ConditionalExpressionContext>(p);
         if (up != nullptr && up->expression() != nullptr && up->conditionalExpression() != nullptr)
         {
-            if (from == up->logicalOrExpression()) break;
+            if (from == up->children.front()) break;
             if (joinHasDirectConstLeaf(up)) return true;
             continue;
         }
@@ -4802,7 +4802,7 @@ LLVMBackend::TypedValue MainListener::ParseHolderJoinTemp(
         LLVMBackend::TypedValue result{ value, false };
         result.isRvalue = true;
         result.storage = slot;
-        result.sourceType.TypeName = holderClass;
+        result.sourceType.mut().TypeName = holderClass;
         result.hasSourceType = true;
         return result;
 }
@@ -4882,8 +4882,8 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
         auto trackGlobalUniquePointerArm = [&](llvm::Value* value, llvm::Value* storage,
                                                 const LLVMBackend::TypedValue& shape) {
             if (!uniquePointerDestination || value == nullptr || storage == nullptr
-                || !shape.hasSourceType || !shape.sourceType.IsUnique
-                || !shape.sourceType.Pointer || shape.isExplicitMove
+                || !shape.hasSourceType || !shape.sourceType.get().IsUnique
+                || !shape.sourceType.get().Pointer || shape.isExplicitMove
                 || !llvm::isa<llvm::GlobalVariable>(storage))
                 return;
             LLVMBackend::NamedVariable source;
@@ -5179,7 +5179,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                     LLVMBackend::NamedVariable named;
                     named.Primary = value.value;
                     named.Storage = value.storage;
-                    named.TypeAndValue = value.hasSourceType ? value.sourceType
+                    named.TypeAndValue = value.hasSourceType ? value.sourceType.get()
                         : InferTernaryArmType(value.value);
                     named.IsRvalue = value.isRvalue;
                     named.IsExplicitMove = value.isExplicitMove;
@@ -5229,7 +5229,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                         LLVMBackend::NamedVariable named;
                         named.Primary = value.value;
                         named.Storage = value.storage;
-                        named.TypeAndValue = value.hasSourceType ? value.sourceType
+                        named.TypeAndValue = value.hasSourceType ? value.sourceType.get()
                             : InferTernaryArmType(value.value);
                         named.IsRvalue = value.isRvalue;
                         named.IsExplicitMove = value.isExplicitMove;
@@ -5457,7 +5457,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                     && trueArmCallType.Type.IsRvalueRef)
                 || (armCtx == expressionFalseCtx && hasFalseArmCallType
                     && falseArmCallType.Type.IsRvalueRef)
-                || (shape.hasSourceType && shape.sourceType.IsRvalueRef);
+                || (shape.hasSourceType && shape.sourceType.get().IsRvalueRef);
             if (discardLoweredArm(explicitMove,
                     armIsRvalueRef,
                     value, storage, shape.sourceTypeName, shape.isRvalue,
@@ -5859,7 +5859,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                 value.value->setName("cxx.ternary.default");
                 value.storage = cxxTernaryDeclDest;
                 value.isRvalue = true;
-                value.sourceType.TypeName = cxxTernaryDeclType;
+                value.sourceType.mut().TypeName = cxxTernaryDeclType;
                 value.hasSourceType = true;
             }
             return std::pair{ value, builtInPlace };
@@ -5890,7 +5890,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
         auto ternaryArmSourceType = [&](const LLVMBackend::TypedValue& shape,
                                         llvm::Value* value, llvm::Value* storage) {
             LLVMBackend::TypeAndValue type = shape.hasSourceType
-                ? shape.sourceType : LLVMBackend::TypeAndValue{};
+                ? shape.sourceType.get() : LLVMBackend::TypeAndValue{};
             if (type.TypeName.empty()) type.TypeName = shape.sourceTypeName;
             if (type.TypeName.empty())
                 if (auto* st = llvm::dyn_cast_or_null<llvm::StructType>(
@@ -6216,14 +6216,14 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                                                antlr4::ParserRuleContext* otherCtx) {
             if (use == ResultUse::Discard || arm.value == nullptr
                 || !arm.value->getType()->isIntegerTy() || !arm.hasSourceType
-                || !arm.sourceType.IsScopedEnum || arm.sourceType.Pointer || otherCtx == nullptr
+                || !arm.sourceType.get().IsScopedEnum || arm.sourceType.get().Pointer || otherCtx == nullptr
                 || IsDefaultOnlyExpression(otherCtx))
                 return;
             LLVMBackend::TypeAndValue otherType;
             if (otherParsed)
             {
                 if (otherShape.value == nullptr || !otherShape.value->getType()->isStructTy()) return;
-                otherType = otherShape.hasSourceType ? otherShape.sourceType
+                otherType = otherShape.hasSourceType ? otherShape.sourceType.get()
                     : InferTernaryArmType(otherShape);
                 auto* record = llvm::cast<llvm::StructType>(otherShape.value->getType());
                 if (otherType.TypeName.empty() && record->hasName())
@@ -6262,7 +6262,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                             LLVMBackend::NamedVariable named;
                             named.Primary = value.value;
                             named.Storage = value.storage;
-                            named.TypeAndValue = value.hasSourceType ? value.sourceType
+                            named.TypeAndValue = value.hasSourceType ? value.sourceType.get()
                                 : InferTernaryArmType(value.value);
                             return named;
                         });
@@ -6377,17 +6377,17 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                 trueShape.isExplicitMove = trueNV.IsExplicitMove;
                 trueShape.isDataNullCast = trueNV.IsDataNullCast;
                 OperandPointerDepth(trueNV, trueValue, trueShape.pointerDepth, trueShape.elemPointer);
-                if (trueShape.hasSourceType && trueShape.sourceType.Pointer
+                if (trueShape.hasSourceType && trueShape.sourceType.get().Pointer
                     && trueShape.pointerDepth > 0)
-                    trueShape.sourceType.PointerDepth = trueShape.pointerDepth;
+                    trueShape.sourceType.mut().PointerDepth = trueShape.pointerDepth;
                 else if (trueShape.hasSourceType && trueShape.pointerDepth > 0
                     && trueValue != nullptr && trueValue->getType()->isPointerTy()
-                    && !trueShape.sourceType.IsArrayView
-                    && !trueShape.sourceType.IsFunctionPointer)
+                    && !trueShape.sourceType.get().IsArrayView
+                    && !trueShape.sourceType.get().IsFunctionPointer)
                 {
-                    trueShape.sourceType.Pointer = true;
-                    trueShape.sourceType.PointerDepth = trueShape.pointerDepth;
-                    trueShape.sourceType.ElemPointer = trueShape.elemPointer;
+                    trueShape.sourceType.mut().Pointer = true;
+                    trueShape.sourceType.mut().PointerDepth = trueShape.pointerDepth;
+                    trueShape.sourceType.mut().ElemPointer = trueShape.elemPointer;
                 }
                 ProcessPlusPlus();
             }
@@ -6464,7 +6464,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                 if (!trueCxxTernaryDeclBuilt)
                     moveCxxTernaryArmIntoDecl(trueValue, trueStorage, trueMark,
                         trueExplicitMove,
-                        trueShape.hasSourceType ? trueShape.sourceType : InferTernaryArmType(trueValue),
+                        trueShape.hasSourceType ? trueShape.sourceType.get() : InferTernaryArmType(trueValue),
                         trueDerived, trueCxxTernaryDeclDeferred,
                         trueCxxTernaryDeclBuilt);
             }
@@ -6711,7 +6711,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                 if (!falseCxxTernaryDeclBuilt)
                     moveCxxTernaryArmIntoDecl(falseValue, falseStorage, falseMark,
                         falseExplicitMove,
-                        falseShape.hasSourceType ? falseShape.sourceType : InferTernaryArmType(falseValue),
+                        falseShape.hasSourceType ? falseShape.sourceType.get() : InferTernaryArmType(falseValue),
                         falseDerived, falseCxxTernaryDeclDeferred,
                         falseCxxTernaryDeclBuilt);
             }
@@ -6923,7 +6923,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                     llvm::Value* const before = trueArm ? trueValue : falseValue;
                     materializeArm(trueArm, false, lvalueJoinConst());
                     if ((trueArm ? trueValue : falseValue) == before) return;
-                    if (shape.hasSourceType && shape.sourceType.IsCxxRef())
+                    if (shape.hasSourceType && shape.sourceType.get().IsCxxRef())
                         shape.sourceType = LLVMBackend::TypeAndValue{ .TypeName = typeName };
                     shape.isAlias = false;
                     if (lvalueJoinConst()) constPrvalueJoinType = typeName;
@@ -7007,8 +7007,8 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             && !trueShape.isExplicitMove && !falseShape.isExplicitMove
             && trueShape.isRvalue && falseShape.isRvalue
             && !trueShape.isAlias && !falseShape.isAlias
-            && !(trueShape.hasSourceType && trueShape.sourceType.IsCxxRef())
-            && !(falseShape.hasSourceType && falseShape.sourceType.IsCxxRef()))
+            && !(trueShape.hasSourceType && trueShape.sourceType.get().IsCxxRef())
+            && !(falseShape.hasSourceType && falseShape.sourceType.get().IsCxxRef()))
         {
             const auto trueType = ternaryArmSourceType(trueShape, trueValue, trueStorage);
             const auto falseType = ternaryArmSourceType(falseShape, falseValue, falseStorage);
@@ -7065,7 +7065,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                     joined.receiverStorage = resultSlot;
                     joined.sourceType = LLVMBackend::TypeAndValue{ .TypeName = trueName };
                     // A copied const place leaf keeps clang's const composite (binds const T&, not T&&).
-                    if (!constPrvalueJoinType.empty()) joined.sourceType.ConstMask = 1u;
+                    if (!constPrvalueJoinType.empty()) joined.sourceType.mut().ConstMask = 1u;
                     joined.sourceTypeName = trueName;
                     joined.hasSourceType = true;
                     consumeNewCxxTernaryElision(joined);
@@ -7137,7 +7137,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             if (storage == nullptr) storage = shape.receiverStorage;
             if (storage == nullptr) return;
             const std::string sourceName = shape.sourceCallerName.empty()
-                ? compiler->FindVariableNameByStorage(storage) : shape.sourceCallerName;
+                ? compiler->FindVariableNameByStorage(storage) : shape.sourceCallerName.get();
             if (sourceName.empty()) return;
             LLVMBackend::ConditionalMoveSource source;
             source.Storage = storage;
@@ -7199,9 +7199,9 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                     return CxxArmCategory::Prvalue;
                 if (shape.isExplicitMove) return CxxArmCategory::Xvalue;
                 if (!shape.isRvalue) return CxxArmCategory::Lvalue;
-                if (shape.hasSourceType && shape.sourceType.IsRvalueRef)
+                if (shape.hasSourceType && shape.sourceType.get().IsRvalueRef)
                     return CxxArmCategory::Xvalue;
-                if (shape.hasSourceType && shape.sourceType.IsCxxRef())
+                if (shape.hasSourceType && shape.sourceType.get().IsCxxRef())
                     return CxxArmCategory::Lvalue;
                 return CxxArmCategory::Prvalue;
             };
@@ -7419,12 +7419,12 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                 cxxCallArgumentValue.storage = resultAddress;
                 cxxCallArgumentValue.isRvalue = xvalueReferenceJoin;
                 cxxCallArgumentValue.isExplicitMove = xvalueReferenceJoin;
-                cxxCallArgumentValue.sourceType.TypeName = resultName;
+                cxxCallArgumentValue.sourceType.mut().TypeName = resultName;
                 const bool constResult = CxxTernaryArmConst(trueType)
                     || CxxTernaryArmConst(falseType);
                 if (constResult)
-                    cxxCallArgumentValue.sourceType.ConstMask = 1;
-                cxxCallArgumentValue.sourceType.IsMove = xvalueReferenceJoin && !constResult;
+                    cxxCallArgumentValue.sourceType.mut().ConstMask = 1;
+                cxxCallArgumentValue.sourceType.mut().IsMove = xvalueReferenceJoin && !constResult;
                 cxxCallArgumentValue.hasSourceType = true;
                 return CxxValueJoinResult::CallArgumentBuilt;
             }
@@ -7652,7 +7652,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             cxxCallArgumentValue = LLVMBackend::TypedValue{ joined, false };
             cxxCallArgumentValue.isRvalue = true;
             cxxCallArgumentValue.storage = resultSlot;
-            cxxCallArgumentValue.sourceType.TypeName = resultName;
+            cxxCallArgumentValue.sourceType.mut().TypeName = resultName;
             cxxCallArgumentValue.hasSourceType = true;
             return CxxValueJoinResult::CallArgumentBuilt;
         };
@@ -7716,7 +7716,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                 LLVMBackend::TypedValue result{ joined, false };
                 result.isRvalue = true;
                 result.storage = cxxTernaryDeclDest;
-                result.sourceType.TypeName = cxxTernaryDeclType;
+                result.sourceType.mut().TypeName = cxxTernaryDeclType;
                 result.hasSourceType = true;
                 return result;
             }
@@ -7848,16 +7848,16 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             auto armCategory = [&](const LLVMBackend::TypedValue& shape) {
                 if (shape.isExplicitMove) return CxxArmCategory::Xvalue;
                 if (!shape.isRvalue) return CxxArmCategory::Lvalue;
-                if (shape.hasSourceType && shape.sourceType.IsRvalueRef) return CxxArmCategory::Xvalue;
-                if (shape.hasSourceType && shape.sourceType.IsCxxRef()) return CxxArmCategory::Lvalue;
+                if (shape.hasSourceType && shape.sourceType.get().IsRvalueRef) return CxxArmCategory::Xvalue;
+                if (shape.hasSourceType && shape.sourceType.get().IsCxxRef()) return CxxArmCategory::Lvalue;
                 return CxxArmCategory::Prvalue;
             };
             const CxxArmCategory trueCategory = armCategory(trueShape);
             const CxxArmCategory falseCategory = armCategory(falseShape);
             auto rejectUnmaterializedAggregateMismatch = [&]() {
                 if (!trueShape.hasSourceType || !falseShape.hasSourceType) return false;
-                const auto trueType = trueShape.sourceType;
-                const auto falseType = falseShape.sourceType;
+                const auto trueType = trueShape.sourceType.get();
+                const auto falseType = falseShape.sourceType.get();
                 if (trueType.TypeName.empty() || falseType.TypeName.empty()
                     || trueType.Pointer || falseType.Pointer
                     || trueType.IsArrayView || falseType.IsArrayView
@@ -8134,9 +8134,9 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                         return {};
                     }
                     auto trueType = trueShape.hasSourceType
-                        ? trueShape.sourceType : InferTernaryArmType(trueShape);
+                        ? trueShape.sourceType.get() : InferTernaryArmType(trueShape);
                     auto falseType = falseShape.hasSourceType
-                        ? falseShape.sourceType : InferTernaryArmType(falseShape);
+                        ? falseShape.sourceType.get() : InferTernaryArmType(falseShape);
                     const bool trueNull = trueType.IsCxxNullptrT
                         || llvm::isa_and_nonnull<llvm::ConstantPointerNull>(trueValue);
                     const bool falseNull = falseType.IsCxxNullptrT
@@ -8655,8 +8655,8 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                 if (const auto* source = compiler->FindVariableByStorage(storage);
                     source != nullptr && source->TypeAndValue.PointerDepth == 0 && !source->TypeAndValue.Pointer)
                     return CanonicalPrimitiveTypeName(compiler->ResolveTypeAlias(source->TypeAndValue.TypeName));
-            if (shape.hasSourceType && shape.sourceType.PointerDepth == 0 && !shape.sourceType.Pointer)
-                return CanonicalPrimitiveTypeName(compiler->ResolveTypeAlias(shape.sourceType.TypeName));
+            if (shape.hasSourceType && shape.sourceType.get().PointerDepth == 0 && !shape.sourceType.get().Pointer)
+                return CanonicalPrimitiveTypeName(compiler->ResolveTypeAlias(shape.sourceType.get().TypeName));
             return {};
         };
         // The joined C++ type of same-width arms whose names differ through `long`, else "".
@@ -8760,7 +8760,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                 && trueType.TypeName == falseType.TypeName;
             auto armNull = [](const LLVMBackend::TypedValue& shape, llvm::Value* value) {
                 return llvm::isa<llvm::ConstantPointerNull>(value)
-                    || (shape.hasSourceType && shape.sourceType.IsCxxNullptrT);
+                    || (shape.hasSourceType && shape.sourceType.get().IsCxxNullptrT);
             };
             const bool trueNull = armNull(trueShape, trueValue);
             const bool falseNull = armNull(falseShape, falseValue);
@@ -9139,9 +9139,9 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             return source == nullptr || !source->IsOwning;
         };
         const LLVMBackend::TypeAndValue truePointerArmType = trueShape.hasSourceType
-            ? trueShape.sourceType : InferTernaryArmType(trueValue);
+            ? trueShape.sourceType.get() : InferTernaryArmType(trueValue);
         const LLVMBackend::TypeAndValue falsePointerArmType = falseShape.hasSourceType
-            ? falseShape.sourceType : InferTernaryArmType(falseValue);
+            ? falseShape.sourceType.get() : InferTernaryArmType(falseValue);
         // `&(c ? p : q)` names the selected pointer slot too; owning arms still keep the value join.
         // Array views stay out: `T[]` arithmetic is banned, so a view LHS keeps its refusal.
         const bool viewArms = truePointerArmType.IsArrayView || falsePointerArmType.IsArrayView;
@@ -9475,10 +9475,10 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
         if (inCxxCallArgument_ && phi->getType()->isPointerTy())
         {
             const bool trueNullptr = (trueShape.hasSourceType
-                    && trueShape.sourceType.IsCxxNullptrT)
+                    && trueShape.sourceType.get().IsCxxNullptrT)
                 || llvm::isa_and_nonnull<llvm::ConstantPointerNull>(trueValue);
             const bool falseNullptr = (falseShape.hasSourceType
-                    && falseShape.sourceType.IsCxxNullptrT)
+                    && falseShape.sourceType.get().IsCxxNullptrT)
                 || llvm::isa_and_nonnull<llvm::ConstantPointerNull>(falseValue);
             auto pointerArm = trueNullptr
                 ? InferTernaryArmType(falseShape) : InferTernaryArmType(trueShape);
@@ -9562,30 +9562,30 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
         };
         // Same-class C++ arms: the joined object is const when either arm's object is const.
         if (cxxRecordJoin && trueShape.hasSourceType && falseShape.hasSourceType
-            && !trueShape.sourceType.Pointer && !falseShape.sourceType.Pointer
-            && trueShape.sourceType.TypeName == falseShape.sourceType.TypeName
+            && !trueShape.sourceType.get().Pointer && !falseShape.sourceType.get().Pointer
+            && trueShape.sourceType.get().TypeName == falseShape.sourceType.get().TypeName
             && (moveArmIsConst(trueShape, expressionTrueCtx)
                 || moveArmIsConst(falseShape, expressionFalseCtx)))
         {
-            result.sourceType = LLVMBackend::TypeAndValue{ .TypeName = trueShape.sourceType.TypeName };
-            result.sourceType.ConstMask = 1u;
-            result.sourceTypeName = result.sourceType.TypeName;
+            result.sourceType = LLVMBackend::TypeAndValue{ .TypeName = trueShape.sourceType.get().TypeName };
+            result.sourceType.mut().ConstMask = 1u;
+            result.sourceTypeName = result.sourceType.get().TypeName;
             result.hasSourceType = true;
         }
         else if (!constPrvalueJoinType.empty())
         {
             result.sourceType = LLVMBackend::TypeAndValue{ .TypeName = constPrvalueJoinType };
-            result.sourceType.ConstMask = 1u;
-            result.sourceTypeName = result.sourceType.TypeName;
+            result.sourceType.mut().ConstMask = 1u;
+            result.sourceTypeName = result.sourceType.get().TypeName;
             result.hasSourceType = true;
         }
-        auto trueType = trueShape.hasSourceType ? trueShape.sourceType : InferTernaryArmType(trueValue);
-        auto falseType = falseShape.hasSourceType ? falseShape.sourceType : InferTernaryArmType(falseValue);
+        auto trueType = trueShape.hasSourceType ? trueShape.sourceType.get() : InferTernaryArmType(trueValue);
+        auto falseType = falseShape.hasSourceType ? falseShape.sourceType.get() : InferTernaryArmType(falseValue);
         auto recoverFunctionNameType = [&](const LLVMBackend::TypedValue& shape,
                                            llvm::Value* value,
                                            LLVMBackend::TypeAndValue& type) {
-            if (shape.hasSourceType && shape.sourceType.Pointer
-                && !shape.sourceType.IsThinFnPtr()) return;
+            if (shape.hasSourceType && shape.sourceType.get().Pointer
+                && !shape.sourceType.get().IsThinFnPtr()) return;
             auto* fn = llvm::dyn_cast_or_null<llvm::Function>(value);
             const auto* symbol = fn == nullptr ? nullptr : compiler->FindSymbolForFunction(fn);
             if (symbol == nullptr) return;
@@ -9627,7 +9627,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             && trueSpelling == falseSpelling)
         {
             result.sourceType = std::move(trueType);
-            result.sourceTypeName = result.sourceType.TypeName;
+            result.sourceTypeName = result.sourceType.get().TypeName;
             result.hasSourceType = true;
         }
         else
@@ -9635,7 +9635,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             // A nullptr arm takes its thin function-pointer partner's type (C++ composite pointer type).
             auto nullArm = [](const LLVMBackend::TypedValue& shape, llvm::Value* value) {
                 return llvm::isa_and_nonnull<llvm::ConstantPointerNull>(value)
-                    || (shape.hasSourceType && shape.sourceType.IsCxxNullptrT);
+                    || (shape.hasSourceType && shape.sourceType.get().IsCxxNullptrT);
             };
             const bool trueNull = nullArm(trueShape, trueValue);
             const bool falseNull = nullArm(falseShape, falseValue);
@@ -9644,7 +9644,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                 && compiler->CxxThinFunctionPointerSpelling(trueNull ? falseType : trueType, spelling))
             {
                 result.sourceType = trueNull ? std::move(falseType) : std::move(trueType);
-                result.sourceTypeName = result.sourceType.TypeName;
+                result.sourceTypeName = result.sourceType.get().TypeName;
                 result.hasSourceType = true;
             }
         }
@@ -9672,7 +9672,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                         return type;
                     }
                 }
-                if (shape.hasSourceType && !shape.sourceType.TypeName.empty()) return shape.sourceType;
+                if (shape.hasSourceType && !shape.sourceType.get().TypeName.empty()) return shape.sourceType.get();
                 if (!shape.sourceTypeName.empty())
                 {
                     LLVMBackend::TypeAndValue type;
@@ -9745,7 +9745,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             auto markThisSources = [&](size_t first) {
                 if (!shape.sourceRootIsBorrowedThisField || shape.isExplicitMove) return;
                 // Only an owning arm (unique / owning value) is a this-field consume (T447).
-                const auto& armType = shape.sourceType;
+                const auto& armType = shape.sourceType.get();
                 if (!shape.hasSourceType || !(armType.IsUnique || compiler->IsCoreUniqueType(armType.TypeName)
                         || (!armType.Pointer && compiler->IsOwningValueType(armType.TypeName))))
                     return;
@@ -9758,31 +9758,32 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             if (storage == nullptr) storage = shape.receiverStorage;
             if (!shape.conditionalMoveSources.empty())
             {
-                result.conditionalMoveSources.insert(result.conditionalMoveSources.end(),
+                auto& sources = result.conditionalMoveSources.mut();
+                sources.insert(sources.end(),
                     shape.conditionalMoveSources.begin(), shape.conditionalMoveSources.end());
                 return;
             }
-            std::string sourceName = shape.sourceCallerName;
+            std::string sourceName = shape.sourceCallerName.get();
             if (sourceName.empty() && storage != nullptr)
                 sourceName = compiler->FindVariableNameByStorage(storage);
             if (sourceName.empty() || storage == nullptr || value == nullptr)
                 return;
-            std::string typeName = shape.sourceTypeName;
+            std::string typeName = shape.sourceTypeName.get();
             if (typeName.empty())
                 if (auto* st = llvm::dyn_cast<llvm::StructType>(value->getType());
                     st != nullptr && st->hasName()) typeName = st->getName().str();
-            if (CollectRangeElementArm(shape, value, storage, armBlock, result.conditionalMoveSources))
+            if (CollectRangeElementArm(shape, value, storage, armBlock, result.conditionalMoveSources.mut()))
                 return;
             size_t firstThisSource = result.conditionalMoveSources.size();
             if (CollectBorrowedPointerArm(shape, value, storage, armBlock,
-                    result.conditionalMoveSources))
+                    result.conditionalMoveSources.mut()))
             {
                 markThisSources(firstThisSource);
                 return;
             }
             firstThisSource = result.conditionalMoveSources.size();
             if (CollectOwningLocalPointerArm(shape, value, storage, armBlock, armCtx,
-                    result.conditionalMoveSources))
+                    result.conditionalMoveSources.mut()))
             {
                 markThisSources(firstThisSource);
                 return;
@@ -9884,7 +9885,7 @@ LLVM_ATTRIBUTE_NOINLINE static bool LowerCxxReferenceJoinArmToPointer(
         auto* address = compiler->CxxReferenceResultAsPointer(destination, source,
                                                                destinationDescription);
         if (address == nullptr) return false;
-        const bool sourcePointeeConst = shape.sourceType.CxxConstRef();
+        const bool sourcePointeeConst = shape.sourceType.get().CxxConstRef();
         value = address;
         storage = nullptr;
         shape.value = value;
@@ -9941,7 +9942,7 @@ bool MainListener::JoinLeavesArePrvalueOrLvalue(CFlatParser::ConditionalExpressi
                     LLVMBackend::NamedVariable named;
                     named.Primary = value.value;
                     named.Storage = value.storage;
-                    named.TypeAndValue = value.hasSourceType ? value.sourceType
+                    named.TypeAndValue = value.hasSourceType ? value.sourceType.get()
                         : InferTernaryArmType(value.value);
                     named.IsRvalue = value.isRvalue;
                     return named;
@@ -10083,7 +10084,7 @@ std::string MainListener::UnevaluatedMixedCxxJoinClass(CFlatParser::ConditionalE
                     LLVMBackend::NamedVariable named;
                     named.Primary = value.value;
                     named.Storage = value.storage;
-                    named.TypeAndValue = value.hasSourceType ? value.sourceType
+                    named.TypeAndValue = value.hasSourceType ? value.sourceType.get()
                         : InferTernaryArmType(value.value);
                     named.IsRvalue = value.isRvalue;
                     named.IsExplicitMove = value.isExplicitMove;
@@ -10130,7 +10131,7 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
                     if (std::isfinite(value) && static_cast<double>(narrowed) == value)
                     {
                         result.value = llvm::ConstantFP::get(compiler->builder->getFloatTy(), narrowed);
-                        result.sourceType.TypeName = "float";
+                        result.sourceType.mut().TypeName = "float";
                         result.sourceTypeName = "float";
                         result.hasSourceType = true;
                     }
@@ -10436,19 +10437,14 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
                 }
                 return finish({});
             }
-            if (auto* mult = RuleAs<CFlatParser::MultiplicativeExpressionContext>(node))
+            const bool additive = RuleAs<CFlatParser::AdditiveExpressionContext>(node) != nullptr;
+            if (additive || RuleAs<CFlatParser::MultiplicativeExpressionContext>(node) != nullptr)
             {
                 std::vector<LiteralInfo> parts;
-                for (auto* child : mult->castExpression()) parts.push_back(literalInfo(child));
+                for (auto* operand : operatorlevel::Operands(node)) parts.push_back(literalInfo(operand));
                 if (parts.size() == 1) return finish(parts.front());
-                return finish(foldArithmetic(combine(parts, true), parts, mult, false));
-            }
-            if (auto* add = RuleAs<CFlatParser::AdditiveExpressionContext>(node))
-            {
-                std::vector<LiteralInfo> parts;
-                for (auto* child : add->multiplicativeExpression()) parts.push_back(literalInfo(child));
-                if (parts.size() == 1) return finish(parts.front());
-                return finish(foldArithmetic(combine(parts, true), parts, add, true));
+                return finish(foldArithmetic(combine(parts, true), parts,
+                    static_cast<antlr4::ParserRuleContext*>(node), additive));
             }
             if (auto* conditional = RuleAs<CFlatParser::ConditionalExpressionContext>(node))
             {
@@ -10466,40 +10462,15 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
                     return finish(out);
                 }
                 if (conditional->Question() == nullptr && conditional->QuestionQuestion() == nullptr
-                    && conditional->logicalOrExpression() != nullptr)
-                    return finish(literalInfo(conditional->logicalOrExpression()));
+                    && operatorlevel::FirstOperand(conditional) != nullptr)
+                    return finish(literalInfo(operatorlevel::FirstOperand(conditional)));
                 return finish({});
             }
-            if (auto* shift = RuleAs<CFlatParser::ShiftExpressionContext>(node))
-                return finish(shift->additiveExpression().size() == 1
-                    ? literalInfo(shift->additiveExpression(0)) : LiteralInfo{});
-            if (auto* spaceship = RuleAs<CFlatParser::SpaceshipExpressionContext>(node))
-                return finish(spaceship->shiftExpression().size() == 1
-                    ? literalInfo(spaceship->shiftExpression(0)) : LiteralInfo{});
-            if (auto* relational = RuleAs<CFlatParser::RelationalExpressionContext>(node))
-                return finish(relational->spaceshipExpression().size() == 1
-                    ? literalInfo(relational->spaceshipExpression(0)) : LiteralInfo{});
-            if (auto* typeCheck = RuleAs<CFlatParser::TypeCheckExpressionContext>(node))
-                return finish(typeCheck->children.size() == 1 && typeCheck->relationalExpression() != nullptr
-                    ? literalInfo(typeCheck->relationalExpression()) : LiteralInfo{});
-            if (auto* equality = RuleAs<CFlatParser::EqualityExpressionContext>(node))
-                return finish(equality->typeCheckExpression().size() == 1
-                    ? literalInfo(equality->typeCheckExpression(0)) : LiteralInfo{});
-            if (auto* andExpr = RuleAs<CFlatParser::AndExpressionContext>(node))
-                return finish(andExpr->equalityExpression().size() == 1
-                    ? literalInfo(andExpr->equalityExpression(0)) : LiteralInfo{});
-            if (auto* xorExpr = RuleAs<CFlatParser::ExclusiveOrExpressionContext>(node))
-                return finish(xorExpr->andExpression().size() == 1
-                    ? literalInfo(xorExpr->andExpression(0)) : LiteralInfo{});
-            if (auto* orExpr = RuleAs<CFlatParser::InclusiveOrExpressionContext>(node))
-                return finish(orExpr->exclusiveOrExpression().size() == 1
-                    ? literalInfo(orExpr->exclusiveOrExpression(0)) : LiteralInfo{});
-            if (auto* logicAnd = RuleAs<CFlatParser::LogicalAndExpressionContext>(node))
-                return finish(logicAnd->inclusiveOrExpression().size() == 1
-                    ? literalInfo(logicAnd->inclusiveOrExpression(0)) : LiteralInfo{});
-            if (auto* logicOr = RuleAs<CFlatParser::LogicalOrExpressionContext>(node))
-                return finish(logicOr->logicalAndExpression().size() == 1
-                    ? literalInfo(logicOr->logicalAndExpression(0)) : LiteralInfo{});
+            if (operatorlevel::RankOf(node) > 1)
+            {
+                auto* operand = node->children.size() == 1 ? operatorlevel::FirstOperand(node) : nullptr;
+                return finish(operand != nullptr ? literalInfo(operand) : LiteralInfo{});
+            }
             if (auto* assignment = RuleAs<CFlatParser::AssignmentExpressionContext>(node))
                 return finish(assignment->conditionalExpression() != nullptr
                     ? literalInfo(assignment->conditionalExpression()) : LiteralInfo{});
@@ -10524,28 +10495,19 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
                 if (hasFloatingLiteral && hasDoubleOperand)
                     for (auto* operand : operands) doubleContextRoots.insert(operand);
             };
-            if (auto* add = RuleAs<CFlatParser::AdditiveExpressionContext>(node))
+            if (operatorlevel::RankOf(node) > 1)
             {
-                if (add->multiplicativeExpression().size() > 1) check(add->multiplicativeExpression());
-                for (auto* operand : add->multiplicativeExpression()) inspectSiblingContexts(operand);
-                return;
-            }
-            if (auto* mult = RuleAs<CFlatParser::MultiplicativeExpressionContext>(node))
-            {
-                if (mult->castExpression().size() > 1) check(mult->castExpression());
-                for (auto* operand : mult->castExpression()) inspectSiblingContexts(operand);
-                return;
-            }
-            if (auto* equality = RuleAs<CFlatParser::EqualityExpressionContext>(node))
-            {
-                if (equality->typeCheckExpression().size() > 1) check(equality->typeCheckExpression());
-                for (auto* operand : equality->typeCheckExpression()) inspectSiblingContexts(operand);
-                return;
-            }
-            if (auto* relational = RuleAs<CFlatParser::RelationalExpressionContext>(node))
-            {
-                if (relational->spaceshipExpression().size() > 1) check(relational->spaceshipExpression());
-                for (auto* operand : relational->spaceshipExpression()) inspectSiblingContexts(operand);
+                const auto operands = operatorlevel::Operands(node);
+                if (operands.size() > 1)
+                {
+                    if (RuleAs<CFlatParser::ShiftExpressionContext>(node) != nullptr) return;
+                    if (RuleAs<CFlatParser::AdditiveExpressionContext>(node) != nullptr
+                        || RuleAs<CFlatParser::MultiplicativeExpressionContext>(node) != nullptr
+                        || RuleAs<CFlatParser::EqualityExpressionContext>(node) != nullptr
+                        || RuleAs<CFlatParser::RelationalExpressionContext>(node) != nullptr)
+                        check(operands);
+                }
+                for (auto* operand : operands) inspectSiblingContexts(operand);
                 return;
             }
             if (auto* conditional = RuleAs<CFlatParser::ConditionalExpressionContext>(node))
@@ -10568,8 +10530,8 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
                     inspectSiblingContexts(falseArm);
                 }
                 else if (conditional->QuestionQuestion() == nullptr
-                    && conditional->logicalOrExpression() != nullptr)
-                    inspectSiblingContexts(conditional->logicalOrExpression());
+                    && operatorlevel::FirstOperand(conditional) != nullptr)
+                    inspectSiblingContexts(operatorlevel::FirstOperand(conditional));
                 return;
             }
             if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node))
@@ -10608,22 +10570,6 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
             { if (assignment->conditionalExpression() != nullptr) inspectSiblingContexts(assignment->conditionalExpression()); return; }
             if (auto* expression = RuleAs<CFlatParser::ExpressionContext>(node))
             { if (expression->assignmentExpression() != nullptr) inspectSiblingContexts(expression->assignmentExpression()); return; }
-            if (auto* shift = RuleAs<CFlatParser::ShiftExpressionContext>(node))
-            { if (shift->additiveExpression().size() == 1) inspectSiblingContexts(shift->additiveExpression(0)); return; }
-            if (auto* spaceship = RuleAs<CFlatParser::SpaceshipExpressionContext>(node))
-            { for (auto* child : spaceship->shiftExpression()) inspectSiblingContexts(child); return; }
-            if (auto* typeCheck = RuleAs<CFlatParser::TypeCheckExpressionContext>(node))
-            { if (typeCheck->relationalExpression() != nullptr) inspectSiblingContexts(typeCheck->relationalExpression()); return; }
-            if (auto* andExpr = RuleAs<CFlatParser::AndExpressionContext>(node))
-            { for (auto* child : andExpr->equalityExpression()) inspectSiblingContexts(child); return; }
-            if (auto* xorExpr = RuleAs<CFlatParser::ExclusiveOrExpressionContext>(node))
-            { for (auto* child : xorExpr->andExpression()) inspectSiblingContexts(child); return; }
-            if (auto* orExpr = RuleAs<CFlatParser::InclusiveOrExpressionContext>(node))
-            { for (auto* child : orExpr->exclusiveOrExpression()) inspectSiblingContexts(child); return; }
-            if (auto* logicAnd = RuleAs<CFlatParser::LogicalAndExpressionContext>(node))
-            { for (auto* child : logicAnd->inclusiveOrExpression()) inspectSiblingContexts(child); return; }
-            if (auto* logicOr = RuleAs<CFlatParser::LogicalOrExpressionContext>(node))
-            { for (auto* child : logicOr->logicalAndExpression()) inspectSiblingContexts(child); return; }
         };
 
         auto expectedIsDouble = !suppressExpectedFloatLiteralContext_ && !declExpectedType.Pointer
@@ -10736,10 +10682,13 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
                     markContexts(cast->unaryExpression(), forceDouble, forceFold);
                 return;
             }
-            if (auto* mult = RuleAs<CFlatParser::MultiplicativeExpressionContext>(node))
-            { for (auto* child : mult->castExpression()) markContexts(child, forceDouble, forceFold); return; }
-            if (auto* add = RuleAs<CFlatParser::AdditiveExpressionContext>(node))
-            { for (auto* child : add->multiplicativeExpression()) markContexts(child, forceDouble, forceFold); return; }
+            if (operatorlevel::RankOf(node) > 1)
+            {
+                const auto operands = operatorlevel::Operands(node);
+                if (operands.size() > 1 && RuleAs<CFlatParser::ShiftExpressionContext>(node) != nullptr) return;
+                for (auto* operand : operands) markContexts(operand, forceDouble, forceFold);
+                return;
+            }
             if (auto* conditional = RuleAs<CFlatParser::ConditionalExpressionContext>(node))
             {
                 if (conditional->Question() != nullptr && conditional->expression() != nullptr
@@ -10749,34 +10698,14 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
                     markContexts(conditional->conditionalExpression(), forceDouble, forceFold);
                 }
                 else if (conditional->Question() == nullptr && conditional->QuestionQuestion() == nullptr
-                    && conditional->logicalOrExpression() != nullptr)
-                    markContexts(conditional->logicalOrExpression(), forceDouble, forceFold);
+                    && operatorlevel::FirstOperand(conditional) != nullptr)
+                    markContexts(operatorlevel::FirstOperand(conditional), forceDouble, forceFold);
                 return;
             }
             if (auto* assignment = RuleAs<CFlatParser::AssignmentExpressionContext>(node))
             { if (assignment->conditionalExpression() != nullptr) markContexts(assignment->conditionalExpression(), forceDouble, forceFold); return; }
             if (auto* expression = RuleAs<CFlatParser::ExpressionContext>(node))
             { if (expression->assignmentExpression() != nullptr) markContexts(expression->assignmentExpression(), forceDouble, forceFold); return; }
-            if (auto* shift = RuleAs<CFlatParser::ShiftExpressionContext>(node))
-            { if (shift->additiveExpression().size() == 1) markContexts(shift->additiveExpression(0), forceDouble, forceFold); return; }
-            if (auto* spaceship = RuleAs<CFlatParser::SpaceshipExpressionContext>(node))
-            { for (auto* child : spaceship->shiftExpression()) markContexts(child, forceDouble, forceFold); return; }
-            if (auto* relational = RuleAs<CFlatParser::RelationalExpressionContext>(node))
-            { for (auto* child : relational->spaceshipExpression()) markContexts(child, forceDouble, forceFold); return; }
-            if (auto* typeCheck = RuleAs<CFlatParser::TypeCheckExpressionContext>(node))
-            { if (typeCheck->relationalExpression() != nullptr) markContexts(typeCheck->relationalExpression(), forceDouble, forceFold); return; }
-            if (auto* equality = RuleAs<CFlatParser::EqualityExpressionContext>(node))
-            { for (auto* child : equality->typeCheckExpression()) markContexts(child, forceDouble, forceFold); return; }
-            if (auto* andExpr = RuleAs<CFlatParser::AndExpressionContext>(node))
-            { for (auto* child : andExpr->equalityExpression()) markContexts(child, forceDouble, forceFold); return; }
-            if (auto* xorExpr = RuleAs<CFlatParser::ExclusiveOrExpressionContext>(node))
-            { for (auto* child : xorExpr->andExpression()) markContexts(child, forceDouble, forceFold); return; }
-            if (auto* orExpr = RuleAs<CFlatParser::InclusiveOrExpressionContext>(node))
-            { for (auto* child : orExpr->exclusiveOrExpression()) markContexts(child, forceDouble, forceFold); return; }
-            if (auto* logicAnd = RuleAs<CFlatParser::LogicalAndExpressionContext>(node))
-            { for (auto* child : logicAnd->inclusiveOrExpression()) markContexts(child, forceDouble, forceFold); return; }
-            if (auto* logicOr = RuleAs<CFlatParser::LogicalOrExpressionContext>(node))
-            { for (auto* child : logicOr->logicalAndExpression()) markContexts(child, forceDouble, forceFold); return; }
         };
         markContexts(ctx, expectedIsDouble || compoundTargetIsDouble, false);
         auto result = ParseConditionalExpressionCore(ctx, use);
@@ -10829,8 +10758,8 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
                                                 bool movedPointerLikeDestination) {
             if ((!uniquePointerDestination && !movedPointerLikeDestination)
                 || value == nullptr || storage == nullptr
-                || !shape.hasSourceType || !shape.sourceType.IsUnique
-                || !shape.sourceType.Pointer
+                || !shape.hasSourceType || !shape.sourceType.get().IsUnique
+                || !shape.sourceType.get().Pointer
                 || (shape.isExplicitMove && !movedPointerLikeDestination)
                 || !llvm::isa<llvm::GlobalVariable>(storage))
                 return;
@@ -10932,9 +10861,9 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
                                                        llvm::Value* trueValue,
                                                        llvm::Value* falseValue) {
             auto sourceType = [&](const LLVMBackend::TypedValue& shape, llvm::Value* value) {
-                auto type = shape.hasSourceType ? shape.sourceType : InferTernaryArmType(value);
-                if (shape.hasSourceType && shape.sourceType.Pointer
-                    && !shape.sourceType.IsThinFnPtr()) return type;
+                auto type = shape.hasSourceType ? shape.sourceType.get() : InferTernaryArmType(value);
+                if (shape.hasSourceType && shape.sourceType.get().Pointer
+                    && !shape.sourceType.get().IsThinFnPtr()) return type;
                 auto* fn = llvm::dyn_cast_or_null<llvm::Function>(value);
                 const auto* symbol = fn == nullptr ? nullptr : compiler->FindSymbolForFunction(fn);
                 if (symbol == nullptr) return type;
@@ -10979,7 +10908,7 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
                 if (SameClosureSignature(left, right))
                 {
                     result.sourceType = std::move(left);
-                    result.sourceTypeName = result.sourceType.TypeName;
+                    result.sourceTypeName = result.sourceType.get().TypeName;
                     result.hasSourceType = true;
                 }
                 return;
@@ -10991,7 +10920,7 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
                 && leftSpelling == rightSpelling)
             {
                 result.sourceType = std::move(left);
-                result.sourceTypeName = result.sourceType.TypeName;
+                result.sourceTypeName = result.sourceType.get().TypeName;
                 result.hasSourceType = true;
             }
         };
@@ -11024,7 +10953,7 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
                     break;
                 }
         }
-        auto logicCtx = ctx->logicalOrExpression();
+        auto* logicCtx = ctx->children.empty() ? nullptr : TreeAs<antlr4::ParserRuleContext>(ctx->children.front());
 
         if (ctx->QuestionQuestion())
         {
@@ -11045,7 +10974,7 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
                     if (auto* conditional = RuleAs<CFlatParser::ConditionalExpressionContext>(parent))
                     {
                         const bool coalesceOperand = conditional->QuestionQuestion() != nullptr
-                            && (conditional->logicalOrExpression() == node
+                            && (conditional->children.front() == node
                                 || conditional->conditionalExpression() == node);
                         const bool ternaryResultArm = conditional->Question() != nullptr
                             && (conditional->expression() == node
@@ -11086,7 +11015,7 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
                     auto* parent = node->parent;
                     if (auto* conditional = RuleAs<CFlatParser::ConditionalExpressionContext>(parent);
                         conditional != nullptr && conditional->QuestionQuestion() != nullptr
-                        && (conditional->logicalOrExpression() == node
+                        && (conditional->children.front() == node
                             || conditional->conditionalExpression() == node))
                         return std::ranges::find(uniqueGlobalArmJoins_, conditional)
                             != uniqueGlobalArmJoins_.end();
@@ -11124,7 +11053,7 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
             {
                 LLVMBackend::CastOccurrenceScope armScope(compiler);
                 lhsOcc = armScope.Id;
-                lhsTv = ParseLogicalOrExpression(logicCtx, ResultUse::Value);
+                lhsTv = ParseConditionOperand(ctx, ResultUse::Value);
                 CarryNestedTernaryBorrow(compiler, lhsTv);
                 lhs = lhsTv.value;
             }
@@ -11150,21 +11079,21 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
                     || compiler->TernaryArmJoinsOwning(value, true))
                     return false;
                 if (storage == nullptr) storage = shape.receiverStorage;
-                if (!shape.hasSourceType || !shape.sourceType.Pointer
-                    || shape.sourceType.IsUnique || shape.sourceType.IsArrayView)
+                if (!shape.hasSourceType || !shape.sourceType.get().Pointer
+                    || shape.sourceType.get().IsUnique || shape.sourceType.get().IsArrayView)
                     return false;
                 if (!shape.sourceFieldName.empty() && !shape.sourceIsElementAccess)
                     return true;
                 const std::string sourceName = shape.sourceCallerName.empty()
-                    ? shape.sourceType.VariableName : shape.sourceCallerName;
+                    ? shape.sourceType.get().VariableName : shape.sourceCallerName.get();
                 if (!sourceName.empty() && compiler->IsFunctionParameter(sourceName)
                     && !compiler->IsVariableOwning(sourceName)
-                    && !compiler->IsCxxRecord(shape.sourceType.TypeName))
+                    && !compiler->IsCxxRecord(shape.sourceType.get().TypeName))
                     return true;
                 if (auto* global = llvm::dyn_cast_or_null<llvm::GlobalVariable>(storage))
                 {
                     const std::string sourceName = shape.sourceCallerName.empty()
-                        ? global->getName().str() : shape.sourceCallerName;
+                        ? global->getName().str() : shape.sourceCallerName.get();
                     const auto globalNV = compiler->GetGlobalVariableNV(sourceName);
                     return globalNV.Storage == global && !globalNV.IsOwning
                         && !globalNV.IsNewAllocated;
@@ -11425,9 +11354,9 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
                     auto lhsJoinType = InferTernaryArmType(lhsTv);
                     auto rhsJoinType = InferTernaryArmType(rhsShape);
                     const bool lhsNullArm = llvm::isa_and_nonnull<llvm::ConstantPointerNull>(lhs)
-                        || (lhsTv.hasSourceType && lhsTv.sourceType.IsCxxNullptrT);
+                        || (lhsTv.hasSourceType && lhsTv.sourceType.get().IsCxxNullptrT);
                     const bool rhsNullArm = llvm::isa_and_nonnull<llvm::ConstantPointerNull>(rhs)
-                        || (rhsShape.hasSourceType && rhsShape.sourceType.IsCxxNullptrT);
+                        || (rhsShape.hasSourceType && rhsShape.sourceType.get().IsCxxNullptrT);
                     const bool voidDataDestination =
                         IsVoidDataPointerJoinDestination(compiler, &outerExpected);
                     const bool carriesCode = ConditionalArmCarriesCodeValue(compiler,
@@ -11660,8 +11589,8 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
                 {
                     // The `?:` arm lookup (its `sourceType`): the shape's spelling keeps unsigned types.
                     auto armType = [&](const LLVMBackend::TypedValue& shape) {
-                        if (shape.hasSourceType && !shape.sourceType.TypeName.empty())
-                            return shape.sourceType;
+                        if (shape.hasSourceType && !shape.sourceType.get().TypeName.empty())
+                            return shape.sourceType.get();
                         if (!shape.sourceTypeName.empty())
                         {
                             LLVMBackend::TypeAndValue type;
@@ -11799,7 +11728,7 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
                                     const LLVMBackend::TypedValue& shape) {
                     auto* constant = llvm::dyn_cast_or_null<llvm::Constant>(value);
                     return (constant != nullptr && constant->isNullValue())
-                        || (shape.hasSourceType && shape.sourceType.IsCxxNullptrT);
+                        || (shape.hasSourceType && shape.sourceType.get().IsCxxNullptrT);
                 };
                 const bool viewArrayJoin = resultAlloca->getAllocatedType()->isPointerTy()
                     && ((lhsJoinType.IsArrayView
@@ -11917,7 +11846,7 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
                     auto markThisSources = [&](size_t first) {
                         if (!shape.sourceRootIsBorrowedThisField || shape.isExplicitMove) return;
                         // Only an owning arm (unique / owning value) is a this-field consume (T447).
-                        const auto& armType = shape.sourceType;
+                        const auto& armType = shape.sourceType.get();
                         if (!shape.hasSourceType || !(armType.IsUnique || compiler->IsCoreUniqueType(armType.TypeName)
                                 || (!armType.Pointer && compiler->IsOwningValueType(armType.TypeName))))
                             return;
@@ -11930,22 +11859,23 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
                     // An explicit move of a borrowed argument is still a borrow for a sink;
                     // classify that leaf before forwarding any move-source ledger.
                     if (shape.isExplicitMove && CollectBorrowedPointerArm(shape, value, storage,
-                            armBlock, result.conditionalMoveSources))
+                            armBlock, result.conditionalMoveSources.mut()))
                         return;
                     if (!shape.conditionalMoveSources.empty())
                     {
-                        result.conditionalMoveSources.insert(result.conditionalMoveSources.end(),
+                        auto& sources = result.conditionalMoveSources.mut();
+                        sources.insert(sources.end(),
                             shape.conditionalMoveSources.begin(), shape.conditionalMoveSources.end());
                         return;
                     }
                     if (CollectRangeElementArm(shape, value, storage, armBlock,
-                            result.conditionalMoveSources))
+                            result.conditionalMoveSources.mut()))
                         return;
                     size_t firstThisSource = result.conditionalMoveSources.size();
                     if (CollectBorrowedPointerArm(shape, value, storage, armBlock,
-                            result.conditionalMoveSources)
+                            result.conditionalMoveSources.mut())
                         || CollectOwningLocalPointerArm(shape, value, storage, armBlock, nullptr,
-                            result.conditionalMoveSources))
+                            result.conditionalMoveSources.mut()))
                     {
                         markThisSources(firstThisSource);
                         return;
@@ -11958,7 +11888,7 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
                         return;
                     auto* fieldAddr = llvm::dyn_cast<llvm::GetElementPtrInst>(storage);
                     if (fieldAddr == nullptr || !compiler->IsOwningFieldAddress(fieldAddr)) return;
-                    std::string sourceName = shape.sourceCallerName;
+                    std::string sourceName = shape.sourceCallerName.get();
                     if (sourceName.empty()) sourceName = compiler->FindVariableNameByStorage(storage);
                     result.conditionalMoveSources.push_back({ storage, value->getType(), armBlock,
                         sourceName, shape.sourceFieldName, false });
@@ -12180,8 +12110,8 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
             // A `?:` condition ends at a sequence point: its postfix ++/-- land before either arm.
             std::optional<BranchPostfixScope> condPostfix;
             if (expressionTrueCtx != nullptr) condPostfix.emplace(this);
-            auto condTv = ParseLogicalOrExpression(
-                logicCtx, expressionTrueCtx != nullptr ? ResultUse::Value : use);
+            auto condTv = ParseConditionOperand(
+                ctx, expressionTrueCtx != nullptr ? ResultUse::Value : use);
             if (condPostfix.has_value())
             {
                 condPostfix->Flush();
@@ -12230,7 +12160,7 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
                             LLVMBackend::TypedValue result{ joined.value, false };
                             result.isRvalue = true;
                             result.storage = temp;
-                            result.sourceType.TypeName = holderJoinClass;
+                            result.sourceType.mut().TypeName = holderJoinClass;
                             result.hasSourceType = true;
                             return result;
                         }
@@ -12443,7 +12373,12 @@ LLVMBackend::TypedValue MainListener::TryClassLogicalOperatorChain(
         if (first.value == nullptr) return {};
         if (!first.value->getType()->isStructTy())
         {
-            if (operandCount < 2) return {};
+            // Only a C++ class on the right can select a free operator: no C++ import, no probe.
+            if (operandCount < 2 || compiler->cxxImportGroups_.empty()) return {};
+            // An enclosing probe already visited this node: probing again doubles per nesting level.
+            const std::pair<const antlr4::ParserRuleContext*, const llvm::Function*> probeKey{
+                ctx, compiler->currentFunction };
+            if (refusedLogicalProbes_.contains(probeKey)) return {};
             bool selectedFreeOperator = false;
             EvaluateOperandTypeOnly([&]() {
                 auto rhs = parseOperand(1);
@@ -12470,8 +12405,8 @@ LLVMBackend::TypedValue MainListener::TryClassLogicalOperatorChain(
                             rhs.sourceTypeName, first.pointerDepth, first.elemPointer, {}, {}, false,
                             {}, {}, false, {}, {}, rhs.cxxPointeeConst, first.cxxArithIdentity,
                             rhs.cxxArithIdentity, rhs.isExplicitMove, first.isExplicitMove,
-                            first.hasSourceType && first.sourceType.IsCxxNullptrT,
-                            rhs.hasSourceType && rhs.sourceType.IsCxxNullptrT, false,
+                            first.hasSourceType && first.sourceType.get().IsCxxNullptrT,
+                            rhs.hasSourceType && rhs.sourceType.get().IsCxxNullptrT, false,
                             first.cxxPointeeConst, first.cxxObjectCv, rhs.cxxObjectCv, first.isAlias,
                             false, nullptr, nullptr, rhs.bitfieldStorage, nullptr, {},
                             &selectedFreeOperator);
@@ -12481,7 +12416,11 @@ LLVMBackend::TypedValue MainListener::TryClassLogicalOperatorChain(
                 named.Storage = rhs.storage;
                 return named;
             });
-            if (!selectedFreeOperator) return {};
+            if (!selectedFreeOperator)
+            {
+                if (unevaluatedOperandDepth_ > 0) refusedLogicalProbes_.insert(probeKey);
+                return {};
+            }
 
             auto rhs = [&]() {
                 CxxCallArgumentScope cxxArgumentScope(inCxxCallArgument_, true);
@@ -12501,8 +12440,8 @@ LLVMBackend::TypedValue MainListener::TryClassLogicalOperatorChain(
                 {}, {}, false, {}, {}, false, {}, {}, rhs.cxxPointeeConst,
                 first.cxxArithIdentity, rhs.cxxArithIdentity, rhs.isExplicitMove,
                 first.isExplicitMove,
-                first.hasSourceType && first.sourceType.IsCxxNullptrT,
-                rhs.hasSourceType && rhs.sourceType.IsCxxNullptrT, false,
+                first.hasSourceType && first.sourceType.get().IsCxxNullptrT,
+                rhs.hasSourceType && rhs.sourceType.get().IsCxxNullptrT, false,
                 first.cxxPointeeConst, first.cxxObjectCv, rhs.cxxObjectCv, first.isAlias,
                 false, nullptr, nullptr, rhs.bitfieldStorage, nullptr, {}, &selectedAgain);
             if (folded == nullptr || !selectedAgain) return {};
@@ -12716,14 +12655,14 @@ LLVMBackend::TypedValue MainListener::TryClassLogicalOperatorChain(
                                             rv.pointerDepth, rv.elemPointer, accumulatorStorage,
                                             rv.receiverStorage, false, true,
                                             accumulatorIsRvalue, rv.isRvalue,
-                                            accumulator == first.value ? first.sourceTypeName
+                                            accumulator == first.value ? first.sourceTypeName.get()
                                                                        : std::string(),
                                             rv.sourceTypeName, 0, false, {}, {}, false, {}, {},
                                             false, {}, {}, rv.cxxPointeeConst,
-                                            accumulator == first.value ? first.cxxArithIdentity : std::string(),
+                                            accumulator == first.value ? first.cxxArithIdentity.get() : std::string(),
                                             rv.cxxArithIdentity, rv.isExplicitMove, accumulator == first.value && first.isExplicitMove,
-                                            accumulator == first.value && first.hasSourceType && first.sourceType.IsCxxNullptrT,
-                                            rv.hasSourceType && rv.sourceType.IsCxxNullptrT,
+                                            accumulator == first.value && first.hasSourceType && first.sourceType.get().IsCxxNullptrT,
+                                            rv.hasSourceType && rv.sourceType.get().IsCxxNullptrT,
                                             false, false,
                                             accumulator == first.value ? first.cxxObjectCv : 0,
                                             rv.cxxObjectCv, false, false, nullptr, nullptr,
@@ -12759,7 +12698,68 @@ LLVMBackend::TypedValue MainListener::TryClassLogicalOperatorChain(
         return result;
     }
 
+antlr4::ParserRuleContext* MainListener::OperandBelow(antlr4::ParserRuleContext* level) {
+        if (level->children.size() != 1) return nullptr;
+        auto* operand = TreeAs<antlr4::ParserRuleContext>(level->children.front());
+        if (operand == nullptr) return nullptr;
+        const int below = operatorlevel::Rank(operand->getRuleIndex());
+        if (below < operatorlevel::kLoosestKept) return nullptr;
+        // `(value) op y` is re-read at the and-expression level, so a skipped one is put back for it.
+        static const int andRank = operatorlevel::Rank(CFlatParser::RuleAndExpression);
+        const int rank = operatorlevel::Rank(level->getRuleIndex());
+        if ((rank == 0 || rank > andRank) && below < andRank && FindValueCastHazard(operand) != nullptr)
+            return nullptr;
+        return operand;
+}
+
+LLVMBackend::TypedValue MainListener::ParseOperatorLevel(antlr4::ParserRuleContext* level, ResultUse use) {
+        switch (level->getRuleIndex())
+        {
+        case CFlatParser::RuleCastExpression:
+            return ParseSoleCastOperand(RuleAs<CFlatParser::CastExpressionContext>(level), use);
+        case CFlatParser::RuleMultiplicativeExpression:
+            return ParseMultiplicativeExpression(RuleAs<CFlatParser::MultiplicativeExpressionContext>(level), use);
+        case CFlatParser::RuleAdditiveExpression:
+            return ParseAdditiveExpression(RuleAs<CFlatParser::AdditiveExpressionContext>(level), use);
+        case CFlatParser::RuleShiftExpression:
+            return ParseShiftExpression(RuleAs<CFlatParser::ShiftExpressionContext>(level), use);
+        case CFlatParser::RuleSpaceshipExpression:
+            return ParseSpaceshipExpression(RuleAs<CFlatParser::SpaceshipExpressionContext>(level), use);
+        case CFlatParser::RuleRelationalExpression:
+            return ParseRelationalExpression(RuleAs<CFlatParser::RelationalExpressionContext>(level), use);
+        case CFlatParser::RuleTypeCheckExpression:
+            return ParseTypeCheckExpression(RuleAs<CFlatParser::TypeCheckExpressionContext>(level), use);
+        case CFlatParser::RuleEqualityExpression:
+            return ParseEqualityExpression(RuleAs<CFlatParser::EqualityExpressionContext>(level), use);
+        case CFlatParser::RuleAndExpression:
+            return ParseAndExpression(RuleAs<CFlatParser::AndExpressionContext>(level), use);
+        case CFlatParser::RuleExclusiveOrExpression:
+            return ParseExclusiveOrExpression(RuleAs<CFlatParser::ExclusiveOrExpressionContext>(level), use);
+        case CFlatParser::RuleInclusiveOrExpression:
+            return ParseInclusiveOrExpression(RuleAs<CFlatParser::InclusiveOrExpressionContext>(level), use);
+        case CFlatParser::RuleLogicalAndExpression:
+            return ParseLogicalAndExpression(RuleAs<CFlatParser::LogicalAndExpressionContext>(level), use);
+        case CFlatParser::RuleLogicalOrExpression:
+            return ParseLogicalOrExpression(RuleAs<CFlatParser::LogicalOrExpressionContext>(level), use);
+        default:
+            LogErrorContext(level, "Expression has an unexpected operator level.");
+            return {};
+        }
+}
+
+LLVMBackend::TypedValue MainListener::ParseConditionOperand(
+        CFlatParser::ConditionalExpressionContext* ctx, ResultUse use) {
+        if (auto* operand = OperandBelow(ctx)) return ParseOperatorLevel(operand, use);
+        auto* operand = TreeAs<antlr4::ParserRuleContext>(ctx->children.front());
+        if (ctx->children.size() > 1 && operand != nullptr
+            && operatorlevel::Rank(operand->getRuleIndex()) >= operatorlevel::kLoosestKept
+            && FindValueCastHazard(operand) == nullptr)
+            return ParseOperatorLevel(operand, use);
+        return ParseLogicalOrExpression(ctx->logicalOrExpression(), use);
+}
+
 LLVMBackend::TypedValue MainListener::ParseLogicalOrExpression(CFlatParser::LogicalOrExpressionContext* ctx, ResultUse use) {
+        if (auto* operand = OperandBelow(ctx)) return ParseOperatorLevel(operand, use);
         DeclExpectedTypeGate declExpectedGate(&declExpectedType, ctx->children.size() == 1);
         auto* compiler = Compiler(ctx);
         auto logicCtxs = ctx->logicalAndExpression();
@@ -12860,6 +12860,7 @@ LLVMBackend::TypedValue MainListener::ParseLogicalOrExpression(CFlatParser::Logi
     }
 
 LLVMBackend::TypedValue MainListener::ParseLogicalAndExpression(CFlatParser::LogicalAndExpressionContext* ctx, ResultUse use) {
+        if (auto* operand = OperandBelow(ctx)) return ParseOperatorLevel(operand, use);
         DeclExpectedTypeGate declExpectedGate(&declExpectedType, ctx->children.size() == 1);
         auto* compiler = Compiler(ctx);
         auto inclusiveCtxs = ctx->inclusiveOrExpression();
@@ -12963,6 +12964,7 @@ LLVMBackend::TypedValue MainListener::ParseLogicalAndExpression(CFlatParser::Log
     }
 
 LLVMBackend::TypedValue MainListener::ParseInclusiveOrExpression(CFlatParser::InclusiveOrExpressionContext* ctx, ResultUse use) {
+        if (auto* operand = OperandBelow(ctx)) return ParseOperatorLevel(operand, use);
         CallPostfixScope operatorPostfix(this);
         DeclExpectedTypeGate declExpectedGate(&declExpectedType, ctx->children.size() == 1);
         auto exclusiveCtxs = ctx->exclusiveOrExpression();
@@ -13029,10 +13031,10 @@ LLVMBackend::TypedValue MainListener::ParseInclusiveOrExpression(CFlatParser::In
                                                            acc == lv.value && lv.elemPointer, {}, {},
                                                            false, {}, {}, false, {}, {},
                                                            rv.cxxPointeeConst,
-                                                           acc == lv.value ? lv.cxxArithIdentity : std::string(),
+                                                           acc == lv.value ? lv.cxxArithIdentity.get() : std::string(),
                                                            rv.cxxArithIdentity, rv.isExplicitMove, acc == lv.value && lv.isExplicitMove,
-                                                           acc == lv.value && lv.hasSourceType && lv.sourceType.IsCxxNullptrT,
-                                                           rv.hasSourceType && rv.sourceType.IsCxxNullptrT,
+                                                           acc == lv.value && lv.hasSourceType && lv.sourceType.get().IsCxxNullptrT,
+                                                           rv.hasSourceType && rv.sourceType.get().IsCxxNullptrT,
                                                            false, acc == lv.value && lv.cxxPointeeConst,
                                                            acc == lv.value ? lv.cxxObjectCv : 0,
                                                            rv.cxxObjectCv, false, false, nullptr,
@@ -13097,6 +13099,7 @@ LLVMBackend::TypedValue MainListener::ParseInclusiveOrExpression(CFlatParser::In
     }
 
 LLVMBackend::TypedValue MainListener::ParseExclusiveOrExpression(CFlatParser::ExclusiveOrExpressionContext* ctx, ResultUse use) {
+        if (auto* operand = OperandBelow(ctx)) return ParseOperatorLevel(operand, use);
         CallPostfixScope operatorPostfix(this);
         DeclExpectedTypeGate declExpectedGate(&declExpectedType, ctx->children.size() == 1);
         auto andCtxs = ctx->andExpression();
@@ -13163,10 +13166,10 @@ LLVMBackend::TypedValue MainListener::ParseExclusiveOrExpression(CFlatParser::Ex
                                                            acc == lv.value && lv.elemPointer, {}, {},
                                                            false, {}, {}, false, {}, {},
                                                            rv.cxxPointeeConst,
-                                                           acc == lv.value ? lv.cxxArithIdentity : std::string(),
+                                                           acc == lv.value ? lv.cxxArithIdentity.get() : std::string(),
                                                            rv.cxxArithIdentity, rv.isExplicitMove, acc == lv.value && lv.isExplicitMove,
-                                                           acc == lv.value && lv.hasSourceType && lv.sourceType.IsCxxNullptrT,
-                                                           rv.hasSourceType && rv.sourceType.IsCxxNullptrT,
+                                                           acc == lv.value && lv.hasSourceType && lv.sourceType.get().IsCxxNullptrT,
+                                                           rv.hasSourceType && rv.sourceType.get().IsCxxNullptrT,
                                                            false, acc == lv.value && lv.cxxPointeeConst,
                                                            acc == lv.value ? lv.cxxObjectCv : 0,
                                                            rv.cxxObjectCv, false, false, nullptr,

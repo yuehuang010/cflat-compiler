@@ -254,6 +254,7 @@ llvm::Function* LLVMBackend::FinalizeAutoReturnFunction(
                 if (sym.Function == oldFn)
                 {
                     sym.Function    = newFn;
+                    RecordFunctionSymbols(functionName);
                     sym.UniqueName  = newMangledName;
                     sym.ReturnType  = newReturnType;
                     sym.ReturnsOwned = returnsOwned;
@@ -879,6 +880,15 @@ std::string LLVMBackend::GetCurrentFunctionName() const
 void LLVMBackend::RegisterReturnBlock(const std::string& name, CFlatParser::CompoundStatementContext* body, std::vector<DeclTypeAndValue> params, TypeAndValue returnType)
 {
         returnBlockTable[name] = { body, std::move(params), std::move(returnType) };
+        HoldBodyOf(body);
+    }
+
+void LLVMBackend::HoldBodyOf(const antlr4::tree::ParseTree* node)
+{
+        for (; node != nullptr; node = node->parent)
+            if (antlr4::RuleContext::is(*node))
+                if (auto* rule = static_cast<const antlr4::ParserRuleContext*>(node); operatorlevel::IsFunctionBody(rule))
+                    heldBodies_.insert(static_cast<const CFlatParser::CompoundStatementContext*>(rule));
     }
 
 const LLVMBackend::ReturnBlockEntry* LLVMBackend::GetReturnBlock(const std::string& name) const
@@ -1003,7 +1013,7 @@ void LLVMBackend::RecordUniqueAdoptionArrayCall(llvm::Function* callee,
         };
         const std::string argumentName = argument.SourceExpressionContext != nullptr
             ? sourceText(argument.SourceExpressionContext)
-            : (!argument.CallerName.empty() ? argument.CallerName
+            : (!argument.CallerName.get().empty() ? argument.CallerName.get()
                : (!argument.TypeAndValue.VariableName.empty()
                     ? argument.TypeAndValue.VariableName
                     : (context != nullptr ? sourceText(context) : std::string("<expression>"))));
@@ -1016,7 +1026,10 @@ void LLVMBackend::RecordUniqueAdoptionArrayCall(llvm::Function* callee,
                         && existing.CalleeParamIndex == site.CalleeParamIndex
                         && existing.Context == site.Context;
                 }) == uniqueAdoptionArrayCalls_.end())
+        {
             uniqueAdoptionArrayCalls_.push_back(std::move(site));
+            HoldBodyOf(context);
+        }
 }
 
 LLVMBackend::UniqueAdoptionRecoveryMark LLVMBackend::MarkUniqueAdoptionRecovery() const
@@ -1030,11 +1043,7 @@ void LLVMBackend::RestoreUniqueAdoptionRecovery(const UniqueAdoptionRecoveryMark
         uniqueAdoptionForwardEdges_.resize(mark.ForwardEdgeCount);
         uniqueAdoptionArrayCalls_.resize(mark.ArrayCallCount);
         auto mutableSymbol = [&](llvm::Function* function) -> FunctionSymbol* {
-            if (function == nullptr) return nullptr;
-            for (auto& [_, symbols] : functionTable)
-                for (auto& symbol : symbols)
-                    if (symbol.Function == function) return &symbol;
-            return nullptr;
+            return FindMutableSymbolForFunction(function);
         };
         for (size_t i = uniqueAdoptionSummaryInsertions_.size(); i > mark.SummaryInsertionCount; --i)
         {
@@ -1058,11 +1067,7 @@ void LLVMBackend::RestoreUniqueAdoptionRecovery(const UniqueAdoptionRecoveryMark
 void LLVMBackend::ResolveUniqueAdoptionFacts(size_t firstArrayCall)
 {
         auto mutableSymbol = [&](llvm::Function* function) -> FunctionSymbol* {
-            if (function == nullptr) return nullptr;
-            for (auto& [_, symbols] : functionTable)
-                for (auto& symbol : symbols)
-                    if (symbol.Function == function) return &symbol;
-            return nullptr;
+            return FindMutableSymbolForFunction(function);
         };
 
         for (const auto& [function, indices] : uniqueAdoptedParameterFacts_)
@@ -2363,6 +2368,8 @@ static void RefreshCacheAgeIfStale(const std::filesystem::path& path)
  * request entries, sigbase baselines and demand companions. Age since last use decides (a live
  * entry re-stores on its next miss); a writer's fresh file is always inside the window.
  */
+static std::string CxxRequestMarkerName(uint64_t ownerHash, uint64_t diskKey);
+static std::string CxxRequestMarkerEntryName(const std::string& marker);
 static void PruneAgedCxxCacheResidue(const std::filesystem::path& versionDir)
 {
     namespace fs = std::filesystem;
@@ -2384,6 +2391,8 @@ static void PruneAgedCxxCacheResidue(const std::filesystem::path& versionDir)
     ec.clear();
     fs::directory_iterator it(versionDir, ec), end;
     if (ec) return;
+    std::vector<std::string> agedEntries;
+    std::unordered_set<std::string> usedEntries; // named by a marker that is still in use
     for (; it != end; it.increment(ec))
     {
         if (ec) break;
@@ -2398,15 +2407,16 @@ static void PruneAgedCxxCacheResidue(const std::filesystem::path& versionDir)
         if (!it->is_regular_file(te) || te) continue;
         // The entry's cached time: Windows fills it from the directory listing, no extra stat.
         const auto written = it->last_write_time(te);
-        if (te || now - written < requestAge) continue;
-        if (request)
+        if (te || now - written < requestAge)
         {
-            auto jsonPath = path;
-            jsonPath.replace_extension(".json");
-            fs::remove(jsonPath, te); te.clear();
+            if (request) usedEntries.insert(CxxRequestMarkerEntryName(name));
+            continue;
         }
+        if (request) agedEntries.push_back(CxxRequestMarkerEntryName(name));
         fs::remove(path, te);
     }
+    for (const auto& entry : agedEntries)
+        if (!usedEntries.contains(entry)) fs::remove(versionDir / entry, ec);
 }
 
 std::string LLVMBackend::GetCHeaderCacheDir()
@@ -3634,7 +3644,8 @@ LLVMBackend::CRecordEntry LLVMBackend::RecordFromJson(const SjVal& j, const CCac
                 rb.isVirtual     = true;
                 r.virtualBases.push_back(std::move(rb));
             }
-        if (j.contains("mb")) for (const auto& m : j["mb"]) r.members.push_back(CxxMemberFromJson(m, files));
+        if (j.contains("mb")) for (const auto& m : j["mb"])
+            r.members.mut().push_back(CxxMemberFromJson(m, files));
         if (j.contains("ctt")) for (const auto& t : j["ctt"])
         {
             cflat_cinterop::RawCxxCtorTemplate ct;
@@ -4097,6 +4108,7 @@ bool LLVMBackend::TryLoadCHeaderDiskCache(
         if (!expectedRequestKey.empty()
             && j.value("cxxRequestKey", std::string{}) != expectedRequestKey)
             return cacheMiss("request key");
+        const uint64_t markerOwner = j.value("cxxRequestOwner", uint64_t{0});
 
         // Accept on mtime match (fast) or content hash match (authoritative on mtime drift).
         auto storedMtime = j.value("mtime", int64_t{-1});
@@ -4361,7 +4373,8 @@ bool LLVMBackend::TryLoadCHeaderDiskCache(
             }
         }
         catch (...) { return cacheMiss("incompatible entry"); }
-        RefreshCacheAgeIfStale(cacheDir / std::format("{:016x}.rq", diskKey));
+        if (markerOwner != 0)
+            RefreshCacheAgeIfStale(cacheDir / CxxRequestMarkerName(markerOwner, diskKey));
         out = std::move(entry);
         return true;
     }
@@ -4523,9 +4536,9 @@ std::shared_ptr<LLVMBackend::CSigBaseline> LLVMBackend::AcquireSigBaseline(
         return LoadSigBaseline(cacheDir, id, /*forWrite*/ true);
     }
 
-// Request markers (.rq) read once per process and cache directory: owner -> marker file name ->
-// validity and scope. Built on the first prune that needs it, and only touched under
-// gCHeaderDiskCachePublishMutex.
+// Request markers (.rq) by owner. A marker's file name leads with its owner's hash, so the one
+// directory listing a process needs opens no file; an owner's markers are read on its first prune.
+// Only touched under gCHeaderDiskCachePublishMutex.
 struct CxxRequestMarkerInfo
 {
         std::string validity;
@@ -4534,13 +4547,38 @@ struct CxxRequestMarkerInfo
 
 struct CxxRequestPruneIndex
 {
+        struct Owner
+        {
+            bool read = false; // `markers` holds file contents, not just names
+            std::map<std::string, CxxRequestMarkerInfo> markers; // file name -> contents
+        };
         bool built = false;
-        std::map<std::string, std::map<std::string, CxxRequestMarkerInfo>> byOwner;
-        std::map<std::string, std::string> ownerOfFile;
+        std::unordered_map<uint64_t, Owner> byOwner; // CxxRequestHash of the owner text
+        // Entry file -> its markers. Owners whose dependency headers differ can name one entry.
+        std::unordered_map<std::string, std::set<std::string>> markersOfEntry;
 };
 
 static std::mutex gCxxRequestPruneIndexesMutex;
 static std::map<std::string, std::shared_ptr<CxxRequestPruneIndex>> gCxxRequestPruneIndexes;
+
+static uint64_t CxxRequestHash(const std::string& text)
+{
+        uint64_t h = 14695981039346656037ULL;
+        for (unsigned char byte : text) { h ^= byte; h *= 1099511628211ULL; }
+        return h;
+}
+
+// "<owner hash>-<disk key>.rq" beside its entry "<disk key>.json".
+static std::string CxxRequestMarkerName(uint64_t ownerHash, uint64_t diskKey)
+{
+        return std::format("{:016x}-{:016x}.rq", ownerHash, diskKey);
+}
+
+static std::string CxxRequestMarkerEntryName(const std::string& marker)
+{
+        const size_t dash = marker.find('-') + 1;
+        return marker.substr(dash, marker.size() - dash - 3) + ".json";
+}
 
 static bool ReadCxxRequestMarker(const std::filesystem::path& path, std::string& owner,
                                  CxxRequestMarkerInfo& info)
@@ -4552,46 +4590,27 @@ static bool ReadCxxRequestMarker(const std::filesystem::path& path, std::string&
         return true;
 }
 
-static void NoteCxxRequestMarker(CxxRequestPruneIndex& index, const std::string& file,
-                                 const std::string& owner, CxxRequestMarkerInfo info)
-{
-        auto known = index.ownerOfFile.find(file);
-        if (known == index.ownerOfFile.end())
-            index.ownerOfFile.emplace(file, owner);
-        else if (known->second != owner)
-        {
-            index.byOwner[known->second].erase(file);
-            known->second = owner;
-        }
-        index.byOwner[owner][file] = std::move(info);
-}
-
-static void ForgetCxxRequestMarker(CxxRequestPruneIndex& index, const std::string& file)
-{
-        auto known = index.ownerOfFile.find(file);
-        if (known == index.ownerOfFile.end()) return;
-        index.byOwner[known->second].erase(file);
-        index.ownerOfFile.erase(known);
-}
-
 static void BuildCxxRequestPruneIndex(CxxRequestPruneIndex& index,
                                       const std::filesystem::path& cacheDir)
 {
         namespace fs = std::filesystem;
         std::error_code ec;
-        for (const auto& file : fs::directory_iterator(cacheDir, ec))
+        fs::directory_iterator it(cacheDir, ec), end;
+        for (; !ec && it != end; it.increment(ec))
         {
-            if (ec) return;
-            if (file.path().extension() != ".rq") continue;
-            std::string owner;
-            CxxRequestMarkerInfo info;
-            if (!ReadCxxRequestMarker(file.path(), owner, info)) continue;
-            NoteCxxRequestMarker(index, file.path().filename().string(), owner, std::move(info));
+            const std::string name = it->path().filename().string();
+            uint64_t ownerHash = 0;
+            if (name.size() != 36 || !name.ends_with(".rq") || name[16] != '-'
+                || std::from_chars(name.data(), name.data() + 16, ownerHash, 16).ptr != name.data() + 16)
+                continue;
+            index.byOwner[ownerHash].markers.try_emplace(name);
+            index.markersOfEntry[CxxRequestMarkerEntryName(name)].insert(name);
         }
 }
 
-// The index for cacheDir, scanned on first use. Callers hold gCHeaderDiskCachePublishMutex.
-static CxxRequestPruneIndex& CxxRequestPruneIndexFor(const std::filesystem::path& cacheDir)
+// The index of cacheDir, listed on first use. Callers hold gCHeaderDiskCachePublishMutex.
+static std::shared_ptr<CxxRequestPruneIndex> CxxRequestPruneIndexOf(
+    const std::filesystem::path& cacheDir)
 {
         std::shared_ptr<CxxRequestPruneIndex> index;
         {
@@ -4605,17 +4624,39 @@ static CxxRequestPruneIndex& CxxRequestPruneIndexFor(const std::filesystem::path
             BuildCxxRequestPruneIndex(*index, cacheDir);
             index->built = true;
         }
-        return *index;
+        return index;
 }
 
-// The index for cacheDir if this process has already scanned it; never scans. Callers hold
-// gCHeaderDiskCachePublishMutex.
-static CxxRequestPruneIndex* CxxRequestPruneIndexIfBuilt(const std::filesystem::path& cacheDir)
+// The markers of one owner, whose files are read on the owner's first use.
+static std::map<std::string, CxxRequestMarkerInfo>& CxxRequestMarkersOf(
+    CxxRequestPruneIndex& index, const std::filesystem::path& cacheDir, const std::string& owner,
+    uint64_t ownerHash)
+{
+        auto& entry = index.byOwner[ownerHash];
+        if (!entry.read)
+        {
+            entry.read = true;
+            for (auto it = entry.markers.begin(); it != entry.markers.end();)
+            {
+                std::string fileOwner;
+                if (ReadCxxRequestMarker(cacheDir / it->first, fileOwner, it->second)
+                    && fileOwner == owner) ++it;
+                else it = entry.markers.erase(it);
+            }
+        }
+        return entry.markers;
+}
+
+// Records a marker this process wrote, if the directory is already listed; never lists it.
+// Callers hold gCHeaderDiskCachePublishMutex.
+static void NoteCxxRequestMarker(const std::filesystem::path& cacheDir, uint64_t ownerHash,
+                                 const std::string& file, CxxRequestMarkerInfo info)
 {
         std::lock_guard<std::mutex> lock(gCxxRequestPruneIndexesMutex);
         const auto slot = gCxxRequestPruneIndexes.find(cacheDir.string());
-        if (slot == gCxxRequestPruneIndexes.end() || !slot->second->built) return nullptr;
-        return slot->second.get();
+        if (slot == gCxxRequestPruneIndexes.end() || !slot->second->built) return;
+        slot->second->byOwner[ownerHash].markers[file] = std::move(info);
+        slot->second->markersOfEntry[CxxRequestMarkerEntryName(file)].insert(file);
 }
 
 // A marker no compile can hit any more. Another scope is never judged; an empty scope is a
@@ -4696,6 +4737,8 @@ void LLVMBackend::WriteCHeaderDiskCache(
         if (!requestKey.empty() && requestGroup != nullptr)
         {
             j["cxxRequestKey"] = requestKey;
+            j["cxxRequestOwner"] = CxxRequestHash(CxxRequestGroupMarker(requestGroup->ownerHeaders,
+                                                                        requestGroup->ownerDefines));
             j["cxxRequestHeaders"] = requestGroup->headers;
             j["cxxRequestDefines"] = requestGroup->defines;
         }
@@ -4967,7 +5010,8 @@ void LLVMBackend::WriteCHeaderDiskCache(
             const CxxRequestMarkerInfo info{CxxRequestEntryValidity(mtime, contentHash),
                                             CxxRequestPruneScope(requestGroup->pruneScope)};
             const std::string marker = owner + "\n" + info.validity + "\n" + info.scope;
-            const auto markerPath = cacheDir / std::format("{:016x}.rq", diskKey);
+            const uint64_t ownerHash = CxxRequestHash(owner);
+            const auto markerPath = cacheDir / CxxRequestMarkerName(ownerHash, diskKey);
             const auto markerTmpPath = cacheDir
                 / std::format("{:016x}.{}.{}.rq.tmp", diskKey, _getpid(), tempId);
             bool markerWritten = false;
@@ -4988,11 +5032,10 @@ void LLVMBackend::WriteCHeaderDiskCache(
                 else { fs::remove(markerTmpPath, ec); ec.clear(); }
             }
             // No scan here: the prune scans only when this owner's validity is not clean on disk.
-            // An index already scanned in this process must still see the marker.
+            // An index already built in this process must still see the marker.
             std::lock_guard<std::mutex> publishLock(gCHeaderDiskCachePublishMutex);
             if (markerWritten)
-                if (CxxRequestPruneIndex* index = CxxRequestPruneIndexIfBuilt(cacheDir))
-                    NoteCxxRequestMarker(*index, markerPath.filename().string(), owner, info);
+                NoteCxxRequestMarker(cacheDir, ownerHash, markerPath.filename().string(), info);
             PruneCxxTypeRequestDiskCache(cacheDir, *requestGroup, mtime, contentHash);
         }
     }
@@ -5020,13 +5063,6 @@ static std::string CxxRequestEntryValidity(std::filesystem::file_time_type mtime
 
 // Hashed CxxRequestGroup::pruneScope: entries written under another composition or config
 // (other template-argument groups, -I dirs, defines) have their own validity.
-static uint64_t CxxRequestHash(const std::string& text)
-{
-        uint64_t h = 14695981039346656037ULL;
-        for (unsigned char byte : text) { h ^= byte; h *= 1099511628211ULL; }
-        return h;
-}
-
 static std::string CxxRequestPruneScope(const std::string& pruneScope)
 {
         return std::format("P{:016x}", CxxRequestHash(pruneScope));
@@ -5102,22 +5138,21 @@ void LLVMBackend::PruneCxxTypeRequestDiskCache(const std::filesystem::path& cach
         const std::string scope = CxxRequestPruneScope(group.pruneScope);
         const auto sentinel = CxxRequestPrunedSentinel(cacheDir, owner, scope);
         if (CxxRequestPrunedAt(sentinel, current)) return;
-        // The index holds every marker of the directory, so a prune reads no directory and only
-        // re-reads the dead entries it is about to delete. Callers hold gCHeaderDiskCachePublishMutex.
-        CxxRequestPruneIndex& index = CxxRequestPruneIndexFor(cacheDir);
+        // One directory listing per process, then only this owner's markers are opened. Callers
+        // hold gCHeaderDiskCachePublishMutex.
+        const auto index = CxxRequestPruneIndexOf(cacheDir);
+        auto& markers = CxxRequestMarkersOf(*index, cacheDir, owner, CxxRequestHash(owner));
         bool clean = true;
         std::vector<std::string> dead;
-        const auto ownerEntries = index.byOwner.find(owner);
-        if (ownerEntries != index.byOwner.end())
-            for (const auto& [file, info] : ownerEntries->second)
-                if (CxxRequestMarkerIsDead(info, current, scope)) dead.push_back(file);
+        for (const auto& [file, info] : markers)
+            if (CxxRequestMarkerIsDead(info, current, scope)) dead.push_back(file);
         const auto now = fs::file_time_type::clock::now();
         constexpr auto grace = std::chrono::minutes(10);
         for (const auto& file : dead)
         {
             const auto path = cacheDir / file;
             const auto age = now - fs::last_write_time(path, ec);
-            if (ec) { ec.clear(); ForgetCxxRequestMarker(index, file); continue; }
+            if (ec) { ec.clear(); markers.erase(file); continue; }
             // A racing writer's fresh file is spared by the grace; the next store prunes again.
             if (age < grace) { clean = false; continue; }
             // Re-read: another process may have rewritten the entry since the index saw it.
@@ -5125,20 +5160,26 @@ void LLVMBackend::PruneCxxTypeRequestDiskCache(const std::filesystem::path& cach
             CxxRequestMarkerInfo fresh;
             if (!ReadCxxRequestMarker(path, freshOwner, fresh))
             {
-                ForgetCxxRequestMarker(index, file);
+                markers.erase(file);
                 clean = false;
                 continue;
             }
             if (freshOwner != owner || !CxxRequestMarkerIsDead(fresh, current, scope))
             {
-                NoteCxxRequestMarker(index, file, freshOwner, std::move(fresh));
+                if (freshOwner == owner) markers[file] = std::move(fresh);
+                else markers.erase(file);
                 continue;
             }
-            auto jsonPath = path;
-            jsonPath.replace_extension(".json");
-            fs::remove(jsonPath, ec); ec.clear();
+            // Another owner's marker still vouches for the entry: that owner's prune judges it.
+            auto& siblings = index->markersOfEntry[CxxRequestMarkerEntryName(file)];
+            siblings.erase(file);
+            if (siblings.empty())
+            {
+                fs::remove(cacheDir / CxxRequestMarkerEntryName(file), ec);
+                ec.clear();
+            }
             fs::remove(path, ec); ec.clear();
-            if (!fs::exists(path, ec)) ForgetCxxRequestMarker(index, file);
+            if (!fs::exists(path, ec)) markers.erase(file);
             else clean = false;
             ec.clear();
         }

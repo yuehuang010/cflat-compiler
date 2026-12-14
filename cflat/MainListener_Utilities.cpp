@@ -26,8 +26,8 @@ llvm::Value* MainListener::TernaryArrayArmCount(llvm::Value* value,
         if (source != nullptr && source->TypeAndValue.IsArrayView)
             if (auto* count = compilerLLVM->LoadRawArrayLength(*source))
                 return compilerLLVM->Upconvert(count, i64Ty);
-        if (shape.hasSourceType && shape.sourceType.ConstArraySize > 0)
-            return compilerLLVM->builder->getInt64(shape.sourceType.ConstArraySize);
+        if (shape.hasSourceType && shape.sourceType.get().ConstArraySize > 0)
+            return compilerLLVM->builder->getInt64(shape.sourceType.get().ConstArraySize);
         return compilerLLVM->builder->getInt64(-1);
     }
 
@@ -40,7 +40,7 @@ bool MainListener::TernaryArrayArmCountKnown(llvm::Value* value,
         if (source != nullptr)
             return source->TypeAndValue.ConstArraySize > 0
                 || compilerLLVM->RawArrayLengthStateOf(*source).Known;
-        if (shape.hasSourceType && shape.sourceType.ConstArraySize > 0) return true;
+        if (shape.hasSourceType && shape.sourceType.get().ConstArraySize > 0) return true;
         if (auto* constant = llvm::dyn_cast_or_null<llvm::Constant>(value);
             constant != nullptr && constant->isNullValue()) return true;
         return false;
@@ -76,7 +76,7 @@ bool MainListener::TernaryArmIsView(llvm::Value* value,
 {
         if (const auto* raw = compilerLLVM->FindRawArrayResult(value);
             raw != nullptr && !raw->IsArrayView) return false;
-        return shape.isArrayView || (shape.hasSourceType && shape.sourceType.IsArrayView);
+        return shape.isArrayView || (shape.hasSourceType && shape.sourceType.get().IsArrayView);
     }
 
 bool MainListener::TernaryArmMayOwn(llvm::Value* value)
@@ -95,7 +95,7 @@ MainListener::TernaryArrayCountState MainListener::GetTernaryArrayCountState(
         auto* nullValue = llvm::dyn_cast_or_null<llvm::Constant>(value);
         if ((nullValue != nullptr && nullValue->isNullValue())
             || JoinArmIsProvablyNull(value)
-            || (shape.hasSourceType && shape.sourceType.IsCxxNullptrT))
+            || (shape.hasSourceType && shape.sourceType.get().IsCxxNullptrT))
         {
             state.Count = compilerLLVM->builder->getInt64(0);
             state.Known = true;
@@ -130,10 +130,10 @@ MainListener::TernaryArrayCountState MainListener::GetTernaryArrayCountState(
             state.SourceParams = sourceState.SourceParams;
             return state;
         }
-        if (shape.hasSourceType && shape.sourceType.ConstArraySize > 0
-            && !shape.sourceType.IsArrayView)
+        if (shape.hasSourceType && shape.sourceType.get().ConstArraySize > 0
+            && !shape.sourceType.get().IsArrayView)
         {
-            state.Count = compilerLLVM->builder->getInt64(shape.sourceType.ConstArraySize);
+            state.Count = compilerLLVM->builder->getInt64(shape.sourceType.get().ConstArraySize);
             state.Known = true;
             state.Available = true;
         }

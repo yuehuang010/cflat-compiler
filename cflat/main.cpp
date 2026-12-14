@@ -39,6 +39,7 @@
 #pragma warning(pop)
 
 #include "LLVMBackend.h"
+#include "PredictionTables.h"
 #include "CompilerManager.h"
 #include "ArgParser.h"
 #include "SymbolQuery.h"
@@ -653,6 +654,7 @@ int main(int argc, char* argv[])
                 compiler.ResetForReanalysis();  // clear per-file state; keep the core parse cache
                 if (isolatedPolicy) compiler.SetIsolatedPolicy(*isolatedPolicy);
             }
+            compiler.SetLastFileOfBatch(i + 1 == args.positionalCount());
             bool fileOk = false;
             try
             {
@@ -680,6 +682,7 @@ int main(int argc, char* argv[])
         if (updateLocale && !compiler.WriteCollectedLocale(*updateLocale, args.hasFlag("verbose")))
             return 1;
 
+        if (!args.hasFlag("no-cache") && !isolatedPolicy) PredictionTables::Learn();
         if (ftimeTrace) compiler.JoinCHeaderDiskCacheWriters();
         writeTimeTrace("check.time-trace.json");
         return failures == 0 ? 0 : 1;

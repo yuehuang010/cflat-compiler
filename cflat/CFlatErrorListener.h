@@ -5,6 +5,7 @@
 #include <vector>
 #include <set>
 #include <sstream>
+#include <fstream>
 #include <functional>
 #include <string_view>
 #include <utility>
@@ -25,13 +26,34 @@ struct ParseDiagnostic
     std::string hint;
 };
 
+// The lines of a source file, read again from its stream when a syntax error shows one.
+class SourceLines
+{
+public:
+    explicit SourceLines(std::ifstream& stream) : stream_(stream) {}
+    const std::vector<std::string>& Get()
+    {
+        if (read_) return lines_;
+        read_ = true;
+        stream_.clear();
+        stream_.seekg(0);
+        for (std::string line; std::getline(stream_, line);) lines_.push_back(line);
+        return lines_;
+    }
+
+private:
+    std::ifstream& stream_;
+    std::vector<std::string> lines_;
+    bool read_ = false;
+};
+
 class CFlatErrorListener : public antlr4::BaseErrorListener
 {
 public:
     CFlatErrorListener(
-        std::string filename, std::vector<std::string> sourceLines,
+        std::string filename, SourceLines& sourceLines,
         std::function<std::string(std::string, std::vector<std::string>)> localizeMessage = {})
-        : filename_(std::move(filename)), sourceLines_(std::move(sourceLines))
+        : filename_(std::move(filename)), sourceLines_(sourceLines)
     {
         if (localizeMessage)
             localizeMessage_ = std::move(localizeMessage);
@@ -132,7 +154,7 @@ public:
 
 private:
     std::string filename_;
-    std::vector<std::string> sourceLines_;
+    SourceLines& sourceLines_;
     std::vector<ParseDiagnostic> diagnostics_;
     std::set<int> seenLines_;
     std::string reservedKeywordPending_;
@@ -187,8 +209,8 @@ private:
     std::string reservedWordFromSource(size_t line, size_t col, int& wordCol,
                                        std::string& sourceMessage, const std::string& parserMessage)
     {
-        if (line == 0 || line > sourceLines_.size()) return {};
-        const std::string& source = sourceLines_[line - 1];
+        if (line == 0 || line > sourceLines_.Get().size()) return {};
+        const std::string& source = sourceLines_.Get()[line - 1];
         static constexpr const char* typeWords[] = {
             "auto", "bool", "char", "double", "float", "int", "long", "short", "string",
             "signed", "unsigned", "void", "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128", "c8", "c16", "c32", "wchar", "char8_t", "char16_t", "char32_t", "wchar_t"
@@ -281,8 +303,8 @@ private:
     {
         if (offendingSymbol == nullptr) return false;
         int lineIdx = static_cast<int>(offendingSymbol->getLine()) - 1;
-        if (lineIdx < 0 || lineIdx >= static_cast<int>(sourceLines_.size())) return false;
-        const std::string& srcLine = sourceLines_[lineIdx];
+        if (lineIdx < 0 || lineIdx >= static_cast<int>(sourceLines_.Get().size())) return false;
+        const std::string& srcLine = sourceLines_.Get()[lineIdx];
         int col = static_cast<int>(offendingSymbol->getCharPositionInLine());
         if (col < 0 || col > static_cast<int>(srcLine.size())) return false;
         return srcLine.find(';', static_cast<size_t>(col)) != std::string::npos;
@@ -301,9 +323,9 @@ private:
         {
             int lineIdx = static_cast<int>(offendingSymbol->getLine()) - 1;
             int col     = static_cast<int>(offendingSymbol->getCharPositionInLine());
-            if (lineIdx >= 0 && lineIdx < static_cast<int>(sourceLines_.size()))
+            if (lineIdx >= 0 && lineIdx < static_cast<int>(sourceLines_.Get().size()))
             {
-                const std::string& srcLine = sourceLines_[lineIdx];
+                const std::string& srcLine = sourceLines_.Get()[lineIdx];
                 size_t firstNonSpace = srcLine.find_first_not_of(" \t");
                 if (firstNonSpace != std::string::npos &&
                     srcLine.substr(firstNonSpace, 6) == "struct")

@@ -1510,6 +1510,25 @@ inline Ctx* AsRuleCtx(antlr4::tree::ParseTree* node)
     return rule->getRuleIndex() == RuleIndexOf<Ctx>::value ? static_cast<Ctx*>(rule) : nullptr;
 }
 
+// True for a node no statement can sit under except inside a lambda: an expression, a declaration or
+// a token. A scan for statements of the enclosing function itself stops here.
+inline bool HoldsNoOwnStatement(antlr4::tree::ParseTree* node)
+{
+    if (node->getTreeType() != antlr4::tree::ParseTreeType::RULE) return true;
+    switch (static_cast<antlr4::RuleContext*>(node)->getRuleIndex())
+    {
+    case CFlatParser::RuleExpression:
+    case CFlatParser::RuleExpressionStatement:
+    case CFlatParser::RuleAssignmentExpression:
+    case CFlatParser::RuleDeclaration:
+    case CFlatParser::RuleDeclarationSpecifiers:
+    case CFlatParser::RuleInitDeclaratorList:
+        return true;
+    default:
+        return false;
+    }
+}
+
 // A block that is an arm of a statement-level `if const` splices into the enclosing scope like
 // `#if`, so a `using` / typedef in the taken arm binds for the rest of the body (both passes).
 inline bool IsStatementIfConstArm(antlr4::tree::ParseTree* compound)
@@ -1708,6 +1727,8 @@ public:
     FunctionDefinitionIndexScope(const FunctionDefinitionIndexScope&) = delete;
     FunctionDefinitionIndexScope& operator=(const FunctionDefinitionIndexScope&) = delete;
     struct Index;
+    // `func`'s body may leave the tree: keeps what ReturnsInferredOwned reads of it.
+    static void NoteReturnOwnership(CFlatParser::FunctionDefinitionContext* func, const IfConstEvaluator& evalIfConst);
 private:
     std::unique_ptr<Index> owned_;
 };
@@ -1859,6 +1880,8 @@ std::string ViewFieldMovePath(CFlatParser::UnaryExpressionContext* source,
         const std::vector<LLVMBackend::TypeAndValue>& allParams,
         const CFlatParser::LambdaExpressionContext* functionLambda);
 
+// False when InferViewFieldMovePaths can find nothing in `body`: no move expression and no callee that moves.
+bool BodyMayMoveViewField(antlr4::tree::ParseTree* body, const LLVMBackend* compiler);
 void InferViewFieldMovePaths(antlr4::tree::ParseTree* node,
         antlr4::tree::ParseTree* bodyRoot,
         const LLVMBackend* compiler,
@@ -3116,6 +3139,16 @@ public:
                                       const std::vector<std::string>& args, bool scanSignatures = false);
     // Template parameter -> argument while ScanTemplateAggregateAliases evaluates a body's aliases.
     std::unordered_map<std::string, std::string> scanTypeSubstitutions_;
+    // CollectFunctionLocalEnumNames walks the whole body; every generic argument in it asks.
+    std::unordered_map<CFlatParser::FunctionDefinitionContext*,
+        std::unordered_set<std::string>> functionLocalEnumNamesCache_;
+    const std::unordered_set<std::string>& FunctionLocalEnumNames(
+        CFlatParser::FunctionDefinitionContext* function)
+    {
+        auto [it, inserted] = functionLocalEnumNamesCache_.try_emplace(function);
+        if (inserted) it->second = CollectFunctionLocalEnumNames(function);
+        return it->second;
+    }
     // Generic struct/class templates of this file by qualified name, from the name scan, and
     // the namespace each is declared in (its alias targets resolve there).
     std::unordered_map<std::string, antlr4::ParserRuleContext*> scannedGenericAggregates_;
@@ -3298,11 +3331,6 @@ private:
         CFlatParser::FunctionDefinitionContext* function);
 
 public:
-    void enterEveryRule(antlr4::ParserRuleContext* ctx) override
-    {
-        RequireStackHeadroom(ctx);
-    }
-
     // Annotation values are decoded by free helpers without a compiler; validate their escapes here.
     void enterAnnotationArg(CFlatParser::AnnotationArgContext* ctx) override
     {
@@ -3332,6 +3360,17 @@ public:
         Compiler(ctx)->ValidateIsolatedProgram(ctx);
     }
 
+    /*
+     * The walk over one parsed file: the order and the callbacks of antlr4's ParseTreeWalker for the
+     * rules handled above. An external declaration lowers its whole subtree itself, so nearly every
+     * node has no callback and is only passed over. The walk is a loop, so depth costs no stack.
+     * A new enter / exit override must be added here.
+     */
+    void WalkFile(antlr4::tree::ParseTree* root);
+    void NoteCompiledBody(CFlatParser::FunctionDefinitionContext* function);
+    void ReleaseCompiledBodies();
+    std::vector<CFlatParser::CompoundStatementContext*> compiledBodies_; // since the last release
+
     // What the CALLER of an expression parse will do with the result. Threaded down the pure
     // single-child passthrough chain only; any operator context resets it to Value.
     //  Value        - the result is consumed (stored, passed, joined, tested). A void call here
@@ -3357,7 +3396,7 @@ private:
         struct BitfieldStep { llvm::Type* StorageType; unsigned Offset; unsigned Width; bool IsBool; int Amount; };
         std::vector<BitfieldStep> BitfieldSteps;
     };
-    std::unordered_map<llvm::Value*, IncrementWork> PlusPlus;
+    llvm::MapVector<llvm::Value*, IncrementWork> PlusPlus; // stored in the order they were written
     /*
      * Isolates postfix work created while lowering a conditional operand or user call arguments.
      * Flush() emits only the isolated entries; the outer pending work is restored on exit.
@@ -3365,7 +3404,7 @@ private:
     struct BranchPostfixScope
     {
         MainListener* self;
-        std::unordered_map<llvm::Value*, IncrementWork> saved;
+        llvm::MapVector<llvm::Value*, IncrementWork> saved;
         BranchPostfixScope* previousCallScope = nullptr;
         explicit BranchPostfixScope(MainListener* s)
             : self(s), previousCallScope(s->activeCallPostfixScope_)
@@ -3411,7 +3450,7 @@ private:
     struct PendingPostfixScope
     {
         MainListener* self;
-        std::unordered_map<llvm::Value*, IncrementWork> saved;
+        llvm::MapVector<llvm::Value*, IncrementWork> saved;
         BranchPostfixScope* savedCallScope = nullptr;
         explicit PendingPostfixScope(MainListener* s)
             : self(s), savedCallScope(s->activeCallPostfixScope_)
@@ -3600,6 +3639,8 @@ private:
         llvm::Value* lastLoweredCopyRetTemp = nullptr;
     };
     ExpectErrorRecoveryMark MarkExpectErrorRecoveryState() const;
+    // False when no expectation is armed and `body` cannot arm one, so its mark is never read.
+    bool BodyMayMeetExpectedError(antlr4::ParserRuleContext* body) const;
     void RestoreExpectErrorRecoveryState(const ExpectErrorRecoveryMark& mark,
                                          llvm::Function* resumedFunction);
 
@@ -6094,7 +6135,7 @@ public:
     static std::string GlobalSlotDescription(const LLVMBackend::NamedVariable& nv)
     {
         const std::string& name = !nv.CallerName.empty()
-            ? nv.CallerName : nv.TypeAndValue.VariableName;
+            ? nv.CallerName.get() : nv.TypeAndValue.VariableName;
         return name.empty() ? std::string("a global slot") : std::format("global '{}'", name);
     }
 
@@ -6998,6 +7039,16 @@ public:
     LLVMBackend::TypedValue ParseConditionalExpressionCore(CFlatParser::ConditionalExpressionContext* ctx,
                                                             ResultUse use);
 
+    /*
+     * Operator levels with no operator are not in the tree (CFlatRuleContext.h, operatorlevel), and a
+     * typed accessor puts them back. These three read the node that is there instead.
+     */
+    // The level or cast below `level` when it has a single child and parsing may go straight to it.
+    antlr4::ParserRuleContext* OperandBelow(antlr4::ParserRuleContext* level);
+    LLVMBackend::TypedValue ParseOperatorLevel(antlr4::ParserRuleContext* level, ResultUse use);
+    // The first operand of a `?:` or `??`, or the whole expression when it is neither.
+    LLVMBackend::TypedValue ParseConditionOperand(CFlatParser::ConditionalExpressionContext* ctx, ResultUse use);
+
     LLVMBackend::TypedValue ParseLogicalOrExpression(CFlatParser::LogicalOrExpressionContext* ctx,
                                                       ResultUse use = ResultUse::Value);
 
@@ -7055,13 +7106,13 @@ public:
                                             antlr4::ParserRuleContext* ctx);
 
     /*
-     * The castExpression an 'is'/'as' operand reduces to when relational -> shift -> additive ->
-     * multiplicative is a pure single-child passthrough. Parsing it through ParseCastExpression
+     * The castExpression an operand reduces to when every operator level above it is a pure
+     * single-child passthrough. Parsing it through ParseCastExpression
      * keeps the source's NamedVariable (Storage, IsOwning, CallerName, TypeAndValue), which every
      * boxing guard needs and which the TypedValue-returning chain discards. Returns nullptr for
      * any other shape (a '?:', an arithmetic operand); those legitimately have no named source.
      */
-    CFlatParser::CastExpressionContext* SoleCastOperandOf(CFlatParser::RelationalExpressionContext* relCtx);
+    CFlatParser::CastExpressionContext* SoleCastOperandOf(antlr4::tree::ParseTree* level);
 
     LLVMBackend::TypedValue ParseTypeCheckExpression(CFlatParser::TypeCheckExpressionContext* ctx,
                                                       ResultUse use = ResultUse::Value);
@@ -7553,6 +7604,7 @@ public:
         const std::string& writtenOperatorForDiagnostic = std::string(),
         uint32_t lhsCxxVolatileMask = 0, uint32_t rhsCxxVolatileMask = 0);
 
+    LLVMBackend::TypedValue ParseSoleCastOperand(CFlatParser::CastExpressionContext* ctx, ResultUse use);
     LLVMBackend::TypedValue ParseMultiplicativeExpression(CFlatParser::MultiplicativeExpressionContext* ctx,
                                                            ResultUse use = ResultUse::Value);
 
@@ -7561,8 +7613,8 @@ public:
     // Parser over re-parsed call text. Owned by the listener so the tree outlives the call that made it.
     struct CallFragmentParse
     {
-        antlr4::ANTLRInputStream input;
-        CFlatLexer lexer;
+        SourceInputStream input;
+        SourceLexer lexer;
         antlr4::CommonTokenStream tokens;
         CFlatParser parser;
         // Start of the callee name when the fragment re-spells `(name)(args)`; npos otherwise.
@@ -8559,6 +8611,9 @@ public:
     // > 0 while EvaluateOperandTypeOnly lowers an unevaluated operand: nothing there runs, so
     // the same-variable rule is off (a call inside `sizeof(...)` is not checked).
     int unevaluatedOperandDepth_ = 0;
+    // `&&` / `||` nodes whose free C++ operator probe, made inside an enclosing probe, found none.
+    // Cleared per statement: the enclosing expression is lowered again right after its probe.
+    std::set<std::pair<const antlr4::ParserRuleContext*, const llvm::Function*>> refusedLogicalProbes_;
     // SCTCLS: C++ class (empty: none) of each `?:` leaf typed for a scoped-enum arm, keyed by leaf
     // and function; owned by the outermost conditional so a nested chain types every leaf once.
     std::map<std::pair<antlr4::tree::ParseTree*, llvm::Function*>, std::string>* enumArmLeafClassMemo_ = nullptr;

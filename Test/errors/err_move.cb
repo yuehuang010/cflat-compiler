@@ -1427,3 +1427,44 @@ expect_error("use of moved variable 'raw'") {
         int y = raw->v;
     }
 }
+
+// A branch inside a scope that shadows a moved variable's name keeps the outer one moved.
+expect_error("use of moved variable 'shadowed'") {
+    void shadowedNameKeepsOuterMove(int c)
+    {
+        unique MoveResource* shadowed = new MoveResource();
+        consume(move shadowed);
+        {
+            unique MoveResource* shadowed = new MoveResource();
+            if (c == 1) { c = 2; }
+            c = shadowed.id;
+        }
+        consume(move shadowed);
+    }
+}
+
+// An alias shares its target's slot, not its name: restoring the state after a returning branch
+// keeps the target moved.
+class SnapBox { int id = 1; SnapBox() {} ~SnapBox() {} };
+struct SnapHolder { unique SnapBox* a = nullptr; };
+void snapTake(move SnapHolder h) { }
+expect_error("use of moved variable 'aa'") {
+    int aliasOfMovedTargetAfterBranch(int c, SnapBox* g)
+    {
+        int pad1 = 1;
+        int pad0 = 0;
+        SnapHolder aa = default;
+        aa.a = new SnapBox();
+        alias SnapHolder zz = aa;
+        SnapBox* q = new SnapBox();
+        snapTake(move aa);
+        if (c > 0)
+        {
+            if (c > 1) { q = g ?? new SnapBox(); }
+            return 3;
+        }
+        SnapBox* dead = aa.a;
+        c += dead.id;
+        return c;
+    }
+}

@@ -2239,7 +2239,7 @@ int MainListener::TryEmitCxxParenAggregateMembers(const std::string& sourceTypeN
                         element.LiteralIdentity = LLVMBackend::LiteralIdentityForOverload(
                             expression->getText(), &suffixedLiteral);
                     TypeUntypedCtorArg(element.TypeAndValue, value,
-                        suffixedLiteral ? element.LiteralIdentity : std::string());
+                        suffixedLiteral ? element.LiteralIdentity.get() : std::string());
                 }
                 element.CxxLvalueKind = CxxArgumentLvalueKind(expression);
                 std::vector<std::string> unusedTargetTypes;
@@ -2637,7 +2637,7 @@ static std::string CflatValueStdMoveError(const LLVMBackend& compiler, const std
         if (!compiler.IsDataStructure(type.TypeName) && !compiler.IsCoreUniqueType(type.TypeName)
             && type.TypeName != "string")
             return {};
-        const std::string name = arg.CallerName.empty() ? std::string("x") : arg.CallerName;
+        const std::string name = arg.CallerName.get().empty() ? std::string("x") : arg.CallerName.get();
         return std::format(
             "'std.move' is the C++ move and applies only to C++ objects; '{}' is a CFlat value of "
             "type '{}' - write 'move {}' to transfer it, or '{}' itself where a borrow is wanted",
@@ -3746,7 +3746,9 @@ bool SameVarUnevaluated(antlr4::tree::ParseTree* node)
     if (auto* unary = RuleAs<CFlatParser::UnaryExpressionContext>(node);
         unary != nullptr && !unary->children.empty())
     {
-        const std::string head = unary->children[0]->getText();
+        auto* first = TreeAs<antlr4::tree::TerminalNode>(unary->children[0]);
+        if (first == nullptr) return false;
+        const std::string head = first->getText();
         return head == "sizeof" || head == "alignof" || head == "__builtin_offsetof";
     }
     if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node))
@@ -4808,7 +4810,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                 structVar.FieldPathRoot = namedVar.FieldPathRoot;
                 if (structVar.FieldPathRoot.empty())
                     structVar.FieldPathRoot = !namedVar.CallerName.empty()
-                        ? namedVar.CallerName : !namedVar.TypeAndValue.VariableName.empty()
+                        ? namedVar.CallerName.get() : !namedVar.TypeAndValue.VariableName.empty()
                             ? namedVar.TypeAndValue.VariableName
                             : Compiler(ctx)->FindVariableNameByStorage(namedVar.Storage);
                 structVar.ContainsBondedClosure = namedVar.ContainsBondedClosure;
@@ -4929,7 +4931,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                     if (pathRoot.empty())
                     {
                         pathRoot = !receiver.CallerName.empty()
-                            ? receiver.CallerName : compiler->FindVariableNameByStorage(receiver.Storage);
+                            ? receiver.CallerName.get() : compiler->FindVariableNameByStorage(receiver.Storage);
                         if (pathRoot.empty())
                         {
                             if (auto* global = llvm::dyn_cast_or_null<llvm::GlobalVariable>(receiver.Storage))
@@ -6141,7 +6143,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 {
                                     LLVMBackend::NullIfaceDispatchSite fldSite;
                                     fldSite.VarName = interfaceVar.CallerName.empty()
-                                        ? interfaceVar.TypeAndValue.VariableName : interfaceVar.CallerName;
+                                        ? interfaceVar.TypeAndValue.VariableName : interfaceVar.CallerName.get();
                                     fldSite.ReceiverText = nullIfaceRecvText;
                                     fldSite.MemberName = primaryIdentifier;
                                     fldSite.IsField = true;
@@ -6901,7 +6903,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     // Carry the path's ROOT variable forward: on `w.a.b` the parent
                                     // of `.b` is the field `a`, whose own root is still `w`.
                                     namedVar.FieldPathRoot = structVar.FieldPathRoot.empty()
-                                        ? structVar.TypeAndValue.VariableName : structVar.FieldPathRoot;
+                                        ? structVar.TypeAndValue.VariableName : structVar.FieldPathRoot.get();
                                     namedVar.RootIsBorrowedThisField = structVar.IsThisReceiver
                                         || structVar.RootIsBorrowedThisField;
                                     if (namedVar.RootIsBorrowedThisField)
@@ -6931,7 +6933,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     if (rootIsAliasLocal)
                                     {
                                         namedVar.FieldPathRoot = structVar.CallerName.empty()
-                                            ? structVar.TypeAndValue.VariableName : structVar.CallerName;
+                                            ? structVar.TypeAndValue.VariableName : structVar.CallerName.get();
                                     }
                                     // Settle the borrowed-parameter question HERE, against the
                                     // RESOLVED parent binding, and record it (see FieldPathRoot).
@@ -11561,10 +11563,11 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     }
                                     else
                                     {
-                                        antlr4::ANTLRInputStream typeInput(argText);
-                                        CFlatLexer typeLexer(&typeInput);
+                                        SourceInputStream typeInput(argText);
+                                        SourceLexer typeLexer(&typeInput);
                                         antlr4::CommonTokenStream typeTokens(&typeLexer);
                                         CFlatParser typeParser(&typeTokens);
+                                        MemoizedParserATNSimulator::Install(typeParser);
                                         typeLexer.removeErrorListeners();
                                         typeParser.removeErrorListeners();
                                         auto* parsedTypeName = typeParser.typeName();
@@ -11759,10 +11762,11 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         // Every direct spelling (alias, namespace, generic) is resolved and
                                         // instantiated as sizeof(typeName) does, then fails closed.
                                         bool resolved = false;
-                                        antlr4::ANTLRInputStream typeInput(base);
-                                        CFlatLexer typeLexer(&typeInput);
+                                        SourceInputStream typeInput(base);
+                                        SourceLexer typeLexer(&typeInput);
                                         antlr4::CommonTokenStream typeTokens(&typeLexer);
                                         CFlatParser typeParser(&typeTokens);
+                                        MemoizedParserATNSimulator::Install(typeParser);
                                         typeLexer.removeErrorListeners();
                                         typeParser.removeErrorListeners();
                                         auto* parsedTypeName = typeParser.typeName();
@@ -13670,14 +13674,14 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             || Compiler(ctx)->IsCxxForeignTypeRegistered(sourceEnum))
                                         ? sourceEnum
                                         : argNV.TypeAndValue.TypeName.empty()
-                                            ? argNV.InferSourceTypeName
+                                            ? argNV.InferSourceTypeName.get()
                                             : argNV.TypeAndValue.TypeName;
                                     if (argNV.IsCxxAddressOfPointerValue)
                                     {
                                         argVar.TypeAndValue.TypeName = argNV.TypeAndValue.TypeName;
                                         argVar.InferSourceTypeName = argNV.InferSourceTypeName.empty()
                                             ? argNV.TypeAndValue.TypeName
-                                            : argNV.InferSourceTypeName;
+                                            : argNV.InferSourceTypeName.get();
                                     }
                                     argVar.TypeAndValue.IsArrayView = argNV.TypeAndValue.IsArrayView;
                                     // Same for a FIXED `T[N]`: LoadNamedVariable already decayed argValue
@@ -13875,7 +13879,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     && interfaceVar.Storage != nullptr && ifacePtr == interfaceVar.Storage)
                                 {
                                     ncSite.VarName = interfaceVar.CallerName.empty()
-                                        ? interfaceVar.TypeAndValue.VariableName : interfaceVar.CallerName;
+                                        ? interfaceVar.TypeAndValue.VariableName : interfaceVar.CallerName.get();
                                     ncSite.ReceiverText = nullIfaceRecvText;
                                     ncSite.MemberName = primaryIdentifier;
                                     ncSite.Line = (int)ctx->getStart()->getLine();
@@ -17187,7 +17191,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         argVar.TypeAndValue.TypeName = argNV.TypeAndValue.TypeName;
                                         argVar.InferSourceTypeName = argNV.InferSourceTypeName.empty()
                                             ? argNV.TypeAndValue.TypeName
-                                            : argNV.InferSourceTypeName;
+                                            : argNV.InferSourceTypeName.get();
                                     }
                                     // A C++ class parameter (C++ or CFlat callee) may use a converting
                                     // ctor only from a single pointer whose pointee is a proven C++ record.
@@ -17243,7 +17247,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             || Compiler(ctx)->IsCxxForeignTypeRegistered(sourceEnum))
                                         ? sourceEnum
                                         : argNV.TypeAndValue.TypeName.empty()
-                                            ? argNV.InferSourceTypeName
+                                            ? argNV.InferSourceTypeName.get()
                                             : argNV.TypeAndValue.TypeName;
                                     argVar.CxxArithIdentity = argNV.CxxArithIdentity;
                                     if (argVar.InferSourceTypeName.empty() && argNV.BaseType != nullptr)
@@ -17907,7 +17911,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                 {
                                                     const auto& argument = arguments[i];
                                                     const auto& argumentTypeAndValue = argument.HasOriginalArgumentType
-                                                        ? argument.OriginalArgumentType : argument.TypeAndValue;
+                                                        ? argument.OriginalArgumentType.get() : argument.TypeAndValue;
                                                     std::string argumentType = argument.TypeAndValue.TypeName;
                                                     if (argumentType.empty()) argumentType = argument.InferSourceTypeName;
                                                     if (argumentType.empty()) argumentType = argument.LiteralIdentity;
@@ -18306,7 +18310,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     const bool hasCxxEnumIdentityArgument = std::any_of(
                                         arguments.begin(), arguments.end(), [&](const auto& arg) {
                                             const std::string& source = !arg.InferSourceTypeName.empty()
-                                                ? arg.InferSourceTypeName : arg.TypeAndValue.TypeName;
+                                                ? arg.InferSourceTypeName.get() : arg.TypeAndValue.TypeName;
                                             // An unnamed-enum value deduces its own specialization.
                                             if (!compiler->CxxUnnamedEnumValueSpelling(arg).empty())
                                                 return true;
@@ -18838,7 +18842,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         && !arg.InferSourceTypeName.empty())
                                         ctorTypes.back().TypeName = arg.InferSourceTypeName;
                                     TypeUntypedCtorArg(ctorTypes.back(), value,
-                                        arg.LiteralIdentitySuffixed ? arg.LiteralIdentity : std::string(),
+                                        arg.LiteralIdentitySuffixed ? arg.LiteralIdentity.get() : std::string(),
                                         &arg.TypeAndValue);
                                     // A `T&` call result and an explicit `move` keep their address too.
                                     if (arg.TypeAndValue.TypeName.empty() && !arg.TypeAndValue.Pointer
@@ -18848,7 +18852,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         && (!arg.InferSourceTypeName.empty()
                                             || !ctorTypes.back().TypeName.empty()))
                                         arg.TypeAndValue.TypeName = !arg.InferSourceTypeName.empty()
-                                            ? arg.InferSourceTypeName : ctorTypes.back().TypeName;
+                                            ? arg.InferSourceTypeName.get() : ctorTypes.back().TypeName;
                                     // VOLREF: a depth-2 pointer keeps no TypeName; its refusal names it from here.
                                     if (ctorTypes.back().TypeName.empty() && ctorTypes.back().Pointer)
                                         ctorTypes.back().CxxSpellingHint = arg.InferSourceTypeName;
@@ -19596,7 +19600,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                     const auto& argument = plainMethodArguments[i];
                                                     const std::string& sourceType =
                                                         argument.TypeAndValue.TypeName.empty()
-                                                            ? argument.InferSourceTypeName
+                                                            ? argument.InferSourceTypeName.get()
                                                             : argument.TypeAndValue.TypeName;
                                                     if (parameter.Pointer && !parameter.ElemPointer
                                                         && parameter.TypeName == "void"
@@ -20518,8 +20522,8 @@ struct SegmentLexErrorCounter : antlr4::BaseErrorListener
 // ForEachInterpolationSegmentTree build it the same way, so codegen and the capture scans agree.
 struct InterpolationSegmentParse
 {
-    antlr4::ANTLRInputStream input;
-    CFlatLexer lexer;
+    SourceInputStream input;
+    SourceLexer lexer;
     antlr4::CommonTokenStream tokens;
     CFlatParser parser;
     CFlatParser::AssignmentExpressionContext* expr = nullptr;
@@ -20781,7 +20785,7 @@ llvm::Value* MainListener::ParseFormatString(CFlatParser::PrimaryExpressionConte
                         LLVMBackend::ReportingFileScope formatSite(
                             compiler, {}, literalStart->getLine(), literalStart->getCharPositionInLine());
                         const std::string sourceType = arg.TypeAndValue.TypeName.empty()
-                            ? arg.InferSourceTypeName : arg.TypeAndValue.TypeName;
+                            ? arg.InferSourceTypeName.get() : arg.TypeAndValue.TypeName;
                         strVal = compiler->CreateOverloadedConversionOperatorCall(
                             "operator string", { arg }, sourceType);
                         if (!strVal)
@@ -21366,7 +21370,7 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
                 || (outer.IsRangeForBorrow && !elementDeclaredUnique);
             cap.OuterBorrow = true;
             cap.OuterBorrowOrigin = (outer.IsRangeForBorrow || paramBorrow || outer.BorrowedOrigin.empty())
-                ? cap.Name : outer.BorrowedOrigin;
+                ? cap.Name : outer.BorrowedOrigin.get();
         }
         // A by-value capture of an owning value type is DEEP-COPIED into the env, which then OWNS
         // it (its cleanup fn frees it exactly once); the invoker's unpacked local only BORROWS it.
@@ -22529,7 +22533,7 @@ LLVMBackend::NamedVariable MainListener::ParseTupleExpression(CFlatParser::Tuple
                             : compiler->BorrowedSourceDisplayName(nv);
                         if (sourceName.empty())
                             sourceName = nv.CallerName.empty()
-                                ? SpellType(*compiler, nv.TypeAndValue) : nv.CallerName;
+                                ? SpellType(*compiler, nv.TypeAndValue) : nv.CallerName.get();
                         LogMovedUse(entry->assignmentExpression(), sourceName);
                     }
                 }
@@ -24353,7 +24357,7 @@ LLVMBackend::NamedVariable MainListener::ParseIdentifier(antlr4::tree::TerminalN
             if (!memberVar.TypeAndValue.GuardedBy.empty())
             {
                 const std::string& guard = memberVar.TypeAndValue.GuardedBy;
-                if (const LockMode* held = FindHeldGuard({}, guard, &memberVar.GuardLockKey))
+                if (const LockMode* held = FindHeldGuard({}, guard, &memberVar.GuardLockKey.mut()))
                     (void)held;
                 else
                     LogErrorContext(node, std::format(
@@ -24483,7 +24487,7 @@ LLVMBackend::NamedVariable MainListener::ParseIdentifier(antlr4::tree::TerminalN
                         return true;
                     if (auto* conditional = RuleAs<CFlatParser::ConditionalExpressionContext>(parent))
                     {
-                        if (conditional->Question() != nullptr && conditional->logicalOrExpression() == inner)
+                        if (conditional->Question() != nullptr && conditional->children.front() == inner)
                             return true;
                         continue;
                     }
@@ -24588,7 +24592,7 @@ LLVMBackend::NamedVariable MainListener::ParseIdentifier(antlr4::tree::TerminalN
                 {
                     if (conditional->Question() != nullptr)
                     {
-                        if (conditional->logicalOrExpression() == child)
+                        if (conditional->children.front() == child)
                             scalarOperand = true;
                         else
                         {
@@ -26103,6 +26107,15 @@ bool MainListener::BodyCoalescesIntoParam(antlr4::tree::ParseTree* site, const s
             && RuleAs<CFlatParser::LambdaExpressionContext>(scope) == nullptr)
             scope = scope->parent;
         if (scope == nullptr) return false;
+        // A lambda inside an interpolation segment dies with it, and the next one may take its address.
+        const antlr4::tree::ParseTree* root = scope;
+        while (root->parent != nullptr) root = root->parent;
+        if (RuleAs<CFlatParser::CompilationUnitContext>(root) == nullptr)
+        {
+            std::unordered_set<std::string> targets;
+            CollectCoalesceTargets(scope, targets);
+            return targets.count(name) != 0;
+        }
         auto [it, inserted] = coalesceParamTargets_.try_emplace(scope);
         if (inserted) CollectCoalesceTargets(scope, it->second);
         return it->second.count(name) != 0;

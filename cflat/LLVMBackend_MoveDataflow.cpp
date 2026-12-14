@@ -1148,6 +1148,40 @@ void LLVMBackend::RunDeferredEndOfBodyChecks(llvm::Function* F)
         RunInterfaceReturnDangleCheck(F);
         RunNullIfaceDispatchCheck(F);
         RunAliasOriginCheck(F);
+        TrimMoveEvents(F);
+}
+
+// The body is complete: drops the events RunMoveDataflow cannot report on. movedf::AnalyzeFunction
+// reads only names with a Use, and a name never moved matters there only to place a field clobber.
+void LLVMBackend::TrimMoveEvents(llvm::Function* F)
+{
+        auto log = moveEventLog_.find(F);
+        if (log == moveEventLog_.end()) return;
+        auto& events = log->second;
+        constexpr int kUsed = 1, kMoved = 2;
+        std::unordered_map<std::string_view, int> names;
+        for (const auto& event : events)
+        {
+            if (event.kind == movedf::EventKind::Use) names[event.name] |= kUsed;
+            else if (event.kind == movedf::EventKind::KillWhole || event.kind == movedf::EventKind::KillField)
+                names[event.name] |= kMoved;
+        }
+        bool anyKill = false, clobberable = false;
+        for (const auto& event : events)
+            if (auto it = names.find(event.name); it != names.end() && (it->second & kUsed))
+            {
+                anyKill |= event.kind == movedf::EventKind::KillWhole || event.kind == movedf::EventKind::KillField;
+                clobberable |= event.kind == movedf::EventKind::KillField && !event.field.empty()
+                    && event.clobberable && event.anchored;
+            }
+        if (!anyKill) { moveEventLog_.erase(log); return; }
+        const int keep = clobberable ? kUsed : (kUsed | kMoved);
+        std::vector<movedf::Event> kept;
+        for (const auto& event : events)
+            if (auto it = names.find(event.name); it != names.end() && (it->second & keep) == keep)
+                kept.push_back(event);
+        kept.shrink_to_fit();
+        events = std::move(kept);
 }
 
 void LLVMBackend::RunAliasOriginCheck(llvm::Function* F)
@@ -1177,7 +1211,7 @@ void LLVMBackend::RunAliasOriginCheck(llvm::Function* F)
         {
             if (keys.count(event.name) == 0) continue;
             uint64_t at = 0, end = 0;
-            if (event.pointerRead == nullptr || !movedf::ParseByteRangeField(event.field, at, end))
+            if (event.via.get().pointerRead == nullptr || !movedf::ParseByteRangeField(event.field, at, end))
             {
                 events.push_back(event);
                 continue;
@@ -1215,7 +1249,7 @@ void LLVMBackend::RunAliasOriginCheck(llvm::Function* F)
                         any = true;
                     }
                 };
-            scan(event.pointerRead, 0, true, 0);
+            scan(event.via.get().pointerRead, 0, true, 0);
             if (whole)
             {
                 events.push_back(event);
@@ -1443,7 +1477,7 @@ bool LLVMBackend::CrossBlockProvesNullIface(llvm::Function* F, const PendingNull
 
         if (!cfg.HaveCd)
         {
-            cfg.Cd = nulldf::ControlDependence(cfg.Blocks, cfg.Rpo, &provenNoReturn_);
+            cfg.Cd = nulldf::ControlDependence(cfg.Blocks, &provenNoReturn_);
             cfg.HaveCd = true;
         }
         const nulldf::CdSet& cdAccess = cfg.Cd.Closure(anchorBB);
@@ -1585,7 +1619,7 @@ void LLVMBackend::RunNullIfaceDispatchCheck(llvm::Function* F)
                 if (!cfg.Rpo.count(ab)) continue;
                 if (!cfg.HaveCd)
                 {
-                    cfg.Cd = nulldf::ControlDependence(cfg.Blocks, cfg.Rpo, &provenNoReturn_);
+                    cfg.Cd = nulldf::ControlDependence(cfg.Blocks, &provenNoReturn_);
                     cfg.HaveCd = true;
                 }
                 if (cfg.Cd.Closure(ab).empty()) ReportNullIfaceUninitAccess(rec);
@@ -1683,7 +1717,7 @@ void LLVMBackend::RunNullIfaceGlobalCheck()
             if (!cfg.Rpo.count(bb) || !cfg.Rpo.count(entry)) continue;
             if (!cfg.HaveCd)
             {
-                cfg.Cd = nulldf::ControlDependence(cfg.Blocks, cfg.Rpo, &provenNoReturn_);
+                cfg.Cd = nulldf::ControlDependence(cfg.Blocks, &provenNoReturn_);
                 cfg.HaveCd = true;
             }
             if (!nulldf::IsSubset(cfg.Cd.Closure(bb), cfg.Cd.Closure(entry))) continue;
@@ -1822,11 +1856,38 @@ LLVM_ATTRIBUTE_NOINLINE void MergeStackCharBufferBorrowState(
         variable.StackCharBufferScopeDepth = borrowed != nullptr ? borrowed->scopeDepth : 0;
     }
 
-LLVM_ATTRIBUTE_NOINLINE LLVMBackend::MovedStateSnapshot::VariableStateKey MakeMovedStateKey(
-    const LLVMBackend::NamedVariable& variable, const std::string& name)
+const LLVMBackend::MovedStateSnapshot::Entry* LLVMBackend::MovedStateSnapshot::Reader::Find(
+    const std::string& name, const llvm::Value* storage)
 {
-        return {variable.Storage, variable.Storage == nullptr ? name : std::string()};
-    }
+        if (next_ < entries_.size() && entries_[next_].storage == storage && entries_[next_].name == name)
+            return &entries_[next_++];
+        // A variable declared since, or a scope map that rehashed: keep the place and look it up.
+        if (!indexed_)
+        {
+            indexed_ = true;
+            for (const Entry& entry : entries_)
+            {
+                if (entry.storage != nullptr) byStorage_[entry.storage] = &entry;
+                byName_.emplace(entry.name, &entry);
+            }
+        }
+        // Names that share storage (`alias B b = a;`) keep their own state, so the name counts too.
+        const Entry* found = nullptr;
+        const Entry* sameName = nullptr;
+        const auto [first, last] = byName_.equal_range(name);
+        for (auto it = first; it != last; ++it)
+        {
+            if (it->second->storage == storage) found = std::max(found, it->second);
+            // Another storage is another variable: one shadows the other.
+            else if (storage == nullptr || it->second->storage == nullptr)
+                sameName = std::max(sameName, it->second);
+        }
+        if (found == nullptr && storage != nullptr) found = byStorage_.lookup(storage);
+        if (found == nullptr) found = sameName;
+        // Resume after a hit, so one reordered scope does not put every later one through the index.
+        if (found != nullptr) next_ = static_cast<size_t>(found - entries_.data()) + 1;
+        return found;
+}
 
 LLVMBackend::MovedStateSnapshot LLVMBackend::SaveMovedState() const
 {
@@ -1834,62 +1895,60 @@ LLVMBackend::MovedStateSnapshot LLVMBackend::SaveMovedState() const
         size_t variableCount = 0;
         for (const auto& frame : stackNamedVariable)
             variableCount += frame.functionArgument.size() + frame.namedVariable.size();
-        state.names.reserve(variableCount);
+        state.entries.reserve(variableCount);
+        auto saveOne = [&](const std::string& name, const NamedVariable& nv) {
+            auto& entry = state.entries.emplace_back();
+            entry.name = name;
+            entry.storage = nv.Storage;
+            entry.moved = nv.IsMoved;
+            entry.pointeeMoved = nv.PointeeMove;
+            entry.pointeeMoveBlock = nv.PointeeMoveBlock;
+            if (!nv.MayPointToBorrowedAddress && !nv.StackCharBufferBorrow
+                && nv.MovedFields.get().empty() && nv.BorrowedAddressFields.get().empty())
+                return;
+            auto variableState = std::make_shared<MovedStateSnapshot::VariableState>();
+            variableState->movedFields = nv.MovedFields;
+            variableState->mayPointToBorrowedAddress = nv.MayPointToBorrowedAddress;
+            variableState->borrowedAddressFields = nv.BorrowedAddressFields;
+            if (nv.StackCharBufferBorrow)
+                variableState->stackCharBufferBorrow = {
+                    true, nv.StackCharBufferSource, nv.StackCharBufferScopeDepth};
+            entry.state = std::move(variableState);
+        };
         for (const auto& frame : stackNamedVariable)
         {
-            for (const auto& [name, nv] : frame.functionArgument)
-            {
-                state.names[name] = { nv.IsMoved, nv.PointeeMove, nv.PointeeMoveBlock };
-                auto& variableState = state.variableStates[MakeMovedStateKey(nv, name)];
-                variableState.movedFields = nv.MovedFields;
-                variableState.mayPointToBorrowedAddress = nv.MayPointToBorrowedAddress;
-                variableState.borrowedAddressFields = nv.BorrowedAddressFields;
-                if (nv.StackCharBufferBorrow)
-                    variableState.stackCharBufferBorrow = {
-                        true, nv.StackCharBufferSource, nv.StackCharBufferScopeDepth};
-            }
-            for (const auto& [name, nv] : frame.namedVariable)
-            {
-                state.names[name] = { nv.IsMoved, nv.PointeeMove, nv.PointeeMoveBlock };
-                auto& variableState = state.variableStates[MakeMovedStateKey(nv, name)];
-                variableState.movedFields = nv.MovedFields;
-                variableState.mayPointToBorrowedAddress = nv.MayPointToBorrowedAddress;
-                variableState.borrowedAddressFields = nv.BorrowedAddressFields;
-                if (nv.StackCharBufferBorrow)
-                    variableState.stackCharBufferBorrow = {
-                        true, nv.StackCharBufferSource, nv.StackCharBufferScopeDepth};
-            }
+            for (const auto& [name, nv] : frame.functionArgument) saveOne(name, nv);
+            for (const auto& [name, nv] : frame.namedVariable) saveOne(name, nv);
         }
         return state;
     }
 
 void LLVMBackend::RestoreMovedState(const MovedStateSnapshot& state)
 {
+        MovedStateSnapshot::Reader reader(state);
         auto restoreOne = [&](const std::string& name, NamedVariable& nv) {
-            if (auto it = state.names.find(name); it != state.names.end())
+            const auto* entry = reader.Find(name, nv.Storage);
+            if (entry == nullptr) return;
+            nv.IsMoved = entry->moved;
+            nv.PointeeMove = entry->pointeeMoved;
+            nv.PointeeMoveBlock = entry->pointeeMoveBlock;
+            const auto& saved = entry->State();
+            if (!saved.movedFields.empty() || !nv.MovedFields.get().empty())
+                nv.MovedFields = saved.movedFields;
+            nv.MayPointToBorrowedAddress = saved.mayPointToBorrowedAddress;
+            if (!saved.borrowedAddressFields.empty() || !nv.BorrowedAddressFields.get().empty())
+                nv.BorrowedAddressFields = saved.borrowedAddressFields;
+            if (saved.stackCharBufferBorrow.borrowed)
             {
-                nv.IsMoved = it->second.moved;
-                nv.PointeeMove = it->second.pointeeMoved;
-                nv.PointeeMoveBlock = it->second.pointeeMoveBlock;
+                nv.StackCharBufferBorrow = true;
+                nv.StackCharBufferSource = saved.stackCharBufferBorrow.source;
+                nv.StackCharBufferScopeDepth = saved.stackCharBufferBorrow.scopeDepth;
             }
-            if (auto it = state.variableStates.find(MakeMovedStateKey(nv, name));
-                it != state.variableStates.end())
+            else if (nv.StackCharBufferBorrow)
             {
-                nv.MovedFields = it->second.movedFields;
-                nv.MayPointToBorrowedAddress = it->second.mayPointToBorrowedAddress;
-                nv.BorrowedAddressFields = it->second.borrowedAddressFields;
-                if (it->second.stackCharBufferBorrow.borrowed)
-                {
-                    nv.StackCharBufferBorrow = true;
-                    nv.StackCharBufferSource = it->second.stackCharBufferBorrow.source;
-                    nv.StackCharBufferScopeDepth = it->second.stackCharBufferBorrow.scopeDepth;
-                }
-                else if (nv.StackCharBufferBorrow)
-                {
-                    nv.StackCharBufferBorrow = false;
-                    nv.StackCharBufferSource.clear();
-                    nv.StackCharBufferScopeDepth = 0;
-                }
+                nv.StackCharBufferBorrow = false;
+                nv.StackCharBufferSource.clear();
+                nv.StackCharBufferScopeDepth = 0;
             }
         };
         for (auto& frame : stackNamedVariable)
@@ -1901,47 +1960,43 @@ void LLVMBackend::RestoreMovedState(const MovedStateSnapshot& state)
 
 void LLVMBackend::MergeMovedStateInto(const MovedStateSnapshot& state)
 {
+        MovedStateSnapshot::Reader reader(state);
         auto mergeOne = [&](const std::string& name, NamedVariable& nv) {
-            auto incomingMoved = state.names.find(name);
-            if (incomingMoved != state.names.end())
+            const auto* entry = reader.Find(name, nv.Storage);
+            if (entry == nullptr) return;
+            const bool currentMoved = nv.IsMoved;
+            const bool currentPointeeMove = nv.PointeeMove;
+            llvm::BasicBlock* currentPointeeBlock = nv.PointeeMoveBlock;
+            const bool otherMoved = entry->moved;
+            const bool otherPointeeMove = entry->pointeeMoved;
+            llvm::BasicBlock* otherPointeeBlock = entry->pointeeMoveBlock;
+            nv.IsMoved = currentMoved || otherMoved;
+            nv.PointeeMove = nv.IsMoved
+                && (!currentMoved || currentPointeeMove)
+                && (!otherMoved || otherPointeeMove);
+            nv.PointeeMoveBlock = nullptr;
+            if (nv.PointeeMove)
             {
-                const bool currentMoved = nv.IsMoved;
-                const bool currentPointeeMove = nv.PointeeMove;
-                llvm::BasicBlock* currentPointeeBlock = nv.PointeeMoveBlock;
-                const bool otherMoved = incomingMoved->second.moved;
-                const bool otherPointeeMove = incomingMoved->second.pointeeMoved;
-                llvm::BasicBlock* otherPointeeBlock = incomingMoved->second.pointeeMoveBlock;
-                nv.IsMoved = currentMoved || otherMoved;
-                nv.PointeeMove = nv.IsMoved
-                    && (!currentMoved || currentPointeeMove)
-                    && (!otherMoved || otherPointeeMove);
-                nv.PointeeMoveBlock = nullptr;
-                if (nv.PointeeMove)
-                {
-                    if (!currentMoved)
-                        nv.PointeeMoveBlock = otherPointeeBlock;
-                    else if (!otherMoved)
-                        nv.PointeeMoveBlock = currentPointeeBlock;
-                    else if (currentPointeeBlock == otherPointeeBlock)
-                        nv.PointeeMoveBlock = otherPointeeBlock;
-                }
+                if (!currentMoved)
+                    nv.PointeeMoveBlock = otherPointeeBlock;
+                else if (!otherMoved)
+                    nv.PointeeMoveBlock = currentPointeeBlock;
+                else if (currentPointeeBlock == otherPointeeBlock)
+                    nv.PointeeMoveBlock = otherPointeeBlock;
             }
-            if (auto it = state.variableStates.find(MakeMovedStateKey(nv, name));
-                it != state.variableStates.end())
+            const auto& saved = entry->State();
+            if (!saved.movedFields.empty() || !nv.MovedFields.get().empty())
+                nv.MovedFields = movedf::MergeFieldPaths(nv.MovedFields, saved.movedFields);
+            nv.MayPointToBorrowedAddress = nv.MayPointToBorrowedAddress
+                || saved.mayPointToBorrowedAddress;
+            if (!saved.borrowedAddressFields.empty())
+                MergeBorrowedAddressFields(nv.BorrowedAddressFields.mut(), saved.borrowedAddressFields);
+            if (saved.stackCharBufferBorrow.borrowed)
             {
-                nv.MovedFields = movedf::MergeFieldPaths(
-                    nv.MovedFields, it->second.movedFields);
-                nv.MayPointToBorrowedAddress = nv.MayPointToBorrowedAddress
-                    || it->second.mayPointToBorrowedAddress;
-                MergeBorrowedAddressFields(nv.BorrowedAddressFields, it->second.borrowedAddressFields);
-                if (it->second.stackCharBufferBorrow.borrowed)
-                {
-                    const MovedStateSnapshot::StackCharBufferBorrowState current{
-                        nv.StackCharBufferBorrow, nv.StackCharBufferSource,
-                        nv.StackCharBufferScopeDepth};
-                    MergeStackCharBufferBorrowState(
-                        nv, current, it->second.stackCharBufferBorrow);
-                }
+                const MovedStateSnapshot::StackCharBufferBorrowState current{
+                    nv.StackCharBufferBorrow, nv.StackCharBufferSource,
+                    nv.StackCharBufferScopeDepth};
+                MergeStackCharBufferBorrowState(nv, current, saved.stackCharBufferBorrow);
             }
         };
         for (auto& frame : stackNamedVariable)
@@ -1974,15 +2029,17 @@ void LLVMBackend::DiscardMovedStateMergeSnapshot()
 void LLVMBackend::MergeMovedStates(const MovedStateSnapshot& thenState,
                           const MovedStateSnapshot& elseState)
 {
+        MovedStateSnapshot::Reader thenReader(thenState);
+        MovedStateSnapshot::Reader elseReader(elseState);
         auto mergeOne = [&](const std::string& name, NamedVariable& nv) {
-            auto t = thenState.names.find(name);
-            auto e = elseState.names.find(name);
-            if (t != thenState.names.end() && e != elseState.names.end())
+            const auto* t = thenReader.Find(name, nv.Storage);
+            const auto* e = elseReader.Find(name, nv.Storage);
+            if (t != nullptr && e != nullptr)
             {
-                const bool thenMoved = t->second.moved;
-                const bool elseMoved = e->second.moved;
-                const bool thenPointeeMove = t->second.pointeeMoved;
-                const bool elsePointeeMove = e->second.pointeeMoved;
+                const bool thenMoved = t->moved;
+                const bool elseMoved = e->moved;
+                const bool thenPointeeMove = t->pointeeMoved;
+                const bool elsePointeeMove = e->pointeeMoved;
                 nv.IsMoved = thenMoved || elseMoved;
                 nv.PointeeMove = nv.IsMoved
                     && (!thenMoved || thenPointeeMove)
@@ -1990,8 +2047,8 @@ void LLVMBackend::MergeMovedStates(const MovedStateSnapshot& thenState,
                 nv.PointeeMoveBlock = nullptr;
                 if (nv.PointeeMove)
                 {
-                    llvm::BasicBlock* thenBlock = t->second.pointeeMoveBlock;
-                    llvm::BasicBlock* elseBlock = e->second.pointeeMoveBlock;
+                    llvm::BasicBlock* thenBlock = t->pointeeMoveBlock;
+                    llvm::BasicBlock* elseBlock = e->pointeeMoveBlock;
                     if (thenMoved && elseMoved)
                     {
                         if (thenBlock == elseBlock)
@@ -2003,29 +2060,32 @@ void LLVMBackend::MergeMovedStates(const MovedStateSnapshot& thenState,
                         nv.PointeeMoveBlock = elseBlock;
                 }
             }
-            else if (t != thenState.names.end() || e != elseState.names.end())
+            else if (t != nullptr || e != nullptr)
             {
-                nv.IsMoved = (t != thenState.names.end() && t->second.moved)
-                    || (e != elseState.names.end() && e->second.moved);
+                nv.IsMoved = (t != nullptr && t->moved)
+                    || (e != nullptr && e->moved);
                 nv.PointeeMove = false;
                 nv.PointeeMoveBlock = nullptr;
             }
-            auto tf = thenState.variableStates.find(MakeMovedStateKey(nv, name));
-            auto ef = elseState.variableStates.find(MakeMovedStateKey(nv, name));
-            if (tf != thenState.variableStates.end()
-                && ef != elseState.variableStates.end())
+            if (t != nullptr && e != nullptr)
             {
-                nv.MovedFields = movedf::MergeFieldPaths(
-                    tf->second.movedFields, ef->second.movedFields);
-                nv.MayPointToBorrowedAddress = tf->second.mayPointToBorrowedAddress
-                    || ef->second.mayPointToBorrowedAddress;
-                nv.BorrowedAddressFields = tf->second.borrowedAddressFields;
-                MergeBorrowedAddressFields(nv.BorrowedAddressFields, ef->second.borrowedAddressFields);
-                if (tf->second.stackCharBufferBorrow.borrowed
-                    || ef->second.stackCharBufferBorrow.borrowed)
+                const auto& tf = t->State();
+                const auto& ef = e->State();
+                if (!tf.movedFields.empty() || !ef.movedFields.empty() || !nv.MovedFields.get().empty())
+                    nv.MovedFields = movedf::MergeFieldPaths(tf.movedFields, ef.movedFields);
+                nv.MayPointToBorrowedAddress = tf.mayPointToBorrowedAddress
+                    || ef.mayPointToBorrowedAddress;
+                if (!tf.borrowedAddressFields.empty() || !ef.borrowedAddressFields.empty()
+                    || !nv.BorrowedAddressFields.get().empty())
+                {
+                    nv.BorrowedAddressFields = tf.borrowedAddressFields;
+                    MergeBorrowedAddressFields(nv.BorrowedAddressFields.mut(), ef.borrowedAddressFields);
+                }
+                if (tf.stackCharBufferBorrow.borrowed
+                    || ef.stackCharBufferBorrow.borrowed)
                     MergeStackCharBufferBorrowState(
-                        nv, tf->second.stackCharBufferBorrow,
-                        ef->second.stackCharBufferBorrow);
+                        nv, tf.stackCharBufferBorrow,
+                        ef.stackCharBufferBorrow);
                 else if (nv.StackCharBufferBorrow)
                 {
                     nv.StackCharBufferBorrow = false;
@@ -2393,6 +2453,11 @@ LLVMBackend::StructData LLVMBackend::GetDataStructure(const std::string& structN
 
 LLVMBackend::StructData LLVMBackend::GetDataStructure(llvm::StructType* structType)
 {
+        // The registry key is normally the struct's own name.
+        if (structType != nullptr && structType->hasName())
+            if (auto it = dataStructures.find(structType->getName().str());
+                it != dataStructures.end() && it->second.StructType == structType)
+                return it->second;
         for (const auto& [_, structData] : dataStructures)
         {
             if (structData.StructType == structType)
@@ -4668,7 +4733,7 @@ bool LLVMBackend::ConstReceiverReason(const NamedVariable& self, std::string& ob
     if (cause.Kind == Kind::ThroughPointer && cause.Name.ends_with("__")) cause.Name = "this";
     // First spelled name; the implicit `this` slot (`S__`) names nothing the user wrote.
     object.clear();
-    for (const std::string* name : { &self.FieldPathText, &self.CallerName, &self.TypeAndValue.VariableName })
+    for (const std::string* name : { &self.FieldPathText.get(), &self.CallerName.get(), &self.TypeAndValue.VariableName })
         if (!name->empty() && !name->ends_with("__")) { object = *name; break; }
     if (object.empty()) object = cause.Kind == Kind::Object ? cause.Root.Name : cause.Name;
     if (cause.Kind == Kind::Field)

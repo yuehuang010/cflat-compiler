@@ -458,13 +458,22 @@ void MainListener::CheckReturnedStructFramePointerFields(
             LogErrorContext(candidate.Context, std::format(
                 "cannot return '{}': its field '{}' holds the address of '{}', which points into "
                 "this function's own frame and would dangle once the function returns",
-                !candidate.Value.CallerName.empty() ? candidate.Value.CallerName
+                !candidate.Value.CallerName.get().empty() ? candidate.Value.CallerName.get()
                     : !candidate.Value.TypeAndValue.VariableName.empty() ? candidate.Value.TypeAndValue.VariableName
                     : SpellType(*compiler, candidate.Value.TypeAndValue),
                 fieldName, rootNameFor(*roots.begin(), candidate.RootNames)));
         }
     }
     returnedStructFrameCandidates_.erase(candidates);
+}
+
+bool MainListener::BodyMayMeetExpectedError(antlr4::ParserRuleContext* body) const
+{
+        if (!compilerLLVM->expectedError.empty() || !compilerLLVM->fileScopeExpectationFrames_.empty()) return true;
+        if (body->start == nullptr || body->stop == nullptr) return true;
+        auto* source = dynamic_cast<SourceInputStream*>(body->start->getInputStream());
+        return source == nullptr
+            || source->Contains(body->start->getStartIndex(), body->stop->getStopIndex(), "expect_error");
 }
 
 MainListener::ExpectErrorRecoveryMark MainListener::MarkExpectErrorRecoveryState() const
@@ -1267,7 +1276,7 @@ void MainListener::MarkLoopBackEdgeCxxConstPointers(
 MainListener::RangeForContext* MainListener::FindActiveRangeForVariable(
         const LLVMBackend::NamedVariable& nv) {
         if (!nv.FieldName.empty()) return nullptr;
-        std::string name = nv.CallerName.empty() ? nv.TypeAndValue.VariableName : nv.CallerName;
+        std::string name = nv.CallerName.get().empty() ? nv.TypeAndValue.VariableName : nv.CallerName.get();
         for (auto it = rangeForStack_.rbegin(); it != rangeForStack_.rend(); ++it)
             if (it->variableName == name)
                 return &*it;
@@ -1893,12 +1902,12 @@ CFlatParser::PostfixExpressionContext* MainListener::FindFirstCall(antlr4::tree:
 
 void MainListener::ScanComparisons(antlr4::tree::ParseTree* node, bool& hasRelational, bool& hasEquality) {
         if (node == nullptr) return;
-        if (auto* rel = RuleAs<CFlatParser::RelationalExpressionContext>(node))
-            if (rel->spaceshipExpression().size() > 1
-                || (rel->spaceshipExpression().size() == 1
-                    && rel->spaceshipExpression(0)->Spaceship() != nullptr)) hasRelational = true;
-        if (auto* eq = RuleAs<CFlatParser::EqualityExpressionContext>(node))
-            if (eq->typeCheckExpression().size() > 1) hasEquality = true;  // == !=
+        if (operatorlevel::HasOperator(node))
+        {
+            if (RuleAs<CFlatParser::RelationalExpressionContext>(node) != nullptr
+                || RuleAs<CFlatParser::SpaceshipExpressionContext>(node) != nullptr) hasRelational = true;
+            if (RuleAs<CFlatParser::EqualityExpressionContext>(node) != nullptr) hasEquality = true;  // == !=
+        }
         for (auto* child : node->children)
             ScanComparisons(child, hasRelational, hasEquality);
     }
@@ -3160,7 +3169,7 @@ void MainListener::RejectFrameViewEscape(const LLVMBackend::NamedVariable& desti
         FrameViewRoot root = FrameRootOfView(value, unloadedSlot);
         if (root.Root == nullptr) return;
         if (!source.FieldName.empty() && root.Via == source.CallerName)
-            root.Via = !source.FieldPathText.empty() ? source.FieldPathText
+            root.Via = !source.FieldPathText.get().empty() ? source.FieldPathText.get()
                                                      : source.CallerName + "." + source.FieldName;
         ReportFrameViewEscape(root, destination, destinationName, ctx);
     }
@@ -3220,9 +3229,9 @@ void MainListener::RejectFrameViewFieldEscape(const LLVMBackend::NamedVariable& 
                     collect(field.TypeName, at, fieldPath, depth + 1);
             }
         };
-        const std::string sourceName = !source.FieldPathText.empty() ? source.FieldPathText
+        const std::string sourceName = !source.FieldPathText.get().empty() ? source.FieldPathText.get()
             : !source.FieldName.empty() ? source.CallerName + "." + source.FieldName
-            : !source.CallerName.empty() ? source.CallerName : compiler->FindVariableNameByStorage(root);
+            : !source.CallerName.get().empty() ? source.CallerName.get() : compiler->FindVariableNameByStorage(root);
         collect(source.TypeAndValue.TypeName, baseOffset.getSExtValue(), sourceName, 0);
         if (viewFields.empty() || !DestinationOutlivesFrame(destination)) return;
         for (const auto& [offset, path] : viewFields)
@@ -4792,7 +4801,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                     sourceName = move->unaryExpression()->getText();
             if (sourceName.empty())
                 sourceName = returnNV.CallerName.empty()
-                    ? returnNV.TypeAndValue.VariableName : returnNV.CallerName;
+                    ? returnNV.TypeAndValue.VariableName : returnNV.CallerName.get();
             if (sourceName.empty()) sourceName = retText;
             std::string pointee = MangledGenericArgument(
                 *compiler, compiler->currentFunctionReturnTV.TypeName);
@@ -4843,7 +4852,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             && returnFrameViewRoot().Root == nullptr)
         {
             std::string sourceName = returnNV.CallerName.empty()
-                ? returnNV.TypeAndValue.VariableName : returnNV.CallerName;
+                ? returnNV.TypeAndValue.VariableName : returnNV.CallerName.get();
             if (sourceName.empty()) sourceName = "from 'new'";
             else sourceName = "'" + sourceName + "'";
             // The suggestions name the ELEMENT type: spelling the return type here would carry
@@ -5414,7 +5423,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                 frameLocalPointerReturn = true;
                 const std::string local = llvm::isa<llvm::AllocaInst>(root.Root)
                     ? compiler->FindVariableNameByStorage(root.Root) : std::string();
-                std::string path = !returnNV.FieldPathText.empty() ? returnNV.FieldPathText
+                std::string path = !returnNV.FieldPathText.get().empty() ? returnNV.FieldPathText.get()
                     : !returnNV.FieldName.empty() && !returnNV.CallerName.empty()
                     ? returnNV.CallerName + "." + returnNV.FieldName
                     : CollapsedSourceText(assignExpr);
@@ -6151,7 +6160,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                 || cflatAliasJoinArm))
         {
             std::string aliasName = returnNV.CallerName.empty()
-                ? SpellType(*compiler, returnNV.TypeAndValue) : returnNV.CallerName;
+                ? SpellType(*compiler, returnNV.TypeAndValue) : returnNV.CallerName.get();
             // A '?:' join carries no type name of its own; spell the return type.
             if (aliasName.empty())
                 aliasName = SpellType(*compiler, compiler->currentFunctionReturnTV);
@@ -6193,7 +6202,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                     "allocation. Declare the return type 'alignas(0, {})' so the block alignment is "
                     "recorded, or over-align the ELEMENT TYPE instead.",
                     returnNV.CallerName.empty() ? SpellType(*compiler, returnNV.TypeAndValue)
-                                                : returnNV.CallerName,
+                                                : returnNV.CallerName.get(),
                     returnNV.AllocAlignment, returnNV.AllocAlignment));
             else
                 LogErrorContext(errCtx, std::format(
@@ -6833,7 +6842,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                                    returnNV.TypeAndValue.IsUnsignedInteger() != -1,
                                    returnNV.InferSourceTypeName.empty()
                                        ? returnNV.TypeAndValue.TypeName
-                                       : returnNV.InferSourceTypeName,
+                                       : returnNV.InferSourceTypeName.get(),
                                    returnSourceZeroFilled);
         if (!frameLocalPointerReturn && !compiler->currentFunctionReturnTV.Pointer
             && !compiler->currentFunctionReturnTV.IsAlias && right != nullptr
@@ -6871,8 +6880,86 @@ struct DeferredLoopScope
         void Close() { closed = true; compiler->EndDeferredLoop(mark); }
 };
 
+// A default argument that names something: evaluated at a call, it looks for later uses of an
+// earlier parameter in the body.
+static bool DefaultArgumentNamesValue(CFlatParser::FunctionDefinitionContext* function)
+{
+        auto* types = function->parameterTypeList();
+        if (types == nullptr || types->parameterList() == nullptr) return false;
+        std::vector<antlr4::tree::ParseTree*> pending;
+        for (auto* parameter : types->parameterList()->parameterDeclaration())
+            if (parameter->initializer() != nullptr) pending.push_back(parameter->initializer());
+        while (!pending.empty())
+        {
+            auto* node = pending.back();
+            pending.pop_back();
+            if (RuleAs<CFlatParser::GenericIdentifierContext>(node) != nullptr) return true;
+            pending.insert(pending.end(), node->children.begin(), node->children.end());
+        }
+        return false;
+}
+
+/*
+ * The code of free function `function` exists. Its body may leave the tree once the walk is past the
+ * declaration, unless it is compiled again (a generic's, per instance) or read again: what
+ * ReturnsInferredOwned reads is kept apart, taken here where the names of the body resolve.
+ */
+void MainListener::NoteCompiledBody(CFlatParser::FunctionDefinitionContext* function)
+{
+        auto* body = function->compoundStatement();
+        if (body == nullptr || !parser->IsReleasableBody(body) || DefaultArgumentNamesValue(function)) return;
+        for (antlr4::tree::ParseTree* node = function; node != nullptr; node = node->parent)
+            if (std::ranges::any_of(node->children, [](auto* child) {
+                    return RuleAs<CFlatParser::GenericTypeParametersContext>(child) != nullptr; }))
+                return;
+        FunctionDefinitionIndexScope::NoteReturnOwnership(function, SinkIfConstEvaluator());
+        compiledBodies_.push_back(body);
+}
+
+void MainListener::ReleaseCompiledBodies()
+{
+        for (const auto& pending : pendingInstantiations) compilerLLVM->HoldBodyOf(pending.site);
+        for (auto* body : compiledBodies_)
+            if (!compilerLLVM->IsBodyHeld(body)) parser->ReleaseBody(body);
+        compiledBodies_.clear();
+}
+
+void MainListener::WalkFile(antlr4::tree::ParseTree* root)
+{
+        std::vector<antlr4::tree::ParseTree*> pending{ root };
+        CFlatParser::TranslationUnitContext* unit = nullptr;
+        while (!pending.empty())
+        {
+            antlr4::tree::ParseTree* node = pending.back();
+            pending.pop_back();
+            if (unit != nullptr && node != nullptr && node->parent == unit) ReleaseCompiledBodies();
+            if (node == nullptr || !antlr4::RuleContext::is(*node)) continue;
+            switch (static_cast<antlr4::RuleContext*>(node)->getRuleIndex())
+            {
+            case CFlatParser::RuleTranslationUnit:
+                unit = static_cast<CFlatParser::TranslationUnitContext*>(node);
+                enterTranslationUnit(unit);
+                break;
+            case CFlatParser::RuleExternalDeclaration:
+                enterExternalDeclaration(static_cast<CFlatParser::ExternalDeclarationContext*>(node));
+                break;
+            case CFlatParser::RuleProgramDefinition:
+                enterProgramDefinition(static_cast<CFlatParser::ProgramDefinitionContext*>(node));
+                break;
+            case CFlatParser::RuleAnnotationArg:
+                enterAnnotationArg(static_cast<CFlatParser::AnnotationArgContext*>(node));
+                break;
+            default:
+                break;
+            }
+            pending.insert(pending.end(), node->children.rbegin(), node->children.rend());
+        }
+        if (unit != nullptr) exitTranslationUnit(unit);
+}
+
 void MainListener::ParseStatement(CFlatParser::StatementContext* statement) {
         auto* compiler = Compiler(statement);
+        refusedLogicalProbes_.clear();
         // A consume in an enclosing condition lands where this statement starts; its own at its end.
         compiler->FlushIndirectNullSets();
         struct FlushAtEnd
@@ -11185,7 +11272,15 @@ int MainListener::EvaluateIfConstForSink(CFlatParser::ExpressionContext* expr) {
     }
 
 IfConstEvaluator MainListener::SinkIfConstEvaluator() {
-        return [this](CFlatParser::ExpressionContext* e) { return EvaluateIfConstForSink(e); };
+        // Several walks over one body ask for the same conditions. A decided one cannot change; an
+        // undecided one may become decidable, so it is asked again.
+        return [this, decided = std::make_shared<std::unordered_map<CFlatParser::ExpressionContext*, int>>()]
+            (CFlatParser::ExpressionContext* e) {
+                if (auto known = decided->find(e); known != decided->end()) return known->second;
+                const int value = EvaluateIfConstForSink(e);
+                if (value >= 0) decided->emplace(e, value);
+                return value;
+            };
     }
 
 MainListener::EmissionMark MainListener::MarkEmission(llvm::IRBuilderBase& builder) {

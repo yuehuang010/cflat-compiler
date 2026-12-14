@@ -194,11 +194,13 @@ set(CFLAT_SOURCES
   ${CFLAT_DIR}/MainListener_Aggregates.cpp
   ${CFLAT_DIR}/MainListener_Utilities.cpp
   ${CFLAT_DIR}/MainListener_Support.cpp
+  ${CFLAT_DIR}/platform/PageBlock.cpp
   ${CFLAT_DIR}/CClangExtract.cpp
   ${CFLAT_DIR}/JsonRpcLoop.cpp
   ${CFLAT_DIR}/LspServer.cpp
   ${CFLAT_DIR}/LspSymbolIndex.cpp
-  ${CFLAT_DIR}/SymbolQuery.cpp)
+  ${CFLAT_DIR}/SymbolQuery.cpp
+  ${CFLAT_DIR}/PredictionTables.cpp)
 
 # WinMD import is a Windows-only feature (reads .winmd via windows.h). It will
 # be compiled out / stubbed on other platforms in Stage 2.
@@ -345,6 +347,11 @@ if(MSVC)
     ${CFLAT_DIR}/MainListener_Support.cpp
     ${CFLAT_DIR}/CClangExtract.cpp
     ${CFLAT_DIR}/CxxIncrementalGroup.cpp
+    ${CFLAT_DIR}/LspServer.cpp
+    ${CFLAT_DIR}/SymbolQuery.cpp
+    ${CFLAT_DIR}/PredictionTables.cpp
+    ${CFLAT_DIR}/CompilerManager.cpp
+    ${CFLAT_DIR}/main.cpp
     ${ANTLR_GEN_DIR}/CFlatParser.cpp
     PROPERTIES COMPILE_OPTIONS "/bigobj")
   # /permissive- matched ConformanceMode=true; /wd4251 quiets antlr's dll-iface

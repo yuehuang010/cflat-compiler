@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include <llvm/ADT/DenseMap.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/CFG.h>       // llvm::predecessors
 #include <llvm/IR/Function.h>
@@ -36,6 +37,7 @@
 #include <deque>
 #include <climits>
 
+#include "ColdField.h"
 #include "LlvmHelpers.h"   // cflat_llvm::GetTerminatorOrNull
 
 namespace movedf
@@ -51,6 +53,26 @@ namespace movedf
         GenBind,          // erase "name" AND all "name.*" (fresh binding)
         Use,              // check-only, no state change
         Clobber,          // analysis-only: a call or store that may re-initialize a tracked field path
+    };
+
+    // What few events carry: how a pointer local was read or stored through.
+    struct EventVia
+    {
+        // Use only: a whole read of a pointer local into an alias local (`ip`), dropped when this
+        // load of it only feeds dereferences - each of those notes the bytes it reads itself.
+        llvm::WeakVH pointerRead;
+        // Alias-origin read or store through a pointer local, resolved once the body is complete
+        // (LLVMBackend::ResolveAliasOriginVias): [lo, hi) of the place `slot` holds.
+        llvm::WeakVH slot;
+        llvm::WeakVH point;
+        bool inclusive = false;
+        bool whole = false;
+        int line = 0;
+        int64_t lo = 0;
+        int64_t hi = 0;
+        std::string display;
+        // Names of the binding's root locals (index-aligned with its Roots), taken while in scope.
+        std::vector<std::string> origins;
     };
 
     struct Event
@@ -73,24 +95,10 @@ namespace movedf
         // only when they cover it. Weak: the slot may be erased before the query.
         llvm::WeakVH movedAddress;
         // Clobber only: the tracked field keys (FieldKey) this instruction may re-initialize.
-        std::vector<std::string> clobberKeys;
+        ColdField<std::vector<std::string>> clobberKeys;
         // Use only: no inline checker owns this path, so a straight-line divergence reports too.
         bool reportLinear = false;
-        // Use only: a whole read of a pointer local into an alias local (`ip`), dropped when this
-        // load of it only feeds dereferences - each of those notes the bytes it reads itself.
-        llvm::WeakVH pointerRead;
-        // Alias-origin read or store through a pointer local, resolved once the body is complete
-        // (LLVMBackend::ResolveAliasOriginVias): [viaLo, viaHi) of the place `viaSlot` holds.
-        llvm::WeakVH viaSlot;
-        llvm::WeakVH viaPoint;
-        bool viaInclusive = false;
-        bool viaWhole = false;
-        int64_t viaLo = 0;
-        int64_t viaHi = 0;
-        std::string viaDisplay;
-        // Names of the binding's root locals (index-aligned with its Roots), taken while in scope.
-        std::vector<std::string> viaOrigins;
-        int viaLine = 0;
+        ColdField<EventVia> via;
     };
 
     /*
@@ -456,8 +464,14 @@ namespace movedf
         uint32_t Intern(const std::string& key)
         {
             auto [it, inserted] = ids_.try_emplace(key, static_cast<uint32_t>(names_.size()));
-            if (inserted) names_.push_back(&it->first);
-            return it->second;
+            const uint32_t id = it->second;
+            if (inserted)
+            {
+                names_.push_back(&it->first);
+                revived_.push_back(kNotRevived);
+                if (!key.empty() && key[0] == '!') InternRevived(id, key);
+            }
+            return id;
         }
         int64_t Find(const std::string& key) const
         {
@@ -465,6 +479,15 @@ namespace movedf
             return it == ids_.end() ? -1 : static_cast<int64_t>(it->second);
         }
         const std::string& Name(uint32_t id) const { return *names_[id]; }
+        // What makes a re-initialized path moved again: its binding, or the path itself.
+        struct RevivedPath
+        {
+            std::string Name, Field;
+            uint32_t NameId = 0, PathId = 0;
+            bool IsField = false;
+        };
+        bool IsRevived(uint32_t id) const { return revived_[id] != kNotRevived; }   // a RevivedFieldKey ("!name...")
+        const RevivedPath& Revived(uint32_t id) const { return paths_[revived_[id]]; }
         static KeyPool*& Current()
         {
             thread_local KeyPool* current = nullptr;
@@ -476,8 +499,26 @@ namespace movedf
             return Current() != nullptr ? *Current() : fallback;
         }
     private:
+        static constexpr uint32_t kNotRevived = UINT32_MAX;
+        void InternRevived(uint32_t id, const std::string& key)
+        {
+            RevivedPath path;
+            if (const size_t separator = key.find('\x1f', 1); separator != std::string::npos)
+            {
+                path.IsField = true;
+                path.Name = key.substr(1, separator - 1);
+                path.Field = key.substr(separator + 1);
+                const std::string whole = key.substr(1);
+                path.NameId = Intern(path.Name);
+                path.PathId = Intern(whole);
+            }
+            revived_[id] = static_cast<uint32_t>(paths_.size());
+            paths_.push_back(std::move(path));
+        }
         std::unordered_map<std::string, uint32_t> ids_;
         std::vector<const std::string*> names_;
+        std::vector<uint32_t> revived_;     // index into paths_, or kNotRevived
+        std::vector<RevivedPath> paths_;
     };
 
     // Installs a fresh pool for one function's analysis.
@@ -510,11 +551,11 @@ namespace movedf
         };
         iterator begin() const { return iterator(this, 0); }
         iterator end() const { return iterator(this, ids_.size()); }
+        bool Contains(uint32_t id) const { return std::binary_search(ids_.begin(), ids_.end(), id); }
         size_t count(const std::string& key) const
         {
             const int64_t id = KeyPool::Active().Find(key);
-            return id >= 0 && std::binary_search(ids_.begin(), ids_.end(), static_cast<uint32_t>(id))
-                ? 1 : 0;
+            return id >= 0 && Contains(static_cast<uint32_t>(id)) ? 1 : 0;
         }
         void insert(const std::string& key)
         {
@@ -535,6 +576,32 @@ namespace movedf
             return iterator(this, it.index_);
         }
         bool operator==(const FlowSet& other) const { return ids_ == other.ids_; }
+        bool empty() const { return ids_.empty(); }
+        // Union by id: no key is hashed or compared as text.
+        static FlowSet Union(const std::vector<const FlowSet*>& inputs)
+        {
+            FlowSet merged;
+            for (const FlowSet* input : inputs)
+            {
+                if (input == nullptr || input->ids_.empty() || input->ids_ == merged.ids_) continue;
+                if (merged.ids_.empty())
+                {
+                    merged.ids_ = input->ids_;
+                    continue;
+                }
+                std::vector<uint32_t> joined;
+                joined.reserve(merged.ids_.size() + input->ids_.size());
+                std::ranges::set_union(merged.ids_, input->ids_, std::back_inserter(joined));
+                merged.ids_ = std::move(joined);
+            }
+            return merged;
+        }
+        // Drops the revived keys `live` rejects, asked in key order.
+        template <typename Live> void FilterRevived(Live&& live)
+        {
+            const KeyPool& pool = KeyPool::Active();
+            std::erase_if(ids_, [&](uint32_t id) { return pool.IsRevived(id) && !live(pool.Revived(id)); });
+        }
     private:
         std::vector<uint32_t> ids_;
     };
@@ -637,26 +704,17 @@ namespace movedf
     // every incoming edge, matching T266/T277's conservative maybe-moved merge.
     inline FlowSet MergeFlowSets(const std::vector<const FlowSet*>& inputs)
     {
-        FlowSet merged, candidates;
-        for (const FlowSet* input : inputs)
-            if (input != nullptr)
-                for (const auto& key : *input)
-                {
-                    if (key.empty() || key[0] != '!') merged.insert(key);
-                    else candidates.insert(key);
-                }
-        for (const auto& candidate : candidates)
-        {
-            const size_t separator = candidate.find('\x1f', 1);
-            if (separator == std::string::npos) continue;
-            const std::string name = candidate.substr(1, separator - 1);
-            const std::string field = candidate.substr(separator + 1);
-            bool liveEverywhere = true;
-            for (const FlowSet* input : inputs)
-                if (input != nullptr && IsPathMoved(*input, name, field))
-                { liveEverywhere = false; break; }
-            if (liveEverywhere) merged.insert(candidate);
-        }
+        FlowSet merged = FlowSet::Union(inputs);
+        merged.FilterRevived([&](const KeyPool::RevivedPath& path) {
+            return path.IsField && std::ranges::none_of(inputs, [&](const FlowSet* input) {
+                if (input == nullptr) return false;
+                if (input->Contains(path.NameId)) return true;
+                if (path.Field.empty()) return false;
+                // Only byte ranges need the text: they meet when they overlap.
+                return input->Contains(path.PathId)
+                    || (path.Field.find('@') != std::string::npos && IsPathMoved(*input, path.Name, path.Field));
+            });
+        });
         return merged;
     }
 
@@ -753,11 +811,23 @@ namespace movedf
         if (!F || F->isDeclaration() || F->empty()) return out;
         KeyPoolScope keyPool;
 
+        // Only a Use is ever reported and every key belongs to one name: events on a name no Use
+        // asks about cannot change the answer.
+        std::unordered_set<std::string_view> usedNames;
+        for (const auto& e : events)
+            if (e.kind == EventKind::Use) usedNames.insert(e.name);
+        if (usedNames.empty()) return out;
+
         // Group events by block, preserving emission (walk) order within each block.
         std::unordered_map<llvm::BasicBlock*, std::vector<const Event*>> byBlock;
+        bool anyKill = false;
         for (const auto& e : events)
-            if (e.block && e.block->getParent() == F)
+            if (e.block && e.block->getParent() == F && usedNames.contains(e.name))
+            {
                 byBlock[e.block].push_back(&e);
+                anyKill |= e.kind == EventKind::KillWhole || e.kind == EventKind::KillField;
+            }
+        if (!anyKill) return out;
 
         /*
          * Move-sink clobber rule (MayReinitialize): a field key whose every kill is tracked
@@ -839,7 +909,7 @@ namespace movedf
             }
         auto apply = [&](FlowSet& s, const Event& e) {
             if (e.kind != EventKind::Clobber) { ApplyEvent(s, e); return; }
-            for (const std::string& key : e.clobberKeys)
+            for (const std::string& key : e.clobberKeys.get())
                 if (tracked.count(key)) s.erase(key);
         };
 
@@ -900,6 +970,26 @@ namespace movedf
                 }
             }
         }
+
+        auto incomingOf = [&](int i) {
+            std::vector<const FlowSet*> incoming;
+            if (i != 0)
+                for (int p : preds[i]) incoming.push_back(&blockOut[p]);
+            return incoming;
+        };
+        // No maybe-moved use in the fixpoint: nothing to report, whatever the acyclic view says.
+        bool anyMovedUse = false;
+        for (int i = 0; i < n && !anyMovedUse; ++i)
+        {
+            if (!blockEvents[i]) continue;
+            FlowSet running = MergeFlowSets(incomingOf(i));
+            for (const Event* e : *blockEvents[i])
+            {
+                if (e->kind != EventKind::Use) apply(running, *e);
+                else if (IsPathMoved(running, e->name, e->field)) { anyMovedUse = true; break; }
+            }
+        }
+        if (!anyMovedUse) return out;
 
         // Acyclic OUT: single pass in RPO taking only FORWARD-edge predecessors (rpo<current).
         // This reproduces the inline checker's linear + if/else merge view (no back-edges).
@@ -1106,67 +1196,121 @@ namespace nulldf
     // block that cannot reach any such terminator (an infinite loop), and a block that calls a
     // noreturn function (see BlockTerminatesProgram - `if (flag) { exit(1); } return x->v;`
     // must not leave the return post-dominating the branch).
-    inline std::unordered_map<llvm::BasicBlock*, std::unordered_set<llvm::BasicBlock*>>
-    ComputePostDominators(const std::vector<llvm::BasicBlock*>& blocks,
-                          const std::unordered_map<llvm::BasicBlock*, int>& rpo,
-                          const NoReturnSet* proven)
+    //
+    // The post-dominators of a block are the block itself and everything above it in this tree,
+    // whose root stands for the end of the program.
+    class PostDominatorTree
     {
-        std::unordered_map<llvm::BasicBlock*, std::unordered_set<llvm::BasicBlock*>> pd;
+    public:
+        static constexpr uint32_t kRoot = 0;
 
-        std::unordered_set<llvm::BasicBlock*> terminal;
-        for (llvm::BasicBlock* bb : blocks)
-            if (llvm::succ_begin(bb) == llvm::succ_end(bb) || BlockTerminatesProgram(bb, proven))
-                terminal.insert(bb);
-
-        // Blocks that can reach an end of the program.
-        std::unordered_set<llvm::BasicBlock*> reachesExit;
-        bool grew = true;
-        while (grew)
+        PostDominatorTree(const std::vector<llvm::BasicBlock*>& blocks, const NoReturnSet* proven)
+            : blocks_(blocks), parent_(blocks.size() + 1, kNone)
         {
-            grew = false;
-            for (llvm::BasicBlock* bb : blocks)
-            {
-                if (reachesExit.count(bb)) continue;
-                bool ok = terminal.count(bb) > 0;
-                if (!ok)
-                    for (llvm::BasicBlock* s : llvm::successors(bb))
-                        if (rpo.count(s) && reachesExit.count(s)) { ok = true; break; }
-                if (ok) { reachesExit.insert(bb); grew = true; }
-            }
-        }
+            node_.reserve(blocks.size());
+            for (uint32_t i = 0; i < blocks.size(); ++i) node_[blocks[i]] = i + 1;
+            const uint32_t count = (uint32_t)parent_.size();
 
-        // Seed only the fixed points; every other block starts at TOP (no entry) and a TOP
-        // successor is skipped in the meet, which is the standard iterative-dataflow shortcut.
-        for (llvm::BasicBlock* bb : blocks)
-            if (terminal.count(bb) || !reachesExit.count(bb)) pd[bb] = { bb };
-
-        bool changed = true;
-        while (changed)
-        {
-            changed = false;
-            for (auto it = blocks.rbegin(); it != blocks.rend(); ++it)
+            // Edges of the reversed graph, as lists threaded through one array.
+            std::vector<std::pair<uint32_t, uint32_t>> edges; // predecessor, next edge
+            std::vector<uint32_t> firstEdge(count, kNone);
+            std::vector<uint32_t> order; // reversed-graph post order
+            number_.assign(count, kNone);
+            std::vector<bool> ends(count, false);
+            for (uint32_t n = 1; n < count; ++n)
             {
-                llvm::BasicBlock* bb = *it;
-                if (terminal.count(bb) || !reachesExit.count(bb)) continue;
-                std::unordered_set<llvm::BasicBlock*> meet;
-                bool first = true;
+                llvm::BasicBlock* bb = blocks[n - 1];
+                ends[n] = llvm::succ_begin(bb) == llvm::succ_end(bb) || BlockTerminatesProgram(bb, proven);
+                if (ends[n]) continue;
                 for (llvm::BasicBlock* s : llvm::successors(bb))
+                    if (uint32_t to = NodeOf(s); to != kNone)
+                    {
+                        edges.push_back({ n, firstEdge[to] });
+                        firstEdge[to] = (uint32_t)edges.size() - 1;
+                    }
+            }
+            std::vector<bool> seen(count, false);
+            std::vector<std::pair<uint32_t, uint32_t>> stack; // node, next edge to follow
+            auto visitFrom = [&](uint32_t start) {
+                seen[start] = true;
+                stack.push_back({ start, firstEdge[start] });
+                while (!stack.empty())
                 {
-                    if (!rpo.count(s)) continue;
-                    auto sit = pd.find(s);
-                    if (sit == pd.end()) continue; // TOP
-                    if (first) { meet = sit->second; first = false; continue; }
-                    for (auto mit = meet.begin(); mit != meet.end(); )
-                        mit = sit->second.count(*mit) ? std::next(mit) : meet.erase(mit);
+                    auto& [node, edge] = stack.back();
+                    if (edge == kNone)
+                    {
+                        number_[node] = (uint32_t)order.size();
+                        order.push_back(node);
+                        stack.pop_back();
+                        continue;
+                    }
+                    const uint32_t pred = edges[edge].first;
+                    edge = edges[edge].second;
+                    if (seen[pred]) continue;
+                    seen[pred] = true;
+                    stack.push_back({ pred, firstEdge[pred] });
                 }
-                if (first) continue; // every successor still TOP
-                meet.insert(bb);
-                auto cur = pd.find(bb);
-                if (cur == pd.end() || meet != cur->second) { pd[bb] = std::move(meet); changed = true; }
+            };
+            for (uint32_t n = 1; n < count; ++n)
+                if (ends[n] && !seen[n]) visitFrom(n);
+            // What no end reaches backwards never leaves the function: it is an end of its own.
+            for (uint32_t n = 1; n < count; ++n)
+                if (!seen[n])
+                {
+                    ends[n] = true;
+                    number_[n] = (uint32_t)order.size();
+                    order.push_back(n);
+                }
+            number_[kRoot] = (uint32_t)order.size();
+            parent_[kRoot] = kRoot;
+            for (uint32_t n = 1; n < count; ++n)
+                if (ends[n]) parent_[n] = kRoot;
+
+            for (bool changed = true; changed;)
+            {
+                changed = false;
+                for (auto it = order.rbegin(); it != order.rend(); ++it)
+                {
+                    const uint32_t n = *it;
+                    if (ends[n]) continue;
+                    uint32_t meet = kNone;
+                    for (llvm::BasicBlock* s : llvm::successors(blocks[n - 1]))
+                    {
+                        const uint32_t other = NodeOf(s);
+                        if (other == kNone || parent_[other] == kNone) continue;
+                        meet = meet == kNone ? other : NearestCommon(meet, other);
+                    }
+                    if (meet != kNone && parent_[n] != meet) { parent_[n] = meet; changed = true; }
+                }
             }
         }
-        return pd;
-    }
+
+        // kNone for a block that is not reachable from the entry.
+        uint32_t NodeOf(llvm::BasicBlock* bb) const
+        {
+            auto it = node_.find(bb);
+            return it == node_.end() ? kNone : it->second;
+        }
+        uint32_t NearestCommon(uint32_t a, uint32_t b) const
+        {
+            while (a != b)
+            {
+                while (number_[a] < number_[b]) a = parent_[a];
+                while (number_[b] < number_[a]) b = parent_[b];
+            }
+            return a;
+        }
+        uint32_t Parent(uint32_t node) const { return parent_[node]; }
+        llvm::BasicBlock* Block(uint32_t node) const { return blocks_[node - 1]; }
+
+        static constexpr uint32_t kNone = UINT32_MAX;
+
+    private:
+        const std::vector<llvm::BasicBlock*>& blocks_;
+        llvm::DenseMap<llvm::BasicBlock*, uint32_t> node_;
+        std::vector<uint32_t> parent_;
+        std::vector<uint32_t> number_; // reversed-graph post order: a parent's is the larger
+    };
 
     inline void SortUnique(CdSet& s)
     {
@@ -1193,11 +1337,9 @@ namespace nulldf
     public:
         ControlDependence() = default;
 
-        ControlDependence(const std::vector<llvm::BasicBlock*>& blocks,
-                          const std::unordered_map<llvm::BasicBlock*, int>& rpo,
-                          const NoReturnSet* proven)
+        ControlDependence(const std::vector<llvm::BasicBlock*>& blocks, const NoReturnSet* proven)
         {
-            auto pd = ComputePostDominators(blocks, rpo, proven);
+            const PostDominatorTree tree(blocks, proven);
             for (llvm::BasicBlock* bb : blocks)
             {
                 // An invoke's unwind edge never reaches code after the call, so it is no decision
@@ -1208,19 +1350,18 @@ namespace nulldf
                 else
                     succs.assign(llvm::succ_begin(bb), llvm::succ_end(bb));
                 if (succs.size() < 2) continue;
-                std::unordered_set<llvm::BasicBlock*> seen;
+                const uint32_t branch = tree.NodeOf(bb);
                 for (llvm::BasicBlock* s : succs)
                 {
-                    if (!rpo.count(s) || !seen.insert(s).second) continue;
-                    // Every X with X pdom S and not X pdom B is exactly pd[S] minus pd[B].
-                    auto sit = pd.find(s);
-                    if (sit == pd.end()) continue;
-                    auto bit = pd.find(bb);
-                    for (llvm::BasicBlock* x : sit->second)
-                        if (bit == pd.end() || !bit->second.count(x))
-                            direct_[x].push_back({ bb, s });
+                    // Every X with X pdom S and not X pdom B: the path from S up to where B's joins.
+                    // A successor listed twice repeats its edges, which SortUnique drops.
+                    const uint32_t from = tree.NodeOf(s);
+                    if (from == PostDominatorTree::kNone) continue;
+                    const uint32_t joins = tree.NearestCommon(from, branch);
+                    for (uint32_t n = from; n != joins; n = tree.Parent(n))
+                        direct_[tree.Block(n)].push_back({ bb, s });
                     // bb post-dominates s: s leads back to bb, so bb reruns only along this edge.
-                    if (sit->second.count(bb)) self_[bb].push_back({ bb, s });
+                    if (joins == branch) self_[bb].push_back({ bb, s });
                 }
             }
             for (auto& [x, set] : direct_) SortUnique(set);
@@ -1467,7 +1608,7 @@ namespace nulldf
         std::sort(blocks.begin(), blocks.end(),
                   [&](llvm::BasicBlock* a, llvm::BasicBlock* b) { return rpo[a] < rpo[b]; });
 
-        ControlDependence cd(blocks, rpo, proven);
+        ControlDependence cd(blocks, proven);
 
         std::unordered_map<llvm::BasicBlock*, NullState> blockOut;
         for (llvm::BasicBlock* bb : blocks) blockOut[bb];

@@ -20,6 +20,19 @@ public:
         localizeMessage_ = std::move(localizeMessage);
     }
 
+    // The runtime's version copies the state's follow set on every call before the test that nearly
+    // always ends it; that test is made here on the set itself.
+    void sync(antlr4::Parser* recognizer) override
+    {
+        if (inErrorRecoveryMode(recognizer)) return;
+        const antlr4::atn::ATN& atn = recognizer->getATN();
+        const antlr4::misc::IntervalSet& next = atn.nextTokens(atn.states[recognizer->getState()]);
+        if (next.contains(antlr4::Token::EPSILON)
+            || next.contains(recognizer->getTokenStream()->LA(1)))
+            return;
+        antlr4::DefaultErrorStrategy::sync(recognizer);
+    }
+
 protected:
     void reportInputMismatch(antlr4::Parser* recognizer,
                              const antlr4::InputMismatchException& e) override
@@ -91,7 +104,8 @@ protected:
             if (e.getStartToken()->getType() == antlr4::Token::EOF)
                 input = "<EOF>";
             else
-                input = tokens->getText(e.getStartToken(), e.getOffendingToken());
+                input = e.getStartToken()->getInputStream()->getText(antlr4::misc::Interval(
+                    e.getStartToken()->getStartIndex(), e.getOffendingToken()->getStopIndex()));
         }
         else
             input = "<unknown input>";

@@ -250,10 +250,10 @@ void LLVMBackend::createFunctionBlock(llvm::Function* fn, const std::string& fri
                     .BaseType = ptrTy,
                     .Primary = nullptr,
                     .Storage = alloc,
-                    .IsOwning = true,
                     // `alignas(_, N)` on the param: the block is N-aligned, so scope-exit cleanup
                     // frees via __delete_aligned. The call site already checked the arg agrees.
                     .AllocAlignment = itr_nameArg->AllocAlignValue,
+                    .IsOwning = true,
                 };
                 namedVar.RawArrayLengthStorage =
                     AllocaAtEntry(builder->getInt64Ty(), nullptr,
@@ -617,6 +617,7 @@ void LLVMBackend::RegisterBuiltinString()
             sym.ReturnType = TypeAndValue{ "string", "", false };
             sym.Parameters = {};
             functionTable["string"].push_back(sym);
+            RecordLastFunctionSymbol("string");
         }
 
         // string.data/length/hash are library functions in core/string.cb. Only the bare
@@ -756,6 +757,7 @@ void LLVMBackend::RegisterBuiltinStrConcat()
             TypeAndValue{ "i32", "count", false, false },
         };
         functionTable["__strconcat"].push_back(sym);
+        RecordLastFunctionSymbol("__strconcat");
     }
 
 void LLVMBackend::Init()
@@ -904,6 +906,7 @@ void LLVMBackend::EnsureClosureLifetimeRegistered()
             sym.ReturnType.IsMove = true;   // the fresh clone is owned by the caller
             sym.Parameters = { TypeAndValue{ "__closure_fat_ptr", "self", false } };
             functionTable["copy"].push_back(sym);
+            RecordLastFunctionSymbol("copy");
         }
     }
 
@@ -938,6 +941,7 @@ void LLVMBackend::RegisterEncodedClosureType(const std::string& encodedName, con
                 sym.ReturnType.IsMove = true;
                 sym.Parameters = { TypeAndValue{ encodedName, "self", false } };
                 functionTable["copy"].push_back(sym);
+                RecordLastFunctionSymbol("copy");
             }
         }
         // Thin C fn ptr: a bare code pointer, exactly like a non-generic `function<T>` value. It
@@ -1736,6 +1740,7 @@ void LLVMBackend::ResolvePendingAliasReturnInference()
                         newFunction->addFnAttr(llvm::Attribute::NullPointerIsValid);
                         oldFunction->eraseFromParent();
                         sym.Function = newFunction;
+                        RecordFunctionSymbols(p.FunctionName);
                         sym.UniqueName = inferredName;
                     }
                 }
@@ -2466,7 +2471,7 @@ std::string LLVMBackend::DescribeLostClosureSink(const TypeAndValue& dest, size_
         auto spellParam = [this](const TypeAndValue::FuncPtrParam& p, size_t i)
         {
             TypeAndValue tv = FuncPtrParamAsTypeAndValue(p, i);
-            return tv.DiagnosticTypeName.empty() ? SpellType(*this, tv) : tv.DiagnosticTypeName;
+    return tv.DiagnosticTypeName.empty() ? SpellType(*this, tv) : tv.DiagnosticTypeName.get();
         };
         TypeAndValue returnType;
         returnType.TypeName = dest.FuncPtrReturnTypeName;
@@ -2726,6 +2731,7 @@ llvm::Function* LLVMBackend::GetOrCreateMemberwiseCopy(const std::string& typeNa
             sym.ReturnType.IsMove = true;       // the fresh copy is owned by the caller
             sym.Parameters = { TypeAndValue{ typeName, "self", false } };
             functionTable["copy"].push_back(sym);
+            RecordLastFunctionSymbol("copy");
         }
 
         auto savedIP = builder->saveIP();

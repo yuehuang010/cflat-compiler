@@ -14,3 +14,10 @@ macOS side (box 19, STACK12M 9e1e9910c): the main thread now links with a 12 MB 
 because one `?:` level costs ~200 KB and any recursive-frame growth (TYPEOFTERN, ALIASFN3 r1) pushed test_operators' 30-deep
 chains past 8 MB. err_ternary_nesting_depth's unary-minus block was deepened to 300 so it still hits the headroom guard. The
 frame-size fix direction above still applies; a bigger stack only buys margin.
+
+Update 2026-12-12 (2bb85506f, ColdField): rarely set members of NamedVariable / TypeAndValue / TypedValue moved behind one
+pointer, so every temporary shrank (NamedVariable 3192 -> 1336 B). MSVC frames: ParsePostfixExpressionInner 1,334,904 ->
+554,760 B, ParseAssignmentExpression 288,744 -> 145,928, CreateOverloadedFunctionCall 200,648 -> 140,840, EmitReturnExpression
+189,352 -> 75,528, ParseDeclaration 183,296 -> 93,088; functions over 4 KB 372 -> 183; top 100 together 5.40 -> 2.59 MB.
+A nested pointer ternary on Windows now compiles 195 deep (was ~131) and a unary chain 370 deep, where the pre-scan's 400-unit
+limit takes over. Remaining: split ParsePostfixExpressionInner's cold branches to get within ~2x of Mac.

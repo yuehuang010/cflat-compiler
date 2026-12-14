@@ -74,28 +74,7 @@ static bool IsTernaryArmOfBinaryOperand(antlr4::ParserRuleContext* arm)
             if (auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(parent);
                 postfix != nullptr && postfix->children.size() > 1)
                 return false;
-            if (auto* p = RuleAs<CFlatParser::MultiplicativeExpressionContext>(parent);
-                p != nullptr && p->castExpression().size() > 1) return true;
-            if (auto* p = RuleAs<CFlatParser::AdditiveExpressionContext>(parent);
-                p != nullptr && p->multiplicativeExpression().size() > 1) return true;
-            if (auto* p = RuleAs<CFlatParser::ShiftExpressionContext>(parent);
-                p != nullptr && p->additiveExpression().size() > 1) return true;
-            if (auto* p = RuleAs<CFlatParser::SpaceshipExpressionContext>(parent);
-                p != nullptr && p->shiftExpression().size() > 1) return true;
-            if (auto* p = RuleAs<CFlatParser::RelationalExpressionContext>(parent);
-                p != nullptr && p->spaceshipExpression().size() > 1) return true;
-            if (auto* p = RuleAs<CFlatParser::EqualityExpressionContext>(parent);
-                p != nullptr && p->typeCheckExpression().size() > 1) return true;
-            if (auto* p = RuleAs<CFlatParser::AndExpressionContext>(parent);
-                p != nullptr && p->equalityExpression().size() > 1) return true;
-            if (auto* p = RuleAs<CFlatParser::ExclusiveOrExpressionContext>(parent);
-                p != nullptr && p->andExpression().size() > 1) return true;
-            if (auto* p = RuleAs<CFlatParser::InclusiveOrExpressionContext>(parent);
-                p != nullptr && p->exclusiveOrExpression().size() > 1) return true;
-            if (auto* p = RuleAs<CFlatParser::LogicalAndExpressionContext>(parent);
-                p != nullptr && p->inclusiveOrExpression().size() > 1) return true;
-            if (auto* p = RuleAs<CFlatParser::LogicalOrExpressionContext>(parent);
-                p != nullptr && p->logicalAndExpression().size() > 1) return true;
+            if (IsBinaryExpressionRuleWithOperator(parent)) return true;
             if (auto* assignment = RuleAs<CFlatParser::AssignmentExpressionContext>(parent);
                 HasAssignmentOperator(assignment)) return true;
         }
@@ -541,8 +520,8 @@ static bool IsSoleOperatorExpression(antlr4::tree::ParseTree* node)
         if (auto* cond = RuleAs<CFlatParser::ConditionalExpressionContext>(node))
         {
             if (cond->Question() != nullptr || cond->QuestionQuestion() != nullptr) return false;
-            return cond->logicalOrExpression() != nullptr
-                && IsSoleOperatorExpression(cond->logicalOrExpression());
+            return operatorlevel::FirstOperand(cond) != nullptr
+                && IsSoleOperatorExpression(operatorlevel::FirstOperand(cond));
         }
         if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node);
             primary != nullptr && primary->expression() != nullptr && primary->children.size() == 3)
@@ -554,29 +533,7 @@ static bool IsSoleOperatorExpression(antlr4::tree::ParseTree* node)
         if (auto* ctx = TreeAs<antlr4::ParserRuleContext>(node);
             ctx != nullptr && ctx->children.size() == 1)
             return IsSoleOperatorExpression(ctx->children[0]);
-        if (auto* ctx = RuleAs<CFlatParser::MultiplicativeExpressionContext>(node))
-            return ctx->children.size() > 1;
-        if (auto* ctx = RuleAs<CFlatParser::AdditiveExpressionContext>(node))
-            return ctx->children.size() > 1;
-        if (auto* ctx = RuleAs<CFlatParser::ShiftExpressionContext>(node))
-            return ctx->children.size() > 1;
-        if (auto* ctx = RuleAs<CFlatParser::RelationalExpressionContext>(node))
-            return ctx->children.size() > 1;
-        if (auto* ctx = RuleAs<CFlatParser::TypeCheckExpressionContext>(node))
-            return ctx->children.size() > 1;
-        if (auto* ctx = RuleAs<CFlatParser::EqualityExpressionContext>(node))
-            return ctx->children.size() > 1;
-        if (auto* ctx = RuleAs<CFlatParser::AndExpressionContext>(node))
-            return ctx->children.size() > 1;
-        if (auto* ctx = RuleAs<CFlatParser::ExclusiveOrExpressionContext>(node))
-            return ctx->children.size() > 1;
-        if (auto* ctx = RuleAs<CFlatParser::InclusiveOrExpressionContext>(node))
-            return ctx->children.size() > 1;
-        if (auto* ctx = RuleAs<CFlatParser::LogicalAndExpressionContext>(node))
-            return ctx->children.size() > 1;
-        if (auto* ctx = RuleAs<CFlatParser::LogicalOrExpressionContext>(node))
-            return ctx->children.size() > 1;
-        return false;
+        return operatorlevel::HasOperator(node) && RuleAs<CFlatParser::SpaceshipExpressionContext>(node) == nullptr;
     }
 
 bool MainListener::InGenericInstantiation() const {
@@ -614,7 +571,7 @@ static const void* SoleOperatorCallSite(antlr4::tree::ParseTree* node)
         {
             if (cond->Question() != nullptr || cond->QuestionQuestion() != nullptr)
                 return nullptr;
-            return SoleOperatorCallSite(cond->logicalOrExpression());
+            return SoleOperatorCallSite(operatorlevel::FirstOperand(cond));
         }
         if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node);
             primary != nullptr && primary->expression() != nullptr
@@ -626,31 +583,8 @@ static const void* SoleOperatorCallSite(antlr4::tree::ParseTree* node)
         if (auto* ctx = TreeAs<antlr4::ParserRuleContext>(node);
             ctx != nullptr && ctx->children.size() == 1)
             return SoleOperatorCallSite(ctx->children[0]);
-        auto isOperatorNode = [](antlr4::ParserRuleContext* ctx) {
-            return ctx != nullptr && ctx->children.size() > 1;
-        };
-        if (auto* ctx = RuleAs<CFlatParser::MultiplicativeExpressionContext>(node);
-            isOperatorNode(ctx)) return ctx;
-        if (auto* ctx = RuleAs<CFlatParser::AdditiveExpressionContext>(node);
-            isOperatorNode(ctx)) return ctx;
-        if (auto* ctx = RuleAs<CFlatParser::ShiftExpressionContext>(node);
-            isOperatorNode(ctx)) return ctx;
-        if (auto* ctx = RuleAs<CFlatParser::RelationalExpressionContext>(node);
-            isOperatorNode(ctx)) return ctx;
-        if (auto* ctx = RuleAs<CFlatParser::TypeCheckExpressionContext>(node);
-            isOperatorNode(ctx)) return ctx;
-        if (auto* ctx = RuleAs<CFlatParser::EqualityExpressionContext>(node);
-            isOperatorNode(ctx)) return ctx;
-        if (auto* ctx = RuleAs<CFlatParser::AndExpressionContext>(node);
-            isOperatorNode(ctx)) return ctx;
-        if (auto* ctx = RuleAs<CFlatParser::ExclusiveOrExpressionContext>(node);
-            isOperatorNode(ctx)) return ctx;
-        if (auto* ctx = RuleAs<CFlatParser::InclusiveOrExpressionContext>(node);
-            isOperatorNode(ctx)) return ctx;
-        if (auto* ctx = RuleAs<CFlatParser::LogicalAndExpressionContext>(node);
-            isOperatorNode(ctx)) return ctx;
-        if (auto* ctx = RuleAs<CFlatParser::LogicalOrExpressionContext>(node);
-            isOperatorNode(ctx)) return ctx;
+        if (operatorlevel::HasOperator(node) && RuleAs<CFlatParser::SpaceshipExpressionContext>(node) == nullptr)
+            return static_cast<antlr4::ParserRuleContext*>(node);
         return nullptr;
 }
 
@@ -6353,7 +6287,8 @@ void MainListener::ParseFunctionDefinition(CFlatParser::FunctionDefinitionContex
         thisReceiverAliasDeclarators_ = ClassifyThisReceiverAliasLocals(func);
 
         auto blockItemList = func->compoundStatement()->blockItemList();
-        auto recoveryMark = MarkExpectErrorRecoveryState();
+        std::optional<ExpectErrorRecoveryMark> recoveryMark;
+        if (BodyMayMeetExpectedError(func)) recoveryMark = MarkExpectErrorRecoveryState();
 
         bool expectErrorHandled = false;
         if (blockItemList)
@@ -6372,7 +6307,9 @@ void MainListener::ParseFunctionDefinition(CFlatParser::FunctionDefinitionContex
                 bool fileScopeExpectation = compilerLLVM->IsActiveFileScopeExpectation();
                 if (functionScopeExpectation || fileScopeExpectation)
                 {
-                    RestoreExpectErrorRecoveryState(recoveryMark, fn);
+                    if (!recoveryMark)
+                        llvm::report_fatal_error("an expected error fired in a body that armed none");
+                    RestoreExpectErrorRecoveryState(*recoveryMark, fn);
                     // The rest of the body never ran; defensive no-op while the grammar puts no
                     // classDefinition in a function body (see the file-scope catch for the real case).
                     ForgetIfConstGuardedImpls(compilerLLVM, blockItemList);
@@ -6459,6 +6396,7 @@ void MainListener::ParseFunctionDefinition(CFlatParser::FunctionDefinitionContex
                 {
                     if (sym.Function != fn) continue;
                     sym.Parameters = allParams;
+                    compiler->NoteViewFieldMoves(name, allParams);
                     sym.ReturnType = returnType;
                     sym.ReturnsOwned = returnsOwned;
                     sym.ReturnsAlias = returnType.IsAlias;
@@ -6486,6 +6424,7 @@ void MainListener::ParseFunctionDefinition(CFlatParser::FunctionDefinitionContex
                     break;
                 }
             }
+            if (structName.empty()) NoteCompiledBody(func);
             if (!structName.empty() && compiler->HasTypeAnnotation(structName, "cpp"))
             {
                 std::vector<LLVMBackend::TypeAndValue> overrideParams;
@@ -6639,7 +6578,7 @@ std::vector<LLVMBackend::DeclTypeAndValue> MainListener::ParseDeclarationList(st
                         if (auto sz = parseConstDim(directDecl->assignmentExpression(), directDecl, "array size must be a compile-time constant"))
                             typeAndValue.ConstArraySize = *sz;
                         AppendAliasArrayDimensions(typeAndValue.AliasArraySize,
-                            typeAndValue.AliasInnerDims, typeAndValue.ConstInnerDimensions);
+                            typeAndValue.AliasInnerDims.get(), typeAndValue.ConstInnerDimensions.mut());
                     }
                     else if (typeAndValue.ArraySize != nullptr)
                     {
@@ -6652,7 +6591,7 @@ std::vector<LLVMBackend::DeclTypeAndValue> MainListener::ParseDeclarationList(st
                                 typeAndValue.ConstInnerDimensions.push_back(*dim);
                         }
                         AppendAliasArrayDimensions(typeAndValue.AliasArraySize,
-                            typeAndValue.AliasInnerDims, typeAndValue.ConstInnerDimensions);
+                            typeAndValue.AliasInnerDims.get(), typeAndValue.ConstInnerDimensions.mut());
                     }
                     else if (typeAndValue.AliasArraySize > 0)
                     {
@@ -8779,7 +8718,7 @@ void MainListener::RefuseDeferredCxxConstructionNarrowing(const LLVMBackend::Nam
         auto* compiler = Compiler(where);
         if (!value.IsCxxDirectConstruction || !value.CxxDeferredTernaryShape.empty()) return;
         const std::string& type = value.CxxDirectConstructionType;
-        const auto& arguments = value.CxxDirectConstructionArguments;
+        const auto& arguments = value.CxxDirectConstructionArguments.get();
         std::vector<LLVMBackend::TypeAndValue> types;
         for (const auto& argument : arguments)
         {
@@ -8792,7 +8731,7 @@ void MainListener::RefuseDeferredCxxConstructionNarrowing(const LLVMBackend::Nam
                 types.back().TypeName = argument.InferSourceTypeName;
             LLVMBackend::TypeAndValue sourceType = argument.TypeAndValue;
             TypeUntypedCtorArg(types.back(), argument.Primary,
-                argument.LiteralIdentitySuffixed ? argument.LiteralIdentity : std::string(),
+                argument.LiteralIdentitySuffixed ? argument.LiteralIdentity.get() : std::string(),
                 &sourceType);
         }
         const std::string name = compiler->DisplayCxxClassName(type);
@@ -10081,7 +10020,7 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                     auto visit = [&](auto&& self, antlr4::tree::ParseTree* branch,
                                      const std::string& targetType) -> bool {
                         if (auto* conditional = SoleTernaryExpression(branch))
-                            return quietInput(conditional->logicalOrExpression())
+                            return quietInput(operatorlevel::FirstOperand(conditional))
                                 && self(self, conditional->expression(), targetType)
                                 && self(self, conditional->conditionalExpression(), targetType);
                         switch (ClassifyCxxBraceTernaryArm(branch, targetType))
@@ -10942,7 +10881,7 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                             elementNV.LiteralIdentity = LLVMBackend::LiteralIdentityForOverload(
                                 expression->getText(), &suffixedLiteral);
                         TypeUntypedCtorArg(elementNV.TypeAndValue, elementValue,
-                            suffixedLiteral ? elementNV.LiteralIdentity : std::string());
+                            suffixedLiteral ? elementNV.LiteralIdentity.get() : std::string());
                     }
                     if (referenceLifetimeOwner != nullptr && targetIsReference
                         && !deferredDefault && !elementNV.TypeAndValue.IsAlias)
@@ -12339,7 +12278,7 @@ bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
             argValues.push_back(argValue);
             argTypes.push_back(nv.TypeAndValue);
             TypeUntypedCtorArg(argTypes.back(), argValue,
-                               suffixedLiteral ? nv.LiteralIdentity : std::string(),
+                               suffixedLiteral ? nv.LiteralIdentity.get() : std::string(),
                                &nv.TypeAndValue);
             if (nv.TypeAndValue.TypeName.empty() && !nv.TypeAndValue.Pointer
                 && compiler->IsCxxRecord(argTypes.back().TypeName))
@@ -13533,7 +13472,7 @@ cxx_dtor_ready:
                 const std::string& sourceType = sameOrDerivedClass
                     ? parsed.TypeAndValue.TypeName
                     : (parsed.InferSourceTypeName.empty()
-                        ? parsed.TypeAndValue.TypeName : parsed.InferSourceTypeName);
+                        ? parsed.TypeAndValue.TypeName : parsed.InferSourceTypeName.get());
                 std::string enumInitializerType = compiler->ResolveEnumTypeName(sourceType);
                 if (enumInitializerType.empty()
                     && compiler->IsScopedEnumTypeName(sourceType))
@@ -13887,7 +13826,7 @@ cxx_dtor_ready:
                 {
                     const bool constSource = compiler->CxxConstReceiverKind(rightNV) != 0;
                     const std::string sourceName = !rightNV.CallerName.empty()
-                        ? rightNV.CallerName : rightNV.TypeAndValue.VariableName;
+                        ? rightNV.CallerName.get() : rightNV.TypeAndValue.VariableName;
                     std::string refusal;
                     if (compiler->CxxExplicitMoveNeedsTransfer(typeName, constSource, false))
                     {
@@ -14241,7 +14180,7 @@ bool MainListener::TryDeclareForeignCxxAutoLocal(CFlatParser::DirectDeclaratorCo
         {
             compiler->SetCurrentDebugLocation(line);
             const bool constSource = compiler->CxxConstReceiverKind(sourceNV) != 0;
-            const std::string srcName = !sourceNV.CallerName.empty() ? sourceNV.CallerName
+            const std::string srcName = !sourceNV.CallerName.get().empty() ? sourceNV.CallerName.get()
                 : assign != nullptr ? assign->getText() : std::string();
             std::string refusal;
             if (compiler->CxxExplicitMoveNeedsTransfer(typeName, constSource, false))
@@ -14295,7 +14234,7 @@ bool MainListener::TryDeclareForeignCxxAutoLocal(CFlatParser::DirectDeclaratorCo
             return true;
         // A named source is consumed (still destroyed at its own scope exit, as for the typed
         // `T x = move u;`). An indirect source stays with its owner, as in C++.
-        const std::string srcName = !sourceNV.CallerName.empty() ? sourceNV.CallerName
+        const std::string srcName = !sourceNV.CallerName.get().empty() ? sourceNV.CallerName.get()
             : explicitMove && srcText.starts_with("move") ? srcText.substr(4) : srcText;
         const bool constSource = explicitMove && compiler->CxxConstReceiverKind(sourceNV) != 0;
         if (explicitMove && compiler->CxxExplicitMoveNeedsTransfer(typeName, constSource, false))
@@ -15195,8 +15134,8 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
         }
         // Explicit dimensions extend the aliased array element type, as in C typedef declarators.
         if (typeAndValue.ArraySize != nullptr)
-            AppendAliasArrayDimensions(typeAndValue.AliasArraySize,
-                typeAndValue.AliasInnerDims, typeAndValue.ConstInnerDimensions);
+                        AppendAliasArrayDimensions(typeAndValue.AliasArraySize,
+                            typeAndValue.AliasInnerDims.get(), typeAndValue.ConstInnerDimensions.mut());
         else
             typeAndValue.ConstInnerDimensions = typeAndValue.AliasInnerDims;
         // Without an explicit outer bound, the alias supplies the outer dimension too.
@@ -15552,8 +15491,8 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                     if (auto* ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(sizeVal))
                         typeAndValue.ConstArraySize = ci->getZExtValue();
                     typeAndValue.ConstInnerDimensions.clear();
-                    AppendAliasArrayDimensions(typeAndValue.AliasArraySize,
-                        typeAndValue.AliasInnerDims, typeAndValue.ConstInnerDimensions);
+                        AppendAliasArrayDimensions(typeAndValue.AliasArraySize,
+                            typeAndValue.AliasInnerDims.get(), typeAndValue.ConstInnerDimensions.mut());
                 }
                 else if (arraySize != nullptr)
                 {
@@ -17205,7 +17144,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 std::string coreFieldOwner = coreFieldBorrow
                                     ? (rightNV.BorrowedUniqueField.empty()
                                         ? DescribeUniqueFieldAccess(rightNV)
-                                        : rightNV.BorrowedUniqueField)
+                                        : rightNV.BorrowedUniqueField.get())
                                     : std::string();
                                     auto* uniqueStorage = rightNV.Storage;
                                     if (uniqueStorage == nullptr)
@@ -17232,7 +17171,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                     rightNV.TypeAndValue.IsMove = movingUnique;
                                     rightNV.IsOwning = movingUnique;
                                     rightNV.IsBorrowed = !movingUnique;
-                                    rightNV.BorrowedOrigin = movingUnique ? std::string() : rightNV.CallerName;
+                                    rightNV.BorrowedOrigin.mut() = movingUnique ? std::string() : rightNV.CallerName.get();
                                     if (coreFieldBorrow)
                                         rightNV.BorrowedUniqueField = coreFieldOwner;
                                     rightNV.Primary = right;
@@ -17807,7 +17746,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 int expectedParams = (int)declaredFuncSlotSig.FuncPtrParams.size();
                                 if (llvm::isa<llvm::Function>(right))
                                     if (auto* correctFn = compiler->GetFunctionForFuncPtr(funcName,
-                                            expectedParams, &declaredFuncSlotSig.FuncPtrParams,
+                                            expectedParams, &declaredFuncSlotSig.FuncPtrParams.get(),
                                             &declaredFuncSlotSig, /*compareReturnOwnership*/ false))
                                         right = correctFn;
                                 if (auto* fn = llvm::dyn_cast<llvm::Function>(right))
@@ -17850,7 +17789,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 int expectedParams = (int)declaredFuncSlotSig.FuncPtrParams.size();
                                 llvm::Function* genericFn = compiler->GetFunctionForFuncPtr(
                                     genericFuncCallerName, expectedParams,
-                                    &declaredFuncSlotSig.FuncPtrParams, &declaredFuncSlotSig,
+                                    &declaredFuncSlotSig.FuncPtrParams.get(), &declaredFuncSlotSig,
                                     /*compareReturnOwnership*/ false);
                                 if (genericFn)
                                 {
@@ -18121,7 +18060,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                     ctorArg.IsBorrowed = movedContainerSlot
                                         ? false : initializerIsBorrowed;
                                     ctorArg.BorrowedOrigin = movedContainerSlot
-                                        ? std::string() : initializerSourceNV.BorrowedOrigin;
+                                        ? std::string() : initializerSourceNV.BorrowedOrigin.get();
                                     ctorArg.IsOwning = initializerSourceNV.IsOwning
                                         || movedContainerSlot
                                         || (initializerOwns && !initializerIsBorrowed);
@@ -20992,7 +20931,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
     }
 
 std::string MainListener::DescribeUniqueFieldOwner(const LLVMBackend::NamedVariable& nv) {
-        std::string field = nv.FieldName.empty() ? nv.TypeAndValue.VariableName : nv.FieldName;
+        std::string field = nv.FieldName.get().empty() ? nv.TypeAndValue.VariableName : nv.FieldName.get();
         std::string owner = nv.OwningStructName;
         if (owner.empty() && compilerLLVM)
             owner = SplitEnclosingStruct(compilerLLVM->GetCurrentFunctionName(), compilerLLVM);
@@ -21395,8 +21334,8 @@ void MainListener::RejectBorrowIntoUniqueField(const LLVMBackend::NamedVariable&
                                      antlr4::ParserRuleContext* ctx) {
         std::string src = rightNV.CallerName.empty() ? rightNV.BorrowedOrigin : rightNV.CallerName;
         std::string origin = !rightNV.BorrowedUniqueField.empty()
-            ? rightNV.BorrowedUniqueField
-            : (rightNV.BorrowedOrigin.empty() ? src : rightNV.BorrowedOrigin);
+            ? rightNV.BorrowedUniqueField.get()
+            : (rightNV.BorrowedOrigin.get().empty() ? src : rightNV.BorrowedOrigin.get());
         // The borrow aliases another `unique` field, so the source field's synthesized
         // destructor owns the pointee - storing it here would make two owners of one pointer.
         if (!rightNV.BorrowedUniqueField.empty() && rightNV.BorrowedUniqueFieldViaCall)
@@ -22874,7 +22813,7 @@ void MainListener::RetireAliasBorrowOnRebind(LLVMBackend* compiler,
         // A declared `alias` is a reference to its referent and stays borrowed after stores.
         if (destination.TypeAndValue.IsAlias) return;
         const std::string name = !destination.TypeAndValue.VariableName.empty()
-            ? destination.TypeAndValue.VariableName : destination.CallerName;
+            ? destination.TypeAndValue.VariableName : destination.CallerName.get();
         auto* live = compiler->FindLiveNamedVariable(name);
         if (live == nullptr || live->Storage != destination.Storage
             || !IsAliasBorrowLocalBinding(*live)) return;
@@ -22898,7 +22837,7 @@ bool MainListener::RejectAliasBorrowAdoption(
         if (right == nullptr || !BorrowAdoptionIsUnsound(compiler, rightNV)) return false;
 
         const std::string aliasName = rightNV.CallerName.empty()
-            ? SpellType(*compiler, rightNV.TypeAndValue) : rightNV.CallerName;
+            ? SpellType(*compiler, rightNV.TypeAndValue) : rightNV.CallerName.get();
         // Steer to '.copy()' only when the type has one; otherwise to the owner.
         if (compiler->IsCopyableType(compiler->ResolveTypeAlias(rightNV.TypeAndValue.TypeName)))
             LogErrorContext(ctx, std::format(
@@ -22961,7 +22900,7 @@ bool MainListener::RejectAliasStoreIntoField(
         }
 
         const std::string aliasName = rightNV.CallerName.empty()
-            ? SpellType(*compiler, rightNV.TypeAndValue) : rightNV.CallerName;
+            ? SpellType(*compiler, rightNV.TypeAndValue) : rightNV.CallerName.get();
         if (compiler->IsCopyableType(compiler->ResolveTypeAlias(rightNV.TypeAndValue.TypeName)))
             LogErrorContext(ctx, std::format(
                 "cannot store an 'alias' value '{}' into a field; it borrows storage it does not own "
@@ -23198,8 +23137,8 @@ void MainListener::CarryStackCharBufferBorrow(LLVMBackend::NamedVariable& destin
             return;
         destination.StackCharBufferBorrow = true;
         destination.StackCharBufferSource = !source.StackCharBufferSource.empty()
-            ? source.StackCharBufferSource
-            : !source.CallerName.empty() ? source.CallerName
+            ? source.StackCharBufferSource.get()
+            : !source.CallerName.get().empty() ? source.CallerName.get()
             : source.TypeAndValue.VariableName;
         destination.StackCharBufferScopeDepth = source.StackCharBufferScopeDepth != 0
             ? source.StackCharBufferScopeDepth : source.DeclarationScopeDepth;
@@ -23408,7 +23347,7 @@ LLVMBackend::NamedVariable MainListener::FinishAssignmentExpressionNamed(
             nv.StackCharBufferBorrow = true;
             if (nv.StackCharBufferSource.empty())
                 nv.StackCharBufferSource = !nv.CallerName.empty()
-                    ? nv.CallerName : nv.TypeAndValue.VariableName;
+                    ? nv.CallerName.get() : nv.TypeAndValue.VariableName;
             nv.StackCharBufferScopeDepth = nv.DeclarationScopeDepth;
         }
         if (nv.Primary != nullptr && (nv.TypeAndValue.IsAlias || nv.IsAliasBorrow))

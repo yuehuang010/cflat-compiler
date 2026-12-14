@@ -1096,7 +1096,7 @@ bool MainListener::DeduceStructuralBindings(const std::string& funcName,
         std::vector<std::pair<std::string, std::string>>& bindings)
 {
         const auto& tv = argument.TypeAndValue;
-        const auto& sourceTV = argument.HasOriginalArgumentType ? argument.OriginalArgumentType : tv;
+        const auto& sourceTV = argument.HasOriginalArgumentType ? argument.OriginalArgumentType.get() : tv;
         std::string mangled;
         if (paramStars == 0 && !paramView && !sourceTV.Pointer && sourceTV.IsFunctionPointer
             && !sourceTV.FuncPtrReturnTypeName.empty())
@@ -1125,7 +1125,7 @@ bool MainListener::DeduceStructuralBindings(const std::string& funcName,
             }
         }
         else
-            mangled = tv.TypeName.empty() ? argument.InferSourceTypeName : tv.TypeName;
+            mangled = tv.TypeName.empty() ? argument.InferSourceTypeName.get() : tv.TypeName;
         TypeSpelling argumentSpelling;
         if (mangled.empty() || !DemangleType(*compilerLLVM, mangled, argumentSpelling)) return false;
         // The parameter's own decoration is matched by overload scoring after instantiation;
@@ -1267,10 +1267,10 @@ MainListener::ArgumentTypeDeduction MainListener::DeduceArgumentTypeSpelling(
         bool& fromLiteral = result.fromLiteral;
         const auto& tv = argument.TypeAndValue;
         const auto& sourceTV = argument.HasOriginalArgumentType
-            ? argument.OriginalArgumentType : tv;
+            ? argument.OriginalArgumentType.get() : tv;
         // The call site drops TypeName for primitives, so the declared name arrives on
         // the side channel; the reference-kind flags are propagated either way.
-        const std::string base = tv.TypeName.empty() ? argument.InferSourceTypeName : tv.TypeName;
+        const std::string base = tv.TypeName.empty() ? argument.InferSourceTypeName.get() : tv.TypeName;
         // Const levels behind the argument's value; a type-only argument (constructor guide or
         // designated brace) has no value, so its declared const spelling stands in.
         auto storedConstLevels = [&]() -> uint32_t {
@@ -1606,7 +1606,7 @@ std::string MainListener::TryInferAndInstantiateFromArgsCandidate(const std::str
                 const auto& tv = argument.TypeAndValue;
                 // The call site drops TypeName for primitives, so the declared name arrives on
                 // the side channel; the reference-kind flags are propagated either way.
-                std::string base = tv.TypeName.empty() ? argument.InferSourceTypeName : tv.TypeName;
+                std::string base = tv.TypeName.empty() ? argument.InferSourceTypeName.get() : tv.TypeName;
                 bool declared = false;
                 bool fromLiteral = false;
                 std::string argType;
@@ -1616,7 +1616,7 @@ std::string MainListener::TryInferAndInstantiateFromArgsCandidate(const std::str
                     if (auto* assignment = argumentExpressions[argumentIndex - argumentOffset]->assignmentExpression())
                         literalIdentity = GenericLiteralExpressionIdentity(assignment,
                             argument.HasOriginalArgumentType
-                                ? argument.OriginalArgumentType.TypeName
+                                ? argument.OriginalArgumentType.get().TypeName
                                 : argument.TypeAndValue.TypeName);
                 // A `Box<T>` parameter binds T from the argument instance's own type argument.
                 if (nestedTypeBinding)
@@ -2138,8 +2138,8 @@ std::string MainListener::TryInferAndInstantiateFromArgs(const std::string& func
                 {
                     const std::string sourceType = !matched[i].TypeAndValue.TypeName.empty()
                         ? matched[i].TypeAndValue.TypeName
-                        : !matched[i].LiteralIdentity.empty() ? matched[i].LiteralIdentity
-                        : matched[i].InferSourceTypeName;
+                        : !matched[i].LiteralIdentity.empty() ? matched[i].LiteralIdentity.get()
+                        : matched[i].InferSourceTypeName.get();
                     // A callable parameter spells `<c_fn_ptr>` / `<closure_fat_ptr>`; its encoded name matches the argument.
                     const std::string targetType = i < candidate.parameterValues.size()
                         && (candidate.parameterValues[i].TypeName == "__c_fn_ptr"
@@ -2548,7 +2548,7 @@ std::string MainListener::DeduceDesignatedAggregateTemplate(const std::string& b
             std::string literal = arg.LiteralIdentity;
             if (literal.empty())
                 literal = GenericLiteralExpressionIdentity(expr, arg.HasOriginalArgumentType
-                    ? arg.OriginalArgumentType.TypeName : arg.TypeAndValue.TypeName);
+                    ? arg.OriginalArgumentType.get().TypeName : arg.TypeAndValue.TypeName);
             // The field binds exactly as a constructor parameter `T v` would bind the argument.
             const auto deduced = DeduceArgumentTypeSpelling(arg, literal, 0, false, false);
             const std::string& type = deduced.type;
@@ -2901,7 +2901,7 @@ LLVMBackend::TypeAndValue MainListener::BuildFuncPtrAliasType(CFlatParser::Funct
             uint32_t retConst = 0;
             tv.FuncPtrReturnTypeName = ResolveSigComponentConstCodegen(
                 fpSpec->typeSpecifier(), retPtr, retStars, retConst,
-                fpSpec->multiWordTypeSuffix(), aliasReturn, &tv.FuncPtrReturnAliasSpelling);
+                fpSpec->multiWordTypeSuffix(), aliasReturn, &tv.FuncPtrReturnAliasSpelling.mut());
             if (!retPtr)
                 if (const auto* nested = compilerLLVM->GetEncodedClosureType(tv.FuncPtrReturnTypeName))
                     tv.FuncPtrReturnFunctionType =

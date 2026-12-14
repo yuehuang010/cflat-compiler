@@ -293,8 +293,9 @@ bool LLVMBackend::RequestCxxBraceConstructor(
         auto record = cxxRecordEntries_.find(typeName);
         if (record == cxxRecordEntries_.end()) return false;
 
+        const auto pinnedMembers = record->second.members; // a nested request may store the record again
         const cflat_cinterop::RawCxxMember* selected = SelectCxxBraceMemberShape(
-            record->second.members, arguments.size(), braceArguments);
+            pinnedMembers, arguments.size(), braceArguments);
         // FWDBR: with no non-template constructor fitting, a constructor template (`T&&`, by-value `T`
         // or `const T&`) is the shape; arguments keep their category (KMPAREN) and clang picks it.
         // FWDTPL: a fitting template also counts when non-templates fit; `templateFits` spells the arguments.
@@ -442,7 +443,7 @@ bool LLVMBackend::RequestCxxBraceConstructor(
             if (brace.hasCxxClassElements || brace.elements.empty()) continue;
             bool anyList = false;
             bool anyArray = false;
-            for (const auto& member : record->second.members)
+            for (const auto& member : Pin(record->second.members))
             {
                 if (!fitsArity(member)) continue;
                 const std::string& parameter = member.paramTypes[brace.argumentIndex + 1];
@@ -471,7 +472,7 @@ bool LLVMBackend::RequestCxxBraceConstructor(
         if (!backedList.empty())
         {
             std::set<std::string> seen;
-            for (const auto& member : record->second.members)
+            for (const auto& member : Pin(record->second.members))
             {
                 if (!fitsArity(member)) continue;
                 SelectorCandidate candidate;
@@ -865,7 +866,7 @@ bool LLVMBackend::RequestCxxBraceConstructor(
                                                    && argumentValueType->isPointerTy())))
                     {
                         std::string pointee = arg.TypeAndValue.TypeName.empty()
-                            ? arg.InferSourceTypeName : arg.TypeAndValue.TypeName;
+            ? arg.InferSourceTypeName.get() : arg.TypeAndValue.TypeName;
                         if (arg.TypeAndValue.ValuePointerDepth() >= 3)
                             pointee.append(arg.TypeAndValue.ValuePointerDepth() - 1, '*');
                         else if (arg.TypeAndValue.ElemPointer) pointee += "*";
@@ -1059,7 +1060,7 @@ bool LLVMBackend::RequestCxxBraceConstructor(
                 };
                 if (backedList.empty() && !brace->hasCxxClassElements && !brace->elements.empty()
                     && CxxBraceElementsAllScalar(*brace))
-                    for (const auto& member : record->second.members)
+                    for (const auto& member : Pin(record->second.members))
                     {
                         if (!fitsArity(member)) continue;
                         if (rawIndex >= member.paramTypes.size())
@@ -1238,7 +1239,7 @@ bool LLVMBackend::RequestCxxBraceConstructor(
                         element));
                     const std::string param = "p" + std::to_string(flatParameterIndex++);
                     braceCall += brace->elements[element].CxxImportedLiteral.empty()
-                        ? param : brace->elements[element].CxxImportedLiteral;
+                    ? param : brace->elements[element].CxxImportedLiteral.get();
                 }
                 braceCall += "}";
                 callArguments.push_back(std::move(braceCall));
@@ -1324,8 +1325,8 @@ bool LLVMBackend::RequestCxxBraceConstructor(
                     const NamedVariable& argument = arguments[i];
                     // FWDBR r7: a call-form argument keeps its source pointer type in OriginalArgumentType.
                     const TypeAndValue& pointerType = argument.TypeAndValue.TypeName.empty()
-                            && argument.HasOriginalArgumentType && argument.OriginalArgumentType.Pointer
-                        ? argument.OriginalArgumentType : argument.TypeAndValue;
+                    && argument.HasOriginalArgumentType && argument.OriginalArgumentType.get().Pointer
+                    ? argument.OriginalArgumentType.get() : argument.TypeAndValue;
                     std::string pointerSpelling;
                     if (pointerType.TypeName.empty())
                     {
@@ -2163,7 +2164,7 @@ std::string LLVMBackend::CxxImportedConstantLiteral(const NamedVariable& element
             std::string enumSpelling;
             if (!CxxSpellingForCflatType(tv.TypeName, enumSpelling)) return {};
             const std::string backingName = tv.EnumBacking.empty()
-                ? GetEnumBackingType(enumName) : tv.EnumBacking;
+                ? GetEnumBackingType(enumName) : tv.EnumBacking.get();
             if (backingName.empty()) return {};
             TypeAndValue backingType;
             backingType.TypeName = backingName;
@@ -2538,12 +2539,12 @@ bool LLVMBackend::SpellCxxBraceDeferredConstruction(const NamedVariable& constru
                         std::string typeName;
                         if (argumentType.Pointer)
                             typeName = !argument.InferSourceTypeName.empty()
-                                ? argument.InferSourceTypeName
+                    ? argument.InferSourceTypeName.get()
                                 : DeclaredPrimitiveIdentityForCxxArgument(argument, valueType);
                         else
                         {
                             typeName = !argument.LiteralIdentity.empty()
-                                ? argument.LiteralIdentity
+                    ? argument.LiteralIdentity.get()
                                 : CxxArithIdentityForArgument(argument, valueType);
                             if (typeName.empty())
                                 typeName = DeclaredPrimitiveIdentityForCxxArgument(argument, valueType);
@@ -2656,11 +2657,11 @@ bool LLVMBackend::SpellCxxBraceDeferredConstruction(const NamedVariable& constru
                 llvm::Type* valueType = argument.Primary != nullptr
                     ? argument.Primary->getType() : argument.BaseType;
                 if (typeName.empty() && argType.Pointer)
-                    typeName = !argument.InferSourceTypeName.empty() ? argument.InferSourceTypeName
+                    typeName = !argument.InferSourceTypeName.empty() ? argument.InferSourceTypeName.get()
                         : DeclaredPrimitiveIdentityForCxxArgument(argument, valueType);
                 if (typeName.empty() && !argType.Pointer)
                 {
-                    typeName = !argument.LiteralIdentity.empty() ? argument.LiteralIdentity
+                    typeName = !argument.LiteralIdentity.empty() ? argument.LiteralIdentity.get()
                         : DeclaredPrimitiveIdentityForCxxArgument(argument, valueType);
                     if (typeName.empty()) typeName = argument.InferSourceTypeName;
                     if (typeName.empty() && valueType != nullptr)
@@ -4028,7 +4029,7 @@ bool LLVMBackend::EmitCxxBraceElementToSlot(const NamedVariable& source,
                 llvm::Type* valueType = argument.Primary != nullptr
                     ? argument.Primary->getType() : argument.BaseType;
                     std::string inferred = !argument.LiteralIdentity.empty()
-                        ? argument.LiteralIdentity : CxxArithIdentityForArgument(argument, valueType);
+                    ? argument.LiteralIdentity.get() : CxxArithIdentityForArgument(argument, valueType);
                     if (inferred.empty())
                         inferred = DeclaredPrimitiveIdentityForCxxArgument(argument, valueType);
                 if (!inferred.empty()) argument.TypeAndValue.TypeName = std::move(inferred);
@@ -4114,7 +4115,7 @@ bool LLVMBackend::CxxCtorHasConstScalarReference(
         if (auto raw = cxxRecordEntries_.find(typeName); raw != cxxRecordEntries_.end())
         {
             if (!raw->second.ctorTemplates.empty()) return false;
-            for (const auto& member : raw->second.members)
+            for (const auto& member : Pin(raw->second.members))
                 if (member.kind == cflat_cinterop::RawCxxMember::Constructor && member.variadic) return false;
         }
         auto enumIdentity = [&](const TypeAndValue& t) {
@@ -4359,7 +4360,7 @@ std::string LLVMBackend::CxxCtorSelectedNarrowingError(const std::string& typeNa
         if (info->hasCtorTemplate || (raw != cxxRecordEntries_.end() && !raw->second.ctorTemplates.empty()))
             return floatToIntegerOnly ? std::string() : CxxCtorTemplatePickNarrowingError(typeName, argVars);
         if (raw == cxxRecordEntries_.end()) return {};
-        for (const auto& member : raw->second.members)
+        for (const auto& member : Pin(raw->second.members))
             if (member.kind == cflat_cinterop::RawCxxMember::Constructor
                 && (member.variadic || member.requiresConstructorWrapper))
                 return {};
@@ -4458,7 +4459,7 @@ std::string LLVMBackend::CxxCtorSelectedNarrowingError(const std::string& typeNa
                 continue;
             const std::string from = !best->ranks[i].from.empty() ? best->ranks[i].from
                 : !argVars[i].TypeAndValue.TypeName.empty() ? argVars[i].TypeAndValue.TypeName
-                : argVars[i].LiteralIdentity;
+                    : argVars[i].LiteralIdentity.get();
             return std::format("constructor that C++ selects for these arguments narrows argument {} "
                                "from '{}' to '{}' (no implicit narrowing at a call); cast it explicitly",
                                i + 1, DisplayTypeNameForDiagnostic(from), param.TypeName);
@@ -4504,7 +4505,7 @@ bool LLVMBackend::HasHiddenScalarCxxConstructor(const std::string& typeName,
         };
         bool hidden = false;
         bool visible = false;
-        for (const auto& member : record->second.members)
+        for (const auto& member : Pin(record->second.members))
         {
             if (!fitsArity(member)) continue;
             // Protected is hidden too: a CFlat call site is never inside a derived class.
@@ -4611,7 +4612,7 @@ bool LLVMBackend::CxxConstructorNeedsClangResolution(
                 for (size_t i = 0; i < argVars->size(); ++i)
                 {
                     if (!IsCxxNullTypedArgument((*argVars)[i])) continue;
-                    for (const auto& member : raw->second.members)
+                    for (const auto& member : Pin(raw->second.members))
                         if (member.kind == cflat_cinterop::RawCxxMember::Constructor
                             && !member.isDeleted && member.paramTypes.size() == argVars->size() + 1
                             && IsCxxConstRefToPointerSpelling(member.paramTypes[i + 1]))
@@ -4774,7 +4775,7 @@ bool LLVMBackend::CxxConstructorNeedsClangResolution(
                 symbol.UniqueName = selected->linkageName;
                 symbol.Parameters = selected->params;
                 // A literal's lowered width is not its C++ type (`5` is int even when it lowers as i8).
-                const std::string have = !arg.LiteralIdentity.empty() ? arg.LiteralIdentity
+        const std::string have = !arg.LiteralIdentity.empty() ? arg.LiteralIdentity.get()
                                                                        : IntegerArgumentIdentity(arg, true);
                 const std::string wanted = ResolveTypeAlias(CxxIntegerParameterIdentity(symbol, index, want));
                 return !have.empty() && !wanted.empty()
@@ -4904,7 +4905,7 @@ bool LLVMBackend::CxxConstructorNeedsClangResolution(
         // The normal constructor projection omits C ellipsis constructors. If this call supplies
         // arguments beyond a public variadic constructor's fixed parameters, let clang rank it.
         if (auto raw = cxxRecordEntries_.find(typeName); raw != cxxRecordEntries_.end())
-            for (const auto& member : raw->second.members)
+            for (const auto& member : Pin(raw->second.members))
                 if (member.kind == cflat_cinterop::RawCxxMember::Constructor
                     && member.variadic && !member.isDeleted
                     && member.access == cflat_cinterop::AccessPublic)
@@ -5128,9 +5129,9 @@ bool LLVMBackend::RequestCxxVariadicConstructor(
         {
             const TypeAndValue& type = arg.TypeAndValue;
             appendKeyString(type.TypeName);
-            appendKeyString(arg.InferSourceTypeName);
-            appendKeyString(arg.LiteralIdentity);
-            appendKeyString(arg.CxxArithIdentity);
+        appendKeyString(arg.InferSourceTypeName.get());
+        appendKeyString(arg.LiteralIdentity.get());
+        appendKeyString(arg.CxxArithIdentity.get());
             appendKeyInt(type.Pointer);
             appendKeyInt(type.ElemPointer);
             appendKeyInt(type.PointerDepth);
@@ -5184,7 +5185,7 @@ bool LLVMBackend::RequestCxxVariadicConstructor(
                     record = cxxRecordEntries_.find(name.substr(0, specialization));
             }
             if (record != cxxRecordEntries_.end())
-                for (const auto& member : record->second.members)
+                for (const auto& member : Pin(record->second.members))
                     if (member.kind == cflat_cinterop::RawCxxMember::Constructor
                         && (member.variadic || member.requiresConstructorWrapper)
                         && member.access == cflat_cinterop::AccessPublic)
@@ -5271,7 +5272,7 @@ bool LLVMBackend::RequestCxxVariadicConstructor(
             std::string type = CxxUnnamedEnumAliasForArgument(arg);
             if (type.empty())
                 type = !arg.LiteralIdentity.empty()
-                    ? arg.LiteralIdentity : arg.TypeAndValue.TypeName;
+                ? arg.LiteralIdentity.get() : arg.TypeAndValue.TypeName;
             bool pointer = arg.TypeAndValue.Pointer;
             const bool fixedArray = IsCxxFixedArrayArgument(arg);
             llvm::Type* valueType = arg.Primary != nullptr ? arg.Primary->getType() : arg.BaseType;
@@ -5362,11 +5363,11 @@ bool LLVMBackend::RequestCxxVariadicConstructor(
         const auto nullConstantSpelling = [&](const NamedVariable& arg) -> std::string {
             if (!IsNullPointerConstantArgument(arg, true)) return {};
             return CxxZeroLiteralSpelling(arg.IsCxxMacroGlobal ? arg.TypeAndValue.TypeName
-                                                               : arg.LiteralIdentity);
+            : arg.LiteralIdentity.get());
         };
         const auto declaredPointerType = [&](const NamedVariable& arg) {
             TypeAndValue type = arg.HasOriginalArgumentType
-                ? arg.OriginalArgumentType : arg.TypeAndValue;
+            ? arg.OriginalArgumentType.get() : arg.TypeAndValue;
             auto restoreDeclaredCv = [&](const TypeAndValue& declared) {
                 if (!type.Pointer || !declared.Pointer
                     || type.ValuePointerDepth() != declared.ValuePointerDepth())
@@ -5714,7 +5715,7 @@ bool LLVMBackend::RequestCxxVariadicConstructor(
                         raw = cxxRecordEntries_.find(name.substr(0, specialization));
                 }
                 if (raw == cxxRecordEntries_.end()) { mirrorOk = false; return; }
-                for (const auto& c : raw->second.members)
+                for (const auto& c : Pin(raw->second.members))
                 {
                     if (c.kind != cflat_cinterop::RawCxxMember::Constructor) continue;
                     // A copy/move constructor only takes a scalar through a user-defined
@@ -6103,7 +6104,7 @@ bool LLVMBackend::RequestCxxOperatorArrow(const std::string& typeName, std::stri
             auto findMember = [&](const auto& candidate)
                 -> const cflat_cinterop::RawCxxMember* {
                 if (candidate == cxxRecordEntries_.end()) return nullptr;
-                for (const auto& member : candidate->second.members)
+                for (const auto& member : Pin(candidate->second.members))
                     if (member.kind == cflat_cinterop::RawCxxMember::Instance
                         && member.name == "operator->"
                         && member.access == cflat_cinterop::AccessPublic)
@@ -6806,6 +6807,8 @@ bool LLVMBackend::RequestCxxForeignType(const std::string& cflatName, const std:
             + CxxFailureGroupsContentKey()
             + CxxRequestGroupsContentKey(group, "TCG", cxxSpelling)
             + CxxRejectedOwnerProbesKey(group);
+        // Only an owner probe is refused for its declaring group: a plain request for the type binds it.
+        const std::string ownerRefusalKey = negativeKey + "|OWNER";
         const std::string scalarKey = probeKey + "|TYPEDEF";
         auto bindScalarTypedef = [&](const std::string& spelling) {
             TypeAndValue mapped;
@@ -7036,8 +7039,11 @@ bool LLVMBackend::RequestCxxForeignType(const std::string& cflatName, const std:
         {
             CFileSigCacheEntry negative;
             std::string negativeMiss;
-            if (TryLoadCxxTypeRequestCache(group, negativeKey, /*emitDefinitions*/ false, negative,
-                                           negativeMiss, /*allowDisk*/ true)
+            if ((TryLoadCxxTypeRequestCache(group, negativeKey, /*emitDefinitions*/ false, negative,
+                                            negativeMiss, /*allowDisk*/ true)
+                 || (ownershipProbe
+                     && TryLoadCxxTypeRequestCache(group, ownerRefusalKey, /*emitDefinitions*/ false,
+                                                   negative, negativeMiss, /*allowDisk*/ true)))
                 && negative.macros.size() == 1 && negative.macros.front().name == kNegativeCxxRequestMarker)
             {
                 if (negative.macros.front().file == kCxxAllDefaultTemplateRetry)
@@ -7071,8 +7077,9 @@ bool LLVMBackend::RequestCxxForeignType(const std::string& cflatName, const std:
                 std::cout << std::format("[verbose] C++ owner probe '{}' refused, {} TU state\n",
                                          cxxSpelling, stage1LeftState ? "left" : "left no");
             negative.macros.push_back(std::move(marker));
-            StoreCxxTypeRequestCache(group, negativeKey, /*emitDefinitions*/ false,
-                                     std::move(negative), /*allowDisk*/ true, nullptr);
+            StoreCxxTypeRequestCache(group, why == kCxxOwnershipProbeRejected ? ownerRefusalKey : negativeKey,
+                                     /*emitDefinitions*/ false, std::move(negative), /*allowDisk*/ true,
+                                     nullptr);
             return fail(std::move(why));
         };
 
@@ -7334,8 +7341,8 @@ bool LLVMBackend::RequestCxxForeignType(const std::string& cflatName, const std:
             if (probeTarget == nullptr)
                 return fail(std::format("C++ type '{}' was not present in its request result",
                                         cxxSpelling));
-            // Decided per analysis from the import set; the clang probe itself is still cached
-            // (memory only), so a re-analysis rejects this candidate without re-parsing its group.
+            // Decided per analysis from the import set. The probe result is cached in memory and the
+            // refusal on disk under ownerRefusalKey, so neither re-parses this group.
             const bool ownershipRejected = ownershipProbe
                 && CxxDeclaringFileBelongsToOtherImportGroup(probeTarget->file);
 
@@ -7368,7 +7375,10 @@ bool LLVMBackend::RequestCxxForeignType(const std::string& cflatName, const std:
                                              : rejectClangErrors && !probe.firstError.empty()
                                                  ? "rejected clang error" : nullptr);
             }
-            if (ownershipRejected) return fail(kCxxOwnershipProbeRejected);
+            // The verdict depends on the import set, which the key covers: served warm like any refusal.
+            if (ownershipRejected)
+                return cached ? fail(kCxxOwnershipProbeRejected)
+                              : failDeterministic(kCxxOwnershipProbeRejected);
 
             cflat_cinterop::ExtractResult raw;
             if (needDefinitions)
@@ -7695,7 +7705,8 @@ bool LLVMBackend::RequestCxxForeignType(const std::string& cflatName, const std:
                             updated->second.refusedMembers.erase(memberName);
                         RegisterCxxClassMembers(rebound, fileForCxxRequest, memberName);
                     }
-                    cxxRecordEntries_[known->second] = rebound;
+                    const auto stored = cxxRecordEntries_.insert_or_assign(known->second, rebound).first;
+                    cxxRecordsToIndex_.push_back(&stored->first);
                 }
                 return true;
             }

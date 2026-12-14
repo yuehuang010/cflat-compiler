@@ -20,7 +20,7 @@ std::string OverrideParamSpelling(const cflat_cinterop::RawCxxMember& raw, size_
 
 std::string OverrideRetSpelling(const cflat_cinterop::RawCxxMember& raw)
 {
-    return raw.overrideRetType.empty() ? raw.retType : raw.overrideRetType;
+    return raw.overrideRetType.empty() ? raw.retType : raw.overrideRetType.get();
 }
 
 struct AggregateTypeScopeGuard
@@ -95,10 +95,12 @@ void MainListener::PrepareLaterCppStructDefinitions(
     auto current = std::find(siblings.begin(), siblings.end(), external);
     if (current == siblings.end())
         return;
+    // Only ParseStructDefinition below changes the answer inside this loop.
+    std::optional<std::unordered_set<std::string>> tentativeNames;
     for (++current; current != siblings.end(); ++current)
     {
         auto* future = (*current)->structDefinition();
-        if (future == nullptr)
+        if (future == nullptr || preparsedCppStructDefinitions_.contains(future))
             continue;
         const auto annotations = ExtractAnnotations(future->annotationList());
         const bool isCppStruct = !BaseClauseIdentifiers(future).empty()
@@ -109,11 +111,12 @@ void MainListener::PrepareLaterCppStructDefinitions(
             : namespaceName + "." + future->directDeclarator()->getText();
         if (!isCppStruct)
             continue;
-        if (!compiler->HasTentativeCxxTypeFor(futureName))
+        if (!tentativeNames) tentativeNames = compiler->TentativeCxxTypeNames();
+        if (!tentativeNames->contains(futureName))
             continue;
-        if (!preparsedCppStructDefinitions_.insert(future).second)
-            continue;
+        preparsedCppStructDefinitions_.insert(future);
         ParseStructDefinition(future, {}, namespaceName);
+        tentativeNames.reset();
     }
 }
 
@@ -2977,7 +2980,7 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
             // so that alloca/sizeof work correctly (e.g. when passed via interface).
             if (structType->isOpaque())
                 structType->setBody(llvm::ArrayRef<llvm::Type*>());
-            compiler->FlushPendingFunctionDeclarations();
+            compiler->FlushPendingFunctionDeclarations(false);
         }
         RecheckPendingNontrivialCxxUnionMembers(structName);
         if (deferBodiesForIncompleteTypeArgument)
@@ -4489,7 +4492,7 @@ std::vector<std::string> MainListener::LockSetAliases(const std::string& canonic
 
 std::string MainListener::GuardLockKey(const LLVMBackend::TypeAndValue& tv) {
         const std::string& parent = tv.ParentVariableName;
-        return parent.empty() ? tv.GuardedBy : parent + "." + tv.GuardedBy;
+        return parent.empty() ? tv.GuardedBy.get() : parent + "." + tv.GuardedBy.get();
     }
 
 const LockMode* MainListener::FindHeldGuard(const std::string& receiverPath, const std::string& guard,
@@ -4569,13 +4572,13 @@ void MainListener::CheckGuardedWrite(antlr4::ParserRuleContext* ctx, const LLVMB
         if (guard.empty()) return;
 
         std::string key = target.GuardLockKey.empty()
-            ? GuardLockKey(target.TypeAndValue) : target.GuardLockKey;
+            ? GuardLockKey(target.TypeAndValue) : target.GuardLockKey.get();
         auto it = currentLockSet.find(key);
         if (it == currentLockSet.end()) return;
         if (it->second == LockMode::Exclusive) return;
 
         const std::string& name = target.FieldName.empty()
-            ? target.TypeAndValue.VariableName : target.FieldName;
+            ? target.TypeAndValue.VariableName : target.FieldName.get();
         if (it->second == LockMode::Optimistic)
             LogErrorContext(ctx, std::format(
                 "Field '{}' is guarded by '{}': cannot write it inside an optimistic read of '{}'.",
@@ -4774,12 +4777,12 @@ void MainListener::RejectIfProgramMemberSlotTaken(CFlatParser::ProgramDefinition
                 for (const auto& sym : it->second)
                 {
                     if (sym.Parameters.size() != params.size()
-                        || sym.ReturnType.ToUniqueString(*compiler) != returnType.ToUniqueString(*compiler))
+                        || !sym.ReturnType.SameUniqueString(returnType, *compiler))
                         continue;
                     bool sameExceptMove = true;
                     for (size_t i = 0; i < params.size(); i++)
                     {
-                        if (sym.Parameters[i].ToUniqueString(*compiler) != params[i].ToUniqueString(*compiler)
+                        if (!sym.Parameters[i].SameUniqueString(params[i], *compiler)
                             || (i == params.size() - 1 && sym.Parameters[i].IsMove))
                         {
                             sameExceptMove = false;
@@ -5931,7 +5934,7 @@ void MainListener::ParseImportedProgramDefinition(const std::string& name) {
             onStdoutField.VariableName          = "onStdout";
             onStdoutField.IsFunctionPointer     = true;
             onStdoutField.FuncPtrReturnTypeName = "void";
-            onStdoutField.FuncPtrParams         = {{"char", true}, {"int", false}};
+            onStdoutField.FuncPtrParams.mut()         = {{"char", true}, {"int", false}};
             declList.push_back(onStdoutField);
 
             LLVMBackend::DeclTypeAndValue onStdinField;
@@ -5946,7 +5949,7 @@ void MainListener::ParseImportedProgramDefinition(const std::string& name) {
             onStdinReturnField.VariableName          = "onStdinReturn";
             onStdinReturnField.IsFunctionPointer     = true;
             onStdinReturnField.FuncPtrReturnTypeName = "void";
-            onStdinReturnField.FuncPtrParams         = {{"char", true}};
+            onStdinReturnField.FuncPtrParams.mut()         = {{"char", true}};
             declList.push_back(onStdinReturnField);
 
             LLVMBackend::DeclTypeAndValue stopSrcField;
@@ -6007,7 +6010,7 @@ void MainListener::ParseImportedProgramDefinition(const std::string& name) {
         auto* structType = compiler->CreateStructType(name, declList);
         if (structType->isOpaque())
             structType->setBody(llvm::ArrayRef<llvm::Type*>());
-        compiler->FlushPendingFunctionDeclarations();
+        compiler->FlushPendingFunctionDeclarations(false);
 
         // Create default constructor
         {
@@ -6280,7 +6283,7 @@ void MainListener::ParseProgramDefinition(CFlatParser::ProgramDefinitionContext*
             onStdoutField.VariableName          = "onStdout";
             onStdoutField.IsFunctionPointer     = true;
             onStdoutField.FuncPtrReturnTypeName = "void";
-            onStdoutField.FuncPtrParams         = {{"char", true}, {"int", false}};
+            onStdoutField.FuncPtrParams.mut()         = {{"char", true}, {"int", false}};
             declList.push_back(onStdoutField);
 
             LLVMBackend::DeclTypeAndValue onStdinField;
@@ -6295,7 +6298,7 @@ void MainListener::ParseProgramDefinition(CFlatParser::ProgramDefinitionContext*
             onStdinReturnField.VariableName          = "onStdinReturn";
             onStdinReturnField.IsFunctionPointer     = true;
             onStdinReturnField.FuncPtrReturnTypeName = "void";
-            onStdinReturnField.FuncPtrParams         = {{"char", true}};
+            onStdinReturnField.FuncPtrParams.mut()         = {{"char", true}};
             declList.push_back(onStdinReturnField);
 
             LLVMBackend::DeclTypeAndValue stopSrcField;
@@ -6359,7 +6362,7 @@ void MainListener::ParseProgramDefinition(CFlatParser::ProgramDefinitionContext*
         auto* structType = compiler->CreateStructType(name, declList);
         if (structType->isOpaque())
             structType->setBody(llvm::ArrayRef<llvm::Type*>());
-        compiler->FlushPendingFunctionDeclarations();
+        compiler->FlushPendingFunctionDeclarations(false);
 
         // Create default constructor (same pattern as ParseStructDefinition)
         {
@@ -7046,7 +7049,7 @@ void MainListener::ParseClassDefinition(CFlatParser::ClassDefinitionContext* ctx
         // so that alloca/sizeof work correctly (e.g. when passed via interface).
         if (structType->isOpaque())
             structType->setBody(llvm::ArrayRef<llvm::Type*>());
-        compiler->FlushPendingFunctionDeclarations();
+        compiler->FlushPendingFunctionDeclarations(false);
         RecheckPendingNontrivialCxxUnionMembers(structName);
         if (deferBodiesForIncompleteTypeArgument)
             for (const auto& field : declList)

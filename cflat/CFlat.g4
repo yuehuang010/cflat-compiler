@@ -33,13 +33,14 @@
 
 grammar CFlat;
 
-options { contextSuperClass = CFlatRuleContext; }
+options { contextSuperClass = CFlatRuleContext; superClass = CFlatParserBase; }
 
 // Never produced by the lexer: the post-parse normalizer (LLVMBackend.cpp) retypes a `<` that
 // opened a misparsed generic argument list to this, so a re-parse can only read it as relational.
 tokens { RelationalLess }
 
 @parser::header {
+#include "CFlatParserBase.h"
 #include "CFlatRuleContext.h"
 }
 

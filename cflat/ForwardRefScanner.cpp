@@ -47,7 +47,7 @@ std::string ForwardRefScanner::ResolveTupleTypeSpecifier(
         for (auto* parent = tupleSpec->parent; parent != nullptr; parent = parent->parent)
             if (auto* function = RuleAs<CFlatParser::FunctionDefinitionContext>(parent))
             {
-                const auto localEnumNames = CollectFunctionLocalEnumNames(function);
+                const auto& localEnumNames = FunctionLocalEnumNames(function);
                 if (parentType != nullptr
                     && TypeSpecifierNamesFunctionLocalEnum(parentType, localEnumNames))
                     return tupleName;
@@ -102,7 +102,7 @@ TupleTypeElementResolveContext ForwardRefScanner::TupleTypeElementContext(
         for (antlr4::tree::ParseTree* parent = site; parent != nullptr; parent = parent->parent)
             if (auto* function = RuleAs<CFlatParser::FunctionDefinitionContext>(parent))
             {
-                localTypes = CollectFunctionLocalEnumNames(function);
+                localTypes = FunctionLocalEnumNames(function);
                 break;
             }
         return TupleTypeElementResolveContext{
@@ -173,7 +173,7 @@ std::string ForwardRefScanner::ResolveTupleTypeElementSpecifier(
             for (antlr4::tree::ParseTree* parent = typeSpec; parent != nullptr; parent = parent->parent)
                 if (auto* function = RuleAs<CFlatParser::FunctionDefinitionContext>(parent))
                 {
-                    if (CollectFunctionLocalEnumNames(function).count(base) != 0) return base;
+                    if (FunctionLocalEnumNames(function).count(base) != 0) return base;
                     break;
                 }
             if (std::string scannedEnum = compiler->ResolveScannedEnumTypeName(base);
@@ -1337,17 +1337,19 @@ void ForwardRefScanner::ScanFunctionDefinition(CFlatParser::FunctionDefinitionCo
                     if (auto* compound = RuleAs<CFlatParser::CompoundStatementContext>(ancestor))
                     {
                         auto* items = compound->blockItemList();
-                        const size_t itemCount = items != nullptr ? items->blockItem().size() : 0;
+                        const auto blockItems = items != nullptr ? items->blockItem()
+                            : std::vector<CFlatParser::BlockItemContext*>{};
+                        const size_t itemCount = blockItems.size();
                         size_t currentIndex = itemCount;
                         for (size_t i = 0; i < itemCount; ++i)
-                            if (isWithin(loop, items->blockItem()[i]))
+                            if (isWithin(loop, blockItems[i]))
                             {
                                 currentIndex = i;
                                 break;
                             }
                         for (size_t i = 0; i < currentIndex; ++i)
                         {
-                            auto* declaration = items->blockItem()[i]->declaration();
+                            auto* declaration = blockItems[i]->declaration();
                             if (declaration == nullptr || declaration->initDeclaratorList() == nullptr)
                                 continue;
                             for (auto* init : declaration->initDeclaratorList()->initDeclarator())
@@ -1850,6 +1852,7 @@ void ForwardRefScanner::FinalizeViewFieldMoveInference()
                 continue;
             for (size_t i = 0; i < function.Parameters.size(); ++i)
                 function.Parameters[i].ViewFieldMovePaths = entry.Parameters[i].ViewFieldMovePaths;
+            compilerLLVM->NoteViewFieldMoves(functions->first, function.Parameters);
             return;
         }
     };
@@ -1867,7 +1870,8 @@ void ForwardRefScanner::FinalizeViewFieldMoveInference()
             for (const auto& param : entry.Parameters) before += param.ViewFieldMovePaths.size();
             auto* body = entry.Definition != nullptr
                 ? entry.Definition->compoundStatement() : nullptr;
-            InferViewFieldMovePaths(body, body, compilerLLVM, entry.Parameters, evalIfConst);
+            if (BodyMayMoveViewField(body, compilerLLVM))
+                InferViewFieldMovePaths(body, body, compilerLLVM, entry.Parameters, evalIfConst);
             size_t after = 0;
             for (const auto& param : entry.Parameters) after += param.ViewFieldMovePaths.size();
             changed = changed || after != before;
@@ -2170,8 +2174,9 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
                                 parameter->declarator()->directDeclarator());
                             !name.empty()) parameterNames.insert(std::move(name));
             bool sawReturn = false;
-            bool known = !containsArrayViewCast(function->compoundStatement())
-                && !containsCallExpression(function->compoundStatement());
+            // Most bodies hold a call, found early; the return scan only serves one still `known`.
+            bool known = !containsCallExpression(function->compoundStatement())
+                && !containsArrayViewCast(function->compoundStatement());
             auto inspectReturns = [&](auto&& inspect, antlr4::tree::ParseTree* body) -> void {
                 if (body == nullptr) return;
                 if (auto* jump = RuleAs<CFlatParser::JumpStatementContext>(body);
@@ -2194,7 +2199,7 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
                 }
                 for (antlr4::tree::ParseTree* child : body->children) inspect(inspect, child);
             };
-            inspectReturns(inspectReturns, function->compoundStatement());
+            if (known) inspectReturns(inspectReturns, function->compoundStatement());
             if (!sawReturn) known = false;
             const std::string key = std::format("{}#{}", functionName, parameterCount);
             auto [entry, inserted] = knownArrayViewReturnFunctions.try_emplace(key, known);
@@ -2220,8 +2225,19 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
         std::unordered_map<std::string, size_t> DeclarationItem;
         std::unordered_map<std::string, const void*> LocalDeclarator;
         std::unordered_map<std::string, std::string> StaticDeclarator;
-        std::unordered_map<antlr4::tree::ParseTree*, size_t> ItemIndex;
+        std::unordered_map<const antlr4::tree::ParseTree*, size_t> ItemIndex;
         std::vector<bool> ReturnBeforeItem;
+
+        // Index of the block item that holds `site`, or SIZE_MAX.
+        size_t ItemOf(const antlr4::tree::ParseTree* site) const
+        {
+            for (auto* node = site; node != nullptr; node = node->parent)
+            {
+                if (auto item = ItemIndex.find(node); item != ItemIndex.end()) return item->second;
+                if (RuleAs<CFlatParser::FunctionDefinitionContext>(node) != nullptr) break;
+            }
+            return SIZE_MAX;
+        }
     };
     using CompoundScopeTable = std::unordered_map<
         CFlatParser::CompoundStatementContext*, CompoundScopeInfo>;
@@ -2247,11 +2263,10 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
                 auto scope = compoundScopes.find(compound);
                 if (scope != compoundScopes.end())
                 {
-                    auto childItem = scope->second.ItemIndex.find(assignment);
                     auto declaration = scope->second.DeclarationItem.find(name);
-                    if (childItem != scope->second.ItemIndex.end()
-                        && declaration != scope->second.DeclarationItem.end()
-                        && declaration->second < childItem->second)
+                    const size_t childItem = declaration != scope->second.DeclarationItem.end()
+                        ? scope->second.ItemOf(assignment) : SIZE_MAX;
+                    if (childItem != SIZE_MAX && declaration->second < childItem)
                         return true;
                 }
             }
@@ -2303,11 +2318,10 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
                 auto scope = compoundScopes.find(compound);
                 if (scope != compoundScopes.end())
                 {
-                    auto childItem = scope->second.ItemIndex.find(assignment);
                     auto declaration = scope->second.DeclarationItem.find(name);
-                    if (childItem != scope->second.ItemIndex.end()
-                        && declaration != scope->second.DeclarationItem.end()
-                        && declaration->second < childItem->second)
+                    const size_t childItem = declaration != scope->second.DeclarationItem.end()
+                        ? scope->second.ItemOf(assignment) : SIZE_MAX;
+                    if (childItem != SIZE_MAX && declaration->second < childItem)
                     {
                         auto declarator = scope->second.StaticDeclarator.find(name);
                         return declarator == scope->second.StaticDeclarator.end()
@@ -2361,11 +2375,10 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
                 auto scope = compoundScopes.find(compound);
                 if (scope != compoundScopes.end())
                 {
-                    auto childItem = scope->second.ItemIndex.find(site);
                     auto declaration = scope->second.DeclarationItem.find(name);
-                    if (childItem != scope->second.ItemIndex.end()
-                        && declaration != scope->second.DeclarationItem.end()
-                        && declaration->second < childItem->second)
+                    const size_t childItem = declaration != scope->second.DeclarationItem.end()
+                        ? scope->second.ItemOf(site) : SIZE_MAX;
+                    if (childItem != SIZE_MAX && declaration->second < childItem)
                     {
                         auto local = scope->second.LocalDeclarator.find(name);
                         return LocalBinding{ local == scope->second.LocalDeclarator.end()
@@ -2510,22 +2523,13 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
                 auto* items = compound->blockItemList();
                 if (items != nullptr)
                 {
-                    auto mapItemNodes = [&](auto&& mapSelf, antlr4::tree::ParseTree* child,
-                                            size_t itemIndex) -> void {
-                        if (child == nullptr) return;
-                        if (RuleAs<CFlatParser::AssignmentExpressionContext>(child) != nullptr
-                            || RuleAs<CFlatParser::InitDeclaratorContext>(child) != nullptr
-                            || RuleAs<CFlatParser::PostfixExpressionContext>(child) != nullptr)
-                            info.ItemIndex.try_emplace(child, itemIndex);
-                        for (antlr4::tree::ParseTree* descendant : child->children)
-                            mapSelf(mapSelf, descendant, itemIndex);
-                    };
                     bool sawReturn = false;
-                    for (size_t i = 0; i < items->blockItem().size(); ++i)
+                    const auto blockItems = items->blockItem();
+                    for (size_t i = 0; i < blockItems.size(); ++i)
                     {
-                        auto* item = items->blockItem()[i];
+                        auto* item = blockItems[i];
                         info.ReturnBeforeItem.push_back(sawReturn);
-                        mapItemNodes(mapItemNodes, item, i);
+                        info.ItemIndex.emplace(item, i);
                         auto* statement = item->statement();
                         if (statement != nullptr && statement->jumpStatement() != nullptr
                             && statement->jumpStatement()->Return() != nullptr)
@@ -2666,10 +2670,8 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
                 {
                     auto scope = compoundScopes.find(compound);
                     if (scope == compoundScopes.end()) continue;
-                    auto item = scope->second.ItemIndex.find(assignment);
-                    if (item != scope->second.ItemIndex.end()
-                        && item->second < scope->second.ReturnBeforeItem.size()
-                        && scope->second.ReturnBeforeItem[item->second]) return true;
+                    const size_t item = scope->second.ItemOf(assignment);
+                    if (item != SIZE_MAX && scope->second.ReturnBeforeItem[item]) return true;
                 }
             return false;
         };
@@ -4308,7 +4310,7 @@ void ForwardRefScanner::ScanGenericTypeUses(antlr4::RuleContext* ctx,
                     continue;
                 // One alias frame per body, matching the main pass (ParseFunctionDefinition), so a
                 // body-scope `using` names the same instance in both passes and dies with the body.
-                const auto localEnums = CollectFunctionLocalEnumNames(function);
+                const auto& localEnums = FunctionLocalEnumNames(function);
                 LLVMBackend::AliasScopeGuard bodyAliasScope(compilerLLVM);
                 ScanGenericTypeUses(ruleCtx, &localEnums);
                 continue;
@@ -4512,7 +4514,7 @@ LLVMBackend::TypeAndValue ForwardRefScanner::BuildFuncPtrAliasType(CFlatParser::
             uint32_t retConst = 0;
             tv.FuncPtrReturnTypeName = ResolveSigComponentConstScanner(
                 fpSpec->typeSpecifier(), retPtr, retStars, retConst,
-                fpSpec->multiWordTypeSuffix(), aliasReturn, &tv.FuncPtrReturnAliasSpelling);
+                fpSpec->multiWordTypeSuffix(), aliasReturn, &tv.FuncPtrReturnAliasSpelling.mut());
             if (!retPtr)
                 if (const auto* nested = compilerLLVM->GetEncodedClosureType(tv.FuncPtrReturnTypeName))
                     tv.FuncPtrReturnFunctionType =
@@ -5283,7 +5285,7 @@ void ForwardRefScanner::PreRegisterGlobals(CFlatParser::ExternalDeclarationConte
                 type.ConstInnerDimensions.push_back(static_cast<uint64_t>(*inner));
             }
             AppendAliasArrayDimensions(type.AliasArraySize,
-                type.AliasInnerDims, type.ConstInnerDimensions);
+                type.AliasInnerDims.get(), type.ConstInnerDimensions.mut());
         }
         else if (type.AliasArraySize > 0)
         {
@@ -5320,7 +5322,7 @@ void ForwardRefScanner::PreRegisterGlobals(CFlatParser::ExternalDeclarationConte
                 itemType.ConstArraySize = static_cast<uint64_t>(*size);
                 itemType.ConstInnerDimensions.clear();
                 AppendAliasArrayDimensions(itemType.AliasArraySize,
-                    itemType.AliasInnerDims, itemType.ConstInnerDimensions);
+                    itemType.AliasInnerDims.get(), itemType.ConstInnerDimensions.mut());
             }
             const std::string resolvedTypeName = compilerLLVM->ResolveTypeAlias(itemType.TypeName);
             bool genericType = false;

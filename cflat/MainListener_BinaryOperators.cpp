@@ -162,6 +162,7 @@ static llvm::Value* CallOperatorWithoutExcluded(
                         return existing.UniqueName == appended.UniqueName;
                     }))
                     restore->second.push_back(std::move(appended));
+            compiler->RecordFunctionSymbols(name);
         }
     };
     llvm::Value* result = nullptr;
@@ -298,6 +299,7 @@ CFlatParser::AndExpressionContext* MainListener::ReparseValueCast(CFlatParser::A
         entry->source = std::make_unique<antlr4::ListTokenSource>(std::move(copied));
         entry->tokens = std::make_unique<antlr4::CommonTokenStream>(entry->source.get());
         entry->parser = std::make_unique<CFlatParser>(entry->tokens.get());
+        MemoizedParserATNSimulator::Install(*entry->parser);
         entry->parser->removeErrorListeners();
         entry->parser->setErrorHandler(std::make_shared<antlr4::BailErrorStrategy>());
         CFlatParser::AndExpressionContext* root = nullptr;
@@ -321,18 +323,19 @@ LLVMBackend::TypedValue MainListener::ParseAndExpression(CFlatParser::AndExpress
         if (auto* hazard = FindValueCastHazard(ctx))
             if (auto* reparsed = ReparseValueCast(ctx, hazard))
                 return ParseAndExpression(reparsed, use);
+        if (auto* operand = OperandBelow(ctx)) return ParseOperatorLevel(operand, use);
         CallPostfixScope operatorPostfix(this);
         DeclExpectedTypeGate declExpectedGate(&declExpectedType, ctx->children.size() == 1);
-        auto nextCtxs = ctx->equalityExpression();
+        const auto nextCtxs = operatorlevel::Operands(ctx);
         if (nextCtxs.size() == 1)
-            return ParseEqualityExpression(nextCtxs[0], use);
+            return ParseOperatorLevel(nextCtxs[0], use);
 
         if (nextCtxs.size() > 1)
         {
             auto* compiler = Compiler(ctx);
             compiler->lastCallReturnsOwned = false;
             auto lv = ParseCxxFoldOperand(compiler, [&] {
-                return ParseEqualityExpression(nextCtxs[0], ResultUse::Value);
+                return ParseOperatorLevel(nextCtxs[0], ResultUse::Value);
             });
             NormalizeCxxReferenceOperand(ctx, lv);
             RegisterBorrowedStringOperandTemp(compiler, lv.value);
@@ -357,7 +360,7 @@ LLVMBackend::TypedValue MainListener::ParseAndExpression(CFlatParser::AndExpress
                 auto rv = [&] {
                     CxxCallArgumentScope cxxArgumentScope(inCxxCallArgument_, cxxOperatorArgument);
                     return ParseCxxFoldOperand(compiler, [&] {
-                        return ParseEqualityExpression(nextCtxs[i], ResultUse::Value);
+                        return ParseOperatorLevel(nextCtxs[i], ResultUse::Value);
                     });
                 }();
                 NormalizeCxxReferenceOperand(ctx, rv);
@@ -387,10 +390,10 @@ LLVMBackend::TypedValue MainListener::ParseAndExpression(CFlatParser::AndExpress
                                                            acc == lv.value && lv.elemPointer, {}, {},
                                                            false, {}, {}, false, {}, {},
                                                            rv.cxxPointeeConst,
-                                                           acc == lv.value ? lv.cxxArithIdentity : std::string(),
+                                                           acc == lv.value ? lv.cxxArithIdentity.get() : std::string(),
                                                            rv.cxxArithIdentity, rv.isExplicitMove, acc == lv.value && lv.isExplicitMove,
-                                                           acc == lv.value && lv.hasSourceType && lv.sourceType.IsCxxNullptrT,
-                                                           rv.hasSourceType && rv.sourceType.IsCxxNullptrT,
+                                                           acc == lv.value && lv.hasSourceType && lv.sourceType.get().IsCxxNullptrT,
+                                                           rv.hasSourceType && rv.sourceType.get().IsCxxNullptrT,
                                                            false, acc == lv.value && lv.cxxPointeeConst,
                                                            acc == lv.value ? lv.cxxObjectCv : 0,
                                                            rv.cxxObjectCv, false, false, nullptr,
@@ -745,25 +748,26 @@ LLVMBackend::TypeAndValue MainListener::CxxCompareOperandType(const LLVMBackend:
 static uint32_t OperandVolatileMask(const LLVMBackend::TypedValue& value)
 {
     if (!value.hasSourceType) return 0;
-    uint32_t mask = value.sourceType.CxxVolatileMask;
-    const int depth = value.sourceType.ValuePointerDepth();
-    if (value.sourceType.IsCxxPointeeVolatile && depth >= 1) mask |= 1u << (depth - 1);
+    uint32_t mask = value.sourceType.get().CxxVolatileMask;
+    const int depth = value.sourceType.get().ValuePointerDepth();
+    if (value.sourceType.get().IsCxxPointeeVolatile && depth >= 1) mask |= 1u << (depth - 1);
     return mask;
 }
 
 LLVMBackend::TypedValue MainListener::ParseEqualityExpression(CFlatParser::EqualityExpressionContext* ctx, ResultUse use) {
+        if (auto* operand = OperandBelow(ctx)) return ParseOperatorLevel(operand, use);
         CallPostfixScope operatorPostfix(this);
         DeclExpectedTypeGate declExpectedGate(&declExpectedType, ctx->children.size() == 1);
-        auto nextCtxs = ctx->typeCheckExpression();
+        const auto nextCtxs = operatorlevel::Operands(ctx);
         if (nextCtxs.size() == 1)
         {
-            return ParseTypeCheckExpression(nextCtxs[0], use);
+            return ParseOperatorLevel(nextCtxs[0], use);
         }
         else if (nextCtxs.size() == 2)
         {
             // Each operand's moved-slot value reads are deferred (CheckMovedValueRead); the operand
             // result decides below which of them is exempt. Receiver and dereference uses never defer.
-            auto parseOperand = [&](CFlatParser::TypeCheckExpressionContext* operand,
+            auto parseOperand = [&](antlr4::ParserRuleContext* operand,
                                     std::vector<DeferredMovedRead>& deferred) {
                 struct RestoreSink
                 {
@@ -772,7 +776,7 @@ LLVMBackend::TypedValue MainListener::ParseEqualityExpression(CFlatParser::Equal
                     ~RestoreSink() { sink = saved; }
                 } restore{ deferredMovedReads_, deferredMovedReads_ };
                 deferredMovedReads_ = &deferred;
-                return ParseTypeCheckExpression(operand, ResultUse::Value);
+                return ParseOperatorLevel(operand, ResultUse::Value);
             };
             // Clear lastCallReturnsOwned before each operand: a prior operand would leave it set
             // and the next (possibly a named variable) would be mis-registered and double-freed.
@@ -956,8 +960,8 @@ LLVMBackend::TypedValue MainListener::ParseEqualityExpression(CFlatParser::Equal
                                                        lv.pointerDepth, lv.elemPointer,
                                                        {}, {}, false, {}, {}, false, {}, {},
                                                        rv.cxxPointeeConst, lv.cxxArithIdentity, rv.cxxArithIdentity, rv.isExplicitMove, lv.isExplicitMove,
-                                                       lv.hasSourceType && lv.sourceType.IsCxxNullptrT,
-                                                       rv.hasSourceType && rv.sourceType.IsCxxNullptrT,
+                                                       lv.hasSourceType && lv.sourceType.get().IsCxxNullptrT,
+                                                       rv.hasSourceType && rv.sourceType.get().IsCxxNullptrT,
                                                        false, lv.cxxPointeeConst,
                                                        lv.cxxObjectCv, rv.cxxObjectCv,
                                                        false, false, nullptr, nullptr, rv.bitfieldStorage,
@@ -978,7 +982,7 @@ LLVMBackend::TypedValue MainListener::ParseEqualityExpression(CFlatParser::Equal
             {
                 CarryCxxOperatorResult(ctx, overload, false, typedResult.value,
                     typedResult.receiverStorage, typedResult.isRvalue,
-                    typedResult.cxxRefValueType, typedResult.sourceTypeName);
+                    typedResult.cxxRefValueType, typedResult.sourceTypeName.mut());
                 typedResult.isAlias = true;
                 typedResult.storage = typedResult.receiverStorage;
             }
@@ -1062,7 +1066,7 @@ LLVMBackend::TypedValue MainListener::TypedValueOfNamedOperand(LLVMBackend::Name
         else
             result.viewFieldBorrow = namedVar.JoinViewFieldBorrow;
         result.sourceCallerName = namedVar.CallerName.empty()
-            ? namedVar.TypeAndValue.VariableName : namedVar.CallerName;
+            ? namedVar.TypeAndValue.VariableName : namedVar.CallerName.get();
         result.sourceFieldName = namedVar.FieldName.empty() && namedVar.RootIsBorrowedThisField
             ? namedVar.ThisFieldPath : namedVar.FieldName;
         result.bitfieldStorage = namedVar.BitfieldStorage;
@@ -1076,7 +1080,7 @@ LLVMBackend::TypedValue MainListener::TypedValueOfNamedOperand(LLVMBackend::Name
         result.sourceIsElementAccess = namedVar.IsElementAccess;
         result.sourceIsPointeeMove = namedVar.IsExplicitMove && namedVar.PointeeMove;
         result.sourceRootIsAliasBorrowLocal = namedVar.RootIsAliasBorrowLocal;
-        result.sourceBorrowedOrigin = namedVar.IsBorrowed ? namedVar.BorrowedOrigin : std::string();
+        result.sourceBorrowedOrigin.mut() = namedVar.IsBorrowed ? namedVar.BorrowedOrigin.get() : std::string();
         result.sourceRootIsBorrowedThisField = namedVar.RootIsBorrowedThisField;
         result.sourceThisFieldPath = namedVar.ThisFieldPath;
         result.conditionalMoveSources = namedVar.ConditionalMoveSources;
@@ -1146,21 +1150,16 @@ void MainListener::OperandPointerDepth(const LLVMBackend::NamedVariable& namedVa
             depth = 1;
     }
 
-CFlatParser::CastExpressionContext* MainListener::SoleCastOperandOf(CFlatParser::RelationalExpressionContext* relCtx) {
-        if (relCtx == nullptr) return nullptr;
-        auto spaceship = relCtx->spaceshipExpression();
-        if (spaceship.size() != 1) return nullptr;
-        auto shifts = spaceship[0]->shiftExpression();
-        if (shifts.size() != 1) return nullptr;
-        auto adds = shifts[0]->additiveExpression();
-        if (adds.size() != 1) return nullptr;
-        auto muls = adds[0]->multiplicativeExpression();
-        if (muls.size() != 1) return nullptr;
-        auto casts = muls[0]->castExpression();
-        return casts.size() == 1 ? casts[0] : nullptr;
+CFlatParser::CastExpressionContext* MainListener::SoleCastOperandOf(antlr4::tree::ParseTree* level) {
+        // `is`, `as` and the operators all add a child, so a single child means a plain pass-through.
+        while (level != nullptr && level->children.size() == 1 && antlr4::RuleContext::is(*level)
+               && operatorlevel::Rank(static_cast<antlr4::RuleContext*>(level)->getRuleIndex()) > 1)
+            level = level->children.front();
+        return RuleAs<CFlatParser::CastExpressionContext>(level);
     }
 
 LLVMBackend::TypedValue MainListener::ParseTypeCheckExpression(CFlatParser::TypeCheckExpressionContext* ctx, ResultUse use) {
+        if (auto* operand = OperandBelow(ctx)) return ParseOperatorLevel(operand, use);
         DeclExpectedTypeGate declExpectedGate(&declExpectedType, ctx->children.size() == 1);
         auto relCtx = ctx->relationalExpression();
         if (!relCtx)
@@ -1779,12 +1778,13 @@ llvm::Value* MainListener::GenerateSafeCast(llvm::Value* interfaceValue, const s
     }
 
 LLVMBackend::TypedValue MainListener::ParseRelationalExpression(CFlatParser::RelationalExpressionContext* ctx, ResultUse use) {
+        if (auto* operand = OperandBelow(ctx)) return ParseOperatorLevel(operand, use);
         CallPostfixScope operatorPostfix(this);
         DeclExpectedTypeGate declExpectedGate(&declExpectedType, ctx->children.size() == 1);
-        auto nextCtxs = ctx->spaceshipExpression();
+        const auto nextCtxs = operatorlevel::Operands(ctx);
         if (nextCtxs.size() == 1)
         {
-            return ParseSpaceshipExpression(nextCtxs[0], use);
+            return ParseOperatorLevel(nextCtxs[0], use);
         }
         else if (nextCtxs.size() == 2)
         {
@@ -1794,7 +1794,7 @@ LLVMBackend::TypedValue MainListener::ParseRelationalExpression(CFlatParser::Rel
             // operand for end-of-statement cleanup (see RegisterBorrowedStringOperandTemp).
             // Owning-POINTER operands are registered here too - see ParseEqualityExpression.
             Compiler(ctx)->lastCallReturnsOwned = false;
-            auto lv = ParseSpaceshipExpression(nextCtxs[0], ResultUse::Value);
+            auto lv = ParseOperatorLevel(nextCtxs[0], ResultUse::Value);
             StampFloatLiteralIdentity(lv, nextCtxs[0]);
             NormalizeCxxReferenceOperand(ctx, lv);
             RegisterBorrowedStringOperandTemp(Compiler(ctx), lv.value);
@@ -1805,7 +1805,7 @@ LLVMBackend::TypedValue MainListener::ParseRelationalExpression(CFlatParser::Rel
                     && SoleTernaryExpression(nextCtxs[1]) != nullptr);
             auto rv = [&] {
                 CxxCallArgumentScope cxxArgumentScope(inCxxCallArgument_, cxxOperatorArgument);
-                return ParseSpaceshipExpression(nextCtxs[1], ResultUse::Value);
+                return ParseOperatorLevel(nextCtxs[1], ResultUse::Value);
             }();
             NormalizeCxxReferenceOperand(ctx, rv);
             // A bit-field beside a scalar is a promoted int operand (C 6.3.1.1p2, clang).
@@ -1888,8 +1888,8 @@ LLVMBackend::TypedValue MainListener::ParseRelationalExpression(CFlatParser::Rel
                                                        lv.pointerDepth, lv.elemPointer,
                                                        {}, {}, false, {}, {}, false, {}, {},
                                                        rv.cxxPointeeConst, lv.cxxArithIdentity, rv.cxxArithIdentity, rv.isExplicitMove, lv.isExplicitMove,
-                                                       lv.hasSourceType && lv.sourceType.IsCxxNullptrT,
-                                                       rv.hasSourceType && rv.sourceType.IsCxxNullptrT,
+                                                       lv.hasSourceType && lv.sourceType.get().IsCxxNullptrT,
+                                                       rv.hasSourceType && rv.sourceType.get().IsCxxNullptrT,
                                                        false, lv.cxxPointeeConst,
                                                        lv.cxxObjectCv, rv.cxxObjectCv,
                                                        false, false, nullptr, nullptr, rv.bitfieldStorage,
@@ -1910,7 +1910,7 @@ LLVMBackend::TypedValue MainListener::ParseRelationalExpression(CFlatParser::Rel
             {
                 CarryCxxOperatorResult(ctx, overload, false, typedResult.value,
                     typedResult.receiverStorage, typedResult.isRvalue,
-                    typedResult.cxxRefValueType, typedResult.sourceTypeName);
+                    typedResult.cxxRefValueType, typedResult.sourceTypeName.mut());
                 typedResult.isAlias = true;
                 typedResult.storage = typedResult.receiverStorage;
             }
@@ -1923,6 +1923,7 @@ LLVMBackend::TypedValue MainListener::ParseRelationalExpression(CFlatParser::Rel
 
 LLVMBackend::TypedValue MainListener::ParseSpaceshipExpression(
         CFlatParser::SpaceshipExpressionContext* ctx, ResultUse use) {
+        if (auto* operand = OperandBelow(ctx)) return ParseOperatorLevel(operand, use);
         CallPostfixScope operatorPostfix(this);
         DeclExpectedTypeGate declExpectedGate(&declExpectedType, ctx->children.size() == 1);
         const auto operands = ctx->shiftExpression();
@@ -1985,8 +1986,8 @@ LLVMBackend::TypedValue MainListener::ParseSpaceshipExpression(
             left.sourceTypeName, right.sourceTypeName, left.pointerDepth, left.elemPointer,
             {}, {}, false, {}, {}, false, {}, {}, right.cxxPointeeConst,
             left.cxxArithIdentity, right.cxxArithIdentity, right.isExplicitMove, left.isExplicitMove,
-            left.hasSourceType && left.sourceType.IsCxxNullptrT,
-            right.hasSourceType && right.sourceType.IsCxxNullptrT,
+            left.hasSourceType && left.sourceType.get().IsCxxNullptrT,
+            right.hasSourceType && right.sourceType.get().IsCxxNullptrT,
             false, left.cxxPointeeConst, left.cxxObjectCv, right.cxxObjectCv);
 
         // ICP4: the class operand's selected pointer conversion is the builtin path's operand.
@@ -2043,10 +2044,10 @@ LLVMBackend::TypedValue MainListener::ParseSpaceshipExpression(
                 const std::string leftPromoted = SpaceshipEnumPromotedName(compiler, left.sourceTypeName);
                 const std::string rightPromoted = SpaceshipEnumPromotedName(compiler, right.sourceTypeName);
                 const std::string leftScalar = leftPromoted.empty()
-                    ? (!left.sourceTypeName.empty() ? left.sourceTypeName
+                    ? (!left.sourceTypeName.get().empty() ? left.sourceTypeName.get()
                         : ScalarTypeNameForValue(left.value->getType())) : leftPromoted;
                 const std::string rightScalar = rightPromoted.empty()
-                    ? (!right.sourceTypeName.empty() ? right.sourceTypeName
+                    ? (!right.sourceTypeName.get().empty() ? right.sourceTypeName.get()
                         : ScalarTypeNameForValue(right.value->getType())) : rightPromoted;
                 const bool bothEnums = !leftEnum.empty() && !rightEnum.empty();
                 const bool sameEnum = bothEnums && leftEnum == rightEnum;
@@ -2062,7 +2063,7 @@ LLVMBackend::TypedValue MainListener::ParseSpaceshipExpression(
                 {
                     auto diagnosticOperandName = [&](const LLVMBackend::TypedValue& operand,
                                                      CFlatParser::ShiftExpressionContext* expression) {
-                        if (!operand.sourceTypeName.empty()) return operand.sourceTypeName;
+                        if (!operand.sourceTypeName.empty()) return operand.sourceTypeName.get();
                         auto* postfix = SolePostfixExpressionShape(expression);
                         if (postfix != nullptr && postfix->children.size() == 1
                             && postfix->primaryExpression() != nullptr
@@ -2119,25 +2120,25 @@ LLVMBackend::TypedValue MainListener::ParseSpaceshipExpression(
             }
             // A C++ operator<=> returns its code as a bare i8 ABI value; the category is the struct.
             if (ordering->getType()->isIntegerTy() && IsOrderingCategoryName(
-                    compiler->lastCallReturnType.DiagnosticTypeName.empty()
+                    compiler->lastCallReturnType.DiagnosticTypeName.get().empty()
                         ? compiler->lastCallReturnType.TypeName
-                        : compiler->lastCallReturnType.DiagnosticTypeName))
+                        : compiler->lastCallReturnType.DiagnosticTypeName.get()))
             {
-                const std::string category = compiler->lastCallReturnType.DiagnosticTypeName.empty()
+                const std::string category = compiler->lastCallReturnType.DiagnosticTypeName.get().empty()
                     ? compiler->lastCallReturnType.TypeName
-                    : compiler->lastCallReturnType.DiagnosticTypeName;
+                    : compiler->lastCallReturnType.DiagnosticTypeName.get();
                 if (llvm::StructType* shape = OrderingCategoryStruct(compiler, category))
                     if (llvm::Value* wrapped = WrapOrderingCodeLike(*compiler->builder, ordering, shape))
                         ordering = wrapped;
             }
             result.value = ordering;
             result.isRvalue = true;
-            result.sourceTypeName = compiler->lastCallReturnType.DiagnosticTypeName.empty()
+            result.sourceTypeName = compiler->lastCallReturnType.DiagnosticTypeName.get().empty()
                 ? compiler->lastCallReturnType.TypeName
-                : compiler->lastCallReturnType.DiagnosticTypeName;
+                : compiler->lastCallReturnType.DiagnosticTypeName.get();
             result.sourceType = compiler->lastCallReturnType;
             if (!compiler->lastCallReturnType.DiagnosticTypeName.empty())
-                result.sourceType.TypeName = compiler->lastCallReturnType.DiagnosticTypeName;
+                result.sourceType.mut().TypeName = compiler->lastCallReturnType.DiagnosticTypeName.get();
             result.hasSourceType = !result.sourceTypeName.empty();
             return result;
         }
@@ -2249,8 +2250,8 @@ LLVMBackend::TypedValue MainListener::ParseSpaceshipExpression(
             const int rhsDepth = rhsType.ValuePointerDepth();
             const bool nullOperand = IsNullptrTypedExpressionTree(operands[0])
                 || IsNullptrTypedExpressionTree(operands[1])
-                || (left.hasSourceType && left.sourceType.IsCxxNullptrT)
-                || (right.hasSourceType && right.sourceType.IsCxxNullptrT);
+                || (left.hasSourceType && left.sourceType.get().IsCxxNullptrT)
+                || (right.hasSourceType && right.sourceType.get().IsCxxNullptrT);
             const bool composite = !nullOperand && lhsDepth > 0 && rhsDepth > 0
                 && ((lhsDepth == rhsDepth
                      && (LLVMBackend::CanonicalPointeeTypeName(lhsPointee)
@@ -2294,8 +2295,8 @@ LLVMBackend::TypedValue MainListener::ParseSpaceshipExpression(
         result.value = code;
         result.isRvalue = true;
         result.sourceTypeName = orderingType;
-        result.sourceType.TypeName = orderingType;
-        result.sourceType.DiagnosticTypeName = orderingType;
+        result.sourceType.mut().TypeName = orderingType;
+        result.sourceType.mut().DiagnosticTypeName = orderingType;
         result.hasSourceType = true;
         compiler->lastCallReturnType = result.sourceType;
         return result;
@@ -2620,7 +2621,7 @@ int8_t MainListener::CxxArgumentLvalueKind(antlr4::tree::ParseTree* tree)
             }
             if (auto* c = RuleAs<CFlatParser::ConditionalExpressionContext>(tree))
             {
-                if (c->children.size() == 1) { tree = c->logicalOrExpression(); continue; }
+                if (c->children.size() == 1) { tree = operatorlevel::FirstOperand(c); continue; }
                 if (c->expression() == nullptr || c->conditionalExpression() == nullptr) return 0;
                 return CxxArgumentLvalueKind(c->expression()) == 1
                     && CxxArgumentLvalueKind(c->conditionalExpression()) == 1 ? 1 : 0;
@@ -2794,8 +2795,8 @@ llvm::Value* MainListener::TryCxxInfixShift(CFlatParser::ShiftExpressionContext*
                 arg.TypeAndValue.ElemPointer = o.value.elemPointer || o.value.pointerDepth > 1;
                 const int resultDepth = arg.TypeAndValue.ValuePointerDepth();
                 int sourceDepth = o.value.pointerDepth;
-                if (sourceDepth == 0 && o.value.hasSourceType && o.value.sourceType.Pointer)
-                    sourceDepth = o.value.sourceType.ValuePointerDepth();
+                if (sourceDepth == 0 && o.value.hasSourceType && o.value.sourceType.get().Pointer)
+                    sourceDepth = o.value.sourceType.get().ValuePointerDepth();
                 if (sourceDepth == 0) sourceDepth = resultDepth;
                 uint32_t sourceMask = o.value.cxxPointeeConstMask;
                 if (o.value.cxxPointeeConst) sourceMask |= 1u;
@@ -3058,8 +3059,8 @@ MainListener::ShiftPairResult MainListener::ParseShiftPair(
                         lv.pointerDepth, lv.elemPointer, {}, {}, false,
                         rv.sourceCallerName, {}, false, {}, {},
                         rv.cxxPointeeConst, lv.cxxArithIdentity, rv.cxxArithIdentity, rv.isExplicitMove, lv.isExplicitMove,
-                        lv.hasSourceType && lv.sourceType.IsCxxNullptrT,
-                        rv.hasSourceType && rv.sourceType.IsCxxNullptrT,
+                        lv.hasSourceType && lv.sourceType.get().IsCxxNullptrT,
+                        rv.hasSourceType && rv.sourceType.get().IsCxxNullptrT,
                         false, lv.cxxPointeeConst, lv.cxxObjectCv, rv.cxxObjectCv,
                         false, false, nullptr,
                         op == "<<" && !defaultMemberShift ? nullptr : rhs.expr,
@@ -3116,8 +3117,8 @@ MainListener::ShiftPairResult MainListener::ParseShiftPair(
                     lv.conditionalMoveSources, rv.conditionalMoveSources,
                     rv.cxxPointeeConst, lv.cxxArithIdentity, rv.cxxArithIdentity,
                     rv.isExplicitMove, lv.isExplicitMove,
-                    lv.hasSourceType && lv.sourceType.IsCxxNullptrT,
-                    rv.hasSourceType && rv.sourceType.IsCxxNullptrT,
+                    lv.hasSourceType && lv.sourceType.get().IsCxxNullptrT,
+                    rv.hasSourceType && rv.sourceType.get().IsCxxNullptrT,
                     false, lv.cxxPointeeConst, lv.cxxObjectCv, rv.cxxObjectCv,
                     false, false, nullptr, rhs.expr, rv.bitfieldStorage,
                     nullptr, {}, nullptr, {}, OperandVolatileMask(lv), OperandVolatileMask(rv));
@@ -3273,16 +3274,17 @@ MainListener::ShiftPairResult MainListener::ParseShiftPair(
     }
 
 LLVMBackend::TypedValue MainListener::ParseShiftExpression(CFlatParser::ShiftExpressionContext* ctx, ResultUse use) {
+        if (auto* operand = OperandBelow(ctx)) return ParseOperatorLevel(operand, use);
         CallPostfixScope operatorPostfix(this);
         DeclExpectedTypeGate declExpectedGate(&declExpectedType, ctx->children.size() == 1);
-        auto nextCtxs = ctx->additiveExpression();
+        const auto nextCtxs = operatorlevel::Operands(ctx);
         if (nextCtxs.empty())
         {
             LogErrorContext(ctx, "Shift expression has no operands.");
             return {};
         }
         if (nextCtxs.size() == 1)
-            return ParseAdditiveExpression(nextCtxs[0], use);
+            return ParseOperatorLevel(nextCtxs[0], use);
 
         std::vector<std::string> operators;
         for (size_t i = 0; i < ctx->children.size(); ++i)
@@ -3356,7 +3358,7 @@ LLVMBackend::TypedValue MainListener::ParseShiftExpression(CFlatParser::ShiftExp
         if (lhs.cxxName.empty())
         {
             lhs.value = ParseCxxFoldOperand(compiler, [&] {
-                return ParseAdditiveExpression(nextCtxs[0], ResultUse::Value);
+                return ParseOperatorLevel(nextCtxs[0], ResultUse::Value);
             });
             NormalizeCxxReferenceOperand(ctx, lhs.value);
             lhs.name = TryGetSimpleIdentifier(nextCtxs[0]);
@@ -3405,7 +3407,7 @@ LLVMBackend::TypedValue MainListener::ParseShiftExpression(CFlatParser::ShiftExp
                 rhs.value = [&] {
                     CxxCallArgumentScope cxxArgumentScope(inCxxCallArgument_, cxxOperatorArgument);
                     return ParseCxxFoldOperand(compiler, [&] {
-                        return ParseAdditiveExpression(nextCtxs[i], ResultUse::Value);
+                        return ParseOperatorLevel(nextCtxs[i], ResultUse::Value);
                     });
                 }();
                 NormalizeCxxReferenceOperand(ctx, rhs.value);
@@ -3472,13 +3474,14 @@ void MainListener::LogOpaquePointeeArithmetic(antlr4::ParserRuleContext* ctx) {
     }
 
 LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::AdditiveExpressionContext* ctx, ResultUse use) {
+        if (auto* operand = OperandBelow(ctx)) return ParseOperatorLevel(operand, use);
         CallPostfixScope operatorPostfix(this);
         DeclExpectedTypeGate declExpectedGate(&declExpectedType, ctx->children.size() == 1);
-        auto nextCtxs = ctx->multiplicativeExpression();
+        const auto nextCtxs = operatorlevel::Operands(ctx);
 
         if (nextCtxs.size() == 1)
         {
-            return ParseMultiplicativeExpression(nextCtxs[0], use);
+            return ParseOperatorLevel(nextCtxs[0], use);
         }
         else if (nextCtxs.size() > 1)
         {
@@ -3486,12 +3489,12 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
             // otherwise leave the flag set and mis-register the next plain-variable operand (double-free).
             Compiler(ctx)->lastCallReturnsOwned = false;
             auto lv = ParseCxxFoldOperand(Compiler(ctx), [&] {
-                return ParseMultiplicativeExpression(nextCtxs[0], ResultUse::Value);
+                return ParseOperatorLevel(nextCtxs[0], ResultUse::Value);
             });
             if (IsNullptrTypedExpressionTree(nextCtxs[0]))
             {
                 lv.hasSourceType = true;
-                lv.sourceType.IsCxxNullptrT = true;
+                lv.sourceType.mut().IsCxxNullptrT = true;
             }
             NormalizeCxxReferenceOperand(ctx, lv);
             llvm::Value* lvalue = lv.value;
@@ -3516,19 +3519,19 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
             bool pointerToArrayArithmetic = false;
             // A decayed 2-D flexible member is a pointer to its row: step and divide by the row.
             auto IsPointerToRow = [](const auto& operand) {
-                return operand.hasSourceType && operand.sourceType.Pointer
-                    && !operand.sourceType.ConstInnerDimensions.empty();
+                return operand.hasSourceType && operand.sourceType.get().Pointer
+                    && !operand.sourceType.get().ConstInnerDimensions.empty();
             };
             auto PointerRowType = [&](const auto& operand) {
-                auto rowType = operand.sourceType;
+                auto rowType = operand.sourceType.get();
                 rowType.Pointer = false;
                 rowType.ElemPointer = false;
                 rowType.PointerDepth = 0;
-                rowType.ConstArraySize = rowType.ConstInnerDimensions.front();
-                rowType.ConstInnerDimensions.erase(rowType.ConstInnerDimensions.begin());
+                rowType.ConstArraySize = rowType.ConstInnerDimensions.get().front();
+                rowType.ConstInnerDimensions.mut().erase(rowType.ConstInnerDimensions.get().begin());
                 return Compiler(ctx)->GetType(rowType);
             };
-            LLVMBackend::TypeAndValue pointerArithmeticSourceType = lv.sourceType;
+            LLVMBackend::TypeAndValue pointerArithmeticSourceType = lv.sourceType.get();
             LLVMBackend::TypeAndValue operatorResultType;
             bool hasOperatorResultType = false;
             int pointerArithmeticDepth = lv.pointerDepth;
@@ -3546,7 +3549,7 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
                 Compiler(ctx)->lastCallReturnsOwned = false;
                 auto parseRightOperand = [&] {
                     return ParseCxxFoldOperand(Compiler(ctx), [&] {
-                        return ParseMultiplicativeExpression(nextCtxs[i], ResultUse::Value);
+                        return ParseOperatorLevel(nextCtxs[i], ResultUse::Value);
                     });
                 };
                 const bool cxxOperatorArgument = inCxxCallArgument_
@@ -3585,7 +3588,7 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
                     if (IsNullptrTypedExpressionTree(nextCtxs[i]))
                     {
                         parsed.hasSourceType = true;
-                        parsed.sourceType.IsCxxNullptrT = true;
+                        parsed.sourceType.mut().IsCxxNullptrT = true;
                     }
                     return parsed;
                 }();
@@ -3625,7 +3628,7 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
                 // them) beside an integer is C pointer arithmetic on a `(const char)*`.
                 auto typeLiteralPointer = [&](LLVMBackend::TypedValue& operand, llvm::Value* value,
                                               llvm::Value* other) {
-                    if (operand.elemType != nullptr || !operand.sourceType.TypeName.empty()
+                    if (operand.elemType != nullptr || !operand.sourceType.get().TypeName.empty()
                         || !operand.sourceTypeName.empty() || value == nullptr || other == nullptr
                         || !value->getType()->isPointerTy() || !other->getType()->isIntegerTy()
                         || (!Compiler(ctx)->IsStringLiteralGlobal(value)
@@ -3633,9 +3636,9 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
                         return false;
                     operand.elemType = Compiler(ctx)->builder->getInt8Ty();
                     operand.sourceType = {};
-                    operand.sourceType.TypeName = "char";
-                    operand.sourceType.Pointer = true;
-                    operand.sourceType.ConstMask = 1;
+                    operand.sourceType.mut().TypeName = "char";
+                    operand.sourceType.mut().Pointer = true;
+                    operand.sourceType.mut().ConstMask = 1;
                     operand.hasSourceType = true;
                     operand.pointerDepth = 1;
                     return true;
@@ -3747,9 +3750,9 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
                     }
                     if (firstStepOnLeft && !fixedArrayPointerArithmetic && lv.hasSourceType
                         && !pointerToArrayArithmetic
-                        && (lv.sourceType.ConstArraySize != 0
-                            || !lv.sourceType.ConstInnerDimensions.empty())
-                        && !lv.sourceType.IsArrayView)
+                        && (lv.sourceType.get().ConstArraySize != 0
+                            || !lv.sourceType.get().ConstInnerDimensions.empty())
+                        && !lv.sourceType.get().IsArrayView)
                     {
                         fixedArrayPointerArithmetic = true;
                         pointerArithmeticSourceType = lv.sourceType;
@@ -3790,9 +3793,9 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
                     pointerArithmeticSourceType = rv.sourceType;
                     pointerArithmeticDepth = rv.pointerDepth;
                     fixedArrayPointerArithmetic = rv.hasSourceType && !IsPointerToRow(rv)
-                        && (rv.sourceType.ConstArraySize != 0
-                            || !rv.sourceType.ConstInnerDimensions.empty())
-                        && !rv.sourceType.IsArrayView;
+                        && (rv.sourceType.get().ConstArraySize != 0
+                            || !rv.sourceType.get().ConstInnerDimensions.empty())
+                        && !rv.sourceType.get().IsArrayView;
                     if (fixedArrayPointerArithmetic)
                     {
                         pointerArithmeticSourceType = rv.sourceType;
@@ -3809,24 +3812,24 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
                                                                lhsStorage, rv.receiverStorage,
                                                                true, true, lhsIsRvalue, rv.isRvalue,
                                                                lvalue == lv.value
-                                                                   ? lv.sourceTypeName : lhsSourceTypeName,
+                                                                   ? lv.sourceTypeName.get() : lhsSourceTypeName,
                                                                rv.sourceTypeName,
                                                                lvalue == lv.value ? lv.pointerDepth : pointerArithmeticDepth,
                                                                lvalue == lv.value ? lv.elemPointer
                                                                    : pointerArithmeticSourceType.ElemPointer,
-                                                               lvalue == lv.value ? lv.sourceCallerName : std::string(),
-                                                               lvalue == lv.value ? lv.sourceFieldName : std::string(),
+                                                               lvalue == lv.value ? lv.sourceCallerName.get() : std::string(),
+                                                               lvalue == lv.value ? lv.sourceFieldName.get() : std::string(),
                                                                lvalue == lv.value && lv.sourceIsElementAccess,
                                                                rv.sourceCallerName, rv.sourceFieldName,
                                                                rv.sourceIsElementAccess,
-                                                               lvalue == lv.value ? lv.conditionalMoveSources
+                                                               lvalue == lv.value ? lv.conditionalMoveSources.get()
                                                                                    : std::vector<LLVMBackend::ConditionalMoveSource>{},
                                                                rv.conditionalMoveSources,
                                                                rv.cxxPointeeConst,
                                                                leftArith,
                                                                rv.cxxArithIdentity, rv.isExplicitMove, lvalue == lv.value && lv.isExplicitMove,
-                                                               lvalue == lv.value && lv.hasSourceType && lv.sourceType.IsCxxNullptrT,
-                                                               rv.hasSourceType && rv.sourceType.IsCxxNullptrT,
+                                                               lvalue == lv.value && lv.hasSourceType && lv.sourceType.get().IsCxxNullptrT,
+                                                               rv.hasSourceType && rv.sourceType.get().IsCxxNullptrT,
                                                                false, lvalue == lv.value && lv.cxxPointeeConst,
                                                                lvalue == lv.value ? lv.cxxObjectCv : 0,
                                                                rv.cxxObjectCv,
@@ -3838,12 +3841,12 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
 
                     auto markLoweredOperatorMove = [&](const LLVMBackend::TypedValue& operand) {
                         if (!operand.isExplicitMove || !operand.hasSourceType
-                            || !operand.sourceType.IsMove || operand.receiverStorage == nullptr
+                            || !operand.sourceType.get().IsMove || operand.receiverStorage == nullptr
                             || operand.sourceCallerName.empty())
                             return;
                         const std::string typeName = Compiler(ctx)->ResolveTypeAlias(
-                            operand.sourceTypeName.empty() ? operand.sourceType.TypeName
-                                                           : operand.sourceTypeName);
+                            operand.sourceTypeName.get().empty() ? operand.sourceType.get().TypeName
+                                                           : operand.sourceTypeName.get());
                         if (Compiler(ctx)->IsLoweredCFlatOnlyStruct(typeName)
                             && Compiler(ctx)->HasForeignNontrivialCxxField(typeName))
                             Compiler(ctx)->MarkVariableMoved(operand.sourceCallerName);
@@ -3868,7 +3871,7 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
                     {
                         const bool originalLeft = lvalue == lv.value;
                         enumPointerKey = CxxImportedEnumKey(Compiler(ctx),
-                            originalLeft ? lv.sourceTypeName : lhsSourceTypeName,
+                            originalLeft ? lv.sourceTypeName.get() : lhsSourceTypeName,
                             originalLeft ? lv.pointerDepth : pointerArithmeticDepth, lvalue);
                         enumPointerValue = rvalue;
                     }
@@ -3877,8 +3880,8 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
                     {
                         const bool scopedEnum = Compiler(ctx)->IsScopedEnumTypeName(enumPointerKey);
                         const bool nullPointerLiteral = enumIsPointerLeft
-                            ? lvalue == lv.value && lv.hasSourceType && lv.sourceType.IsCxxNullptrT
-                            : rv.hasSourceType && rv.sourceType.IsCxxNullptrT;
+                            ? lvalue == lv.value && lv.hasSourceType && lv.sourceType.get().IsCxxNullptrT
+                            : rv.hasSourceType && rv.sourceType.get().IsCxxNullptrT;
                         const bool builtinPointerArithmetic = !scopedEnum && !nullPointerLiteral
                             && (op == "+" || (op == "-" && enumIsPointerLeft));
                         if (!builtinPointerArithmetic)
@@ -3918,9 +3921,9 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
                             }
                             if (firstStepOnLeft && !fixedArrayPointerArithmetic && lv.hasSourceType
                                 && !pointerToArrayArithmetic
-                                && (lv.sourceType.ConstArraySize != 0
-                                    || !lv.sourceType.ConstInnerDimensions.empty())
-                                && !lv.sourceType.IsArrayView)
+                                && (lv.sourceType.get().ConstArraySize != 0
+                                    || !lv.sourceType.get().ConstInnerDimensions.empty())
+                                && !lv.sourceType.get().IsArrayView)
                             {
                                 fixedArrayPointerArithmetic = true;
                                 pointerArithmeticSourceType = lv.sourceType;
@@ -3945,9 +3948,9 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
                             pointerArithmeticSourceType = rv.sourceType;
                             pointerArithmeticDepth = rv.pointerDepth;
                             fixedArrayPointerArithmetic = rv.hasSourceType && !IsPointerToRow(rv)
-                                && (rv.sourceType.ConstArraySize != 0
-                                    || !rv.sourceType.ConstInnerDimensions.empty())
-                                && !rv.sourceType.IsArrayView;
+                                && (rv.sourceType.get().ConstArraySize != 0
+                                    || !rv.sourceType.get().ConstInnerDimensions.empty())
+                                && !rv.sourceType.get().IsArrayView;
                         }
                         enumPointerBuiltin = true;
                     }
@@ -4169,7 +4172,7 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
             result.cxxBraceInvalidConstant = lhsCxxBraceInvalidConstant;
             if (!lhsNativeArithmeticTypeName.empty())
             {
-                result.sourceType.TypeName = lhsNativeArithmeticTypeName;
+                result.sourceType.mut().TypeName = lhsNativeArithmeticTypeName;
                 result.hasSourceType = true;
             }
             if ((hasPointerArithmeticResultType || hasPointerOperatorResultType)
@@ -4178,24 +4181,24 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
                     || !lhsSourceTypeName.empty() || elemType != nullptr))
             {
                 result.sourceType = pointerArithmeticSourceType;
-                if (result.sourceType.TypeName.empty())
-                    result.sourceType.TypeName = !lhsSourceTypeName.empty()
+                if (result.sourceType.get().TypeName.empty())
+                    result.sourceType.mut().TypeName = !lhsSourceTypeName.empty()
                         ? lhsSourceTypeName : LLVMTypeToTypeName(elemType);
                 if (fixedArrayPointerArithmetic)
-                    result.sourceType.PointerDepth = pointerArithmeticDepth > 0 ? pointerArithmeticDepth : 1;
-                else if (result.sourceType.PointerDepth == 0)
-                    result.sourceType.PointerDepth = pointerArithmeticDepth > 0 ? pointerArithmeticDepth : 1;
+                    result.sourceType.mut().PointerDepth = pointerArithmeticDepth > 0 ? pointerArithmeticDepth : 1;
+                else if (result.sourceType.get().PointerDepth == 0)
+                    result.sourceType.mut().PointerDepth = pointerArithmeticDepth > 0 ? pointerArithmeticDepth : 1;
                 if (fixedArrayPointerArithmetic)
-                    result.sourceType.ElemPointer = result.sourceType.ElemPointer
-                        || result.sourceType.Pointer;
-                result.sourceType.Pointer = true;
+                    result.sourceType.mut().ElemPointer = result.sourceType.get().ElemPointer
+                        || result.sourceType.get().Pointer;
+                result.sourceType.mut().Pointer = true;
                 if (fixedArrayPointerArithmetic)
                 {
-                    result.sourceType.ConstArraySize = 0;
-                    result.sourceType.ConstInnerDimensions.clear();
-                    result.sourceType.IsArrayView = false;
+                    result.sourceType.mut().ConstArraySize = 0;
+                    result.sourceType.mut().ConstInnerDimensions.clear();
+                    result.sourceType.mut().IsArrayView = false;
                 }
-                result.sourceTypeName = result.sourceType.TypeName;
+                result.sourceTypeName = result.sourceType.get().TypeName;
                 result.hasSourceType = true;
             }
             if (hasOperatorResultType)
@@ -4400,9 +4403,9 @@ llvm::Value* MainListener::LoadNamedVariable(LLVMBackend::NamedVariable& namedVa
             LLVMBackend::NamedVariable fieldOwner = namedVar;
             fieldOwner.JoinKeepsOwner = true;
             fieldOwner.JoinKeepsOwnerSource = !namedVar.BorrowedUniqueField.empty()
-                ? namedVar.BorrowedUniqueField
+                ? namedVar.BorrowedUniqueField.get()
                 : namedVar.OwningStructName + "." + namedVar.FieldName;
-            fieldOwner.JoinKeepsOwnerSlots = { result };
+            fieldOwner.JoinKeepsOwnerSlots.mut() = { result };
             compiler->RegisterStoredPointerJoinOwnerValue(result, fieldOwner);
         }
         // The moved check sees the value the read produced: a cast or comparison operand matches by identity.
@@ -5665,7 +5668,7 @@ int MainListener::ConvertUnaryOperandViaImplicitConversion(
             if (auto record = compiler->cxxRecordEntries_.find(owner);
                 record != compiler->cxxRecordEntries_.end())
             {
-                for (const auto& member : record->second.members)
+                for (const auto& member : Pin(record->second.members))
                 {
                     LLVMBackend::TypeAndValue returnType;
                     if (!member.isConversion || member.isExplicit || member.isDeleted
@@ -5737,7 +5740,7 @@ int MainListener::ConvertUnaryOperandViaImplicitConversion(
             if (!visitedConversionOwners.insert(owner).second) return;
             auto record = compiler->cxxRecordEntries_.find(owner);
             if (record == compiler->cxxRecordEntries_.end()) return;
-            for (const auto& member : record->second.members)
+            for (const auto& member : Pin(record->second.members))
             {
                 if (!member.isConversion) continue;
                 LLVMBackend::TypeAndValue ret;
@@ -6505,9 +6508,9 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                         spaceshipPointerRightOperand_ = std::move(savedRight);
                         if (nested != nullptr)
                         {
-                            const std::string nestedCategory = compiler->lastCallReturnType.DiagnosticTypeName.empty()
+                            const std::string nestedCategory = compiler->lastCallReturnType.DiagnosticTypeName.get().empty()
                                 ? compiler->lastCallReturnType.TypeName
-                                : compiler->lastCallReturnType.DiagnosticTypeName;
+                                : compiler->lastCallReturnType.DiagnosticTypeName.get();
                             const std::string nestedCanonical = StdOrderingCategoryOf(nestedCategory);
                             if (nestedCanonical == "std.partial_ordering")
                                 category = "std.partial_ordering";
@@ -7448,7 +7451,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                     auto typeArgument = [&](const LLVMBackend::NamedVariable& argument,
                                             std::string& out) {
                         const std::string integer = argument.LiteralIdentity.empty()
-                            ? compiler->IntegerArgumentIdentity(argument, true) : argument.LiteralIdentity;
+                            ? compiler->IntegerArgumentIdentity(argument, true) : argument.LiteralIdentity.get();
                         if (!integer.empty())
                         {
                             std::string compact;
@@ -7462,7 +7465,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                         else
                         {
                             out = argument.TypeAndValue.TypeName.empty()
-                                ? argument.InferSourceTypeName : argument.TypeAndValue.TypeName;
+                                ? argument.InferSourceTypeName.get() : argument.TypeAndValue.TypeName;
                             if (out.empty()) return false;
                             if (argument.TypeAndValue.Pointer)
                             {
@@ -7804,6 +7807,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                             return existing.UniqueName == registeredName;
                         }))
                         candidates.push_back(std::move(candidate));
+                    compiler->RecordLastFunctionSymbol(lookupName);
                     compiler->cxxOfferedTemplateBinding_[registeredName] = offeredBinding;
                     if (offeredLinkage != nullptr) *offeredLinkage = registeredName;
                     return nullptr;
@@ -8662,6 +8666,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                                 return existing.UniqueName == appended.UniqueName;
                             }))
                             restore->second.push_back(std::move(appended));
+                    compiler->RecordFunctionSymbols(lookupName);
                 };
                 binaryExcludedLinkages.clear();
                 binaryExcludedTable = lookupName;
@@ -11678,16 +11683,19 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
         return nullptr;
     }
 
+// A cast that is a whole operand: no multiplicative level applies to it.
+LLVMBackend::TypedValue MainListener::ParseSoleCastOperand(CFlatParser::CastExpressionContext* ctx, ResultUse use) {
+        CallPostfixScope operatorPostfix(this);
+        auto namedVar = ParseCastExpression(ctx, false, use);
+        return TypedValueOfNamedOperand(namedVar, ctx);
+}
+
 LLVMBackend::TypedValue MainListener::ParseMultiplicativeExpression(CFlatParser::MultiplicativeExpressionContext* ctx, ResultUse use) {
         CallPostfixScope operatorPostfix(this);
         DeclExpectedTypeGate declExpectedGate(&declExpectedType, ctx->children.size() == 1);
         auto nextCtxs = ctx->castExpression();
 
-        if (nextCtxs.size() == 1)
-        {
-            auto namedVar = ParseCastExpression(nextCtxs[0], false, use);
-            return TypedValueOfNamedOperand(namedVar, nextCtxs[0]);
-        }
+        if (nextCtxs.size() == 1) return ParseSoleCastOperand(nextCtxs[0], use);
         else if (nextCtxs.size() > 1)
         {
             auto firstNV = ParseCxxFoldOperand(Compiler(ctx), [&] {
@@ -11855,7 +11863,7 @@ LLVMBackend::TypedValue MainListener::ParseMultiplicativeExpression(CFlatParser:
             result.cxxBraceInvalidConstant = lhsCxxBraceInvalidConstant;
             if (!lhsNativeArithmeticTypeName.empty())
             {
-                result.sourceType.TypeName = lhsNativeArithmeticTypeName;
+                result.sourceType.mut().TypeName = lhsNativeArithmeticTypeName;
                 result.hasSourceType = true;
             }
             result.isUnsignedStorage = unsignedStorage;

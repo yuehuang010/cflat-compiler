@@ -564,7 +564,7 @@ void LLVMBackend::MarkCxxEarlyMovedSource(const NamedVariable& argument)
             || !argument.FieldName.empty() || !argument.OwningStructName.empty())
             return;
         const std::string sourceName = argument.CallerName.empty()
-            ? argument.TypeAndValue.VariableName : argument.CallerName;
+                ? argument.TypeAndValue.VariableName : argument.CallerName.get();
         if (!sourceName.empty()) MarkVariableMoved(sourceName, argument.PointeeMove);
 }
 
@@ -1087,7 +1087,7 @@ bool LLVMBackend::EmitCxxStructorCall(const std::string& typeName,
                 {
                     const std::string sourceName = (*callArgVars)[argIndex].CallerName.empty()
                         ? (*callArgVars)[argIndex].TypeAndValue.VariableName
-                        : (*callArgVars)[argIndex].CallerName;
+            : (*callArgVars)[argIndex].CallerName.get();
                     MarkVariableMoved(sourceName);
                 }
                 indirectArgAddrs.resize(recipe.paramSlots.size(), nullptr);
@@ -1241,7 +1241,7 @@ bool LLVMBackend::CxxEmptyBraceUsesListCtor(const std::string& typeName)
         if (CxxDefaultCtorAmbiguityError(typeName, ambiguity)) return false;
         auto record = cxxRecordEntries_.find(typeName);
         if (record == cxxRecordEntries_.end()) return false;
-        for (const auto& member : record->second.members)
+        for (const auto& member : Pin(record->second.members))
             if (member.kind == cflat_cinterop::RawCxxMember::Constructor
                 && member.paramTypes.size() >= 2
                 && CxxBraceContainerKindOf(member.paramTypes[1]) == CxxBraceContainerKind::InitializerList)
@@ -1355,7 +1355,7 @@ bool LLVMBackend::TryGetCxxNamedReturnCtorReachability(const std::string& typeNa
         bool uncertain = false;
         unsigned moveCount = 0;
         unsigned copyCount = 0;
-        for (const auto& member : record->second.members)
+        for (const auto& member : Pin(record->second.members))
         {
             if (member.kind != cflat_cinterop::RawCxxMember::Constructor) continue;
             if (!member.isMoveCtor && !member.isCopyCtor) continue;
@@ -1450,7 +1450,7 @@ const LLVMBackend::CxxClassInfo::Structor* LLVMBackend::SelectCxxConstructor(
                 checkedDefaultedSinks = true;
                 bool refused = false;
                 if (auto record = cxxRecordEntries_.find(typeName); record != cxxRecordEntries_.end())
-                    for (const auto& member : record->second.members)
+                    for (const auto& member : Pin(record->second.members))
                     {
                         if (member.kind != cflat_cinterop::RawCxxMember::Constructor
                             || member.name != "__ctor" || member.linkageName.empty()
@@ -1505,7 +1505,7 @@ bool LLVMBackend::CxxConstructorThunkParameterIsReference(
         if (record != cxxRecordEntries_.end())
         {
             needsClangPick = needsClangPick || !record->second.ctorTemplates.empty();
-            for (const auto& member : record->second.members)
+            for (const auto& member : Pin(record->second.members))
                 if (member.kind == cflat_cinterop::RawCxxMember::Constructor
                     && (member.variadic || member.requiresConstructorWrapper))
                     needsClangPick = true;
@@ -1874,7 +1874,7 @@ const LLVMBackend::CxxClassInfo::Structor* LLVMBackend::SelectCxxConstructorList
             auto record = cxxRecordEntries_.find(typeName);
             if (record == cxxRecordEntries_.end()) return false;
             std::string referent;
-            for (const auto& member : record->second.members)
+            for (const auto& member : Pin(record->second.members))
                 if (member.linkageName == c.linkageName && paramIndex < member.paramTypes.size()
                     && member.paramTypes.size() == c.params.size())
                 {
@@ -1944,7 +1944,7 @@ const LLVMBackend::CxxClassInfo::Structor* LLVMBackend::SelectCxxConstructorList
         auto spelledNullptrT = [&](const CxxClassInfo::Structor& c, size_t paramIndex) {
             auto record = cxxRecordEntries_.find(typeName);
             if (record == cxxRecordEntries_.end()) return 0;
-            for (const auto& member : record->second.members)
+            for (const auto& member : Pin(record->second.members))
                 if (member.linkageName == c.linkageName && paramIndex < member.paramTypes.size()
                     && member.paramTypes.size() == c.params.size())
                 {
@@ -2210,7 +2210,7 @@ const LLVMBackend::CxxClassInfo::Structor* LLVMBackend::SelectCxxConstructorList
                 }
                 const bool originalFunctionPointer = argVars != nullptr && i < argVars->size()
                     && (*argVars)[i].HasOriginalArgumentType
-                    && (*argVars)[i].OriginalArgumentType.IsFunctionPointer;
+            && (*argVars)[i].OriginalArgumentType.get().IsFunctionPointer;
                 const bool constFunctionPointerLvalue = argVars != nullptr
                     && i < argVars->size() && !rvalue
                     && (got.IsFunctionPointer || originalFunctionPointer)
@@ -2731,7 +2731,7 @@ const LLVMBackend::CxxClassInfo::Structor* LLVMBackend::SelectCxxConstructorList
             if (argVars != nullptr)
                 if (auto record = cxxRecordEntries_.find(typeName);
                     record != cxxRecordEntries_.end())
-                    for (const auto& member : record->second.members)
+                    for (const auto& member : Pin(record->second.members))
                     {
                         if (member.kind != cflat_cinterop::RawCxxMember::Constructor
                             || !member.bindRefusal.starts_with("takes '")
@@ -2873,7 +2873,7 @@ const LLVMBackend::CxxClassInfo::Structor* LLVMBackend::SelectCxxConstructorList
         if (!refusedCopySink && argVars != nullptr)
             if (auto record = cxxRecordEntries_.find(typeName);
                 record != cxxRecordEntries_.end())
-                for (const auto& member : record->second.members)
+                for (const auto& member : Pin(record->second.members))
                 {
                     if (member.kind != cflat_cinterop::RawCxxMember::Constructor
                         || member.name != "__ctor"
@@ -3500,7 +3500,7 @@ bool LLVMBackend::IsCxxConvertingTemporaryForRvalueRef(const NamedVariable& arg,
                 && ClassifyScalarArgConversion(arg, scalarReferent) == ScalarArgConversion::Widen)
                 return true; // standard conversion creates the rvalue; it does not move the source
             const std::string enumType = ResolveEnumTypeName(argType.TypeName.empty()
-                ? arg.InferSourceTypeName : argType.TypeName);
+            ? arg.InferSourceTypeName.get() : argType.TypeName);
             if (scalarReferent.IsInteger() != -1 && !enumType.empty() && !IsScopedEnumTypeName(enumType)
                 && enumPromotedTypes_.count(enumType) != 0
                 && ResolveEnumTypeName(scalarReferent.TypeName).empty())
@@ -3673,7 +3673,7 @@ std::string LLVMBackend::CxxInaccessibleReferenceConversionRefusal(const NamedVa
             auto record = cxxRecordEntries_.find(recordName);
             if (record == cxxRecordEntries_.end()) return false;
             if (inaccessible)
-                for (const auto& member : record->second.members)
+                for (const auto& member : Pin(record->second.members))
                 {
                     TypeAndValue ret;
                     if (member.isConversion && !member.isExplicit && !member.isDeleted
@@ -4445,7 +4445,7 @@ bool LLVMBackend::HasImplicitClassConversionOperator(const std::string& sourceTy
             auto record = cxxRecordEntries_.find(type);
             if (record == cxxRecordEntries_.end()) return false;
             if (record->second.hasConversionTemplate) return true;
-            for (const auto& member : record->second.members)
+            for (const auto& member : Pin(record->second.members))
             {
                 if (!member.isConversion || member.isExplicit || member.isDeleted) continue;
                 TypeAndValue returnType;
@@ -4479,7 +4479,7 @@ bool LLVMBackend::HasImplicitScalarConversionOperator(const std::string& sourceT
             EnsureCxxRecordProjected(type, false);
             auto record = cxxRecordEntries_.find(type);
             if (record == cxxRecordEntries_.end()) return false;
-            for (const auto& member : record->second.members)
+            for (const auto& member : Pin(record->second.members))
             {
                 if (!member.isConversion || member.isExplicit || member.isDeleted) continue;
                 TypeAndValue returnType;
@@ -4511,7 +4511,7 @@ bool LLVMBackend::HasImplicitClassConversionTo(const std::string& sourceType, co
             EnsureCxxRecordProjected(type, false);
             auto record = cxxRecordEntries_.find(type);
             if (record == cxxRecordEntries_.end()) return false;
-            for (const auto& member : record->second.members)
+            for (const auto& member : Pin(record->second.members))
             {
                 if (!member.isConversion || member.isExplicit || member.isDeleted) continue;
                 TypeAndValue returnType;
@@ -4690,7 +4690,7 @@ bool LLVMBackend::HasImplicitPointerConversionTo(const std::string& sourceType, 
             EnsureCxxRecordProjected(type, false);
             auto record = cxxRecordEntries_.find(type);
             if (record == cxxRecordEntries_.end()) return false;
-            for (const auto& member : record->second.members)
+            for (const auto& member : Pin(record->second.members))
             {
                 if (!member.isConversion || member.isExplicit || member.isDeleted) continue;
                 // The clang spelling of the result: `[cv] P *...` with an optional `&`.
@@ -4763,7 +4763,7 @@ bool LLVMBackend::HasImplicitFunctionPointerConversionTo(const std::string& sour
             EnsureCxxRecordProjected(type, false);
             auto record = cxxRecordEntries_.find(type);
             if (record == cxxRecordEntries_.end()) return false;
-            for (const auto& member : record->second.members)
+            for (const auto& member : Pin(record->second.members))
             {
                 if (!member.isConversion || member.isExplicit || member.isDeleted) continue;
                 bool resultNoexcept = false;
@@ -4791,7 +4791,7 @@ std::string LLVMBackend::CxxSourceOperatorResultClass(const std::string& sourceT
             auto record = cxxRecordEntries_.find(type);
             if (record == cxxRecordEntries_.end()) return;
             if (record->second.hasConversionTemplate) unknown = true;
-            for (const auto& member : record->second.members)
+            for (const auto& member : Pin(record->second.members))
             {
                 if (!member.isConversion || member.isExplicit || member.isDeleted) continue;
                 TypeAndValue returnType;
@@ -4828,7 +4828,7 @@ bool LLVMBackend::CxxByValueOperatorReachesClass(const std::string& sourceType,
             auto record = cxxRecordEntries_.find(type);
             if (record == cxxRecordEntries_.end()) return;
             if (record->second.hasConversionTemplate) other = true;
-            for (const auto& member : record->second.members)
+            for (const auto& member : Pin(record->second.members))
             {
                 if (!member.isConversion || member.isExplicit || member.isDeleted) continue;
                 TypeAndValue returnType;
@@ -4886,7 +4886,7 @@ bool LLVMBackend::HasDeletedConvertingCtor(const std::string& targetType)
         EnsureCxxRecordProjected(targetType, false);
         auto record = cxxRecordEntries_.find(targetType);
         if (record == cxxRecordEntries_.end()) return false;
-        for (const auto& member : record->second.members)
+        for (const auto& member : Pin(record->second.members))
             if (member.kind == cflat_cinterop::RawCxxMember::Constructor && member.isDeleted
                 && !member.isExplicit && !member.isCopyCtor && !member.isMoveCtor
                 && member.paramTypes.size() == 2)
@@ -4904,7 +4904,7 @@ bool LLVMBackend::HasCxxImplicitConvertingCtor(const std::string& targetType, bo
         if (record == cxxRecordEntries_.end()) return false;
         for (const auto& ctor : record->second.ctorTemplates)
             if (!ctor.isExplicit && !ctor.isDeleted && !ctor.paramTypes.empty()) return true;
-        for (const auto& member : record->second.members)
+        for (const auto& member : Pin(record->second.members))
         {
             // paramTypes[0] is the implicit object; [1] the one argument, the rest defaulted.
             if (member.kind != cflat_cinterop::RawCxxMember::Constructor || member.isExplicit
@@ -6449,7 +6449,7 @@ std::string LLVMBackend::UnconvertibleNativeStructSource(const NamedVariable& so
             || GetType(param) == nullptr || !GetType(param)->isStructTy())
             return {};
         const TypeAndValue& typed = source.HasOriginalArgumentType
-            ? source.OriginalArgumentType : source.TypeAndValue;
+            ? source.OriginalArgumentType.get() : source.TypeAndValue;
         const bool scalar = sourceType->isIntegerTy() || sourceType->isFloatingPointTy();
         const bool rawPointer = sourceType->isPointerTy() && typed.Pointer > 0
             && !typed.IsFunctionPointer && !IsDataStructure(ResolveTypeAlias(typed.TypeName))
@@ -8111,7 +8111,7 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
                             == CanonicalPrimitiveTypeName(ResolveTypeAlias(dest.TypeName));
                 };
                 auto* selfForDeletedPointer = const_cast<LLVMBackend*>(this);
-                for (const auto& member : record->second.members)
+                for (const auto& member : Pin(record->second.members))
                 {
                     if (!member.isConversion || !member.isDeleted
                         || member.access != cflat_cinterop::AccessPublic)
@@ -8279,7 +8279,7 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
             {
                 size_t conversionCount = 0;
                 bool hasOnlyDeletedLvalueBoolConversion = false;
-                for (const auto& member : record->second.members)
+                for (const auto& member : Pin(record->second.members))
                 {
                     if (!member.isConversion) continue;
                     ++conversionCount;
@@ -8298,7 +8298,7 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
         if (allowExplicit && selectedTemplate == nullptr)
             if (auto record = cxxRecordEntries_.find(sourceTypeName);
                 record != cxxRecordEntries_.end())
-                for (const auto& member : record->second.members)
+                for (const auto& member : Pin(record->second.members))
                     if (member.isDeleted && member.name == "operator " + dest.TypeName
                         && deletedConversionChosen(record->second.members, member))
                     {
@@ -8330,7 +8330,7 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
                     if (!visitedRecords.insert(recordName).second) return;
                     auto record = cxxRecordEntries_.find(recordName);
                     if (record == cxxRecordEntries_.end()) return;
-                    for (const auto& member : record->second.members)
+                    for (const auto& member : Pin(record->second.members))
                     {
                         if (!member.isConversion
                             || (member.isExplicit && !allowExplicit && recordName != sourceTypeName))
@@ -8387,7 +8387,7 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
             }
             if (auto record = cxxRecordEntries_.find(sourceTypeName);
                 record != cxxRecordEntries_.end())
-                for (const auto& member : record->second.members)
+                for (const auto& member : Pin(record->second.members))
                 {
                     if (!member.isConversion) continue;
                     TypeAndValue ret;

@@ -3783,7 +3783,7 @@ void LLVMBackend::EnsureCxxConversionOperatorsProjected(const std::string& typeN
         auto collect = [&](auto&& self, const std::string& name) -> void {
             auto record = cxxRecordEntries_.find(name);
             if (record == cxxRecordEntries_.end() || !visited.insert(name).second) return;
-            for (const auto& member : record->second.members)
+            for (const auto& member : Pin(record->second.members))
                 if (member.isConversion)
                 {
                     names.insert(member.name);
@@ -3880,7 +3880,10 @@ bool LLVMBackend::EnsureCxxRecordProjected(const std::string& typeName, bool inc
         RegisterCRecords(one, file);
         if (!includeMembers)
             RegisterCxxClassMembers(one.front(), file, "__metadata");
-        cxxRecordEntries_[stableTypeName] = one.front();
+        {
+            const auto stored = cxxRecordEntries_.insert_or_assign(stableTypeName, one.front()).first;
+            cxxRecordsToIndex_.push_back(&stored->first);
+        }
         registeringCxxProjection_ = oldRegistering;
         registeringCxxProjectionMembers_ = oldMembers;
         projectingCxxRecords_.erase(stableTypeName);
@@ -4035,7 +4038,7 @@ void LLVMBackend::CompleteCxxRecordSpecialMembers(const std::string& typeName)
                 LogErrorMessage("could not complete the special members of C++ record '{}' for its "
                                 "first use: the completion request returned no record", { name });
             if (fresh != nullptr)
-                for (auto& member : merged.members)
+                for (auto& member : merged.members.mut())
                 {
                     auto match = std::find_if(fresh->members.begin(), fresh->members.end(),
                         [&](const auto& candidate) {
@@ -5442,7 +5445,7 @@ std::string LLVMBackend::CxxStructorReferentSpelling(const std::string& owner,
         auto record = cxxRecordEntries_.find(owner);
         if (record == cxxRecordEntries_.end()) return {};
         std::string referent;
-        for (const auto& member : record->second.members)
+        for (const auto& member : Pin(record->second.members))
             if (member.linkageName == linkage && paramIndex < member.paramTypes.size()
                 && member.paramTypes.size() == paramCount)
             {
@@ -6477,7 +6480,7 @@ bool LLVMBackend::TryAdoptRawPointerIntoCxxUniquePtr(const std::string& typeName
         llvm::Value* sourceSlot = source.Storage;
         if (sourceSlot == nullptr && !source.CallerName.empty())
             sourceSlot = FindVariableStorage(source.CallerName).Storage;
-        const std::string sourceName = !source.CallerName.empty() ? source.CallerName
+                    const std::string sourceName = !source.CallerName.empty() ? source.CallerName.get()
             : source.Storage != nullptr ? source.TypeAndValue.VariableName : std::string();
         if (sourceSlot != nullptr && sourceSlot->getType()->isPointerTy())
             builder->CreateStore(llvm::ConstantPointerNull::get(
@@ -6775,7 +6778,7 @@ bool LLVMBackend::CxxMemberLookupAmbiguous(const std::string& typeName,
             auto add = [&](const std::string& identity, bool isStatic) {
                 direct.candidates.push_back({ identity, subobject, isStatic });
             };
-            for (const auto& method : record->second.members)
+            for (const auto& method : Pin(record->second.members))
             {
                 if (method.name != memberName
                     || (method.kind != cflat_cinterop::RawCxxMember::Instance
@@ -7204,10 +7207,12 @@ void LLVMBackend::RememberCxxRecordSpellings(const CRecordEntry& r)
 void LLVMBackend::RegisterCxxClassMembers(const CRecordEntry& r, const std::string& fileForLsp,
                                           const std::string& memberFilter)
 {
+        // A nested request may store this record again; the members read below must outlive that.
+        const auto pinnedMembers = r.members;
         if (!r.isCxx) return;
         const bool metadataOnly = memberFilter == "__metadata";
         StoreCxxRecordEntry(r.name, r);
-        std::vector<bool> constrainedTwinMembers(r.members.size(), false);
+        std::vector<bool> constrainedTwinMembers(pinnedMembers.size(), false);
         auto hasDefaults = [](const cflat_cinterop::RawCxxMember& member) {
             return std::any_of(member.defaultArgs.begin(), member.defaultArgs.end(),
                 [](const cflat_cinterop::RawDefaultArg& arg) { return !arg.kind.empty(); });
@@ -7218,16 +7223,16 @@ void LLVMBackend::RegisterCxxClassMembers(const CRecordEntry& r, const std::stri
                 if (a[i].kind != b[i].kind || a[i].value != b[i].value) return false;
             return true;
         };
-        for (size_t i = 0; i < r.members.size(); ++i)
+        for (size_t i = 0; i < pinnedMembers.size(); ++i)
         {
-            const auto& a = r.members[i];
+            const auto& a = pinnedMembers[i];
             if ((a.kind != cflat_cinterop::RawCxxMember::Instance
                     && a.kind != cflat_cinterop::RawCxxMember::StaticMethod)
                 || a.isDeleted || a.variadic || a.linkageName.empty()
                 || a.defaultArgs.size() != a.paramTypes.size()) continue;
-            for (size_t j = i + 1; j < r.members.size(); ++j)
+            for (size_t j = i + 1; j < pinnedMembers.size(); ++j)
             {
-                const auto& b = r.members[j];
+                const auto& b = pinnedMembers[j];
                 if (a.kind != b.kind || a.name != b.name || a.paramTypes != b.paramTypes
                     || a.retType != b.retType || a.isConst != b.isConst
                     || a.isVolatile != b.isVolatile || a.refQualifier != b.refQualifier
@@ -7243,7 +7248,7 @@ void LLVMBackend::RegisterCxxClassMembers(const CRecordEntry& r, const std::stri
                 constrainedTwinMembers[j] = true;
             }
         }
-        for (const auto& member : r.members)
+        for (const auto& member : pinnedMembers)
             if ((member.kind == cflat_cinterop::RawCxxMember::Instance
                     || member.kind == cflat_cinterop::RawCxxMember::StaticMethod)
                 && member.access == cflat_cinterop::AccessPublic
@@ -7270,7 +7275,7 @@ void LLVMBackend::RegisterCxxClassMembers(const CRecordEntry& r, const std::stri
         // arguments, so every torch::nn::Cloneable<T> registers as 'torch.nn.Cloneable'. Only
         // the forward map (identity -> spelling) is first-wins.
         RememberCxxRecordSpellings(r);
-        if (!metadataOnly && r.members.empty() && r.staticVars.empty() && r.layoutRefusal.empty()
+        if (!metadataOnly && pinnedMembers.empty() && r.staticVars.empty() && r.layoutRefusal.empty()
             && r.name.find('$') == std::string::npos && !IsCxxForeignTypeRegistered(r.name)) return;
 
         CxxClassInfo info;
@@ -7337,7 +7342,7 @@ void LLVMBackend::RegisterCxxClassMembers(const CRecordEntry& r, const std::stri
                 if (f.name.empty()) continue;
                 info.fieldAccess[f.name] = f.access;
             }
-            for (const auto& member : r.members)
+            for (const auto& member : pinnedMembers)
             {
                 if (member.kind != cflat_cinterop::RawCxxMember::Instance
                     && member.kind != cflat_cinterop::RawCxxMember::StaticMethod)
@@ -7490,10 +7495,10 @@ void LLVMBackend::RegisterCxxClassMembers(const CRecordEntry& r, const std::stri
                 if (member.defaultArgs[i].kind.empty()) return false;
             return true;
         };
-        for (size_t i = 0; i < r.members.size(); ++i)
+        for (size_t i = 0; i < pinnedMembers.size(); ++i)
         {
             if (!constrainedTwinMembers[i]) continue;
-            const Member& member = r.members[i];
+            const Member& member = pinnedMembers[i];
             const std::string key = cflatSigKey(member);
             for (size_t n = 0; n < member.paramTypes.size(); ++n)
                 if (hasDefaultSuffix(member, n))
@@ -7502,7 +7507,7 @@ void LLVMBackend::RegisterCxxClassMembers(const CRecordEntry& r, const std::stri
         }
         for (const auto& [key, i] : twinWrapperSourceByArity)
         {
-            const Member& member = r.members[i];
+            const Member& member = pinnedMembers[i];
             RememberCxxDefaultWrapper(r.name, member.linkageName, key.second, true);
         }
         auto directMethodKey = [](const Member& m) {
@@ -7607,9 +7612,9 @@ void LLVMBackend::RegisterCxxClassMembers(const CRecordEntry& r, const std::stri
                 && m.abi.valid && !m.linkageName.empty();
         };
         std::map<std::string, size_t> instanceBySig;
-        for (size_t i = 0; i < r.members.size(); ++i)
+        for (size_t i = 0; i < pinnedMembers.size(); ++i)
         {
-            const Member& m = r.members[i];
+            const Member& m = pinnedMembers[i];
             // Copy and move assignment are captured by FLAG, not by CFlat signature, and they
             // collapse onto the same key (`const T&` and `T&&` both drop to `T`) - deduping them
             // here would delete the move leg of every class that has one.
@@ -7617,7 +7622,7 @@ void LLVMBackend::RegisterCxxClassMembers(const CRecordEntry& r, const std::stri
             const std::string key = cflatSigKey(m);
             auto it = instanceBySig.find(key);
             if (it == instanceBySig.end()) { instanceBySig[key] = i; continue; }
-            const Member& kept = r.members[it->second];
+            const Member& kept = pinnedMembers[it->second];
             // Prefer a non-const method over its const twin, and an lvalue-reference
             // parameterization over the rvalue-reference one (a const T& overload accepts both an
             // lvalue and a materialized temporary; a T&& overload accepts only the temporary).
@@ -7641,13 +7646,13 @@ void LLVMBackend::RegisterCxxClassMembers(const CRecordEntry& r, const std::stri
         // Registration names that have at least ONE implicit conversion declared: the set below
         // is explicit-only, so a mixed overload set keeps the implicit path open.
         std::set<std::string> implicitConversionNames;
-        for (const Member& m : r.members)
+        for (const Member& m : pinnedMembers)
             if (m.isConversion && !m.isExplicit)
                 implicitConversionNames.insert(memberRegName(m));
 
-        for (size_t i = 0; i < r.members.size(); ++i)
+        for (size_t i = 0; i < pinnedMembers.size(); ++i)
         {
-            const Member& m = r.members[i];
+            const Member& m = pinnedMembers[i];
             const bool isStructor = m.kind == Member::Constructor || m.kind == Member::Destructor;
 
             // Settled BEFORE the refusal checks so a private, deleted or otherwise unbindable
@@ -7824,7 +7829,7 @@ void LLVMBackend::RegisterCxxClassMembers(const CRecordEntry& r, const std::stri
                 constViewDataTwin = it != instanceBySig.end() && it->second != i;
                 if (constViewDataTwin && !registerConstViewData)
                 {
-                    const Member& kept = r.members[it->second];
+                    const Member& kept = pinnedMembers[it->second];
                     cvOverloadTwin = (m.isConst != kept.isConst
                         || m.isVolatile != kept.isVolatile);
                     if (!cvOverloadTwin && !constrainedTwin)
@@ -8231,7 +8236,7 @@ void LLVMBackend::RegisterCxxClassMembers(const CRecordEntry& r, const std::stri
             std::vector<std::string> regNames{ regName };
             if (registerConstViewData && constViewDataTwin)
                 if (auto kept = instanceBySig.find(cflatSigKey(m));
-                    kept != instanceBySig.end() && !r.members[kept->second].isConst)
+                    kept != instanceBySig.end() && !pinnedMembers[kept->second].isConst)
                     regNames.push_back(CxxConstTwinName(cflatName));
             for (const std::string& name : regNames)
             {
@@ -8277,6 +8282,7 @@ void LLVMBackend::RegisterCxxClassMembers(const CRecordEntry& r, const std::stri
                                     FunctionSymbol alias = sym;
                                     alias.IsCInteropAlias = true;
                                     candidates.push_back(std::move(alias));
+                                    RecordLastFunctionSymbol(callName);
                                     break;
                                 }
             }
@@ -8568,7 +8574,7 @@ bool LLVMBackend::TryBindRefusedCxxMember(const std::string& typeName,
             std::set<std::string> requestedSpellings;
             bool foundStdFunction = false;
             std::set<std::string> requestedConstructorKeys;
-            for (const auto& member : recordIt->second.members)
+            for (const auto& member : Pin(recordIt->second.members))
             {
                 if (member.name != memberName
                     || (member.kind != cflat_cinterop::RawCxxMember::Instance
@@ -8642,7 +8648,7 @@ bool LLVMBackend::TryBindRefusedCxxMember(const std::string& typeName,
                     || functionTable.count(typeName + "." + memberName) != 0;
             bool hasUnboundConstructor = false;
             if (memberName == "__ctor")
-                for (const auto& raw : recordIt->second.members)
+                for (const auto& raw : Pin(recordIt->second.members))
                     if (raw.kind == cflat_cinterop::RawCxxMember::Constructor
                         && (IsTopLevelStdFunctionSpelling(raw.retType)
                             || std::any_of(raw.paramTypes.begin(), raw.paramTypes.end(),
@@ -8674,7 +8680,7 @@ bool LLVMBackend::TryBindRefusedCxxMember(const std::string& typeName,
             if (auto record = cxxRecordEntries_.find(typeName);
                 record != cxxRecordEntries_.end())
             {
-                for (const auto& member : record->second.members)
+                for (const auto& member : Pin(record->second.members))
                 {
                     if (member.name != memberName) continue;
                     std::vector<std::string> spellings = member.paramTypes;
@@ -8777,11 +8783,13 @@ bool LLVMBackend::TryBindRefusedCxxMember(const std::string& typeName,
 
         std::map<std::string, std::string> requests;
         std::set<std::string> successfulSpellings;
-        // Return spelling -> the member returning it, for the access-free retry below.
+        // Return spelling -> the member returning it, for the access-free retry below. The requests
+        // in between may store the record again, so the list is pinned for all of them.
+        const auto pinnedMembers = recordIt->second.members;
         std::map<std::string, const cflat_cinterop::RawCxxMember*> returnMembers;
         // Clang's spelling -> the spelling a request (and every later wrapper) writes instead.
         std::map<std::string, std::string> requestSpellings;
-        for (const auto& member : recordIt->second.members)
+        for (const auto& member : pinnedMembers)
         {
             if (member.name != memberName
                 || (member.kind != cflat_cinterop::RawCxxMember::Instance
@@ -8974,7 +8982,7 @@ bool LLVMBackend::TryBindRefusedCxxMember(const std::string& typeName,
                     { reboundRecord = candidate; break; }
             }
         }
-        for (auto& member : reboundRecord.members)
+        for (auto& member : reboundRecord.members.mut())
         {
             if (member.name != memberName
                 || (member.kind != cflat_cinterop::RawCxxMember::Instance
@@ -9460,7 +9468,7 @@ void LLVMBackend::RegisterCppStructProtectedBaseMembers(const std::string& struc
                 const std::string identity = ResolveCxxBaseIdentity(base);
                 if (!identity.empty()) visit(identity);
             }
-            for (const auto& member : recordIt->second.members)
+            for (const auto& member : Pin(recordIt->second.members))
             {
                 if (member.kind != cflat_cinterop::RawCxxMember::Instance
                     || member.access != cflat_cinterop::AccessProtected)
@@ -9993,6 +10001,7 @@ bool LLVMBackend::RegisterCxxInheritedMembers(const CRecordEntry& r)
                     if (existing != target.end()) continue;
                     FunctionSymbol inheritedSym = baseSym;
                     target.push_back(std::move(inheritedSym));
+                    RecordLastFunctionSymbol(inheritedName);
                     added = true;
                 }
                 if (!target.empty())
@@ -10132,6 +10141,7 @@ bool LLVMBackend::RegisterCxxInheritedMembers(const CRecordEntry& r)
                     if (adjust != 0)
                         cxxThisAdjust_[CxxThisAdjustKey(r.name, sym.UniqueName)] = adjust;
                     functionTable[mn].push_back(std::move(sym));
+                    RecordLastFunctionSymbol(mn);
                     // A named using-declaration admits only public overloads: access is public.
                     int access = cflat_cinterop::AccessPublic;
                     if (usingShadows.count(mn) == 0)
@@ -10181,6 +10191,7 @@ bool LLVMBackend::RegisterCxxInheritedMembers(const CRecordEntry& r)
                     if (adjust != 0)
                         cxxThisAdjust_[CxxThisAdjustKey(r.name, sym.UniqueName)] = adjust;
                     functionTable[CxxConstTwinName(mn)].push_back(std::move(sym));
+                    RecordLastFunctionSymbol(CxxConstTwinName(mn));
                     added = true;
                 }
             }
@@ -10383,6 +10394,7 @@ void LLVMBackend::RegisterCMacroAliases(const std::vector<CMacroEntry>& macros,
                     FunctionSymbol aliasSym = sym;
                     aliasSym.IsCInteropAlias = true;
                     functionTable[m.name].push_back(std::move(aliasSym));
+                    RecordLastFunctionSymbol(m.name);
                 }
                 if (auto* sink = GetSymbolSink())
                     sink->Register(SymbolKind::Function, m.name, m.file, m.line, m.col < 0 ? 0 : m.col,

@@ -764,7 +764,7 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
                     ctorArgs.push_back(value);
                     ctorArgTypes.push_back(nv.TypeAndValue);
                     TypeUntypedCtorArg(ctorArgTypes.back(), value,
-                                       suffixedLiteral ? nv.LiteralIdentity : std::string(),
+                                       suffixedLiteral ? nv.LiteralIdentity.get() : std::string(),
                                        &nv.TypeAndValue);
                     // Selection ranks the source type, not a literal's narrowed LLVM constant.
                     nv.Primary = value;
@@ -1939,10 +1939,10 @@ LLVMBackend::NamedVariable MainListener::ParseDeleteExpression(CFlatParser::Dele
                     if (isField)
                     {
                         std::string fieldName = namedVar.FieldName.empty()
-                            ? namedVar.TypeAndValue.VariableName : namedVar.FieldName;
+                            ? namedVar.TypeAndValue.VariableName : namedVar.FieldName.get();
                         std::string owner = namedVar.OwningStructName.empty()
                             ? SplitEnclosingStruct(compiler->GetCurrentFunctionName(), compiler)
-                            : namedVar.OwningStructName;
+                            : namedVar.OwningStructName.get();
                         std::string fieldDesc = owner.empty()
                             ? std::format("'{}'", fieldName)
                             : std::format("'{}.{}'", owner, fieldName);
@@ -1984,7 +1984,7 @@ LLVMBackend::NamedVariable MainListener::ParseDeleteExpression(CFlatParser::Dele
             if (!sawCast && namedVar.TypeAndValue.IsArrayView && namedVar.ViewOfFixedArrayStorage)
             {
                 std::string name = namedVar.CallerName.empty()
-                    ? namedVar.TypeAndValue.VariableName : namedVar.CallerName;
+                    ? namedVar.TypeAndValue.VariableName : namedVar.CallerName.get();
                 std::string boundFrom = namedVar.ViewOfFixedArraySourceName.empty()
                     ? std::string("a stack or global fixed array")
                     : std::format("'{}', a stack or global fixed array", namedVar.ViewOfFixedArraySourceName);
@@ -2053,11 +2053,11 @@ LLVMBackend::NamedVariable MainListener::ParseDeleteExpression(CFlatParser::Dele
                 && namedVar.Storage != nullptr && llvm::isa<llvm::AllocaInst>(namedVar.Storage))
             {
                 std::string name = namedVar.CallerName.empty()
-                    ? namedVar.TypeAndValue.VariableName : namedVar.CallerName;
+                    ? namedVar.TypeAndValue.VariableName : namedVar.CallerName.get();
                 if (name.empty()) name = "<expr>";
                 std::string owner = namedVar.BorrowedInterfaceBoxSource.empty()
                     ? std::string("the binding it was boxed from")
-                    : namedVar.BorrowedInterfaceBoxSource;
+                    : namedVar.BorrowedInterfaceBoxSource.get();
                 LogErrorContext(ctx, std::format(
                     "cannot delete interface '{}' - it boxes an object that {} already frees, so this "
                     "is a double-free. Remove this delete and let {} release it; box a 'new' object "
@@ -2162,7 +2162,7 @@ LLVMBackend::NamedVariable MainListener::ParseDeleteExpression(CFlatParser::Dele
                 if (gb != compiler->globalAssignBorrowOrigin_.end())
                 {
                     std::string name = namedVar.CallerName.empty()
-                        ? namedVar.Storage->getName().str() : namedVar.CallerName;
+                        ? namedVar.Storage->getName().str() : namedVar.CallerName.get();
                     LogErrorContext(ctx, std::format(
                         "cannot delete '{}' - it aliases borrowed parameter '{}'. The caller may own "
                         "this pointer and will free it on scope exit. Declare the source parameter "
@@ -2191,7 +2191,7 @@ LLVMBackend::NamedVariable MainListener::ParseDeleteExpression(CFlatParser::Dele
             if (!namedVar.IsOwning && operandIsBorrowedAddress)
             {
                 std::string name = namedVar.CallerName.empty()
-                    ? namedVar.TypeAndValue.VariableName : namedVar.CallerName;
+                    ? namedVar.TypeAndValue.VariableName : namedVar.CallerName.get();
                 if (name.empty()) name = "<expr>";
                 LogErrorContext(ctx, std::format(
                     "cannot delete '{}' - the address-of expression it comes from borrows storage "
@@ -2210,7 +2210,7 @@ LLVMBackend::NamedVariable MainListener::ParseDeleteExpression(CFlatParser::Dele
                 && llvm::isa<llvm::AllocaInst>(namedVar.Storage))
             {
                 std::string name = namedVar.CallerName.empty()
-                    ? namedVar.TypeAndValue.VariableName : namedVar.CallerName;
+                    ? namedVar.TypeAndValue.VariableName : namedVar.CallerName.get();
                 if (name.empty()) name = "<expr>";
                 LogErrorContext(ctx, std::format(
                     "cannot delete '{}' - it copies '{}', which still owns the object and frees it at "
@@ -2232,7 +2232,7 @@ LLVMBackend::NamedVariable MainListener::ParseDeleteExpression(CFlatParser::Dele
                 && llvm::isa<llvm::AllocaInst>(namedVar.Storage))
             {
                 std::string name = namedVar.CallerName.empty()
-                    ? namedVar.TypeAndValue.VariableName : namedVar.CallerName;
+                    ? namedVar.TypeAndValue.VariableName : namedVar.CallerName.get();
                 if (name.empty()) name = "<expr>";
                 LogErrorContext(ctx, std::format(
                     "cannot delete '{}' - every arm of the join it was bound from holds an object {} "
@@ -2287,7 +2287,7 @@ LLVMBackend::NamedVariable MainListener::ParseDeleteExpression(CFlatParser::Dele
                 if (isLocal)
                 {
                     std::string nm = namedVar.CallerName.empty()
-                        ? namedVar.TypeAndValue.VariableName : namedVar.CallerName;
+                        ? namedVar.TypeAndValue.VariableName : namedVar.CallerName.get();
                     LogErrorContext(ctx, std::format(
                         "cannot delete unique local '{}' - a unique local is freed automatically at "
                         "scope exit (and reassigning it frees the current object first), so an explicit "
@@ -2296,10 +2296,10 @@ LLVMBackend::NamedVariable MainListener::ParseDeleteExpression(CFlatParser::Dele
                     return {};
                 }
                 std::string fieldName = namedVar.FieldName.empty()
-                    ? namedVar.TypeAndValue.VariableName : namedVar.FieldName;
+                    ? namedVar.TypeAndValue.VariableName : namedVar.FieldName.get();
                 std::string owner = namedVar.OwningStructName.empty()
                     ? enclosing
-                    : namedVar.OwningStructName;
+                    : namedVar.OwningStructName.get();
                 std::string fieldDesc = owner.empty()
                     ? std::format("'{}'", fieldName)
                     : std::format("'{}.{}'", owner, fieldName);
@@ -2773,7 +2773,7 @@ std::string MainListener::BorrowedOriginRoot(const std::string& origin) {
 
 std::string MainListener::FieldPathRootName(const LLVMBackend::NamedVariable& nv) {
         return nv.FieldPathRoot.empty()
-            ? BorrowedOriginRoot(nv.TypeAndValue.ParentVariableName) : nv.FieldPathRoot;
+            ? BorrowedOriginRoot(nv.TypeAndValue.ParentVariableName.get()) : nv.FieldPathRoot.get();
     }
 
 // Is this field an owning VALUE (a struct with a destructor or an owning field), as opposed to a
@@ -2826,7 +2826,7 @@ bool MainListener::RejectConsumeOfBorrowedByValueParamField(
             && !srcNV.RootIsAliasBorrowLocal)
         {
             const std::string fieldPath = srcNV.FieldPathText.empty()
-                ? srcNV.BorrowedOrigin + "." + srcNV.FieldName : srcNV.FieldPathText;
+                ? srcNV.BorrowedOrigin.get() + "." + srcNV.FieldName.get() : srcNV.FieldPathText.get();
             LogErrorContext(ctx, std::format(
                 "cannot consume field '{}.{}' through borrowed parameter '{}' - the store takes the "
                 "caller's value and leaves its field null, without the caller ever agreeing to "
@@ -3258,20 +3258,10 @@ CFlatParser::TypeCheckExpressionContext* MainListener::SoleTypeCheckExpressionOf
         CFlatParser::ConditionalExpressionContext* ctx) {
         if (ctx == nullptr || ctx->Question() != nullptr || ctx->QuestionQuestion() != nullptr)
             return nullptr;
-        auto* lor = ctx->logicalOrExpression();
-        if (lor == nullptr) return nullptr;
-        auto las = lor->logicalAndExpression();
-        if (las.size() != 1) return nullptr;
-        auto ios = las[0]->inclusiveOrExpression();
-        if (ios.size() != 1) return nullptr;
-        auto eos = ios[0]->exclusiveOrExpression();
-        if (eos.size() != 1) return nullptr;
-        auto ands = eos[0]->andExpression();
-        if (ands.size() != 1) return nullptr;
-        auto eqs = ands[0]->equalityExpression();
-        if (eqs.size() != 1) return nullptr;
-        auto tcs = eqs[0]->typeCheckExpression();
-        return tcs.size() == 1 ? tcs[0] : nullptr;
+        antlr4::tree::ParseTree* node = operatorlevel::FirstOperand(ctx);
+        while (node != nullptr && node->children.size() == 1 && operatorlevel::RankOf(node) > 1)
+            node = node->children.front();
+        return RuleAs<CFlatParser::TypeCheckExpressionContext>(node);
     }
 // Ruling 2026-11-23: `move p->v` (borrowed view field) is a plain COPY, not a transfer, when it is
 // the whole argument of a CFlat free function whose EVERY overload takes a non-move view there, or
@@ -3457,7 +3447,7 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
         const auto* lent = argNV.Storage != nullptr
             ? compiler->FindStackVariableByStorage(argNV.Storage) : nullptr;
         const std::string lender = lent != nullptr && !lent->CxxClosureLentTo.empty()
-            ? lent->CxxClosureLentTo : compiler->FindLiveCxxClosureLender(argNV.Storage);
+            ? lent->CxxClosureLentTo.get() : compiler->FindLiveCxxClosureLender(argNV.Storage);
         if (!lender.empty())
             LogErrorContext(ctx, std::format(
                 "cannot move closure '{}': it was passed by reference to C++ '{}', whose result may keep "
@@ -3509,7 +3499,7 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
             {
                 LLVMBackend::NamedVariable built = argNV;
                 std::string refusal;
-                const std::string sourceName = !argNV.CallerName.empty() ? argNV.CallerName
+                const std::string sourceName = !argNV.CallerName.get().empty() ? argNV.CallerName.get()
                     : ctx->unaryExpression() != nullptr ? ctx->unaryExpression()->getText()
                                                         : std::string();
                 if (compiler->MaterializeTrivialCxxExplicitMove(built, sourceName, refusal))
@@ -3567,7 +3557,7 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
         {
             const std::string pointer = FieldPathRootName(argNV);
             const std::string fieldPath = argNV.FieldPathText.empty()
-                ? pointer + "." + argNV.FieldName : argNV.FieldPathText;
+                ? pointer + "." + argNV.FieldName.get() : argNV.FieldPathText.get();
             LogErrorContext(ctx, std::format(
                 "cannot 'move' field '{}' through pointer '{}' - it points at a borrowed "
                 "parameter, which does not own the caller's struct, so the caller's struct still "
@@ -3716,7 +3706,7 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
         {
             const auto* srcBind = compiler->FindVariableByStorage(argNV.Storage);
             std::string name = argNV.CallerName.empty()
-                ? argNV.TypeAndValue.VariableName : argNV.CallerName;
+                ? argNV.TypeAndValue.VariableName : argNV.CallerName.get();
             if (name.empty()) name = "<expr>";
             if (srcBind != nullptr && compiler->OwningLocalCopyStillAliases(*srcBind))
             {
@@ -3772,7 +3762,7 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
             && BorrowAdoptionIsUnsound(compiler, argNV))
         {
             const std::string aliasName = argNV.CallerName.empty()
-                ? SpellType(*compiler, argNV.TypeAndValue) : argNV.CallerName;
+                ? SpellType(*compiler, argNV.TypeAndValue) : argNV.CallerName.get();
             // Steer to '.copy()' only when the type has one; otherwise to the owner.
             if (compiler->IsCopyableType(compiler->ResolveTypeAlias(argNV.TypeAndValue.TypeName)))
                 LogErrorContext(ctx, std::format(
@@ -3878,29 +3868,17 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
             -> std::optional<BinaryOperatorOperand> {
             enum class RuleKind { Multiplicative, Additive, Shift, Spaceship, Relational,
                                   Equality, BitAnd, BitXor, BitOr };
-            std::vector<antlr4::ParserRuleContext*> operands;
+            const auto operands = operatorlevel::Operands(binary);
             RuleKind kind;
-            auto appendOperands = [&](const auto& contexts) {
-                for (auto* context : contexts) operands.push_back(context);
-            };
-            if (auto* rule = RuleAs<CFlatParser::MultiplicativeExpressionContext>(binary))
-            { kind = RuleKind::Multiplicative; appendOperands(rule->castExpression()); }
-            else if (auto* rule = RuleAs<CFlatParser::AdditiveExpressionContext>(binary))
-            { kind = RuleKind::Additive; appendOperands(rule->multiplicativeExpression()); }
-            else if (auto* rule = RuleAs<CFlatParser::ShiftExpressionContext>(binary))
-            { kind = RuleKind::Shift; appendOperands(rule->additiveExpression()); }
-            else if (auto* rule = RuleAs<CFlatParser::SpaceshipExpressionContext>(binary))
-            { kind = RuleKind::Spaceship; appendOperands(rule->shiftExpression()); }
-            else if (auto* rule = RuleAs<CFlatParser::RelationalExpressionContext>(binary))
-            { kind = RuleKind::Relational; appendOperands(rule->spaceshipExpression()); }
-            else if (auto* rule = RuleAs<CFlatParser::EqualityExpressionContext>(binary))
-            { kind = RuleKind::Equality; appendOperands(rule->typeCheckExpression()); }
-            else if (auto* rule = RuleAs<CFlatParser::AndExpressionContext>(binary))
-            { kind = RuleKind::BitAnd; appendOperands(rule->equalityExpression()); }
-            else if (auto* rule = RuleAs<CFlatParser::ExclusiveOrExpressionContext>(binary))
-            { kind = RuleKind::BitXor; appendOperands(rule->andExpression()); }
-            else if (auto* rule = RuleAs<CFlatParser::InclusiveOrExpressionContext>(binary))
-            { kind = RuleKind::BitOr; appendOperands(rule->exclusiveOrExpression()); }
+            if (RuleAs<CFlatParser::MultiplicativeExpressionContext>(binary) != nullptr) kind = RuleKind::Multiplicative;
+            else if (RuleAs<CFlatParser::AdditiveExpressionContext>(binary) != nullptr) kind = RuleKind::Additive;
+            else if (RuleAs<CFlatParser::ShiftExpressionContext>(binary) != nullptr) kind = RuleKind::Shift;
+            else if (RuleAs<CFlatParser::SpaceshipExpressionContext>(binary) != nullptr) kind = RuleKind::Spaceship;
+            else if (RuleAs<CFlatParser::RelationalExpressionContext>(binary) != nullptr) kind = RuleKind::Relational;
+            else if (RuleAs<CFlatParser::EqualityExpressionContext>(binary) != nullptr) kind = RuleKind::Equality;
+            else if (RuleAs<CFlatParser::AndExpressionContext>(binary) != nullptr) kind = RuleKind::BitAnd;
+            else if (RuleAs<CFlatParser::ExclusiveOrExpressionContext>(binary) != nullptr) kind = RuleKind::BitXor;
+            else if (RuleAs<CFlatParser::InclusiveOrExpressionContext>(binary) != nullptr) kind = RuleKind::BitOr;
             else return {};
 
             if (operands.size() <= 1) return {};
@@ -4137,7 +4115,7 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
                 {
                     LLVMBackend::NamedVariable built = argNV;
                     std::string refusal;
-                    const std::string sourceName = !argNV.CallerName.empty() ? argNV.CallerName
+                    const std::string sourceName = !argNV.CallerName.get().empty() ? argNV.CallerName.get()
                         : ctx->unaryExpression() != nullptr ? ctx->unaryExpression()->getText()
                                                             : std::string();
                     if (compiler->MaterializeTrivialCxxExplicitMove(built, sourceName, refusal))
@@ -4362,7 +4340,7 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
             if (!llvm::isa<llvm::AllocaInst>(argNV.Storage))
             {
                 const std::string sourcePathKey = argNV.MoveSourcePathKey.empty()
-                    ? compiler->NonLocalElementPathKey(argNV) : argNV.MoveSourcePathKey;
+                    ? compiler->NonLocalElementPathKey(argNV) : argNV.MoveSourcePathKey.get();
                 const bool nonLocalMayBeBorrowed = compiler->NonLocalViewMayBeBorrowed(
                     argNV.Storage, sourcePathKey).value_or(false);
                 movedViewGuaranteedOwns = movedViewGuaranteedOwns
@@ -4513,7 +4491,7 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
         // to adopt, instead of double-freeing.
         result.IsBorrowed     = srcBorrowLive;
         result.IsOwning       = argNV.IsOwning || movedViewGuaranteedOwns;
-        result.BorrowedOrigin = srcBorrowLive ? argNV.BorrowedOrigin : std::string();
+        result.BorrowedOrigin.mut() = srcBorrowLive ? argNV.BorrowedOrigin.get() : std::string();
         // `move h.p` after `h.p = &x;`: the moved VALUE carries the field's address-of fact, so
         // every sink door (MoveSourceIsAddressBorrow) refuses it like a whole-binding borrow.
         if (compiler->FieldHoldsBorrowedAddress(argNV)) result.MayPointToBorrowedAddress = true;
@@ -4568,7 +4546,7 @@ LLVMBackend::NamedVariable MainListener::ParseOperatorStringExpression(CFlatPars
         // Dispatch to the visible "operator string" overload matching the argument types.
         const std::string sourceType = arguments.empty() ? std::string{}
             : (arguments.front().TypeAndValue.TypeName.empty()
-                ? arguments.front().InferSourceTypeName
+                ? arguments.front().InferSourceTypeName.get()
                 : arguments.front().TypeAndValue.TypeName);
         auto result = compiler->CreateOverloadedConversionOperatorCall(
             "operator string", arguments, sourceType);
@@ -5311,12 +5289,12 @@ void MainListener::NormalizeCxxReferenceNamed(
 void MainListener::NormalizeCxxReferenceOperand(
         antlr4::ParserRuleContext* ctx, LLVMBackend::TypedValue& operand) {
         if (operand.cxxRefValueType == nullptr && operand.hasSourceType
-            && operand.sourceType.Pointer && operand.sourceType.IsRvalueRef
-            && !operand.sourceType.ElemPointer && !operand.sourceType.IsFunctionPointer
-            && Compiler(ctx)->IsCxxRecord(operand.sourceType.TypeName)
+            && operand.sourceType.get().Pointer && operand.sourceType.get().IsRvalueRef
+            && !operand.sourceType.get().ElemPointer && !operand.sourceType.get().IsFunctionPointer
+            && Compiler(ctx)->IsCxxRecord(operand.sourceType.get().TypeName)
             && operand.value != nullptr && operand.value->getType()->isPointerTy())
         {
-            auto valueTypeInfo = operand.sourceType;
+            auto valueTypeInfo = operand.sourceType.get();
             valueTypeInfo.Pointer = false;
             valueTypeInfo.PointerDepth = 0;
             valueTypeInfo.ElemPointer = false;
@@ -5331,12 +5309,12 @@ void MainListener::NormalizeCxxReferenceOperand(
         operand.receiverStorage = operand.value;
         operand.value = compiler->CreateLoad(operand.cxxRefValueType, operand.value);
         operand.cxxRefValueType = nullptr;
-        operand.isRvalue = operand.hasSourceType && operand.sourceType.IsRvalueRef;
+        operand.isRvalue = operand.hasSourceType && operand.sourceType.get().IsRvalueRef;
         if (operand.hasSourceType)
         {
-            operand.sourceType.Pointer = false;
-            operand.sourceType.PointerDepth = 0;
-            operand.sourceType.ElemPointer = false;
+            operand.sourceType.mut().Pointer = false;
+            operand.sourceType.mut().PointerDepth = 0;
+            operand.sourceType.mut().ElemPointer = false;
         }
         operand.elemType = nullptr;
         operand.pointerDepth = 0;

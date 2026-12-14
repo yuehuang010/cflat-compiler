@@ -1579,7 +1579,7 @@ void LLVMBackend::DiagnoseExplicitMoveToBorrowParam(const std::string& functionN
             "the callee never takes ownership and the value would be orphaned. Drop the '{}', "
             "or declare the parameter '{} {}'.",
             { SpellFunctionSymbol(*this, functionName), paramName,
-              "move", arg.CallerName.empty() ? SpellType(*this, arg.TypeAndValue) : arg.CallerName,
+                    "move", arg.CallerName.empty() ? SpellType(*this, arg.TypeAndValue) : arg.CallerName.get(),
               "move", "move", SpellType(*this, TypeAndValue{ .TypeName = paramType }) });
     }
 
@@ -2193,10 +2193,10 @@ static bool IsStraightLineInBlock(antlr4::tree::ParseTree* node,
             conditional != nullptr && conditional->children.size() > 1)
             return false;
         if (auto* logicalAnd = RuleAs<CFlatParser::LogicalAndExpressionContext>(parent);
-            logicalAnd != nullptr && logicalAnd->inclusiveOrExpression().size() > 1)
+            logicalAnd != nullptr && logicalAnd->children.size() > 1)
             return false;
         if (auto* logicalOr = RuleAs<CFlatParser::LogicalOrExpressionContext>(parent);
-            logicalOr != nullptr && logicalOr->logicalAndExpression().size() > 1)
+            logicalOr != nullptr && logicalOr->children.size() > 1)
             return false;
     }
     return false;
@@ -3286,7 +3286,7 @@ void LLVMBackend::DiagnoseBorrowedMoveSinkArg(const std::string& functionName,
         // Non-local views have no runtime own flag; preserve the last assignment's proof instead.
         const auto nonLocalFieldMayBeBorrowed = arg.TypeAndValue.IsArrayView
             ? NonLocalViewFieldStorageMayBeBorrowed(moveSourceStorage,
-                arg.MoveSourceFieldPath.empty() ? FieldMoveKey(arg) : arg.MoveSourceFieldPath)
+                arg.MoveSourceFieldPath.empty() ? FieldMoveKey(arg) : arg.MoveSourceFieldPath.get())
             : std::optional<bool>{};
         std::string sourceRootName;
         std::string sourceFieldPath;
@@ -3297,8 +3297,8 @@ void LLVMBackend::DiagnoseBorrowedMoveSinkArg(const std::string& functionName,
             ? CollectSourcePointerRootCandidates(this, arg, sourceRootName)
             : std::optional<std::vector<const llvm::Value*>>{};
         const std::string candidateFieldPath = hasSourceFieldPath ? sourceFieldPath
-            : (!arg.MoveSourceFieldPath.empty() ? arg.MoveSourceFieldPath
-                : (!arg.MovePathKey.empty() ? arg.MovePathKey : FieldMoveKey(arg)));
+                : (!arg.MoveSourceFieldPath.empty() ? arg.MoveSourceFieldPath.get()
+                : (!arg.MovePathKey.empty() ? arg.MovePathKey.get() : FieldMoveKey(arg)));
         // Undecidable provenance may reach any root: refuse when any mixed root of this function
         // has the moved path. Only a fully decided candidate set narrows the check.
         const auto sourceRootCandidatesMayBeBorrowed = sourceRootCandidates.has_value()
@@ -3309,7 +3309,7 @@ void LLVMBackend::DiagnoseBorrowedMoveSinkArg(const std::string& functionName,
         const bool nonLocalMayBeBorrowed = !storageIsLocalSlot
             && arg.TypeAndValue.IsArrayView
             && NonLocalViewMayBeBorrowed(moveSourceStorage, arg.MoveSourcePathKey.empty()
-                ? NonLocalElementPathKey(arg) : arg.MoveSourcePathKey).value_or(false);
+                    ? NonLocalElementPathKey(arg) : arg.MoveSourcePathKey.get()).value_or(false);
         const bool nonLocalFieldMayBeBorrowedValue = nonLocalFieldMayBeBorrowed.value_or(false);
         const bool candidateFieldMayBeBorrowedValue = sourceRootCandidatesMayBeBorrowed.value_or(false);
         const bool localMayBeBorrowed = live != nullptr
@@ -3390,9 +3390,9 @@ void LLVMBackend::DiagnoseBorrowedMoveSinkArg(const std::string& functionName,
         }
         auto makeDiagnostic = [&]() {
             const std::string sourceName = !arg.FieldPathText.empty()
-                ? arg.FieldPathText
-                : (arg.CallerName.empty() ? FindVariableNameByStorage(arg.Storage)
-                                          : arg.CallerName);
+                    ? arg.FieldPathText.get()
+                    : (arg.CallerName.empty() ? FindVariableNameByStorage(arg.Storage)
+                                              : arg.CallerName.get());
             return std::format(
                 "cannot move array view '{}' into move parameter '{}' of '{}' - the view may be "
                 "borrowed on a runtime path, so the sink could free storage the real owner still "
@@ -3430,7 +3430,7 @@ void LLVMBackend::DiagnoseBorrowedMoveSinkArg(const std::string& functionName,
             if (hasScope || isGlobal)
             {
                 const std::string pathKey = arg.MoveSourcePathKey.empty()
-                    ? NonLocalElementPathKey(arg) : arg.MoveSourcePathKey;
+                ? NonLocalElementPathKey(arg) : arg.MoveSourcePathKey.get();
                 const std::string diagnostic = makeDiagnostic();
                 for (auto& frame : ownFlagLoopReownSnapshots_)
                     if (isGlobal || scopeIndex < frame.scopeDepth)
@@ -3461,8 +3461,8 @@ void LLVMBackend::DiagnoseBorrowedMoveSinkArg(const std::string& functionName,
             || (live != nullptr && live->BorrowedThroughField);
         const std::string borrowOrigin = throughField ? std::string()
             : (!arg.BorrowedOrigin.empty()
-               ? arg.BorrowedOrigin
-               : (live != nullptr && live->IsBorrowed ? live->BorrowedOrigin : std::string()));
+               ? arg.BorrowedOrigin.get()
+                    : (live != nullptr && live->IsBorrowed ? live->BorrowedOrigin.get() : std::string()));
         const bool copiedFromBorrowParam = !directBorrowParam
             && !borrowOrigin.empty() && IsFunctionParameter(borrowOrigin);
         // A by-value lambda capture of a borrowed pointer (foreach element, borrowed parameter) is a
@@ -3471,14 +3471,14 @@ void LLVMBackend::DiagnoseBorrowedMoveSinkArg(const std::string& functionName,
             && (arg.IsClosureBorrowCapture || (live != nullptr && live->IsClosureBorrowCapture));
         if (directBorrowParam || copiedFromBorrowParam || capturedBorrow)
         {
-            const std::string capturedName = arg.CallerName.empty() ? borrowOrigin : arg.CallerName;
+                const std::string capturedName = arg.CallerName.empty() ? borrowOrigin : arg.CallerName.get();
             const std::string sourceName = directBorrowParam
                 ? std::format("borrowed parameter '{}'", arg.CallerName)
                 : capturedBorrow
                     ? std::format("borrowed pointer '{}' captured by a lambda", capturedName)
                 : std::format("borrowed pointer '{}' (copied from parameter '{}')",
                               capturedName, borrowOrigin);
-            const std::string declName = directBorrowParam ? arg.CallerName
+                const std::string declName = directBorrowParam ? arg.CallerName.get()
                 : (capturedBorrow ? capturedName : borrowOrigin);
             LogBorrowedPointerMoveSinkError(sourceName, paramName,
                 SpellFunctionSymbol(*this, functionName), declName);
@@ -3489,7 +3489,7 @@ void LLVMBackend::DiagnoseBorrowedMoveSinkArg(const std::string& functionName,
         if (!directBorrowParam && !throughField && copy.BorrowsOwningLocal
             && OwningLocalCopyStillAliases(copy))
             LogOwningLocalCopyMoveSinkError(
-                arg.CallerName.empty() ? FindVariableNameByStorage(arg.Storage) : arg.CallerName,
+                    arg.CallerName.empty() ? FindVariableNameByStorage(arg.Storage) : arg.CallerName.get(),
                 copy.OwningLocalOrigin, paramName, SpellFunctionSymbol(*this, functionName),
                 copy.OwningLocalStorage);
 }
@@ -3521,8 +3521,8 @@ void LLVMBackend::DiagnoseBorrowedViewFieldMoveArg(const std::string& functionNa
                 && NonLocalViewFieldMayBeBorrowed(rootStorage, fieldPath).value_or(false);
             if (!candidateBorrowed && !storageBorrowed) continue;
             const std::string sourceName = !arg.CallerName.empty()
-                ? arg.CallerName
-                : (!arg.FieldPathText.empty() ? arg.FieldPathText
+                ? arg.CallerName.get()
+                    : (!arg.FieldPathText.empty() ? arg.FieldPathText.get()
                     : FindVariableNameByStorage(arg.Storage));
             LogError(std::format(
                 "cannot call '{}' through '{}' for parameter '{}' - array view field '{}': the view "
@@ -3574,7 +3574,7 @@ std::string LLVMBackend::ImplicitOutlivingOwnerConsumeError(const NamedVariable&
             ? srcNV.FieldPathRoot : srcNV.CallerName;
         if (spelling.empty())
             spelling = !globalName.empty() ? globalName
-                : !srcNV.FieldPathRoot.empty() ? srcNV.FieldPathRoot : srcNV.FieldName;
+                    : !srcNV.FieldPathRoot.empty() ? srcNV.FieldPathRoot.get() : srcNV.FieldName.get();
         std::string movePath = FieldMoveKey(srcNV);
         // A path that is the field alone (`sp->p`): the root itself is the pointer dereferenced.
         const bool rootIsDereferenced = !movePath.empty() && movePath == srcNV.FieldName;
@@ -3651,12 +3651,12 @@ bool LLVMBackend::IsFunctionValueType(const TypeAndValue& type) const
 bool LLVMBackend::NullExplicitFunctionMoveToValue(const TypeAndValue& param, const NamedVariable& arg)
 {
         const TypeAndValue& movedType = arg.HasOriginalArgumentType
-            ? arg.OriginalArgumentType : arg.TypeAndValue;
+                    ? arg.OriginalArgumentType.get() : arg.TypeAndValue;
         if (!arg.IsExplicitMove || !IsFunctionValueType(movedType)) return false;
         if (param.Pointer || param.IsAlias || param.IsRvalueRef || param.CxxRefLevel >= 0
             || arg.IsCxxReferenceSink)
             return false;
-        const std::string name = arg.CallerName.empty() ? arg.TypeAndValue.VariableName : arg.CallerName;
+                    const std::string name = arg.CallerName.empty() ? arg.TypeAndValue.VariableName : arg.CallerName.get();
         const std::string path = FieldMoveKey(arg);
         llvm::Value* storage = arg.Storage;
         if (storage == nullptr && path.empty() && !arg.IsElementAccess && !name.empty())
@@ -3708,7 +3708,7 @@ LLVM_ATTRIBUTE_NOINLINE void LLVMBackend::CheckDuplicateMoveParamSources(
                 || value.TypeAndValue.IsAlias)
                 return false;
             const auto& type = value.HasOriginalArgumentType
-                ? value.OriginalArgumentType : value.TypeAndValue;
+                    ? value.OriginalArgumentType.get() : value.TypeAndValue;
             if (type.Pointer)
                 return value.IsOwning || value.IsOwningString || value.IsOwningStruct
                     || IsVariableOwning(value.CallerName)
@@ -3726,9 +3726,9 @@ LLVM_ATTRIBUTE_NOINLINE void LLVMBackend::CheckDuplicateMoveParamSources(
             return fallback;
         };
         auto subjectFor = [&](const NamedVariable& value, const std::string& path) {
-            if (!value.FieldPathText.empty()) return value.FieldPathText;
+            if (!value.FieldPathText.empty()) return value.FieldPathText.get();
             std::string subject = !value.CallerName.empty()
-                ? value.CallerName : value.TypeAndValue.VariableName;
+                ? value.CallerName.get() : value.TypeAndValue.VariableName;
             if (!path.empty() && subject.find('.') == std::string::npos)
                 subject += (path.front() == '[' ? "" : ".") + path;
             return subject.empty() ? SpellType(*this, value.TypeAndValue) : subject;
@@ -4065,8 +4065,8 @@ LLVM_ATTRIBUTE_NOINLINE void LLVMBackend::ApplyMoveParamTupleTransfer(
         const bool isStruct = valueType != nullptr && valueType->isStructTy();
         if (!isOwning && !isStruct) return;
         const std::string sourceName = !value.CallerName.empty()
-            ? value.CallerName
-            : (!value.FieldPathRoot.empty() ? value.FieldPathRoot
+                ? value.CallerName.get()
+                    : (!value.FieldPathRoot.empty() ? value.FieldPathRoot.get()
                 : value.TypeAndValue.VariableName);
         const std::string movePath = FieldMoveKey(value);
         if (beforeCall)
@@ -4112,7 +4112,7 @@ void LLVMBackend::ApplyMoveParamTransfer(const std::string& functionName,
             RegisterOwnedStringRvalueArguments(args);
         }
         auto argumentType = [&](const NamedVariable& arg) -> const TypeAndValue& {
-            return arg.HasOriginalArgumentType ? arg.OriginalArgumentType : arg.TypeAndValue;
+                return arg.HasOriginalArgumentType ? arg.OriginalArgumentType.get() : arg.TypeAndValue;
         };
         auto isFunctionValue = [&](const TypeAndValue& type) { return IsFunctionValueType(type); };
         auto isThinFunctionValue = [&](const TypeAndValue& type) {
@@ -4172,7 +4172,7 @@ void LLVMBackend::ApplyMoveParamTransfer(const std::string& functionName,
                 if (!beforeCall && (params[i].IsMove || args[i].IsExplicitMove))
                 {
                     std::string movedName = args[i].CallerName.empty()
-                        ? args[i].TypeAndValue.VariableName : args[i].CallerName;
+                ? args[i].TypeAndValue.VariableName : args[i].CallerName.get();
                     const std::string movePath = FieldMoveKey(args[i]);
                     const bool cxxUniqueOwner = IsCxxUniquePtrPointee(
                         CxxUniquePtrPointee(params[i].TypeName));
@@ -4200,8 +4200,8 @@ void LLVMBackend::ApplyMoveParamTransfer(const std::string& functionName,
             std::string sourceName = args[i].CallerName;
             const std::string movePath = FieldMoveKey(args[i]);
             const std::string fieldRootName = sourceName.empty()
-                ? !args[i].FieldPathRoot.empty() ? args[i].FieldPathRoot
-                    : args[i].TypeAndValue.ParentVariableName
+                    ? !args[i].FieldPathRoot.empty() ? args[i].FieldPathRoot.get()
+                        : args[i].TypeAndValue.ParentVariableName.get()
                 : sourceName;
             const bool wholeBindingSource = !args[i].IsElementAccess
                 && args[i].FieldName.empty() && args[i].OwningStructName.empty();
@@ -4326,7 +4326,7 @@ void LLVMBackend::ApplyMoveParamTransfer(const std::string& functionName,
                         const auto& field = source.Variable;
                         if (!field.RootIsBorrowedByValueParam || field.FieldName.empty()) continue;
                         const std::string borrowedSource = field.FieldPathRoot.empty()
-                            ? field.TypeAndValue.VariableName : field.FieldPathRoot;
+                ? field.TypeAndValue.VariableName : field.FieldPathRoot.get();
                         LogError(std::format(
                             "call to '{}': parameter '{}' takes over the value and frees it later, but "
                             "this function only uses it ('{}' is a parameter that takes a copy, so the "
@@ -4352,7 +4352,7 @@ void LLVMBackend::ApplyMoveParamTransfer(const std::string& functionName,
                     if (value.IsBorrowedOwningValue
                         || (!value.CallerName.empty()
                             && IsVariableBorrowedOwningValue(value.CallerName)))
-                        return !value.CallerName.empty() ? value.CallerName
+                return !value.CallerName.empty() ? value.CallerName.get()
                             : value.TypeAndValue.VariableName;
                     if (!value.IsTupleLiteral) return {};
                     for (const auto& element : value.TupleLiteralElements)
@@ -5065,7 +5065,7 @@ llvm::Value* LLVMBackend::LowerAliasByPointerArg(const NamedVariable& arg,
                     && arg.BaseType == functionPointerType)
                     return arg.Storage;
                 const std::string sourceName = !arg.CallerName.empty()
-                    ? arg.CallerName : arg.TypeAndValue.VariableName;
+                ? arg.CallerName.get() : arg.TypeAndValue.VariableName;
                 if (!sourceName.empty())
                     if (NamedVariable* source = FindLiveNamedVariable(sourceName);
                         source != nullptr && source->Storage == nullptr
@@ -6459,7 +6459,7 @@ llvm::Value* LLVMBackend::CallInterfaceMethod(llvm::Value* ifacePtr, const std::
                 continue;
             const NamedVariable& arg = callArgNVs[i];
             const TypeAndValue& source = arg.HasOriginalArgumentType
-                ? arg.OriginalArgumentType : arg.TypeAndValue;
+                ? arg.OriginalArgumentType.get() : arg.TypeAndValue;
             std::string from, to;
             if (ConversionDiscardsConst(ArgumentPointerValue(arg), source, param, from, to, false, true))
                 LogError(std::format(
@@ -6769,7 +6769,7 @@ llvm::Value* LLVMBackend::CallInterfaceMethod(llvm::Value* ifacePtr, const std::
                     && !nv.IsElementAccess && nv.FieldName.empty())
                 {
                     const std::string sourceName = nv.CallerName.empty()
-                        ? nv.TypeAndValue.VariableName : nv.CallerName;
+                ? nv.TypeAndValue.VariableName : nv.CallerName.get();
                     MarkVariableMoved(sourceName);
                 }
                 callArgs.push_back(temp);

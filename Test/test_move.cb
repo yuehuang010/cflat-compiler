@@ -22993,7 +22993,7 @@ extern int main()
     passed += testViewEscape3AcceptSet();
     total += 129;
     passed += testOwnhuntMoveCoalesceDeclaration();
-    total += 1;
+    total += 4;
     passed += testReinitptPointeeStore();
     total += 19;
     printf("\n%d / %d tests passed.\n", passed, total);
@@ -34796,6 +34796,46 @@ int ownhuntOwnerSinkAccept()
     return 1;
 }
 
+// A case label's local shadows an outer name: the outer one's moved field is not its state.
+struct SwitchShadowPair { unique Resource* a = nullptr; unique Resource* b = nullptr; };
+void switchShadowTake(unique Resource* p) { }
+int switchShadowKeepsOwnFields(int c)
+{
+    SwitchShadowPair s = default;
+    s.a = ownhuntMkCall(1);
+    s.b = ownhuntMkCall(2);
+    switchShadowTake(move s.a);
+    switch (c)
+    {
+        case 0:
+            c = 5;
+            SwitchShadowPair s = default;
+            s.a = ownhuntMkCall(3);
+        case 1:
+            if (c == 5) { c += s.a.id; }
+            break;
+        default: break;
+    }
+    return c;
+}
+
+// A function whose body is already compiled still answers for a later caller: `bodyRelMake` hands
+// back owned memory, by a constant only its namespace knows.
+struct BodyRelRes { int v = 1; ~BodyRelRes() { } };
+BodyRelRes bodyRelGlobal;
+int bodyRelSeen = 0;
+void bodyRelSink(move BodyRelRes* p) { bodyRelSeen = bodyRelSeen + p.v; }
+namespace bodyrel { const int K = 1; BodyRelRes* bodyRelMake() { if const (K > 0) { BodyRelRes* r = new BodyRelRes(); return r; } else { return &bodyRelGlobal; } } }
+namespace bodyrel { BodyRelRes* bodyRelForward() { return bodyRelMake(); } void pass() { bodyRelSink(bodyRelForward()); } }
+
+// `cnt` only reads, so a by-value BodyRelOuter is not copied at entry, though its field type has no copy.
+struct BodyRelInner { unique BodyRelRes* own = default; list<int> items = default; int cnt() { return items.count(); } };
+struct BodyRelOuter { BodyRelInner s = default; int id = 0; };
+int bodyRelCopies = 0;
+BodyRelOuter copy(const BodyRelOuter* o) { bodyRelCopies++; BodyRelOuter t = default; t.id = o.id; return t; }
+int bodyRelRead(BodyRelOuter t) { return t.s.cnt(); }
+int bodyRelReadsThrough() { BodyRelOuter t = default; t.s.items.add(3); int n = bodyRelRead(t); return n * 100 + t.s.cnt() * 10 + bodyRelCopies; }
+
 int testOwnhuntMoveCoalesceDeclaration()
 {
     int passed = 0;
@@ -35010,5 +35050,9 @@ int testOwnhuntMoveCoalesceDeclaration()
     passed += Test("ownhunt_call_arm_local_value", ownhuntCallLhsLocal(), 70);
     passed += Test("ownhunt_call_arm_local_dtors", dtorCount, 2);
     passed += Test("ownhunt_interior_sink_owner_accept", ownhuntOwnerSinkAccept(), 1);
+    passed += Test("switch_shadow_keeps_own_fields", switchShadowKeepsOwnFields(0), 8);
+    bodyrel.pass();
+    passed += Test("released_body_return_still_owned", bodyRelSeen, 1);
+    passed += Test("released_body_method_still_read_only", bodyRelReadsThrough(), 110);
     return passed;
 }

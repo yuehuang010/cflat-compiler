@@ -805,6 +805,7 @@ llvm::Value* MainListener::TryDirectCxxAssignOperator(
                 auto& table = compiler->functionTable[opName];
                 for (auto& [index, symbol] : hidden)
                     table.insert(table.begin() + std::min(index, table.size()), std::move(symbol));
+                compiler->RecordFunctionSymbols(opName);
             };
             try
             {
@@ -1243,7 +1244,7 @@ bool MainListener::EmitForeignCxxValueIntoSlot(
             {
                 const std::string sourceName = sourceNV.CallerName.empty()
                     ? sourceNV.TypeAndValue.VariableName
-                    : sourceNV.CallerName;
+                    : sourceNV.CallerName.get();
                 if (!sourceName.empty())
                     compiler->MarkVariableMoved(sourceName);
             }
@@ -1850,7 +1851,7 @@ bool MainListener::EmitOneFieldInit(
         if (rightNV.IsBonded || rightNV.ContainsBondedClosure || compiler->lastCallIsBonded)
         {
             const auto& bondedSources = rightNV.IsBonded
-                ? rightNV.BondedSources : compiler->lastCallBondedSources;
+                ? rightNV.BondedSources.get() : compiler->lastCallBondedSources;
             // The holder is the BRACE DESTINATION (recovered from structPtr), never the
             // source's own field path - passing rightNV re-marks the source holder instead.
             LLVMBackend::NamedVariable braceDestination{};
@@ -2679,7 +2680,7 @@ void MainListener::BindNamedFunctionToFuncPtrSlot(LLVMBackend* compiler,
             && slot.IsFunctionPointer)
         {
             value.Primary = compiler->GetFunctionForFuncPtr(value.CallerName,
-                static_cast<int>(slot.FuncPtrParams.size()), &slot.FuncPtrParams,
+                static_cast<int>(slot.FuncPtrParams.get().size()), &slot.FuncPtrParams.get(),
                 &slot, /*compareReturnOwnership*/ true);
             return;
         }
@@ -2691,7 +2692,7 @@ void MainListener::BindNamedFunctionToFuncPtrSlot(LLVMBackend* compiler,
             LogErrorContext(site, std::format("no overload of '{}' matches function type '{}'",
                 value.CallerName, compiler->FuncPtrSpellingOf(slot)));
         if (auto* bound = compiler->GetFunctionForFuncPtr(value.CallerName,
-                static_cast<int>(slot.FuncPtrParams.size()), &slot.FuncPtrParams,
+                static_cast<int>(slot.FuncPtrParams.get().size()), &slot.FuncPtrParams.get(),
                 &slot, /*compareReturnOwnership*/ true))
             value.Primary = bound;
 }
@@ -2739,7 +2740,7 @@ llvm::Value* MainListener::ParseFieldDefaultInitializer(
                     if (hasStaticMember && field.IsFunctionPointer)
                     {
                         nv.Primary = compiler->GetFunctionForFuncPtr(staticMemberName,
-                            static_cast<int>(field.FuncPtrParams.size()), &field.FuncPtrParams,
+                            static_cast<int>(field.FuncPtrParams.get().size()), &field.FuncPtrParams.get(),
                             &field, /*compareReturnOwnership*/ true);
                         nv.CallerName = staticMemberName;
                     }
@@ -2797,7 +2798,7 @@ llvm::Value* MainListener::ParseFieldDefaultInitializer(
                 source.LiteralIdentity = LLVMBackend::LiteralIdentityForOverload(
                     ae->getText(), &suffixedLiteral);
             TypeUntypedCtorArg(source.TypeAndValue, val,
-                               suffixedLiteral ? source.LiteralIdentity : std::string(), nullptr);
+                               suffixedLiteral ? source.LiteralIdentity.get() : std::string(), nullptr);
             llvm::Value* slot = intoSlot;
             llvm::Type* classType = compiler->GetType(field);
             if (slot == nullptr && classType != nullptr)
@@ -4679,7 +4680,7 @@ void MainListener::EmitFieldInitializer(
                 && llvm::isa_and_nonnull<llvm::Function>(rightNV.Primary) && !rightNV.CallerName.empty())
             {
                 if (auto* correctFn = compiler->GetFunctionForFuncPtr(rightNV.CallerName,
-                        (int)initField->FuncPtrParams.size(), &initField->FuncPtrParams,
+                        (int)initField->FuncPtrParams.get().size(), &initField->FuncPtrParams.get(),
                         initField, /*compareReturnOwnership*/ true))
                     rightNV.Primary = correctFn;
             }

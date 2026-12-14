@@ -3373,7 +3373,7 @@ void LLVMBackend::RetargetStraightLineBlockFacts(llvm::BasicBlock* from, llvm::B
             for (auto& e : events)
                 if (e.Block == from && std::ranges::none_of(events, [&](const auto& o) { return o.Block == to; }))
                     e.Block = to;
-            std::erase_if(events, [&](const auto& e) { return e.Block == from; });
+        std::erase_if(events.mut(), [&](const auto& e) { return e.Block == from; });
             ClearOwnedElementFactWithoutBorrow(nv);
         };
         for (auto& frame : stackNamedVariable)
@@ -4063,7 +4063,7 @@ void LLVMBackend::RecheckDeferredOwnedElementDeletes(llvm::Function* function, s
 
 std::string LLVMBackend::OwnedElementDeleteMessage(const NamedVariable& nv) const
 {
-        std::string name = nv.CallerName.empty() ? nv.TypeAndValue.VariableName : nv.CallerName;
+        std::string name = nv.CallerName.empty() ? nv.TypeAndValue.VariableName : nv.CallerName.get();
         std::string owner = nv.OwnedElementContainer.empty()
             ? "its container" : "'" + nv.OwnedElementContainer + "'";
         if (nv.BorrowedElementExternallyOwned)
@@ -7401,7 +7401,7 @@ const LLVMBackend::UniqueFieldBorrowReturn* LLVMBackend::FindUniqueFieldBorrowRe
 
 std::string LLVMBackend::DescribeUniqueFieldAccess(const NamedVariable& nv)
 {
-        std::string field = nv.FieldName.empty() ? nv.TypeAndValue.VariableName : nv.FieldName;
+        std::string field = nv.FieldName.empty() ? nv.TypeAndValue.VariableName : nv.FieldName.get();
         if (field.empty()) return nv.CallerName;
         if (nv.FieldName.empty() || nv.CallerName.empty()) return field;
         return nv.CallerName + "." + field;
@@ -7905,13 +7905,108 @@ bool LLVMBackend::StoredValueMayBeCallerOwned(const llvm::Value* val, int depth)
         return true;
     }
 
-const LLVMBackend::FunctionSymbol* LLVMBackend::FindSymbolForFunction(const llvm::Function* fn) const
+void LLVMBackend::RecordFunctionSymbolPlace(const std::string& key, size_t index) const
 {
+        const auto& symbols = functionTable.find(key)->second;
+        const llvm::Function* fn = symbols[index].Function;
+        if (fn == nullptr) return;
+        auto [at, isNew] = functionSymbolPlaces_.try_emplace(fn, FunctionSymbolPlace{ key, index });
+        if (isNew) return;
+        FunctionSymbolPlace& place = at->second;
+        if (place.Key == key && place.Index == index) return;
+        const auto old = functionTable.find(place.Key);
+        const bool oldHolds = old != functionTable.end()
+            && std::any_of(old->second.begin(), old->second.end(),
+                   [&](const FunctionSymbol& symbol) { return symbol.Function == fn && &symbol != &symbols[index]; });
+        if (oldHolds) place.Several = true;
+        else place = { key, index };
+    }
+
+void LLVMBackend::RecordFunctionSymbols(const std::string& key)
+{
+        if (!functionSymbolPlacesBuilt_) return;
+        const auto entry = functionTable.find(key);
+        if (entry == functionTable.end()) return;
+        for (size_t i = 0; i < entry->second.size(); ++i) RecordFunctionSymbolPlace(key, i);
+    }
+
+void LLVMBackend::RecordLastFunctionSymbol(const std::string& key)
+{
+        if (!functionSymbolPlacesBuilt_) return;
+        const auto entry = functionTable.find(key);
+        if (entry != functionTable.end() && !entry->second.empty())
+            RecordFunctionSymbolPlace(key, entry->second.size() - 1);
+    }
+
+LLVMBackend::FunctionSymbol* LLVMBackend::FindMutableSymbolForFunction(llvm::Function* fn)
+{
+        return const_cast<FunctionSymbol*>(FindSymbolForFunction(fn));
+    }
+
+const LLVMBackend::FunctionSymbol* LLVMBackend::FindSymbolForFunction(
+    const llvm::Function* fn, std::string* keyOut) const
+{
+        if (keyOut != nullptr) keyOut->clear();
         if (fn == nullptr) return nullptr;
-        for (const auto& entry : functionTable)
-            for (const auto& sym : entry.second)
-                if (sym.Function == fn) return &sym;
-        return nullptr;
+        if (!functionSymbolPlacesBuilt_)
+        {
+            functionSymbolPlaces_.clear();
+            for (const auto& [key, symbols] : functionTable)
+                for (size_t i = 0; i < symbols.size(); ++i) RecordFunctionSymbolPlace(key, i);
+            functionSymbolPlacesBuilt_ = true;
+        }
+
+        // The first symbol of `fn` in table order, and whether there is another.
+        struct Found { const FunctionSymbol* Symbol = nullptr; FunctionSymbolPlace Place; };
+        auto scan = [&]() {
+            Found found;
+            for (const auto& [key, symbols] : functionTable)
+                for (size_t i = 0; i < symbols.size(); ++i)
+                {
+                    if (symbols[i].Function != fn) continue;
+                    if (found.Symbol != nullptr) { found.Place.Several = true; return found; }
+                    found = { &symbols[i], { key, i } };
+                }
+            return found;
+        };
+
+        const FunctionSymbol* result = nullptr;
+        auto at = functionSymbolPlaces_.find(fn);
+        if (at != functionSymbolPlaces_.end())
+        {
+            FunctionSymbolPlace& place = at->second;
+            if (!place.Several)
+                if (const auto entry = functionTable.find(place.Key); entry != functionTable.end())
+                {
+                    const auto& symbols = entry->second;
+                    for (size_t i = 0; i <= symbols.size() && result == nullptr; ++i)
+                    {
+                        // The recorded index first, then the rest of the overload set.
+                        const size_t index = i == 0 ? place.Index : i - 1;
+                        if (index < symbols.size() && symbols[index].Function == fn)
+                        {
+                            result = &symbols[index];
+                            place.Index = index;
+                        }
+                    }
+                }
+            if (result == nullptr)
+            {
+                // An erased symbol keeps its stale place: code that filters an overload set puts it back.
+                Found found = scan();
+                result = found.Symbol;
+                if (result != nullptr) place = std::move(found.Place);
+            }
+            if (keyOut != nullptr && result != nullptr) *keyOut = place.Key;
+        }
+#if defined(NDEBUG)
+        static const bool verify = std::getenv("CFLAT_VERIFY_FNINDEX") != nullptr;
+#else
+        constexpr bool verify = true;
+#endif
+        if (verify && scan().Symbol != result)
+            llvm::report_fatal_error(llvm::Twine("function symbol index mismatch for ") + fn->getName());
+        return result;
     }
 
 bool LLVMBackend::IsRegisteredClosureCopyFunction(const llvm::Function* fn) const
@@ -10331,21 +10426,21 @@ void LLVMBackend::NoteAliasOriginStore(llvm::Value* destination, bool frees,
                 const size_t mark = moveEventLog_[function].size();
                 RecordMoveKillField(binding.Key, "@via");
                 if (moveEventLog_[function].size() != mark + 1) continue;
-                movedf::Event& event = moveEventLog_[function].back();
-                event.viaSlot = const_cast<llvm::Value*>(load->getPointerOperand());
-                event.viaPoint = const_cast<llvm::LoadInst*>(load);
-                event.viaWhole = load == destination;
-                event.viaLo = destOffset;
-                event.viaHi = destEnd;
-                event.viaDisplay = shown;
+                movedf::EventVia& via = moveEventLog_[function].back().via.mut();
+                via.slot = const_cast<llvm::Value*>(load->getPointerOperand());
+                via.point = const_cast<llvm::LoadInst*>(load);
+                via.whole = load == destination;
+                via.lo = destOffset;
+                via.hi = destEnd;
+                via.display = shown;
                 for (const auto& root : binding.Roots)
                 {
                     int64_t lo = 0, hi = 0;
                     const llvm::Value* base = root != nullptr
                         ? AliasOriginAddressBase(root, 0, module->getDataLayout(), lo, hi) : nullptr;
-                    event.viaOrigins.push_back(base != nullptr ? FindVariableNameByStorage(base) : std::string());
+                    via.origins.push_back(base != nullptr ? FindVariableNameByStorage(base) : std::string());
                 }
-                event.viaLine = static_cast<int>(currentLine);
+                via.line = static_cast<int>(currentLine);
             }
             return;
         }
@@ -10397,14 +10492,14 @@ void LLVMBackend::ResolveAliasOriginVias(llvm::Function* F)
         if (log == moveEventLog_.end() || module == nullptr) return;
         for (auto& event : log->second)
         {
-            if (event.viaSlot == nullptr) continue;
+            if (event.via.get().slot == nullptr) continue;
             const AliasOriginBinding* binding = nullptr;
             for (const auto& candidate : aliasOriginBindings_)
                 if (candidate.Function == F && candidate.Key == event.name) binding = &candidate;
-            auto* point = llvm::dyn_cast_or_null<llvm::Instruction>(static_cast<llvm::Value*>(event.viaPoint));
+            auto* point = llvm::dyn_cast_or_null<llvm::Instruction>(static_cast<llvm::Value*>(event.via.get().point));
             llvm::BasicBlock* block = point != nullptr ? point->getParent() : event.block;
             llvm::Instruction* before = point;
-            if (point != nullptr && event.viaInclusive) before = point->getNextNode();
+            if (point != nullptr && event.via.get().inclusive) before = point->getNextNode();
             else if (point == nullptr && block != nullptr) before = block->empty() ? nullptr : &block->front();
             const bool isUse = event.kind == movedf::EventKind::Use;
             std::vector<std::pair<int64_t, int64_t>> spans;
@@ -10412,18 +10507,18 @@ void LLVMBackend::ResolveAliasOriginVias(llvm::Function* F)
             bool widened = false;
             std::string range;
             if (binding != nullptr && block != nullptr
-                && AliasOriginPointerTarget(event.viaSlot, isUse ? static_cast<const llvm::Value*>(binding->Storage) : nullptr,
+                && AliasOriginPointerTarget(event.via.get().slot, isUse ? static_cast<const llvm::Value*>(binding->Storage) : nullptr,
                                             isUse ? binding->RootSize : 0, spans, &widened, &places, block, before))
             {
                 // The bytes of every reaching place, unioned (a read through a join reads each arm's bytes).
-                const bool whole = event.viaWhole || widened;
+                const bool whole = event.via.get().whole || widened;
                 if (isUse)
                 {
                     // One range per reaching place: a read through `k ? &x.f : &x.g` never takes the gap between.
                     for (const auto& [at, bytes] : spans)
                     {
-                        const int64_t from = std::max<int64_t>(at + (whole ? 0 : event.viaLo), 0);
-                        const int64_t to = std::min<int64_t>(whole ? at + bytes : at + event.viaHi,
+                        const int64_t from = std::max<int64_t>(at + (whole ? 0 : event.via.get().lo), 0);
+                        const int64_t to = std::min<int64_t>(whole ? at + bytes : at + event.via.get().hi,
                                                              static_cast<int64_t>(binding->RootSize));
                         if (from >= to) continue;
                         if (!range.empty()) range += '|';
@@ -10440,7 +10535,7 @@ void LLVMBackend::ResolveAliasOriginVias(llvm::Function* F)
                         const auto& [at, bytes] = spans[i];
                         size_t root = 0;
                         const std::string piece = AliasOriginKillRange(*binding, places[i],
-                            at + (whole ? 0 : event.viaLo), whole ? at + bytes : at + event.viaHi, &root);
+                            at + (whole ? 0 : event.via.get().lo), whole ? at + bytes : at + event.via.get().hi, &root);
                         uint64_t pieceLo = 0, pieceHi = 0;
                         if (!movedf::ParseByteRangeField(piece, pieceLo, pieceHi)) continue;
                         if (std::find(pieces.begin(), pieces.end(), piece) != pieces.end()) continue;
@@ -10448,13 +10543,13 @@ void LLVMBackend::ResolveAliasOriginVias(llvm::Function* F)
                         // The body's scopes are gone here: the origin name was kept when the store was seen.
                         aliasOriginKills_.try_emplace(movedf::DisplayPath(binding->Key, piece),
                             AliasOriginKill{ binding->Name,
-                                             root < event.viaOrigins.size() ? event.viaOrigins[root] : std::string(),
-                                             binding->Callee, event.viaDisplay, event.viaLine });
+                                             root < event.via.get().origins.size() ? event.via.get().origins[root] : std::string(),
+                                             binding->Callee, event.via.get().display, event.via.get().line });
                     }
                     for (const std::string& piece : pieces) range += (range.empty() ? "" : "|") + piece;
                 }
             }
-            event.viaSlot = nullptr;
+            event.via.mut().slot = nullptr;
             event.field = range;
             // Dropped in place (sites hold log indices): a use of a name nothing kills.
             if (range.empty())
@@ -10540,20 +10635,20 @@ void LLVMBackend::NoteAliasOriginRead(const NamedVariable& receiver, bool asRece
                 if (moveEventLog_[function].size() != mark + 1) continue;
                 movedf::Event& event = moveEventLog_[function].back();
                 auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(readValue);
-                event.viaSlot = const_cast<llvm::Value*>(via.Slot);
-                event.viaWhole = via.Whole;
-                event.viaLo = via.Lo;
-                event.viaHi = via.Hi;
+                event.via.mut().slot = const_cast<llvm::Value*>(via.Slot);
+                event.via.mut().whole = via.Whole;
+                event.via.mut().lo = via.Lo;
+                event.via.mut().hi = via.Hi;
                 // Where the pointer is read: its load, else just after the last instruction emitted.
-                if (via.Point != nullptr) event.viaPoint = const_cast<llvm::Instruction*>(via.Point);
-                else if (load != nullptr && load->getPointerOperand() == via.Slot) event.viaPoint = load;
+                if (via.Point != nullptr) event.via.mut().point = const_cast<llvm::Instruction*>(via.Point);
+                else if (load != nullptr && load->getPointerOperand() == via.Slot) event.via.mut().point = load;
                 else
                 {
-                    event.viaPoint = const_cast<llvm::Instruction*>(event.anchor);
-                    event.viaInclusive = true;
+                    event.via.mut().point = const_cast<llvm::Instruction*>(event.anchor);
+                    event.via.mut().inclusive = true;
                 }
                 if (receiver.Storage == pointerSlot && load != nullptr && load->getPointerOperand() == pointerSlot)
-                    event.pointerRead = load;
+                    event.via.mut().pointerRead = load;
             }
             return;
         }
@@ -12476,23 +12571,22 @@ void LLVMBackend::CollectScopeCleanupUnits(std::vector<CleanupUnit>& units, bool
 {
         std::string context;
         AppendCleanupContextKey(context);
+        std::vector<std::pair<uint64_t, const NamedVariable*>> locals;
         for (auto it = stackNamedVariable.rbegin(); it != stackNamedVariable.rend(); ++it)
         {
             const uint64_t floor = unwindFloors
                 ? UnwindInitFloorForDepth((size_t)(stackNamedVariable.rend() - it)) : UINT64_MAX;
-            std::vector<const NamedVariable*> locals;
+            locals.clear();
             for (const auto& entry : it->namedVariable)
-                if (entry.second.DeclSequence < floor) locals.push_back(&entry.second);
-            std::ranges::sort(locals, [](const auto* left, const auto* right) {
-                return left->DeclSequence > right->DeclSequence;
-            });
-            for (const NamedVariable* local : locals)
+                // What emits nothing would be an empty region that resolves to its continuation.
+                if (entry.second.DeclSequence < floor && !DropValueEmitsNothing(entry.second))
+                    locals.emplace_back(entry.second.DeclSequence, &entry.second);
+            std::ranges::sort(locals, std::ranges::greater{}, &std::pair<uint64_t, const NamedVariable*>::first);
+            for (const auto& [sequence, local] : locals)
             {
-                // Its link would be an empty region that resolves to its continuation.
-                if (DropValueEmitsNothing(*local)) continue;
                 std::string key = context + "L";
                 AppendCleanupKey(key, *local);
-                units.push_back({ [this, local] { DropValue(*local); }, std::move(key) });
+                units.push_back({ [this, local = local] { DropValue(*local); }, std::move(key) });
             }
             const StackState* frame = &*it;
             std::string key = context + "F";

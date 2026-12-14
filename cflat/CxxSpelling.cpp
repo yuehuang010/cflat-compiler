@@ -1061,7 +1061,7 @@ std::string CxxSpellingWithoutRef(const std::string& spelling,
     }
 bool IsPlainCFlatIdentifier(const std::string& name)
 {
-        antlr4::ANTLRInputStream input(name);
+        SourceInputStream input(name);
         CFlatLexer lexer(&input);
         lexer.removeErrorListeners();
         const auto tokens = lexer.getAllTokens();

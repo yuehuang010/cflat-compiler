@@ -498,6 +498,13 @@ run_cxx_request_cache_consistency() {
       cc_now="$(grep -c "request cache MISS" "$cc_dir/a_warm.log")/$(grep -c "request cache HIT" "$cc_dir/a_warm.log")"
       if [ "$cc_now" != "$cc_ctl" ] || [ "${cc_ctl#*/}" = 0 ]; then
         cc_fail="b's store pruned a's live entries (a warm misses/hits: $cc_now, control $cc_ctl)"
+      # (1b) a hit re-dates its marker, which the 30-day residue prune reads as last use.
+      elif cc_entry=$(grep -l '"cxxRequestKey":"|RQstd::vector<int>' "$cc_dir"/cache/cheaders/v*/*.json | head -n 1)
+           cc_entry="${cc_entry%/*}"/*-"$(basename "$cc_entry" .json)".rq
+           perl -e 'my $t = time - 2 * 86400; utime $t, $t, @ARGV' $cc_entry
+           ! cc_compile a a_warm2; then cc_fail="warm compile of a over aged markers failed"
+      elif [ -z "$(find $cc_entry -mtime -1)" ]; then
+        cc_fail="a cache hit did not re-date its request marker ($cc_entry)"
       else
         # (2) restamp every entry, then forge one for explicit and default-on checks.
         if ! CFLAT_CACHE_BUILD_STAMP=1 cc_compile a a_stamped; then cc_fail="compile of a with the build stamp on failed"
@@ -1601,6 +1608,45 @@ if [ "$RUN_MODE" -eq 1 ]; then
   fi
 fi
 
+# --init writes the parser's prediction tables; a damaged or cut file must be ignored, never believed.
+run_parser_tables_damage() {
+  pt_name="parser_tables_damage"
+  pt_dir="$RES/$pt_name.d"
+  pt_t0=$(now_ms)
+  pt_fail=""
+  pt_good="$(dirname "$CFLAT")/.cflat/parser_tables.bin"
+  rm -rf "$pt_dir"
+  mkdir -p "$pt_dir/flip" "$pt_dir/cut"
+  if [ ! -s "$pt_good" ]; then pt_fail="--init-local wrote no parser_tables.bin"
+  else
+    # Every fourth byte of the edge array, so undetected damage would change many predictions.
+    perl -0777 -pe 'my $n = length; for (my $i = $n - 60000; $i < $n; $i += 4) { substr($_, $i, 1) ^= "\x01" }' \
+      "$pt_good" >"$pt_dir/flip/parser_tables.bin"
+    head -c 5000 "$pt_good" >"$pt_dir/cut/parser_tables.bin"
+    for pt_case in flip cut; do
+      CFLAT_CACHE_DIR="$pt_dir/$pt_case" $TIMEOUT "$CFLAT" "$SRC/test_operators.cb" -i "$LIB" \
+        --check --locale en --locale-dir "$LOCALE_DIR" >"$pt_dir/$pt_case.log" 2>&1 \
+        || pt_fail="$pt_fail a compile over a damaged table file failed ($pt_dir/$pt_case.log)"
+    done
+    # A compile adds what it learned. The second may add a few paths whose outcome the first had
+    # memoized; after that the file stays as it is.
+    mkdir -p "$pt_dir/learn"
+    cp "$(dirname "$pt_good")/parser_tables.core.bin" "$pt_dir/learn/parser_tables.bin"
+    for pt_case in first second third; do
+      CFLAT_CACHE_DIR="$pt_dir/learn" $TIMEOUT "$CFLAT" "$SRC/test_operators.cb" -i "$LIB" \
+        --check --locale en --locale-dir "$LOCALE_DIR" >"$pt_dir/learn_$pt_case.log" 2>&1 \
+        || pt_fail="$pt_fail the $pt_case compile over learned tables failed ($pt_dir/learn_$pt_case.log)"
+      cp "$pt_dir/learn/parser_tables.bin" "$pt_dir/learned_$pt_case.bin"
+    done
+    cmp -s "$(dirname "$pt_good")/parser_tables.core.bin" "$pt_dir/learned_first.bin" \
+      && pt_fail="$pt_fail a large source added nothing to parser_tables.bin"
+    cmp -s "$pt_dir/learned_second.bin" "$pt_dir/learned_third.bin" \
+      || pt_fail="$pt_fail a repeated compile changed parser_tables.bin again"
+  fi
+  if [ -z "$pt_fail" ]; then write_result "$pt_name" "PASS" "$pt_t0"
+  else write_result "$pt_name" "FAIL: $pt_fail" "$pt_t0"; fi
+}
+
 # Warm/cold parity of global default-construction folding. A core constructor arrives LAZY from
 # the bitcode cache, so a fold that reads its body must materialize it; when it does not, a global
 # silently drops to zero-init and warns only under a warm cache. Compare the warning count of the
@@ -1643,6 +1689,8 @@ run_fold_parity() {
 # suite never overwrites the developer's own per-user cache.
 if [ "$RUN_MODE" -eq 0 ]; then
   if "$CFLAT" --init-local-prune >"$RES/_init.log" 2>&1; then
+    run_parser_tables_damage &
+    pt_pid=$!
     run_fold_parity &
     fold_pid=$!
     printf '%s' "$err_list" | grep -v '^$' | xargs -P "$JOBS" -I{} bash -c 'run_err_warm "$@"' _ {}
@@ -1650,10 +1698,12 @@ if [ "$RUN_MODE" -eq 0 ]; then
     echo "FAIL: cflat --init-local-prune crashed (warm-cache pass could not run)"
     echo "FAIL" >"$RES/_init.result"
     tail -n 8 "$RES/_init.log" 2>/dev/null
+    run_parser_tables_damage &
+    pt_pid=$!
     run_fold_parity &
     fold_pid=$!
   fi
-  wait "$fold_pid"
+  wait "$fold_pid" "$pt_pid"
 fi
 # Check 1 (bare-leg count) reads the per-fixture err logs the cold and warm passes just wrote.
 wait "$leg_lint_pid"

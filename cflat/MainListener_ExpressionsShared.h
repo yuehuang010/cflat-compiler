@@ -489,29 +489,7 @@ inline std::string_view MirrorRelationSpelling(std::string_view op)
 }
 inline bool IsBinaryExpressionRuleWithOperator(antlr4::tree::ParseTree* node)
 {
-    if (auto* p = RuleAs<CFlatParser::MultiplicativeExpressionContext>(node))
-        return p->castExpression().size() > 1;
-    if (auto* p = RuleAs<CFlatParser::AdditiveExpressionContext>(node))
-        return p->multiplicativeExpression().size() > 1;
-    if (auto* p = RuleAs<CFlatParser::ShiftExpressionContext>(node))
-        return p->additiveExpression().size() > 1;
-    if (auto* p = RuleAs<CFlatParser::SpaceshipExpressionContext>(node))
-        return p->shiftExpression().size() > 1;
-    if (auto* p = RuleAs<CFlatParser::RelationalExpressionContext>(node))
-        return p->spaceshipExpression().size() > 1;
-    if (auto* p = RuleAs<CFlatParser::EqualityExpressionContext>(node))
-        return p->typeCheckExpression().size() > 1;
-    if (auto* p = RuleAs<CFlatParser::AndExpressionContext>(node))
-        return p->equalityExpression().size() > 1;
-    if (auto* p = RuleAs<CFlatParser::ExclusiveOrExpressionContext>(node))
-        return p->andExpression().size() > 1;
-    if (auto* p = RuleAs<CFlatParser::InclusiveOrExpressionContext>(node))
-        return p->exclusiveOrExpression().size() > 1;
-    if (auto* p = RuleAs<CFlatParser::LogicalAndExpressionContext>(node))
-        return p->inclusiveOrExpression().size() > 1;
-    if (auto* p = RuleAs<CFlatParser::LogicalOrExpressionContext>(node))
-        return p->logicalAndExpression().size() > 1;
-    return false;
+    return operatorlevel::HasOperator(node) && RuleAs<CFlatParser::TypeCheckExpressionContext>(node) == nullptr;
 }
 inline bool IsParenthesizedConditionalOperand(antlr4::tree::ParseTree* node)
 {

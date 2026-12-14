@@ -548,7 +548,7 @@ LLVMBackend::NamedVariable MainListener::ParseCastExpressionImpl(CFlatParser::Ca
                     return {};
                 compiler->RegisterOwnedStructTemp(temp, castSourceType);
                 const std::string movedName = namedVar.CallerName.empty()
-                    ? namedVar.TypeAndValue.VariableName : namedVar.CallerName;
+                    ? namedVar.TypeAndValue.VariableName : namedVar.CallerName.get();
                 const bool namedMoveSource = !movedName.empty()
                     && compiler->FindVariableStorage(movedName).Storage != nullptr;
                 LLVMBackend::NamedVariable castValue;
@@ -1657,10 +1657,11 @@ LLVMBackend::NamedVariable MainListener::TrySizeofPostfixAsType(CFlatParser::Una
 
             if (knownGenericType && typeValue.TypeName.find('<') != std::string::npos)
             {
-                antlr4::ANTLRInputStream typeInput(typeValue.TypeName);
-                CFlatLexer typeLexer(&typeInput);
+                SourceInputStream typeInput(typeValue.TypeName);
+                SourceLexer typeLexer(&typeInput);
                 antlr4::CommonTokenStream typeTokens(&typeLexer);
                 CFlatParser typeParser(&typeTokens);
+                MemoizedParserATNSimulator::Install(typeParser);
                 typeLexer.removeErrorListeners();
                 typeParser.removeErrorListeners();
                 auto* parsedTypeName = typeParser.typeName();
@@ -1827,7 +1828,7 @@ MainListener::UnevaluatedOperandType MainListener::EvaluateOperandTypeOnly(
     const std::function<LLVMBackend::NamedVariable()>& emit) {
         llvm::SaveAndRestore<int> unevaluated(unevaluatedOperandDepth_, unevaluatedOperandDepth_ + 1);
         auto* compiler = Compiler();
-        std::unordered_map<llvm::Value*, IncrementWork> savedPostfix;
+        llvm::MapVector<llvm::Value*, IncrementWork> savedPostfix;
         savedPostfix.swap(PlusPlus);
         auto* savedRetTemp = compiler->lastCxxRetTemp_;
         auto* savedRetValue = compiler->lastCxxRetValue_;
@@ -1872,8 +1873,7 @@ MainListener::UnevaluatedOperandType MainListener::EvaluateOperandTypeOnly(
         const unsigned blockMark = host->getMaxBlockNumber();
         [[maybe_unused]] const unsigned blockEpoch = host->getBlockNumberEpoch();
         // Allocas the region adds to the entry block (a call's return temporary) outlive its blocks.
-        // A plain list, sorted only if a dead alloca needs the membership answer afterwards.
-        std::vector<const llvm::AllocaInst*> entryAllocas;
+        std::vector<llvm::AllocaInst*> entryAllocas;
         if (tmpFn == nullptr && !host->empty())
             for (auto& inst : host->getEntryBlock())
                 if (auto* alloca = llvm::dyn_cast<llvm::AllocaInst>(&inst)) entryAllocas.push_back(alloca);
@@ -1933,9 +1933,21 @@ MainListener::UnevaluatedOperandType MainListener::EvaluateOperandTypeOnly(
             else
             {
                 assert(host->getBlockNumberEpoch() == blockEpoch && "renumbered inside the region");
+                // Normally the region's blocks end the function. Only when some were placed elsewhere
+                // (or already erased) does the count fall short and the whole body need a walk.
                 std::vector<llvm::BasicBlock*> created;
-                for (auto& block : *host)
-                    if (block.getNumber() >= blockMark) created.push_back(&block);
+                for (auto& block : llvm::reverse(*host))
+                {
+                    if (block.getNumber() < blockMark) break;
+                    created.push_back(&block);
+                }
+                if (created.size() != host->getMaxBlockNumber() - blockMark)
+                {
+                    created.clear();
+                    for (auto& block : llvm::reverse(*host))
+                        if (block.getNumber() >= blockMark) created.push_back(&block);
+                }
+                std::ranges::reverse(created);
                 // A use left in a surviving block (an entry-block store, say) must not dangle.
                 for (auto* block : created)
                     for (auto& inst : *block)
@@ -1943,21 +1955,20 @@ MainListener::UnevaluatedOperandType MainListener::EvaluateOperandTypeOnly(
                 for (auto* block : created) block->dropAllReferences();
                 for (auto* block : created) block->eraseFromParent();
                 // An entry-block alloca the region added is dead once its blocks are gone.
-                bool entryAllocasSorted = false;
-                auto preexisting = [&](const llvm::AllocaInst* alloca) {
-                    if (!entryAllocasSorted) std::ranges::sort(entryAllocas);
-                    entryAllocasSorted = true;
-                    return std::ranges::binary_search(entryAllocas, alloca);
-                };
+                llvm::SmallPtrSet<llvm::AllocaInst*, 16> unused;
                 if (!host->empty())
-                    for (auto& inst : llvm::make_early_inc_range(host->getEntryBlock()))
+                    for (auto& inst : host->getEntryBlock())
                         if (auto* alloca = llvm::dyn_cast<llvm::AllocaInst>(&inst);
-                            alloca != nullptr && alloca->use_empty() && !preexisting(alloca))
-                        {
-                            if (compiler->unwindScratchAllocas_ != nullptr)
-                                std::erase(*compiler->unwindScratchAllocas_, alloca);
-                            alloca->eraseFromParent();
-                        }
+                            alloca != nullptr && alloca->use_empty())
+                            unused.insert(alloca);
+                if (!unused.empty())
+                    for (auto* alloca : entryAllocas) unused.erase(alloca);
+                for (auto* alloca : unused)
+                {
+                    if (compiler->unwindScratchAllocas_ != nullptr)
+                        std::erase(*compiler->unwindScratchAllocas_, alloca);
+                    alloca->eraseFromParent();
+                }
             }
             compiler->RestoreBuilderState(state);
             compiler->RestoreDetectionLedgers(std::move(detection));
@@ -2133,7 +2144,7 @@ void MainListener::PropagateCxxPrvalueSubobject(LLVMBackend::NamedVariable& fiel
         }
         const std::string ownerType = (parent.IsCxxPrvalueSubobject
             || parent.IsCxxPrvaluePointerSubobject)
-            ? parent.CxxPrvalueOwnerType : parent.TypeAndValue.TypeName;
+            ? parent.CxxPrvalueOwnerType.get() : parent.TypeAndValue.TypeName;
         if (!compilerLLVM->IsCxxRecord(compilerLLVM->ResolveTypeAlias(ownerType)))
         {
             ClearCxxPrvalueProvenance(field);
@@ -2157,10 +2168,11 @@ LLVMBackend::NamedVariable MainListener::ParseOffsetofText(antlr4::ParserRuleCon
                                                              const std::vector<std::string>& path)
 {
     auto* compiler = Compiler(errCtx);
-    antlr4::ANTLRInputStream input(typeText);
-    CFlatLexer lexer(&input);
+    SourceInputStream input(typeText);
+    SourceLexer lexer(&input);
     antlr4::CommonTokenStream tokens(&lexer);
     CFlatParser parser(&tokens);
+    MemoizedParserATNSimulator::Install(parser);
     lexer.removeErrorListeners();
     parser.removeErrorListeners();
     auto* typeCtx = parser.typeName();
@@ -2282,8 +2294,8 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
         auto unaryOperator = ctx->unaryOperator();
         auto typeNameCtx = ctx->typeName();
         auto floatingUnaryIdentity = [&](const LLVMBackend::NamedVariable& operand) {
-            if (!operand.CxxArithIdentity.empty()) return operand.CxxArithIdentity;
-            if (!operand.LiteralIdentity.empty()) return operand.LiteralIdentity;
+            if (!operand.CxxArithIdentity.empty()) return operand.CxxArithIdentity.get();
+            if (!operand.LiteralIdentity.empty()) return operand.LiteralIdentity.get();
             return CxxLiteralOperandIdentity(castExpCtx);
         };
         auto clearConsumedUnarySource = [](LLVMBackend::NamedVariable& value) {
@@ -2635,7 +2647,7 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                 {
                     auto* identifier = GenericFunctionValueIdentifier(castExpCtx, true);
                     const std::string functionName = identifier != nullptr
-                        ? identifier->getText() : namedVar.CallerName;
+                        ? identifier->getText() : namedVar.CallerName.get();
                     LogErrorContext(ctx, std::format(
                         "cannot take the address of generic function '{}' without explicit type arguments; "
                         "bind it to a function<...> of the wanted type so they are deduced", functionName));
@@ -2767,7 +2779,7 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                 {
                     namedVar.StackCharBufferBorrow = true;
                     namedVar.StackCharBufferSource = !namedVar.CallerName.empty()
-                        ? namedVar.CallerName : namedVar.TypeAndValue.VariableName;
+                        ? namedVar.CallerName.get() : namedVar.TypeAndValue.VariableName;
                     namedVar.StackCharBufferScopeDepth = namedVar.DeclarationScopeDepth;
                 }
                 // `&` over an alias lvalue normally records borrow provenance for return/delete.
@@ -3022,7 +3034,7 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                         if (auto record = compiler->cxxRecordEntries_.find(structTy->getName().str());
                             record != compiler->cxxRecordEntries_.end())
                         {
-                            for (const auto& member : record->second.members)
+                            for (const auto& member : Pin(record->second.members))
                             {
                                 if (!member.isConversion || member.isExplicit || member.isDeleted
                                     || member.retType.find('*') == std::string::npos) continue;
@@ -3108,7 +3120,7 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                     if (namedVar.FieldPathRoot.empty())
                     {
                         namedVar.FieldPathRoot = !coreUnique.CallerName.empty()
-                            ? coreUnique.CallerName
+                            ? coreUnique.CallerName.get()
                             : compiler->FindVariableNameByStorage(coreUnique.Storage);
                         if (namedVar.FieldPathRoot.empty())
                         {
@@ -3226,7 +3238,7 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                 std::string pointerPathRoot = namedVar.FieldPathRoot;
                 if (pointerPathRoot.empty())
                     pointerPathRoot = !namedVar.CallerName.empty()
-                        ? namedVar.CallerName : compiler->FindVariableNameByStorage(baseStorage);
+                        ? namedVar.CallerName.get() : compiler->FindVariableNameByStorage(baseStorage);
                 // The pointee is an lvalue, never a call's sret temporary: a stale one (an earlier
                 // `?:` arm, a sibling argument) must not be adopted as its storage below.
                 compiler->lastCxxRetTemp_ = nullptr;
@@ -3284,8 +3296,8 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                         && namedVar.Storage != nullptr && newValue->getType()->isStructTy())
                     {
                         operand.value = namedVar.Storage;
-                        operand.sourceType.IsRvalueRef = true;
-                        operand.sourceType.Pointer = true;
+                        operand.sourceType.mut().IsRvalueRef = true;
+                        operand.sourceType.mut().Pointer = true;
                         // The refusal reports at the operand, not at the enclosing statement.
                         if (ctx->castExpression() != nullptr)
                         {
@@ -3768,8 +3780,8 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                             ? source->getText(antlr4::misc::Interval(
                                 start->getStartIndex(), stop->getStopIndex()))
                             : typeNameCtx->getText();
-                        antlr4::ANTLRInputStream exprInput(expressionText);
-                        CFlatLexer exprLexer(&exprInput);
+                        SourceInputStream exprInput(expressionText);
+                        SourceLexer exprLexer(&exprInput);
                         // Reparsed tokens keep the operand's source position for diagnostics.
                         if (start != nullptr)
                         {
@@ -3778,6 +3790,7 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                         }
                         antlr4::CommonTokenStream exprTokens(&exprLexer);
                         CFlatParser exprParser(&exprTokens);
+                        MemoizedParserATNSimulator::Install(exprParser);
                         exprParser.removeErrorListeners();
                         auto localizeMessage = compiler->MakeDiagnosticLocalizer();
                         exprParser.setErrorHandler(std::make_shared<CFlatErrorStrategy>(localizeMessage));
