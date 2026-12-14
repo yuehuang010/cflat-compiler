@@ -43,6 +43,14 @@ static std::string ReflectIntegerTypeName(LLVMBackend* compiler, const std::stri
     return compiler->GetType(LLVMBackend::TypeAndValue{ .TypeName = name })->isIntegerTy() ? name : std::string();
 }
 
+// A postfix suffix child (after the primary) is always one literal token, so its token type
+// answers `getText() == "<tok>"` without building the text.
+static bool PostfixTokenIs(antlr4::tree::ParseTree* node, size_t type)
+{
+    auto* terminal = TreeAs<antlr4::tree::TerminalNode>(node);
+    return terminal != nullptr && terminal->getSymbol()->getType() == type;
+}
+
 // True when the expression subtree calls, assigns, increments, decrements, allocates, deletes
 // or moves. Decided from the parse-tree shape only.
 /*
@@ -3156,7 +3164,7 @@ bool MainListener::TryReparseParenthesizedGenericCallee(CFlatParser::PostfixExpr
                                                         bool lValue, ResultUse use,
                                                         LLVMBackend::NamedVariable& out) {
         auto* primary = ctx->primaryExpression();
-        if (lValue || primary == nullptr || ctx->children.size() < 2 || ctx->children[1]->getText() != "(")
+        if (lValue || primary == nullptr || ctx->children.size() < 2 || !PostfixTokenIs(ctx->children[1], CFlatParser::LeftParen))
             return false;
         const std::string spelled = primary->getText();
         std::string core;
@@ -3242,7 +3250,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpression(CFlatParser::Pos
         // `p++` / `p--` moves the parameter off the fallback block it may own.
         if (dropTrailingChildren == 0 && ctx->children.size() == 2
             && ctx->primaryExpression()->genericIdentifier() != nullptr
-            && (ctx->children.back()->getText() == "++" || ctx->children.back()->getText() == "--"))
+            && (PostfixTokenIs(ctx->children.back(), CFlatParser::PlusPlus) || PostfixTokenIs(ctx->children.back(), CFlatParser::MinusMinus)))
             DisarmCoalesceFilledParam(ctx, Compiler(ctx)->FindVariableStorage(
                 ctx->primaryExpression()->getText()).Storage);
         // A call after a consume earlier in the statement may re-initialize the consumed field.
@@ -3278,7 +3286,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpression(CFlatParser::Pos
         {
             namedVar.IsBonded = true;
             namedVar.BondByAddress = Compiler(ctx)->lastCallBondByAddress;
-            namedVar.BondedSources = Compiler(ctx)->lastCallBondedSources;
+            if (!Compiler(ctx)->lastCallBondedSources.empty())
+                namedVar.RareFields.mut().BondedSources = Compiler(ctx)->lastCallBondedSources;
+            else if (namedVar.RareFields.engaged()) namedVar.RareFields.mut().BondedSources.clear();
         }
         if (auto* resultCall = llvm::dyn_cast_or_null<llvm::CallBase>(namedVar.Primary);
             resultCall != nullptr && resultCall->getType()->isPointerTy())
@@ -3518,7 +3528,7 @@ void MainListener::DecayFlexibleArrayMember(LLVMBackend::NamedVariable& namedVar
             namedVar.Primary = nullptr;
         }
         namedVar.BaseType = address->getType();
-        namedVar.UnionFieldType = nullptr;
+        if (namedVar.RarePtrs.engaged()) namedVar.RarePtrs.mut().UnionFieldType = nullptr;
         tv.ConstArraySize = 0;
         tv.IsArrayView = false;
         const int depth = tv.ValuePointerDepth() + 1;
@@ -3860,7 +3870,7 @@ void MainListener::DiagnoseSameVariableModified(antlr4::ParserRuleContext* regio
             if (tv.ConstArraySize > 0)
             {
                 t.dims.push_back(tv.ConstArraySize);
-                t.dims.insert(t.dims.end(), tv.ConstInnerDimensions.begin(), tv.ConstInnerDimensions.end());
+                t.dims.insert(t.dims.end(), tv.Rare.get().ConstInnerDimensions.begin(), tv.Rare.get().ConstInnerDimensions.end());
             }
             return t;
         };
@@ -4307,7 +4317,7 @@ bool MainListener::ApplyByValueEarlyCopy(const ByValueEarlyCopyShape& shape, boo
         backend->builder->CreateStore(backend->builder->getInt1(true), live);
         backend->RegisterOwnedStructTemp(slot, typeName, live);
         // The lowered materialization binds this slot as the parameter.
-        argNV.CxxEarlyCopySlot = llvm::cast<llvm::AllocaInst>(slot);
+        argNV.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::CxxEarlyCopySlot, llvm::cast<llvm::AllocaInst>(slot));
     }
     else if (backend->IsCxxTriviallyCopyableRecord(typeName))
     {
@@ -4451,7 +4461,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         flattened.push_back(value);
                         return;
                     }
-                    for (const Value& argument : value.CxxDirectConstructionArguments)
+                    for (const Value& argument : value.RareFields.get().CxxDirectConstructionArguments)
                         self(self, argument);
                 };
                 for (const Value& value : values) append(append, value);
@@ -4519,7 +4529,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                 if (thisVar.GetValue() == nullptr)
                     thisVar = compiler->GetFunctionArgument("this");
                 if (thisVar.GetValue() == nullptr
-                    || compiler->GetScopedLocalOrArgument(memberName).GetValue() != nullptr
+                    || compiler->ScopedLocalOrArgumentValue(memberName) != nullptr
                     || compiler->HasMemberVariable(memberName)
                     || compiler->GetGlobalVariableNV(memberName).GetValue() != nullptr
                     || (compiler->GetFunction(memberName)
@@ -4698,7 +4708,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
             // direct call whose only suffix is its immediate call; that call result is the whole
             // expression and may use the destination below.
             bool directCallWhole = false;
-            if (childLimit > 1 && ctx->children[1]->getText() == "(")
+            if (childLimit > 1 && PostfixTokenIs(ctx->children[1], CFlatParser::LeftParen))
             {
                 size_t firstRightParen = childLimit;
                 for (size_t i = 1; i < childLimit; i++)
@@ -4713,10 +4723,16 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                 directCallWhole = firstRightParen == childLimit - 1;
             }
             // The slot the WHOLE chain lands in, for a final member that is a value (`ns.f<int>`).
-            const LLVMBackend::TypeAndValue postfixWholeExpectedType = declExpectedType;
+            // The base scope's saved slot holds it; a lone primary never reaches a suffix reader.
             std::optional<DeclExpectedTypeScope> postfixBaseExpectedScope;
+            std::optional<LLVMBackend::TypeAndValue> postfixWholeExpectedCopy;
             if (childLimit > 1 && !directCallWhole)
                 postfixBaseExpectedScope.emplace(&declExpectedType, LLVMBackend::TypeAndValue{});
+            else if (childLimit > 1)
+                postfixWholeExpectedCopy.emplace(declExpectedType);
+            const LLVMBackend::TypeAndValue* postfixWholeExpectedType = postfixBaseExpectedScope
+                ? &postfixBaseExpectedScope->saved
+                : postfixWholeExpectedCopy ? &*postfixWholeExpectedCopy : &declExpectedType;
 
             // The receiver of the member name currently being walked, spelled as in source
             // ("h.c", "a[0]"): every child before the '.'/'->' that introduced the name. Used
@@ -4804,8 +4820,10 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                 structVar.FieldPathThroughPointer = namedVar.FieldPathThroughPointer;
                 structVar.MovePathKey = namedVar.MovePathKey;
                 structVar.MovePathHasDynamicIndex = namedVar.MovePathHasDynamicIndex;
-                structVar.MovePathDynamicPrefix = namedVar.MovePathDynamicPrefix;
-                structVar.MovePathDynamicSuffix = namedVar.MovePathDynamicSuffix;
+                if (namedVar.RareFields.engaged() || structVar.RareFields.engaged())
+                    structVar.RareFields.mut().MovePathDynamicPrefix = namedVar.RareFields.get().MovePathDynamicPrefix;
+                if (namedVar.RareFields.engaged() || structVar.RareFields.engaged())
+                    structVar.RareFields.mut().MovePathDynamicSuffix = namedVar.RareFields.get().MovePathDynamicSuffix;
                 structVar.MovePathDynamicExtent = namedVar.MovePathDynamicExtent;
                 structVar.FieldPathRoot = namedVar.FieldPathRoot;
                 if (structVar.FieldPathRoot.empty())
@@ -4814,7 +4832,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             ? namedVar.TypeAndValue.VariableName
                             : Compiler(ctx)->FindVariableNameByStorage(namedVar.Storage);
                 structVar.ContainsBondedClosure = namedVar.ContainsBondedClosure;
-                structVar.BondedSources = namedVar.BondedSources;
+                if (namedVar.RareFields.engaged() || structVar.RareFields.engaged())
+                    structVar.RareFields.mut().BondedSources = namedVar.RareFields.get().BondedSources;
             };
             auto ForwardOperatorArrow = [&](LLVMBackend::NamedVariable& receiver,
                                             antlr4::tree::ParseTree* memberToken,
@@ -5134,7 +5153,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     ifaceNV.IsBorrowed = true;
                                     namedVar = ifaceNV;
                                     interfaceVar = namedVar;
-                                    structVar = {};
+                                    structVar.Reset();
                                 }
                             }
                         }
@@ -5154,7 +5173,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             const bool ownedLastUse = receiver != nullptr && ctx->children.size() > 1
                                 && ctx->children[1] == parseTree && namedVar.Storage != nullptr
                                 && compiler->IsFunctionParameter(receiverName)
-                                && compiler->GetFunctionArgument(receiverName).Storage == namedVar.Storage
+                                && compiler->FunctionArgumentStorage(receiverName) == namedVar.Storage
                                 && IsLastBareUseInScope(receiver, receiverName, nullptr, true);
                             if (!ownedLastUse)
                                 compiler->RefuseCxxFieldByteCopy(namedVar.TypeAndValue.TypeName);
@@ -5231,7 +5250,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     nullConditionalPending = true;
                                 }
                                 namedVar = structVar;
-                                structVar = {};
+                                structVar.Reset();
                                 ForwardOperatorArrow(namedVar, parseTree,
                                     tokenType == CFlatParser::Arrow);
                                 DerefPointerReceiver();
@@ -5243,7 +5262,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 if (forwarded && namedVar.TypeAndValue.Pointer
                                     && !namedVar.TypeAndValue.IsInterface)
                                 {
-                                    structVar = {};
+                                    structVar.Reset();
                                     DerefPointerReceiver();
                                 }
                                 else if (!structVar.BaseType)
@@ -5280,7 +5299,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 structVar.IsParenthesizedProducedTemp = namedVar.IsParenthesizedProducedTemp;
                                 structVar.TernaryTempAlreadyRegistered = namedVar.TernaryTempAlreadyRegistered;
                                 structVar.ContainsBondedClosure = namedVar.ContainsBondedClosure;
-                                structVar.BondedSources = namedVar.BondedSources;
+                                if (namedVar.RareFields.engaged() || structVar.RareFields.engaged())
+                                    structVar.RareFields.mut().BondedSources = namedVar.RareFields.get().BondedSources;
                             }
                         }
                         else if (nullConditionalPending
@@ -5367,8 +5387,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             {
                                 LogErrorContext(ctx, "'.~()' requires a named struct type");
                             }
-                            namedVar = {};
-                            structVar = {};
+                            namedVar.Reset();
+                            structVar.Reset();
                         }
                         break;
                     }
@@ -5408,9 +5428,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         llvm::Value* incrementStorage = namedVar.Storage
                             ? namedVar.Storage : parenthesizedPostfixStorage;
                         // A bit-field has no address: its storage word is what const-ness is judged on.
-                        RefuseConstWrite(ctx, namedVar, incrementStorage != nullptr ? incrementStorage : namedVar.BitfieldStorage,
+                        RefuseConstWrite(ctx, namedVar, incrementStorage != nullptr ? incrementStorage : namedVar.RarePtrs.get().BitfieldStorage,
                                          "increment", "increment");
-                        if (incrementStorage == nullptr && namedVar.BitfieldStorage != nullptr)
+                        if (incrementStorage == nullptr && namedVar.RarePtrs.get().BitfieldStorage != nullptr)
                         {
                             QueueBitfieldIncrement(namedVar, 1);
                             break;
@@ -5451,8 +5471,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             }
                             auto& increment = PlusPlus[incrementStorage];
                             increment.Amount++;
-                            llvm::Type* incrementType = namedVar.UnionFieldType
-                                ? namedVar.UnionFieldType : namedVar.BaseType;
+                            llvm::Type* incrementType = namedVar.RarePtrs.get().UnionFieldType
+                                ? namedVar.RarePtrs.get().UnionFieldType : namedVar.BaseType;
                             // A loaded, returned or argument address is opaque `ptr`; alloca, GEP and
                             // global storage carry their own type. Indirect scalars use the declared type.
                             const bool typedIndirectScalar = !llvm::isa<llvm::AllocaInst, llvm::GetElementPtrInst,
@@ -5464,8 +5484,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 && incrementType->isFloatingPointTy())
                                 increment.FloatingSteps.push_back(1);
                             increment.ElemType = et;
-                            increment.LoadType = namedVar.UnionFieldType
-                                ? namedVar.UnionFieldType
+                            increment.LoadType = namedVar.RarePtrs.get().UnionFieldType
+                                ? namedVar.RarePtrs.get().UnionFieldType
                                 : (parenthesizedPostfixStorage
                                     || typedIndirectScalar
                                     ? namedVar.BaseType : nullptr);
@@ -5512,9 +5532,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         llvm::Value* decrementStorage = namedVar.Storage
                             ? namedVar.Storage : parenthesizedPostfixStorage;
                         // A bit-field has no address: its storage word is what const-ness is judged on.
-                        RefuseConstWrite(ctx, namedVar, decrementStorage != nullptr ? decrementStorage : namedVar.BitfieldStorage,
+                        RefuseConstWrite(ctx, namedVar, decrementStorage != nullptr ? decrementStorage : namedVar.RarePtrs.get().BitfieldStorage,
                                          "decrement", "decrement");
-                        if (decrementStorage == nullptr && namedVar.BitfieldStorage != nullptr)
+                        if (decrementStorage == nullptr && namedVar.RarePtrs.get().BitfieldStorage != nullptr)
                         {
                             QueueBitfieldIncrement(namedVar, -1);
                             break;
@@ -5555,8 +5575,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             }
                             auto& increment = PlusPlus[decrementStorage];
                             increment.Amount--;
-                            llvm::Type* incrementType = namedVar.UnionFieldType
-                                ? namedVar.UnionFieldType : namedVar.BaseType;
+                            llvm::Type* incrementType = namedVar.RarePtrs.get().UnionFieldType
+                                ? namedVar.RarePtrs.get().UnionFieldType : namedVar.BaseType;
                             // A loaded, returned or argument address is opaque `ptr`; alloca, GEP and
                             // global storage carry their own type. Indirect scalars use the declared type.
                             const bool typedIndirectScalar = !llvm::isa<llvm::AllocaInst, llvm::GetElementPtrInst,
@@ -5568,8 +5588,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 && incrementType->isFloatingPointTy())
                                 increment.FloatingSteps.push_back(-1);
                             increment.ElemType = et;
-                            increment.LoadType = namedVar.UnionFieldType
-                                ? namedVar.UnionFieldType
+                            increment.LoadType = namedVar.RarePtrs.get().UnionFieldType
+                                ? namedVar.RarePtrs.get().UnionFieldType
                                 : (parenthesizedPostfixStorage
                                     || typedIndirectScalar
                                     ? namedVar.BaseType : nullptr);
@@ -5634,7 +5654,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     // A bound specialization can alias the bare template name to
                                     // its first concrete type; keep the written base for <...>.
                                     primaryIdentifier = memberName;
-                                    namedVar = {};
+                                    namedVar.Reset();
                                     break;
                                 }
                             }
@@ -5656,7 +5676,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             // A foreign class with nested declarations is also registered as a
                             // namespace. Prefer an actual static member at this exact path.
                             bool hasQualifiedMember =
-                                Compiler(ctx)->GetGlobalVariableNV(qualifiedName).Storage != nullptr
+                                Compiler(ctx)->GlobalVariableStorage(qualifiedName) != nullptr
                                 || Compiler(ctx)->GetFunction(qualifiedName) != nullptr
                                 || Compiler(ctx)->HasCxxFunctionTemplate(qualifiedName);
                             if (!hasQualifiedMember)
@@ -5666,8 +5686,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         && Compiler(ctx)->TryBindRefusedCxxMember(owner, memberName)))
                                     hasQualifiedMember = Compiler(ctx)->GetFunction(
                                         owner + "." + memberName) != nullptr
-                                        || Compiler(ctx)->GetGlobalVariableNV(
-                                            owner + "." + memberName).Storage != nullptr;
+                                        || Compiler(ctx)->GlobalVariableStorage(
+                                            owner + "." + memberName) != nullptr;
                             }
                             // An unbound plain name under a C++ namespace (`std.numbers.pi`; a system
                             // header binds nothing at import) may be a constant variable: ask clang.
@@ -5690,7 +5710,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     LogErrorContext(ctx, std::format(
                                         "C++ variable '{}' is not initialized by a constant expression, "
                                         "so CFlat cannot read it by value", qualifiedName));
-                                    namedVar = {};
+                                    namedVar.Reset();
                                     break;
                                 }
                             }
@@ -5774,9 +5794,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     primaryIdentifier = namespaceContext;
                                     globalScopeCall = namespaceContextForceRoot
                                         && IsFollowedByCall(ctx, terminal);
-                                    namedVar = {};
-                                    structVar = {};
-                                    interfaceVar = {};
+                                    namedVar.Reset();
+                                    structVar.Reset();
+                                    interfaceVar.Reset();
                                     break;
                                 }
                                 if (qualifiedCxxNamespace)
@@ -5784,7 +5804,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     namespaceContext = qualifiedName;
                                     // The root-only state is preserved through nested namespace links.
                                     primaryIdentifier = namespaceContext;
-                                    namedVar = {};
+                                    namedVar.Reset();
                                 }
                             }
                             else if ((Compiler(ctx)->IsNamespace(qualifiedName)
@@ -5797,7 +5817,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     ? Compiler(ctx)->ResolveNamespaceAliasExact(qualifiedName)
                                     : Compiler(ctx)->ResolveNamespace(qualifiedName);
                                 primaryIdentifier = namespaceContext;
-                                namedVar = {};
+                                namedVar.Reset();
                             }
                             else
                             {
@@ -5820,7 +5840,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 // (`nsv.gTracker.seed`), never an unrequested alias.
                                 if (!isFileAlias && !qualifiedDataStructure
                                     && Compiler(ctx)->HasCxxImportGroup()
-                                    && Compiler(ctx)->GetGlobalVariableNV(qualifiedName).Storage == nullptr
+                                    && Compiler(ctx)->GlobalVariableStorage(qualifiedName) == nullptr
                                     && (IsFollowedByDot(ctx, terminal)
                                         || (IsFollowedByCall(ctx, terminal)
                                             && Compiler(ctx)->IsCxxLazyAliasSpecialization(qualifiedName))))
@@ -5841,15 +5861,15 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     {
                                         namespaceContext = qualifiedName;
                                         primaryIdentifier = namespaceContext;
-                                        namedVar = {};
-                                        structVar = {};
-                                        interfaceVar = {};
+                                        namedVar.Reset();
+                                        structVar.Reset();
+                                        interfaceVar.Reset();
                                         break;
                                     }
                                 }
                                 if (!isFileAlias && qualifiedDataStructure
-                                    && Compiler(ctx)->GetLocalVariable(memberName).Storage == nullptr
-                                    && Compiler(ctx)->GetFunctionArgument(memberName).GetValue() == nullptr)
+                                    && Compiler(ctx)->LocalVariableStorage(memberName) == nullptr
+                                    && Compiler(ctx)->FunctionArgumentValue(memberName) == nullptr)
                                 {
                                     // A namespace-qualified aggregate is a type qualifier for a
                                     // following static member call (N.S.f()), not a namespace value.
@@ -5858,9 +5878,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     primaryIdentifier = namespaceContext;
                                     globalScopeCall = namespaceContextForceRoot
                                         && IsFollowedByCall(ctx, terminal);
-                                    namedVar = {};
-                                    structVar = {};
-                                    interfaceVar = {};
+                                    namedVar.Reset();
+                                    structVar.Reset();
+                                    interfaceVar.Reset();
                                     break;
                                 }
                                 if (followedByGenericTypeParameters && !isFileAlias
@@ -5869,9 +5889,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         || Compiler(ctx)->IsGenericBaseAlias(qualifiedName)))
                                 {
                                     primaryIdentifier = memberName;
-                                    namedVar = {};
-                                    structVar = {};
-                                    interfaceVar = {};
+                                    namedVar.Reset();
+                                    structVar.Reset();
+                                    interfaceVar.Reset();
                                     break;
                                 }
                                 if (!isFileAlias && IsFollowedByCall(ctx, terminal)
@@ -5883,9 +5903,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     {
                                         if (aliasQualifier == 1)
                                         {
-                                            namedVar = {};
-                                            structVar = {};
-                                            interfaceVar = {};
+                                            namedVar.Reset();
+                                            structVar.Reset();
+                                            interfaceVar.Reset();
                                         }
                                         break;
                                     }
@@ -5894,13 +5914,13 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 // read a '<' comparison as a generic parameter list.
                                 if (followedByGenericTypeParameters
                                     && Compiler(ctx)->IsCxxForeignNamespace(qualifiedName)
-                                    && Compiler(ctx)->GetGlobalVariableNV(qualifiedName).Storage != nullptr
+                                    && Compiler(ctx)->GlobalVariableStorage(qualifiedName) != nullptr
                                     && !Compiler(ctx)->HasCxxFunctionTemplate(qualifiedName))
                                 {
                                     LogErrorContext(ctx, std::format(
                                         "'{}' is a C++ variable, not a class template; parenthesize "
                                         "the comparison if you meant '<'", qualifiedName));
-                                    namedVar = {};
+                                    namedVar.Reset();
                                     break;
                                 }
                                 // Only a name led by an imported C++ namespace, and not already a
@@ -5915,7 +5935,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 {
                                     // Preserve the namespace for the generic-parameter request below.
                                     primaryIdentifier = memberName;
-                                    namedVar = {};
+                                    namedVar.Reset();
                                     break;
                                 }
                                 // Qualified name (e.g. EnumName.Member, Cfg.W) - try to resolve
@@ -5969,7 +5989,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             // A native const keeps its storage: '&G' and the write refusal need it.
                                             if (!Compiler(ctx)->IsNativeConstGlobal(globalNV))
                                             {
-                                                namedVar.CxxFoldedConstGlobal =
+                                                namedVar.RarePtrs.mut().CxxFoldedConstGlobal =
                                                     llvm::dyn_cast<llvm::GlobalVariable>(globalNV.Storage);
                                                 namedVar.Storage = nullptr;
                                             }
@@ -5999,7 +6019,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     Compiler(ctx)->TryRequestCxxType(
                                         primaryIdentifier, {}, primaryIdentifier, cxxTypeError);
                                     if (Compiler(ctx)->IsCxxRecord(primaryIdentifier))
-                                        namedVar = {};
+                                        namedVar.Reset();
                                 }
                             else
                             {
@@ -6008,10 +6028,10 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 if (terminal->getSymbol()->getType() == CFlatParser::Function)
                                 {
                                     primaryIdentifier = qualifiedName;
-                                    namedVar = {};
+                                    namedVar.Reset();
                                     break;
                                 }
-                                namedVar = {};
+                                namedVar.Reset();
                                     // A member of a real namespace that is not a global, a
                                     // function, a type, a generic template, or a return-block
                                     // cannot resolve later - error now instead of silently
@@ -6090,7 +6110,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             // lvalue here (data ptr + the vtable's byte-offset slot); anything else
                             // is a method name, recorded for dispatch at the call site below.
                             primaryIdentifier = terminal->getText();
-                            namedVar = {};
+                            namedVar.Reset();
                             nullIfaceRecvText = ReceiverSourceText();
 
                             auto* compiler = Compiler(ctx);
@@ -6178,7 +6198,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 namedVar.TypeAndValue = fieldType;
                                 PropagateParentConstToField(namedVar,
                                     interfaceVar.TypeAndValue, fieldType);
-                                namedVar.TypeAndValue.ParentVariableName = interfaceVar.TypeAndValue.VariableName;
+                                if (!interfaceVar.TypeAndValue.VariableName.empty()
+                                    || namedVar.TypeAndValue.Rare.engaged())
+                                    namedVar.TypeAndValue.Rare.mut().ParentVariableName = interfaceVar.TypeAndValue.VariableName;
                                 namedVar.OwningStructName = ifaceName;
                                 namedVar.FieldName        = primaryIdentifier;
                                 namedVar.IsInterfaceField = true;
@@ -6290,7 +6312,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 namedVar = compiler->EmitBitfieldRead(storagePtr, storageTy, *bfHit,
                                                                      structVar.TypeAndValue.VariableName,
                                                                      structVar.TypeAndValue.TypeName);
-                                namedVar.GuardLockKey = guardLockKeyHeld;
+                                if (!guardLockKeyHeld.empty() || namedVar.RareFields.engaged())
+                                    namedVar.RareFields.mut().GuardLockKey = guardLockKeyHeld;
                                 continue;
                             }
 
@@ -6422,7 +6445,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             global->getName().str());
                                     CheckGlobalGuard(ctx, staticName, staticNV);
                                     namedVar = staticNV;
-                                    structVar = {};
+                                    structVar.Reset();
                                     break;
                                 }
                             }
@@ -6511,8 +6534,11 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         && !mappedFieldType.IsCxxRefToPointer)
                                     {
                                         mappedFieldType.VariableName = storedFieldType.VariableName;
-                                        mappedFieldType.ParentVariableName = storedFieldType.ParentVariableName;
-                                        mappedFieldType.GuardedBy = storedFieldType.GuardedBy;
+                                        if (storedFieldType.Rare.engaged() || mappedFieldType.Rare.engaged())
+                                        {
+                                            mappedFieldType.Rare.mut().ParentVariableName = storedFieldType.Rare.get().ParentVariableName;
+                                            mappedFieldType.Rare.mut().GuardedBy = storedFieldType.Rare.get().GuardedBy;
+                                        }
                                         mappedFieldType.IsCxxMutableField = storedFieldType.IsCxxMutableField;
                                         mappedFieldType.IsUnique = storedFieldType.IsUnique;
                                         mappedFieldType.AllocAlignValue = storedFieldType.AllocAlignValue;
@@ -6524,8 +6550,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
 
                                 // Lock-set check: if this field is guarded, verify the lock is held.
                                 guardLockKeyHeld.clear();
-                                if (!fieldType.GuardedBy.empty())
-                                    CheckGuardedFieldRead(ctx, primaryIdentifier, fieldType.GuardedBy,
+                                if (!fieldType.Rare.get().GuardedBy.empty())
+                                    CheckGuardedFieldRead(ctx, primaryIdentifier, fieldType.Rare.get().GuardedBy,
                                                           lastMemberReceiverPath,
                                                           structVar.TypeAndValue.VariableName, guardLockKeyHeld);
 
@@ -6553,7 +6579,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             ? Compiler(ctx)->CreateCxxFieldGEP(
                                                 dataStructure, structVar.Storage, fieldIndex)
                                             : structVar.Storage;
-                                        namedVar.UnionFieldType = fieldLLVMType;
+                                        namedVar.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::UnionFieldType, fieldLLVMType);
                                         if (llvm::isa<llvm::ArrayType>(fieldLLVMType))
                                         {
                                             namedVar.Primary = nullptr;
@@ -6567,7 +6593,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     }
                                     else
                                     {
-                                        namedVar.UnionFieldType = nullptr;
+                                        if (namedVar.RarePtrs.engaged()) namedVar.RarePtrs.mut().UnionFieldType = nullptr;
                                         namedVar.Storage = Compiler(ctx)->CreateCxxFieldGEP(dataStructure, structVar.Storage, fieldIndex);
                                         if (lazyStdField) namedVar.Storage = lazyStdFieldAddress(namedVar.Storage);
                                         if (llvm::isa<llvm::ArrayType>(fieldLLVMType))
@@ -6589,7 +6615,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             Compiler(ctx)->ResolveTypeAlias(structVar.TypeAndValue.TypeName));
                                     PropagateParentConstToField(namedVar,
                                         structVar.TypeAndValue, fieldType);
-                                    namedVar.TypeAndValue.ParentVariableName = structVar.TypeAndValue.VariableName;
+                                    if (!structVar.TypeAndValue.VariableName.empty()
+                                        || namedVar.TypeAndValue.Rare.engaged())
+                                        namedVar.TypeAndValue.Rare.mut().ParentVariableName = structVar.TypeAndValue.VariableName;
                                     if (namedVar.FromOwningTempField && namedVar.OwningTempParent)
                                     {
                                         if (addressOfOperandDepth_ != 0 && namedVar.Storage != nullptr)
@@ -6599,20 +6627,23 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             && namedVar.Primary != nullptr)
                                             Compiler(ctx)->RegisterOwningTempRawPointerField(namedVar.Primary);
                                     }
-                                    namedVar.GuardLockKey = guardLockKeyHeld;
+                                    if (!guardLockKeyHeld.empty() || namedVar.RareFields.engaged())
+                                        namedVar.RareFields.mut().GuardLockKey = guardLockKeyHeld;
                                     namedVar.ContainsBondedClosure = structVar.ContainsBondedClosure
                                         && IsBondedClosureContainer(Compiler(ctx), fieldType);
                                     if (namedVar.ContainsBondedClosure)
-                                        namedVar.BondedSources = structVar.BondedSources;
+                                        if (structVar.RareFields.engaged() || namedVar.RareFields.engaged())
+                                            namedVar.RareFields.mut().BondedSources = structVar.RareFields.get().BondedSources;
                                     if (structVar.ContainsBondedClosure
                                         && (fieldType.IsFunctionPointer
                                             || Compiler(ctx)->GetEncodedClosureType(fieldType.TypeName) != nullptr))
                                     {
                                         namedVar.IsBonded = true;
-                                        namedVar.BondedSources = structVar.BondedSources;
+                                        if (structVar.RareFields.engaged() || namedVar.RareFields.engaged())
+                                            namedVar.RareFields.mut().BondedSources = structVar.RareFields.get().BondedSources;
                                         if (namedVar.Primary != nullptr)
                                             Compiler(ctx)->RegisterBondedValue(namedVar.Primary,
-                                                                                namedVar.BondedSources);
+                                                                                namedVar.RareFields.get().BondedSources);
                                     }
                                     namedVar.IsAliasBorrow = namedVar.IsAliasBorrow
                                         || structVar.IsAliasBorrow
@@ -6636,7 +6667,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                 ? Compiler(ctx)->CreateCxxFieldGEP(
                                                     dataStructure, structVar.Storage, fieldIndex)
                                                 : structVar.Storage;
-                                            namedVar.UnionFieldType = fieldLLVMType;
+                                            namedVar.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::UnionFieldType, fieldLLVMType);
                                             if (llvm::isa<llvm::ArrayType>(fieldLLVMType))
                                             {
                                                 namedVar.Primary = nullptr;
@@ -6652,7 +6683,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         {
                                             // Not a union field: clear any inherited UnionFieldType from a parent
                                             // union access in the chain (e.g. union.structField.subField).
-                                            namedVar.UnionFieldType = nullptr;
+                                            if (namedVar.RarePtrs.engaged()) namedVar.RarePtrs.mut().UnionFieldType = nullptr;
                                             namedVar.Storage = Compiler(ctx)->CreateCxxFieldGEP(dataStructure, structVar.Storage, fieldIndex);
                                             if (lazyStdField) namedVar.Storage = lazyStdFieldAddress(namedVar.Storage);
                                             if (llvm::isa<llvm::ArrayType>(fieldLLVMType))
@@ -6671,7 +6702,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     else if (structVar.Primary)
                                     {
                                         namedVar.Storage = nullptr;
-                                        namedVar.UnionFieldType = nullptr;
+                                        if (namedVar.RarePtrs.engaged()) namedVar.RarePtrs.mut().UnionFieldType = nullptr;
                                         auto* fieldLLVMType = Compiler(ctx)->GetType(fieldType);
                                         // Unions with no backing storage can't reinterpret inline values.
                                         if (!dataStructure.IsUnion)
@@ -6729,9 +6760,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             if (Compiler(ctx)->IsOwningValueType(fieldType.TypeName))
                                             {
                                                 namedVar.MovableTempField = true;
-                                                namedVar.MoveTempStructAlloca = parentTempStorage;
-                                                namedVar.MoveTempStructType = structVar.BaseType;
-                                                namedVar.MoveTempFieldIndex = Compiler(ctx)->builder->getInt32(fieldIndex);
+                                                namedVar.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::MoveTempStructAlloca, parentTempStorage);
+                                                namedVar.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::MoveTempStructType, structVar.BaseType);
+                                                namedVar.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::MoveTempFieldIndex, Compiler(ctx)->builder->getInt32(fieldIndex));
                                             }
                                         }
                                         if (parentIsOwningTemp || structVar.FromOwningTempField)
@@ -6771,7 +6802,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             Compiler(ctx)->ResolveTypeAlias(structVar.TypeAndValue.TypeName));
                                     PropagateParentConstToField(namedVar,
                                         structVar.TypeAndValue, fieldType);
-                                    namedVar.TypeAndValue.ParentVariableName = structVar.TypeAndValue.VariableName;
+                                    if (!structVar.TypeAndValue.VariableName.empty() || namedVar.TypeAndValue.Rare.engaged())
+                                        namedVar.TypeAndValue.Rare.mut().ParentVariableName = structVar.TypeAndValue.VariableName;
                                     const bool parentIsOwnedStructTemp = structVar.Storage != nullptr
                                         && !structVar.TypeAndValue.Pointer
                                         && !structVar.TypeAndValue.IsAlias
@@ -6791,9 +6823,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             && Compiler(ctx)->IsOwningValueType(fieldType.TypeName))
                                         {
                                             namedVar.MovableTempField = true;
-                                            namedVar.MoveTempStructAlloca = structVar.Storage;
-                                            namedVar.MoveTempStructType = structVar.BaseType;
-                                            namedVar.MoveTempFieldIndex = Compiler(ctx)->builder->getInt32(fieldIndex);
+                                            namedVar.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::MoveTempStructAlloca, structVar.Storage);
+                                            namedVar.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::MoveTempStructType, structVar.BaseType);
+                                            namedVar.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::MoveTempFieldIndex, Compiler(ctx)->builder->getInt32(fieldIndex));
                                         }
                                     }
                                     // Ternary-of-temps spill is unregistered (arms own the temps); tag the field
@@ -6830,9 +6862,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             && Compiler(ctx)->IsOwningValueType(fieldType.TypeName))
                                         {
                                             namedVar.MovableTempField = true;
-                                            namedVar.MoveTempStructAlloca = structVar.Storage;
-                                            namedVar.MoveTempStructType = structVar.BaseType;
-                                            namedVar.MoveTempFieldIndex =
+                                            namedVar.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::MoveTempStructAlloca, structVar.Storage);
+                                            namedVar.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::MoveTempStructType, structVar.BaseType);
+                                            namedVar.RarePtrs.mut().MoveTempFieldIndex =
                                                 Compiler(ctx)->builder->getInt32(fieldIndex);
                                         }
                                         if (fieldType.Pointer && !fieldType.IsUnique)
@@ -6852,20 +6884,23 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         && Compiler(ctx)->IsOwningValueType(fieldType.TypeName))
                                         ComposeMovableTempField(ctx, structVar, namedVar, structVar.BaseType,
                                             Compiler(ctx)->builder->getInt32(fieldIndex));
-                                    namedVar.GuardLockKey = guardLockKeyHeld;
+                                    if (!guardLockKeyHeld.empty() || namedVar.RareFields.engaged())
+                                        namedVar.RareFields.mut().GuardLockKey = guardLockKeyHeld;
                                     namedVar.ContainsBondedClosure = structVar.ContainsBondedClosure
                                         && IsBondedClosureContainer(Compiler(ctx), fieldType);
                                     if (namedVar.ContainsBondedClosure)
-                                        namedVar.BondedSources = structVar.BondedSources;
+                                        if (structVar.RareFields.engaged() || namedVar.RareFields.engaged())
+                                            namedVar.RareFields.mut().BondedSources = structVar.RareFields.get().BondedSources;
                                     if (structVar.ContainsBondedClosure
                                         && (fieldType.IsFunctionPointer
                                             || Compiler(ctx)->GetEncodedClosureType(fieldType.TypeName) != nullptr))
                                     {
                                         namedVar.IsBonded = true;
-                                        namedVar.BondedSources = structVar.BondedSources;
+                                        if (structVar.RareFields.engaged() || namedVar.RareFields.engaged())
+                                            namedVar.RareFields.mut().BondedSources = structVar.RareFields.get().BondedSources;
                                         if (namedVar.Primary != nullptr)
                                             Compiler(ctx)->RegisterBondedValue(namedVar.Primary,
-                                                                                namedVar.BondedSources);
+                                                                                namedVar.RareFields.get().BondedSources);
                                     }
                                     namedVar.IsAliasBorrow = namedVar.IsAliasBorrow
                                         || structVar.IsAliasBorrow
@@ -6887,10 +6922,13 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     if (namedVar.IsCxxFunctionReferenceValue)
                                         namedVar.IsRvalue = !structVar.TypeAndValue.Pointer && structVar.IsRvalue;
                                     namedVar.MovePathHasDynamicIndex = structVar.MovePathHasDynamicIndex;
-                                    namedVar.MovePathDynamicPrefix = structVar.MovePathDynamicPrefix;
-                                    namedVar.MovePathDynamicSuffix = structVar.MovePathHasDynamicIndex
-                                        ? structVar.MovePathDynamicSuffix + "." + primaryIdentifier
+                                    if (structVar.RareFields.engaged() || namedVar.RareFields.engaged())
+                                        namedVar.RareFields.mut().MovePathDynamicPrefix = structVar.RareFields.get().MovePathDynamicPrefix;
+                                    const std::string dynamicSuffix = structVar.MovePathHasDynamicIndex
+                                        ? structVar.RareFields.get().MovePathDynamicSuffix + "." + primaryIdentifier
                                         : std::string();
+                                    if (!dynamicSuffix.empty() || namedVar.RareFields.engaged())
+                                        namedVar.RareFields.mut().MovePathDynamicSuffix = dynamicSuffix;
                                     namedVar.MovePathDynamicExtent = structVar.MovePathDynamicExtent;
                                     namedVar.MovePathKey = structVar.MovePathHasDynamicIndex
                                         ? std::string()
@@ -7043,10 +7081,10 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                                          /*staticOnly*/ true))
                             {
                                 primaryIdentifier = staticOwner + "." + primaryIdentifier;
-                                namedVar = {};
+                                namedVar.Reset();
                                 namedVar.Primary = Compiler(ctx)->GetFunctionForFuncPtr(primaryIdentifier);
                                 namedVar.CallerName = primaryIdentifier;
-                                structVar = {};
+                                structVar.Reset();
                                 danglingMemberOwner.clear();
                                 danglingIsMethod = false;
                             }
@@ -7063,7 +7101,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 // Not a field - a member function, an extension method template, the
                                 // Lambda<T>.toFunction() builtin, or a [winrt] COM vtable slot (e.g.
                                 // AddRef/Release/QueryInterface). All are lowered at the call dispatch below.
-                                namedVar = {};
+                                namedVar.Reset();
                                 if (structVar.TypeAndValue.TypeName.empty())
                                     if (auto thisVar = FindImplicitCxxTemplateThis(primaryIdentifier);
                                         thisVar.GetValue() != nullptr)
@@ -7166,18 +7204,18 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         if (namedVar.TypeAndValue.IsInterface)
                         {
                             interfaceVar = namedVar;
-                            structVar = {};
+                            structVar.Reset();
                         }
                         else if (namedVar.BaseType && namedVar.BaseType->isStructTy())
                         {
                             structVar = namedVar;
-                            interfaceVar = {};
+                            interfaceVar.Reset();
                         }
                         else if (namedVar.BaseType && llvm::isa<llvm::ArrayType>(namedVar.BaseType))
                         {
                             // Fixed-array field: clear structVar so the subscript handler does not
                             // mistake the parent struct as the operator[] target.
-                            structVar = {};
+                            structVar.Reset();
                         }
                         else if (namedVar.BaseType != nullptr || namedVar.Primary != nullptr)
                         {
@@ -7185,8 +7223,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             // field `s.x`). Clear structVar/interfaceVar so a following UFCS or
                             // method call binds the field VALUE as the receiver rather than the
                             // parent struct left over from the previous chain link.
-                            structVar = {};
-                            interfaceVar = {};
+                            structVar.Reset();
+                            interfaceVar.Reset();
                         }
                         receiverWasFixedArray = hasFixedArrayShape(namedVar);
 
@@ -7215,9 +7253,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         auto prevPrimary = RuleAs<CFlatParser::PrimaryExpressionContext>(parseTree);
                         std::optional<CallArgumentScope> receiverTernaryScope;
                         if (childLimit > 1
-                            && (ctx->children[1]->getText() == "."
-                                || ctx->children[1]->getText() == "->"
-                                || ctx->children[1]->getText() == "?."))
+                            && (PostfixTokenIs(ctx->children[1], CFlatParser::Dot)
+                                || PostfixTokenIs(ctx->children[1], CFlatParser::Arrow)
+                                || PostfixTokenIs(ctx->children[1], CFlatParser::QuestionDot)))
                             receiverTernaryScope.emplace(inCallArgument_, ternaryCallArgumentDepth_, callArgDestinationUnique_, false);
 
                         // `global::name` scope-escape qualifier: resolve the following name at the
@@ -7230,8 +7268,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             if (leadTok == nullptr || leadTok->getText() != "global")
                             {
                                 LogErrorContext(prevPrimary, "expected 'global' before '::' scope qualifier");
-                                namedVar = {};
-                                structVar = {};
+                                namedVar.Reset();
+                                structVar.Reset();
                                 break;
                             }
 
@@ -7247,15 +7285,15 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     ? rootName : compiler->ResolveNamespace(rootName, true);
                                 namespaceContextForceRoot = true;
                                 primaryIdentifier = namespaceContext;
-                                namedVar = {};
-                                structVar = {};
-                                interfaceVar = {};
+                                namedVar.Reset();
+                                structVar.Reset();
+                                interfaceVar.Reset();
                                 break;
                             }
 
                             // Dot-less root symbol: a global variable, or a function (value or call).
                             primaryIdentifier = rootName;
-                            namedVar = {};
+                            namedVar.Reset();
                             auto globalNV = compiler->GetGlobalVariableNV(rootName);
                             if (globalNV.Storage != nullptr)
                             {
@@ -7275,8 +7313,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             {
                                 LogErrorContext(prevPrimary, std::format("Undefined global symbol '{}'.", rootName));
                             }
-                            structVar = {};
-                            interfaceVar = {};
+                            structVar.Reset();
+                            interfaceVar.Reset();
                             break;
                         }
 
@@ -7332,7 +7370,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 const bool hasVisibleValue = local.Storage != nullptr || local.Primary != nullptr
                                     || !local.TypeAndValue.TypeName.empty()
                                     || field.Storage != nullptr || field.Primary != nullptr
-                                    || field.BitfieldStorage != nullptr;
+                                    || field.RarePtrs.get().BitfieldStorage != nullptr;
                                 const auto thisVar = compiler->GetThisPointer();
                                 std::string methodOwner = !thisVar.TypeAndValue.TypeName.empty()
                                     ? thisVar.TypeAndValue.TypeName : enclosingScope;
@@ -7355,8 +7393,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         gfKey = methodTemplate;
                                         isGenericFunc = true;
                                         structVar = isStaticMethod ? LLVMBackend::NamedVariable{} : thisVar;
-                                        interfaceVar = {};
-                                        namedVar = {};
+                                        interfaceVar.Reset();
+                                        namedVar.Reset();
                                     }
                                 }
                             }
@@ -7435,19 +7473,19 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     // with different function parameter shapes.
                                     primaryIdentifier = gfKey;
                                     callDisplayName = prevPrimary->getText();
-                                    namedVar = {};
+                                    namedVar.Reset();
                                     namedVar.CallerName = gfKey;
                                     break;
                                 }
                                 if (candidates.size() > 1 && !isFollowedByCall)
                                 {
                                     LLVMBackend::TypeAndValue functionDestination = declExpectedType;
-                                    if (functionDestination.FuncPtrReturnTypeName.empty()
+                                    if (functionDestination.Rare.get().FuncPtrReturnTypeName.empty()
                                         && !functionDestination.Pointer)
                                         if (const auto* encoded = compiler->GetEncodedClosureType(
                                                 functionDestination.TypeName))
                                             functionDestination = *encoded;
-                                    if (!functionDestination.FuncPtrReturnTypeName.empty())
+                                    if (!functionDestination.Rare.get().FuncPtrReturnTypeName.empty())
                                     {
                                         std::vector<size_t> allowed;
                                         allowed.reserve(allowed.size() + candidates.size());
@@ -7473,7 +7511,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 mangledName = instantiatedName;
                                 primaryIdentifier = mangledName;
                                 callDisplayName = prevPrimary->getText();
-                                namedVar = {};
+                                namedVar.Reset();
                                 namedVar.CallerName = mangledName;
                                 // Named as a VALUE (`dbl<int>`): a C++ callable target may decay it to a
                                 // function pointer (LowerNonCapturingClosureForCxx re-validates it).
@@ -7490,9 +7528,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             {
                                 namespaceContext = mangledName;
                                 primaryIdentifier = mangledName;
-                                namedVar = {};
-                                structVar = {};
-                                interfaceVar = {};
+                                namedVar.Reset();
+                                structVar.Reset();
+                                interfaceVar.Reset();
                                 break;
                             }
                             if (IsFollowedByDot(ctx, parseTree)
@@ -7508,9 +7546,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 {
                                     namespaceContext = mangledName;
                                     primaryIdentifier = mangledName;
-                                    namedVar = {};
-                                    structVar = {};
-                                    interfaceVar = {};
+                                    namedVar.Reset();
+                                    structVar.Reset();
+                                    interfaceVar.Reset();
                                     break;
                                 }
                             }
@@ -7544,9 +7582,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 if (Compiler(ctx)->IsCxxForeignTypeRegistered(aliasMangled))
                                 {
                                     primaryIdentifier = aliasMangled;
-                                    namedVar = {};
-                                    structVar = {};
-                                    interfaceVar = {};
+                                    namedVar.Reset();
+                                    structVar.Reset();
+                                    interfaceVar.Reset();
                                     break;
                                 }
                             }
@@ -7576,9 +7614,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             {
                                 primaryIdentifier = baseName;
                                 cxxExplicitTemplateArgs = cxxExplicitArgsOfPrimary();
-                                namedVar = {};
-                                structVar = {};
-                                interfaceVar = {};
+                                namedVar.Reset();
+                                structVar.Reset();
+                                interfaceVar.Reset();
                                 break;
                             }
                             if (!isGenericType && isFollowedByCall
@@ -7593,11 +7631,11 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         return true;
                                     const auto field = Compiler(ctx)->GetMemberVariable(baseName);
                                     if (field.Storage != nullptr || field.Primary != nullptr
-                                        || field.BitfieldStorage != nullptr)
+                                        || field.RarePtrs.get().BitfieldStorage != nullptr)
                                         return true;
                                     const std::string qualified = Compiler(ctx)->ResolveQualifiedName(baseName);
-                                    return Compiler(ctx)->GetGlobalVariableNV(qualified).Storage != nullptr
-                                        || Compiler(ctx)->GetGlobalVariableNV(baseName).Storage != nullptr
+                                    return Compiler(ctx)->GlobalVariableStorage(qualified) != nullptr
+                                        || Compiler(ctx)->GlobalVariableStorage(baseName) != nullptr
                                         || Compiler(ctx)->GetFunction(qualified) != nullptr
                                         || Compiler(ctx)->GetFunction(baseName) != nullptr;
                                 };
@@ -7628,7 +7666,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         {
                                             // A plain function value, as a named function is.
                                             primaryIdentifier = boundValue;
-                                            namedVar = {};
+                                            namedVar.Reset();
                                             namedVar.Primary = Compiler(ctx)->GetFunctionForFuncPtr(boundValue);
                                             namedVar.CallerName = boundValue;
                                             break;
@@ -7645,7 +7683,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     "'{}' is not a generic function", baseName));
                             }
                             primaryIdentifier = mangledName;
-                            namedVar = {};
+                            namedVar.Reset();
                             break;
                         }
 
@@ -7666,9 +7704,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             {
                                 namespaceContext = resolvedTypeAlias;
                                 primaryIdentifier = namespaceContext;
-                                namedVar = {};
-                                structVar = {};
-                                interfaceVar = {};
+                                namedVar.Reset();
+                                structVar.Reset();
+                                interfaceVar.Reset();
                                 break;
                             }
                             // A local type can mask an outer function value before the normal
@@ -7685,8 +7723,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             {
                                 LogErrorContext(prevPrimary->genericIdentifier()->Identifier(),
                                     std::format("'{}' names a type, not a value.", idName));
-                                namedVar = {};
-                                structVar = {};
+                                namedVar.Reset();
+                                structVar.Reset();
                                 break;
                             }
                             // A VARIABLE of the same name shadows a namespace; without this the
@@ -7700,15 +7738,15 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 && activeValueSubstitutions.find(idName) != activeValueSubstitutions.end();
                             const bool localOrMemberVariable =
                                 genericValueParameter
-                                || Compiler(ctx)->GetLocalVariable(idName).Storage != nullptr
-                                || Compiler(ctx)->GetFunctionArgument(idName).GetValue() != nullptr
+                                || Compiler(ctx)->LocalVariableStorage(idName) != nullptr
+                                || Compiler(ctx)->FunctionArgumentValue(idName) != nullptr
                                 || Compiler(ctx)->HasMemberVariable(idName);
                             bool firstScopedVariable = false;
                             bool firstScopedNamespace = false;
                             std::string firstScopedVariableName;
                             std::string firstScopedNamespaceName;
                             std::string firstMemberName;
-                            if (childIndex < childLimit && ctx->children[childIndex]->getText() == "."
+                            if (childIndex < childLimit && PostfixTokenIs(ctx->children[childIndex], CFlatParser::Dot)
                                 && childIndex + 1 < childLimit)
                                 firstMemberName = ctx->children[childIndex + 1]->getText();
                             if (followedByDot && !localOrMemberVariable)
@@ -7719,7 +7757,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                      candidateIndex < scopedCandidates.size(); ++candidateIndex)
                                 {
                                     const std::string& candidate = scopedCandidates[candidateIndex];
-                                    if (Compiler(ctx)->GetGlobalVariableNV(candidate).Storage != nullptr)
+                                    if (Compiler(ctx)->GlobalVariableStorage(candidate) != nullptr)
                                     {
                                         if (!firstScopedVariable && !firstScopedNamespace)
                                         {
@@ -7771,7 +7809,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 typeSubstitution != activeTypeSubstitutions.end();
                             const bool globalVariable = firstScopedVariable
                                 || (!followedByDot
-                                    && Compiler(ctx)->GetGlobalVariableNV(idName).Storage != nullptr);
+                                    && Compiler(ctx)->GlobalVariableStorage(idName) != nullptr);
                             const std::string qualifiedName =
                                 Compiler(ctx)->ResolveQualifiedName(idName);
                             const bool namespaceVariable = firstScopedVariable
@@ -7790,9 +7828,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 {
                                     if (aliasQualifier == 1)
                                     {
-                                        namedVar = {};
-                                        structVar = {};
-                                        interfaceVar = {};
+                                        namedVar.Reset();
+                                        structVar.Reset();
+                                        interfaceVar.Reset();
                                     }
                                     break;
                                 }
@@ -7873,9 +7911,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     namespaceContext = Compiler(ctx)->ResolveTypeAlias(
                                         Compiler(ctx)->ResolveQualifiedName(idName));
                                     primaryIdentifier = namespaceContext;
-                                    namedVar = {};
-                                    structVar = {};
-                                    interfaceVar = {};
+                                    namedVar.Reset();
+                                    structVar.Reset();
+                                    interfaceVar.Reset();
                                 }
                                 else if (!cxxError.empty())
                                     LogCxxErrorContext(prevPrimary, cxxError);
@@ -7885,9 +7923,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 std::string concreteType = typeSubstitution->second;
                                 StripOwnershipQualifiers(concreteType);
                                 namespaceContext = Compiler(ctx)->ResolveTypeAlias(concreteType);
-                                namedVar = {};
-                                structVar = {};
-                                interfaceVar = {};
+                                namedVar.Reset();
+                                structVar.Reset();
+                                interfaceVar.Reset();
                             }
                             else if (!namesEnclosingMethod
                                 && (firstScopedNamespace
@@ -7899,8 +7937,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     ? firstScopedNamespaceName
                                     : Compiler(ctx)->IsCxxNamespace(idName)
                                         ? idName : Compiler(ctx)->ResolveNamespace(idName);
-                                namedVar = {};
-                                structVar = {};
+                                namedVar.Reset();
+                                structVar.Reset();
                             }
                             else if (prevPrimary->genericIdentifier()->genericTypeParameters() == nullptr
                                      && !genericValueParameter
@@ -7908,16 +7946,16 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                          || !lexicalAggregateType.empty())
                                      && !namesEnclosingMethod
                                      && (localTypeMember
-                                         || (Compiler(ctx)->GetLocalVariable(idName).Storage == nullptr
-                                             && Compiler(ctx)->GetFunctionArgument(idName).GetValue() == nullptr
+                                         || (Compiler(ctx)->LocalVariableStorage(idName) == nullptr
+                                             && Compiler(ctx)->FunctionArgumentValue(idName) == nullptr
                                              && !Compiler(ctx)->HasMemberVariable(idName))))
                             {
                                 // Type name used as qualifier for static method access: ClassName.Method()
                                 // Constructor calls (ClassName()) still work because functionName = "ClassName".
                                 namespaceContext = lexicalAggregateType.empty()
                                     ? qualifiedName : lexicalAggregateType;
-                                namedVar = {};
-                                structVar = {};
+                                namedVar.Reset();
+                                structVar.Reset();
                             }
                             else
                             {
@@ -7941,9 +7979,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             resolvedAliasType))
                                     {
                                         primaryIdentifier = resolvedAliasType;
-                                        namedVar = {};
-                                        structVar = {};
-                                        interfaceVar = {};
+                                        namedVar.Reset();
+                                        structVar.Reset();
+                                        interfaceVar.Reset();
                                         break;
                                     }
                                     std::string defaultedAliasType;
@@ -7952,9 +7990,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             idName, defaultedAliasType, cxxError))
                                     {
                                         primaryIdentifier = defaultedAliasType;
-                                        namedVar = {};
-                                        structVar = {};
-                                        interfaceVar = {};
+                                        namedVar.Reset();
+                                        structVar.Reset();
+                                        interfaceVar.Reset();
                                         break;
                                     }
                                     if (!cxxError.empty())
@@ -7969,14 +8007,14 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         && !IsParenCallFragmentCallee(prevPrimary->start)
                                     ? Compiler(ctx)->CMacroShadowTemplate(idName) : std::string();
                                 if (namesEnclosingMethod)
-                                    namedVar = {};
+                                    namedVar.Reset();
                                 else if (!cMacroTemplate.empty()
                                          && genericFunctionTemplates.count(cMacroTemplate) != 0)
                                 {
                                     // `NAME(...)` expands the C macro; `(NAME)(...)` still calls the function.
                                     primaryIdentifier = cMacroTemplate;
                                     callDisplayName = idName;
-                                    namedVar = {};
+                                    namedVar.Reset();
                                 }
                                 else
                                 {
@@ -8017,7 +8055,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 {
                                     immediateCallRestore.emplace(&lambdaExpectedType);
                                     lambdaExpectedType = {};
-                                    lambdaExpectedType.FuncPtrReturnTypeName = "void";
+                                    lambdaExpectedType.Rare.mut().FuncPtrReturnTypeName = "void";
                                 }
                                 else if (!declExpectedType.TypeName.empty())
                                 {
@@ -8026,7 +8064,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     // Ownership rides the synthesized signature: an owning or
                                     // aliasing destination must reach the literal's return type,
                                     // not just its spelling.
-                                    ctxTv.FuncPtrReturnTypeName = declExpectedType.TypeName;
+                                    ctxTv.Rare.mut().FuncPtrReturnTypeName = declExpectedType.TypeName;
                                     ctxTv.FuncPtrReturnPointer  = declExpectedType.Pointer;
                                     ctxTv.FuncPtrReturnPointerDepth = declExpectedType.ValuePointerDepth();
                                     ctxTv.FuncPtrReturnConstMask = declExpectedType.FunctionReturnConstMask();
@@ -8141,7 +8179,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             // temp slot, the same materialization the two-statement workaround
                             // (`string t = "abc"; t.length()`) performs. The wrapper points at a
                             // global constant, so the temp owns NOTHING and needs no destruction.
-                            if (childLimit > 1 && ctx->children[1]->getText() == "."
+                            if (childLimit > 1 && PostfixTokenIs(ctx->children[1], CFlatParser::Dot)
                                 && namedVar.Primary != nullptr
                                 && namedVar.TypeAndValue.TypeName.empty())
                             {
@@ -8188,7 +8226,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             if (prevPrimary->expression() != nullptr)
                             {
                                 namedVar.Storage = lastParenExprStorage;
-                                namedVar.CxxRefValueType = lastParenExprNamed.CxxRefValueType;
+                                if (lastParenExprNamed.RarePtrs.engaged() || namedVar.RarePtrs.engaged()) namedVar.RarePtrs.mut().CxxRefValueType = lastParenExprNamed.RarePtrs.get().CxxRefValueType;
                                 namedVar.IsTopLevelConst = lastParenExprNamed.IsTopLevelConst;
                                 // Parentheses do not turn a temporary into an lvalue: keep the
                                 // inner expression's rvalue-ness (a `?:` join over a temp arm).
@@ -8198,10 +8236,10 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 namedVar.CxxArithIdentity = lastParenExprNamed.CxxArithIdentity;
                                 parenthesizedPostfixStorage = namedVar.Storage;
                                 // A parenthesized bit-field is still that bit-field (C, C++): keep its word.
-                                if (lastParenExprNamed.BitfieldStorage != nullptr)
+                                if (lastParenExprNamed.RarePtrs.get().BitfieldStorage != nullptr)
                                 {
-                                    namedVar.BitfieldStorage = lastParenExprNamed.BitfieldStorage;
-                                    namedVar.BitfieldStorageType = lastParenExprNamed.BitfieldStorageType;
+                                    if (lastParenExprNamed.RarePtrs.engaged() || namedVar.RarePtrs.engaged()) namedVar.RarePtrs.mut().BitfieldStorage = lastParenExprNamed.RarePtrs.get().BitfieldStorage;
+                                    if (lastParenExprNamed.RarePtrs.engaged() || namedVar.RarePtrs.engaged()) namedVar.RarePtrs.mut().BitfieldStorageType = lastParenExprNamed.RarePtrs.get().BitfieldStorageType;
                                     namedVar.BitfieldOffset = lastParenExprNamed.BitfieldOffset;
                                     namedVar.BitfieldWidth = lastParenExprNamed.BitfieldWidth;
                                     namedVar.BitfieldUnsigned = lastParenExprNamed.BitfieldUnsigned;
@@ -8233,7 +8271,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             // A parenthesized C++ `T&` operator result carries its referent pointer and no
                             // storage; `(s << 2).v` names the referent, as a call result does (PrepareAliasCallResult).
                             if (prevPrimary->expression() != nullptr && childLimit > 1
-                                && namedVar.Storage == nullptr && namedVar.CxxRefValueType != nullptr
+                                && namedVar.Storage == nullptr && namedVar.RarePtrs.get().CxxRefValueType != nullptr
                                 && namedVar.Primary != nullptr && namedVar.Primary->getType()->isPointerTy())
                             {
                                 auto* refSuffix = TreeAs<antlr4::tree::TerminalNode>(ctx->children[1]);
@@ -8247,28 +8285,30 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             lastParenExprOwningStructName.clear();
                             lastParenExprFieldName.clear();
                             lastParenExprCallerName.clear();
-                            auto parenInnerNamed = lastParenExprNamed;
-                            lastParenExprNamed = {};
+                            auto parenInnerNamed = std::move(lastParenExprNamed);
+                            lastParenExprNamed.Reset();
                             // Identity parentheses keep the null-cast provenance (`k ? f : ((void*)0)`).
                             if (prevPrimary->expression() != nullptr && childLimit == 1)
                             {
                                 namedVar.IsDataNullCast = parenInnerNamed.IsDataNullCast;
                                 // `(g)` still names the folded C++ const object g (CONSTREST).
                                 if (namedVar.Storage == nullptr && namedVar.Primary == parenInnerNamed.Primary)
-                                    namedVar.CxxFoldedConstGlobal = parenInnerNamed.CxxFoldedConstGlobal;
+                                    if (parenInnerNamed.RarePtrs.engaged() || namedVar.RarePtrs.engaged()) namedVar.RarePtrs.mut().CxxFoldedConstGlobal = parenInnerNamed.RarePtrs.get().CxxFoldedConstGlobal;
                             }
                             // Identity parentheses keep a tuple literal's provenance; a suffix drops it.
                             if (prevPrimary->expression() != nullptr && childLimit == 1 && parenInnerNamed.IsTupleLiteral)
                             {
                                 namedVar.IsTupleLiteral = true;
-                                namedVar.TupleLiteralElements = parenInnerNamed.TupleLiteralElements;
+                                if (parenInnerNamed.RareFields.engaged() || namedVar.RareFields.engaged())
+                                    namedVar.RareFields.mut().TupleLiteralElements = parenInnerNamed.RareFields.get().TupleLiteralElements;
                             }
                             // T250: `owner = (raw = new T())` carries the inner local slot out of the
                             // parens so an outer unique '=' consumes it as `owner = raw;` does.
                             if (prevPrimary->expression() != nullptr)
                             {
-                                namedVar.ChainedAssignSlot = parenInnerNamed.ChainedAssignSlot;
-                                namedVar.ChainedAssignName = parenInnerNamed.ChainedAssignName;
+                                if (parenInnerNamed.RarePtrs.engaged() || namedVar.RarePtrs.engaged()) namedVar.RarePtrs.mut().ChainedAssignSlot = parenInnerNamed.RarePtrs.get().ChainedAssignSlot;
+                                if (parenInnerNamed.RareFields.engaged() || namedVar.RareFields.engaged())
+                                    namedVar.RareFields.mut().ChainedAssignName = parenInnerNamed.RareFields.get().ChainedAssignName;
                                 namedVar.ChainedAssignJoinRhs = parenInnerNamed.ChainedAssignJoinRhs;
                             }
                             // A parenthesized `?:` joining macro constants stays a prvalue.
@@ -8286,10 +8326,11 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 namedVar.IsCxxDirectConstruction = true;
                                 namedVar.CxxDirectConstructionUsesBraces =
                                     parenInnerNamed.CxxDirectConstructionUsesBraces;
-                                namedVar.CxxDirectConstructionType =
-                                    parenInnerNamed.CxxDirectConstructionType;
-                                namedVar.CxxDirectConstructionArguments =
-                                    parenInnerNamed.CxxDirectConstructionArguments;
+                                namedVar.RareFields.mut().CxxDirectConstructionType =
+                                    parenInnerNamed.RareFields.get().CxxDirectConstructionType;
+                                if (parenInnerNamed.RareFields.engaged() || namedVar.RareFields.engaged())
+                                    namedVar.RareFields.mut().CxxDirectConstructionArguments =
+                                        parenInnerNamed.RareFields.get().CxxDirectConstructionArguments;
                             }
                             // A member receiver can use a joined class-pointer pointee hint.
                             if (prevPrimary->expression() != nullptr && namedVar.Primary == parenInnerNamed.Primary)
@@ -8471,10 +8512,16 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             namedVar.TypeAndValue = lastLambdaType;
                             namedVar.IsBonded = Compiler(ctx)->lastCallIsBonded;
                             namedVar.BondByAddress = Compiler(ctx)->lastCallBondByAddress;
-                            namedVar.BondedSources = Compiler(ctx)->lastCallBondedSources;
-                            namedVar.LambdaCaptureNames = Compiler(ctx)->lastCallLambdaCaptureNames;
-                            namedVar.LambdaReferenceCaptureNames =
-                                Compiler(ctx)->lastLambdaReferenceCaptureNames;
+                            if (!Compiler(ctx)->lastCallBondedSources.empty())
+                                namedVar.RareFields.mut().BondedSources = Compiler(ctx)->lastCallBondedSources;
+                            else if (namedVar.RareFields.engaged()) namedVar.RareFields.mut().BondedSources.clear();
+                            if (!Compiler(ctx)->lastCallLambdaCaptureNames.empty())
+                                namedVar.RareFields.mut().LambdaCaptureNames = Compiler(ctx)->lastCallLambdaCaptureNames;
+                            else if (namedVar.RareFields.engaged()) namedVar.RareFields.mut().LambdaCaptureNames.clear();
+                            if (!Compiler(ctx)->lastLambdaReferenceCaptureNames.empty())
+                                namedVar.RareFields.mut().LambdaReferenceCaptureNames =
+                                    Compiler(ctx)->lastLambdaReferenceCaptureNames;
+                            else if (namedVar.RareFields.engaged()) namedVar.RareFields.mut().LambdaReferenceCaptureNames.clear();
                             lastLambdaType = {};
                             Compiler(ctx)->lastCallLambdaCaptureNames.clear();
                             Compiler(ctx)->lastLambdaReferenceCaptureNames.clear();
@@ -8483,12 +8530,12 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         if (namedVar.TypeAndValue.IsInterface)
                         {
                             interfaceVar = namedVar;
-                            structVar = {};
+                            structVar.Reset();
                         }
                         else if (namedVar.BaseType && namedVar.BaseType->isStructTy())
                         {
                             structVar = namedVar;
-                            interfaceVar = {};
+                            interfaceVar.Reset();
                         }
                         else if (!namedVar.TypeAndValue.TypeName.empty() && namedVar.TypeAndValue.Pointer
                                  && Compiler(ctx)->GetDataStructure(namedVar.TypeAndValue.TypeName).StructType != nullptr)
@@ -8496,12 +8543,12 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             // Opaque pointer to a known struct (e.g. string* a) - track as structVar
                             // so member call dispatch can dereference it correctly.
                             structVar = namedVar;
-                            interfaceVar = {};
+                            interfaceVar.Reset();
                         }
                         else if (!namedVar.Storage && !danglingIsMethod)
                         {
-                            structVar = {};
-                            interfaceVar = {};
+                            structVar.Reset();
+                            interfaceVar.Reset();
                         }
                         receiverWasFixedArray = hasFixedArrayShape(namedVar);
 
@@ -8557,12 +8604,13 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 // vector::operator[] (a call defeats lifetime extension).
                                 const auto& spanDS = Compiler(ctx)->GetDataStructure(structVar.TypeAndValue.TypeName);
                                 const auto& bufField = spanDS.StructFields[bufIndex];
-                                namedVar = {};
+                                namedVar.Reset();
                                 namedVar.Storage = Compiler(ctx)->CreateCxxFieldGEP(spanDS, structVar.Storage, (unsigned)bufIndex);
                                 namedVar.Primary = Compiler(ctx)->CreateLoad(Compiler(ctx)->GetType(bufField), namedVar.Storage);
                                 namedVar.BaseType = namedVar.Primary->getType();
                                 namedVar.TypeAndValue = bufField;
-                                namedVar.TypeAndValue.ParentVariableName = structVar.TypeAndValue.VariableName;
+                                if (!structVar.TypeAndValue.VariableName.empty() || namedVar.TypeAndValue.Rare.engaged())
+                                    namedVar.TypeAndValue.Rare.mut().ParentVariableName = structVar.TypeAndValue.VariableName;
                                 namedVar.OwningStructName = structVar.TypeAndValue.TypeName;
                                 namedVar.FieldName = "_ptr";
                                 const bool bufFieldIsPointer = bufField.Pointer || bufField.ElemPointer
@@ -8630,8 +8678,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             // `E*` below would lose the row shape `const E (*)[N]` binds.
                             else if (!idxNamed.TypeAndValue.IsArrayView
                                      && !((idxNamed.TypeAndValue.IsScopedEnum
-                                           || !idxNamed.TypeAndValue.EnumBacking.empty())
-                                          && !idxNamed.TypeAndValue.ConstInnerDimensions.empty())
+                                           || !idxNamed.TypeAndValue.Rare.get().EnumBacking.empty())
+                                          && !idxNamed.TypeAndValue.Rare.get().ConstInnerDimensions.empty())
                                      && (idxNamed.TypeAndValue.ConstArraySize > 0
                                          || llvm::isa_and_nonnull<llvm::ArrayType>(idxNamed.BaseType)))
                             {
@@ -8643,13 +8691,13 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 idxNV.InferSourceTypeName = idxNamed.TypeAndValue.TypeName;
                                 // An enum element keeps its name for `const E*`, marked as the decayed
                                 // pointer; other element names would rank the pointer as a scalar.
-                                if (!idxNV.TypeAndValue.IsScopedEnum && idxNV.TypeAndValue.EnumBacking.empty())
+                                if (!idxNV.TypeAndValue.IsScopedEnum && idxNV.TypeAndValue.Rare.get().EnumBacking.empty())
                                     idxNV.TypeAndValue.TypeName.clear();
                                 else
                                 {
                                     idxNV.TypeAndValue.Pointer = true;
                                     idxNV.TypeAndValue.ConstArraySize = 0;
-                                    idxNV.TypeAndValue.ConstInnerDimensions.clear();
+                                    if (idxNV.TypeAndValue.Rare.engaged()) idxNV.TypeAndValue.Rare.mut().ConstInnerDimensions.clear();
                                 }
                                 idxNV.TypeAndValue.VariableName = "";
                             }
@@ -8675,15 +8723,16 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     || Compiler(ctx)->IsScopedEnumTypeName(idxNamed.TypeAndValue.TypeName))
                                 {
                                     idxNV.TypeAndValue.TypeName = idxNamed.TypeAndValue.TypeName;
-                                    idxNV.TypeAndValue.EnumBacking = idxNamed.TypeAndValue.EnumBacking;
+                                    if (idxNamed.TypeAndValue.Rare.engaged() || idxNV.TypeAndValue.Rare.engaged())
+                                        idxNV.TypeAndValue.Rare.mut().EnumBacking = idxNamed.TypeAndValue.Rare.get().EnumBacking;
                                     idxNV.TypeAndValue.IsScopedEnum = true;
                                 }
                                 if (idxIsUnsigned)
                                     idxNV.TypeAndValue.TypeName = idxNamed.TypeAndValue.TypeName;
                                 // A bitfield index stays one, so a non-const `int&` operand refuses it.
-                                if (idxNamed.BitfieldStorage != nullptr)
+                                if (idxNamed.RarePtrs.get().BitfieldStorage != nullptr)
                                 {
-                                    idxNV.BitfieldStorage = idxNamed.BitfieldStorage;
+                                    if (idxNamed.RarePtrs.engaged() || idxNV.RarePtrs.engaged()) idxNV.RarePtrs.mut().BitfieldStorage = idxNamed.RarePtrs.get().BitfieldStorage;
                                     idxNV.IsBitfieldLvalue = true;
                                     idxNV.FieldName = idxNamed.FieldName;
                                 }
@@ -8709,7 +8758,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     // operator[] returned an interface fat-ptr - expose as interfaceVar
                                     // so subsequent member accesses dispatch via vtable.
                                     interfaceVar = namedVar;
-                                    structVar = {};
+                                    structVar.Reset();
                                 }
                                 else if (result->getType()->isStructTy())
                                 {
@@ -8717,7 +8766,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         if (!st->isLiteral() && st->hasName())
                                             namedVar.TypeAndValue.TypeName = st->getName().str();
                                     structVar = namedVar;
-                                    interfaceVar = {};
+                                    interfaceVar.Reset();
                                 }
                                 // A pointer-shaped result, OR an `alias T` result the call turned
                                 // into addressable storage (a C++ `T&` from operator[]): either way
@@ -8727,12 +8776,12 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                          && Compiler(ctx)->GetDataStructure(namedVar.TypeAndValue.TypeName).StructType != nullptr)
                                 {
                                     structVar = namedVar;
-                                    interfaceVar = {};
+                                    interfaceVar.Reset();
                                 }
                                 else
                                 {
-                                    structVar = {};
-                                    interfaceVar = {};
+                                    structVar.Reset();
+                                    interfaceVar.Reset();
                                 }
                                 break;
                             }
@@ -8827,8 +8876,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             else
                                 LogErrorContext(expressCtx,
                                     "cannot apply '[]' here - the type of the indexed expression is unknown.");
-                            namedVar = {};
-                            structVar = {};
+                            namedVar.Reset();
+                            structVar.Reset();
                             break;
                         }
                         // A null-Storage base with no addressable backing would build the GEPs below
@@ -8841,8 +8890,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 "'[]' requires an addressable source (field or local) - an inline array "
                                 "field of a temporary value has no storage. Bind the call result to a "
                                 "local first, then index it.");
-                            namedVar = {};
-                            structVar = {};
+                            namedVar.Reset();
+                            structVar.Reset();
                             break;
                         }
                         else if (namedVar.Storage == nullptr && !namedVar.TypeAndValue.Pointer)
@@ -8850,8 +8899,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             LogErrorContext(expressCtx,
                                 "'[]' requires an addressable source (field or local) - cannot apply "
                                 "'[]' to a non-indexable temporary value.");
-                            namedVar = {};
-                            structVar = {};
+                            namedVar.Reset();
+                            structVar.Reset();
                             break;
                         }
                         else if (auto* arrTy = llvm::dyn_cast<llvm::ArrayType>(namedVar.BaseType))
@@ -8889,24 +8938,24 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 namedVar.TypeAndValue.ConstArraySize == 0;
                             namedVar.TypeAndValue.ConstArraySize = 0;
                             if (consumesInnerDimension
-                                && !namedVar.TypeAndValue.ConstInnerDimensions.empty())
-                                namedVar.TypeAndValue.ConstInnerDimensions.erase(
-                                    namedVar.TypeAndValue.ConstInnerDimensions.begin());
+                                && !namedVar.TypeAndValue.Rare.get().ConstInnerDimensions.empty())
+                                namedVar.TypeAndValue.Rare.mut().ConstInnerDimensions.erase(
+                                    namedVar.TypeAndValue.Rare.get().ConstInnerDimensions.begin());
                             // Keep inner dimensions only while the indexed element is another array.
                             if (!llvm::isa<llvm::ArrayType>(namedVar.BaseType))
-                                namedVar.TypeAndValue.ConstInnerDimensions.clear();
+                                if (namedVar.TypeAndValue.Rare.engaged()) namedVar.TypeAndValue.Rare.mut().ConstInnerDimensions.clear();
                             namedVar.TypeAndValue.IsFlexibleArrayMember = false;
                             namedVar.TypeAndValue.IsZeroLengthArrayMember = false;
                             namedVar.FieldPathThroughPointer = true;
                             // The GEP above already resolved the union reinterpret; leaving the
                             // whole FIELD type set would load/store the element as the whole array.
-                            namedVar.UnionFieldType = nullptr;
+                            if (namedVar.RarePtrs.engaged()) namedVar.RarePtrs.mut().UnionFieldType = nullptr;
                         }
                         else if (namedVar.TypeAndValue.Pointer)
                         {
                             namedVar.FieldPathThroughPointer = true;
                             const auto returnArrayDims = CxxArrayReferenceReturnDimensions(
-                                namedVar.TypeAndValue.FuncPtrReturnAliasSpelling);
+                                namedVar.TypeAndValue.Rare.get().FuncPtrReturnAliasSpelling);
                             if (namedVar.TypeAndValue.FuncPtrReturnHasStrippedInnerDimensions
                                 && returnArrayDims.size() <= 1)
                                 LogErrorContext(ctx,
@@ -8920,9 +8969,10 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 rowTypeAndValue.ElemPointer = false;
                                 rowTypeAndValue.PointerDepth = 0;
                                 rowTypeAndValue.ConstArraySize = returnArrayDims[1];
-                                rowTypeAndValue.ConstInnerDimensions.assign(
-                                    returnArrayDims.begin() + 2, returnArrayDims.end());
-                                rowTypeAndValue.FuncPtrReturnAliasSpelling.clear();
+                                if (returnArrayDims.size() > 2 || rowTypeAndValue.Rare.engaged())
+                                    rowTypeAndValue.Rare.mut().ConstInnerDimensions.assign(
+                                        returnArrayDims.begin() + 2, returnArrayDims.end());
+                                if (rowTypeAndValue.Rare.engaged()) rowTypeAndValue.Rare.mut().FuncPtrReturnAliasSpelling.clear();
                                 rowTypeAndValue.FuncPtrReturnHasStrippedInnerDimensions = false;
                                 llvm::Type* rowType = Compiler(ctx)->GetType(rowTypeAndValue);
                                 if (rowType == nullptr || !rowType->isArrayTy() || !rowType->isSized())
@@ -8939,7 +8989,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 namedVar.Storage = Compiler(ctx)->CreateGEP(rowType, ptrValue, rvalue);
                                 namedVar.BaseType = rowType;
                                 namedVar.TypeAndValue = std::move(rowTypeAndValue);
-                                namedVar.UnionFieldType = nullptr;
+                                if (namedVar.RarePtrs.engaged()) namedVar.RarePtrs.mut().UnionFieldType = nullptr;
                                 ClearCxxPrvalueProvenance(namedVar);
                             }
                             else
@@ -8955,7 +9005,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 // to the same buffer shares a scope and copies are not falsely disjoint.
                                 if (namedVar.TypeAndValue.IsArrayView)
                                 {
-                                    std::string originKey = namedVar.TypeAndValue.ParentVariableName;
+                                    std::string originKey = namedVar.TypeAndValue.Rare.get().ParentVariableName;
                                     if (originKey.empty()) originKey = namedVar.TypeAndValue.VariableName;
                                     if (originKey.empty()) originKey = namedVar.CallerName;
                                     elementTypeAndValue.NoaliasScopeId = Compiler(ctx)->GetOrMintViewScope(originKey);
@@ -9000,7 +9050,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 namedVar.Storage = Compiler(ctx)->CreateGEP(elementType, ptrValue, rvalue);
                                 namedVar.BaseType = elementType;
                                 namedVar.TypeAndValue = elementTypeAndValue;
-                                namedVar.UnionFieldType = nullptr;
+                                if (namedVar.RarePtrs.engaged()) namedVar.RarePtrs.mut().UnionFieldType = nullptr;
                                 ClearCxxPrvalueProvenance(namedVar);
                             }
                         }
@@ -9021,21 +9071,21 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         if (namedVar.Storage && namedVar.BaseType == Compiler(ctx)->GetFatPtrType())
                         {
                             interfaceVar = namedVar;
-                            structVar = {};
+                            structVar.Reset();
                         }
                         else if (namedVar.BaseType && namedVar.BaseType->isStructTy())
                         {
                             structVar = namedVar;
-                            interfaceVar = {};
+                            interfaceVar.Reset();
                         }
                         else if (!namedVar.Storage)
                         {
-                            structVar = {};
-                            interfaceVar = {};
+                            structVar.Reset();
+                            interfaceVar.Reset();
                         }
                         else
                         {
-                            interfaceVar = {};
+                            interfaceVar.Reset();
                         }
 
                         // Keep a structural move path for element slots; the index value is folded
@@ -9045,14 +9095,15 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             if (!namedVar.MovePathHasDynamicIndex)
                                 namedVar.MovePathKey += "[" + std::to_string(*foldedIndex) + "]";
                             else
-                                namedVar.MovePathDynamicSuffix += "[" + std::to_string(*foldedIndex) + "]";
+                                namedVar.RareFields.mut().MovePathDynamicSuffix += "[" + std::to_string(*foldedIndex) + "]";
                         }
                         else
                         {
                             if (!namedVar.MovePathHasDynamicIndex)
                             {
-                                namedVar.MovePathDynamicPrefix = namedVar.MovePathKey;
-                                namedVar.MovePathDynamicSuffix.clear();
+                                if (!namedVar.MovePathKey.empty() || namedVar.RareFields.engaged())
+                                    namedVar.RareFields.mut().MovePathDynamicPrefix = namedVar.MovePathKey;
+                                if (namedVar.RareFields.engaged()) namedVar.RareFields.mut().MovePathDynamicSuffix.clear();
                                 namedVar.MovePathDynamicExtent = baseFixedExtent;
                             }
                             else
@@ -9102,7 +9153,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         std::string nativeGenericAggregate;
                         auto hasReceiverValue = [](const LLVMBackend::NamedVariable& value) {
                             return value.Storage != nullptr || value.Primary != nullptr
-                                || value.BitfieldStorage != nullptr
+                                || value.RarePtrs.get().BitfieldStorage != nullptr
                                 || !value.TypeAndValue.TypeName.empty()
                                 || !value.TypeAndValue.VariableName.empty()
                                 || value.TypeAndValue.IsInterface;
@@ -9148,9 +9199,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             }
                             namespaceContext = mangled;
                             primaryIdentifier = mangled;
-                            namedVar = {};
-                            structVar = {};
-                            interfaceVar = {};
+                            namedVar.Reset();
+                            structVar.Reset();
+                            interfaceVar.Reset();
                             break;
                         }
                         // Resolve a qualified C++ class-template constructor before generic dispatch.
@@ -9170,7 +9221,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             {
                                 primaryIdentifier = mangled;
                                 clearNamespaceContext();
-                                namedVar = {};
+                                namedVar.Reset();
                                 break;
                             }
                         }
@@ -9218,8 +9269,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 clearNamespaceContext();
                                 namedVar = globalNV;
                                 Compiler(ctx)->RebaseCxxReferenceGlobal(namedVar);
-                                structVar = {};
-                                interfaceVar = {};
+                                structVar.Reset();
+                                interfaceVar.Reset();
                                 break;
                             }
                             if (cxxVarNotConstant)
@@ -9227,7 +9278,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 LogErrorContext(genParams, std::format(
                                     "C++ variable '{}' is not initialized by a constant expression, "
                                     "so CFlat cannot read it by value", baseName));
-                                namedVar = {};
+                                namedVar.Reset();
                                 break;
                             }
                             std::string cxxError;
@@ -9245,8 +9296,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 namedVar = Compiler(ctx)->GetGlobalVariableNV(mangled);
                                 primaryIdentifier = mangled;
                                 clearNamespaceContext();
-                                structVar = {};
-                                interfaceVar = {};
+                                structVar.Reset();
+                                interfaceVar.Reset();
                                 break;
                             }
                             const bool deferredStdFreeFunction = Compiler(ctx)->IsCxxNamespace(namespaceContext)
@@ -9268,9 +9319,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         std::format("'{}' is not a generic type", baseName));
                                 namespaceContext = mangled;
                                 primaryIdentifier = mangled;
-                                namedVar = {};
-                                structVar = {};
-                                interfaceVar = {};
+                                namedVar.Reset();
+                                structVar.Reset();
+                                interfaceVar.Reset();
                                 break;
                             }
                         }
@@ -9363,12 +9414,12 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             else
                             {
                                 LLVMBackend::TypeAndValue functionDestination = declExpectedType;
-                                if (functionDestination.FuncPtrReturnTypeName.empty()
+                                if (functionDestination.Rare.get().FuncPtrReturnTypeName.empty()
                                     && !functionDestination.Pointer)
                                     if (const auto* encoded = compiler->GetEncodedClosureType(
                                             functionDestination.TypeName))
                                         functionDestination = *encoded;
-                                if (!functionDestination.FuncPtrReturnTypeName.empty())
+                                if (!functionDestination.Rare.get().FuncPtrReturnTypeName.empty())
                                 {
                                     std::vector<size_t> allowed;
                                     allowed.reserve(allowed.size() + candidates.size());
@@ -9472,11 +9523,11 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 && TryBindCxxFunctionTemplateValue(genParams, cxxTemplateName,
                                        cxxExplicitTemplateArgs, cxxDisplayName,
                                        MangleGenericInstance(*Compiler(ctx), cxxTemplateName, spelledArgs),
-                                       boundValue, &postfixWholeExpectedType))
+                                       boundValue, postfixWholeExpectedType))
                             {
                                 primaryIdentifier = boundValue;
                                 cxxExplicitTemplateArgs.clear();
-                                namedVar = {};
+                                namedVar.Reset();
                                 namedVar.Primary = Compiler(ctx)->GetFunctionForFuncPtr(boundValue);
                                 namedVar.CallerName = boundValue;
                                 danglingMemberName.clear();
@@ -9543,7 +9594,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     && compiler->GetReturnBlock(qualified) == nullptr
                                     && genericFunctionTemplates.count(
                                         compiler->ResolveGenericFunctionBase(qualified)) == 0
-                                    && compiler->GetGlobalVariableNV(qualified).Storage == nullptr
+                                    && compiler->GlobalVariableStorage(qualified) == nullptr
                                     && !compiler->IsDataStructure(qualified))
                                 {
                                     ctadBase = NativeConstructorDeductionBase(qualified);
@@ -9560,9 +9611,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 if (instance.empty()) return {};
                                 if (ctadQualified) namespaceContext = instance;
                                 primaryIdentifier = instance;
-                                namedVar = {};
-                                structVar = {};
-                                interfaceVar = {};
+                                namedVar.Reset();
+                                structVar.Reset();
+                                interfaceVar.Reset();
                             }
                         }
                         // Create Function Call
@@ -9602,7 +9653,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         bool resolvedStructValue = structVar.BaseType != nullptr
                             && (namedVar.Primary != nullptr || namedVar.Storage != nullptr)
                             && !namedVar.TypeAndValue.IsFunctionPointer;
-                        if ((childLimit > 1 && ctx->children[1]->getText() == "(" || resolvedStructValue)
+                        if ((childLimit > 1 && PostfixTokenIs(ctx->children[1], CFlatParser::LeftParen) || resolvedStructValue)
                             && structVar.BaseType != nullptr
                             && !structVar.TypeAndValue.IsInterface)
                         {
@@ -9625,8 +9676,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                                          /*staticOnly*/ true))
                             {
                                 functionName = owner + ".operator()";
-                                structVar = {};
-                                namedVar = {};
+                                structVar.Reset();
+                                namedVar.Reset();
                             }
                         }
 
@@ -9652,8 +9703,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 const bool memberVariable = compiler->HasMemberVariable(bareName);
                                 const std::string qualifiedName = compiler->ResolveQualifiedName(bareName);
                                 const bool namespaceVariable = qualifiedName != bareName
-                                    && compiler->GetGlobalVariableNV(qualifiedName).Storage != nullptr;
-                                const bool rootVariable = compiler->GetGlobalVariableNV(bareName).Storage != nullptr;
+                                    && compiler->GlobalVariableStorage(qualifiedName) != nullptr;
+                                const bool rootVariable = compiler->GlobalVariableStorage(bareName) != nullptr;
                                 const int variableRank = pendingLocal != nullptr || localScopeDepth != SIZE_MAX ? 0
                                     : memberVariable ? 1 : namespaceVariable ? 2
                                     : rootVariable ? 3 : 4;
@@ -9663,7 +9714,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 const std::string resolvedType =
                                     compiler->ResolveTypeAlias(variableType.TypeName);
                                 const bool callableFunctionValue = variableType.IsFunctionPointer
-                                    || !variableType.FuncPtrReturnTypeName.empty()
+                                    || !variableType.Rare.get().FuncPtrReturnTypeName.empty()
                                     || compiler->GetEncodedClosureType(variableType.TypeName) != nullptr;
                                 const bool callableObject =
                                     HasOperatorOverloadForFirstParam("operator()", variableType.TypeName)
@@ -9715,7 +9766,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     LogErrorContext(primaryCtx, std::format(
                                         "'{}' is a variable of type '{}' and cannot be called; it hides function '{}'",
                                         bareName, SpellType(*compiler, variableType), bareName));
-                                    namedVar = {};
+                                    namedVar.Reset();
                                     break;
                                 }
                             }
@@ -9823,7 +9874,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     macroType.TypeName = "int";
                                     integerType = llvm::cast<llvm::IntegerType>(compiler->GetType(macroType));
                                 }
-                                namedVar = {};
+                                namedVar.Reset();
                                 namedVar.Primary = llvm::ConstantInt::get(integerType, 0);
                                 namedVar.BaseType = integerType;
                                 namedVar.TypeAndValue = macroType;
@@ -9831,8 +9882,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 namedVar.IsCxxMacroGlobal = true;
                                 namedVar.IsCxxNullIntegerMacro = true;
                                 namedVar.IsRvalue = true;
-                                structVar = {};
-                                interfaceVar = {};
+                                structVar.Reset();
+                                interfaceVar.Reset();
                                 functionArgCounter++;
                                 break;
                             }
@@ -9847,10 +9898,10 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         }();
                         const bool offsetofShadowed = namedVar.Storage != nullptr || namedVar.Primary != nullptr
                             || structVar.BaseType != nullptr
-                            || compiler->GetScopedLocalOrArgument("offsetof").Storage != nullptr
-                            || compiler->GetFunctionArgument("offsetof").GetValue() != nullptr
+                            || compiler->ScopedLocalOrArgumentStorage("offsetof") != nullptr
+                            || compiler->FunctionArgumentValue("offsetof") != nullptr
                             || compiler->HasMemberVariable("offsetof")
-                            || compiler->GetGlobalVariableNV("offsetof").Storage != nullptr
+                            || compiler->GlobalVariableStorage("offsetof") != nullptr
                             || hasResolvedFunction;
                         if (functionName == "offsetof" && !offsetofShadowed
                             && ctx->children.size() == 4 && argumentList.size() == 1
@@ -9874,8 +9925,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     begin = dot + 1;
                                 }
                                 namedVar = ParseOffsetofText(ctx, typeText, path);
-                                structVar = {};
-                                interfaceVar = {};
+                                structVar.Reset();
+                                interfaceVar.Reset();
                                 functionArgCounter++;
                                 break;
                             }
@@ -9895,7 +9946,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             std::string macroError;
                             const std::string wrapper =
                                 compiler->RequestCxxArgumentFreeMacroCall(functionName, argc, macroError);
-                            namedVar = {};
+                            namedVar.Reset();
                             if (wrapper.empty())
                                 LogErrorContext(primaryCtx, macroError);
                             else
@@ -9905,8 +9956,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 namedVar.BaseType = result ? result->getType() : nullptr;
                                 namedVar.TypeAndValue = compiler->lastCallReturnType;
                             }
-                            structVar = {};
-                            interfaceVar = {};
+                            structVar.Reset();
+                            interfaceVar.Reset();
                             functionArgCounter++;
                             break;
                         }
@@ -9929,13 +9980,13 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             selfArg.TypeAndValue = pendingPtrCopyType;
                             selfArg.TypeAndValue.VariableName = "";
                             llvm::Value* result = compiler->CreateOverloadedFunctionCall("copy", { selfArg });
-                            namedVar = {};
+                            namedVar.Reset();
                             namedVar.Primary  = result;
                             namedVar.BaseType = result ? result->getType() : nullptr;
                             namedVar.TypeAndValue = compiler->lastCallReturnType;
                             PrepareAliasCallResult(ctx, namedVar);
-                            structVar = {};
-                            interfaceVar = {};
+                            structVar.Reset();
+                            interfaceVar.Reset();
                             functionArgCounter++;
                             break;
                         }
@@ -9949,8 +10000,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         {
                             auto* compiler = Compiler(ctx);
                             llvm::Value* fatVal = structVar.Storage
-                                ? (structVar.UnionFieldType
-                                    ? compiler->CreateLoad(structVar.UnionFieldType, structVar.Storage)
+                                ? (structVar.RarePtrs.get().UnionFieldType
+                                    ? compiler->CreateLoad(structVar.RarePtrs.get().UnionFieldType, structVar.Storage)
                                     : compiler->CreateLoad(structVar.Storage))
                                 : structVar.Primary;
 
@@ -9959,13 +10010,13 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             thinTV.TypeName          = "__c_fn_ptr";   // IsThinFnPtr() derives from this
                             thinTV.VariableName      = "";
 
-                            namedVar = {};
+                            namedVar.Reset();
                             namedVar.Primary      = compiler->EmitFuncToFunctionLowering(fatVal, thinTV);
                             namedVar.Storage      = nullptr;
                             namedVar.BaseType     = namedVar.Primary->getType();
                             namedVar.TypeAndValue = thinTV;
-                            structVar = {};
-                            interfaceVar = {};
+                            structVar.Reset();
+                            interfaceVar.Reset();
                             functionArgCounter++;
                             break;
                         }
@@ -10010,7 +10061,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     if (functionName == "get")
                                     {
                                         // Read: load the element (TagViewElementAccess tags the load).
-                                        namedVar = {};
+                                        namedVar.Reset();
                                         namedVar.Primary  = LoadNamedVariable(elem);
                                         namedVar.Storage  = nullptr;
                                         namedVar.BaseType = elem.BaseType;
@@ -10025,10 +10076,10 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         bool valUnsigned = valNV.TypeAndValue.IsUnsignedInteger() != -1;
                                         auto* st = Compiler(ctx)->CreateAssignment(valValue, elem.Storage, valUnsigned, elem.BaseType);
                                         Compiler(ctx)->AttachViewNoalias(st, elem.TypeAndValue.NoaliasScopeId);
-                                        namedVar = {};
+                                        namedVar.Reset();
                                     }
-                                    structVar = {};
-                                    interfaceVar = {};
+                                    structVar.Reset();
+                                    interfaceVar.Reset();
                                     functionArgCounter++;
                                     break;
                                 }
@@ -10052,7 +10103,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             {
                                 LogErrorContext(ctx,
                                     "construct_at is a compiler builtin and cannot be redeclared as a user function");
-                                namedVar = {};
+                                namedVar.Reset();
                                 break;
                             }
                             auto callArgs = argumentList.empty()
@@ -10061,7 +10112,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             if (callArgs.size() != 2)
                             {
                                 LogErrorContext(ctx, "construct_at requires exactly two arguments: a T* slot and a value");
-                                namedVar = {};
+                                namedVar.Reset();
                                 break;
                             }
 
@@ -10081,7 +10132,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 || slotNV.TypeAndValue.TypeName.empty())
                             {
                                 LogErrorContext(ctx, "construct_at first argument must be a pointer to one T slot");
-                                namedVar = {};
+                                namedVar.Reset();
                                 break;
                             }
 
@@ -10089,13 +10140,13 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             // Address-of unwraps unique holders for normal pointers; use the
                             // holder slot recorded by that unary operator for construction.
                             bool constructTargetIsCoreUnique = false;
-                            if (slotNV.AddressedUniqueSlot != nullptr)
+                            if (slotNV.RarePtrs.get().AddressedUniqueSlot != nullptr)
                             {
-                                if (compiler->IsCoreUniqueType(slotNV.AddressedUniqueTypeName))
+                                if (compiler->IsCoreUniqueType(slotNV.RareFields.get().AddressedUniqueTypeName))
                                 {
                                     constructTargetIsCoreUnique = true;
-                                    slotValue = slotNV.AddressedUniqueSlot;
-                                    destType.TypeName = slotNV.AddressedUniqueTypeName;
+                                    slotValue = slotNV.RarePtrs.get().AddressedUniqueSlot;
+                                    destType.TypeName = slotNV.RareFields.get().AddressedUniqueTypeName;
                                     destType.Pointer = false;
                                     destType.ElemPointer = false;
                                     destType.IsInterfacePointer = false;
@@ -10114,7 +10165,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             if (destType.IsConstObject())
                             {
                                 LogErrorContext(ctx, "construct_at destination is const");
-                                namedVar = {};
+                                namedVar.Reset();
                                 break;
                             }
 
@@ -10166,7 +10217,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             if (sourceValue == nullptr && !builtInPlace)
                             {
                                 LogErrorContext(ctx, "construct_at second argument does not produce a value");
-                                namedVar = {};
+                                namedVar.Reset();
                                 break;
                             }
 
@@ -10179,7 +10230,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     == compiler->ResolveTypeAlias(destType.TypeName)
                                 && compiler->RefuseCxxFieldByteCopy(destType.TypeName))
                             {
-                                namedVar = {};
+                                namedVar.Reset();
                                 break;
                             }
 
@@ -10226,7 +10277,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 if (!EmitLoweredValueIntoSlot(compiler, destType.TypeName,
                                         slotValue, sourceNV, sourceValue, ctx))
                                 {
-                                    namedVar = {};
+                                    namedVar.Reset();
                                     break;
                                 }
                                 reviveDirectSlot();
@@ -10285,7 +10336,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         || llvm::isa<llvm::GlobalVariable>(sourceNV.Storage)))
                                     compiler->MarkVariableMoved(sourceNV.CallerName);
                             }
-                            namedVar = {};
+                            namedVar.Reset();
                             break;
                         }
 
@@ -10319,7 +10370,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 if (args.size() != 1 || args[0]->assignmentExpression() == nullptr)
                                 {
                                     LogErrorContext(ctx, "countof requires exactly one expression operand");
-                                    namedVar = {};
+                                    namedVar.Reset();
                                     break;
                                 }
 
@@ -10346,11 +10397,11 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 {
                                     LogErrorContext(ctx, std::format(
                                         "countof needs a fixed-size array; operand '{}'", operandSpelling));
-                                    namedVar = {};
+                                    namedVar.Reset();
                                     break;
                                 }
 
-                                namedVar = {};
+                                namedVar.Reset();
                                 namedVar.Primary = llvm::ConstantInt::get(
                                     llvm::Type::getInt64Ty(*compiler->context), extent);
                                 namedVar.TypeAndValue.TypeName = "i64";
@@ -10672,7 +10723,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         {
                             auto leaf = field;
                             leaf.ConstArraySize = 0;
-                            leaf.ConstInnerDimensions.clear();
+                            if (leaf.Rare.engaged()) leaf.Rare.mut().ConstInnerDimensions.clear();
                             llvm::Type* leafTy = nullptr;
                             const uint64_t total = compiler->PeelFixedArrayType(compiler->GetType(field), leafTy);
                             // The unroll budget is the whole array: a bigger one loops at every level.
@@ -11013,7 +11064,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             }
 
                             // reflect() returns void
-                            namedVar = {};
+                            namedVar.Reset();
                             break;
                         }
 
@@ -11472,7 +11523,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
 
                             emitFieldSets(sd, objPtr, srcAlloca);
 
-                            namedVar = {};
+                            namedVar.Reset();
                             break;
                         }
 
@@ -11740,9 +11791,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         bool valueName = !rootIsTypeParam
                                             && (!be->GetScopedLocalOrArgument(rootName).CallerName.empty()
                                                 || be->HasMemberVariable(rootName)
-                                                || be->GetGlobalVariableNV(rootName).Storage != nullptr);
+                                                || be->GlobalVariableStorage(rootName) != nullptr);
                                         if (!valueName && !rootIsTypeParam && !rootIsNamespace && qualifiedName != rootName)
-                                            valueName = be->GetGlobalVariableNV(qualifiedName).Storage != nullptr;
+                                            valueName = be->GlobalVariableStorage(qualifiedName) != nullptr;
                                         if (valueName)
                                             LogErrorContext(ctx, "is_assignable expects a type operand.");
                                     }
@@ -12143,7 +12194,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         if (!postfixMemberCallPending && functionName == "__lfence")
                         {
                             Compiler(ctx)->CreateLfence();
-                            namedVar = {};
+                            namedVar.Reset();
                             break;
                         }
 
@@ -12153,7 +12204,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         if (!postfixMemberCallPending && functionName == "__pause")
                         {
                             Compiler(ctx)->CreatePause();
-                            namedVar = {};
+                            namedVar.Reset();
                             break;
                         }
 
@@ -12164,7 +12215,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         if (!postfixMemberCallPending && functionName == "__atomic_acquire_fence")
                         {
                             Compiler(ctx)->CreateFenceAcquire();
-                            namedVar = {};
+                            namedVar.Reset();
                             break;
                         }
 
@@ -12192,12 +12243,12 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             {
                                 if (!argNVs.empty())
                                     Compiler(ctx)->CreatePrefetch(argValue(0));
-                                namedVar = {};
+                                namedVar.Reset();
                                 break;
                             }
 
                             // The remaining intrinsics produce a value whose type mirrors an input.
-                            namedVar = {};
+                            namedVar.Reset();
                             if (functionName == "__popcount" || functionName == "__ctz" || functionName == "__clz")
                             {
                                 llvm::Value* v = argValue(0);
@@ -12242,7 +12293,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     }
                                 }
                             }
-                            namedVar = {};
+                            namedVar.Reset();
                             break;
                         }
 
@@ -12307,8 +12358,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             else if (namedVar.Storage != nullptr && namedVar.Storage == namedVar.Primary
                                 && namedVar.TypeAndValue.IsFunctionPointer && !namedVar.TypeAndValue.Pointer)
                                 funcPtr = namedVar.Storage;
-                            else if (namedVar.Storage != nullptr && namedVar.UnionFieldType != nullptr)
-                                funcPtr = Compiler(ctx)->CreateLoad(namedVar.UnionFieldType, namedVar.Storage);
+                            else if (namedVar.Storage != nullptr && namedVar.RarePtrs.get().UnionFieldType != nullptr)
+                                funcPtr = Compiler(ctx)->CreateLoad(namedVar.RarePtrs.get().UnionFieldType, namedVar.Storage);
                             else if (namedVar.Storage != nullptr)
                                 funcPtr = namedVar.BaseType != nullptr
                                     ? Compiler(ctx)->CreateLoad(namedVar.BaseType, namedVar.Storage)
@@ -12375,10 +12426,10 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         size_t argParamIndex = argNVs.size();
                                         LLVMBackend::TypeAndValue argExpectedDest;
                                         std::optional<DeclExpectedTypeScope> argExpectedScope;
-                                        if (argParamIndex < funcPtrTV.FuncPtrParams.size())
+                                        if (argParamIndex < funcPtrTV.Rare.get().FuncPtrParams.size())
                                         {
                                             argExpectedDest = Compiler(ctx)->FuncPtrParamAsTypeAndValue(
-                                                funcPtrTV.FuncPtrParams[argParamIndex], argParamIndex);
+                                                funcPtrTV.Rare.get().FuncPtrParams[argParamIndex], argParamIndex);
                                             argExpectedScope.emplace(&declExpectedType, argExpectedDest, true);
                                         }
                                         lambdaExpectedType = {};
@@ -12396,14 +12447,14 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                 argExpectedDest.VariableName.empty()
                                                     ? "parameter" : argExpectedDest.VariableName));
                                         CallArgumentScope callArgumentScope(inCallArgument_, ternaryCallArgumentDepth_, callArgDestinationUnique_,
-                                            argParamIndex < funcPtrTV.FuncPtrParams.size());  // one signature
+                                            argParamIndex < funcPtrTV.Rare.get().FuncPtrParams.size());  // one signature
                                         DirectViewCallArgumentScope directViewArgumentScope(
                                             directViewCallArgument_, namedArgument->assignmentExpression());
                                         auto* backend = Compiler(ctx);
                                         auto argNV = ParseCallArgument([&]() {
                                             if (namedArgument->LeftBrace() != nullptr)
                                             {
-                                                if (argParamIndex >= funcPtrTV.FuncPtrParams.size()
+                                                if (argParamIndex >= funcPtrTV.Rare.get().FuncPtrParams.size()
                                                     || argExpectedDest.Pointer || argExpectedDest.IsAlias
                                                     || argExpectedDest.PointerDepth != 0)
                                                     LogErrorContext(namedArgument,
@@ -12470,9 +12521,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             sourcePointerType.Pointer = true;
                                             sourcePointerType.IsArrayView = false;
                                             sourcePointerType.ConstArraySize = 0;
-                                            sourcePointerType.ConstInnerDimensions.clear();
+                                            if (sourcePointerType.Rare.engaged()) sourcePointerType.Rare.mut().ConstInnerDimensions.clear();
                                         }
-                                        if (argParamIndex < funcPtrTV.FuncPtrParams.size()
+                                        if (argParamIndex < funcPtrTV.Rare.get().FuncPtrParams.size()
                                             && sourcePointerType.Pointer && argExpectedDest.Pointer
                                             && !argNV.TypeAndValue.IsFunctionPointer
                                             && !argExpectedDest.IsFunctionPointer
@@ -12495,7 +12546,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             };
                                             const std::string sourcePointee = resolvedPointee(sourcePointerType);
                                             const std::string targetPointee = resolvedPointee(argExpectedDest);
-                                            const auto& functionParam = funcPtrTV.FuncPtrParams[argParamIndex];
+                                            const auto& functionParam = funcPtrTV.Rare.get().FuncPtrParams[argParamIndex];
                                             const bool sameResolvedType =
                                                 !functionParam.ResolvedTypeKey.empty()
                                                 && LLVMBackend::CanonicalPointeeTypeName(sourcePointee)
@@ -12540,7 +12591,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         auto pointerShaped = [](const LLVMBackend::TypeAndValue& tv) {
                                             return tv.Pointer || tv.IsArrayView || tv.ConstArraySize > 0 || tv.IsCxxRefToPointer;
                                         };
-                                        if (argParamIndex < funcPtrTV.FuncPtrParams.size()
+                                        if (argParamIndex < funcPtrTV.Rare.get().FuncPtrParams.size()
                                             && sourceIsTuple != targetIsTuple
                                             && !pointerShaped(argNV.TypeAndValue) && !pointerShaped(argExpectedDest))
                                         {
@@ -12564,7 +12615,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                     argParamIndex + 1, SpellType(*backend, argExpectedDest)));
                                             backend->ConvertTupleArgument(argNV, argExpectedDest);
                                         }
-                                        else if (argParamIndex < funcPtrTV.FuncPtrParams.size())
+                                        else if (argParamIndex < funcPtrTV.Rare.get().FuncPtrParams.size())
                                         {
                                             if (tupleTypeArgs.contains(sourceTupleName)
                                                 && tupleTypeArgs.contains(targetTupleName)
@@ -12583,9 +12634,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         if (argNV.TypeAndValue.IsArrayView && argNV.Storage != nullptr)
                                         {
                                             bool borrowedView = false;
-                                            if (argParamIndex < funcPtrTV.FuncPtrParams.size())
+                                            if (argParamIndex < funcPtrTV.Rare.get().FuncPtrParams.size())
                                             {
-                                                const auto& param = funcPtrTV.FuncPtrParams[argParamIndex];
+                                                const auto& param = funcPtrTV.Rare.get().FuncPtrParams[argParamIndex];
                                                 borrowedView = param.IsArrayView && !param.IsMove
                                                     && !param.IsOwningSink;
                                             }
@@ -12597,7 +12648,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                 "cannot pass a holder containing a bonded closure to a function - the callee could stash it beyond the captured local's lifetime");
                                         backend->RejectCxxConstLvalueReferenceBinding(argExpectedDest, argNV);
                                         // TERNARY3: an observable by-value copy runs before later arguments (direct-call rule).
-                                        if (argParamIndex < funcPtrTV.FuncPtrParams.size()
+                                        if (argParamIndex < funcPtrTV.Rare.get().FuncPtrParams.size()
                                             && namedArgument->assignmentExpression() != nullptr)
                                         {
                                             llvm::Value* sourceStorage = argNV.Storage;
@@ -12607,14 +12658,14 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             // A copy that cannot be emitted here is left to the late path, which reports it.
                                             const size_t argPosition = static_cast<size_t>(&namedArgument - namedArgCtx.data());
                                             if (ApplyByValueEarlyCopy(earlyShape, readsNonlocal, argNV, namedArgCtx, argPosition)
-                                                && argNV.Storage != sourceStorage && argNV.CxxEarlyCopySlot == nullptr)
-                                                argNV.CxxEarlyCopySlot = llvm::dyn_cast<llvm::AllocaInst>(argNV.Storage);
+                                                && argNV.Storage != sourceStorage && argNV.RarePtrs.get().CxxEarlyCopySlot == nullptr)
+                                                argNV.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::CxxEarlyCopySlot, llvm::dyn_cast<llvm::AllocaInst>(argNV.Storage));
                                         }
                                         // The direct call's conversion table, applied to a function value's argument:
                                         // a C++ class converts to the slot through its converting ctor or conversion
                                         // operator (none found: refused); a scalar takes the one scalar table; a native
                                         // struct takes its ctors. Anything else is refused at the argument.
-                                        if (argParamIndex < funcPtrTV.FuncPtrParams.size()
+                                        if (argParamIndex < funcPtrTV.Rare.get().FuncPtrParams.size()
                                             && !argExpectedDest.IsAlias && !argExpectedDest.IsRvalueRef
                                             && !argExpectedDest.IsCxxRef() && !argExpectedDest.IsArrayView
                                             && !argExpectedDest.IsFunctionPointer && !argExpectedDest.IsInterface
@@ -12662,7 +12713,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                         ? "it does not convert to a scoped enum parameter" : "it does not convert to the parameter");
                                             }
                                         }
-                                        else if (argParamIndex < funcPtrTV.FuncPtrParams.size()
+                                        else if (argParamIndex < funcPtrTV.Rare.get().FuncPtrParams.size()
                                             && !argExpectedDest.Pointer && !argExpectedDest.IsAlias
                                             && !argExpectedDest.IsRvalueRef && !argExpectedDest.IsCxxRef()
                                             && !argExpectedDest.ElemPointer && !argExpectedDest.IsArrayView
@@ -12723,20 +12774,19 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         auto argValue = argNV.Primary ? argNV.Primary : LoadNamedVariable(argNV);
                                         argValue = backend->CxxFunctionValueClassReferenceArg(
                                             argExpectedDest, argNV, argValue);
-                                        std::string indirectTargetName =
-                                            SpellFunctionSymbol(*backend, functionName);
                                         std::string indirectParamName =
                                             std::format("parameter {}", argParamIndex + 1);
-                                        if (const auto* indirectTarget =
-                                                backend->FunctionPointerTargetFromStorage(namedVar.Storage))
-                                        {
-                                            indirectTargetName = SpellFunctionSymbol(
-                                                *backend, backend->FindFunctionSourceName(indirectTarget));
-                                            if (argParamIndex < indirectTarget->arg_size()
-                                                && indirectTarget->getArg(argParamIndex)->hasName())
-                                                indirectParamName =
-                                                    indirectTarget->getArg(argParamIndex)->getName().str();
-                                        }
+                                        const auto* indirectTarget =
+                                            backend->FunctionPointerTargetFromStorage(namedVar.Storage);
+                                        if (indirectTarget != nullptr && argParamIndex < indirectTarget->arg_size()
+                                            && indirectTarget->getArg(argParamIndex)->hasName())
+                                            indirectParamName = indirectTarget->getArg(argParamIndex)->getName().str();
+                                        // Only diagnostics show the callee; spelling demangles it, so it is made on first use.
+                                        const DeferredText indirectTargetName([&] {
+                                            return indirectTarget != nullptr
+                                                ? SpellFunctionSymbol(*backend, backend->FindFunctionSourceName(indirectTarget))
+                                                : SpellFunctionSymbol(*backend, functionName);
+                                        });
                                         auto nullFunctionValuePointerArg = [&]() {
                                             llvm::Type* safeType = backend->GetType(argExpectedDest);
                                             if (safeType == nullptr || !safeType->isPointerTy())
@@ -12781,9 +12831,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                     targetType.empty() ? "pointer" : targetType));
                                             nullFunctionValuePointerArg();
                                         };
-                                        if (argParamIndex < funcPtrTV.FuncPtrParams.size())
+                                        if (argParamIndex < funcPtrTV.Rare.get().FuncPtrParams.size())
                                         {
-                                            const auto& param = funcPtrTV.FuncPtrParams[argParamIndex];
+                                            const auto& param = funcPtrTV.Rare.get().FuncPtrParams[argParamIndex];
                                             const bool nullPointerValue = backend->IsNullPointerConstantArgument(
                                                 argNV, false)
                                                 || (!argNV.TypeAndValue.Pointer
@@ -12893,19 +12943,19 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             argValue = Compiler(ctx)->CreateLoad(
                                                 Compiler(ctx)->GetType(argNV.TypeAndValue), argNV.Primary);
                                         // An encoded closure-type slot is lowered too, or a fat closure reaches a thin slot.
-                                        if (argParamIndex < funcPtrTV.FuncPtrParams.size()
+                                        if (argParamIndex < funcPtrTV.Rare.get().FuncPtrParams.size()
                                             && (argExpectedDest.IsFunctionPointer
                                                 || backend->GetEncodedClosureType(argExpectedDest.TypeName) != nullptr)
                                             && !backend->ParameterIsAliasByPointer(argExpectedDest))
                                             argValue = backend->LowerByValueArg(
                                                 argValue, argExpectedDest, argNV);
                                         // An alias closure/fn-ptr param: the callee reads its caller slot by address.
-                                        if (argParamIndex < funcPtrTV.FuncPtrParams.size()
+                                        if (argParamIndex < funcPtrTV.Rare.get().FuncPtrParams.size()
                                             && backend->ParameterIsAliasByPointer(argExpectedDest))
                                         {
                                             // A symbol-derived `T*&` slot given the slot address (`&p`, `&pp`) binds
                                             // that slot directly, like the direct call's `&p` rewrite.
-                                            const auto& slotParam = funcPtrTV.FuncPtrParams[argParamIndex];
+                                            const auto& slotParam = funcPtrTV.Rare.get().FuncPtrParams[argParamIndex];
                                             const int slotDepth = slotParam.CxxReferentDepth;
                                             if (slotParam.IsCxxRefToPointer && slotDepth >= 1 && argValue != nullptr
                                                 && argValue->getType()->isPointerTy()
@@ -12929,10 +12979,10 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         }
                                         // A C++ `T* const&` / `T*&&` slot given a pointer VALUE at its referent depth (or
                                         // nullptr) binds a materialized temporary, as a direct call does; a deeper `&p` is the slot.
-                                        if (argParamIndex < funcPtrTV.FuncPtrParams.size() && argValue != nullptr
+                                        if (argParamIndex < funcPtrTV.Rare.get().FuncPtrParams.size() && argValue != nullptr
                                             && argValue->getType()->isPointerTy())
                                         {
-                                            const auto& refParam = funcPtrTV.FuncPtrParams[argParamIndex];
+                                            const auto& refParam = funcPtrTV.Rare.get().FuncPtrParams[argParamIndex];
                                             const bool constReference = refParam.ConstMask >= 0
                                                 && (static_cast<uint32_t>(refParam.ConstMask)
                                                     & LLVMBackend::TypeAndValue::ConstBitAt(refParam.PointerDepth)) != 0;
@@ -12952,9 +13002,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                 argValue = temp;
                                             }
                                         }
-                                        if (argParamIndex < funcPtrTV.FuncPtrParams.size())
+                                        if (argParamIndex < funcPtrTV.Rare.get().FuncPtrParams.size())
                                         {
-                                            const auto& param = funcPtrTV.FuncPtrParams[argParamIndex];
+                                            const auto& param = funcPtrTV.Rare.get().FuncPtrParams[argParamIndex];
                                             if (param.Pointer && param.IsMove
                                                 && backend->RejectMoveParamFromNonHeapAddress(
                                                     indirectTargetName, indirectParamName, argValue))
@@ -12982,7 +13032,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 }
                                 ResolveFunctionPointerClassJoins(
                                     argNVs, callArgs, funcPtrTV, ctx);
-                                const size_t fixedArgCount = funcPtrTV.FuncPtrParams.size();
+                                const size_t fixedArgCount = funcPtrTV.Rare.get().FuncPtrParams.size();
                                 const size_t actualArgCount = argNVs.size();
                                 if (!funcPtrTV.FuncPtrNoPrototype
                                     && (actualArgCount < fixedArgCount
@@ -13010,7 +13060,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     return diagnostic;
                                 };
                                 // A variadic C signature has a `...` slot after its declared parameters.
-                                for (size_t i = funcPtrTV.FuncPtrParams.size();
+                                for (size_t i = funcPtrTV.Rare.get().FuncPtrParams.size();
                                      funcPtrTV.FuncPtrVariadic && i < argNVs.size(); i++)
                                 {
                                     const std::string aggregate =
@@ -13033,12 +13083,12 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 if (!variadicDiagnostics.empty())
                                     Compiler(ctx)->ReportVariadicDiagnostics(variadicDiagnostics);
                                 // Bond/move ownership-mismatch checks against the funcptr's per-param flags.
-                                size_t pcount = std::min(argNVs.size(), funcPtrTV.FuncPtrParams.size());
+                                size_t pcount = std::min(argNVs.size(), funcPtrTV.Rare.get().FuncPtrParams.size());
                                 const llvm::Function* namedFunctionTarget = nullptr;
                                 for (size_t i = 0; i < pcount; ++i)
                                 {
                                     auto param = Compiler(ctx)->FuncPtrParamAsTypeAndValue(
-                                        funcPtrTV.FuncPtrParams[i], i);
+                                        funcPtrTV.Rare.get().FuncPtrParams[i], i);
                                     if (!Compiler(ctx)->IsBarePointerParameter(param)
                                         || !Compiler(ctx)->IsProvenOwningNamedLocal(argNVs[i])) continue;
                                     if (namedFunctionTarget == nullptr)
@@ -13055,7 +13105,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 for (size_t i = 0; i < pcount; i++)
                                 {
                                     auto why = Compiler(ctx)->FuncPtrArgDepthMismatch(
-                                        argNVs[i], funcPtrTV.FuncPtrParams[i]);
+                                        argNVs[i], funcPtrTV.Rare.get().FuncPtrParams[i]);
                                     if (!why.empty())
                                         Compiler(ctx)->LogError(std::format(
                                             "call through function pointer '{}': parameter {} {}.",
@@ -13063,7 +13113,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 }
                                 for (size_t i = 0; i < pcount; i++)
                                 {
-                                    if (funcPtrTV.FuncPtrParams[i].IsMove && argNVs[i].IsBonded)
+                                    if (funcPtrTV.Rare.get().FuncPtrParams[i].IsMove && argNVs[i].IsBonded)
                                         Compiler(ctx)->LogError("cannot pass bonded value to 'move' parameter of function pointer - bonded values cannot be transferred out of their source's scope");
                                 }
                                 // [PFX-5a] INTERFACE-typed function-pointer parameter: box a concrete
@@ -13071,7 +13121,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 // one), exactly as the direct-call path does.
                                 for (size_t i = 0; i < pcount && i < callArgs.size(); i++)
                                 {
-                                    const auto& fp = funcPtrTV.FuncPtrParams[i];
+                                    const auto& fp = funcPtrTV.Rare.get().FuncPtrParams[i];
                                     if (fp.Pointer || fp.TypeName.empty()) continue;
                                     if (argNVs[i].Storage == nullptr && argNVs[i].Primary == nullptr) continue;
                                     callArgs[i] = Compiler(ctx)->CoerceArgToInterface(
@@ -13081,15 +13131,15 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 }
                                 std::vector<llvm::Value*> rawArrayCounts(argNVs.size(), nullptr);
                                 for (size_t i = 0; i < argNVs.size()
-                                    && i < funcPtrTV.FuncPtrParams.size(); i++)
+                                    && i < funcPtrTV.Rare.get().FuncPtrParams.size(); i++)
                                 {
-                                    const auto& fp = funcPtrTV.FuncPtrParams[i];
+                                    const auto& fp = funcPtrTV.Rare.get().FuncPtrParams[i];
                                     if (fp.Pointer && fp.IsMove)
                                         rawArrayCounts[i] = Compiler(ctx)->RawArrayCountArgument(argNVs[i]);
                                 }
                                 Compiler(ctx)->moveTransferConsumedTemps_.clear();
                                 Compiler(ctx)->ApplyFuncPtrSinkTransfer(
-                                    functionName, funcPtrTV.FuncPtrParams, argNVs, true);
+                                    functionName, funcPtrTV.Rare.get().FuncPtrParams, argNVs, true);
                                 // The call's unwind pad leaves the sink arguments to the callee.
                                 Compiler(ctx)->unwindCallConsumedTemps_ =
                                     std::move(Compiler(ctx)->moveTransferConsumedTemps_);
@@ -13113,10 +13163,10 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         Compiler(ctx)->lastCallReturnType, functionName + "()");
                                 Compiler(ctx)->unwindCallConsumedTemps_.clear();
                                 std::vector<LLVMBackend::TypeAndValue> indirectParams;
-                                indirectParams.reserve(funcPtrTV.FuncPtrParams.size());
-                                for (size_t i = 0; i < funcPtrTV.FuncPtrParams.size(); ++i)
+                                indirectParams.reserve(funcPtrTV.Rare.get().FuncPtrParams.size());
+                                for (size_t i = 0; i < funcPtrTV.Rare.get().FuncPtrParams.size(); ++i)
                                     indirectParams.push_back(Compiler(ctx)->FuncPtrParamAsTypeAndValue(
-                                        funcPtrTV.FuncPtrParams[i], i));
+                                        funcPtrTV.Rare.get().FuncPtrParams[i], i));
                                 bool aliasStringTempMayOwn =
                                     Compiler(ctx)->TryAdoptAliasReturnStringTemp(result,
                                         Compiler(ctx)->lastCallReturnType,
@@ -13157,13 +13207,14 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 // A borrowed argument (or copy of an owning local) bound to a declared
                                 // `move` parameter is the direct call's SLOT-MOVE refusal.
                                 for (size_t i = 0; i < pcount && i < argNVs.size(); i++)
-                                    if (funcPtrTV.FuncPtrParams[i].IsMove && funcPtrTV.FuncPtrParams[i].Pointer)
-                                        Compiler(ctx)->DiagnoseBorrowedMoveSinkArg(functionName,
+                                    if (funcPtrTV.Rare.get().FuncPtrParams[i].IsMove && funcPtrTV.Rare.get().FuncPtrParams[i].Pointer)
+                                        Compiler(ctx)->DiagnoseBorrowedMoveSinkArg(
+                                            DeferredText([&] { return functionName; }),
                                             std::format("parameter {}", i + 1), argNVs[i]);
                                 // A lambda literal's INFERRED owning sinks ride the funcptr type;
                                 // transfer the caller's source exactly as a direct call does.
                                 Compiler(ctx)->ApplyFuncPtrSinkTransfer(
-                                    functionName, funcPtrTV.FuncPtrParams, argNVs, false);
+                                    functionName, funcPtrTV.Rare.get().FuncPtrParams, argNVs, false);
                                 // Diagnose explicit move-to-borrow here; ownership transfer is
                                 // centralized in ApplyFuncPtrSinkTransfer below.
                                 for (size_t i = 0; i < pcount; i++)
@@ -13171,24 +13222,24 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     if (i < argNVs.size())
                                         Compiler(ctx)->DiagnoseExplicitMoveToBorrowParam(
                                             functionName, std::format("{}", i),
-                                            funcPtrTV.FuncPtrParams[i].TypeName,
-                                            funcPtrTV.FuncPtrParams[i].IsMove
-                                                || funcPtrTV.FuncPtrParams[i].IsOwningSink
-                                                || (!funcPtrTV.FuncPtrParams[i].Pointer
+                                            funcPtrTV.Rare.get().FuncPtrParams[i].TypeName,
+                                            funcPtrTV.Rare.get().FuncPtrParams[i].IsMove
+                                                || funcPtrTV.Rare.get().FuncPtrParams[i].IsOwningSink
+                                                || (!funcPtrTV.Rare.get().FuncPtrParams[i].Pointer
                                                     && Compiler(ctx)->IsCxxUniquePtrPointee(
                                                         Compiler(ctx)->CxxUniquePtrPointee(
-                                                            funcPtrTV.FuncPtrParams[i].TypeName))),
+                                                            funcPtrTV.Rare.get().FuncPtrParams[i].TypeName))),
                                             argNVs[i]);
                                 }
                                 // The call RESULT is a fresh value, not a read of the callee, so it must
                                 // inherit no callee provenance - rebuild it rather than clear flags.
-                                namedVar = {};
+                                namedVar.Reset();
                                 namedVar.Primary = result;
                                 namedVar.BaseType = result ? result->getType() : nullptr;
                                 namedVar.TypeAndValue = Compiler(ctx)->lastCallReturnType;
                                 PrepareAliasCallResult(ctx, namedVar);
-                                structVar = {};
-                                interfaceVar = {};
+                                structVar.Reset();
+                                interfaceVar.Reset();
                                 ClassifyPostfixCallResult(ctx, namedVar, structVar, interfaceVar);
                                 /*
                                  * A VOID call through a function value yields no LLVM value at all
@@ -13337,7 +13388,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
 
                             // The block's 'return' already terminated the caller's basic block.
                             // Return an empty namedVar - callers must tolerate null after a terminator.
-                            namedVar = {};
+                            namedVar.Reset();
                         }
                         else if (interfaceVar.TypeAndValue.IsInterface)
                         {
@@ -13588,17 +13639,19 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     argVar.IsCxxMacroGlobal = argNV.IsCxxMacroGlobal;
                                     argVar.IsCxxNullIntegerMacro = argNV.IsCxxNullIntegerMacro;
                                     argVar.IsCxxMacroJoin = argNV.IsCxxMacroJoin;
-                                    argVar.CxxFoldedConstGlobal = argNV.CxxFoldedConstGlobal;
+                                    if (argNV.RarePtrs.engaged() || argVar.RarePtrs.engaged()) argVar.RarePtrs.mut().CxxFoldedConstGlobal = argNV.RarePtrs.get().CxxFoldedConstGlobal;
                                     argVar.IsDataNullCast = argNV.IsDataNullCast;
                                     argVar.TernaryTempAlreadyRegistered = argNV.TernaryTempAlreadyRegistered;
                                     argVar.ConditionalMoveSources = argNV.ConditionalMoveSources;
                                     argVar.Storage = argNV.Storage;
                                     // A bitfield lvalue has no Storage: keep its word so a non-const reference refuses it.
-                                    argVar.BitfieldStorage = argNV.BitfieldStorage;
+                                    if (argNV.RarePtrs.engaged() || argVar.RarePtrs.engaged()) argVar.RarePtrs.mut().BitfieldStorage = argNV.RarePtrs.get().BitfieldStorage;
                                     argVar.IsStaticLocal = argNV.IsStaticLocal;
-                                    argVar.MoveSourcePathKey = argNV.MoveSourcePathKey;
-                                    argVar.AddressedUniqueSlot = argNV.AddressedUniqueSlot;
-                                    argVar.AddressedUniqueTypeName = argNV.AddressedUniqueTypeName;
+                                    if (argNV.RareFields.engaged() || argVar.RareFields.engaged())
+                                        argVar.RareFields.mut().MoveSourcePathKey = argNV.RareFields.get().MoveSourcePathKey;
+                                    if (argNV.RarePtrs.engaged() || argVar.RarePtrs.engaged()) argVar.RarePtrs.mut().AddressedUniqueSlot = argNV.RarePtrs.get().AddressedUniqueSlot;
+                                    if (argNV.RareFields.engaged() || argVar.RareFields.engaged())
+                                        argVar.RareFields.mut().AddressedUniqueTypeName = argNV.RareFields.get().AddressedUniqueTypeName;
                                     argVar.IsOwning = argNV.IsOwning;
                                     argVar.OwnsInterfaceBox = argNV.OwnsInterfaceBox;
                                     argVar.IsAdoptable = argNV.IsAdoptable;
@@ -13606,7 +13659,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     argVar.IsOwningStruct = argNV.IsOwningStruct;
                                     argVar.AllocatedByRawNewArray = argNV.AllocatedByRawNewArray;
                                     argVar.IsCoreUniqueRelease = argNV.IsCoreUniqueRelease;
-                                    argVar.RawArrayLength = argNV.RawArrayLength;
+                                    if (argNV.RarePtrs.engaged() || argVar.RarePtrs.engaged()) argVar.RarePtrs.mut().RawArrayLength = argNV.RarePtrs.get().RawArrayLength;
                                     argVar.RawArrayLengthStorage = argNV.RawArrayLengthStorage;
                                     // Explicit 'move' at the call site: drives move-overload selection
                                     // and the borrow-param diagnostic after overload resolution.
@@ -13626,9 +13679,11 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     argVar.IsCxxDirectConstruction = argNV.IsCxxDirectConstruction;
                                     argVar.CxxDirectConstructionUsesBraces =
                                         argNV.CxxDirectConstructionUsesBraces;
-                                    argVar.CxxDirectConstructionType = argNV.CxxDirectConstructionType;
-                                    argVar.CxxDirectConstructionArguments =
-                                        argNV.CxxDirectConstructionArguments;
+                                    if (argNV.RareFields.engaged() || argVar.RareFields.engaged())
+                                        argVar.RareFields.mut().CxxDirectConstructionType = argNV.RareFields.get().CxxDirectConstructionType;
+                                    if (argNV.RareFields.engaged() || argVar.RareFields.engaged())
+                                        argVar.RareFields.mut().CxxDirectConstructionArguments =
+                                            argNV.RareFields.get().CxxDirectConstructionArguments;
                                     argVar.IsDefaultArgument = argNV.IsDefaultArgument;
                                     argVar.CxxParamLastUse = argNV.CxxParamLastUse;
                                     argVar.UncopyableStructLastUse = argNV.UncopyableStructLastUse;
@@ -13636,14 +13691,15 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         CxxArgumentLvalueKind(namedArgument->assignmentExpression());
                                     // Syntax lvalue plus a bit-field word (or a join of bit-field arms): no address.
                                     argVar.IsBitfieldLvalue = argVar.CxxLvalueKind == 1
-                                        && (argNV.IsBitfieldLvalue || argNV.BitfieldStorage != nullptr);
+                                        && (argNV.IsBitfieldLvalue || argNV.RarePtrs.get().BitfieldStorage != nullptr);
                                     auto stringLiteral = StringLiteralExpressionValue(
                                         namedArgument->assignmentExpression());
                                     argVar.IsStringLiteral = argNV.IsStringLiteral
                                         || (stringLiteral.has_value() && stringLiteral->IsNarrow);
                                     // Tuple-literal provenance gates element-wise call conversion.
                                     argVar.IsTupleLiteral = argNV.IsTupleLiteral;
-                                    argVar.TupleLiteralElements = argNV.TupleLiteralElements;
+                                    if (argNV.RareFields.engaged() || argVar.RareFields.engaged())
+                                        argVar.RareFields.mut().TupleLiteralElements = argNV.RareFields.get().TupleLiteralElements;
                                     // Propagate over-alignment so a `move` param that would inherit the block
                                     // without its alignment tag is rejected instead of mis-freed.
                                     argVar.AllocAlignment = argNV.AllocAlignment;
@@ -13652,8 +13708,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     argVar.TypeAndValue.SetCxxConstRef(argNV.TypeAndValue.CxxConstRef());
                                     argVar.TypeAndValue.SetPointeeConstBit(argNV.TypeAndValue.PointeeConstBit());
                                     argVar.TypeAndValue.IsCxxNullptrT = argNV.TypeAndValue.IsCxxNullptrT;
-                                    argVar.TypeAndValue.DiagnosticTypeName =
-                                        argNV.TypeAndValue.DiagnosticTypeName;
+                                    if (argNV.TypeAndValue.Rare.engaged() || argVar.TypeAndValue.Rare.engaged())
+                                        argVar.TypeAndValue.Rare.mut().DiagnosticTypeName =
+                                            argNV.TypeAndValue.Rare.get().DiagnosticTypeName;
                                     argVar.TypeAndValue.IsMove = argNV.TypeAndValue.IsMove;
                                     argVar.TypeAndValue.IsUnique = argNV.TypeAndValue.IsUnique;
                                     argVar.TypeAndValue.IsBorrowOfAliasElement =
@@ -13690,8 +13747,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     // funcptr shape gate (FunctionPointerShapeOf) needs it to tell
                                     // `function<T>[N]` apart from a bare `function<T>` at the call site.
                                     argVar.TypeAndValue.ConstArraySize = argNV.TypeAndValue.ConstArraySize;
-                                    argVar.TypeAndValue.ConstInnerDimensions =
-                                        argNV.TypeAndValue.ConstInnerDimensions;
+                                    if (argNV.TypeAndValue.Rare.engaged() || argVar.TypeAndValue.Rare.engaged())
+                                        argVar.TypeAndValue.Rare.mut().ConstInnerDimensions =
+                                            argNV.TypeAndValue.Rare.get().ConstInnerDimensions;
                                     argVar.CallerName = argNV.CallerName;
                                     argVar.PointeeMove = argNV.IsExplicitMove && argNV.PointeeMove;
                                     // Per-field move tracking: moving `node->left` marks only that field.
@@ -13700,13 +13758,14 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     argVar.MovePathHasDynamicIndex = argNV.MovePathHasDynamicIndex;
                                     argVar.FieldPathText = argNV.FieldPathText;
                                     argVar.FieldPathRoot = argNV.FieldPathRoot;
-                                    argVar.NullConditionalBorrowStorage = argNV.NullConditionalBorrowStorage;
+                                    if (argNV.RarePtrs.engaged() || argVar.RarePtrs.engaged()) argVar.RarePtrs.mut().NullConditionalBorrowStorage = argNV.RarePtrs.get().NullConditionalBorrowStorage;
                                     argVar.IsNullConditionalOwningValue = argNV.IsNullConditionalOwningValue;
                                     argVar.MovedFields = argNV.MovedFields;
                                     argVar.TypeAndValue.IsInterface = argNV.TypeAndValue.IsInterface;
                                     argVar.IsBonded = argNV.IsBonded;
                                     argVar.BondByAddress = argNV.BondByAddress;
-                                    argVar.BondedSources = argNV.BondedSources;
+                                    if (argNV.RareFields.engaged() || argVar.RareFields.engaged())
+                                        argVar.RareFields.mut().BondedSources = argNV.RareFields.get().BondedSources;
                                     argVar.ContainsBondedClosure = argNV.ContainsBondedClosure;
                                     // Propagate lambda capture names so a capturing lambda passed to a
                                     // thin `function<>` parameter names its captures in the rejection
@@ -13718,9 +13777,12 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     argVar.TypeAndValue.IsFunctionPointer = argNV.TypeAndValue.IsFunctionPointer;
                                     // The SIGNATURE too: the overload scorer rejects a function
                                     // pointer whose signature disagrees with the parameter's.
-                                    argVar.TypeAndValue.FuncPtrReturnTypeName = argNV.TypeAndValue.FuncPtrReturnTypeName;
-                                    argVar.TypeAndValue.FuncPtrReturnAliasSpelling =
-                                        argNV.TypeAndValue.FuncPtrReturnAliasSpelling;
+                                    if (argNV.TypeAndValue.Rare.engaged() || argVar.TypeAndValue.Rare.engaged())
+                                    {
+                                        argVar.TypeAndValue.Rare.mut().FuncPtrReturnTypeName = argNV.TypeAndValue.Rare.get().FuncPtrReturnTypeName;
+                                        argVar.TypeAndValue.Rare.mut().FuncPtrReturnAliasSpelling =
+                                            argNV.TypeAndValue.Rare.get().FuncPtrReturnAliasSpelling;
+                                    }
                                     argVar.TypeAndValue.FuncPtrReturnHasStrippedInnerDimensions =
                                         argNV.TypeAndValue.FuncPtrReturnHasStrippedInnerDimensions;
                                     argVar.TypeAndValue.FuncPtrReturnPointer  = argNV.TypeAndValue.FuncPtrReturnPointer;
@@ -13728,19 +13790,23 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     argVar.TypeAndValue.FuncPtrReturnOwned = argNV.TypeAndValue.FuncPtrReturnOwned;
                                     argVar.TypeAndValue.FuncPtrVariadic = argNV.TypeAndValue.FuncPtrVariadic;
                                     argVar.TypeAndValue.FuncPtrNoPrototype = argNV.TypeAndValue.FuncPtrNoPrototype;
-                                    argVar.TypeAndValue.FuncPtrParams         = argNV.TypeAndValue.FuncPtrParams;
+                                    if (argNV.TypeAndValue.Rare.engaged() || argVar.TypeAndValue.Rare.engaged())
+                                        argVar.TypeAndValue.Rare.mut().FuncPtrParams = argNV.TypeAndValue.Rare.get().FuncPtrParams;
                                     // Reading the side channel RETIRES it, like the two other
                                     // consumers, so a stale list cannot reach the next argument.
-                                    argVar.LambdaCaptureNames = argNV.LambdaCaptureNames;
-                                    if (argVar.LambdaCaptureNames.empty() && lastLambdaType.IsFunctionPointer)
+                                    if (argNV.RareFields.engaged() || argVar.RareFields.engaged())
+                                        argVar.RareFields.mut().LambdaCaptureNames = argNV.RareFields.get().LambdaCaptureNames;
+                                    if (argVar.RareFields.get().LambdaCaptureNames.empty() && lastLambdaType.IsFunctionPointer)
                                     {
-                                        argVar.LambdaCaptureNames = Compiler(ctx)->lastCallLambdaCaptureNames;
+                                        if (!Compiler(ctx)->lastCallLambdaCaptureNames.empty())
+                                            argVar.RareFields.mut().LambdaCaptureNames = Compiler(ctx)->lastCallLambdaCaptureNames;
                                         Compiler(ctx)->lastCallLambdaCaptureNames.clear();
                                     }
 
                                     // Preserve unsigned-integer TypeName so Upconvert (LowerByValueArg)
                                     // chooses ZExt over SExt - without it a u8 200 arrives as -56.
-                                    argVar.TypeAndValue.EnumBacking = argNV.TypeAndValue.EnumBacking;
+                                    if (argNV.TypeAndValue.Rare.engaged() || argVar.TypeAndValue.Rare.engaged())
+                                        argVar.TypeAndValue.Rare.mut().EnumBacking = argNV.TypeAndValue.Rare.get().EnumBacking;
                                     if (argNV.TypeAndValue.IsScopedEnum
                                         || Compiler(ctx)->IsScopedEnumTypeName(
                                             argNV.TypeAndValue.TypeName))
@@ -13751,7 +13817,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     // An enum keeps its identity whatever its backing sign (MSVC
                                     // fixes every unscoped C++ enum to int) for the enum-mismatch rule.
                                     if (argNV.TypeAndValue.IsUnsignedInteger() != -1
-                                        || !argNV.TypeAndValue.EnumBacking.empty())
+                                        || !argNV.TypeAndValue.Rare.get().EnumBacking.empty())
                                         argVar.TypeAndValue.TypeName = argNV.TypeAndValue.TypeName;
                                     // A simd argument keeps its element name and lane count, so it
                                     // binds a simd parameter of the same shape (overload gate).
@@ -13923,8 +13989,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     namedVar.TypeAndValue = Compiler(ctx)->lastCallReturnType;
                                 PrepareAliasCallResult(ctx, namedVar);
                                 AttachImmovableCFlatSretResult(namedVar);
-                                interfaceVar = {};
-                                structVar = {};
+                                interfaceVar.Reset();
+                                structVar.Reset();
                                 ClassifyPostfixCallResult(ctx, namedVar, structVar, interfaceVar);
                             }
                             else
@@ -13957,8 +14023,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 // re-classify so a chained call on the result resolves.
                                 if (namedVar.Primary)
                                     namedVar.TypeAndValue = Compiler(ctx)->lastCallReturnType;
-                                interfaceVar = {};
-                                structVar = {};
+                                interfaceVar.Reset();
+                                structVar.Reset();
                                 ClassifyPostfixCallResult(ctx, namedVar, structVar, interfaceVar);
                             }
                         }
@@ -14001,8 +14067,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     llvm::Value* charPtr = charArrRecv
                                         ? namedVar.Storage
                                         : (namedVar.Storage
-                                            ? (namedVar.UnionFieldType
-                                                ? Compiler(ctx)->CreateLoad(namedVar.UnionFieldType, namedVar.Storage)
+                                            ? (namedVar.RarePtrs.get().UnionFieldType
+                                                ? Compiler(ctx)->CreateLoad(namedVar.RarePtrs.get().UnionFieldType, namedVar.Storage)
                                                 : Compiler(ctx)->CreateLoad(namedVar.Storage))
                                             : namedVar.Primary);
                                     if (charPtr != nullptr)
@@ -14029,8 +14095,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 // A union member's Storage is the union alloca; load the MEMBER type
                                 // or the receiver value is the whole union.
                                 llvm::Value* primVal = namedVar.Storage
-                                    ? (namedVar.UnionFieldType
-                                        ? Compiler(ctx)->CreateLoad(namedVar.UnionFieldType, namedVar.Storage)
+                                    ? (namedVar.RarePtrs.get().UnionFieldType
+                                        ? Compiler(ctx)->CreateLoad(namedVar.RarePtrs.get().UnionFieldType, namedVar.Storage)
                                         : (namedVar.TypeAndValue.IsAlias && !namedVar.TypeAndValue.Pointer
                                             ? Compiler(ctx)->CreateLoad(
                                                 Compiler(ctx)->GetType(namedVar.TypeAndValue), namedVar.Storage)
@@ -14045,7 +14111,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         namedVar.Primary  = result;
                                         namedVar.Storage  = nullptr;
                                         namedVar.BaseType = result->getType();
-                                        structVar = {};
+                                        structVar.Reset();
                                         break;
                                     }
                                 }
@@ -14060,7 +14126,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         // Strip the "to_" prefix to get the CFlat type name (e.g. "i32", "u64").
                                         namedVar.TypeAndValue = {};
                                         namedVar.TypeAndValue.TypeName = primaryIdentifier.substr(3);
-                                        structVar = {};
+                                        structVar.Reset();
                                         break;
                                     }
                                 }
@@ -14444,7 +14510,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             && !braceParam->ElemPointer
                                             && !braceParam->IsArrayView
                                             && braceParam->ConstArraySize == 0
-                                            && braceParam->ConstInnerDimensions.empty()
+                                            && braceParam->Rare.get().ConstInnerDimensions.empty()
                                             && Compiler(ctx)->IsForeignCxxAggregateClass(braceParam->TypeName)
                                             && HasForeignCxxAggregateReferenceMember(
                                                 braceParam->TypeName, namedArgument))
@@ -15001,11 +15067,13 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                     // spelling: clang reads it as a constant expression, not a variable.
                                                     if (!cxxClassElement)
                                                     {
-                                                        elementVar.CxxImportedLiteral =
+                                                        const std::string importedLiteral =
                                                             Compiler(ctx)->CxxImportedConstantLiteral(elementNV);
+                                                        if (!importedLiteral.empty() || elementVar.RareFields.engaged())
+                                                            elementVar.RareFields.mut().CxxImportedLiteral = importedLiteral;
                                                         Compiler(ctx)->RecordCxxConstantBraceElement(elementVar, elementValue);
                                                         // CNARROW: a folded integer element (`cl + 1`) keeps its constant for the narrowing probe.
-                                                        if (elementVar.LiteralIdentity.empty() && elementVar.CxxImportedLiteral.empty()
+                                                        if (elementVar.LiteralIdentity.empty() && elementVar.RareFields.get().CxxImportedLiteral.empty()
                                                             && !elementVar.ConstFoldInt.has_value() && !elementVar.IsExplicitMove
                                                             && !elementVar.TypeAndValue.Pointer && elementVar.TypeAndValue.IsInteger() != -1
                                                             && !llvm::isa_and_nonnull<llvm::GlobalVariable>(elementVar.Storage)
@@ -15382,7 +15450,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             defaultArgument = true;
                                         }
                                     }
-                                    if (!argExpectedDest.FuncPtrReturnTypeName.empty())
+                                    if (!argExpectedDest.Rare.get().FuncPtrReturnTypeName.empty())
                                     {
                                         auto* callbackIdentifier = GenericFunctionValueIdentifier(
                                             namedArgument->assignmentExpression());
@@ -15427,7 +15495,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                         if (parameterIndex >= candidate.Parameters.size()) continue;
                                                         const auto& callbackSignature =
                                                             candidate.Parameters[parameterIndex];
-                                                        if (callbackSignature.FuncPtrReturnTypeName.empty()) continue;
+                                                        if (callbackSignature.Rare.get().FuncPtrReturnTypeName.empty()) continue;
                                                         callbackCandidates.push_back(callbackSignature);
                                                     }
                                                 }
@@ -16044,8 +16112,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                 operand = EvaluateOperandTypeOnly([&]() {
                                                     auto value = ParseAssignmentExpressionNamed(expression);
                                                     addressable = value.Storage != nullptr
-                                                        && value.BitfieldStorage == nullptr
-                                                        && value.UnionFieldType == nullptr && !value.IsTopLevelConst;
+                                                        && value.RarePtrs.get().BitfieldStorage == nullptr
+                                                        && value.RarePtrs.get().UnionFieldType == nullptr && !value.IsTopLevelConst;
                                                     return value;
                                                 });
                                             }
@@ -16061,7 +16129,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                 && !type.TypeName.empty() && !type.Pointer && !type.IsAlias
                                                 && !type.IsCxxRef() && !type.ElemPointer && !type.IsArrayView
                                                 && !type.IsFunctionPointer && type.ConstArraySize <= 0
-                                                && type.ConstInnerDimensions.empty() && type.ConstMask == 0
+                                                && type.Rare.get().ConstInnerDimensions.empty() && type.ConstMask == 0
                                                 && !type.IsCxxRefToPointer && type.PointerDepth == 0;
                                             memo = lvaluePathTypes.emplace(expression, plainObject
                                                 ? Compiler(ctx)->ResolveTypeAlias(type.TypeName)
@@ -16110,7 +16178,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             return false;
                                         return !type.TypeName.empty() && (!type.Pointer || type.IsAlias)
                                             && !type.ElemPointer && !type.IsArrayView && !type.IsFunctionPointer
-                                            && type.ConstArraySize <= 0 && type.ConstInnerDimensions.empty()
+                                            && type.ConstArraySize <= 0 && type.Rare.get().ConstInnerDimensions.empty()
                                             && !type.CxxConstRef() && !type.PointeeConstBit()
                                             && !type.IsCxxRefToPointer && type.PointerDepth <= (type.IsAlias ? 1 : 0)
                                             && backend->ResolveTypeAlias(type.TypeName) == referent;
@@ -16654,20 +16722,20 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             deferred.TypeAndValue.TypeName = immovableCallType;
                                             deferred.IsRvalue = true;
                                             deferred.IsCxxDirectConstruction = true;
-                                            deferred.CxxDirectConstructionType = immovableCallType;
-                                            deferred.CxxDeferredTernaryShape = "@F1";
+                                            deferred.RareFields.mut().CxxDirectConstructionType = immovableCallType;
+                                            deferred.RareFields.mut().CxxDeferredTernaryShape = "@F1";
                                             for (size_t a = 0; a < captured.Dereferenced.size(); ++a)
                                                 if (captured.Dereferenced[a])
-                                                    deferred.CxxDeferredTernaryShape += "*" + std::to_string(a + 2);
+                                                    deferred.RareFields.mut().CxxDeferredTernaryShape += "*" + std::to_string(a + 2);
                                             LLVMBackend::NamedVariable selector;
                                             selector.Primary = backend->builder->getInt32(0);
                                             selector.BaseType = selector.Primary->getType();
                                             selector.TypeAndValue.TypeName = "int";
                                             selector.IsRvalue = true;
-                                            deferred.CxxDirectConstructionArguments.push_back(std::move(selector));
+                                            deferred.RareFields.mut().CxxDirectConstructionArguments.push_back(std::move(selector));
                                             // A callee that is itself a free wrapper over a captured call takes a
                                             // function pointer: the callable crosses as `void *`.
-                                            const auto& callableParams = captured.Callable.TypeAndValue.FuncPtrParams;
+                                            const auto& callableParams = captured.Callable.TypeAndValue.Rare.get().FuncPtrParams;
                                             if (std::any_of(callableParams.begin(), callableParams.end(),
                                                     [](const auto& p) { return p.FunctionTypeSignature != nullptr; }))
                                             {
@@ -16676,9 +16744,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                 captured.Callable.TypeAndValue = LLVMBackend::TypeAndValue{
                                                     .TypeName = "void", .Pointer = true, .PointerDepth = 1 };
                                             }
-                                            deferred.CxxDirectConstructionArguments.push_back(std::move(captured.Callable));
+                                            deferred.RareFields.mut().CxxDirectConstructionArguments.push_back(std::move(captured.Callable));
                                             for (auto& argument : captured.Arguments)
-                                                deferred.CxxDirectConstructionArguments.push_back(std::move(argument));
+                                                deferred.RareFields.mut().CxxDirectConstructionArguments.push_back(std::move(argument));
                                             return deferred;
                                         }
                                         if (unboundCxxTypeDefault)
@@ -16701,7 +16769,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                     deferredPlaceGuard && !deferredByValueSlot))
                                                 return LLVMBackend::NamedVariable{};
                                             deferred.CxxCopyBySibling = deferredCopyBySibling
-                                                && !deferred.CxxPlaceGuardType.empty();
+                                                && !deferred.RareFields.get().CxxPlaceGuardType.empty();
                                             return deferred;
                                         }
                                         if (ctorRefTernary)
@@ -16754,8 +16822,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     const bool byValueTempField = argNV.FromOwningTempField
                                         && argNV.OwningTempParent;
                                     const std::vector<llvm::Value*> keepAliveOwners = tempOwners.empty()
-                                            && argNV.MoveTempStructAlloca != nullptr
-                                        ? std::vector<llvm::Value*>{ argNV.MoveTempStructAlloca }
+                                            && argNV.RarePtrs.get().MoveTempStructAlloca != nullptr
+                                        ? std::vector<llvm::Value*>{ argNV.RarePtrs.get().MoveTempStructAlloca }
                                         : tempOwners;
                                     const bool sourceMayYieldRawPointer = argNV.TypeAndValue.Pointer
                                         || Compiler(ctx)->IsCoreUniqueType(argNV.TypeAndValue.TypeName);
@@ -16859,7 +16927,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             || funcSym->UniqueName.starts_with("__cflat_free_"))
                                         && ((!argNV.IsRvalue && !argNV.IsExplicitMove) || cxxEarlyMove)
                                         && argNV.Storage != nullptr
-                                        && !argNV.IsCxxDirectConstruction && argNV.CxxClosureSignature.empty()
+                                        && !argNV.IsCxxDirectConstruction && argNV.RareFields.get().CxxClosureSignature.empty()
                                         && !argNV.TypeAndValue.Pointer && argNV.TypeAndValue.PointerDepth == 0
                                         && !argNV.TypeAndValue.IsInterface
                                         && Compiler(ctx)->IsCxxRecord(argNV.TypeAndValue.TypeName)
@@ -16998,7 +17066,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             LogErrorContext(namedArgument, refusal);
                                         // A wrapped CFlat closure: build the std::function temporary
                                         // from its owning __cflat_closure<> here.
-                                        if (!argNV.CxxClosureSignature.empty())
+                                        if (!argNV.RareFields.get().CxxClosureSignature.empty())
                                         {
                                             std::string conversionRefusal;
                                             if (Compiler(ctx)->ConvertThroughCxxConvertingCtor(
@@ -17061,29 +17129,34 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     argVar.CxxFunctionReferenceStorageIsCode =
                                         argNV.CxxFunctionReferenceStorageIsCode;
                                     argVar.ArithNarrowWidth = argNV.ArithNarrowWidth;
-                                    argVar.AddressedUniqueSlot = argNV.AddressedUniqueSlot;
-                                    argVar.AddressedUniqueTypeName = argNV.AddressedUniqueTypeName;
+                                    if (argNV.RarePtrs.engaged() || argVar.RarePtrs.engaged()) argVar.RarePtrs.mut().AddressedUniqueSlot = argNV.RarePtrs.get().AddressedUniqueSlot;
+                                    if (argNV.RareFields.engaged() || argVar.RareFields.engaged())
+                                        argVar.RareFields.mut().AddressedUniqueTypeName = argNV.RareFields.get().AddressedUniqueTypeName;
                                     argVar.IsTopLevelConst = argNV.IsTopLevelConst;
                                     argVar.IsCxxDirectConstruction = argNV.IsCxxDirectConstruction;
                                     argVar.CxxDirectConstructionUsesBraces =
                                         argNV.CxxDirectConstructionUsesBraces;
-                                    argVar.CxxDirectConstructionType = argNV.CxxDirectConstructionType;
-                                    argVar.CxxDirectConstructionArguments =
-                                        argNV.CxxDirectConstructionArguments;
-                                    argVar.CxxDeferredTernaryShape = argNV.CxxDeferredTernaryShape;
-                                    argVar.CxxPlaceGuardType = argNV.CxxPlaceGuardType;
+                                    if (argNV.RareFields.engaged() || argVar.RareFields.engaged())
+                                        argVar.RareFields.mut().CxxDirectConstructionType = argNV.RareFields.get().CxxDirectConstructionType;
+                                    if (argNV.RareFields.engaged() || argVar.RareFields.engaged())
+                                        argVar.RareFields.mut().CxxDirectConstructionArguments =
+                                            argNV.RareFields.get().CxxDirectConstructionArguments;
+                                    if (argNV.RareFields.engaged() || argVar.RareFields.engaged())
+                                        argVar.RareFields.mut().CxxDeferredTernaryShape = argNV.RareFields.get().CxxDeferredTernaryShape;
+                                    if (argNV.RareFields.engaged() || argVar.RareFields.engaged())
+                                        argVar.RareFields.mut().CxxPlaceGuardType = argNV.RareFields.get().CxxPlaceGuardType;
                                     argVar.CxxCopyBySibling = argNV.CxxCopyBySibling;
-                                    argVar.CxxEarlyCopyDecision = argNV.CxxEarlyCopyDecision;
-                                    argVar.CxxEarlyCopySlot = argNV.CxxEarlyCopySlot;
-                                    argVar.CxxEarlyCopyJoin = argNV.CxxEarlyCopyJoin;
+                                    if (argNV.RarePtrs.engaged() || argVar.RarePtrs.engaged()) argVar.RarePtrs.mut().CxxEarlyCopyDecision = argNV.RarePtrs.get().CxxEarlyCopyDecision;
+                                    if (argNV.RarePtrs.engaged() || argVar.RarePtrs.engaged()) argVar.RarePtrs.mut().CxxEarlyCopySlot = argNV.RarePtrs.get().CxxEarlyCopySlot;
+                                    if (argNV.RarePtrs.engaged() || argVar.RarePtrs.engaged()) argVar.RarePtrs.mut().CxxEarlyCopyJoin = argNV.RarePtrs.get().CxxEarlyCopyJoin;
                                     argVar.CxxEarlyCopyRequiredByLaterWrite = argNV.CxxEarlyCopyRequiredByLaterWrite;
                                     argVar.CxxEarlyCopyHeuristicByLaterCall = argNV.CxxEarlyCopyHeuristicByLaterCall;
                                     argVar.FromOwningTempField = argNV.FromOwningTempField;
                                     argVar.OwningTempParent = argNV.OwningTempParent;
                                     argVar.MovableTempField = argNV.MovableTempField;
-                                    argVar.MoveTempStructAlloca = argNV.MoveTempStructAlloca;
-                                    argVar.MoveTempStructType = argNV.MoveTempStructType;
-                                    argVar.MoveTempFieldIndex = argNV.MoveTempFieldIndex;
+                                    if (argNV.RarePtrs.engaged() || argVar.RarePtrs.engaged()) argVar.RarePtrs.mut().MoveTempStructAlloca = argNV.RarePtrs.get().MoveTempStructAlloca;
+                                    if (argNV.RarePtrs.engaged() || argVar.RarePtrs.engaged()) argVar.RarePtrs.mut().MoveTempStructType = argNV.RarePtrs.get().MoveTempStructType;
+                                    if (argNV.RarePtrs.engaged() || argVar.RarePtrs.engaged()) argVar.RarePtrs.mut().MoveTempFieldIndex = argNV.RarePtrs.get().MoveTempFieldIndex;
 
                                     if (argName)
                                         argVar.TypeAndValue.VariableName = argName->getText();
@@ -17094,7 +17167,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     argVar.IsCxxMacroGlobal = argNV.IsCxxMacroGlobal;
                                     argVar.IsCxxNullIntegerMacro = argNV.IsCxxNullIntegerMacro;
                                     argVar.IsCxxMacroJoin = argNV.IsCxxMacroJoin;
-                                    argVar.CxxFoldedConstGlobal = argNV.CxxFoldedConstGlobal;
+                                    if (argNV.RarePtrs.engaged() || argVar.RarePtrs.engaged()) argVar.RarePtrs.mut().CxxFoldedConstGlobal = argNV.RarePtrs.get().CxxFoldedConstGlobal;
                                     argVar.IsDataNullCast = argNV.IsDataNullCast;
                                     argVar.TernaryTempAlreadyRegistered = argNV.TernaryTempAlreadyRegistered;
                                     argVar.ConditionalMoveSources = argNV.ConditionalMoveSources;
@@ -17112,15 +17185,16 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     argVar.MovePathHasDynamicIndex = argNV.MovePathHasDynamicIndex;
                                     argVar.FieldPathText = argNV.FieldPathText;
                                     argVar.FieldPathRoot = argNV.FieldPathRoot;
-                                    argVar.NullConditionalBorrowStorage = argNV.NullConditionalBorrowStorage;
+                                    if (argNV.RarePtrs.engaged() || argVar.RarePtrs.engaged()) argVar.RarePtrs.mut().NullConditionalBorrowStorage = argNV.RarePtrs.get().NullConditionalBorrowStorage;
                                     argVar.IsNullConditionalOwningValue = argNV.IsNullConditionalOwningValue;
                                     argVar.MovedFields = argNV.MovedFields;
                                     // Propagate storage and ownership so move-param zeroing works at the call site.
                                     argVar.Storage = argNV.Storage;
                                     // A bitfield lvalue has no Storage: keep its word so a non-const reference refuses it.
-                                    argVar.BitfieldStorage = argNV.BitfieldStorage;
+                                    if (argNV.RarePtrs.engaged() || argVar.RarePtrs.engaged()) argVar.RarePtrs.mut().BitfieldStorage = argNV.RarePtrs.get().BitfieldStorage;
                                     argVar.IsStaticLocal = argNV.IsStaticLocal;
-                                    argVar.MoveSourcePathKey = argNV.MoveSourcePathKey;
+                                    if (argNV.RareFields.engaged() || argVar.RareFields.engaged())
+                                        argVar.RareFields.mut().MoveSourcePathKey = argNV.RareFields.get().MoveSourcePathKey;
                                     argVar.IsOwning = argNV.IsOwning;
                                     argVar.OwnsInterfaceBox = argNV.OwnsInterfaceBox;
                                     argVar.IsAdoptable = argNV.IsAdoptable;
@@ -17128,7 +17202,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     argVar.IsOwningStruct = argNV.IsOwningStruct;
                                     argVar.AllocatedByRawNewArray = argNV.AllocatedByRawNewArray;
                                     argVar.IsCoreUniqueRelease = argNV.IsCoreUniqueRelease;
-                                    argVar.RawArrayLength = argNV.RawArrayLength;
+                                    if (argNV.RarePtrs.engaged() || argVar.RarePtrs.engaged()) argVar.RarePtrs.mut().RawArrayLength = argNV.RarePtrs.get().RawArrayLength;
                                     argVar.RawArrayLengthStorage = argNV.RawArrayLengthStorage;
                                     // Explicit 'move' at the call site: drives move-overload selection
                                     // and the borrow-param diagnostic after overload resolution.
@@ -17150,14 +17224,15 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         CxxArgumentLvalueKind(namedArgument->assignmentExpression());
                                     // Syntax lvalue plus a bit-field word (or a join of bit-field arms): no address.
                                     argVar.IsBitfieldLvalue = argVar.CxxLvalueKind == 1
-                                        && (argNV.IsBitfieldLvalue || argNV.BitfieldStorage != nullptr);
+                                        && (argNV.IsBitfieldLvalue || argNV.RarePtrs.get().BitfieldStorage != nullptr);
                                     auto stringLiteral = StringLiteralExpressionValue(
                                         namedArgument->assignmentExpression());
                                     argVar.IsStringLiteral = argNV.IsStringLiteral
                                         || (stringLiteral.has_value() && stringLiteral->IsNarrow);
                                     // Tuple-literal provenance gates element-wise call conversion.
                                     argVar.IsTupleLiteral = argNV.IsTupleLiteral;
-                                    argVar.TupleLiteralElements = argNV.TupleLiteralElements;
+                                    if (argNV.RareFields.engaged() || argVar.RareFields.engaged())
+                                        argVar.RareFields.mut().TupleLiteralElements = argNV.RareFields.get().TupleLiteralElements;
                                     // Propagate over-alignment so a `move` param that would inherit the block
                                     // without its alignment tag is rejected instead of mis-freed.
                                     argVar.AllocAlignment = argNV.AllocAlignment;
@@ -17208,14 +17283,18 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     // signal that this was an array - needed by the funcptr shape gate
                                     // (FunctionPointerShapeOf) to tell `function<T>[N]` from a bare value.
                                     argVar.TypeAndValue.ConstArraySize = argNV.TypeAndValue.ConstArraySize;
-                                    argVar.TypeAndValue.ConstInnerDimensions =
-                                        argNV.TypeAndValue.ConstInnerDimensions;
+                                    if (argNV.TypeAndValue.Rare.engaged() || argVar.TypeAndValue.Rare.engaged())
+                                        argVar.TypeAndValue.Rare.mut().ConstInnerDimensions =
+                                            argNV.TypeAndValue.Rare.get().ConstInnerDimensions;
                                     // A stored 'function<>'/'Lambda<>' argument's SIGNATURE, so the overload
                                     // scorer can reject a function pointer of a disagreeing signature.
                                     // TypeName and IsFunctionPointer are deliberately left alone here.
-                                    argVar.TypeAndValue.FuncPtrReturnTypeName = argNV.TypeAndValue.FuncPtrReturnTypeName;
-                                    argVar.TypeAndValue.FuncPtrReturnAliasSpelling =
-                                        argNV.TypeAndValue.FuncPtrReturnAliasSpelling;
+                                    if (argNV.TypeAndValue.Rare.engaged() || argVar.TypeAndValue.Rare.engaged())
+                                    {
+                                        argVar.TypeAndValue.Rare.mut().FuncPtrReturnTypeName = argNV.TypeAndValue.Rare.get().FuncPtrReturnTypeName;
+                                        argVar.TypeAndValue.Rare.mut().FuncPtrReturnAliasSpelling =
+                                            argNV.TypeAndValue.Rare.get().FuncPtrReturnAliasSpelling;
+                                    }
                                     argVar.TypeAndValue.FuncPtrReturnHasStrippedInnerDimensions =
                                         argNV.TypeAndValue.FuncPtrReturnHasStrippedInnerDimensions;
                                     argVar.TypeAndValue.FuncPtrReturnPointer  = argNV.TypeAndValue.FuncPtrReturnPointer;
@@ -17223,19 +17302,23 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     argVar.TypeAndValue.FuncPtrReturnOwned = argNV.TypeAndValue.FuncPtrReturnOwned;
                                     argVar.TypeAndValue.FuncPtrVariadic = argNV.TypeAndValue.FuncPtrVariadic;
                                     argVar.TypeAndValue.FuncPtrNoPrototype = argNV.TypeAndValue.FuncPtrNoPrototype;
-                                    argVar.TypeAndValue.FuncPtrParams         = argNV.TypeAndValue.FuncPtrParams;
+                                    if (argNV.TypeAndValue.Rare.engaged() || argVar.TypeAndValue.Rare.engaged())
+                                        argVar.TypeAndValue.Rare.mut().FuncPtrParams = argNV.TypeAndValue.Rare.get().FuncPtrParams;
                                     // Propagate bond info so bond-to-move checks work at the call site.
                                     argVar.IsBonded = argNV.IsBonded;
                                     argVar.BondByAddress = argNV.BondByAddress;
-                                    argVar.BondedSources = argNV.BondedSources;
+                                    if (argNV.RareFields.engaged() || argVar.RareFields.engaged())
+                                        argVar.RareFields.mut().BondedSources = argNV.RareFields.get().BondedSources;
                                     argVar.ContainsBondedClosure = argNV.ContainsBondedClosure;
                                     // Propagate lambda capture names: when the lambda arg went through
                                     // postfix processing, the names land on argNV (the line below covers
                                     // the direct-arg path where they arrive via the side-channel instead).
-                                    argVar.LambdaCaptureNames = argNV.LambdaCaptureNames;
+                                    if (argNV.RareFields.engaged() || argVar.RareFields.engaged())
+                                        argVar.RareFields.mut().LambdaCaptureNames = argNV.RareFields.get().LambdaCaptureNames;
                                     // The by-reference names travel with them: a template argument's
                                     // refusal names a move-only capture only when they arrive (T213).
-                                    argVar.LambdaReferenceCaptureNames = argNV.LambdaReferenceCaptureNames;
+                                    if (argNV.RareFields.engaged() || argVar.RareFields.engaged())
+                                        argVar.RareFields.mut().LambdaReferenceCaptureNames = argNV.RareFields.get().LambdaReferenceCaptureNames;
 
                                     // The declared element type, for generic inference only: the
                                     // TypeName below stays empty for primitives on purpose.
@@ -17272,7 +17355,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             argNV.TypeAndValue.TypeName))
                                     {
                                         argVar.TypeAndValue.TypeName = argNV.TypeAndValue.TypeName;
-                                        argVar.TypeAndValue.EnumBacking = argNV.TypeAndValue.EnumBacking;
+                                        if (argNV.TypeAndValue.Rare.engaged() || argVar.TypeAndValue.Rare.engaged())
+                                            argVar.TypeAndValue.Rare.mut().EnumBacking = argNV.TypeAndValue.Rare.get().EnumBacking;
                                         argVar.TypeAndValue.IsScopedEnum = true;
                                     }
                                     // Preserve source literal identity across lowered-width inference.
@@ -17282,11 +17366,12 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     argVar.LiteralSigned = LLVMBackend::LiteralTextHasSign(
                                         namedArgument->assignmentExpression()->getText());
                                     // Preserve unsigned-integer TypeName so Upconvert can choose ZExt over SExt.
-                                    argVar.TypeAndValue.EnumBacking = argNV.TypeAndValue.EnumBacking;
+                                    if (argNV.TypeAndValue.Rare.engaged() || argVar.TypeAndValue.Rare.engaged())
+                                        argVar.TypeAndValue.Rare.mut().EnumBacking = argNV.TypeAndValue.Rare.get().EnumBacking;
                                     // An enum keeps its identity whatever its backing sign (MSVC
                                     // fixes every unscoped C++ enum to int) for the enum-mismatch rule.
                                     if (argNV.TypeAndValue.IsUnsignedInteger() != -1
-                                        || !argNV.TypeAndValue.EnumBacking.empty())
+                                        || !argNV.TypeAndValue.Rare.get().EnumBacking.empty())
                                         argVar.TypeAndValue.TypeName = argNV.TypeAndValue.TypeName;
                                     // A simd argument keeps its element name and lane count, so it
                                     // binds a simd parameter of the same shape (overload gate).
@@ -17386,7 +17471,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     if (lastLambdaType.IsFunctionPointer && argValue != nullptr)
                                     {
                                         argVar.TypeAndValue = lastLambdaType;
-                                        argVar.LambdaCaptureNames = Compiler(ctx)->lastCallLambdaCaptureNames;
+                                        argVar.RareFields.mut().LambdaCaptureNames = Compiler(ctx)->lastCallLambdaCaptureNames;
                                         lastLambdaType = {};
                                         Compiler(ctx)->lastCallLambdaCaptureNames.clear();
                                     }
@@ -17415,7 +17500,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     Compiler(ctx)->EndCastOccurrence(savedCastOcc);
                                     if (argVar.IsUnboundCxxTypeDefault)
                                         unboundTypeDefaultContext = namedArgument;
-                                    arguments.emplace_back(argVar);
+                                    arguments.emplace_back(std::move(argVar));
                                 }
                                 // All pending joins share one candidate set. The helper probes every
                                 // ordinary argument and interface target before it emits any boxing IR.
@@ -17539,9 +17624,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                                                        false, false, true);
                                 if (built != 0)
                                 {
-                                    namedVar = {};
-                                    structVar = {};
-                                    interfaceVar = {};
+                                    namedVar.Reset();
+                                    structVar.Reset();
+                                    interfaceVar.Reset();
                                     clearNamespaceContext();
                                     functionArgCounter++;
                                     if (built < 0) break;
@@ -17573,15 +17658,15 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 evaluateCallArguments();
                             if (cxxCallRefused)
                             {
-                                namedVar = {};
-                                structVar = {};
-                                interfaceVar = {};
+                                namedVar.Reset();
+                                structVar.Reset();
+                                interfaceVar.Reset();
                                 functionArgCounter++;
                                 break;
                             }
                             if (cxxTernaryCallConsumed_)
                             {
-                                namedVar = {};
+                                namedVar.Reset();
                                 namedVar.Primary = cxxTernaryCallResult_;
                                 namedVar.BaseType = cxxTernaryCallResult_ != nullptr
                                     ? cxxTernaryCallResult_->getType() : nullptr;
@@ -17593,8 +17678,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 cxxTernaryCallConsumed_ = false;
                                 cxxTernaryCallResult_ = nullptr;
                                 cxxTernaryCallResultType_ = {};
-                                structVar = {};
-                                interfaceVar = {};
+                                structVar.Reset();
+                                interfaceVar.Reset();
                                 functionArgCounter++;
                                 break;
                             }
@@ -18622,8 +18707,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 namedVar.IsCxxPrvalueTemp = false;
                                 compiler->lastCallReturnType = namedVar.TypeAndValue;
                                 compiler->lastOwningResult = true;
-                                structVar = {};
-                                interfaceVar = {};
+                                structVar.Reset();
+                                interfaceVar.Reset();
                                 clearNamespaceContext();
                                 functionArgCounter++;
                                 break;
@@ -18668,8 +18753,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     deferred.IsRvalue = true;
                                     deferred.IsCxxDirectConstruction = true;
                                     deferred.CxxDirectConstructionUsesBraces = true;
-                                    deferred.CxxDirectConstructionType = functionName;
-                                    deferred.CxxDirectConstructionArguments =
+                                    deferred.RareFields.mut().CxxDirectConstructionType = functionName;
+                                    deferred.RareFields.mut().CxxDirectConstructionArguments =
                                         cxxBraceArguments.front().elements;
                                 }
                                 // A brace element whose arguments cannot cross keeps the eager temp.
@@ -18683,8 +18768,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     callArgumentPostfix.Flush();
                                     RefuseDeferredCxxConstructionNarrowing(deferred, ctx);
                                     namedVar = std::move(deferred);
-                                    structVar = {};
-                                    interfaceVar = {};
+                                    structVar.Reset();
+                                    interfaceVar.Reset();
                                     clearNamespaceContext();
                                     break;
                                 }
@@ -18704,9 +18789,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     deferred.TypeAndValue.TypeName = functionName;
                                     deferred.IsRvalue = true;
                                     deferred.IsCxxDirectConstruction = true;
-                                    deferred.CxxDirectConstructionType = functionName;
+                                    deferred.RareFields.mut().CxxDirectConstructionType = functionName;
                                     // Constructor operands were evaluated into argVar.Primary at their source positions.
-                                    deferred.CxxDirectConstructionArguments = arguments;
+                                    deferred.RareFields.mut().CxxDirectConstructionArguments = arguments;
                                 }
                                 // A brace element whose arguments cannot cross keeps the eager temp.
                                 // RVMOVE r2: a deferred spelling copies a `move x` scalar; keep it eager.
@@ -18719,8 +18804,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     callArgumentPostfix.Flush();
                                     RefuseDeferredCxxConstructionNarrowing(deferred, ctx);
                                     namedVar = std::move(deferred);
-                                    structVar = {};
-                                    interfaceVar = {};
+                                    structVar.Reset();
+                                    interfaceVar.Reset();
                                     clearNamespaceContext();
                                     break;
                                 }
@@ -18792,7 +18877,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 cxxBraceArguments.clear();
                                 if (!useDirectSret && compiler->IsForeignNontrivialCxxClass(functionName))
                                     compiler->RegisterOwnedStructTemp(slot, functionName);
-                                namedVar = {};
+                                namedVar.Reset();
                                 namedVar.Primary = compiler->CreateLoad(slot);
                                 namedVar.Storage = slot;
                                 namedVar.BaseType = objectType;
@@ -18805,8 +18890,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         || (compiler->IsCxxTriviallyCopyableRecord(functionName)
                                             && compiler->CxxMovePickNeedsClang(functionName)));
                                 compiler->lastOwningResult = true;
-                                structVar = {};
-                                interfaceVar = {};
+                                structVar.Reset();
+                                interfaceVar.Reset();
                                 // The class spelling qualified the constructor call, but the
                                 // following postfix link must resolve against this temporary as
                                 // an object (`T(args).member`), not as `T.member` in a namespace.
@@ -18855,7 +18940,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             ? arg.InferSourceTypeName.get() : ctorTypes.back().TypeName;
                                     // VOLREF: a depth-2 pointer keeps no TypeName; its refusal names it from here.
                                     if (ctorTypes.back().TypeName.empty() && ctorTypes.back().Pointer)
-                                        ctorTypes.back().CxxSpellingHint = arg.InferSourceTypeName;
+                                        if (!arg.InferSourceTypeName.empty() || ctorTypes.back().Rare.engaged())
+                                            ctorTypes.back().Rare.mut().CxxSpellingHint = arg.InferSourceTypeName.get();
                                 }
                                 std::string why;
                                 if (const std::string cvError = compiler->CxxCtorConstScalarReferenceError(
@@ -19094,7 +19180,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         if (!useDirectSret
                                             && compiler->IsForeignNontrivialCxxClass(functionName))
                                             compiler->RegisterOwnedStructTemp(slot, functionName);
-                                        namedVar = {};
+                                        namedVar.Reset();
                                         namedVar.Primary = compiler->CreateLoad(slot);
                                         namedVar.Storage = slot;
                                         namedVar.BaseType = objectType;
@@ -19109,7 +19195,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     else if (bodyRefused)
                                     {
                                         LogErrorContext(ctx, wrapperError);
-                                        namedVar = {};
+                                        namedVar.Reset();
                                     }
                                     else
                                     {
@@ -19122,7 +19208,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         LogErrorContext(primaryCtx, why.starts_with("no overload of '")
                                             ? why : std::format("C++ class '{}' {}",
                                                 compiler->DisplayCxxClassName(functionName), why));
-                                        namedVar = {};
+                                        namedVar.Reset();
                                     }
                                 }
                                 else if (ctor == nullptr)
@@ -19130,7 +19216,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     LogErrorContext(primaryCtx, why.starts_with("no overload of '")
                                         ? why : std::format("C++ class '{}' {}",
                                             compiler->DisplayCxxClassName(functionName), why));
-                                    namedVar = {};
+                                    namedVar.Reset();
                                 }
                                 else if (const std::string refusal =
                                              compiler->CxxConstructorBodyRefusalError(ctor);
@@ -19138,7 +19224,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 {
                                     // The listed pick is called directly and its body failed.
                                     LogErrorContext(ctx, refusal);
-                                    namedVar = {};
+                                    namedVar.Reset();
                                 }
                                 else
                                 {
@@ -19202,7 +19288,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         compiler->pendingCxxSretReturn_ = false;
                                         callArgumentPostfix.Flush();
                                         braceArgumentUnwind.Release();
-                                        namedVar = {};
+                                        namedVar.Reset();
                                         namedVar.Primary = compiler->CreateLoad(slot);
                                         namedVar.Storage = slot;
                                         namedVar.BaseType = objectType;
@@ -19232,7 +19318,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         if (!useDirectSret
                                             && compiler->IsForeignNontrivialCxxClass(functionName))
                                             compiler->RegisterOwnedStructTemp(slot, functionName);
-                                        namedVar = {};
+                                        namedVar.Reset();
                                         namedVar.Primary = compiler->CreateLoad(slot);
                                         namedVar.Storage = slot;
                                         namedVar.BaseType = objectType;
@@ -19244,8 +19330,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         compiler->lastOwningResult = true;
                                     }
                                 }
-                                structVar = {};
-                                interfaceVar = {};
+                                structVar.Reset();
+                                interfaceVar.Reset();
                                 // Leave qualified-name mode after materializing `T(args)`, so the
                                 // next `.`/`->` link uses the temporary receiver storage.
                                 clearNamespaceContext();
@@ -19326,7 +19412,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         b->CreateBr(mergeBB);
 
                                         compiler->SwitchToBlock(mergeBB);
-                                        namedVar = {};
+                                        namedVar.Reset();
                                         namedVar.Primary = b->CreateLoad(resSD.StructType, resAlloca);
                                         namedVar.BaseType = resSD.StructType;
                                         namedVar.TypeAndValue.TypeName = resultHr;
@@ -19343,7 +19429,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 else
                                 {
                                     auto argVals = buildWinrtArgVals();
-                                    namedVar = {};
+                                    namedVar.Reset();
                                     std::string winrtResultType;
                                     bool winrtResultPtr = false;
                                     callArgumentPostfix.Flush();
@@ -19424,8 +19510,11 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 // nxt()'s result below, not the stale pre-call receiver type.
                                 if (namedVar.Primary)
                                     namedVar.TypeAndValue = Compiler(ctx)->lastCallReturnType;
-                                namedVar.CxxClosureLenders = std::move(
-                                    Compiler(ctx)->lastCallCxxClosureLenders_);
+                                auto closureLenders = std::move(Compiler(ctx)->lastCallCxxClosureLenders_);
+                                if (!closureLenders.empty())
+                                    namedVar.RareFields.mut().CxxClosureLenders = std::move(closureLenders);
+                                else if (namedVar.RareFields.engaged())
+                                    namedVar.RareFields.mut().CxxClosureLenders.clear();
                                 if (!namespaceContext.empty()
                                     && Compiler(ctx)->IsDataStructure(namespaceContext)
                                     && Compiler(ctx)->ResolveTypeAlias(namespaceContext)
@@ -19438,14 +19527,15 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             namedVar.TypeAndValue.TypeName) != nullptr))
                                 {
                                     namedVar.IsBonded = true;
-                                    namedVar.BondedSources = structVar.BondedSources;
+                                    if (structVar.RareFields.engaged() || namedVar.RareFields.engaged())
+                                        namedVar.RareFields.mut().BondedSources = structVar.RareFields.get().BondedSources;
                                     Compiler(ctx)->lastCallIsBonded = true;
-                                    Compiler(ctx)->lastCallBondedSources = structVar.BondedSources;
+                                    Compiler(ctx)->lastCallBondedSources = structVar.RareFields.get().BondedSources;
                                     Compiler(ctx)->RegisterBondedValue(
-                                        namedVar.Primary, structVar.BondedSources);
+                                        namedVar.Primary, structVar.RareFields.get().BondedSources);
                                 }
-                                structVar = {};
-                                interfaceVar = {};
+                                structVar.Reset();
+                                interfaceVar.Reset();
                             }
                             else
                             {
@@ -19489,7 +19579,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         || local.Storage != nullptr || local.Primary != nullptr
                                         || !local.TypeAndValue.TypeName.empty()
                                         || field.Storage != nullptr || field.Primary != nullptr
-                                        || field.BitfieldStorage != nullptr;
+                                        || field.RarePtrs.get().BitfieldStorage != nullptr;
                                     if (!hasLexicalValue)
                                     {
                                         methodOwner = LexicalAggregateMemberOwner(
@@ -19896,7 +19986,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 if (implicitReceiverMethodInstantiated)
                                 {
                                     arguments.insert(arguments.begin(), implicitCallReceiver);
-                                    implicitCallReceiver = {};
+                                    implicitCallReceiver.Reset();
                                 }
                                 if (!genericCallRefusal.empty())
                                 {
@@ -19998,8 +20088,11 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 // so that subsequent member access (->field) can resolve the struct.
                                 if (namedVar.Primary)
                                     namedVar.TypeAndValue = Compiler(primaryCtx)->lastCallReturnType;
-                                namedVar.CxxClosureLenders = std::move(
-                                    Compiler(primaryCtx)->lastCallCxxClosureLenders_);
+                                auto closureLenders = std::move(Compiler(primaryCtx)->lastCallCxxClosureLenders_);
+                                if (!closureLenders.empty())
+                                    namedVar.RareFields.mut().CxxClosureLenders = std::move(closureLenders);
+                                else if (namedVar.RareFields.engaged())
+                                    namedVar.RareFields.mut().CxxClosureLenders.clear();
                                 if (!namespaceContext.empty()
                                     && Compiler(primaryCtx)->IsDataStructure(namespaceContext)
                                     && Compiler(primaryCtx)->ResolveTypeAlias(namespaceContext)
@@ -20015,33 +20108,34 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             namedVar.TypeAndValue.TypeName) != nullptr))
                                 {
                                     namedVar.IsBonded = true;
-                                    namedVar.BondedSources = structVar.BondedSources;
+                                    if (structVar.RareFields.engaged() || namedVar.RareFields.engaged())
+                                        namedVar.RareFields.mut().BondedSources = structVar.RareFields.get().BondedSources;
                                     Compiler(primaryCtx)->lastCallIsBonded = true;
-                                    Compiler(primaryCtx)->lastCallBondedSources = structVar.BondedSources;
+                                    Compiler(primaryCtx)->lastCallBondedSources = structVar.RareFields.get().BondedSources;
                                     Compiler(primaryCtx)->RegisterBondedValue(
-                                        namedVar.Primary, structVar.BondedSources);
+                                        namedVar.Primary, structVar.RareFields.get().BondedSources);
                                 }
                                 // A primitive result has no aggregate classifier: clear the previous
                                 // receiver, else `box.get().toString()` reuses `box` as the receiver.
-                                structVar = {};
-                                interfaceVar = {};
+                                structVar.Reset();
+                                interfaceVar.Reset();
                             }
 
                             if (namedVar.TypeAndValue.IsInterface)
                             {
                                 interfaceVar = namedVar;
-                                structVar = {};
+                                structVar.Reset();
                             }
                             else if (namedVar.BaseType && namedVar.BaseType->isStructTy())
                             {
                                 structVar = namedVar;
-                                interfaceVar = {};
+                                interfaceVar.Reset();
                             }
                             else if (!namedVar.TypeAndValue.TypeName.empty() && namedVar.TypeAndValue.Pointer
                                      && Compiler(primaryCtx)->GetDataStructure(namedVar.TypeAndValue.TypeName).StructType != nullptr)
                             {
                                 structVar = namedVar;
-                                interfaceVar = {};
+                                interfaceVar.Reset();
                             }
                         }
 
@@ -20139,7 +20233,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                             fieldAddress->addIncoming(liveFieldStorage, accessPred);
                             fieldAddress->addIncoming(llvm::ConstantPointerNull::get(
                                 llvm::cast<llvm::PointerType>(liveFieldStorage->getType())), nullPred);
-                            namedVar.NullConditionalBorrowStorage = fieldAddress;
+                            namedVar.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::NullConditionalBorrowStorage, fieldAddress);
                             namedVar.IsNullConditionalOwningValue =
                                 compiler->IsDataStructure(namedVar.TypeAndValue.TypeName)
                                 && !compiler->IsCxxRecord(namedVar.TypeAndValue.TypeName)
@@ -20165,7 +20259,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         compiler->SwitchToBlock(ncChainNullBlock);
                         compiler->CreateJump(resumeBlock);
                         compiler->SwitchToBlock(resumeBlock);
-                        namedVar = {};
+                        namedVar.Reset();
                     }
                 }
 
@@ -21264,7 +21358,7 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
         // `Lambda<void()>` to every TypeName check below. A target spelling a pointer
         // (`using VP = void*`) is left alone - Pointer rides a separate field here.
         LLVMBackend::TypeAndValue returnType;
-        returnType.TypeName = lambdaExpectedType.FuncPtrReturnTypeName;
+        returnType.TypeName = lambdaExpectedType.Rare.get().FuncPtrReturnTypeName;
         if (std::string resolved = compiler->ResolveTypeAlias(returnType.TypeName);
             resolved.find('*') == std::string::npos)
             returnType.TypeName = resolved;
@@ -21556,11 +21650,11 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
         // Fewer parameters than a bound slot: the slot's extra arguments get ignored pads, so the
         // env stays the last argument. The pads mirror the slot's own parameter flags.
         const bool padSlotArgs = slotSignature.IsFunctionPointer && !boundAsCallArgument
-            && params.size() < slotSignature.FuncPtrParams.size();
+            && params.size() < slotSignature.Rare.get().FuncPtrParams.size();
         if (padSlotArgs)
-            for (size_t i = params.size(); i < slotSignature.FuncPtrParams.size(); i++)
+            for (size_t i = params.size(); i < slotSignature.Rare.get().FuncPtrParams.size(); i++)
             {
-                auto pad = compiler->FuncPtrParamAsTypeAndValue(slotSignature.FuncPtrParams[i], i);
+                auto pad = compiler->FuncPtrParamAsTypeAndValue(slotSignature.Rare.get().FuncPtrParams[i], i);
                 pad.VariableName = "__pad_" + std::to_string(i);
                 allParams.push_back(pad);
             }
@@ -21852,7 +21946,7 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
         // The call signature still rides FuncPtrReturnTypeName/FuncPtrParams; GetType keys off
         // IsFunctionPointer before TypeName, so the closure fat type is still emitted.
         tv.TypeName = "__closure_fat_ptr";
-        tv.FuncPtrReturnTypeName = slotReturnName;
+        if (!slotReturnName.empty() || tv.Rare.engaged()) tv.Rare.mut().FuncPtrReturnTypeName = slotReturnName;
         tv.FuncPtrReturnPointer  = returnType.Pointer;
         tv.FuncPtrReturnOwned = returnType.IsMove;
         tv.FuncPtrReturnAlias = returnType.IsAlias;
@@ -21882,7 +21976,7 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
             fp.IsMove = p.IsMove;
             fp.IsPointeeConst = (fp.ConstMask & 1) != 0;
             fp.IsAlias = Compiler(ctx)->ParameterIsAliasByPointer(p);
-            tv.FuncPtrParams.push_back(fp);
+            tv.Rare.mut().FuncPtrParams.push_back(fp);
         }
         // Bound literals use the named-function bind rule on the user arity (fewer legal, more or
         // other types refused). Call arguments and IIFEs skip it; pads join tv after the check.
@@ -21891,8 +21985,8 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
                 !why.empty())
                 compiler->LogRawError(why);
         if (padSlotArgs)
-            for (size_t i = params.size(); i < slotSignature.FuncPtrParams.size(); i++)
-                tv.FuncPtrParams.push_back(slotSignature.FuncPtrParams[i]);
+            for (size_t i = params.size(); i < slotSignature.Rare.get().FuncPtrParams.size(); i++)
+                tv.Rare.mut().FuncPtrParams.push_back(slotSignature.Rare.get().FuncPtrParams[i]);
 
         // Build closure fat struct {invoker_as_i8ptr, env_as_i8ptr_or_null}. The env is the
         // tagged heap-env pointer (Option A); null for a non-capturing lambda.
@@ -21946,12 +22040,12 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
         // the compiler-level side-channel since only the value survives into the arg list.
         for (const auto& cap : captures)
         {
-            result.LambdaCaptureNames.push_back(cap.Name);
+            result.RareFields.mut().LambdaCaptureNames.push_back(cap.Name);
             if (cap.ByReference && !cap.SourceIsStaticLocal)
-                result.LambdaReferenceCaptureNames.push_back(cap.Name);
+                result.RareFields.mut().LambdaReferenceCaptureNames.push_back(cap.Name);
         }
-        compiler->lastCallLambdaCaptureNames = result.LambdaCaptureNames;
-        compiler->lastLambdaReferenceCaptureNames = result.LambdaReferenceCaptureNames;
+        compiler->lastCallLambdaCaptureNames = result.RareFields.get().LambdaCaptureNames;
+        compiler->lastLambdaReferenceCaptureNames = result.RareFields.get().LambdaReferenceCaptureNames;
 
         // Phase 6: Bond tracking - reference-captured variables are held by pointer.
         // The lambda borrows stack addresses that cannot outlive their source scope.
@@ -21972,7 +22066,7 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
             if (cap.ByReference)
             {
                 result.IsBonded = true;
-                result.BondedSources.push_back(cap.Name);
+                result.RareFields.mut().BondedSources.push_back(cap.Name);
             }
         }
         if (result.IsBonded)
@@ -21983,7 +22077,7 @@ LLVMBackend::NamedVariable MainListener::ParseLambdaExpression(CFlatParser::Lamb
             result.BondByAddress              = true;
             compiler->lastCallIsBonded        = true;
             compiler->lastCallBondByAddress   = true;
-            compiler->lastCallBondedSources   = result.BondedSources;
+            compiler->lastCallBondedSources   = result.RareFields.get().BondedSources;
         }
 
         return result;
@@ -22241,7 +22335,7 @@ LLVMBackend::NamedVariable MainListener::ParseTupleExpression(CFlatParser::Tuple
                 const auto& field = expectedFields[i];
                 const bool plainValue = !field.Pointer && !field.ElemPointer && !field.IsAlias
                     && !field.IsArrayView && !field.IsUnique && field.ConstArraySize == 0
-                    && field.ConstInnerDimensions.empty() && !field.IsFunctionPointer;
+                    && field.Rare.get().ConstInnerDimensions.empty() && !field.IsFunctionPointer;
                 if (plainValue && compiler->IsForeignNontrivialCxxClass(field.TypeName))
                 {
                     inPlaceElement[i] = true;
@@ -22720,7 +22814,8 @@ LLVMBackend::NamedVariable MainListener::ParseTupleExpression(CFlatParser::Tuple
         result.Primary = compiler->builder->CreateLoad(structType, alloca);
         result.TypeAndValue = tupleType;
         result.IsTupleLiteral = true;
-        result.TupleLiteralElements = std::move(tupleLiteralElements);
+        if (!tupleLiteralElements.empty())
+            result.RareFields.mut().TupleLiteralElements = std::move(tupleLiteralElements);
         if (inPlaceStage != nullptr)
         {
             // Published like a lowered in-place call result: the declaration adopts the stage as
@@ -23008,7 +23103,7 @@ llvm::Value* MainListener::ParseElementExpression(CFlatParser::ElementExpression
         lastParenExprOwningStructName.clear();
         lastParenExprFieldName.clear();
         lastParenExprCallerName.clear();
-        lastParenExprNamed = {};
+        lastParenExprNamed.Reset();
         lastParenExprNamed.IsAdoptable = true;
 
         // Launder ownership: the result is an unowned-by-tracker heap pointer the
@@ -23050,9 +23145,9 @@ LLVM_ATTRIBUTE_NOINLINE void MainListener::ComposeMovableTempField(
 {
         if (!source.MovableTempField) return;
         auto* backend = Compiler(ctx);
-        llvm::Type* parentType = source.MoveTempStructType;
-        llvm::Value* parentStorage = source.MoveTempStructAlloca;
-        llvm::Value* parentIndex = source.MoveTempFieldIndex;
+        llvm::Type* parentType = source.RarePtrs.get().MoveTempStructType;
+        llvm::Value* parentStorage = source.RarePtrs.get().MoveTempStructAlloca;
+        llvm::Value* parentIndex = source.RarePtrs.get().MoveTempFieldIndex;
         if (parentType == nullptr || parentStorage == nullptr || parentIndex == nullptr
             || accessedType == nullptr || fieldIndex == nullptr)
         {
@@ -23091,9 +23186,9 @@ LLVM_ATTRIBUTE_NOINLINE void MainListener::ComposeMovableTempField(
         }
 
         result.MovableTempField = true;
-        result.MoveTempStructAlloca = accessedStorage;
-        result.MoveTempStructType = accessedType;
-        result.MoveTempFieldIndex = fieldIndex;
+        result.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::MoveTempStructAlloca, accessedStorage);
+        result.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::MoveTempStructType, accessedType);
+        result.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::MoveTempFieldIndex, fieldIndex);
 }
 
 // Kept out of the recursive ParsePostfixExpression frame: a NamedVariable local there costs
@@ -24000,11 +24095,11 @@ LLVMBackend::NamedVariable MainListener::ParseIdentifier(antlr4::tree::TerminalN
                             if (!hasResolvedBaseType || !fixedArray)
                                 return false;
                             resolvedBaseType.ConstArraySize =
-                                resolvedBaseType.ConstInnerDimensions.empty() ? 0
-                                    : resolvedBaseType.ConstInnerDimensions.front();
-                            if (!resolvedBaseType.ConstInnerDimensions.empty())
-                                resolvedBaseType.ConstInnerDimensions.erase(
-                                    resolvedBaseType.ConstInnerDimensions.begin());
+                                resolvedBaseType.Rare.get().ConstInnerDimensions.empty() ? 0
+                                    : resolvedBaseType.Rare.get().ConstInnerDimensions.front();
+                            if (!resolvedBaseType.Rare.get().ConstInnerDimensions.empty())
+                                resolvedBaseType.Rare.mut().ConstInnerDimensions.erase(
+                                    resolvedBaseType.Rare.get().ConstInnerDimensions.begin());
                         }
                         else if (tokenType == CFlatParser::Dot)
                         {
@@ -24300,7 +24395,7 @@ LLVMBackend::NamedVariable MainListener::ParseIdentifier(antlr4::tree::TerminalN
         }
 
         auto memberVar = compiler->GetMemberVariable(name);
-        if (memberVar.Storage != nullptr || memberVar.BitfieldStorage != nullptr)
+        if (memberVar.Storage != nullptr || memberVar.RarePtrs.get().BitfieldStorage != nullptr)
         {
             const auto thisVar = compiler->GetThisPointer();
             const std::string& thisType = thisVar.TypeAndValue.TypeName;
@@ -24308,7 +24403,7 @@ LLVMBackend::NamedVariable MainListener::ParseIdentifier(antlr4::tree::TerminalN
                 && compiler->RejectAmbiguousCxxMemberLookup(thisType, name))
                 return {};
         }
-        if (memberVar.Storage == nullptr && memberVar.BitfieldStorage == nullptr)
+        if (memberVar.Storage == nullptr && memberVar.RarePtrs.get().BitfieldStorage == nullptr)
         {
             auto thisVar = compiler->GetThisPointer();
             auto thisData = compiler->dataStructures.find(thisVar.TypeAndValue.TypeName);
@@ -24326,7 +24421,7 @@ LLVMBackend::NamedVariable MainListener::ParseIdentifier(antlr4::tree::TerminalN
         }
         // A bitfield member carries no addressable Storage - its lvalue is the packed
         // storage word plus mask/shift metadata, so admit it by BitfieldStorage too.
-        if (memberVar.Storage != nullptr || memberVar.BitfieldStorage != nullptr)
+        if (memberVar.Storage != nullptr || memberVar.RarePtrs.get().BitfieldStorage != nullptr)
         {
             if (defaultParamResolutionObserver_)
                 defaultParamResolutionObserver_(memberVar, true);
@@ -24354,11 +24449,16 @@ LLVMBackend::NamedVariable MainListener::ParseIdentifier(antlr4::tree::TerminalN
                 }
             }
             // Lock-set check: self-access inside a struct method.
-            if (!memberVar.TypeAndValue.GuardedBy.empty())
+            if (!memberVar.TypeAndValue.Rare.get().GuardedBy.empty())
             {
-                const std::string& guard = memberVar.TypeAndValue.GuardedBy;
-                if (const LockMode* held = FindHeldGuard({}, guard, &memberVar.GuardLockKey.mut()))
+                const std::string& guard = memberVar.TypeAndValue.Rare.get().GuardedBy;
+                std::string matchedGuardKey;
+                if (const LockMode* held = FindHeldGuard({}, guard, &matchedGuardKey))
+                {
+                    if (!matchedGuardKey.empty())
+                        memberVar.RareFields.mut().GuardLockKey = std::move(matchedGuardKey);
                     (void)held;
+                }
                 else
                     LogErrorContext(node, std::format(
                         "Field '{}' is guarded by '{}': must hold '{}' before accessing it.",
@@ -24415,10 +24515,10 @@ LLVMBackend::NamedVariable MainListener::ParseIdentifier(antlr4::tree::TerminalN
         }
 
         LLVMBackend::TypeAndValue functionDestination = declExpectedType;
-        if (functionDestination.FuncPtrReturnTypeName.empty() && !functionDestination.Pointer)
+        if (functionDestination.Rare.get().FuncPtrReturnTypeName.empty() && !functionDestination.Pointer)
             if (const auto* encoded = compiler->GetEncodedClosureType(functionDestination.TypeName))
                 functionDestination = *encoded;
-        const bool hasFunctionDestination = !functionDestination.FuncPtrReturnTypeName.empty();
+        const bool hasFunctionDestination = !functionDestination.Rare.get().FuncPtrReturnTypeName.empty();
         // A return-block name has no entry point: only a direct call `f(...)` may name it. Any other
         // use (a function-pointer destination, a bare value, `&f`) is refused here, not run as a trap.
         auto refuseReturnBlockValue = [&](const std::string& spelled) -> bool {
@@ -24745,7 +24845,7 @@ LLVMBackend::NamedVariable MainListener::ParseIdentifier(antlr4::tree::TerminalN
                         if (!compiler->IsNativeConstGlobal(globalNV)
                             && !compiler->IsCHeaderStaticGlobal(globalNV.Storage))
                         {
-                            globalNV.CxxFoldedConstGlobal = llvm::dyn_cast<llvm::GlobalVariable>(globalNV.Storage);
+                            globalNV.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::CxxFoldedConstGlobal, llvm::dyn_cast<llvm::GlobalVariable>(globalNV.Storage));
                             globalNV.Storage = nullptr;
                         }
                     }
@@ -24761,7 +24861,7 @@ LLVMBackend::NamedVariable MainListener::ParseIdentifier(antlr4::tree::TerminalN
 
         const std::string genericBase = compiler->ResolveGenericFunctionBase(name);
         if (genericFunctionTemplates.count(genericBase) != 0
-            && !functionDestination.FuncPtrReturnTypeName.empty())
+            && !functionDestination.Rare.get().FuncPtrReturnTypeName.empty())
         {
             // A generic callee is inferred from call arguments by the existing call path. Only
             // a bare primary used as a value takes its type arguments from this destination.
@@ -24787,11 +24887,11 @@ LLVMBackend::NamedVariable MainListener::ParseIdentifier(antlr4::tree::TerminalN
                         && functionDestination.FuncPtrReturnConstMask >= 0
                         && candidate.FuncPtrReturnConstMask != functionDestination.FuncPtrReturnConstMask)
                         return false;
-                    for (size_t i = 0; i < candidate.FuncPtrParams.size(); ++i)
-                        if (candidate.FuncPtrParams[i].ConstMask >= 0
-                            && functionDestination.FuncPtrParams[i].ConstMask >= 0
-                            && candidate.FuncPtrParams[i].ConstMask
-                                != functionDestination.FuncPtrParams[i].ConstMask)
+                    for (size_t i = 0; i < candidate.Rare.get().FuncPtrParams.size(); ++i)
+                        if (candidate.Rare.get().FuncPtrParams[i].ConstMask >= 0
+                            && functionDestination.Rare.get().FuncPtrParams[i].ConstMask >= 0
+                            && candidate.Rare.get().FuncPtrParams[i].ConstMask
+                                != functionDestination.Rare.get().FuncPtrParams[i].ConstMask)
                             return false;
                     return true;
                 };
@@ -25016,7 +25116,7 @@ LLVMBackend::NamedVariable MainListener::ParseIdentifier(antlr4::tree::TerminalN
             while (up != nullptr && RuleAs<CFlatParser::PostfixExpressionContext>(up) == nullptr)
                 up = up->parent;
             auto* call = RuleAs<CFlatParser::PostfixExpressionContext>(up);
-            if (call != nullptr && call->children.size() >= 3 && call->children[1]->getText() == "("
+            if (call != nullptr && call->children.size() >= 3 && PostfixTokenIs(call->children[1], CFlatParser::LeftParen)
                 && call->primaryExpression() != nullptr && call->primaryExpression()->getStart() == node->getSymbol())
                 return {};
         }
@@ -25614,10 +25714,10 @@ void MainListener::RegisterOwningTempReceiver(antlr4::ParserRuleContext* ctx,
  * the declared type - no longer a bit-field, so it takes no bit-field promotion (clang).
  */
 void MainListener::QueueBitfieldIncrement(LLVMBackend::NamedVariable& namedVar, int amount) {
-        PlusPlus[namedVar.BitfieldStorage].BitfieldSteps.push_back({ namedVar.BitfieldStorageType,
+        PlusPlus[namedVar.RarePtrs.get().BitfieldStorage].BitfieldSteps.push_back({ namedVar.RarePtrs.get().BitfieldStorageType,
             namedVar.BitfieldOffset, namedVar.BitfieldWidth, namedVar.TypeAndValue.TypeName == "bool",
             amount });
-        namedVar.BitfieldStorage = nullptr;
+        namedVar.RarePtrs.mut().BitfieldStorage = nullptr;
         namedVar.IsBitfieldLvalue = false;
         namedVar.Storage = nullptr;
         namedVar.CallerName.clear();
@@ -26062,7 +26162,7 @@ bool MainListener::BuildCxxNestedBraceElement(CFlatParser::FieldInitContext* nes
         {
             LLVMBackend::NamedVariable child;
             if (!BuildCxxNestedBraceElement(field, child)) return false;
-            nestedElement.CxxDirectConstructionArguments.push_back(std::move(child));
+            nestedElement.RareFields.mut().CxxDirectConstructionArguments.push_back(std::move(child));
             continue;
         }
         auto* nestedExpression = field->assignmentExpression(0);
@@ -26093,7 +26193,7 @@ bool MainListener::BuildCxxNestedBraceElement(CFlatParser::FieldInitContext* nes
         nestedValue.Primary = nestedPrimary;
         nestedValue.BaseType = nestedPrimary->getType();
         nestedValue.TypeAndValue.VariableName.clear();
-        nestedElement.CxxDirectConstructionArguments.push_back(
+        nestedElement.RareFields.mut().CxxDirectConstructionArguments.push_back(
             std::move(nestedValue));
     }
     return true;

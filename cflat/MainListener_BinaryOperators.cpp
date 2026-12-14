@@ -215,8 +215,8 @@ bool MainListener::CastTypeNameNamesValue(CFlatParser::CastTypeNameContext* type
             return dot != std::string::npos || !compiler->IsKnownTypeName(text);
         if (dot == std::string::npos) return false;
         // A dotted global: a namespace constant (`ns.K`) or an enumerator (`E.v`).
-        if (compiler->GetGlobalVariableNV(text).Storage != nullptr
-            || compiler->GetGlobalVariableNV(compiler->ResolveQualifiedName(text)).Storage != nullptr)
+        if (compiler->GlobalVariableStorage(text) != nullptr
+            || compiler->GlobalVariableStorage(compiler->ResolveQualifiedName(text)) != nullptr)
             return true;
         const std::string owner = text.substr(0, text.rfind('.'));
         if (!compiler->GetEnumBackingType(compiler->ResolveTypeAlias(owner)).empty())
@@ -1056,7 +1056,7 @@ LLVMBackend::TypedValue MainListener::TypedValueOfNamedOperand(LLVMBackend::Name
         result.cxxFunctionReferenceStorageIsCode = namedVar.CxxFunctionReferenceStorageIsCode
             || functionReferenceLvalue;
         result.stackCharBufferBorrow = namedVar.StackCharBufferBorrow;
-        result.stackCharBufferSource = namedVar.StackCharBufferSource;
+        result.stackCharBufferSource = namedVar.RareFields.get().StackCharBufferSource;
         result.stackCharBufferScopeDepth = namedVar.StackCharBufferScopeDepth;
         // A borrowed view-field read (as `r = p->v` sees it) or a join already carrying one.
         if (namedVar.TypeAndValue.IsArrayView && namedVar.IsBorrowed && !namedVar.FieldName.empty()
@@ -1069,12 +1069,12 @@ LLVMBackend::TypedValue MainListener::TypedValueOfNamedOperand(LLVMBackend::Name
             ? namedVar.TypeAndValue.VariableName : namedVar.CallerName.get();
         result.sourceFieldName = namedVar.FieldName.empty() && namedVar.RootIsBorrowedThisField
             ? namedVar.ThisFieldPath : namedVar.FieldName;
-        result.bitfieldStorage = namedVar.BitfieldStorage;
-        result.isBitfieldLvalue = namedVar.IsBitfieldLvalue || namedVar.BitfieldStorage != nullptr;
+        result.bitfieldStorage = namedVar.RarePtrs.get().BitfieldStorage;
+        result.isBitfieldLvalue = namedVar.IsBitfieldLvalue || namedVar.RarePtrs.get().BitfieldStorage != nullptr;
         result.bitfieldPromotion = LLVMBackend::BitfieldArithPromotion(namedVar);
         result.bitfieldReadUnsigned = namedVar.BitfieldUnsigned;
         if (Compiler(ctx)->IsCxxFoldedConstObject(namedVar))
-            result.cxxFoldedConstObject = namedVar.CxxFoldedConstGlobal;
+            result.cxxFoldedConstObject = namedVar.RarePtrs.get().CxxFoldedConstGlobal;
         result.sourceMovePathKey = namedVar.MovePathKey;
         result.sourceMovePathHasDynamicIndex = namedVar.MovePathHasDynamicIndex;
         result.sourceIsElementAccess = namedVar.IsElementAccess;
@@ -1089,7 +1089,7 @@ LLVMBackend::TypedValue MainListener::TypedValueOfNamedOperand(LLVMBackend::Name
             || (namedVar.IsExplicitMove && Compiler(ctx)->IsCxxRecord(namedVar.TypeAndValue.TypeName));
         result.isCxxPrvalueConditional = namedVar.IsCxxPrvalueConditional;
         result.isCxxSameTypeCastCopy = namedVar.IsCxxSameTypeCastCopy;
-        result.cxxRefValueType = namedVar.CxxRefValueType;
+        result.cxxRefValueType = namedVar.RarePtrs.get().CxxRefValueType;
         result.isExplicitMove = namedVar.IsExplicitMove;
         result.isDataNullCast = namedVar.IsDataNullCast;
         result.storage = result.isAlias ? namedVar.Storage : nullptr;
@@ -1105,7 +1105,7 @@ LLVMBackend::TypedValue MainListener::TypedValueOfNamedOperand(LLVMBackend::Name
         result.cxxArithIdentity = namedVar.CxxArithIdentity;
         result.sourceType = namedVar.TypeAndValue;
         result.hasSourceType = true;
-        result.cxxClosureLenders = namedVar.CxxClosureLenders;
+        result.cxxClosureLenders = namedVar.RareFields.get().CxxClosureLenders;
         result.cxxPointeeConst = namedVar.TypeAndValue.PointeeConstBit()
             && namedVar.TypeAndValue.Pointer;
         result.cxxPointeeConstMask = namedVar.TypeAndValue.PointeeConstMask();
@@ -1144,7 +1144,7 @@ void MainListener::OperandPointerDepth(const LLVMBackend::NamedVariable& namedVa
             if (depth == 0 && isPointerValue) depth = tv.ValuePointerDepth();
         }
         // A fixed 1-D `T[N]` of a primitive decays to a `T*` value: the depth is PROVEN at 1.
-        else if (tv.ConstArraySize > 0 && tv.ConstInnerDimensions.empty() && !tv.Pointer
+        else if (tv.ConstArraySize > 0 && tv.Rare.get().ConstInnerDimensions.empty() && !tv.Pointer
                  && !tv.ElemPointer && !tv.IsArrayView && !tv.IsSimd && isPointerValue
                  && LLVMBackend::IsPrimitiveTypeName(tv.TypeName) && tv.TypeName != "void")
             depth = 1;
@@ -2120,25 +2120,25 @@ LLVMBackend::TypedValue MainListener::ParseSpaceshipExpression(
             }
             // A C++ operator<=> returns its code as a bare i8 ABI value; the category is the struct.
             if (ordering->getType()->isIntegerTy() && IsOrderingCategoryName(
-                    compiler->lastCallReturnType.DiagnosticTypeName.get().empty()
+                    compiler->lastCallReturnType.Rare.get().DiagnosticTypeName.empty()
                         ? compiler->lastCallReturnType.TypeName
-                        : compiler->lastCallReturnType.DiagnosticTypeName.get()))
+                        : compiler->lastCallReturnType.Rare.get().DiagnosticTypeName))
             {
-                const std::string category = compiler->lastCallReturnType.DiagnosticTypeName.get().empty()
+                const std::string category = compiler->lastCallReturnType.Rare.get().DiagnosticTypeName.empty()
                     ? compiler->lastCallReturnType.TypeName
-                    : compiler->lastCallReturnType.DiagnosticTypeName.get();
+                    : compiler->lastCallReturnType.Rare.get().DiagnosticTypeName;
                 if (llvm::StructType* shape = OrderingCategoryStruct(compiler, category))
                     if (llvm::Value* wrapped = WrapOrderingCodeLike(*compiler->builder, ordering, shape))
                         ordering = wrapped;
             }
             result.value = ordering;
             result.isRvalue = true;
-            result.sourceTypeName = compiler->lastCallReturnType.DiagnosticTypeName.get().empty()
+            result.sourceTypeName = compiler->lastCallReturnType.Rare.get().DiagnosticTypeName.empty()
                 ? compiler->lastCallReturnType.TypeName
-                : compiler->lastCallReturnType.DiagnosticTypeName.get();
+                : compiler->lastCallReturnType.Rare.get().DiagnosticTypeName;
             result.sourceType = compiler->lastCallReturnType;
-            if (!compiler->lastCallReturnType.DiagnosticTypeName.empty())
-                result.sourceType.mut().TypeName = compiler->lastCallReturnType.DiagnosticTypeName.get();
+            if (!compiler->lastCallReturnType.Rare.get().DiagnosticTypeName.empty())
+                result.sourceType.mut().TypeName = compiler->lastCallReturnType.Rare.get().DiagnosticTypeName;
             result.hasSourceType = !result.sourceTypeName.empty();
             return result;
         }
@@ -2296,7 +2296,7 @@ LLVMBackend::TypedValue MainListener::ParseSpaceshipExpression(
         result.isRvalue = true;
         result.sourceTypeName = orderingType;
         result.sourceType.mut().TypeName = orderingType;
-        result.sourceType.mut().DiagnosticTypeName = orderingType;
+        result.sourceType.mut().Rare.mut().DiagnosticTypeName = orderingType;
         result.hasSourceType = true;
         compiler->lastCallReturnType = result.sourceType;
         return result;
@@ -3386,7 +3386,7 @@ LLVMBackend::TypedValue MainListener::ParseShiftExpression(CFlatParser::ShiftExp
                 early.IsExplicitMove = true;
                 early.TypeAndValue.TypeName = cls;
                 if (compiler->EmitCxxEarlyArgumentCopy(early, cls, true, false, true)
-                    && early.CxxEarlyCopySlot != nullptr)
+                    && early.RarePtrs.get().CxxEarlyCopySlot != nullptr)
                 {
                     earlyMoveStorage = storage;
                     compiler->cxxOperatorEarlyMoves_[storage] = early;
@@ -3520,15 +3520,15 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
             // A decayed 2-D flexible member is a pointer to its row: step and divide by the row.
             auto IsPointerToRow = [](const auto& operand) {
                 return operand.hasSourceType && operand.sourceType.get().Pointer
-                    && !operand.sourceType.get().ConstInnerDimensions.empty();
+                    && !operand.sourceType.get().Rare.get().ConstInnerDimensions.empty();
             };
             auto PointerRowType = [&](const auto& operand) {
                 auto rowType = operand.sourceType.get();
                 rowType.Pointer = false;
                 rowType.ElemPointer = false;
                 rowType.PointerDepth = 0;
-                rowType.ConstArraySize = rowType.ConstInnerDimensions.get().front();
-                rowType.ConstInnerDimensions.mut().erase(rowType.ConstInnerDimensions.get().begin());
+                rowType.ConstArraySize = rowType.Rare.get().ConstInnerDimensions.front();
+                rowType.Rare.mut().ConstInnerDimensions.erase(rowType.Rare.get().ConstInnerDimensions.begin());
                 return Compiler(ctx)->GetType(rowType);
             };
             LLVMBackend::TypeAndValue pointerArithmeticSourceType = lv.sourceType.get();
@@ -3751,7 +3751,7 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
                     if (firstStepOnLeft && !fixedArrayPointerArithmetic && lv.hasSourceType
                         && !pointerToArrayArithmetic
                         && (lv.sourceType.get().ConstArraySize != 0
-                            || !lv.sourceType.get().ConstInnerDimensions.empty())
+                            || !lv.sourceType.get().Rare.get().ConstInnerDimensions.empty())
                         && !lv.sourceType.get().IsArrayView)
                     {
                         fixedArrayPointerArithmetic = true;
@@ -3794,7 +3794,7 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
                     pointerArithmeticDepth = rv.pointerDepth;
                     fixedArrayPointerArithmetic = rv.hasSourceType && !IsPointerToRow(rv)
                         && (rv.sourceType.get().ConstArraySize != 0
-                            || !rv.sourceType.get().ConstInnerDimensions.empty())
+                            || !rv.sourceType.get().Rare.get().ConstInnerDimensions.empty())
                         && !rv.sourceType.get().IsArrayView;
                     if (fixedArrayPointerArithmetic)
                     {
@@ -3922,7 +3922,7 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
                             if (firstStepOnLeft && !fixedArrayPointerArithmetic && lv.hasSourceType
                                 && !pointerToArrayArithmetic
                                 && (lv.sourceType.get().ConstArraySize != 0
-                                    || !lv.sourceType.get().ConstInnerDimensions.empty())
+                                    || !lv.sourceType.get().Rare.get().ConstInnerDimensions.empty())
                                 && !lv.sourceType.get().IsArrayView)
                             {
                                 fixedArrayPointerArithmetic = true;
@@ -3949,7 +3949,7 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
                             pointerArithmeticDepth = rv.pointerDepth;
                             fixedArrayPointerArithmetic = rv.hasSourceType && !IsPointerToRow(rv)
                                 && (rv.sourceType.get().ConstArraySize != 0
-                                    || !rv.sourceType.get().ConstInnerDimensions.empty())
+                                    || !rv.sourceType.get().Rare.get().ConstInnerDimensions.empty())
                                 && !rv.sourceType.get().IsArrayView;
                         }
                         enumPointerBuiltin = true;
@@ -4195,7 +4195,8 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
                 if (fixedArrayPointerArithmetic)
                 {
                     result.sourceType.mut().ConstArraySize = 0;
-                    result.sourceType.mut().ConstInnerDimensions.clear();
+                    if (result.sourceType.get().Rare.engaged())
+                        result.sourceType.mut().Rare.mut().ConstInnerDimensions.clear();
                     result.sourceType.mut().IsArrayView = false;
                 }
                 result.sourceTypeName = result.sourceType.get().TypeName;
@@ -4221,23 +4222,23 @@ void MainListener::VerifyFuncPtrAssignmentMoveFlags(const std::string& funcName,
         if (!funcPtrType.IsFunctionPointer) return;
         // No move modifiers anywhere -> nothing to enforce.
         bool anyMove = false;
-        for (const auto& p : funcPtrType.FuncPtrParams) if (p.IsMove) { anyMove = true; break; }
+        for (const auto& p : funcPtrType.Rare.get().FuncPtrParams) if (p.IsMove) { anyMove = true; break; }
         if (!anyMove)
         {
             // Even when destination has no move flags, reject if every overload only has move params.
             // We only flag when the function table has *no* matching all-borrow overload.
         }
-        if (!Compiler(ctx)->HasFunctionWithMoveFlags(funcName, funcPtrType.FuncPtrParams))
+        if (!Compiler(ctx)->HasFunctionWithMoveFlags(funcName, funcPtrType.Rare.get().FuncPtrParams))
         {
             std::string expected;
-            for (size_t i = 0; i < funcPtrType.FuncPtrParams.size(); i++)
+            for (size_t i = 0; i < funcPtrType.Rare.get().FuncPtrParams.size(); i++)
             {
                 if (i) expected += ", ";
-                if (funcPtrType.FuncPtrParams[i].IsMove) expected += "move ";
+                if (funcPtrType.Rare.get().FuncPtrParams[i].IsMove) expected += "move ";
                 LLVMBackend::TypeAndValue parameterType;
-                parameterType.TypeName = funcPtrType.FuncPtrParams[i].TypeName;
-                parameterType.Pointer = funcPtrType.FuncPtrParams[i].Pointer;
-                parameterType.PointerDepth = funcPtrType.FuncPtrParams[i].PointerDepth;
+                parameterType.TypeName = funcPtrType.Rare.get().FuncPtrParams[i].TypeName;
+                parameterType.Pointer = funcPtrType.Rare.get().FuncPtrParams[i].Pointer;
+                parameterType.PointerDepth = funcPtrType.Rare.get().FuncPtrParams[i].PointerDepth;
                 expected += SpellType(*Compiler(ctx), parameterType);
             }
             Compiler(ctx)->LogError(std::format(
@@ -4398,14 +4399,16 @@ llvm::Value* MainListener::LoadNamedVariable(LLVMBackend::NamedVariable& namedVa
         if (storedPointerJoinOwner && result != nullptr)
             compiler->RegisterStoredPointerJoinOwnerValue(result, namedVar);
         else if (result != nullptr && !namedVar.TypeAndValue.IsMove && !namedVar.IsExplicitMove
-            && (namedVar.IsUniqueFieldAlias || !namedVar.BorrowedUniqueField.empty()))
+            && (namedVar.IsUniqueFieldAlias || !namedVar.RareFields.get().BorrowedUniqueField.empty()))
         {
             LLVMBackend::NamedVariable fieldOwner = namedVar;
             fieldOwner.JoinKeepsOwner = true;
-            fieldOwner.JoinKeepsOwnerSource = !namedVar.BorrowedUniqueField.empty()
-                ? namedVar.BorrowedUniqueField.get()
+            const std::string ownerSource = !namedVar.RareFields.get().BorrowedUniqueField.empty()
+                ? namedVar.RareFields.get().BorrowedUniqueField
                 : namedVar.OwningStructName + "." + namedVar.FieldName;
-            fieldOwner.JoinKeepsOwnerSlots.mut() = { result };
+            if (!ownerSource.empty()) fieldOwner.RareFields.mut().JoinKeepsOwnerSource = ownerSource;
+            else if (fieldOwner.RareFields.engaged()) fieldOwner.RareFields.mut().JoinKeepsOwnerSource.clear();
+            fieldOwner.RareFields.mut().JoinKeepsOwnerSlots = { result };
             compiler->RegisterStoredPointerJoinOwnerValue(result, fieldOwner);
         }
         // The moved check sees the value the read produced: a cast or comparison operand matches by identity.
@@ -4952,7 +4955,8 @@ llvm::Value* MainListener::TryUnaryOperatorOverload(
             thisNV.TypeAndValue.SetPointeeConstBit(constOperand);
             thisNV.TypeAndValue.IsCxxPointeeVolatile = volatileOperand;
             thisNV.IsCxxUnaryOperatorReceiver = true;
-            thisNV.CxxPinnedMemberNames = cxxPinnedMembers;
+            if (!cxxPinnedMembers.empty())
+                thisNV.RareFields.mut().CxxPinnedMemberNames = cxxPinnedMembers;
             if (operandSource != nullptr && operandSource->CallerName == "this")
             {
                 thisNV.CallerName = operandSource->CallerName;
@@ -4993,7 +4997,8 @@ llvm::Value* MainListener::TryUnaryOperatorOverload(
             thisNV.Primary  = operand;
             thisNV.BaseType = structTy;
             thisNV.IsCxxUnaryOperatorReceiver = true;
-            thisNV.CxxPinnedMemberNames = cxxPinnedMembers;
+            if (!cxxPinnedMembers.empty())
+                thisNV.RareFields.mut().CxxPinnedMemberNames = cxxPinnedMembers;
             thisNV.TernaryTempAlreadyRegistered = receiverTempAlreadyRegistered;
             thisNV.IsExplicitMove = receiverIsFreeParam && operandExplicitMove;
             // The receiver's value category decides which C++ overload binds (`S&` vs `S&&`).
@@ -5009,8 +5014,8 @@ llvm::Value* MainListener::TryUnaryOperatorOverload(
             if (operandSource != nullptr)
             {
                 thisNV.CallerName = !operandSource->FieldName.empty()
-                    ? operandSource->TypeAndValue.ParentVariableName
-                    : operandSource->CallerName;
+                    ? operandSource->TypeAndValue.Rare.get().ParentVariableName
+                    : operandSource->CallerName.get();
                 thisNV.FieldName = operandSource->FieldName;
                 thisNV.MovePathKey = operandSource->MovePathKey;
                 thisNV.MovePathHasDynamicIndex = operandSource->MovePathHasDynamicIndex;
@@ -5127,7 +5132,8 @@ llvm::Value* MainListener::TryUnaryFreeOperatorOverload(
             argument.BaseType = operand->getType();
             argument.TypeAndValue.TypeName = importedEnumKey;
             argument.TypeAndValue.IsScopedEnum = compiler->IsScopedEnumTypeName(importedEnumKey);
-            argument.TypeAndValue.EnumBacking = compiler->GetEnumBackingType(importedEnumKey);
+            argument.TypeAndValue.Rare.assign(&LLVMBackend::TypeAndValue::RareFieldGroup::EnumBacking,
+                compiler->GetEnumBackingType(importedEnumKey));
             argument.TypeAndValue.SetCxxConstRef(operandIsConst);
             argument.IsRvalue = operandStorage == nullptr;
             argument.IsExplicitMove = operandExplicitMove;
@@ -5610,7 +5616,8 @@ bool MainListener::TryImportedEnumPostfixOperator(
         argument.TypeAndValue.ElemPointer = false;
         argument.TypeAndValue.PointerDepth = 0;
         argument.TypeAndValue.IsScopedEnum = compiler->IsScopedEnumTypeName(enumKey);
-        argument.TypeAndValue.EnumBacking = compiler->GetEnumBackingType(enumKey);
+        argument.TypeAndValue.Rare.assign(&LLVMBackend::TypeAndValue::RareFieldGroup::EnumBacking,
+            compiler->GetEnumBackingType(enumKey));
         argument.CxxLvalueKind = argument.TypeAndValue.IsAlias
                 && !argument.TypeAndValue.IsRvalueRef ? 2
             : operandSource.IsRvalue ? 0 : 1;
@@ -5983,7 +5990,7 @@ std::optional<LLVMBackend::NamedVariable> MainListener::TryCxxCommaOperator(
             right.IsExplicitMove, left.IsExplicitMove,
             left.TypeAndValue.IsCxxNullptrT, right.TypeAndValue.IsCxxNullptrT, false,
             left.TypeAndValue.PointeeConstBit(), compiler->CxxOperandObjectCv(left),
-            compiler->CxxOperandObjectCv(right), false, false, nullptr, nullptr, right.BitfieldStorage);
+            compiler->CxxOperandObjectCv(right), false, false, nullptr, nullptr, right.RarePtrs.get().BitfieldStorage);
         builtin = overload == marker;
         if (overload == nullptr || builtin) return std::nullopt;
         LLVMBackend::NamedVariable result;
@@ -6508,9 +6515,9 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                         spaceshipPointerRightOperand_ = std::move(savedRight);
                         if (nested != nullptr)
                         {
-                            const std::string nestedCategory = compiler->lastCallReturnType.DiagnosticTypeName.get().empty()
+                            const std::string nestedCategory = compiler->lastCallReturnType.Rare.get().DiagnosticTypeName.empty()
                                 ? compiler->lastCallReturnType.TypeName
-                                : compiler->lastCallReturnType.DiagnosticTypeName.get();
+                                : compiler->lastCallReturnType.Rare.get().DiagnosticTypeName;
                             const std::string nestedCanonical = StdOrderingCategoryOf(nestedCategory);
                             if (nestedCanonical == "std.partial_ordering")
                                 category = "std.partial_ordering";
@@ -6604,7 +6611,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                     }
                     compiler->lastCallReturnType = {};
                     compiler->lastCallReturnType.TypeName = category;
-                    compiler->lastCallReturnType.DiagnosticTypeName = category;
+                    compiler->lastCallReturnType.Rare.mut().DiagnosticTypeName = category;
                     // The synthesized code is an i8; the value is the category's named struct.
                     if (llvm::StructType* shape = OrderingCategoryStruct(compiler, category))
                         if (llvm::Value* wrapped = WrapOrderingCodeLike(*compiler->builder, result, shape))
@@ -7352,8 +7359,8 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                             arg.TypeAndValue.TypeName = sourceTypeName;
                             arg.TypeAndValue.IsScopedEnum =
                                 compiler->IsScopedEnumTypeName(sourceTypeName);
-                            arg.TypeAndValue.EnumBacking =
-                                compiler->GetEnumBackingType(sourceTypeName);
+                            arg.TypeAndValue.Rare.assign(&LLVMBackend::TypeAndValue::RareFieldGroup::EnumBacking,
+                                compiler->GetEnumBackingType(sourceTypeName));
                         }
                         else
                             arg.InferSourceTypeName = sourceTypeName;
@@ -8539,7 +8546,8 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                              !enumKey.empty())
                     {
                         leftArg.TypeAndValue.TypeName = enumKey;
-                        leftArg.TypeAndValue.EnumBacking = compiler->GetEnumBackingType(enumKey);
+                        leftArg.TypeAndValue.Rare.assign(&LLVMBackend::TypeAndValue::RareFieldGroup::EnumBacking,
+                            compiler->GetEnumBackingType(enumKey));
                     }
                 }
                 if (leftInfo.second.empty() && lvalue != nullptr
@@ -8598,8 +8606,8 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                         rightArg.TypeAndValue.TypeName = compiler->ResolveEnumTypeName(rhsTypeName);
                         if (rightArg.TypeAndValue.TypeName.empty())
                             rightArg.TypeAndValue.TypeName = rhsTypeName;
-                        rightArg.TypeAndValue.EnumBacking = compiler->GetEnumBackingType(
-                            rightArg.TypeAndValue.TypeName);
+                        rightArg.TypeAndValue.Rare.assign(&LLVMBackend::TypeAndValue::RareFieldGroup::EnumBacking,
+                            compiler->GetEnumBackingType(rightArg.TypeAndValue.TypeName));
                         rightArg.TypeAndValue.IsScopedEnum = compiler->IsScopedEnumTypeName(
                             rightArg.TypeAndValue.TypeName);
                     }
@@ -8693,7 +8701,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                     auto& tv = arg.TypeAndValue;
                     if (!allCxxCandidates || !structName.empty() || !arg.LiteralIdentity.empty()
                         || arg.BaseType == nullptr || !arg.BaseType->isIntegerTy() || tv.Pointer
-                        || tv.IsScopedEnum || !tv.EnumBacking.empty()
+                        || tv.IsScopedEnum || !tv.Rare.get().EnumBacking.empty()
                         || !LLVMBackend::IsPrimitiveTypeName(tv.TypeName)
                         || !compiler->ResolveEnumTypeName(tv.TypeName).empty())
                         return;
@@ -9991,7 +9999,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                             leftPointer, rightPointer, "spaceship.gt");
                         LLVMBackend::TypeAndValue orderingType;
                         orderingType.TypeName = "std.strong_ordering";
-                        orderingType.DiagnosticTypeName = orderingType.TypeName;
+                        orderingType.Rare.mut().DiagnosticTypeName = orderingType.TypeName;
                         setResultType(orderingType);
                         return BuildSpaceshipOrdering(compiler, *compiler->builder, *compiler->context,
                             less, greater, nullptr, orderingType.TypeName);
@@ -10455,7 +10463,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
             operand.IsRvalue = rhsIsRvalue;
             operand.IsExplicitMove = rhsExplicitMove;
             operand.CxxLvalueKind = rhsOperandCategory();
-            operand.BitfieldStorage = rhsBitfieldStorage;
+            operand.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::BitfieldStorage, rhsBitfieldStorage);
             // A pointer operand deduces `T*&` / `T*` from its pointee, as a named call argument does.
             if (rhsPointerDepth >= 1 && rvalue != nullptr && rvalue->getType()->isPointerTy())
             {
@@ -10971,8 +10979,10 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
             if (ctx->children.size() == 3 && operandContexts.size() == 3
                 && RuleAs<CFlatParser::AssignmentOperatorContext>(ctx->children[1]) != nullptr)
             {
-                rightNV.CFlatOperatorLiteralIdentity = LLVMBackend::LiteralIdentityForOverload(
+                const std::string literalIdentity = LLVMBackend::LiteralIdentityForOverload(
                     operandContexts[2]->getText(), &rightNV.CFlatOperatorLiteralIdentitySuffixed);
+                if (!literalIdentity.empty() || rightNV.RareFields.engaged())
+                    rightNV.RareFields.mut().CFlatOperatorLiteralIdentity = literalIdentity;
             }
             rightNV.CallerName = rhsCallerName;
             rightNV.FieldName = rhsFieldName;
@@ -11119,7 +11129,8 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                          !enumKey.empty())
                 {
                     rightNV.TypeAndValue.TypeName = enumKey;
-                    rightNV.TypeAndValue.EnumBacking = compiler->GetEnumBackingType(enumKey);
+                    rightNV.TypeAndValue.Rare.assign(&LLVMBackend::TypeAndValue::RareFieldGroup::EnumBacking,
+                        compiler->GetEnumBackingType(enumKey));
                 }
             }
             rightNV.IsRvalue = rhsIsRvalue;
@@ -11165,7 +11176,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
         auto rightNV = makeRightNV();
         if (rhsExplicitMove) rightNV.IsExplicitMove = true;
         rightNV.CxxLvalueKind = rhsOperandCategory();
-        rightNV.BitfieldStorage = rhsBitfieldStorage;
+        rightNV.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::BitfieldStorage, rhsBitfieldStorage);
         // A bitfield reads as its storage width; its declared type names the C++ referent.
         if (rhsBitfieldStorage != nullptr && rightNV.TypeAndValue.TypeName.empty()
             && IsCflatArithmeticName(rhsTypeName))
@@ -11510,7 +11521,8 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                     thisNV.ForceOperatorConsume = true;
                 }
             }
-            thisNV.CxxPinnedMemberNames = cxxPinnedMembers;
+            if (!cxxPinnedMembers.empty())
+                thisNV.RareFields.mut().CxxPinnedMemberNames = cxxPinnedMembers;
             if (receiverCategory >= 0)
             {
                 thisNV.CxxLvalueKind = receiverCategory;
@@ -11570,13 +11582,14 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                     thisNV.FieldPathRoot = lhsSourceNV->FieldPathRoot;
                     thisNV.FieldPathThroughPointer = lhsSourceNV->FieldPathThroughPointer;
                     thisNV.FieldPathHasPointerDereference = lhsSourceNV->FieldPathHasPointerDereference;
-                    thisNV.TypeAndValue.ParentVariableName =
-                        lhsSourceNV->TypeAndValue.ParentVariableName;
+                    if (lhsSourceNV->TypeAndValue.Rare.engaged() || thisNV.TypeAndValue.Rare.engaged())
+                        thisNV.TypeAndValue.Rare.mut().ParentVariableName =
+                            lhsSourceNV->TypeAndValue.Rare.get().ParentVariableName;
                     if (!lhsSourceNV->FieldPathRoot.empty())
                         thisNV.CallerName = lhsSourceNV->FieldPathRoot;
                     else if (!lhsSourceNV->FieldName.empty()
-                        && !lhsSourceNV->TypeAndValue.ParentVariableName.empty())
-                        thisNV.CallerName = lhsSourceNV->TypeAndValue.ParentVariableName;
+                        && !lhsSourceNV->TypeAndValue.Rare.get().ParentVariableName.empty())
+                        thisNV.CallerName = lhsSourceNV->TypeAndValue.Rare.get().ParentVariableName;
                     else if (!lhsSourceNV->CallerName.empty())
                         thisNV.CallerName = lhsSourceNV->CallerName;
                 }
@@ -11587,13 +11600,14 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                 thisNV.CallerName = lhsCallerName;
                 thisNV.FieldName = lhsFieldName;
             }
-            if (tempAlloca != lhsStorage && !lhsIsRvalue) thisNV.ConstReceiverStorage = lhsStorage;
+            if (tempAlloca != lhsStorage && !lhsIsRvalue) thisNV.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::ConstReceiverStorage, lhsStorage);
             thisNV.TernaryTempAlreadyRegistered = receiverTempAlreadyRegistered;
             // The caller's own storage is an lvalue: a ref-qualified C++ member ranks it as one.
             thisNV.CxxLvalueReceiver = tempAlloca == lhsStorage && lhsStorage != nullptr
                 && !lhsMaterializedPrvalue;
 
-            thisNV.CxxPinnedMemberNames = cxxPinnedMembers;
+            if (!cxxPinnedMembers.empty())
+                thisNV.RareFields.mut().CxxPinnedMemberNames = cxxPinnedMembers;
             if (receiverCategory >= 0)
             {
                 thisNV.CxxLvalueKind = receiverCategory;
@@ -11660,7 +11674,8 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                 }
             }
 
-            thisNV.CxxPinnedMemberNames = cxxPinnedMembers;
+            if (!cxxPinnedMembers.empty())
+                thisNV.RareFields.mut().CxxPinnedMemberNames = cxxPinnedMembers;
             if (receiverCategory >= 0)
             {
                 thisNV.CxxLvalueKind = receiverCategory;
@@ -11785,7 +11800,7 @@ LLVMBackend::TypedValue MainListener::ParseMultiplicativeExpression(CFlatParser:
                                                               i == 1 ? Compiler(ctx)->CxxOperandObjectCv(firstNV) : 0,
                                                               Compiler(ctx)->CxxOperandObjectCv(rightNV),
                                                               false, false, nullptr, nextCtxs[i],
-                                                              rightNV.BitfieldStorage);
+                                                              rightNV.RarePtrs.get().BitfieldStorage);
                 if (overload)
                 {
                     LLVMBackend::NamedVariable resultNV;

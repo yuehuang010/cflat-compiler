@@ -171,7 +171,8 @@ llvm::Function* LLVMBackend::FinalizeAutoReturnFunction(
         {
             TypeAndValue enumReturn;
             enumReturn.TypeName = inferredEnumReturn;
-            enumReturn.EnumBacking = GetEnumBackingType(inferredEnumReturn);
+            enumReturn.Rare.assign(&TypeAndValue::RareFieldGroup::EnumBacking,
+                GetEnumBackingType(inferredEnumReturn));
             enumReturn.IsScopedEnum = IsScopedEnumTypeName(inferredEnumReturn);
             if (GetType(enumReturn) == unifiedTy)
                 newReturnType = std::move(enumReturn);
@@ -1176,12 +1177,12 @@ bool LLVMBackend::CxxEnumParameterRefusesArgument(const NamedVariable& arg,
         if (param.ElemPointer || param.IsArrayView || param.IsFunctionPointer) return false;
         if (param.Pointer && !(param.IsAlias || param.IsRvalueRef || param.CxxConstRef()))
             return false;
-        const bool paramIsEnum = param.IsScopedEnum || !param.EnumBacking.empty()
+        const bool paramIsEnum = param.IsScopedEnum || !param.Rare.get().EnumBacking.empty()
             || IsScopedEnumTypeName(param.TypeName) || !ResolveEnumTypeName(param.TypeName).empty();
         if (!paramIsEnum) return false;
 
         auto enumIdentity = [&](const TypeAndValue& tv) {
-            return tv.IsScopedEnum || !tv.EnumBacking.empty() || IsScopedEnumTypeName(tv.TypeName)
+            return tv.IsScopedEnum || !tv.Rare.get().EnumBacking.empty() || IsScopedEnumTypeName(tv.TypeName)
                 || !ResolveEnumTypeName(tv.TypeName).empty();
         };
         const TypeAndValue& own = arg.TypeAndValue;
@@ -1484,7 +1485,8 @@ void LLVMBackend::RegisterEnumSpecifier(CFlatParser::EnumSpecifierContext* ctx,
             // The enum's own name is the member's type so field/member lookup and overload
             // resolution keep the enum identity; EnumBacking carries the width and signedness.
             tv.TypeName = registryName.empty() ? resolvedBacking : registryName;
-            tv.EnumBacking = registryName.empty() ? std::string() : resolvedBacking;
+            tv.Rare.assign(&TypeAndValue::RareFieldGroup::EnumBacking,
+                registryName.empty() ? std::string() : resolvedBacking);
             tv.VariableName = prefix + name;
             tv.Pointer = false;
 

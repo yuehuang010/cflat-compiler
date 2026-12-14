@@ -4188,8 +4188,8 @@ bool LLVMBackend::EmitExecutableMachO(const std::string& exePath, bool debugInfo
                 // The AArch64 backend can emit compiler-rt libcalls (e.g. __multi3);
                 // clang always links libclang_rt.osx.a, so mirror it when locatable.
                 // Also the source of the asan runtime dylib below (--asan) - hoisted
-                // so we only shell out to `clang -print-resource-dir` once.
-                const std::string rtDir = CaptureToolLine("clang -print-resource-dir 2>/dev/null");
+                // so we only shell out to `clang -print-resource-dir` once (prefetched by main).
+                const std::string& rtDir = ClangResourceDirCached();
                 if (asan_)
                 {
                     const std::string asanDylib = rtDir + "/lib/darwin/libclang_rt.asan_osx_dynamic.dylib";

@@ -484,18 +484,21 @@ LLVMBackend::DeclTypeAndValue ForwardRefScanner::ParseDeclarationSpecifiers(CFla
                                 compiler->IsGenericDerivedTypeAlias(returnTypeSpelling);
                             uint32_t retConst = 0;
                             std::string retAliasSpelling;
-                            declType.FuncPtrReturnTypeName = ResolveSigComponentConstScanner(
+                            std::string retName = ResolveSigComponentConstScanner(
                                 fpSpec->typeSpecifier(), retPtr, retStars, retConst,
                                 fpSpec->multiWordTypeSuffix(), aliasReturn, &retAliasSpelling);
-                            declType.FuncPtrReturnAliasSpelling = retAliasSpelling;
+                            if (!retName.empty() || declType.Rare.engaged())
+                                declType.Rare.mut().FuncPtrReturnTypeName = retName;
+                            if (!retAliasSpelling.empty() || declType.Rare.engaged())
+                                declType.Rare.mut().FuncPtrReturnAliasSpelling = retAliasSpelling;
                             if (!retPtr)
                                 if (const auto* nested = compiler->GetEncodedClosureType(
-                                        declType.FuncPtrReturnTypeName))
-                                    declType.FuncPtrReturnFunctionType =
+                                        declType.Rare.get().FuncPtrReturnTypeName))
+                                    declType.Rare.mut().FuncPtrReturnFunctionType =
                                         std::make_shared<LLVMBackend::TypeAndValue>(*nested);
                             if (aliasReturn && !returnTypeWasSubstituted && !returnTypeIsGenericDerivedAlias
                                 && retStars == 0
-                                && compiler->ResolveTypeAlias(declType.FuncPtrReturnTypeName) == "string")
+                                && compiler->ResolveTypeAlias(declType.Rare.get().FuncPtrReturnTypeName) == "string")
                                 compiler->LogError(
                                     "'alias' applies to pointer types only; 'string' is a primitive");
                             declType.FuncPtrReturnConstMask = retConst;
@@ -503,7 +506,9 @@ LLVMBackend::DeclTypeAndValue ForwardRefScanner::ParseDeclarationSpecifiers(CFla
                             declType.FuncPtrReturnAlias = aliasReturn;
                             declType.FuncPtrReturnPointer = retPtr;
                             declType.FuncPtrReturnPointerDepth = ReconcilePointerDepth(retPtr, retStars);
-                            declType.FuncPtrReturnResolvedKey = SigComponentResolvedKeyScanner(declType.FuncPtrReturnTypeName);
+                            std::string resolvedKey = SigComponentResolvedKeyScanner(declType.Rare.get().FuncPtrReturnTypeName);
+                            if (!resolvedKey.empty() || declType.Rare.engaged())
+                                declType.Rare.mut().FuncPtrReturnResolvedKey = std::move(resolvedKey);
                             if (fpSpec->functionPointerParamList() != nullptr)
                             {
                                 for (auto* param : fpSpec->functionPointerParamList()->functionPointerParam())
@@ -533,7 +538,7 @@ LLVMBackend::DeclTypeAndValue ForwardRefScanner::ParseDeclarationSpecifiers(CFla
                                     CanonicalizeUniqueSigComponent(compilerLLVM, p.TypeName,
                                         p.Pointer, p.PointerDepth, &cxxUniqueError);
                                     p.ResolvedTypeKey = SigComponentResolvedKeyScanner(p.TypeName);
-                                    declType.FuncPtrParams.push_back(p);
+                                    declType.Rare.mut().FuncPtrParams.push_back(p);
                                 }
                             }
                         }
@@ -673,18 +678,21 @@ LLVMBackend::DeclTypeAndValue ForwardRefScanner::ParseDeclarationSpecifiers(CFla
                     // into the stored signature, mirroring the functionPointerSpecifier branch above.
                     declType.IsFunctionPointer     = true;
                     declType.TypeName              = fit->IsThinFnPtr() ? "__c_fn_ptr" : "__closure_fat_ptr";
-                    declType.FuncPtrReturnTypeName = fit->FuncPtrReturnTypeName;
+                    if (fit->Rare.engaged() || declType.Rare.engaged())
+                        declType.Rare.mut().FuncPtrReturnTypeName = fit->Rare.get().FuncPtrReturnTypeName;
                     declType.FuncPtrReturnPointer  = fit->FuncPtrReturnPointer;
                     declType.FuncPtrReturnOwned = fit->FuncPtrReturnOwned;
                     declType.FuncPtrReturnAlias = fit->FuncPtrReturnAlias;
-                    declType.FuncPtrReturnAliasSpelling = fit->FuncPtrReturnAliasSpelling;
+                    if (fit->Rare.engaged() || declType.Rare.engaged())
+                        declType.Rare.mut().FuncPtrReturnAliasSpelling = fit->Rare.get().FuncPtrReturnAliasSpelling;
                     declType.FuncPtrReturnHasStrippedInnerDimensions =
                         fit->FuncPtrReturnHasStrippedInnerDimensions;
                     declType.FuncPtrVariadic    = fit->FuncPtrVariadic;
                     declType.FuncPtrNoPrototype = fit->FuncPtrNoPrototype;
                     declType.FuncPtrReturnPointerDepth = fit->FuncPtrReturnPointerDepth;
                     declType.FuncPtrReturnConstMask = fit->FuncPtrReturnConstMask;
-                    declType.FuncPtrParams         = fit->FuncPtrParams;
+                    if (fit->Rare.engaged() || declType.Rare.engaged())
+                        declType.Rare.mut().FuncPtrParams = fit->Rare.get().FuncPtrParams;
                     const int functionPtrDepth = PointerDepthOf(declSpecWithSuffix->pointer());
                     declType.Pointer               = functionPtrDepth > 0;
                     declType.ElemPointer            = functionPtrDepth >= 2;
@@ -775,7 +783,9 @@ LLVMBackend::DeclTypeAndValue ForwardRefScanner::ParseDeclarationSpecifiers(CFla
                         !enumKey.empty())
                     {
                         declType.TypeName = enumKey;
-                        declType.EnumBacking = compiler->GetEnumBackingType(enumKey);
+                        std::string backing = compiler->GetEnumBackingType(enumKey);
+                        if (!backing.empty() || declType.Rare.engaged())
+                            declType.Rare.mut().EnumBacking = std::move(backing);
                         declType.IsScopedEnum = compiler->IsScopedEnumTypeName(enumKey);
                     }
                     // Peel an array alias's brackets (using Vec3 = float[3]) BEFORE the stars so
@@ -784,7 +794,8 @@ LLVMBackend::DeclTypeAndValue ForwardRefScanner::ParseDeclarationSpecifiers(CFla
                     if (PeelAliasArrayDims(declType.TypeName, aliasDims))
                     {
                         declType.AliasArraySize = aliasDims[0];
-                        declType.AliasInnerDims.assign(aliasDims.begin() + 1, aliasDims.end());
+                        if (aliasDims.size() > 1 || declType.Rare.engaged())
+                            declType.Rare.mut().AliasInnerDims.assign(aliasDims.begin() + 1, aliasDims.end());
                     }
                     aliasPtrDepth = PeelAliasPointerStars(declType.TypeName);
                 }
@@ -891,7 +902,7 @@ LLVMBackend::DeclTypeAndValue ForwardRefScanner::ParseDeclarationSpecifiers(CFla
                         ? std::string()
                         : compiler->CxxUniquePtrForUniqueKeyword(declType.TypeName, cxxUniqueError);
                     if (!cxxUniqueType.empty())
-                        declType.DiagnosticTypeName = "unique " + SpellType(*compiler, declType);
+                        declType.Rare.mut().DiagnosticTypeName = "unique " + SpellType(*compiler, declType);
                     declType.TypeName = !cxxUniqueType.empty() ? cxxUniqueType
                         : MangleGenericInstance(*compiler, "unique", uniqueArgs);
                     if ((isParameterDecl || isReturnDecl) && cxxUniqueType.empty()
@@ -1851,7 +1862,8 @@ void ForwardRefScanner::FinalizeViewFieldMoveInference()
                 || function.Parameters.size() != entry.Parameters.size())
                 continue;
             for (size_t i = 0; i < function.Parameters.size(); ++i)
-                function.Parameters[i].ViewFieldMovePaths = entry.Parameters[i].ViewFieldMovePaths;
+                if (entry.Parameters[i].Rare.engaged() || function.Parameters[i].Rare.engaged())
+                    function.Parameters[i].Rare.mut().ViewFieldMovePaths = entry.Parameters[i].Rare.get().ViewFieldMovePaths;
             compilerLLVM->NoteViewFieldMoves(functions->first, function.Parameters);
             return;
         }
@@ -1867,13 +1879,13 @@ void ForwardRefScanner::FinalizeViewFieldMoveInference()
         for (auto& entry : viewFieldMoveInferenceEntries_)
         {
             size_t before = 0;
-            for (const auto& param : entry.Parameters) before += param.ViewFieldMovePaths.size();
+            for (const auto& param : entry.Parameters) before += param.Rare.get().ViewFieldMovePaths.size();
             auto* body = entry.Definition != nullptr
                 ? entry.Definition->compoundStatement() : nullptr;
             if (BodyMayMoveViewField(body, compilerLLVM))
                 InferViewFieldMovePaths(body, body, compilerLLVM, entry.Parameters, evalIfConst);
             size_t after = 0;
-            for (const auto& param : entry.Parameters) after += param.ViewFieldMovePaths.size();
+            for (const auto& param : entry.Parameters) after += param.Rare.get().ViewFieldMovePaths.size();
             changed = changed || after != before;
             publishSummary(entry);
         }
@@ -3087,13 +3099,15 @@ void ForwardRefScanner::SeedConstIntGlobals(CFlatParser::TranslationUnitContext*
             if (fixedArray && !extents.empty())
             {
                 value.ConstArraySize = extents.front();
-                value.ConstInnerDimensions.assign(extents.begin() + 1, extents.end());
+                if (extents.size() > 1 || value.Rare.engaged())
+                    value.Rare.mut().ConstInnerDimensions.assign(extents.begin() + 1, extents.end());
             }
         }
         if (!aliasDims.empty())
         {
             value.AliasArraySize = aliasDims.front();
-            value.AliasInnerDims.assign(aliasDims.begin() + 1, aliasDims.end());
+            if (aliasDims.size() > 1 || value.Rare.engaged())
+                value.Rare.mut().AliasInnerDims.assign(aliasDims.begin() + 1, aliasDims.end());
         }
         if (!fixedArray && value.ConstArraySize == 0 && value.AliasArraySize == 0)
             value.TypeName = baseName;
@@ -3756,18 +3770,20 @@ std::string ForwardRefScanner::EncodeClosureScanner(CFlatParser::FunctionPointer
         std::string retAliasSpelling;
         std::string retName = ResolveSigComponentConstScanner(fpSpec->typeSpecifier(), retPtr,
             retStars, retConst, fpSpec->multiWordTypeSuffix(), aliasReturn, &retAliasSpelling);
-        sig.FuncPtrReturnTypeName = retName;
-        sig.FuncPtrReturnAliasSpelling = retAliasSpelling;
+        if (!retName.empty() || sig.Rare.engaged()) sig.Rare.mut().FuncPtrReturnTypeName = retName;
+        if (!retAliasSpelling.empty() || sig.Rare.engaged()) sig.Rare.mut().FuncPtrReturnAliasSpelling = retAliasSpelling;
         sig.FuncPtrReturnPointer = retPtr;
         sig.FuncPtrReturnPointerDepth = ReconcilePointerDepth(retPtr, retStars);
         sig.FuncPtrReturnConstMask = retConst;
         sig.FuncPtrReturnAlias = aliasReturn;
         sig.FuncPtrReturnOwned = fpSpec->functionReturnQualifier() != nullptr
             && fpSpec->functionReturnQualifier()->getText() == "move";
-        sig.FuncPtrReturnResolvedKey = SigComponentResolvedKeyScanner(retName);
+        std::string resolvedReturnKey = SigComponentResolvedKeyScanner(retName);
+        if (!resolvedReturnKey.empty() || sig.Rare.engaged())
+            sig.Rare.mut().FuncPtrReturnResolvedKey = std::move(resolvedReturnKey);
         if (!retPtr)
             if (const auto* nested = compilerLLVM->GetEncodedClosureType(retName))
-                sig.FuncPtrReturnFunctionType =
+                sig.Rare.mut().FuncPtrReturnFunctionType =
                     std::make_shared<LLVMBackend::TypeAndValue>(*nested);
         if (fpSpec->functionPointerParamList() != nullptr)
             for (auto* param : fpSpec->functionPointerParamList()->functionPointerParam())
@@ -3800,7 +3816,7 @@ std::string ForwardRefScanner::EncodeClosureScanner(CFlatParser::FunctionPointer
                     if (const auto* nested = compilerLLVM->GetEncodedClosureType(p.TypeName))
                         p.FunctionTypeSignature =
                             std::make_shared<LLVMBackend::TypeAndValue>(*nested);
-                sig.FuncPtrParams.push_back(p);
+                sig.Rare.mut().FuncPtrParams.push_back(p);
             }
         return MainListener::EncodeClosureFromSig(compilerLLVM, sig);
     }
@@ -3814,13 +3830,14 @@ std::string ForwardRefScanner::EncodePlainFunctionTypeScanner(
         int retStars = PointerDepthOf(fnSpec->pointer());
         uint32_t retConst = 0;
         std::string retAliasSpelling;
-        sig.FuncPtrReturnTypeName = ResolveSigComponentConstScanner(fnSpec->typeSpecifier(), retPtr,
+        std::string retName = ResolveSigComponentConstScanner(fnSpec->typeSpecifier(), retPtr,
             retStars, retConst, fnSpec->multiWordTypeSuffix(), false, &retAliasSpelling);
+        if (!retName.empty() || sig.Rare.engaged()) sig.Rare.mut().FuncPtrReturnTypeName = retName;
         if (!retPtr)
-            if (const auto* nested = compilerLLVM->GetEncodedClosureType(sig.FuncPtrReturnTypeName))
-                sig.FuncPtrReturnFunctionType =
+            if (const auto* nested = compilerLLVM->GetEncodedClosureType(sig.Rare.get().FuncPtrReturnTypeName))
+                sig.Rare.mut().FuncPtrReturnFunctionType =
                     std::make_shared<LLVMBackend::TypeAndValue>(*nested);
-        sig.FuncPtrReturnAliasSpelling = retAliasSpelling;
+        if (!retAliasSpelling.empty() || sig.Rare.engaged()) sig.Rare.mut().FuncPtrReturnAliasSpelling = retAliasSpelling;
         sig.FuncPtrReturnConstMask = retConst;
         sig.FuncPtrReturnPointer = retPtr;
         sig.FuncPtrReturnPointerDepth = ReconcilePointerDepth(retPtr, retStars);
@@ -3850,7 +3867,7 @@ std::string ForwardRefScanner::EncodePlainFunctionTypeScanner(
                 std::string cxxUniqueError;
                 CanonicalizeUniqueSigComponent(compilerLLVM, p.TypeName, p.Pointer,
                     p.PointerDepth, &cxxUniqueError);
-                sig.FuncPtrParams.push_back(p);
+                sig.Rare.mut().FuncPtrParams.push_back(p);
             }
         std::string encoded = MainListener::EncodeClosureFromSig(compilerLLVM, sig);
         encoded.replace(0, 3, "barefn");
@@ -4512,19 +4529,24 @@ LLVMBackend::TypeAndValue ForwardRefScanner::BuildFuncPtrAliasType(CFlatParser::
                 ? returnQualifier->getText() : "";
             const bool aliasReturn = returnQualifierText == "alias";
             uint32_t retConst = 0;
-            tv.FuncPtrReturnTypeName = ResolveSigComponentConstScanner(
+            std::string retAliasSpelling;
+            std::string retName = ResolveSigComponentConstScanner(
                 fpSpec->typeSpecifier(), retPtr, retStars, retConst,
-                fpSpec->multiWordTypeSuffix(), aliasReturn, &tv.FuncPtrReturnAliasSpelling.mut());
+                fpSpec->multiWordTypeSuffix(), aliasReturn, &retAliasSpelling);
+            if (!retName.empty() || tv.Rare.engaged()) tv.Rare.mut().FuncPtrReturnTypeName = retName;
+            if (!retAliasSpelling.empty() || tv.Rare.engaged()) tv.Rare.mut().FuncPtrReturnAliasSpelling = retAliasSpelling;
             if (!retPtr)
-                if (const auto* nested = compilerLLVM->GetEncodedClosureType(tv.FuncPtrReturnTypeName))
-                    tv.FuncPtrReturnFunctionType =
+                if (const auto* nested = compilerLLVM->GetEncodedClosureType(tv.Rare.get().FuncPtrReturnTypeName))
+                    tv.Rare.mut().FuncPtrReturnFunctionType =
                         std::make_shared<LLVMBackend::TypeAndValue>(*nested);
             tv.FuncPtrReturnConstMask = retConst;
             tv.FuncPtrReturnPointer  = retPtr;
             tv.FuncPtrReturnOwned = returnQualifierText == "move";
             tv.FuncPtrReturnAlias = aliasReturn;
             tv.FuncPtrReturnPointerDepth = ReconcilePointerDepth(retPtr, retStars);
-            tv.FuncPtrReturnResolvedKey = SigComponentResolvedKeyScanner(tv.FuncPtrReturnTypeName);
+            std::string resolvedReturnKey = SigComponentResolvedKeyScanner(tv.Rare.get().FuncPtrReturnTypeName);
+            if (!resolvedReturnKey.empty() || tv.Rare.engaged())
+                tv.Rare.mut().FuncPtrReturnResolvedKey = std::move(resolvedReturnKey);
             if (fpSpec->functionPointerParamList() != nullptr)
                 for (auto* param : fpSpec->functionPointerParamList()->functionPointerParam())
                 {
@@ -4552,7 +4574,7 @@ LLVMBackend::TypeAndValue ForwardRefScanner::BuildFuncPtrAliasType(CFlatParser::
                     CanonicalizeUniqueSigComponent(compilerLLVM, p.TypeName, p.Pointer,
                         p.PointerDepth, &cxxUniqueError);
                     p.ResolvedTypeKey = SigComponentResolvedKeyScanner(p.TypeName);
-                    tv.FuncPtrParams.push_back(p);
+                    tv.Rare.mut().FuncPtrParams.push_back(p);
                 }
         }
         return tv;
@@ -5282,15 +5304,20 @@ void ForwardRefScanner::PreRegisterGlobals(CFlatParser::ExternalDeclarationConte
             {
                 auto inner = FoldCompileTimeIntWide(compilerLLVM, dim);
                 if (!inner || *inner <= 0) return;
-                type.ConstInnerDimensions.push_back(static_cast<uint64_t>(*inner));
+                type.Rare.mut().ConstInnerDimensions.push_back(static_cast<uint64_t>(*inner));
             }
-            AppendAliasArrayDimensions(type.AliasArraySize,
-                type.AliasInnerDims.get(), type.ConstInnerDimensions.mut());
+            if (type.AliasArraySize != 0 || type.Rare.engaged())
+                AppendAliasArrayDimensions(type.AliasArraySize,
+                    type.Rare.get().AliasInnerDims, type.Rare.mut().ConstInnerDimensions);
         }
         else if (type.AliasArraySize > 0)
         {
             type.ConstArraySize = type.AliasArraySize;
-            type.ConstInnerDimensions = type.AliasInnerDims;
+            if (!type.Rare.get().AliasInnerDims.empty() || type.Rare.engaged())
+            {
+                auto dims = type.Rare.get().AliasInnerDims;
+                type.Rare.mut().ConstInnerDimensions = std::move(dims);
+            }
         }
         for (auto* item : decl->initDeclaratorList()->initDeclarator())
         {
@@ -5320,9 +5347,10 @@ void ForwardRefScanner::PreRegisterGlobals(CFlatParser::ExternalDeclarationConte
                 auto size = FoldCompileTimeIntWide(compilerLLVM, direct->assignmentExpression());
                 if (!itemType.Pointer || !size || *size <= 0) continue;
                 itemType.ConstArraySize = static_cast<uint64_t>(*size);
-                itemType.ConstInnerDimensions.clear();
-                AppendAliasArrayDimensions(itemType.AliasArraySize,
-                    itemType.AliasInnerDims.get(), itemType.ConstInnerDimensions.mut());
+                if (itemType.Rare.engaged()) itemType.Rare.mut().ConstInnerDimensions.clear();
+                if (itemType.AliasArraySize != 0 || itemType.Rare.engaged())
+                    AppendAliasArrayDimensions(itemType.AliasArraySize,
+                        itemType.Rare.get().AliasInnerDims, itemType.Rare.mut().ConstInnerDimensions);
             }
             const std::string resolvedTypeName = compilerLLVM->ResolveTypeAlias(itemType.TypeName);
             bool genericType = false;
@@ -5339,7 +5367,7 @@ void ForwardRefScanner::PreRegisterGlobals(CFlatParser::ExternalDeclarationConte
                     continue;
             }
             const std::string name = QualifyName(namespaceName, getDirectDeclName(direct));
-            if (compilerLLVM->GetGlobalVariableNV(name).Storage != nullptr)
+            if (compilerLLVM->GlobalVariableStorage(name) != nullptr)
                 continue;
             itemType.VariableName = name;
             if (namespaceName.empty()
@@ -5457,7 +5485,7 @@ void ForwardRefScanner::ScanExternalDeclaration(CFlatParser::ExternalDeclaration
                     if (id != nullptr)
                     {
                         if (type.IsFunctionPointer && !type.Pointer && !type.IsArrayView
-                            && !type.FuncPtrReturnTypeName.empty())
+                            && !type.Rare.get().FuncPtrReturnTypeName.empty())
                         {
                             compilerLLVM->RegisterFunctionTypeAlias(id->getText(), type);
                             continue;

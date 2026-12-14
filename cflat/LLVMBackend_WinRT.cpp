@@ -125,9 +125,9 @@ LLVMBackend::DeclTypeAndValue LLVMBackend::MakeWinrtSlot(const std::string& name
         f.VariableName = name;
         f.TypeName = "__c_fn_ptr";
         f.IsFunctionPointer = true;
-        f.FuncPtrReturnTypeName = retType;
+        if (!retType.empty() || f.Rare.engaged()) f.Rare.mut().FuncPtrReturnTypeName = retType;
         f.FuncPtrReturnPointer = retPtr;
-        f.FuncPtrParams = std::move(params);
+        if (!params.empty() || f.Rare.engaged()) f.Rare.mut().FuncPtrParams = std::move(params);
         return f;
     }
 
@@ -290,7 +290,7 @@ llvm::Value* LLVMBackend::EmitWinrtSlotCall(const std::string& className, const 
         if (!nonVoidIface)
         {
             // Infra method or void interface method: the raw return (slot's declared type).
-            outResultType = slot->FuncPtrReturnTypeName;
+            outResultType = slot->Rare.get().FuncPtrReturnTypeName;
             outResultPtr = slot->FuncPtrReturnPointer;
             return callRes;
         }
@@ -1661,7 +1661,7 @@ LLVMBackend::TypeAndValue LLVMBackend::FuncPtrParamAsTypeAndValue(const TypeAndV
         tv.IsReturnInferredSink = p.IsReturnInferredSink;
         tv.IsWriteInferredSink = p.IsWriteInferredSink;
         // Diagnostics print the alias the user wrote; TypeName keeps the resolved base for analysis.
-        if (!p.AliasSpelling.empty()) tv.DiagnosticTypeName = FuncPtrAliasParamSpelling(p);
+        if (!p.AliasSpelling.empty()) tv.Rare.mut().DiagnosticTypeName = FuncPtrAliasParamSpelling(p);
         // A param whose funcptr TYPE spells `move` takes the DECLARED move path, exactly as a
         // direct call does. An INFERRED sink leaves IsMove false - see ApplyFuncPtrSinkTransfer.
         tv.IsMove = p.IsMove;
@@ -1740,7 +1740,7 @@ void LLVMBackend::LogOwningLocalCopyMoveSinkError(const std::string& sourceName,
 bool LLVMBackend::BindingKeepsOwnershipOfBoxedObject(const NamedVariable* nv) const
 {
         if (nv == nullptr) return false;
-        if (!nv->BorrowedUniqueField.empty()) return true;
+        if (!nv->RareFields.get().BorrowedUniqueField.empty()) return true;
         if (nv->Storage == nullptr) return false;
         bool isCoreUniqueValue = IsCoreUniqueType(nv->TypeAndValue.TypeName)
             && !nv->TypeAndValue.Pointer;
@@ -1766,10 +1766,10 @@ bool LLVMBackend::BindingKeepsOwnershipOfBoxedObject(const NamedVariable* nv) co
 
 bool LLVMBackend::JoinArmsStillKeepOwner(const NamedVariable& nv, int depth) const
 {
-        if (!nv.JoinKeepsOwner || nv.JoinKeepsOwnerSlots.empty()) return false;
+        if (!nv.JoinKeepsOwner || nv.RareFields.get().JoinKeepsOwnerSlots.empty()) return false;
         // The depth bound prevents cycles from being mistaken for a complete owner proof.
         if (depth > 4) return false;
-        for (auto* slot : nv.JoinKeepsOwnerSlots)
+        for (auto* slot : nv.RareFields.get().JoinKeepsOwnerSlots)
         {
             if (slot == nullptr || slot == nv.Storage) return false;
             const auto* arm = FindVariableByStorage(slot);
@@ -1795,8 +1795,8 @@ bool LLVMBackend::JoinArmsStillKeepOwner(const NamedVariable& nv, int depth) con
                 {
                     NamedVariable nested;
                     nested.JoinKeepsOwner = true;
-                    nested.JoinKeepsOwnerSource = stored->Source;
-                    nested.JoinKeepsOwnerSlots = stored->Slots;
+                    if (!stored->Source.empty()) nested.RareFields.mut().JoinKeepsOwnerSource = stored->Source;
+                    if (!stored->Slots.empty()) nested.RareFields.mut().JoinKeepsOwnerSlots = stored->Slots;
                     if (!JoinArmsStillKeepOwner(nested, depth + 1)) return false;
                     continue;
                 }
@@ -3024,10 +3024,10 @@ void LLVMBackend::TrackNonLocalViewAssignment(llvm::Value* storage, llvm::Value*
         {
             if (const auto* live = FindVariableByStorage(source->Storage))
             {
-                if (sourceTransfersOwnership && live->RefCountStorage != nullptr)
+                if (sourceTransfersOwnership && live->RarePtrs.get().RefCountStorage != nullptr)
                 {
                     owns = builder->getInt1(true);
-                    refCount = live->RefCountStorage;
+                    refCount = live->RarePtrs.get().RefCountStorage;
                 }
                 if (sourceTransfersOwnership && live->RawArrayLengthStorage != nullptr)
                     count = LoadRawArrayLength(*live);
@@ -3190,9 +3190,9 @@ void LLVMBackend::CheckOwnFlagLoopBackEdge()
             const auto* live = FindVariableByStorage(sink.Storage);
             if (live == nullptr) continue;
             bool owningLocalCopyWasRebound = false;
-            if (live->BorrowsOwningLocal && live->OwningLocalStorage != nullptr)
+            if (live->BorrowsOwningLocal && live->RarePtrs.get().OwningLocalStorage != nullptr)
             {
-                auto* owner = FindVariableByStorage(live->OwningLocalStorage);
+                auto* owner = FindVariableByStorage(live->RarePtrs.get().OwningLocalStorage);
                 owningLocalCopyWasRebound = live->PointerRebound
                     || (owner != nullptr && owner->PointerRebound);
             }
@@ -3234,9 +3234,9 @@ void LLVMBackend::CheckOwnFlagLoopBackEdge()
             const auto* live = FindVariableByStorage(sink.Storage);
             if (live == nullptr) continue;
             bool owningLocalCopyWasRebound = false;
-            if (live->BorrowsOwningLocal && live->OwningLocalStorage != nullptr)
+            if (live->BorrowsOwningLocal && live->RarePtrs.get().OwningLocalStorage != nullptr)
             {
-                auto* owner = FindVariableByStorage(live->OwningLocalStorage);
+                auto* owner = FindVariableByStorage(live->RarePtrs.get().OwningLocalStorage);
                 owningLocalCopyWasRebound = live->PointerRebound
                     || (owner != nullptr && owner->PointerRebound);
             }
@@ -3270,23 +3270,23 @@ void LLVMBackend::CheckOwnFlagLoopBackEdge()
         }
 }
 
-void LLVMBackend::DiagnoseBorrowedMoveSinkArg(const std::string& functionName,
+void LLVMBackend::DiagnoseBorrowedMoveSinkArg(const DeferredText& functionName,
         const std::string& paramName, const NamedVariable& arg)
 {
         // The argument NV is rebuilt by the expression walk, so the borrow bits live on the
         // binding itself - ask the live variable, not the copy. Unknown provenance ACCEPTS.
-        const llvm::Value* moveSourceStorage = arg.MoveSourceStorage != nullptr
-            ? arg.MoveSourceStorage : arg.Storage;
+        const llvm::Value* moveSourceStorage = arg.RarePtrs.get().MoveSourceStorage != nullptr
+            ? arg.RarePtrs.get().MoveSourceStorage : arg.Storage;
         const bool storageIsLocalSlot = moveSourceStorage != nullptr
             && llvm::isa<llvm::AllocaInst>(moveSourceStorage);
         const NamedVariable* live = FindVariableByStorage(moveSourceStorage);
         const bool allJoinArmsKeepOwner = live != nullptr && !live->IsOwning
-            && JoinArmsStillKeepOwner(*live) && !live->JoinKeepsOwnerSource.empty();
+            && JoinArmsStillKeepOwner(*live) && !live->RareFields.get().JoinKeepsOwnerSource.empty();
 
         // Non-local views have no runtime own flag; preserve the last assignment's proof instead.
         const auto nonLocalFieldMayBeBorrowed = arg.TypeAndValue.IsArrayView
             ? NonLocalViewFieldStorageMayBeBorrowed(moveSourceStorage,
-                arg.MoveSourceFieldPath.empty() ? FieldMoveKey(arg) : arg.MoveSourceFieldPath.get())
+                arg.RareFields.get().MoveSourceFieldPath.empty() ? FieldMoveKey(arg) : arg.RareFields.get().MoveSourceFieldPath)
             : std::optional<bool>{};
         std::string sourceRootName;
         std::string sourceFieldPath;
@@ -3297,7 +3297,7 @@ void LLVMBackend::DiagnoseBorrowedMoveSinkArg(const std::string& functionName,
             ? CollectSourcePointerRootCandidates(this, arg, sourceRootName)
             : std::optional<std::vector<const llvm::Value*>>{};
         const std::string candidateFieldPath = hasSourceFieldPath ? sourceFieldPath
-                : (!arg.MoveSourceFieldPath.empty() ? arg.MoveSourceFieldPath.get()
+                : (!arg.RareFields.get().MoveSourceFieldPath.empty() ? arg.RareFields.get().MoveSourceFieldPath
                 : (!arg.MovePathKey.empty() ? arg.MovePathKey.get() : FieldMoveKey(arg)));
         // Undecidable provenance may reach any root: refuse when any mixed root of this function
         // has the moved path. Only a fully decided candidate set narrows the check.
@@ -3308,8 +3308,8 @@ void LLVMBackend::DiagnoseBorrowedMoveSinkArg(const std::string& functionName,
                 : std::optional<bool>{});
         const bool nonLocalMayBeBorrowed = !storageIsLocalSlot
             && arg.TypeAndValue.IsArrayView
-            && NonLocalViewMayBeBorrowed(moveSourceStorage, arg.MoveSourcePathKey.empty()
-                    ? NonLocalElementPathKey(arg) : arg.MoveSourcePathKey.get()).value_or(false);
+            && NonLocalViewMayBeBorrowed(moveSourceStorage, arg.RareFields.get().MoveSourcePathKey.empty()
+                    ? NonLocalElementPathKey(arg) : arg.RareFields.get().MoveSourcePathKey).value_or(false);
         const bool nonLocalFieldMayBeBorrowedValue = nonLocalFieldMayBeBorrowed.value_or(false);
         const bool candidateFieldMayBeBorrowedValue = sourceRootCandidatesMayBeBorrowed.value_or(false);
         const bool localMayBeBorrowed = live != nullptr
@@ -3398,7 +3398,7 @@ void LLVMBackend::DiagnoseBorrowedMoveSinkArg(const std::string& functionName,
                 "borrowed on a runtime path, so the sink could free storage the real owner still "
                 "holds. Reassign it from an owned source before passing it to a move parameter.",
                 sourceName.empty() ? SpellType(*this, arg.TypeAndValue) : sourceName,
-                paramName, SpellFunctionSymbol(*this, functionName));
+                paramName, SpellFunctionSymbol(*this, functionName.get()));
         };
         if (arg.TypeAndValue.IsArrayView
             && (localMayBeBorrowed || nonLocalMayBeBorrowed || nonLocalFieldMayBeBorrowedValue
@@ -3429,8 +3429,8 @@ void LLVMBackend::DiagnoseBorrowedMoveSinkArg(const std::string& functionName,
             const bool isGlobal = llvm::isa_and_nonnull<llvm::GlobalVariable>(scopeStorage);
             if (hasScope || isGlobal)
             {
-                const std::string pathKey = arg.MoveSourcePathKey.empty()
-                ? NonLocalElementPathKey(arg) : arg.MoveSourcePathKey.get();
+                const std::string pathKey = arg.RareFields.get().MoveSourcePathKey.empty()
+                ? NonLocalElementPathKey(arg) : arg.RareFields.get().MoveSourcePathKey;
                 const std::string diagnostic = makeDiagnostic();
                 for (auto& frame : ownFlagLoopReownSnapshots_)
                     if (isGlobal || scopeIndex < frame.scopeDepth)
@@ -3481,7 +3481,7 @@ void LLVMBackend::DiagnoseBorrowedMoveSinkArg(const std::string& functionName,
                 const std::string declName = directBorrowParam ? arg.CallerName.get()
                 : (capturedBorrow ? capturedName : borrowOrigin);
             LogBorrowedPointerMoveSinkError(sourceName, paramName,
-                SpellFunctionSymbol(*this, functionName), declName);
+                SpellFunctionSymbol(*this, functionName.get()), declName);
             return;
         }
         // A plain copy of a live OWNING local (`P* view = n;`) is the same double free.
@@ -3490,11 +3490,11 @@ void LLVMBackend::DiagnoseBorrowedMoveSinkArg(const std::string& functionName,
             && OwningLocalCopyStillAliases(copy))
             LogOwningLocalCopyMoveSinkError(
                     arg.CallerName.empty() ? FindVariableNameByStorage(arg.Storage) : arg.CallerName.get(),
-                copy.OwningLocalOrigin, paramName, SpellFunctionSymbol(*this, functionName),
-                copy.OwningLocalStorage);
+                copy.RareFields.get().OwningLocalOrigin, paramName, SpellFunctionSymbol(*this, functionName.get()),
+                copy.RarePtrs.get().OwningLocalStorage);
 }
 
-void LLVMBackend::DiagnoseBorrowedViewFieldMoveArg(const std::string& functionName,
+void LLVMBackend::DiagnoseBorrowedViewFieldMoveArg(const DeferredText& functionName,
         const std::string& paramName, const NamedVariable& arg,
         const std::vector<std::string>& fieldPaths, bool isMethodReceiver)
 {
@@ -3528,7 +3528,7 @@ void LLVMBackend::DiagnoseBorrowedViewFieldMoveArg(const std::string& functionNa
                 "cannot call '{}' through '{}' for parameter '{}' - array view field '{}': the view "
                 "may be borrowed on a runtime path, so the callee's move sink could free storage the "
                 "real owner still holds. Reassign the field from an owned source before calling.",
-                SpellFunctionSymbol(*this, functionName), sourceName.empty() ? "<pointer>" : sourceName,
+                SpellFunctionSymbol(*this, functionName.get()), sourceName.empty() ? "<pointer>" : sourceName,
                 paramName, fieldPath));
             return;
         }
@@ -3741,7 +3741,7 @@ LLVM_ATTRIBUTE_NOINLINE void LLVMBackend::CheckDuplicateMoveParamSources(
             auto collect = [&](auto&& self, const NamedVariable& value) -> void {
                 if (value.IsTupleLiteral)
                 {
-                    for (const auto& element : value.TupleLiteralElements)
+                    for (const auto& element : value.RareFields.get().TupleLiteralElements)
                         self(self, element);
                     return;
                 }
@@ -4029,16 +4029,16 @@ LLVM_ATTRIBUTE_NOINLINE void LLVMBackend::ApplyMoveParamTupleTransfer(
                 ? GetType(value.TypeAndValue) : nullptr;
             if (beforeCall && tupleStorageType != nullptr && tupleStorageType->isStructTy())
                 ZeroMovedSource(value.Storage, tupleStorageType);
-            for (const auto& element : value.TupleLiteralElements)
+            for (const auto& element : value.RareFields.get().TupleLiteralElements)
                 ApplyMoveParamTupleTransfer(functionName, param, element, beforeCall);
             return;
         }
         if (value.MovableTempField && !value.TypeAndValue.Pointer
-            && value.MoveTempStructType != nullptr && value.MoveTempStructAlloca != nullptr)
+            && value.RarePtrs.get().MoveTempStructType != nullptr && value.RarePtrs.get().MoveTempStructAlloca != nullptr)
         {
             if (beforeCall)
-                ClearMovableTempField(value.MoveTempStructType, value.MoveTempStructAlloca,
-                    value.MoveTempFieldIndex, GetType(value.TypeAndValue),
+                ClearMovableTempField(value.RarePtrs.get().MoveTempStructType, value.RarePtrs.get().MoveTempStructAlloca,
+                    value.RarePtrs.get().MoveTempFieldIndex, GetType(value.TypeAndValue),
                     value.TernaryTempAlreadyRegistered);
             return;
         }
@@ -4201,7 +4201,7 @@ void LLVMBackend::ApplyMoveParamTransfer(const std::string& functionName,
             const std::string movePath = FieldMoveKey(args[i]);
             const std::string fieldRootName = sourceName.empty()
                     ? !args[i].FieldPathRoot.empty() ? args[i].FieldPathRoot.get()
-                        : args[i].TypeAndValue.ParentVariableName.get()
+                        : args[i].TypeAndValue.Rare.get().ParentVariableName
                 : sourceName;
             const bool wholeBindingSource = !args[i].IsElementAccess
                 && args[i].FieldName.empty() && args[i].OwningStructName.empty();
@@ -4355,7 +4355,7 @@ void LLVMBackend::ApplyMoveParamTransfer(const std::string& functionName,
                 return !value.CallerName.empty() ? value.CallerName.get()
                             : value.TypeAndValue.VariableName;
                     if (!value.IsTupleLiteral) return {};
-                    for (const auto& element : value.TupleLiteralElements)
+                    for (const auto& element : value.RareFields.get().TupleLiteralElements)
                         if (std::string source = self(self, element); !source.empty())
                             return source;
                     return {};
@@ -4545,11 +4545,11 @@ void LLVMBackend::ApplyMoveParamTransfer(const std::string& functionName,
                     // A movable owning field has no standalone Storage; clear its recorded parent
                     // slot so the temporary's full-expression cleanup skips the transferred field.
                     if (args[i].MovableTempField && !args[i].TypeAndValue.Pointer
-                        && args[i].MoveTempStructType != nullptr
-                        && args[i].MoveTempStructAlloca != nullptr)
+                        && args[i].RarePtrs.get().MoveTempStructType != nullptr
+                        && args[i].RarePtrs.get().MoveTempStructAlloca != nullptr)
                     {
-                        ClearMovableTempField(args[i].MoveTempStructType,
-                            args[i].MoveTempStructAlloca, args[i].MoveTempFieldIndex,
+                        ClearMovableTempField(args[i].RarePtrs.get().MoveTempStructType,
+                            args[i].RarePtrs.get().MoveTempStructAlloca, args[i].RarePtrs.get().MoveTempFieldIndex,
                             GetType(args[i].TypeAndValue), args[i].TernaryTempAlreadyRegistered);
                         continue;
                     }
@@ -5004,7 +5004,7 @@ llvm::Value* LLVMBackend::LowerAliasByPointerArg(const NamedVariable& arg,
 {
         RejectCxxConstLvalueReferenceBinding(param, arg);
         // A bitfield has no address: a non-const lvalue reference never binds it (clang).
-        if (arg.BitfieldStorage != nullptr && param.IsAlias && !param.IsRvalueRef && !param.CxxConstRef()
+        if (arg.RarePtrs.get().BitfieldStorage != nullptr && param.IsAlias && !param.IsRvalueRef && !param.CxxConstRef()
             && !param.IsConstObject())
         {
             LogErrorMessage("the parameter '{}' is a non-const reference and cannot bind a bitfield",
@@ -5164,7 +5164,7 @@ llvm::Value* LLVMBackend::LowerAliasByPointerArg(const NamedVariable& arg,
         // A folded C++ const global still names its object: the reference binds that global's storage.
         llvm::Value* sameSlot = arg.Storage;
         if (sameSlot == nullptr && !arg.TypeAndValue.Pointer && IsCxxFoldedConstObject(arg))
-            sameSlot = CxxFoldedObjectStorage(arg.CxxFoldedConstGlobal);
+            sameSlot = CxxFoldedObjectStorage(arg.RarePtrs.get().CxxFoldedConstGlobal);
         const bool cxxFunctionReferenceParam = param.IsFunctionPointer && param.Pointer
             && !param.IsCxxRefToPointer && (param.IsAlias || param.IsRvalueRef);
         const bool functionReferenceValue = IsCxxFunctionReferenceLvalue(arg)
@@ -5339,7 +5339,7 @@ llvm::Value* LLVMBackend::LowerByValueArg(llvm::Value* value, const TypeAndValue
         {
             if (enc->IsThinFnPtr() && value->getType()->isStructTy())
                 return LowerClosureFatToThinFnPtr(value, GetType(param),
-                    param.VariableName, arg.LambdaCaptureNames);
+                    param.VariableName, arg.RareFields.get().LambdaCaptureNames);
             if (enc->IsThinFnPtr() && value->getType()->isPointerTy())
             {
                 CheckThinFnPtrArgProvenance(value, arg, param.VariableName);
@@ -5355,7 +5355,7 @@ llvm::Value* LLVMBackend::LowerByValueArg(llvm::Value* value, const TypeAndValue
             if (param.IsThinFnPtr() && value->getType()->isStructTy())
             {
                 return LowerClosureFatToThinFnPtr(value, GetType(param),
-                    param.VariableName, arg.LambdaCaptureNames);
+                    param.VariableName, arg.RareFields.get().LambdaCaptureNames);
             }
             // Fat `Lambda<>` slot - shared provenance gate, identical to the direct call path.
             if (!param.IsThinFnPtr() && !value->getType()->isStructTy()
@@ -5469,11 +5469,11 @@ llvm::Value* LLVMBackend::LowerByValueArg(llvm::Value* value, const TypeAndValue
 llvm::Value* LLVMBackend::LowerPointerParamArg(const NamedVariable& arg)
 {
         if (!arg.TypeAndValue.Pointer
-            && (arg.Storage != nullptr || arg.NullConditionalBorrowStorage != nullptr)
+            && (arg.Storage != nullptr || arg.RarePtrs.get().NullConditionalBorrowStorage != nullptr)
             && !(arg.Primary != nullptr && arg.Primary->getType()->isPointerTy()))
         {
             // `p?.f`: borrow the field in place (null-or-field-address), never a temporary copy.
-            return arg.NullConditionalBorrowStorage != nullptr ? arg.NullConditionalBorrowStorage : arg.Storage;
+            return arg.RarePtrs.get().NullConditionalBorrowStorage != nullptr ? arg.RarePtrs.get().NullConditionalBorrowStorage : arg.Storage;
         }
 
         if (!arg.TypeAndValue.Pointer && arg.Storage == nullptr
@@ -5542,7 +5542,7 @@ bool LLVMBackend::PointerArgIntoByValuePrimitiveParam(const NamedVariable& arg, 
 bool LLVMBackend::IsAddressedUniqueSlotToRawSlot(const NamedVariable& arg,
         const TypeAndValue& source, const TypeAndValue& param) const
 {
-        return arg.AddressedUniqueSlot != nullptr
+        return arg.RarePtrs.get().AddressedUniqueSlot != nullptr
             && source.IsProvenSinglePointerDepth()
             && IsCoreUniqueType(source.TypeName)
             && param.IsProvenDoublePointer()
@@ -6791,13 +6791,13 @@ llvm::Value* LLVMBackend::CallInterfaceMethod(llvm::Value* ifacePtr, const std::
             // Array-view parameter gate, shared with the direct-call door: a vtable slot lowers
             // by the same ABI, so a forged view is called as one and cannot be lowered here.
             if (param.IsArrayView
-                && RejectArrayViewParamBinding(nv, param, ifaceName + "." + methodName))
+                && RejectArrayViewParamBinding(nv, param, DeferredText([&] { return ifaceName + "." + methodName; })))
                 return nullptr;
             // The direct-call count check, applied to the union of the implementors' requirements.
             if (param.IsArrayView && InterfaceImplRequiresArrayViewCount(ifaceName, *methodInfo, i))
                 RequireKnownArrayViewCount(nv,
                     param.VariableName.empty() ? std::to_string(i + 1) : param.VariableName,
-                    ifaceName + "." + methodName, nullptr);
+                    DeferredText([&] { return ifaceName + "." + methodName; }), nullptr);
 
             if (IsImplicitPrimitiveToPointer(param, nv, nv.Primary))
             {

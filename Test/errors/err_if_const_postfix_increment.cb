@@ -7,6 +7,10 @@ import cpp "cpp_t45_global_xvalue.hpp";
 expect_error("a global initializer with '&&' / '||' and a cast must be a compile-time constant expression") {
     int ifcCastGroupGlobal = (1 && 1) ? (-1 < (u32)0) : 5;
 }
+// A floating global whose '&&' / '||' does not fold to an integer is refused, not lowered without a function.
+expect_error("a global initializer with '&&' / '||' must be a compile-time constant of signed integer literals") {
+    double ifcFracGroupGlobal = (1 && 1) ? 2.5 : 3;
+}
 
 extern int main()
 {

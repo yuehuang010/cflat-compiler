@@ -709,7 +709,7 @@ std::optional<int> LLVMBackend::CxxByValueOverloadRank(const std::vector<std::st
         const auto scalarOf = [&](const NamedVariable& arg) {
             const TypeAndValue& tv = arg.TypeAndValue;
             if (tv.Pointer || tv.ElemPointer) return std::string();
-            if (!tv.IsScopedEnum && !tv.EnumBacking.empty())
+            if (!tv.IsScopedEnum && !tv.Rare.get().EnumBacking.empty())
             {
                 const std::string enumKey = ResolveEnumTypeName(tv.TypeName);
                 if (!enumKey.empty() && !IsScopedEnumTypeName(enumKey))
@@ -2529,7 +2529,8 @@ bool LLVMBackend::MapRawGlobal(const cflat_cinterop::RawGlobalVar& r, CGlobalEnt
         {
             e.type.ConstArraySize = arrayDims.front();
             if (arrayDims.size() > 1)
-                e.type.ConstInnerDimensions.assign(arrayDims.begin() + 1, arrayDims.end());
+                if (arrayDims.size() > 1 || e.type.Rare.engaged())
+                    e.type.Rare.mut().ConstInnerDimensions.assign(arrayDims.begin() + 1, arrayDims.end());
             e.type.IsFlexibleArrayMember = incompleteArray;
             e.type.IsIncompleteArrayGlobal = incompleteArray;
         }
@@ -2618,7 +2619,7 @@ bool LLVMBackend::ClassifyRawMacro(const cflat_cinterop::RawMacro& r, CMacroEntr
                     e.isPointer = true;
                     e.pointeeTypeName = tv.TypeName;
                 }
-                else if (!tv.Pointer && (tv.TypeName == "bool" || !tv.EnumBacking.empty()))
+                else if (!tv.Pointer && (tv.TypeName == "bool" || !tv.Rare.get().EnumBacking.empty()))
                     e.intTypeName = tv.TypeName;   // retain bool and enum identity on the global
                 else if (!tv.Pointer && BitfieldStorageBits(tv.TypeName) != 0)
                     e.intTypeName = tv.TypeName;   // known plain integer scalar

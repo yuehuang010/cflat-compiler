@@ -362,6 +362,9 @@ if(MSVC)
   # copies/destructors of the large value types (TypeAndValue) out of line. clang-cl keeps /Ob2.
   if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     string(REPLACE "/Ob2" "/Ob3" CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE}")
+    # MSVC leaves a function past its size limit unoptimized (C4883, off by default; hit by
+    # CreateOverloadedFunctionCall and ParseAssignment/PostfixExpression*): lift the limit.
+    target_compile_options(cflat PRIVATE $<$<CONFIG:Release>:/d2OptimizeHugeFunctions>)
   endif()
   set_source_files_properties(${ANTLR_GEN_SOURCES}
     PROPERTIES COMPILE_OPTIONS "/wd4251")
@@ -411,6 +414,10 @@ elseif(UNIX)
     # 12 MB main-thread stack (default 8 MB): one `?:` level is ~200 KB, so the 30-deep chains in
     # test_operators sat at the edge and failed with env size; 100-deep still hits the headroom guard.
     target_link_options(cflat PRIVATE "-Wl,-stack_size,0xC00000")
+    # Export only the entry point: dyld otherwise binds every weak definition against the
+    # executable's own export table at each launch (~15 ms). The --run JIT finds no symbol here:
+    # cflat helpers go in by address (explicit symbol maps), libc names come from libSystem.
+    target_link_options(cflat PRIVATE "-Wl,-exported_symbol,_main" "-Wl,-exported_symbol,__mh_execute_header")
   endif()
 endif()
 

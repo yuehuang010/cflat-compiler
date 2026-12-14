@@ -96,26 +96,70 @@ namespace
 
     thread_local ConstAnalysisContext* activeConstAnalysis = nullptr;
 
+    // Empties a table for reuse; a large one is replaced so the next clear stays cheap.
+    template <class Table>
+    void ResetConstAnalysisTable(Table& table)
+    {
+        if (table.empty()) return;
+        if (table.bucket_count() > 256) table = Table();
+        else table.clear();
+    }
+
+    // The outermost scope on a thread reuses one context: an MSVC hash table allocates even when
+    // empty, and every const query opens a scope. A scope for another backend nested inside it
+    // gets its own.
     class ConstAnalysisScope
     {
-        ConstAnalysisContext local_;
+        std::optional<ConstAnalysisContext> local_;
         ConstAnalysisContext* previous_ = nullptr;
         bool installed_ = false;
+        bool usesSpare_ = false;
+
+        static ConstAnalysisContext& Spare()
+        {
+            thread_local ConstAnalysisContext spare;
+            return spare;
+        }
+        static bool& SpareInUse()
+        {
+            thread_local bool inUse = false;
+            return inUse;
+        }
 
     public:
         explicit ConstAnalysisScope(const LLVMBackend* backend)
         {
             if (activeConstAnalysis != nullptr && activeConstAnalysis->Backend == backend) return;
-            local_.Backend = backend;
+            ConstAnalysisContext* context;
+            if (!SpareInUse())
+            {
+                SpareInUse() = true;
+                usesSpare_ = true;
+                context = &Spare();
+            }
+            else context = &local_.emplace();
+            context->Backend = backend;
             previous_ = activeConstAnalysis;
-            activeConstAnalysis = &local_;
+            activeConstAnalysis = context;
             installed_ = true;
         }
 
         ~ConstAnalysisScope()
         {
-            if (installed_) activeConstAnalysis = previous_;
+            if (!installed_) return;
+            activeConstAnalysis = previous_;
+            if (!usesSpare_) return;
+            ConstAnalysisContext& spare = Spare();
+            spare.Backend = nullptr;
+            ResetConstAnalysisTable(spare.Levels);
+            ResetConstAnalysisTable(spare.ActiveLevels);
+            ResetConstAnalysisTable(spare.Causes);
+            ResetConstAnalysisTable(spare.ActiveCauses);
+            SpareInUse() = false;
         }
+
+        ConstAnalysisScope(const ConstAnalysisScope&) = delete;
+        ConstAnalysisScope& operator=(const ConstAnalysisScope&) = delete;
 
         ConstAnalysisContext& Query() const { return *activeConstAnalysis; }
     };
@@ -1852,7 +1896,9 @@ LLVM_ATTRIBUTE_NOINLINE void MergeStackCharBufferBorrowState(
             || second.scopeDepth > borrowed->scopeDepth))
             borrowed = &second;
         variable.StackCharBufferBorrow = borrowed != nullptr;
-        variable.StackCharBufferSource = borrowed != nullptr ? borrowed->source : std::string();
+        if (borrowed != nullptr && !borrowed->source.empty())
+            variable.RareFields.mut().StackCharBufferSource = borrowed->source;
+        else if (variable.RareFields.engaged()) variable.RareFields.mut().StackCharBufferSource.clear();
         variable.StackCharBufferScopeDepth = borrowed != nullptr ? borrowed->scopeDepth : 0;
     }
 
@@ -1902,7 +1948,7 @@ LLVMBackend::MovedStateSnapshot LLVMBackend::SaveMovedState() const
             entry.storage = nv.Storage;
             entry.moved = nv.IsMoved;
             entry.pointeeMoved = nv.PointeeMove;
-            entry.pointeeMoveBlock = nv.PointeeMoveBlock;
+            entry.pointeeMoveBlock = nv.RarePtrs.get().PointeeMoveBlock;
             if (!nv.MayPointToBorrowedAddress && !nv.StackCharBufferBorrow
                 && nv.MovedFields.get().empty() && nv.BorrowedAddressFields.get().empty())
                 return;
@@ -1912,7 +1958,7 @@ LLVMBackend::MovedStateSnapshot LLVMBackend::SaveMovedState() const
             variableState->borrowedAddressFields = nv.BorrowedAddressFields;
             if (nv.StackCharBufferBorrow)
                 variableState->stackCharBufferBorrow = {
-                    true, nv.StackCharBufferSource, nv.StackCharBufferScopeDepth};
+                    true, nv.RareFields.get().StackCharBufferSource, nv.StackCharBufferScopeDepth};
             entry.state = std::move(variableState);
         };
         for (const auto& frame : stackNamedVariable)
@@ -1931,7 +1977,7 @@ void LLVMBackend::RestoreMovedState(const MovedStateSnapshot& state)
             if (entry == nullptr) return;
             nv.IsMoved = entry->moved;
             nv.PointeeMove = entry->pointeeMoved;
-            nv.PointeeMoveBlock = entry->pointeeMoveBlock;
+            nv.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::PointeeMoveBlock, entry->pointeeMoveBlock);
             const auto& saved = entry->State();
             if (!saved.movedFields.empty() || !nv.MovedFields.get().empty())
                 nv.MovedFields = saved.movedFields;
@@ -1941,13 +1987,13 @@ void LLVMBackend::RestoreMovedState(const MovedStateSnapshot& state)
             if (saved.stackCharBufferBorrow.borrowed)
             {
                 nv.StackCharBufferBorrow = true;
-                nv.StackCharBufferSource = saved.stackCharBufferBorrow.source;
+                nv.RareFields.mut().StackCharBufferSource = saved.stackCharBufferBorrow.source;
                 nv.StackCharBufferScopeDepth = saved.stackCharBufferBorrow.scopeDepth;
             }
             else if (nv.StackCharBufferBorrow)
             {
                 nv.StackCharBufferBorrow = false;
-                nv.StackCharBufferSource.clear();
+                if (nv.RareFields.engaged()) nv.RareFields.mut().StackCharBufferSource.clear();
                 nv.StackCharBufferScopeDepth = 0;
             }
         };
@@ -1966,7 +2012,7 @@ void LLVMBackend::MergeMovedStateInto(const MovedStateSnapshot& state)
             if (entry == nullptr) return;
             const bool currentMoved = nv.IsMoved;
             const bool currentPointeeMove = nv.PointeeMove;
-            llvm::BasicBlock* currentPointeeBlock = nv.PointeeMoveBlock;
+            llvm::BasicBlock* currentPointeeBlock = nv.RarePtrs.get().PointeeMoveBlock;
             const bool otherMoved = entry->moved;
             const bool otherPointeeMove = entry->pointeeMoved;
             llvm::BasicBlock* otherPointeeBlock = entry->pointeeMoveBlock;
@@ -1974,15 +2020,15 @@ void LLVMBackend::MergeMovedStateInto(const MovedStateSnapshot& state)
             nv.PointeeMove = nv.IsMoved
                 && (!currentMoved || currentPointeeMove)
                 && (!otherMoved || otherPointeeMove);
-            nv.PointeeMoveBlock = nullptr;
+            if (nv.RarePtrs.engaged()) nv.RarePtrs.mut().PointeeMoveBlock = nullptr;
             if (nv.PointeeMove)
             {
                 if (!currentMoved)
-                    nv.PointeeMoveBlock = otherPointeeBlock;
+                    nv.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::PointeeMoveBlock, otherPointeeBlock);
                 else if (!otherMoved)
-                    nv.PointeeMoveBlock = currentPointeeBlock;
+                    nv.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::PointeeMoveBlock, currentPointeeBlock);
                 else if (currentPointeeBlock == otherPointeeBlock)
-                    nv.PointeeMoveBlock = otherPointeeBlock;
+                    nv.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::PointeeMoveBlock, otherPointeeBlock);
             }
             const auto& saved = entry->State();
             if (!saved.movedFields.empty() || !nv.MovedFields.get().empty())
@@ -1994,7 +2040,7 @@ void LLVMBackend::MergeMovedStateInto(const MovedStateSnapshot& state)
             if (saved.stackCharBufferBorrow.borrowed)
             {
                 const MovedStateSnapshot::StackCharBufferBorrowState current{
-                    nv.StackCharBufferBorrow, nv.StackCharBufferSource,
+                    nv.StackCharBufferBorrow, nv.RareFields.get().StackCharBufferSource,
                     nv.StackCharBufferScopeDepth};
                 MergeStackCharBufferBorrowState(nv, current, saved.stackCharBufferBorrow);
             }
@@ -2044,7 +2090,7 @@ void LLVMBackend::MergeMovedStates(const MovedStateSnapshot& thenState,
                 nv.PointeeMove = nv.IsMoved
                     && (!thenMoved || thenPointeeMove)
                     && (!elseMoved || elsePointeeMove);
-                nv.PointeeMoveBlock = nullptr;
+                if (nv.RarePtrs.engaged()) nv.RarePtrs.mut().PointeeMoveBlock = nullptr;
                 if (nv.PointeeMove)
                 {
                     llvm::BasicBlock* thenBlock = t->pointeeMoveBlock;
@@ -2052,12 +2098,12 @@ void LLVMBackend::MergeMovedStates(const MovedStateSnapshot& thenState,
                     if (thenMoved && elseMoved)
                     {
                         if (thenBlock == elseBlock)
-                            nv.PointeeMoveBlock = thenBlock;
+                            nv.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::PointeeMoveBlock, thenBlock);
                     }
                     else if (thenMoved)
-                        nv.PointeeMoveBlock = thenBlock;
+                        nv.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::PointeeMoveBlock, thenBlock);
                     else
-                        nv.PointeeMoveBlock = elseBlock;
+                        nv.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::PointeeMoveBlock, elseBlock);
                 }
             }
             else if (t != nullptr || e != nullptr)
@@ -2065,7 +2111,7 @@ void LLVMBackend::MergeMovedStates(const MovedStateSnapshot& thenState,
                 nv.IsMoved = (t != nullptr && t->moved)
                     || (e != nullptr && e->moved);
                 nv.PointeeMove = false;
-                nv.PointeeMoveBlock = nullptr;
+                if (nv.RarePtrs.engaged()) nv.RarePtrs.mut().PointeeMoveBlock = nullptr;
             }
             if (t != nullptr && e != nullptr)
             {
@@ -2089,7 +2135,7 @@ void LLVMBackend::MergeMovedStates(const MovedStateSnapshot& thenState,
                 else if (nv.StackCharBufferBorrow)
                 {
                     nv.StackCharBufferBorrow = false;
-                    nv.StackCharBufferSource.clear();
+                    if (nv.RareFields.engaged()) nv.RareFields.mut().StackCharBufferSource.clear();
                     nv.StackCharBufferScopeDepth = 0;
                 }
             }
@@ -2110,6 +2156,12 @@ llvm::GlobalVariable* LLVMBackend::GetGlobalVariable(const std::string& name)
         }
 
         return nullptr;
+    }
+
+llvm::Value* LLVMBackend::GlobalVariableStorage(const std::string& name) const
+{
+        auto it = globalNamedVariable.find(name);
+        return it != globalNamedVariable.end() ? it->second : nullptr;
     }
 
 LLVMBackend::NamedVariable LLVMBackend::GetGlobalVariableNV(const std::string& name) const
@@ -2137,7 +2189,9 @@ LLVMBackend::NamedVariable LLVMBackend::GetGlobalVariableNV(const std::string& n
                 value != nullptr)
             {
                 nv.ViewOfFixedArrayStorage = true;
-                nv.ViewOfFixedArraySourceName = value->getString().str();
+                const std::string sourceName = value->getString().str();
+                if (!sourceName.empty() || nv.RareFields.engaged())
+                    nv.RareFields.mut().ViewOfFixedArraySourceName = sourceName;
             }
 
         return nv;
@@ -3569,7 +3623,7 @@ bool LLVMBackend::ConversionDiscardsConst(const llvm::Value* value, const TypeAn
         if (target.PointeeConstBit() && depth == 1) to |= 1u;
         if (!QualificationDiscardsConst(from, to, depth)) return false;
         TypeAndValue shown = source.TypeName.empty() || target.IsArrayView ? target : source;
-        shown.DiagnosticTypeName.clear();
+        if (shown.Rare.engaged()) shown.Rare.mut().DiagnosticTypeName.clear();
         if (target.IsArrayView)
         {
             // Shown as a view of the source's element qualification.
@@ -3584,7 +3638,7 @@ bool LLVMBackend::ConversionDiscardsConst(const llvm::Value* value, const TypeAn
             shown.ElemPointer = depth >= 2;
             shown.PointerDepth = depth;
             shown.ConstArraySize = 0;
-            shown.ConstInnerDimensions.clear();
+            if (shown.Rare.engaged()) shown.Rare.mut().ConstInnerDimensions.clear();
             shown.IsArrayView = false;
         }
         if (!target.IsArrayView)
@@ -3596,7 +3650,7 @@ bool LLVMBackend::ConversionDiscardsConst(const llvm::Value* value, const TypeAn
         // A C level set no CFlat spelling covers (`int *const *`): spell it the C way.
         auto spellCWay = [&](const TypeAndValue& tv, uint32_t pointeeMask) {
             TypeAndValue base = tv;
-            base.DiagnosticTypeName.clear();
+            if (base.Rare.engaged()) base.Rare.mut().DiagnosticTypeName.clear();
             base.IsArrayView = false;
             base.Pointer = false;
             base.ElemPointer = false;
@@ -3620,7 +3674,7 @@ bool LLVMBackend::ConversionDiscardsConst(const llvm::Value* value, const TypeAn
             }
         }
         TypeAndValue declared = target;
-        declared.DiagnosticTypeName.clear();
+        if (declared.Rare.engaged()) declared.Rare.mut().DiagnosticTypeName.clear();
         targetSpelled = SpellTypeForSymbolDump(*this, declared);
         const uint32_t pointeeMask = target.ConstMask & TypeAndValue::ConstBitsBelow(depth);
         if (exactTargetLevels && (pointeeMask & (pointeeMask + 1u)) != 0)
@@ -3704,18 +3758,18 @@ bool LLVMBackend::FindNativeConstField(const std::string& typeName, std::string&
 
 bool LLVMBackend::BorrowProofRetiredByRebind(const NamedVariable& nv) const
 {
-        if (!nv.ReboundToOwnedValue || nv.ReboundBlock == nullptr) return false;
+        if (!nv.ReboundToOwnedValue || nv.RarePtrs.get().ReboundBlock == nullptr) return false;
         auto* here = builder->GetInsertBlock();
         // Parent pairing so a recycled block address cannot match across functions.
-        if (here == nullptr || nv.ReboundFunction != here->getParent()) return false;
-        return nv.ReboundBlock == here;
+        if (here == nullptr || nv.RarePtrs.get().ReboundFunction != here->getParent()) return false;
+        return nv.RarePtrs.get().ReboundBlock == here;
     }
 
 bool LLVMBackend::OwningLocalCopyStillAliases(const NamedVariable& nv) const
 {
-        if (!nv.BorrowsOwningLocal || nv.OwningLocalOrigin.empty()) return false;
-        if (nv.IsOwning || (nv.PointerRebound && nv.AssignBorrowBlock == nullptr)) return false;
-        const NamedVariable* src = FindVariableByStorage(nv.OwningLocalStorage);
+        if (!nv.BorrowsOwningLocal || nv.RareFields.get().OwningLocalOrigin.empty()) return false;
+        if (nv.IsOwning || (nv.PointerRebound && nv.RarePtrs.get().AssignBorrowBlock == nullptr)) return false;
+        const NamedVariable* src = FindVariableByStorage(nv.RarePtrs.get().OwningLocalStorage);
         return src != nullptr && src->IsOwning && !src->PointerRebound;
     }
 
@@ -3725,10 +3779,11 @@ void LLVMBackend::RetargetOwningLocalCopies(const llvm::Value* fromSlot,
         if (fromSlot == nullptr || newSlot == nullptr) return;
         for (auto& frame : stackNamedVariable)
             for (auto& [varName, nv] : frame.namedVariable)
-                if (nv.BorrowsOwningLocal && nv.OwningLocalStorage == fromSlot)
+                if (nv.BorrowsOwningLocal && nv.RarePtrs.get().OwningLocalStorage == fromSlot)
                 {
-                    nv.OwningLocalStorage = newSlot;
-                    nv.OwningLocalOrigin = newOwner;
+                    nv.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::OwningLocalStorage, newSlot);
+                    if (!newOwner.empty() || nv.RareFields.engaged())
+                        nv.RareFields.mut().OwningLocalOrigin = newOwner;
                 }
     }
 
@@ -4712,8 +4767,8 @@ bool LLVMBackend::ConstReceiverReason(const NamedVariable& self, std::string& ob
     using Kind = ConstWriteCause::CauseKind;
     ConstWriteCause cause;
     llvm::Value* address = nullptr;
-    if (self.ConstReceiverStorage != nullptr)
-        address = self.ConstReceiverStorage;
+    if (self.RarePtrs.get().ConstReceiverStorage != nullptr)
+        address = self.RarePtrs.get().ConstReceiverStorage;
     else if (self.TypeAndValue.Pointer && self.Primary == nullptr && self.Storage != nullptr)
     {
         // A pointer receiver still in its slot: the slot's declared pointee decides.
@@ -5062,7 +5117,7 @@ void LLVMBackend::ResolveDeferredExpectationVerdicts(bool aborted)
     for (auto& entry : helperCalls)
         if (!deferredScopes.contains(entry.Owner)) owningLocalBorrowingHelperArgs_.push_back(std::move(entry));
     for (auto& site : closureSites)
-        if (!deferredScopes.contains(site.Owner)) thisClosureCopySites_.push_back(std::move(site));
+        if (!deferredScopes.contains(site.Owner)) PushThisClosureCopySite(std::move(site));
     std::erase_if(deferredRawPointerCalleeStores_,
                   [&](const auto& e) { return deferredScopes.contains(e.Owner); });
     for (const auto& entry : functionPointerCalls)

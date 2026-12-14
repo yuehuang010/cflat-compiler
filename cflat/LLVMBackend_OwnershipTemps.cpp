@@ -1799,7 +1799,7 @@ void LLVMBackend::LogWarning(std::string message) const
 
 bool LLVMBackend::FieldSatisfiesThreadDiscipline(const TypeAndValue& field) const
 {
-        if (!field.GuardedBy.empty())
+        if (!field.Rare.get().GuardedBy.empty())
             return true;
         if (xthreadScanLevel_ < 3 && field.TypeName.rfind("atomic", 0) == 0)
             return true;
@@ -1899,7 +1899,7 @@ void LLVMBackend::SetVariableRefCountStorage(const std::string& varName, llvm::V
             auto it = frame.namedVariable.find(varName);
             if (it != frame.namedVariable.end())
             {
-                it->second.RefCountStorage = refStorage;
+                it->second.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::RefCountStorage, refStorage);
                 return;
             }
         }
@@ -1953,7 +1953,7 @@ llvm::Value* LLVMBackend::LoadRawArrayLength(const NamedVariable& namedVar)
         auto* i64Ty = builder->getInt64Ty();
         if (namedVar.RawArrayLengthStorage != nullptr)
             return builder->CreateLoad(i64Ty, namedVar.RawArrayLengthStorage, "raw_array_count");
-        llvm::Value* count = namedVar.RawArrayLength;
+        llvm::Value* count = namedVar.RarePtrs.get().RawArrayLength;
         if (count == nullptr) count = RawArrayCountOf(namedVar.Primary);
         return count != nullptr ? Upconvert(count, i64Ty) : nullptr;
     }
@@ -1970,7 +1970,7 @@ void LLVMBackend::StoreRawArrayLength(const NamedVariable& namedVar, llvm::Value
 bool LLVMBackend::HasRawNewArrayProvenance(const NamedVariable& namedVar) const
 {
         return namedVar.AllocatedByRawNewArray
-            && (namedVar.RawArrayLength != nullptr || namedVar.RawArrayLengthStorage != nullptr)
+            && (namedVar.RarePtrs.get().RawArrayLength != nullptr || namedVar.RawArrayLengthStorage != nullptr)
             && !namedVar.TypeAndValue.IsMove;
     }
 
@@ -2017,7 +2017,7 @@ void LLVMBackend::LeaveOwnershipControlRegion()
                             && frame.exitIntersection.contains(namedVar.Storage))
                         {
                             namedVar.OwnFlagMayBeFalse = false;
-                            namedVar.OwnFlagMayBeFalseControlPath.clear();
+                            if (namedVar.RareFields.engaged()) namedVar.RareFields.mut().OwnFlagMayBeFalseControlPath.clear();
                         }
                     }
             }
@@ -2049,7 +2049,7 @@ void LLVMBackend::LeaveOwnershipControlRegion()
                             {
                                 namedVar.IsBorrowed = true;
                                 if (!origin.empty()) namedVar.BorrowedOrigin = origin;
-                                namedVar.AssignBorrowBlock = builder->GetInsertBlock();
+                                namedVar.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::AssignBorrowBlock, builder->GetInsertBlock());
                                 assignBorrowLoopDepth_[storage] = ownFlagLoopReownSnapshots_.size();
                             }
                     };
@@ -2147,7 +2147,7 @@ void LLVMBackend::RecordOwnFlagLoopContinueState()
                 if (namedVar.Storage != nullptr && LoopSinkSourceMayBorrowAddress(namedVar))
                     mayBorrowSources.insert(namedVar.Storage);
                 if (namedVar.Storage != nullptr && namedVar.IsBorrowed
-                    && namedVar.AssignBorrowBlock != nullptr)
+                    && namedVar.RarePtrs.get().AssignBorrowBlock != nullptr)
                     storages.insert(namedVar.Storage);
             }
         };
@@ -2182,10 +2182,10 @@ LLVMBackend::OwnFlagJoinSnapshot LLVMBackend::SaveOwnFlagJoinState()
                     namedVar.BorrowedUniqueFieldViaCall, namedVar.BorrowsOwningLocal,
                     namedVar.OwningLocalBorrowAfterRebind,
                     namedVar.PointerRebound, namedVar.MayPointToBorrowedAddress,
-                    namedVar.OwningLocalStorage, namedVar.BorrowedOrigin,
-                    namedVar.BorrowedUniqueField, namedVar.OwningLocalOrigin };
+                    namedVar.RarePtrs.get().OwningLocalStorage, namedVar.BorrowedOrigin,
+                    namedVar.RareFields.get().BorrowedUniqueField, namedVar.RareFields.get().OwningLocalOrigin };
             if (namedVar.OwnFlagMayBeFalse)
-                state.mayBeFalsePaths[namedVar.Storage] = namedVar.OwnFlagMayBeFalseControlPath;
+                state.mayBeFalsePaths[namedVar.Storage] = namedVar.RareFields.get().OwnFlagMayBeFalseControlPath;
             if (namedVar.TypeAndValue.IsArrayView
                 && llvm::isa<llvm::AllocaInst>(namedVar.Storage) && namedVar.FieldName.empty())
             {
@@ -2240,15 +2240,22 @@ void LLVMBackend::RestoreOwnFlagJoinState(const OwnFlagJoinSnapshot& state)
                 namedVar.OwningLocalBorrowAfterRebind = borrow->second.OwningLocalBorrowAfterRebind;
                 namedVar.PointerRebound = borrow->second.PointerRebound;
                 namedVar.MayPointToBorrowedAddress = borrow->second.MayPointToBorrowedAddress;
-                namedVar.OwningLocalStorage = borrow->second.OwningLocalStorage;
+                namedVar.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::OwningLocalStorage, borrow->second.OwningLocalStorage);
                 namedVar.BorrowedOrigin = borrow->second.BorrowedOrigin;
-                namedVar.BorrowedUniqueField = borrow->second.BorrowedUniqueField;
-                namedVar.OwningLocalOrigin = borrow->second.OwningLocalOrigin;
+                if (!borrow->second.BorrowedUniqueField.empty() || namedVar.RareFields.engaged())
+                    namedVar.RareFields.mut().BorrowedUniqueField = borrow->second.BorrowedUniqueField;
+                if (!borrow->second.OwningLocalOrigin.empty() || namedVar.RareFields.engaged())
+                    namedVar.RareFields.mut().OwningLocalOrigin = borrow->second.OwningLocalOrigin;
             }
             auto it = state.mayBeFalsePaths.find(namedVar.Storage);
             namedVar.OwnFlagMayBeFalse = it != state.mayBeFalsePaths.end();
-            namedVar.OwnFlagMayBeFalseControlPath = it != state.mayBeFalsePaths.end()
-                ? it->second : std::vector<uint64_t>{};
+            if (it != state.mayBeFalsePaths.end())
+            {
+                if (!it->second.empty() || namedVar.RareFields.engaged())
+                    namedVar.RareFields.mut().OwnFlagMayBeFalseControlPath = it->second;
+            }
+            else if (namedVar.RareFields.engaged())
+                namedVar.RareFields.mut().OwnFlagMayBeFalseControlPath.clear();
         };
         for (auto& frame : stackNamedVariable)
         {
@@ -2468,7 +2475,7 @@ std::string LLVMBackend::StoredPointerJoinOwnerKey(const NamedVariable& value) c
                 return {};
             auto root = FindVariableStorage(value.FieldPathRoot);
             if (root.Storage == nullptr)
-                root.Storage = GetGlobalVariableNV(value.FieldPathRoot).Storage;
+                root.Storage = GlobalVariableStorage(value.FieldPathRoot);
             const std::string path = FieldMoveKey(value);
             if (root.Storage == nullptr || path.empty()) return {};
             return "field:" + functionKey + ":" + address(root.Storage) + ":" + path;
@@ -2508,20 +2515,22 @@ bool LLVMBackend::ApplyStoredPointerJoinOwner(NamedVariable& value) const
             && found->second.StoreBlock != &function->getEntryBlock())
             return false;
         value.JoinKeepsOwner = true;
-        value.JoinKeepsOwnerSource = found->second.Source;
-        value.JoinKeepsOwnerSlots = found->second.Slots;
+        if (!found->second.Source.empty() || value.RareFields.engaged())
+            value.RareFields.mut().JoinKeepsOwnerSource = found->second.Source;
+        if (!found->second.Slots.empty() || value.RareFields.engaged())
+            value.RareFields.mut().JoinKeepsOwnerSlots = found->second.Slots;
         return true;
 }
 
 void LLVMBackend::RegisterStoredPointerJoinOwnerValue(const llvm::Value* value,
                                                          const NamedVariable& source)
 {
-        if (value == nullptr || !source.JoinKeepsOwner || source.JoinKeepsOwnerSlots.empty()) return;
+        if (value == nullptr || !source.JoinKeepsOwner || source.RareFields.get().JoinKeepsOwnerSlots.empty()) return;
         const auto* block = builder != nullptr ? builder->GetInsertBlock() : nullptr;
         storedPointerJoinOwnerValues_[value] = {
-            source.JoinKeepsOwnerSource, source.JoinKeepsOwnerSlots,
+            source.RareFields.get().JoinKeepsOwnerSource, source.RareFields.get().JoinKeepsOwnerSlots,
             const_cast<llvm::BasicBlock*>(block), source.IsUniqueFieldAlias
-                || !source.BorrowedUniqueField.empty() };
+                || !source.RareFields.get().BorrowedUniqueField.empty() };
 }
 
 const LLVMBackend::StoredPointerJoinOwner* LLVMBackend::FindStoredPointerJoinOwnerValue(
@@ -2586,8 +2595,8 @@ void LLVMBackend::RecordUniqueOwnerLoopSink(const NamedVariable& source,
         const std::string& uniqueType, const std::string& destination, bool isReset, bool isUnique)
 {
         const bool isMove = source.IsExplicitMove || source.TypeAndValue.IsMove;
-        const llvm::Value* sourceStorage = source.MoveSourceStorage != nullptr
-            ? source.MoveSourceStorage : source.Storage;
+        const llvm::Value* sourceStorage = source.RarePtrs.get().MoveSourceStorage != nullptr
+            ? source.RarePtrs.get().MoveSourceStorage : source.Storage;
         if (sourceStorage == nullptr && !source.CallerName.empty())
             sourceStorage = FindVariableStorage(source.CallerName).Storage;
         if (sourceStorage == nullptr || !source.TypeAndValue.Pointer
@@ -2669,8 +2678,8 @@ bool LLVMBackend::AssignedSinceLoopEntry(size_t frameIndex, const llvm::Value* s
 void LLVMBackend::RecordMoveOwnerLoopSink(const NamedVariable& source,
         const std::string& function, const std::string& parameter)
 {
-        const llvm::Value* sourceStorage = source.MoveSourceStorage != nullptr
-            ? source.MoveSourceStorage : source.Storage;
+        const llvm::Value* sourceStorage = source.RarePtrs.get().MoveSourceStorage != nullptr
+            ? source.RarePtrs.get().MoveSourceStorage : source.Storage;
         if (sourceStorage == nullptr || !source.TypeAndValue.Pointer
             || source.TypeAndValue.IsArrayView || source.TypeAndValue.IsFunctionPointer
             || !source.FieldName.empty() || !llvm::isa<llvm::AllocaInst>(sourceStorage)
@@ -2728,19 +2737,19 @@ void LLVMBackend::ReanchorOwnFlagJoinsOutOf(uint8_t targetKinds)
             for (auto& entry : frame.namedVariable)
             {
                 auto& namedVar = entry.second;
-                auto& joinPath = namedVar.OwnFlagMayBeFalseControlPath;
+                const auto& joinPath = namedVar.RareFields.get().OwnFlagMayBeFalseControlPath;
                 // Only joins made inside the target frame (path prefix) move; a join before it is untouched.
                 if (!namedVar.OwnFlagMayBeFalse || joinPath.size() < depth
                     || !std::equal(ownFlagControlPath_.begin(), ownFlagControlPath_.begin() + depth,
                                    joinPath.begin()))
                     continue;
-                joinPath.resize(depth - 1);
+                namedVar.RareFields.mut().OwnFlagMayBeFalseControlPath.resize(depth - 1);
             }
 }
 
 bool LLVMBackend::IsOutsideOwnFlagControlPath(const NamedVariable& namedVar) const
 {
-        const auto& joinPath = namedVar.OwnFlagMayBeFalseControlPath;
+        const auto& joinPath = namedVar.RareFields.get().OwnFlagMayBeFalseControlPath;
         return ownFlagControlPath_.size() <= joinPath.size()
             && std::equal(ownFlagControlPath_.begin(), ownFlagControlPath_.end(), joinPath.begin());
 }
@@ -2764,7 +2773,7 @@ void LLVMBackend::SetVariableOwning(const std::string& varName, bool value)
                     && IsOutsideOwnFlagControlPath(it->second))
                 {
                     it->second.OwnFlagMayBeFalse = false;
-                    it->second.OwnFlagMayBeFalseControlPath.clear();
+                    if (it->second.RareFields.engaged()) it->second.RareFields.mut().OwnFlagMayBeFalseControlPath.clear();
                 }
                 // Keep an active ownership flag in step at the program point of the ownership event.
                 auto* flag = it->second.OwnFlag;
@@ -2829,19 +2838,20 @@ void LLVMBackend::SetVariableOwnFlagValue(const std::string& varName, bool mayOw
             if (runtimeCanBeFalse)
             {
                 namedVar.OwnFlagMayBeFalse = true;
-                namedVar.OwnFlagMayBeFalseControlPath = ownFlagControlPath_;
+                if (!ownFlagControlPath_.empty() || namedVar.RareFields.engaged())
+                    namedVar.RareFields.mut().OwnFlagMayBeFalseControlPath = ownFlagControlPath_;
             }
             else if (!namedVar.OwnFlagMayBeFalse
                 || IsOutsideOwnFlagControlPath(namedVar))
             {
                 namedVar.OwnFlagMayBeFalse = false;
-                namedVar.OwnFlagMayBeFalseControlPath.clear();
+                if (namedVar.RareFields.engaged()) namedVar.RareFields.mut().OwnFlagMayBeFalseControlPath.clear();
             }
             if (!updateRuntimeFlag || namedVar.OwnFlag == nullptr) return;
-            if (namedVar.OwnFlagInit != nullptr)
+            if (namedVar.RarePtrs.get().OwnFlagInit != nullptr)
             {
-                namedVar.OwnFlagInit->setOperand(0, builder->getInt1(false));
-                namedVar.OwnFlagInit = nullptr;
+                namedVar.RarePtrs.get().OwnFlagInit->setOperand(0, builder->getInt1(false));
+                if (namedVar.RarePtrs.engaged()) namedVar.RarePtrs.mut().OwnFlagInit = nullptr;
             }
             if (IsInsertBlockLive()
                 && namedVar.OwnFlag->getFunction() == builder->GetInsertBlock()->getParent())
@@ -2874,9 +2884,9 @@ void LLVMBackend::ActivateOwnFlag(const std::string& varName)
         if (varName.empty() || stackNamedVariable.empty()) return;
         auto& frame = stackNamedVariable.back().namedVariable;
         auto it = frame.find(varName);
-        if (it == frame.end() || it->second.OwnFlagInit == nullptr) return;
-        it->second.OwnFlagInit->setOperand(0, builder->getInt1(it->second.IsOwning));
-        it->second.OwnFlagInit = nullptr;
+        if (it == frame.end() || it->second.RarePtrs.get().OwnFlagInit == nullptr) return;
+        it->second.RarePtrs.get().OwnFlagInit->setOperand(0, builder->getInt1(it->second.IsOwning));
+        if (it->second.RarePtrs.engaged()) it->second.RarePtrs.mut().OwnFlagInit = nullptr;
         it->second.OwnFlagActive = true;
         // `T* b = move a;` adopted a's block: the adoption answers to a's aliases too.
         auto* slot = llvm::dyn_cast_or_null<llvm::AllocaInst>(it->second.Storage);
@@ -2985,9 +2995,9 @@ void LLVMBackend::DropNonLocalViewFields(const NamedVariable& root)
             field.OwnFlag = it->OwnFlag;
             field.OwnFlagActive = true;
             field.RawArrayLengthStorage = it->RawArrayLengthStorage;
-            field.RefCountStorage = it->RefCountStorage;
+            field.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::RefCountStorage, it->RefCountStorage);
             field.AllocAlignment = it->AllocAlignment;
-            if (field.RefCountStorage == nullptr)
+            if (field.RarePtrs.get().RefCountStorage == nullptr)
                 // The aggregate's field owns its backing block, not the view's element lifetime.
                 EmitOwningPtrCleanup(field, nullptr, nullptr,
                     !CxxClassUsesCxxAllocator(field.TypeAndValue.TypeName));
@@ -3000,9 +3010,9 @@ void LLVMBackend::DropNonLocalViewFields(const NamedVariable& root)
                 auto* owns = builder->CreateLoad(builder->getInt1Ty(), field.OwnFlag);
                 builder->CreateCondBr(owns, releaseBlock, afterBlock);
                 builder->SetInsertPoint(releaseBlock);
-                auto* current = builder->CreateLoad(builder->getInt32Ty(), field.RefCountStorage);
+                auto* current = builder->CreateLoad(builder->getInt32Ty(), field.RarePtrs.get().RefCountStorage);
                 auto* remaining = builder->CreateSub(current, builder->getInt32(1), "view.refdec");
-                builder->CreateStore(remaining, field.RefCountStorage);
+                builder->CreateStore(remaining, field.RarePtrs.get().RefCountStorage);
                 EmitConditionalOwningPtrCleanup(field, remaining);
                 builder->CreateBr(afterBlock);
                 builder->SetInsertPoint(afterBlock);
@@ -3150,14 +3160,14 @@ bool LLVMBackend::OwnRestOfBlockAfterCrossBlockStore(llvm::Value* storage, size_
         stackNamedVariable[frameIndex].scopedOwnedRebinds.push_back({ storage, *nv });
         nv->IsBorrowed = false;
         nv->BorrowedOrigin.clear();
-        nv->BorrowedUniqueField.clear();
+        if (nv->RareFields.engaged()) nv->RareFields.mut().BorrowedUniqueField.clear();
         nv->BorrowedUniqueFieldViaCall = false;
         nv->BorrowedThroughField = false;
         nv->BorrowsOwningLocal = false;
-        nv->OwningLocalOrigin.clear();
-        nv->OwningLocalStorage = nullptr;
+        if (nv->RareFields.engaged()) nv->RareFields.mut().OwningLocalOrigin.clear();
+        if (nv->RarePtrs.engaged()) nv->RarePtrs.mut().OwningLocalStorage = nullptr;
         nv->OwningLocalBorrowAfterRebind = false;
-        nv->AssignBorrowBlock = nullptr;
+        if (nv->RarePtrs.engaged()) nv->RarePtrs.mut().AssignBorrowBlock = nullptr;
         nv->IsOwning = true;
         nv->BorrowSuppressedOwner = false;
         return true;
@@ -3179,14 +3189,16 @@ void LLVMBackend::RestoreScopedOwnedRebinds(StackState& frame)
             const NamedVariable& saved = it->Saved;
             nv->IsBorrowed = saved.IsBorrowed;
             nv->BorrowedOrigin = saved.BorrowedOrigin;
-            nv->BorrowedUniqueField = saved.BorrowedUniqueField;
+            if (saved.RareFields.engaged() || nv->RareFields.engaged())
+                nv->RareFields.mut().BorrowedUniqueField = saved.RareFields.get().BorrowedUniqueField;
             nv->BorrowedUniqueFieldViaCall = saved.BorrowedUniqueFieldViaCall;
             nv->BorrowedThroughField = saved.BorrowedThroughField;
             nv->BorrowsOwningLocal = saved.BorrowsOwningLocal;
-            nv->OwningLocalOrigin = saved.OwningLocalOrigin;
-            nv->OwningLocalStorage = saved.OwningLocalStorage;
+            if (saved.RareFields.engaged() || nv->RareFields.engaged())
+                nv->RareFields.mut().OwningLocalOrigin = saved.RareFields.get().OwningLocalOrigin;
+            if (saved.RarePtrs.engaged() || nv->RarePtrs.engaged()) nv->RarePtrs.mut().OwningLocalStorage = saved.RarePtrs.get().OwningLocalStorage;
             nv->OwningLocalBorrowAfterRebind = saved.OwningLocalBorrowAfterRebind;
-            nv->AssignBorrowBlock = saved.AssignBorrowBlock;
+            if (saved.RarePtrs.engaged() || nv->RarePtrs.engaged()) nv->RarePtrs.mut().AssignBorrowBlock = saved.RarePtrs.get().AssignBorrowBlock;
             nv->IsOwning = saved.IsOwning;
             nv->BorrowSuppressedOwner = saved.BorrowSuppressedOwner;
         }
@@ -3320,7 +3332,7 @@ void LLVMBackend::EmitOwnedPtrRelease(const NamedVariable& namedVar, llvm::Value
         // a local borrow of this slot, so a later store of that block through the borrow adopts it.
         const bool borrowedLocally = std::ranges::any_of(stackNamedVariable, [&](const auto& frame) {
             return std::ranges::any_of(frame.namedVariable, [&](const auto& entry) {
-                return entry.second.BorrowsOwningLocal && entry.second.OwningLocalStorage == slot; }); });
+                return entry.second.BorrowsOwningLocal && entry.second.RarePtrs.get().OwningLocalStorage == slot; }); });
         if (borrowedLocally && releaseGateInit != nullptr)
         {
             auto& orphanSlot = ownOrphanSlots_[slot];
@@ -3341,11 +3353,11 @@ void LLVMBackend::EmitOwnedPtrRelease(const NamedVariable& namedVar, llvm::Value
             auto* current = builder->CreateLoad(old->getType(), orphanSlot, "own.orphan.cur");
             builder->CreateStore(builder->CreateSelect(abandon, abandoned, current), orphanSlot);
         }
-        if (namedVar.RefCountStorage != nullptr)
+        if (namedVar.RarePtrs.get().RefCountStorage != nullptr)
         {
-            auto* count = builder->CreateLoad(builder->getInt32Ty(), namedVar.RefCountStorage);
+            auto* count = builder->CreateLoad(builder->getInt32Ty(), namedVar.RarePtrs.get().RefCountStorage);
             builder->CreateStore(builder->CreateSelect(same, count, builder->getInt32(1)),
-                                 namedVar.RefCountStorage);
+                                 namedVar.RarePtrs.get().RefCountStorage);
         }
     }
 
@@ -3355,7 +3367,7 @@ static void ClearOwnedElementFactWithoutBorrow(LLVMBackend::NamedVariable& nv)
         if (std::ranges::any_of(nv.OwnedElementEvents, [](const auto& e) { return e.Borrow; })) return;
         nv.OwnedElementEvents.clear();
         nv.BorrowsOwnedElement = false;
-        nv.OwnedElementContainer.clear();
+        if (nv.RareFields.engaged()) nv.RareFields.mut().OwnedElementContainer.clear();
         nv.BorrowedElementExternallyOwned = false;
 }
 
@@ -3364,10 +3376,15 @@ void LLVMBackend::RetargetStraightLineBlockFacts(llvm::BasicBlock* from, llvm::B
         if (from == nullptr || to == nullptr || from == to) return;
         auto retarget = [&](NamedVariable& nv)
         {
-            for (llvm::BasicBlock** b : { &nv.OwnedStringBorrowBlock, &nv.DeclarationBlock,
-                                          &nv.ReboundBlock, &nv.ExplicitNullBlock, &nv.BondDeclBlock,
-                                          &nv.AssignBorrowBlock })
-                if (*b == from) *b = to;
+            if (nv.DeclarationBlock == from) nv.DeclarationBlock = to;
+            // An unallocated group holds only nulls, and `from` is not null.
+            if (nv.RarePtrs.engaged())
+            {
+                auto& rare = nv.RarePtrs.mut();
+                for (llvm::BasicBlock** b : { &rare.OwnedStringBorrowBlock, &rare.ReboundBlock,
+                                              &rare.ExplicitNullBlock, &rare.BondDeclBlock, &rare.AssignBorrowBlock })
+                    if (*b == from) *b = to;
+            }
             // The invoke's block events move to its normal destination; an event already there is newer.
             auto& events = nv.OwnedElementEvents;
             for (auto& e : events)
@@ -3773,7 +3790,7 @@ void LLVMBackend::WithholdEscapedOwner(llvm::Value* slot, llvm::Value* joined, s
         };
         llvm::Value* ownerStorage = alias->IsOwning || alias->IsNewAllocated
             || hasSuppressedRuntimeOwner(*alias) ? slot
-            : (alias->BorrowsOwningLocal ? alias->OwningLocalStorage : nullptr);
+            : (alias->BorrowsOwningLocal ? alias->RarePtrs.get().OwningLocalStorage : nullptr);
         const auto* owner = ownerStorage != nullptr ? FindVariableByStorage(ownerStorage) : nullptr;
         if (owner == nullptr || !(owner->IsOwning || owner->IsNewAllocated
                 || hasSuppressedRuntimeOwner(*owner))
@@ -3905,16 +3922,16 @@ void LLVMBackend::SetVariableBorrowsOwnedString(const std::string& name, bool va
             if (value)
             {
                 nv.BorrowsOwnedString = true;
-                nv.OwnedStringBorrowBlock = here;
-                nv.OwnedStringBorrowFunction = function;
+                nv.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::OwnedStringBorrowBlock, here);
+                nv.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::OwnedStringBorrowFunction, function);
             }
             else if (nv.BorrowsOwnedString
-                     && nv.OwnedStringBorrowBlock == here
-                     && nv.OwnedStringBorrowFunction == function)
+                     && nv.RarePtrs.get().OwnedStringBorrowBlock == here
+                     && nv.RarePtrs.get().OwnedStringBorrowFunction == function)
             {
                 nv.BorrowsOwnedString = false;
-                nv.OwnedStringBorrowBlock = nullptr;
-                nv.OwnedStringBorrowFunction = nullptr;
+                if (nv.RarePtrs.engaged()) nv.RarePtrs.mut().OwnedStringBorrowBlock = nullptr;
+                if (nv.RarePtrs.engaged()) nv.RarePtrs.mut().OwnedStringBorrowFunction = nullptr;
             }
         };
         for (auto& frame : std::ranges::reverse_view(stackNamedVariable))
@@ -4064,8 +4081,8 @@ void LLVMBackend::RecheckDeferredOwnedElementDeletes(llvm::Function* function, s
 std::string LLVMBackend::OwnedElementDeleteMessage(const NamedVariable& nv) const
 {
         std::string name = nv.CallerName.empty() ? nv.TypeAndValue.VariableName : nv.CallerName.get();
-        std::string owner = nv.OwnedElementContainer.empty()
-            ? "its container" : "'" + nv.OwnedElementContainer + "'";
+        std::string owner = nv.RareFields.get().OwnedElementContainer.empty()
+            ? "its container" : "'" + nv.RareFields.get().OwnedElementContainer + "'";
         if (nv.BorrowedElementExternallyOwned)
         {
                 // Container-agnostic: any 'alias'-element container (list<alias T*>,
@@ -4103,7 +4120,8 @@ void LLVMBackend::SetVariableBorrowsOwnedElement(const std::string& name, bool v
             {
                 record(nv, true);
                 nv.BorrowsOwnedElement = true;
-                nv.OwnedElementContainer = container;
+                if (!container.empty() || nv.RareFields.engaged())
+                    nv.RareFields.mut().OwnedElementContainer = container;
                 nv.BorrowedElementExternallyOwned = externallyOwned;
                 return;
             }
@@ -4145,7 +4163,7 @@ void LLVMBackend::EmitOwningPtrDestructor(const NamedVariable& namedVar, llvm::V
 
         llvm::Value* count = rawArrayCount;
         if (count == nullptr
-            && (namedVar.RawArrayLengthStorage != nullptr || namedVar.RawArrayLength != nullptr))
+            && (namedVar.RawArrayLengthStorage != nullptr || namedVar.RarePtrs.get().RawArrayLength != nullptr))
             count = LoadRawArrayLength(namedVar);
         if (count != nullptr)
         {
@@ -4209,7 +4227,7 @@ void LLVMBackend::EmitOwningPtrCleanup(const NamedVariable& namedVar, llvm::Valu
             && CxxClassUsesCxxAllocator(ownTypeName);
         llvm::Value* cxxArrayCount = nullptr;
         if (cxxAllocator
-            && (namedVar.RawArrayLengthStorage != nullptr || namedVar.RawArrayLength != nullptr))
+            && (namedVar.RawArrayLengthStorage != nullptr || namedVar.RarePtrs.get().RawArrayLength != nullptr))
             cxxArrayCount = LoadRawArrayLength(namedVar);
         auto* constCount = llvm::dyn_cast_or_null<llvm::ConstantInt>(cxxArrayCount);
         const bool knownCxxArray = cxxAllocator && (namedVar.TypeAndValue.IsArrayView
@@ -4322,10 +4340,10 @@ bool LLVMBackend::IsOwningInterfaceValue(const NamedVariable& namedVar) const
 void LLVMBackend::EmitOwningInterfaceCleanup(const NamedVariable& namedVar)
 {
         auto* fatVal = builder->CreateLoad(GetFatPtrType(), namedVar.Storage);
-        if (namedVar.InterfaceReleaseGuardSlot != nullptr)
+        if (namedVar.RarePtrs.get().InterfaceReleaseGuardSlot != nullptr)
         {
             // Free only while the guard slot still names this box: a nulled slot was consumed.
-            auto* bound = builder->CreateLoad(builder->getPtrTy(), namedVar.InterfaceReleaseGuardSlot);
+            auto* bound = builder->CreateLoad(builder->getPtrTy(), namedVar.RarePtrs.get().InterfaceReleaseGuardSlot);
             auto* data = builder->CreateExtractValue(fatVal, { 1u }, "iface_guard_data");
             auto* freeBB = CreateBasicBlock("iface_guard_free");
             auto* doneBB = CreateBasicBlock("iface_guard_done");
@@ -5622,7 +5640,7 @@ bool LLVMBackend::TernaryArmJoinsOwning(llvm::Value* arm, bool includeOwningLoca
                     if (const auto* local = FindVariableByStorage(load->getPointerOperand()))
                     {
                         const bool rawArray = local->AllocatedByRawNewArray
-                            && (local->RawArrayLength != nullptr
+                            && (local->RarePtrs.get().RawArrayLength != nullptr
                                 || local->RawArrayLengthStorage != nullptr);
                         if (rawArray) return false;
                         if (local->TypeAndValue.Pointer && local->IsOwning
@@ -5713,7 +5731,7 @@ bool LLVMBackend::CanAdoptUniquePointerJoin(llvm::Value* joined)
             if (auto* load = llvm::dyn_cast<llvm::LoadInst>(arm))
                 if (const auto* local = FindVariableByStorage(load->getPointerOperand());
                     local != nullptr && local->AllocatedByRawNewArray
-                    && (local->RawArrayLength != nullptr || local->RawArrayLengthStorage != nullptr))
+                    && (local->RarePtrs.get().RawArrayLength != nullptr || local->RawArrayLengthStorage != nullptr))
                     return false;
         }
         return hasValueArm;
@@ -6069,6 +6087,12 @@ bool LLVMBackend::CallIsOverwrittenFieldDestructor(const llvm::CallBase* call,
             return false;
         const llvm::Function* callee = call->getCalledFunction();
         if (callee == nullptr) return false;
+        // Only a later store over the slot can match; most calls have none, so look before the struct scan.
+        bool storedOver = false;
+        for (const llvm::Instruction* i = call->getNextNode(); i != nullptr && !storedOver; i = i->getNextNode())
+            if (const auto* st = llvm::dyn_cast<llvm::StoreInst>(i))
+                storedOver = st->getPointerOperand() == tracked;
+        if (!storedOver) return false;
         llvm::Type* fieldType = nullptr;
         for (const auto& [name, ds] : dataStructures)
             if (ds.Destructor == callee)
@@ -8698,6 +8722,12 @@ const LLVMBackend::TypeAndValue* LLVMBackend::FindDeclaredTypeAndValueForStorage
             for (const auto& [name, nv] : frame.functionArgument)
                 if (nv.Storage == storage) return &nv.TypeAndValue;
         }
+        return FindDeclaredGlobalTypeAndValueForStorage(storage);
+    }
+
+const LLVMBackend::TypeAndValue* LLVMBackend::FindDeclaredGlobalTypeAndValueForStorage(const llvm::Value* storage) const
+{
+        if (storage == nullptr) return nullptr;
         for (const auto& [name, gVar] : globalNamedVariable)
         {
             if (gVar != storage) continue;
@@ -8895,8 +8925,8 @@ bool LLVMBackend::MoveSourceIsAddressBorrow(const NamedVariable& source) const
             || source.TypeAndValue.ConstArraySize > 0
             || source.TypeAndValue.IsFlexibleArrayMember)
             return false;
-        const llvm::Value* storage = source.MoveSourceStorage != nullptr
-            ? source.MoveSourceStorage : source.Storage;
+        const llvm::Value* storage = source.RarePtrs.get().MoveSourceStorage != nullptr
+            ? source.RarePtrs.get().MoveSourceStorage : source.Storage;
         const NamedVariable* live = llvm::isa_and_nonnull<llvm::AllocaInst>(storage)
             ? FindVariableByStorage(storage) : nullptr;
         /*
@@ -8939,7 +8969,7 @@ std::pair<bool, bool> LLVMBackend::CopyReadBorrowState(const NamedVariable& sour
             return {false, true};
         // A `move g` read carries the global only as MoveSourceStorage.
         const llvm::Value* storage = source.Storage != nullptr ? source.Storage
-            : source.MoveSourceStorage;
+            : source.RarePtrs.get().MoveSourceStorage;
         if (storage == nullptr || !llvm::isa<llvm::GlobalVariable>(storage)
             || !source.FieldName.empty() || source.IsElementAccess
             || !source.TypeAndValue.Pointer || source.TypeAndValue.IsArrayView)
@@ -9864,8 +9894,8 @@ bool LLVMBackend::AdoptAliasReturnTemps(llvm::Value* aliasStorage, NamedVariable
         }
         if (!found) return false;
         owner.IsOwningStruct = true;
-        owner.ConditionalDropFlag = AllocaAtEntry(builder->getInt1Ty(), nullptr, "aliasret.local.owner");
-        builder->CreateStore(ownsSelectedTemp, owner.ConditionalDropFlag);
+        owner.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::ConditionalDropFlag, AllocaAtEntry(builder->getInt1Ty(), nullptr, "aliasret.local.owner"));
+        builder->CreateStore(ownsSelectedTemp, owner.RarePtrs.get().ConditionalDropFlag);
         return true;
     }
 
@@ -10754,7 +10784,7 @@ bool LLVMBackend::ExtendOwnedStructTempToScope(const PendingOwnedStructTemp& tem
         owner.TypeAndValue.TypeName = temp.TypeName;
         owner.TypeAndValue.VariableName = name;
         owner.IsOwningStruct = true;
-        owner.ConditionalDropFlag = temp.LiveFlag;
+        owner.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::ConditionalDropFlag, temp.LiveFlag);
         owner.DeclarationBlock = builder->GetInsertBlock();
         owner.DeclarationScopeDepth = stackNamedVariable.size();
         return true;
@@ -10852,7 +10882,7 @@ void LLVMBackend::SettleAliasDeclTemps(size_t mark, bool bound)
                     return source.LiveFlag != nullptr;
                 }))
             {
-                owner.ConditionalDropFlag = AllocaAtEntry(
+                owner.RarePtrs.mut().ConditionalDropFlag = AllocaAtEntry(
                     builder->getInt1Ty(), nullptr, "alias.join.live");
                 llvm::Value* selectedLive = builder->getInt1(false);
                 for (const auto& source : selected)
@@ -10866,7 +10896,7 @@ void LLVMBackend::SettleAliasDeclTemps(size_t mark, bool bound)
                     selectedLive = builder->CreateSelect(isSelected, sourceLive, selectedLive,
                         "alias.join.selected.live");
                 }
-                builder->CreateStore(selectedLive, owner.ConditionalDropFlag);
+                builder->CreateStore(selectedLive, owner.RarePtrs.get().ConditionalDropFlag);
             }
             owner.DeclarationBlock = builder->GetInsertBlock();
             owner.DeclarationScopeDepth = stackNamedVariable.size();
@@ -10996,7 +11026,7 @@ void LLVMBackend::EmitOwnedPtrTempFree(llvm::Value* ptrVal, const std::string& t
             slotVar.TypeAndValue = TypeAndValue{ .TypeName = typeName, .Pointer = true };
             slotVar.BaseType = ptrTy;
             slotVar.Storage = AllocaAtEntry(ptrTy, nullptr, "tmpptr.cxx");
-            slotVar.RawArrayLength = rawArrayCount;
+            slotVar.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::RawArrayLength, rawArrayCount);
             slotVar.AllocAlignment = allocAlign;
             builder->CreateStore(ptrVal, slotVar.Storage);
             EmitOwningPtrCleanup(slotVar);
@@ -11740,8 +11770,8 @@ void LLVMBackend::FlushOwnedTemps()
 
 bool LLVMBackend::NeedsConditionalDropFlag(const NamedVariable& namedVar) const
 {
-        if (namedVar.ConditionalDropFlag != nullptr || namedVar.Storage == nullptr || builder == nullptr)
-            return namedVar.ConditionalDropFlag != nullptr;
+        if (namedVar.RarePtrs.get().ConditionalDropFlag != nullptr || namedVar.Storage == nullptr || builder == nullptr)
+            return namedVar.RarePtrs.get().ConditionalDropFlag != nullptr;
         const std::string& typeName = namedVar.TypeAndValue.TypeName;
         if (!(IsForeignNontrivialCxxClass(typeName) || HasForeignNontrivialCxxField(typeName)))
             return false;
@@ -11793,10 +11823,10 @@ void LLVMBackend::EnsureLoopConditionalDropFlag(NamedVariable& namedVar, bool in
 
 void LLVMBackend::EnsureConditionalDropFlag(NamedVariable& namedVar, bool initiallyLive)
 {
-        if (namedVar.ConditionalDropFlag != nullptr || !NeedsConditionalDropFlag(namedVar)) return;
+        if (namedVar.RarePtrs.get().ConditionalDropFlag != nullptr || !NeedsConditionalDropFlag(namedVar)) return;
         auto* savedBlock = builder->GetInsertBlock();
         auto savedPoint = builder->GetInsertPoint();
-        namedVar.ConditionalDropFlag = AllocaAtEntry(
+        namedVar.RarePtrs.mut().ConditionalDropFlag = AllocaAtEntry(
             builder->getInt1Ty(), nullptr, namedVar.TypeAndValue.VariableName + ".dropflag");
 
         auto* declarationBlock = namedVar.DeclarationBlock;
@@ -11811,14 +11841,14 @@ void LLVMBackend::EnsureConditionalDropFlag(NamedVariable& namedVar, bool initia
         }
         // A nested compound can share its LLVM block with the declaration. In that case the
         // first move is the first point at which the lazily-created flag can be initialized.
-        builder->CreateStore(builder->getInt1(initiallyLive), namedVar.ConditionalDropFlag);
+        builder->CreateStore(builder->getInt1(initiallyLive), namedVar.RarePtrs.get().ConditionalDropFlag);
         if (savedBlock != nullptr) builder->SetInsertPoint(savedBlock, savedPoint);
     }
 
 void LLVMBackend::RearmConditionalDropFlag(NamedVariable& namedVar)
 {
-        if (namedVar.ConditionalDropFlag == nullptr || builder == nullptr) return;
-        builder->CreateStore(builder->getInt1(true), namedVar.ConditionalDropFlag);
+        if (namedVar.RarePtrs.get().ConditionalDropFlag == nullptr || builder == nullptr) return;
+        builder->CreateStore(builder->getInt1(true), namedVar.RarePtrs.get().ConditionalDropFlag);
     }
 
 void LLVMBackend::EmitConditionalFullDestructor(const NamedVariable& namedVar, llvm::Function* dtor)
@@ -11828,7 +11858,7 @@ void LLVMBackend::EmitConditionalFullDestructor(const NamedVariable& namedVar, l
             EmitFullDestructorOverStorage(*builder, namedVar.Storage, namedVar.BaseType, dtor,
                                           namedVar.TypeAndValue.TypeName, true);
         };
-        if (namedVar.ConditionalDropFlag == nullptr)
+        if (namedVar.RarePtrs.get().ConditionalDropFlag == nullptr)
         {
             emitDestructor();
             return;
@@ -11836,7 +11866,7 @@ void LLVMBackend::EmitConditionalFullDestructor(const NamedVariable& namedVar, l
         auto* function = builder->GetInsertBlock()->getParent();
         auto* liveBlock = llvm::BasicBlock::Create(*context, "cxx.drop.live", function);
         auto* afterBlock = llvm::BasicBlock::Create(*context, "cxx.drop.after", function);
-        auto* live = builder->CreateLoad(builder->getInt1Ty(), namedVar.ConditionalDropFlag,
+        auto* live = builder->CreateLoad(builder->getInt1Ty(), namedVar.RarePtrs.get().ConditionalDropFlag,
                                          "cxx.drop.livef");
         builder->CreateCondBr(live, liveBlock, afterBlock);
         builder->SetInsertPoint(liveBlock);
@@ -11869,15 +11899,15 @@ void LLVMBackend::DropValue(const NamedVariable& namedVar)
         }
         if (namedVar.TypeAndValue.Pointer && IsOwnedAtScopeExit(namedVar))
         {
-            if (namedVar.RefCountStorage == nullptr)
+            if (namedVar.RarePtrs.get().RefCountStorage == nullptr)
             {
                 EmitOwningPtrCleanup(namedVar);
             }
             else
             {
-                auto* cur = builder->CreateLoad(builder->getInt32Ty(), namedVar.RefCountStorage);
+                auto* cur = builder->CreateLoad(builder->getInt32Ty(), namedVar.RarePtrs.get().RefCountStorage);
                 auto* dec = builder->CreateSub(cur, builder->getInt32(1), "refdec");
-                builder->CreateStore(dec, namedVar.RefCountStorage);
+                builder->CreateStore(dec, namedVar.RarePtrs.get().RefCountStorage);
                 // The count is now the ownership authority. A field escape may have cleared the
                 // local's OwnFlag, but the final reference still has to destroy the allocation.
                 NamedVariable lastReference = namedVar;
@@ -11903,7 +11933,7 @@ void LLVMBackend::DropValue(const NamedVariable& namedVar)
             }
             // Non-string struct local: run the full destructor (user dtor + members).
             // Skip an `alias`-bound local - it borrows storage it does not own (double-free).
-            if (namedVar.IsAliasBorrow && namedVar.ConditionalDropFlag == nullptr) return;
+            if (namedVar.IsAliasBorrow && namedVar.RarePtrs.get().ConditionalDropFlag == nullptr) return;
             // unique<T>'s destructor is null-safe after a move; keep it for a sibling left live
             // on another branch even when merged moved-state marks this source as maybe moved.
             if (namedVar.IsMoved && HasTypeAnnotation(namedVar.TypeAndValue.TypeName, "unique")
@@ -11915,7 +11945,7 @@ void LLVMBackend::DropValue(const NamedVariable& namedVar)
             if (namedVar.ExplicitlyMovedNull
                 && (IsForeignNontrivialCxxClass(namedVar.TypeAndValue.TypeName)
                     || HasForeignNontrivialCxxField(namedVar.TypeAndValue.TypeName))
-                && namedVar.ConditionalDropFlag == nullptr) return;
+                && namedVar.RarePtrs.get().ConditionalDropFlag == nullptr) return;
             if (namedVar.Storage == returnedStructDtorShellAlloca)
             {
                 EmitConditionalFullDestructor(namedVar, returnedStructDtorShellFunction);
@@ -11959,12 +11989,12 @@ bool LLVMBackend::OwnsDroppableResource(const NamedVariable& namedVar) const
         if (it == dataStructures.end()) return false;
         if (namedVar.TypeAndValue.TypeName == "string")
             return !(namedVar.BorrowsOwnedString || namedVar.IsAliasBorrow);
-        if (namedVar.IsAliasBorrow && namedVar.ConditionalDropFlag == nullptr) return false;
+        if (namedVar.IsAliasBorrow && namedVar.RarePtrs.get().ConditionalDropFlag == nullptr) return false;
         if (namedVar.Storage == returnedStructDtorSkipAlloca) return false;
         if (namedVar.ExplicitlyMovedNull
             && (IsForeignNontrivialCxxClass(namedVar.TypeAndValue.TypeName)
                 || HasForeignNontrivialCxxField(namedVar.TypeAndValue.TypeName))
-            && namedVar.ConditionalDropFlag == nullptr) return false;
+            && namedVar.RarePtrs.get().ConditionalDropFlag == nullptr) return false;
         return true;
     }
 
@@ -12628,9 +12658,9 @@ void LLVMBackend::AppendCleanupKey(std::string& key, const NamedVariable& v) con
         AppendKeyBytes(key, v.DeclSequence);
         AppendKeyBytes(key, v.BaseType);
         AppendKeyBytes(key, v.Storage);
-        AppendKeyBytes(key, v.ConditionalDropFlag);
-        AppendKeyBytes(key, v.RefCountStorage);
-        AppendKeyBytes(key, v.RawArrayLength);
+        AppendKeyBytes(key, v.RarePtrs.get().ConditionalDropFlag);
+        AppendKeyBytes(key, v.RarePtrs.get().RefCountStorage);
+        AppendKeyBytes(key, v.RarePtrs.get().RawArrayLength);
         AppendKeyBytes(key, v.RawArrayLengthStorage);
         AppendKeyBytes(key, v.OwnFlag);
         AppendKeyBytes(key, v.AllocAlignment);
@@ -13135,12 +13165,13 @@ void LLVMBackend::NoteThisClosureCopySite(const std::string& typeName, ThisClosu
         if (!MakeThisClosureCopySite(typeName, kind, site)) return;
         if (kind == ThisClosureCopyKind::CtorReturn && site.Function != nullptr)
             byValueCtorStructs_[site.Function] = typeName;
-        thisClosureCopySites_.push_back(std::move(site));
+        PushThisClosureCopySite(std::move(site));
 }
 
 void LLVMBackend::NoteThisClosureMemberCall(const llvm::Function* callee)
 {
         if (callee == nullptr || builder->GetInsertBlock() == nullptr) return;
+        if (!thisClosureMemberCallees_.contains(callee)) return;
         for (const auto& memberSite : thisClosureCopySites_)
         {
             if (memberSite.Kind == ThisClosureCopyKind::CtorReturn
@@ -13149,7 +13180,7 @@ void LLVMBackend::NoteThisClosureMemberCall(const llvm::Function* callee)
             ThisClosureCopySite callSite;
             if (!MakeThisClosureCopySite(memberSite.TypeName, memberSite.Kind, callSite))
                 return;
-            thisClosureCopySites_.push_back(std::move(callSite));
+            PushThisClosureCopySite(std::move(callSite));
             return;
         }
 }
@@ -13268,7 +13299,7 @@ void LLVMBackend::NoteNativeCtorResultRelocations()
             if (use == Use::None) continue;
             site.Kind = use == Use::Argument
                 ? ThisClosureCopyKind::FreshArgument : ThisClosureCopyKind::FreshStore;
-            thisClosureCopySites_.push_back(site);
+            PushThisClosureCopySite(site);
         }
 }
 

@@ -234,7 +234,15 @@ LLVMBackend::NamedVariable MainListener::ParseCastExpression(CFlatParser::CastEx
                                                    ResultUse use) {
         LLVMBackend::NamedVariable rerouted;
         if (TryReparseCastAsCall(ctx, lvalue, use, rerouted)) return rerouted;
-        auto result = ParseCastExpressionImpl(ctx, lvalue, use);
+        auto result = [&] {
+            // A bare unary operand skips ParseCastExpressionImpl and its large stack frame.
+            if (auto* unary = ctx->unaryExpression())
+            {
+                Compiler(ctx);
+                return ParseUnaryExpression(unary, use);
+            }
+            return ParseCastExpressionImpl(ctx, lvalue, use);
+        }();
         // An explicit cast to a pointer gives it exactly the spelled qualification: it may drop or
         // add const at any level (R7 A).
         if (ctx->castExpression() != nullptr && ctx->castTypeName() != nullptr
@@ -265,9 +273,9 @@ LLVMBackend::NamedVariable MainListener::ParseCastExpression(CFlatParser::CastEx
         {
             result.ArithNarrowWidth = 0;
             // A cast yields a prvalue of its target type, never the bit-field (no int promotion).
-            if (result.BitfieldStorage != nullptr)
+            if (result.RarePtrs.get().BitfieldStorage != nullptr)
             {
-                result.BitfieldStorage = nullptr;
+                if (result.RarePtrs.engaged()) result.RarePtrs.mut().BitfieldStorage = nullptr;
                 result.IsBitfieldLvalue = false;
                 result.IsRvalue = true;
             }
@@ -470,7 +478,7 @@ LLVMBackend::NamedVariable MainListener::ParseCastExpressionImpl(CFlatParser::Ca
             // A cast result is a new value: `(long)ZERO` is not the macro's literal (clang refuses it).
             namedVar.IsCxxMacroGlobal = false;
             namedVar.IsCxxNullIntegerMacro = false;
-            namedVar.CxxFoldedConstGlobal = nullptr;
+            if (namedVar.RarePtrs.engaged()) namedVar.RarePtrs.mut().CxxFoldedConstGlobal = nullptr;
             // A cast names the C++ type itself: `(long)(ul + 1)` is no longer `unsigned long`.
             namedVar.CxxArithIdentity.clear();
             const std::string castSourceType =
@@ -516,7 +524,7 @@ LLVMBackend::NamedVariable MainListener::ParseCastExpressionImpl(CFlatParser::Ca
                 // The cast spelling can be namespace-relative; retain the resolved operand name.
                 castValue.TypeAndValue.TypeName = namedVar.TypeAndValue.TypeName;
                 castValue.TypeAndValue.VariableName.clear();
-                castValue.TypeAndValue.ParentVariableName.clear();
+                if (castValue.TypeAndValue.Rare.engaged()) castValue.TypeAndValue.Rare.mut().ParentVariableName.clear();
                 castValue.BaseType = classType;
                 castValue.Primary = compiler->CreateLoad(classType, temp);
                 castValue.Storage = temp;
@@ -573,9 +581,11 @@ LLVMBackend::NamedVariable MainListener::ParseCastExpressionImpl(CFlatParser::Ca
                     castValue.MovePathKey = namedVar.MovePathKey;
                     castValue.MovePathHasDynamicIndex = namedVar.MovePathHasDynamicIndex;
                     castValue.PointeeMove = namedVar.PointeeMove;
-                    castValue.MoveSourceStorage = namedVar.MoveSourceStorage;
-                    castValue.MoveSourcePathKey = namedVar.MoveSourcePathKey;
-                    castValue.MoveSourceFieldPath = namedVar.MoveSourceFieldPath;
+                    if (namedVar.RarePtrs.engaged() || castValue.RarePtrs.engaged()) castValue.RarePtrs.mut().MoveSourceStorage = namedVar.RarePtrs.get().MoveSourceStorage;
+                    if (namedVar.RareFields.engaged() || castValue.RareFields.engaged())
+                        castValue.RareFields.mut().MoveSourcePathKey = namedVar.RareFields.get().MoveSourcePathKey;
+                    if (namedVar.RareFields.engaged() || castValue.RareFields.engaged())
+                        castValue.RareFields.mut().MoveSourceFieldPath = namedVar.RareFields.get().MoveSourceFieldPath;
                 }
                 return castValue;
             }
@@ -1141,7 +1151,7 @@ LLVMBackend::NamedVariable MainListener::ParseCastExpressionImpl(CFlatParser::Ca
                 auto* castPrimary = namedVar.Primary;
                 const auto operandTypeName = redundantCastSource.TypeAndValue.TypeName;
                 const auto operandVariableName = redundantCastSource.TypeAndValue.VariableName;
-                const auto operandParentName = redundantCastSource.TypeAndValue.ParentVariableName;
+                const auto operandParentName = redundantCastSource.TypeAndValue.Rare.get().ParentVariableName;
                 const bool operandIsMove = redundantCastSource.TypeAndValue.IsMove;
                 const bool operandIsAlias = redundantCastSource.TypeAndValue.IsAlias;
                 const bool redundantStringTemp = !redundantCastSource.TypeAndValue.Pointer
@@ -1161,7 +1171,8 @@ LLVMBackend::NamedVariable MainListener::ParseCastExpressionImpl(CFlatParser::Ca
                 namedVar.TypeAndValue = std::move(castTypeAndValue);
                 namedVar.TypeAndValue.TypeName = operandTypeName;
                 namedVar.TypeAndValue.VariableName = operandVariableName;
-                namedVar.TypeAndValue.ParentVariableName = operandParentName;
+                if (!operandParentName.empty() || namedVar.TypeAndValue.Rare.engaged())
+                    namedVar.TypeAndValue.Rare.mut().ParentVariableName = operandParentName;
                 namedVar.TypeAndValue.IsMove = operandIsMove;
                 namedVar.TypeAndValue.IsAlias = operandIsAlias;
                 // The restored operand binding dropped the null-cast provenance set below.
@@ -1404,13 +1415,15 @@ LLVMBackend::TypeAndValue MainListener::ParseTypeNameParts(
 
         // Cast targets keep enum identity for lookup, but integer operations also need the
         // backing type so signedness survives casts of unsigned enum constants.
-        if (!typeValue.Pointer && typeValue.EnumBacking.empty())
+        if (!typeValue.Pointer && typeValue.Rare.get().EnumBacking.empty())
         {
             if (std::string enumKey = compilerLLVM->ResolveEnumTypeName(typeValue.TypeName);
                 !enumKey.empty())
             {
                 typeValue.TypeName = enumKey;
-                typeValue.EnumBacking = compilerLLVM->GetEnumBackingType(enumKey);
+                std::string backing = compilerLLVM->GetEnumBackingType(enumKey);
+                if (!backing.empty() || typeValue.Rare.engaged())
+                    typeValue.Rare.mut().EnumBacking = std::move(backing);
                 typeValue.IsScopedEnum = compilerLLVM->IsScopedEnumTypeName(enumKey);
             }
         }
@@ -2057,6 +2070,16 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpression(CFlatParser::Unary
                                                     ResultUse use) {
         // A prefix operator over this operand starts here (OperatorCallReinitScope).
         Compiler(ctx)->NoteExpressionEntrySeq(ctx->getStart(), Compiler(ctx)->IndirectNullSetSeq());
+        // A bare postfix operand: ParseUnaryExpressionImpl's own passthrough, without its large
+        // stack frame.
+        if (ctx->children.size() == 1)
+            if (auto* postfix = ctx->postfixExpression())
+            {
+                RequireStackHeadroom(ctx);
+                Compiler(ctx);
+                CallPostfixScope unaryOperatorPostfix(this);
+                return ParsePostfixExpression(postfix, false, 0, use);
+            }
         return ParseUnaryExpressionImpl(ctx, use, ctx->Sizeof().size());
     }
 
@@ -2081,7 +2104,7 @@ void MainListener::ClearCxxPrvalueProvenance(LLVMBackend::NamedVariable& value) 
         value.IsCxxPrvalueSubobject = false;
         value.IsCxxPrvaluePointerSubobject = false;
         value.IsCxxPrvalueConditional = false;
-        value.CxxPrvalueOwnerType.clear();
+        if (value.RareFields.engaged()) value.RareFields.mut().CxxPrvalueOwnerType.clear();
 }
 
 bool MainListener::IsPointerLikeParent(const LLVMBackend::TypeAndValue& parent) const
@@ -2129,7 +2152,7 @@ void MainListener::PropagateCxxPrvalueSubobject(LLVMBackend::NamedVariable& fiel
             if (compilerLLVM->IsCxxRecord(fieldTypeName))
             {
                 field.IsCxxPrvalueSubobject = true;
-                field.CxxPrvalueOwnerType = fieldTypeName;
+                field.RareFields.mut().CxxPrvalueOwnerType = fieldTypeName;
             }
             return;
         }
@@ -2144,7 +2167,7 @@ void MainListener::PropagateCxxPrvalueSubobject(LLVMBackend::NamedVariable& fiel
         }
         const std::string ownerType = (parent.IsCxxPrvalueSubobject
             || parent.IsCxxPrvaluePointerSubobject)
-            ? parent.CxxPrvalueOwnerType.get() : parent.TypeAndValue.TypeName;
+            ? parent.RareFields.get().CxxPrvalueOwnerType : parent.TypeAndValue.TypeName;
         if (!compilerLLVM->IsCxxRecord(compilerLLVM->ResolveTypeAlias(ownerType)))
         {
             ClearCxxPrvalueProvenance(field);
@@ -2160,7 +2183,7 @@ void MainListener::PropagateCxxPrvalueSubobject(LLVMBackend::NamedVariable& fiel
             field.IsCxxPrvalueSubobject = true;
             field.IsCxxPrvaluePointerSubobject = false;
         }
-        field.CxxPrvalueOwnerType = ownerType;
+        field.RareFields.mut().CxxPrvalueOwnerType = ownerType;
 }
 
 LLVMBackend::NamedVariable MainListener::ParseOffsetofText(antlr4::ParserRuleContext* errCtx,
@@ -2305,11 +2328,11 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
             value.FieldPathText.clear();
             value.ConditionalMoveSources.clear();
             value.TypeAndValue.VariableName.clear();
-            value.TypeAndValue.ParentVariableName.clear();
+            if (value.TypeAndValue.Rare.engaged()) value.TypeAndValue.Rare.mut().ParentVariableName.clear();
             // An operator result is a new value, never the macro itself (only parens pass through).
             value.IsCxxMacroGlobal = false;
             value.IsCxxNullIntegerMacro = false;
-            value.CxxFoldedConstGlobal = nullptr;
+            if (value.RarePtrs.engaged()) value.RarePtrs.mut().CxxFoldedConstGlobal = nullptr;
         };
 
         if (ctx->offsetofFieldPath() != nullptr
@@ -2343,7 +2366,7 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
             {
                 typeValue.Pointer = true;
                 typeValue.ConstArraySize = 0;
-                typeValue.ConstInnerDimensions.clear();
+                if (typeValue.Rare.engaged()) typeValue.Rare.mut().ConstInnerDimensions.clear();
                 llvmType = compiler->builder->getPtrTy();
             }
             return SizeOrAlignOfType(typeValue, llvmType, false);
@@ -2394,7 +2417,7 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
             {
                 typeValue.Pointer = true;
                 typeValue.ConstArraySize = 0;
-                typeValue.ConstInnerDimensions.clear();
+                if (typeValue.Rare.engaged()) typeValue.Rare.mut().ConstInnerDimensions.clear();
                 llvmType = compiler->builder->getPtrTy();
             }
             return SizeOrAlignOfType(typeValue, llvmType, true);
@@ -2431,7 +2454,7 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
             // enclosing destination cannot describe that operand. Built-in +, -, and ~ are
             // type-preserving and retain the destination context for their operand.
             const bool genericFunctionAddress = opText == "&"
-                && !declExpectedType.FuncPtrReturnTypeName.empty()
+                && !declExpectedType.Rare.get().FuncPtrReturnTypeName.empty()
                 && GenericFunctionValueIdentifier(castExpCtx, true) != nullptr;
             std::optional<DeclExpectedTypeScope> unaryExpectedScope;
             if (opText == "!" || opText == "*"
@@ -2607,9 +2630,9 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
             }
             if (opText == "&" && namedVar.Storage == nullptr
                 && compiler->IsCxxFoldedConstObject(namedVar))
-                namedVar.Storage = compiler->CxxFoldedObjectStorage(namedVar.CxxFoldedConstGlobal);
+                namedVar.Storage = compiler->CxxFoldedObjectStorage(namedVar.RarePtrs.get().CxxFoldedConstGlobal);
             // A unary operator's result is a new value, never the folded C++ const object (CONSTREST).
-            namedVar.CxxFoldedConstGlobal = nullptr;
+            if (namedVar.RarePtrs.engaged()) namedVar.RarePtrs.mut().CxxFoldedConstGlobal = nullptr;
 
             if (opText == "&")
             {
@@ -2618,7 +2641,7 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                     temporaryType = namedVar.TypeAndValue.TypeName;
                 else if (namedVar.IsCxxPrvalueSubobject
                     || namedVar.IsCxxPrvaluePointerSubobject)
-                    temporaryType = namedVar.CxxPrvalueOwnerType;
+                    temporaryType = namedVar.RareFields.get().CxxPrvalueOwnerType;
                 if (!temporaryType.empty())
                     LogErrorContext(ctx, std::format(
                         "cannot take the address of a temporary of C++ type '{}'",
@@ -2637,7 +2660,7 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                     LogErrorContext(ctx, std::format(
                         "cannot take the address of macro constant '{}'", castExpCtx->getText()));
                 }
-                if (namedVar.BitfieldStorage)
+                if (namedVar.RarePtrs.get().BitfieldStorage)
                 {
                     LogErrorContext(ctx, std::format(
                         "cannot take the address of bitfield '{}' - bitfields are not byte-addressable",
@@ -2664,7 +2687,7 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                             && expected.Pointer && !expected.IsAlias)
                         {
                             auto functionValueType = namedVar.TypeAndValue;
-                            if (functionValueType.FuncPtrReturnTypeName.empty())
+                            if (functionValueType.Rare.get().FuncPtrReturnTypeName.empty())
                                 if (const auto* symbol = compiler->FindSymbolForFunction(
                                         llvm::cast<llvm::Function>(namedVar.Primary)))
                                     functionValueType = compiler->FuncPtrSigOfSymbol(*symbol);
@@ -2730,7 +2753,7 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                 }
                 if (coreUniqueValue || !addressedUniqueTypeName.empty())
                 {
-                    namedVar.AddressedUniqueSlot = namedVar.Storage;
+                    namedVar.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::AddressedUniqueSlot, namedVar.Storage);
                     if (coreUniqueValue)
                     {
                         addressedUniqueTypeName = namedVar.TypeAndValue.TypeName;
@@ -2747,7 +2770,7 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                         namedVar.Primary = namedVar.Storage;
                     if (namedVar.Primary != nullptr)
                     {
-                        namedVar.AddressedUniqueTypeName = addressedUniqueTypeName;
+                        namedVar.RareFields.mut().AddressedUniqueTypeName = addressedUniqueTypeName;
                         namedVar.TypeAndValue.TypeName = addressedUniqueTypeName;
                         namedVar.TypeAndValue.Pointer = true;
                         namedVar.TypeAndValue.ElemPointer = false;
@@ -2763,8 +2786,8 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                     }
                     else
                     {
-                        namedVar.AddressedUniqueSlot = nullptr;
-                        namedVar.AddressedUniqueTypeName.clear();
+                        if (namedVar.RarePtrs.engaged()) namedVar.RarePtrs.mut().AddressedUniqueSlot = nullptr;
+                        if (namedVar.RareFields.engaged()) namedVar.RareFields.mut().AddressedUniqueTypeName.clear();
                         namedVar.Primary = namedVar.Storage;
                         namedVar.Storage = nullptr;
                     }
@@ -2778,8 +2801,10 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                     && PointsIntoStackFrame(namedVar.Primary))
                 {
                     namedVar.StackCharBufferBorrow = true;
-                    namedVar.StackCharBufferSource = !namedVar.CallerName.empty()
+                    const std::string stackSource = !namedVar.CallerName.empty()
                         ? namedVar.CallerName.get() : namedVar.TypeAndValue.VariableName;
+                    if (!stackSource.empty()) namedVar.RareFields.mut().StackCharBufferSource = stackSource;
+                    else if (namedVar.RareFields.engaged()) namedVar.RareFields.mut().StackCharBufferSource.clear();
                     namedVar.StackCharBufferScopeDepth = namedVar.DeclarationScopeDepth;
                 }
                 // `&` over an alias lvalue normally records borrow provenance for return/delete.
@@ -2818,7 +2843,7 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                     namedVar.TypeAndValue.IsFlexibleArrayMember = false;
                     namedVar.TypeAndValue.IsZeroLengthArrayMember = false;
                     namedVar.TypeAndValue.ConstArraySize = 0;
-                    namedVar.TypeAndValue.ConstInnerDimensions.clear();
+                    if (namedVar.TypeAndValue.Rare.engaged()) namedVar.TypeAndValue.Rare.mut().ConstInnerDimensions.clear();
                 }
                 // `&object` of a non-pointer object proves depth 1 (PointerDepth stays unrecorded).
                 const bool addressedPlainObject = !namedVar.TypeAndValue.Pointer
@@ -2887,7 +2912,7 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                 const auto& callableShape = namedVar.TypeAndValue;
                 if (unaryOperandCallable && !callableShape.Pointer && !callableShape.ElemPointer
                     && callableShape.PointerDepth == 0 && callableShape.ConstArraySize == 0
-                    && callableShape.ConstInnerDimensions.empty() && !callableShape.IsArrayView
+                    && callableShape.Rare.get().ConstInnerDimensions.empty() && !callableShape.IsArrayView
                     && !callableShape.IsInterfacePointer && !callableShape.IsCxxRefToPointer)
                     return namedVar;
 
@@ -2899,7 +2924,7 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                     && !arrayShape.Pointer && !arrayShape.ElemPointer && !arrayShape.IsArrayView
                     && !arrayShape.IsSimd && !arrayShape.IsInterface && !arrayShape.IsFunctionPointer;
                 if (arrayOperand && arrayShape.ConstArraySize > 0
-                    && !arrayShape.ConstInnerDimensions.empty()
+                    && !arrayShape.Rare.get().ConstInnerDimensions.empty()
                     && llvm::isa<llvm::ArrayType>(fixedArrayType->getElementType()))
                 {
                     auto* zero = compiler->builder->getInt64(0);
@@ -2907,18 +2932,18 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                         fixedArrayType, namedVar.Storage, {zero, zero}, "arrayrow");
                     namedVar.BaseType = fixedArrayType->getElementType();
                     namedVar.Primary = nullptr;
-                    namedVar.TypeAndValue.ConstArraySize = arrayShape.ConstInnerDimensions.front();
-                    namedVar.TypeAndValue.ConstInnerDimensions.erase(
-                        namedVar.TypeAndValue.ConstInnerDimensions.begin());
+                    namedVar.TypeAndValue.ConstArraySize = arrayShape.Rare.get().ConstInnerDimensions.front();
+                    namedVar.TypeAndValue.Rare.mut().ConstInnerDimensions.erase(
+                        namedVar.TypeAndValue.Rare.get().ConstInnerDimensions.begin());
                     return namedVar;
                 }
 
                 // A fixed-array subscript clears the outer ConstArraySize; its LLVM ArrayType and
                 // remaining dimensions still identify the row. Dereference the row's first element.
                 if (arrayOperand && arrayShape.ConstArraySize == 0
-                    && !arrayShape.ConstInnerDimensions.empty())
+                    && !arrayShape.Rare.get().ConstInnerDimensions.empty())
                 {
-                    std::vector<uint64_t> remainingDimensions = arrayShape.ConstInnerDimensions;
+                    std::vector<uint64_t> remainingDimensions = arrayShape.Rare.get().ConstInnerDimensions;
                     remainingDimensions.erase(remainingDimensions.begin());
                     auto* zero = compiler->builder->getInt64(0);
                     namedVar.Storage = compiler->builder->CreateGEP(
@@ -2927,10 +2952,14 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                     namedVar.Primary = nullptr;
                     namedVar.TypeAndValue.ConstArraySize = remainingDimensions.empty()
                         ? 0 : remainingDimensions.front();
-                    namedVar.TypeAndValue.ConstInnerDimensions.clear();
-                    if (!remainingDimensions.empty())
-                        namedVar.TypeAndValue.ConstInnerDimensions.assign(
-                            remainingDimensions.begin() + 1, remainingDimensions.end());
+                    if (namedVar.TypeAndValue.Rare.engaged()) namedVar.TypeAndValue.Rare.mut().ConstInnerDimensions.clear();
+                    if (remainingDimensions.size() > 1 || namedVar.TypeAndValue.Rare.engaged())
+                    {
+                        if (remainingDimensions.size() > 1)
+                            namedVar.TypeAndValue.Rare.mut().ConstInnerDimensions.assign(
+                                remainingDimensions.begin() + 1, remainingDimensions.end());
+                        else namedVar.TypeAndValue.Rare.mut().ConstInnerDimensions.clear();
+                    }
                     return namedVar;
                 }
 
@@ -3180,12 +3209,12 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                 // inner dimension back to the pointee's outer array shape before lowering it.
                 if (namedVar.TypeAndValue.Pointer && !namedVar.TypeAndValue.ElemPointer
                     && namedVar.TypeAndValue.ConstArraySize == 0
-                    && !namedVar.TypeAndValue.ConstInnerDimensions.empty())
+                    && !namedVar.TypeAndValue.Rare.get().ConstInnerDimensions.empty())
                 {
                     namedVar.TypeAndValue.ConstArraySize =
-                        namedVar.TypeAndValue.ConstInnerDimensions.front();
-                    namedVar.TypeAndValue.ConstInnerDimensions.erase(
-                        namedVar.TypeAndValue.ConstInnerDimensions.begin());
+                        namedVar.TypeAndValue.Rare.get().ConstInnerDimensions.front();
+                    namedVar.TypeAndValue.Rare.mut().ConstInnerDimensions.erase(
+                        namedVar.TypeAndValue.Rare.get().ConstInnerDimensions.begin());
                 }
                 const int pointeeDepth = derefOperandType.IsArrayView
                     ? derefOperandType.ElementPointerDepth()
@@ -3223,13 +3252,13 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                     if (compiler->IsMovedDerefHere(namedVar))
                         LogErrorContext(ctx, compiler->MovedDerefDiagnostic(namedVar));
                 }
-                const bool unionScalarPointerArm = namedVar.UnionFieldType != nullptr
-                    && namedVar.UnionFieldType->isPointerTy()
+                const bool unionScalarPointerArm = namedVar.RarePtrs.get().UnionFieldType != nullptr
+                    && namedVar.RarePtrs.get().UnionFieldType->isPointerTy()
                     && derefOperandType.Pointer
                     && derefOperandType.ConstArraySize == 0
-                    && derefOperandType.ConstInnerDimensions.empty();
-                const bool unionArrayArm = namedVar.UnionFieldType != nullptr
-                    && namedVar.UnionFieldType->isArrayTy();
+                    && derefOperandType.Rare.get().ConstInnerDimensions.empty();
+                const bool unionArrayArm = namedVar.RarePtrs.get().UnionFieldType != nullptr
+                    && namedVar.RarePtrs.get().UnionFieldType->isArrayTy();
                 llvm::Value* loadedPtr = unionScalarPointerArm
                     ? LoadNamedVariable(namedVar)
                     : unionArrayArm
@@ -3249,7 +3278,7 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                 // The deref'd location: loadedPtr is the address; pointeeType is what it holds.
                 // Storing it in Storage (not Primary) makes it usable as both lvalue and rvalue.
                 namedVar.Storage  = loadedPtr;
-                namedVar.UnionFieldType = nullptr;
+                if (namedVar.RarePtrs.engaged()) namedVar.RarePtrs.mut().UnionFieldType = nullptr;
                 namedVar.Primary  = nullptr;
                 namedVar.BaseType = pointeeType;
                 namedVar.FieldPathRoot = std::move(pointerPathRoot);
@@ -3340,7 +3369,7 @@ LLVMBackend::NamedVariable MainListener::ParseUnaryExpressionImpl(CFlatParser::U
                         namedVar.TypeAndValue.TypeName = "bool";
                         namedVar.BaseType = nullptr;
                         namedVar.IsOwning = false;
-                        namedVar.BitfieldStorage = nullptr;
+                        if (namedVar.RarePtrs.engaged()) namedVar.RarePtrs.mut().BitfieldStorage = nullptr;
                     }
                 }
                 namedVar.Storage = nullptr;

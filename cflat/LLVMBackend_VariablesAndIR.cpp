@@ -286,7 +286,7 @@ llvm::GlobalVariable* LLVMBackend::CreateGlobalVariable(TypeAndValue typeValue, 
         // File-scope lock group: stamp the guardian onto the global so identifier
         // resolution can enforce the lock-set on every access.
         if (!pendingGlobalGuardedBy.empty())
-            typeValue.GuardedBy = pendingGlobalGuardedBy;
+            typeValue.Rare.mut().GuardedBy = pendingGlobalGuardedBy;
 
         globalNamedVariable[typeValue.VariableName] = gVar;
         if (typeValue.IsArrayView && !externalDecl && !gVar->getMetadata("cflat.array-view.length"))
@@ -634,7 +634,7 @@ llvm::Value* LLVMBackend::CreateLocalVariable(const TypeAndValue& typeValue, llv
             {
                 namedVariable.OwnFlag = AllocaAtEntry(
                     builder->getInt1Ty(), nullptr, typeValue.VariableName + ".owns");
-                namedVariable.OwnFlagInit =
+                namedVariable.RarePtrs.mut().OwnFlagInit =
                     builder->CreateStore(builder->getInt1(false), namedVariable.OwnFlag);
             }
         }
@@ -869,7 +869,7 @@ bool LLVMBackend::IsCxxConstReferent(llvm::Value* destination) const
                 return false;
             const uint32_t mask = static_cast<uint32_t>(calledType->FuncPtrReturnConstMask);
             return calledType->FuncPtrReturnPointer
-                ? IsCxxRecord(calledType->FuncPtrReturnTypeName) && (mask & 1) != 0
+                ? IsCxxRecord(calledType->Rare.get().FuncPtrReturnTypeName) && (mask & 1) != 0
                 : calledType->FuncPtrReturnAlias && (mask & 1) != 0;
         }
         auto* load = llvm::dyn_cast<llvm::LoadInst>(object);
@@ -972,7 +972,7 @@ int LLVMBackend::CxxConstReceiverKind(const NamedVariable& receiver) const
         for (llvm::Value* v : { receiver.Storage, receiver.Primary })
         {
             if (v == nullptr || !v->getType()->isPointerTy()) continue;
-            if (receiver.TypeAndValue.ParentVariableName.empty())
+            if (receiver.TypeAndValue.Rare.get().ParentVariableName.empty())
             {
                 if (IsCxxConstReferent(v)) return 3;
                 auto* global = llvm::dyn_cast<llvm::GlobalVariable>(llvm::getUnderlyingObject(v));
@@ -988,7 +988,7 @@ int LLVMBackend::CxxConstReceiverKind(const NamedVariable& receiver) const
         if (object != nullptr && object->getType()->isPointerTy())
         {
             if (auto* global = llvm::dyn_cast<llvm::GlobalVariable>(llvm::getUnderlyingObject(object));
-                IsConstHeaderGlobal(global) && !receiver.TypeAndValue.ParentVariableName.empty()
+                IsConstHeaderGlobal(global) && !receiver.TypeAndValue.Rare.get().ParentVariableName.empty()
                 && !IsCxxMutableFieldAccess(object))
                 return 1;
             if (FindConstWriteCause(object).Kind != ConstWriteCause::CauseKind::None)
@@ -1187,8 +1187,8 @@ llvm::Value* LLVMBackend::LoadArgStorage(const NamedVariable& arg)
         // An alias bound to a C++ function reference lvalue keeps the code address, not a slot.
         if (arg.CxxFunctionReferenceStorageIsCode)
             return arg.Storage;
-        if (arg.UnionFieldType)
-            return CreateLoad(arg.UnionFieldType, arg.Storage);
+        if (arg.RarePtrs.get().UnionFieldType)
+            return CreateLoad(arg.RarePtrs.get().UnionFieldType, arg.Storage);
         // A non-pointer `alias` lvalue keeps the SOURCE SLOT in Storage (a call/GEP), so the
         // storage's own type is `ptr`, not the borrowed value's type. Load the declared value
         // type instead - otherwise a by-value argument (`x.copy()`, `twice(x)`) passes the
@@ -1688,7 +1688,9 @@ LLVMBackend::NamedVariable LLVMBackend::EmitBitfieldRead(
 
         DeclTypeAndValue bfType{};
         bfType.TypeName = bf.TypeName;
-        bfType.EnumBacking = GetEnumBackingType(bf.TypeName);
+        std::string enumBacking = GetEnumBackingType(bf.TypeName);
+        if (!enumBacking.empty() || bfType.Rare.engaged())
+            bfType.Rare.mut().EnumBacking = std::move(enumBacking);
         bfType.VariableName = bf.Name;
         bfType.IsBitfield = true;
         bfType.BitWidth = bf.BitWidth;
@@ -1696,18 +1698,20 @@ LLVMBackend::NamedVariable LLVMBackend::EmitBitfieldRead(
         bfType.StorageFieldIndex = bf.StorageFieldIndex;
         // Carry the lock-group guardian so the shared guard predicates see a bitfield
         // exactly as they see a plain field on both member doors.
-        bfType.GuardedBy = bf.GuardedBy;
+        if (!bf.GuardedBy.empty() || bfType.Rare.engaged())
+            bfType.Rare.mut().GuardedBy = bf.GuardedBy;
 
         NamedVariable nv{};
         nv.Primary = shifted;
         nv.BaseType = shifted->getType();
         nv.Storage = nullptr;  // bitfields have no addressable storage
         nv.TypeAndValue = bfType;
-        nv.TypeAndValue.ParentVariableName = parentVariableName;
+        if (!parentVariableName.empty() || nv.TypeAndValue.Rare.engaged())
+            nv.TypeAndValue.Rare.mut().ParentVariableName = parentVariableName;
         nv.OwningStructName = owningStructName;
         nv.FieldName = bf.Name;
-        nv.BitfieldStorage = storagePtr;
-        nv.BitfieldStorageType = storageTy;
+        nv.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::BitfieldStorage, storagePtr);
+        nv.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::BitfieldStorageType, storageTy);
         nv.BitfieldOffset = bf.BitOffset;
         nv.BitfieldWidth = bf.BitWidth;
         nv.BitfieldUnsigned = isUnsigned;
@@ -1829,7 +1833,7 @@ std::vector<LLVMBackend::DeclTypeAndValue> LLVMBackend::PackBitfields(
 
                 DeclTypeAndValue storage = field;
                 storage.TypeName = storageType;
-                storage.EnumBacking.clear();
+                if (storage.Rare.engaged()) storage.Rare.mut().EnumBacking.clear();
                 storage.VariableName = "__bf" + std::to_string(synthIdx++);
                 storage.IsBitfield = false;
                 storage.IsBitfieldStorage = true;
@@ -1839,7 +1843,7 @@ std::vector<LLVMBackend::DeclTypeAndValue> LLVMBackend::PackBitfields(
                 storage.Initializer = nullptr;
                 storage.BraceInitializer = nullptr;
                 storage.Annotations.clear();
-                storage.GuardedBy.clear();
+                if (storage.Rare.engaged()) storage.Rare.mut().GuardedBy.clear();
                 const unsigned index = static_cast<unsigned>(out.size());
                 out.push_back(std::move(storage));
 
@@ -1852,7 +1856,7 @@ std::vector<LLVMBackend::DeclTypeAndValue> LLVMBackend::PackBitfields(
                     info.StorageFieldIndex = index;
                     info.BitOffset = 0;
                     info.BitWidth = field.BitWidth;
-                    info.GuardedBy = field.GuardedBy;
+                    info.GuardedBy = field.Rare.get().GuardedBy;
                     info.Annotations = field.Annotations;
                     outBitfields.push_back(std::move(info));
                 }
@@ -1903,7 +1907,7 @@ std::vector<LLVMBackend::DeclTypeAndValue> LLVMBackend::PackBitfields(
             unsigned currentStorageBits = storageBits;
             DeclTypeAndValue storage = cur;
             storage.TypeName = cur.IntegralSpelling();
-            storage.EnumBacking.clear();
+            if (storage.Rare.engaged()) storage.Rare.mut().EnumBacking.clear();
             // C++ bool bitfields share a byte-sized allocation unit. Keep the semantic
             // bitfield type as bool in BitfieldInfo, but make the synthetic ABI slot a byte so
             // by-value aggregate coercion preserves flags above bit 0.
@@ -1936,7 +1940,7 @@ std::vector<LLVMBackend::DeclTypeAndValue> LLVMBackend::PackBitfields(
             storage.Initializer = nullptr;  // zeroed by default; per-bitfield init handled at field-init time
             storage.BraceInitializer = nullptr;
             storage.Annotations.clear();
-            storage.GuardedBy.clear();
+            if (storage.Rare.engaged()) storage.Rare.mut().GuardedBy.clear();
             out.push_back(storage);
 
             // Greedily attach bitfields that fit. Itanium ignores declared type changes,
@@ -1987,7 +1991,7 @@ std::vector<LLVMBackend::DeclTypeAndValue> LLVMBackend::PackBitfields(
                 {
                     currentStorageBits = bfStorageBits;
                     storage.TypeName = bf.TypeName == "bool" ? "u8" : bf.IntegralSpelling();
-                    storage.EnumBacking.clear();
+                    if (storage.Rare.engaged()) storage.Rare.mut().EnumBacking.clear();
                     out[storageIdx].TypeName = storage.TypeName;
                 }
                 if (!bf.VariableName.empty())
@@ -1999,7 +2003,7 @@ std::vector<LLVMBackend::DeclTypeAndValue> LLVMBackend::PackBitfields(
                     info.StorageFieldIndex = storageIdx;
                     info.BitOffset = bitOffset;
                     info.BitWidth = bf.BitWidth;
-                    info.GuardedBy = bf.GuardedBy;
+                    info.GuardedBy = bf.Rare.get().GuardedBy;
                     info.Annotations = bf.Annotations;
                     outBitfields.push_back(info);
                 }
@@ -2814,7 +2818,7 @@ bool LLVMBackend::IsProvableNonHeapAddress(llvm::Value* value)
         return llvm::isa<llvm::AllocaInst>(base) || llvm::isa<llvm::GlobalVariable>(base);
     }
 
-bool LLVMBackend::RejectMoveParamFromNonHeapAddress(const std::string& functionName,
+bool LLVMBackend::RejectMoveParamFromNonHeapAddress(const DeferredText& functionName,
         const std::string& paramName, llvm::Value* value)
 {
         if (!IsProvableNonHeapAddress(value)) return false;

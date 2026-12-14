@@ -156,7 +156,7 @@ llvm::Value* MainListener::EmitAggregateFieldInitialization(
                     for (auto* element : level->fieldInit())
                     {
                         if (element == nullptr || hasExpressionElement) continue;
-                        if (field != fields.end() && dimension < field->ConstInnerDimensions.size())
+                        if (field != fields.end() && dimension < field->Rare.get().ConstInnerDimensions.size())
                         {
                             if (element->initializerList() != nullptr)
                                 scanSelf(scanSelf, element->initializerList(), dimension + 1);
@@ -186,7 +186,7 @@ llvm::Value* MainListener::EmitAggregateFieldInitialization(
                 });
                 if (field != fields.end() && !field->Pointer && !field->ElemPointer
                     && !field->IsAlias && !field->IsArrayView && !field->IsFunctionPointer
-                    && field->ConstArraySize == 0 && field->ConstInnerDimensions.empty()
+                    && field->ConstArraySize == 0 && field->Rare.get().ConstInnerDimensions.empty()
                     && !compiler->IsCxxRecord(field->TypeName)
                     && !compiler->IsCoreUniqueType(field->TypeName)
                     && !compiler->HasUnavailableNestedCxxDefault(field->TypeName)
@@ -720,7 +720,7 @@ bool MainListener::CanFreshBraceInitializeAggregate(
             return field != data.StructFields.end() && !field->Pointer && !field->ElemPointer
                 && !field->IsUnique && !compiler->IsCoreUniqueType(field->TypeName)
                 && !field->IsAlias && !field->IsArrayView && !field->IsFunctionPointer
-                && field->ConstArraySize == 0 && field->ConstInnerDimensions.empty()
+                && field->ConstArraySize == 0 && field->Rare.get().ConstInnerDimensions.empty()
                 && !compiler->IsCxxRecord(field->TypeName)
                 && !compiler->HasForeignNontrivialCxxField(field->TypeName)
                 && compiler->HasNonTrivialDestructor(field->TypeName);
@@ -757,7 +757,7 @@ bool MainListener::CanFreshBraceInitializeAggregate(
                     for (auto* element : level->fieldInit())
                     {
                         if (element == nullptr) continue;
-                        if (dimension < field->ConstInnerDimensions.size())
+                        if (dimension < field->Rare.get().ConstInnerDimensions.size())
                         {
                             if (element->initializerList() != nullptr
                                 && levelSelf(levelSelf, element->initializerList(), dimension + 1))
@@ -785,7 +785,7 @@ bool MainListener::CanFreshBraceInitializeAggregate(
             if (!field->Pointer && !field->ElemPointer && !field->IsAlias
                 && !field->IsArrayView && !field->IsFunctionPointer
                 && !compiler->IsCxxRecord(field->TypeName)
-                && field->ConstArraySize == 0 && field->ConstInnerDimensions.empty()
+                && field->ConstArraySize == 0 && field->Rare.get().ConstInnerDimensions.empty()
                 && self(self, field->TypeName, fi->initializerList(), depth + 1))
                 return true;
         }
@@ -2814,7 +2814,7 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
             {
                 for (auto& f : ParseDeclarationList({decl}))
                 {
-                    f.GuardedBy = guardianName;
+                    if (!guardianName.empty() || f.Rare.engaged()) f.Rare.mut().GuardedBy = guardianName;
                     rejectNontrivialCxxUnionMember(f, decl);
                     declList.push_back(f);
                 }
@@ -4491,8 +4491,8 @@ std::vector<std::string> MainListener::LockSetAliases(const std::string& canonic
     }
 
 std::string MainListener::GuardLockKey(const LLVMBackend::TypeAndValue& tv) {
-        const std::string& parent = tv.ParentVariableName;
-        return parent.empty() ? tv.GuardedBy.get() : parent + "." + tv.GuardedBy.get();
+        const std::string& parent = tv.Rare.get().ParentVariableName;
+        return parent.empty() ? tv.Rare.get().GuardedBy : parent + "." + tv.Rare.get().GuardedBy;
     }
 
 const LockMode* MainListener::FindHeldGuard(const std::string& receiverPath, const std::string& guard,
@@ -4522,8 +4522,8 @@ bool MainListener::LockRootIsImplicitThisField(const std::string& name) const {
         if (name.empty()) return false;
         // A local or a parameter of that name shadows the field, so the bare spelling names
         // something else entirely - same order the postfix implicit-this door uses.
-        if (compilerLLVM->GetLocalVariable(name).Storage != nullptr) return false;
-        if (compilerLLVM->GetFunctionArgument(name).GetValue() != nullptr) return false;
+        if (compilerLLVM->LocalVariableStorage(name) != nullptr) return false;
+        if (compilerLLVM->FunctionArgumentValue(name) != nullptr) return false;
         return compilerLLVM->HasMemberVariable(name);
     }
 
@@ -4568,11 +4568,11 @@ void MainListener::CheckGuardedFieldRead(antlr4::ParserRuleContext* ctx, const s
     }
 
 void MainListener::CheckGuardedWrite(antlr4::ParserRuleContext* ctx, const LLVMBackend::NamedVariable& target) {
-        const std::string& guard = target.TypeAndValue.GuardedBy;
+        const std::string& guard = target.TypeAndValue.Rare.get().GuardedBy;
         if (guard.empty()) return;
 
-        std::string key = target.GuardLockKey.empty()
-            ? GuardLockKey(target.TypeAndValue) : target.GuardLockKey.get();
+        std::string key = target.RareFields.get().GuardLockKey.empty()
+            ? GuardLockKey(target.TypeAndValue) : target.RareFields.get().GuardLockKey;
         auto it = currentLockSet.find(key);
         if (it == currentLockSet.end()) return;
         if (it->second == LockMode::Exclusive) return;
@@ -5933,23 +5933,23 @@ void MainListener::ParseImportedProgramDefinition(const std::string& name) {
             LLVMBackend::DeclTypeAndValue onStdoutField;
             onStdoutField.VariableName          = "onStdout";
             onStdoutField.IsFunctionPointer     = true;
-            onStdoutField.FuncPtrReturnTypeName = "void";
-            onStdoutField.FuncPtrParams.mut()         = {{"char", true}, {"int", false}};
+            onStdoutField.Rare.mut().FuncPtrReturnTypeName = "void";
+            onStdoutField.Rare.mut().FuncPtrParams         = {{"char", true}, {"int", false}};
             declList.push_back(onStdoutField);
 
             LLVMBackend::DeclTypeAndValue onStdinField;
             onStdinField.VariableName          = "onStdin";
             onStdinField.IsFunctionPointer     = true;
-            onStdinField.FuncPtrReturnTypeName = "char";
+            onStdinField.Rare.mut().FuncPtrReturnTypeName = "char";
             onStdinField.FuncPtrReturnPointer  = true;
-            onStdinField.FuncPtrParams         = {};
+            if (onStdinField.Rare.engaged()) onStdinField.Rare.mut().FuncPtrParams = {};
             declList.push_back(onStdinField);
 
             LLVMBackend::DeclTypeAndValue onStdinReturnField;
             onStdinReturnField.VariableName          = "onStdinReturn";
             onStdinReturnField.IsFunctionPointer     = true;
-            onStdinReturnField.FuncPtrReturnTypeName = "void";
-            onStdinReturnField.FuncPtrParams.mut()         = {{"char", true}};
+            onStdinReturnField.Rare.mut().FuncPtrReturnTypeName = "void";
+            onStdinReturnField.Rare.mut().FuncPtrParams         = {{"char", true}};
             declList.push_back(onStdinReturnField);
 
             LLVMBackend::DeclTypeAndValue stopSrcField;
@@ -6282,23 +6282,23 @@ void MainListener::ParseProgramDefinition(CFlatParser::ProgramDefinitionContext*
             LLVMBackend::DeclTypeAndValue onStdoutField;
             onStdoutField.VariableName          = "onStdout";
             onStdoutField.IsFunctionPointer     = true;
-            onStdoutField.FuncPtrReturnTypeName = "void";
-            onStdoutField.FuncPtrParams.mut()         = {{"char", true}, {"int", false}};
+            onStdoutField.Rare.mut().FuncPtrReturnTypeName = "void";
+            onStdoutField.Rare.mut().FuncPtrParams         = {{"char", true}, {"int", false}};
             declList.push_back(onStdoutField);
 
             LLVMBackend::DeclTypeAndValue onStdinField;
             onStdinField.VariableName          = "onStdin";
             onStdinField.IsFunctionPointer     = true;
-            onStdinField.FuncPtrReturnTypeName = "char";
+            onStdinField.Rare.mut().FuncPtrReturnTypeName = "char";
             onStdinField.FuncPtrReturnPointer  = true;
-            onStdinField.FuncPtrParams         = {};
+            if (onStdinField.Rare.engaged()) onStdinField.Rare.mut().FuncPtrParams = {};
             declList.push_back(onStdinField);
 
             LLVMBackend::DeclTypeAndValue onStdinReturnField;
             onStdinReturnField.VariableName          = "onStdinReturn";
             onStdinReturnField.IsFunctionPointer     = true;
-            onStdinReturnField.FuncPtrReturnTypeName = "void";
-            onStdinReturnField.FuncPtrParams.mut()         = {{"char", true}};
+            onStdinReturnField.Rare.mut().FuncPtrReturnTypeName = "void";
+            onStdinReturnField.Rare.mut().FuncPtrParams         = {{"char", true}};
             declList.push_back(onStdinReturnField);
 
             LLVMBackend::DeclTypeAndValue stopSrcField;
@@ -6976,7 +6976,7 @@ void MainListener::ParseClassDefinition(CFlatParser::ClassDefinitionContext* ctx
             {
                 for (auto& f : ParseDeclarationList({decl}))
                 {
-                    f.GuardedBy = guardianName;
+                    if (!guardianName.empty() || f.Rare.engaged()) f.Rare.mut().GuardedBy = guardianName;
                     declList.push_back(f);
                 }
             }

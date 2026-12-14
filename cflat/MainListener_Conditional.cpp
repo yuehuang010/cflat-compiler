@@ -1090,17 +1090,17 @@ LLVMBackend::NamedVariable MainListener::MakeDeferredCxxBraceCall(LLVMBackend::D
         deferred.TypeAndValue.TypeName = resultType;
         deferred.IsRvalue = true;
         deferred.IsCxxDirectConstruction = true;
-        deferred.CxxDirectConstructionType = resultType;
-        deferred.CxxDeferredTernaryShape = "@F1";
+        deferred.RareFields.mut().CxxDirectConstructionType = resultType;
+        deferred.RareFields.mut().CxxDeferredTernaryShape = "@F1";
         LLVMBackend::NamedVariable selector;
         selector.Primary = compiler->builder->getInt32(0);
         selector.BaseType = selector.Primary->getType();
         selector.TypeAndValue.TypeName = "int";
         selector.IsRvalue = true;
-        deferred.CxxDirectConstructionArguments.push_back(std::move(selector));
-        deferred.CxxDirectConstructionArguments.push_back(std::move(call.Callable));
+        deferred.RareFields.mut().CxxDirectConstructionArguments.push_back(std::move(selector));
+        deferred.RareFields.mut().CxxDirectConstructionArguments.push_back(std::move(call.Callable));
         for (auto& argument : call.Arguments)
-            deferred.CxxDirectConstructionArguments.push_back(std::move(argument));
+            deferred.RareFields.mut().CxxDirectConstructionArguments.push_back(std::move(argument));
         return deferred;
 }
 
@@ -1122,7 +1122,8 @@ std::string MainListener::EmitCxxBraceTernaryArm(antlr4::tree::ParseTree* node,
                 compiler->builder->CreateStore(instruction, slot);
                 spills.emplace_back(instruction, slot);
             }
-            for (auto& child : value.CxxDirectConstructionArguments) self(self, child);
+            if (!value.RareFields.get().CxxDirectConstructionArguments.empty())
+                for (auto& child : value.RareFields.mut().CxxDirectConstructionArguments) self(self, child);
         };
         const auto arm = ClassifyCxxBraceTernaryArm(node, target);
         if (arm == CxxBraceTernaryArm::Designator)
@@ -1186,7 +1187,7 @@ std::string MainListener::EmitCxxBraceTernaryArm(antlr4::tree::ParseTree* node,
             leaf.TypeAndValue.TypeName = target;
             leaf.IsRvalue = true;
             leaf.IsCxxDirectConstruction = true;
-            leaf.CxxDirectConstructionType = target;
+            leaf.RareFields.mut().CxxDirectConstructionType = target;
             for (auto* argument : postfix->argumentExpressionList().front()->argumentNamedExpression())
             {
                 CallArgumentScope callArgumentScope(inCallArgument_, ternaryCallArgumentDepth_,
@@ -1195,7 +1196,7 @@ std::string MainListener::EmitCxxBraceTernaryArm(antlr4::tree::ParseTree* node,
                 CxxCallArgumentParseStateScope argumentState(compiler);
                 auto parsed = ParseAssignmentExpressionNamed(argument->assignmentExpression());
                 if (parsed.Primary == nullptr) return {};
-                leaf.CxxDirectConstructionArguments.push_back(std::move(parsed));
+                leaf.RareFields.mut().CxxDirectConstructionArguments.push_back(std::move(parsed));
             }
             RefuseDeferredCxxConstructionNarrowing(leaf, TreeAs<antlr4::ParserRuleContext>(node));
         }
@@ -1454,7 +1455,7 @@ bool MainListener::ArgumentNamesStorageRoot(antlr4::ParserRuleContext* ctx, llvm
                 {
                     if (rootName == "this")
                         fieldPathForComparison = targetPath.path;
-                    else if (Compiler()->GetScopedLocalOrArgument(rootName).Storage == nullptr
+                    else if (Compiler()->ScopedLocalOrArgumentStorage(rootName) == nullptr
                         && Compiler()->HasMemberVariable(rootName))
                         fieldPathForComparison = rootName
                             + (targetPath.path.empty() || targetPath.path[0] == '[' ? "" : ".")
@@ -1668,7 +1669,7 @@ bool MainListener::IsCxxSideEffectFreeScalarExpression(antlr4::tree::ParseTree* 
             if (identifier == nullptr) return false;
             const std::string name = identifier->getText();
             auto local = compiler->GetScopedLocalOrArgument(name);
-            if (local.Storage != nullptr || local.Primary != nullptr || local.BitfieldStorage != nullptr)
+            if (local.Storage != nullptr || local.Primary != nullptr || local.RarePtrs.get().BitfieldStorage != nullptr)
             {
                 type = local.TypeAndValue;
                 return true;
@@ -2017,7 +2018,8 @@ bool MainListener::BuildCxxDeferredDefaultTernary(antlr4::ParserRuleContext* ctx
                     value.Primary = compiler->CreateLoad(slot->getAllocatedType(), slot);
                     break;
                 }
-            for (auto& child : value.CxxDirectConstructionArguments) self(self, child);
+            if (!value.RareFields.get().CxxDirectConstructionArguments.empty())
+                for (auto& child : value.RareFields.mut().CxxDirectConstructionArguments) self(self, child);
         };
         for (size_t i = 1; i < children.size(); ++i) reload(reload, children[i]);
         LLVMBackend::NamedVariable& sel = children.front();
@@ -2036,7 +2038,7 @@ bool MainListener::BuildCxxDeferredDefaultTernary(antlr4::ParserRuleContext* ctx
             out.TypeAndValue.TypeName = defaultType;
             out.IsRvalue = true;
             out.IsCxxPrvalueTemp = true;
-            out.CxxPlaceGuardType = defaultType;
+            out.RareFields.mut().CxxPlaceGuardType = defaultType;
             compiler->RegisterOwnedStructTemp(earlyValueSlot, defaultType, earlyValueLive);
             return true;
         }
@@ -2046,9 +2048,9 @@ bool MainListener::BuildCxxDeferredDefaultTernary(antlr4::ParserRuleContext* ctx
         out.TypeAndValue.TypeName = defaultType;
         out.IsRvalue = true;
         out.IsCxxDirectConstruction = true;
-        out.CxxDirectConstructionType = defaultType;
-        out.CxxDirectConstructionArguments = std::move(children);
-        out.CxxDeferredTernaryShape = (guardPlace ? "@G" : "") + shape;
+        out.RareFields.mut().CxxDirectConstructionType = defaultType;
+        if (!children.empty()) out.RareFields.mut().CxxDirectConstructionArguments = std::move(children);
+        out.RareFields.mut().CxxDeferredTernaryShape = (guardPlace ? "@G" : "") + shape;
         return true;
 }
 
@@ -2404,7 +2406,7 @@ LLVMBackend::TypeAndValue MainListener::ConditionalArmCommonType(
             else if (auto promoted = compiler->enumPromotedTypes_.find(enumKey);
                      promoted != compiler->enumPromotedTypes_.end())
                 left.TypeName = promoted->second;
-            else left.TypeName = !left.EnumBacking.get().empty() ? left.EnumBacking.get()
+            else left.TypeName = !left.Rare.get().EnumBacking.empty() ? left.Rare.get().EnumBacking
                 : compiler->GetEnumBackingType(enumKey);
         }
         if (isEnum(right))
@@ -2414,7 +2416,7 @@ LLVMBackend::TypeAndValue MainListener::ConditionalArmCommonType(
             else if (auto promoted = compiler->enumPromotedTypes_.find(enumKey);
                      promoted != compiler->enumPromotedTypes_.end())
                 right.TypeName = promoted->second;
-            else right.TypeName = !right.EnumBacking.get().empty() ? right.EnumBacking.get()
+            else right.TypeName = !right.Rare.get().EnumBacking.empty() ? right.Rare.get().EnumBacking
                 : compiler->GetEnumBackingType(enumKey);
         }
         auto promoted = [](std::string type) {
@@ -3893,18 +3895,18 @@ llvm::Value* MainListener::CloneTernaryClosureValue(
 // Two closure signatures are the same only when every spelled and inferred component matches.
 static bool SameClosureSignature(const LLVMBackend::TypeAndValue& a, const LLVMBackend::TypeAndValue& b)
 {
-    if (a.FuncPtrReturnTypeName != b.FuncPtrReturnTypeName
+    if (a.Rare.get().FuncPtrReturnTypeName != b.Rare.get().FuncPtrReturnTypeName
         || a.FuncPtrReturnPointer != b.FuncPtrReturnPointer
         || a.FuncPtrReturnPointerDepth != b.FuncPtrReturnPointerDepth
         || a.FuncPtrReturnOwned != b.FuncPtrReturnOwned
         || a.FuncPtrReturnAlias != b.FuncPtrReturnAlias
-        || a.FuncPtrReturnResolvedKey != b.FuncPtrReturnResolvedKey
-        || a.FuncPtrParams.size() != b.FuncPtrParams.size())
+        || a.Rare.get().FuncPtrReturnResolvedKey != b.Rare.get().FuncPtrReturnResolvedKey
+        || a.Rare.get().FuncPtrParams.size() != b.Rare.get().FuncPtrParams.size())
         return false;
-    for (size_t i = 0; i < a.FuncPtrParams.size(); i++)
+    for (size_t i = 0; i < a.Rare.get().FuncPtrParams.size(); i++)
     {
-        const auto& p = a.FuncPtrParams[i];
-        const auto& q = b.FuncPtrParams[i];
+        const auto& p = a.Rare.get().FuncPtrParams[i];
+        const auto& q = b.Rare.get().FuncPtrParams[i];
         if (p.TypeName != q.TypeName || p.Pointer != q.Pointer || p.PointerDepth != q.PointerDepth
             || p.IsMove != q.IsMove || p.IsRvalueRef != q.IsRvalueRef
             || ((p.ConstMask == -1 || q.ConstMask == -1) && p.IsPointeeConst != q.IsPointeeConst)
@@ -3950,18 +3952,23 @@ static void CarryCommonFunctionSignature(LLVMBackend* compiler, LLVMBackend::Typ
     LLVMBackend::TypeAndValue type;
     type.TypeName = t.TypeName;
     type.IsFunctionPointer = true;
-    type.FuncPtrReturnTypeName.mut() = t.FuncPtrReturnTypeName.get();
-    type.FuncPtrReturnAliasSpelling.mut() = t.FuncPtrReturnAliasSpelling.get();
+    if (t.Rare.engaged() || type.Rare.engaged())
+    {
+        type.Rare.mut().FuncPtrReturnTypeName = t.Rare.get().FuncPtrReturnTypeName;
+        type.Rare.mut().FuncPtrReturnAliasSpelling = t.Rare.get().FuncPtrReturnAliasSpelling;
+    }
     type.FuncPtrReturnHasStrippedInnerDimensions = t.FuncPtrReturnHasStrippedInnerDimensions;
     type.FuncPtrReturnPointer = t.FuncPtrReturnPointer;
     type.FuncPtrReturnOwned = t.FuncPtrReturnOwned;
     type.FuncPtrReturnAlias = t.FuncPtrReturnAlias;
     type.FuncPtrReturnPointerDepth = t.FuncPtrReturnPointerDepth;
     type.FuncPtrReturnConstMask = t.FuncPtrReturnConstMask;
-    type.FuncPtrReturnResolvedKey.mut() = t.FuncPtrReturnResolvedKey.get();
+    if (t.Rare.engaged() || type.Rare.engaged())
+        type.Rare.mut().FuncPtrReturnResolvedKey = t.Rare.get().FuncPtrReturnResolvedKey;
     type.FuncPtrVariadic = t.FuncPtrVariadic;
     type.FuncPtrNoPrototype = t.FuncPtrNoPrototype;
-    type.FuncPtrParams.mut() = t.FuncPtrParams.get();
+    if (t.Rare.engaged() || type.Rare.engaged())
+        type.Rare.mut().FuncPtrParams = t.Rare.get().FuncPtrParams;
     result.sourceType = std::move(type);
     result.sourceTypeName = "__closure_fat_ptr";
     result.hasSourceType = true;
@@ -4353,7 +4360,7 @@ bool MainListener::CollectBorrowedPointerArm(const LLVMBackend::TypedValue& shap
         auto& recorded = out.back();
         recorded.MoveParamSinkArgument = true;
         recorded.BorrowedPointer = true;
-        recorded.BorrowedOrigin = source->OwningLocalOrigin;
+        recorded.BorrowedOrigin = source->RareFields.get().OwningLocalOrigin;
         recorded.BorrowedFromOwningLocal = true;
         recorded.IsExplicitMove = shape.isExplicitMove;
         return true;
@@ -4387,7 +4394,7 @@ void MainListener::UnifyTernaryFunctionArms(antlr4::ParserRuleContext* ctx,
         auto armSignature = [&](antlr4::ParserRuleContext* arm, const LLVMBackend::TypedValue& shape,
                                 LLVMBackend::TypeAndValue& out) {
             if (shape.hasSourceType && shape.sourceType.get().IsFunctionPointer
-                && !shape.sourceType.get().FuncPtrReturnTypeName.empty())
+                && !shape.sourceType.get().Rare.get().FuncPtrReturnTypeName.empty())
             {
                 out = shape.sourceType;
                 return true;
@@ -4514,7 +4521,7 @@ bool MainListener::LiftTernaryFunctionArmToClosure(antlr4::ParserRuleContext* ct
         bool lifted = false;
         auto signatureOf = [](const LLVMBackend::TypedValue& shape) -> const LLVMBackend::TypeAndValue* {
             return shape.hasSourceType && shape.sourceType.get().IsFunctionPointer
-                && !shape.sourceType.get().FuncPtrReturnTypeName.empty() ? &shape.sourceType.get() : nullptr;
+                && !shape.sourceType.get().Rare.get().FuncPtrReturnTypeName.empty() ? &shape.sourceType.get() : nullptr;
         };
         auto liftArm = [&](llvm::Value*& arm, LLVMBackend::TypedValue& armShape,
                            const LLVMBackend::TypedValue& closureShape,
@@ -4610,9 +4617,9 @@ static void JoinElementBorrow(LLVMBackend* compiler, LLVMBackend::TypedValue& re
     result.borrowsOwnedElement = true;
     result.borrowedElementExternallyOwned = elem.borrowedElementExternallyOwned
         || (elem.hasSourceType && elem.sourceType.get().IsBorrowOfAliasElement);
-    result.ownedElementContainer = elem.borrowsOwnedElement ? elem.ownedElementContainer
-        : !elem.sourceType.get().ParentVariableName.empty() ? elem.sourceType.get().ParentVariableName
-        : elem.sourceCallerName;
+    result.ownedElementContainer = elem.borrowsOwnedElement ? elem.ownedElementContainer.get()
+        : !elem.sourceType.get().Rare.get().ParentVariableName.empty() ? elem.sourceType.get().Rare.get().ParentVariableName
+        : elem.sourceCallerName.get();
 }
 
 // Const-ness of the object a move leaf moves (clang's cv of the final operand). Typed unevaluated,
@@ -4897,10 +4904,10 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             compiler->RegisterUniqueFieldRead(value, storage, {}, source);
         };
         auto isFunctionValueDestination = [&](const LLVMBackend::TypeAndValue& destination) {
-            if (!destination.FuncPtrReturnTypeName.empty()) return true;
+            if (!destination.Rare.get().FuncPtrReturnTypeName.empty()) return true;
             if (destination.Pointer) return false;
             const auto* encoded = compiler->GetEncodedClosureType(destination.TypeName);
-            return encoded != nullptr && !encoded->FuncPtrReturnTypeName.empty();
+            return encoded != nullptr && !encoded->Rare.get().FuncPtrReturnTypeName.empty();
         };
         const bool functionValueDestination = isFunctionValueDestination(outerExpected);
         // A nested `?:` arm of a discarded conditional is still an operand of the outer one: it
@@ -6359,7 +6366,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                 trueShape.isAlias = trueAlias;
                 trueShape.storage = trueStorage;
                 trueShape.isBitfieldLvalue = CxxArgumentLvalueKind(expressionTrueCtx) == 1
-                    && (trueNV.IsBitfieldLvalue || trueNV.BitfieldStorage != nullptr);
+                    && (trueNV.IsBitfieldLvalue || trueNV.RarePtrs.get().BitfieldStorage != nullptr);
                 const bool functionReferenceLvalue = compiler->IsCxxFunctionReferenceLvalue(trueNV);
                 const bool functionDereference = LeadingUnaryOperator(expressionTrueCtx) == "*"
                     && trueNV.TypeAndValue.IsFunctionPointer && !trueNV.TypeAndValue.Pointer
@@ -8795,7 +8802,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             // (`c ? derivedArr : basePtr`).
             auto decayedArm = [&](const LLVMBackend::TypedValue& shape) {
                 const auto type = InferTernaryArmType(shape);
-                return type.ConstArraySize > 0 || !type.ConstInnerDimensions.empty()
+                return type.ConstArraySize > 0 || !type.Rare.get().ConstInnerDimensions.empty()
                     ? LLVMBackend::ArrayDecayedPointer(type) : LLVMBackend::TypeAndValue{};
             };
             const auto trueArray = decayedArm(trueShape);
@@ -9595,7 +9602,8 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
             type = {};
             type.TypeName = "__c_fn_ptr";
             type.IsFunctionPointer = true;
-            type.FuncPtrReturnTypeName = symbol->ReturnType.TypeName;
+            if (!symbol->ReturnType.TypeName.empty() || type.Rare.engaged())
+                type.Rare.mut().FuncPtrReturnTypeName = symbol->ReturnType.TypeName;
             type.FuncPtrReturnPointer = symbol->ReturnType.Pointer;
             type.FuncPtrVariadic = symbol->Variadic;
             type.FuncPtrReturnPointerDepth = symbol->ReturnType.PointerDepth;
@@ -9615,7 +9623,7 @@ LLVMBackend::TypedValue MainListener::ParseTernaryBranchesBody(
                 fp.IsPointeeConst = (fp.ConstMask & 1) != 0;
                 fp.IsAlias = compiler->ParameterIsAliasByPointer(parameter);
                 if (symbol->IsCxx) fp.SetCxxReferentFromParameter(parameter);
-                type.FuncPtrParams.push_back(std::move(fp));
+                type.Rare.mut().FuncPtrParams.push_back(std::move(fp));
             }
         };
         recoverFunctionNameType(trueShape, trueValue, trueType);
@@ -10118,6 +10126,32 @@ std::string MainListener::UnevaluatedMixedCxxJoinClass(CFlatParser::ConditionalE
         return joined->type.TypeName;
 }
 
+// False only when the source text of `ctx` cannot hold an unsuffixed floating literal: one needs
+// a '.', or an exponent 'e'/'p' after a (hex) digit (ParseNumberConstant's looksFloat).
+static bool MayHoldFloatingLiteral(antlr4::ParserRuleContext* ctx)
+{
+    if (ctx == nullptr || ctx->start == nullptr || ctx->stop == nullptr) return true;
+    auto* source = dynamic_cast<SourceInputStream*>(ctx->start->getInputStream());
+    if (source == nullptr || source != ctx->stop->getInputStream()) return true;
+    const size_t first = ctx->start->getStartIndex();
+    const size_t last = ctx->stop->getStopIndex();
+    if (last < first || last == static_cast<size_t>(-1)) return true;
+    return source->WithCharacters([&](auto text) {
+        const size_t end = std::min(last + 1, text.size());
+        for (size_t i = std::min(first, end); i < end; ++i)
+        {
+            const char32_t c = text[i];
+            if (c == '.') return true;
+            if ((c == 'e' || c == 'E' || c == 'p' || c == 'P') && i > first)
+            {
+                const char32_t p = text[i - 1];
+                if ((p >= '0' && p <= '9') || (p >= 'a' && p <= 'f') || (p >= 'A' && p <= 'F')) return true;
+            }
+        }
+        return false;
+    });
+}
+
 LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
         CFlatParser::ConditionalExpressionContext* ctx, ResultUse use) {
         auto* compiler = Compiler(ctx);
@@ -10144,6 +10178,8 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpression(
             return floatLiteralContextFoldRoots_.count(ctx) != 0
                 ? narrowFoldedResult(std::move(result)) : result;
         }
+        // The analysis below marks unsuffixed floating literals only; without one it changes nothing.
+        if (!MayHoldFloatingLiteral(ctx)) return ParseConditionalExpressionCore(ctx, use);
 
         auto parseLiteral = [&](const std::string& raw, bool& unsuffixedFloat) {
             const bool savedBits = lastNumberLiteralIsBitPattern;
@@ -10774,10 +10810,10 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
             compiler->RegisterUniqueFieldRead(value, storage, {}, source);
         };
         auto isFunctionValueDestination = [&](const LLVMBackend::TypeAndValue& destination) {
-            if (!destination.FuncPtrReturnTypeName.empty()) return true;
+            if (!destination.Rare.get().FuncPtrReturnTypeName.empty()) return true;
             if (destination.Pointer) return false;
             const auto* encoded = compiler->GetEncodedClosureType(destination.TypeName);
-            return encoded != nullptr && !encoded->FuncPtrReturnTypeName.empty();
+            return encoded != nullptr && !encoded->Rare.get().FuncPtrReturnTypeName.empty();
         };
         const bool functionValueDestination = isFunctionValueDestination(outerExpected);
         auto parseFunctionDestinationConditionalArm = [&] (
@@ -10873,7 +10909,8 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
                 type = {};
                 type.TypeName = "__c_fn_ptr";
                 type.IsFunctionPointer = true;
-                type.FuncPtrReturnTypeName = symbol->ReturnType.TypeName;
+                if (!symbol->ReturnType.TypeName.empty() || type.Rare.engaged())
+                    type.Rare.mut().FuncPtrReturnTypeName = symbol->ReturnType.TypeName;
                 type.FuncPtrReturnPointer = symbol->ReturnType.Pointer;
                 type.FuncPtrVariadic = symbol->Variadic;
                 type.FuncPtrReturnPointerDepth = symbol->ReturnType.PointerDepth;
@@ -10893,14 +10930,14 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
                     fp.IsPointeeConst = (fp.ConstMask & 1) != 0;
                     fp.IsAlias = compiler->ParameterIsAliasByPointer(parameter);
                     if (symbol->IsCxx) fp.SetCxxReferentFromParameter(parameter);
-                    type.FuncPtrParams.push_back(std::move(fp));
+                    type.Rare.mut().FuncPtrParams.push_back(std::move(fp));
                 }
                 return type;
             };
             auto left = sourceType(trueShape, trueValue);
             auto right = sourceType(falseShape, falseValue);
             auto hasRecordedConstMasks = [](const LLVMBackend::TypeAndValue& type) {
-                return std::all_of(type.FuncPtrParams.begin(), type.FuncPtrParams.end(),
+                return std::all_of(type.Rare.get().FuncPtrParams.begin(), type.Rare.get().FuncPtrParams.end(),
                     [](const auto& param) { return param.ConstMask >= 0; });
             };
             if (hasRecordedConstMasks(left) && hasRecordedConstMasks(right))
@@ -11104,7 +11141,7 @@ LLVMBackend::TypedValue MainListener::ParseConditionalExpressionCore(
                     || compiler->BorrowProofRetiredByRebind(*local))
                     return false;
                 return (local->IsBorrowed && (!local->BorrowedOrigin.empty()
-                            || !local->BorrowedUniqueField.empty()))
+                            || !local->RareFields.get().BorrowedUniqueField.empty()))
                     || local->BorrowsOwningLocal
                     || ((local->IsAliasBorrow || local->TypeAndValue.IsAlias)
                         && !local->BorrowedOrigin.empty());

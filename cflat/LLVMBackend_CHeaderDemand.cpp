@@ -999,14 +999,14 @@ bool LLVMBackend::CxxSpellingForCflatType(const std::string& cflatType, std::str
                 return true;
             };
             std::string ret;
-            if (!component(sig.FuncPtrReturnTypeName, sig.FuncPtrReturnPointer,
+            if (!component(sig.Rare.get().FuncPtrReturnTypeName, sig.FuncPtrReturnPointer,
                            sig.FuncPtrReturnPointerDepth, ret)) return false;
             out = ret + " (";
-            for (size_t i = 0; i < sig.FuncPtrParams.size(); ++i)
+            for (size_t i = 0; i < sig.Rare.get().FuncPtrParams.size(); ++i)
             {
                 if (i != 0) out += ", ";
                 std::string param;
-                const auto& p = sig.FuncPtrParams[i];
+                const auto& p = sig.Rare.get().FuncPtrParams[i];
                 if (!component(p.TypeName, p.Pointer, p.PointerDepth, param)) return false;
                 out += param;
             }
@@ -1055,13 +1055,13 @@ bool LLVMBackend::CxxTemplateArgSpellingForCflatType(const std::string& cflatTyp
             return true;
         };
         std::string result;
-        if (!component(signature.FuncPtrReturnTypeName, signature.FuncPtrReturnPointer,
+        if (!component(signature.Rare.get().FuncPtrReturnTypeName, signature.FuncPtrReturnPointer,
                        signature.FuncPtrReturnPointerDepth, result))
             return false;
         out = result + " (*) (";
-        for (size_t i = 0; i < signature.FuncPtrParams.size(); ++i)
+        for (size_t i = 0; i < signature.Rare.get().FuncPtrParams.size(); ++i)
         {
-            const auto& parameter = signature.FuncPtrParams[i];
+            const auto& parameter = signature.Rare.get().FuncPtrParams[i];
             std::string spelling;
             if (!component(parameter.TypeName, parameter.Pointer, parameter.PointerDepth,
                            spelling))
@@ -3289,7 +3289,7 @@ bool LLVMBackend::RequestCxxVariadicCallAbiImpl(
         if ((candidate == nullptr) == (functionPointer == nullptr))
             return false;
         const size_t fixedCount = candidate != nullptr
-            ? candidate->Parameters.size() : functionPointer->FuncPtrParams.size();
+            ? candidate->Parameters.size() : functionPointer->Rare.get().FuncPtrParams.size();
         if (arguments.size() <= fixedCount
             || (candidate != nullptr
                 && (!candidate->IsCxx || !candidate->Variadic || candidate->UniqueName.empty()))
@@ -5136,7 +5136,7 @@ static bool CxxBraceElementNarrows(const LLVMBackend::NamedVariable& source, llv
         const bool srcUnsigned = have->isIntegerTy(1)
             || source.TypeAndValue.IsUnsignedInteger() != -1;
         auto* constInt = source.CxxBraceInvalidConstant ? nullptr
-            : source.CxxConstantValue != nullptr ? source.CxxConstantValue
+            : source.RarePtrs.get().CxxConstantValue != nullptr ? source.RarePtrs.get().CxxConstantValue
                                                  : llvm::dyn_cast<llvm::ConstantInt>(value);
         // A folded const local is a constant expression to clang: judge it by its value.
         if (constInt == nullptr && !source.CxxBraceInvalidConstant && source.ConstFoldInt.has_value()
@@ -5462,7 +5462,7 @@ std::string LLVMBackend::CxxBraceElementParameterSpelling(const NamedVariable& e
         if (!aggregate.empty() && !spelling.empty() && !spelling.starts_with("const ")
             && spelling.find_first_of("&*[(") == std::string::npos && valueType != nullptr
             && (valueType->isIntegerTy() || valueType->isFloatingPointTy()) && !element.IsExplicitMove
-            && element.CxxImportedLiteral.empty() && !type.Pointer && !type.ElemPointer
+            && element.RareFields.get().CxxImportedLiteral.empty() && !type.Pointer && !type.ElemPointer
             && !IsCxxRecord(type.TypeName) && element.Storage != nullptr && IsProvenCxxScalarLvalue(element)
             && CxxSpellingForCflatType(CxxBraceElementIdentity(element), own)
             && SqueezeCxxSpelling(own) == SqueezeCxxSpelling(spelling)
@@ -5471,7 +5471,7 @@ std::string LLVMBackend::CxxBraceElementParameterSpelling(const NamedVariable& e
             return (IsCxxConstScalarSource(element) || type.IsConstObject() ? "const " : "") + spelling + " &";
         if (spelling.empty() || spelling.starts_with("const ") || spelling.find_first_of("&*[(") != std::string::npos
             || valueType == nullptr || (!valueType->isIntegerTy() && !valueType->isFloatingPointTy())
-            || element.IsExplicitMove || !element.CxxImportedLiteral.empty() || type.Pointer || type.ElemPointer
+            || element.IsExplicitMove || !element.RareFields.get().CxxImportedLiteral.empty() || type.Pointer || type.ElemPointer
             || IsCxxRecord(type.TypeName) || !(IsCxxConstScalarSource(element) || type.IsConstObject()))
             return spelling;
         return "const " + spelling;
@@ -5497,7 +5497,7 @@ bool LLVMBackend::CxxEnumArgumentMatchesReferent(const NamedVariable& arg, const
 {
         const TypeAndValue& type = arg.TypeAndValue;
         if (type.Pointer || type.ElemPointer || arg.IsExplicitMove || IsCxxRecord(type.TypeName)
-            || (ResolveEnumTypeName(type.TypeName).empty() && !type.IsScopedEnum && type.EnumBacking.empty()))
+            || (ResolveEnumTypeName(type.TypeName).empty() && !type.IsScopedEnum && type.Rare.get().EnumBacking.empty()))
                 return false;
         // An unscoped enum binds by its own type, not its promoted integer (FWDBR).
         const std::string enumKey = ResolveEnumTypeName(type.TypeName);
@@ -5666,9 +5666,9 @@ bool LLVMBackend::CxxNestedBraceAggregateCall(const std::vector<NamedVariable>& 
                     {
                         size_t childCursor = 0;
                         std::string child;
-                        if (!build(element.CxxDirectConstructionArguments, childCursor, elementType,
+                        if (!build(element.RareFields.get().CxxDirectConstructionArguments, childCursor, elementType,
                                    true, true, child)
-                            || childCursor != element.CxxDirectConstructionArguments.size())
+                            || childCursor != element.RareFields.get().CxxDirectConstructionArguments.size())
                             return false;
                         result += child;
                         ++cursor;
@@ -5721,9 +5721,9 @@ bool LLVMBackend::CxxNestedBraceAggregateCall(const std::vector<NamedVariable>& 
                     {
                         size_t childCursor = 0;
                         std::string child;
-                        if (!build(element.CxxDirectConstructionArguments, childCursor, member,
+                        if (!build(element.RareFields.get().CxxDirectConstructionArguments, childCursor, member,
                                    true, true, child)
-                            || childCursor != element.CxxDirectConstructionArguments.size())
+                            || childCursor != element.RareFields.get().CxxDirectConstructionArguments.size())
                             return false;
                         result += child;
                         ++cursor;
@@ -5806,7 +5806,7 @@ bool LLVMBackend::CxxNestedBraceAggregateCall(const std::vector<NamedVariable>& 
 std::string LLVMBackend::CxxBraceSelectorElement(
         const NamedVariable& element, const std::vector<std::string>& candidateElements)
 {
-        if (!element.CxxImportedLiteral.empty()) return element.CxxImportedLiteral;
+        if (!element.RareFields.get().CxxImportedLiteral.empty()) return element.RareFields.get().CxxImportedLiteral;
         llvm::Type* valueType = element.Primary != nullptr ? element.Primary->getType()
                                                            : element.BaseType;
         if (element.TypeAndValue.Pointer || valueType == nullptr

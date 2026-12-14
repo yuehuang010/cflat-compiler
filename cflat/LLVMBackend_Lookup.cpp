@@ -173,7 +173,7 @@ bool LLVMBackend::ArrayViewElementMismatch(const LLVMBackend::TypeAndValue& dest
             shapedSrc.ElemPointer = shapedSrc.ElemPointer || shapedSrc.Pointer;
             shapedSrc.Pointer = false;
             shapedSrc.IsArrayView = true;
-            shapedSrc.ConstArraySize = rawSrc.ConstInnerDimensions.front();
+            shapedSrc.ConstArraySize = rawSrc.Rare.get().ConstInnerDimensions.front();
         }
         const LLVMBackend::TypeAndValue& src = shapedSrc;
         if (!src.IsArrayView) return false;
@@ -298,7 +298,7 @@ llvm::Type* LLVMBackend::GetType(const LLVMBackend::TypeAndValue& typeAndValue, 
             if (fnOuterDim > 0)
             {
                 llvm::Type* inner = fnPtrType;
-                const auto& fnInnerDims = typeAndValue.ConstInnerDimensions;
+                const auto& fnInnerDims = typeAndValue.Rare.get().ConstInnerDimensions;
                 for (int i = (int)fnInnerDims.size() - 1; i >= 0; i--)
                     inner = llvm::ArrayType::get(inner, fnInnerDims[i]);
                 return llvm::ArrayType::get(inner, fnOuterDim);
@@ -562,7 +562,7 @@ llvm::Type* LLVMBackend::GetType(const LLVMBackend::TypeAndValue& typeAndValue, 
         // array alias's dims (using Vec3 = float[3]) for call sites that pass only the alias name
         // (sizeof(Vec3), a parameter of type Vec3) and never run the per-declarator finalization.
         uint64_t outerDim = typeAndValue.ConstArraySize;
-        const std::vector<uint64_t>* innerDims = &typeAndValue.ConstInnerDimensions.get();
+        const std::vector<uint64_t>* innerDims = &typeAndValue.Rare.get().ConstInnerDimensions;
         std::vector<uint64_t> aliasInner;
         if (outerDim == 0 && !aliasArrayDims.empty())
         {
@@ -612,13 +612,13 @@ std::string LLVMBackend::CxxDeletedCopyMessage(const NamedVariable& arg,
                                                bool moveRemedy) const
 {
         std::string shown = SpellDiagnosticType(*this, arg.TypeAndValue);
-        if (arg.TypeAndValue.DiagnosticTypeName.empty() && !arg.CallerName.empty())
+        if (arg.TypeAndValue.Rare.get().DiagnosticTypeName.empty() && !arg.CallerName.empty())
             for (auto frame = stackNamedVariable.rbegin(); frame != stackNamedVariable.rend(); ++frame)
                 if (auto it = frame->namedVariable.find(arg.CallerName);
                     it != frame->namedVariable.end()
-                    && !it->second.TypeAndValue.DiagnosticTypeName.empty())
+                    && !it->second.TypeAndValue.Rare.get().DiagnosticTypeName.empty())
                 {
-                    shown = it->second.TypeAndValue.DiagnosticTypeName;
+                    shown = it->second.TypeAndValue.Rare.get().DiagnosticTypeName;
                     break;
                 }
         if (moveRemedy)
@@ -819,7 +819,7 @@ bool LLVMBackend::IsCxxRvalueReferenceArgument(const NamedVariable& arg) const
 {
         if (arg.IsCxxAddressOfPointerValue && arg.Storage == nullptr) return true;
         // A wrapped CFlat closure: a variable crosses as its own slot, anything else as a temporary.
-        if (!arg.CxxClosureSignature.empty()) return !arg.CxxClosureBorrowed;
+        if (!arg.RareFields.get().CxxClosureSignature.empty()) return !arg.CxxClosureBorrowed;
         // Rvalue-ness must be PROVEN. Without argument provenance nothing is proven, and an
         // argument that has addressable storage or came back as a reference is an lvalue.
         // An imported integer-zero macro expands to an integer literal prvalue in C++.
@@ -1051,7 +1051,7 @@ int LLVMBackend::ScoreMoveAgreement(const std::vector<NamedVariable>& arguments,
             if (pi->IsRvalueRef == rvalue)
                 moveScore++;
             if (pi->IsFunctionPointer && !arg.CallerName.empty()
-                && HasFunctionWithMoveFlags(arg.CallerName, pi->FuncPtrParams))
+                && HasFunctionWithMoveFlags(arg.CallerName, pi->Rare.get().FuncPtrParams))
             {
                 moveScore += 2;  // weight funcptr-IsMove match heavily so it can break a tie
             }
@@ -1308,27 +1308,27 @@ bool LLVMBackend::ComponentsProvablyDiffer(const FuncPtrComponent& a, const Func
 bool LLVMBackend::FuncPtrSignatureOf(const LLVMBackend::TypeAndValue& tv, std::vector<FuncPtrComponent>& out) const
 {
         TypeAndValue signature = tv;
-        if (signature.FuncPtrReturnTypeName.empty() && !signature.Pointer)
+        if (signature.Rare.get().FuncPtrReturnTypeName.empty() && !signature.Pointer)
             if (const auto* encoded = GetEncodedClosureType(signature.TypeName))
                 signature = *encoded;
-        if (signature.FuncPtrReturnTypeName.empty()) return false;
+        if (signature.Rare.get().FuncPtrReturnTypeName.empty()) return false;
         out.clear();
-        if (signature.FuncPtrReturnFunctionType)
-            out.push_back(FuncPtrFunctionTypeComponentOf(*signature.FuncPtrReturnFunctionType,
+        if (signature.Rare.get().FuncPtrReturnFunctionType)
+            out.push_back(FuncPtrFunctionTypeComponentOf(*signature.Rare.get().FuncPtrReturnFunctionType,
                 signature.FuncPtrReturnPointer, signature.FuncPtrReturnPointerDepth,
                 false, signature.FuncPtrReturnConstMask, signature.FuncPtrReturnAlias));
         else
-            out.push_back(FuncPtrComponentOf(signature.FuncPtrReturnTypeName, signature.FuncPtrReturnPointer,
-                signature.FuncPtrReturnPointerDepth, signature.FuncPtrReturnResolvedKey,
+            out.push_back(FuncPtrComponentOf(signature.Rare.get().FuncPtrReturnTypeName, signature.FuncPtrReturnPointer,
+                signature.FuncPtrReturnPointerDepth, signature.Rare.get().FuncPtrReturnResolvedKey,
                 false, signature.FuncPtrReturnConstMask, signature.FuncPtrReturnAlias));
-        for (const auto& p : signature.FuncPtrParams)
+        for (const auto& p : signature.Rare.get().FuncPtrParams)
             out.push_back(FuncPtrComponentOf(p));
         return true;
     }
 
 static bool IsUnknownFatClosureSignature(const LLVMBackend::TypeAndValue& tv)
 {
-        return !tv.Pointer && tv.FuncPtrReturnTypeName.empty()
+        return !tv.Pointer && tv.Rare.get().FuncPtrReturnTypeName.empty()
             && ((tv.IsFunctionPointer && !tv.IsThinFnPtr())
                 || tv.TypeName == "__closure_fat_ptr");
 }
@@ -1337,10 +1337,10 @@ bool LLVMBackend::FuncPtrSignaturesProvablyDiffer(const LLVMBackend::TypeAndValu
         const LLVMBackend::TypeAndValue& b) const
 {
         TypeAndValue left = a, right = b;
-        if (left.FuncPtrReturnTypeName.empty() && !left.Pointer)
+        if (left.Rare.get().FuncPtrReturnTypeName.empty() && !left.Pointer)
             if (const auto* encoded = GetEncodedClosureType(left.TypeName))
                 left = *encoded;
-        if (right.FuncPtrReturnTypeName.empty() && !right.Pointer)
+        if (right.Rare.get().FuncPtrReturnTypeName.empty() && !right.Pointer)
             if (const auto* encoded = GetEncodedClosureType(right.TypeName))
                 right = *encoded;
         std::vector<FuncPtrComponent> sa, sb;
@@ -1366,9 +1366,10 @@ LLVMBackend::TypeAndValue LLVMBackend::FuncPtrSigOfSymbol(const FunctionSymbol& 
         TypeAndValue sig;
         sig.IsFunctionPointer = true;
         sig.TypeName = "__c_fn_ptr";
-        sig.FuncPtrReturnTypeName = sym.ReturnType.TypeName;
-        if (sym.ReturnType.IsFunctionPointer && !sym.ReturnType.FuncPtrReturnTypeName.empty())
-            sig.FuncPtrReturnFunctionType = std::make_shared<TypeAndValue>(sym.ReturnType);
+        if (!sym.ReturnType.TypeName.empty() || sig.Rare.engaged())
+            sig.Rare.mut().FuncPtrReturnTypeName = sym.ReturnType.TypeName;
+        if (sym.ReturnType.IsFunctionPointer && !sym.ReturnType.Rare.get().FuncPtrReturnTypeName.empty())
+            sig.Rare.mut().FuncPtrReturnFunctionType = std::make_shared<TypeAndValue>(sym.ReturnType);
         sig.FuncPtrReturnPointer = sym.ReturnType.Pointer;
         sig.FuncPtrReturnOwned = sym.ReturnType.IsMove;
         sig.FuncPtrReturnAlias = sym.ReturnType.IsAlias;
@@ -1382,7 +1383,7 @@ LLVMBackend::TypeAndValue LLVMBackend::FuncPtrSigOfSymbol(const FunctionSymbol& 
         {
             TypeAndValue::FuncPtrParam fp;
             fp.TypeName = p.TypeName;
-            if (p.IsFunctionPointer && !p.FuncPtrReturnTypeName.empty())
+            if (p.IsFunctionPointer && !p.Rare.get().FuncPtrReturnTypeName.empty())
                 fp.FunctionTypeSignature = std::make_shared<TypeAndValue>(p);
             fp.Pointer = p.Pointer;
             fp.IsArrayView = p.IsArrayView;
@@ -1404,7 +1405,7 @@ LLVMBackend::TypeAndValue LLVMBackend::FuncPtrSigOfSymbol(const FunctionSymbol& 
             fp.IsAlias = ParameterIsAliasByPointer(p);
             fp.IsPointeeConst = (fp.ConstMask & 1) != 0;
             if (sym.IsCxx) fp.SetCxxReferentFromParameter(p);
-            sig.FuncPtrParams.push_back(fp);
+            sig.Rare.mut().FuncPtrParams.push_back(fp);
         }
         return sig;
     }
@@ -1486,7 +1487,7 @@ bool LLVMBackend::IsNamedFunctionValue(const NamedVariable& arg) const
 bool LLVMBackend::NamedFunctionArgMismatches(const NamedVariable& arg, const TypeAndValue& param) const
 {
         if (!param.IsFunctionPointer || arg.CallerName.empty() || !IsNamedFunctionValue(arg)) return false;
-        if (!arg.TypeAndValue.FuncPtrReturnTypeName.empty()) return false;
+        if (!arg.TypeAndValue.Rare.get().FuncPtrReturnTypeName.empty()) return false;
         return NamedFunctionProvablyMismatchesFuncPtr(arg.CallerName, param);
     }
 
@@ -1512,15 +1513,15 @@ std::string LLVMBackend::FuncPtrAliasComponentSpelling(const std::string& spelli
 std::string LLVMBackend::FuncPtrSpellingOf(const LLVMBackend::TypeAndValue& tv) const
 {
         TypeAndValue signature = tv;
-        if (signature.FuncPtrReturnTypeName.empty() && !signature.Pointer)
+        if (signature.Rare.get().FuncPtrReturnTypeName.empty() && !signature.Pointer)
             if (const auto* encoded = GetEncodedClosureType(signature.TypeName))
                 signature = *encoded;
         const std::string familyName = signature.IsThinFnPtr() ? "function<" : "Lambda<";
-        if (signature.DiagnosticTypeName.starts_with(familyName)
-            && signature.DiagnosticTypeName.ends_with(">"))
+        if (signature.Rare.get().DiagnosticTypeName.starts_with(familyName)
+            && signature.Rare.get().DiagnosticTypeName.ends_with(">"))
         {
-            std::string spelling = signature.DiagnosticTypeName.substr(familyName.size(),
-                signature.DiagnosticTypeName.size() - familyName.size() - 1);
+            std::string spelling = signature.Rare.get().DiagnosticTypeName.substr(familyName.size(),
+                signature.Rare.get().DiagnosticTypeName.size() - familyName.size() - 1);
             if (signature.FuncPtrReturnOwned && !spelling.starts_with("move "))
                 spelling = "move " + spelling;
             return spelling;
@@ -1548,19 +1549,19 @@ std::string LLVMBackend::FuncPtrSpellingOf(const LLVMBackend::TypeAndValue& tv) 
             return std::string(nested.IsThinFnPtr() ? "function<" : "Lambda<")
                 + FuncPtrSpellingOf(nested) + ">";
         };
-        std::string returnSpelling = !signature.FuncPtrReturnAliasSpelling.empty()
-            ? FuncPtrAliasComponentSpelling(signature.FuncPtrReturnAliasSpelling)
-            : signature.FuncPtrReturnFunctionType && !signature.FuncPtrReturnPointer
-                ? nestedFunctionType(*signature.FuncPtrReturnFunctionType)
-                : component(signature.FuncPtrReturnTypeName,
+        std::string returnSpelling = !signature.Rare.get().FuncPtrReturnAliasSpelling.empty()
+            ? FuncPtrAliasComponentSpelling(signature.Rare.get().FuncPtrReturnAliasSpelling)
+            : signature.Rare.get().FuncPtrReturnFunctionType && !signature.FuncPtrReturnPointer
+                ? nestedFunctionType(*signature.Rare.get().FuncPtrReturnFunctionType)
+                : component(signature.Rare.get().FuncPtrReturnTypeName,
                 signature.FuncPtrReturnPointer, signature.FuncPtrReturnPointerDepth,
                 signature.FuncPtrReturnConstMask, false);
         if (signature.FuncPtrReturnOwned) returnSpelling = "move " + returnSpelling;
         std::string s = returnSpelling + "(";
-        for (size_t i = 0; i < signature.FuncPtrParams.size(); i++)
+        for (size_t i = 0; i < signature.Rare.get().FuncPtrParams.size(); i++)
         {
             if (i > 0) s += ", ";
-            const auto& p = signature.FuncPtrParams[i];
+            const auto& p = signature.Rare.get().FuncPtrParams[i];
             if (!p.AliasSpelling.empty())
                 s += FuncPtrAliasParamSpelling(p);
             else if (p.FunctionTypeSignature && !p.Pointer)
@@ -1568,7 +1569,7 @@ std::string LLVMBackend::FuncPtrSpellingOf(const LLVMBackend::TypeAndValue& tv) 
             else
                 s += component(p.TypeName, p.Pointer, p.PointerDepth, p.ConstMask, p.IsArrayView);
         }
-        if (signature.FuncPtrVariadic) s += signature.FuncPtrParams.empty() ? "..." : ", ...";
+        if (signature.FuncPtrVariadic) s += signature.Rare.get().FuncPtrParams.empty() ? "..." : ", ...";
         return s + ")";
     }
 
@@ -1577,49 +1578,54 @@ std::string LLVMBackend::FuncPtrSpellingOf(const LLVMBackend::TypeAndValue& tv) 
 bool LLVMBackend::FuncPtrPointeeConstDiffers(const TypeAndValue& value, const TypeAndValue& slot,
         std::string& valueSpelled, std::string& slotSpelled) const
 {
-        TypeAndValue source = value, target = slot;
-        if (source.FuncPtrReturnTypeName.empty() && !source.Pointer)
-            if (const auto* encoded = GetEncodedClosureType(source.TypeName))
-                source = *encoded;
-        if (target.FuncPtrReturnTypeName.empty() && !target.Pointer)
-            if (const auto* encoded = GetEncodedClosureType(target.TypeName))
-                target = *encoded;
-        if (source.FuncPtrReturnTypeName.empty() || target.FuncPtrReturnTypeName.empty()
-            || !target.IsFunctionPointer)
+        const TypeAndValue* source = &value;
+        const TypeAndValue* target = &slot;
+        if (source->Rare.get().FuncPtrReturnTypeName.empty() && !source->Pointer)
+            if (const auto* encoded = GetEncodedClosureType(source->TypeName))
+                source = encoded;
+        if (target->Rare.get().FuncPtrReturnTypeName.empty() && !target->Pointer)
+            if (const auto* encoded = GetEncodedClosureType(target->TypeName))
+                target = encoded;
+        if (source->Rare.get().FuncPtrReturnTypeName.empty() || target->Rare.get().FuncPtrReturnTypeName.empty()
+            || !target->IsFunctionPointer)
             return false;
         auto differ = [](int a, int b) { return a >= 0 && b >= 0 && a != b; };
-        const bool nativeValueAlias = source.FuncPtrReturnAlias && !source.IsCxxRef() && !source.FuncPtrReturnPointer;
+        const bool nativeValueAlias = source->FuncPtrReturnAlias && !source->IsCxxRef() && !source->FuncPtrReturnPointer;
         bool differs = false;
-        if (!nativeValueAlias && source.IsCxxRef() && target.FuncPtrReturnAlias)
-            differs = source.FuncPtrReturnConstMask >= 0 && target.FuncPtrReturnConstMask >= 0
-                && (source.FuncPtrReturnConstMask & ~target.FuncPtrReturnConstMask) != 0;
+        if (!nativeValueAlias && source->IsCxxRef() && target->FuncPtrReturnAlias)
+            differs = source->FuncPtrReturnConstMask >= 0 && target->FuncPtrReturnConstMask >= 0
+                && (source->FuncPtrReturnConstMask & ~target->FuncPtrReturnConstMask) != 0;
         else if (!nativeValueAlias)
-            differs = differ(source.FuncPtrReturnConstMask, target.FuncPtrReturnConstMask);
+            differs = differ(source->FuncPtrReturnConstMask, target->FuncPtrReturnConstMask);
         // The shared prefix: an arity difference is the bind rule's business.
-        for (size_t i = 0; i < source.FuncPtrParams.size() && i < target.FuncPtrParams.size(); i++)
-            differs = differs || differ(source.FuncPtrParams[i].ConstMask, target.FuncPtrParams[i].ConstMask);
+        for (size_t i = 0; i < source->Rare.get().FuncPtrParams.size() && i < target->Rare.get().FuncPtrParams.size(); i++)
+            differs = differs || differ(source->Rare.get().FuncPtrParams[i].ConstMask, target->Rare.get().FuncPtrParams[i].ConstMask);
         if (!differs) return false;
         auto family = [](const TypeAndValue& t) {
             return std::string(t.IsFunctionPointer && !t.IsThinFnPtr() ? "Lambda" : "function");
         };
-        valueSpelled = family(source) + "<" + FuncPtrSpellingOf(source) + ">";
-        slotSpelled = family(target) + "<" + FuncPtrSpellingOf(target) + ">";
+        valueSpelled = family(*source) + "<" + FuncPtrSpellingOf(*source) + ">";
+        slotSpelled = family(*target) + "<" + FuncPtrSpellingOf(*target) + ">";
         return true;
     }
 
-LLVMBackend::TypeAndValue LLVMBackend::FuncPtrValueSignature(const NamedVariable& value) const
+const LLVMBackend::TypeAndValue& LLVMBackend::FuncPtrValueSignatureRef(const NamedVariable& value,
+                                                                        std::optional<TypeAndValue>& storage) const
 {
         if (auto* fn = llvm::dyn_cast_or_null<llvm::Function>(value.Primary))
-            if (const auto* symbol = FindSymbolForFunction(fn))
-                return FuncPtrSigOfSymbol(*symbol);
+            if (const auto* symbol = FindSymbolForFunction(fn)) {
+                storage.emplace(FuncPtrSigOfSymbol(*symbol));
+                return *storage;
+            }
         return value.TypeAndValue;
-    }
+}
 
 std::string LLVMBackend::DescribeFuncPtrConstMismatch(const TypeAndValue& slot, const NamedVariable& value,
         FuncPtrConstRole role) const
 {
         std::string from, to;
-        if (!FuncPtrPointeeConstDiffers(FuncPtrValueSignature(value), slot, from, to)) return "";
+        std::optional<TypeAndValue> signatureStorage;
+        if (!FuncPtrPointeeConstDiffers(FuncPtrValueSignatureRef(value, signatureStorage), slot, from, to)) return "";
         if (role == FuncPtrConstRole::Return)
             return std::format("cannot return '{}' as '{}': the conversion discards const", from, to);
         return std::format("cannot convert '{}' to '{}': the conversion discards const. "
@@ -1650,10 +1656,10 @@ std::string LLVMBackend::DescribeFuncPtrSignatureMismatch(const LLVMBackend::Typ
         const LLVMBackend::TypeAndValue& param) const
 {
         TypeAndValue argument = arg, parameter = param;
-        if (argument.FuncPtrReturnTypeName.empty() && !argument.Pointer)
+        if (argument.Rare.get().FuncPtrReturnTypeName.empty() && !argument.Pointer)
             if (const auto* encoded = GetEncodedClosureType(argument.TypeName))
                 argument = *encoded;
-        if (parameter.FuncPtrReturnTypeName.empty() && !parameter.Pointer)
+        if (parameter.Rare.get().FuncPtrReturnTypeName.empty() && !parameter.Pointer)
             if (const auto* encoded = GetEncodedClosureType(parameter.TypeName))
                 parameter = *encoded;
         std::vector<FuncPtrComponent> sa, sb;
@@ -1680,10 +1686,10 @@ std::string LLVMBackend::DescribeFuncPtrVariadicMismatch(const LLVMBackend::Type
         const LLVMBackend::TypeAndValue& value) const
 {
         TypeAndValue slotSignature = slot, valueSignature = value;
-        if (slotSignature.FuncPtrReturnTypeName.empty() && !slotSignature.Pointer)
+        if (slotSignature.Rare.get().FuncPtrReturnTypeName.empty() && !slotSignature.Pointer)
             if (const auto* encoded = GetEncodedClosureType(slotSignature.TypeName))
                 slotSignature = *encoded;
-        if (valueSignature.FuncPtrReturnTypeName.empty() && !valueSignature.Pointer)
+        if (valueSignature.Rare.get().FuncPtrReturnTypeName.empty() && !valueSignature.Pointer)
             if (const auto* encoded = GetEncodedClosureType(valueSignature.TypeName))
                 valueSignature = *encoded;
         std::vector<FuncPtrComponent> ss, sv;
@@ -1702,10 +1708,10 @@ std::string LLVMBackend::FuncPtrBindReason(const LLVMBackend::TypeAndValue& fn,
         const LLVMBackend::TypeAndValue& dest, bool compareReturnOwnership) const
 {
         TypeAndValue function = fn, destination = dest;
-        if (function.FuncPtrReturnTypeName.empty() && !function.Pointer)
+        if (function.Rare.get().FuncPtrReturnTypeName.empty() && !function.Pointer)
             if (const auto* encoded = GetEncodedClosureType(function.TypeName))
                 function = *encoded;
-        if (destination.FuncPtrReturnTypeName.empty() && !destination.Pointer)
+        if (destination.Rare.get().FuncPtrReturnTypeName.empty() && !destination.Pointer)
             if (const auto* encoded = GetEncodedClosureType(destination.TypeName))
                 destination = *encoded;
         std::vector<FuncPtrComponent> sa, sb;
@@ -1740,10 +1746,10 @@ std::string LLVMBackend::FuncPtrValueOwnershipReason(const LLVMBackend::TypeAndV
         const LLVMBackend::TypeAndValue& slot, bool compareReturnOwnership)
 {
         TypeAndValue src = source, dst = slot;
-        if (src.FuncPtrReturnTypeName.empty() && !src.Pointer)
+        if (src.Rare.get().FuncPtrReturnTypeName.empty() && !src.Pointer)
             if (const auto* encoded = GetEncodedClosureType(src.TypeName))
                 src = *encoded;
-        if (dst.FuncPtrReturnTypeName.empty() && !dst.Pointer)
+        if (dst.Rare.get().FuncPtrReturnTypeName.empty() && !dst.Pointer)
             if (const auto* encoded = GetEncodedClosureType(dst.TypeName))
                 dst = *encoded;
         if (!dst.IsFunctionPointer) return "";
@@ -1755,9 +1761,9 @@ std::string LLVMBackend::FuncPtrValueOwnershipReason(const LLVMBackend::TypeAndV
                 : "it returns a borrowed pointer but the slot's return is owning ('move'); remove "
                   "'move' from the slot's return";
         // Different arities are the adaptation rule's business (FuncPtrFewerParamsCanAdapt), not 'move'.
-        if (src.FuncPtrParams.size() != dst.FuncPtrParams.size()) return "";
-        for (size_t i = 0; i < dst.FuncPtrParams.size(); i++)
-            if (!FuncPtrParamMoveAgrees(dst.FuncPtrParams[i], src.FuncPtrParams[i]))
+        if (src.Rare.get().FuncPtrParams.size() != dst.Rare.get().FuncPtrParams.size()) return "";
+        for (size_t i = 0; i < dst.Rare.get().FuncPtrParams.size(); i++)
+            if (!FuncPtrParamMoveAgrees(dst.Rare.get().FuncPtrParams[i], src.Rare.get().FuncPtrParams[i]))
                 return std::format("parameter {} differs in 'move' modifier - 'move' is part of the "
                     "function-pointer type", i + 1);
         return "";
@@ -1775,13 +1781,13 @@ std::string LLVMBackend::FuncPtrValueOwnershipReason(const LLVMBackend::NamedVar
         // Primary is the first-declared overload; one that binds the slot exactly (same arity, types
         // and 'move' modifiers) clears the name, since that is the overload the slot resolves to.
         TypeAndValue dst = slot;
-        if (dst.FuncPtrReturnTypeName.empty() && !dst.Pointer)
+        if (dst.Rare.get().FuncPtrReturnTypeName.empty() && !dst.Pointer)
             if (const auto* encoded = GetEncodedClosureType(dst.TypeName))
                 dst = *encoded;
         // Identity, not the move-only compatibility check: only an exact signature resolves here.
         auto bindsExactly = [&](const TypeAndValue& sig) {
             std::vector<FuncPtrComponent> sa, sb;
-            if (sig.FuncPtrParams.size() != dst.FuncPtrParams.size() || sig.FuncPtrVariadic != dst.FuncPtrVariadic
+            if (sig.Rare.get().FuncPtrParams.size() != dst.Rare.get().FuncPtrParams.size() || sig.FuncPtrVariadic != dst.FuncPtrVariadic
                 || !FuncPtrSignatureOf(sig, sa) || !FuncPtrSignatureOf(dst, sb) || sa.size() != sb.size())
                 return false;
             for (size_t i = 0; i < sa.size(); i++)
@@ -1812,14 +1818,14 @@ bool LLVMBackend::FuncPtrFewerParamsCanAdapt(const TypeAndValue& source,
             if (const auto* enc = GetEncodedClosureType(slotSig.TypeName))
                 slotSig = *enc;
         if (!slotSig.IsFunctionPointer || slotSig.IsThinFnPtr()
-            || sourceSig.FuncPtrParams.size() >= slotSig.FuncPtrParams.size()
+            || sourceSig.Rare.get().FuncPtrParams.size() >= slotSig.Rare.get().FuncPtrParams.size()
             || sourceSig.FuncPtrVariadic || slotSig.FuncPtrVariadic
             || !FuncPtrBindReason(sourceSig, slotSig, true).empty())
             return false;
-        for (size_t i = 0; i < sourceSig.FuncPtrParams.size(); ++i)
+        for (size_t i = 0; i < sourceSig.Rare.get().FuncPtrParams.size(); ++i)
         {
-            const auto& src = sourceSig.FuncPtrParams[i];
-            const auto& dst = slotSig.FuncPtrParams[i];
+            const auto& src = sourceSig.Rare.get().FuncPtrParams[i];
+            const auto& dst = slotSig.Rare.get().FuncPtrParams[i];
             if ((src.AllocAlignValue != 0 && dst.AllocAlignValue != 0
                     && src.AllocAlignValue != dst.AllocAlignValue)
                 || src.IsMove != dst.IsMove)
@@ -1832,15 +1838,15 @@ LLVMBackend::TypeAndValue LLVMBackend::AliasAlignedCallbackSig(const TypeAndValu
         const TypeAndValue& dest) const
 {
         TypeAndValue aligned = fn;
-        if (aligned.FuncPtrParams.size() == dest.FuncPtrParams.size())
-            for (size_t i = 0; i < aligned.FuncPtrParams.size(); i++)
+        if (aligned.Rare.get().FuncPtrParams.size() == dest.Rare.get().FuncPtrParams.size())
+            for (size_t i = 0; i < aligned.Rare.get().FuncPtrParams.size(); i++)
             {
-                if (aligned.FuncPtrParams[i].IsAlias && !dest.FuncPtrParams[i].IsAlias)
-                    aligned.FuncPtrParams[i].IsAlias = false;
-                else if (!aligned.FuncPtrParams[i].IsAlias && dest.FuncPtrParams[i].IsAlias
+                if (aligned.Rare.get().FuncPtrParams[i].IsAlias && !dest.Rare.get().FuncPtrParams[i].IsAlias)
+                    aligned.Rare.mut().FuncPtrParams[i].IsAlias = false;
+                else if (!aligned.Rare.get().FuncPtrParams[i].IsAlias && dest.Rare.get().FuncPtrParams[i].IsAlias
                     && CxxClassRefCallbackPointerShapeMatches(
-                        aligned.FuncPtrParams[i], dest.FuncPtrParams[i]))
-                    aligned.FuncPtrParams[i].IsAlias = true;
+                        aligned.Rare.get().FuncPtrParams[i], dest.Rare.get().FuncPtrParams[i]))
+                    aligned.Rare.mut().FuncPtrParams[i].IsAlias = true;
             }
         return aligned;
 }
@@ -1874,15 +1880,15 @@ std::string LLVMBackend::DescribeFuncPtrValueMismatch(const LLVMBackend::TypeAnd
         const LLVMBackend::TypeAndValue& value) const
 {
         TypeAndValue slotSignature = slot, valueSignature = value;
-        if (slotSignature.FuncPtrReturnTypeName.empty() && !slotSignature.Pointer)
+        if (slotSignature.Rare.get().FuncPtrReturnTypeName.empty() && !slotSignature.Pointer)
             if (const auto* encoded = GetEncodedClosureType(slotSignature.TypeName))
                 slotSignature = *encoded;
-        if (valueSignature.FuncPtrReturnTypeName.empty() && !valueSignature.Pointer)
+        if (valueSignature.Rare.get().FuncPtrReturnTypeName.empty() && !valueSignature.Pointer)
             if (const auto* encoded = GetEncodedClosureType(valueSignature.TypeName))
                 valueSignature = *encoded;
         if (IsUnknownFatClosureSignature(valueSignature)
             && slotSignature.IsFunctionPointer && !slotSignature.IsThinFnPtr()
-            && !slotSignature.FuncPtrReturnTypeName.empty())
+            && !slotSignature.Rare.get().FuncPtrReturnTypeName.empty())
             return std::format("function-pointer signature mismatch: slot takes '{}' but the fat "
                 "closure's signature is unknown", FuncPtrSpellingOf(slotSignature));
         if (std::string why = DescribeFuncPtrVariadicMismatch(slotSignature, valueSignature); !why.empty())
@@ -1891,11 +1897,11 @@ std::string LLVMBackend::DescribeFuncPtrValueMismatch(const LLVMBackend::TypeAnd
             return "";
         std::string why = FuncPtrBindReason(valueSignature, slotSignature, true);
         if (why.empty() && valueSignature.TypeName == "__closure_fat_ptr"
-            && valueSignature.FuncPtrParams.size() < slotSignature.FuncPtrParams.size())
+            && valueSignature.Rare.get().FuncPtrParams.size() < slotSignature.Rare.get().FuncPtrParams.size())
             why = std::format("it takes {} parameter(s) but the slot supplies {}; a Lambda<> value may carry captured state, and "
                 "a closure's environment is its last argument, so the slot's extra arguments could be read as that "
                 "state - wrap it in a lambda literal that takes the slot's parameters",
-                valueSignature.FuncPtrParams.size(), slotSignature.FuncPtrParams.size());
+                valueSignature.Rare.get().FuncPtrParams.size(), slotSignature.Rare.get().FuncPtrParams.size());
         if (why.empty()) return "";
         return std::format("function-pointer signature mismatch: slot takes '{}' but the value is '{}' - {}",
             FuncPtrSpellingOf(slotSignature), FuncPtrSpellingOf(valueSignature), why);
@@ -1908,10 +1914,10 @@ std::string LLVMBackend::DescribeFuncPtrValueMismatch(const LLVMBackend::TypeAnd
         if (auto* fn = llvm::dyn_cast_or_null<llvm::Function>(value.Primary))
             if (const auto* symbol = FindSymbolForFunction(fn))
                 source = FuncPtrSigOfSymbol(*symbol);
-        if (source.FuncPtrReturnTypeName.empty() && !source.Pointer)
+        if (source.Rare.get().FuncPtrReturnTypeName.empty() && !source.Pointer)
             if (const auto* encoded = GetEncodedClosureType(source.TypeName))
                 source = *encoded;
-        if (source.FuncPtrReturnTypeName.empty())
+        if (source.Rare.get().FuncPtrReturnTypeName.empty())
             return IsUnknownFatClosureSignature(source)
                 ? DescribeFuncPtrValueMismatch(slot, source) : "";
         if (FuncPtrFewerParamsCanAdapt(source, slot)
@@ -1935,7 +1941,7 @@ std::string LLVMBackend::DescribeLambdaBindMismatch(const LLVMBackend::TypeAndVa
 bool LLVMBackend::ArgumentIsFunctionPointerish(const NamedVariable& arg) const
 {
         return arg.TypeAndValue.IsFunctionPointer
-            || !arg.TypeAndValue.FuncPtrReturnTypeName.empty()
+            || !arg.TypeAndValue.Rare.get().FuncPtrReturnTypeName.empty()
             || arg.TypeAndValue.TypeName == "__c_fn_ptr"
             || arg.TypeAndValue.TypeName == "__closure_fat_ptr"
             || IsEncodedClosureType(arg.TypeAndValue.TypeName)

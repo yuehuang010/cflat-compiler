@@ -569,7 +569,8 @@ LLVMBackend::TypeAndValue LLVMBackend::MakeFuncPtrTypeAndValue(const std::string
 
         TypeAndValue tv;
         tv.IsFunctionPointer = true;
-        tv.FuncPtrReturnTypeName = chosen->ReturnType.TypeName;
+        if (!chosen->ReturnType.TypeName.empty() || tv.Rare.engaged())
+            tv.Rare.mut().FuncPtrReturnTypeName = chosen->ReturnType.TypeName;
         tv.FuncPtrReturnPointer = chosen->ReturnType.Pointer;
         tv.FuncPtrReturnOwned = chosen->ReturnType.IsMove;
         tv.FuncPtrReturnAlias = chosen->ReturnType.IsAlias;
@@ -599,7 +600,7 @@ LLVMBackend::TypeAndValue LLVMBackend::MakeFuncPtrTypeAndValue(const std::string
             fp.IsPointeeConst = (fp.ConstMask & 1) != 0;
             fp.IsAlias = ParameterIsAliasByPointer(p);
             if (chosen->IsCxx) fp.SetCxxReferentFromParameter(p);
-            tv.FuncPtrParams.push_back(fp);
+            tv.Rare.mut().FuncPtrParams.push_back(fp);
         }
         return tv;
     }
@@ -689,9 +690,9 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
         std::vector<NamedVariable> convertedArgNVs;
         if (argNVs != nullptr)
             for (size_t i = 0; i < argNVs->size() && i < args.size()
-                 && i < funcPtrType.FuncPtrParams.size(); ++i)
+                 && i < funcPtrType.Rare.get().FuncPtrParams.size(); ++i)
             {
-                const TypeAndValue param = FuncPtrParamAsTypeAndValue(funcPtrType.FuncPtrParams[i], i);
+                const TypeAndValue param = FuncPtrParamAsTypeAndValue(funcPtrType.Rare.get().FuncPtrParams[i], i);
                 // A named argument may arrive by storage; the probe reads the loaded value passed here.
                 NamedVariable source = (*argNVs)[i];
                 if (source.Primary == nullptr) source.Primary = args[i];
@@ -727,9 +728,9 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
         if (checkUnknownTempLifetime)
         {
             std::vector<TypeAndValue> params;
-            params.reserve(funcPtrType.FuncPtrParams.size());
-            for (size_t i = 0; i < funcPtrType.FuncPtrParams.size(); ++i)
-                params.push_back(FuncPtrParamAsTypeAndValue(funcPtrType.FuncPtrParams[i], i));
+            params.reserve(funcPtrType.Rare.get().FuncPtrParams.size());
+            for (size_t i = 0; i < funcPtrType.Rare.get().FuncPtrParams.size(); ++i)
+                params.push_back(FuncPtrParamAsTypeAndValue(funcPtrType.Rare.get().FuncPtrParams[i], i));
             bool needsTargetSetProof = false;
             std::vector<bool> owningTempArgs(args.size(), false);
             for (size_t i = 0; i < args.size() && i < params.size(); ++i)
@@ -771,9 +772,9 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
             TypeAndValue indirectReturn;
             std::vector<TypeAndValue> indirectParams;
             UnpackFuncPtrSignature(funcPtrType, indirectReturn, indirectParams);
-            for (size_t i = 0; i < argNVs->size() && i < funcPtrType.FuncPtrParams.size(); ++i)
+            for (size_t i = 0; i < argNVs->size() && i < funcPtrType.Rare.get().FuncPtrParams.size(); ++i)
             {
-                const auto& fp = funcPtrType.FuncPtrParams[i];
+                const auto& fp = funcPtrType.Rare.get().FuncPtrParams[i];
                 if (fp.Pointer || fp.IsAlias || IsCxxRecord(fp.TypeName)) continue;
                 TypeAndValue param = FuncPtrParamAsTypeAndValue(fp, i);
                 bool aliasSlotParam = i < indirectParams.size()
@@ -792,9 +793,9 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
         // Pointer references were checked at their referent depth by FuncPtrArgDepthMismatch.
         // #6 through a function value: its recorded parameter pointee const, else the interop
         // flag (then every level is read-only).
-        for (size_t i = 0; i < args.size() && i < funcPtrType.FuncPtrParams.size(); ++i)
+        for (size_t i = 0; i < args.size() && i < funcPtrType.Rare.get().FuncPtrParams.size(); ++i)
         {
-            const auto& param = funcPtrType.FuncPtrParams[i];
+            const auto& param = funcPtrType.Rare.get().FuncPtrParams[i];
             // A C++ class pointer parameter judges only the pointee const on the class's type
             // (a const C++ result, or a local that inherited it).
             const bool cxxClassParam = IsCxxRecord(param.TypeName);
@@ -863,8 +864,8 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
                 st != nullptr && st->isOpaque())
             {
                 opaqueReturnIndirectCalls_.push_back(
-                    { llvm::WeakTrackingVH(call), funcPtrType.FuncPtrReturnTypeName });
-                RecordOpaqueReturnCall(call, funcPtrType.FuncPtrReturnTypeName,
+                    { llvm::WeakTrackingVH(call), funcPtrType.Rare.get().FuncPtrReturnTypeName });
+                RecordOpaqueReturnCall(call, funcPtrType.Rare.get().FuncPtrReturnTypeName,
                                        funcPtrType.VariableName);
             }
         };
@@ -895,12 +896,12 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
             cxxRecipeRet, cxxRecipeParams);
         std::optional<AbiRecipe> variadicCallRecipe;
         if (funcPtrType.FuncPtrVariadic && argNVs != nullptr
-            && args.size() > funcPtrType.FuncPtrParams.size()
-            && argNVs->size() > funcPtrType.FuncPtrParams.size())
+            && args.size() > funcPtrType.Rare.get().FuncPtrParams.size()
+            && argNVs->size() > funcPtrType.Rare.get().FuncPtrParams.size())
         {
             size_t firstCxxAggregate = static_cast<size_t>(-1);
             std::string aggregateName;
-            for (size_t i = funcPtrType.FuncPtrParams.size(); i < argNVs->size(); ++i)
+            for (size_t i = funcPtrType.Rare.get().FuncPtrParams.size(); i < argNVs->size(); ++i)
             {
                 aggregateName = AggregateVariadicArgumentType((*argNVs)[i]);
                 if (!aggregateName.empty() && IsCxxRecord(aggregateName))
@@ -916,7 +917,7 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
                 if (RequestCxxVariadicCallAbi(funcPtrType, *argNVs, callAbi, requestError))
                 {
                     std::vector<TypeAndValue> callParams = cxxRecipeParams;
-                    for (size_t i = funcPtrType.FuncPtrParams.size(); i < argNVs->size(); ++i)
+                    for (size_t i = funcPtrType.Rare.get().FuncPtrParams.size(); i < argNVs->size(); ++i)
                     {
                         TypeAndValue type = (*argNVs)[i].TypeAndValue;
                         if (type.TypeName.empty() && (*argNVs)[i].Primary != nullptr)
@@ -981,7 +982,7 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
                 }
                 const auto& argument = (*argNVs)[i];
                 llvm::Value* sourceStorage = argument.Storage;
-                llvm::AllocaInst* readySlot = argument.CxxEarlyCopySlot;
+                llvm::AllocaInst* readySlot = argument.RarePtrs.get().CxxEarlyCopySlot;
                 // A lowered holder prvalue already lives in its sret slot; pass that slot as the
                 // by-value parameter instead of moving it through a second temporary.
                 if (sourceStorage == nullptr && argument.Primary != nullptr
@@ -1055,7 +1056,8 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
         {
             TypeAndValue retTV;
             retTV.TypeName = cxxRecipeRet.TypeName;
-            retTV.FuncPtrReturnAliasSpelling = funcPtrType.FuncPtrReturnAliasSpelling;
+            if (funcPtrType.Rare.engaged() || retTV.Rare.engaged())
+                retTV.Rare.mut().FuncPtrReturnAliasSpelling = funcPtrType.Rare.get().FuncPtrReturnAliasSpelling;
             retTV.FuncPtrReturnHasStrippedInnerDimensions =
                 funcPtrType.FuncPtrReturnHasStrippedInnerDimensions;
             retTV.Pointer  = funcPtrType.FuncPtrReturnPointer;
@@ -1067,9 +1069,9 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
             const AbiRecipe& cxxSretRecipe = cxxIndirectRecipe;
             std::vector<llvm::Type*> paramTypes;
             if (cxxSretReturn) paramTypes.push_back(cflat_llvm::PointerTo(cxxSret.first));
-            for (size_t i = 0; i < funcPtrType.FuncPtrParams.size(); ++i)
+            for (size_t i = 0; i < funcPtrType.Rare.get().FuncPtrParams.size(); ++i)
             {
-                const auto& p = funcPtrType.FuncPtrParams[i];
+                const auto& p = funcPtrType.Rare.get().FuncPtrParams[i];
                 TypeAndValue pTV = FuncPtrParamAsTypeAndValue(p, i);
                 // An alias closure param takes its caller slot by address, as the callee declares it.
                 paramTypes.push_back((ParameterIsAliasByPointer(pTV) || (!p.Pointer && (IsForeignNontrivialCxxClass(p.TypeName)
@@ -1084,13 +1086,13 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
             // below to match Clang's target ABI.
             std::vector<llvm::Value*> variadicTail;
             if (funcPtrType.FuncPtrVariadic)
-                for (size_t t = funcPtrType.FuncPtrParams.size(); t < args.size(); ++t)
+                for (size_t t = funcPtrType.Rare.get().FuncPtrParams.size(); t < args.size(); ++t)
                     variadicTail.push_back(PromoteVariadicArgument(args[t]));
             AbiRecipe variadicTailRecipe;
             std::vector<llvm::Value*> loweredVariadicTail;
             if (variadicCallRecipe.has_value())
             {
-                const size_t fixedCount = funcPtrType.FuncPtrParams.size();
+                const size_t fixedCount = funcPtrType.Rare.get().FuncPtrParams.size();
                 variadicTailRecipe.fromClang = true;
                 variadicTailRecipe.paramSlots.assign(
                     variadicCallRecipe->paramSlots.begin() + fixedCount,
@@ -1115,15 +1117,15 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
             std::vector<std::pair<unsigned, TypeAndValue>> extParams;
             if (cxxSretReturn) abiArgs.push_back(cxxSret.second);
             std::vector<llvm::Value*> cxxIndirectArgs;
-            materializeCxxIndirectArgs(funcPtrType.FuncPtrParams, cxxIndirectArgs);
+            materializeCxxIndirectArgs(funcPtrType.Rare.get().FuncPtrParams, cxxIndirectArgs);
             size_t typeIndex = cxxSretReturn ? 1 : 0;
-            for (size_t i = 0; i < args.size() && i < funcPtrType.FuncPtrParams.size(); i++)
+            for (size_t i = 0; i < args.size() && i < funcPtrType.Rare.get().FuncPtrParams.size(); i++)
             {
                 auto* destTy = paramTypes[typeIndex++];
                 if (i < cxxIndirectArgs.size() && cxxIndirectArgs[i] != nullptr)
                 {
                     abiArgs.push_back(cxxIndirectArgs[i]);
-                    TypeAndValue pTV = FuncPtrParamAsTypeAndValue(funcPtrType.FuncPtrParams[i], i);
+                    TypeAndValue pTV = FuncPtrParamAsTypeAndValue(funcPtrType.Rare.get().FuncPtrParams[i], i);
                     if (ParameterCarriesRawArrayCount(pTV))
                     {
                         llvm::Value* count = rawArrayCounts != nullptr && i < rawArrayCounts->size()
@@ -1141,15 +1143,15 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
                 else
                     args[i] = ConvertIntegerCallArgument(args[i], destTy,
                         IndirectArgIsUnsigned(argNVs, i),
-                        SpellType(*this, TypeAndValue{ .TypeName = funcPtrType.FuncPtrParams[i].TypeName }),
+                        SpellType(*this, TypeAndValue{ .TypeName = funcPtrType.Rare.get().FuncPtrParams[i].TypeName }),
                         std::format("parameter {} of a call through a function value", i + 1),
                         IndirectArgArithWidth(argNVs, i),
                         argNVs != nullptr && i < argNVs->size()
                             && IntegerLiteralFitsParameter((*argNVs)[i], ScalarArgumentReferent(
-                                FuncPtrParamAsTypeAndValue(funcPtrType.FuncPtrParams[i], i))));
-                CheckIndirectCallArgShape(args[i], destTy, i, funcPtrType.FuncPtrParams[i].TypeName);
+                                FuncPtrParamAsTypeAndValue(funcPtrType.Rare.get().FuncPtrParams[i], i))));
+                CheckIndirectCallArgShape(args[i], destTy, i, funcPtrType.Rare.get().FuncPtrParams[i].TypeName);
                 abiArgs.push_back(args[i]);
-                TypeAndValue pTV = FuncPtrParamAsTypeAndValue(funcPtrType.FuncPtrParams[i], i);
+                TypeAndValue pTV = FuncPtrParamAsTypeAndValue(funcPtrType.Rare.get().FuncPtrParams[i], i);
                 extParams.emplace_back((unsigned)(abiArgs.size() - 1), pTV);
                 if (ParameterCarriesRawArrayCount(pTV))
                 {
@@ -1234,14 +1236,14 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
                     // parameter type decides signext/zeroext, at each lowered Direct index.
                     std::vector<std::pair<unsigned, TypeAndValue>> loweredExt;
                     unsigned lowIdx = thinSretSlot != nullptr ? 1u : 0u;
-                    for (size_t i = 0; i < thinCRecipe.paramSlots.size() && i < funcPtrType.FuncPtrParams.size(); ++i)
+                    for (size_t i = 0; i < thinCRecipe.paramSlots.size() && i < funcPtrType.Rare.get().FuncPtrParams.size(); ++i)
                     {
                         const AbiSlot& s = thinCRecipe.paramSlots[i];
                         if (s.kind == AbiSlot::Direct)
                         {
                             TypeAndValue declared;
-                            declared.TypeName = funcPtrType.FuncPtrParams[i].TypeName;
-                            declared.Pointer = funcPtrType.FuncPtrParams[i].Pointer;
+                            declared.TypeName = funcPtrType.Rare.get().FuncPtrParams[i].TypeName;
+                            declared.Pointer = funcPtrType.Rare.get().FuncPtrParams[i].Pointer;
                             loweredExt.emplace_back(lowIdx, declared);
                         }
                         lowIdx += SlotLLVMParamCount(s);
@@ -1288,9 +1290,9 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
 
         // Build invoker function type: (user_params..., i8* env) -> RetType (env-last ABI).
         std::vector<llvm::Type*> paramTypes;
-        for (size_t i = 0; i < funcPtrType.FuncPtrParams.size(); ++i)
+        for (size_t i = 0; i < funcPtrType.Rare.get().FuncPtrParams.size(); ++i)
         {
-            const auto& p = funcPtrType.FuncPtrParams[i];
+            const auto& p = funcPtrType.Rare.get().FuncPtrParams[i];
             TypeAndValue pTV = FuncPtrParamAsTypeAndValue(p, i);
             const bool byAddress = ParameterIsAliasByPointer(pTV)
                 || (!p.Pointer && (IsForeignNontrivialCxxClass(p.TypeName)
@@ -1303,7 +1305,8 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
         paramTypes.push_back(i8PtrTy); // env (trailing)
         TypeAndValue retTV;
         retTV.TypeName = cxxRecipeRet.TypeName;
-        retTV.FuncPtrReturnAliasSpelling = funcPtrType.FuncPtrReturnAliasSpelling;
+        if (funcPtrType.Rare.engaged() || retTV.Rare.engaged())
+            retTV.Rare.mut().FuncPtrReturnAliasSpelling = funcPtrType.Rare.get().FuncPtrReturnAliasSpelling;
         retTV.FuncPtrReturnHasStrippedInnerDimensions =
             funcPtrType.FuncPtrReturnHasStrippedInnerDimensions;
         retTV.Pointer  = funcPtrType.FuncPtrReturnPointer;
@@ -1326,15 +1329,15 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
         // param expects a string value type.
         std::vector<llvm::Value*> userArgs;
         std::vector<llvm::Value*> cxxIndirectArgs;
-        materializeCxxIndirectArgs(funcPtrType.FuncPtrParams, cxxIndirectArgs);
+        materializeCxxIndirectArgs(funcPtrType.Rare.get().FuncPtrParams, cxxIndirectArgs);
         size_t typeIndex = cxxSretReturn ? 1 : 0;
-        for (size_t i = 0; i < args.size() && i < funcPtrType.FuncPtrParams.size(); i++)
+        for (size_t i = 0; i < args.size() && i < funcPtrType.Rare.get().FuncPtrParams.size(); i++)
         {
             auto* destTy = paramTypes[typeIndex++];
             if (i < cxxIndirectArgs.size() && cxxIndirectArgs[i] != nullptr)
             {
                 userArgs.push_back(cxxIndirectArgs[i]);
-                TypeAndValue pTV = FuncPtrParamAsTypeAndValue(funcPtrType.FuncPtrParams[i], i);
+                TypeAndValue pTV = FuncPtrParamAsTypeAndValue(funcPtrType.Rare.get().FuncPtrParams[i], i);
                 if (ParameterCarriesRawArrayCount(pTV))
                 {
                     llvm::Value* count = rawArrayCounts != nullptr && i < rawArrayCounts->size()
@@ -1352,15 +1355,15 @@ llvm::Value* LLVMBackend::CreateIndirectCall(const TypeAndValue& funcPtrType, ll
             else
                 args[i] = ConvertIntegerCallArgument(args[i], destTy,
                         IndirectArgIsUnsigned(argNVs, i),
-                        SpellType(*this, TypeAndValue{ .TypeName = funcPtrType.FuncPtrParams[i].TypeName }),
+                        SpellType(*this, TypeAndValue{ .TypeName = funcPtrType.Rare.get().FuncPtrParams[i].TypeName }),
                         std::format("parameter {} of a call through a function value", i + 1),
                         IndirectArgArithWidth(argNVs, i),
                         argNVs != nullptr && i < argNVs->size()
                             && IntegerLiteralFitsParameter((*argNVs)[i], ScalarArgumentReferent(
-                                FuncPtrParamAsTypeAndValue(funcPtrType.FuncPtrParams[i], i))));
-            CheckIndirectCallArgShape(args[i], destTy, i, funcPtrType.FuncPtrParams[i].TypeName);
+                                FuncPtrParamAsTypeAndValue(funcPtrType.Rare.get().FuncPtrParams[i], i))));
+            CheckIndirectCallArgShape(args[i], destTy, i, funcPtrType.Rare.get().FuncPtrParams[i].TypeName);
             userArgs.push_back(args[i]);
-            TypeAndValue pTV = FuncPtrParamAsTypeAndValue(funcPtrType.FuncPtrParams[i], i);
+            TypeAndValue pTV = FuncPtrParamAsTypeAndValue(funcPtrType.Rare.get().FuncPtrParams[i], i);
             if (ParameterCarriesRawArrayCount(pTV))
             {
                 llvm::Value* count = rawArrayCounts != nullptr && i < rawArrayCounts->size()
@@ -2577,7 +2580,11 @@ void LLVMBackend::ApplyNarrowIntExtCallAttrs(llvm::CallBase* call,
         if (returnType != nullptr && !returnType->Pointer && !returnType->IsAlias)
         {
             TypeAndValue t = *returnType;
-            if (t.EnumBacking.empty()) t.EnumBacking = GetEnumBackingType(t.TypeName);
+            if (t.Rare.get().EnumBacking.empty())
+            {
+                std::string backing = GetEnumBackingType(t.TypeName);
+                if (!backing.empty() || t.Rare.engaged()) t.Rare.mut().EnumBacking = std::move(backing);
+            }
             llvm::Type* ty = call->getType();
             if (ty->isIntegerTy() && ty->getIntegerBitWidth() < 32
                 && (policy == NarrowIntExtPolicy::All || t.TypeName == "bool"))
@@ -2588,7 +2595,11 @@ void LLVMBackend::ApplyNarrowIntExtCallAttrs(llvm::CallBase* call,
         {
             if (t.Pointer || t.IsAlias || idx >= call->arg_size()) continue;
             // A function-pointer param records only the enum's name; its signedness is the backing's.
-            if (t.EnumBacking.empty()) t.EnumBacking = GetEnumBackingType(t.TypeName);
+            if (t.Rare.get().EnumBacking.empty())
+            {
+                std::string backing = GetEnumBackingType(t.TypeName);
+                if (!backing.empty() || t.Rare.engaged()) t.Rare.mut().EnumBacking = std::move(backing);
+            }
             llvm::Type* ty = call->getArgOperand(idx)->getType();
             if (!ty->isIntegerTy() || ty->getIntegerBitWidth() >= 32) continue;
             if (policy == NarrowIntExtPolicy::BoolOnly && t.TypeName != "bool") continue;
@@ -3039,9 +3050,10 @@ void LLVMBackend::FlushPendingFunctionDeclarations(bool force)
         }
         lastPendingFlush_ = CurrentPendingFlushState();
         pendingBlockers_.clear();
-        for (const auto& d : pendingFunctionDeclarations_)
-            if (std::ranges::find(pendingBlockers_, d->BlockingType) == pendingBlockers_.end())
-                pendingBlockers_.push_back(d->BlockingType);
+        pendingBlockers_.reserve(pendingFunctionDeclarations_.size());
+        for (const auto& d : pendingFunctionDeclarations_) pendingBlockers_.push_back(d->BlockingType);
+        std::ranges::sort(pendingBlockers_);
+        pendingBlockers_.erase(std::unique(pendingBlockers_.begin(), pendingBlockers_.end()), pendingBlockers_.end());
         RepairOpaqueReturnDiscardSites();
     }
 
@@ -3311,7 +3323,7 @@ void LLVMBackend::CreateFunctionDeclaration(const std::string& functionName, con
                 funcSym.Parameters.push_back(arg);
             }
 
-            symList.push_back(funcSym);
+            symList.push_back(std::move(funcSym));
             RecordLastFunctionSymbol(functionName);
             NoteViewFieldMoves(functionName, arguments);
 
@@ -3362,9 +3374,9 @@ static llvm::Type* SizedParamOrPlaceholder(llvm::Type* type, llvm::IRBuilder<>& 
 llvm::Type* LLVMBackend::BuildThinFnPtrType(const TypeAndValue& tv) const
 {
         std::vector<llvm::Type*> paramTypes;
-        for (size_t i = 0; i < tv.FuncPtrParams.size(); ++i)
+        for (size_t i = 0; i < tv.Rare.get().FuncPtrParams.size(); ++i)
         {
-            const auto& p = tv.FuncPtrParams[i];
+            const auto& p = tv.Rare.get().FuncPtrParams[i];
             TypeAndValue pTV = FuncPtrParamAsTypeAndValue(p, i);
             if (ParameterIsAliasByPointer(pTV)
                 || (!p.Pointer && (IsForeignNontrivialCxxClass(p.TypeName)
@@ -3376,7 +3388,7 @@ llvm::Type* LLVMBackend::BuildThinFnPtrType(const TypeAndValue& tv) const
                 paramTypes.push_back(builder->getInt64Ty());
         }
         TypeAndValue retTV;
-        retTV.TypeName = tv.FuncPtrReturnTypeName;
+        retTV.TypeName = tv.Rare.get().FuncPtrReturnTypeName;
         retTV.Pointer  = tv.FuncPtrReturnPointer;
         retTV.IsMove   = tv.FuncPtrReturnOwned;
         retTV.IsAlias  = tv.FuncPtrReturnAlias;
@@ -3411,7 +3423,7 @@ llvm::Value* LLVMBackend::RawArrayCountArgument(const NamedVariable& arg)
         if (arg.TypeAndValue.ConstArraySize > 0 && !arg.TypeAndValue.IsArrayView)
             return builder->getInt64(arg.TypeAndValue.ConstArraySize);
         const bool hasCountSource = arg.RawArrayLengthStorage != nullptr
-            || arg.RawArrayLength != nullptr || RawArrayCountOf(arg.Primary) != nullptr;
+            || arg.RarePtrs.get().RawArrayLength != nullptr || RawArrayCountOf(arg.Primary) != nullptr;
         if (!hasCountSource
             && (!arg.FieldName.empty() || !arg.OwningStructName.empty() || arg.IsElementAccess))
             return builder->getInt64(-1);

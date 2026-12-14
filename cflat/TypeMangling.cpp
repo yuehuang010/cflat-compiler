@@ -708,12 +708,12 @@ std::string MangleFunctionType(const LLVMBackend& compiler,
     else if (type.Pointer)
         for (int i = 0; i < std::max(type.ValuePointerDepth(), 1); i++) result += ".p$";
     result += type.IsThinFnPtr() ? "cfn" : "fatfn";
-    result += "$." + std::to_string(type.FuncPtrParams.size()) + "$"
-    + MangleFunctionComponent(compiler, type.FuncPtrReturnTypeName.get(),
+    result += "$." + std::to_string(type.Rare.get().FuncPtrParams.size()) + "$"
+    + MangleFunctionComponent(compiler, type.Rare.get().FuncPtrReturnTypeName,
                                      type.FuncPtrReturnPointer,
                                      type.FuncPtrReturnPointerDepth,
                                      type.FuncPtrReturnAlias, type.FuncPtrReturnConstMask);
-    for (const auto& param : type.FuncPtrParams)
+    for (const auto& param : type.Rare.get().FuncPtrParams)
     {
         result += "$";
         if (param.IsMove) result += ".m$";
@@ -1101,7 +1101,7 @@ std::string SpellType(const LLVMBackend& compiler,
         std::string suffix;
         if (type.AliasArraySize > 0)
             suffix += "[" + std::to_string(type.AliasArraySize) + "]";
-        for (uint64_t dimension : type.AliasInnerDims)
+        for (uint64_t dimension : type.Rare.get().AliasInnerDims)
             suffix += "[" + std::to_string(dimension) + "]";
         return suffix;
     };
@@ -1135,7 +1135,7 @@ std::string SpellTypeForSymbolDump(const LLVMBackend& compiler,
 {
     auto spell = [&](const LLVMBackend::TypeAndValue& value) {
         const bool hasFunctionSignature = value.IsFunctionPointer
-            && !value.FuncPtrReturnTypeName.empty();
+            && !value.Rare.get().FuncPtrReturnTypeName.empty();
         if (!hasFunctionSignature) return SpellType(compiler, value);
         std::string result = (value.IsThinFnPtr() ? "function<" : "Lambda<")
             + compiler.FuncPtrSpellingOf(value) + ">";
@@ -1182,8 +1182,8 @@ std::string SpellDiagnosticType(const LLVMBackend& compiler,
 {
     const std::string displayName = DisplayTypeNameForDiagnostic(type.TypeName);
     if (displayName != type.TypeName) return displayName;
-    return type.DiagnosticTypeName.empty() ? SpellType(compiler, type)
-                                          : type.DiagnosticTypeName.get();
+    return type.Rare.get().DiagnosticTypeName.empty() ? SpellType(compiler, type)
+                                          : type.Rare.get().DiagnosticTypeName;
 }
 
 std::string MangleFunctionSymbol(const LLVMBackend& compiler, std::string_view name,

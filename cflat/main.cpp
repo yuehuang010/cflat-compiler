@@ -750,6 +750,7 @@ int main(int argc, char* argv[])
             PrefetchMacSdkPath();
             break;
         }
+    if (args.getOption("output")) PrefetchClangResourceDir();
     auto compilerHolder = std::make_unique<LLVMBackend>();
     if (int rc = configureCompiler(*compilerHolder); rc >= 0) return rc;
     bool ok = compilerHolder->Compile(args);

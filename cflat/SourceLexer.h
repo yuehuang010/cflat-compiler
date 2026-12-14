@@ -1,5 +1,6 @@
 #pragma once
 #include <CFlatLexer.h>
+#include <CommonTokenStream.h>
 #include "SourceInputStream.h"
 #include <array>
 #include <cstdint>
@@ -7,20 +8,22 @@
 #include <unordered_map>
 #include <vector>
 
-// What the runtime's CommonToken holds, in 48 bytes instead of 104. Indexes and lines are 32 bits,
-// where the largest value stands for the runtime's "invalid" (all ones).
+// What the runtime's CommonToken holds, in 40 bytes instead of 104. Indexes and lines are 32 bits,
+// where the largest value stands for the runtime's "invalid" (all ones). The text comes from the
+// lexer's input: every lexer is declared before its token stream, so it outlives its tokens.
 class CompactToken final : public antlr4::WritableToken
 {
 public:
-    CompactToken(antlr4::TokenSource* source, antlr4::CharStream* input, size_t type, size_t channel,
+    CompactToken(antlr4::TokenSource* source, size_t type, size_t channel,
                  size_t start, size_t stop, size_t line, size_t column)
-        : source_(source), input_(input), start_(Narrow(start)), stop_(Narrow(stop)), line_(Narrow(line)),
+        : source_(source), start_(Narrow(start)), stop_(Narrow(stop)), line_(Narrow(line)),
           column_(Narrow(column)), type_(static_cast<int16_t>(type)), channel_(static_cast<uint16_t>(channel)) {}
 
     std::string getText() const override
     {
-        const size_t size = input_->size();
-        return start_ < size && stop_ < size ? input_->getText(antlr4::misc::Interval(getStartIndex(), getStopIndex()))
+        antlr4::CharStream* input = getInputStream();
+        const size_t size = input->size();
+        return start_ < size && stop_ < size ? input->getText(antlr4::misc::Interval(getStartIndex(), getStopIndex()))
                                              : "<EOF>";
     }
     size_t getType() const override { return static_cast<size_t>(static_cast<ssize_t>(type_)); }
@@ -31,7 +34,7 @@ public:
     size_t getStartIndex() const override { return Widen(start_); }
     size_t getStopIndex() const override { return Widen(stop_); }
     antlr4::TokenSource* getTokenSource() const override { return source_; }
-    antlr4::CharStream* getInputStream() const override { return input_; }
+    antlr4::CharStream* getInputStream() const override { return source_->getInputStream(); }
     std::string toString() const override
     {
         return antlr4::CommonToken(const_cast<CompactToken*>(this)).toString();
@@ -53,13 +56,12 @@ private:
     static size_t Widen(uint32_t value) { return value == kInvalid ? INVALID_INDEX : value; }
 
     antlr4::TokenSource* source_;
-    antlr4::CharStream* input_;
     uint32_t start_, stop_, line_, column_;
     uint32_t index_ = kInvalid;
     int16_t type_; // -1: end of file
     uint16_t channel_;
 };
-static_assert(sizeof(CompactToken) <= 48);
+static_assert(sizeof(CompactToken) <= 40);
 
 /*
  * ANTLR's lexer simulator finds each transition in a hash map behind a shared lock and makes a
@@ -127,6 +129,7 @@ private:
     }
 
     static uint32_t Code(char c) { return static_cast<unsigned char>(c); }
+    static uint32_t Code(char16_t c) { return c; }
     static uint32_t Code(char32_t c) { return c; }
 
     static constexpr size_t kCharacters = 128;
@@ -218,7 +221,35 @@ public:
 private:
     antlr4::Token* Emit(size_t tokenType, size_t tokenChannel, size_t start, size_t stop, size_t line, size_t column)
     {
-        emit(std::make_unique<CompactToken>(this, _input, tokenType, tokenChannel, start, stop, line, column));
+        emit(std::make_unique<CompactToken>(this, tokenType, tokenChannel, start, stop, line, column));
         return token.get();
+    }
+};
+
+// The token stream over a SourceLexer. Its buffer is sized from the source once, and each token gets
+// its index without the runtime's per-token dynamic_cast: a SourceLexer emits only CompactToken.
+class SourceTokenStream final : public antlr4::CommonTokenStream
+{
+public:
+    explicit SourceTokenStream(SourceLexer* lexer) : antlr4::CommonTokenStream(lexer) {}
+
+protected:
+    size_t fetch(size_t n) override
+    {
+        if (_fetchedEOF) return 0;
+        if (_tokens.empty()) _tokens.reserve(_tokenSource->getInputStream()->size() / 4 + 16);
+        for (size_t i = 0; i < n; ++i)
+        {
+            std::unique_ptr<antlr4::Token> token(_tokenSource->nextToken());
+            static_cast<CompactToken*>(token.get())->setTokenIndex(_tokens.size());
+            const bool eof = token->getType() == cflat::kTokenEOF;
+            _tokens.push_back(std::move(token));
+            if (eof)
+            {
+                _fetchedEOF = true;
+                return i + 1;
+            }
+        }
+        return n;
     }
 };

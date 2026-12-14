@@ -783,7 +783,8 @@ LLVMBackend::NamedVariable LoopLookupLoopValue(LLVMBackend* compiler, const std:
         {
             value.Storage = thisValue->Storage;
             value.TypeAndValue = owner->StructFields[static_cast<size_t>(fieldIndex)];
-            value.TypeAndValue.ParentVariableName = name;
+            if (!name.empty() || value.TypeAndValue.Rare.engaged())
+                value.TypeAndValue.Rare.mut().ParentVariableName = name;
             return value;
         }
         value = compiler->GetGlobalVariableNV(name);
@@ -1386,7 +1387,7 @@ void MainListener::ParseBlockItemList(CFlatParser::BlockItemListContext* ctx) {
                     [&](const SwitchContext::SkippedLocalDefault& item) { return item.storage == storage; });
                 if (found == switchCtx.skippedLocalDefaults.end())
                     switchCtx.skippedLocalDefaults.push_back({ storage, namedVar->RawArrayLengthStorage,
-                        namedVar->OwnFlag, namedVar->ConditionalDropFlag });
+                        namedVar->OwnFlag, namedVar->RarePtrs.get().ConditionalDropFlag });
             }
         };
 
@@ -3430,7 +3431,7 @@ MainListener::CollectCxxReferenceMembers(const std::string& resolvedType) const
                     && static_cast<uint64_t>(field.ConstArraySize)
                         <= std::numeric_limits<size_t>::max() / count)
                     count *= static_cast<size_t>(field.ConstArraySize);
-                for (int64_t dimension : field.ConstInnerDimensions)
+                for (int64_t dimension : field.Rare.get().ConstInnerDimensions)
                     if (dimension > 0 && static_cast<uint64_t>(dimension)
                         <= std::numeric_limits<size_t>::max() / count)
                         count *= static_cast<size_t>(dimension);
@@ -3719,7 +3720,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                 && !compiler->currentFunctionReturnTV.IsAlias
                 && !compiler->currentFunctionReturnTV.IsArrayView
                 && compiler->currentFunctionReturnTV.ConstArraySize == 0
-                && compiler->currentFunctionReturnTV.ConstInnerDimensions.empty()
+                && compiler->currentFunctionReturnTV.Rare.get().ConstInnerDimensions.empty()
                 && compiler->IsForeignCxxAggregateClass(resolvedTypeName)
                 && HasForeignCxxAggregateReferenceMember(resolvedTypeName, errCtx);
             if ((!cflatRecordReturn && !cxxReferenceAggregateReturn)
@@ -3848,10 +3849,11 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             compiler->returnOperandFunction_ = compiler->currentFunction;
             returnNV = ParseAssignmentExpressionNamed(assignExpr, ResultUse::ReturnOperand);
             trivialCxxMoveSite_ = nullptr;
-            for (const auto& lender : returnNV.CxxClosureLenders)
+            for (const auto& lender : returnNV.RareFields.get().CxxClosureLenders)
                 if (auto* source = compiler->FindStackVariableByStorage(lender.first);
-                    source != nullptr && source->CxxClosureLentTo.empty())
-                    source->CxxClosureLentTo = lender.second;
+                    source != nullptr && source->RareFields.get().CxxClosureLentTo.empty())
+                    if (!lender.second.empty() || source->RareFields.engaged())
+                        source->RareFields.mut().CxxClosureLentTo = lender.second;
             // A generic instantiation returned as a function value (`return dbl<int>;`) is bound to its
             // instance here, the way a named function value is, before the return slot is checked.
             ResolveGenericFunctionValueOperand(returnNV, assignExpr);
@@ -4538,11 +4540,11 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             // `move f` of an implicit-this field has a bare name but no local behind it: it takes
             // the parsed field path below, exactly like `move this->f`.
             const bool moveNamesImplicitField = explicitMove && IsBareIdentifierText(moveName)
-                && compiler->GetScopedLocalOrArgument(moveName).Storage == nullptr
+                && compiler->ScopedLocalOrArgumentStorage(moveName) == nullptr
                 && compiler->HasMemberVariable(moveName);
             // A bare name with no local behind it (a global) takes the parsed path too, like `move global::g`.
             const bool moveNamesLocal = explicitMove && IsBareIdentifierText(moveName)
-                && compiler->GetScopedLocalOrArgument(moveName).Storage != nullptr;
+                && compiler->ScopedLocalOrArgumentStorage(moveName) != nullptr;
             if (moveNamesLocal && !moveNamesImplicitField)
             {
                 source = compiler->GetScopedLocalOrArgument(moveName);
@@ -4568,7 +4570,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                 && returnNV.FieldName.empty() && !returnNV.IsElementAccess
                 && compiler->IsCxxRecord(returnNV.TypeAndValue.TypeName)
                 && !compiler->IsForeignNontrivialCxxClass(returnNV.TypeAndValue.TypeName)
-                && compiler->GetFunctionArgument(retText).Storage == returnNV.Storage
+                && compiler->FunctionArgumentStorage(retText) == returnNV.Storage
                 && compiler->CxxTrivialCopyCtorRefusal(returnNV.TypeAndValue.TypeName, false, false)
                     != LLVMBackend::CxxCopyCtorFault::None
                 && compiler->CxxTrivialCopyCtorRefusal(returnNV.TypeAndValue.TypeName, false, true)
@@ -4579,8 +4581,8 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                 useMove = true;
             }
             else if (!explicitMove && IsBareIdentifierText(retText)
-                && compiler->GetFunctionArgument(retText).GetValue() == nullptr
-                && compiler->GetScopedLocalOrArgument(retText).Storage != nullptr
+                && compiler->FunctionArgumentValue(retText) == nullptr
+                && compiler->ScopedLocalOrArgumentStorage(retText) != nullptr
                 && !compiler->GetScopedLocalOrArgument(retText).IsBorrowed
                 && !compiler->GetScopedLocalOrArgument(retText).IsBorrowedOwningValue
                 && !compiler->GetScopedLocalOrArgument(retText).IsAliasBorrow
@@ -5030,7 +5032,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                 && !localNV.IsAliasBorrow && !localNV.BorrowsOwnedString
                 // A range-for variable's Storage is the container's element slot, not a local.
                 && !localNV.IsRangeForBorrow
-                && localNV.BorrowedUniqueField.empty()
+                && localNV.RareFields.get().BorrowedUniqueField.empty()
                 && !compiler->IsBorrowStringParamStorage(localNV.Storage)
                 && !IsBorrowedStructParameter(compiler, retName);
             if (movableLocalReturn)
@@ -5483,14 +5485,14 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                     && compiler->currentFunctionReturnTV.IsUnique
                     && !compiler->currentFunctionReturnTV.ElemPointer));
         if (coreUniqueValueReturn && returnNV.IsBorrowed
-            && returnNV.ChainedAssignSlot != nullptr
+            && returnNV.RarePtrs.get().ChainedAssignSlot != nullptr
             && IsChainedAssignmentShape(assignExpr))
         {
-            if (const auto* slotVar = compiler->FindVariableByStorage(returnNV.ChainedAssignSlot);
+            if (const auto* slotVar = compiler->FindVariableByStorage(returnNV.RarePtrs.get().ChainedAssignSlot);
                 slotVar != nullptr && compiler->ChainSlotReadsAsNamed(*slotVar, right))
             {
                 llvm::Value* assignmentValue = right;
-                const std::string slotName = returnNV.ChainedAssignName;
+                const std::string slotName = returnNV.RareFields.get().ChainedAssignName;
                 returnNV = *slotVar;
                 returnNV.Primary = slotVar->IsOwning ? assignmentValue : LoadNamedVariable(returnNV);
                 returnNV.CallerName = slotName;
@@ -6050,7 +6052,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             }
         };
         if (returnNV.IsBonded)
-            checkBondSources(returnNV.BondedSources);
+            checkBondSources(returnNV.RareFields.get().BondedSources);
         if (compiler->lastCallIsBonded)
             checkBondSources(compiler->lastCallBondedSources);
 
@@ -6066,7 +6068,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             // the aggregate-zero store below emits IR that crashes codegen on one.
             if (returnNV.MovableTempField && right != nullptr
                 && !returnNV.TypeAndValue.Pointer
-                && !(llvm::isa<llvm::ArrayType>(returnNV.MoveTempStructType)
+                && !(llvm::isa<llvm::ArrayType>(returnNV.RarePtrs.get().MoveTempStructType)
                     && returnNV.TypeAndValue.TypeName == "string")
                 && right->getType() == returnNV.BaseType)
             {
@@ -6076,8 +6078,8 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
                 // to the caller, so its owning-field bits must stay set, not be
                 // cleared as a borrow - clearing would orphan the buffer (leak).
                 clearReturnedStructBorrowBits = false;
-                compiler->ClearMovableTempField(returnNV.MoveTempStructType,
-                    returnNV.MoveTempStructAlloca, returnNV.MoveTempFieldIndex, right->getType(),
+                compiler->ClearMovableTempField(returnNV.RarePtrs.get().MoveTempStructType,
+                    returnNV.RarePtrs.get().MoveTempStructAlloca, returnNV.RarePtrs.get().MoveTempFieldIndex, right->getType(),
                     returnNV.TernaryTempAlreadyRegistered);
             }
             // A `string` field is returned by IMPLICIT COPY instead (see
@@ -6365,7 +6367,7 @@ void MainListener::EmitReturnExpression(antlr4::ParserRuleContext* errCtx,
             && !compiler->IsForeignNontrivialCxxClass(returnNV.TypeAndValue.TypeName)
             && IsBorrowedStructParameter(compiler, returnNV.CallerName)
             && returnNV.Storage != nullptr
-            && returnNV.Storage == compiler->GetScopedLocalOrArgument(returnNV.CallerName).Storage)
+            && returnNV.Storage == compiler->ScopedLocalOrArgumentStorage(returnNV.CallerName))
         {
             right = EmitCopyableOwnerCopy(returnNV, right, errCtx);
             clearReturnedStructBorrowBits = false;
@@ -7665,7 +7667,7 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                         const bool fixedArray = collNV.BaseType
                             && llvm::isa<llvm::ArrayType>(collNV.BaseType);
                         if ((fixedArray || collNV.TypeAndValue.IsArrayView)
-                            && collNV.TypeAndValue.ConstInnerDimensions.empty())
+                            && collNV.TypeAndValue.Rare.get().ConstInnerDimensions.empty())
                         {
                             inferredElement = collNV.TypeAndValue;
                             const int elementDepth = collNV.TypeAndValue.ElementPointerDepth();
@@ -7674,7 +7676,7 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                             inferredElement.PointerDepth = elementDepth >= 3 ? elementDepth : 0;
                             inferredElement.IsArrayView = false;
                             inferredElement.ConstArraySize = 0;
-                            inferredElement.ConstInnerDimensions.clear();
+                            if (inferredElement.Rare.engaged()) inferredElement.Rare.mut().ConstInnerDimensions.clear();
                             haveInferredElement = true;
                         }
                         else
@@ -8588,7 +8590,7 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                     auto valueName = [&](const LLVMBackend::TypeAndValue& tv) {
                         const std::string name = compiler->ResolveTypeAlias(tv.TypeName);
                         std::string backing = compiler->GetEnumBackingType(name);
-                        if (backing.empty()) backing = tv.EnumBacking;
+                        if (backing.empty()) backing = tv.Rare.get().EnumBacking;
                         return backing.empty() ? name : compiler->ResolveTypeAlias(backing);
                     };
                     // The primitive a container slot stores: a fixed array's or view's element, or a list's
@@ -8627,22 +8629,22 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                         // Base spelling of the element (no outer or inner dimensions).
                         LLVMBackend::TypeAndValue baseTV = collTV;
                         baseTV.ConstArraySize = 0;
-                        baseTV.ConstInnerDimensions.clear();
+                        if (baseTV.Rare.engaged()) baseTV.Rare.mut().ConstInnerDimensions.clear();
                         baseTV.IsArrayView = false;
                         baseTV.Pointer = collElemDepth > 0;
                         baseTV.ElemPointer = collElemDepth >= 2;
                         baseTV.PointerDepth = collElemDepth >= 3 ? collElemDepth : 0;
                         const std::string baseSpelled = SpellType(*compiler, baseTV);
-                        if (elemType.TypeName != "auto" && !collTV.ConstInnerDimensions.empty()
+                        if (elemType.TypeName != "auto" && !collTV.Rare.get().ConstInnerDimensions.empty()
                             && isFixedArray)
                         {
                             // The element spells every inner dimension: 'int[3][4]' for int[2][3][4].
                             std::string rowSpelled = baseSpelled;
-                            for (uint64_t dim : collTV.ConstInnerDimensions)
+                            for (uint64_t dim : collTV.Rare.get().ConstInnerDimensions)
                                 rowSpelled += std::format("[{}]", dim);
                             // A 2-D array's element is a ROW: only an array view of its base binds it.
                             // A 3-D element is no row: `T[] r` would be unsized, so nothing binds it.
-                            const bool multiDim = collTV.ConstInnerDimensions.size() > 1;
+                            const bool multiDim = collTV.Rare.get().ConstInnerDimensions.size() > 1;
                             const bool rowOk = !multiDim && elemType.IsArrayView && loopName == collElemName
                                 && elemType.ElementPointerDepth() == collElemDepth;
                             if (!rowOk && multiDim)
@@ -8790,7 +8792,7 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                     // A 2-D row loop variable (`int[] r in m`) is a view of the row: its own slot
                     // takes the row's first element and the row's extent as its count.
                     const bool rowViewLoop = isFixedArray && elemType.IsArrayView
-                        && collNV.TypeAndValue.ConstInnerDimensions.size() == 1;
+                        && collNV.TypeAndValue.Rare.get().ConstInnerDimensions.size() == 1;
                     if (rowViewLoop)
                     {
                         auto* arrTy = llvm::cast<llvm::ArrayType>(collNV.BaseType);
@@ -8804,7 +8806,7 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                         auto& rowSlot = compiler->GetOrCreateStackVariable(varName);
                         compiler->builder->CreateStore(rowStart, rowSlot.Storage);
                         compiler->StoreRawArrayLength(rowSlot,
-                            compiler->builder->getInt64(collNV.TypeAndValue.ConstInnerDimensions.front()));
+                            compiler->builder->getInt64(collNV.TypeAndValue.Rare.get().ConstInnerDimensions.front()));
                         compiler->SetRawArrayLengthStateForStorage(rowSlot.Storage,
                             LLVMBackend::RawArrayLengthState{ true, true, {} });
                     }
@@ -9269,7 +9271,7 @@ void MainListener::ParseStatementBody(CFlatParser::StatementContext* statement) 
                     auto* bindSlot = compiler->CreateAlloca(compiler->builder->getPtrTy());
                     compiler->builder->CreateStore(
                         compiler->builder->CreateExtractValue(condVal, { 1u }, "scrutinee_data"), bindSlot);
-                    scrutineeVariable.InterfaceReleaseGuardSlot = bindSlot;
+                    scrutineeVariable.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::InterfaceReleaseGuardSlot, bindSlot);
                     switchCtx.scrutineeBindSlot = bindSlot;
                     ifaceScrutineeScope = true;
                 }
@@ -10141,9 +10143,9 @@ LLVMBackend::NamedVariable MainListener::EvaluateCFlatDefaultArgument(
         argument.IsMoveCallResultJoin = false;
         argument.IsMovedArmCallResultJoin = false;
         argument.HasOwnedStructTempRange = false;
-        argument.CxxEarlyCopySlot = nullptr;
-        argument.CxxEarlyCopyDecision = nullptr;
-        argument.CxxEarlyCopyJoin = nullptr;
+        if (argument.RarePtrs.engaged()) argument.RarePtrs.mut().CxxEarlyCopySlot = nullptr;
+        if (argument.RarePtrs.engaged()) argument.RarePtrs.mut().CxxEarlyCopyDecision = nullptr;
+        if (argument.RarePtrs.engaged()) argument.RarePtrs.mut().CxxEarlyCopyJoin = nullptr;
         // A method receiver arrives as the object's address; `this` binds a slot holding it,
         // like a method body's own `this`, so a nested implicit-this call never loads the object.
         if (formal.Pointer && !actualArgument.TypeAndValue.Pointer

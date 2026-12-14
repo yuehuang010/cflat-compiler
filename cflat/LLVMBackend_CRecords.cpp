@@ -75,7 +75,7 @@ bool LLVMBackend::BindLazyCxxStdField(llvm::StructType* owner, const TypeAndValu
                                       TypeAndValue& bound)
 {
         if (owner == nullptr || stored.ConstArraySize == 0 || stored.Pointer
-            || stored.VariableName.empty() || !stored.ConstInnerDimensions.empty()
+            || stored.VariableName.empty() || !stored.Rare.get().ConstInnerDimensions.empty()
             || (stored.TypeName != "u8" && stored.TypeName != "u16" && stored.TypeName != "u32"
                 && stored.TypeName != "u64"))
             return false;
@@ -206,7 +206,8 @@ bool LLVMBackend::BindLazyCxxStdField(llvm::StructType* owner, const TypeAndValu
         }
         bound = mapped;
         bound.VariableName = stored.VariableName;
-        bound.GuardedBy = stored.GuardedBy;
+        if (stored.Rare.engaged() || bound.Rare.engaged())
+            bound.Rare.mut().GuardedBy = stored.Rare.get().GuardedBy;
         return true;
 }
 
@@ -318,7 +319,7 @@ bool LLVMBackend::CompleteCxxTemplateTypeArgs(const std::string& baseName,
                     std::vector<std::pair<std::string, int>> fnParams;
                     std::vector<int64_t> fnParamConsts;
                     std::vector<bool> fnParamAliases;
-                    for (const auto& fnParam : defaultType.FuncPtrParams)
+                    for (const auto& fnParam : defaultType.Rare.get().FuncPtrParams)
                     {
                         fnParams.push_back({ fnParam.TypeName,
                             ReconcilePointerDepth(fnParam.Pointer, fnParam.PointerDepth) });
@@ -326,7 +327,7 @@ bool LLVMBackend::CompleteCxxTemplateTypeArgs(const std::string& baseName,
                         fnParamAliases.push_back(fnParam.IsAlias);
                     }
                     std::string encoded = BuildEncodedClosureName(this, true,
-                        defaultType.FuncPtrReturnTypeName,
+                        defaultType.Rare.get().FuncPtrReturnTypeName,
                         ReconcilePointerDepth(defaultType.FuncPtrReturnPointer,
                                               defaultType.FuncPtrReturnPointerDepth),
                         fnParams, defaultType.FuncPtrReturnConstMask, &fnParamConsts, nullptr, &fnParamAliases,
@@ -433,7 +434,7 @@ bool LLVMBackend::TryRequestCxxType(const std::string& baseName,
                     else if (!error.empty())
                         return false;
             }
-        if (typeArgs.empty() && GetGlobalVariableNV(cflatName).Storage != nullptr)
+        if (typeArgs.empty() && GlobalVariableStorage(cflatName) != nullptr)
             return false;
         // A nested class of a C++ class-template instance ('tp.TT$int.In'): a '$' key is no C++
         // name, so the nested leaf is requested under its registered instance owner.
@@ -905,19 +906,19 @@ bool LLVMBackend::IsCFlatVariableBinding(const std::string& name)
 {
         // Same lookup order as the postfix path: locals and parameters, then implicit-this fields,
         // then globals. A global that is only a bound C++ macro is not a CFlat binding.
-        if (GetScopedLocalOrArgument(name).Storage != nullptr) return true;
-        if (GetFunctionArgument(name).GetValue() != nullptr) return true;
+        if (ScopedLocalOrArgumentStorage(name) != nullptr) return true;
+        if (FunctionArgumentValue(name) != nullptr) return true;
         if (HasMemberVariable(name)) return true;
         // A bare name inside `namespace a.b` also binds a.b.name and a.name.
         for (std::string ns = currentNamespace_; !ns.empty();)
         {
             const std::string qualified = ns + "." + name;
-            if (GetGlobalVariableNV(qualified).Storage != nullptr && !IsCxxMacroGlobalName(qualified))
+            if (GlobalVariableStorage(qualified) != nullptr && !IsCxxMacroGlobalName(qualified))
                 return true;
             const size_t dot = ns.rfind('.');
             ns = dot == std::string::npos ? std::string() : ns.substr(0, dot);
         }
-        return GetGlobalVariableNV(name).Storage != nullptr && !IsCxxMacroGlobalName(name);
+        return GlobalVariableStorage(name) != nullptr && !IsCxxMacroGlobalName(name);
 }
 
 const std::vector<LLVMBackend::FunctionSymbol>* LLVMBackend::FindCFlatCallCandidates(
@@ -939,7 +940,7 @@ bool LLVMBackend::ParameterMayTakeNullConstant(const TypeAndValue& parameter)
         if (parameter.Pointer || parameter.ElemPointer || parameter.PointerDepth > 0
             || parameter.IsFunctionPointer || parameter.IsCxxRefToPointer || parameter.IsCxxNullptrT
             || parameter.IsInterface || parameter.IsInterfacePointer || parameter.IsArrayView
-            || !parameter.ConstInnerDimensions.empty())
+            || !parameter.Rare.get().ConstInnerDimensions.empty())
             return true;
         static const std::unordered_set<std::string> kArithmetic = {
             "bool", "char", "signed char", "unsigned char", "short", "unsigned short",
@@ -957,7 +958,7 @@ bool LLVMBackend::TryBindCxxSystemMacro(const std::string& name)
             || std::isdigit((unsigned char)name.front()) != 0)
             return false;
         // True only for the call that binds it, so a caller's retry cannot loop.
-        if (GetGlobalVariableNV(name).Storage != nullptr) return false;
+        if (GlobalVariableStorage(name) != nullptr) return false;
         if (!cxxSystemMacroLookups_.insert(name).second) return false;
         struct Candidate
         {
@@ -1068,7 +1069,7 @@ bool LLVMBackend::TryBindCxxSystemMacro(const std::string& name)
             RegisterCMacros({ hitEntry });
             cxxConstantMacroNames_.insert(name);
             cxxConstantMacroOwnerGroup_[name] = hit->primary;
-            return GetGlobalVariableNV(name).Storage != nullptr;
+            return GlobalVariableStorage(name) != nullptr;
         }
         if (pending.empty() || !UseCxxIncrementalRequests()) return false;
         // A live TU answers without a parse; the others only when it does not.
@@ -1248,7 +1249,7 @@ bool LLVMBackend::TryBindCxxSystemMacro(const std::string& name)
             entry.name = name;
             remember(entry);
             RegisterCMacros({ entry });
-            return GetGlobalVariableNV(name).Storage != nullptr;
+            return GlobalVariableStorage(name) != nullptr;
         }
         return false;
 }
@@ -1318,7 +1319,7 @@ bool LLVMBackend::TryBindCxxNamespaceConstant(const std::string& cflatName,
 {
         if (notConstant != nullptr) *notConstant = false;
         if (!HasCxxImportGroup() || cflatName.empty() || baseName.empty()) return false;
-        if (GetGlobalVariableNV(cflatName).Storage != nullptr) return true;
+        if (GlobalVariableStorage(cflatName) != nullptr) return true;
         if (auto seen = cxxForeignRequests_.find(cflatName); seen != cxxForeignRequests_.end())
         {
             if (notConstant != nullptr) *notConstant = cxxNotConstantVariables_.count(cflatName) != 0;
@@ -1351,14 +1352,14 @@ bool LLVMBackend::TryBindCxxNamespaceConstant(const std::string& cflatName,
         if (!bound && !memoizeMiss && cxxNotConstantVariables_.count(cflatName) == 0)
             cxxForeignRequests_.erase(cflatName);
         if (notConstant != nullptr) *notConstant = cxxNotConstantVariables_.count(cflatName) != 0;
-        return bound && GetGlobalVariableNV(cflatName).Storage != nullptr;
+        return bound && GlobalVariableStorage(cflatName) != nullptr;
 }
 
 bool LLVMBackend::IsCxxNamespaceClassObject(const std::string& qualifiedName)
 {
         const size_t dot = qualifiedName.rfind('.');
         if (dot == std::string::npos || dot == 0 || !HasCxxImportGroup()) return false;
-        if (GetGlobalVariableNV(qualifiedName).Storage != nullptr)
+        if (GlobalVariableStorage(qualifiedName) != nullptr)
         {
             const auto global = GetGlobalVariableNV(qualifiedName);
             return !global.TypeAndValue.Pointer && IsDataStructure(global.TypeAndValue.TypeName);
@@ -2316,8 +2317,9 @@ void LLVMBackend::RegisterCEnums(const std::vector<CEnumEntry>& enums, const std
             TypeAndValue tv;
             tv.TypeName     = unnamedType != nullptr ? *unnamedType
                 : e.enumType.empty() ? (wide ? "i64" : "int") : e.enumType;
-            tv.EnumBacking  = e.enumType.empty() ? std::string{}
+            std::string enumBacking = e.enumType.empty() ? std::string{}
                 : cIntConstant ? std::string("int") : runBacking;
+            if (!enumBacking.empty() || tv.Rare.engaged()) tv.Rare.mut().EnumBacking = std::move(enumBacking);
             tv.IsScopedEnum = e.isScoped;
             tv.VariableName = e.name;
             tv.Pointer      = false;
@@ -2678,7 +2680,7 @@ bool LLVMBackend::CompleteIncompleteCArrayGlobal(const CGlobalEntry& e)
         auto* priorArray = llvm::dyn_cast<llvm::ArrayType>(prior->second->getValueType());
         if (array == nullptr || priorArray == nullptr
             || array->getElementType() != priorArray->getElementType()
-            || tv.ConstInnerDimensions != known->second.ConstInnerDimensions)
+            || tv.Rare.get().ConstInnerDimensions != known->second.Rare.get().ConstInnerDimensions)
             return false;
         llvm::GlobalVariable* old = prior->second;
         globalNamedVariable.erase(prior);
@@ -2733,7 +2735,7 @@ void LLVMBackend::RegisterCGlobals(const std::vector<CGlobalEntry>& globals, con
             {
                 std::string arrayType = e.type.TypeName;
                 arrayType += std::format("[{}]", e.type.ConstArraySize);
-                for (uint64_t dim : e.type.ConstInnerDimensions)
+                for (uint64_t dim : e.type.Rare.get().ConstInnerDimensions)
                     arrayType += std::format("[{}]", dim);
                 cxxBindingRefusals_[e.name] = std::format(
                     "array type '{}' has a non-trivial element type and global '{}' cannot be bound",
@@ -4491,7 +4493,8 @@ void LLVMBackend::RegisterCRecords(std::vector<CRecordEntry>& records, const std
                         if (!arrDims.empty())
                         {
                             tv.ConstArraySize = (incompleteArray || zeroLengthArray) ? 1 : arrDims[0];
-                            tv.ConstInnerDimensions.assign(arrDims.begin() + 1, arrDims.end());
+                            if (arrDims.size() > 1 || tv.Rare.engaged())
+                                tv.Rare.mut().ConstInnerDimensions.assign(arrDims.begin() + 1, arrDims.end());
                         }
                         tv.IsFlexibleArrayMember = f.isZeroSize && !arrDims.empty();
                         tv.IsZeroLengthArrayMember = tv.IsFlexibleArrayMember && zeroLengthArray;
@@ -4701,7 +4704,8 @@ void LLVMBackend::RegisterCRecords(std::vector<CRecordEntry>& records, const std
                 if (!arrDims.empty())
                 {
                     tv.ConstArraySize = (incompleteArray || zeroLengthArray) ? 1 : arrDims[0];
-                    tv.ConstInnerDimensions.assign(arrDims.begin() + 1, arrDims.end());
+                    if (arrDims.size() > 1 || tv.Rare.engaged())
+                        tv.Rare.mut().ConstInnerDimensions.assign(arrDims.begin() + 1, arrDims.end());
                 }
                 tv.IsFlexibleArrayMember = f.isZeroSize && !arrDims.empty();
                 tv.IsZeroLengthArrayMember = tv.IsFlexibleArrayMember && zeroLengthArray;
@@ -5184,7 +5188,7 @@ void LLVMBackend::RegisterCRecords(std::vector<CRecordEntry>& records, const std
                 {
                     if (f.VariableName.empty()) continue;  // skip unnamed padding markers
                     std::string annSig;
-                    for (uint64_t d : f.ConstInnerDimensions)
+                    for (uint64_t d : f.Rare.get().ConstInnerDimensions)
                         annSig += "[" + std::to_string(d) + "] ";
                     if (f.ConstArraySize > 0)
                         annSig = "[" + std::to_string(f.ConstArraySize) + "] " + annSig;
@@ -5659,7 +5663,7 @@ static std::string SpellCxxMultiDimArray(LLVMBackend& backend, const LLVMBackend
         const LLVMBackend::TypeAndValue array = LLVMBackend::RowAsFixedArray(src);
         std::string spelled = SpellType(backend, LLVMBackend::TypeAndValue{ .TypeName = array.TypeName })
             + std::format("[{}]", array.ConstArraySize);
-        for (uint64_t inner : array.ConstInnerDimensions) spelled += std::format("[{}]", inner);
+        for (uint64_t inner : array.Rare.get().ConstInnerDimensions) spelled += std::format("[{}]", inner);
         return spelled;
 }
 
@@ -5669,8 +5673,8 @@ bool LLVMBackend::IsCxxMultiDimArrayClassPointerConversion(const TypeAndValue& d
         // Still an array after one decay step: a `D[2][2]` (or a `D[3][4]` row of a 3-D array)
         // decays to `D(*)[N]`, a pointer to a row, which converts to no other class pointer.
         const bool multiDim = !src.Pointer && !src.IsArrayView && !src.ElemPointer
-            && ((src.ConstArraySize > 0 && !src.ConstInnerDimensions.empty())
-                || src.ConstInnerDimensions.size() >= 2);
+            && ((src.ConstArraySize > 0 && !src.Rare.get().ConstInnerDimensions.empty())
+                || src.Rare.get().ConstInnerDimensions.size() >= 2);
         return multiDim && dest.Pointer && dest.ValuePointerDepth() == 1 && !dest.ElemPointer
             && !dest.IsArrayView && !dest.IsFunctionPointer && dest.ConstArraySize == 0
             && !src.TypeName.empty() && src.TypeName != dest.TypeName
@@ -5681,12 +5685,12 @@ bool LLVMBackend::IsMultiDimArrayElementPointerStore(const TypeAndValue& src,
                                                       const TypeAndValue& dest) const
 {
         if (src.Pointer || src.IsArrayView || src.ElemPointer || src.ConstArraySize <= 0
-            || src.ConstInnerDimensions.empty() || src.IsSimd || src.IsInterface
+            || src.Rare.get().ConstInnerDimensions.empty() || src.IsSimd || src.IsInterface
             || src.IsInterfacePointer || src.IsFunctionPointer)
             return false;
         if (!dest.Pointer || dest.ValuePointerDepth() != 1 || dest.ElemPointer || dest.IsArrayView
             || dest.IsFunctionPointer || dest.IsSimd || dest.ConstArraySize != 0
-            || !dest.ConstInnerDimensions.empty() || ResolveTypeAlias(dest.TypeName) == "void")
+            || !dest.Rare.get().ConstInnerDimensions.empty() || ResolveTypeAlias(dest.TypeName) == "void")
             return false;
         return !IsCxxMultiDimArrayClassPointerConversion(dest, src);
 }
@@ -5928,7 +5932,7 @@ LLVMBackend::CxxPointeeConstRelation LLVMBackend::CxxCandidatePointeeConstRelati
         }
         if (candidate.IsCxx && !(candidate.IsMethod && index == 0)
             && decayedFrom.Pointer && !decayedFrom.ElemPointer
-            && !decayedFrom.ConstInnerDimensions.empty() && to.Pointer && to.ElemPointer)
+            && !decayedFrom.Rare.get().ConstInnerDimensions.empty() && to.Pointer && to.ElemPointer)
         {
             const std::string spelling = CxxReferenceParameterSpelling(candidate, index);
             std::string compactSpelling;
@@ -6397,9 +6401,9 @@ bool LLVMBackend::IsRawPointerForCxxUniquePtr(const std::string& typeName,
 bool LLVMBackend::IsOwnedCxxAdoptSource(const NamedVariable& arg) const
 {
         bool rebound = false;
-        if (arg.BorrowsOwningLocal && arg.OwningLocalStorage != nullptr)
+        if (arg.BorrowsOwningLocal && arg.RarePtrs.get().OwningLocalStorage != nullptr)
         {
-            const auto* owner = FindVariableByStorage(arg.OwningLocalStorage);
+            const auto* owner = FindVariableByStorage(arg.RarePtrs.get().OwningLocalStorage);
             rebound = arg.PointerRebound || (owner != nullptr && owner->PointerRebound);
         }
         bool isBorrowed = arg.IsBorrowed || arg.IsAliasBorrow || arg.TypeAndValue.IsAlias
@@ -7012,7 +7016,7 @@ std::string LLVMBackend::CxxMemberThroughNonPublicBaseNote(const std::string& ty
                           memberName) != ownerInfo->staticMethodNames.end())
                 return true;
             const std::string qualified = owner + "." + memberName;
-            return GetGlobalVariableNV(qualified).Storage != nullptr || GetFunction(qualified) != nullptr;
+            return GlobalVariableStorage(qualified) != nullptr || GetFunction(qualified) != nullptr;
         };
         // First base-specifier on the path that is not public: (derived, base, access).
         struct Blocked { std::string derived, base; int access; };
@@ -7379,7 +7383,8 @@ void LLVMBackend::RegisterCxxClassMembers(const CRecordEntry& r, const std::stri
                 && SqueezeCxxSpelling(spelling).find("(*)[") == std::string::npos)
             {
                 tv.ConstArraySize = dims[0];
-                tv.ConstInnerDimensions.assign(dims.begin() + 1, dims.end());
+                if (dims.size() > 1 || tv.Rare.engaged())
+                    tv.Rare.mut().ConstInnerDimensions.assign(dims.begin() + 1, dims.end());
             }
             if (isReturn && !tv.Pointer && !tv.IsAlias && !tv.IsFunctionPointer
                 && IsCxxRecord(tv.TypeName) && CxxSpellingHasTopLevelConst(spelling))
@@ -10266,7 +10271,7 @@ void LLVMBackend::RegisterCMacros(const std::vector<CMacroEntry>& macros)
                 tv.Pointer = false;
                 if (!enumBacking.empty())
                 {
-                    tv.EnumBacking = enumBacking;
+                    tv.Rare.mut().EnumBacking = enumBacking;
                     tv.IsScopedEnum = IsScopedEnumTypeName(enumName);
                     auto* enumTy = llvm::dyn_cast_or_null<llvm::IntegerType>(GetType(tv));
                     if (enumTy != nullptr)

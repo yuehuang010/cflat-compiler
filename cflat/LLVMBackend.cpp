@@ -80,6 +80,14 @@ extern "C" void* GetCurrentProcess();
 extern "C" int TerminateProcess(void* process, unsigned int exitCode);
 #endif
 
+// Same end state as `*this = NamedVariable{}` without building and destroying a temporary.
+static_assert(std::is_nothrow_default_constructible_v<LLVMBackend::NamedVariable>);
+void LLVMBackend::NamedVariable::Reset()
+{
+    this->~NamedVariable();
+    ::new (static_cast<void*>(this)) NamedVariable();
+}
+
 // A for-init `S s;` parses as declarationSpecifiers alone: the greedy specifier loop takes the
 // declarator name `s` as a typedef-name. Rebuild that trailing bare name as the initDeclaratorList
 // so the for-init tree is the statement `S s;` tree (ParseDeclaration reads it unchanged).
@@ -3106,7 +3114,7 @@ bool LLVMBackend::Compile(const ArgParser& args, const std::string& inputOverrid
         SourceInputStream input(stream);
         input.name = filename;
         SourceLexer lexer(&input);
-        antlr4::CommonTokenStream tokens(&lexer);
+        SourceTokenStream tokens(&lexer);
         CFlatParser parser(&tokens);
         MemoizedParserATNSimulator::Install(parser);
 
@@ -4160,7 +4168,7 @@ std::shared_ptr<LLVMBackend::CachedParseTree> LLVMBackend::ParseFileForCache(con
     entry->input  = std::make_unique<SourceInputStream>(stream);
     entry->input->name = canonicalPath;  // per-file token source name (declarator keys)
     entry->lexer  = std::make_unique<SourceLexer>(entry->input.get());
-    entry->tokens = std::make_unique<antlr4::CommonTokenStream>(entry->lexer.get());
+    entry->tokens = std::make_unique<SourceTokenStream>(entry->lexer.get());
     entry->parser = std::make_unique<CFlatParser>(entry->tokens.get());
     MemoizedParserATNSimulator::Install(*entry->parser);
 
@@ -4970,7 +4978,7 @@ void LLVMBackend::ProcessPendingMacroSources()
         state.label  = p.label;
         state.input  = std::make_unique<SourceInputStream>(p.source);
         state.lexer  = std::make_unique<SourceLexer>(state.input.get());
-        state.tokens = std::make_unique<antlr4::CommonTokenStream>(state.lexer.get());
+        state.tokens = std::make_unique<SourceTokenStream>(state.lexer.get());
         state.parser = std::make_unique<CFlatParser>(state.tokens.get());
         MemoizedParserATNSimulator::Install(*state.parser);
 
@@ -5778,7 +5786,7 @@ bool LLVMBackend::Analyze(const std::string& filePath,
         SourceInputStream input(stream);
         input.name = filePath;
         SourceLexer lexer(&input);
-        antlr4::CommonTokenStream tokens(&lexer);
+        SourceTokenStream tokens(&lexer);
         CFlatParser parser(&tokens);
         MemoizedParserATNSimulator::Install(parser);
 
@@ -6487,6 +6495,7 @@ void LLVMBackend::ResetForReanalysis()
     lastLoweredRetValue_ = nullptr;
     lastLoweredInPlaceRetTemp_ = nullptr;
     thisClosureCopySites_.clear();
+    thisClosureMemberCallees_.clear();
     byValueCtorStructs_.clear();
     pendingNativeCtorResults_.clear();
     ctorThisClosure_ = nullptr;
@@ -10646,7 +10655,7 @@ CFlatParser::FunctionDefinitionContext* LLVMBackend::MaterializeGenericFunction(
     state.label = "cached:" + name;
     state.input = std::make_unique<SourceInputStream>(source->second);
     state.lexer = std::make_unique<SourceLexer>(state.input.get());
-    state.tokens = std::make_unique<antlr4::CommonTokenStream>(state.lexer.get());
+    state.tokens = std::make_unique<SourceTokenStream>(state.lexer.get());
     state.parser = std::make_unique<CFlatParser>(state.tokens.get());
     MemoizedParserATNSimulator::Install(*state.parser);
     state.parser->removeErrorListeners();

@@ -1374,7 +1374,7 @@ std::string MainListener::ResolveSigComponentConstCodegen(
             outPointer = stars > 0;
             validatePointerDepth(ReconcilePointerDepth(outPointer, stars));
             constMask = PointeeConstOfComponent(nested.ConstMask, stars, preserveAliasReferentConst);
-            if (nested.IsFunctionPointer && !nested.FuncPtrReturnTypeName.empty())
+            if (nested.IsFunctionPointer && !nested.Rare.get().FuncPtrReturnTypeName.empty())
                 return EncodeClosureFromSig(Compiler(ts), nested);
             return SignatureComponentAliasBase(Compiler(ts), nested.TypeName);
         }
@@ -1436,13 +1436,13 @@ std::string MainListener::ClosureArgSpelling(LLVMBackend* compiler, const std::s
             return constMask > 0 ? SpellTypeForSymbolDump(*compiler, tv) : SpellType(*compiler, tv);
         };
         std::string s = sig->IsThinFnPtr() ? "function<" : "Lambda<";
-        s += comp(sig->FuncPtrReturnTypeName, sig->FuncPtrReturnPointer,
+        s += comp(sig->Rare.get().FuncPtrReturnTypeName, sig->FuncPtrReturnPointer,
                   sig->FuncPtrReturnPointerDepth, false, sig->FuncPtrReturnConstMask);
         s += "(";
-        for (size_t i = 0; i < sig->FuncPtrParams.size(); i++)
+        for (size_t i = 0; i < sig->Rare.get().FuncPtrParams.size(); i++)
         {
             if (i != 0) s += ", ";
-            const auto& p = sig->FuncPtrParams[i];
+            const auto& p = sig->Rare.get().FuncPtrParams[i];
             s += comp(p.TypeName, p.Pointer, p.PointerDepth, p.IsArrayView, p.ConstMask);
         }
         s += ")>";
@@ -1511,13 +1511,15 @@ std::string MainListener::EncodeClosureCodegen(CFlatParser::FunctionPointerSpeci
         };
         validateSignatureComponent(retName, retPtr);
         sig.FuncPtrReturnConstMask = retConst;
-        sig.FuncPtrReturnTypeName = retName;
-        sig.FuncPtrReturnAliasSpelling = retAliasSpelling;
+        if (!retName.empty() || sig.Rare.engaged()) sig.Rare.mut().FuncPtrReturnTypeName = retName;
+        if (!retAliasSpelling.empty() || sig.Rare.engaged()) sig.Rare.mut().FuncPtrReturnAliasSpelling = retAliasSpelling;
         sig.FuncPtrReturnPointer  = retPtr;
         sig.FuncPtrReturnOwned = returnQualifierText == "move";
         sig.FuncPtrReturnAlias = aliasReturn;
         sig.FuncPtrReturnPointerDepth = ReconcilePointerDepth(retPtr, retStars);
-        sig.FuncPtrReturnResolvedKey = SigComponentResolvedKey(retName);
+        std::string resolvedReturnKey = SigComponentResolvedKey(retName);
+        if (!resolvedReturnKey.empty() || sig.Rare.engaged())
+            sig.Rare.mut().FuncPtrReturnResolvedKey = std::move(resolvedReturnKey);
         std::vector<std::pair<std::string, int>> encParams;
         std::vector<bool> paramArrayViews;
         if (fpSpec->functionPointerParamList() != nullptr)
@@ -1551,11 +1553,11 @@ std::string MainListener::EncodeClosureCodegen(CFlatParser::FunctionPointerSpeci
                 fp.ConstMask = pConst;
                 fp.IsPointeeConst = (pConst & 1) != 0;
                 fp.AliasSpelling = pSpelling;
-                sig.FuncPtrParams.push_back(fp);
+                sig.Rare.mut().FuncPtrParams.push_back(fp);
             }
         std::vector<int64_t> paramConsts;
-        paramConsts.reserve(paramConsts.size() + sig.FuncPtrParams.size());
-        for (const auto& fp : sig.FuncPtrParams) paramConsts.push_back(fp.ConstMask);
+        paramConsts.reserve(paramConsts.size() + sig.Rare.get().FuncPtrParams.size());
+        for (const auto& fp : sig.Rare.get().FuncPtrParams) paramConsts.push_back(fp.ConstMask);
         std::string encoded = BuildEncodedClosureName(Compiler(), isThin, retName,
             sig.FuncPtrReturnPointerDepth, encParams, sig.FuncPtrReturnConstMask,
             &paramConsts, &paramArrayViews, nullptr, sig.FuncPtrReturnAlias);
@@ -1574,17 +1576,20 @@ std::string MainListener::EncodePlainFunctionTypeCodegen(
             SpelledTypeNameBase(fnSpec->typeSpecifier(), fnSpec->multiWordTypeSuffix()));
         uint32_t retConst = 0;
         std::string retAliasSpelling;
-        sig.FuncPtrReturnTypeName = ResolveSigComponentConstCodegen(fnSpec->typeSpecifier(), retPtr,
+        std::string retName = ResolveSigComponentConstCodegen(fnSpec->typeSpecifier(), retPtr,
             retStars, retConst, fnSpec->multiWordTypeSuffix(), false, &retAliasSpelling);
+        if (!retName.empty() || sig.Rare.engaged()) sig.Rare.mut().FuncPtrReturnTypeName = retName;
         if (!retPtr)
-            if (const auto* nested = Compiler(fnSpec)->GetEncodedClosureType(sig.FuncPtrReturnTypeName))
-                sig.FuncPtrReturnFunctionType =
+            if (const auto* nested = Compiler(fnSpec)->GetEncodedClosureType(sig.Rare.get().FuncPtrReturnTypeName))
+                sig.Rare.mut().FuncPtrReturnFunctionType =
                     std::make_shared<LLVMBackend::TypeAndValue>(*nested);
-        sig.FuncPtrReturnAliasSpelling = retAliasSpelling;
+        if (!retAliasSpelling.empty() || sig.Rare.engaged()) sig.Rare.mut().FuncPtrReturnAliasSpelling = retAliasSpelling;
         sig.FuncPtrReturnConstMask = retConst;
         sig.FuncPtrReturnPointer = retPtr;
         sig.FuncPtrReturnPointerDepth = ReconcilePointerDepth(retPtr, retStars);
-        sig.FuncPtrReturnResolvedKey = SigComponentResolvedKey(sig.FuncPtrReturnTypeName);
+        std::string resolvedReturnKey = SigComponentResolvedKey(sig.Rare.get().FuncPtrReturnTypeName);
+        if (!resolvedReturnKey.empty() || sig.Rare.engaged())
+            sig.Rare.mut().FuncPtrReturnResolvedKey = std::move(resolvedReturnKey);
         if (fnSpec->functionPointerParamList() != nullptr)
             for (auto* param : fnSpec->functionPointerParamList()->functionPointerParam())
             {
@@ -1614,7 +1619,7 @@ std::string MainListener::EncodePlainFunctionTypeCodegen(
                     p.PointerDepth, &cxxUniqueError);
                 if (!cxxUniqueError.empty()) LogErrorContext(param, cxxUniqueError);
                 p.ResolvedTypeKey = SigComponentResolvedKey(p.TypeName);
-                sig.FuncPtrParams.push_back(p);
+                sig.Rare.mut().FuncPtrParams.push_back(p);
             }
         std::string encoded = EncodeClosureFromSig(Compiler(fnSpec), sig);
         encoded.replace(0, 3, "barefn");
@@ -1627,14 +1632,14 @@ std::string MainListener::EncodeClosureFromSig(LLVMBackend* compiler, const LLVM
         std::vector<int64_t> paramConsts;
         std::vector<bool> paramArrayViews;
         std::vector<bool> paramAliases;
-        for (const auto& p : sig.FuncPtrParams)
+        for (const auto& p : sig.Rare.get().FuncPtrParams)
         {
             params.push_back({ p.TypeName, ReconcilePointerDepth(p.Pointer, p.PointerDepth) });
             paramConsts.push_back(p.ConstMask);
             paramArrayViews.push_back(p.IsArrayView);
             paramAliases.push_back(p.IsAlias);
         }
-        std::string encoded = BuildEncodedClosureName(compiler, sig.IsThinFnPtr(), sig.FuncPtrReturnTypeName,
+        std::string encoded = BuildEncodedClosureName(compiler, sig.IsThinFnPtr(), sig.Rare.get().FuncPtrReturnTypeName,
             ReconcilePointerDepth(sig.FuncPtrReturnPointer, sig.FuncPtrReturnPointerDepth), params,
             sig.FuncPtrReturnConstMask, &paramConsts, &paramArrayViews, &paramAliases,
             sig.FuncPtrReturnAlias);
@@ -1932,18 +1937,19 @@ LLVMBackend::DeclTypeAndValue MainListener::ParseDeclarationSpecifiers(CFlatPars
                             Compiler(declSpecs)->IsGenericDerivedTypeAlias(returnTypeSpelling);
                         uint32_t retConst = 0;
                         std::string retAliasSpelling;
-                        declType.FuncPtrReturnTypeName = ResolveSigComponentConstCodegen(
+                        std::string retName = ResolveSigComponentConstCodegen(
                             fpSpec->typeSpecifier(), retPtr, retStars, retConst,
                             fpSpec->multiWordTypeSuffix(), aliasReturn, &retAliasSpelling);
-                        declType.FuncPtrReturnAliasSpelling = retAliasSpelling;
+                        if (!retName.empty() || declType.Rare.engaged()) declType.Rare.mut().FuncPtrReturnTypeName = retName;
+                        if (!retAliasSpelling.empty() || declType.Rare.engaged()) declType.Rare.mut().FuncPtrReturnAliasSpelling = retAliasSpelling;
                         if (!retPtr)
                             if (const auto* nested = Compiler(declSpecs)->GetEncodedClosureType(
-                                    declType.FuncPtrReturnTypeName))
-                                declType.FuncPtrReturnFunctionType =
+                                    declType.Rare.get().FuncPtrReturnTypeName))
+                                declType.Rare.mut().FuncPtrReturnFunctionType =
                                     std::make_shared<LLVMBackend::TypeAndValue>(*nested);
                         if (aliasReturn && !returnTypeWasSubstituted && !returnTypeIsGenericDerivedAlias
                             && retStars == 0
-                            && Compiler(declSpecs)->ResolveTypeAlias(declType.FuncPtrReturnTypeName) == "string")
+                            && Compiler(declSpecs)->ResolveTypeAlias(declType.Rare.get().FuncPtrReturnTypeName) == "string")
                             LogErrorContext(fpSpec,
                                 "'alias' applies to pointer types only; 'string' is a primitive");
                         declType.FuncPtrReturnConstMask = retConst;
@@ -1951,7 +1957,9 @@ LLVMBackend::DeclTypeAndValue MainListener::ParseDeclarationSpecifiers(CFlatPars
                         declType.FuncPtrReturnAlias = aliasReturn;
                         declType.FuncPtrReturnPointer  = retPtr;
                         declType.FuncPtrReturnPointerDepth = ReconcilePointerDepth(retPtr, retStars);
-                        declType.FuncPtrReturnResolvedKey = SigComponentResolvedKey(declType.FuncPtrReturnTypeName);
+                        std::string resolvedReturnKey = SigComponentResolvedKey(declType.Rare.get().FuncPtrReturnTypeName);
+                        if (!resolvedReturnKey.empty() || declType.Rare.engaged())
+                            declType.Rare.mut().FuncPtrReturnResolvedKey = std::move(resolvedReturnKey);
                         if (fpSpec->functionPointerParamList() != nullptr)
                         {
                             for (auto* param : fpSpec->functionPointerParamList()->functionPointerParam())
@@ -1994,7 +2002,7 @@ LLVMBackend::DeclTypeAndValue MainListener::ParseDeclarationSpecifiers(CFlatPars
                                 p.ResolvedTypeKey = SigComponentResolvedKey(p.TypeName);
                                 MarkSubstitutedPointeeConst(p, param->typeSpecifier(),
                                     param->multiWordTypeSuffix(), pStars);
-                                declType.FuncPtrParams.push_back(p);
+                                declType.Rare.mut().FuncPtrParams.push_back(p);
                             }
                         }
                     }
@@ -2207,18 +2215,21 @@ LLVMBackend::DeclTypeAndValue MainListener::ParseDeclarationSpecifiers(CFlatPars
                     // into the stored signature, mirroring the functionPointerSpecifier branch above.
                     declType.IsFunctionPointer     = true;
                     declType.TypeName              = fit->IsThinFnPtr() ? "__c_fn_ptr" : "__closure_fat_ptr";
-                    declType.FuncPtrReturnTypeName = fit->FuncPtrReturnTypeName;
+                    if (fit->Rare.engaged() || declType.Rare.engaged())
+                        declType.Rare.mut().FuncPtrReturnTypeName = fit->Rare.get().FuncPtrReturnTypeName;
                     declType.FuncPtrReturnPointer  = fit->FuncPtrReturnPointer;
                     declType.FuncPtrReturnOwned = fit->FuncPtrReturnOwned;
                     declType.FuncPtrReturnAlias = fit->FuncPtrReturnAlias;
-                    declType.FuncPtrReturnAliasSpelling = fit->FuncPtrReturnAliasSpelling;
+                    if (fit->Rare.engaged() || declType.Rare.engaged())
+                        declType.Rare.mut().FuncPtrReturnAliasSpelling = fit->Rare.get().FuncPtrReturnAliasSpelling;
                     declType.FuncPtrReturnHasStrippedInnerDimensions =
                         fit->FuncPtrReturnHasStrippedInnerDimensions;
                     declType.FuncPtrVariadic    = fit->FuncPtrVariadic;
                     declType.FuncPtrNoPrototype = fit->FuncPtrNoPrototype;
                     declType.FuncPtrReturnPointerDepth = fit->FuncPtrReturnPointerDepth;
                     declType.FuncPtrReturnConstMask = fit->FuncPtrReturnConstMask;
-                    declType.FuncPtrParams         = fit->FuncPtrParams;
+                    if (fit->Rare.engaged() || declType.Rare.engaged())
+                        declType.Rare.mut().FuncPtrParams = fit->Rare.get().FuncPtrParams;
                     const int functionPtrDepth = PointerDepthOf(declSpecWithSuffix->pointer());
                     declType.Pointer               = functionPtrDepth > 0;
                     declType.ElemPointer            = functionPtrDepth >= 2;
@@ -2382,7 +2393,8 @@ LLVMBackend::DeclTypeAndValue MainListener::ParseDeclarationSpecifiers(CFlatPars
                     if (PeelAliasArrayDims(typeName, aliasDims))
                     {
                         declType.AliasArraySize = aliasDims[0];
-                        declType.AliasInnerDims.assign(aliasDims.begin() + 1, aliasDims.end());
+                        if (aliasDims.size() > 1 || declType.Rare.engaged())
+                            declType.Rare.mut().AliasInnerDims.assign(aliasDims.begin() + 1, aliasDims.end());
                     }
                     aliasPtrDepth = PeelAliasPointerStars(typeName);  // using Handle = void* -> depth 1
                     // An enum names a real type here: bind it to its registered (scoped) key and
@@ -2391,7 +2403,9 @@ LLVMBackend::DeclTypeAndValue MainListener::ParseDeclarationSpecifiers(CFlatPars
                         !enumKey.empty())
                     {
                         typeName = enumKey;
-                        declType.EnumBacking = Compiler(declSpecs)->GetEnumBackingType(enumKey);
+                        std::string backing = Compiler(declSpecs)->GetEnumBackingType(enumKey);
+                        if (!backing.empty() || declType.Rare.engaged())
+                            declType.Rare.mut().EnumBacking = std::move(backing);
                         declType.IsScopedEnum = Compiler(declSpecs)->IsScopedEnumTypeName(enumKey);
                     }
                     declType.TypeName = typeName;
@@ -2554,7 +2568,7 @@ LLVMBackend::DeclTypeAndValue MainListener::ParseDeclarationSpecifiers(CFlatPars
                         : Compiler(declSpecs)->CxxUniquePtrForUniqueKeyword(elementType, cxxUniqueError);
                     if (!cxxUniqueError.empty()) LogCxxErrorContext(declSpecs, cxxUniqueError);
                     if (!cxxUniqueType.empty())
-                        declType.DiagnosticTypeName = "unique " + SpellType(*Compiler(declSpecs), declType);
+                        declType.Rare.mut().DiagnosticTypeName = "unique " + SpellType(*Compiler(declSpecs), declType);
                     // The declared allocation alignment travels in the TYPE: `alignas(0, N) unique
                     // T*` is `unique<T, N>`, so the deallocator that matches the allocation is
                     // part of the type rather than a side flag on the local.
@@ -3334,7 +3348,7 @@ llvm::Constant* MainListener::StructuralDefaultConstant(const LLVMBackend::DeclT
         if (type->isArrayTy())
         {
             // A multi-dimensional array's element is itself an array: refused, not folded.
-            if (expr != nullptr || typeValue.ConstArraySize == 0 || !typeValue.ConstInnerDimensions.empty())
+            if (expr != nullptr || typeValue.ConstArraySize == 0 || !typeValue.Rare.get().ConstInnerDimensions.empty())
                 return nullptr;
             LLVMBackend::DeclTypeAndValue element = typeValue;
             element.ConstArraySize = 0;
@@ -3675,7 +3689,7 @@ MainListener::ResolvePendingGlobalDefaultConstructions()
                 LLVMBackend::DeclTypeAndValue elementType;
                 static_cast<LLVMBackend::TypeAndValue&>(elementType) = item.TypeValue;
                 elementType.ConstArraySize = 0;
-                elementType.ConstInnerDimensions.clear();
+                    if (elementType.Rare.engaged()) elementType.Rare.mut().ConstInnerDimensions.clear();
                 auto* element = TryFoldGlobalDefaultConstruction(elementType, foldState);
                 folded = SplatConstantOverFixedArray(element, compilerLLVM->GetType(item.TypeValue));
             }
@@ -3728,7 +3742,7 @@ bool MainListener::HasGlobalCxxFieldDefaultConstruction(
             {
                 auto element = tv;
                 element.ConstArraySize = 0;
-                element.ConstInnerDimensions.clear();
+                if (element.Rare.engaged()) element.Rare.mut().ConstInnerDimensions.clear();
                 return contains(element);
             }
             if (compilerLLVM->IsCxxRecord(tv.TypeName))
@@ -3898,7 +3912,7 @@ void MainListener::EmitPendingGlobalCxxConstructions(
             if (item.BraceInitializer != nullptr)
             {
                 if (item.TypeValue.ConstArraySize > 0
-                    || !item.TypeValue.ConstInnerDimensions.empty())
+                    || !item.TypeValue.Rare.get().ConstInnerDimensions.empty())
                     EmitPositionalFixedArrayIntoSlot(typeName, item.TypeValue,
                         item.BraceInitializer, item.Global);
                 else
@@ -4097,7 +4111,7 @@ llvm::Value* MainListener::GenerateDefaultValue(const LLVMBackend::DeclTypeAndVa
             {
                 LLVMBackend::DeclTypeAndValue elemValue = resolved;
                 elemValue.ConstArraySize = 0;
-                elemValue.ConstInnerDimensions.clear();
+                if (elemValue.Rare.engaged()) elemValue.Rare.mut().ConstInnerDimensions.clear();
                 if (auto* elemConst = TryFoldGlobalDefaultConstruction(elemValue))
                     if (auto* splat = SplatConstantOverFixedArray(elemConst, llvmType)) return splat;
                 // The caller retries the fold after declarations; native globals cannot run this
@@ -4118,7 +4132,7 @@ llvm::Value* MainListener::GenerateDefaultValue(const LLVMBackend::DeclTypeAndVa
                 resolved.ConstArraySize = array->getNumElements();
                 for (auto* inner = array->getElementType(); inner->isArrayTy();
                      inner = inner->getArrayElementType())
-                    resolved.ConstInnerDimensions.push_back(
+                    resolved.Rare.mut().ConstInnerDimensions.push_back(
                         llvm::cast<llvm::ArrayType>(inner)->getNumElements());
             }
             auto* element = array->getElementType();
@@ -6190,8 +6204,7 @@ void MainListener::ParseFunctionDefinition(CFlatParser::FunctionDefinitionContex
         compiler->InitializeBlock(&fn->front(), false);
         NamedReturnElisionContext nrvoContext;
         nrvoContext.function = fn;
-        auto nrvoDeclarators = ClassifyNamedLocalReturnCandidates(func);
-        if (!nrvoDeclarators.empty() && compiler->currentFunction == fn
+        if (compiler->currentFunction == fn
             && !returnType.Pointer && !returnType.IsAlias && !returnType.IsMove
             && compiler->currentFunctionAbiRecipe.hasLowering
             && compiler->currentFunctionAbiRecipe.retSlot.kind == LLVMBackend::AbiSlot::SRetReturn
@@ -6201,8 +6214,10 @@ void MainListener::ParseFunctionDefinition(CFlatParser::FunctionDefinitionContex
             && compiler->HasForeignNontrivialCxxField(returnType.TypeName)
             && compiler->ReturnsViaCxxSret(returnType.TypeName))
         {
+            // The body scan runs only for a function that can elide its return.
+            auto nrvoDeclarators = ClassifyNamedLocalReturnCandidates(func);
             const unsigned sretIndex = compiler->SRetArgIndex(compiler->currentFunctionAbiRecipe);
-            if (compiler->currentFunction->arg_size() > sretIndex)
+            if (!nrvoDeclarators.empty() && compiler->currentFunction->arg_size() > sretIndex)
             {
                 nrvoContext.declarators = std::move(nrvoDeclarators);
                 nrvoContext.sretStorage = compiler->currentFunction->getArg(sretIndex);
@@ -6571,14 +6586,15 @@ std::vector<LLVMBackend::DeclTypeAndValue> MainListener::ParseDeclarationList(st
                     //   C-style:    T buf[N]   - size on the directDeclarator
                     //   Type-first: T[N] buf   - size on the declarationSpecifier (typeAndValue.ArraySize)
                     typeAndValue.ConstArraySize = 0;  // reset per-declarator
-                    typeAndValue.ConstInnerDimensions.clear();
+                    if (typeAndValue.Rare.engaged()) typeAndValue.Rare.mut().ConstInnerDimensions.clear();
                     if (directDecl->assignmentExpression())
                     {
                         // C-style fixed-size array field: char buf[N]
                         if (auto sz = parseConstDim(directDecl->assignmentExpression(), directDecl, "array size must be a compile-time constant"))
                             typeAndValue.ConstArraySize = *sz;
-                        AppendAliasArrayDimensions(typeAndValue.AliasArraySize,
-                            typeAndValue.AliasInnerDims.get(), typeAndValue.ConstInnerDimensions.mut());
+                        if (typeAndValue.AliasArraySize != 0 || typeAndValue.Rare.engaged())
+                            AppendAliasArrayDimensions(typeAndValue.AliasArraySize,
+                                typeAndValue.Rare.get().AliasInnerDims, typeAndValue.Rare.mut().ConstInnerDimensions);
                     }
                     else if (typeAndValue.ArraySize != nullptr)
                     {
@@ -6588,20 +6604,24 @@ std::vector<LLVMBackend::DeclTypeAndValue> MainListener::ParseDeclarationList(st
                         for (auto* dimExpr : typeAndValue.ExtraArrayDims)
                         {
                             if (auto dim = parseConstDim(dimExpr, dimExpr, "array dimension must be a compile-time constant"))
-                                typeAndValue.ConstInnerDimensions.push_back(*dim);
+                                typeAndValue.Rare.mut().ConstInnerDimensions.push_back(*dim);
                         }
-                        AppendAliasArrayDimensions(typeAndValue.AliasArraySize,
-                            typeAndValue.AliasInnerDims.get(), typeAndValue.ConstInnerDimensions.mut());
+                        if (typeAndValue.AliasArraySize != 0 || typeAndValue.Rare.engaged())
+                            AppendAliasArrayDimensions(typeAndValue.AliasArraySize,
+                                typeAndValue.Rare.get().AliasInnerDims, typeAndValue.Rare.mut().ConstInnerDimensions);
                     }
                     else if (typeAndValue.AliasArraySize > 0)
                     {
                         // Size came from an array alias (using Bytes = u8[8]); shared by every declarator.
                         typeAndValue.ConstArraySize = typeAndValue.AliasArraySize;
-                        if (!typeAndValue.AliasInnerDims.empty())
-                            typeAndValue.ConstInnerDimensions = typeAndValue.AliasInnerDims;
+                        if (!typeAndValue.Rare.get().AliasInnerDims.empty())
+                        {
+                            auto dims = typeAndValue.Rare.get().AliasInnerDims;
+                            typeAndValue.Rare.mut().ConstInnerDimensions = std::move(dims);
+                        }
                     }
                     ValidateArrayTotalElements(directDecl, typeAndValue.ConstArraySize,
-                                               typeAndValue.ConstInnerDimensions);
+                                               typeAndValue.Rare.get().ConstInnerDimensions);
                     typeAndValue.VariableName = name;
                     typeAndValue.Initializer = initializer;
                     // Bare-brace field default (`Inner i { x = 1 };`): the list hangs on initDecl,
@@ -7543,9 +7563,9 @@ void MainListener::RejectLambdaReferenceCaptureEscape(
         bool destinationHasProgramLifetime,
         const LLVMBackend::NamedVariable& source,
         antlr4::ParserRuleContext* ctx) {
-        if (!destinationHasProgramLifetime || source.LambdaReferenceCaptureNames.empty()) return;
+        if (!destinationHasProgramLifetime || source.RareFields.get().LambdaReferenceCaptureNames.empty()) return;
         std::string captures;
-        for (const auto& name : source.LambdaReferenceCaptureNames)
+        for (const auto& name : source.RareFields.get().LambdaReferenceCaptureNames)
         {
             if (!captures.empty()) captures += ", ";
             captures += "'" + name + "'";
@@ -8514,7 +8534,7 @@ bool MainListener::ResolveBareFunctionArmSignature(antlr4::ParserRuleContext* ar
         // A local or argument shadows a same-named function, as at every other name lookup.
         if (auto* live = compiler->FindLiveNamedVariable(text); live != nullptr)
         {
-            if (!live->TypeAndValue.IsFunctionPointer || live->TypeAndValue.FuncPtrReturnTypeName.empty())
+            if (!live->TypeAndValue.IsFunctionPointer || live->TypeAndValue.Rare.get().FuncPtrReturnTypeName.empty())
                 return false;
             out = live->TypeAndValue;
             return true;
@@ -8662,7 +8682,11 @@ void MainListener::PrepareCxxBraceElement(LLVMBackend::NamedVariable& element,
         element.BaseType = nullptr;
     }
     else if (element.TypeAndValue.Pointer && !targetIsReference)
-        element.CxxImportedLiteral = compiler->CxxImportedConstantLiteral(element);
+    {
+        const std::string importedLiteral = compiler->CxxImportedConstantLiteral(element);
+        if (!importedLiteral.empty() || element.RareFields.engaged())
+            element.RareFields.mut().CxxImportedLiteral = importedLiteral;
+    }
     // A non-const scalar lvalue keeps its address: the chosen constructor may take it as `T&`.
     // RVMOVE: `move x` of a scalar object stays that object (an xvalue), as `std::move(x)` in C++.
     else if (!compiler->IsCxxRecord(element.TypeAndValue.TypeName) && !targetIsReference
@@ -8671,10 +8695,12 @@ void MainListener::PrepareCxxBraceElement(LLVMBackend::NamedVariable& element,
             && compiler->IsProvenCxxScalarLvalue(element))
         && !compiler->IsCxxMovedScalarBraceObject(element))
     {
-        element.CxxImportedLiteral = compiler->CxxImportedConstantLiteral(element);
+        const std::string importedLiteral = compiler->CxxImportedConstantLiteral(element);
+        if (!importedLiteral.empty() || element.RareFields.engaged())
+            element.RareFields.mut().CxxImportedLiteral = importedLiteral;
         // BRACEGL/CLREF: a named scalar lvalue (name, field, `*p`), const or not, stays an lvalue as on the paren path.
         const bool namedLvalue = element.CxxLvalueKind == 1 && element.Storage != nullptr
-            && !element.TypeAndValue.Pointer && element.CxxImportedLiteral.empty() && value != nullptr
+            && !element.TypeAndValue.Pointer && element.RareFields.get().CxxImportedLiteral.empty() && value != nullptr
             && (!llvm::isa<llvm::Constant>(value) || llvm::isa<llvm::GlobalVariable>(element.Storage));
         // A folded const global keeps its constant for narrowing and value; the load keeps its object for binding.
         if (namedLvalue && llvm::isa<llvm::Constant>(value))
@@ -8716,9 +8742,9 @@ void MainListener::RefuseDeferredCxxConstructionNarrowing(const LLVMBackend::Nam
                                                           antlr4::ParserRuleContext* where)
 {
         auto* compiler = Compiler(where);
-        if (!value.IsCxxDirectConstruction || !value.CxxDeferredTernaryShape.empty()) return;
-        const std::string& type = value.CxxDirectConstructionType;
-        const auto& arguments = value.CxxDirectConstructionArguments.get();
+        if (!value.IsCxxDirectConstruction || !value.RareFields.get().CxxDeferredTernaryShape.empty()) return;
+        const std::string& type = value.RareFields.get().CxxDirectConstructionType;
+        const auto& arguments = value.RareFields.get().CxxDirectConstructionArguments;
         std::vector<LLVMBackend::TypeAndValue> types;
         for (const auto& argument : arguments)
         {
@@ -8920,13 +8946,13 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                         {
                             if (!field->Pointer && !field->ElemPointer
                                 && field->ConstArraySize <= 0
-                                && field->ConstInnerDimensions.empty())
+                                && field->Rare.get().ConstInnerDimensions.empty())
                                 self(self, element->initializerList()->fieldInit(), fieldType);
                             continue;
                         }
                         if (element->LeftBrace() == nullptr && !field->Pointer
                             && !field->ElemPointer && field->ConstArraySize <= 0
-                            && field->ConstInnerDimensions.empty())
+                            && field->Rare.get().ConstInnerDimensions.empty())
                             leafTargetTypes[element] = fieldType;
                     }
                 };
@@ -8959,7 +8985,7 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                             continue;
                         }
                         if (field->Pointer || field->ElemPointer || field->ConstArraySize > 0
-                            || !field->ConstInnerDimensions.empty())
+                            || !field->Rare.get().ConstInnerDimensions.empty())
                             continue;
                         if (element->initializerList() != nullptr)
                             self(self, element->initializerList()->fieldInit(),
@@ -9252,7 +9278,7 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                     const bool thinFunctionPointer = allowThinFunctionPointer && type.IsFunctionPointer
                         && type.IsThinFnPtr() && !type.Pointer && slotType->isPointerTy();
                     if (type.IsAlias || type.IsArrayView || type.IsUnique || type.ConstArraySize > 0
-                        || !type.ConstInnerDimensions.empty()
+                        || !type.Rare.get().ConstInnerDimensions.empty()
                         || (type.IsFunctionPointer && !thinFunctionPointer)
                         || (!thinFunctionPointer && (type.Pointer ? !slotType->isPointerTy()
                             : (!slotType->isIntegerTy() && !slotType->isFloatingPointTy()))))
@@ -9428,8 +9454,8 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                     {
                         operand = EvaluateOperandTypeOnly([&]() {
                             auto value = ParsePostfixExpression(path);
-                            globalObject = value.Storage != nullptr && value.BitfieldStorage == nullptr
-                                && value.UnionFieldType == nullptr && !value.IsRvalue
+                            globalObject = value.Storage != nullptr && value.RarePtrs.get().BitfieldStorage == nullptr
+                                && value.RarePtrs.get().UnionFieldType == nullptr && !value.IsRvalue
                                 && llvm::isa<llvm::GlobalVariable>(value.Storage->stripInBoundsConstantOffsets());
                             return value;
                         });
@@ -9445,7 +9471,7 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                     const bool plainObject = !aborted && globalObject && !type.TypeName.empty()
                         && !type.Pointer && !type.IsAlias && !type.IsCxxRef() && !type.ElemPointer
                         && !type.IsArrayView && !type.IsFunctionPointer && type.ConstArraySize <= 0
-                        && type.ConstInnerDimensions.empty() && type.PointerDepth == 0;
+                        && type.Rare.get().ConstInnerDimensions.empty() && type.PointerDepth == 0;
                     return globalPathTypes.emplace(path, plainObject
                         ? compiler->ResolveTypeAlias(type.TypeName) : std::string()).first->second;
                 };
@@ -9481,7 +9507,7 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                     }
                     auto byValueClass = [&](const LLVMBackend::TypeAndValue& type) {
                         return !type.Pointer && !type.ElemPointer && !type.IsArrayView
-                            && type.ConstArraySize <= 0 && type.ConstInnerDimensions.empty()
+                            && type.ConstArraySize <= 0 && type.Rare.get().ConstInnerDimensions.empty()
                             && compiler->IsCxxRecord(compiler->ResolveTypeAlias(type.TypeName));
                     };
                     if (!byValueClass(variable->TypeAndValue)) return false;
@@ -9570,7 +9596,7 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                     auto byValue = [](const LLVMBackend::TypeAndValue& type) {
                         return !type.Pointer && !type.ElemPointer && !type.IsAlias && !type.IsCxxRef()
                             && !type.IsArrayView && !type.IsFunctionPointer && !type.IsInterface
-                            && type.ConstArraySize <= 0 && type.ConstInnerDimensions.empty();
+                            && type.ConstArraySize <= 0 && type.Rare.get().ConstInnerDimensions.empty();
                     };
                     if (!byValue(variable->TypeAndValue)
                         || !llvm::isa_and_nonnull<llvm::AllocaInst>(variable->Storage))
@@ -10141,17 +10167,17 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                 deferred.TypeAndValue.TypeName = resultType;
                 deferred.IsRvalue = true;
                 deferred.IsCxxDirectConstruction = true;
-                deferred.CxxDirectConstructionType = resultType;
-                deferred.CxxDeferredTernaryShape = "@F1";
+                deferred.RareFields.mut().CxxDirectConstructionType = resultType;
+                deferred.RareFields.mut().CxxDeferredTernaryShape = "@F1";
                 LLVMBackend::NamedVariable selector;
                 selector.Primary = compiler->builder->getInt32(0);
                 selector.BaseType = selector.Primary->getType();
                 selector.TypeAndValue.TypeName = "int";
                 selector.IsRvalue = true;
-                deferred.CxxDirectConstructionArguments.push_back(std::move(selector));
-                deferred.CxxDirectConstructionArguments.push_back(std::move(call.Callable));
-                deferred.CxxDirectConstructionArguments.insert(
-                    deferred.CxxDirectConstructionArguments.end(),
+                deferred.RareFields.mut().CxxDirectConstructionArguments.push_back(std::move(selector));
+                deferred.RareFields.mut().CxxDirectConstructionArguments.push_back(std::move(call.Callable));
+                deferred.RareFields.mut().CxxDirectConstructionArguments.insert(
+                    deferred.RareFields.get().CxxDirectConstructionArguments.end(),
                     std::make_move_iterator(call.Arguments.begin()),
                     std::make_move_iterator(call.Arguments.end()));
                 return deferred;
@@ -10309,7 +10335,7 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                     if (field != ownerData.StructFields.end()
                         && element->LeftBrace() == nullptr
                         && !field->Pointer && !field->ElemPointer
-                        && field->ConstArraySize <= 0 && field->ConstInnerDimensions.empty())
+                        && field->ConstArraySize <= 0 && field->Rare.get().ConstInnerDimensions.empty())
                     {
                         const std::string fieldType = compiler->ResolveTypeAlias(field->TypeName);
                         if (compiler->IsForeignCxxAggregateClass(fieldType))
@@ -10353,9 +10379,9 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                                  std::string& out) -> size_t {
                 if (!isCxxReferenceAggregateArray(arrayField)) return 0;
                 std::vector<size_t> dimensions;
-                dimensions.reserve(arrayField.ConstInnerDimensions.size() + 1);
+                dimensions.reserve(arrayField.Rare.get().ConstInnerDimensions.size() + 1);
                 dimensions.push_back((size_t)arrayField.ConstArraySize);
-                for (uint64_t dimension : arrayField.ConstInnerDimensions)
+                for (uint64_t dimension : arrayField.Rare.get().ConstInnerDimensions)
                     dimensions.push_back((size_t)dimension);
                 std::function<size_t(const BraceFields&, size_t, size_t, std::string&)> appendArrayLevel;
                 appendArrayLevel = [&](const BraceFields& levelFields, size_t levelFirst,
@@ -10520,7 +10546,7 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                         && targetField != nullptr
                         && !targetField->Pointer && !targetField->ElemPointer
                         && targetField->ConstArraySize <= 0
-                        && targetField->ConstInnerDimensions.empty())
+                        && targetField->Rare.get().ConstInnerDimensions.empty())
                     {
                         const std::string fieldType = compiler->ResolveTypeAlias(
                             targetField->TypeName);
@@ -10683,7 +10709,7 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                         elementNV.TypeAndValue.TypeName = constructed;
                         elementNV.IsRvalue = true;
                         elementNV.IsCxxDirectConstruction = true;
-                        elementNV.CxxDirectConstructionType = constructed;
+                        elementNV.RareFields.mut().CxxDirectConstructionType = constructed;
                         const auto arguments = SolePostfixExpressionShape(expression)
                             ->argumentExpressionList().front()->argumentNamedExpression();
                         for (size_t a = 0; a < arguments.size(); ++a)
@@ -10715,7 +10741,7 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                                 compiler->cxxBraceCallCaptures_.resize(captureMark);
                                 parsed = makeDeferredBraceCall(std::move(captured), nestedCalls->second[a]);
                             }
-                            elementNV.CxxDirectConstructionArguments.push_back(std::move(parsed));
+                            elementNV.RareFields.mut().CxxDirectConstructionArguments.push_back(std::move(parsed));
                         }
                         RefuseDeferredCxxConstructionNarrowing(elementNV, element);
                         capturedBraceCall = true;
@@ -10731,7 +10757,7 @@ bool MainListener::TryEmitForeignCxxAggregateBraceInitFields(
                             elementNV = std::move(prefetched->second);
                             prefetchedBraceElements.erase(prefetched);
                             capturedBraceCall = elementNV.IsCxxDirectConstruction
-                                && elementNV.CxxDeferredTernaryShape.starts_with("@F1");
+                                && elementNV.RareFields.get().CxxDeferredTernaryShape.starts_with("@F1");
                         }
                         else
                         {
@@ -11181,7 +11207,7 @@ bool MainListener::EmitCxxClassBraceElementsToArray(
             if (!expectedType.empty())
             {
                 result.TypeAndValue.TypeName = expectedType;
-                result.CxxDirectConstructionType = expectedType;
+                result.RareFields.mut().CxxDirectConstructionType = expectedType;
             }
             result.IsRvalue = true;
             result.IsCxxDirectConstruction = true;
@@ -11253,7 +11279,7 @@ bool MainListener::EmitCxxClassBraceElementsToArray(
                     nestedValue.BaseType = nestedPrimary->getType();
                     nestedValue.TypeAndValue.VariableName.clear();
                 }
-                result.CxxDirectConstructionArguments.push_back(std::move(nestedValue));
+                result.RareFields.mut().CxxDirectConstructionArguments.push_back(std::move(nestedValue));
                 ++fieldIndex;
             }
             return true;
@@ -11549,9 +11575,9 @@ bool MainListener::TryEmitNamedCxxInitializerListLocal(const std::string& typeNa
                         integerValue = constant->getValue();
                         hasIntegerConstant = true;
                     }
-                    else if (element.CxxConstantValue != nullptr)
+                    else if (element.RarePtrs.get().CxxConstantValue != nullptr)
                     {
-                        integerValue = element.CxxConstantValue->getValue();
+                        integerValue = element.RarePtrs.get().CxxConstantValue->getValue();
                         hasIntegerConstant = true;
                     }
                     else if (element.ConstFoldInt.has_value() && value->getType()->isIntegerTy())
@@ -11564,7 +11590,7 @@ bool MainListener::TryEmitNamedCxxInitializerListLocal(const std::string& typeNa
                         || sourceSpelling.starts_with("unsigned") || sourceSpelling == "bool";
                     const bool targetUnsigned = elementTv.IsUnsignedInteger() != -1
                         || elementSpelling.starts_with("unsigned");
-                    if (!safeConversion && elementTv.EnumBacking.empty()
+                    if (!safeConversion && elementTv.Rare.get().EnumBacking.empty()
                         && value->getType()->isIntegerTy() && elementTy->isIntegerTy())
                     {
                         const unsigned sourceBits = value->getType()->getIntegerBitWidth();
@@ -11838,8 +11864,9 @@ bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
                         }
                         LLVMBackend::NamedVariable elementVar = elementNV;
                         elementVar.Primary = elementValue;
-                        elementVar.CxxImportedLiteral =
-                            compiler->CxxImportedConstantLiteral(elementNV);
+                        const std::string importedLiteral = compiler->CxxImportedConstantLiteral(elementNV);
+                        if (!importedLiteral.empty() || elementVar.RareFields.engaged())
+                            elementVar.RareFields.mut().CxxImportedLiteral = importedLiteral;
                         elementVar.TypeAndValue.VariableName.clear();  // positional, see below
                         // CREFID: a scalar lvalue keeps its object (a reference member binds it), as the call route does.
                         const bool scalarLvalue = !elementNV.TypeAndValue.Pointer
@@ -11905,9 +11932,9 @@ bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
                 {
                     if (parameterIndex >= candidate.params.size()) continue;
                     const auto& parameter = candidate.params[parameterIndex];
-                    if (parameter.FuncPtrReturnTypeName.empty()) continue;
+                    if (parameter.Rare.get().FuncPtrReturnTypeName.empty()) continue;
                     ctorArgCallbackCandidates.push_back(parameter);
-                    if (ctorArgExpected.FuncPtrReturnTypeName.empty())
+                    if (ctorArgExpected.Rare.get().FuncPtrReturnTypeName.empty())
                         ctorArgExpected = parameter;
                     else if (ctorArgExpected.IsThinFnPtr() != parameter.IsThinFnPtr()
                         || compiler->FuncPtrSpellingOf(ctorArgExpected)
@@ -11963,7 +11990,7 @@ bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
                 }
             }
             if (genericFunctionArgument && !genericCtorDestinationResolved
-                && (ctorArgExpected.FuncPtrReturnTypeName.empty()
+                && (ctorArgExpected.Rare.get().FuncPtrReturnTypeName.empty()
                     || DeduceGenericFunctionCallbackCandidates(
                         genericBase, { ctorArgExpected }).empty()))
             {
@@ -11971,7 +11998,7 @@ bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
                 return true;
             }
             std::optional<DeclExpectedTypeScope> ctorArgExpectedScope;
-            if (!ctorArgExpected.FuncPtrReturnTypeName.empty())
+            if (!ctorArgExpected.Rare.get().FuncPtrReturnTypeName.empty())
                 ctorArgExpectedScope.emplace(&declExpectedType, ctorArgExpected, true);
             // A C++ constructor argument is a C++ call argument: `?:` arms use the usual
             // arithmetic conversions (T55), so `rv.C(k ? 5 : 6)` deduces int like clang.
@@ -12205,7 +12232,7 @@ bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
             }
             // A wrapped closure is no overload candidate (its void* marker could bind the copy
             // ctor): build the class through its converting ctor, then rank that temporary.
-            if (!nv.CxxClosureSignature.empty())
+            if (!nv.RareFields.get().CxxClosureSignature.empty())
             {
                 // The sole argument: construct the declared object in place (no temp to copy).
                 const bool soleArgument = ctorArgs->argumentNamedExpression().size() == 1;
@@ -12248,7 +12275,7 @@ bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
                     compiler->ResolveTypeAlias(nv.TypeAndValue.TypeName));
             if (!ctorRefTernary && !elideCastArgument
                 && ((!nv.IsRvalue && !nv.IsExplicitMove) || earlyMove) && nv.Storage != nullptr
-                && !nv.IsCxxDirectConstruction && nv.CxxClosureSignature.empty()
+                && !nv.IsCxxDirectConstruction && nv.RareFields.get().CxxClosureSignature.empty()
                 && !nv.TypeAndValue.Pointer && nv.TypeAndValue.PointerDepth == 0
                 && !nv.TypeAndValue.IsInterface && compiler->IsCxxRecord(nv.TypeAndValue.TypeName)
                 && std::none_of(namedArgs.begin(), namedArgs.end(),
@@ -12653,7 +12680,7 @@ bool MainListener::EmitCxxParenConstructorArgs(const std::string& typeName,
         std::vector<bool> selectedByValue(ctorArgumentAddresses.size(), false);
         for (size_t i = 0; i < ctorArgumentAddresses.size(); ++i)
         {
-            earlyCopyCandidate[i] = ctorArgumentAddresses[i].CxxEarlyCopyDecision != nullptr;
+            earlyCopyCandidate[i] = ctorArgumentAddresses[i].RarePtrs.get().CxxEarlyCopyDecision != nullptr;
             if (i + 1 >= ctor->params.size()) continue;
             const auto& parameter = ctor->params[i + 1];
             selectedByValue[i] = earlyCopyCandidate[i] && !parameter.Pointer && !parameter.IsAlias
@@ -12690,7 +12717,7 @@ bool MainListener::TryDeclareForeignCxxLocal(CFlatParser::InitDeclaratorContext*
         // The constructor list may still be unprojected on a first copy-init. Resolve a lone
         // integer token before the trivial-record escape so literal zero reaches the slot guard.
         if (!declType.IsAlias && !declType.Pointer && declType.ConstArraySize == 0
-            && declType.ConstInnerDimensions.empty() && !declType.IsArrayView
+            && declType.Rare.get().ConstInnerDimensions.empty() && !declType.IsArrayView
             && !declType.IsInterface && declType.ArraySize == nullptr
             && compiler->IsCxxRecord(typeName) && assign != nullptr)
         {
@@ -12910,7 +12937,7 @@ bool MainListener::TryDeclareForeignCxxLocal(CFlatParser::InitDeclaratorContext*
                             [&](const auto& value) { return value.VariableName == first; });
                         if (!first.empty() && member != owner.StructFields.end() && !member->Pointer
                             && !member->ElemPointer && !member->IsAlias && member->ConstArraySize <= 0
-                            && member->ConstInnerDimensions.empty()
+                            && member->Rare.get().ConstInnerDimensions.empty()
                             && compiler->IsForeignNontrivialCxxClass(
                                 compiler->ResolveTypeAlias(member->TypeName)))
                         {
@@ -12926,7 +12953,7 @@ bool MainListener::TryDeclareForeignCxxLocal(CFlatParser::InitDeclaratorContext*
             return false;
         // `alias T x = ref()` borrows the callee's object: no slot, no constructor, no destructor.
         if (declType.IsAlias) return false;
-        if (declType.Pointer || declType.ConstArraySize > 0 || !declType.ConstInnerDimensions.empty()
+        if (declType.Pointer || declType.ConstArraySize > 0 || !declType.Rare.get().ConstInnerDimensions.empty()
             || declType.IsArrayView || declType.IsInterface || declType.ArraySize != nullptr)
             return false;   // pointers and arrays of the class keep the ordinary path
         if (compiler->RejectUnsupportedCxxLayout(typeName)) return true;
@@ -13078,7 +13105,7 @@ bool MainListener::TryDeclareForeignCxxLocal(CFlatParser::InitDeclaratorContext*
                     || compiler->TryBindCxxGeneratedMoveCtor(declType.TypeName) != nullptr;
             };
             if (!declType.Pointer && !declType.IsAlias && !declType.IsMove && !declType.staticStorage
-                && declType.ConstArraySize == 0 && declType.ConstInnerDimensions.empty()
+                && declType.ConstArraySize == 0 && declType.Rare.get().ConstInnerDimensions.empty()
                 && declType.TypeName == compiler->currentFunctionReturnTypeName
                 && compiler->IsForeignNontrivialCxxClass(declType.TypeName)
                 && returnCtorReachable()
@@ -13306,7 +13333,7 @@ cxx_dtor_ready:
                     }
                     compiler->EmitCxxCopyOrMoveConstruct(
                         typeName, slotValue, sourceNV.Storage, /*useMove*/ true,
-                        std::format("into local '{}'", name).c_str(), declType.DiagnosticTypeName);
+                        std::format("into local '{}'", name).c_str(), declType.Rare.get().DiagnosticTypeName);
                     return true;
                 }
                 if (sourceNV.Storage == nullptr && sourceNV.Primary != nullptr
@@ -13322,10 +13349,10 @@ cxx_dtor_ready:
                     && sourceNV.TypeAndValue.TypeName != typeName)
                 {
                     if (!convertInto(sourceNV)) badInit(assign);
-                    if (sourceNV.MoveSourceStorage != nullptr)
+                    if (sourceNV.RarePtrs.get().MoveSourceStorage != nullptr)
                         compiler->builder->CreateStore(
                             llvm::Constant::getNullValue(sourceNV.BaseType),
-                            sourceNV.MoveSourceStorage);
+                            sourceNV.RarePtrs.get().MoveSourceStorage);
                     return true;
                 }
                 if (sourceNV.Storage == nullptr && sourceNV.Primary != nullptr
@@ -13341,10 +13368,10 @@ cxx_dtor_ready:
                     compiler->builder->CreateStore(sourceNV.Primary, spill);
                     sourceNV.Storage = spill;
                     if (!convertInto(sourceNV)) badInit(assign);
-                    if (sourceNV.MoveSourceStorage != nullptr)
+                    if (sourceNV.RarePtrs.get().MoveSourceStorage != nullptr)
                         compiler->builder->CreateStore(
                             llvm::Constant::getNullValue(sourceNV.BaseType),
-                            sourceNV.MoveSourceStorage);
+                            sourceNV.RarePtrs.get().MoveSourceStorage);
                     return true;
                 }
                 if (adoptRaw(sourceNV)) return true;
@@ -13429,7 +13456,7 @@ cxx_dtor_ready:
             if (!compiler->CxxExplicitMoveNeedsTransfer(typeName, constSource, false))
                 compiler->EmitCxxCopyOrMoveConstruct(typeName, slot, srcNV->Storage, /*useMove*/ true,
                                                      std::format("into local '{}'", name).c_str(),
-                                                     declType.DiagnosticTypeName);
+                                                     declType.Rare.get().DiagnosticTypeName);
             else if (!compiler->EmitCxxExplicitMoveTransfer(typeName, slot, srcNV->Storage,
                          constSource, false, srcName, moveRefusal))
                 LogErrorContext(moveExpr, moveRefusal);
@@ -13488,8 +13515,8 @@ cxx_dtor_ready:
                     parsed.TypeAndValue.TypeName = enumInitializerType;
                     parsed.TypeAndValue.IsScopedEnum =
                         compiler->IsScopedEnumTypeName(enumInitializerType);
-                    parsed.TypeAndValue.EnumBacking =
-                        compiler->GetEnumBackingType(enumInitializerType);
+                    parsed.TypeAndValue.Rare.assign(&LLVMBackend::TypeAndValue::RareFieldGroup::EnumBacking,
+                        compiler->GetEnumBackingType(enumInitializerType));
                 }
                 compiler->LowerNonCapturingClosureForCxx(
                     parsed, compiler->StdFunctionClosureSignature(typeName));
@@ -13664,7 +13691,7 @@ cxx_dtor_ready:
                     else
                         compiler->EmitCxxCopyOrMoveConstruct(typeName, slot, srcNV->Storage,
                             implicitLastUse, std::format("into local '{}'", name).c_str(),
-                            declType.DiagnosticTypeName,
+                            declType.Rare.get().DiagnosticTypeName,
                             compiler->CxxConstReceiverKind(*srcNV) != 0);
                     CopyCxxReferenceMemberProvenance(slot, srcNV->Storage);
                     if (implicitLastUse) compiler->MarkVariableMoved(srcText);
@@ -13837,7 +13864,7 @@ cxx_dtor_ready:
                     else
                         compiler->EmitCxxCopyOrMoveConstruct(typeName, slot, rightNV.Storage,
                             /*useMove*/ true, std::format("into local '{}'", name).c_str(),
-                            declType.DiagnosticTypeName,
+                            declType.Rare.get().DiagnosticTypeName,
                             compiler->CxxConstReceiverKind(rightNV) != 0);
                     if (auto* source = IsBareIdentifierText(sourceName)
                             ? compiler->FindLiveNamedVariable(sourceName) : nullptr;
@@ -13863,7 +13890,7 @@ cxx_dtor_ready:
                 compiler->EmitCxxCopyOrMoveConstruct(typeName, slot, rightNV.Storage,
                                                      useMove,
                                                      std::format("into local '{}'", name).c_str(),
-                                                     declType.DiagnosticTypeName,
+                                                     declType.Rare.get().DiagnosticTypeName,
                                                      compiler->CxxConstReceiverKind(rightNV) != 0,
                                                      /*directInit*/ castInit);
                 return true;
@@ -13873,7 +13900,7 @@ cxx_dtor_ready:
                 compiler->EmitCxxCopyOrMoveConstruct(typeName, slot, compiler->lastCxxRetTemp_,
                                                      /*useMove*/ true,
                                                      std::format("into local '{}'", name).c_str(),
-                                                     declType.DiagnosticTypeName,
+                                                     declType.Rare.get().DiagnosticTypeName,
                                                      compiler->CxxConstReceiverKind(rightNV) != 0);
                 return true;
             }
@@ -13977,14 +14004,14 @@ cxx_dtor_ready:
         }
         if (braceCallElement != nullptr && !consumed && !ternaryConsumed)
             return emitBraceCallFallback(rightNV);
-        if (rightNV.CxxRefValueType != nullptr && rightNV.Primary != nullptr
+        if (rightNV.RarePtrs.get().CxxRefValueType != nullptr && rightNV.Primary != nullptr
             && rightNV.Primary->getType()->isPointerTy()
             && rightNV.TypeAndValue.TypeName == typeName)
         {
             compiler->EmitCxxCopyOrMoveConstruct(typeName, slot, rightNV.Primary,
                                                  /*useMove*/ false,
                                                  std::format("into local '{}'", name).c_str(),
-                                                 declType.DiagnosticTypeName,
+                                                 declType.Rare.get().DiagnosticTypeName,
                                                  compiler->CxxConstReceiverKind(rightNV) != 0);
             return true;
         }
@@ -14007,7 +14034,7 @@ cxx_dtor_ready:
             compiler->SetCurrentDebugLocation(line);
             compiler->EmitCxxCopyOrMoveConstruct(typeName, slot, rightNV.Storage,
                 rightNV.IsRvalue || rightNV.CxxParamLastUse,
-                std::format("into local '{}'", name).c_str(), declType.DiagnosticTypeName,
+                std::format("into local '{}'", name).c_str(), declType.Rare.get().DiagnosticTypeName,
                 compiler->CxxConstReceiverKind(rightNV) != 0);
             return true;
         }
@@ -14042,7 +14069,7 @@ cxx_dtor_ready:
             compiler->EmitCxxCopyOrMoveConstruct(typeName, slot, rightNV.Storage,
                                                  /*useMove*/ temporarySubobject,
                                                  std::format("into local '{}'", name).c_str(),
-                                                 declType.DiagnosticTypeName,
+                                                 declType.Rare.get().DiagnosticTypeName,
                                                  compiler->CxxConstReceiverKind(rightNV) != 0);
             return true;
         }
@@ -14061,7 +14088,7 @@ cxx_dtor_ready:
                 compiler->EmitCxxCopyOrMoveConstruct(typeName, slot, compiler->lastCxxRetTemp_,
                                                      /*useMove*/ true,
                                                      std::format("into local '{}'", name).c_str(),
-                                                     declType.DiagnosticTypeName,
+                                                     declType.Rare.get().DiagnosticTypeName,
                                                      compiler->CxxConstReceiverKind(rightNV) != 0);
             else
                 compiler->builder->CreateStore(rightNV.Primary, slot);
@@ -14134,7 +14161,7 @@ bool MainListener::TryDeclareForeignCxxAutoLocal(CFlatParser::DirectDeclaratorCo
                 || compiler->TryBindCxxGeneratedMoveCtor(typeName) != nullptr;
             const bool nrvoEligible = !autoType.Pointer && !autoType.IsAlias
                 && !autoType.IsMove && !autoType.staticStorage
-                && autoType.ConstArraySize == 0 && autoType.ConstInnerDimensions.empty()
+                && autoType.ConstArraySize == 0 && autoType.Rare.get().ConstInnerDimensions.empty()
                 && typeName == compiler->currentFunctionReturnTypeName
                 && compiler->IsForeignNontrivialCxxClass(typeName)
                 && returnCtorReachable && recipe.hasLowering
@@ -14278,7 +14305,7 @@ void MainListener::ReleaseOwningLocalNow(antlr4::ParserRuleContext* ctx, LLVMBac
             compiler->builder->CreateStore(llvm::Constant::getNullValue(nv->BaseType), nv->Storage);
         compiler->StoreRawArrayLength(*nv, nullptr);
         nv->IsOwning = false;
-        nv->RefCountStorage = nullptr;
+        if (nv->RarePtrs.engaged()) nv->RarePtrs.mut().RefCountStorage = nullptr;
         compiler->MarkVariableMoved(name);
         if (compiler->IsCoreUniqueType(nv->TypeAndValue.TypeName)
             || compiler->IsForeignNontrivialCxxClass(nv->TypeAndValue.TypeName)
@@ -14863,7 +14890,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                     if (id != nullptr)
                     {
                         if (type.IsFunctionPointer && !type.Pointer && !type.IsArrayView
-                            && !type.FuncPtrReturnTypeName.empty())
+                            && !type.Rare.get().FuncPtrReturnTypeName.empty())
                         {
                             compiler->RegisterFunctionTypeAlias(id->getText(), type);
                             continue;
@@ -15117,7 +15144,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
         }
 
         // Evaluate inner dimensions for multi-dim arrays: T[N][M] -> ConstInnerDimensions = {M}
-        typeAndValue.ConstInnerDimensions.clear();
+        if (typeAndValue.Rare.engaged()) typeAndValue.Rare.mut().ConstInnerDimensions.clear();
         for (auto* dimExpr : typeAndValue.ExtraArrayDims)
         {
             llvm::Value* dimVal = global_scope ? EvalGlobalArrayDim(dimExpr)
@@ -15128,23 +15155,29 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                 dimVal = FoldArrayDimValue(dimExpr, dimVal);
             }
             if (auto* ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(dimVal))
-                typeAndValue.ConstInnerDimensions.push_back(ci->getZExtValue());
+                typeAndValue.Rare.mut().ConstInnerDimensions.push_back(ci->getZExtValue());
             else
                 LogErrorContext(dimExpr, "array dimension must be a compile-time constant");
         }
         // Explicit dimensions extend the aliased array element type, as in C typedef declarators.
         if (typeAndValue.ArraySize != nullptr)
-                        AppendAliasArrayDimensions(typeAndValue.AliasArraySize,
-                            typeAndValue.AliasInnerDims.get(), typeAndValue.ConstInnerDimensions.mut());
-        else
-            typeAndValue.ConstInnerDimensions = typeAndValue.AliasInnerDims;
+        {
+            if (typeAndValue.AliasArraySize != 0 || typeAndValue.Rare.engaged())
+                AppendAliasArrayDimensions(typeAndValue.AliasArraySize,
+                    typeAndValue.Rare.get().AliasInnerDims, typeAndValue.Rare.mut().ConstInnerDimensions);
+        }
+        else if (!typeAndValue.Rare.get().AliasInnerDims.empty() || typeAndValue.Rare.engaged())
+        {
+            auto dims = typeAndValue.Rare.get().AliasInnerDims;
+            typeAndValue.Rare.mut().ConstInnerDimensions = std::move(dims);
+        }
         // Without an explicit outer bound, the alias supplies the outer dimension too.
         const uint64_t outerDim = llvm::isa_and_nonnull<llvm::ConstantInt>(arraySize)
             ? llvm::cast<llvm::ConstantInt>(arraySize)->getZExtValue() : typeAndValue.AliasArraySize;
         if (outerDim > 0)
             ValidateArrayTotalElements(typeAndValue.ArraySize != nullptr
                 ? static_cast<antlr4::ParserRuleContext*>(typeAndValue.ArraySize) : declSpec,
-                outerDim, typeAndValue.ConstInnerDimensions);
+                outerDim, typeAndValue.Rare.get().ConstInnerDimensions);
         const auto parsedTypeAndValue = typeAndValue;
 
         for (auto initDecl : initDeclarVec)
@@ -15490,9 +15523,10 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                             "a 'static' local array must have a compile-time constant length");
                     if (auto* ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(sizeVal))
                         typeAndValue.ConstArraySize = ci->getZExtValue();
-                    typeAndValue.ConstInnerDimensions.clear();
-                        AppendAliasArrayDimensions(typeAndValue.AliasArraySize,
-                            typeAndValue.AliasInnerDims.get(), typeAndValue.ConstInnerDimensions.mut());
+                    if (typeAndValue.Rare.engaged()) typeAndValue.Rare.mut().ConstInnerDimensions.clear();
+                        if (typeAndValue.AliasArraySize != 0 || typeAndValue.Rare.engaged())
+                            AppendAliasArrayDimensions(typeAndValue.AliasArraySize,
+                                typeAndValue.Rare.get().AliasInnerDims, typeAndValue.Rare.mut().ConstInnerDimensions);
                 }
                 else if (arraySize != nullptr)
                 {
@@ -15504,7 +15538,11 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                     // Size came from an array alias (using Vec3 = float[3]); the declarator has no
                     // brackets of its own. The size lives on the type, shared by every declarator.
                     typeAndValue.ConstArraySize = typeAndValue.AliasArraySize;
-                    typeAndValue.ConstInnerDimensions = typeAndValue.AliasInnerDims;
+                    if (!typeAndValue.Rare.get().AliasInnerDims.empty() || typeAndValue.Rare.engaged())
+                    {
+                        auto dims = typeAndValue.Rare.get().AliasInnerDims;
+                        typeAndValue.Rare.mut().ConstInnerDimensions = std::move(dims);
+                    }
                 }
                 typeAndValue.VariableName = name;
                 PendingCallVisibleLocalScope pendingCallName(this, compiler, name, typeAndValue, initDecl);
@@ -16032,6 +16070,19 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                             static_cast<uint64_t>(*globalIntegerFoldCandidate), false, true));
                                 foldedGlobalIntegerInit = true;
                             }
+                            // `double g = 1 && 2;`: signed literals only, so the int64 fold is the C
+                            // value, and only a value the floating type holds exactly.
+                            else if (globalIntegerFoldCandidate && initType != nullptr
+                                && initType->isFloatingPointTy()
+                                && HasEvaluatedShortCircuit(assignmentExpression)
+                                && HasOnlySignedIntegerLiterals(assignmentExpression)
+                                && std::abs(*globalIntegerFoldCandidate)
+                                    <= (int64_t{ 1 } << (initType->isFloatTy() ? 24 : 53)))
+                            {
+                                right = llvm::ConstantFP::get(initType,
+                                    static_cast<double>(*globalIntegerFoldCandidate));
+                                foldedGlobalIntegerInit = true;
+                            }
                         }
                         // A cast group skips the int64 folder; its &&/|| lowering needs a function.
                         if (!foldedGlobalIntegerInit && !probeGlobalIntegerCppOperator
@@ -16041,6 +16092,18 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                             LogErrorContext(assignmentExpression,
                                 "a global initializer with '&&' / '||' and a cast must be a "
                                 "compile-time constant expression");
+                            if (auto* initType = compiler->GetType(typeAndValue))
+                                right = llvm::Constant::getNullValue(initType);
+                            foldedGlobalIntegerInit = right != nullptr;
+                        }
+                        // Not folded, a floating global's &&/|| lowering would need a function too.
+                        else if (!foldedGlobalIntegerInit && !probeGlobalIntegerCppOperator
+                            && initType != nullptr && initType->isFloatingPointTy()
+                            && HasEvaluatedShortCircuit(assignmentExpression))
+                        {
+                            LogErrorContext(assignmentExpression,
+                                "a global initializer with '&&' / '||' must be a compile-time "
+                                "constant of signed integer literals");
                             if (auto* initType = compiler->GetType(typeAndValue))
                                 right = llvm::Constant::getNullValue(initType);
                             foldedGlobalIntegerInit = right != nullptr;
@@ -16148,8 +16211,8 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 if (!rightNV.IsOwning)
                                 {
                                     rightNV.BorrowedOrigin = rightNV.CallerName;
-                                    if (coreFieldBorrow)
-                                        rightNV.BorrowedUniqueField = coreFieldOwner;
+                                    if (coreFieldBorrow && (!coreFieldOwner.empty() || rightNV.RareFields.engaged()))
+                                        rightNV.RareFields.mut().BorrowedUniqueField = coreFieldOwner;
                                 }
                                 rightNV.Primary = right;
                                 rightNV.Storage = nullptr;
@@ -16754,10 +16817,10 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                     continue;
                                 }
                                 // Treat a chained initializer as a read of the completed inner slot.
-                                if (rightNV.ChainedAssignSlot != nullptr)
+                                if (rightNV.RarePtrs.get().ChainedAssignSlot != nullptr)
                                 {
-                                    llvm::Value* chainSlot = rightNV.ChainedAssignSlot;
-                                    const std::string slotName = rightNV.ChainedAssignName;
+                                    llvm::Value* chainSlot = rightNV.RarePtrs.get().ChainedAssignSlot;
+                                    const std::string slotName = rightNV.RareFields.get().ChainedAssignName;
                                     if (const auto* slotVar = compiler->FindVariableByStorage(chainSlot);
                                         slotVar != nullptr)
                                     {
@@ -16777,7 +16840,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                         rightNV.Primary = nullptr;
                                         rightNV.Primary = LoadNamedVariable(rightNV);
                                     }
-                                    rightNV.ChainedAssignSlot = nullptr;
+                                    if (rightNV.RarePtrs.engaged()) rightNV.RarePtrs.mut().ChainedAssignSlot = nullptr;
                                     rightNV.ChainedAssignJoinRhs = false;
                                 }
                                 initializerSourceNV = rightNV;
@@ -16796,17 +16859,17 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 const bool foldedConstAlias = rightNV.Storage == nullptr
                                     && typeAndValue.IsConstObject() && !typeAndValue.Pointer
                                     && compiler->IsCxxFoldedConstObject(rightNV)
-                                    && rightNV.CxxFoldedConstGlobal->getValueType()
+                                    && rightNV.RarePtrs.get().CxxFoldedConstGlobal->getValueType()
                                         == compiler->GetType(typeAndValue);
                                 // A mutable alias to a folded const global would write read-only storage.
                                 if (!global_scope && rightNV.Storage == nullptr && !typeAndValue.Pointer
                                     && !typeAndValue.IsConstObject() && typeAndValue.IsAlias
                                     && compiler->IsCxxFoldedConstObject(rightNV)
-                                    && rightNV.CxxFoldedConstGlobal->getValueType()
+                                    && rightNV.RarePtrs.get().CxxFoldedConstGlobal->getValueType()
                                         == compiler->GetType(typeAndValue))
                                     LogErrorContext(direct, std::format(
                                         "cannot take a mutable pointer to '{}': it is declared const",
-                                        rightNV.CxxFoldedConstGlobal->getName().str()));
+                                        rightNV.RarePtrs.get().CxxFoldedConstGlobal->getName().str()));
                                 // Same for any stored const C/C++ object (`global::g`, `extern const`).
                                 else if (!global_scope && rightNV.Storage != nullptr && !typeAndValue.Pointer
                                     && !typeAndValue.IsConstObject() && typeAndValue.IsAlias
@@ -16818,14 +16881,14 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                         assignmentExpression->getText()));
                                 // A bitfield has no address: only a `const alias` binds it, as a copy (clang).
                                 if (!typeAndValue.Pointer && typeAndValue.IsAlias && !typeAndValue.IsConstObject()
-                                    && rightNV.BitfieldStorage != nullptr)
+                                    && rightNV.RarePtrs.get().BitfieldStorage != nullptr)
                                     LogErrorContext(direct, std::format("a non-const alias cannot bind the bitfield "
                                         "'{}': a bitfield has no address; use 'const alias' or a copy",
                                         rightNV.FieldName));
                                 const bool aliasFunctionReferenceSource = !global_scope
                                     && typeAndValue.IsAlias
                                     && (typeAndValue.IsFunctionPointer
-                                        || !typeAndValue.FuncPtrReturnTypeName.empty()
+                                        || !typeAndValue.Rare.get().FuncPtrReturnTypeName.empty()
                                         || typeAndValue.TypeName == "__c_fn_ptr")
                                     && compiler->IsCxxFunctionCallResultArgument(rightNV);
                                 if (!global_scope && !typeAndValue.Pointer
@@ -16836,7 +16899,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                         LogErrorContext(direct,
                                             "cannot bind an alias to a reference that may refer to a temporary; bind the temporary to a local first");
                                     aliasStorage = rightNV.Storage != nullptr ? rightNV.Storage
-                                        : compiler->CxxFoldedObjectStorage(rightNV.CxxFoldedConstGlobal);
+                                        : compiler->CxxFoldedObjectStorage(rightNV.RarePtrs.get().CxxFoldedConstGlobal);
                                     aliasSourceName = rightNV.CallerName;
                                     bindAliasReference = true;
                                     aliasSourceIsAlias = rightNV.TypeAndValue.IsAlias;
@@ -17142,9 +17205,9 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                     && (IsUniqueFieldRead(rightNV) || rightNV.IsUniqueFieldAlias
                                         || rightNV.BorrowedUniqueFieldViaCall);
                                 std::string coreFieldOwner = coreFieldBorrow
-                                    ? (rightNV.BorrowedUniqueField.empty()
+                                    ? (rightNV.RareFields.get().BorrowedUniqueField.empty()
                                         ? DescribeUniqueFieldAccess(rightNV)
-                                        : rightNV.BorrowedUniqueField.get())
+                                        : rightNV.RareFields.get().BorrowedUniqueField)
                                     : std::string();
                                     auto* uniqueStorage = rightNV.Storage;
                                     if (uniqueStorage == nullptr)
@@ -17173,7 +17236,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                     rightNV.IsBorrowed = !movingUnique;
                                     rightNV.BorrowedOrigin.mut() = movingUnique ? std::string() : rightNV.CallerName.get();
                                     if (coreFieldBorrow)
-                                        rightNV.BorrowedUniqueField = coreFieldOwner;
+                                        rightNV.RareFields.mut().BorrowedUniqueField = coreFieldOwner;
                                     rightNV.Primary = right;
                                     rightNV.Storage = nullptr;
                                     rightNV.BaseType = right->getType();
@@ -17228,9 +17291,9 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 srcMovableTempField = rightNV.MovableTempField
                                     && !rightNV.TypeAndValue.Pointer
                                     && compiler->IsOwningValueType(rightNV.TypeAndValue.TypeName);
-                                srcMoveTempStructAlloca = rightNV.MoveTempStructAlloca;
-                                srcMoveTempStructType = rightNV.MoveTempStructType;
-                                srcMoveTempFieldIndex = rightNV.MoveTempFieldIndex;
+                                srcMoveTempStructAlloca = rightNV.RarePtrs.get().MoveTempStructAlloca;
+                                srcMoveTempStructType = rightNV.RarePtrs.get().MoveTempStructType;
+                                srcMoveTempFieldIndex = rightNV.RarePtrs.get().MoveTempFieldIndex;
                                 srcTernaryTempAlreadyRegistered = rightNV.TernaryTempAlreadyRegistered;
                                 // Binding an owning field of a NON-move (alias) temp to a local REJECTED: its
                                 // buffer is owned elsewhere and would be freed out from under the local.
@@ -17298,11 +17361,12 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                         declaratorName, assignmentExpression);
                                 }
                                 auto sourceType = rightNV.TypeAndValue;
-                                if (sourceType.EnumBacking.empty())
+                                if (sourceType.Rare.get().EnumBacking.empty())
                                     if (const std::string enumKey =
                                             compiler->ResolveEnumTypeName(sourceType.TypeName);
                                         !enumKey.empty())
-                                        sourceType.EnumBacking = compiler->GetEnumBackingType(enumKey);
+                                        sourceType.Rare.assign(&LLVMBackend::TypeAndValue::RareFieldGroup::EnumBacking,
+                                            compiler->GetEnumBackingType(enumKey));
                                 srcIsUnsigned = sourceType.IsUnsignedInteger() != -1;
                                 genericFuncCallerName = rightNV.CallerName;
                                 // A copy of a holder carrying a bonded closure escapes the tracking:
@@ -17314,7 +17378,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 srcBorrowedOrigin = rightNV.BorrowedOrigin.empty()
                                     ? rightNV.CallerName
                                     : rightNV.BorrowedOrigin;
-                                srcBorrowedUniqueField = rightNV.BorrowedUniqueField;
+                                srcBorrowedUniqueField = rightNV.RareFields.get().BorrowedUniqueField;
                                 srcBorrowedUniqueFieldViaCall = rightNV.BorrowedUniqueFieldViaCall;
                                 srcBorrowedField = rightNV.FieldName;
                                 srcFieldPathNV.OwningStructName = rightNV.OwningStructName;
@@ -17355,8 +17419,9 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 srcFieldPathNV.TypeAndValue.ElemPointer = rightNV.TypeAndValue.ElemPointer;
                                 srcFieldPathNV.TypeAndValue.IsMove = rightNV.TypeAndValue.IsMove;
                                 srcFieldPathNV.IsExplicitMove = rightNV.IsExplicitMove;
-                                srcFieldPathNV.TypeAndValue.ParentVariableName =
-                                    rightNV.TypeAndValue.ParentVariableName;
+                                if (rightNV.TypeAndValue.Rare.engaged() || srcFieldPathNV.TypeAndValue.Rare.engaged())
+                                    srcFieldPathNV.TypeAndValue.Rare.mut().ParentVariableName =
+                                        rightNV.TypeAndValue.Rare.get().ParentVariableName;
                                 // Trap B: a plain copy of a `unique` field does not null the field, so the
                                 // field's synthesized destructor still frees the pointee. Treat the local as
                                 // a borrow of the field, which routes a later `delete` into the existing
@@ -17430,7 +17495,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                     const auto* srcBind = compiler->FindVariableByStorage(rightNV.Storage);
                                     // An owner moved out earlier in THIS block is null: its copy borrows nothing.
                                     const bool srcMovedOutHere = srcBind != nullptr && srcBind->ExplicitlyMovedNull
-                                        && srcBind->ExplicitNullBlock == compiler->builder->GetInsertBlock();
+                                        && srcBind->RarePtrs.get().ExplicitNullBlock == compiler->builder->GetInsertBlock();
                                     if (srcBind != nullptr && srcBind->IsOwning && !srcMovedOutHere)
                                     {
                                         srcBorrowsOwningLocal = true;
@@ -17443,11 +17508,11 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                     // source was rebound since - then its declaration fact is stale.
                                     else if (srcBind != nullptr && srcBind->BorrowsOwningLocal
                                              && !srcBind->PointerRebound
-                                             && !srcBind->OwningLocalOrigin.empty())
+                                             && !srcBind->RareFields.get().OwningLocalOrigin.empty())
                                     {
                                         srcBorrowsOwningLocal = true;
-                                        srcOwningLocalOrigin = srcBind->OwningLocalOrigin;
-                                        srcOwningLocalStorage = srcBind->OwningLocalStorage;
+                                        srcOwningLocalOrigin = srcBind->RareFields.get().OwningLocalOrigin;
+                                        srcOwningLocalStorage = srcBind->RarePtrs.get().OwningLocalStorage;
                                         srcOwningLocalBorrowAfterRebind =
                                             srcBind->OwningLocalBorrowAfterRebind;
                                     }
@@ -17461,7 +17526,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 srcInferredVolatileMask = rightNV.TypeAndValue.CxxVolatileMask;
                                 if (rightNV.TypeAndValue.IsFunctionPointer
                                     && rightNV.TypeAndValue.TypeName != "__closure_fat_ptr"
-                                    && !rightNV.TypeAndValue.FuncPtrReturnTypeName.empty())
+                                    && !rightNV.TypeAndValue.Rare.get().FuncPtrReturnTypeName.empty())
                                 {
                                     srcThinFnPtr = rightNV.TypeAndValue;
                                     srcThinFnPtr->TypeName = "__c_fn_ptr";
@@ -17496,7 +17561,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                     && rightNV.TypeAndValue.Pointer;
                                 srcCxxNullptrT = rightNV.TypeAndValue.IsCxxNullptrT;
                                 srcConstArraySize = rightNV.TypeAndValue.ConstArraySize;
-                                srcConstInnerDimensions = rightNV.TypeAndValue.ConstInnerDimensions;
+                                srcConstInnerDimensions = rightNV.TypeAndValue.Rare.get().ConstInnerDimensions;
                                 srcIsArrayView = rightNV.TypeAndValue.IsArrayView;
                                 srcIsArrayRow = srcConstArraySize == 0 && srcConstInnerDimensions.size() == 1
                                     && !srcIsArrayView
@@ -17505,7 +17570,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 srcIsArrayShaped = srcConstArraySize > 0 || srcIsArrayView;
                                 srcStorage = rightNV.Storage;
                                 srcIsViewElem = rightNV.IsViewElement;
-                                srcUnionFieldType = rightNV.UnionFieldType;
+                                srcUnionFieldType = rightNV.RarePtrs.get().UnionFieldType;
                                 srcBaseType = rightNV.BaseType;
                                 srcPrimary = rightNV.Primary;
                                 srcIsMove = rightNV.TypeAndValue.IsMove || srcMovableTempField;
@@ -17518,15 +17583,15 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 srcBorrowsOwnedElement = rightNV.TypeAndValue.IsBorrowOfAliasElement
                                     || coreUniqueElementBorrow;
                                 srcElementExternallyOwned = rightNV.TypeAndValue.IsBorrowOfAliasElement;
-                                srcOwnedElementContainer = rightNV.TypeAndValue.ParentVariableName.empty()
-                                    ? rightNV.CallerName : rightNV.TypeAndValue.ParentVariableName;
+                                srcOwnedElementContainer = rightNV.TypeAndValue.Rare.get().ParentVariableName.empty()
+                                    ? rightNV.CallerName.get() : rightNV.TypeAndValue.Rare.get().ParentVariableName;
                                 // A `?:` join that reads a container-owned element carries the fact on
                                 // the NamedVariable (no source binding or unique type names it here).
                                 if (rightNV.BorrowsOwnedElement)
                                 {
                                     srcBorrowsOwnedElement = true;
                                     srcElementExternallyOwned = rightNV.BorrowedElementExternallyOwned;
-                                    srcOwnedElementContainer = rightNV.OwnedElementContainer;
+                                    srcOwnedElementContainer = rightNV.RareFields.get().OwnedElementContainer;
                                 }
                                 // One hop off a source BINDING that already borrows the element: the
                                 // flags above read the ACCESSOR result, so a plain copy carried none.
@@ -17543,7 +17608,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                     {
                                         srcBorrowsOwnedElement = true;
                                         srcElementExternallyOwned = elemBind->BorrowedElementExternallyOwned;
-                                        srcOwnedElementContainer = elemBind->OwnedElementContainer;
+                                        srcOwnedElementContainer = elemBind->RareFields.get().OwnedElementContainer;
                                     }
                                 }
                                 // Alias if the RHS is an `alias` call result OR a read of an
@@ -17619,9 +17684,9 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 rhsIsThinFnPtr = rhsFnSig.IsFunctionPointer && rhsFnSig.IsThinFnPtr();
                                 rhsIsPointer = rightNV.TypeAndValue.Pointer;
                                 rhsIsNullMacro = rightNV.IsCxxMacroGlobal && rightNV.IsCxxNullIntegerMacro;
-                                rhsFuncPtrParams = rhsFnSig.FuncPtrParams;
-                                rhsLambdaCaptureNames = rightNV.LambdaCaptureNames;
-                                rhsLambdaReferenceCaptureNames = rightNV.LambdaReferenceCaptureNames;
+                                rhsFuncPtrParams = rhsFnSig.Rare.get().FuncPtrParams;
+                                rhsLambdaCaptureNames = rightNV.RareFields.get().LambdaCaptureNames;
+                                rhsLambdaReferenceCaptureNames = rightNV.RareFields.get().LambdaReferenceCaptureNames;
                                 RejectLambdaReferenceCaptureEscape(
                                     isStaticLocal, rightNV, assignmentExpression);
                                 // int[] v = rawIntPtr; is the laundering door - reject it.
@@ -17678,7 +17743,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                             }
                             // Bare 'function' type inference: infer signature from the assigned function value.
                             if (right && declaredFuncSlotSig.IsFunctionPointer
-                                && declaredFuncSlotSig.FuncPtrReturnTypeName.empty())
+                                && declaredFuncSlotSig.Rare.get().FuncPtrReturnTypeName.empty())
                             {
                                 std::string funcName = !genericFuncCallerName.empty()
                                     ? genericFuncCallerName : right->getName().str();
@@ -17698,7 +17763,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                     inferred = trueSig;
                                     haveInferred = true;
                                 }
-                                else if (rhsIsFuncPtr && !rhsFnSig.FuncPtrReturnTypeName.empty())
+                                else if (rhsIsFuncPtr && !rhsFnSig.Rare.get().FuncPtrReturnTypeName.empty())
                                 {
                                     // A function-pointer variable, parameter, field or call result: its declared signature.
                                     inferred = rhsFnSig;
@@ -17711,20 +17776,25 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 }
                                 if (haveInferred && inferred.IsFunctionPointer)
                                 {
-                                    typeAndValue.FuncPtrReturnTypeName = inferred.FuncPtrReturnTypeName;
+                                    if (inferred.Rare.engaged() || typeAndValue.Rare.engaged())
+                                        typeAndValue.Rare.mut().FuncPtrReturnTypeName = inferred.Rare.get().FuncPtrReturnTypeName;
                                     typeAndValue.FuncPtrReturnPointer = inferred.FuncPtrReturnPointer;
                                     typeAndValue.FuncPtrReturnOwned = inferred.FuncPtrReturnOwned;
                                     typeAndValue.FuncPtrReturnAlias = inferred.FuncPtrReturnAlias;
-                                    typeAndValue.FuncPtrReturnAliasSpelling =
-                                        inferred.FuncPtrReturnAliasSpelling;
+                                    if (inferred.Rare.engaged() || typeAndValue.Rare.engaged())
+                                        typeAndValue.Rare.mut().FuncPtrReturnAliasSpelling =
+                                            inferred.Rare.get().FuncPtrReturnAliasSpelling;
                                     typeAndValue.FuncPtrReturnHasStrippedInnerDimensions =
                                         inferred.FuncPtrReturnHasStrippedInnerDimensions;
                                     typeAndValue.FuncPtrVariadic = inferred.FuncPtrVariadic;
                                     typeAndValue.FuncPtrNoPrototype = inferred.FuncPtrNoPrototype;
                                     typeAndValue.FuncPtrReturnPointerDepth = inferred.FuncPtrReturnPointerDepth;
                                     typeAndValue.FuncPtrReturnConstMask = inferred.FuncPtrReturnConstMask;
-                                    typeAndValue.FuncPtrReturnResolvedKey = inferred.FuncPtrReturnResolvedKey;
-                                    typeAndValue.FuncPtrParams = inferred.FuncPtrParams;
+                                    if (inferred.Rare.engaged() || typeAndValue.Rare.engaged())
+                                    {
+                                        typeAndValue.Rare.mut().FuncPtrReturnResolvedKey = inferred.Rare.get().FuncPtrReturnResolvedKey;
+                                        typeAndValue.Rare.mut().FuncPtrParams = inferred.Rare.get().FuncPtrParams;
+                                    }
                                 }
                             }
                             if (typeAndValue.IsFunctionPointer)
@@ -17743,10 +17813,10 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 // loads to a Value and must shadow the global function, not be replaced.
                                 std::string funcName = !genericFuncCallerName.empty()
                                     ? genericFuncCallerName : right->getName().str();
-                                int expectedParams = (int)declaredFuncSlotSig.FuncPtrParams.size();
+                                int expectedParams = (int)declaredFuncSlotSig.Rare.get().FuncPtrParams.size();
                                 if (llvm::isa<llvm::Function>(right))
                                     if (auto* correctFn = compiler->GetFunctionForFuncPtr(funcName,
-                                            expectedParams, &declaredFuncSlotSig.FuncPtrParams.get(),
+                                            expectedParams, &declaredFuncSlotSig.Rare.get().FuncPtrParams,
                                             &declaredFuncSlotSig, /*compareReturnOwnership*/ false))
                                         right = correctFn;
                                 if (auto* fn = llvm::dyn_cast<llvm::Function>(right))
@@ -17786,10 +17856,10 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                             // the RHS parses to an empty namedVar with CallerName set to the mangled function name.
                             if (!right && declaredFuncSlotSig.IsFunctionPointer && !genericFuncCallerName.empty())
                             {
-                                int expectedParams = (int)declaredFuncSlotSig.FuncPtrParams.size();
+                                int expectedParams = (int)declaredFuncSlotSig.Rare.get().FuncPtrParams.size();
                                 llvm::Function* genericFn = compiler->GetFunctionForFuncPtr(
                                     genericFuncCallerName, expectedParams,
-                                    &declaredFuncSlotSig.FuncPtrParams.get(), &declaredFuncSlotSig,
+                                    &declaredFuncSlotSig.Rare.get().FuncPtrParams, &declaredFuncSlotSig,
                                     /*compareReturnOwnership*/ false);
                                 if (genericFn)
                                 {
@@ -17942,7 +18012,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                         boundNamedFnName, boundNamedFn);
                                     if (named.IsFunctionPointer)
                                     {
-                                        AdoptInferredParamSinks(typeAndValue, named.FuncPtrParams);
+                                        AdoptInferredParamSinks(typeAndValue, named.Rare.get().FuncPtrParams);
                                         typeAndValue.FuncPtrReturnOwned = named.FuncPtrReturnOwned;
                                     }
                                 }
@@ -17964,16 +18034,16 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 // T250: `unique T* owner = raw = new T();` takes the inner local slot as
                                 // its source, exactly as `unique T* owner = raw;` does (the slot owns it).
                                 if (initializerSourceNV.IsBorrowed
-                                    && initializerSourceNV.ChainedAssignSlot != nullptr
+                                    && initializerSourceNV.RarePtrs.get().ChainedAssignSlot != nullptr
                                     && IsChainedAssignmentShape(assignmentExpression))
                                 {
                                     const auto* slotVar = compiler->FindVariableByStorage(
-                                        initializerSourceNV.ChainedAssignSlot);
+                                        initializerSourceNV.RarePtrs.get().ChainedAssignSlot);
                                     if (slotVar != nullptr && compiler->ChainSlotReadsAsNamed(
                                             *slotVar, initializerSourceNV.Primary))
                                     {
                                         const auto chainPrimary = initializerSourceNV.Primary;
-                                        const std::string slotName = initializerSourceNV.ChainedAssignName;
+                                        const std::string slotName = initializerSourceNV.RareFields.get().ChainedAssignName;
                                         initializerSourceNV = *slotVar;
                                         initializerSourceNV.CallerName = slotName;
                                         initializerSourceNV.Primary = slotVar->IsOwning
@@ -18203,7 +18273,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                             // stored aggregate, so a per-element memcpy would hide a null element.
                             auto elemTypeAndValue = typeAndValue;
                             elemTypeAndValue.ConstArraySize = 0;
-                            elemTypeAndValue.ConstInnerDimensions.clear();
+                            if (elemTypeAndValue.Rare.engaged()) elemTypeAndValue.Rare.mut().ConstInnerDimensions.clear();
                             if (auto* elemConst = TryFoldGlobalDefaultConstruction(elemTypeAndValue))
                                 right = SplatConstantOverFixedArray(
                                     elemConst, compiler->GetType(typeAndValue));
@@ -18513,20 +18583,23 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                     typeAndValue.IsFunctionPointer = true;
                     typeAndValue.TypeName = "__c_fn_ptr";
                     typeAndValue.Pointer = false;
-                    typeAndValue.FuncPtrReturnTypeName = srcThinFnPtr->FuncPtrReturnTypeName;
+                    if (srcThinFnPtr->Rare.engaged() || typeAndValue.Rare.engaged())
+                    {
+                    typeAndValue.Rare.mut().FuncPtrReturnTypeName = srcThinFnPtr->Rare.get().FuncPtrReturnTypeName;
                     typeAndValue.FuncPtrReturnPointer = srcThinFnPtr->FuncPtrReturnPointer;
                     typeAndValue.FuncPtrReturnOwned = srcThinFnPtr->FuncPtrReturnOwned;
                     typeAndValue.FuncPtrReturnAlias = srcThinFnPtr->FuncPtrReturnAlias;
-                    typeAndValue.FuncPtrReturnAliasSpelling =
-                        srcThinFnPtr->FuncPtrReturnAliasSpelling;
+                    typeAndValue.Rare.mut().FuncPtrReturnAliasSpelling =
+                        srcThinFnPtr->Rare.get().FuncPtrReturnAliasSpelling;
                     typeAndValue.FuncPtrReturnHasStrippedInnerDimensions =
                         srcThinFnPtr->FuncPtrReturnHasStrippedInnerDimensions;
                     typeAndValue.FuncPtrReturnPointerDepth = srcThinFnPtr->FuncPtrReturnPointerDepth;
                     typeAndValue.FuncPtrReturnConstMask = srcThinFnPtr->FuncPtrReturnConstMask;
-                    typeAndValue.FuncPtrReturnResolvedKey = srcThinFnPtr->FuncPtrReturnResolvedKey;
+                    typeAndValue.Rare.mut().FuncPtrReturnResolvedKey = srcThinFnPtr->Rare.get().FuncPtrReturnResolvedKey;
                     typeAndValue.FuncPtrVariadic = srcThinFnPtr->FuncPtrVariadic;
                     typeAndValue.FuncPtrNoPrototype = srcThinFnPtr->FuncPtrNoPrototype;
-                    typeAndValue.FuncPtrParams = srcThinFnPtr->FuncPtrParams;
+                    typeAndValue.Rare.mut().FuncPtrParams = srcThinFnPtr->Rare.get().FuncPtrParams;
+                    }
                 }
                 else if (typeAndValue.TypeName == "auto" && right != nullptr && srcClosureFnPtr)
                 {
@@ -18535,20 +18608,23 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                     typeAndValue.IsFunctionPointer = true;
                     typeAndValue.TypeName = "__closure_fat_ptr";
                     typeAndValue.Pointer = false;
-                    typeAndValue.FuncPtrReturnTypeName = srcClosureFnPtr->FuncPtrReturnTypeName;
+                    if (srcClosureFnPtr->Rare.engaged() || typeAndValue.Rare.engaged())
+                    {
+                    typeAndValue.Rare.mut().FuncPtrReturnTypeName = srcClosureFnPtr->Rare.get().FuncPtrReturnTypeName;
                     typeAndValue.FuncPtrReturnPointer = srcClosureFnPtr->FuncPtrReturnPointer;
                     typeAndValue.FuncPtrReturnOwned = srcClosureFnPtr->FuncPtrReturnOwned;
                     typeAndValue.FuncPtrReturnAlias = srcClosureFnPtr->FuncPtrReturnAlias;
-                    typeAndValue.FuncPtrReturnAliasSpelling =
-                        srcClosureFnPtr->FuncPtrReturnAliasSpelling;
+                    typeAndValue.Rare.mut().FuncPtrReturnAliasSpelling =
+                        srcClosureFnPtr->Rare.get().FuncPtrReturnAliasSpelling;
                     typeAndValue.FuncPtrReturnHasStrippedInnerDimensions =
                         srcClosureFnPtr->FuncPtrReturnHasStrippedInnerDimensions;
                     typeAndValue.FuncPtrReturnPointerDepth = srcClosureFnPtr->FuncPtrReturnPointerDepth;
                     typeAndValue.FuncPtrReturnConstMask = srcClosureFnPtr->FuncPtrReturnConstMask;
-                    typeAndValue.FuncPtrReturnResolvedKey = srcClosureFnPtr->FuncPtrReturnResolvedKey;
+                    typeAndValue.Rare.mut().FuncPtrReturnResolvedKey = srcClosureFnPtr->Rare.get().FuncPtrReturnResolvedKey;
                     typeAndValue.FuncPtrVariadic = srcClosureFnPtr->FuncPtrVariadic;
                     typeAndValue.FuncPtrNoPrototype = srcClosureFnPtr->FuncPtrNoPrototype;
-                    typeAndValue.FuncPtrParams = srcClosureFnPtr->FuncPtrParams;
+                    typeAndValue.Rare.mut().FuncPtrParams = srcClosureFnPtr->Rare.get().FuncPtrParams;
+                    }
                 }
                 else if (typeAndValue.TypeName == "auto" && right != nullptr
                     && haveInitializerSourceNV
@@ -18851,7 +18927,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                         && !typeAndValue.Pointer && !typeAndValue.ElemPointer
                         && !typeAndValue.IsArrayView && !typeAndValue.IsAlias
                         && typeAndValue.ConstArraySize == 0
-                        && typeAndValue.ConstInnerDimensions.empty()
+                        && typeAndValue.Rare.get().ConstInnerDimensions.empty()
                         && globalBraceList != nullptr && !globalBraceList->fieldInit().empty()
                         && compiler->IsForeignCxxAggregateClass(typeAndValue.TypeName)
                         && HasForeignCxxAggregateReferenceMember(typeAndValue.TypeName, direct);
@@ -19097,7 +19173,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                         && initializer->assignmentExpression() != nullptr
                         && LeadingUnaryOperator(initializer->assignmentExpression()) == "*"
                         && (initializerSourceNV.TypeAndValue.IsFunctionPointer
-                            || !initializerSourceNV.TypeAndValue.FuncPtrReturnTypeName.empty()
+                            || !initializerSourceNV.TypeAndValue.Rare.get().FuncPtrReturnTypeName.empty()
                             || initializerSourceNV.TypeAndValue.TypeName == "__c_fn_ptr")
                         && !initializerSourceNV.TypeAndValue.Pointer
                         && !initializerSourceNV.TypeAndValue.IsCxxRefToPointer
@@ -19111,7 +19187,7 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                     const bool functionAliasLocal = !global_scope && !isStaticLocal && alloc != nullptr
                         && typeAndValue.IsAlias && haveInitializerSourceNV
                         && (typeAndValue.IsFunctionPointer
-                            || !typeAndValue.FuncPtrReturnTypeName.empty()
+                            || !typeAndValue.Rare.get().FuncPtrReturnTypeName.empty()
                             || typeAndValue.TypeName == "__c_fn_ptr");
                     const bool referenceLvalueSource = functionAliasLocal
                         && compiler->IsCxxFunctionReferenceLvalue(initializerSourceNV);
@@ -19264,8 +19340,10 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                     if (typeAndValue.IsFunctionPointer)
                     {
                         auto& local = compiler->GetOrCreateStackVariable(name);
-                        local.LambdaCaptureNames = rhsLambdaCaptureNames;
-                        local.LambdaReferenceCaptureNames = rhsLambdaReferenceCaptureNames;
+                        if (!rhsLambdaCaptureNames.empty())
+                            local.RareFields.mut().LambdaCaptureNames = rhsLambdaCaptureNames;
+                        if (!rhsLambdaReferenceCaptureNames.empty())
+                            local.RareFields.mut().LambdaReferenceCaptureNames = rhsLambdaReferenceCaptureNames;
                     }
 
                     /*
@@ -20298,12 +20376,12 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                             // A run-time owner flag, false while the local borrows: a rebind on any
                             // path sets it, so scope exit frees the new value and never the borrow.
                             if (!adoptedAliasReturnTemp && nv.IsAliasReturnBorrow
-                                && nv.ConditionalDropFlag == nullptr)
+                                && nv.RarePtrs.get().ConditionalDropFlag == nullptr)
                             {
-                                nv.ConditionalDropFlag = compiler->AllocaAtEntry(
+                                nv.RarePtrs.mut().ConditionalDropFlag = compiler->AllocaAtEntry(
                                     compiler->builder->getInt1Ty(), nullptr, "aliasret.local.rebound");
                                 compiler->builder->CreateStore(compiler->builder->getInt1(false),
-                                                               nv.ConditionalDropFlag);
+                                                               nv.RarePtrs.get().ConditionalDropFlag);
                             }
                             LLVMBackend::NamedVariable originSource;
                             originSource.Storage = srcStorage;
@@ -20665,9 +20743,11 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                 && StackCharBufferOutlives(initializerSourceNV, local))
                                 RejectStackCharBufferEscape(initializerSourceNV, initDecl);
                             local.StackCharBufferBorrow = true;
-                            local.StackCharBufferSource = initializerSourceNV.StackCharBufferSource.empty()
-                                ? initializerSourceNV.CallerName
-                                : initializerSourceNV.StackCharBufferSource;
+                            const std::string stackSource = initializerSourceNV.RareFields.get().StackCharBufferSource.empty()
+                                ? initializerSourceNV.CallerName.get()
+                                : initializerSourceNV.RareFields.get().StackCharBufferSource;
+                            if (!stackSource.empty()) local.RareFields.mut().StackCharBufferSource = stackSource;
+                            else if (local.RareFields.engaged()) local.RareFields.mut().StackCharBufferSource.clear();
                             local.StackCharBufferScopeDepth = initializerSourceNV.StackCharBufferScopeDepth;
                         }
                         // A channel the value-identity gate rejected is stale (a `new` from an argument
@@ -20753,10 +20833,12 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                             auto& nv = compiler->GetOrCreateStackVariable(name);
                             nv.IsBonded = true;
                             nv.BondByAddress = compiler->lastCallBondByAddress;
-                            nv.BondedSources = compiler->lastCallBondedSources;
-                            nv.BondDeclBlock = compiler->builder->GetInsertBlock();
-                            nv.BondDeclFunction = nv.BondDeclBlock != nullptr
-                                ? nv.BondDeclBlock->getParent() : nullptr;
+                            if (!compiler->lastCallBondedSources.empty())
+                                nv.RareFields.mut().BondedSources = compiler->lastCallBondedSources;
+                            else if (nv.RareFields.engaged()) nv.RareFields.mut().BondedSources.clear();
+                            nv.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::BondDeclBlock, compiler->builder->GetInsertBlock());
+                            nv.RarePtrs.mut().BondDeclFunction = nv.RarePtrs.mut().BondDeclBlock != nullptr
+                                ? nv.RarePtrs.get().BondDeclBlock->getParent() : nullptr;
                             compiler->lastCallIsBonded = false;
                             compiler->lastCallBondByAddress = false;
                             compiler->lastCallBondedSources.clear();
@@ -20769,15 +20851,16 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                             auto& nv = compiler->GetOrCreateStackVariable(name);
                             nv.IsBonded = true;
                             nv.BondByAddress = initializerSourceNV.BondByAddress;
-                            nv.BondedSources = initializerSourceNV.BondedSources;
-                            nv.BondDeclBlock = compiler->builder->GetInsertBlock();
-                            nv.BondDeclFunction = nv.BondDeclBlock != nullptr
-                                ? nv.BondDeclBlock->getParent() : nullptr;
+                            if (initializerSourceNV.RareFields.engaged() || nv.RareFields.engaged())
+                                nv.RareFields.mut().BondedSources = initializerSourceNV.RareFields.get().BondedSources;
+                            nv.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::BondDeclBlock, compiler->builder->GetInsertBlock());
+                            nv.RarePtrs.mut().BondDeclFunction = nv.RarePtrs.mut().BondDeclBlock != nullptr
+                                ? nv.RarePtrs.get().BondDeclBlock->getParent() : nullptr;
                         }
 
-                        if (haveInitializerSourceNV && !initializerSourceNV.CxxClosureLenders.empty())
-                            compiler->GetOrCreateStackVariable(name).CxxClosureLenders =
-                                initializerSourceNV.CxxClosureLenders;
+                        if (haveInitializerSourceNV && !initializerSourceNV.RareFields.get().CxxClosureLenders.empty())
+                            compiler->GetOrCreateStackVariable(name).RareFields.mut().CxxClosureLenders =
+                                initializerSourceNV.RareFields.get().CxxClosureLenders;
 
                         // Propagate borrow: if the RHS is a borrowed pointer (non-move param or
                         // a local that already aliases one, possibly via cast), this local also
@@ -20790,7 +20873,8 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                             {
                                 nv.IsBorrowed = true;
                                 nv.BorrowedOrigin = srcBorrowedOrigin;
-                                nv.BorrowedUniqueField = srcBorrowedUniqueField;
+                                if (!srcBorrowedUniqueField.empty() || nv.RareFields.engaged())
+                                    nv.RareFields.mut().BorrowedUniqueField = srcBorrowedUniqueField;
                                 nv.BorrowedUniqueFieldViaCall = srcBorrowedUniqueFieldViaCall;
                                 nv.BorrowedThroughField = !srcBorrowedField.empty();
                             }
@@ -20806,8 +20890,9 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                             if (!nv.IsOwning && !nv.IsNewAllocated)
                             {
                                 nv.BorrowsOwningLocal = true;
-                                nv.OwningLocalOrigin = srcOwningLocalOrigin;
-                                nv.OwningLocalStorage = srcOwningLocalStorage;
+                                if (!srcOwningLocalOrigin.empty() || nv.RareFields.engaged())
+                                    nv.RareFields.mut().OwningLocalOrigin = srcOwningLocalOrigin;
+                                nv.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::OwningLocalStorage, srcOwningLocalStorage);
                                 nv.OwningLocalBorrowAfterRebind =
                                     srcOwningLocalBorrowAfterRebind;
                             }
@@ -20841,8 +20926,8 @@ std::vector<std::pair<std::string, llvm::AllocaInst*>> MainListener::ParseDeclar
                                     && !nv.BorrowsOwningLocal && !nv.BorrowsOwnedElement)
                                 {
                                     nv.JoinKeepsOwner = true;
-                                    nv.JoinKeepsOwnerSource = joinOwner;
-                                    nv.JoinKeepsOwnerSlots = joinSlots;
+                                    nv.RareFields.mut().JoinKeepsOwnerSource = joinOwner;
+                                    nv.RareFields.mut().JoinKeepsOwnerSlots = joinSlots;
                                 }
                             }
                         }
@@ -21333,18 +21418,18 @@ void MainListener::RejectBorrowIntoUniqueField(const LLVMBackend::NamedVariable&
                                      const std::string& fieldDesc,
                                      antlr4::ParserRuleContext* ctx) {
         std::string src = rightNV.CallerName.empty() ? rightNV.BorrowedOrigin : rightNV.CallerName;
-        std::string origin = !rightNV.BorrowedUniqueField.empty()
-            ? rightNV.BorrowedUniqueField.get()
+        std::string origin = !rightNV.RareFields.get().BorrowedUniqueField.empty()
+            ? rightNV.RareFields.get().BorrowedUniqueField
             : (rightNV.BorrowedOrigin.get().empty() ? src : rightNV.BorrowedOrigin.get());
         // The borrow aliases another `unique` field, so the source field's synthesized
         // destructor owns the pointee - storing it here would make two owners of one pointer.
-        if (!rightNV.BorrowedUniqueField.empty() && rightNV.BorrowedUniqueFieldViaCall)
+        if (!rightNV.RareFields.get().BorrowedUniqueField.empty() && rightNV.BorrowedUniqueFieldViaCall)
             LogErrorContext(ctx, std::format(
                 "cannot store '{}' into {} - it was returned as a borrow of unique field '{}', whose "
                 "synthesized destructor already frees it, and two 'unique' fields cannot own one "
                 "pointer. Drop 'unique' from the destination field if it only borrows.",
-                src, fieldDesc, rightNV.BorrowedUniqueField));
-        else if (!rightNV.BorrowedUniqueField.empty())
+                src, fieldDesc, rightNV.RareFields.get().BorrowedUniqueField));
+        else if (!rightNV.RareFields.get().BorrowedUniqueField.empty())
             LogErrorContext(ctx, std::format(
                 "cannot store '{}' into {} - it aliases '{}', a unique field whose synthesized "
                 "destructor already frees it, and two 'unique' fields cannot own one pointer. "
@@ -21762,7 +21847,7 @@ bool MainListener::ShouldBorrowPlainPointerBinding(
             || source.FromOwningTempField || !source.FieldName.empty()
             || source.IsElementAccess || !source.OwningStructName.empty()
             || !source.FieldPathText.empty()
-            || !source.TypeAndValue.ParentVariableName.empty())
+            || !source.TypeAndValue.Rare.get().ParentVariableName.empty())
             return false;
         if (existingDestination != nullptr
             && (existingDestination->IsOwning || existingDestination->IsNewAllocated
@@ -21813,7 +21898,7 @@ bool MainListener::TransferPointerOwnershipOnStore(
             && !llvm::isa<llvm::GlobalVariable>(destination))
         {
             // Fetch the live RefCountStorage (rightNV is a copy; look up the actual NV).
-            llvm::Value* refAlloca = rightNV.RefCountStorage;
+            llvm::Value* refAlloca = rightNV.RarePtrs.get().RefCountStorage;
             if (refAlloca == nullptr)
             {
                 // First escape: emit the refcount alloca at function entry (initialized to 1).
@@ -21920,7 +22005,7 @@ llvm::Value* MainListener::CloneClosureFromNamedSource(
         cloneArg.BaseType = closureTy;
         // A union member's Storage is the union alloca, so a type-inferred load off it reads the
         // whole union; hand the copy a value loaded with the closure type instead.
-        if (rightNV.UnionFieldType != nullptr)
+        if (rightNV.RarePtrs.get().UnionFieldType != nullptr)
             cloneArg.Primary = compiler->CreateLoad(cloneArg.BaseType, rightNV.Storage);
         else if (llvm::isa<llvm::AllocaInst>(rightNV.Storage)
             || llvm::isa<llvm::GlobalVariable>(rightNV.Storage)
@@ -22758,7 +22843,8 @@ void MainListener::ApplyCallResultBorrowProvenance(LLVMBackend* compiler,
         if (fieldBorrow == nullptr) return;
         nv.IsBorrowed = true;
         nv.BorrowedOrigin = fieldBorrow->FieldOwner;
-        nv.BorrowedUniqueField = fieldBorrow->FieldOwner;
+        if (!fieldBorrow->FieldOwner.empty() || nv.RareFields.engaged())
+            nv.RareFields.mut().BorrowedUniqueField = fieldBorrow->FieldOwner;
         nv.BorrowedUniqueFieldViaCall = true;
     }
 
@@ -22778,8 +22864,8 @@ bool MainListener::BorrowAdoptionIsUnsound(LLVMBackend* compiler,
 void MainListener::RecordAliasBorrowDeclBlock(LLVMBackend* compiler,
         LLVMBackend::NamedVariable& nv) {
         auto* here = compiler->builder != nullptr ? compiler->builder->GetInsertBlock() : nullptr;
-        nv.AliasBorrowDeclBlock = here;
-        nv.AliasBorrowDeclFunction = here != nullptr ? here->getParent() : nullptr;
+        nv.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::AliasBorrowDeclBlock, here);
+        nv.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::AliasBorrowDeclFunction, here != nullptr ? here->getParent() : nullptr);
     }
 
 bool MainListener::IsAliasBorrowLocalBinding(const LLVMBackend::NamedVariable& nv) {
@@ -22803,7 +22889,7 @@ bool MainListener::DestinationIsAliasBorrowLocal(
         // A local that adopted an alias-return temp owns its old value iff its drop flag is set,
         // so the flag-gated drop-old must run.
         return IsAliasBorrowLocalBinding(destination)
-            && destination.ConditionalDropFlag == nullptr;
+            && destination.RarePtrs.get().ConditionalDropFlag == nullptr;
     }
 
 void MainListener::RetireAliasBorrowOnRebind(LLVMBackend* compiler,
@@ -22819,13 +22905,13 @@ void MainListener::RetireAliasBorrowOnRebind(LLVMBackend* compiler,
             || !IsAliasBorrowLocalBinding(*live)) return;
         // Retire ONLY when this store sits in the block the binding was declared in: every
         // path that reaches scope exit then ran it, so the local really owns what it holds.
-        if (live->AliasBorrowDeclBlock != assignmentBlock
-            || live->AliasBorrowDeclFunction != assignmentBlock->getParent())
+        if (live->RarePtrs.get().AliasBorrowDeclBlock != assignmentBlock
+            || live->RarePtrs.get().AliasBorrowDeclFunction != assignmentBlock->getParent())
             return;
         live->IsAliasBorrow = false;
         live->IsAliasReturnBorrow = false;
-        live->AliasBorrowDeclBlock = nullptr;
-        live->AliasBorrowDeclFunction = nullptr;
+        if (live->RarePtrs.engaged()) live->RarePtrs.mut().AliasBorrowDeclBlock = nullptr;
+        if (live->RarePtrs.engaged()) live->RarePtrs.mut().AliasBorrowDeclFunction = nullptr;
     }
 
 bool MainListener::RejectAliasBorrowAdoption(
@@ -23136,10 +23222,12 @@ void MainListener::CarryStackCharBufferBorrow(LLVMBackend::NamedVariable& destin
             && !(charArray && PointsIntoStackFrame(source.Storage)))
             return;
         destination.StackCharBufferBorrow = true;
-        destination.StackCharBufferSource = !source.StackCharBufferSource.empty()
-            ? source.StackCharBufferSource.get()
+        const std::string stackSource = !source.RareFields.get().StackCharBufferSource.empty()
+            ? source.RareFields.get().StackCharBufferSource
             : !source.CallerName.get().empty() ? source.CallerName.get()
             : source.TypeAndValue.VariableName;
+        if (!stackSource.empty()) destination.RareFields.mut().StackCharBufferSource = stackSource;
+        else if (destination.RareFields.engaged()) destination.RareFields.mut().StackCharBufferSource.clear();
         destination.StackCharBufferScopeDepth = source.StackCharBufferScopeDepth != 0
             ? source.StackCharBufferScopeDepth : source.DeclarationScopeDepth;
 }
@@ -23158,7 +23246,7 @@ bool MainListener::StackCharBufferOutlives(
 }
 
 std::string MainListener::StackCharBufferSource(const LLVMBackend::NamedVariable& nv) {
-        if (!nv.StackCharBufferSource.empty()) return nv.StackCharBufferSource;
+        if (!nv.RareFields.get().StackCharBufferSource.empty()) return nv.RareFields.get().StackCharBufferSource;
         if (!nv.CallerName.empty()) return nv.CallerName;
         if (!nv.TypeAndValue.VariableName.empty()) return nv.TypeAndValue.VariableName;
         return "the current stack buffer";
@@ -23327,15 +23415,15 @@ bool MainListener::CoreUniqueOwnerPathIsFrameLocal(
 
 LLVMBackend::NamedVariable MainListener::FinishAssignmentExpressionNamed(
         LLVMBackend::NamedVariable nv, bool savedOwned) {
-        if (nv.CxxRefValueType != nullptr && nv.Primary != nullptr
+        if (nv.RarePtrs.get().CxxRefValueType != nullptr && nv.Primary != nullptr
             && nv.Primary->getType()->isPointerTy()
             && declExpectedType.TypeName == nv.TypeAndValue.TypeName
             && !declExpectedType.Pointer)
         {
             nv.Storage = nv.Primary;
-            nv.BaseType = nv.CxxRefValueType;
-            nv.Primary = compilerLLVM->CreateLoad(nv.CxxRefValueType, nv.Storage);
-            nv.CxxRefValueType = nullptr;
+            nv.BaseType = nv.RarePtrs.get().CxxRefValueType;
+            nv.Primary = compilerLLVM->CreateLoad(nv.RarePtrs.get().CxxRefValueType, nv.Storage);
+            if (nv.RarePtrs.engaged()) nv.RarePtrs.mut().CxxRefValueType = nullptr;
             nv.TypeAndValue.IsAlias = false;
             nv.IsRvalue = false;
         }
@@ -23345,9 +23433,12 @@ LLVMBackend::NamedVariable MainListener::FinishAssignmentExpressionNamed(
                     && PointsIntoStackFrame(nv.Storage))))
         {
             nv.StackCharBufferBorrow = true;
-            if (nv.StackCharBufferSource.empty())
-                nv.StackCharBufferSource = !nv.CallerName.empty()
+            if (nv.RareFields.get().StackCharBufferSource.empty())
+            {
+                const std::string stackSource = !nv.CallerName.empty()
                     ? nv.CallerName.get() : nv.TypeAndValue.VariableName;
+                if (!stackSource.empty()) nv.RareFields.mut().StackCharBufferSource = stackSource;
+            }
             nv.StackCharBufferScopeDepth = nv.DeclarationScopeDepth;
         }
         if (nv.Primary != nullptr && (nv.TypeAndValue.IsAlias || nv.IsAliasBorrow))
@@ -23357,7 +23448,7 @@ LLVMBackend::NamedVariable MainListener::FinishAssignmentExpressionNamed(
         if (const auto* raw = compilerLLVM->FindRawArrayResult(nv.Primary))
         {
             nv.AllocatedByRawNewArray = !raw->IsArrayView || raw->Owns;
-            nv.RawArrayLength = raw->Count;
+            nv.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::RawArrayLength, raw->Count);
             nv.AllocAlignment = raw->AllocAlign;
             nv.IsOwning = compilerLLVM->RawArrayResultMayOwn(nv.Primary);
         }

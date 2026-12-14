@@ -242,7 +242,7 @@ std::string LLVMBackend::ResolveTypeAlias(const std::string& name) const
         // Only an owner that saved an alias frame qualifies, so a C++ or namespace path is a miss.
         if (!aggregateAliasScopes_.empty())
             if (size_t dot = name.rfind('.'); dot != std::string::npos && dot > 0 && dot + 1 < name.size()
-                && aggregateAliasMemberNames_.count(name.substr(dot + 1)) != 0)
+                && aggregateAliasMemberNames_.contains(std::string_view(name).substr(dot + 1)))
             {
                 std::string owner = name.substr(0, dot);
                 auto frame = aggregateAliasScopes_.find(owner);
@@ -267,7 +267,7 @@ bool LLVMBackend::IsGenericDerivedTypeAlias(const std::string& name) const
 
         if (!aggregateAliasScopes_.empty())
             if (size_t dot = name.rfind('.'); dot != std::string::npos && dot > 0 && dot + 1 < name.size()
-                && aggregateAliasMemberNames_.count(name.substr(dot + 1)) != 0)
+                && aggregateAliasMemberNames_.contains(std::string_view(name).substr(dot + 1)))
             {
                 const std::string member = name.substr(dot + 1);
                 std::string owner = name.substr(0, dot);
@@ -291,7 +291,7 @@ uint32_t LLVMBackend::ResolveTypeAliasConstMask(const std::string& name) const
         if (const uint32_t* found = FindFirstVisibleScoped(typeAliasConstMasks, name)) return *found;
         if (!aggregateAliasScopes_.empty())
             if (size_t dot = name.rfind('.'); dot != std::string::npos && dot > 0 && dot + 1 < name.size()
-                && aggregateAliasMemberNames_.count(name.substr(dot + 1)) != 0)
+                && aggregateAliasMemberNames_.contains(std::string_view(name).substr(dot + 1)))
             {
                 std::string owner = name.substr(0, dot);
                 auto frame = aggregateAliasScopes_.find(owner);
@@ -511,7 +511,7 @@ void LLVMBackend::SaveAggregateAliasScope(const std::string& aggregateName, bool
             return;
         aggregateAliasScopes_[aggregateName] = aliasScopeStack_.back();
         for (const auto& [alias, target] : aliasScopeStack_.back().typeAliases)
-            aggregateAliasMemberNames_.insert(alias);
+            aggregateAliasMemberNames_.emplace(alias);
         if (provisional) provisionalAggregateAliasScopes_.insert(aggregateName);
         else provisionalAggregateAliasScopes_.erase(aggregateName);
     }
@@ -1199,6 +1199,17 @@ bool LLVMBackend::HasInterface(const std::string& name) const
 
 const std::vector<LLVMBackend::InterfaceMethod>* LLVMBackend::FindInterface(const std::string& name) const
 {
+        // A bare name at file scope that no alias can rewrite resolves to itself: every scoped
+        // lookup below is root-only there and ResolveQualifiedName returns it unchanged.
+        if (currentNamespace_.empty() && name.find('.') == std::string::npos
+            && !typeAliasLeafNames_.contains(name)
+            && (cxxLazyGlobalTypedefs_.empty() || cxxLazyGlobalTypedefs_.count(name) == 0)
+            && std::none_of(aliasScopeStack_.begin(), aliasScopeStack_.end(),
+                   [&](const auto& frame) { return frame.typeAliases.count(name) != 0; }))
+        {
+            auto it = interfaceTable.find(name);
+            return it == interfaceTable.end() ? nullptr : &it->second;
+        }
         std::string resolved = ResolveInterfaceName(name);
         auto it = interfaceTable.find(resolved);
         return it == interfaceTable.end() ? nullptr : &it->second;
@@ -1494,19 +1505,20 @@ void LLVMBackend::UnpackFuncPtrSignature(const TypeAndValue& fpTV, TypeAndValue&
                                          std::vector<TypeAndValue>& params) const
 {
         ret = TypeAndValue{};
-        ret.TypeName = fpTV.FuncPtrReturnTypeName;
+        ret.TypeName = fpTV.Rare.get().FuncPtrReturnTypeName;
         ret.Pointer = fpTV.FuncPtrReturnPointer;
         ret.PointerDepth = fpTV.FuncPtrReturnPointerDepth;
         ret.ElemPointer = ret.PointerDepth >= 2;
         ret.IsMove = fpTV.FuncPtrReturnOwned;
         ret.IsAlias = fpTV.FuncPtrReturnAlias;
-        ret.FuncPtrReturnAliasSpelling = fpTV.FuncPtrReturnAliasSpelling;
+        if (fpTV.Rare.engaged() || ret.Rare.engaged())
+            ret.Rare.mut().FuncPtrReturnAliasSpelling = fpTV.Rare.get().FuncPtrReturnAliasSpelling;
         ret.FuncPtrReturnHasStrippedInnerDimensions =
             fpTV.FuncPtrReturnHasStrippedInnerDimensions;
 
         params.clear();
-        params.reserve(fpTV.FuncPtrParams.size());
-        for (const auto& p : fpTV.FuncPtrParams)
+        params.reserve(fpTV.Rare.get().FuncPtrParams.size());
+        for (const auto& p : fpTV.Rare.get().FuncPtrParams)
         {
             TypeAndValue tv;
             tv.TypeName = p.TypeName;
@@ -1860,7 +1872,7 @@ llvm::Value* LLVMBackend::WrapCFuncPtrAsFatStruct(llvm::Value* cFnPtrValue, cons
         auto* i8PtrTy = cflat_llvm::PointerTo(builder->getInt8Ty());
         // Build the C-side LLVM FunctionType from the TypeAndValue (no env arg).
         std::vector<llvm::Type*> paramTypes;
-        for (const auto& p : fpTV.FuncPtrParams)
+        for (const auto& p : fpTV.Rare.get().FuncPtrParams)
         {
             TypeAndValue pTV; pTV.TypeName = p.TypeName; pTV.Pointer = p.Pointer;
             pTV.IsMove = p.IsMove;
@@ -1869,7 +1881,7 @@ llvm::Value* LLVMBackend::WrapCFuncPtrAsFatStruct(llvm::Value* cFnPtrValue, cons
                 paramTypes.push_back(builder->getInt64Ty());
         }
         TypeAndValue retTV;
-        retTV.TypeName = fpTV.FuncPtrReturnTypeName;
+        retTV.TypeName = fpTV.Rare.get().FuncPtrReturnTypeName;
         retTV.Pointer  = fpTV.FuncPtrReturnPointer;
         retTV.IsMove   = fpTV.FuncPtrReturnOwned;
         retTV.IsAlias  = fpTV.FuncPtrReturnAlias;
@@ -1921,8 +1933,12 @@ bool LLVMBackend::ThinFnPtrUsesCAbi(const TypeAndValue& ret, const std::vector<T
         const AbiRecipe cRecipe = ComputeAbiRecipe(ret, pointerParams);
         const NarrowIntExtPolicy extPolicy = GetNarrowIntExtPolicy();
         TypeAndValue returnShape = ret;
-        if (returnShape.EnumBacking.empty() && !returnShape.TypeName.empty())
-            returnShape.EnumBacking = GetEnumBackingType(returnShape.TypeName);
+        if (returnShape.Rare.get().EnumBacking.empty() && !returnShape.TypeName.empty())
+        {
+            std::string backing = GetEnumBackingType(returnShape.TypeName);
+            if (!backing.empty() || returnShape.Rare.engaged())
+                returnShape.Rare.mut().EnumBacking = std::move(backing);
+        }
         const int returnBits = returnShape.TypeName == "bool" ? 1 : returnShape.IsInteger();
         // A narrow return needs an ABI thunk even when both signatures use the same LLVM type.
         // An alias closure signature stays on the CFlat ABI even with a narrow return.
@@ -2146,18 +2162,18 @@ llvm::Value* LLVMBackend::MakeThinFnPtrValue(llvm::Value* fn, const TypeAndValue
                 && ReturnCarriesRawArrayCount(ret))
             {
                 const TypeAndValue source = FuncPtrSigOfSymbol(*symbol);
-                bool canAdapt = source.FuncPtrParams.size() < params.size()
+                bool canAdapt = source.Rare.get().FuncPtrParams.size() < params.size()
                     && FuncPtrBindReason(source, fpTV, true).empty();
-                for (size_t i = 0; canAdapt && i < source.FuncPtrParams.size(); ++i)
-                    if (source.FuncPtrParams[i].IsMove != params[i].IsMove
-                        || (source.FuncPtrParams[i].AllocAlignValue != 0
+                for (size_t i = 0; canAdapt && i < source.Rare.get().FuncPtrParams.size(); ++i)
+                    if (source.Rare.get().FuncPtrParams[i].IsMove != params[i].IsMove
+                        || (source.Rare.get().FuncPtrParams[i].AllocAlignValue != 0
                             && params[i].AllocAlignValue != 0
-                            && source.FuncPtrParams[i].AllocAlignValue != params[i].AllocAlignValue))
+                            && source.Rare.get().FuncPtrParams[i].AllocAlignValue != params[i].AllocAlignValue))
                         canAdapt = false;
                 if (canAdapt)
                 {
                     auto* adapter = GetOrCreateThinCallableAdapter(original, fpTV,
-                        source.FuncPtrParams.size(), false);
+                        source.Rare.get().FuncPtrParams.size(), false);
                     if (adapter == nullptr)
                     {
                         LogError("cannot adapt this owned-return function to the function-pointer slot");
@@ -2253,7 +2269,7 @@ bool LLVMBackend::ClosureValueCanAdaptToSlot(const NamedVariable& value,
                 slot = *enc;
         TypeAndValue source = value.TypeAndValue;
         if (value.HasOriginalArgumentType
-            && (source.FuncPtrReturnTypeName.empty() || !source.IsFunctionPointer))
+            && (source.Rare.get().FuncPtrReturnTypeName.empty() || !source.IsFunctionPointer))
             source = value.OriginalArgumentType;
         bool namedFunction = false;
         if (auto* fn = llvm::dyn_cast_or_null<llvm::Function>(value.Primary))
@@ -2267,7 +2283,7 @@ bool LLVMBackend::ClosureValueCanAdaptToSlot(const NamedVariable& value,
         if (!source.IsFunctionPointer && !source.Pointer)
             if (const auto* enc = GetEncodedClosureType(source.TypeName))
                 source = *enc;
-        if (source.FuncPtrReturnTypeName.empty()
+        if (source.Rare.get().FuncPtrReturnTypeName.empty()
             || !FuncPtrFewerParamsCanAdapt(source, slot))
             return false;
         bool envKnownFree = value.ClosureEnvKnownFree
@@ -2291,9 +2307,9 @@ llvm::Value* LLVMBackend::AdaptClosureValueToSlot(llvm::Value* value,
                 slot = *enc;
         TypeAndValue sourceSig = source.TypeAndValue;
         if (source.HasOriginalArgumentType
-            && (sourceSig.FuncPtrReturnTypeName.empty() || !sourceSig.IsFunctionPointer))
+            && (sourceSig.Rare.get().FuncPtrReturnTypeName.empty() || !sourceSig.IsFunctionPointer))
             sourceSig = source.OriginalArgumentType;
-        if (sourceSig.FuncPtrReturnTypeName.empty() && !sourceSig.Pointer)
+        if (sourceSig.Rare.get().FuncPtrReturnTypeName.empty() && !sourceSig.Pointer)
             if (const auto* enc = GetEncodedClosureType(sourceSig.TypeName))
                 sourceSig = *enc;
         auto* namedFn = llvm::dyn_cast_or_null<llvm::Function>(value);
@@ -2306,7 +2322,7 @@ llvm::Value* LLVMBackend::AdaptClosureValueToSlot(llvm::Value* value,
         }
         if (!ClosureValueCanAdaptToSlot(source, slot))
             return value;
-        if (sourceSig.FuncPtrReturnTypeName.empty())
+        if (sourceSig.Rare.get().FuncPtrReturnTypeName.empty())
             return value;
 
         llvm::Value* innerValue = value != nullptr ? value : source.Primary;
@@ -2355,9 +2371,9 @@ llvm::Value* LLVMBackend::AdaptClosureValueToSlot(llvm::Value* value,
 
         std::vector<llvm::Value*> callArgs;
         std::vector<NamedVariable> callArgNVs;
-        callArgs.reserve(sourceSig.FuncPtrParams.size());
-        callArgNVs.reserve(sourceSig.FuncPtrParams.size());
-        for (size_t i = 0; i < sourceSig.FuncPtrParams.size(); ++i)
+        callArgs.reserve(sourceSig.Rare.get().FuncPtrParams.size());
+        callArgNVs.reserve(sourceSig.Rare.get().FuncPtrParams.size());
+        for (size_t i = 0; i < sourceSig.Rare.get().FuncPtrParams.size(); ++i)
         {
             auto arg = GetFunctionArgument(adapterParams[i].VariableName);
             auto* argValue = LoadArgStorage(arg);
@@ -2369,9 +2385,9 @@ llvm::Value* LLVMBackend::AdaptClosureValueToSlot(llvm::Value* value,
         sourceSig.TypeName = "__closure_fat_ptr";
         sourceSig.IsFunctionPointer = true;
         sourceSig.VariableName = adapterName;
-        ApplyFuncPtrSinkTransfer(adapterName, sourceSig.FuncPtrParams, callArgNVs, true);
+        ApplyFuncPtrSinkTransfer(adapterName, sourceSig.Rare.get().FuncPtrParams, callArgNVs, true);
         auto* result = CreateIndirectCall(sourceSig, inner, callArgs, &callArgNVs);
-        ApplyFuncPtrSinkTransfer(adapterName, sourceSig.FuncPtrParams, callArgNVs, false);
+        ApplyFuncPtrSinkTransfer(adapterName, sourceSig.Rare.get().FuncPtrParams, callArgNVs, false);
         CreateReturnCall(result);
         RunDeferredEndOfBodyChecks(adapter);
         if (!stackNamedVariable.empty())
@@ -2491,9 +2507,9 @@ llvm::Value* LLVMBackend::CoerceToFuncPtrReturn(llvm::Value* val, const TypeAndV
             auto overloads = functionTable.find(ResolveQualifiedName(returnNV.CallerName));
             if (overloads != functionTable.end() && overloads->second.size() > 1)
             {
-                int expectedCount = (int)retTV.FuncPtrParams.size();
+                int expectedCount = (int)retTV.Rare.get().FuncPtrParams.size();
                 if (auto* correctFn = GetFunctionForFuncPtr(returnNV.CallerName, expectedCount,
-                        &retTV.FuncPtrParams.get(), &retTV, /*compareReturnOwnership*/ true))
+                        &retTV.Rare.get().FuncPtrParams, &retTV, /*compareReturnOwnership*/ true))
                     val = correctFn;
             }
             // A single named function has no overload to re-select, but its signature is part of
@@ -2736,6 +2752,8 @@ llvm::Value* LLVMBackend::WrapBareValueAsFatStruct(llvm::Function* original)
 
 bool LLVMBackend::InterfaceInheritsFrom(const std::string& child, const std::string& parent) const
 {
+        // Most interfaces have no parents: answer those without building the walk state.
+        if (!interfaceParents.contains(child)) return false;
         std::vector<std::string> pending{ child };
         std::unordered_set<std::string> visited;
         while (!pending.empty())
@@ -3512,7 +3530,7 @@ bool LLVMBackend::TypeMayProvideInterface(const std::string& typeName, const std
 bool LLVMBackend::AnyTypeMayProvideInterface(const std::string& ifaceName) const
 {
         for (const auto& [name, sd] : dataStructures)
-            if (TypeMayProvideInterface(name, ifaceName)) return true;
+            if (StructMayProvideSomeInterface(name, sd) && TypeMayProvideInterface(name, ifaceName)) return true;
         for (const auto& [name, pd] : programTable)
             if (TypeMayProvideInterface(name, ifaceName)) return true;
         for (const auto& [name, ifaces] : scannedInterfaceImpls)
@@ -3551,7 +3569,8 @@ bool LLVMBackend::EnumerateInterfaceImplementors(const std::string& ifaceNameIn,
             if (!TypeMayProvideInterface(name, ifaceName)) return;
             if (seen.insert(name).second) out.push_back(name);
         };
-        for (const auto& [name, sd] : dataStructures)            consider(name);
+        for (const auto& [name, sd] : dataStructures)
+            if (StructMayProvideSomeInterface(name, sd)) consider(name);
         for (const auto& [name, pd] : programTable)              consider(name);
         for (const auto& [name, ifaces] : scannedInterfaceImpls) consider(name);
         // Deterministic order: the diagnostic below names implementors, and a map walk is not.
@@ -3578,7 +3597,8 @@ bool LLVMBackend::InterfaceConversionIsProvablyImpossible(const std::string& src
             sawSourceImplementor = true;
             return !TypeMayProvideInterface(name, dstIface);
         };
-        for (const auto& [name, sd] : dataStructures)         if (!consider(name)) return false;
+        for (const auto& [name, sd] : dataStructures)
+            if (StructMayProvideSomeInterface(name, sd) && !consider(name)) return false;
         for (const auto& [name, pd] : programTable)           if (!consider(name)) return false;
         for (const auto& [name, ifaces] : scannedInterfaceImpls) if (!consider(name)) return false;
         // No implementor at all means the registry cannot answer the question - stay silent.

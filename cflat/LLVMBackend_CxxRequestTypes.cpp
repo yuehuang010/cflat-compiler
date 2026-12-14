@@ -664,10 +664,10 @@ bool LLVMBackend::RequestCxxBraceConstructor(
                         {
                             bool leavesOk = true;
                             element = "{";
-                            for (size_t leaf = 0; leaf < source.CxxDirectConstructionArguments.size(); ++leaf)
+                            for (size_t leaf = 0; leaf < source.RareFields.get().CxxDirectConstructionArguments.size(); ++leaf)
                             {
                                 const std::string spelled = CxxBraceSelectorElement(
-                                    source.CxxDirectConstructionArguments[leaf], candidateElements);
+                                    source.RareFields.get().CxxDirectConstructionArguments[leaf], candidateElements);
                                 if (spelled.empty()) { leavesOk = false; break; }
                                 element += (leaf != 0 ? ", " : "") + spelled;
                             }
@@ -1192,7 +1192,7 @@ bool LLVMBackend::RequestCxxBraceConstructor(
                             const NamedVariable& source = brace->elements[element];
                             std::string inner;
                             nestedDone = source.IsCxxDirectConstruction && source.CxxDirectConstructionUsesBraces
-                                && CxxNestedBraceAggregateCall(source.CxxDirectConstructionArguments, nestedElement,
+                                && CxxNestedBraceAggregateCall(source.RareFields.get().CxxDirectConstructionArguments, nestedElement,
                                     flatParameterIndex, parameterSpellings, leaves, inner, nestedError);
                             if (nestedDone) nestedCall += (element != 0 ? ", " : "") + inner;
                         }
@@ -1238,8 +1238,8 @@ bool LLVMBackend::RequestCxxBraceConstructor(
                         rawIndex < selected->paramTypes.size() ? selected->paramTypes[rawIndex] : std::string(),
                         element));
                     const std::string param = "p" + std::to_string(flatParameterIndex++);
-                    braceCall += brace->elements[element].CxxImportedLiteral.empty()
-                    ? param : brace->elements[element].CxxImportedLiteral.get();
+                    braceCall += brace->elements[element].RareFields.get().CxxImportedLiteral.empty()
+                    ? param : brace->elements[element].RareFields.get().CxxImportedLiteral;
                 }
                 braceCall += "}";
                 callArguments.push_back(std::move(braceCall));
@@ -1523,9 +1523,9 @@ bool LLVMBackend::RequestCxxBraceConstructor(
             for (const auto& element : brace.elements)
             {
                 AddCxxFoldedOwnerGroup(element, groupIt->second, macroGroups);
-                if (element.IsCxxMacroGlobal && !element.CxxImportedLiteral.empty())
+                if (element.IsCxxMacroGlobal && !element.RareFields.get().CxxImportedLiteral.empty())
                     if (auto macroGroup = cxxConstantMacroOwnerGroup_.find(
-                            element.CxxImportedLiteral);
+                            element.RareFields.get().CxxImportedLiteral);
                         macroGroup != cxxConstantMacroOwnerGroup_.end()
                         && macroGroup->second != groupIt->second)
                         macroGroups.push_back(macroGroup->second);
@@ -1633,7 +1633,7 @@ bool LLVMBackend::RequestCxxBraceConstructor(
  */
 void LLVMBackend::RecordCxxConstantBraceElement(NamedVariable& element, llvm::Value* value)
 {
-        element.CxxConstantValue = nullptr;
+        if (element.RarePtrs.engaged()) element.RarePtrs.mut().CxxConstantValue = nullptr;
         if (element.TypeAndValue.Pointer || element.TypeAndValue.ElemPointer) return;
         // A scoped enumerator converts to no integer: its constant value is not a brace constant.
         if (element.TypeAndValue.IsScopedEnum
@@ -1644,7 +1644,7 @@ void LLVMBackend::RecordCxxConstantBraceElement(NamedVariable& element, llvm::Va
         const bool cflatEnumerator = CflatEnumeratorConstant(
             global, ResolveEnumTypeName(element.TypeAndValue.TypeName)) != nullptr;
         if (!element.IsCxxMacroGlobal && !IsImportedEnumeratorStorage(global) && !cflatEnumerator) return;
-        element.CxxConstantValue = llvm::dyn_cast<llvm::ConstantInt>(global->getInitializer());
+        element.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::CxxConstantValue, llvm::dyn_cast<llvm::ConstantInt>(global->getInitializer()));
 }
 
 /*
@@ -1859,9 +1859,9 @@ LLVMBackend::CxxBraceConstantKind LLVMBackend::EvaluateCxxBraceConstant(llvm::Va
                 leaf.IsCxxMacroGlobal = cxxMacroGlobalNames_.count(global->getName().str()) != 0;
                 // An imported enumerator or integer macro: its global's constant initializer.
                 RecordCxxConstantBraceElement(leaf, load);
-                if (leaf.CxxConstantValue != nullptr)
+                if (leaf.RarePtrs.get().CxxConstantValue != nullptr)
                 {
-                    out = leaf.CxxConstantValue->getValue().sextOrTrunc(width);
+                    out = leaf.RarePtrs.get().CxxConstantValue->getValue().sextOrTrunc(width);
                     return Kind::Known;
                 }
                 // A file-scope const integer object with a constant initializer (not a mutable global).
@@ -2159,12 +2159,12 @@ std::string LLVMBackend::CxxImportedConstantLiteral(const NamedVariable& element
         auto* value = llvm::dyn_cast<llvm::ConstantInt>(global->getInitializer());
         if (value == nullptr || value->getBitWidth() > 64) return {};
         const std::string enumName = ResolveEnumTypeName(tv.TypeName);
-        if (!enumName.empty() || !tv.EnumBacking.empty() || scopedEnum)
+        if (!enumName.empty() || !tv.Rare.get().EnumBacking.empty() || scopedEnum)
         {
             std::string enumSpelling;
             if (!CxxSpellingForCflatType(tv.TypeName, enumSpelling)) return {};
-            const std::string backingName = tv.EnumBacking.empty()
-                ? GetEnumBackingType(enumName) : tv.EnumBacking.get();
+            const std::string backingName = tv.Rare.get().EnumBacking.empty()
+                ? GetEnumBackingType(enumName) : tv.Rare.get().EnumBacking;
             if (backingName.empty()) return {};
             TypeAndValue backingType;
             backingType.TypeName = backingName;
@@ -2399,12 +2399,12 @@ bool LLVMBackend::SpellCxxBraceDeferredConstruction(const NamedVariable& constru
                                                      std::vector<NamedVariable>* forwarded,
                                                      std::string& expression, std::string& error)
 {
-        if (!construction.CxxDeferredTernaryShape.empty())
+        if (!construction.RareFields.get().CxxDeferredTernaryShape.empty())
         {
-            if (construction.CxxDirectConstructionArguments.size() < 2)
+            if (construction.RareFields.get().CxxDirectConstructionArguments.size() < 2)
                 return false;
-            const auto& children = construction.CxxDirectConstructionArguments;
-            const bool capturedCall = construction.CxxDeferredTernaryShape.starts_with("@F1");
+            const auto& children = construction.RareFields.get().CxxDirectConstructionArguments;
+            const bool capturedCall = construction.RareFields.get().CxxDeferredTernaryShape.starts_with("@F1");
             std::vector<std::string> names;
             names.reserve(children.size());
             for (size_t i = 0; i < children.size(); ++i)
@@ -2425,7 +2425,7 @@ bool LLVMBackend::SpellCxxBraceDeferredConstruction(const NamedVariable& constru
                     // A class argument built here lives to the end of the full expression, like the
                     // by-value parameter clang builds; the callable takes its address.
                     std::string nested, type;
-                    if (!CxxSpellingForCflatType(child.CxxDirectConstructionType, type)
+                    if (!CxxSpellingForCflatType(child.RareFields.get().CxxDirectConstructionType, type)
                         || !SpellCxxBraceDeferredConstruction(child, nextParameter, parameterTypes,
                             forwarded, nested, error))
                         return false;
@@ -2451,9 +2451,11 @@ bool LLVMBackend::SpellCxxBraceDeferredConstruction(const NamedVariable& constru
                 const std::string name = "p" + std::to_string(nextParameter++);
                 // A callable taking a function pointer has no CFlat import spelling: it crosses
                 // as `void *` and is cast back to its function type inside the wrapper.
-                const auto& params = child.TypeAndValue.FuncPtrParams;
-                if (i == 1 && std::any_of(params.begin(), params.end(),
-                        [](const TypeAndValue::FuncPtrParam& p) { return p.FunctionTypeSignature != nullptr; }))
+                const bool hasFunctionTypeSignature = std::any_of(
+                    child.TypeAndValue.Rare.get().FuncPtrParams.begin(),
+                    child.TypeAndValue.Rare.get().FuncPtrParams.end(),
+                    [](const TypeAndValue::FuncPtrParam& p) { return p.FunctionTypeSignature != nullptr; });
+                if (i == 1 && hasFunctionTypeSignature)
                 {
                     names.push_back("reinterpret_cast<" + spelling + ">(" + name + ")");
                     parameterTypes.push_back("void *");
@@ -2469,7 +2471,7 @@ bool LLVMBackend::SpellCxxBraceDeferredConstruction(const NamedVariable& constru
                 parameterTypes.push_back(std::move(spelling));
                 if (forwarded != nullptr) forwarded->push_back(child);
             }
-            const std::string& shape = construction.CxxDeferredTernaryShape;
+            const std::string& shape = construction.RareFields.get().CxxDeferredTernaryShape;
             if (shape.starts_with("@F1"))
                 return SpellCxxCapturedCallShape(shape, names, expression);
             expression.clear();
@@ -2499,11 +2501,11 @@ bool LLVMBackend::SpellCxxBraceDeferredConstruction(const NamedVariable& constru
             }
             return true;
         }
-        if (construction.CxxDirectConstructionType.empty())
+        if (construction.RareFields.get().CxxDirectConstructionType.empty())
         {
             if (!construction.CxxDirectConstructionUsesBraces) return false;
             std::string arguments;
-            for (const auto& argument : construction.CxxDirectConstructionArguments)
+            for (const auto& argument : construction.RareFields.get().CxxDirectConstructionArguments)
             {
                 std::string child;
                 if (argument.IsCxxDirectConstruction)
@@ -2567,7 +2569,7 @@ bool LLVMBackend::SpellCxxBraceDeferredConstruction(const NamedVariable& constru
                         return false;
                     if (!CxxBraceDeferredParameterSpelling(argumentType, spelling))
                         return false;
-                    std::string constant = argument.CxxImportedLiteral;
+                    std::string constant = argument.RareFields.get().CxxImportedLiteral;
                     if (constant.empty())
                         constant = CxxFoldedConstLvalueText(argument, spelling,
                             DirectBraceConstantText(argument, spelling,
@@ -2593,18 +2595,18 @@ bool LLVMBackend::SpellCxxBraceDeferredConstruction(const NamedVariable& constru
             return true;
         }
         if (const std::string refusal = CxxConstructorRvalueRefBindRefusal(
-                construction.CxxDirectConstructionType,
-                construction.CxxDirectConstructionArguments);
+                construction.RareFields.get().CxxDirectConstructionType,
+                construction.RareFields.get().CxxDirectConstructionArguments);
             !refusal.empty())
         {
             error = refusal;
             return false;
         }
         std::string typeSpelling;
-        if (!CxxSpellingForCflatType(construction.CxxDirectConstructionType, typeSpelling))
+        if (!CxxSpellingForCflatType(construction.RareFields.get().CxxDirectConstructionType, typeSpelling))
             return false;
         std::string arguments;
-        for (const auto& argument : construction.CxxDirectConstructionArguments)
+        for (const auto& argument : construction.RareFields.get().CxxDirectConstructionArguments)
         {
             std::string child;
             const auto& argType = argument.TypeAndValue;
@@ -2614,7 +2616,7 @@ bool LLVMBackend::SpellCxxBraceDeferredConstruction(const NamedVariable& constru
                         forwarded, child, error))
                     return false;
             }
-            else if (argument.IsDefaultArgument || !argument.CxxClosureSignature.empty()
+            else if (argument.IsDefaultArgument || !argument.RareFields.get().CxxClosureSignature.empty()
                 || argType.ElemPointer)
                 return false;
             else if (IsCxxFunctionDesignatorArgument(argument) || argType.IsFunctionPointer)
@@ -2711,7 +2713,7 @@ bool LLVMBackend::SpellCxxBraceDeferredConstruction(const NamedVariable& constru
                 }
                 else
                 {
-                    std::string constant = argument.CxxImportedLiteral;
+                    std::string constant = argument.RareFields.get().CxxImportedLiteral;
                     if (constant.empty())
                         constant = CxxFoldedConstLvalueText(argument, spelling,
                             DirectBraceConstantText(argument, spelling,
@@ -2879,8 +2881,8 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
         for (const auto& element : elements)
         {
             AddCxxFoldedOwnerGroup(element, groupIt->second, macroGroups);
-            if (element.IsCxxMacroGlobal && !element.CxxImportedLiteral.empty())
-                if (auto macroGroup = cxxConstantMacroOwnerGroup_.find(element.CxxImportedLiteral);
+            if (element.IsCxxMacroGlobal && !element.RareFields.get().CxxImportedLiteral.empty())
+                if (auto macroGroup = cxxConstantMacroOwnerGroup_.find(element.RareFields.get().CxxImportedLiteral);
                     macroGroup != cxxConstantMacroOwnerGroup_.end()
                     && macroGroup->second != groupIt->second)
                     macroGroups.push_back(macroGroup->second);
@@ -3445,10 +3447,10 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
                 if (type.IsCxxRefToPointer && type.CxxConstRef() && !pointerXvalue)
                     spelling += " const";
                 // A moved const pointer object keeps its top-level const: `T* const&&` (clang picks by it).
-                llvm::Value* movedObject = elements[i].CxxMovedPointerObject != nullptr
-                    ? elements[i].CxxMovedPointerObject
+                llvm::Value* movedObject = elements[i].RarePtrs.get().CxxMovedPointerObject != nullptr
+                    ? elements[i].RarePtrs.get().CxxMovedPointerObject
                     : elements[i].Storage != nullptr && IsCxxMovedScalarObject(elements[i]) ? elements[i].Storage
-                    : elements[i].IsExplicitMove ? elements[i].MoveSourceStorage : nullptr;
+                    : elements[i].IsExplicitMove ? elements[i].RarePtrs.get().MoveSourceStorage : nullptr;
                 const size_t pointerStar = spelling.rfind('*');
                 if (pointerXvalue && pointerStar != std::string::npos
                     && (elements[i].IsTopLevelConst || (movedObject != nullptr
@@ -3548,7 +3550,7 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
                     && elementTypeMatches(i, parameter, parameterBase)
                     && CxxSpellingForCflatType(type.TypeName, ownBase) && parameterBase == ownBase)
                 {
-                    elements[i].Storage = CxxFoldedObjectStorage(elements[i].CxxFoldedConstGlobal);
+                    elements[i].Storage = CxxFoldedObjectStorage(elements[i].RarePtrs.get().CxxFoldedConstGlobal);
                     parameterTypes[elementParameterTypes[i]] = "const " + ownBase + " &";
                     bindsObject = true;
                 }
@@ -3678,7 +3680,7 @@ bool LLVMBackend::RequestCxxDirectBraceConstructor(
             }
             // A compile-time value element goes in as a typed constant so clang applies list
             // narrowing rules. Reference elements above must use the caller-owned parameter.
-            std::string constant = elements[i].CxxImportedLiteral;
+            std::string constant = elements[i].RareFields.get().CxxImportedLiteral;
             if (constant.empty())
                 constant = CxxFoldedConstLvalueText(elements[i], parameterTypes[elementParameterTypes[i]],
                     DirectBraceConstantText(elements[i], parameterTypes[elementParameterTypes[i]],
@@ -4005,7 +4007,7 @@ bool LLVMBackend::EmitCxxBraceElementToSlot(const NamedVariable& source,
         if (source.IsCxxDirectConstruction
             && (sameClass || source.TypeAndValue.TypeName.empty()))
         {
-            constructorArguments = source.CxxDirectConstructionArguments;
+            constructorArguments = source.RareFields.get().CxxDirectConstructionArguments;
             const char* open = source.CxxDirectConstructionUsesBraces ? "{" : "(";
             const char* close = source.CxxDirectConstructionUsesBraces ? "}" : ")";
             initializer = open;
@@ -4257,7 +4259,7 @@ std::string LLVMBackend::CxxCtorConstScalarReferenceError(
                 argument.TypeAndValue.ConstMask &= ~1u;
                 argument.TypeAndValue.IsAlias = true;
                 // LVPAREN: selection drops a mutable `T&` for a folded const global; this copy must not.
-                argument.CxxFoldedConstGlobal = nullptr;
+                if (argument.RarePtrs.engaged()) argument.RarePtrs.mut().CxxFoldedConstGlobal = nullptr;
             }
         const CxxClassInfo::Structor* constructor = select(arguments);
         if (constructor == nullptr) constructor = select(mutableArguments);
@@ -5435,7 +5437,7 @@ bool LLVMBackend::RequestCxxVariadicConstructor(
                 return giveUp("a constructor argument type cannot be spelled in C++");
             }
             std::string spelling;
-            if (!arg.CxxClosureSignature.empty())
+            if (!arg.RareFields.get().CxxClosureSignature.empty())
             {
                 // A CFlat closure: the class is constructed from the owning __cflat_closure<>.
                 parameterSpellings.push_back("void *");
@@ -5461,8 +5463,8 @@ bool LLVMBackend::RequestCxxVariadicConstructor(
             {
                 arrayDimensions.push_back(arg.TypeAndValue.ConstArraySize);
                 arrayDimensions.insert(arrayDimensions.end(),
-                    arg.TypeAndValue.ConstInnerDimensions.begin(),
-                    arg.TypeAndValue.ConstInnerDimensions.end());
+                    arg.TypeAndValue.Rare.get().ConstInnerDimensions.begin(),
+                    arg.TypeAndValue.Rare.get().ConstInnerDimensions.end());
             }
             else if (fixedArray)
             {
@@ -5625,10 +5627,10 @@ bool LLVMBackend::RequestCxxVariadicConstructor(
                 }
                 else if (declaredPointeeConst(arg) && !spelling.starts_with("const "))
                     spelling = "const " + spelling;
-                llvm::Value* movedPointerObject = arg.CxxMovedPointerObject != nullptr
-                    ? arg.CxxMovedPointerObject
+                llvm::Value* movedPointerObject = arg.RarePtrs.get().CxxMovedPointerObject != nullptr
+                    ? arg.RarePtrs.get().CxxMovedPointerObject
                     : arg.Storage != nullptr && IsCxxMovedScalarObject(arg) ? arg.Storage
-                    : arg.IsExplicitMove ? arg.MoveSourceStorage : nullptr;
+                    : arg.IsExplicitMove ? arg.RarePtrs.get().MoveSourceStorage : nullptr;
                 const size_t pointerStar = spelling.rfind('*');
                 if (pointerStar != std::string::npos
                     && (arg.IsTopLevelConst || (movedPointerObject != nullptr
@@ -6961,7 +6963,7 @@ bool LLVMBackend::RequestCxxForeignType(const std::string& cflatName, const std:
             // lowers through the TLS wrapper (lazy per-thread initialization).
             if (g.isThreadLocal && symbolSink_ == nullptr)
                 if (auto* global = llvm::dyn_cast_or_null<llvm::GlobalVariable>(
-                        GetGlobalVariableNV(cflatName).Storage);
+                        GlobalVariableStorage(cflatName));
                     global != nullptr && !cxxThreadLocalAccessors_.contains(global->getName().str()))
                 {
                     const std::string accessor = std::format("__cflat_tls_{:016x}",
@@ -6980,7 +6982,7 @@ bool LLVMBackend::RequestCxxForeignType(const std::string& cflatName, const std:
                         cxxThreadLocalNames_[global->getName().str()] = cflatName;
                     }
                 }
-            return GetGlobalVariableNV(cflatName).Storage != nullptr
+            return GlobalVariableStorage(cflatName) != nullptr
                 || fail(std::format("'{}' is not a constant of a supported type", cxxSpelling));
         };
         /*
@@ -7008,7 +7010,7 @@ bool LLVMBackend::RequestCxxForeignType(const std::string& cflatName, const std:
             }
             if (GetEnumBackingType(identity).empty())
                 return fail(std::format("'{}' has no bindable C++ enum type '{}'", cxxSpelling, spelled));
-            if (GetGlobalVariableNV(cflatName).Storage == nullptr)
+            if (GlobalVariableStorage(cflatName) == nullptr)
             {
                 CEnumEntry e;
                 e.name = cflatName;
@@ -7018,7 +7020,7 @@ bool LLVMBackend::RequestCxxForeignType(const std::string& cflatName, const std:
                                /*cxxBoundary*/ true);
             }
             cxxForeignRequests_[cflatName] = "";
-            return GetGlobalVariableNV(cflatName).Storage != nullptr
+            return GlobalVariableStorage(cflatName) != nullptr
                 || fail(std::format("'{}' is not a constant of a supported type", cxxSpelling));
         };
         {

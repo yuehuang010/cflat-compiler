@@ -422,7 +422,7 @@ bool MainListener::ParseInterfaceBraceArgument(
             && (!param->Pointer || param->PointerDepth <= 1) && !param->ElemPointer
             && !param->IsArrayView
             && !param->IsInterface && !param->IsFunctionPointer
-            && param->ConstArraySize == 0 && param->ConstInnerDimensions.empty()
+            && param->ConstArraySize == 0 && param->Rare.get().ConstInnerDimensions.empty()
             && !structType.empty() && compiler->IsDataStructure(structType)
             && !compiler->IsCxxRecord(structType);
         if (!cflatStruct)
@@ -1343,13 +1343,13 @@ bool MainListener::EmitForeignCxxFixedArrayIntoSlot(
         if (arrTy == nullptr || dtor == nullptr) return false;
 
         uint64_t count = field.ConstArraySize;
-        for (uint64_t dim : field.ConstInnerDimensions) count *= dim;
+        for (uint64_t dim : field.Rare.get().ConstInnerDimensions) count *= dim;
         llvm::Value* zero = compiler->builder->getInt32(0);
         std::vector<uint64_t> dimensions;
-        dimensions.reserve(field.ConstInnerDimensions.size() + 1);
+        dimensions.reserve(field.Rare.get().ConstInnerDimensions.size() + 1);
         dimensions.push_back(field.ConstArraySize);
-        dimensions.insert(dimensions.end(), field.ConstInnerDimensions.begin(),
-                          field.ConstInnerDimensions.end());
+        dimensions.insert(dimensions.end(), field.Rare.get().ConstInnerDimensions.begin(),
+                          field.Rare.get().ConstInnerDimensions.end());
 
         for (uint64_t flatIndex = 0; flatIndex < count; ++flatIndex)
         {
@@ -1543,7 +1543,7 @@ bool MainListener::EmitBraceElidedScalar(
                     targetLLVMType, targetSlot, indices, "brace_elision_first_element");
                 LLVMBackend::DeclTypeAndValue elementTarget = target;
                 elementTarget.ConstArraySize = 0;
-                elementTarget.ConstInnerDimensions.clear();
+                if (elementTarget.Rare.engaged()) elementTarget.Rare.mut().ConstInnerDimensions.clear();
                 return self(self, elementTarget, firstElement, depth + 1);
             }
             if (auto* structType = llvm::dyn_cast<llvm::StructType>(targetLLVMType))
@@ -1792,7 +1792,7 @@ bool MainListener::EmitOneFieldInit(
         // one buffer is freed twice. Only the source is nulled - brace-init builds a FRESH slot.
         bool braceMoveTempField = rightNV.MovableTempField
             && !rightNV.TypeAndValue.Pointer && !rightNV.TypeAndValue.IsMove
-            && rightNV.MoveTempStructType != nullptr && rightNV.MoveTempStructAlloca != nullptr
+            && rightNV.RarePtrs.get().MoveTempStructType != nullptr && rightNV.RarePtrs.get().MoveTempStructAlloca != nullptr
             && rightNV.TypeAndValue.TypeName != "string"
             && compiler->IsOwningValueType(rightNV.TypeAndValue.TypeName)
             && compiler->IsOwningValueType(fieldType.TypeName);
@@ -1851,7 +1851,7 @@ bool MainListener::EmitOneFieldInit(
         if (rightNV.IsBonded || rightNV.ContainsBondedClosure || compiler->lastCallIsBonded)
         {
             const auto& bondedSources = rightNV.IsBonded
-                ? rightNV.BondedSources.get() : compiler->lastCallBondedSources;
+                ? rightNV.RareFields.get().BondedSources : compiler->lastCallBondedSources;
             // The holder is the BRACE DESTINATION (recovered from structPtr), never the
             // source's own field path - passing rightNV re-marks the source holder instead.
             LLVMBackend::NamedVariable braceDestination{};
@@ -1865,7 +1865,7 @@ bool MainListener::EmitOneFieldInit(
         // A generic instance named as a value has no Primary until a slot binds it, so the load below
         // would return null. Instantiate it here; function-slot fields already bound it in the caller.
         const bool functionSlotField = fieldType.IsFunctionPointer
-            || !fieldType.FuncPtrReturnTypeName.empty()
+            || !fieldType.Rare.get().FuncPtrReturnTypeName.empty()
             || compiler->GetEncodedClosureType(fieldType.TypeName) != nullptr
             || compiler->StdFunctionClosureSignature(fieldType.TypeName) != nullptr;
         auto* braceValueExpr = errCtx != nullptr
@@ -2039,8 +2039,8 @@ bool MainListener::EmitOneFieldInit(
         // The implied move decided above; emitted here because zeroing needs the loaded value's
         // type, and it must land after the read so the copy still sees the live buffer.
         if (braceMoveTempField && val->getType()->isStructTy())
-            compiler->ClearMovableTempField(rightNV.MoveTempStructType,
-                rightNV.MoveTempStructAlloca, rightNV.MoveTempFieldIndex, val->getType(),
+            compiler->ClearMovableTempField(rightNV.RarePtrs.get().MoveTempStructType,
+                rightNV.RarePtrs.get().MoveTempStructAlloca, rightNV.RarePtrs.get().MoveTempFieldIndex, val->getType(),
                 rightNV.TernaryTempAlreadyRegistered);
 
         // The brace-init leg of the 2026-08-10 implicit-move ruling, kept in lockstep with the `=`
@@ -2168,7 +2168,7 @@ bool MainListener::EmitOneFieldInit(
                     val = compiler->CoerceClosureFatToThin(val, *clo);
                 else
                 {
-                    LogErrorContext(errCtx, compiler->DescribeCapturingClosureToThin(rightNV.LambdaCaptureNames));
+                    LogErrorContext(errCtx, compiler->DescribeCapturingClosureToThin(rightNV.RareFields.get().LambdaCaptureNames));
                     val = llvm::UndefValue::get(compiler->BuildThinFnPtrType(*clo));
                 }
             }
@@ -2237,7 +2237,7 @@ bool MainListener::EmitOneFieldInit(
                 if (constantKind == LLVMBackend::CxxBraceConstantKind::Known && foldedFloat != nullptr)
                     fieldBrace.elements.back().Primary = foldedFloat;
                 if (constantKind == LLVMBackend::CxxBraceConstantKind::Known && !foldedFloat)
-                    fieldBrace.elements.back().CxxConstantValue = llvm::ConstantInt::get(
+                    fieldBrace.elements.back().RarePtrs.mut().CxxConstantValue = llvm::ConstantInt::get(
                         llvm::cast<llvm::IntegerType>(scalarValue->getType()),
                         constantValue.getZExtValue());
                 std::string narrowingError;
@@ -2523,7 +2523,7 @@ bool MainListener::EmitOneFieldInit(
                                         rightNV.TypeAndValue.ElemPointer,
                                         rightNV.TypeAndValue.ValuePointerDepth(),
                                         rightNV.TypeAndValue.ConstArraySize,
-                                        rightNV.TypeAndValue.ConstInnerDimensions);
+                                        rightNV.TypeAndValue.Rare.get().ConstInnerDimensions);
             }
             else if (arrayFieldStore && !nullOrLiteral)
             {
@@ -2680,7 +2680,7 @@ void MainListener::BindNamedFunctionToFuncPtrSlot(LLVMBackend* compiler,
             && slot.IsFunctionPointer)
         {
             value.Primary = compiler->GetFunctionForFuncPtr(value.CallerName,
-                static_cast<int>(slot.FuncPtrParams.get().size()), &slot.FuncPtrParams.get(),
+                static_cast<int>(slot.Rare.get().FuncPtrParams.size()), &slot.Rare.get().FuncPtrParams,
                 &slot, /*compareReturnOwnership*/ true);
             return;
         }
@@ -2692,7 +2692,7 @@ void MainListener::BindNamedFunctionToFuncPtrSlot(LLVMBackend* compiler,
             LogErrorContext(site, std::format("no overload of '{}' matches function type '{}'",
                 value.CallerName, compiler->FuncPtrSpellingOf(slot)));
         if (auto* bound = compiler->GetFunctionForFuncPtr(value.CallerName,
-                static_cast<int>(slot.FuncPtrParams.get().size()), &slot.FuncPtrParams.get(),
+                static_cast<int>(slot.Rare.get().FuncPtrParams.size()), &slot.Rare.get().FuncPtrParams,
                 &slot, /*compareReturnOwnership*/ true))
             value.Primary = bound;
 }
@@ -2740,7 +2740,7 @@ llvm::Value* MainListener::ParseFieldDefaultInitializer(
                     if (hasStaticMember && field.IsFunctionPointer)
                     {
                         nv.Primary = compiler->GetFunctionForFuncPtr(staticMemberName,
-                            static_cast<int>(field.FuncPtrParams.get().size()), &field.FuncPtrParams.get(),
+                            static_cast<int>(field.Rare.get().FuncPtrParams.size()), &field.Rare.get().FuncPtrParams,
                             &field, /*compareReturnOwnership*/ true);
                         nv.CallerName = staticMemberName;
                     }
@@ -2962,7 +2962,7 @@ llvm::Value* MainListener::ParseFieldDefaultInitializer(
                         && compiler->FindCxxMoveCtor(field.TypeName) != nullptr);
                 compiler->EmitCxxCopyOrMoveConstruct(field.TypeName, slot, nv.Storage, useMove,
                     std::format("into field '{}.{}'", structName, field.VariableName).c_str(),
-                    field.DiagnosticTypeName, compiler->CxxConstReceiverKind(nv) != 0);
+                    field.Rare.get().DiagnosticTypeName, compiler->CxxConstReceiverKind(nv) != 0);
                 if (nv.IsExplicitMove && !nv.CallerName.empty())
                     compiler->MarkVariableMoved(nv.CallerName);
                 if (intoSlot != nullptr)
@@ -3130,7 +3130,7 @@ bool MainListener::FieldHasEmptyCxxBraceInitializer(
         if ((!emptyAssignmentBrace && !emptyBareBrace && !emptyBraceList)
             || field.Pointer || field.ElemPointer
             || field.IsAlias || field.IsArrayView || field.ConstArraySize != 0
-            || !field.ConstInnerDimensions.empty())
+            || !field.Rare.get().ConstInnerDimensions.empty())
             return false;
         auto* context = field.Initializer != nullptr
             ? static_cast<antlr4::ParserRuleContext*>(field.Initializer)
@@ -3273,7 +3273,7 @@ bool MainListener::IsCxxEmptyBraceArrayInit(
         if (list == nullptr || list->fieldInit().empty()) return false;
         auto* compiler = Compiler(list);
         if (!compiler->IsCxxRecord(tv.TypeName) || tv.Pointer || tv.ElemPointer || tv.IsAlias
-            || tv.IsArrayView || tv.ConstArraySize == 0 || !tv.ConstInnerDimensions.empty())
+            || tv.IsArrayView || tv.ConstArraySize == 0 || !tv.Rare.get().ConstInnerDimensions.empty())
             return false;
         for (auto* fi : list->fieldInit())
         {
@@ -3301,7 +3301,7 @@ llvm::Value* MainListener::ParseFieldDefaultBraceInitializer(
             || (list == nullptr && FieldHasEmptyCxxBraceInitializer(field));
         const bool emptyCxxBrace = compiler->IsCxxRecord(field.TypeName)
             && !field.Pointer && !field.ElemPointer && !field.IsAlias && !field.IsArrayView
-            && field.ConstArraySize == 0 && field.ConstInnerDimensions.empty()
+            && field.ConstArraySize == 0 && field.Rare.get().ConstInnerDimensions.empty()
             && ((list != nullptr && list->fieldInit().empty())
                 || (list == nullptr && FieldHasEmptyCxxBraceInitializer(field)));
         if (emptyCxxBrace)
@@ -3329,7 +3329,7 @@ llvm::Value* MainListener::ParseFieldDefaultBraceInitializer(
         }
         if (list != nullptr && !list->fieldInit().empty()
             && !field.Pointer && !field.ElemPointer && !field.IsAlias && !field.IsArrayView
-            && field.ConstArraySize == 0 && field.ConstInnerDimensions.empty()
+            && field.ConstArraySize == 0 && field.Rare.get().ConstInnerDimensions.empty()
             && compiler->IsForeignCxxAggregateClass(field.TypeName)
             && HasForeignCxxAggregateReferenceMember(field.TypeName, braceContext))
         {
@@ -3576,7 +3576,7 @@ void MainListener::EmitArrayValueInitSlots(
 
         // Total slots: the outer extent times every inner dimension (T[N][M] is N*M elements).
         uint64_t n = tv.ConstArraySize;
-        for (uint64_t d : tv.ConstInnerDimensions) n *= d;
+        for (uint64_t d : tv.Rare.get().ConstInnerDimensions) n *= d;
         if (n == 0) return;
 
         antlr4::ParserRuleContext* errorContext = list != nullptr ? list : emptyBraceCtx;
@@ -3785,7 +3785,7 @@ bool MainListener::RejectMultiDimArrayElementPointer(
         // SpellType drops array dimensions: spell `T[N][M]` here.
         std::string spelled = SpellType(*compiler, LLVMBackend::TypeAndValue{ .TypeName = source.TypeName })
             + std::format("[{}]", source.ConstArraySize);
-        for (uint64_t inner : source.ConstInnerDimensions) spelled += std::format("[{}]", inner);
+        for (uint64_t inner : source.Rare.get().ConstInnerDimensions) spelled += std::format("[{}]", inner);
         LogErrorContext(ctx, std::format("cannot convert '{}' to '{}': a multi-dimensional array "
             "decays to a pointer to its first row. Use '&{}[0][0]' or an explicit cast",
             spelled, (target.PointeeConstBit() ? "const " : "") + SpellType(*compiler, target),
@@ -4006,7 +4006,7 @@ bool MainListener::BuildTupleClassElementInPlace(llvm::Value* stage, const std::
         else if (rvalueSameClass)
         {
             compiler->EmitCxxCopyOrMoveConstruct(typeName, slot, rightNV.Storage, true,
-                std::format("into field '{}'", fieldName).c_str(), field.DiagnosticTypeName,
+                std::format("into field '{}'", fieldName).c_str(), field.Rare.get().DiagnosticTypeName,
                 compiler->CxxConstReceiverKind(rightNV) != 0);
             compiler->lastCxxRetTemp_ = nullptr;
             compiler->lastCxxRetValue_ = nullptr;
@@ -4198,7 +4198,7 @@ void MainListener::EmitFieldInitializer(
                                                    fieldName + "_empty_init");
                 const bool emptyCxxClass = !emptyField.Pointer && !emptyField.ElemPointer
                     && !emptyField.IsAlias && !emptyField.IsArrayView
-                    && emptyField.ConstArraySize == 0 && emptyField.ConstInnerDimensions.empty()
+                    && emptyField.ConstArraySize == 0 && emptyField.Rare.get().ConstInnerDimensions.empty()
                     && compiler->IsCxxRecord(emptyField.TypeName);
                 if (emptyCxxClass)
                 {
@@ -4228,7 +4228,7 @@ void MainListener::EmitFieldInitializer(
                     && !emptyField.IsAlias && !emptyField.IsArrayView)
                 {
                     // Build each slot in place: a temp copy would leave self-pointers at a dead address.
-                    if (compiler->IsCxxRecord(emptyField.TypeName) && emptyField.ConstInnerDimensions.empty())
+                    if (compiler->IsCxxRecord(emptyField.TypeName) && emptyField.Rare.get().ConstInnerDimensions.empty())
                     {
                         auto* arrTy = llvm::dyn_cast_or_null<llvm::ArrayType>(compiler->GetType(emptyField));
                         bool built = arrTy != nullptr;
@@ -4425,7 +4425,7 @@ void MainListener::EmitFieldInitializer(
                 const auto& nestedItems = nested->fieldInit();
                 const bool nestedScalar = !nestedField.Pointer && !nestedField.ElemPointer
                     && !nestedField.IsArrayView && nestedField.ConstArraySize == 0
-                    && nestedField.ConstInnerDimensions.empty()
+                    && nestedField.Rare.get().ConstInnerDimensions.empty()
                     && LLVMBackend::IsPrimitiveTypeName(
                         compiler->ResolveTypeAlias(nestedField.TypeName));
                 // Only C++ aggregates take a one-element nested brace; native structs keep refusing it.
@@ -4536,7 +4536,7 @@ void MainListener::EmitFieldInitializer(
             const void* fieldCallSite = !armFieldSret && destinationIsFresh && !sd.IsUnion
                 && initField != nullptr && !initField->Pointer && !initField->IsAlias
                 && !initField->IsArrayView && initField->ConstArraySize == 0
-                && initField->ConstInnerDimensions.empty()
+                && initField->Rare.get().ConstInnerDimensions.empty()
                 ? CxxSretElementCallSite(fi->assignmentExpression(0), initField->TypeName) : nullptr;
             if (fieldCallSite != nullptr)
             {
@@ -4680,7 +4680,7 @@ void MainListener::EmitFieldInitializer(
                 && llvm::isa_and_nonnull<llvm::Function>(rightNV.Primary) && !rightNV.CallerName.empty())
             {
                 if (auto* correctFn = compiler->GetFunctionForFuncPtr(rightNV.CallerName,
-                        (int)initField->FuncPtrParams.get().size(), &initField->FuncPtrParams.get(),
+                        (int)initField->Rare.get().FuncPtrParams.size(), &initField->Rare.get().FuncPtrParams,
                         initField, /*compareReturnOwnership*/ true))
                     rightNV.Primary = correctFn;
             }
@@ -4692,7 +4692,7 @@ void MainListener::EmitFieldInitializer(
                 if (const auto* enc = compiler->GetEncodedClosureType(initSlotSig.TypeName))
                     initSlotSig = *enc;
             LLVMBackend::TypeAndValue initSourceSig = rightNV.TypeAndValue;
-            if (initSourceSig.FuncPtrReturnTypeName.empty() && !initSourceSig.Pointer)
+            if (initSourceSig.Rare.get().FuncPtrReturnTypeName.empty() && !initSourceSig.Pointer)
                 if (const auto* enc = compiler->GetEncodedClosureType(initSourceSig.TypeName))
                     initSourceSig = *enc;
             const bool initSourceIsNamedFunction =
@@ -4850,14 +4850,14 @@ void MainListener::EmitPositionalFixedArrayIntoSlot(
         if (rejectedNamedBrace) return;
         auto elements = initList->fieldInit();
         const auto initialElements = elements;
-        bool multidim = !tv.ConstInnerDimensions.empty();
+        bool multidim = !tv.Rare.get().ConstInnerDimensions.empty();
         // A STRUCT element type is the only one a braced element can construct.
         auto* elemStructTy = (FixedArrayElementStars(tv) == 0 && !tv.IsArrayView
                               && !compiler->IsInterfaceType(tv.TypeName))
             ? compiler->GetDataStructure(tv.TypeName).StructType
             : nullptr;
         uint64_t n = tv.ConstArraySize;
-        for (uint64_t d : tv.ConstInnerDimensions) n *= d;
+        for (uint64_t d : tv.Rare.get().ConstInnerDimensions) n *= d;
 
         auto* arrTy = llvm::cast<llvm::ArrayType>(compiler->GetType(tv));
         auto* elemTy = arrTy->getElementType();
@@ -4886,7 +4886,7 @@ void MainListener::EmitPositionalFixedArrayIntoSlot(
                     continue;
                 }
                 uint64_t arrayCount = field.ConstArraySize;
-                for (uint64_t dimension : field.ConstInnerDimensions)
+                for (uint64_t dimension : field.Rare.get().ConstInnerDimensions)
                     arrayCount *= dimension;
                 if (arrayCount > 0)
                 {
@@ -4909,7 +4909,7 @@ void MainListener::EmitPositionalFixedArrayIntoSlot(
 
         if (multidim)
         {
-            uint64_t rowWidth = tv.ConstInnerDimensions.back();
+            uint64_t rowWidth = tv.Rare.get().ConstInnerDimensions.back();
             auto isEmptyBraceRow = [](CFlatParser::FieldInitContext* fi) {
                 return fi->Identifier() == nullptr && fi->assignmentExpression().empty()
                     && fi->initializerList() == nullptr;
@@ -4934,7 +4934,7 @@ void MainListener::EmitPositionalFixedArrayIntoSlot(
             }
 
             // A char row can also be value-initialized with an empty brace.
-            const bool charStringRows = tv.ConstInnerDimensions.size() == 1
+            const bool charStringRows = tv.Rare.get().ConstInnerDimensions.size() == 1
                 && elemTy->isArrayTy()
                 && elemTy->getArrayElementType()->isIntegerTy(8)
                 && std::all_of(elements.begin(), elements.end(), [&](auto* fi) {
@@ -5000,13 +5000,13 @@ void MainListener::EmitPositionalFixedArrayIntoSlot(
             }
 
             std::vector< CFlatParser::FieldInitContext* > flattened;
-            const size_t dimensionCount = 1 + tv.ConstInnerDimensions.size();
+            const size_t dimensionCount = 1 + tv.Rare.get().ConstInnerDimensions.size();
             bool flattenFailed = false;
             std::function<void(CFlatParser::InitializerListContext*, size_t)> flatten =
                 [&](CFlatParser::InitializerListContext* list, size_t depth) {
                     if (flattenFailed) return;
                     uint64_t expected = depth == 0 ? tv.ConstArraySize
-                        : tv.ConstInnerDimensions[depth - 1];
+                        : tv.Rare.get().ConstInnerDimensions[depth - 1];
                     if (list->fieldInit().size() > expected
                         && !(cxxReferenceAggregateElements
                             && depth + 1 == dimensionCount))
@@ -5062,7 +5062,7 @@ void MainListener::EmitPositionalFixedArrayIntoSlot(
                 std::function<void(CFlatParser::InitializerListContext*, size_t, size_t)>
                     collectRows = [&](CFlatParser::InitializerListContext* list,
                                       size_t depth, size_t rowOrdinal) {
-                        const size_t rank = 1 + tv.ConstInnerDimensions.size();
+                        const size_t rank = 1 + tv.Rare.get().ConstInnerDimensions.size();
                         if (depth + 1 == rank)
                         {
                             collectedRows.emplace_back(rowOrdinal, list->fieldInit());
@@ -5070,10 +5070,10 @@ void MainListener::EmitPositionalFixedArrayIntoSlot(
                         }
                         const size_t expected = depth == 0
                             ? (size_t)tv.ConstArraySize
-                            : (size_t)tv.ConstInnerDimensions[depth - 1];
+                            : (size_t)tv.Rare.get().ConstInnerDimensions[depth - 1];
                         size_t rowsPerElement = 1;
-                        for (size_t dim = depth; dim + 1 < tv.ConstInnerDimensions.size(); ++dim)
-                            rowsPerElement *= (size_t)tv.ConstInnerDimensions[dim];
+                        for (size_t dim = depth; dim + 1 < tv.Rare.get().ConstInnerDimensions.size(); ++dim)
+                            rowsPerElement *= (size_t)tv.Rare.get().ConstInnerDimensions[dim];
                         const auto fields = list->fieldInit();
                         for (size_t i = 0; i < fields.size(); ++i)
                         {
@@ -5159,10 +5159,10 @@ void MainListener::EmitPositionalFixedArrayIntoSlot(
         {
             // This caller needs every static element pointer; the shared walk may switch to a runtime loop.
             std::vector<uint64_t> dimensions;
-            dimensions.reserve(tv.ConstInnerDimensions.size() + 1);
+            dimensions.reserve(tv.Rare.get().ConstInnerDimensions.size() + 1);
             dimensions.push_back(tv.ConstArraySize);
-            dimensions.insert(dimensions.end(), tv.ConstInnerDimensions.begin(),
-                              tv.ConstInnerDimensions.end());
+            dimensions.insert(dimensions.end(), tv.Rare.get().ConstInnerDimensions.begin(),
+                              tv.Rare.get().ConstInnerDimensions.end());
             for (uint64_t flatIndex = 0; flatIndex < n; ++flatIndex)
             {
                 uint64_t remaining = flatIndex;
@@ -5212,7 +5212,7 @@ void MainListener::EmitPositionalFixedArrayIntoSlot(
                     [](auto* row) { return row->LeftBrace() != nullptr; });
             if (groupedByRows)
             {
-                const size_t rowWidth = (size_t)tv.ConstInnerDimensions.back();
+                const size_t rowWidth = (size_t)tv.Rare.get().ConstInnerDimensions.back();
                 for (const auto& [rowOrdinal, row] : referenceAggregateRows)
                 {
                     size_t sourceIndex = 0;
@@ -5224,7 +5224,7 @@ void MainListener::EmitPositionalFixedArrayIntoSlot(
                         {
                             LogErrorContext(first, std::format(
                                 "too many initializers at dimension {}: expected at most {}, got more",
-                                tv.ConstInnerDimensions.size() + 1, rowWidth));
+                                tv.Rare.get().ConstInnerDimensions.size() + 1, rowWidth));
                             return;
                         }
                         if (first->LeftBrace() != nullptr)
@@ -5852,7 +5852,7 @@ std::string MainListener::DescribeArrayShape(const LLVMBackend::TypeAndValue& tv
         if (tv.IsSimd) elem = std::format("simd<{},{}>", elem, tv.SimdLanes);
         std::string text = elem + std::string(FixedArrayElementStars(tv), '*');
         text += std::format("[{}]", tv.ConstArraySize);
-        for (uint64_t d : tv.ConstInnerDimensions) text += std::format("[{}]", d);
+        for (uint64_t d : tv.Rare.get().ConstInnerDimensions) text += std::format("[{}]", d);
         return text;
     }
 
@@ -5947,7 +5947,7 @@ void MainListener::EmitFixedArrayValueCopy(antlr4::ParserRuleContext* ctx,
                                                  srcInnerDims);
         if (srcTypeName != destTV.TypeName || srcStars != destStars
             || srcConstArraySize != destTV.ConstArraySize
-            || srcInnerDims != destTV.ConstInnerDimensions)
+            || srcInnerDims != destTV.Rare.get().ConstInnerDimensions)
         {
             LogErrorContext(ctx, std::format(
                 "cannot initialize fixed array '{}' from '{}' - a fixed-array copy requires "
@@ -5983,7 +5983,7 @@ void MainListener::EmitFixedArrayDefaultInit(llvm::Value* arrAlloc, const LLVMBa
 
         // Total slots: the outer extent times every inner dimension (T[N][M] is N*M structs).
         uint64_t n = tv.ConstArraySize;
-        for (uint64_t d : tv.ConstInnerDimensions) n *= d;
+        for (uint64_t d : tv.Rare.get().ConstInnerDimensions) n *= d;
         if (n == 0) return;
 
         // A foreign C++ element with a nontrivial default constructor: run that constructor once
@@ -6030,7 +6030,7 @@ void MainListener::EmitFixedArrayDefaultInit(llvm::Value* arrAlloc, const LLVMBa
         LLVMBackend::DeclTypeAndValue elemDecl;
         static_cast<LLVMBackend::TypeAndValue&>(elemDecl) = tv;
         elemDecl.ConstArraySize = 0;
-        elemDecl.ConstInnerDimensions.clear();
+        if (elemDecl.Rare.engaged()) elemDecl.Rare.mut().ConstInnerDimensions.clear();
         if (auto* folded = TryFoldGlobalDefaultConstruction(elemDecl))
         {
             if (folded->isNullValue())
@@ -6128,7 +6128,7 @@ void MainListener::EmitGlobalFixedArrayInit(
         // The outer `{}` of a C++-class array is the same thing: every element value-initialized at startup.
         const bool cxxEmptyBraceElems = emptyInit
             ? (n != 0 && compiler->IsCxxRecord(tv.TypeName) && !tv.Pointer && !tv.ElemPointer && !tv.IsAlias
-               && !tv.IsArrayView && tv.ConstInnerDimensions.empty())
+               && !tv.IsArrayView && tv.Rare.get().ConstInnerDimensions.empty())
             : (positionalArray && IsCxxEmptyBraceArrayInit(tv, initList));
 
         if (hiddenBacking && n != 0 && cxxReferenceAggregateArray)
@@ -6171,11 +6171,11 @@ void MainListener::EmitGlobalFixedArrayInit(
         }
         else if (positionalArray)
         {
-            if (!tv.ConstInnerDimensions.empty())
+            if (!tv.Rare.get().ConstInnerDimensions.empty())
             {
                 std::vector<uint64_t> dimensions{ tv.ConstArraySize };
-                dimensions.insert(dimensions.end(), tv.ConstInnerDimensions.begin(),
-                                 tv.ConstInnerDimensions.end());
+                dimensions.insert(dimensions.end(), tv.Rare.get().ConstInnerDimensions.begin(),
+                                 tv.Rare.get().ConstInnerDimensions.end());
                 uint64_t totalElements = 1;
                 for (uint64_t dimension : dimensions) totalElements *= dimension;
 
@@ -6308,7 +6308,7 @@ void MainListener::EmitGlobalFixedArrayInit(
                 globalElemTV.Pointer = globalElemTVStars >= 1;
                 globalElemTV.ElemPointer = globalElemTVStars >= 2;
                 globalElemTV.ConstArraySize = 0;
-                globalElemTV.ConstInnerDimensions.clear();
+                if (globalElemTV.Rare.engaged()) globalElemTV.Rare.mut().ConstInnerDimensions.clear();
                 globalElemTV.IsArrayView = false;
                 llvm::Constant* leafDefault = llvm::Constant::getNullValue(leafTy);
                 if (leafTy->isStructTy() && leaves.size() < totalElements
@@ -6585,7 +6585,7 @@ void MainListener::EmitGlobalFixedArrayInit(
                 static_cast<LLVMBackend::TypeAndValue&>(structTV) = sourceTV;
                 structTV.IsArrayView = false;
                 structTV.ConstArraySize = 0;
-                structTV.ConstInnerDimensions.clear();
+                if (structTV.Rare.engaged()) structTV.Rare.mut().ConstInnerDimensions.clear();
                 auto* structTy = llvm::dyn_cast_or_null<llvm::StructType>(compiler->GetType(structTV));
                 auto data = compiler->GetDataStructure(structTV.TypeName);
                 if (structTy == nullptr || data.StructType != structTy || data.IsUnion
@@ -6770,7 +6770,7 @@ void MainListener::EmitGlobalFixedArrayInit(
                 LLVMBackend::DeclTypeAndValue elemType;
                 static_cast<LLVMBackend::TypeAndValue&>(elemType) = globalElemTV;
                 elemType.ConstArraySize = 0;
-                elemType.ConstInnerDimensions.clear();
+                if (elemType.Rare.engaged()) elemType.Rare.mut().ConstInnerDimensions.clear();
                 const bool needsRuntimeConstruction =
                     needsRuntimeConstructorStructElem
                     || compiler->CxxElementNeedsDefaultConstruction(tv.TypeName)
@@ -6909,7 +6909,7 @@ void MainListener::EmitGlobalArrayViewInferredInit(
         backingTV.Pointer = tv.ElemPointer;
         backingTV.ElemPointer = false;
         backingTV.ConstArraySize = elements.size();
-        backingTV.ConstInnerDimensions.clear();
+        if (backingTV.Rare.engaged()) backingTV.Rare.mut().ConstInnerDimensions.clear();
         llvm::Type* elementTy = compiler->GetType(backingTV);
         auto* backingArrayTy = elements.empty()
             ? llvm::ArrayType::get(elementTy, 0)
@@ -6999,7 +6999,7 @@ bool MainListener::FoldCxxConstFloatingGlobal(LLVMBackend* compiler, LLVMBackend
         || !compiler->IsConstHeaderGlobal(storage))
         return false;
     global.Primary = storage->getInitializer();
-    global.CxxFoldedConstGlobal = storage;
+    global.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::CxxFoldedConstGlobal, storage);
     global.Storage = nullptr;
     return true;
 }

@@ -307,7 +307,7 @@ bool LLVMBackend::EmitCxxEarlyArgumentCopy(NamedVariable& argNV, const std::stri
                             for (const auto& [value, block] : exactIncoming) exact->addIncoming(value, block);
                             builder->SetInsertPoint(current);
                             backend->RegisterCxxDefaultTernaryStorageJoin(exact);
-                            argNV.CxxEarlyCopyJoin = exact;
+                            argNV.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::CxxEarlyCopyJoin, exact);
                         }
                         else
                         {
@@ -320,8 +320,8 @@ bool LLVMBackend::EmitCxxEarlyArgumentCopy(NamedVariable& argNV, const std::stri
                             if (earlyMove) backend->cxxEarlyMoveBranches_[slot] = copyBranch;
                         }
                         backend->RegisterOwnedStructTemp(slot, typeName, live);
-                        argNV.CxxEarlyCopyDecision = decision;
-                        argNV.CxxEarlyCopySlot = slot;
+                        argNV.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::CxxEarlyCopyDecision, decision);
+                        argNV.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::CxxEarlyCopySlot, slot);
                         argNV.CxxEarlyCopyRequiredByLaterWrite = earlyCopyRequired;
                         argNV.CxxEarlyCopyHeuristicByLaterCall = earlyCopyHeuristic;
                     }
@@ -350,7 +350,7 @@ bool LLVMBackend::EmitCxxEarlyArgumentCopy(NamedVariable& argNV, const std::stri
                     auto* copyNow = builder->CreateLoad(builder->getInt1Ty(), decide, "cxx.arg.early.copy.now");
                     argNV.Storage = builder->CreateSelect(copyNow, slot, argNV.Storage, "cxx.arg.early.place");
                     argNV.Primary = backend->CreateLoad(objectType, argNV.Storage);
-                    argNV.CxxEarlyCopyDecision = decision;
+                    argNV.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::CxxEarlyCopyDecision, decision);
                     argNV.CxxEarlyCopyRequiredByLaterWrite = earlyCopyRequired;
                     argNV.CxxEarlyCopyHeuristicByLaterCall = earlyCopyHeuristic;
                 }
@@ -367,8 +367,8 @@ bool LLVMBackend::EmitCxxEarlyArgumentCopy(NamedVariable& argNV, const std::stri
 bool LLVMBackend::RetargetCxxEarlyMoveSlot(NamedVariable& argument, const TypeAndValue& parameter,
                                            bool allowTemplateClassConversion)
 {
-        llvm::AllocaInst* slot = argument.CxxEarlyCopySlot;
-        if (slot == nullptr || !argument.IsExplicitMove || argument.CxxEarlyCopyJoin != nullptr
+        llvm::AllocaInst* slot = argument.RarePtrs.get().CxxEarlyCopySlot;
+        if (slot == nullptr || !argument.IsExplicitMove || argument.RarePtrs.get().CxxEarlyCopyJoin != nullptr
             || argument.Storage == nullptr || parameter.Pointer || parameter.IsAlias
             || parameter.IsRvalueRef || !IsCxxRecord(parameter.TypeName))
             return false;
@@ -412,8 +412,8 @@ bool LLVMBackend::RetargetCxxEarlyMoveSlot(NamedVariable& argument, const TypeAn
             NamedVariable source = argument;
             // The argument's own value was loaded after this point: the conversion reads the object.
             source.Primary = nullptr;
-            source.CxxEarlyCopySlot = nullptr;
-            source.CxxEarlyCopyDecision = nullptr;
+            if (source.RarePtrs.engaged()) source.RarePtrs.mut().CxxEarlyCopySlot = nullptr;
+            if (source.RarePtrs.engaged()) source.RarePtrs.mut().CxxEarlyCopyDecision = nullptr;
             if (!MaterializeImplicitCxxClassArgument(source, parameter, slot, allowTemplateClassConversion))
             {
                 if (IsInsertBlockLive()) builder->CreateUnreachable();
@@ -434,15 +434,15 @@ bool LLVMBackend::RetargetCxxEarlyMoveSlot(NamedVariable& argument, const TypeAn
             // Its live flag stays false (the emitted cleanups never run); the slot is the argument now.
             // A class passed indirectly stays an owned temp, so the call elides into it (no copy).
             if (!IsForeignNontrivialCxxClass(targetType)) UnregisterOwnedStructTemp(slot);
-            if (argument.CxxEarlyCopyDecision != nullptr)
-                argument.CxxEarlyCopyDecision->setOperand(0, builder->getInt1(true));
+            if (argument.RarePtrs.get().CxxEarlyCopyDecision != nullptr)
+                argument.RarePtrs.get().CxxEarlyCopyDecision->setOperand(0, builder->getInt1(true));
             argument.Storage = slot;
             argument.Primary = builder->CreateLoad(objectType, slot);
             argument.IsRvalue = true;
             argument.IsCxxPrvalueTemp = true;
             argument.TypeAndValue.VariableName.clear();
-            argument.CxxEarlyCopySlot = nullptr;
-            argument.CxxEarlyCopyDecision = nullptr;
+            if (argument.RarePtrs.engaged()) argument.RarePtrs.mut().CxxEarlyCopySlot = nullptr;
+            if (argument.RarePtrs.engaged()) argument.RarePtrs.mut().CxxEarlyCopyDecision = nullptr;
             argument.CxxEarlyCopyRequiredByLaterWrite = false;
             argument.CxxEarlyCopyHeuristicByLaterCall = false;
         }
@@ -477,9 +477,9 @@ bool LLVMBackend::RetargetCxxEarlyMoveSlot(NamedVariable& argument, const TypeAn
  */
 bool LLVMBackend::RetargetCxxEarlyMoveSlotToScalar(NamedVariable& argument, const TypeAndValue& parameter)
 {
-        llvm::AllocaInst* slot = argument.CxxEarlyCopySlot;
-        if (slot == nullptr || !argument.IsExplicitMove || argument.CxxEarlyCopyJoin != nullptr
-            || argument.CxxEarlyCopyDecision == nullptr || argument.Storage == nullptr
+        llvm::AllocaInst* slot = argument.RarePtrs.get().CxxEarlyCopySlot;
+        if (slot == nullptr || !argument.IsExplicitMove || argument.RarePtrs.get().CxxEarlyCopyJoin != nullptr
+            || argument.RarePtrs.get().CxxEarlyCopyDecision == nullptr || argument.Storage == nullptr
             || argument.TypeAndValue.Pointer || parameter.Pointer || parameter.IsAlias
             || parameter.IsRvalueRef || parameter.IsCxxRef() || IsCxxRecord(parameter.TypeName))
             return false;
@@ -508,8 +508,8 @@ bool LLVMBackend::RetargetCxxEarlyMoveSlotToScalar(NamedVariable& argument, cons
             builder->SetInsertPoint(convert);
             // The argument's own value was loaded after this point: the operator reads the object.
             source.Primary = builder->CreateLoad(slot->getAllocatedType(), argument.Storage);
-            source.CxxEarlyCopySlot = nullptr;
-            source.CxxEarlyCopyDecision = nullptr;
+            if (source.RarePtrs.engaged()) source.RarePtrs.mut().CxxEarlyCopySlot = nullptr;
+            if (source.RarePtrs.engaged()) source.RarePtrs.mut().CxxEarlyCopyDecision = nullptr;
             source.IsExplicitMove = false;
             source.TypeAndValue.IsMove = false;
             if (!ApplyCxxConversionOperator(source, parameter, false) || source.Primary == nullptr
@@ -523,7 +523,7 @@ bool LLVMBackend::RetargetCxxEarlyMoveSlotToScalar(NamedVariable& argument, cons
             builder->CreateStore(source.Primary, scalarSlot);
             if (IsInsertBlockLive()) builder->CreateBr(resume);
         }
-        argument.CxxEarlyCopyDecision->setOperand(0, builder->getInt1(true));
+        argument.RarePtrs.get().CxxEarlyCopyDecision->setOperand(0, builder->getInt1(true));
         UnregisterOwnedStructTemp(slot);
         cxxEarlyMoveBranches_.erase(site);
         // `move x` still retires x for CFlat's use-after-move rule, as the late conversion did.
@@ -532,8 +532,8 @@ bool LLVMBackend::RetargetCxxEarlyMoveSlotToScalar(NamedVariable& argument, cons
         argument.Storage = nullptr;
         argument.TypeAndValue = source.TypeAndValue;
         argument.TypeAndValue.VariableName.clear();
-        argument.CxxEarlyCopySlot = nullptr;
-        argument.CxxEarlyCopyDecision = nullptr;
+        if (argument.RarePtrs.engaged()) argument.RarePtrs.mut().CxxEarlyCopySlot = nullptr;
+        if (argument.RarePtrs.engaged()) argument.RarePtrs.mut().CxxEarlyCopyDecision = nullptr;
         argument.CxxEarlyCopyRequiredByLaterWrite = false;
         argument.CxxEarlyCopyHeuristicByLaterCall = false;
         return true;
@@ -544,8 +544,8 @@ void LLVMBackend::TakeCxxOperatorEarlyMove(NamedVariable& operand, llvm::Value* 
 {
         auto early = storage != nullptr ? cxxOperatorEarlyMoves_.find(storage) : cxxOperatorEarlyMoves_.end();
         if (early == cxxOperatorEarlyMoves_.end()) return;
-        operand.CxxEarlyCopySlot = early->second.CxxEarlyCopySlot;
-        operand.CxxEarlyCopyDecision = early->second.CxxEarlyCopyDecision;
+        operand.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::CxxEarlyCopySlot, early->second.RarePtrs.get().CxxEarlyCopySlot);
+        operand.RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::CxxEarlyCopyDecision, early->second.RarePtrs.get().CxxEarlyCopyDecision);
         operand.CxxEarlyCopyRequiredByLaterWrite = true;
         cxxOperatorEarlyMoves_.erase(early);
 }
@@ -587,13 +587,13 @@ void LLVMBackend::FinalizeCxxEarlyCopyArguments(std::vector<NamedVariable>& argu
         {
             NamedVariable& argument = arguments[i];
             const bool byValue = i < selectedByValue.size() && selectedByValue[i];
-            if (argument.CxxEarlyCopyDecision != nullptr)
-                argument.CxxEarlyCopyDecision->setOperand(0, builder->getInt1(byValue));
-            if (byValue && argument.CxxEarlyCopySlot != nullptr)
+            if (argument.RarePtrs.get().CxxEarlyCopyDecision != nullptr)
+                argument.RarePtrs.get().CxxEarlyCopyDecision->setOperand(0, builder->getInt1(byValue));
+            if (byValue && argument.RarePtrs.get().CxxEarlyCopySlot != nullptr)
             {
-                llvm::AllocaInst* slot = argument.CxxEarlyCopySlot;
-                argument.Storage = argument.CxxEarlyCopyJoin != nullptr
-                    ? static_cast<llvm::Value*>(argument.CxxEarlyCopyJoin) : slot;
+                llvm::AllocaInst* slot = argument.RarePtrs.get().CxxEarlyCopySlot;
+                argument.Storage = argument.RarePtrs.get().CxxEarlyCopyJoin != nullptr
+                    ? static_cast<llvm::Value*>(argument.RarePtrs.get().CxxEarlyCopyJoin) : slot;
                 argument.BaseType = slot->getAllocatedType();
                 argument.Primary = builder->CreateLoad(slot->getAllocatedType(), argument.Storage);
                 argument.IsRvalue = true;
@@ -606,9 +606,9 @@ void LLVMBackend::FinalizeCxxEarlyCopyArguments(std::vector<NamedVariable>& argu
                 argument.TypeAndValue.IsMove = false;
                 argument.TypeAndValue.VariableName.clear();
             }
-            argument.CxxEarlyCopySlot = nullptr;
-            argument.CxxEarlyCopyJoin = nullptr;
-            argument.CxxEarlyCopyDecision = nullptr;
+            if (argument.RarePtrs.engaged()) argument.RarePtrs.mut().CxxEarlyCopySlot = nullptr;
+            if (argument.RarePtrs.engaged()) argument.RarePtrs.mut().CxxEarlyCopyJoin = nullptr;
+            if (argument.RarePtrs.engaged()) argument.RarePtrs.mut().CxxEarlyCopyDecision = nullptr;
             argument.CxxEarlyCopyRequiredByLaterWrite = false;
             argument.CxxEarlyCopyHeuristicByLaterCall = false;
         }
@@ -1420,7 +1420,7 @@ std::string LLVMBackend::CxxCtorNoMatchReason(const std::vector<TypeAndValue>& a
             if (!args.empty()) args += ", ";
             // VOLREF: a volatile pointee or pointer object keeps its qualifier in the spelling.
             TypeAndValue named = a;
-            if (named.TypeName.empty()) named.TypeName = a.CxxSpellingHint;
+            if (named.TypeName.empty()) named.TypeName = a.Rare.get().CxxSpellingHint;
             std::string spelled;
             const bool volatilePointee = named.Pointer && (named.IsCxxPointeeVolatile || named.CxxVolatileMask != 0);
             if (!volatilePointee || !CxxPointerTypeSpelling(named, spelled)) spelled = SpellType(*this, named);
@@ -1618,7 +1618,7 @@ const LLVMBackend::CxxClassInfo::Structor* LLVMBackend::SelectCxxConstructorList
             if (got.PointerDepthRefuses(want)) return false;
             // A function pointer converts to bool, but never to an integer constructor parameter.
             if ((got.IsFunctionPointer || got.TypeName == "__c_fn_ptr"
-                    || !got.FuncPtrReturnTypeName.empty())
+                    || !got.Rare.get().FuncPtrReturnTypeName.empty())
                 && !want.Pointer && want.TypeName != "bool" && want.IsInteger() != -1)
                 return false;
             if (got.IsScopedEnum)
@@ -1776,8 +1776,8 @@ const LLVMBackend::CxxClassInfo::Structor* LLVMBackend::SelectCxxConstructorList
             {
                 sourceDimensions.push_back(argument.TypeAndValue.ConstArraySize);
                 sourceDimensions.insert(sourceDimensions.end(),
-                    argument.TypeAndValue.ConstInnerDimensions.begin(),
-                    argument.TypeAndValue.ConstInnerDimensions.end());
+                    argument.TypeAndValue.Rare.get().ConstInnerDimensions.begin(),
+                    argument.TypeAndValue.Rare.get().ConstInnerDimensions.end());
             }
             else
                 for (llvm::Type* arrayType = argument.BaseType;
@@ -2178,7 +2178,7 @@ const LLVMBackend::CxxClassInfo::Structor* LLVMBackend::SelectCxxConstructorList
                     && CxxPointerRvalueReferenceDropsConst(candidateSymbol, i + 1, (*argVars)[i]) == 2)
                 { ok = false; break; }
                 const bool functionPointerValue = got.IsFunctionPointer
-                    || got.TypeName == "__c_fn_ptr" || !got.FuncPtrReturnTypeName.empty();
+                    || got.TypeName == "__c_fn_ptr" || !got.Rare.get().FuncPtrReturnTypeName.empty();
                 const bool functionPointerToInteger = functionPointerValue && !want.Pointer
                     && want.TypeName != "bool" && want.IsInteger() != -1;
                 if (functionPointerToInteger)
@@ -2350,8 +2350,8 @@ const LLVMBackend::CxxClassInfo::Structor* LLVMBackend::SelectCxxConstructorList
                     ++exact;
                 const bool lambdaLiteralIsCaptureless = argVars != nullptr
                     && i < argVars->size() && (*argVars)[i].Storage == nullptr
-                    && (*argVars)[i].LambdaCaptureNames.empty()
-                    && (*argVars)[i].LambdaReferenceCaptureNames.empty();
+                    && (*argVars)[i].RareFields.get().LambdaCaptureNames.empty()
+                    && (*argVars)[i].RareFields.get().LambdaReferenceCaptureNames.empty();
                 if (got.TypeName == "__closure_fat_ptr" && want.IsFunctionPointer
                     && want.IsThinFnPtr() && !lambdaLiteralIsCaptureless)
                 {
@@ -2376,7 +2376,7 @@ const LLVMBackend::CxxClassInfo::Structor* LLVMBackend::SelectCxxConstructorList
                     && !(*argVars)[i].CallerName.empty() && (*argVars)[i].Storage == nullptr
                     && IsNamedFunctionValue((*argVars)[i])
                     && !(*argVars)[i].TypeAndValue.Pointer
-                    && !(*argVars)[i].TypeAndValue.FuncPtrReturnTypeName.empty()
+                    && !(*argVars)[i].TypeAndValue.Rare.get().FuncPtrReturnTypeName.empty()
                     && FuncPtrSignaturesProvablyDiffer(want, (*argVars)[i].TypeAndValue))
                 { ok = false; break; }
                 // A named function (possibly an overload set) binds only through the overload whose
@@ -3029,7 +3029,7 @@ static bool ZeroLiteralAsNullptrArgument(const LLVMBackend::NamedVariable& arg, 
         out.LiteralIdentity.clear();
         out.IsCxxMacroGlobal = false;
         out.IsCxxNullIntegerMacro = false;
-        out.CxxFoldedConstGlobal = nullptr;
+        if (out.RarePtrs.engaged()) out.RarePtrs.mut().CxxFoldedConstGlobal = nullptr;
         out.TypeAndValue = {};
         out.TypeAndValue.IsCxxNullptrT = true;
         return true;
@@ -3171,7 +3171,7 @@ LLVMBackend::CxxArgConversion LLVMBackend::ClassifyCxxImplicitArgument(
                 ? CxxArgConversion::NonConstLvalueRef : CxxArgConversion::Convertible;
         // A CFlat closure handed to C++ constructs the class from its owning __cflat_closure<>;
         // clang decides at the generated constructor wrapper (std::function's template ctor).
-        if (!arg.CxxClosureSignature.empty())
+        if (!arg.RareFields.get().CxxClosureSignature.empty())
         {
             if (param.TypeName.empty() || param.Pointer || param.IsInterface
                 || !IsForeignCxxClassWithConstructors(param.TypeName))
@@ -3373,7 +3373,7 @@ LLVMBackend::CxxArgConversion LLVMBackend::ClassifyCxxImplicitArgument(
         if (nonConstLvalueRef) return CxxArgConversion::NotApplicable;
         // Enum -> class goes through a trait-gated SFINAE ctor template the imported inventory
         // may not retain, so clang decides this narrow, lazy case.
-        const bool enumArgument = argType.IsScopedEnum || !argType.EnumBacking.empty()
+        const bool enumArgument = argType.IsScopedEnum || !argType.Rare.get().EnumBacking.empty()
             || enumBackingTypes.count(argType.TypeName) != 0
             || !ResolveEnumTypeName(argType.TypeName).empty()
             || CxxUnnamedEnumExpression(arg.Storage) != nullptr
@@ -4080,7 +4080,7 @@ bool LLVMBackend::MaterializeImplicitCxxClassArgument(NamedVariable& arg,
         TypeAndValue argType = InferImplicitCxxArgumentType(arg, *this);
         // A wrapped CFlat closure takes the same generated-constructor route as a shared_ptr upcast.
         const bool sharedPtrConversion = IsCxxSharedPtrUpcast(argType, param)
-            || !arg.CxxClosureSignature.empty();
+            || !arg.RareFields.get().CxxClosureSignature.empty();
         if (sharedPtrConversion)
         {
             TypeAndValue classType{ .TypeName = param.TypeName };
@@ -6638,7 +6638,7 @@ LLVMBackend::CppMirrorField LLVMBackend::ClassifyCppMirrorField(const DeclTypeAn
         const std::string element = ResolveTypeAlias(field.TypeName);
         if (IsCppStructName(element)
             || (cxxRecords_.count(element) != 0 && generatedCxxRecords_.count(element) == 0))
-            return depth == 0 && field.ConstInnerDimensions.empty() ? CppMirrorField::Spelled
+            return depth == 0 && field.Rare.get().ConstInnerDimensions.empty() ? CppMirrorField::Spelled
                                                                     : CppMirrorField::Refused;
         if ((IsPrimitiveTypeName(element) && element != "void")
             || !ResolveEnumTypeName(element).empty())
@@ -7961,8 +7961,11 @@ void LLVMBackend::CxxClassScalarSlotDest(const TypeAndValue& slot, TypeAndValue&
         dest = slot;
         const std::string enumKey = ResolveEnumTypeName(slot.TypeName);
         if (enumKey.empty()) return;
-        if (dest.EnumBacking.empty())
-                dest.EnumBacking = GetEnumBackingType(enumKey);
+        if (dest.Rare.get().EnumBacking.empty())
+        {
+            std::string backing = GetEnumBackingType(enumKey);
+            if (!backing.empty() || dest.Rare.engaged()) dest.Rare.mut().EnumBacking = std::move(backing);
+        }
 }
 
 std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeName,
@@ -8496,7 +8499,7 @@ std::string LLVMBackend::CxxConversionOperatorTo(const std::string& sourceTypeNa
                     const bool enumResult = !ret.IsCxxRefToPointer && !ret.IsScopedEnum
                         && (!ret.Pointer || ret.IsAlias || ret.IsCxxRef())
                         && enumBackingTypes.count(ret.TypeName) != 0 && !IsScopedEnumTypeName(ret.TypeName)
-                        && dest.IsPrimitive() && dest.EnumBacking.empty()
+                        && dest.IsPrimitive() && dest.Rare.get().EnumBacking.empty()
                         && enumBackingTypes.count(dest.TypeName) == 0
                         && CanonicalPrimitiveTypeName(ResolveTypeAlias(dest.TypeName)) != "bool";
                     // A data-pointer (or `T* const&`) result reaches bool by the boolean conversion.

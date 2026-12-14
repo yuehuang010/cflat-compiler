@@ -250,7 +250,7 @@ inline LLVMBackend::TypedValue NamedArithOperand(const LLVMBackend::NamedVariabl
 inline std::string FloatingOperatorReturnName(const LLVMBackend::TypeAndValue& returnType)
 {
     if (returnType.Pointer || returnType.IsAlias || returnType.PointerDepth != 0
-        || !returnType.ConstInnerDimensions.empty() || returnType.ConstArraySize != 0)
+        || !returnType.Rare.get().ConstInnerDimensions.empty() || returnType.ConstArraySize != 0)
         return std::string();
     const std::string& name = returnType.TypeName;
     return name == "float" || name == "double" || name == "longdouble" ? name : std::string();
@@ -390,9 +390,9 @@ inline std::string PromoteBitfieldOperand(LLVMBackend* compiler, LLVMBackend::Na
     operand.BaseType = loaded->getType();
     operand.Storage = nullptr;
     operand.TypeAndValue.TypeName = name;
-    operand.TypeAndValue.EnumBacking.clear();
+    if (operand.TypeAndValue.Rare.engaged()) operand.TypeAndValue.Rare.mut().EnumBacking.clear();
     operand.CxxArithIdentity = name;
-    operand.BitfieldStorage = nullptr;
+    if (operand.RarePtrs.engaged()) operand.RarePtrs.mut().BitfieldStorage = nullptr;
     operand.IsBitfieldLvalue = false;
     operand.IsRvalue = true;
     return name;
@@ -688,17 +688,17 @@ inline bool TernaryMemberReceiverIsAssignmentTarget(
                     return false;
                 if (currentType.ConstArraySize != 0)
                 {
-                    currentType.ConstArraySize = currentType.ConstInnerDimensions.empty()
-                        ? 0 : currentType.ConstInnerDimensions.front();
-                    if (!currentType.ConstInnerDimensions.empty())
-                        currentType.ConstInnerDimensions.erase(currentType.ConstInnerDimensions.begin());
+                    currentType.ConstArraySize = currentType.Rare.get().ConstInnerDimensions.empty()
+                        ? 0 : currentType.Rare.get().ConstInnerDimensions.front();
+                    if (!currentType.Rare.get().ConstInnerDimensions.empty())
+                        currentType.Rare.mut().ConstInnerDimensions.erase(currentType.Rare.get().ConstInnerDimensions.begin());
                 }
                 if (currentType.AliasArraySize != 0)
                 {
-                    currentType.AliasArraySize = currentType.AliasInnerDims.empty()
-                        ? 0 : currentType.AliasInnerDims.front();
-                    if (!currentType.AliasInnerDims.empty())
-                        currentType.AliasInnerDims.erase(currentType.AliasInnerDims.begin());
+                    currentType.AliasArraySize = currentType.Rare.get().AliasInnerDims.empty()
+                        ? 0 : currentType.Rare.get().AliasInnerDims.front();
+                    if (!currentType.Rare.get().AliasInnerDims.empty())
+                        currentType.Rare.mut().AliasInnerDims.erase(currentType.Rare.get().AliasInnerDims.begin());
                 }
                 i += 3;
                 continue;

@@ -736,7 +736,7 @@ bool IsGenericFunctionScalarDestination(LLVMBackend* compiler,
     if (compiler == nullptr || destination.TypeName.empty() || destination.TypeName == "auto"
         || destination.Pointer || destination.ElemPointer || destination.PointerDepth > 0
         || destination.IsArrayView || destination.IsFunctionPointer
-        || !destination.FuncPtrReturnTypeName.empty())
+        || !destination.Rare.get().FuncPtrReturnTypeName.empty())
         return false;
     destination.TypeName = compiler->ResolveTypeAlias(destination.TypeName);
     return destination.TypeName != "void" && destination.IsPrimitive();
@@ -763,10 +763,10 @@ bool NamesVisibleVariable(LLVMBackend* compiler, const std::string& name)
 {
     if (compiler->FindVariableScopeDepth(name) != SIZE_MAX
         || compiler->HasMemberVariable(name)
-        || compiler->GetGlobalVariableNV(name).Storage != nullptr)
+        || compiler->GlobalVariableStorage(name) != nullptr)
         return true;
     const std::string nsQualified = compiler->ResolveQualifiedName(name);
-    return nsQualified != name && compiler->GetGlobalVariableNV(nsQualified).Storage != nullptr;
+    return nsQualified != name && compiler->GlobalVariableStorage(nsQualified) != nullptr;
 }
 LLVMBackend::TypeAndValue VisibleVariableType(LLVMBackend* compiler, const std::string& name)
 {
@@ -776,7 +776,7 @@ LLVMBackend::TypeAndValue VisibleVariableType(LLVMBackend* compiler, const std::
         return compiler->GetMemberVariable(name).TypeAndValue;
     // Same order as ParseIdentifier: an enclosing-namespace variable shadows the global of its name.
     if (const std::string nsQualified = compiler->ResolveQualifiedName(name);
-        nsQualified != name && compiler->GetGlobalVariableNV(nsQualified).Storage != nullptr)
+        nsQualified != name && compiler->GlobalVariableStorage(nsQualified) != nullptr)
         return compiler->GetGlobalVariableNV(nsQualified).TypeAndValue;
     return compiler->GetGlobalVariableNV(name).TypeAndValue;
 }
@@ -1240,6 +1240,43 @@ bool HasShortCircuit(antlr4::tree::ParseTree* node) {
     for (auto* child : node->children)
         if (HasShortCircuit(child)) return true;
     return false;
+}
+// As HasShortCircuit, without the operands of sizeof / alignof / offsetof, which are never evaluated.
+bool HasEvaluatedShortCircuit(antlr4::tree::ParseTree* node) {
+    if (node == nullptr) return false;
+    if (auto* unary = RuleAs<CFlatParser::UnaryExpressionContext>(node);
+        unary != nullptr && !unary->children.empty())
+    {
+        const std::string head = unary->children[0]->getText();
+        if (head == "sizeof" || head == "alignof" || head == "__builtin_offsetof") return false;
+    }
+    if (node->children.size() > 1 && (RuleAs<CFlatParser::LogicalAndExpressionContext>(node) != nullptr
+            || RuleAs<CFlatParser::LogicalOrExpressionContext>(node) != nullptr))
+        return true;
+    for (auto* child : node->children)
+        if (HasEvaluatedShortCircuit(child)) return true;
+    return false;
+}
+// Every operand is true, false or a decimal integer literal without a suffix: a signed value. A hex
+// literal may be unsigned in C, so it is not one.
+bool HasOnlySignedIntegerLiterals(antlr4::tree::ParseTree* node) {
+    if (node == nullptr) return true;
+    if (auto* terminal = dynamic_cast<antlr4::tree::TerminalNode*>(node))
+    {
+        const size_t type = terminal->getSymbol()->getType();
+        if (type == CFlatParser::Identifier || type == CFlatParser::Sizeof || type == CFlatParser::Alignof)
+            return false;
+        if (type != CFlatParser::Constant) return true;
+        const std::string text = terminal->getText();
+        if (text == "true" || text == "false") return true;
+        if (text.size() > 1 && text[0] == '0') return false;
+        for (char c : text)
+            if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+        return true;
+    }
+    for (auto* child : node->children)
+        if (!HasOnlySignedIntegerLiterals(child)) return false;
+    return true;
 }
 bool HasTernary(antlr4::tree::ParseTree* node) {
     if (node == nullptr) return false;
@@ -1998,18 +2035,18 @@ static std::optional<LLVMBackend::TypeAndValue> ScanTimeCountofOperandType(
                     return std::nullopt;
                 if (type.ConstArraySize != 0)
                 {
-                    type.ConstArraySize = type.ConstInnerDimensions.empty()
-                        ? 0 : type.ConstInnerDimensions.front();
-                    if (!type.ConstInnerDimensions.empty())
-                        type.ConstInnerDimensions.erase(type.ConstInnerDimensions.begin());
+                    type.ConstArraySize = type.Rare.get().ConstInnerDimensions.empty()
+                        ? 0 : type.Rare.get().ConstInnerDimensions.front();
+                    if (!type.Rare.get().ConstInnerDimensions.empty())
+                        type.Rare.mut().ConstInnerDimensions.erase(type.Rare.get().ConstInnerDimensions.begin());
                 }
                 else
                 {
-                    type.ConstArraySize = type.AliasInnerDims.empty()
-                        ? 0 : type.AliasInnerDims.front();
+                    type.ConstArraySize = type.Rare.get().AliasInnerDims.empty()
+                        ? 0 : type.Rare.get().AliasInnerDims.front();
                     type.AliasArraySize = 0;
-                    if (!type.AliasInnerDims.empty())
-                        type.AliasInnerDims.erase(type.AliasInnerDims.begin());
+                    if (!type.Rare.get().AliasInnerDims.empty())
+                        type.Rare.mut().AliasInnerDims.erase(type.Rare.get().AliasInnerDims.begin());
                 }
                 i += 2;
                 continue;
@@ -2159,7 +2196,7 @@ static std::optional<int64_t> FoldScanTimeSizeofObjectType(
     if (isArray)
     {
         dims.push_back(type->ConstArraySize != 0 ? type->ConstArraySize : type->AliasArraySize);
-        const auto& inner = type->ConstArraySize != 0 ? type->ConstInnerDimensions : type->AliasInnerDims;
+        const auto& inner = type->ConstArraySize != 0 ? type->Rare.get().ConstInnerDimensions : type->Rare.get().AliasInnerDims;
         dims.insert(dims.end(), inner.begin(), inner.end());
     }
     uint64_t total = static_cast<uint64_t>(elementBytes);
@@ -2232,13 +2269,15 @@ void SeedScanTimeLocalVariableTypes(
                 extents.push_back(static_cast<uint64_t>(*folded));
             }
             value.ConstArraySize = extents.front();
-            value.ConstInnerDimensions.assign(extents.begin() + 1, extents.end());
+            if (extents.size() > 1 || value.Rare.engaged())
+                value.Rare.mut().ConstInnerDimensions.assign(extents.begin() + 1, extents.end());
         }
     }
     if (!aliasDims.empty())
     {
         value.AliasArraySize = aliasDims.front();
-        value.AliasInnerDims.assign(aliasDims.begin() + 1, aliasDims.end());
+        if (aliasDims.size() > 1 || value.Rare.engaged())
+            value.Rare.mut().AliasInnerDims.assign(aliasDims.begin() + 1, aliasDims.end());
     }
 
     for (auto* init : initList->initDeclarator())
@@ -2255,12 +2294,12 @@ void SeedScanTimeLocalVariableTypes(
 // global) at this point, so `name.K` is member access, not a namespace-qualified lookup.
 static bool QualifierNamesValue(LLVMBackend* compiler, const std::string& name)
 {
-    if (compiler->GetScopedLocalOrArgument(name).Storage != nullptr) return true;
-    if (compiler->GetFunctionArgument(name).GetValue() != nullptr) return true;
+    if (compiler->ScopedLocalOrArgumentStorage(name) != nullptr) return true;
+    if (compiler->FunctionArgumentValue(name) != nullptr) return true;
     if (compiler->FindImplicitThisField(name, nullptr, nullptr) != nullptr) return true;
     if (compiler->GetMemberVariable(name).Storage != nullptr) return true;
     const std::string resolved = compiler->ResolveQualifiedName(name);
-    if (compiler->GetGlobalVariableNV(resolved).Storage != nullptr) return true;
+    if (compiler->GlobalVariableStorage(resolved) != nullptr) return true;
     return compiler->GetScanTimeGlobalVariableType(resolved).has_value();
 }
 
@@ -2476,10 +2515,10 @@ std::optional<int64_t> FoldCompileTimeIntLeaf(LLVMBackend* compiler, antlr4::tre
                 && n->primaryExpression()->genericIdentifier()->Identifier() != nullptr
                 && n->primaryExpression()->genericIdentifier()->Identifier()->getText() == "offsetof"
                 && n->children.size() == 4 && n->argumentExpressionList().size() == 1
-                && compiler->GetScopedLocalOrArgument("offsetof").Storage == nullptr
-                && compiler->GetFunctionArgument("offsetof").GetValue() == nullptr
+                && compiler->ScopedLocalOrArgumentStorage("offsetof") == nullptr
+                && compiler->FunctionArgumentValue("offsetof") == nullptr
                 && compiler->GetMemberVariable("offsetof").Storage == nullptr
-                && compiler->GetGlobalVariableNV("offsetof").Storage == nullptr
+                && compiler->GlobalVariableStorage("offsetof") == nullptr
                 && compiler->GetFunction("offsetof") == nullptr)
             {
                 auto args = n->argumentExpressionList(0)->argumentNamedExpression();
@@ -2547,7 +2586,7 @@ std::optional<int64_t> FoldCompileTimeIntLeaf(LLVMBackend* compiler, antlr4::tre
             if (compiler != nullptr)
             {
                 auto global = compiler->GetGlobalVariableNV(n->getText());
-                if (global.Storage != nullptr && !global.TypeAndValue.EnumBacking.empty())
+                if (global.Storage != nullptr && !global.TypeAndValue.Rare.get().EnumBacking.empty())
                 {
                     auto* gv = llvm::dyn_cast<llvm::GlobalVariable>(global.Storage);
                     auto* ci = gv != nullptr && gv->hasInitializer()
@@ -2925,7 +2964,7 @@ std::optional<int64_t> FoldCompileTimeIdentifier(LLVMBackend* compiler,
         int64_t nsValue = 0;
         if (compiler->TryGetConstGlobalInt(key, nsValue))
             return FoldConstGlobalValue(compiler, key, nsValue);
-        if (compiler->GetGlobalVariableNV(key).Storage != nullptr || compiler->GetFunction(key))
+        if (compiler->GlobalVariableStorage(key) != nullptr || compiler->GetFunction(key))
             return std::nullopt;
         const size_t dot = scope.rfind('.');
         scope = dot == std::string::npos ? std::string{} : scope.substr(0, dot);
@@ -2949,7 +2988,7 @@ std::optional<int64_t> FoldCompileTimeIdentifier(LLVMBackend* compiler,
         const std::string gvName(gv->getName());
         // A value argument also takes an enum-typed const global (`const Col K = Col.G;`).
         const bool enumConst = gValueArgFoldMode && global.TypeAndValue.IsConstObject()
-            && !global.TypeAndValue.EnumBacking.empty();
+            && !global.TypeAndValue.Rare.get().EnumBacking.empty();
         if (!compiler->IsCMacroGlobal(gvName) && compiler->ImportedEnumeratorGlobals().count(gvName) == 0
             && !enumConst)
             return std::nullopt;
@@ -6656,6 +6695,7 @@ std::string SimpleIdentifierPrimaryName(CFlatParser::PrimaryExpressionContext* p
         return {};
     return generic->Identifier()->getText();
 }
+static bool BodyMayContain(antlr4::tree::ParseTree* body, std::string_view word);
 std::unordered_set<CFlatParser::DirectDeclaratorContext*> ClassifyThisReceiverAliasLocals(
     CFlatParser::FunctionDefinitionContext* func)
 {
@@ -6842,7 +6882,10 @@ std::unordered_set<CFlatParser::DirectDeclaratorContext*> ClassifyThisReceiverAl
         }
     } scan;
 
-    if (func == nullptr || func->compoundStatement() == nullptr) return {};
+    // Every alias starts from a bare `this`: a body whose text has none has no candidate.
+    if (func == nullptr || func->compoundStatement() == nullptr
+        || !BodyMayContain(func->compoundStatement(), "this"))
+        return {};
     scan.Scopes.emplace_back();
     auto* params = func->parameterTypeList() != nullptr
         ? func->parameterTypeList()->parameterList() : nullptr;
@@ -7150,9 +7193,9 @@ void InferViewFieldMovePaths(antlr4::tree::ParseTree* node,
             const std::string path = ViewFieldMovePath(
                 move->unaryExpression(), bodyRoot, param, allParams, functionLambda);
             if (!path.empty()
-                && std::find(param.ViewFieldMovePaths.begin(), param.ViewFieldMovePaths.end(), path)
-                    == param.ViewFieldMovePaths.end())
-                param.ViewFieldMovePaths.push_back(path);
+                && std::find(param.Rare.get().ViewFieldMovePaths.begin(), param.Rare.get().ViewFieldMovePaths.end(), path)
+                    == param.Rare.get().ViewFieldMovePaths.end())
+                param.Rare.mut().ViewFieldMovePaths.push_back(path);
         }
     if (compiler != nullptr)
         if (auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(node);
@@ -7177,7 +7220,7 @@ void InferViewFieldMovePaths(antlr4::tree::ParseTree* node,
                 if (!shadowsParam && compiler->HasViewFieldMoveParam(calleeName)
                     && !NameShadowedByEnclosingLocal(primary, calleeName, functionLambda)
                     && !NameIsImplicitThisField(bodyRoot, calleeName)
-                    && compiler->GetGlobalVariableNV(calleeName).Storage == nullptr)
+                    && compiler->GlobalVariableStorage(calleeName) == nullptr)
                 {
                     for (auto& callerParam : allParams)
                     {
@@ -7204,11 +7247,11 @@ void InferViewFieldMovePaths(antlr4::tree::ParseTree* node,
                                 args->argumentNamedExpression().size(), argumentIndex,
                                 namedParameter);
                             for (const auto* calleeParam : calleeParams)
-                                for (const auto& path : calleeParam->ViewFieldMovePaths)
-                                    if (std::find(callerParam.ViewFieldMovePaths.begin(),
-                                                  callerParam.ViewFieldMovePaths.end(), path)
-                                        == callerParam.ViewFieldMovePaths.end())
-                                        callerParam.ViewFieldMovePaths.push_back(path);
+                                for (const auto& path : calleeParam->Rare.get().ViewFieldMovePaths)
+                                    if (std::find(callerParam.Rare.get().ViewFieldMovePaths.begin(),
+                                                  callerParam.Rare.get().ViewFieldMovePaths.end(), path)
+                                        == callerParam.Rare.get().ViewFieldMovePaths.end())
+                                        callerParam.Rare.mut().ViewFieldMovePaths.push_back(path);
                         }
                     }
                 }
@@ -7330,10 +7373,10 @@ void ApplyOwningSinkInferenceToBody(const LLVMBackend* compiler,
 void AdoptInferredParamSinks(LLVMBackend::TypeAndValue& dest,
                                     const std::vector<LLVMBackend::TypeAndValue::FuncPtrParam>& src)
 {
-    if (dest.FuncPtrParams.size() != src.size()) return;
+    if (dest.Rare.get().FuncPtrParams.size() != src.size()) return;
     for (size_t i = 0; i < src.size(); i++)
     {
-        auto& d = dest.FuncPtrParams[i];
+        auto& d = dest.Rare.mut().FuncPtrParams[i];
         if (d.AllocAlignValue == 0)
             d.AllocAlignValue = src[i].AllocAlignValue;
         d.IsOwningSink = d.IsOwningSink || src[i].IsOwningSink;

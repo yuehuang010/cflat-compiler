@@ -1099,7 +1099,7 @@ bool MainListener::DeduceStructuralBindings(const std::string& funcName,
         const auto& sourceTV = argument.HasOriginalArgumentType ? argument.OriginalArgumentType.get() : tv;
         std::string mangled;
         if (paramStars == 0 && !paramView && !sourceTV.Pointer && sourceTV.IsFunctionPointer
-            && !sourceTV.FuncPtrReturnTypeName.empty())
+            && !sourceTV.Rare.get().FuncPtrReturnTypeName.empty())
             mangled = EncodeClosureFromSig(compilerLLVM, sourceTV);
         else if (paramStars == 0 && !paramView && !sourceTV.Pointer
             && compilerLLVM->GetEncodedClosureType(sourceTV.TypeName) != nullptr)
@@ -1288,7 +1288,7 @@ MainListener::ArgumentTypeDeduction MainListener::DeduceArgumentTypeSpelling(
         // A function value's carrier is __closure_fat_ptr / __c_fn_ptr; T binds its declared
         // function type, re-encoded with the key explicit Lambda<> / function<> arguments use.
         else if (paramStars == 0 && !paramView && !sourceTV.Pointer
-            && sourceTV.IsFunctionPointer && !sourceTV.FuncPtrReturnTypeName.empty())
+            && sourceTV.IsFunctionPointer && !sourceTV.Rare.get().FuncPtrReturnTypeName.empty())
         {
             argType = EncodeClosureFromSig(compilerLLVM, sourceTV);
             declared = true;
@@ -2615,10 +2615,10 @@ std::string MainListener::TryInferAndInstantiateFromFuncPtrCandidate(
         compilerLLVM->UnpackFuncPtrSignature(destSig, destReturn, destParams);
         if (destSig.FuncPtrReturnConstMask >= 0)
             destReturn.ConstMask = static_cast<uint32_t>(destSig.FuncPtrReturnConstMask);
-        for (size_t i = 0; i < destParams.size() && i < destSig.FuncPtrParams.size(); ++i)
-            if (destSig.FuncPtrParams[i].ConstMask >= 0)
-                destParams[i].ConstMask = static_cast<uint32_t>(destSig.FuncPtrParams[i].ConstMask);
-            else if (destSig.FuncPtrParams[i].IsPointeeConst)
+        for (size_t i = 0; i < destParams.size() && i < destSig.Rare.get().FuncPtrParams.size(); ++i)
+            if (destSig.Rare.get().FuncPtrParams[i].ConstMask >= 0)
+                destParams[i].ConstMask = static_cast<uint32_t>(destSig.Rare.get().FuncPtrParams[i].ConstMask);
+            else if (destSig.Rare.get().FuncPtrParams[i].IsPointeeConst)
                 destParams[i].ConstMask = 1;
         auto* paramList = funcCtx->parameterTypeList();
         auto paramDecls = paramList != nullptr && paramList->parameterList() != nullptr
@@ -2752,7 +2752,7 @@ bool MainListener::TryBindCxxFunctionTemplateValue(antlr4::ParserRuleContext* si
 {
         registeredName.clear();
         LLVMBackend::TypeAndValue destination = expected != nullptr ? *expected : declExpectedType;
-        if (destination.FuncPtrReturnTypeName.empty() && !destination.Pointer)
+        if (destination.Rare.get().FuncPtrReturnTypeName.empty() && !destination.Pointer)
             if (const auto* encoded = compilerLLVM->GetEncodedClosureType(destination.TypeName))
                 destination = *encoded;
         std::string error;
@@ -2899,19 +2899,24 @@ LLVMBackend::TypeAndValue MainListener::BuildFuncPtrAliasType(CFlatParser::Funct
             }
             const bool aliasReturn = returnQualifierText == "alias";
             uint32_t retConst = 0;
-            tv.FuncPtrReturnTypeName = ResolveSigComponentConstCodegen(
+            std::string retAliasSpelling;
+            std::string retName = ResolveSigComponentConstCodegen(
                 fpSpec->typeSpecifier(), retPtr, retStars, retConst,
-                fpSpec->multiWordTypeSuffix(), aliasReturn, &tv.FuncPtrReturnAliasSpelling.mut());
+                fpSpec->multiWordTypeSuffix(), aliasReturn, &retAliasSpelling);
+            if (!retName.empty() || tv.Rare.engaged()) tv.Rare.mut().FuncPtrReturnTypeName = std::move(retName);
+            if (!retAliasSpelling.empty() || tv.Rare.engaged()) tv.Rare.mut().FuncPtrReturnAliasSpelling = retAliasSpelling;
             if (!retPtr)
-                if (const auto* nested = compilerLLVM->GetEncodedClosureType(tv.FuncPtrReturnTypeName))
-                    tv.FuncPtrReturnFunctionType =
+                if (const auto* nested = compilerLLVM->GetEncodedClosureType(tv.Rare.get().FuncPtrReturnTypeName))
+                    tv.Rare.mut().FuncPtrReturnFunctionType =
                         std::make_shared<LLVMBackend::TypeAndValue>(*nested);
             tv.FuncPtrReturnConstMask = retConst;
             tv.FuncPtrReturnPointer  = retPtr;
             tv.FuncPtrReturnOwned = returnQualifierText == "move";
             tv.FuncPtrReturnAlias = aliasReturn;
             tv.FuncPtrReturnPointerDepth = ReconcilePointerDepth(retPtr, retStars);
-            tv.FuncPtrReturnResolvedKey = SigComponentResolvedKey(tv.FuncPtrReturnTypeName);
+            std::string resolvedReturnKey = SigComponentResolvedKey(tv.Rare.get().FuncPtrReturnTypeName);
+            if (!resolvedReturnKey.empty() || tv.Rare.engaged())
+                tv.Rare.mut().FuncPtrReturnResolvedKey = std::move(resolvedReturnKey);
             if (fpSpec->functionPointerParamList() != nullptr)
                 for (auto* param : fpSpec->functionPointerParamList()->functionPointerParam())
                 {
@@ -2943,7 +2948,7 @@ LLVMBackend::TypeAndValue MainListener::BuildFuncPtrAliasType(CFlatParser::Funct
                     if (!cxxUniqueError.empty()) Compiler(param)->LogError(cxxUniqueError);
                     p.ResolvedTypeKey = SigComponentResolvedKey(p.TypeName);
                     MarkSubstitutedPointeeConst(p, param->typeSpecifier(), param->multiWordTypeSuffix(), pStars);
-                    tv.FuncPtrParams.push_back(p);
+                    tv.Rare.mut().FuncPtrParams.push_back(p);
                 }
         }
         return tv;

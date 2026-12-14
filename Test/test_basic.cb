@@ -383,6 +383,9 @@ int tBoolGlobalCmp = 1 < 2;
 u64 tBoolGlobalU64 = (bool)5;
 i16 tBoolGlobalI16 = true;
 double tBoolGlobalDouble = true;
+// '&&' / '||' in a floating global folds as in an integer one (used to crash the compiler).
+double tAndGlobalDouble = 1 && 2;
+float tOrTernaryGlobalFloat = (0 || 1) ? -5 : 7;
 int tNegGlobalStaysNeg = -1;
 u8 tU8GlobalMax = 255;
 namespace BoolNs { int bn = true; }
@@ -1016,6 +1019,8 @@ bool testEnum()
     result &= Test("global_bool_init_u64", (i64)tBoolGlobalU64, 1);
     result &= Test("global_bool_init_i16", (int)tBoolGlobalI16, 1);
     result &= Test("global_bool_init_double", (int)tBoolGlobalDouble, 1);
+    result &= Test("global_and_init_double", (int)(tAndGlobalDouble * 10), 10);
+    result &= Test("global_or_ternary_init_float", (int)(tOrTernaryGlobalFloat * 10), -50);
     result &= Test("global_bool_init_namespaced", BoolNs.bn, 1);
     result &= Test("global_neg_one_init_stays", tNegGlobalStaysNeg, -1);
     result &= Test("global_u8_max_init", (int)tU8GlobalMax, 255);

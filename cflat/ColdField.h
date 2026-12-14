@@ -18,6 +18,15 @@
 #define CFLAT_COLDFIELD_NOINLINE
 #endif
 
+// Out of line but not cold: a field that is set reaches these on every copy of its struct.
+#if defined(_MSC_VER)
+#define CFLAT_COLDFIELD_OUTOFLINE __declspec(noinline)
+#elif defined(__clang__) || defined(__GNUC__)
+#define CFLAT_COLDFIELD_OUTOFLINE __attribute__((noinline))
+#else
+#define CFLAT_COLDFIELD_OUTOFLINE
+#endif
+
 namespace coldfield_detail
 {
     template<class T>
@@ -58,7 +67,22 @@ public:
         if (value_ != nullptr) DestroyValue(value_);
     }
 
+    // Both empty is the common case: a no-op, kept inline so a struct copy does not call per field.
     ColdField& operator=(const ColdField& other)
+    {
+        if (value_ == nullptr && other.value_ == nullptr) return *this;
+        return CopyAssignSlow(other);
+    }
+
+    ColdField& operator=(ColdField&& other) noexcept(
+        std::is_nothrow_move_assignable_v<T> && std::is_nothrow_default_constructible_v<T>)
+    {
+        if (value_ == nullptr && other.value_ == nullptr) return *this;
+        return MoveAssignSlow(std::move(other));
+    }
+
+private:
+    CFLAT_COLDFIELD_OUTOFLINE ColdField& CopyAssignSlow(const ColdField& other)
     {
         if (this == &other) return *this;
         if (other.value_ == nullptr)
@@ -72,7 +96,7 @@ public:
         return *this;
     }
 
-    ColdField& operator=(ColdField&& other) noexcept(
+    CFLAT_COLDFIELD_OUTOFLINE ColdField& MoveAssignSlow(ColdField&& other) noexcept(
         std::is_nothrow_move_assignable_v<T> && std::is_nothrow_default_constructible_v<T>)
     {
         if (this == &other) return *this;
@@ -91,6 +115,7 @@ public:
         return *this;
     }
 
+public:
     template<class U>
         requires (!std::same_as<std::remove_cvref_t<U>, ColdField>
             && std::constructible_from<T, U&&>)
@@ -112,6 +137,15 @@ public:
         if (value_ != nullptr) return *value_;
         static const T empty{};
         return empty;
+    }
+
+    bool engaged() const noexcept { return value_ != nullptr; }
+    // Writes one member of T. Writing the value an unallocated T already reads as allocates nothing.
+    template <class M, class V>
+    void assign(M T::* member, V&& value)
+    {
+        if (value_ == nullptr && get().*member == value) return;
+        mut().*member = std::forward<V>(value);
     }
 
     T& mut()
@@ -491,6 +525,7 @@ inline std::string operator+(std::string_view left, const ColdField<std::string>
 }
 
 #undef CFLAT_COLDFIELD_NOINLINE
+#undef CFLAT_COLDFIELD_OUTOFLINE
 
 namespace std
 {

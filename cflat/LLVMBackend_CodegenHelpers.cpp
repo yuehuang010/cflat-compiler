@@ -421,7 +421,7 @@ llvm::DIType* LLVMBackend::GetDIType(const TypeAndValue& tv)
         {
             TypeAndValue elem = tv;
             elem.ConstArraySize = 0;
-            elem.ConstInnerDimensions.clear();
+            if (elem.Rare.engaged()) elem.Rare.mut().ConstInnerDimensions.clear();
             auto* elemDI = GetDIType(elem);
             auto* elemTy = GetType(elem, nullptr, elem.Pointer);
             uint64_t total = DL.getTypeAllocSizeInBits(elemTy) * tv.ConstArraySize;
@@ -436,11 +436,11 @@ llvm::DIType* LLVMBackend::GetDIType(const TypeAndValue& tv)
         {
             std::vector<llvm::Metadata*> types;
             TypeAndValue retTV;
-            retTV.TypeName = tv.FuncPtrReturnTypeName;
+            retTV.TypeName = tv.Rare.get().FuncPtrReturnTypeName;
             retTV.Pointer = tv.FuncPtrReturnPointer;
             types.push_back((retTV.TypeName == "void" && !retTV.Pointer)
                 ? nullptr : (llvm::Metadata*)GetDIType(retTV));
-            for (const auto& p : tv.FuncPtrParams)
+            for (const auto& p : tv.Rare.get().FuncPtrParams)
             {
                 TypeAndValue pTV; pTV.TypeName = p.TypeName; pTV.Pointer = p.Pointer;
                 types.push_back(GetDIType(pTV));
@@ -914,8 +914,8 @@ void LLVMBackend::RegisterEncodedClosureType(const std::string& encodedName, con
 {
         if (auto existing = encodedClosureTypes_.find(encodedName); existing != encodedClosureTypes_.end())
         {
-            if (existing->second.DiagnosticTypeName.empty() && !sig.DiagnosticTypeName.empty())
-                existing->second.DiagnosticTypeName = sig.DiagnosticTypeName;
+            if (existing->second.Rare.get().DiagnosticTypeName.empty() && !sig.Rare.get().DiagnosticTypeName.empty())
+                existing->second.Rare.mut().DiagnosticTypeName = sig.Rare.get().DiagnosticTypeName;
             return;
         }
         encodedClosureTypes_[encodedName] = sig;
@@ -1231,7 +1231,7 @@ std::vector<LLVMBackend::FullDestructorMember> LLVMBackend::CollectFullDestructo
             if (f.IsUnique
                 && f.ConstArraySize > 0
                 && !f.ElemPointer && !f.IsArrayView && !f.IsSimd && !f.IsBitfield && !f.IsPadding
-                && f.ConstInnerDimensions.empty()
+                && f.Rare.get().ConstInnerDimensions.empty()
                 && (f.Pointer || f.IsFatInterfaceValue()))
             {
                 work.push_back({ i, nullptr, false, f.TypeName, f.AllocAlignValue, true,
@@ -1576,7 +1576,7 @@ void LLVMBackend::EmitCflatOwnedFieldsDestruction(llvm::IRBuilder<>& b,
                 continue;
             }
             if (f.IsUnique && f.ConstArraySize > 0 && !f.ElemPointer
-                && !f.IsArrayView && f.ConstInnerDimensions.empty())
+                && !f.IsArrayView && f.Rare.get().ConstInnerDimensions.empty())
             {
                 EmitUniqueArrayFieldRelease(b, fieldPtr, fieldTy, f.TypeName,
                                             f.IsFatInterfaceValue(), f.AllocAlignValue);
@@ -1873,7 +1873,7 @@ bool LLVMBackend::IsImplicitPrimitiveToPointer(const TypeAndValue& destTV,
         return false;
     // A bare 'function' slot takes its signature from the value (T176 inference), and that
     // inference keeps refusing a non-function value with its own text (T182 leg).
-    if (destTV.IsFunctionPointer && destTV.FuncPtrReturnTypeName.empty())
+    if (destTV.IsFunctionPointer && destTV.Rare.get().FuncPtrReturnTypeName.empty())
         return false;
     if (destTV.IsArrayView || value == nullptr)
         return false;
@@ -1888,7 +1888,7 @@ bool LLVMBackend::IsImplicitPrimitiveToPointer(const TypeAndValue& destTV,
     // may carry that signature with IsFunctionPointer still false (the call-argument loop), so the
     // struct test excludes registered closure types by the registry, never by spelling.
     if (functionSlot && !sourceTV.TypeName.empty() && !sourceTV.IsThinFnPtr()
-        && sourceTV.TypeName != "__closure_fat_ptr" && sourceTV.FuncPtrReturnTypeName.empty())
+        && sourceTV.TypeName != "__closure_fat_ptr" && sourceTV.Rare.get().FuncPtrReturnTypeName.empty())
     {
         const std::string resolved = ResolveTypeAlias(sourceTV.TypeName);
         auto it = dataStructures.find(resolved);
@@ -1909,7 +1909,7 @@ bool LLVMBackend::IsImplicitPrimitiveToPointer(const TypeAndValue& destTV,
     if (resolved == "void")
         return false;
     const bool isEnum = sourceTV.IsScopedEnum || !ResolveEnumTypeName(resolved).empty()
-        || !sourceTV.EnumBacking.empty();
+        || !sourceTV.Rare.get().EnumBacking.empty();
     return isEnum || IsPrimitiveTypeName(resolved);
 }
 
@@ -1944,7 +1944,7 @@ std::string LLVMBackend::DescribeImplicitPrimitiveToPointer(
         const bool thin = destTV.IsFunctionPointer ? destTV.IsThinFnPtr()
             : IsThinEncodedClosureType(ResolveTypeAlias(destTV.TypeName));
         const char* head = thin ? "function" : "Lambda";
-        const std::string slotType = sig.FuncPtrReturnTypeName.empty()
+        const std::string slotType = sig.Rare.get().FuncPtrReturnTypeName.empty()
             ? std::format("{}<>", head)
             : std::format("{}<{}>", head, FuncPtrSpellingOf(sig));
         return std::format(
@@ -1975,7 +1975,7 @@ bool LLVMBackend::IsImplicitPointerToNumber(const TypeAndValue& destTV,
     std::string resolved = ResolveTypeAlias(destTV.TypeName);
     if (resolved == "bool") return false;
     const bool isEnum = destTV.IsScopedEnum || !ResolveEnumTypeName(resolved).empty()
-        || !destTV.EnumBacking.empty();
+        || !destTV.Rare.get().EnumBacking.empty();
     if (!isEnum && (!IsPrimitiveTypeName(resolved) || resolved == "void")) return false;
 
     const auto& sourceTV = sourceNV.TypeAndValue;
@@ -2000,8 +2000,8 @@ std::string LLVMBackend::DescribeImplicitPointerToNumber(
         std::vector<uint64_t> dimensions;
         if (sourceTV.ConstArraySize != 0)
             dimensions.push_back(sourceTV.ConstArraySize);
-        dimensions.insert(dimensions.end(), sourceTV.ConstInnerDimensions.begin(),
-                          sourceTV.ConstInnerDimensions.end());
+        dimensions.insert(dimensions.end(), sourceTV.Rare.get().ConstInnerDimensions.begin(),
+                          sourceTV.Rare.get().ConstInnerDimensions.end());
         if (dimensions.empty())
         {
             auto* arrayType = llvm::dyn_cast_or_null<llvm::ArrayType>(sourceNV.BaseType);
@@ -2449,13 +2449,13 @@ int LLVMBackend::FindLostClosureSinkParam(const TypeAndValue& dest, const TypeAn
 {
         // The SIGNATURE is the proof, not IsFunctionPointer: a closure ARGUMENT reaches the
         // overload scorer with FuncPtrParams copied but IsFunctionPointer deliberately left alone.
-        if (!dest.IsFunctionPointer || src.FuncPtrParams.empty()) return -1;
-        if (dest.FuncPtrParams.size() != src.FuncPtrParams.size()) return -1;
-        for (size_t i = 0; i < src.FuncPtrParams.size(); i++)
+        if (!dest.IsFunctionPointer || src.Rare.get().FuncPtrParams.empty()) return -1;
+        if (dest.Rare.get().FuncPtrParams.size() != src.Rare.get().FuncPtrParams.size()) return -1;
+        for (size_t i = 0; i < src.Rare.get().FuncPtrParams.size(); i++)
         {
-            const auto& d = dest.FuncPtrParams[i];
+            const auto& d = dest.Rare.get().FuncPtrParams[i];
             if (d.IsMove || d.IsOwningSink) continue;
-            TypeAndValue s = FuncPtrParamAsTypeAndValue(src.FuncPtrParams[i], i);
+            TypeAndValue s = FuncPtrParamAsTypeAndValue(src.Rare.get().FuncPtrParams[i], i);
             if (!OwningSinkConsumesConcrete(s)) continue;
             if (!IsOwningValueOrClosureType(s.TypeName)) continue;
             return (int)i;
@@ -2471,25 +2471,25 @@ std::string LLVMBackend::DescribeLostClosureSink(const TypeAndValue& dest, size_
         auto spellParam = [this](const TypeAndValue::FuncPtrParam& p, size_t i)
         {
             TypeAndValue tv = FuncPtrParamAsTypeAndValue(p, i);
-    return tv.DiagnosticTypeName.empty() ? SpellType(*this, tv) : tv.DiagnosticTypeName.get();
+    return tv.Rare.get().DiagnosticTypeName.empty() ? SpellType(*this, tv) : tv.Rare.get().DiagnosticTypeName;
         };
         TypeAndValue returnType;
-        returnType.TypeName = dest.FuncPtrReturnTypeName;
+        returnType.TypeName = dest.Rare.get().FuncPtrReturnTypeName;
         returnType.Pointer = dest.FuncPtrReturnPointer;
         returnType.PointerDepth = dest.FuncPtrReturnPointerDepth;
         std::string spelled = family + "<" + SpellType(*this, returnType) + "(";
-        for (size_t i = 0; i < dest.FuncPtrParams.size(); i++)
+        for (size_t i = 0; i < dest.Rare.get().FuncPtrParams.size(); i++)
         {
             if (i > 0) spelled += ", ";
-            if (i == index || dest.FuncPtrParams[i].IsMove) spelled += "move ";
-            spelled += spellParam(dest.FuncPtrParams[i], i);
+            if (i == index || dest.Rare.get().FuncPtrParams[i].IsMove) spelled += "move ";
+            spelled += spellParam(dest.Rare.get().FuncPtrParams[i], i);
         }
         spelled += ")>";
         return std::format(
             "this closure CONSUMES parameter {} ('{}'), but {} does not spell it - ownership cannot "
             "travel with a closure value, so the caller would free it again. Spell the sink in the "
             "type: '{}'",
-            index + 1, spellParam(dest.FuncPtrParams[index], index),
+            index + 1, spellParam(dest.Rare.get().FuncPtrParams[index], index),
             destDescription, spelled);
     }
 

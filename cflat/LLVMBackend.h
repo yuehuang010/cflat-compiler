@@ -874,6 +874,45 @@ inline void PrefetchMacSdkPath()
 #endif
 }
 
+#if defined(__APPLE__)
+// `clang -print-resource-dir` (compiler-rt for the Mach-O link), started on a detached helper thread
+// by PrefetchClangResourceDir so its ~12 ms process spawn overlaps the compile.
+inline std::shared_future<std::string>& ClangResourceDirSlot()
+{
+    static std::shared_future<std::string> slot;
+    return slot;
+}
+#endif
+
+// Call once, before a compile that links an executable. Detached rather than std::async: a compile
+// that finishes first (cached, or an error) must not wait for the spawn at exit.
+inline void PrefetchClangResourceDir()
+{
+#if defined(__APPLE__)
+    auto& slot = ClangResourceDirSlot();
+    if (slot.valid()) return;
+    auto* promise = new std::promise<std::string>(); // the thread owns it: it may outlive main
+    slot = promise->get_future().share();
+    std::thread([promise] {
+        promise->set_value(CaptureToolLine("clang -print-resource-dir 2>/dev/null"));
+        delete promise; // the future keeps the shared result
+    }).detach();
+#endif
+}
+
+#if defined(__APPLE__)
+inline const std::string& ClangResourceDirCached()
+{
+    static const std::string dir = [] {
+        auto& slot = ClangResourceDirSlot();
+        if (!slot.valid()) return CaptureToolLine("clang -print-resource-dir 2>/dev/null");
+        llvm::TimeTraceScope waitScope("ToolDiscovery", "clang -print-resource-dir (prefetched)");
+        return slot.get();
+    }();
+    return dir;
+}
+#endif
+
 inline const std::string& MacSdkPathCached()
 {
     static const std::string sdk = [] {
@@ -1208,37 +1247,64 @@ public:
 
             bool operator==(const FuncPtrParam&) const = default;
         };
-        // CFlat pointer parameter paths the body moves out of. Direct callers use these paths
-        // to consult the caller's non-local view ownership state; indirect calls stay unknown.
-        ColdField<std::vector<std::string>> ViewFieldMovePaths;
-        // Signature metadata below can be populated with IsFunctionPointer still FALSE:
-        // the direct call-argument loop copies the SIGNATURE of a stored `function<>`/`Lambda<>`
-        // argument without claiming the argument IS one, because setting IsFunctionPointer or
-        // TypeName there would re-route unrelated calls through other branches of the scorer.
-        // A reader of these three must therefore NOT assume IsFunctionPointer (FuncPtrSignatureOf
-        // is the first such reader); a reader of IsFunctionPointer may still assume these.
-        ColdField<std::string> FuncPtrReturnTypeName;
-        // Written return alias for diagnostics; signature identity uses the resolved name above.
-        ColdField<std::string> FuncPtrReturnAliasSpelling;
-        std::shared_ptr<TypeAndValue> FuncPtrReturnFunctionType;
-        /*
-         * The declaring-scope-RESOLVED key of a signature component, recorded ALONGSIDE the raw
-         * spelling. The spelling still owns the mangled name (BuildEncodedClosureName), so this is
-         * a separate field rather than a re-spelling of TypeName. "" means NOT RECORDED, never
-         * "no type" - exactly the convention PointerDepth == 0 uses above. Only the source-parse
-         * sites fill it, in BOTH passes (the scanner's copy is the one a call site reads); C
-         * interop, WinRT and synthesized signatures leave it empty and keep binding. A reader may
-         * only NARROW a candidate set the key is already a member of, so a stale key cannot invent
-         * a rejection - a type not yet registered when the walk runs simply records nothing.
-         */
-        ColdField<std::string> FuncPtrReturnResolvedKey;
-        ColdField<std::vector<FuncPtrParam>> FuncPtrParams;
+        struct RareFieldGroup
+        {
+            // CFlat pointer parameter paths the body moves out of. Direct callers use these paths
+            // to consult the caller's non-local view ownership state; indirect calls stay unknown.
+            std::vector<std::string> ViewFieldMovePaths;
+            // Signature metadata below can be populated with IsFunctionPointer still FALSE:
+            // the direct call-argument loop copies the SIGNATURE of a stored `function<>`/`Lambda<>`
+            // argument without claiming the argument IS one, because setting IsFunctionPointer or
+            // TypeName there would re-route unrelated calls through other branches of the scorer.
+            // A reader of these three must therefore NOT assume IsFunctionPointer (FuncPtrSignatureOf
+            // is the first such reader); a reader of IsFunctionPointer may still assume these.
+            std::string FuncPtrReturnTypeName;
+            // Written return alias for diagnostics; signature identity uses the resolved name above.
+            std::string FuncPtrReturnAliasSpelling;
+            std::shared_ptr<TypeAndValue> FuncPtrReturnFunctionType;
+            /*
+             * The declaring-scope-RESOLVED key of a signature component, recorded ALONGSIDE the raw
+             * spelling. The spelling still owns the mangled name (BuildEncodedClosureName), so this is
+             * a separate field rather than a re-spelling of TypeName. "" means NOT RECORDED, never
+             * "no type" - exactly the convention PointerDepth == 0 uses above. Only the source-parse
+             * sites fill it, in BOTH passes (the scanner's copy is the one a call site reads); C
+             * interop, WinRT and synthesized signatures leave it empty and keep binding. A reader may
+             * only NARROW a candidate set the key is already a member of, so a stale key cannot invent
+             * a rejection - a type not yet registered when the walk runs simply records nothing.
+             */
+            std::string FuncPtrReturnResolvedKey;
+            std::vector<FuncPtrParam> FuncPtrParams;
+            std::vector<uint64_t> ConstInnerDimensions; // inner dimensions for multi-dim arrays (e.g. [M] in T[N][M])
+            std::vector<uint64_t> AliasInnerDims;
+            // Set only when TypeName names a registered enum: the enum's backing type after alias
+            // resolution ("u8", "i64", ...). Empty for every other type, and always a primitive
+            // spelling so IsInteger/IsUnsignedInteger can read it directly.
+            std::string EnumBacking;
+            std::string GuardedBy;
+            // The VariableName of the struct that contains this field (e.g. "d" when this field was accessed as d->field).
+            // Used to reconstruct the qualified lock name (e.g. "d.ready") for lock(this) parameter seeding.
+            std::string ParentVariableName;
+            // Source spelling for diagnostics when a declaration lowers to a different C++ type.
+            std::string DiagnosticTypeName;
+            // Refusal text only (never read by analysis): the spelling of a pointer whose TypeName is blank.
+            std::string CxxSpellingHint;
+
+            bool empty() const
+            {
+                return ViewFieldMovePaths.empty() && FuncPtrReturnTypeName.empty()
+                    && FuncPtrReturnAliasSpelling.empty() && FuncPtrReturnFunctionType == nullptr
+                    && FuncPtrReturnResolvedKey.empty() && FuncPtrParams.empty()
+                    && ConstInnerDimensions.empty() && AliasInnerDims.empty() && EnumBacking.empty()
+                    && GuardedBy.empty() && ParentVariableName.empty() && DiagnosticTypeName.empty()
+                    && CxxSpellingHint.empty();
+            }
+            bool operator==(const RareFieldGroup&) const = default;
+        };
+        ColdField<RareFieldGroup> Rare; // rarely set, allocated on first write
         uint64_t ConstArraySize = 0;                   // outer (first) dimension; non-zero for fixed arrays
-        ColdField<std::vector<uint64_t>> ConstInnerDimensions;   // inner dimensions for multi-dim arrays (e.g. [M] in T[N][M])
         // Alias-provided array sizes (using Vec3 = float[3]). Peeled by ParseDeclarationSpecifiers
         // so the per-declarator step can adopt them when the declarator has no brackets. 0 = none.
         uint64_t AliasArraySize = 0;
-        ColdField<std::vector<uint64_t>> AliasInnerDims;
         uint64_t SimdLanes = 0;
         // Allocation-alignment clause: arg2 of `alignas(slot, alloc)`. Records that the heap BLOCK
         // this pointer/array-view owns is N-aligned so a field/param/return and the matching
@@ -1248,21 +1314,9 @@ public:
         // Actual alignment supplied to the allocator for this `new` result; distinct from the
         // free-site tag, which is omitted when the pointee type already selects aligned delete.
         uint64_t NewAllocAlignment = 0;
-        // Set only when TypeName names a registered enum: the enum's backing type after alias
-        // resolution ("u8", "i64", ...). Empty for every other type, and always a primitive
-        // spelling so IsInteger/IsUnsignedInteger can read it directly.
-        ColdField<std::string> EnumBacking;
-        ColdField<std::string> GuardedBy;
-        // The VariableName of the struct that contains this field (e.g. "d" when this field was accessed as d->field).
-        // Used to reconstruct the qualified lock name (e.g. "d.ready") for lock(this) parameter seeding.
-        ColdField<std::string> ParentVariableName;
         // Pointee const of the return (FuncPtrParam::ConstMask for a parameter), bottom-relative like
         // ConstMask, top level excluded. -1 = NOT RECORDED (C++, WinRT): it proves no difference.
         int64_t FuncPtrReturnConstMask = -1;
-        // Source spelling for diagnostics when a declaration lowers to a different C++ type.
-        ColdField<std::string> DiagnosticTypeName;
-        // Refusal text only (never read by analysis): the spelling of a pointer whose TypeName is blank.
-        ColdField<std::string> CxxSpellingHint;
 
         // Exact '*' count positively recorded for this value; 0 means NOT RECORDED, never "depth 0".
         // Written at five producers only: both ParseDeclarationSpecifiers declarator branches, and
@@ -1486,7 +1540,7 @@ public:
         // signedness both have to come from the declared backing type recorded here.
         const std::string& IntegralSpelling() const
         {
-            return EnumBacking.empty() ? TypeName : EnumBacking.get();
+            return Rare.get().EnumBacking.empty() ? TypeName : Rare.get().EnumBacking;
         }
 
         // A short name as one integer, so a spelling is matched by a switch, not by text compares.
@@ -1567,7 +1621,7 @@ public:
         // stays in ConstInnerDimensions. Its view form takes that extent as the count.
         bool IsFixedArrayRow() const
         {
-            return !IsArrayView && !IsSimd && ConstArraySize == 0 && ConstInnerDimensions.size() == 1;
+            return !IsArrayView && !IsSimd && ConstArraySize == 0 && Rare.get().ConstInnerDimensions.size() == 1;
         }
 
         // A C or C++ result or global spelled with one '*' records depth 1, like a native `T*`;
@@ -1575,7 +1629,7 @@ public:
         void RecordSpelledSinglePointerDepth()
         {
             if (Pointer && !ElemPointer && PointerDepth == 0 && !IsFunctionPointer && !IsArrayView
-                && !IsAlias && !IsCxxRef() && ConstArraySize == 0 && ConstInnerDimensions.empty())
+                && !IsAlias && !IsCxxRef() && ConstArraySize == 0 && Rare.get().ConstInnerDimensions.empty())
                 PointerDepth = 1;
         }
 
@@ -1936,9 +1990,9 @@ public:
         {
             SerializedTav s;
             s.TypeName = t.TypeName;
-            s.DiagnosticTypeName = t.DiagnosticTypeName;
+            s.DiagnosticTypeName = t.Rare.get().DiagnosticTypeName;
             s.VariableName = t.VariableName;
-            s.EnumBacking = t.EnumBacking;
+            s.EnumBacking = t.Rare.get().EnumBacking;
             s.IsScopedEnum = t.IsScopedEnum;
             s.Pointer = t.Pointer;
             s.ElemPointer = t.ElemPointer;
@@ -1967,7 +2021,7 @@ public:
             s.IsConsumeInferredSink = t.IsConsumeInferredSink;
             s.IsReturnInferredSink = t.IsReturnInferredSink;
             s.IsWriteInferredSink = t.IsWriteInferredSink;
-            s.ViewFieldMovePaths = t.ViewFieldMovePaths;
+            s.ViewFieldMovePaths = t.Rare.get().ViewFieldMovePaths;
             s.IsBorrowOfAliasElement = t.IsBorrowOfAliasElement;
             s.IsBond = t.IsBond;
             s.IsUnique = t.IsUnique;
@@ -1975,22 +2029,22 @@ public:
             s.CallConv = t.CallConv;
             s.LockThis = t.LockThis;
             s.LockThisMode = t.LockThisMode;
-            s.GuardedBy = t.GuardedBy;
+            s.GuardedBy = t.Rare.get().GuardedBy;
             s.IsFunctionPointer = t.IsFunctionPointer;
-            s.FuncPtrReturnTypeName = t.FuncPtrReturnTypeName;
-            s.FuncPtrReturnAliasSpelling = t.FuncPtrReturnAliasSpelling;
+            s.FuncPtrReturnTypeName = t.Rare.get().FuncPtrReturnTypeName;
+            s.FuncPtrReturnAliasSpelling = t.Rare.get().FuncPtrReturnAliasSpelling;
             s.FuncPtrReturnHasStrippedInnerDimensions = t.FuncPtrReturnHasStrippedInnerDimensions;
-            if (t.FuncPtrReturnFunctionType)
-                s.FuncPtrReturnFunctionType = std::make_shared<SerializedTav>(From(*t.FuncPtrReturnFunctionType));
+            if (t.Rare.get().FuncPtrReturnFunctionType)
+                s.FuncPtrReturnFunctionType = std::make_shared<SerializedTav>(From(*t.Rare.get().FuncPtrReturnFunctionType));
             s.FuncPtrReturnPointer = t.FuncPtrReturnPointer;
             s.FuncPtrReturnOwned = t.FuncPtrReturnOwned;
             s.FuncPtrReturnAlias = t.FuncPtrReturnAlias;
             s.FuncPtrVariadic = t.FuncPtrVariadic;
             s.FuncPtrNoPrototype = t.FuncPtrNoPrototype;
             s.FuncPtrReturnPointerDepth = t.FuncPtrReturnPointerDepth;
-            s.FuncPtrReturnResolvedKey = t.FuncPtrReturnResolvedKey;
+            s.FuncPtrReturnResolvedKey = t.Rare.get().FuncPtrReturnResolvedKey;
             s.FuncPtrReturnConstMask = t.FuncPtrReturnConstMask;
-            for (const auto& p : t.FuncPtrParams)
+            for (const auto& p : t.Rare.get().FuncPtrParams)
             {
                 FuncPtrParam q;
                 q.TypeName = p.TypeName;
@@ -2017,7 +2071,7 @@ public:
                 s.FuncPtrParams.push_back(std::move(q));
             }
             s.ConstArraySize = t.ConstArraySize;
-            s.ConstInnerDimensions = t.ConstInnerDimensions;
+            s.ConstInnerDimensions = t.Rare.get().ConstInnerDimensions;
             s.IsSimd = t.IsSimd;
             s.SimdLanes = t.SimdLanes;
             s.IsArrayView = t.IsArrayView;
@@ -2035,9 +2089,9 @@ public:
         {
             TypeAndValue t;
             t.TypeName = TypeName;
-            t.DiagnosticTypeName = DiagnosticTypeName;
+            if (!DiagnosticTypeName.empty() || t.Rare.engaged()) t.Rare.mut().DiagnosticTypeName = DiagnosticTypeName;
             t.VariableName = VariableName;
-            t.EnumBacking = EnumBacking;
+            if (!EnumBacking.empty() || t.Rare.engaged()) t.Rare.mut().EnumBacking = EnumBacking;
             t.IsScopedEnum = IsScopedEnum;
             t.Pointer = Pointer;
             t.ElemPointer = ElemPointer;
@@ -2066,7 +2120,7 @@ public:
             t.IsConsumeInferredSink = IsConsumeInferredSink;
             t.IsReturnInferredSink = IsReturnInferredSink;
             t.IsWriteInferredSink = IsWriteInferredSink;
-            t.ViewFieldMovePaths = ViewFieldMovePaths;
+            if (!ViewFieldMovePaths.empty() || t.Rare.engaged()) t.Rare.mut().ViewFieldMovePaths = ViewFieldMovePaths;
             t.IsBorrowOfAliasElement = IsBorrowOfAliasElement;
             t.IsBond = IsBond;
             t.IsUnique = IsUnique;
@@ -2074,20 +2128,21 @@ public:
             t.CallConv = CallConv;
             t.LockThis = LockThis;
             t.LockThisMode = LockThisMode;
-            t.GuardedBy = GuardedBy;
+            if (!GuardedBy.empty() || t.Rare.engaged()) t.Rare.mut().GuardedBy = GuardedBy;
             t.IsFunctionPointer = IsFunctionPointer;
-            t.FuncPtrReturnTypeName = FuncPtrReturnTypeName;
-            t.FuncPtrReturnAliasSpelling = FuncPtrReturnAliasSpelling;
+            if (!FuncPtrReturnTypeName.empty() || t.Rare.engaged()) t.Rare.mut().FuncPtrReturnTypeName = FuncPtrReturnTypeName;
+            if (!FuncPtrReturnAliasSpelling.empty() || t.Rare.engaged()) t.Rare.mut().FuncPtrReturnAliasSpelling = FuncPtrReturnAliasSpelling;
             t.FuncPtrReturnHasStrippedInnerDimensions = FuncPtrReturnHasStrippedInnerDimensions;
             if (FuncPtrReturnFunctionType)
-                t.FuncPtrReturnFunctionType = std::make_shared<TypeAndValue>(FuncPtrReturnFunctionType->ToTypeAndValue());
+                t.Rare.mut().FuncPtrReturnFunctionType = std::make_shared<TypeAndValue>(FuncPtrReturnFunctionType->ToTypeAndValue());
+            else if (t.Rare.engaged()) t.Rare.mut().FuncPtrReturnFunctionType.reset();
             t.FuncPtrReturnPointer = FuncPtrReturnPointer;
             t.FuncPtrReturnOwned = FuncPtrReturnOwned;
             t.FuncPtrReturnAlias = FuncPtrReturnAlias;
             t.FuncPtrVariadic = FuncPtrVariadic;
             t.FuncPtrNoPrototype = FuncPtrNoPrototype;
             t.FuncPtrReturnPointerDepth = FuncPtrReturnPointerDepth;
-            t.FuncPtrReturnResolvedKey = FuncPtrReturnResolvedKey;
+            if (!FuncPtrReturnResolvedKey.empty() || t.Rare.engaged()) t.Rare.mut().FuncPtrReturnResolvedKey = FuncPtrReturnResolvedKey;
             t.FuncPtrReturnConstMask = FuncPtrReturnConstMask;
             for (const auto& p : FuncPtrParams)
             {
@@ -2113,10 +2168,10 @@ public:
                 q.AliasSpelling = p.AliasSpelling;
                 if (p.FunctionTypeSignature)
                     q.FunctionTypeSignature = std::make_shared<TypeAndValue>(p.FunctionTypeSignature->ToTypeAndValue());
-                t.FuncPtrParams.push_back(std::move(q));
+                t.Rare.mut().FuncPtrParams.push_back(std::move(q));
             }
             t.ConstArraySize = ConstArraySize;
-            t.ConstInnerDimensions = ConstInnerDimensions;
+            if (!ConstInnerDimensions.empty() || t.Rare.engaged()) t.Rare.mut().ConstInnerDimensions = ConstInnerDimensions;
             t.IsSimd = IsSimd;
             t.SimdLanes = SimdLanes;
             t.IsArrayView = IsArrayView;
@@ -2252,11 +2307,154 @@ public:
         std::vector<size_t> SourceParams;
     };
 
-    struct NamedVariable
+    struct NamedVariableRarePointers
     {
         // Hidden type-switch scrutinee owner: freed only while this ptr slot still holds its box.
         llvm::Value* InterfaceReleaseGuardSlot = nullptr;
+        llvm::Value* NullConditionalBorrowStorage = nullptr;
+        llvm::Value* MoveSourceStorage = nullptr; // Original slot for a detached moved value.
+        llvm::Value* AddressedUniqueSlot = nullptr;
+        llvm::Type* UnionFieldType = nullptr;  // When non-null: load/store this storage as this type (union field access).
+        llvm::BasicBlock* OwnedStringBorrowBlock = nullptr;
+        llvm::Function* OwnedStringBorrowFunction = nullptr;
+        llvm::Value* ConditionalDropFlag = nullptr;
+        llvm::GlobalVariable* CxxFoldedConstGlobal = nullptr;
+        llvm::Value* CxxMovedPointerObject = nullptr;
+        llvm::ConstantInt* CxxConstantValue = nullptr;
+        llvm::StoreInst* CxxEarlyCopyDecision = nullptr;
+        llvm::AllocaInst* CxxEarlyCopySlot = nullptr;
+        llvm::PHINode* CxxEarlyCopyJoin = nullptr;
+        llvm::Type* CxxRefValueType = nullptr;
+        llvm::BasicBlock* ReboundBlock = nullptr;
+        llvm::Function* ReboundFunction = nullptr;   // paired with ReboundBlock; see BorrowProofRetiredByRebind
+        llvm::BasicBlock* ExplicitNullBlock = nullptr; // the block the move was recorded in - the deref guard only fires inside this same block
+        llvm::BasicBlock* PointeeMoveBlock = nullptr;
+        llvm::BasicBlock* BondDeclBlock = nullptr;
+        llvm::Function* BondDeclFunction = nullptr;
+        llvm::BasicBlock* AliasBorrowDeclBlock = nullptr;
+        llvm::Function* AliasBorrowDeclFunction = nullptr;
+        llvm::BasicBlock* AssignBorrowBlock = nullptr;
+        llvm::Value* ChainedAssignSlot = nullptr;
+        llvm::Value* OwningLocalStorage = nullptr;
+        llvm::Value* RefCountStorage = nullptr; // lazy i32 alloca at function entry; non-null only when pointer escaped to a field
+        llvm::Value* ConstReceiverStorage = nullptr;
+        llvm::Value* RawArrayLength = nullptr;
+        llvm::StoreInst* OwnFlagInit = nullptr;
+        llvm::Value* MoveTempStructAlloca = nullptr;  // storage for the parent aggregate
+        llvm::Type*  MoveTempStructType = nullptr;    // struct or array type of the parent aggregate
+        llvm::Value* MoveTempFieldIndex = nullptr;    // constant struct field or possibly dynamic array index
+        llvm::Value* BitfieldStorage = nullptr;   // GEP'd pointer to the storage word
+        llvm::Type*  BitfieldStorageType = nullptr; // the storage field's LLVM type (i32, or [N x i8] for a byte run)
+    };
+
+    struct NamedVariable;
+
+    struct NamedVariableRareFields
+    {
+        // Null-safe aggregate reads keep a conditional field address for borrow arguments.
+        // Element-field key of that slot when it has no storage (`move a.hs[0].f`).
+        std::string MoveSourcePathKey;
+        // Named field path retained by a detached move of a view field.
+        std::string MoveSourceFieldPath;
+        std::string AddressedUniqueTypeName;
+        // Compound operator literal identity used only when CFlat global and namespace sets join.
+        std::string CFlatOperatorLiteralIdentity;
+        // Transient: an imported enumerator / integer macro's value as a brace-list literal, set before
+        // the element loses its storage. Empty when the element is not such a constant.
+        std::string CxxImportedLiteral;
+        // REFDEF: a caller-built `default`/place `?:` temp: the wrapper proves its parameter takes this class.
+        std::string CxxPlaceGuardType;
+        std::string CxxPrvalueOwnerType;
+        std::string CxxDirectConstructionType;
+        std::vector<NamedVariable> CxxDirectConstructionArguments;
+        // A deferred C++ call or conditional shape spelled by a generated wrapper.
+        std::string CxxDeferredTernaryShape;
+        // T518: a snapshot required to preserve this argument before a later write; the flag
+        // makes an unavailable by-value dispatch a diagnostic instead of a stale wrapper fallback.
+        // T518: for a non-trivially-copyable class, the copy built at the argument's position (live
+        // only once the decision is set): the parameter of a by-value selection called by address.
+        // T518: for a `c ? default : x` argument, the join of the owned default temp and that copy.
+        // Unary C++ dispatch: the viable member overloads already chosen over every free candidate
+        // (UniqueNames). When non-empty the operator resolver ranks only these.
+        std::vector<std::string> CxxPinnedMemberNames;
+        std::vector<NamedVariable> TupleLiteralElements;
+        std::string StackCharBufferSource;
+        std::string ViewOfFixedArraySourceName; // name of the fixed array it was bound from, for the diagnostic
+        std::string BorrowedInterfaceBoxSource; // pre-rendered owner list, for the diagnostic
+        // Owner slots behind a boxed join. Re-ask PointerRebound at delete time so a later
+        // null/rebind retires the stale boxed proof like a raw join.
+        std::vector<llvm::Value*> BorrowedInterfaceBoxSlots;
+        std::string InheritedKeepsOwnerSource; // that proof's rendered owner name, for the diagnostic
+        std::string JoinKeepsOwnerSource; // that join's rendered owner name, for the diagnostic
+        // Every proving ARM's SLOT, so the consumers can re-ask whether they ALL still prove.
+        // Without these the proof retires only when the JOIN end is rebound, and nulling or
+        // rebinding an ARM leaves it stale - a false rejection whose remedy leaks.
+        std::vector<llvm::Value*> JoinKeepsOwnerSlots;
+        std::vector<std::string> BondedSources; // names of bond parameters this value borrows from
+        // Capture names for lambda literals, in capture order. Empty for non-capturing lambdas.
+        // Used to diagnose capturing lambdas passed to C function-pointer params (C ABI can't carry state).
+        std::vector<std::string> LambdaCaptureNames;
+        // By-reference lambda captures that point at non-static storage.
+        std::vector<std::string> LambdaReferenceCaptureNames;
+        // Set when a CFlat closure was handed to C++ as a `void*` to its {code, env} pair: the
+        // `__typeof__(R (*)(A...))` signature the generated __cflat_closure<> wrapper takes.
+        std::string CxxClosureSignature;
+        std::string CxxClosureDisplay;   // the CFlat closure type, for diagnostics
+        std::string CxxClosureParam;     // its generated wrapper parameter ("pK")
+        std::vector<std::pair<llvm::Value*, std::string>> CxxClosureLenders;
+        // The C++ callee this closure VARIABLE was bound by reference to, with a result that may
+        // keep that reference: `move` would leave the reference calling a null closure.
+        std::string CxxClosureLentTo;
+        // Transient: on an assignment RESULT, the local slot a direct `new` '=' stored into (and its
+        // name). An outer unique '=' takes that slot as its RHS, as `owner = raw;` does.
+        std::string ChainedAssignName;
+        // Transient: the chain's field destination was reached through `this` (implicit or explicit);
+        // holds that this-field path, empty otherwise. Read by the keyless field-readback gate.
+        std::string ChainedAssignThisPath;
+        // Set to "Struct.field" when the borrow originates from a `unique` field rather than a
+        // borrowed parameter, so the delete/store diagnostics can name the real owner (Trap B).
+        std::string BorrowedUniqueField;
+        std::string OwnedElementContainer; // container variable name, for the delete diagnostic
+        std::string OwningLocalOrigin; // that owning binding's name, for the diagnostic
+        /*
+         * Past the FIRST dynamic index (`h.arr[i].p`): the MovePathKey of the indexed array
+         * (`arr`), its extent (0 = unknown, or a second dynamic index) and the static path below
+         * the element (`.p`). A dynamic-index store records every element's slot from these.
+         */
+        std::string MovePathDynamicPrefix;
+        std::string MovePathDynamicSuffix;
+        // The lock-set key the guarded-field READ check matched for this access, keyed on the
+        // canonical receiver path ("o.inner.mtx"). Empty when the field is unguarded or the
+        // receiver was not a plain path - the write check then falls back to GuardLockKey.
+        std::string GuardLockKey;
+        std::vector<uint64_t> OwnFlagMayBeFalseControlPath;
+
+        bool empty() const
+        {
+            return MoveSourcePathKey.empty() && MoveSourceFieldPath.empty() && AddressedUniqueTypeName.empty()
+                && CFlatOperatorLiteralIdentity.empty() && CxxImportedLiteral.empty() && CxxPlaceGuardType.empty()
+                && CxxPrvalueOwnerType.empty() && CxxDirectConstructionType.empty()
+                && CxxDirectConstructionArguments.empty() && CxxDeferredTernaryShape.empty()
+                && CxxPinnedMemberNames.empty() && TupleLiteralElements.empty() && StackCharBufferSource.empty()
+                && ViewOfFixedArraySourceName.empty() && BorrowedInterfaceBoxSource.empty()
+                && BorrowedInterfaceBoxSlots.empty() && InheritedKeepsOwnerSource.empty()
+                && JoinKeepsOwnerSource.empty() && JoinKeepsOwnerSlots.empty() && BondedSources.empty()
+                && LambdaCaptureNames.empty() && LambdaReferenceCaptureNames.empty() && CxxClosureSignature.empty()
+                && CxxClosureDisplay.empty() && CxxClosureParam.empty() && CxxClosureLenders.empty()
+                && CxxClosureLentTo.empty() && ChainedAssignName.empty() && ChainedAssignThisPath.empty()
+                && BorrowedUniqueField.empty() && OwnedElementContainer.empty() && OwningLocalOrigin.empty()
+                && MovePathDynamicPrefix.empty() && MovePathDynamicSuffix.empty() && GuardLockKey.empty()
+                && OwnFlagMayBeFalseControlPath.empty();
+        }
+    };
+
+    struct NamedVariable
+    {
+        ColdField<NamedVariableRarePointers> RarePtrs; // rarely set pointers, allocated on first non-null write
     public:
+        // `v = {}`, out of line and in place: MSVC would give each inline `v = {}` temporary its
+        // own stack slot (1168 bytes) in the caller.
+        LLVM_ATTRIBUTE_NOINLINE void Reset();
         LLVMBackend::TypeAndValue TypeAndValue;
         ColdField<LLVMBackend::TypeAndValue> OriginalArgumentType;
         // Monotonic local declaration order used for lifetime checks and cleanup order.
@@ -2264,26 +2462,14 @@ public:
         llvm::Type* BaseType = nullptr;  // The type of the value, even if it is a pointer.
         llvm::Value* Primary = nullptr;  // The value or result
         llvm::Value* Storage = nullptr;  // The container holding the value, used to load or store.
-        // Null-safe aggregate reads keep a conditional field address for borrow arguments.
-        llvm::Value* NullConditionalBorrowStorage = nullptr;
-        llvm::Value* MoveSourceStorage = nullptr; // Original slot for a detached moved value.
-        // Element-field key of that slot when it has no storage (`move a.hs[0].f`).
-        ColdField<std::string> MoveSourcePathKey;
-        // Named field path retained by a detached move of a view field.
-        ColdField<std::string> MoveSourceFieldPath;
+        ColdField<NamedVariableRareFields> RareFields; // rarely set fields, allocated on first write
         // A const integer local with a constant initializer: folds like a file-scope const.
         std::optional<int64_t> ConstFoldInt;
-        llvm::Value* AddressedUniqueSlot = nullptr;
-        ColdField<std::string> AddressedUniqueTypeName;
-        llvm::Type* UnionFieldType = nullptr;  // When non-null: load/store this storage as this type (union field access).
         uint64_t AllocAlignment = 0;     // per-allocation alignment from `new T[n] alignas(N)` (>16 = over-aligned); frees via __delete_aligned
         // The block that established the current string-field borrow fact. A plain rebind may
         // retire it only in this block; a conditional rebind must leave the fact conservative.
-        llvm::BasicBlock* OwnedStringBorrowBlock = nullptr;
-        llvm::Function* OwnedStringBorrowFunction = nullptr;
         // Runtime liveness for a foreign C++ value whose explicit release is conditional. The
         // static ExplicitlyMovedNull fact remains for same-block diagnostics and fast paths.
-        llvm::Value* ConditionalDropFlag = nullptr;
         size_t DeclarationScopeDepth = 0;
         llvm::BasicBlock* DeclarationBlock = nullptr;
         // compile-time: the DECLARED element type name of this call argument, kept even where the
@@ -2293,56 +2479,27 @@ public:
         // C++ identity of a built-in arithmetic result (`l + 1` is C++ `long`, typed i64 here),
         // for C++ template deduction only; native typing never reads it. Transient.
         ColdField<std::string> CxxArithIdentity;
-        // Compound operator literal identity used only when CFlat global and namespace sets join.
-        ColdField<std::string> CFlatOperatorLiteralIdentity;
         // compile-time: the C++ literal identity before lowering narrows it (including int and
         // double for suffix-less literals). Not part of the --init cache round-trip.
         ColdField<std::string> LiteralIdentity;
         // Transient: the C++ header const global whose read folded to its initializer (Storage is
         // nulled); the value still designates that named const object (CONSTREST).
-        llvm::GlobalVariable* CxxFoldedConstGlobal = nullptr;
         // Transient: the object a `move p` pointer argument names, kept when a template request
         // marks the argument an rvalue and drops Storage (CONSTREST).
-        llvm::Value* CxxMovedPointerObject = nullptr;
         // Transient: TypedValue::joinClassPointee of a conditional join, so a nested arm keeps it.
         ColdField<std::string> JoinClassPointee;
-        // Transient: an imported enumerator / integer macro's value as a brace-list literal, set before
-        // the element loses its storage. Empty when the element is not such a constant.
-        ColdField<std::string> CxxImportedLiteral;
         // The value of a constant element (an enumerator or integer macro) read from its global: narrowing
         // checks it as a constant expression. Null for anything else.
-        llvm::ConstantInt* CxxConstantValue = nullptr;
         // Ledger end index for this call argument, used to order caller-owned parameter temps.
         size_t OwnedStructTempEnd = 0;
-        // REFDEF: a caller-built `default`/place `?:` temp: the wrapper proves its parameter takes this class.
-        ColdField<std::string> CxxPlaceGuardType;
-        ColdField<std::string> CxxPrvalueOwnerType;
-        ColdField<std::string> CxxDirectConstructionType;
-        ColdField<std::vector<NamedVariable>> CxxDirectConstructionArguments;
-        // A deferred C++ call or conditional shape spelled by a generated wrapper.
-        ColdField<std::string> CxxDeferredTernaryShape;
         // A captured callable typed `void *` here (its signature takes a function pointer, which no
         // CFlat import spells): the wrapper casts it back to this signature.
         std::shared_ptr<LLVMBackend::TypeAndValue> CxxOpaqueCallableSignature;
-        // T518: a snapshot required to preserve this argument before a later write; the flag
-        // makes an unavailable by-value dispatch a diagnostic instead of a stale wrapper fallback.
-        llvm::StoreInst* CxxEarlyCopyDecision = nullptr;
-        // T518: for a non-trivially-copyable class, the copy built at the argument's position (live
-        // only once the decision is set): the parameter of a by-value selection called by address.
-        llvm::AllocaInst* CxxEarlyCopySlot = nullptr;
-        // T518: for a `c ? default : x` argument, the join of the owned default temp and that copy.
-        llvm::PHINode* CxxEarlyCopyJoin = nullptr;
-        // Unary C++ dispatch: the viable member overloads already chosen over every free candidate
-        // (UniqueNames). When non-empty the operator resolver ranks only these.
-        ColdField<std::vector<std::string>> CxxPinnedMemberNames;
         // Non-null when Primary is the POINTER a C++ operator returned for a `T&` result: the
         // referenced value type, carried through a parenthesized sub-expression.
-        llvm::Type* CxxRefValueType = nullptr;
-        ColdField<std::vector<NamedVariable>> TupleLiteralElements;
         // Field paths (FieldMoveKey) of this binding last stored from an address-of value, on some
         // path. Same reader and lifetime as MayPointToBorrowedAddress; not cached by --init.
         ColdField<std::unordered_set<std::string>> BorrowedAddressFields;
-        ColdField<std::string> StackCharBufferSource;
         size_t StackCharBufferScopeDepth = 0;
         // compile-time: the occurrence id (see currentCastOccurrence_) this argument's own value
         // was produced under, stamped when a call-argument's evaluation finishes. Lets a DEFERRED
@@ -2356,68 +2513,19 @@ public:
         // compile-time state derived from llvm::Value* identity - not part of the --init cache
         // round-trip, same rule as IsExplicitMove above.
         size_t CastOccurrenceId = 0;
-        ColdField<std::string> ViewOfFixedArraySourceName; // name of the fixed array it was bound from, for the diagnostic
-        ColdField<std::string> BorrowedInterfaceBoxSource; // pre-rendered owner list, for the diagnostic
-        // Owner slots behind a boxed join. Re-ask PointerRebound at delete time so a later
-        // null/rebind retires the stale boxed proof like a raw join.
-        ColdField<std::vector<llvm::Value*>> BorrowedInterfaceBoxSlots;
-        llvm::BasicBlock* ReboundBlock = nullptr;
-        llvm::Function* ReboundFunction = nullptr;   // paired with ReboundBlock; see BorrowProofRetiredByRebind
-        ColdField<std::string> InheritedKeepsOwnerSource; // that proof's rendered owner name, for the diagnostic
-        ColdField<std::string> JoinKeepsOwnerSource; // that join's rendered owner name, for the diagnostic
-        // Every proving ARM's SLOT, so the consumers can re-ask whether they ALL still prove.
-        // Without these the proof retires only when the JOIN end is rebound, and nulling or
-        // rebinding an ARM leaves it stale - a false rejection whose remedy leaks.
-        ColdField<std::vector<llvm::Value*>> JoinKeepsOwnerSlots;
-        llvm::BasicBlock* ExplicitNullBlock = nullptr; // the block the move was recorded in - the deref guard only fires inside this same block
-        llvm::BasicBlock* PointeeMoveBlock = nullptr;
         ColdField<std::unordered_set<std::string>> MovedFields; // compile-time: field names moved out of this variable via a 'move' of a sub-path (e.g. `node->left`) - the base stays usable
-        ColdField<std::vector<std::string>> BondedSources; // names of bond parameters this value borrows from
         // The block that established the bond. A rebind in a nested block is conditional at the
         // later source use and must not retire the bond for the whole function.
-        llvm::BasicBlock* BondDeclBlock = nullptr;
-        llvm::Function* BondDeclFunction = nullptr;
-        // Capture names for lambda literals, in capture order. Empty for non-capturing lambdas.
-        // Used to diagnose capturing lambdas passed to C function-pointer params (C ABI can't carry state).
-        ColdField<std::vector<std::string>> LambdaCaptureNames;
-        // By-reference lambda captures that point at non-static storage.
-        ColdField<std::vector<std::string>> LambdaReferenceCaptureNames;
-        // Set when a CFlat closure was handed to C++ as a `void*` to its {code, env} pair: the
-        // `__typeof__(R (*)(A...))` signature the generated __cflat_closure<> wrapper takes.
-        ColdField<std::string> CxxClosureSignature;
-        ColdField<std::string> CxxClosureDisplay;   // the CFlat closure type, for diagnostics
-        ColdField<std::string> CxxClosureParam;     // its generated wrapper parameter ("pK")
-        ColdField<std::vector<std::pair<llvm::Value*, std::string>>> CxxClosureLenders;
-        // The C++ callee this closure VARIABLE was bound by reference to, with a result that may
-        // keep that reference: `move` would leave the reference calling a null closure.
-        ColdField<std::string> CxxClosureLentTo;
         // The block/function the borrow BINDING was created in. A rebind emitted in that same block
         // runs on every path that reaches scope exit, which is the only case the borrow may retire.
-        llvm::BasicBlock* AliasBorrowDeclBlock = nullptr;
-        llvm::Function* AliasBorrowDeclFunction = nullptr;
         // The block a plain '=' recorded this borrow in (null when the borrow came from the
         // DECLARATION). An owned rebind in that same block retires it; see RetireAssignBorrow.
-        llvm::BasicBlock* AssignBorrowBlock = nullptr;
         ColdField<std::string> BorrowedOrigin;     // name of the borrowed parameter this value transitively aliases (for diagnostics)
-        // Transient: on an assignment RESULT, the local slot a direct `new` '=' stored into (and its
-        // name). An outer unique '=' takes that slot as its RHS, as `owner = raw;` does.
-        llvm::Value* ChainedAssignSlot = nullptr;
-        ColdField<std::string> ChainedAssignName;
-        // Transient: the chain's field destination was reached through `this` (implicit or explicit);
-        // holds that this-field path, empty otherwise. Read by the keyless field-readback gate.
-        ColdField<std::string> ChainedAssignThisPath;
-        // Set to "Struct.field" when the borrow originates from a `unique` field rather than a
-        // borrowed parameter, so the delete/store diagnostics can name the real owner (Trap B).
-        ColdField<std::string> BorrowedUniqueField;
-        ColdField<std::string> OwnedElementContainer; // container variable name, for the delete diagnostic
         // One event per block: the LAST Borrow or Kill recorded there. Non-empty exactly while
         // BorrowsOwnedElement holds; a `delete` walks backward over these (OwnedElementBorrowReaches).
         ColdField<std::vector<OwnedElementBorrowEvent>> OwnedElementEvents;
-        ColdField<std::string> OwningLocalOrigin; // that owning binding's name, for the diagnostic
         // The owning binding's SLOT, so the delete sites can re-ask whether it STILL owns. Rebinding
         // the SOURCE (`c = new T();`) makes this copy the sole owner of what it holds.
-        llvm::Value* OwningLocalStorage = nullptr;
-        llvm::Value* RefCountStorage = nullptr; // lazy i32 alloca at function entry; non-null only when pointer escaped to a field
         ColdField<std::string> CallerName;          // the variable's name at the call site, for move tracking
         ColdField<std::vector<ConditionalMoveSource>> ConditionalMoveSources;
         // Canonical lock path of the argument spelling ('&o.inner' -> 'o.inner'), empty when the
@@ -2428,20 +2536,8 @@ public:
         ColdField<std::string> FieldPathText;       // source spelling of a field path, e.g. "w.inner.b"
         // A receiver passed as a copy (a native member operator's left operand): the caller's
         // own object, which decides whether the call is on a const receiver. Not cached.
-        llvm::Value* ConstReceiverStorage = nullptr;
         // Canonical move path below CallerName, with compile-time array indices only.
         ColdField<std::string> MovePathKey;
-        /*
-         * Past the FIRST dynamic index (`h.arr[i].p`): the MovePathKey of the indexed array
-         * (`arr`), its extent (0 = unknown, or a second dynamic index) and the static path below
-         * the element (`.p`). A dynamic-index store records every element's slot from these.
-         */
-        ColdField<std::string> MovePathDynamicPrefix;
-        ColdField<std::string> MovePathDynamicSuffix;
-        // The lock-set key the guarded-field READ check matched for this access, keyed on the
-        // canonical receiver path ("o.inner.mtx"). Empty when the field is unguarded or the
-        // receiver was not a plain path - the write check then falls back to GuardLockKey.
-        ColdField<std::string> GuardLockKey;
         // Root VARIABLE of a field path ("w" for `w.a.b`). TypeAndValue.ParentVariableName names
         // only the IMMEDIATE parent, which on a nested path is an intermediate field, not a variable.
         ColdField<std::string> FieldPathRoot;
@@ -2449,22 +2545,14 @@ public:
         antlr4::ParserRuleContext* SourceExpressionContext = nullptr;
         // Expression-local count produced by `new T[n]`. A bound local stores this immediately
         // in RawArrayLengthStorage so branch-local SSA never survives as binding metadata.
-        llvm::Value* RawArrayLength = nullptr;
         // Runtime array state for a local pointer/view binding. -1 means scalar/unknown; values
         // >= 0 are raw-array element counts, including the distinct zero-length case.
         llvm::Value* RawArrayLengthStorage = nullptr;
         // Runtime "this pointer/view local owns its block" (i1), seeded at declaration end; while
         // active, scope exit and EmitOwnedPtrRelease free only when set (never a borrowed block).
         llvm::AllocaInst* OwnFlag = nullptr;
-        llvm::StoreInst* OwnFlagInit = nullptr;
-        ColdField<std::vector<uint64_t>> OwnFlagMayBeFalseControlPath;
-        llvm::Value* MoveTempStructAlloca = nullptr;  // storage for the parent aggregate
-        llvm::Type*  MoveTempStructType = nullptr;    // struct or array type of the parent aggregate
-        llvm::Value* MoveTempFieldIndex = nullptr;    // constant struct field or possibly dynamic array index
         // Bitfield access: non-null BitfieldStorage means this is a bitfield view onto a storage word.
         // Reads compute shift+mask; writes do a read-modify-write on BitfieldStorage.
-        llvm::Value* BitfieldStorage = nullptr;   // GEP'd pointer to the storage word
-        llvm::Type*  BitfieldStorageType = nullptr; // the storage field's LLVM type (i32, or [N x i8] for a byte run)
         int JoinClassPointeeDepth = 0;
         // Transient: TypedValue::ownedCallArms of a ?: join (bit 0 true arm, bit 1 false arm).
         int TernaryOwnedCallArms = 0;
@@ -2977,8 +3065,8 @@ public:
     // (narrower than int, or int-width signed), 2 = unsigned int, else 0. An enum field promotes as its enum.
     static uint8_t BitfieldArithPromotion(const NamedVariable& nv)
     {
-        if (nv.BitfieldStorage == nullptr || nv.BitfieldWidth == 0 || nv.BitfieldWidth > 32
-            || !nv.TypeAndValue.EnumBacking.empty())
+        if (nv.RarePtrs.get().BitfieldStorage == nullptr || nv.BitfieldWidth == 0 || nv.BitfieldWidth > 32
+            || !nv.TypeAndValue.Rare.get().EnumBacking.empty())
             return 0;
         return nv.BitfieldWidth < 32 || !nv.BitfieldUnsigned ? 1 : 2;
     }
@@ -4775,9 +4863,9 @@ private:
                                          const llvm::Value* ownerStorage = nullptr) const;
     // SLOT-MOVE check for one `move` sink argument: a borrowed parameter, or a copy of a live
     // owning local, bound to the sink. Called by the direct and the indirect call sites.
-    void DiagnoseBorrowedMoveSinkArg(const std::string& functionName,
+    void DiagnoseBorrowedMoveSinkArg(const DeferredText& functionName,
                                      const std::string& paramName, const NamedVariable& arg);
-    void DiagnoseBorrowedViewFieldMoveArg(const std::string& functionName,
+    void DiagnoseBorrowedViewFieldMoveArg(const DeferredText& functionName,
                                           const std::string& paramName,
                                           const NamedVariable& arg,
                                           const std::vector<std::string>& fieldPaths,
@@ -4878,7 +4966,7 @@ public:
     void NoteViewFieldMoves(const std::string& functionName, const std::vector<TypeAndValue>& parameters)
     {
         for (const auto& parameter : parameters)
-            if (!parameter.ViewFieldMovePaths.empty()) { viewFieldMoveCallees_.insert(functionName); return; }
+            if (!parameter.Rare.get().ViewFieldMovePaths.empty()) { viewFieldMoveCallees_.insert(functionName); return; }
     }
     // False when FindCFlatViewFieldMoveParams can return no parameter that moves a view field.
     bool HasViewFieldMoveParam(const std::string& sourceName) const
@@ -4888,7 +4976,7 @@ public:
         return it != functionTable.end()
             && std::any_of(it->second.begin(), it->second.end(), [](const auto& candidate) {
                    return std::any_of(candidate.Parameters.begin(), candidate.Parameters.end(),
-                       [](const auto& param) { return !param.ViewFieldMovePaths.empty(); });
+                       [](const auto& param) { return !param.Rare.get().ViewFieldMovePaths.empty(); });
                });
     }
     // True when every CFlat overload of a free-function name takes a non-move `T[]` view at the
@@ -5097,6 +5185,7 @@ private:
         void emplace(std::string_view leaf) { seen_.set(Key(leaf)); names_.emplace(leaf); }
         bool contains(std::string_view leaf) const { return seen_.test(Key(leaf)) && names_.contains(leaf); }
         void clear() { seen_.reset(); names_.clear(); }
+        size_t size() const { return names_.size(); }
 
     private:
         static constexpr size_t kKeys = 4096;
@@ -7837,6 +7926,8 @@ private:
      * pointer aliases live map storage and does not survive a rehash.
      */
     const TypeAndValue* FindDeclaredTypeAndValueForStorage(const llvm::Value* storage) const;
+    // The globals half of the above, for a caller whose scope walk already missed.
+    const TypeAndValue* FindDeclaredGlobalTypeAndValueForStorage(const llvm::Value* storage) const;
 
     // Same question for a struct-FIELD read, whose storage is a GEP (or, for a by-value struct
     // that never reached memory, an `extractvalue`) and names no local slot.
@@ -8772,6 +8863,7 @@ private:
     // Function name + clang text of a body refused at this call; relayed if no sibling matches.
     std::pair<std::string, std::string> cxxDemandRefusalRelay_;
     void RejectThrowingCxxFunction(const FunctionSymbol& symbol, const std::string& displayName) const;
+    void RejectThrowingCxxFunction(const FunctionSymbol& symbol, const DeferredText& displayName) const;
     // The target's EH personality: C++ handler for Windows cleanup frames, otherwise the SEH or
     // Itanium handler used by the target's other cleanup scopes; null on Win32.
     llvm::Function* GetTargetEhPersonality();
@@ -10661,6 +10753,7 @@ public:
     static TypeAndValue ArrayDecayedPointer(const TypeAndValue& value);
     // A multi-dimensional array's row (`arr[1]`: no leading size, inner dimensions) as `T[N]`.
     static TypeAndValue RowAsFixedArray(const TypeAndValue& row);
+    static const TypeAndValue& RowAsFixedArrayRef(const TypeAndValue& row, std::optional<TypeAndValue>& storage);
     // A fixed array decays one level only: `int[2]` / `int*[2][2]` into `int**` (not void*) is refused.
     bool IsFixedArrayPointerDepthMismatch(const TypeAndValue& array, const TypeAndValue& to) const;
     // `B* = D[2][2]` (D a C++ class other than B): the array decays to a row pointer, refused.
@@ -10745,7 +10838,7 @@ public:
     std::unordered_set<std::string> provisionalAggregateAliasScopes_;
     // Every member name some saved aggregate frame defines: the dotted ResolveTypeAlias fallback
     // runs only for those, so ordinary dotted misses (C++ paths) stay as cheap as before.
-    std::unordered_set<std::string> aggregateAliasMemberNames_;
+    LeafNameSet aggregateAliasMemberNames_;
     bool AliasInCurrentScope(const std::string& alias) const;
 
     // A template instantiation drained from INSIDE another aggregate's body (ProcessPendingInstantiations
@@ -11067,7 +11160,7 @@ public:
     // Full array-view parameter gate (raw-pointer, single-value, element axes) shared by both
     // call doors. Logs and returns true when any axis rejected the binding.
     bool RejectArrayViewParamBinding(const NamedVariable& arg, const TypeAndValue& param,
-                                     const std::string& diagnosticFunctionName);
+                                     const DeferredText& diagnosticFunctionName);
 
     // Message for a rejected pointer-shaped class -> interface upcast. Shared by every site that
     // boxes into an interface so all spellings report the same diagnostic.
@@ -11215,6 +11308,13 @@ public:
     // independent - unlike RebuildInterfaceFatValue's case loop, which additionally needs a
     // typedesc global and so can only see classes already emitted.
     bool TypeMayProvideInterface(const std::string& typeName, const std::string& ifaceName) const;
+    // False when TypeMayProvideInterface(name, any interface) must be false: the struct declares no
+    // interface and neither a program nor a scanned base clause names it. Skips the per-name lookups.
+    bool StructMayProvideSomeInterface(const std::string& name, const StructData& data) const
+    {
+        return !data.Interfaces.empty() || (!programTable.empty() && programTable.contains(name))
+            || scannedInterfaceImpls.contains(name);
+    }
 
     // Shared by the static check and RebuildInterfaceFatValue's zero-case backstop, so the two
     // can never disagree about whether an implementor exists.
@@ -12395,7 +12495,7 @@ public:
      * Named for what it proves ("non-heap"), not "stack": a global is exactly as un-free()-able.
      */
     static bool IsProvableNonHeapAddress(llvm::Value* value);
-    bool RejectMoveParamFromNonHeapAddress(const std::string& functionName,
+    bool RejectMoveParamFromNonHeapAddress(const DeferredText& functionName,
                                            const std::string& paramName, llvm::Value* value);
     // Refuses an EXPRESSION result that is a borrow (pointer arithmetic on a borrowed parameter,
     // a plain-pointer CFlat call return, a borrowing C macro) at a `move` pointer parameter.
@@ -12562,6 +12662,7 @@ public:
         bool literalFit = true) const;
     // The value a C++ scalar reference parameter binds (the parameter itself when not a reference).
     static TypeAndValue ScalarArgumentReferent(const TypeAndValue& param);
+    static const TypeAndValue& ScalarArgumentReferentRef(const TypeAndValue& param, std::optional<TypeAndValue>& storage);
     // RULING (one predicate for the rank tie-break and the tier count): a C++ `const T&` scalar, not
     // bool, that binds a converted temporary for this argument (its type is not the referent's).
     bool CxxConstScalarBindsTemporary(const FunctionSymbol& candidate, size_t paramIndex,
@@ -14551,6 +14652,9 @@ public:
     std::string CxxCopyInitRefusal(const std::string& typeName, bool constSource, bool rvalue,
                                    CxxCopyInitSite site, const std::string& name = {},
                                    const std::string& owner = {}) const;
+    std::string CxxCopyInitRefusal(const std::string& typeName, bool constSource, bool rvalue,
+                                   CxxCopyInitSite site, const std::string& name,
+                                   const DeferredText& owner) const;
     // A by-value C++ class field (nested CFlat structs walked) whose same-class assignment clang
     // refuses for every one of `kinds`: its dotted path and C++ type, false when there is none.
     bool FindUnassignableCxxField(const std::string& typeName, uint8_t kinds,
@@ -14864,7 +14968,8 @@ public:
     bool FuncPtrPointeeConstDiffers(const TypeAndValue& value, const TypeAndValue& slot,
         std::string& valueSpelled, std::string& slotSpelled) const;
     // The signature a function-pointer VALUE carries: a named function's own, else its type's.
-    TypeAndValue FuncPtrValueSignature(const NamedVariable& value) const;
+    // Returns a symbol signature from storage, or the named value's type by reference.
+    const TypeAndValue& FuncPtrValueSignatureRef(const NamedVariable& value, std::optional<TypeAndValue>& storage) const;
     enum class FuncPtrConstRole { Convert, Return };
     // #5 (or #7 for a return) when `value` differs from `slot` only in pointee const; else empty.
     std::string DescribeFuncPtrConstMismatch(const TypeAndValue& slot, const NamedVariable& value,
@@ -15213,6 +15318,11 @@ public:
     // `probe` = scoring one candidate of an overload set: a mismatch only disqualifies THIS
     // candidate, so it returns {} instead of reporting - a losing candidate must never error.
     std::vector<LLVMBackend::NamedVariable> MatchFunction(const std::vector<LLVMBackend::NamedVariable>& inputArguments, const std::vector<LLVMBackend::TypeAndValue>& targetArguments, bool isVariadic = false, bool probe = false, const std::vector<cflat_cinterop::RawDefaultArg>* defaults = nullptr);
+    // The same, moving the arguments into the result instead of copying them. They are left
+    // untouched when nothing matches.
+    std::vector<LLVMBackend::NamedVariable> MatchFunction(std::vector<LLVMBackend::NamedVariable>&& inputArguments, const std::vector<LLVMBackend::TypeAndValue>& targetArguments, bool isVariadic = false, bool probe = false, const std::vector<cflat_cinterop::RawDefaultArg>* defaults = nullptr);
+    template <bool Move>
+    std::vector<LLVMBackend::NamedVariable> MatchFunctionImpl(std::conditional_t<Move, std::vector<LLVMBackend::NamedVariable>&, const std::vector<LLVMBackend::NamedVariable>&> inputArguments, const std::vector<LLVMBackend::TypeAndValue>& targetArguments, bool isVariadic, bool probe, const std::vector<cflat_cinterop::RawDefaultArg>* defaults);
 
     // Emit LLVM atomic IR for __atomic_* builtins called from atomic.cb.
     // Returns nullptr when name is not an atomic builtin (caller falls through to normal call).
@@ -15280,6 +15390,31 @@ public:
                                           bool compareReturnOwnership = false);
 
     NamedVariable GetLocalVariable(const std::string& name);
+    // Field reads of GetLocalVariable / GetFunctionArgument / GetScopedLocalOrArgument /
+    // GetGlobalVariableNV without copying the whole NamedVariable; nullptr when absent.
+    llvm::Value* LocalVariableStorage(const std::string& name) const;
+    const NamedVariable* FindFunctionArgumentNV(const std::string& name) const;
+    const NamedVariable* FindScopedLocalOrArgumentNV(const std::string& name) const;
+    llvm::Value* FunctionArgumentStorage(const std::string& name) const
+    {
+        const NamedVariable* found = FindFunctionArgumentNV(name);
+        return found != nullptr ? found->Storage : nullptr;
+    }
+    llvm::Value* FunctionArgumentValue(const std::string& name) const
+    {
+        const NamedVariable* found = FindFunctionArgumentNV(name);
+        return found != nullptr ? found->GetValue() : nullptr;
+    }
+    llvm::Value* ScopedLocalOrArgumentStorage(const std::string& name) const
+    {
+        const NamedVariable* found = FindScopedLocalOrArgumentNV(name);
+        return found != nullptr ? found->Storage : nullptr;
+    }
+    llvm::Value* ScopedLocalOrArgumentValue(const std::string& name) const
+    {
+        const NamedVariable* found = FindScopedLocalOrArgumentNV(name);
+        return found != nullptr ? found->GetValue() : nullptr;
+    }
 
     // Resolve a bare identifier to a local or parameter with correct LEXICAL precedence:
     // innermost frame first, and within a single frame a local (namedVariable) shadows a
@@ -15391,7 +15526,7 @@ public:
     void MarkCurrentFunctionArrayViewCountParameter(const NamedVariable& parameter);
     const std::unordered_set<size_t>* ArrayViewCountParameters(const std::string& uniqueName) const;
     void RequireKnownArrayViewCount(const NamedVariable& arg, const std::string& parameterName,
-                                    const std::string& shownFunctionName, const void* receiverCallSite);
+                                    const DeferredText& shownFunctionName, const void* receiverCallSite);
     bool InterfaceImplRequiresArrayViewCount(const std::string& ifaceName,
                                              const InterfaceMethod& method, size_t index) const;
     bool FuncPtrTypeRequiresArrayViewCount(const TypeAndValue& funcPtrType, size_t index) const;
@@ -15988,6 +16123,7 @@ public:
     llvm::GlobalVariable* GetGlobalVariable(const std::string& name);
 
     NamedVariable GetGlobalVariableNV(const std::string& name) const;
+    llvm::Value* GlobalVariableStorage(const std::string& name) const;
     // A C++ reference global (`int &gr`, static `int &S::r`): its slot holds the referent's address.
     // Re-bases nv on the referent (an lvalue, like a [PFX-2c-ref] reference field). No-op otherwise.
     void RebaseCxxReferenceGlobal(NamedVariable& nv);
@@ -16519,6 +16655,15 @@ public:
         bool FromGenericAggregateBody = false;
     };
     std::vector<ThisClosureCopySite> thisClosureCopySites_;
+    // Every Function of a pushed non-CtorReturn site from a generic aggregate body (grow-only, so a
+    // superset across the swaps above): NoteThisClosureMemberCall skips any other callee.
+    llvm::DenseSet<const llvm::Function*> thisClosureMemberCallees_;
+    void PushThisClosureCopySite(ThisClosureCopySite site)
+    {
+        if (site.Kind != ThisClosureCopyKind::CtorReturn && site.FromGenericAggregateBody && site.Function != nullptr)
+            thisClosureMemberCallees_.insert(site.Function);
+        thisClosureCopySites_.push_back(std::move(site));
+    }
     // Ctor functions returning their object by value: their CtorReturn site stands for every
     // relocation inside them.
     std::unordered_map<const llvm::Function*, std::string> byValueCtorStructs_;
@@ -18167,7 +18312,7 @@ private:
         state.label  = "cached:" + name;
         state.input  = std::make_unique<SourceInputStream>(srcIt->second);
         state.lexer  = std::make_unique<SourceLexer>(state.input.get());
-        state.tokens = std::make_unique<antlr4::CommonTokenStream>(state.lexer.get());
+        state.tokens = std::make_unique<SourceTokenStream>(state.lexer.get());
         state.parser = std::make_unique<CFlatParser>(state.tokens.get());
         MemoizedParserATNSimulator::Install(*state.parser);
         state.parser->removeErrorListeners();

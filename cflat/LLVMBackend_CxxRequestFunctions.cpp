@@ -959,7 +959,7 @@ bool LLVMBackend::EmitCxxImplicitArgumentConversions(
             TypeAndValue multiDim = RowAsFixedArray(
                 arg.HasOriginalArgumentType ? arg.OriginalArgumentType.get() : arg.TypeAndValue);
             if (multiDim.TypeName.empty()) multiDim.TypeName = arg.InferSourceTypeName;
-            if (multiDim.ConstArraySize > 0 && !multiDim.ConstInnerDimensions.empty()
+            if (multiDim.ConstArraySize > 0 && !multiDim.Rare.get().ConstInnerDimensions.empty()
                 && !multiDim.Pointer && IsCxxRecord(multiDim.TypeName))
                 return std::nullopt;
             TypeAndValue type = argumentType(arg);
@@ -1522,6 +1522,13 @@ LLVMBackend::CxxCopyCtorFault LLVMBackend::CxxTrivialCopyCtorRefusal(const std::
 std::string LLVMBackend::CxxCopyInitRefusal(const std::string& typeName, bool constSource,
                                             bool rvalue, CxxCopyInitSite site,
                                             const std::string& name, const std::string& owner) const
+{
+        return CxxCopyInitRefusal(typeName, constSource, rvalue, site, name, DeferredText([&] { return owner; }));
+}
+
+std::string LLVMBackend::CxxCopyInitRefusal(const std::string& typeName, bool constSource,
+                                            bool rvalue, CxxCopyInitSite site,
+                                            const std::string& name, const DeferredText& owner) const
 {
         using Fault = CxxCopyCtorFault;
         using Site = CxxCopyInitSite;
@@ -2251,7 +2258,7 @@ std::string LLVMBackend::CxxConstructorRvalueRefBindRefusal(
                         argument.Primary->stripPointerCasts()))
                     if (const FunctionSymbol* symbol = FindSymbolForFunction(function))
                         functionType = FuncPtrSigOfSymbol(*symbol);
-            if (functionType.TypeName.empty() && !functionType.FuncPtrReturnTypeName.empty())
+            if (functionType.TypeName.empty() && !functionType.Rare.get().FuncPtrReturnTypeName.empty())
                 functionType.TypeName = "__c_fn_ptr";
             std::string spelling;
             if (!CxxThinFunctionPointerSpelling(functionType, spelling)) continue;
@@ -2869,7 +2876,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
             return CxxSpellingForCflatType(type, spelling);
         };
         auto displayTypeOf = [&](const NamedVariable& arg) {
-            if (!arg.CxxClosureDisplay.empty()) return arg.CxxClosureDisplay.get();
+            if (!arg.RareFields.get().CxxClosureDisplay.empty()) return arg.RareFields.get().CxxClosureDisplay;
             const std::string displayName = DisplayTypeNameForDiagnostic(arg.TypeAndValue.TypeName);
             if (displayName != arg.TypeAndValue.TypeName) return displayName;
             if (arg.TypeAndValue.IsFunctionPointer && arg.TypeAndValue.IsThinFnPtr())
@@ -3192,12 +3199,12 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
          */
         auto appendDeferredTernary = [&](NamedVariable& construction, std::string& expression) -> bool {
             std::string defaultSpelling;
-            if (!CxxSpellingForCflatType(construction.CxxDirectConstructionType, defaultSpelling))
+            if (!CxxSpellingForCflatType(construction.RareFields.get().CxxDirectConstructionType, defaultSpelling))
                 return false;
             std::vector<std::string> childNames;
-            for (size_t c = 0; c < construction.CxxDirectConstructionArguments.size(); ++c)
+            for (size_t c = 0; c < construction.RareFields.get().CxxDirectConstructionArguments.size(); ++c)
             {
-                const NamedVariable& child = construction.CxxDirectConstructionArguments[c];
+                const NamedVariable& child = construction.RareFields.get().CxxDirectConstructionArguments[c];
                 std::string spelling = "int";
                 if (c != 0)
                 {
@@ -3208,7 +3215,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                 childNames.push_back("p" + std::to_string(flatParameterIndex++));
                 parameterSpellings.push_back(std::move(spelling));
             }
-            const std::string& shape = construction.CxxDeferredTernaryShape;
+            const std::string& shape = construction.RareFields.get().CxxDeferredTernaryShape;
             expression.clear();
             for (size_t at = 0; at < shape.size(); )
             {
@@ -3232,34 +3239,34 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                                              auto&& self,
                                              std::string& expression) -> bool {
             if (!construction.IsCxxDirectConstruction) return false;
-            if (!construction.CxxDeferredTernaryShape.empty())
+            if (!construction.RareFields.get().CxxDeferredTernaryShape.empty())
                 return appendDeferredTernary(construction, expression);
             if (const std::string refusal = CxxConstructorRvalueRefBindRefusal(
-                    construction.CxxDirectConstructionType,
-                    construction.CxxDirectConstructionArguments);
+                    construction.RareFields.get().CxxDirectConstructionType,
+                    construction.RareFields.get().CxxDirectConstructionArguments);
                 !refusal.empty())
             {
                 error = refusal;
                 return false;
             }
             std::string typeSpelling;
-            if (!CxxSpellingForCflatType(construction.CxxDirectConstructionType, typeSpelling))
+            if (!CxxSpellingForCflatType(construction.RareFields.get().CxxDirectConstructionType, typeSpelling))
                 return false;
             std::vector<std::string> constructorArguments;
             auto hasExactReferenceParameter = [&](size_t index,
                                                    const std::string& spelling,
                                                    bool functionPointer = false,
                                                    bool rvalueReference = false) {
-                auto record = cxxRecordEntries_.find(construction.CxxDirectConstructionType);
+                auto record = cxxRecordEntries_.find(construction.RareFields.get().CxxDirectConstructionType);
                 if (record == cxxRecordEntries_.end()) return false;
                 for (const auto& member : Pin(record->second.members))
                 {
                     if (member.kind != cflat_cinterop::RawCxxMember::Constructor
                         || member.paramTypes.size()
-                            < construction.CxxDirectConstructionArguments.size() + 1)
+                            < construction.RareFields.get().CxxDirectConstructionArguments.size() + 1)
                         continue;
                     bool fits = true;
-                    for (size_t n = construction.CxxDirectConstructionArguments.size() + 1;
+                    for (size_t n = construction.RareFields.get().CxxDirectConstructionArguments.size() + 1;
                          n < member.paramTypes.size(); ++n)
                         if ((n >= member.defaultArgs.size() || member.defaultArgs[n].kind.empty())
                             && !(n + 1 == member.paramTypes.size()
@@ -3286,16 +3293,16 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                     bool selectedReference = false;
                     if (!functionPointer
                         && CxxConstructorThunkParameterIsReference(
-                            construction.CxxDirectConstructionType,
-                            construction.CxxDirectConstructionArguments,
+                            construction.RareFields.get().CxxDirectConstructionType,
+                            construction.RareFields.get().CxxDirectConstructionArguments,
                             index, rvalueReference, selectedReference))
                         return selectedReference;
                     return hasExactReferenceParameter(index, spelling, functionPointer,
                                                       rvalueReference);
                 };
                 const auto* classInfo = GetCxxClassInfoWithConstructors(
-                    construction.CxxDirectConstructionType);
-                auto record = cxxRecordEntries_.find(construction.CxxDirectConstructionType);
+                    construction.RareFields.get().CxxDirectConstructionType);
+                auto record = cxxRecordEntries_.find(construction.RareFields.get().CxxDirectConstructionType);
                 if (classInfo == nullptr || classInfo->hasCtorTemplate
                     || record == cxxRecordEntries_.end() || !record->second.ctorTemplates.empty())
                     return fallback();
@@ -3305,7 +3312,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                         return fallback();
                 std::vector<TypeAndValue> argumentTypes;
                 std::vector<NamedVariable> argumentVars;
-                for (const NamedVariable& argument : construction.CxxDirectConstructionArguments)
+                for (const NamedVariable& argument : construction.RareFields.get().CxxDirectConstructionArguments)
                 {
                     TypeAndValue type = argument.TypeAndValue;
                     std::string typeName = cflatTypeOf(argument);
@@ -3329,14 +3336,14 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                 }
                 std::string why;
                 const auto* selectedCtor = SelectCxxConstructorListed(
-                    construction.CxxDirectConstructionType, argumentTypes, why,
+                    construction.RareFields.get().CxxDirectConstructionType, argumentTypes, why,
                     /*allowNumericConversions*/ true, &argumentVars, /*allowExplicit*/ true);
                 if (selectedCtor == nullptr && !functionPointer)
                 {
                     bool selectedReference = false;
                     if (CxxConstructorThunkParameterIsReference(
-                            construction.CxxDirectConstructionType,
-                            construction.CxxDirectConstructionArguments,
+                            construction.RareFields.get().CxxDirectConstructionType,
+                            construction.RareFields.get().CxxDirectConstructionArguments,
                             index, rvalueReference, selectedReference, /*forceClangPick*/ true))
                         return selectedReference;
                     return hasExactReferenceParameter(index, spelling, functionPointer,
@@ -3370,11 +3377,11 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                 return fallback();
             };
             for (size_t ctorArgIndex = 0;
-                 ctorArgIndex < construction.CxxDirectConstructionArguments.size();
+                 ctorArgIndex < construction.RareFields.get().CxxDirectConstructionArguments.size();
                  ++ctorArgIndex)
             {
                 NamedVariable& argument =
-                    construction.CxxDirectConstructionArguments[ctorArgIndex];
+                    construction.RareFields.mut().CxxDirectConstructionArguments[ctorArgIndex];
                 std::string child;
                 if (argument.IsCxxDirectConstruction)
                 {
@@ -3421,7 +3428,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                             if (const FunctionSymbol* symbol = FindSymbolForFunction(fn))
                                 functionType = FuncPtrSigOfSymbol(*symbol);
                     if (type == "__c_fn_ptr") functionType.TypeName = type;
-                    if (!argument.CxxClosureSignature.empty())
+                    if (!argument.RareFields.get().CxxClosureSignature.empty())
                     {
                         const std::string parameter = "p" + std::to_string(flatParameterIndex++);
                         parameterSpellings.push_back("void *");
@@ -3555,11 +3562,11 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
             const bool bitfieldConstDeclared = forwardingIndex < selected->parameterTypes.size()
                 && (CxxSpellingCv(selected->parameterTypes[forwardingIndex]) & 1) != 0;
             const bool bitfieldLvalue = !classArgument
-                && (arg.IsBitfieldLvalue || arg.BitfieldStorage != nullptr)
+                && (arg.IsBitfieldLvalue || arg.RarePtrs.get().BitfieldStorage != nullptr)
                 && arg.CxxLvalueKind == 1 && !arg.IsExplicitMove && !bitfieldConstDeclared
                 && (forwardingPosition || anyLvalueReference);
             // A wrapped CFlat closure variable is its own caller-frame slot: an lvalue.
-            const bool provenLvalue = (!arg.CxxClosureSignature.empty() ? arg.CxxClosureBorrowed
+            const bool provenLvalue = (!arg.RareFields.get().CxxClosureSignature.empty() ? arg.CxxClosureBorrowed
                 : decayedArray ? provenArrayLvalue
                 : classArgument ? !IsCxxRvalueReferenceArgument(arg)
                 : (IsProvenCxxScalarLvalue(arg) && !arg.IsBitfieldLvalue) || bitfieldLvalue)
@@ -3588,7 +3595,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                 // A lone template uses this source for the existing const-drop diagnostic.
                 if (arg.TypeAndValue.Pointer && !forwardingPosition && fittingCount == 1
                     && !boundCxxSibling && IsCxxMovedScalarObject(arg))
-                    arguments[i].CxxMovedPointerObject = arg.Storage;
+                    arguments[i].RarePtrs.assign(&LLVMBackend::NamedVariableRarePointers::CxxMovedPointerObject, arg.Storage);
                 arguments[i].IsRvalue = true;
                 arguments[i].IsBitfieldLvalue = false; // a copied bit-field is a prvalue
                 arguments[i].Storage = nullptr;
@@ -3612,7 +3619,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
             // A folded C++ const global is read as its value; a reference binds the global's own object.
             if (bindsCallerLvalue && !classArgument && arguments[i].Storage == nullptr
                 && IsCxxFoldedConstObject(arg))
-                arguments[i].Storage = CxxFoldedObjectStorage(arg.CxxFoldedConstGlobal);
+                arguments[i].Storage = CxxFoldedObjectStorage(arg.RarePtrs.get().CxxFoldedConstGlobal);
             // A proven lvalue with no recorded slot (`ref()` of a `T&` result): the loaded address.
             if (bindsCallerLvalue && !classArgument && arguments[i].Storage == nullptr)
                 if (auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(arg.Primary))
@@ -3747,12 +3754,12 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
             std::string literalSpelling;
             const bool inlineStringLiteral = CxxStringLiteralSpelling(arg, literalSpelling);
             std::string spelling;
-            if (!arg.CxxClosureSignature.empty())
+            if (!arg.RareFields.get().CxxClosureSignature.empty())
             {
                 // A CFlat closure: F deduces to the owning __cflat_closure<> prvalue.
                 parameterSpellings.push_back("void *");
-                arg.CxxClosureParam = "p" + std::to_string(flatParameterIndex++);
-                callArguments.push_back(CxxClosureCallArgument(arg, arg.CxxClosureParam));
+                arg.RareFields.mut().CxxClosureParam = "p" + std::to_string(flatParameterIndex++);
+                callArguments.push_back(CxxClosureCallArgument(arg, arg.RareFields.get().CxxClosureParam));
                 closureArgument = true;
                 continue;
             }
@@ -3911,10 +3918,10 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                 && !arg.TypeAndValue.IsFunctionPointer && arg.TypeAndValue.ValuePointerDepth() == 1
                 && spelling.ends_with("*"))
                 PrependCv(spelling, "volatile ");
-            llvm::Value* movedPointerObject = arg.CxxMovedPointerObject != nullptr
-                ? arg.CxxMovedPointerObject
+            llvm::Value* movedPointerObject = arg.RarePtrs.get().CxxMovedPointerObject != nullptr
+                ? arg.RarePtrs.get().CxxMovedPointerObject
                 : arg.Storage != nullptr && IsCxxMovedScalarObject(arg) ? arg.Storage
-                : arg.IsExplicitMove ? arg.MoveSourceStorage : nullptr;
+                : arg.IsExplicitMove ? arg.RarePtrs.get().MoveSourceStorage : nullptr;
             const bool pointerObjectConst = arg.TypeAndValue.CxxTopLevelConst || arg.IsTopLevelConst
                 || (provenLvalue && arg.Storage != nullptr
                     && CxxPointerObjectIsConst(arg, arg.Storage))
@@ -3969,10 +3976,10 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                 {
                     if (auto* array = llvm::dyn_cast_or_null<llvm::ArrayType>(arg.BaseType))
                         extent = array->getNumElements();
-                    else if (!arg.TypeAndValue.ConstInnerDimensions.empty())
+                    else if (!arg.TypeAndValue.Rare.get().ConstInnerDimensions.empty())
                     {
                         // An indexed row carries its remaining extent as the first inner dimension.
-                        extent = arg.TypeAndValue.ConstInnerDimensions.front();
+                        extent = arg.TypeAndValue.Rare.get().ConstInnerDimensions.front();
                         innerDimensionStart = 1;
                     }
                 }
@@ -3982,8 +3989,8 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                     while (!element.empty() && element.back() == ' ') element.pop_back();
                     std::string extents = std::format("[{}]", extent);
                     for (size_t dimension = innerDimensionStart;
-                         dimension < arg.TypeAndValue.ConstInnerDimensions.size(); ++dimension)
-                        extents += std::format("[{}]", arg.TypeAndValue.ConstInnerDimensions[dimension]);
+                         dimension < arg.TypeAndValue.Rare.get().ConstInnerDimensions.size(); ++dimension)
+                        extents += std::format("[{}]", arg.TypeAndValue.Rare.get().ConstInnerDimensions[dimension]);
                     parameterSpellings.push_back(spelling);
                     callArguments.push_back(std::format("(*reinterpret_cast<{} (*){}>(p{}))",
                                                         element, extents, flatParameterIndex++));
@@ -4165,8 +4172,8 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                                                         const NamedVariable& construction) -> void {
                 if (!construction.IsCxxDirectConstruction) return;
                 collectTypeDependencies(collectTypeDependencies,
-                                        construction.CxxDirectConstructionType);
-                for (const NamedVariable& child : construction.CxxDirectConstructionArguments)
+                                        construction.RareFields.get().CxxDirectConstructionType);
+                for (const NamedVariable& child : construction.RareFields.get().CxxDirectConstructionArguments)
                 {
                     collectTypeDependencies(collectTypeDependencies, cflatTypeOf(child));
                     self(self, child);
@@ -4188,8 +4195,8 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
         auto appendConstructionTypeArguments = [&](auto&& self,
                                                     const NamedVariable& construction) -> void {
             if (!construction.IsCxxDirectConstruction) return;
-            generatedTypeArguments.push_back(construction.CxxDirectConstructionType);
-            for (const NamedVariable& child : construction.CxxDirectConstructionArguments)
+            generatedTypeArguments.push_back(construction.RareFields.get().CxxDirectConstructionType);
+            for (const NamedVariable& child : construction.RareFields.get().CxxDirectConstructionArguments)
             {
                 generatedTypeArguments.push_back(cflatTypeOf(child));
                 self(self, child);
@@ -4261,23 +4268,23 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                 }
             if (memberTemplate || argument.Primary == nullptr || argument.TypeAndValue.Pointer
                 || argument.TypeAndValue.IsCxxRef()
-                || argument.TypeAndValue.IsRvalueRef || argument.CxxEarlyCopySlot != nullptr
-                || argument.CxxEarlyCopyDecision != nullptr)
+                || argument.TypeAndValue.IsRvalueRef || argument.RarePtrs.get().CxxEarlyCopySlot != nullptr
+                || argument.RarePtrs.get().CxxEarlyCopyDecision != nullptr)
                 return 0;
             TypeAndValue target;
             if (!MapCTypeToTypeAndValue(param, target, true) || target.Pointer || target.IsCxxRef()
                 || target.IsRvalueRef || target.IsFunctionPointer)
                 return 0;
             llvm::Type* from = argument.Primary->getType();
-            if (target.IsPrimitive() && target.TypeName != "void" && target.EnumBacking.empty())
+            if (target.IsPrimitive() && target.TypeName != "void" && target.Rare.get().EnumBacking.empty())
             {
                 llvm::Type* to = GetType(target);
                 if (to == nullptr || !(to->isIntegerTy() || to->isFloatingPointTy())
                     || !(from->isIntegerTy() || from->isFloatingPointTy()))
                     return 0;
                 TypeAndValue source;
-                source.TypeName = !argument.TypeAndValue.EnumBacking.empty()
-                    ? argument.TypeAndValue.EnumBacking.get() : cflatTypeOf(argument);
+                source.TypeName = !argument.TypeAndValue.Rare.get().EnumBacking.empty()
+                    ? argument.TypeAndValue.Rare.get().EnumBacking : cflatTypeOf(argument);
                 sourceUnsigned = source.TypeName == "bool" || source.IsUnsignedInteger() != -1;
                 return 2;
             }
@@ -4379,7 +4386,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                     // CXXCALL2: an early-moved `move x` into another by-value class is converted in
                     // its slot by the direct route (SwitchCxxDirectByValueCall retargets it).
                     if (TypeAndValue target; !sig.isInstanceTemplateWrapper && argument.IsExplicitMove
-                        && argument.CxxEarlyCopySlot != nullptr && argument.CxxEarlyCopyJoin == nullptr
+                        && argument.RarePtrs.get().CxxEarlyCopySlot != nullptr && argument.RarePtrs.get().CxxEarlyCopyJoin == nullptr
                         && MapCTypeToTypeAndValue(params[i].substr(params[i].find_first_not_of(' ')),
                                                   target, true)
                         && !target.Pointer && !target.IsCxxRef() && !target.IsRvalueRef
@@ -4479,7 +4486,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                 auto leaves = [](auto&& self, const NamedVariable& value) -> size_t {
                     if (!value.IsCxxDirectConstruction) return 1;
                     size_t count = 0;
-                    for (const NamedVariable& child : value.CxxDirectConstructionArguments)
+                    for (const NamedVariable& child : value.RareFields.get().CxxDirectConstructionArguments)
                         count += self(self, child);
                     return count;
                 };
@@ -4496,7 +4503,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
                 {
                     const NamedVariable& argument = arguments[i];
                     if (i >= argumentOffset && argument.IsRvalue && argument.IsCxxPrvalueTemp
-                        && (argument.Storage != nullptr || argument.CxxEarlyCopySlot != nullptr)
+                        && (argument.Storage != nullptr || argument.RarePtrs.get().CxxEarlyCopySlot != nullptr)
                         && !argument.TypeAndValue.Pointer && !argument.TypeAndValue.IsCxxRef()
                         && IsCxxRecord(argument.TypeAndValue.TypeName)
                         && IsCxxFunctionTemplateParameterByValue(
@@ -4551,7 +4558,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
         }
         // T-constst3: clang's selected callee must take each deferred `?:` argument by const reference.
         for (size_t i = 0; wrapped && i < arguments.size(); ++i)
-            if (arguments[i].IsCxxDirectConstruction && !arguments[i].CxxDeferredTernaryShape.empty()
+            if (arguments[i].IsCxxDirectConstruction && !arguments[i].RareFields.get().CxxDeferredTernaryShape.empty()
                 && (i >= bound.conditionalArgumentKinds.size() || bound.conditionalArgumentKinds[i] != '='))
             {
                 error = std::format("the '?:' argument {} of C++ '{}' takes the class of its other arm, but "
@@ -4569,7 +4576,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
             && baseReturnClosureSpelling.starts_with("__cflat_closure<");
         const bool closureReferenceMayDangle = std::any_of(
             arguments.begin(), arguments.end(), [](const NamedVariable& argument) {
-                return !argument.CxxClosureSignature.empty() && !argument.CxxClosureBorrowed;
+                return !argument.RareFields.get().CxxClosureSignature.empty() && !argument.CxxClosureBorrowed;
             });
         // Refuse before the adapters: their address-of an xvalue would leak clang's text.
         if (closureArgument && closureReferenceMayDangle && wrapped
@@ -4581,7 +4588,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
         if (closureArgument && (!wrapped || baseWrapperReturnsClosure))
         {
             for (const NamedVariable& argument : arguments)
-                if (!argument.CxxClosureSignature.empty())
+                if (!argument.RareFields.get().CxxClosureSignature.empty())
                 {
                     closureResultType = argument.HasOriginalArgumentType
                         ? argument.OriginalArgumentType.get() : argument.TypeAndValue;
@@ -4685,9 +4692,9 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
             for (size_t i = functionArgumentOffset; i < arguments.size(); ++i)
             {
                 const auto& argument = arguments[i];
-                if (argument.CxxClosureSignature.empty()
+                if (argument.RareFields.get().CxxClosureSignature.empty()
                     || !(argument.IsBonded || argument.ContainsBondedClosure
-                         || !argument.LambdaReferenceCaptureNames.empty()))
+                         || !argument.RareFields.get().LambdaReferenceCaptureNames.empty()))
                     continue;
                 size_t parameterIndex = i - functionArgumentOffset;
                 if (selected->hasParameterPack && !selected->parameterTypes.empty()
@@ -4727,7 +4734,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateOnce(const std::string& functionName
             for (size_t i = 0; i < arguments.size(); ++i)
             {
                 // A closure variable crosses as its own caller-frame slot: a kept reference is fine.
-                if (arguments[i].CxxClosureSignature.empty() || arguments[i].CxxClosureBorrowed) continue;
+                if (arguments[i].RareFields.get().CxxClosureSignature.empty() || arguments[i].CxxClosureBorrowed) continue;
                 size_t parameterIndex = i - functionArgumentOffset;
                 if (i < functionArgumentOffset) continue;
                 if (selected->hasParameterPack && !selected->parameterTypes.empty()
@@ -5227,7 +5234,7 @@ bool LLVMBackend::RequestCxxFunctionTemplateValueType(const std::string& key,
             error = probeError.empty() ? std::string("clang refused the specialization") : probeError;
             return false;
         }
-        if (!probe.ret.IsFunctionPointer || probe.ret.FuncPtrReturnTypeName.empty()) return false;
+        if (!probe.ret.IsFunctionPointer || probe.ret.Rare.get().FuncPtrReturnTypeName.empty()) return false;
         cxxTemplateValueTypes_[probeName] = probe.ret;
         return RequestCxxFunctionTemplateValue(key, explicitArgs, probe.ret, sourceName, registeredName,
                                                error);
@@ -5292,12 +5299,12 @@ bool LLVMBackend::RequestCxxFunctionTemplateValue(const std::string& templateNam
         }
         if (!explicitSuffix.empty()) explicitSuffix += ">";
         const std::string target = TemplateNameJoin(targetSpelling, explicitSuffix);
-        if (functionType.FuncPtrReturnTypeName.empty())
+        if (functionType.Rare.get().FuncPtrReturnTypeName.empty())
             return RequestCxxFunctionTemplateValueType(key, selected->name, target, dependencyGroups,
                                                        explicitArgs, sourceName, registeredName,
                                                        error);
         if (functionType.FuncPtrVariadic
-            || functionType.FuncPtrNoPrototype || functionType.FuncPtrReturnFunctionType != nullptr
+            || functionType.FuncPtrNoPrototype || functionType.Rare.get().FuncPtrReturnFunctionType != nullptr
             || functionType.FuncPtrReturnOwned || functionType.FuncPtrReturnAlias
             || functionType.FuncPtrReturnConstMask > 0)
             return false;
@@ -5317,11 +5324,11 @@ bool LLVMBackend::RequestCxxFunctionTemplateValue(const std::string& templateNam
             return true;
         };
         std::string returnSpelling;
-        if (!spell(functionType.FuncPtrReturnTypeName, functionType.FuncPtrReturnPointer,
+        if (!spell(functionType.Rare.get().FuncPtrReturnTypeName, functionType.FuncPtrReturnPointer,
                    functionType.FuncPtrReturnPointerDepth, returnSpelling))
             return false;
         std::vector<std::string> parameterSpellings;
-        for (const auto& param : functionType.FuncPtrParams)
+        for (const auto& param : functionType.Rare.get().FuncPtrParams)
         {
             if (param.IsArrayView || param.IsMove || param.IsRvalueRef || param.IsAlias
                 || param.IsCxxRefToPointer || param.IsCxxLvalueRef || param.IsPointeeConst
@@ -5603,7 +5610,7 @@ bool LLVMBackend::SwitchCxxDirectByValueCall(const std::string& functionName,
         };
         if (lastCxxFreeWrapperLinkage_.empty()
             || std::none_of(arguments.begin(), arguments.end(), [&](const NamedVariable& a) {
-                   return a.CxxEarlyCopySlot != nullptr
+                   return a.RarePtrs.get().CxxEarlyCopySlot != nullptr
                        || (a.IsCxxPrvalueTemp && a.Storage != nullptr && !a.TypeAndValue.Pointer
                            && IsCxxRecord(a.TypeAndValue.TypeName))
                    || (adlCall && !a.IsCxxDirectConstruction && !a.TypeAndValue.Pointer
@@ -5670,9 +5677,9 @@ bool LLVMBackend::SwitchCxxDirectByValueCall(const std::string& functionName,
                 const NamedVariable& a = arguments[i];
                 const size_t k = i - argumentOffset;
                 if (a.IsCxxDirectConstruction) { candidates = 0; break; }
-                if (i >= bindKinds.size() || bindKinds[i] != 'r' || a.CxxEarlyCopySlot == nullptr
-                    || !a.IsExplicitMove || a.CxxEarlyCopyJoin != nullptr
-                    || cxxEarlyMoveBranches_.count(a.CxxEarlyCopySlot) == 0 || k >= spellings.size()
+                if (i >= bindKinds.size() || bindKinds[i] != 'r' || a.RarePtrs.get().CxxEarlyCopySlot == nullptr
+                    || !a.IsExplicitMove || a.RarePtrs.get().CxxEarlyCopyJoin != nullptr
+                    || cxxEarlyMoveBranches_.count(a.RarePtrs.get().CxxEarlyCopySlot) == 0 || k >= spellings.size()
                     || spellings[k].empty() || spellings[k].back() == '&' || spellings[k].back() == '*')
                     continue;
                 ++candidates;
@@ -5685,7 +5692,7 @@ bool LLVMBackend::SwitchCxxDirectByValueCall(const std::string& functionName,
         auto leaves = [](auto&& self, const NamedVariable& value) -> size_t {
             if (!value.IsCxxDirectConstruction) return 1;
             size_t count = 0;
-            for (const NamedVariable& child : value.CxxDirectConstructionArguments) count += self(self, child);
+            for (const NamedVariable& child : value.RareFields.get().CxxDirectConstructionArguments) count += self(self, child);
             return count;
         };
         std::vector<size_t> byValue;
@@ -5705,7 +5712,7 @@ bool LLVMBackend::SwitchCxxDirectByValueCall(const std::string& functionName,
                 && !arguments[i].TypeAndValue.Pointer
                 && IsCxxRecord(arguments[i].TypeAndValue.TypeName);
             if (selectedByValue && !isConverted(i)
-                && (arguments[i].CxxEarlyCopySlot != nullptr
+                && (arguments[i].RarePtrs.get().CxxEarlyCopySlot != nullptr
                     || (arguments[i].IsCxxPrvalueTemp && arguments[i].Storage != nullptr
                         && !arguments[i].TypeAndValue.Pointer
                         && IsCxxRecord(arguments[i].TypeAndValue.TypeName))
@@ -5728,7 +5735,7 @@ bool LLVMBackend::SwitchCxxDirectByValueCall(const std::string& functionName,
                 if (HasTrivialCxxDtor(argument.TypeAndValue.TypeName))
                 {
                     const bool inPlace = !argument.IsCxxDirectConstruction
-                        && (argument.CxxEarlyCopySlot != nullptr
+                        && (argument.RarePtrs.get().CxxEarlyCopySlot != nullptr
                             || (argument.IsRvalue && argument.IsCxxPrvalueTemp
                                 && argument.Storage != nullptr));
                     if (!noDtorByValueBindingPattern.empty())
@@ -5742,9 +5749,9 @@ bool LLVMBackend::SwitchCxxDirectByValueCall(const std::string& functionName,
         auto clearMarkers = [&] {
             for (NamedVariable& a : arguments)
             {
-                a.CxxEarlyCopySlot = nullptr;
-                a.CxxEarlyCopyJoin = nullptr;
-                a.CxxEarlyCopyDecision = nullptr;
+                if (a.RarePtrs.engaged()) a.RarePtrs.mut().CxxEarlyCopySlot = nullptr;
+                if (a.RarePtrs.engaged()) a.RarePtrs.mut().CxxEarlyCopyJoin = nullptr;
+                if (a.RarePtrs.engaged()) a.RarePtrs.mut().CxxEarlyCopyDecision = nullptr;
                 a.CxxEarlyCopyRequiredByLaterWrite = false;
                 a.CxxEarlyCopyHeuristicByLaterCall = false;
             }
@@ -5754,11 +5761,11 @@ bool LLVMBackend::SwitchCxxDirectByValueCall(const std::string& functionName,
             // Reference selections keep the object; the copies stay unconstructed.
             for (NamedVariable& a : arguments)
             {
-                if (a.CxxEarlyCopySlot != nullptr)
+                if (a.RarePtrs.get().CxxEarlyCopySlot != nullptr)
                 {
-                    a.CxxEarlyCopySlot = nullptr;
-                    a.CxxEarlyCopyJoin = nullptr;
-                    a.CxxEarlyCopyDecision = nullptr;
+                    if (a.RarePtrs.engaged()) a.RarePtrs.mut().CxxEarlyCopySlot = nullptr;
+                    if (a.RarePtrs.engaged()) a.RarePtrs.mut().CxxEarlyCopyJoin = nullptr;
+                    if (a.RarePtrs.engaged()) a.RarePtrs.mut().CxxEarlyCopyDecision = nullptr;
                     a.CxxEarlyCopyRequiredByLaterWrite = false;
                 }
                 a.CxxEarlyCopyHeuristicByLaterCall = false;
@@ -5766,22 +5773,22 @@ bool LLVMBackend::SwitchCxxDirectByValueCall(const std::string& functionName,
             return true;
         }
         const bool hasRequiredNontrivialEarlyCopyByValue = std::any_of(byValue.begin(), byValue.end(), [&](size_t i) {
-            return arguments[i].CxxEarlyCopySlot != nullptr
+            return arguments[i].RarePtrs.get().CxxEarlyCopySlot != nullptr
                 && arguments[i].CxxEarlyCopyRequiredByLaterWrite;
         });
         // REFCALL: an early-moved `move x` that cannot take its slot keeps master's late move, never a refusal.
         const bool hasRequiredEarlyCopyRefusal = std::any_of(byValue.begin(), byValue.end(), [&](size_t i) {
-            return arguments[i].CxxEarlyCopySlot != nullptr
+            return arguments[i].RarePtrs.get().CxxEarlyCopySlot != nullptr
                 && arguments[i].CxxEarlyCopyRequiredByLaterWrite && !arguments[i].IsExplicitMove;
         });
         const bool hasHeuristicEarlyCopyByValue = std::any_of(byValue.begin(), byValue.end(), [&](size_t i) {
-            return arguments[i].CxxEarlyCopySlot != nullptr
+            return arguments[i].RarePtrs.get().CxxEarlyCopySlot != nullptr
                 && arguments[i].CxxEarlyCopyHeuristicByLaterCall;
         });
         // A prvalue built for the call is elided into its parameter with the defaults built at the
         // call site (function-template and unbound free routes alike).
         const bool hasElidedPrvalueByValue = std::any_of(byValue.begin(), byValue.end(), [&](size_t i) {
-                   return arguments[i].CxxEarlyCopySlot == nullptr && arguments[i].IsCxxPrvalueTemp;
+                   return arguments[i].RarePtrs.get().CxxEarlyCopySlot == nullptr && arguments[i].IsCxxPrvalueTemp;
                });
         const size_t first = byValue.front();
         auto refuse = [&](const std::string& reason) {
@@ -5802,15 +5809,15 @@ bool LLVMBackend::SwitchCxxDirectByValueCall(const std::string& functionName,
                 for (size_t i = 0; i < arguments.size(); ++i)
                 {
                     NamedVariable& a = arguments[i];
-                    if (a.CxxEarlyCopyDecision == nullptr) continue;
+                    if (a.RarePtrs.get().CxxEarlyCopyDecision == nullptr) continue;
                     if (a.CxxEarlyCopyHeuristicByLaterCall && !a.CxxEarlyCopyRequiredByLaterWrite
-                        && a.CxxEarlyCopySlot != nullptr)
+                        && a.RarePtrs.get().CxxEarlyCopySlot != nullptr)
                     {
-                        a.CxxEarlyCopyDecision->setOperand(0, builder->getInt1(false));
+                        a.RarePtrs.get().CxxEarlyCopyDecision->setOperand(0, builder->getInt1(false));
                         continue;
                     }
-                    if (a.CxxEarlyCopySlot == nullptr)
-                        a.CxxEarlyCopyDecision->setOperand(0, builder->getInt1(
+                    if (a.RarePtrs.get().CxxEarlyCopySlot == nullptr)
+                        a.RarePtrs.get().CxxEarlyCopyDecision->setOperand(0, builder->getInt1(
                             i < bindKinds.size() && bindKinds[i] == 'v'));
                 }
                 clearMarkers();
@@ -6476,14 +6483,14 @@ bool LLVMBackend::SwitchCxxDirectByValueCall(const std::string& functionName,
         {
             NamedVariable& a = arguments[i];
             const bool direct = std::find(byValue.begin(), byValue.end(), i) != byValue.end();
-            if (a.CxxEarlyCopyDecision != nullptr)
-                a.CxxEarlyCopyDecision->setOperand(0, builder->getInt1(
-                    direct || (a.CxxEarlyCopySlot == nullptr && i < bindKinds.size() && bindKinds[i] == 'v')));
-            if (direct && a.CxxEarlyCopySlot != nullptr)
+            if (a.RarePtrs.get().CxxEarlyCopyDecision != nullptr)
+                a.RarePtrs.get().CxxEarlyCopyDecision->setOperand(0, builder->getInt1(
+                    direct || (a.RarePtrs.get().CxxEarlyCopySlot == nullptr && i < bindKinds.size() && bindKinds[i] == 'v')));
+            if (direct && a.RarePtrs.get().CxxEarlyCopySlot != nullptr)
             {
                 // The early copy is the by-value parameter: an owned prvalue the call elides into.
-                llvm::AllocaInst* slot = a.CxxEarlyCopySlot;
-                a.Storage = a.CxxEarlyCopyJoin != nullptr ? static_cast<llvm::Value*>(a.CxxEarlyCopyJoin) : slot;
+                llvm::AllocaInst* slot = a.RarePtrs.get().CxxEarlyCopySlot;
+                a.Storage = a.RarePtrs.get().CxxEarlyCopyJoin != nullptr ? static_cast<llvm::Value*>(a.RarePtrs.get().CxxEarlyCopyJoin) : slot;
                 a.BaseType = slot->getAllocatedType();
                 a.Primary = builder->CreateLoad(slot->getAllocatedType(), a.Storage);
                 a.IsRvalue = true;
@@ -6914,9 +6921,9 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
              * A captured call (selector, callable, its arguments): the wrapper calls it in the
              * argument position, so a by-value parameter is built in place (guaranteed elision).
              */
-            if (construction.CxxDeferredTernaryShape.starts_with("@F1"))
+            if (construction.RareFields.get().CxxDeferredTernaryShape.starts_with("@F1"))
             {
-                const auto& children = construction.CxxDirectConstructionArguments;
+                const auto& children = construction.RareFields.get().CxxDirectConstructionArguments;
                 if (children.size() < 2) return false;
                 std::vector<std::string> names;
                 for (size_t c = 0; c < children.size(); ++c)
@@ -6934,7 +6941,7 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                         parameterSpellings.push_back("void *");
                         continue;
                     }
-                    if (c == 1 && std::any_of(type.FuncPtrParams.begin(), type.FuncPtrParams.end(),
+                    if (c == 1 && std::any_of(type.Rare.get().FuncPtrParams.begin(), type.Rare.get().FuncPtrParams.end(),
                             [](const TypeAndValue::FuncPtrParam& p) { return p.FunctionTypeSignature != nullptr; }))
                         return false;
                     if ((c == 1 || type.IsFunctionPointer || IsCxxFunctionDesignatorArgument(children[c]))
@@ -6943,17 +6950,17 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                         return false;
                     parameterSpellings.push_back(std::move(spelling));
                 }
-                return SpellCxxCapturedCallShape(construction.CxxDeferredTernaryShape, names, expression);
+                return SpellCxxCapturedCallShape(construction.RareFields.get().CxxDeferredTernaryShape, names, expression);
             }
-            if (!construction.CxxDeferredTernaryShape.empty())
+            if (!construction.RareFields.get().CxxDeferredTernaryShape.empty())
             {
                 std::string defaultSpelling;
-                if (!CxxSpellingForCflatType(construction.CxxDirectConstructionType, defaultSpelling))
+                if (!CxxSpellingForCflatType(construction.RareFields.get().CxxDirectConstructionType, defaultSpelling))
                     return false;
                 std::vector<std::string> childNames;
-                for (size_t c = 0; c < construction.CxxDirectConstructionArguments.size(); ++c)
+                for (size_t c = 0; c < construction.RareFields.get().CxxDirectConstructionArguments.size(); ++c)
                 {
-                    const NamedVariable& child = construction.CxxDirectConstructionArguments[c];
+                    const NamedVariable& child = construction.RareFields.get().CxxDirectConstructionArguments[c];
                     std::string spelling = "int";
                     if (c != 0 && IsCxxFunctionDesignatorArgument(child))
                     {
@@ -6969,7 +6976,7 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                     childNames.push_back("p" + std::to_string(parameterSpellings.size()));
                     parameterSpellings.push_back(std::move(spelling));
                 }
-                const std::string& shape = construction.CxxDeferredTernaryShape;
+                const std::string& shape = construction.RareFields.get().CxxDeferredTernaryShape;
                 expression.clear();
                 for (size_t at = 0; at < shape.size(); )
                 {
@@ -6981,7 +6988,7 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                     if (at < shape.size() && shape[at] == 'G')
                     {
                         deferredPlaceGuards.push_back({ currentArgumentIndex, defaultSpelling,
-                            construction.CxxDirectConstructionType });
+                            construction.RareFields.get().CxxDirectConstructionType });
                         ++at;
                         continue;
                     }
@@ -7002,7 +7009,7 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                     }
                     if (movedLeaf)
                     {
-                        if (construction.CxxDirectConstructionArguments[child].Storage == nullptr)
+                        if (construction.RareFields.get().CxxDirectConstructionArguments[child].Storage == nullptr)
                             return false;
                         expression += "std::move(" + childNames[child] + ")";
                         hasDeferredMoveLeaf = true;
@@ -7014,12 +7021,12 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
             }
             // A nested `{a, {b, c}}` element of a brace group has no class of its own: the group's
             // target class builds it, so it is spelled as a list over its children's parameters.
-            if (construction.CxxDirectConstructionType.empty() && construction.CxxDirectConstructionUsesBraces)
+            if (construction.RareFields.get().CxxDirectConstructionType.empty() && construction.CxxDirectConstructionUsesBraces)
             {
                 std::string list = "{";
-                for (size_t c = 0; c < construction.CxxDirectConstructionArguments.size(); ++c)
+                for (size_t c = 0; c < construction.RareFields.get().CxxDirectConstructionArguments.size(); ++c)
                 {
-                    NamedVariable& child = construction.CxxDirectConstructionArguments[c];
+                    NamedVariable& child = construction.RareFields.mut().CxxDirectConstructionArguments[c];
                     const std::string separator = c == 0 ? "" : ", ";
                     if (child.IsCxxDirectConstruction)
                     {
@@ -7037,31 +7044,31 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                 return true;
             }
             if (const std::string refusal = CxxConstructorRvalueRefBindRefusal(
-                    construction.CxxDirectConstructionType,
-                    construction.CxxDirectConstructionArguments);
+                    construction.RareFields.get().CxxDirectConstructionType,
+                    construction.RareFields.get().CxxDirectConstructionArguments);
                 !refusal.empty())
             {
                 error = refusal;
                 return false;
             }
             std::string typeSpelling;
-            if (!CxxSpellingForCflatType(construction.CxxDirectConstructionType, typeSpelling))
+            if (!CxxSpellingForCflatType(construction.RareFields.get().CxxDirectConstructionType, typeSpelling))
                 return false;
             std::vector<std::string> constructorArguments;
             auto hasExactReferenceParameter = [&](size_t index,
                                                    const std::string& spelling,
                                                    bool functionPointer = false,
                                                    bool rvalueReference = false) {
-                auto record = cxxRecordEntries_.find(construction.CxxDirectConstructionType);
+                auto record = cxxRecordEntries_.find(construction.RareFields.get().CxxDirectConstructionType);
                 if (record == cxxRecordEntries_.end()) return false;
                 for (const auto& member : Pin(record->second.members))
                 {
                     if (member.kind != cflat_cinterop::RawCxxMember::Constructor
                         || member.paramTypes.size()
-                            < construction.CxxDirectConstructionArguments.size() + 1)
+                            < construction.RareFields.get().CxxDirectConstructionArguments.size() + 1)
                         continue;
                     bool fits = true;
-                    for (size_t n = construction.CxxDirectConstructionArguments.size() + 1;
+                    for (size_t n = construction.RareFields.get().CxxDirectConstructionArguments.size() + 1;
                          n < member.paramTypes.size(); ++n)
                         if ((n >= member.defaultArgs.size() || member.defaultArgs[n].kind.empty())
                             && !(n + 1 == member.paramTypes.size()
@@ -7088,16 +7095,16 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                     bool selectedReference = false;
                     if (!functionPointer
                         && CxxConstructorThunkParameterIsReference(
-                            construction.CxxDirectConstructionType,
-                            construction.CxxDirectConstructionArguments,
+                            construction.RareFields.get().CxxDirectConstructionType,
+                            construction.RareFields.get().CxxDirectConstructionArguments,
                             index, rvalueReference, selectedReference))
                         return selectedReference;
                     return hasExactReferenceParameter(index, spelling, functionPointer,
                                                       rvalueReference);
                 };
                 const auto* classInfo = GetCxxClassInfoWithConstructors(
-                    construction.CxxDirectConstructionType);
-                auto record = cxxRecordEntries_.find(construction.CxxDirectConstructionType);
+                    construction.RareFields.get().CxxDirectConstructionType);
+                auto record = cxxRecordEntries_.find(construction.RareFields.get().CxxDirectConstructionType);
                 if (classInfo == nullptr || classInfo->hasCtorTemplate
                     || record == cxxRecordEntries_.end() || !record->second.ctorTemplates.empty())
                     return fallback();
@@ -7107,7 +7114,7 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                         return fallback();
                 std::vector<TypeAndValue> argumentTypes;
                 std::vector<NamedVariable> argumentVars;
-                for (const NamedVariable& argument : construction.CxxDirectConstructionArguments)
+                for (const NamedVariable& argument : construction.RareFields.get().CxxDirectConstructionArguments)
                 {
                     TypeAndValue type = argumentType(argument);
                     if (IsCxxFunctionDesignatorArgument(argument))
@@ -7122,14 +7129,14 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                 }
                 std::string why;
                 const auto* selectedCtor = SelectCxxConstructorListed(
-                    construction.CxxDirectConstructionType, argumentTypes, why,
+                    construction.RareFields.get().CxxDirectConstructionType, argumentTypes, why,
                     /*allowNumericConversions*/ true, &argumentVars, /*allowExplicit*/ true);
                 if (selectedCtor == nullptr && !functionPointer)
                 {
                     bool selectedReference = false;
                     if (CxxConstructorThunkParameterIsReference(
-                            construction.CxxDirectConstructionType,
-                            construction.CxxDirectConstructionArguments,
+                            construction.RareFields.get().CxxDirectConstructionType,
+                            construction.RareFields.get().CxxDirectConstructionArguments,
                             index, rvalueReference, selectedReference, /*forceClangPick*/ true))
                         return selectedReference;
                     return hasExactReferenceParameter(index, spelling, functionPointer,
@@ -7163,11 +7170,11 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                 return fallback();
             };
             for (size_t ctorArgIndex = 0;
-                 ctorArgIndex < construction.CxxDirectConstructionArguments.size();
+                 ctorArgIndex < construction.RareFields.get().CxxDirectConstructionArguments.size();
                  ++ctorArgIndex)
             {
                 NamedVariable& argument =
-                    construction.CxxDirectConstructionArguments[ctorArgIndex];
+                    construction.RareFields.mut().CxxDirectConstructionArguments[ctorArgIndex];
                 std::string child;
                 if (argument.IsCxxDirectConstruction)
                 {
@@ -7211,7 +7218,7 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                             if (const FunctionSymbol* symbol = FindSymbolForFunction(fn))
                                 childType = FuncPtrSigOfSymbol(*symbol);
                     std::string spelling;
-                    if (!argument.CxxClosureSignature.empty())
+                    if (!argument.RareFields.get().CxxClosureSignature.empty())
                     {
                         const std::string parameter = "p"
                             + std::to_string(parameterSpellings.size());
@@ -7298,12 +7305,12 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
             currentArgumentIndex = i;
             // REFDEF: a sibling-driven copy is a plain class prvalue (clang's conditional result, one
             // ordinary conversion away from any parameter), so no place proof can refuse it.
-            if (!arg.CxxPlaceGuardType.empty() && !arg.CxxCopyBySibling)
+            if (!arg.RareFields.get().CxxPlaceGuardType.empty() && !arg.CxxCopyBySibling)
             {
                 std::string guardSpelling;
-                if (!CxxSpellingForCflatType(arg.CxxPlaceGuardType, guardSpelling))
+                if (!CxxSpellingForCflatType(arg.RareFields.get().CxxPlaceGuardType, guardSpelling))
                     return false;
-                deferredPlaceGuards.push_back({ i, guardSpelling, arg.CxxPlaceGuardType, /*fromCopy*/ true });
+                deferredPlaceGuards.push_back({ i, guardSpelling, arg.RareFields.get().CxxPlaceGuardType, /*fromCopy*/ true });
             }
             const size_t parameterIndex = parameterSpellings.size();
             TypeAndValue type = argumentType(arg);
@@ -7334,7 +7341,7 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
             }
             // A nested braced list of a group is spelled in place (see appendDirectConstruction).
             if (arg.IsCxxDirectConstruction && arg.CxxDirectConstructionUsesBraces
-                && arg.CxxDirectConstructionType.empty())
+                && arg.RareFields.get().CxxDirectConstructionType.empty())
             {
                 std::string listSpelling;
                 if (!appendDirectConstruction(arg, appendDirectConstruction, listSpelling))
@@ -7354,12 +7361,12 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                 return false;
             }
             std::string spelling;
-            if (!arg.CxxClosureSignature.empty())
+            if (!arg.RareFields.get().CxxClosureSignature.empty())
             {
                 // A CFlat closure: the wrapper builds the owning __cflat_closure<> prvalue.
                 parameterSpellings.push_back("void *");
-                arg.CxxClosureParam = "p" + std::to_string(parameterIndex);
-                callArguments.push_back(CxxClosureCallArgument(arg, arg.CxxClosureParam));
+                arg.RareFields.mut().CxxClosureParam = "p" + std::to_string(parameterIndex);
+                callArguments.push_back(CxxClosureCallArgument(arg, arg.RareFields.get().CxxClosureParam));
                 continue;
             }
             // The null type needs no header: C++ deduces std::nullptr_t from this spelling.
@@ -7437,8 +7444,8 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                 if (arg.TypeAndValue.ConstArraySize != 0)
                 {
                     dimensions.push_back(arg.TypeAndValue.ConstArraySize);
-                    dimensions.insert(dimensions.end(), arg.TypeAndValue.ConstInnerDimensions.begin(),
-                                      arg.TypeAndValue.ConstInnerDimensions.end());
+                    dimensions.insert(dimensions.end(), arg.TypeAndValue.Rare.get().ConstInnerDimensions.begin(),
+                                      arg.TypeAndValue.Rare.get().ConstInnerDimensions.end());
                 }
                 else
                 {
@@ -7500,7 +7507,7 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                     std::string xvalue = "static_cast<" + valueSpelling + " &&>(p"
                                          + std::to_string(parameterIndex) + ")";
                     // REFDEF: a `?:` form lets the wrapper's conditional-kind probe see the exact class.
-                    if (!arg.CxxPlaceGuardType.empty() && !arg.CxxCopyBySibling)
+                    if (!arg.RareFields.get().CxxPlaceGuardType.empty() && !arg.CxxCopyBySibling)
                         xvalue = "(true ? " + xvalue + " : " + xvalue + ")";
                     callArguments.push_back(std::move(xvalue));
                 }
@@ -7606,7 +7613,7 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                 const std::string& identity = element.LiteralIdentity;
                 // An imported enumerator or integer macro is a constant too: its typed constant text
                 // goes in the list (clang applies the constant-expression rule to it).
-                if (identity.empty() && element.CxxImportedLiteral.empty())
+                if (identity.empty() && element.RareFields.get().CxxImportedLiteral.empty())
                 {
                     // A folded prvalue (`cl + 1`) carries its constant as the IR value instead.
                     const auto* folded = llvm::dyn_cast_or_null<llvm::ConstantInt>(element.Primary);
@@ -7641,7 +7648,7 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                 } recordLiteral{ braceLiteralElements, callArguments, forwarded, i };
                 if (identity.empty())
                 {
-                    callArguments[i] = element.CxxImportedLiteral;
+                    callArguments[i] = element.RareFields.get().CxxImportedLiteral;
                     continue;
                 }
                 if (auto* constant = llvm::dyn_cast_or_null<llvm::ConstantInt>(element.Primary))
@@ -7790,8 +7797,8 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
         auto collectConstructionDependencies = [&](auto&& self,
                                                     const NamedVariable& construction) -> void {
             if (!construction.IsCxxDirectConstruction) return;
-            collectTypeDependencies(construction.CxxDirectConstructionType);
-            for (const NamedVariable& child : construction.CxxDirectConstructionArguments)
+            collectTypeDependencies(construction.RareFields.get().CxxDirectConstructionType);
+            for (const NamedVariable& child : construction.RareFields.get().CxxDirectConstructionArguments)
             {
                 collectTypeDependencies(cflatTypeOf(child));
                 self(self, child);
@@ -8342,7 +8349,7 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                     }
                 if (IsCxxClosureReferenceResult(bound.retSpelling)
                     && std::any_of(arguments.begin(), arguments.end(), [](const NamedVariable& argument) {
-                           return !argument.CxxClosureSignature.empty();
+                           return !argument.RareFields.get().CxxClosureSignature.empty();
                        }))
                 {
                     error = CxxClosureReferenceResultRefusal(functionName);
@@ -8351,7 +8358,7 @@ bool LLVMBackend::RequestCxxFreeFunctionImpl(const std::string& functionName,
                 const bool hasClosureArgument = std::any_of(arguments.begin(), arguments.end(),
                     [](const NamedVariable& argument) {
                         // A closure variable is its own caller-frame slot; only a temporary dangles.
-                        return !argument.CxxClosureSignature.empty() && !argument.CxxClosureBorrowed;
+                        return !argument.RareFields.get().CxxClosureSignature.empty() && !argument.CxxClosureBorrowed;
                     });
                 if (hasClosureArgument && HasCxxForwardingReferenceTemplate(functionName)
                     && !bound.ret.Pointer && !bound.ret.IsFunctionPointer
@@ -8842,7 +8849,7 @@ LLVMBackend::CxxPointerArgumentFit LLVMBackend::ClassifyCxxPointerArgument(const
         return functionSignatureFit();
     }
     if (nestedReturn) return functionSignatureFit();
-    if (parameter.IsFunctionPointer && !parameter.FuncPtrReturnTypeName.empty())
+    if (parameter.IsFunctionPointer && !parameter.Rare.get().FuncPtrReturnTypeName.empty())
     {
         if (objectPointer) return notViable;
         if (nullLiteral) return mutableLvalueReference ? notViable : CxxPointerArgumentFit{ Kind::Viable, 2, false };
@@ -9110,7 +9117,7 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
             {
                 const std::string enumName = ResolveEnumTypeName(element.TypeAndValue.TypeName);
                 const bool enumElement = element.TypeAndValue.IsScopedEnum
-                    || !element.TypeAndValue.EnumBacking.empty() || !enumName.empty();
+                    || !element.TypeAndValue.Rare.get().EnumBacking.empty() || !enumName.empty();
                 if (enumElement && IsImportedEnumeratorStorage(element.Storage))
                 {
                     TypeAndValue scalarType = element.TypeAndValue;
@@ -9125,7 +9132,9 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
                         element.BaseType = valueType;
                         element.TypeAndValue = std::move(scalarType);
                         element.IsRvalue = true;
-                        element.CxxImportedLiteral = CxxImportedConstantLiteral(element);
+                        const std::string importedLiteral = CxxImportedConstantLiteral(element);
+                        if (!importedLiteral.empty() || element.RareFields.engaged())
+                            element.RareFields.mut().CxxImportedLiteral = importedLiteral;
                         RecordCxxConstantBraceElement(element, element.Primary);
                         continue;
                     }
@@ -9482,12 +9491,12 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
                     // unimported, it never converts to a pointer (a call argument carries only its IR type).
                     if (e.Primary != nullptr && !llvm::isa<llvm::Constant>(e.Primary)
                         && !e.ConstFoldInt.has_value() && e.LiteralIdentity.empty()
-                        && e.CxxImportedLiteral.empty() && !e.IsCxxMacroGlobal && !e.IsCxxNullIntegerMacro)
+                        && e.RareFields.get().CxxImportedLiteral.empty() && !e.IsCxxMacroGlobal && !e.IsCxxNullIntegerMacro)
                         return kPlainArgumentNotViable;
                     // OVBRACE2: only an integer literal 0 is one (C++11+): never a bool, nor a folded
                     // read of an imported const / constexpr object.
                     if ((sourceType != nullptr && sourceType->isIntegerTy(1))
-                        || (e.CxxFoldedConstGlobal != nullptr && !e.IsCxxMacroGlobal && !e.IsCxxNullIntegerMacro))
+                        || (e.RarePtrs.get().CxxFoldedConstGlobal != nullptr && !e.IsCxxMacroGlobal && !e.IsCxxNullIntegerMacro))
                         return kPlainArgumentNotViable;
                     certain = false;
                     return 2;
@@ -9672,7 +9681,7 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
                 }
                 else if (nested)
                 {
-                    const auto& inner = e.CxxDirectConstructionArguments;
+                    const auto& inner = e.RareFields.get().CxxDirectConstructionArguments;
                     if (inner.empty()) rank = 0;
                     else if (inner.size() == 1) rank = elementRank(inner.front(), element, certain);
                     else rank = kPlainArgumentNotViable;
@@ -10435,14 +10444,14 @@ bool LLVMBackend::RequestCxxBraceFunction(const std::string& functionName,
             bool flat = true;
             for (const auto& e : brace.elements)
                 flat = flat && e.IsCxxDirectConstruction && e.CxxDirectConstructionUsesBraces
-                    && e.TypeAndValue.TypeName.empty() && e.CxxDirectConstructionArguments.size() <= 1;
+                    && e.TypeAndValue.TypeName.empty() && e.RareFields.get().CxxDirectConstructionArguments.size() <= 1;
             if (!flat) continue;
             std::vector<NamedVariable> scalars;
             for (const auto& e : brace.elements)
             {
-                if (!e.CxxDirectConstructionArguments.empty())
+                if (!e.RareFields.get().CxxDirectConstructionArguments.empty())
                 {
-                    scalars.push_back(e.CxxDirectConstructionArguments.front());
+                    scalars.push_back(e.RareFields.get().CxxDirectConstructionArguments.front());
                     continue;
                 }
                 NamedVariable zero;

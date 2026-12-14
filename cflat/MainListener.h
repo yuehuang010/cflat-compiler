@@ -514,6 +514,8 @@ std::string ResolveCastTypeNameForScanner(
 bool HasNoTypedCast(antlr4::tree::ParseTree* node);
 // Structural (never text: a string literal can hold "&&" or "?").
 bool HasShortCircuit(antlr4::tree::ParseTree* node);
+bool HasEvaluatedShortCircuit(antlr4::tree::ParseTree* node);
+bool HasOnlySignedIntegerLiterals(antlr4::tree::ParseTree* node);
 bool HasTernary(antlr4::tree::ParseTree* node);
 bool IsStructurallyGrouped(antlr4::tree::ParseTree* node);
 bool IsGroupedFoldCandidate(antlr4::tree::ParseTree* node);
@@ -4136,7 +4138,7 @@ private:
             explicitCast = isExplicitCast;
             *slot = {};
             const bool hasDestination = (!dest.TypeName.empty() && dest.TypeName != "auto")
-                || (dest.IsFunctionPointer && !dest.FuncPtrReturnTypeName.empty());
+                || (dest.IsFunctionPointer && !dest.Rare.get().FuncPtrReturnTypeName.empty());
             if ((!dest.IsFunctionPointer || includeFunctionPointer) && hasDestination)
                 *slot = dest;
         }
@@ -6293,6 +6295,11 @@ public:
     LLVMBackend::NamedVariable EvaluateCFlatDefaultArgument(const std::string& functionName,
         size_t parameterIndex, const LLVMBackend::TypeAndValue& parameterType,
         std::vector<LLVMBackend::NamedVariable>& earlierArguments);
+    // ParseAssignmentExpressionNamedBody past its passthrough fast path; out of line so the fast
+    // path (every call argument) does not pay this part's stack frame.
+    LLVM_ATTRIBUTE_NOINLINE LLVMBackend::NamedVariable ParseAssignmentExpressionNamedRest(
+        CFlatParser::AssignmentExpressionContext* ctx, ResultUse use,
+        CFlatParser::ConditionalExpressionContext* condCtx, bool savedOwned);
     LLVMBackend::NamedVariable ParseAssignmentExpressionNamedBody(CFlatParser::AssignmentExpressionContext* ctx,
                                                                   ResultUse use);
     // BRACEPRV: a sole C++ class construction element, and a later element that cannot observe a
@@ -6809,6 +6816,10 @@ public:
 
     llvm::Value* ParseAssignmentExpression(CFlatParser::AssignmentExpressionContext* ctx,
                                            LLVMBackend::NamedVariable* assignmentResult = nullptr);
+    // ParseAssignmentExpression past a plain conditional expression; out of line so a plain
+    // expression does not pay this function's large stack frame.
+    LLVM_ATTRIBUTE_NOINLINE llvm::Value* ParseAssignmentOperatorExpression(
+        CFlatParser::AssignmentExpressionContext* ctx, LLVMBackend::NamedVariable* assignmentResult);
     // R21 / N-COPY: an element read through a `T*` subscript whose slot provenance is unproven
     // copies. `anyOwningStruct` widens the value check from `string` to any struct value.
     bool IsDeclaredPointerSubscriptString(
@@ -7639,7 +7650,7 @@ public:
     bool ReparseFragmentAsCast(LLVMBackend* compiler, const std::string& fragment, bool lvalue,
                                ResultUse use, LLVMBackend::NamedVariable& out,
                                size_t parenCallee = std::string::npos);
-    LLVMBackend::NamedVariable ParseCastExpressionImpl(CFlatParser::CastExpressionContext* ctx, bool lvalue,
+    LLVM_ATTRIBUTE_NOINLINE LLVMBackend::NamedVariable ParseCastExpressionImpl(CFlatParser::CastExpressionContext* ctx, bool lvalue,
                                                        ResultUse use);
 
     /*
@@ -7675,7 +7686,7 @@ public:
         const LLVMBackend::NamedVariable& parent,
         const LLVMBackend::TypeAndValue& fieldType, bool fieldIsPointer) const;
     // `sizeofs` = leading `sizeof` prefixes still to apply to the operand (0 = plain operand).
-    LLVMBackend::NamedVariable ParseUnaryExpressionImpl(CFlatParser::UnaryExpressionContext* ctx,
+    LLVM_ATTRIBUTE_NOINLINE LLVMBackend::NamedVariable ParseUnaryExpressionImpl(CFlatParser::UnaryExpressionContext* ctx,
                                                         ResultUse use, size_t sizeofs);
     LLVMBackend::NamedVariable TrySizeofPostfixAsType(CFlatParser::UnaryExpressionContext* ctx,
                                                       CFlatParser::PostfixExpressionContext* postFixCtx);
@@ -9044,7 +9055,7 @@ public:
     void CheckGlobalGuard(TNode* node, const std::string& name,
                           const LLVMBackend::NamedVariable& globalNV)
     {
-        const std::string& guard = globalNV.TypeAndValue.GuardedBy;
+        const std::string& guard = globalNV.TypeAndValue.Rare.get().GuardedBy;
         if (guard.empty()) return;
         if (currentLockSet.find(guard) != currentLockSet.end()) return;
         LogErrorContext(node, std::format(

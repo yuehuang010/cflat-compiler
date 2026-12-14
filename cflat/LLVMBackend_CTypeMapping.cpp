@@ -74,7 +74,7 @@ bool LLVMBackend::IsCxxFixedArrayArgument(const NamedVariable& arg)
 {
         const bool arrayBaseType = llvm::isa_and_nonnull<llvm::ArrayType>(arg.BaseType);
         return (arg.TypeAndValue.ConstArraySize != 0
-                || !arg.TypeAndValue.ConstInnerDimensions.empty()
+                || !arg.TypeAndValue.Rare.get().ConstInnerDimensions.empty()
                 || arrayBaseType)
             && !arg.TypeAndValue.IsArrayView
             && (arrayBaseType || arg.Primary == nullptr || arg.Primary->getType()->isPointerTy());
@@ -91,7 +91,7 @@ LLVMBackend::TypeAndValue LLVMBackend::CxxFixedArrayDecayType(const NamedVariabl
         type.ElemPointer = type.ElemPointer || type.Pointer;
         type.Pointer = true;
         type.ConstArraySize = 0;
-        type.ConstInnerDimensions.clear();
+        if (type.Rare.engaged()) type.Rare.mut().ConstInnerDimensions.clear();
         type.IsArrayView = false;
         return type;
 }
@@ -264,6 +264,11 @@ bool LLVMBackend::HasIdenticalCxxRecordLayout(const std::string& argTypeName,
 }
 
 void LLVMBackend::RejectThrowingCxxFunction(const FunctionSymbol& symbol, const std::string& displayName) const
+{
+        RejectThrowingCxxFunction(symbol, DeferredText([&] { return displayName; }));
+}
+
+void LLVMBackend::RejectThrowingCxxFunction(const FunctionSymbol& symbol, const DeferredText& displayName) const
 {
         if (!symbol.IsCxx || symbol.IsNoexcept || !cppStrictNoexcept_) return;
         LogError(std::format("call to '{}' may throw - C++ exceptions are not supported yet; "
@@ -1640,14 +1645,14 @@ bool LLVMBackend::ParseCFunctionPointerSpelling(const std::string& s, TypeAndVal
             out.MarkCxxRef();
             out.SetCxxConstRef(functionPointerConst);
         }
-        out.FuncPtrReturnTypeName = retTV.TypeName;
+        if (!retTV.TypeName.empty() || out.Rare.engaged()) out.Rare.mut().FuncPtrReturnTypeName = retTV.TypeName;
         out.FuncPtrReturnPointer = retTV.Pointer;
         // Keep the ABI reference slot pointer-shaped at this indirect-call door.
         out.FuncPtrReturnAlias = cxxReferenceReturn ? false : retTV.IsAlias;
         out.FuncPtrReturnPointerDepth = retTV.ValuePointerDepth();
         if (cxxArrayReferenceReturn)
         {
-            out.FuncPtrReturnAliasSpelling = retSpelling;
+            if (!retSpelling.empty() || out.Rare.engaged()) out.Rare.mut().FuncPtrReturnAliasSpelling = retSpelling;
             out.FuncPtrReturnHasStrippedInnerDimensions = returnArrayDimensionCount > 1;
         }
         // ConstMask is part of the C++ callable's return type, including a reference referent.
@@ -1746,7 +1751,7 @@ bool LLVMBackend::ParseCFunctionPointerSpelling(const std::string& s, TypeAndVal
                 || (fp.IsRvalueRef && !cxxPointerReference)))
                 fp.ConstMask = CxxParamIsConstLvalueReference(parameterSpelling)
                     || (fp.IsRvalueRef && CxxRvalueReferenceIsConst(parameterSpelling)) ? 1 : 0;
-            out.FuncPtrParams.push_back(fp);
+            out.Rare.mut().FuncPtrParams.push_back(fp);
         }
         return true;
     }
@@ -2039,7 +2044,7 @@ bool LLVMBackend::TryMapCxxForeignSpelling(const std::string& ctype, TypeAndValu
         out.TypeName = foreignName;
         if (auto it = enumBackingTypes.find(foreignName); it != enumBackingTypes.end())
         {
-            out.EnumBacking = it->second;
+            if (!it->second.empty() || out.Rare.engaged()) out.Rare.mut().EnumBacking = it->second;
             out.IsScopedEnum = scopedEnumTypes_.count(foreignName) != 0;
         }
         out.IsRvalueRef = ptr > 0 && ctype.find("&&") != std::string::npos;
@@ -2229,7 +2234,7 @@ bool LLVMBackend::MapCTypeToTypeAndValueImpl(std::string ctype, TypeAndValue& ou
             {
                 out.TypeName = "i8";
                 // The category stays visible for `a <=> b` results and C++ overload binding.
-                out.DiagnosticTypeName = std::move(category);
+                out.Rare.mut().DiagnosticTypeName = std::move(category);
                 return true;
             }
 
@@ -2241,7 +2246,7 @@ bool LLVMBackend::MapCTypeToTypeAndValueImpl(std::string ctype, TypeAndValue& ou
             if (auto it = enumBackingTypes.find(base); it != enumBackingTypes.end())
             {
                 out.TypeName = base;
-                out.EnumBacking = it->second;
+                if (!it->second.empty() || out.Rare.engaged()) out.Rare.mut().EnumBacking = it->second;
                 out.IsScopedEnum = scopedEnumTypes_.count(base) != 0;
                 out.Pointer = ptr >= 1;
                 out.ElemPointer = ptr >= 2;
@@ -2250,7 +2255,8 @@ bool LLVMBackend::MapCTypeToTypeAndValueImpl(std::string ctype, TypeAndValue& ou
             }
             mapped = "int";
             // The decayed int keeps the enum's spelling for overload diagnostics.
-            if (enumTag && ptr == 0) out.DiagnosticTypeName = declaredEnum;
+            if (enumTag && ptr == 0 && (!declaredEnum.empty() || out.Rare.engaged()))
+                out.Rare.mut().DiagnosticTypeName = declaredEnum;
         }
         else if (ptr == 0 && (structTag || unionTag))
         {
@@ -2549,7 +2555,8 @@ std::string LLVMBackend::StdFunctionSpecializationForSpelling(const std::string&
         TypeAndValue closure;
         closure.IsFunctionPointer = true;
         closure.TypeName = "__c_fn_ptr";
-        closure.FuncPtrReturnTypeName = ret.TypeName;
+        if (!ret.TypeName.empty() || closure.Rare.engaged())
+            closure.Rare.mut().FuncPtrReturnTypeName = ret.TypeName;
         closure.FuncPtrReturnPointer = ret.Pointer;
         closure.FuncPtrReturnPointerDepth = ret.ValuePointerDepth();
         size_t start = 0;
@@ -2575,19 +2582,19 @@ std::string LLVMBackend::StdFunctionSpecializationForSpelling(const std::string&
                 fp.TypeName = pv.TypeName;
                 fp.Pointer = pv.Pointer;
                 fp.PointerDepth = pv.ValuePointerDepth();
-                closure.FuncPtrParams.push_back(std::move(fp));
+                closure.Rare.mut().FuncPtrParams.push_back(std::move(fp));
             }
             start = pos + 1;
         }
         std::vector<std::pair<std::string, int>> parts;
         std::vector<bool> partAliases;
-        partAliases.reserve(partAliases.size() + closure.FuncPtrParams.size());
-        for (const auto& fp : closure.FuncPtrParams)
+        partAliases.reserve(partAliases.size() + closure.Rare.get().FuncPtrParams.size());
+        for (const auto& fp : closure.Rare.get().FuncPtrParams)
             partAliases.push_back(fp.IsAlias);
-        parts.reserve(parts.size() + closure.FuncPtrParams.size());
-        for (const auto& fp : closure.FuncPtrParams)
+        parts.reserve(parts.size() + closure.Rare.get().FuncPtrParams.size());
+        for (const auto& fp : closure.Rare.get().FuncPtrParams)
             parts.push_back({ fp.TypeName, fp.PointerDepth });
-        const std::string encoded = MangleClosureType(*this, true, closure.FuncPtrReturnTypeName,
+        const std::string encoded = MangleClosureType(*this, true, closure.Rare.get().FuncPtrReturnTypeName,
                                                       closure.FuncPtrReturnPointerDepth, parts,
                                                       -1, nullptr, nullptr, &partAliases,
                                                       closure.FuncPtrReturnAlias);
@@ -2645,7 +2652,7 @@ bool LLVMBackend::CxxThinFunctionPointerSpelling(const TypeAndValue& type, std::
 {
         // A stored function<> argument may carry its signature with IsFunctionPointer unset
         // (see TypeAndValue::FuncPtrReturnTypeName); the thin TypeName still identifies it.
-        if (!type.IsThinFnPtr() || (!type.IsFunctionPointer && type.FuncPtrReturnTypeName.empty()))
+        if (!type.IsThinFnPtr() || (!type.IsFunctionPointer && type.Rare.get().FuncPtrReturnTypeName.empty()))
             return false;
         // Depth 0 means "not recorded" (see FuncPtrReturnPointerDepth): fall back to Pointer.
         auto spell = [&](const std::string& name, bool pointer, int depth, std::string& result) {
@@ -2663,13 +2670,13 @@ bool LLVMBackend::CxxThinFunctionPointerSpelling(const TypeAndValue& type, std::
             return CxxSpellingForCflatType(cflat, result);
         };
         std::string ret;
-        const std::string retName = type.FuncPtrReturnTypeName.empty()
-        ? std::string("void") : type.FuncPtrReturnTypeName.get();
+        const std::string retName = type.Rare.get().FuncPtrReturnTypeName.empty()
+        ? std::string("void") : type.Rare.get().FuncPtrReturnTypeName;
         if (!spell(retName, type.FuncPtrReturnPointer, type.FuncPtrReturnPointerDepth, ret))
             return false;
         if (type.FuncPtrReturnAlias) ret += " &";
         std::string params;
-        for (const auto& param : type.FuncPtrParams)
+        for (const auto& param : type.Rare.get().FuncPtrParams)
         {
             std::string one;
             // A function-pointer parameter spells its own function type (`int (*)(int)`).
@@ -3022,7 +3029,7 @@ llvm::Function* LLVMBackend::StdFunctionConvertingThunk(const std::string& name,
 
 bool LLVMBackend::IsUnwrappedFatClosure(const NamedVariable& arg) const
 {
-        if (!arg.CxxClosureSignature.empty()) return false;
+        if (!arg.RareFields.get().CxxClosureSignature.empty()) return false;
         const bool fatType = (arg.TypeAndValue.IsFunctionPointer && !arg.TypeAndValue.IsThinFnPtr())
             || (!arg.TypeAndValue.Pointer && arg.TypeAndValue.TypeName == "__closure_fat_ptr");
         const bool fatValue = arg.Primary != nullptr
@@ -3111,8 +3118,8 @@ const char* LLVMBackend::CxxClosureStringWrapperPreamble()
 
 std::string LLVMBackend::CxxClosureCallArgument(const NamedVariable& arg, const std::string& param)
 {
-        if (arg.CxxClosureSignature.empty()) return {};
-        const std::string type = "__cflat_closure<" + arg.CxxClosureSignature + ">";
+        if (arg.RareFields.get().CxxClosureSignature.empty()) return {};
+        const std::string type = "__cflat_closure<" + arg.RareFields.get().CxxClosureSignature + ">";
         // A closure variable is passed as its own slot (an lvalue of the caller's frame, as in C++);
         // a temporary is moved into the owning prvalue the wrapper builds.
         if (arg.CxxClosureBorrowed) return "(*static_cast<" + type + " *>(" + param + "))";
@@ -3128,7 +3135,7 @@ std::string LLVMBackend::FindLiveCxxClosureLender(llvm::Value* storage) const
         {
             auto find = [&](const auto& variables) -> std::string {
                 for (const auto& [name, variable] : variables)
-                    for (const auto& lender : variable.CxxClosureLenders)
+                    for (const auto& lender : variable.RareFields.get().CxxClosureLenders)
                         if (lender.first == storage) return lender.second;
                 return {};
             };
@@ -3570,10 +3577,10 @@ std::string LLVMBackend::CxxClosureArgumentRefusal(NamedVariable& arg, const std
             }
         }
         // By-reference captures borrow the defining frame; C++ may keep the callable past it.
-        if (arg.IsBonded || arg.ContainsBondedClosure || !arg.LambdaReferenceCaptureNames.empty())
+        if (arg.IsBonded || arg.ContainsBondedClosure || !arg.RareFields.get().LambdaReferenceCaptureNames.empty())
         {
             // A move-only capture is refused whether or not the by-reference check is deferred.
-            for (const std::string& name : arg.LambdaReferenceCaptureNames)
+            for (const std::string& name : arg.RareFields.get().LambdaReferenceCaptureNames)
             {
                 const NamedVariable* captured = FindLiveNamedVariable(name);
                 if (captured != nullptr && MangledBase(captured->TypeAndValue.TypeName) == "unique")
@@ -3585,7 +3592,7 @@ std::string LLVMBackend::CxxClosureArgumentRefusal(NamedVariable& arg, const std
             if (!deferReferenceCaptureCheck)
             {
                 std::string names;
-                for (const std::string& name : arg.LambdaReferenceCaptureNames)
+                for (const std::string& name : arg.RareFields.get().LambdaReferenceCaptureNames)
                     names += (names.empty() ? "" : ", ") + name;
                 return std::format(
                     "a closure that captures by reference{} cannot be passed to C++ '{}': the C++ "
@@ -3633,8 +3640,8 @@ std::string LLVMBackend::CxxClosureArgumentRefusal(NamedVariable& arg, const std
         {
             // C++ may copy the borrowed closure: allowed only when no owning capture is copied.
             const bool trivialValueCaptures = [&] {
-                if (arg.LambdaCaptureNames.empty()) return false;
-                for (const std::string& name : arg.LambdaCaptureNames)
+                if (arg.RareFields.get().LambdaCaptureNames.empty()) return false;
+                for (const std::string& name : arg.RareFields.get().LambdaCaptureNames)
                 {
                     const NamedVariable* captured = FindLiveNamedVariable(name);
                     if (captured == nullptr || captured->TypeAndValue.Pointer) return false;
@@ -3647,7 +3654,7 @@ std::string LLVMBackend::CxxClosureArgumentRefusal(NamedVariable& arg, const std
             }();
             if (!ClosureSlotHasOnlyTrivialCaptures(arg.Storage)
                 && !(deferReferenceCaptureCheck
-                     && (!arg.LambdaReferenceCaptureNames.empty() || trivialValueCaptures)))
+                     && (!arg.RareFields.get().LambdaReferenceCaptureNames.empty() || trivialValueCaptures)))
                 return std::format(
                     "a closure that may own non-trivial captures cannot be copied into C++ '{}' "
                     "implicitly; pass 'move {}' to hand it over", target,
@@ -3687,12 +3694,13 @@ std::string LLVMBackend::CxxClosureArgumentRefusal(NamedVariable& arg, const std
         wrapped.OriginalArgumentType = arg.TypeAndValue;
         wrapped.HasOriginalArgumentType = arg.TypeAndValue.IsFunctionPointer;
         wrapped.IsRvalue = !named;   // a closure variable crosses as the lvalue it is
-        wrapped.CxxClosureSignature = signature;
+        if (!signature.empty()) wrapped.RareFields.mut().CxxClosureSignature = signature;
         wrapped.CxxClosureBorrowed = named;
-        wrapped.CxxClosureDisplay = "Lambda<" + FuncPtrSpellingOf(thin) + ">";
+        wrapped.RareFields.mut().CxxClosureDisplay = "Lambda<" + FuncPtrSpellingOf(thin) + ">";
         wrapped.IsBonded = arg.IsBonded;
         wrapped.ContainsBondedClosure = arg.ContainsBondedClosure;
-        wrapped.LambdaReferenceCaptureNames = arg.LambdaReferenceCaptureNames;
+        if (arg.RareFields.engaged() || wrapped.RareFields.engaged())
+            wrapped.RareFields.mut().LambdaReferenceCaptureNames = arg.RareFields.get().LambdaReferenceCaptureNames;
         arg = std::move(wrapped);
         return {};
 }
