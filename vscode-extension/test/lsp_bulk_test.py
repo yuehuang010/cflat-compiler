@@ -43,6 +43,10 @@ HINT_SEVERITY = 4
 
 # Per-file diagnostics timeout (seconds). Some files (heavy generics) are slow.
 DIAG_TIMEOUT = 300.0
+# The three cpp-interop fixtures get their own budget, as in test.sh: test_cpp_interop analyses
+# in ~170 s on macOS and ~450 s on Windows (MSVC-built cflat, clang-cl headers).
+HEAVY_DIAG_TIMEOUT = 900.0
+HEAVY_FILES = {"test_cpp_interop.cb", "test_cpp_interop_template.cb", "test_cpp_interop_bridge.cb"}
 
 # Matches both the local/param form ("'foo' is never used") and the function
 # form ("function 'foo' is never used"); the captured group is the identifier
@@ -353,7 +357,9 @@ def run_bulk(exe: str, extra_args: list, show_timings: bool = False,
 
         # Drain.
         while in_flight:
-            notif = client.wait_notification("textDocument/publishDiagnostics", timeout=DIAG_TIMEOUT)
+            heavy = any(p.name in HEAVY_FILES for (_, p, _, _) in in_flight.values())
+            notif = client.wait_notification("textDocument/publishDiagnostics",
+                                             timeout=HEAVY_DIAG_TIMEOUT if heavy else DIAG_TIMEOUT)
             uri = notif["params"]["uri"]
             if uri not in in_flight:
                 continue  # stale or unrelated publish

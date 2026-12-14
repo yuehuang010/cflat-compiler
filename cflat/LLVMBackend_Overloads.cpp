@@ -77,7 +77,7 @@ LLVM_ATTRIBUTE_NOINLINE static bool FunctionPointerViewElementPointerMismatch(
 static antlr4::tree::TerminalNode* RightmostTerminal(antlr4::tree::ParseTree* node)
 {
     if (node == nullptr) return nullptr;
-    if (auto* terminal = dynamic_cast<antlr4::tree::TerminalNode*>(node)) return terminal;
+    if (auto* terminal = TreeAs<antlr4::tree::TerminalNode>(node)) return terminal;
     for (auto it = node->children.rbegin(); it != node->children.rend(); ++it)
         if (auto* terminal = RightmostTerminal(*it)) return terminal;
     return nullptr;

@@ -448,11 +448,11 @@ static bool IsFollowedByToken(CFlatParser::PostfixExpressionContext* ctx, antlr4
         {
             bool match = children[i] == child;
             if (!match)
-                if (auto* rule = dynamic_cast<antlr4::RuleContext*>(children[i]);
+                if (auto* rule = TreeAs<antlr4::RuleContext>(children[i]);
                     rule != nullptr && !rule->children.empty())
                     match = rule->children.front() == child;
             if (!match) continue;
-            auto* next = dynamic_cast<antlr4::tree::TerminalNode*>(children[i + 1]);
+            auto* next = TreeAs<antlr4::tree::TerminalNode>(children[i + 1]);
             return next != nullptr && next->getSymbol()->getType() == tokenType;
         }
         return false;
@@ -484,9 +484,9 @@ void MainListener::RecordGenericParameterTypeParams(const std::string& mangledNa
             if (i >= valueParams.size() || valueParams[i].empty()) typeNames.insert(typeParams[i]);
         std::function<bool(antlr4::tree::ParseTree*)> namesTypeParam = [&](antlr4::tree::ParseTree* node) {
             antlr4::tree::TerminalNode* name = nullptr;
-            if (auto* generic = dynamic_cast<CFlatParser::GenericIdentifierContext*>(node))
+            if (auto* generic = RuleAs<CFlatParser::GenericIdentifierContext>(node))
                 name = generic->Identifier();
-            else if (auto* typedefName = dynamic_cast<CFlatParser::TypedefNameContext*>(node))
+            else if (auto* typedefName = RuleAs<CFlatParser::TypedefNameContext>(node))
                 name = typedefName->Identifier();
             if (name != nullptr && typeNames.count(name->getText()) != 0) return true;
             for (auto* child : node->children)
@@ -948,7 +948,7 @@ static std::string GenericLiteralBinaryExpressionIdentity(
         size_t child = 1;
         while (child < node->children.size())
         {
-            auto* op = dynamic_cast<antlr4::tree::TerminalNode*>(node->children[child]);
+            auto* op = TreeAs<antlr4::tree::TerminalNode>(node->children[child]);
             if (op == nullptr) return {};
             const size_t token = op->getSymbol()->getType();
             size_t rightChild = child + 1;
@@ -974,7 +974,7 @@ static std::string GenericLiteralBinaryExpressionIdentity(
                     shift = true;
                 else if (token == CFlatParser::Greater && child + 1 < node->children.size())
                 {
-                    auto* second = dynamic_cast<antlr4::tree::TerminalNode*>(node->children[child + 1]);
+                    auto* second = TreeAs<antlr4::tree::TerminalNode>(node->children[child + 1]);
                     if (second == nullptr || second->getSymbol()->getType() != CFlatParser::Greater)
                         return {};
                     shift = true;
@@ -996,7 +996,7 @@ static std::string GenericLiteralExpressionIdentity(antlr4::tree::ParseTree* nod
                                                     const std::string& typedFallback)
 {
         if (node == nullptr) return {};
-        if (auto* primary = dynamic_cast<CFlatParser::PrimaryExpressionContext*>(node))
+        if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node))
         {
             if (primary->Constant() != nullptr)
                 return LLVMBackend::LiteralIdentityForOverload(primary->Constant()->getText());
@@ -1004,22 +1004,22 @@ static std::string GenericLiteralExpressionIdentity(antlr4::tree::ParseTree* nod
                 return LLVMBackend::LiteralIdentityForOverload("nullptr");
             if (node->children.size() == 3)
             {
-                auto* left = dynamic_cast<antlr4::tree::TerminalNode*>(node->children[0]);
-                auto* right = dynamic_cast<antlr4::tree::TerminalNode*>(node->children[2]);
+                auto* left = TreeAs<antlr4::tree::TerminalNode>(node->children[0]);
+                auto* right = TreeAs<antlr4::tree::TerminalNode>(node->children[2]);
                 if (left != nullptr && right != nullptr
                     && left->getSymbol()->getType() == CFlatParser::LeftParen
                     && right->getSymbol()->getType() == CFlatParser::RightParen)
                     return GenericLiteralExpressionIdentity(node->children[1], typedFallback);
             }
         }
-        if (auto* unary = dynamic_cast<CFlatParser::UnaryExpressionContext*>(node);
+        if (auto* unary = RuleAs<CFlatParser::UnaryExpressionContext>(node);
             unary != nullptr && unary->children.size() == 2)
         {
-            auto* op = dynamic_cast<CFlatParser::UnaryOperatorContext*>(unary->children[0]);
+            auto* op = RuleAs<CFlatParser::UnaryOperatorContext>(unary->children[0]);
             auto* operand = dynamic_cast<antlr4::tree::ParseTree*>(unary->children[1]);
             if (op != nullptr && op->children.size() == 1 && operand != nullptr)
             {
-                auto* token = dynamic_cast<antlr4::tree::TerminalNode*>(op->children[0]);
+                auto* token = TreeAs<antlr4::tree::TerminalNode>(op->children[0]);
                 if (token != nullptr && (token->getSymbol()->getType() == CFlatParser::Plus
                     || token->getSymbol()->getType() == CFlatParser::Minus))
                 {
@@ -1032,25 +1032,25 @@ static std::string GenericLiteralExpressionIdentity(antlr4::tree::ParseTree* nod
                 }
             }
         }
-        if (dynamic_cast<CFlatParser::AdditiveExpressionContext*>(node) != nullptr)
+        if (RuleAs<CFlatParser::AdditiveExpressionContext>(node) != nullptr)
             return GenericLiteralBinaryExpressionIdentity(
                 node, GenericBinaryIdentityKind::Arithmetic, typedFallback);
-        if (dynamic_cast<CFlatParser::MultiplicativeExpressionContext*>(node) != nullptr)
+        if (RuleAs<CFlatParser::MultiplicativeExpressionContext>(node) != nullptr)
             return GenericLiteralBinaryExpressionIdentity(
                 node, GenericBinaryIdentityKind::Arithmetic, typedFallback);
-        if (dynamic_cast<CFlatParser::ShiftExpressionContext*>(node) != nullptr)
+        if (RuleAs<CFlatParser::ShiftExpressionContext>(node) != nullptr)
             return GenericLiteralBinaryExpressionIdentity(
                 node, GenericBinaryIdentityKind::Shift, typedFallback);
-        if (dynamic_cast<CFlatParser::AndExpressionContext*>(node) != nullptr
-            || dynamic_cast<CFlatParser::ExclusiveOrExpressionContext*>(node) != nullptr
-            || dynamic_cast<CFlatParser::InclusiveOrExpressionContext*>(node) != nullptr)
+        if (RuleAs<CFlatParser::AndExpressionContext>(node) != nullptr
+            || RuleAs<CFlatParser::ExclusiveOrExpressionContext>(node) != nullptr
+            || RuleAs<CFlatParser::InclusiveOrExpressionContext>(node) != nullptr)
             return GenericLiteralBinaryExpressionIdentity(
                 node, GenericBinaryIdentityKind::Bitwise, typedFallback);
-        if (auto* conditional = dynamic_cast<CFlatParser::ConditionalExpressionContext*>(node);
+        if (auto* conditional = RuleAs<CFlatParser::ConditionalExpressionContext>(node);
             conditional != nullptr && conditional->children.size() == 5)
         {
-            auto* question = dynamic_cast<antlr4::tree::TerminalNode*>(conditional->children[1]);
-            auto* colon = dynamic_cast<antlr4::tree::TerminalNode*>(conditional->children[3]);
+            auto* question = TreeAs<antlr4::tree::TerminalNode>(conditional->children[1]);
+            auto* colon = TreeAs<antlr4::tree::TerminalNode>(conditional->children[3]);
             if (question != nullptr && colon != nullptr
                 && question->getSymbol()->getType() == CFlatParser::Question
                 && colon->getSymbol()->getType() == CFlatParser::Colon)
@@ -1066,7 +1066,7 @@ static std::string GenericLiteralExpressionIdentity(antlr4::tree::ParseTree* nod
             }
         }
         if (node->children.size() == 1
-            && dynamic_cast<antlr4::RuleContext*>(node->children[0]) != nullptr)
+            && TreeAs<antlr4::RuleContext>(node->children[0]) != nullptr)
             return GenericLiteralExpressionIdentity(node->children[0], typedFallback);
         return {};
 }
@@ -3061,7 +3061,7 @@ bool MainListener::QueueAndProcessLocalEnumInstantiation(
 {
         bool hasLocalEnumName = false;
         for (antlr4::tree::ParseTree* parent = site; parent != nullptr; parent = parent->parent)
-            if (auto* function = dynamic_cast<CFlatParser::FunctionDefinitionContext*>(parent))
+            if (auto* function = RuleAs<CFlatParser::FunctionDefinitionContext>(parent))
             {
                 hasLocalEnumName = GenericArgumentsNameFunctionLocalEnum(
                     params, &FunctionLocalEnumNames(function));
@@ -3079,7 +3079,7 @@ bool MainListener::QueueAndProcessLocalEnumInstantiation(
 bool MainListener::IsPointerOnlyTypeUse(antlr4::tree::ParseTree* typeSpecNode)
 {
         auto* specItem = typeSpecNode != nullptr
-            ? dynamic_cast<CFlatParser::DeclarationSpecifierContext*>(typeSpecNode->parent) : nullptr;
+            ? RuleAs<CFlatParser::DeclarationSpecifierContext>(typeSpecNode->parent) : nullptr;
         return specItem != nullptr && specItem->pointer() != nullptr
             && specItem->arrayTypeSuffix() == nullptr && specItem->Question() == nullptr;
 }

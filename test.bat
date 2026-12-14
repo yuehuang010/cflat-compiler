@@ -164,7 +164,9 @@ if /I "%_CFG_ARG%"=="Debug" (
 )
 set COMPILER=x64\%CFLAT_CONFIG%\cflat.exe
 set EXCLUDE=test_helper
-set TIMEOUT_SECS=600
+REM Whole-suite wait (not per test): the Windows suite runs ~580-650 s, test_cpp_interop alone
+REM ~520 s; 900 matches test.sh's heavy-test budget.
+set TIMEOUT_SECS=900
 set CFLAT_CPP_BUDGET_ENABLED=1
 if /I "%CFLAT_CPP_INCREMENTAL%"=="0" set CFLAT_CPP_BUDGET_ENABLED=0
 if /I "%CFLAT_CPP_INCREMENTAL%"=="off" set CFLAT_CPP_BUDGET_ENABLED=0

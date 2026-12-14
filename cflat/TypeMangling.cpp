@@ -6,6 +6,7 @@
 #include <format>
 #include <functional>
 #include <optional>
+#include <set>
 #include <string>
 #include <system_error>
 #include <unordered_map>
@@ -46,17 +47,28 @@ struct TypeManglingAccess
     static std::optional<size_t> KnownMangledArity(const LLVMBackend& compiler,
                                                    std::string_view text, size_t position)
     {
-        size_t bestLength = 0;
-        std::optional<size_t> arity;
-        for (const auto& [name, value] : compiler.gts.mangledArityHints)
+        // Longest hint that prefixes text[position..]: probe each key length present, longest
+        // first, instead of scanning every hint.
+        const auto& g = compiler.gts;
+        const std::string_view remaining = text.substr(position);
+        if (g.mangledArityHints.empty()) return std::nullopt;
+        if (g.arityHintLengthsFor != g.mangledArityHints.size())
         {
-            if (name.size() > bestLength && text.substr(position).starts_with(name))
-            {
-                bestLength = name.size();
-                arity = value;
-            }
+            std::set<size_t, std::greater<size_t>> lengths;
+            for (const auto& entry : g.mangledArityHints)
+                if (!entry.first.empty()) lengths.insert(entry.first.size());
+            g.arityHintLengths.assign(lengths.begin(), lengths.end());
+            g.arityHintLengthsFor = g.mangledArityHints.size();
         }
-        return arity;
+        std::string probe;
+        for (const size_t length : g.arityHintLengths)
+        {
+            if (length > remaining.size()) continue;
+            probe.assign(remaining.substr(0, length));
+            if (auto it = g.mangledArityHints.find(probe); it != g.mangledArityHints.end())
+                return it->second;
+        }
+        return std::nullopt;
     }
 
     static std::optional<size_t> TupleArity(const LLVMBackend& compiler,
@@ -113,24 +125,41 @@ struct TypeManglingAccess
         size_t bestLength = 0;
         std::optional<std::pair<std::string, size_t>> result;
         const auto& g = compiler.gts;
-        auto inspect = [&](const auto& templates)
+        const std::pair<size_t, size_t> sizes{ g.genericStructTypeParams.size(),
+                                               g.genericInterfaceTypeParams.size() };
+        if (g.nestedGenericKeysFor != sizes)
         {
-            for (const auto& [key, params] : templates)
-            {
-                const size_t dot = key.rfind('.');
-                if (dot == std::string::npos || key.substr(0, dot).find('$') == std::string::npos
-                    || key.size() <= bestLength || params.empty())
-                    continue;
-                const std::string_view remaining = text.substr(position);
-                if (remaining.size() <= key.size() || remaining[key.size()] != '$'
-                    || !remaining.starts_with(key))
-                    continue;
-                bestLength = key.size();
-                result = std::pair<std::string, size_t>{ key, params.size() };
-            }
+            g.nestedGenericKeys.clear();
+            for (const auto* templates : { &g.genericStructTypeParams, &g.genericInterfaceTypeParams })
+                for (const auto& entry : *templates)
+                {
+                    const size_t dot = entry.first.rfind('.');
+                    if (dot != std::string::npos
+                        && entry.first.substr(0, dot).find('$') != std::string::npos)
+                        g.nestedGenericKeys.push_back(entry.first);
+                }
+            g.nestedGenericKeysFor = sizes;
+        }
+        // Struct params win over interface params for the same key, as the old two-map scan did.
+        auto paramsOf = [&](const std::string& key) -> const std::vector<std::string>*
+        {
+            for (const auto* templates : { &g.genericStructTypeParams, &g.genericInterfaceTypeParams })
+                if (auto it = templates->find(key); it != templates->end() && !it->second.empty())
+                    return &it->second;
+            return nullptr;
         };
-        inspect(g.genericStructTypeParams);
-        inspect(g.genericInterfaceTypeParams);
+        for (const auto& key : g.nestedGenericKeys)
+        {
+            if (key.size() <= bestLength) continue;
+            const std::string_view remaining = text.substr(position);
+            if (remaining.size() <= key.size() || remaining[key.size()] != '$'
+                || !remaining.starts_with(key))
+                continue;
+            const auto* params = paramsOf(key);
+            if (params == nullptr) continue;
+            bestLength = key.size();
+            result = std::pair<std::string, size_t>{ key, params->size() };
+        }
         return result;
     }
 

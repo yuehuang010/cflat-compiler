@@ -351,6 +351,11 @@ if(MSVC)
   # warnings on the generated sources. /Zc:preprocessor matches LLVM's own build: the
   # OptTable macros in clang/Options/Options.inc need conforming __VA_ARGS__ expansion.
   target_compile_options(cflat PRIVATE /permissive- /MP /Zc:preprocessor)
+  # MSVC Release: /Ob3 instead of CMake's /Ob2 (~4% faster compiles); /Ob2 leaves the string
+  # copies/destructors of the large value types (TypeAndValue) out of line. clang-cl keeps /Ob2.
+  if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    string(REPLACE "/Ob2" "/Ob3" CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE}")
+  endif()
   set_source_files_properties(${ANTLR_GEN_SOURCES}
     PROPERTIES COMPILE_OPTIONS "/wd4251")
 endif()

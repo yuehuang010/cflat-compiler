@@ -2863,6 +2863,8 @@ void LLVMBackend::FlushPendingFunctionDeclarations()
         flushingPendingDeclarations_ = true;
         auto parked = std::move(pendingFunctionDeclarations_);
         pendingFunctionDeclarations_.clear();
+        // Most parked declarations stay parked: size the list once instead of regrowing it.
+        pendingFunctionDeclarations_.reserve(parked.size());
         // Each declaration is re-derived under the alias frames it was parked with; the flush
         // caller's frames (possibly another aggregate's body) are restored by the guard on every
         // exit, including a LogError throw that a file-scope expect_error catches.
@@ -2891,7 +2893,7 @@ void LLVMBackend::FlushPendingFunctionDeclarations()
                 auto& d = parked[next++];
                 aliasScopeStack_ = d.AliasScope;
                 // Still incomplete: park it again, untouched.
-                if (FindIncompleteByValueAggregate(ExternAbiReturnShape(d.ReturnType, d.External && !d.IsCxx), d.Arguments, d.External) != nullptr)
+                if (FindIncompleteByValueAggregate(d.ReturnType, d.Arguments, d.External, d.External && !d.IsCxx) != nullptr)
                 {
                     pendingFunctionDeclarations_.push_back(std::move(d));
                     continue;
@@ -3044,7 +3046,7 @@ void LLVMBackend::CreateFunctionDeclaration(const std::string& functionName, con
         // by-value aggregate has no legal FunctionType yet, so the declaration is emitted with a
         // PROVISIONAL signature and re-derived by FlushPendingFunctionDeclarations once the main
         // pass sets the real body. Registration order in functionTable is unchanged.
-        bool provisional = FindIncompleteByValueAggregate(ExternAbiReturnShape(returnType, external && !isCxx), arguments, external) != nullptr;
+        bool provisional = FindIncompleteByValueAggregate(returnType, arguments, external, external && !isCxx) != nullptr;
 
         if (external)
         {
@@ -3421,11 +3423,12 @@ llvm::Type* LLVMBackend::GetCCompatibleType(const TypeAndValue& tv) const
 
 llvm::StructType* LLVMBackend::FindIncompleteByValueAggregate(
         const TypeAndValue& returnType, const std::vector<LLVMBackend::TypeAndValue>& arguments,
-        bool externC)
+        bool externC, bool externAbiReturn)
 {
         // Mirror the type selection in GetFunctionType below, including the return type. While
         // opaque, a return can be represented in LLVM, but its C++ ABI cannot be classified yet.
-        if (!returnType.Pointer && !returnType.IsAlias && !returnType.IsArrayView)
+        const bool returnIsAlias = returnType.IsAlias && !externAbiReturn;
+        if (!returnType.Pointer && !returnIsAlias && !returnType.IsArrayView)
         {
             const std::string returnName = ResolveTypeAlias(returnType.TypeName);
             auto found = dataStructures.find(returnName);

@@ -328,10 +328,10 @@ private:
         {
             // Check inner (more specific) rules before outer ones.
 
-            if (dynamic_cast<CFlatParser::ExpressionStatementContext*>(ctx) ||
-                dynamic_cast<CFlatParser::StatementContext*>(ctx)           ||
-                dynamic_cast<CFlatParser::DeclarationContext*>(ctx)         ||
-                dynamic_cast<CFlatParser::BlockItemContext*>(ctx))
+            if (RuleAs<CFlatParser::ExpressionStatementContext>(ctx) ||
+                RuleAs<CFlatParser::StatementContext>(ctx)           ||
+                RuleAs<CFlatParser::DeclarationContext>(ctx)         ||
+                RuleAs<CFlatParser::BlockItemContext>(ctx))
             {
                 // Only when a ';' really is missing: ANTLR says so itself when its recovery
                 // inserted one. Otherwise a line that already carries a ';' would send the
@@ -341,30 +341,30 @@ private:
                 return localizeMessage_("missing ';' at end of statement", {});
             }
 
-            if (dynamic_cast<CFlatParser::ParameterTypeListContext*>(ctx))
+            if (RuleAs<CFlatParser::ParameterTypeListContext>(ctx))
                 return localizeMessage_("check parameter list - missing type or closing ')'?", {});
 
             if (offendingIsEof &&
-                (dynamic_cast<CFlatParser::CompoundStatementContext*>(ctx) ||
-                 dynamic_cast<CFlatParser::BlockItemListContext*>(ctx)))
+                (RuleAs<CFlatParser::CompoundStatementContext>(ctx) ||
+                 RuleAs<CFlatParser::BlockItemListContext>(ctx)))
                 return localizeMessage_("unclosed '{{' - check for a missing closing brace", {});
 
-            if (dynamic_cast<CFlatParser::StructDefinitionContext*>(ctx)       ||
-                dynamic_cast<CFlatParser::StructOrUnionSpecifierContext*>(ctx) ||
-                dynamic_cast<CFlatParser::ClassDefinitionContext*>(ctx))
+            if (RuleAs<CFlatParser::StructDefinitionContext>(ctx)       ||
+                RuleAs<CFlatParser::StructOrUnionSpecifierContext>(ctx) ||
+                RuleAs<CFlatParser::ClassDefinitionContext>(ctx))
                 return localizeMessage_("struct/class definitions require a trailing ';'", {});
 
-            if (dynamic_cast<CFlatParser::ImportDeclarationContext*>(ctx))
+            if (RuleAs<CFlatParser::ImportDeclarationContext>(ctx))
                 return localizeMessage_("import statements require a trailing ';'", {});
 
-            if (dynamic_cast<CFlatParser::ProgramDefinitionContext*>(ctx))
+            if (RuleAs<CFlatParser::ProgramDefinitionContext>(ctx))
                 return localizeMessage_("program definitions require a trailing ';'", {});
 
-            if (dynamic_cast<CFlatParser::FunctionDefinitionContext*>(ctx))
+            if (RuleAs<CFlatParser::FunctionDefinitionContext>(ctx))
                 return localizeMessage_(
                     "check the function signature - missing return type or parameter type?", {});
 
-            ctx = dynamic_cast<antlr4::RuleContext*>(ctx->parent);
+            ctx = TreeAs<antlr4::RuleContext>(ctx->parent);
         }
 
         return {};

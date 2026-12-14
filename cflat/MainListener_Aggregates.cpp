@@ -76,18 +76,18 @@ void MainListener::PrepareLaterCppStructDefinitions(
     CFlatParser::StructDefinitionContext* ctx, const std::string& namespaceName)
 {
     auto* compiler = Compiler(ctx);
-    auto* external = dynamic_cast<CFlatParser::ExternalDeclarationContext*>(ctx->parent);
+    auto* external = RuleAs<CFlatParser::ExternalDeclarationContext>(ctx->parent);
     if (external == nullptr || external->parent == nullptr)
         return;
 
     std::vector<CFlatParser::ExternalDeclarationContext*> siblings;
-    if (auto* parent = dynamic_cast<CFlatParser::TranslationUnitContext*>(external->parent))
+    if (auto* parent = RuleAs<CFlatParser::TranslationUnitContext>(external->parent))
         siblings = parent->externalDeclaration();
-    else if (auto* parent = dynamic_cast<CFlatParser::NamespaceDefinitionContext*>(external->parent))
+    else if (auto* parent = RuleAs<CFlatParser::NamespaceDefinitionContext>(external->parent))
         siblings = parent->externalDeclaration();
-    else if (auto* parent = dynamic_cast<CFlatParser::IfConstBlockContext*>(external->parent))
+    else if (auto* parent = RuleAs<CFlatParser::IfConstBlockContext>(external->parent))
         siblings = parent->externalDeclaration();
-    else if (auto* parent = dynamic_cast<CFlatParser::ExpectErrorDeclarationContext*>(external->parent))
+    else if (auto* parent = RuleAs<CFlatParser::ExpectErrorDeclarationContext>(external->parent))
         siblings = parent->externalDeclaration();
     if (siblings.empty())
         return;
@@ -683,21 +683,21 @@ bool MainListener::CanFreshBraceInitializeAggregate(
     auto isDirectMoveValue = [](auto&& self, antlr4::tree::ParseTree* node) -> bool {
         while (node != nullptr)
         {
-            if (dynamic_cast<CFlatParser::MoveExpressionContext*>(node) != nullptr)
+            if (RuleAs<CFlatParser::MoveExpressionContext>(node) != nullptr)
                 return true;
             // `c ? move a : move b` moves whichever source it selects, like a direct move.
-            if (auto* cond = dynamic_cast<CFlatParser::ConditionalExpressionContext*>(node);
+            if (auto* cond = RuleAs<CFlatParser::ConditionalExpressionContext>(node);
                 cond != nullptr && cond->expression() != nullptr
                 && cond->conditionalExpression() != nullptr)
                 return self(self, cond->expression()) && self(self, cond->conditionalExpression());
-            if (auto* primary = dynamic_cast<CFlatParser::PrimaryExpressionContext*>(node);
+            if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node);
                 primary != nullptr && primary->expression() != nullptr
                 && primary->children.size() == 3)
             {
                 node = primary->expression();
                 continue;
             }
-            auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node);
+            auto* rule = TreeAs<antlr4::ParserRuleContext>(node);
             if (rule == nullptr || rule->children.size() != 1) return false;
             node = rule->children[0];
         }
@@ -1069,7 +1069,7 @@ bool MainListener::GenericMemberNeedsDeferredBody(antlr4::ParserRuleContext* mem
 
         bool incompleteByValue = false;
         CFlatParser::CompoundStatementContext* body = nullptr;
-        if (auto* function = dynamic_cast<CFlatParser::FunctionDefinitionContext*>(member))
+        if (auto* function = RuleAs<CFlatParser::FunctionDefinitionContext>(member))
         {
             body = function->compoundStatement();
             incompleteByValue = isOpaqueDeclarationType(function->declarationSpecifiers());
@@ -1079,24 +1079,24 @@ bool MainListener::GenericMemberNeedsDeferredBody(antlr4::ParserRuleContext* mem
                     incompleteByValue = incompleteByValue
                         || isOpaqueDeclarationType(parameter->declarationSpecifiers());
         }
-        else if (auto* destructor = dynamic_cast<CFlatParser::DestructorDefinitionContext*>(member))
+        else if (auto* destructor = RuleAs<CFlatParser::DestructorDefinitionContext>(member))
             body = destructor->compoundStatement();
 
         bool incompleteLocal = false;
         std::function<void(antlr4::tree::ParseTree*)> scanLocals = [&](antlr4::tree::ParseTree* node)
         {
             if (node == nullptr || incompleteLocal) return;
-            if (dynamic_cast<CFlatParser::ExpectErrorStatementContext*>(node) != nullptr
-                || dynamic_cast<CFlatParser::ExpectErrorDeclarationContext*>(node) != nullptr)
+            if (RuleAs<CFlatParser::ExpectErrorStatementContext>(node) != nullptr
+                || RuleAs<CFlatParser::ExpectErrorDeclarationContext>(node) != nullptr)
                 return;
-            if (auto* compound = dynamic_cast<CFlatParser::CompoundStatementContext*>(node))
+            if (auto* compound = RuleAs<CFlatParser::CompoundStatementContext>(node))
             {
                 localAliasScopes.emplace_back();
                 for (auto* child : compound->children) scanLocals(child);
                 localAliasScopes.pop_back();
                 return;
             }
-            if (auto* usingDecl = dynamic_cast<CFlatParser::UsingDeclarationContext*>(node))
+            if (auto* usingDecl = RuleAs<CFlatParser::UsingDeclarationContext>(node))
             {
                 if (usingDecl->Identifier() != nullptr && !localAliasScopes.empty())
                 {
@@ -1111,7 +1111,7 @@ bool MainListener::GenericMemberNeedsDeferredBody(antlr4::ParserRuleContext* mem
                 }
                 return;
             }
-            if (auto* declaration = dynamic_cast<CFlatParser::DeclarationContext*>(node))
+            if (auto* declaration = RuleAs<CFlatParser::DeclarationContext>(node))
             {
                 if (isOpaqueDeclarationType(declaration->declarationSpecifiers()))
                     incompleteLocal = true;
@@ -1131,17 +1131,17 @@ void MainListener::DeferGenericMemberBody(antlr4::ParserRuleContext* member,
     bool waitForEnclosingLayout)
 {
         std::string templateName;
-        if (auto* structCtx = dynamic_cast<CFlatParser::StructDefinitionContext*>(aggregate))
+        if (auto* structCtx = RuleAs<CFlatParser::StructDefinitionContext>(aggregate))
             for (const auto& [name, ctx] : genericStructTemplates)
                 if (ctx == structCtx) { templateName = name; break; }
-        if (auto* classCtx = dynamic_cast<CFlatParser::ClassDefinitionContext*>(aggregate))
+        if (auto* classCtx = RuleAs<CFlatParser::ClassDefinitionContext>(aggregate))
             for (const auto& [name, ctx] : genericClassTemplates)
                 if (ctx == classCtx) { templateName = name; break; }
         auto* compiler = Compiler(aggregate);
         DeferredGenericMemberBody deferred;
         deferred.kind = kind;
-        deferred.function = dynamic_cast<CFlatParser::FunctionDefinitionContext*>(member);
-        deferred.destructor = dynamic_cast<CFlatParser::DestructorDefinitionContext*>(member);
+        deferred.function = RuleAs<CFlatParser::FunctionDefinitionContext>(member);
+        deferred.destructor = RuleAs<CFlatParser::DestructorDefinitionContext>(member);
         deferred.ownerName = ownerName;
         deferred.templateName = templateName;
         deferred.declaringNamespace = templateName.empty()
@@ -1898,7 +1898,7 @@ void MainListener::PreparseAggregateDefinitions(
                         size_t operatorToken = 0;
                         for (size_t childIndex = 1; childIndex < postfix->children.size(); ++childIndex)
                             if (postfix->children[childIndex] == members[i])
-                                if (auto* terminal = dynamic_cast<antlr4::tree::TerminalNode*>(
+                                if (auto* terminal = TreeAs<antlr4::tree::TerminalNode>(
                                         postfix->children[childIndex - 1]))
                                     operatorToken = terminal->getSymbol()->getType();
                         result.push_back({ members[i]->getText(), operatorToken, called });
@@ -1912,7 +1912,7 @@ void MainListener::PreparseAggregateDefinitions(
                     {
                         antlr4::tree::ParseTree* node = pending.back();
                         pending.pop_back();
-                        if (auto* declaration = dynamic_cast<CFlatParser::DeclarationContext*>(node))
+                        if (auto* declaration = RuleAs<CFlatParser::DeclarationContext>(node))
                         {
                             if (declaration->declarationSpecifiers() != nullptr)
                                 recordDeclarationTypes(declaration->declarationSpecifiers(), namespaceName, sourceIndex);
@@ -1933,7 +1933,7 @@ void MainListener::PreparseAggregateDefinitions(
                                                             localPointerAggregateTypes[name] = typeName;
                                         }
                         }
-                        if (auto* postfix = dynamic_cast<CFlatParser::PostfixExpressionContext*>(node))
+                        if (auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(node))
                         {
                             auto* primary = postfix->primaryExpression();
                             auto* base = primary != nullptr ? primary->genericIdentifier() : nullptr;
@@ -3015,7 +3015,7 @@ void MainListener::ParseStructDefinition(CFlatParser::StructDefinitionContext* c
         {
             std::function<bool(antlr4::tree::ParseTree*)> findDelete = [&](antlr4::tree::ParseTree* node)
             {
-                if (dynamic_cast<CFlatParser::DeleteExpressionContext*>(node) != nullptr) return true;
+                if (RuleAs<CFlatParser::DeleteExpressionContext>(node) != nullptr) return true;
                 if (node == nullptr) return false;
                 for (auto* child : node->children)
                     if (findDelete(child)) return true;
@@ -7591,7 +7591,7 @@ bool MainListener::CheckValueConstraints(
             std::string found;
             auto visit = [&](auto&& self, antlr4::tree::ParseTree* current) -> void {
                 if (current == nullptr || !found.empty()) return;
-                if (auto* terminal = dynamic_cast<antlr4::tree::TerminalNode*>(current))
+                if (auto* terminal = TreeAs<antlr4::tree::TerminalNode>(current))
                 {
                     for (size_t i = 0; i < typeParams.size() && i < valueParams.size(); i++)
                         if (!valueParams[i].empty() && terminal->getText() == typeParams[i])

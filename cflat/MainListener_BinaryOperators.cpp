@@ -226,7 +226,7 @@ bool MainListener::CastTypeNameNamesValue(CFlatParser::CastTypeNameContext* type
 CFlatParser::CastExpressionContext* MainListener::FindValueCastHazard(antlr4::tree::ParseTree* node) {
         // Only the expression levels an and-expression owns down to its casts and unary operands;
         // a parenthesized sub-expression, call or index is its own and-expression.
-        if (auto* cast = dynamic_cast<CFlatParser::CastExpressionContext*>(node))
+        if (auto* cast = RuleAs<CFlatParser::CastExpressionContext>(node))
         {
             if (cast->castTypeName() != nullptr && cast->castExpression() != nullptr)
             {
@@ -243,17 +243,17 @@ CFlatParser::CastExpressionContext* MainListener::FindValueCastHazard(antlr4::tr
             if (cast->castExpression() != nullptr) return FindValueCastHazard(cast->castExpression());
             return cast->unaryExpression() != nullptr ? FindValueCastHazard(cast->unaryExpression()) : nullptr;
         }
-        if (auto* unary = dynamic_cast<CFlatParser::UnaryExpressionContext*>(node))
+        if (auto* unary = RuleAs<CFlatParser::UnaryExpressionContext>(node))
             return unary->unaryOperator() != nullptr && unary->castExpression() != nullptr
                 ? FindValueCastHazard(unary->castExpression()) : nullptr;
-        if (dynamic_cast<CFlatParser::EqualityExpressionContext*>(node) == nullptr
-            && dynamic_cast<CFlatParser::TypeCheckExpressionContext*>(node) == nullptr
-            && dynamic_cast<CFlatParser::RelationalExpressionContext*>(node) == nullptr
-            && dynamic_cast<CFlatParser::SpaceshipExpressionContext*>(node) == nullptr
-            && dynamic_cast<CFlatParser::ShiftExpressionContext*>(node) == nullptr
-            && dynamic_cast<CFlatParser::AdditiveExpressionContext*>(node) == nullptr
-            && dynamic_cast<CFlatParser::MultiplicativeExpressionContext*>(node) == nullptr
-            && dynamic_cast<CFlatParser::AndExpressionContext*>(node) == nullptr)
+        if (RuleAs<CFlatParser::EqualityExpressionContext>(node) == nullptr
+            && RuleAs<CFlatParser::TypeCheckExpressionContext>(node) == nullptr
+            && RuleAs<CFlatParser::RelationalExpressionContext>(node) == nullptr
+            && RuleAs<CFlatParser::SpaceshipExpressionContext>(node) == nullptr
+            && RuleAs<CFlatParser::ShiftExpressionContext>(node) == nullptr
+            && RuleAs<CFlatParser::AdditiveExpressionContext>(node) == nullptr
+            && RuleAs<CFlatParser::MultiplicativeExpressionContext>(node) == nullptr
+            && RuleAs<CFlatParser::AndExpressionContext>(node) == nullptr)
             return nullptr;
         for (auto* child : node->children)
             if (auto* found = FindValueCastHazard(child)) return found;
@@ -263,9 +263,9 @@ CFlatParser::CastExpressionContext* MainListener::FindValueCastHazard(antlr4::tr
 static void CollectValueCastTokens(antlr4::tree::ParseTree* node, CFlatParser::CastExpressionContext* hazard,
                                    std::vector<std::unique_ptr<antlr4::Token>>& out, bool& clean)
 {
-        if (auto* terminal = dynamic_cast<antlr4::tree::TerminalNode*>(node))
+        if (auto* terminal = TreeAs<antlr4::tree::TerminalNode>(node))
         {
-            if (dynamic_cast<antlr4::tree::ErrorNode*>(node) != nullptr) { clean = false; return; }
+            if (TreeAs<antlr4::tree::ErrorNode>(node) != nullptr) { clean = false; return; }
             const bool open = !hazard->children.empty() && hazard->children.front() == node;
             const bool close = hazard->children.size() > 2 && hazard->children[2] == node;
             // The extra parenthesis copies the original one, so every position stays exact.
@@ -2306,12 +2306,12 @@ std::string MainListener::TryGetSimpleIdentifier(antlr4::ParserRuleContext* ctx)
         auto& children = ctx->children;
         if (children.size() == 1)
         {
-            if (auto* term = dynamic_cast<antlr4::tree::TerminalNode*>(children[0]))
+            if (auto* term = TreeAs<antlr4::tree::TerminalNode>(children[0]))
             {
                 if (term->getSymbol()->getType() == CFlatLexer::Identifier)
                     return term->getText();
             }
-            if (auto* child = dynamic_cast<antlr4::ParserRuleContext*>(children[0]))
+            if (auto* child = TreeAs<antlr4::ParserRuleContext>(children[0]))
                 return TryGetSimpleIdentifier(child);
         }
         return "";
@@ -2611,32 +2611,32 @@ int8_t MainListener::CxxArgumentLvalueKind(antlr4::tree::ParseTree* tree)
 {
         while (tree != nullptr)
         {
-            if (auto* a = dynamic_cast<CFlatParser::AssignmentExpressionContext*>(tree))
+            if (auto* a = RuleAs<CFlatParser::AssignmentExpressionContext>(tree))
             {
                 if (HasAssignmentOperator(a)) return 3;
                 if (a->conditionalExpression() == nullptr) return 0;
                 tree = a->conditionalExpression();
                 continue;
             }
-            if (auto* c = dynamic_cast<CFlatParser::ConditionalExpressionContext*>(tree))
+            if (auto* c = RuleAs<CFlatParser::ConditionalExpressionContext>(tree))
             {
                 if (c->children.size() == 1) { tree = c->logicalOrExpression(); continue; }
                 if (c->expression() == nullptr || c->conditionalExpression() == nullptr) return 0;
                 return CxxArgumentLvalueKind(c->expression()) == 1
                     && CxxArgumentLvalueKind(c->conditionalExpression()) == 1 ? 1 : 0;
             }
-            if (auto* e = dynamic_cast<CFlatParser::ExpressionContext*>(tree))
+            if (auto* e = RuleAs<CFlatParser::ExpressionContext>(tree))
             {
                 tree = e->assignmentExpression();
                 continue;
             }
-            if (auto* cast = dynamic_cast<CFlatParser::CastExpressionContext*>(tree))
+            if (auto* cast = RuleAs<CFlatParser::CastExpressionContext>(tree))
             {
                 if (cast->unaryExpression() == nullptr) return 0;
                 tree = cast->unaryExpression();
                 continue;
             }
-            if (auto* u = dynamic_cast<CFlatParser::UnaryExpressionContext*>(tree))
+            if (auto* u = RuleAs<CFlatParser::UnaryExpressionContext>(tree))
             {
                 if (u->postfixExpression() != nullptr && u->children.size() == 1)
                 {
@@ -2646,7 +2646,7 @@ int8_t MainListener::CxxArgumentLvalueKind(antlr4::tree::ParseTree* tree)
                 return u->unaryOperator() != nullptr && u->children.size() == 2
                     && u->unaryOperator()->getText() == "*" ? 1 : 0;
             }
-            if (auto* p = dynamic_cast<CFlatParser::PostfixExpressionContext*>(tree))
+            if (auto* p = RuleAs<CFlatParser::PostfixExpressionContext>(tree))
             {
                 if (p->children.size() == 1) { tree = p->primaryExpression(); continue; }
                 const std::string last = p->children.back()->getText();
@@ -2657,11 +2657,11 @@ int8_t MainListener::CxxArgumentLvalueKind(antlr4::tree::ParseTree* tree)
                         && p->children[p->children.size() - 3]->getText() == "~" ? 0 : 2;
                 // A member access: the nearest accessor token decides ('?.' yields a value).
                 for (auto it = p->children.rbegin(); it != p->children.rend(); ++it)
-                    if (dynamic_cast<antlr4::tree::TerminalNode*>(*it) != nullptr)
+                    if (TreeAs<antlr4::tree::TerminalNode>(*it) != nullptr)
                         return (*it)->getText() == "?." ? 0 : 1;
                 return 0;
             }
-            if (auto* pr = dynamic_cast<CFlatParser::PrimaryExpressionContext*>(tree))
+            if (auto* pr = RuleAs<CFlatParser::PrimaryExpressionContext>(tree))
             {
                 if (pr->genericIdentifier() != nullptr && pr->children.size() == 1) return 1;
                 // A call argument `(a, b)` is a C++ comma expression: its category is the last operand's.
@@ -2680,7 +2680,7 @@ int8_t MainListener::CxxArgumentLvalueKind(antlr4::tree::ParseTree* tree)
                 return 0;
             }
             // logicalOr ... multiplicative: an lvalue only as a lone operand.
-            auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(tree);
+            auto* rule = TreeAs<antlr4::ParserRuleContext>(tree);
             if (rule == nullptr || rule->children.size() != 1) return 0;
             tree = rule->children.front();
         }
@@ -3287,7 +3287,7 @@ LLVMBackend::TypedValue MainListener::ParseShiftExpression(CFlatParser::ShiftExp
         std::vector<std::string> operators;
         for (size_t i = 0; i < ctx->children.size(); ++i)
         {
-            auto* term = dynamic_cast<antlr4::tree::TerminalNode*>(ctx->children[i]);
+            auto* term = TreeAs<antlr4::tree::TerminalNode>(ctx->children[i]);
             if (term == nullptr) continue;
             if (term->getText() == "<<")
             {
@@ -3295,7 +3295,7 @@ LLVMBackend::TypedValue MainListener::ParseShiftExpression(CFlatParser::ShiftExp
             }
             else if (term->getText() == ">" && i + 1 < ctx->children.size())
             {
-                auto* next = dynamic_cast<antlr4::tree::TerminalNode*>(ctx->children[i + 1]);
+                auto* next = TreeAs<antlr4::tree::TerminalNode>(ctx->children[i + 1]);
                 if (next != nullptr && next->getText() == ">")
                 {
                     operators.push_back(">>");
@@ -4118,7 +4118,7 @@ LLVMBackend::TypedValue MainListener::ParseAdditiveExpression(CFlatParser::Addit
                             for (size_t candidate = operatorIndex + 2;
                                  candidate + 1 < ctx->children.size(); candidate += 2)
                             {
-                                auto* terminal = dynamic_cast<antlr4::tree::TerminalNode*>(
+                                auto* terminal = TreeAs<antlr4::tree::TerminalNode>(
                                     ctx->children[candidate]);
                                 if (terminal != nullptr
                                     && terminal->getSymbol()->getType() == CFlatParser::Minus)
@@ -4620,7 +4620,7 @@ llvm::Value* MainListener::TryUnaryOperatorOverload(
 
         // A by-value cv C++ call result is a cv prvalue: rvalue, never a mutable target.
         int prvalueCv = 0;
-        if (auto* callCtx = dynamic_cast<CFlatParser::UnaryExpressionContext*>(ctx);
+        if (auto* callCtx = RuleAs<CFlatParser::UnaryExpressionContext>(ctx);
             callCtx != nullptr && callCtx->castExpression() != nullptr
             && CxxArgumentLvalueKind(callCtx->castExpression()) == 2)
             prvalueCv = compiler->lastCallReturnValueCv_;
@@ -4690,7 +4690,7 @@ llvm::Value* MainListener::TryUnaryOperatorOverload(
         {
             compiler->TryBindCxxFunction(cxxFreeSourceName);
             bool operandIsRvalue = operandSource != nullptr && operandSource->IsRvalue;
-            if (auto* unaryCtx = dynamic_cast<CFlatParser::UnaryExpressionContext*>(ctx);
+            if (auto* unaryCtx = RuleAs<CFlatParser::UnaryExpressionContext>(ctx);
                 unaryCtx != nullptr && unaryCtx->castExpression() != nullptr)
             {
                 const int lvalueKind = CxxArgumentLvalueKind(unaryCtx->castExpression());
@@ -4958,7 +4958,7 @@ llvm::Value* MainListener::TryUnaryOperatorOverload(
             thisNV.Primary = tempAlloca;
             // An lvalue receiver lets C++ pick the non-const overload.
             if (tempAlloca == operandStorage) thisNV.Storage = operandStorage;
-            if (auto* unaryCtx = dynamic_cast<CFlatParser::UnaryExpressionContext*>(ctx);
+            if (auto* unaryCtx = RuleAs<CFlatParser::UnaryExpressionContext>(ctx);
                 unaryCtx != nullptr && unaryCtx->castExpression() != nullptr)
             {
                 thisNV.CxxLvalueKind = CxxArgumentLvalueKind(unaryCtx->castExpression());
@@ -4994,7 +4994,7 @@ llvm::Value* MainListener::TryUnaryOperatorOverload(
             thisNV.TernaryTempAlreadyRegistered = receiverTempAlreadyRegistered;
             thisNV.IsExplicitMove = receiverIsFreeParam && operandExplicitMove;
             // The receiver's value category decides which C++ overload binds (`S&` vs `S&&`).
-            if (auto* unaryCtx = dynamic_cast<CFlatParser::UnaryExpressionContext*>(ctx);
+            if (auto* unaryCtx = RuleAs<CFlatParser::UnaryExpressionContext>(ctx);
                 unaryCtx != nullptr && unaryCtx->castExpression() != nullptr)
             {
                 thisNV.CxxLvalueKind = CxxArgumentLvalueKind(unaryCtx->castExpression());
@@ -5172,7 +5172,7 @@ llvm::Value* MainListener::TryUnaryFreeOperatorOverload(
 
         // The operand's own storage when it has one; a copy in a temporary otherwise.
         bool operandIsRvalue = operandStorage == nullptr;
-        if (auto* unaryCtx = dynamic_cast<CFlatParser::UnaryExpressionContext*>(ctx);
+        if (auto* unaryCtx = RuleAs<CFlatParser::UnaryExpressionContext>(ctx);
             unaryCtx != nullptr && unaryCtx->castExpression() != nullptr)
         {
             const int8_t category = CxxArgumentLvalueKind(unaryCtx->castExpression());
@@ -5221,7 +5221,7 @@ llvm::Value* MainListener::TryUnaryFreeOperatorOverload(
                 argument.TypeAndValue.IsCxxPointeeVolatile = operandIsVolatile;
                 argument.IsRvalue = operandIsRvalue;
                 argument.IsExplicitMove = operandExplicitMove;
-                if (auto* unaryCtx = dynamic_cast<CFlatParser::UnaryExpressionContext*>(ctx);
+                if (auto* unaryCtx = RuleAs<CFlatParser::UnaryExpressionContext>(ctx);
                     unaryCtx != nullptr && unaryCtx->castExpression() != nullptr)
                     argument.CxxLvalueKind = CxxArgumentLvalueKind(unaryCtx->castExpression());
                 std::vector<LLVMBackend::NamedVariable> arguments{ argument };
@@ -5271,7 +5271,7 @@ llvm::Value* MainListener::TryUnaryFreeOperatorOverload(
                 argument.TypeAndValue.IsCxxPointeeVolatile = operandIsVolatile;
                 argument.IsRvalue = operandIsRvalue;
                 argument.IsExplicitMove = operandExplicitMove;
-                if (auto* unaryCtx = dynamic_cast<CFlatParser::UnaryExpressionContext*>(ctx);
+                if (auto* unaryCtx = RuleAs<CFlatParser::UnaryExpressionContext>(ctx);
                     unaryCtx != nullptr && unaryCtx->castExpression() != nullptr)
                     argument.CxxLvalueKind = CxxArgumentLvalueKind(unaryCtx->castExpression());
                 std::vector<LLVMBackend::NamedVariable> arguments{ argument };
@@ -5323,7 +5323,7 @@ llvm::Value* MainListener::TryUnaryFreeOperatorOverload(
                 argument.TypeAndValue.IsCxxPointeeVolatile = operandIsVolatile;
                 argument.IsRvalue = operandIsRvalue;
                 argument.IsExplicitMove = operandExplicitMove;
-                if (auto* unaryCtx = dynamic_cast<CFlatParser::UnaryExpressionContext*>(ctx);
+                if (auto* unaryCtx = RuleAs<CFlatParser::UnaryExpressionContext>(ctx);
                     unaryCtx != nullptr && unaryCtx->castExpression() != nullptr)
                     argument.CxxLvalueKind = CxxArgumentLvalueKind(unaryCtx->castExpression());
                 std::vector<LLVMBackend::NamedVariable> arguments{ argument };
@@ -5479,12 +5479,12 @@ llvm::Value* MainListener::TryUnaryFreeOperatorOverload(
             arg.TypeAndValue.IsCxxPointeeVolatile = operandIsVolatile;
             arg.IsRvalue = operandIsRvalue;
             arg.IsExplicitMove = operandExplicitMove;
-            if (auto* unaryCtx = dynamic_cast<CFlatParser::UnaryExpressionContext*>(ctx);
+            if (auto* unaryCtx = RuleAs<CFlatParser::UnaryExpressionContext>(ctx);
                 unaryCtx != nullptr && unaryCtx->castExpression() != nullptr)
                 arg.CxxLvalueKind = CxxArgumentLvalueKind(unaryCtx->castExpression());
             if (ctx != nullptr)
                 for (auto* child : ctx->children)
-                    if (auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(child))
+                    if (auto* rule = TreeAs<antlr4::ParserRuleContext>(child))
                         arg.CxxLvalueKind = CxxArgumentLvalueKind(rule);
             std::vector<LLVMBackend::NamedVariable> templateArgs{ arg };
             std::string registeredName;
@@ -5530,7 +5530,7 @@ llvm::Value* MainListener::TryUnaryFreeOperatorOverload(
         arg.TypeAndValue.SetCxxConstRef(operandIsConst);
         arg.IsRvalue = operandIsRvalue;
         arg.IsExplicitMove = operandExplicitMove;
-        if (auto* unaryCtx = dynamic_cast<CFlatParser::UnaryExpressionContext*>(ctx);
+        if (auto* unaryCtx = RuleAs<CFlatParser::UnaryExpressionContext>(ctx);
             unaryCtx != nullptr && unaryCtx->castExpression() != nullptr)
             arg.CxxLvalueKind = CxxArgumentLvalueKind(unaryCtx->castExpression());
         if (reference)
@@ -6830,8 +6830,8 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
             std::vector<antlr4::ParserRuleContext*> operands;
             if (ctx == nullptr) return operands;
             for (auto* child : ctx->children)
-                if (auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(child))
-                    if (!dynamic_cast<CFlatParser::AssignmentOperatorContext*>(rule))
+                if (auto* rule = TreeAs<antlr4::ParserRuleContext>(child))
+                    if (!RuleAs<CFlatParser::AssignmentOperatorContext>(rule))
                         operands.push_back(rule);
             return operands;
         };
@@ -10544,8 +10544,8 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                 return false;
             std::string rhsIdentity = CxxScalarOperandIdentity(compiler, rhsArithIdentity, rhsTypeName, rvalue);
             if (rhsIdentity.empty() && ctx->children.size() == 3
-                && dynamic_cast<antlr4::tree::TerminalNode*>(ctx->children[1]) != nullptr)
-                if (auto* rhsCtx = dynamic_cast<antlr4::ParserRuleContext*>(ctx->children[2]))
+                && TreeAs<antlr4::tree::TerminalNode>(ctx->children[1]) != nullptr)
+                if (auto* rhsCtx = TreeAs<antlr4::ParserRuleContext>(ctx->children[2]))
                     rhsIdentity = CxxLiteralOperandIdentity(rhsCtx);
             const std::string rhsCanon = CxxScalarCanonicalName(rhsIdentity);
             const int builtinRank = CxxScalarBuiltinRank(rhsCanon);
@@ -10657,8 +10657,8 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
             // A literal operand carries its C++ type in its spelling (`5u`, `'a'`); the operator token
             // is identified by its parse-node kind, not its text.
             if (rhsIdentity.empty() && ctx->children.size() == 3
-                && dynamic_cast<antlr4::tree::TerminalNode*>(ctx->children[1]) != nullptr)
-                if (auto* rhsCtx = dynamic_cast<antlr4::ParserRuleContext*>(ctx->children[2]))
+                && TreeAs<antlr4::tree::TerminalNode>(ctx->children[1]) != nullptr)
+                if (auto* rhsCtx = TreeAs<antlr4::ParserRuleContext>(ctx->children[2]))
                     rhsIdentity = CxxLiteralOperandIdentity(rhsCtx);
             const std::string rhsCanon = CxxScalarCanonicalName(rhsIdentity);
             const int builtinRank = CxxScalarBuiltinRank(rhsCanon);
@@ -10951,7 +10951,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
             rightNV.CxxArithIdentity = rhsArithIdentity;
             std::vector<antlr4::ParserRuleContext*> operandContexts;
             for (auto* child : ctx->children)
-                if (auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(child))
+                if (auto* rule = TreeAs<antlr4::ParserRuleContext>(child))
                     operandContexts.push_back(rule);
             if (operandContexts.size() == 2)
             {
@@ -10964,7 +10964,7 @@ llvm::Value* MainListener::TryBinaryOperatorOverload(
                     operandContexts[1]->getText());
             }
             if (ctx->children.size() == 3 && operandContexts.size() == 3
-                && dynamic_cast<CFlatParser::AssignmentOperatorContext*>(ctx->children[1]) != nullptr)
+                && RuleAs<CFlatParser::AssignmentOperatorContext>(ctx->children[1]) != nullptr)
             {
                 rightNV.CFlatOperatorLiteralIdentity = LLVMBackend::LiteralIdentityForOverload(
                     operandContexts[2]->getText(), &rightNV.CFlatOperatorLiteralIdentitySuffixed);

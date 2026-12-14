@@ -3790,3 +3790,10 @@ a char* parameter), CHARFMT 9e1e9910c + FMTLOOKUP e00e61cbb (the ruling), NARROW
 f71830dec (no-viable message names the real argument type and the narrowing-only candidate, verified by re-running the resolver with
 that argument at the parameter type). Calls still never narrow implicitly (2026-09-04 ruling); f(3000000000u) into f(int) is accepted
 as a same-width sign change (= master, not filed).
+
+## Design record 2026-12-12: the Windows Release build stays on MSVC (clang-cl preset declined)
+
+RULED 2026-12-12 (maintainer): win-x64-release keeps MSVC. Measured in the 2026-12-12 Mac/Windows perf box: the Windows host is ~1.85x
+slower hardware; a clang-cl build of cflat lands at that ratio (test_basic 6.00 s vs ~3.17 s on the Mac), MSVC with /Ob3 (landed) trails it.
+Do not re-propose a clang-cl Release preset as a perf fix; compiler-side wins (the same box: noopunits, typeonlyset, cohortdigest, defindex)
+help both toolchains.

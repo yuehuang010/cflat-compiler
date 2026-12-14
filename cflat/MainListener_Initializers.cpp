@@ -163,7 +163,7 @@ TupleTypeElementResolveContext MainListener::TupleTypeElementContext(
         const std::string namespaceName = compiler->GetCurrentNamespace();
         std::unordered_set<std::string> localTypes;
         for (antlr4::tree::ParseTree* parent = site; parent != nullptr; parent = parent->parent)
-            if (auto* function = dynamic_cast<CFlatParser::FunctionDefinitionContext*>(parent))
+            if (auto* function = RuleAs<CFlatParser::FunctionDefinitionContext>(parent))
             {
                 localTypes = FunctionLocalEnumNames(function);
                 break;
@@ -710,7 +710,7 @@ llvm::Value* MainListener::TryDirectCxxAssignOperator(
         probeArg.Primary = right;
         if (probeArg.BaseType == nullptr) probeArg.BaseType = right->getType();
         if (probeArg.LiteralIdentity.empty() && !zeroAsNullptr)
-            if (auto* assignment = dynamic_cast<CFlatParser::AssignmentExpressionContext*>(ctx);
+            if (auto* assignment = RuleAs<CFlatParser::AssignmentExpressionContext>(ctx);
                 assignment != nullptr && assignment->assignmentExpression() != nullptr)
                 probeArg.LiteralIdentity = CxxLiteralOperandIdentity(
                     assignment->assignmentExpression());

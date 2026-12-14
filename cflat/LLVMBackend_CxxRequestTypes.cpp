@@ -6846,6 +6846,7 @@ bool LLVMBackend::RequestCxxForeignType(const std::string& cflatName, const std:
             if (mapped.ValuePointerDepth() >= 3) spelled.append(mapped.ValuePointerDepth() - 1, '*');
             else if (mapped.ElemPointer) spelled += "*";
             typeAliases[cflatName] = spelled;
+            NoteTypeAliasKey(cflatName);
             const uint32_t pointeeConstMask = mapped.PointeeConstMask();
             if (pointeeConstMask != 0)
                 typeAliasConstMasks[cflatName] = pointeeConstMask;

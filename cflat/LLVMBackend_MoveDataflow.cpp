@@ -1831,13 +1831,15 @@ LLVM_ATTRIBUTE_NOINLINE LLVMBackend::MovedStateSnapshot::VariableStateKey MakeMo
 LLVMBackend::MovedStateSnapshot LLVMBackend::SaveMovedState() const
 {
         MovedStateSnapshot state;
+        size_t variableCount = 0;
+        for (const auto& frame : stackNamedVariable)
+            variableCount += frame.functionArgument.size() + frame.namedVariable.size();
+        state.names.reserve(variableCount);
         for (const auto& frame : stackNamedVariable)
         {
             for (const auto& [name, nv] : frame.functionArgument)
             {
-                state.moved[name] = nv.IsMoved;
-                state.pointeeMoved[name] = nv.PointeeMove;
-                state.pointeeMoveBlocks[name] = nv.PointeeMoveBlock;
+                state.names[name] = { nv.IsMoved, nv.PointeeMove, nv.PointeeMoveBlock };
                 auto& variableState = state.variableStates[MakeMovedStateKey(nv, name)];
                 variableState.movedFields = nv.MovedFields;
                 variableState.mayPointToBorrowedAddress = nv.MayPointToBorrowedAddress;
@@ -1848,9 +1850,7 @@ LLVMBackend::MovedStateSnapshot LLVMBackend::SaveMovedState() const
             }
             for (const auto& [name, nv] : frame.namedVariable)
             {
-                state.moved[name] = nv.IsMoved;
-                state.pointeeMoved[name] = nv.PointeeMove;
-                state.pointeeMoveBlocks[name] = nv.PointeeMoveBlock;
+                state.names[name] = { nv.IsMoved, nv.PointeeMove, nv.PointeeMoveBlock };
                 auto& variableState = state.variableStates[MakeMovedStateKey(nv, name)];
                 variableState.movedFields = nv.MovedFields;
                 variableState.mayPointToBorrowedAddress = nv.MayPointToBorrowedAddress;
@@ -1866,12 +1866,12 @@ LLVMBackend::MovedStateSnapshot LLVMBackend::SaveMovedState() const
 void LLVMBackend::RestoreMovedState(const MovedStateSnapshot& state)
 {
         auto restoreOne = [&](const std::string& name, NamedVariable& nv) {
-            if (auto it = state.moved.find(name); it != state.moved.end())
-                nv.IsMoved = it->second;
-            if (auto it = state.pointeeMoved.find(name); it != state.pointeeMoved.end())
-                nv.PointeeMove = it->second;
-            if (auto it = state.pointeeMoveBlocks.find(name); it != state.pointeeMoveBlocks.end())
-                nv.PointeeMoveBlock = it->second;
+            if (auto it = state.names.find(name); it != state.names.end())
+            {
+                nv.IsMoved = it->second.moved;
+                nv.PointeeMove = it->second.pointeeMoved;
+                nv.PointeeMoveBlock = it->second.pointeeMoveBlock;
+            }
             if (auto it = state.variableStates.find(MakeMovedStateKey(nv, name));
                 it != state.variableStates.end())
             {
@@ -1902,15 +1902,15 @@ void LLVMBackend::RestoreMovedState(const MovedStateSnapshot& state)
 void LLVMBackend::MergeMovedStateInto(const MovedStateSnapshot& state)
 {
         auto mergeOne = [&](const std::string& name, NamedVariable& nv) {
-            auto incomingMoved = state.moved.find(name);
-            if (incomingMoved != state.moved.end())
+            auto incomingMoved = state.names.find(name);
+            if (incomingMoved != state.names.end())
             {
                 const bool currentMoved = nv.IsMoved;
                 const bool currentPointeeMove = nv.PointeeMove;
                 llvm::BasicBlock* currentPointeeBlock = nv.PointeeMoveBlock;
-                const bool otherMoved = incomingMoved->second;
-                const bool otherPointeeMove = state.pointeeMoved.at(name);
-                llvm::BasicBlock* otherPointeeBlock = state.pointeeMoveBlocks.at(name);
+                const bool otherMoved = incomingMoved->second.moved;
+                const bool otherPointeeMove = incomingMoved->second.pointeeMoved;
+                llvm::BasicBlock* otherPointeeBlock = incomingMoved->second.pointeeMoveBlock;
                 nv.IsMoved = currentMoved || otherMoved;
                 nv.PointeeMove = nv.IsMoved
                     && (!currentMoved || currentPointeeMove)
@@ -1975,14 +1975,14 @@ void LLVMBackend::MergeMovedStates(const MovedStateSnapshot& thenState,
                           const MovedStateSnapshot& elseState)
 {
         auto mergeOne = [&](const std::string& name, NamedVariable& nv) {
-            auto t = thenState.moved.find(name);
-            auto e = elseState.moved.find(name);
-            if (t != thenState.moved.end() && e != elseState.moved.end())
+            auto t = thenState.names.find(name);
+            auto e = elseState.names.find(name);
+            if (t != thenState.names.end() && e != elseState.names.end())
             {
-                const bool thenMoved = t->second;
-                const bool elseMoved = e->second;
-                const bool thenPointeeMove = thenState.pointeeMoved.at(name);
-                const bool elsePointeeMove = elseState.pointeeMoved.at(name);
+                const bool thenMoved = t->second.moved;
+                const bool elseMoved = e->second.moved;
+                const bool thenPointeeMove = t->second.pointeeMoved;
+                const bool elsePointeeMove = e->second.pointeeMoved;
                 nv.IsMoved = thenMoved || elseMoved;
                 nv.PointeeMove = nv.IsMoved
                     && (!thenMoved || thenPointeeMove)
@@ -1990,8 +1990,8 @@ void LLVMBackend::MergeMovedStates(const MovedStateSnapshot& thenState,
                 nv.PointeeMoveBlock = nullptr;
                 if (nv.PointeeMove)
                 {
-                    llvm::BasicBlock* thenBlock = thenState.pointeeMoveBlocks.at(name);
-                    llvm::BasicBlock* elseBlock = elseState.pointeeMoveBlocks.at(name);
+                    llvm::BasicBlock* thenBlock = t->second.pointeeMoveBlock;
+                    llvm::BasicBlock* elseBlock = e->second.pointeeMoveBlock;
                     if (thenMoved && elseMoved)
                     {
                         if (thenBlock == elseBlock)
@@ -2003,10 +2003,10 @@ void LLVMBackend::MergeMovedStates(const MovedStateSnapshot& thenState,
                         nv.PointeeMoveBlock = elseBlock;
                 }
             }
-            else if (t != thenState.moved.end() || e != elseState.moved.end())
+            else if (t != thenState.names.end() || e != elseState.names.end())
             {
-                nv.IsMoved = (t != thenState.moved.end() && t->second)
-                    || (e != elseState.moved.end() && e->second);
+                nv.IsMoved = (t != thenState.names.end() && t->second.moved)
+                    || (e != elseState.names.end() && e->second.moved);
                 nv.PointeeMove = false;
                 nv.PointeeMoveBlock = nullptr;
             }
@@ -2799,42 +2799,57 @@ std::optional<LLVMBackend::ConstObjectRoot> LLVMBackend::FindConstObjectRoot(
     const llvm::Value* address) const
 {
         if (address == nullptr) return std::nullopt;
-        // A binding whose storage IS the address or a GEP base of it first: a range-for element
-        // borrow, or a lambda's by-value env slot (the slot is itself a GEP off the env).
+        /*
+         * One walk of the scopes answers three ordered scans at once (a long body holds thousands
+         * of bindings, so a walk per scan dominated). In priority order:
+         *  1. A binding whose storage IS the address or a GEP base of it, nearest step first: a
+         *     range-for element borrow, or a lambda's by-value env slot (a GEP off the env).
+         *  2. Alloca / argument root: a binding or parameter stored there.
+         *  3. Load root: a lambda's by-reference capture of a const object, whose storage
+         *     (struct) or decayed element pointer (array) is the address loaded from the env.
+         * Each scan keeps its first match in scope order (innermost frame, locals before args).
+         */
+        llvm::SmallVector<const llvm::Value*, 4> steps;
         for (const llvm::Value* step = address; step != nullptr;)
         {
-            for (auto frame = stackNamedVariable.rbegin(); frame != stackNamedVariable.rend(); ++frame)
-                for (const auto& [varName, nv] : frame->namedVariable)
-                    if (nv.Storage == step && nv.TypeAndValue.IsConstObject())
-                        return ConstObjectRoot{ varName, nv.Storage, nv.BaseType };
+            steps.push_back(step);
             if (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(step)) step = gep->getPointerOperand();
             else step = nullptr;
         }
         const llvm::Value* root = llvm::getUnderlyingObject(address, 0);
-        if (llvm::isa<llvm::AllocaInst>(root) || llvm::isa<llvm::Argument>(root))
+        const bool slotRoot = llvm::isa<llvm::AllocaInst>(root) || llvm::isa<llvm::Argument>(root);
+        const bool loadRoot = llvm::isa<llvm::LoadInst>(root);
+        size_t bestStep = steps.size();
+        std::optional<ConstObjectRoot> stepHit, slotHit, loadHit;
+        for (auto frame = stackNamedVariable.rbegin(); frame != stackNamedVariable.rend(); ++frame)
         {
-            for (auto frame = stackNamedVariable.rbegin(); frame != stackNamedVariable.rend(); ++frame)
+            for (const auto& [varName, nv] : frame->namedVariable)
             {
-                for (const auto& [varName, nv] : frame->namedVariable)
-                    if (nv.Storage == root && nv.TypeAndValue.IsConstObject())
-                        return ConstObjectRoot{ varName, nv.Storage, nv.BaseType };
+                for (size_t k = 0; k < bestStep; ++k)
+                    if (nv.Storage == steps[k] && nv.TypeAndValue.IsConstObject())
+                    {
+                        bestStep = k;
+                        stepHit = ConstObjectRoot{ varName, nv.Storage, nv.BaseType };
+                        break;
+                    }
+                if (bestStep == 0) return stepHit;
+                if (slotRoot && !slotHit && nv.Storage == root && nv.TypeAndValue.IsConstObject())
+                    slotHit = ConstObjectRoot{ varName, nv.Storage, nv.BaseType };
+                if (loadRoot && !loadHit && nv.IsClosureRefCapture && nv.TypeAndValue.IsConstObject()
+                    && (nv.Storage == root || (nv.Storage == nullptr && nv.Primary == root)))
+                    loadHit = ConstObjectRoot{ varName, const_cast<llvm::Value*>(root), nv.BaseType };
+            }
+            if (slotRoot && !slotHit)
                 for (const auto& [varName, nv] : frame->functionArgument)
                     if (nv.Storage == root && nv.TypeAndValue.IsConstObject())
-                        return ConstObjectRoot{ varName, nv.Storage, nv.BaseType };
-            }
-            return std::nullopt;
+                    {
+                        slotHit = ConstObjectRoot{ varName, nv.Storage, nv.BaseType };
+                        break;
+                    }
         }
-        // A lambda's by-reference capture of a const object: its storage (struct) or decayed
-        // element pointer (array) is the address loaded from the env, so match that load exactly.
-        if (llvm::isa<llvm::LoadInst>(root))
-        {
-            for (auto frame = stackNamedVariable.rbegin(); frame != stackNamedVariable.rend(); ++frame)
-                for (const auto& [varName, nv] : frame->namedVariable)
-                    if (nv.IsClosureRefCapture && nv.TypeAndValue.IsConstObject()
-                        && (nv.Storage == root || (nv.Storage == nullptr && nv.Primary == root)))
-                        return ConstObjectRoot{ varName, const_cast<llvm::Value*>(root), nv.BaseType };
-            return std::nullopt;
-        }
+        if (stepHit) return stepHit;
+        if (slotRoot) return slotHit;
+        if (loadRoot) return loadHit;
         auto* global = llvm::dyn_cast<llvm::GlobalVariable>(root);
         if (global == nullptr) return std::nullopt;
         const std::string symbol = global->getName().str();

@@ -8,16 +8,16 @@
 static bool IsTupleLiteralArgumentTree(antlr4::tree::ParseTree* node)
 {
     if (node == nullptr) return false;
-    if (dynamic_cast<CFlatParser::TupleExpressionContext*>(node) != nullptr) return true;
-    if (auto* primary = dynamic_cast<CFlatParser::PrimaryExpressionContext*>(node))
+    if (RuleAs<CFlatParser::TupleExpressionContext>(node) != nullptr) return true;
+    if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node))
     {
         if (primary->tupleExpression() != nullptr) return true;
         return primary->expression() != nullptr
             && IsTupleLiteralArgumentTree(primary->expression());
     }
-    if (auto* expression = dynamic_cast<CFlatParser::ExpressionContext*>(node))
+    if (auto* expression = RuleAs<CFlatParser::ExpressionContext>(node))
         return IsTupleLiteralArgumentTree(expression->assignmentExpression());
-    auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node);
+    auto* rule = TreeAs<antlr4::ParserRuleContext>(node);
     if (rule == nullptr || rule->children.size() != 1) return false;
     return IsTupleLiteralArgumentTree(rule->children.front());
 }
@@ -550,7 +550,7 @@ LLVMBackend::NamedVariable MainListener::ParseNewExpression(CFlatParser::NewExpr
                     // A call inside a receiver or callee subscript would take the slot too.
                     const auto subscriptHasCall = [](CFlatParser::PostfixExpressionContext* postfix) {
                         for (size_t i = 1; i + 2 < postfix->children.size(); ++i)
-                            if (dynamic_cast<antlr4::ParserRuleContext*>(postfix->children[i]) != nullptr
+                            if (TreeAs<antlr4::ParserRuleContext>(postfix->children[i]) != nullptr
                                 && postfix->children[i]->getText().find('(') != std::string::npos)
                                 return true;
                         return false;
@@ -2670,9 +2670,9 @@ LLVMBackend::NamedVariable MainListener::ParseDeleteExpression(CFlatParser::Dele
 bool MainListener::IsDirectCallArgument(antlr4::ParserRuleContext* ctx) {
         for (auto* node = ctx->parent; node != nullptr; )
         {
-            if (dynamic_cast<CFlatParser::ArgumentNamedExpressionContext*>(node) != nullptr)
+            if (RuleAs<CFlatParser::ArgumentNamedExpressionContext>(node) != nullptr)
                 return true;
-            auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node);
+            auto* rule = TreeAs<antlr4::ParserRuleContext>(node);
             if (rule == nullptr || rule->children.size() != 1) return false;
             node = rule->parent;
         }
@@ -2682,9 +2682,9 @@ bool MainListener::IsDirectCallArgument(antlr4::ParserRuleContext* ctx) {
 bool MainListener::IsDirectConditionalArm(antlr4::ParserRuleContext* ctx) {
         for (auto* node = ctx->parent; node != nullptr; )
         {
-            auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node);
+            auto* rule = TreeAs<antlr4::ParserRuleContext>(node);
             if (rule == nullptr) return false;
-            if (dynamic_cast<CFlatParser::ConditionalExpressionContext*>(rule) != nullptr
+            if (RuleAs<CFlatParser::ConditionalExpressionContext>(rule) != nullptr
                 && rule->children.size() > 1)
                 return true;
             if (rule->children.size() != 1) return false;
@@ -3281,16 +3281,16 @@ static bool ViewMoveFeedsNonMoveArgument(LLVMBackend* compiler, antlr4::ParserRu
         const std::vector<LLVMBackend::TypeAndValue>* prepassParams)
 {
     antlr4::tree::ParseTree* node = ctx->parent;
-    while (node != nullptr && dynamic_cast<CFlatParser::ArgumentNamedExpressionContext*>(node) == nullptr)
+    while (node != nullptr && RuleAs<CFlatParser::ArgumentNamedExpressionContext>(node) == nullptr)
     {
-        auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node);
+        auto* rule = TreeAs<antlr4::ParserRuleContext>(node);
         if (rule == nullptr || rule->children.size() != 1) return false;
         node = rule->parent;
     }
-    auto* argument = dynamic_cast<CFlatParser::ArgumentNamedExpressionContext*>(node);
+    auto* argument = RuleAs<CFlatParser::ArgumentNamedExpressionContext>(node);
     if (argument == nullptr || argument->assignmentExpression() == nullptr) return false;
-    auto* list = dynamic_cast<CFlatParser::ArgumentExpressionListContext*>(argument->parent);
-    auto* call = list != nullptr ? dynamic_cast<CFlatParser::PostfixExpressionContext*>(list->parent) : nullptr;
+    auto* list = RuleAs<CFlatParser::ArgumentExpressionListContext>(argument->parent);
+    auto* call = list != nullptr ? RuleAs<CFlatParser::PostfixExpressionContext>(list->parent) : nullptr;
     if (call == nullptr || call->children.size() != 4 || call->children[2] != list
         || call->children[1]->getText() != "(")
         return false;
@@ -3319,21 +3319,21 @@ static bool ViewMoveFeedsLocalAssign(LLVMBackend* compiler, antlr4::ParserRuleCo
         const std::vector<LLVMBackend::TypeAndValue>* prepassParams)
 {
     antlr4::tree::ParseTree* node = ctx->parent;
-    while (node != nullptr && dynamic_cast<CFlatParser::AssignmentExpressionContext*>(node) == nullptr)
+    while (node != nullptr && RuleAs<CFlatParser::AssignmentExpressionContext>(node) == nullptr)
     {
-        auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node);
+        auto* rule = TreeAs<antlr4::ParserRuleContext>(node);
         if (rule == nullptr || rule->children.size() != 1) return false;
         node = rule->parent;
     }
-    auto* rhs = dynamic_cast<CFlatParser::AssignmentExpressionContext*>(node);
+    auto* rhs = RuleAs<CFlatParser::AssignmentExpressionContext>(node);
     auto* assign = rhs != nullptr
-        ? dynamic_cast<CFlatParser::AssignmentExpressionContext*>(rhs->parent) : nullptr;
+        ? RuleAs<CFlatParser::AssignmentExpressionContext>(rhs->parent) : nullptr;
     if (assign == nullptr || assign->children.size() != 3 || assign->children[2] != rhs
         || assign->children[1]->getText() != "=")
         return false;
     // Captured locals of a lambda body are not plain locals of the enclosing function.
     for (auto* up = assign->parent; up != nullptr; up = up->parent)
-        if (dynamic_cast<CFlatParser::LambdaExpressionContext*>(up) != nullptr) return false;
+        if (RuleAs<CFlatParser::LambdaExpressionContext>(up) != nullptr) return false;
     const std::string target = SimpleIdentifierExpressionName(assign->children[0]);
     if (target.empty()) return false;
     if (prepassParams != nullptr)
@@ -3883,23 +3883,23 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
             auto appendOperands = [&](const auto& contexts) {
                 for (auto* context : contexts) operands.push_back(context);
             };
-            if (auto* rule = dynamic_cast<CFlatParser::MultiplicativeExpressionContext*>(binary))
+            if (auto* rule = RuleAs<CFlatParser::MultiplicativeExpressionContext>(binary))
             { kind = RuleKind::Multiplicative; appendOperands(rule->castExpression()); }
-            else if (auto* rule = dynamic_cast<CFlatParser::AdditiveExpressionContext*>(binary))
+            else if (auto* rule = RuleAs<CFlatParser::AdditiveExpressionContext>(binary))
             { kind = RuleKind::Additive; appendOperands(rule->multiplicativeExpression()); }
-            else if (auto* rule = dynamic_cast<CFlatParser::ShiftExpressionContext*>(binary))
+            else if (auto* rule = RuleAs<CFlatParser::ShiftExpressionContext>(binary))
             { kind = RuleKind::Shift; appendOperands(rule->additiveExpression()); }
-            else if (auto* rule = dynamic_cast<CFlatParser::SpaceshipExpressionContext*>(binary))
+            else if (auto* rule = RuleAs<CFlatParser::SpaceshipExpressionContext>(binary))
             { kind = RuleKind::Spaceship; appendOperands(rule->shiftExpression()); }
-            else if (auto* rule = dynamic_cast<CFlatParser::RelationalExpressionContext*>(binary))
+            else if (auto* rule = RuleAs<CFlatParser::RelationalExpressionContext>(binary))
             { kind = RuleKind::Relational; appendOperands(rule->spaceshipExpression()); }
-            else if (auto* rule = dynamic_cast<CFlatParser::EqualityExpressionContext*>(binary))
+            else if (auto* rule = RuleAs<CFlatParser::EqualityExpressionContext>(binary))
             { kind = RuleKind::Equality; appendOperands(rule->typeCheckExpression()); }
-            else if (auto* rule = dynamic_cast<CFlatParser::AndExpressionContext*>(binary))
+            else if (auto* rule = RuleAs<CFlatParser::AndExpressionContext>(binary))
             { kind = RuleKind::BitAnd; appendOperands(rule->equalityExpression()); }
-            else if (auto* rule = dynamic_cast<CFlatParser::ExclusiveOrExpressionContext*>(binary))
+            else if (auto* rule = RuleAs<CFlatParser::ExclusiveOrExpressionContext>(binary))
             { kind = RuleKind::BitXor; appendOperands(rule->andExpression()); }
-            else if (auto* rule = dynamic_cast<CFlatParser::InclusiveOrExpressionContext*>(binary))
+            else if (auto* rule = RuleAs<CFlatParser::InclusiveOrExpressionContext>(binary))
             { kind = RuleKind::BitOr; appendOperands(rule->exclusiveOrExpression()); }
             else return {};
 
@@ -3914,7 +3914,7 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
                 return {};
             std::vector<size_t> tokenTypes;
             for (auto child = left + 1; child != right; ++child)
-                if (auto* terminal = dynamic_cast<antlr4::tree::TerminalNode*>(*child))
+                if (auto* terminal = TreeAs<antlr4::tree::TerminalNode>(*child))
                     tokenTypes.push_back(terminal->getSymbol()->getType());
 
             std::string op;
@@ -3967,7 +3967,7 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
             antlr4::tree::ParseTree* child = ctx;
             for (auto* node = ctx->parent; node != nullptr; )
             {
-                auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node);
+                auto* rule = TreeAs<antlr4::ParserRuleContext>(node);
                 if (rule == nullptr) return {};
                 if (auto operandAt = binaryOperandAt(rule, child); operandAt.has_value())
                     return operandAt;
@@ -3987,12 +3987,12 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
             antlr4::tree::ParseTree* node = binaryOperatorOperand->OtherOperand;
             while (node != nullptr)
             {
-                if (auto* move = dynamic_cast<CFlatParser::MoveExpressionContext*>(node))
+                if (auto* move = RuleAs<CFlatParser::MoveExpressionContext>(node))
                 {
                     otherOperandType = TryGetSimpleIdentifier(move->unaryExpression());
                     break;
                 }
-                auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node);
+                auto* rule = TreeAs<antlr4::ParserRuleContext>(node);
                 if (rule == nullptr || rule->children.size() != 1) break;
                 node = rule->children.front();
             }
@@ -4302,7 +4302,7 @@ LLVMBackend::NamedVariable MainListener::ParseMoveExpression(
                     for (auto* node = static_cast<antlr4::tree::ParseTree*>(ctx);
                         node != nullptr; node = node->parent)
                     {
-                        auto* declaration = dynamic_cast<CFlatParser::DeclarationContext*>(node);
+                        auto* declaration = RuleAs<CFlatParser::DeclarationContext>(node);
                         if (declaration == nullptr) continue;
                         auto* specifiers = declaration->declarationSpecifiers();
                         return specifiers != nullptr
@@ -5366,7 +5366,7 @@ void MainListener::PrepareAliasCallResult(
             result.BaseType = compiler->GetType(result.TypeAndValue);
             result.Primary = nullptr;
         }
-        auto* unaryCtx = dynamic_cast<CFlatParser::UnaryExpressionContext*>(ctx);
+        auto* unaryCtx = RuleAs<CFlatParser::UnaryExpressionContext>(ctx);
         const bool isDereferenceOperatorCall = unaryCtx != nullptr
             && unaryCtx->unaryOperator() != nullptr
             && unaryCtx->unaryOperator()->getText() == "*";
@@ -5458,7 +5458,7 @@ void MainListener::BindCxxCtorPointerSlotAddress(
         CFlatParser::UnaryExpressionContext* unary = nullptr;
         while (node != nullptr)
         {
-            if (auto* u = dynamic_cast<CFlatParser::UnaryExpressionContext*>(node);
+            if (auto* u = RuleAs<CFlatParser::UnaryExpressionContext>(node);
                 u != nullptr && u->unaryOperator() != nullptr)
             {
                 unary = u;
@@ -5792,12 +5792,12 @@ std::string MainListener::NextMemberName(CFlatParser::PostfixExpressionContext* 
         {
             if (children[i] != opNode) continue;
             auto* next = children[i + 1];
-            auto* nextRule = dynamic_cast<antlr4::RuleContext*>(next);
+            auto* nextRule = TreeAs<antlr4::RuleContext>(next);
             if (nextRule != nullptr
                 && nextRule->getRuleIndex() == CFlatParser::RuleMemberNameToken)
                 return next->getText();
             if (next->getTreeType() != antlr4::tree::ParseTreeType::TERMINAL) return "";
-            auto* term = dynamic_cast<antlr4::tree::TerminalNode*>(next);
+            auto* term = TreeAs<antlr4::tree::TerminalNode>(next);
             auto tok = term->getSymbol()->getType();
             if (tok == CFlatParser::Identifier || tok == CFlatParser::Move
                 || tok == CFlatParser::String)

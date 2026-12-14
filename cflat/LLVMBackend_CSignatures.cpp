@@ -3031,6 +3031,7 @@ bool LLVMBackend::MaterializeCxxGlobalTypedef(const std::string& name)
         else if (mapped.ElemPointer) spelled += "*";
         if (spelled == name) return false;
         typeAliases[name] = spelled;
+        NoteTypeAliasKey(name);
         const uint32_t pointeeConstMask = mapped.PointeeConstMask();
         if (pointeeConstMask != 0)
             typeAliasConstMasks[name] = pointeeConstMask;

@@ -147,14 +147,14 @@ inline const char* CxxCompactIntegerSpellingToCflat(std::string_view compact)
 inline bool IsNullptrLiteralExpressionTree(antlr4::tree::ParseTree* node)
 {
     if (node == nullptr) return false;
-    if (auto* conditional = dynamic_cast<CFlatParser::ConditionalExpressionContext*>(node);
+    if (auto* conditional = RuleAs<CFlatParser::ConditionalExpressionContext>(node);
         conditional != nullptr && conditional->expression() != nullptr)
         return IsNullptrLiteralExpressionTree(conditional->expression())
             || IsNullptrLiteralExpressionTree(conditional->conditionalExpression());
-    if (auto* argument = dynamic_cast<CFlatParser::ArgumentNamedExpressionContext*>(node))
+    if (auto* argument = RuleAs<CFlatParser::ArgumentNamedExpressionContext>(node))
         return argument->assignmentExpression() != nullptr
             && IsNullptrLiteralExpressionTree(argument->assignmentExpression());
-    if (auto* primary = dynamic_cast<CFlatParser::PrimaryExpressionContext*>(node))
+    if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node))
     {
         if (primary->NullPtrConstant() != nullptr) return true;
         if (primary->Constant() != nullptr)
@@ -162,11 +162,11 @@ inline bool IsNullptrLiteralExpressionTree(antlr4::tree::ParseTree* node)
         return primary->expression() != nullptr
             && IsNullptrLiteralExpressionTree(primary->expression());
     }
-    auto* rule = dynamic_cast<antlr4::RuleContext*>(node);
+    auto* rule = TreeAs<antlr4::RuleContext>(node);
     if (rule == nullptr) return false;
     antlr4::RuleContext* onlyRuleChild = nullptr;
     for (auto* child : node->children)
-        if (auto* childRule = dynamic_cast<antlr4::RuleContext*>(child))
+        if (auto* childRule = TreeAs<antlr4::RuleContext>(child))
         {
             if (onlyRuleChild != nullptr) return false;
             onlyRuleChild = childRule;
@@ -178,20 +178,20 @@ inline bool IsNullptrLiteralExpressionTree(antlr4::tree::ParseTree* node)
 inline bool IsNullptrTypedExpressionTree(antlr4::tree::ParseTree* node)
 {
     if (node == nullptr) return false;
-    if (auto* conditional = dynamic_cast<CFlatParser::ConditionalExpressionContext*>(node);
+    if (auto* conditional = RuleAs<CFlatParser::ConditionalExpressionContext>(node);
         conditional != nullptr && conditional->expression() != nullptr)
         return IsNullptrTypedExpressionTree(conditional->expression())
             && IsNullptrTypedExpressionTree(conditional->conditionalExpression());
-    if (auto* primary = dynamic_cast<CFlatParser::PrimaryExpressionContext*>(node))
+    if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node))
     {
         if (primary->NullPtrConstant() != nullptr) return true;
         return primary->Constant() == nullptr && primary->expression() != nullptr
             && IsNullptrTypedExpressionTree(primary->expression());
     }
-    if (dynamic_cast<antlr4::RuleContext*>(node) == nullptr) return false;
+    if (TreeAs<antlr4::RuleContext>(node) == nullptr) return false;
     antlr4::RuleContext* onlyRuleChild = nullptr;
     for (auto* child : node->children)
-        if (auto* childRule = dynamic_cast<antlr4::RuleContext*>(child))
+        if (auto* childRule = TreeAs<antlr4::RuleContext>(child))
         {
             if (onlyRuleChild != nullptr) return false;
             onlyRuleChild = childRule;
@@ -422,6 +422,13 @@ struct GenericTemplateState
     // when the tuple is reached only via a return type before its producer was code-generated.
     std::unordered_map<std::string, std::vector<std::string>>                   tupleTypeArgs;
     mutable std::unordered_map<std::string, size_t>                             mangledArityHints;
+    // Indexes for TypeMangling's prefix scans, rebuilt when a source map changes size (these maps
+    // only grow). Distinct non-zero mangledArityHints key lengths, longest first.
+    mutable std::vector<size_t>                                                 arityHintLengths;
+    mutable size_t                                                              arityHintLengthsFor = SIZE_MAX;
+    // Nested generic keys (`Outer$T.Inner`) of genericStructTypeParams + genericInterfaceTypeParams.
+    mutable std::vector<std::string>                                            nestedGenericKeys;
+    mutable std::pair<size_t, size_t>                                           nestedGenericKeysFor{ SIZE_MAX, SIZE_MAX };
 
     // Templates loaded from the core cache but not yet parsed: name -> source text. The
     // genericX Templates maps hold a null context placeholder until MaterializeGeneric* parses
@@ -5002,6 +5009,20 @@ private:
 
     std::unordered_map<std::string, ProgramData> programTable;
     std::unordered_map<std::string, std::string> enumBackingTypes;
+    // Last dotted segment of every enumBackingTypes key. Every key ResolveEnumTypeName probes for
+    // one spelling shares that spelling's last segment (ScopedNameCandidatesIn only changes the
+    // prefix), so a miss here skips all of them. typeAliasLeafNames_ does the same for typeAliases.
+    struct LeafNameHash
+    {
+        using is_transparent = void;
+        size_t operator()(std::string_view s) const { return std::hash<std::string_view>{}(s); }
+    };
+    std::unordered_set<std::string, LeafNameHash, std::equal_to<>> enumLeafNames_;
+    static std::string_view LeafName(std::string_view key)
+    {
+        const size_t dot = key.rfind('.');
+        return dot == std::string_view::npos ? key : key.substr(dot + 1);
+    }
     std::unordered_set<std::string> scopedEnumTypes_;
     // Bare enumerator name -> its imported C++ scoped enum; diagnostic hint only, never bound.
     std::unordered_map<std::string, std::string> scopedCppEnumeratorHints_;
@@ -5057,6 +5078,10 @@ private:
     // redefinition. Transient per compile, never serialized.
     std::unordered_map<std::string, std::unordered_set<std::string>> enumDeclSites_;
     std::unordered_map<std::string, std::string> typeAliases;
+    // Leaves of the typeAliases keys (see enumLeafNames_). Every typeAliases write goes through
+    // NoteTypeAliasKey.
+    std::unordered_set<std::string, LeafNameHash, std::equal_to<>> typeAliasLeafNames_;
+    void NoteTypeAliasKey(const std::string& key) { typeAliasLeafNames_.emplace(LeafName(key)); }
     std::unordered_map<std::string, uint32_t> typeAliasConstMasks;
     // C++ aliases of std::nullptr_t (std.nullptr_t, `using Nil = std::nullptr_t`): typeAliases
     // spells them void*, this keeps their identity for IsCxxNullptrT. Cleared with typeAliases.
@@ -6753,6 +6778,11 @@ private:
     std::vector<std::unordered_set<std::string>> activeLexicalLocalTypeNames_;
     std::string sourceFileName;
     std::string currentSourceFilePath_;
+    // CurrentSourceIsCoreLibrary memo: the answer for (currentSourceFilePath_, runtimeDir), so the
+    // two weakly_canonical calls run once per source file, not once per function declaration.
+    mutable std::string coreCheckPath_;
+    mutable std::string coreCheckRuntimeDir_;
+    mutable bool coreCheckResult_ = false;
     std::vector<ManifestFragment> manifestFragments_;
     // The single `application` declaration, with the file/line that declared it. Never written
     // by a core file, so it deliberately stays out of the --init cache round-trip.
@@ -8168,6 +8198,8 @@ private:
     void RearmConditionalDropFlag(NamedVariable& namedVar);
     void EmitConditionalFullDestructor(const NamedVariable& namedVar, llvm::Function* dtor);
 
+    // DropValue would emit nothing for this variable (an unwind chain link it can skip).
+    bool DropValueEmitsNothing(const NamedVariable& namedVar) const;
     // True when DropValue would release a real resource for this local (owning ptr/interface/
     // array/struct/string). Borrows, primitives, aliased/return-moved locals own nothing, so an
     // explicit `drop` on them is a harmless no-op. Mirrors DropValue's branch conditions exactly.
@@ -14232,9 +14264,10 @@ public:
 
     // First by-value return or parameter whose LLVM type is still an opaque struct, or nullptr.
     // Defer the signature until its body is known so ABI classification can inspect its fields.
+    // externAbiReturn reads the return as ExternAbiReturnShape(returnType, true) would, uncopied.
     llvm::StructType* FindIncompleteByValueAggregate(
         const TypeAndValue& returnType, const std::vector<LLVMBackend::TypeAndValue>& arguments,
-        bool externC);
+        bool externC, bool externAbiReturn = false);
 
     // Re-derive the real signature of every provisional declaration whose aggregates now
     // have bodies, replacing the body-less provisional llvm::Function.
@@ -15731,9 +15764,15 @@ public:
             bool mayPointToBorrowedAddress = false;
             std::unordered_set<std::string> borrowedAddressFields;
         };
-        std::map<std::string, bool> moved;
-        std::map<std::string, bool> pointeeMoved;
-        std::map<std::string, llvm::BasicBlock*> pointeeMoveBlocks;
+        // Per-name move flags, recorded together for every variable in scope (one node per name:
+        // a snapshot is taken at every branch, so this is per branch x per variable).
+        struct NameFlags
+        {
+            bool moved = false;
+            bool pointeeMoved = false;
+            llvm::BasicBlock* pointeeMoveBlock = nullptr;
+        };
+        std::unordered_map<std::string, NameFlags> names;
         std::map<VariableStateKey, VariableState> variableStates;
     };
 

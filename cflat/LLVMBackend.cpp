@@ -90,7 +90,7 @@ static void SplitForInitDeclarator(CFlatParser& parser, CFlatParser::ForDeclarat
     if (forDecl->children.size() != 2 || forDecl->children[1]->getText() != ";") return;
     auto& specList = specs->children;
     if (specList.size() < 2) return;
-    auto* last = dynamic_cast<CFlatParser::DeclarationSpecifierContext*>(specList.back());
+    auto* last = RuleAs<CFlatParser::DeclarationSpecifierContext>(specList.back());
     if (last == nullptr || last->typeSpecifier() == nullptr
         || last->typeSpecifier()->children.size() != 1 || last->typeSpecifier()->genericIdentifier() == nullptr
         || last->typeSpecifier()->genericIdentifier()->children.size() != 1)
@@ -99,7 +99,7 @@ static void SplitForInitDeclarator(CFlatParser& parser, CFlatParser::ForDeclarat
     CFlatParser::ArrayDimSpecContext* arrayDim = nullptr;
     if (last->children.size() == 2)
     {
-        auto* suffix = dynamic_cast<CFlatParser::ArrayTypeSuffixContext*>(last->children[1]);
+        auto* suffix = RuleAs<CFlatParser::ArrayTypeSuffixContext>(last->children[1]);
         if (suffix == nullptr || suffix->arrayPtrSuffix() != nullptr || suffix->arrayDimSpec() == nullptr
             || suffix->arrayDimSpec()->children.size() != 3)
             return;
@@ -110,12 +110,12 @@ static void SplitForInitDeclarator(CFlatParser& parser, CFlatParser::ForDeclarat
     // A type specifier must precede the name: `for (x;)` stays a for-init error.
     bool precededByType = false;
     for (size_t i = 0; i + 1 < specList.size(); ++i)
-        if (auto* spec = dynamic_cast<CFlatParser::DeclarationSpecifierContext*>(specList[i]);
+        if (auto* spec = RuleAs<CFlatParser::DeclarationSpecifierContext>(specList[i]);
             spec != nullptr && spec->typeSpecifier() != nullptr)
             precededByType = true;
     if (!precededByType) return;
     auto* name = last->typeSpecifier()->genericIdentifier()->Identifier();
-    auto* previous = dynamic_cast<antlr4::ParserRuleContext*>(specList[specList.size() - 2]);
+    auto* previous = TreeAs<antlr4::ParserRuleContext>(specList[specList.size() - 2]);
     if (name == nullptr || previous == nullptr) return;
     specList.pop_back();
     specs->stop = previous->stop;
@@ -234,7 +234,7 @@ bool NamesVisibleVariable(antlr4::tree::ParseTree* use, const std::string& name)
     antlr4::tree::ParseTree* child = use;
     for (antlr4::tree::ParseTree* node = use->parent; node != nullptr; child = node, node = node->parent)
     {
-        if (auto* block = dynamic_cast<CFlatParser::BlockItemListContext*>(node))
+        if (auto* block = RuleAs<CFlatParser::BlockItemListContext>(node))
         {
             for (auto* item : block->blockItem())
             {
@@ -243,21 +243,21 @@ bool NamesVisibleVariable(antlr4::tree::ParseTree* use, const std::string& name)
                     return true;
             }
         }
-        else if (auto* fn = dynamic_cast<CFlatParser::FunctionDefinitionContext*>(node))
+        else if (auto* fn = RuleAs<CFlatParser::FunctionDefinitionContext>(node))
         {
             if (fn->parameterTypeList() != nullptr)
                 for (auto* param : fn->parameterTypeList()->parameterList()->parameterDeclaration())
                     if (auto* id = DeclaratorVariableName(param->declarator()); id != nullptr && id->getText() == name)
                         return true;
         }
-        else if (auto* lambda = dynamic_cast<CFlatParser::LambdaExpressionContext*>(node))
+        else if (auto* lambda = RuleAs<CFlatParser::LambdaExpressionContext>(node))
         {
             if (lambda->lambdaParamList() != nullptr)
                 for (auto* param : lambda->lambdaParamList()->lambdaParam())
                     if (param->Identifier() != nullptr && param->Identifier()->getText() == name)
                         return true;
         }
-        else if (auto* loop = dynamic_cast<CFlatParser::IterationStatementContext*>(node))
+        else if (auto* loop = RuleAs<CFlatParser::IterationStatementContext>(node))
         {
             if (loop->In() != nullptr && loop->Identifier() != nullptr && loop->Identifier()->getText() == name)
                 return true;
@@ -265,7 +265,7 @@ bool NamesVisibleVariable(antlr4::tree::ParseTree* use, const std::string& name)
                 && InitDeclaratorsName(loop->forCondition()->forDeclaration()->initDeclaratorList(), name))
                 return true;
         }
-        else if (auto* unit = dynamic_cast<CFlatParser::TranslationUnitContext*>(node))
+        else if (auto* unit = RuleAs<CFlatParser::TranslationUnitContext>(node))
         {
             for (auto* external : unit->externalDeclaration())
                 if (external->declaration() != nullptr && InitDeclaratorsName(external->declaration()->initDeclaratorList(), name))
@@ -281,13 +281,13 @@ bool IsMisparsedRelationalGenericList(CFlatParser& parser, CFlatParser::GenericT
     auto* list = params->typeParameterList();
     if (list == nullptr || list->typeParameterEntry().size() < 2 || params->stop == nullptr) return false;
     antlr4::tree::TerminalNode* name = nullptr;
-    if (auto* generic = dynamic_cast<CFlatParser::GenericIdentifierContext*>(params->parent))
+    if (auto* generic = RuleAs<CFlatParser::GenericIdentifierContext>(params->parent))
     {
-        auto* primary = dynamic_cast<CFlatParser::PrimaryExpressionContext*>(generic->parent);
+        auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(generic->parent);
         if (primary == nullptr) return false;
         if (primary->children.size() == 1) name = generic->Identifier();
     }
-    else if (dynamic_cast<CFlatParser::PostfixExpressionContext*>(params->parent) == nullptr)
+    else if (RuleAs<CFlatParser::PostfixExpressionContext>(params->parent) == nullptr)
         return false;
     const antlr4::Token* follower = NextDefaultChannelToken(parser.getTokenStream(), params->stop->getTokenIndex());
     if (follower == nullptr) return false;
@@ -306,9 +306,9 @@ CFlatParser::GenericTypeParametersContext* FindMisparsedRelationalGeneric(
     {
         antlr4::tree::ParseTree* node = pending.back();
         pending.pop_back();
-        if (IsRelationalReparseUnit(node) || dynamic_cast<CFlatParser::CompoundStatementContext*>(node) != nullptr)
+        if (IsRelationalReparseUnit(node) || RuleAs<CFlatParser::CompoundStatementContext>(node) != nullptr)
             continue;
-        if (auto* params = dynamic_cast<CFlatParser::GenericTypeParametersContext*>(node);
+        if (auto* params = RuleAs<CFlatParser::GenericTypeParametersContext>(node);
             params != nullptr && std::find(tried.begin(), tried.end(), params->start) == tried.end()
             && IsMisparsedRelationalGenericList(parser, params))
             return params;
@@ -328,7 +328,7 @@ struct MatchedEofAccess : CFlatParser
 // fresh context replaces it in its parent and is returned.
 antlr4::ParserRuleContext* ReparseRelationalUnit(CFlatParser& parser, antlr4::ParserRuleContext* unit)
 {
-    auto* parent = dynamic_cast<antlr4::ParserRuleContext*>(unit->parent);
+    auto* parent = TreeAs<antlr4::ParserRuleContext>(unit->parent);
     if (parent == nullptr || unit->start == nullptr || unit->stop == nullptr) return nullptr;
     auto slot = std::find(parent->children.begin(), parent->children.end(), unit);
     if (slot == parent->children.end()) return nullptr;
@@ -347,7 +347,7 @@ antlr4::ParserRuleContext* ReparseRelationalUnit(CFlatParser& parser, antlr4::Pa
     antlr4::ParserRuleContext* fresh = nullptr;
     try
     {
-        if (dynamic_cast<CFlatParser::ArgumentExpressionListContext*>(unit) != nullptr)
+        if (RuleAs<CFlatParser::ArgumentExpressionListContext>(unit) != nullptr)
             fresh = parser.argumentExpressionList();
         else
             fresh = parser.initializerList();
@@ -830,19 +830,19 @@ static std::vector<antlr4::tree::TerminalNode*> ImportClauseStringLiterals(
     std::vector<antlr4::tree::TerminalNode*> literals;
     ForEachImportClause(imp, [&](antlr4::ParserRuleContext* clause) {
         if (!ImportClauseHasWord(clause, word)) return;
-        if (auto* c = dynamic_cast<CFlatParser::LibClauseContext*>(clause))
+        if (auto* c = RuleAs<CFlatParser::LibClauseContext>(clause))
             for (auto* lit : c->StringLiteral()) literals.push_back(lit);
-        else if (auto* c = dynamic_cast<CFlatParser::FrameworkClauseContext*>(clause))
+        else if (auto* c = RuleAs<CFlatParser::FrameworkClauseContext>(clause))
             for (auto* lit : c->StringLiteral()) literals.push_back(lit);
-        else if (auto* c = dynamic_cast<CFlatParser::DefineClauseContext*>(clause))
+        else if (auto* c = RuleAs<CFlatParser::DefineClauseContext>(clause))
         {
             if (c->StringLiteral()) literals.push_back(c->StringLiteral());
         }
-        else if (auto* c = dynamic_cast<CFlatParser::FromClauseContext*>(clause))
+        else if (auto* c = RuleAs<CFlatParser::FromClauseContext>(clause))
         {
             if (c->StringLiteral()) literals.push_back(c->StringLiteral());
         }
-        else if (auto* c = dynamic_cast<CFlatParser::PriClauseContext*>(clause))
+        else if (auto* c = RuleAs<CFlatParser::PriClauseContext>(clause))
         {
             if (c->StringLiteral()) literals.push_back(c->StringLiteral());
         }
@@ -1008,8 +1008,15 @@ bool LLVMBackend::CurrentSourceIsCoreLibrary() const
     // the root: an LSP re-analysis of `core/unique.cb` itself analyzes it as user code, which
     // would otherwise erase `unique` from the core-template set for every later analysis.
     if (currentSourceIsCore_) return true;
-    return !runtimeDir.empty()
-        && IsPathUnderDirectory(currentSourceFilePath_, std::filesystem::path(runtimeDir) / "core");
+    if (runtimeDir.empty()) return false;
+    if (coreCheckPath_ != currentSourceFilePath_ || coreCheckRuntimeDir_ != runtimeDir)
+    {
+        coreCheckResult_ = IsPathUnderDirectory(currentSourceFilePath_,
+                                                std::filesystem::path(runtimeDir) / "core");
+        coreCheckPath_ = currentSourceFilePath_;
+        coreCheckRuntimeDir_ = runtimeDir;
+    }
+    return coreCheckResult_;
 }
 
 bool LLVMBackend::IsCoreSourcePath(const std::string& path) const
@@ -1065,12 +1072,12 @@ void LLVMBackend::ValidateIsolatedExtern(CFlatParser::DeclarationContext* ctx)
 void LLVMBackend::ValidateIsolatedParseTree(antlr4::tree::ParseTree* tree)
 {
     if (!isolatedPolicy_ || currentSourceIsCore_ || IsIsolatedCoreSource() || tree == nullptr) return;
-    if (auto* program = dynamic_cast<CFlatParser::ProgramDefinitionContext*>(tree))
+    if (auto* program = RuleAs<CFlatParser::ProgramDefinitionContext>(tree))
     {
         ValidateIsolatedProgram(program);
         return;
     }
-    if (auto* declaration = dynamic_cast<CFlatParser::DeclarationContext*>(tree))
+    if (auto* declaration = RuleAs<CFlatParser::DeclarationContext>(tree))
     {
         auto* specs = declaration->declarationSpecifiers();
         if (specs)
@@ -2388,7 +2395,7 @@ bool LLVMBackend::BeginFileScopeExpectations(
         {
             auto* node = pending.back();
             pending.pop_back();
-            if (auto* decl = dynamic_cast<CFlatParser::ExternalDeclarationContext*>(node))
+            if (auto* decl = RuleAs<CFlatParser::ExternalDeclarationContext>(node))
             {
                 auto* expectDecl = decl->expectErrorDeclaration();
                 auto* literal = expectDecl ? expectDecl->StringLiteral() : nullptr;
@@ -2404,7 +2411,7 @@ bool LLVMBackend::BeginFileScopeExpectations(
                 if (auto* ifConst = decl->ifConstDeclaration())
                     pending.push_back(ifConst);
             }
-            else if (auto* ifConst = dynamic_cast<CFlatParser::IfConstDeclarationContext*>(node))
+            else if (auto* ifConst = RuleAs<CFlatParser::IfConstDeclarationContext>(node))
             {
                 for (auto* block : ifConst->ifConstBlock())
                     for (auto* nested : block->externalDeclaration())
@@ -2713,8 +2720,8 @@ private:
     {
         if (node == nullptr) return false;
         // The member after a `.` is not a name lookup: `A.K` names only `A` (and bare names).
-        if (dynamic_cast<CFlatParser::MemberNameTokenContext*>(node) != nullptr) return false;
-        if (auto* terminal = dynamic_cast<antlr4::tree::TerminalNode*>(node))
+        if (RuleAs<CFlatParser::MemberNameTokenContext>(node) != nullptr) return false;
+        if (auto* terminal = TreeAs<antlr4::tree::TerminalNode>(node))
         {
             if (terminal->getSymbol()->getType() != CFlatParser::Identifier) return false;
             const std::string name = terminal->getText();
@@ -2766,6 +2773,7 @@ private:
 
 bool LLVMBackend::Compile(const ArgParser& args, const std::string& inputOverride)
 {
+    FunctionDefinitionIndexScope functionDefinitionIndex;
     fileScopeExpectationTotal_ = 0;
     fileScopeExpectationRemaining_ = 0;
     sourceOrderedIfConstDecisions_.clear();
@@ -3153,7 +3161,7 @@ bool LLVMBackend::Compile(const ArgParser& args, const std::string& inputOverrid
             };
             std::function<void(antlr4::tree::ParseTree*)> collectParserExpectations =
                 [&](antlr4::tree::ParseTree* node) {
-                    auto* expectDecl = dynamic_cast<CFlatParser::ExpectErrorDeclarationContext*>(node);
+                    auto* expectDecl = RuleAs<CFlatParser::ExpectErrorDeclarationContext>(node);
                     // Recovery can leave a missing literal or closing brace in the tree. Skip
                     // incomplete expectations and let the parse diagnostics stand.
                     if (isCompleteParserExpectation(expectDecl))
@@ -3310,11 +3318,11 @@ bool LLVMBackend::Compile(const ArgParser& args, const std::string& inputOverrid
             std::unordered_set<std::string> closureGlobalNames;
             auto collectGlobalNames = [&](auto&& self, antlr4::tree::ParseTree* node) -> void {
                 if (node == nullptr
-                    || dynamic_cast<CFlatParser::ExpectErrorDeclarationContext*>(node) != nullptr
-                    || dynamic_cast<CFlatParser::FunctionDefinitionContext*>(node) != nullptr
-                    || dynamic_cast<CFlatParser::AggregateMemberContext*>(node) != nullptr)
+                    || RuleAs<CFlatParser::ExpectErrorDeclarationContext>(node) != nullptr
+                    || RuleAs<CFlatParser::FunctionDefinitionContext>(node) != nullptr
+                    || RuleAs<CFlatParser::AggregateMemberContext>(node) != nullptr)
                     return;
-                if (auto* declaration = dynamic_cast<CFlatParser::DeclarationContext*>(node))
+                if (auto* declaration = RuleAs<CFlatParser::DeclarationContext>(node))
                 {
                     auto* list = declaration->initDeclaratorList();
                     if (list != nullptr)
@@ -6061,6 +6069,8 @@ void ClearScannerSizeofFolds();
 void LLVMBackend::ResetForReanalysis()
 {
     ClearScannerSizeofFolds();
+    coreCheckPath_.clear();
+    coreCheckRuntimeDir_.clear();
     printedDiagnostics_.clear();
     anonRecordDeclHeaders_.clear();
     viewFieldBorrows_.clear();
@@ -6531,6 +6541,7 @@ void LLVMBackend::ResetForReanalysis()
     winrtConsumedLspFile_.clear();
     programTable.clear();
     enumBackingTypes.clear();
+    enumLeafNames_.clear();
     scopedEnumTypes_.clear();
     scopedCppEnumeratorHints_.clear();
     importedEnumeratorGlobals_.clear();
@@ -6547,6 +6558,7 @@ void LLVMBackend::ResetForReanalysis()
     importedEnumTypes_.clear();
     enumDeclSites_.clear();
     typeAliases.clear();
+    typeAliasLeafNames_.clear();
     typeAliasConstMasks.clear();
     cxxNullptrTAliases_.clear();
     cxxImportedTypeAliases_.clear();
@@ -6811,7 +6823,7 @@ namespace {
 template <class T>
 void CollectContexts(antlr4::tree::ParseTree* node, std::vector<T*>& out)
 {
-    if (auto* t = dynamic_cast<T*>(node))
+    if (auto* t = RuleAs<T>(node))
         out.push_back(t);
     for (auto* child : node->children)
         CollectContexts<T>(child, out);
@@ -6976,7 +6988,7 @@ void LLVMBackend::ScanCrossThreadEscapes(CFlatParser::CompilationUnitContext* cu
             {
                 // Member call `.start(...)` / `->start(...)`: a thread spawn. The
                 // context is the 2nd argument (1st is the thread function).
-                auto* term = dynamic_cast<antlr4::tree::TerminalNode*>(kids[k]);
+                auto* term = TreeAs<antlr4::tree::TerminalNode>(kids[k]);
                 if (!term || term->getText() != "start" || k == 0)
                     continue;
                 std::string prev = kids[k - 1]->getText();
@@ -6986,7 +6998,7 @@ void LLVMBackend::ScanCrossThreadEscapes(CFlatParser::CompilationUnitContext* cu
                 CFlatParser::ArgumentExpressionListContext* args = nullptr;
                 for (size_t j = k + 1; j < kids.size(); ++j)
                 {
-                    if (auto* a = dynamic_cast<CFlatParser::ArgumentExpressionListContext*>(kids[j]))
+                    if (auto* a = RuleAs<CFlatParser::ArgumentExpressionListContext>(kids[j]))
                     {
                         args = a;
                         break;
@@ -9924,11 +9936,13 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
     applicationLine_ = 0;
     namespaceTable.clear();
     typeAliases.clear();
+    typeAliasLeafNames_.clear();
     cxxNullptrTAliases_.clear();
     cxxImportedTypeAliases_.clear();
     manglingAliases_.clear();
     manglingPointerAliases_.clear();
     enumBackingTypes.clear();
+    enumLeafNames_.clear();
     scopedEnumTypes_.clear();
     scopedCppEnumeratorHints_.clear();
     importedEnumeratorGlobals_.clear();
@@ -9975,7 +9989,11 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
     // typeAliases
     if (auto* obj = root->getObject("type_aliases"))
         for (auto& kv : *obj)
-            if (auto v = kv.second.getAsString()) typeAliases[kv.first.str()] = v->str();
+            if (auto v = kv.second.getAsString())
+            {
+                typeAliases[kv.first.str()] = v->str();
+                NoteTypeAliasKey(kv.first.str());
+            }
     if (auto* obj = root->getObject("type_alias_const_masks"))
         for (auto& kv : *obj)
             if (auto v = kv.second.getAsInteger())
@@ -9997,7 +10015,7 @@ bool LLVMBackend::LoadCoreBitcodeIfFresh(const std::string& cacheDir, const std:
     // enumBackingTypes
     if (auto* obj = root->getObject("enum_backing_types"))
         for (auto& kv : *obj)
-            if (auto v = kv.second.getAsString()) enumBackingTypes[kv.first.str()] = v->str();
+            if (auto v = kv.second.getAsString()) RegisterEnumBackingType(kv.first.str(), v->str());
 
     // annotationRegistry - annotation name -> declared field names.
     if (auto* obj = root->getObject("annotation_decls"))

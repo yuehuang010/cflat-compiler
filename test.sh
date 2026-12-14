@@ -394,6 +394,25 @@ if [ "$RUN_MODE" -eq 0 ] && [ -f "$SRC/errors/err_cpp_header_parse_budget.cb" ];
   fi
 fi
 
+# The C++ interop fixtures are the suite's long pole and compile in the en locale, which the
+# discovery passes below never write: start them now instead of after ~2 min of serial discovery.
+cpp_pid=""
+pool_jobs="$JOBS"
+# Stops the early fixtures (the xargs and every process under it, by PID) when the suite exits early.
+kill_tree() {
+  local child
+  for child in $(pgrep -P "$1"); do kill_tree "$child"; done
+  kill "$1" 2>/dev/null
+}
+if [ "$RUN_MODE" -eq 0 ] && [ -n "$cpp_list" ]; then
+  printf '%s' "$cpp_list" | grep -v '^$' | xargs -P "$JOBS" -I{} bash -c 'run_cb_or_err "$@"' _ {} &
+  cpp_pid=$!
+  # The pool below runs beside them: keep the total at $JOBS compiles.
+  cpp_count=$(printf '%s' "$cpp_list" | grep -c .)
+  pool_jobs=$(( JOBS > cpp_count ? JOBS - cpp_count : 1 ))
+  cpp_list=""
+fi
+
 # Discovery pass: the error suite is the authoritative diagnostic inventory. Run it
 # serially with pseudo output so expect_error continues to match source English while
 # --update-locale records every template encountered by the batch.
@@ -404,6 +423,7 @@ if [ "$RUN_MODE" -eq 0 ] && [ "${#err_discovery_files[@]}" -gt 0 ]; then
     # Name the failing fixtures with the output that led to each FAIL, then the batch summary.
     grep -B 8 "^FAIL: " "$RES/_locale.log" | tail -n 40
     tail -n 1 "$RES/_locale.log"
+    [ -n "$cpp_pid" ] && kill_tree "$cpp_pid"
     exit 1
   fi
 fi
@@ -1556,12 +1576,13 @@ fi
 run_leg_lint static &
 leg_lint_pid=$!
 
-# C++ interop fixtures go first so the longest tests start first. One run each under the shared
+# C++ interop fixtures go first (already started above unless --run) so the longest tests start first. One run each under the shared
 # header cache: --error-on-cpp-reparse still fails any second parse of a header.
 pool_err_list=""
 [ "$RUN_MODE" -eq 0 ] && pool_err_list="$err_list"
 printf '%s%s%s' "$cpp_list" "$cb_list" "$pool_err_list" | grep -v '^$' \
-  | xargs -P "$JOBS" -I{} bash -c 'run_cb_or_err "$@"' _ {}
+  | xargs -P "$pool_jobs" -I{} bash -c 'run_cb_or_err "$@"' _ {}
+[ -n "$cpp_pid" ] && wait "$cpp_pid"
 
 # The opt-in JIT smoke set also checks the deliberate prebuilt-library rejection. The fixture
 # mixes an imported C source with a prebuilt package library; the latter must be diagnosed before

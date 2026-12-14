@@ -1,5 +1,6 @@
 #include "MainListener.h"
 #include <llvm/ADT/APSInt.h>
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/Support/SaveAndRestore.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/Intrinsics.h>
@@ -119,7 +120,7 @@ bool MainListener::CastIsCallSpelling(CFlatParser::CastExpressionContext* ctx)
 std::string MainListener::CastCallFragment(CFlatParser::CastExpressionContext* ctx, size_t* calleeAt)
 {
         auto* spec = CastCalleeSpelling(ctx);
-        auto* closeNode = dynamic_cast<antlr4::tree::TerminalNode*>(ctx->children[2]);
+        auto* closeNode = TreeAs<antlr4::tree::TerminalNode>(ctx->children[2]);
         antlr4::CharStream* chars = ctx->start->getInputStream();
         if (spec == nullptr || closeNode == nullptr || chars == nullptr
             || ctx->castExpression()->stop == nullptr) return {};
@@ -335,10 +336,10 @@ LLVMBackend::NamedVariable MainListener::ParseCastExpressionImpl(CFlatParser::Ca
             {
                 auto solePostfix = [&](auto&& self, antlr4::tree::ParseTree* node)
                     -> CFlatParser::PostfixExpressionContext* {
-                    if (auto* postfix = dynamic_cast<CFlatParser::PostfixExpressionContext*>(node))
+                    if (auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(node))
                         return postfix->argumentExpressionList().size() == 1
                             && postfix->children.size() == 4 ? postfix : nullptr;
-                    if (auto* cast = dynamic_cast<CFlatParser::CastExpressionContext*>(node);
+                    if (auto* cast = RuleAs<CFlatParser::CastExpressionContext>(node);
                         cast != nullptr && cast->castTypeName() != nullptr
                             && cast->castExpression() != nullptr && !CastIsCallSpelling(cast))
                     {
@@ -349,11 +350,11 @@ LLVMBackend::NamedVariable MainListener::ParseCastExpressionImpl(CFlatParser::Ca
                             return nullptr;
                         return self(self, cast->castExpression());
                     }
-                    if (auto* primary = dynamic_cast<CFlatParser::PrimaryExpressionContext*>(node);
+                    if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node);
                         primary != nullptr && primary->expression() != nullptr
                             && primary->children.size() == 3)
                         return self(self, primary->expression());
-                    auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node);
+                    auto* rule = TreeAs<antlr4::ParserRuleContext>(node);
                     if (rule == nullptr) return nullptr;
                     if (rule->children.size() == 1)
                         return self(self, rule->children[0]);
@@ -364,7 +365,7 @@ LLVMBackend::NamedVariable MainListener::ParseCastExpressionImpl(CFlatParser::Ca
                 {
                     size_t callSuffixes = 0;
                     auto countCalls = [&](auto&& self, antlr4::tree::ParseTree* node) -> void {
-                        if (auto* call = dynamic_cast<CFlatParser::PostfixExpressionContext*>(node))
+                        if (auto* call = RuleAs<CFlatParser::PostfixExpressionContext>(node))
                             callSuffixes += call->argumentExpressionList().size();
                         if (node != nullptr)
                             for (auto* child : node->children) self(self, child);
@@ -492,7 +493,7 @@ LLVMBackend::NamedVariable MainListener::ParseCastExpressionImpl(CFlatParser::Ca
                     || ctx == pendingCxxCastInitContext_ || use == ResultUse::ReturnOperand)
                     return namedVar;
 
-                if (auto* outerCast = dynamic_cast<CFlatParser::CastExpressionContext*>(ctx->parent);
+                if (auto* outerCast = RuleAs<CFlatParser::CastExpressionContext>(ctx->parent);
                     outerCast != nullptr && outerCast->castTypeName() != nullptr
                     && !CastIsCallSpelling(outerCast))
                 {
@@ -529,7 +530,7 @@ LLVMBackend::NamedVariable MainListener::ParseCastExpressionImpl(CFlatParser::Ca
             // original return temporary without running the move constructor.
             bool insideCallArgument = false;
             for (antlr4::tree::ParseTree* node = ctx; node != nullptr; node = node->parent)
-                if (dynamic_cast<CFlatParser::ArgumentExpressionListContext*>(node) != nullptr)
+                if (RuleAs<CFlatParser::ArgumentExpressionListContext>(node) != nullptr)
                 {
                     insideCallArgument = true;
                     break;
@@ -1866,13 +1867,16 @@ MainListener::UnevaluatedOperandType MainListener::EvaluateOperandTypeOnly(
             host = tmpFn;
             compiler->currentFunction = tmpFn;
         }
-        std::unordered_set<llvm::BasicBlock*> existing;
-        for (auto& block : *host) existing.insert(&block);
+        // A block joining a function takes the next block number, so the region's blocks are
+        // exactly those numbered at or past this mark (no per-block set over a long body).
+        const unsigned blockMark = host->getMaxBlockNumber();
+        [[maybe_unused]] const unsigned blockEpoch = host->getBlockNumberEpoch();
         // Allocas the region adds to the entry block (a call's return temporary) outlive its blocks.
-        std::unordered_set<llvm::AllocaInst*> entryAllocas;
+        // A plain list, sorted only if a dead alloca needs the membership answer afterwards.
+        std::vector<const llvm::AllocaInst*> entryAllocas;
         if (tmpFn == nullptr && !host->empty())
             for (auto& inst : host->getEntryBlock())
-                if (auto* alloca = llvm::dyn_cast<llvm::AllocaInst>(&inst)) entryAllocas.insert(alloca);
+                if (auto* alloca = llvm::dyn_cast<llvm::AllocaInst>(&inst)) entryAllocas.push_back(alloca);
         auto* scratch = llvm::BasicBlock::Create(*compiler->context, "unevaluated", host);
         compiler->builder->SetInsertPoint(scratch);
         // Flow-sensitive per-variable state (IsMoved / MovedFields, explicit-move null, address
@@ -1928,9 +1932,10 @@ MainListener::UnevaluatedOperandType MainListener::EvaluateOperandTypeOnly(
             }
             else
             {
+                assert(host->getBlockNumberEpoch() == blockEpoch && "renumbered inside the region");
                 std::vector<llvm::BasicBlock*> created;
                 for (auto& block : *host)
-                    if (existing.count(&block) == 0) created.push_back(&block);
+                    if (block.getNumber() >= blockMark) created.push_back(&block);
                 // A use left in a surviving block (an entry-block store, say) must not dangle.
                 for (auto* block : created)
                     for (auto& inst : *block)
@@ -1938,11 +1943,16 @@ MainListener::UnevaluatedOperandType MainListener::EvaluateOperandTypeOnly(
                 for (auto* block : created) block->dropAllReferences();
                 for (auto* block : created) block->eraseFromParent();
                 // An entry-block alloca the region added is dead once its blocks are gone.
+                bool entryAllocasSorted = false;
+                auto preexisting = [&](const llvm::AllocaInst* alloca) {
+                    if (!entryAllocasSorted) std::ranges::sort(entryAllocas);
+                    entryAllocasSorted = true;
+                    return std::ranges::binary_search(entryAllocas, alloca);
+                };
                 if (!host->empty())
                     for (auto& inst : llvm::make_early_inc_range(host->getEntryBlock()))
                         if (auto* alloca = llvm::dyn_cast<llvm::AllocaInst>(&inst);
-                            alloca != nullptr && entryAllocas.count(alloca) == 0
-                            && alloca->use_empty())
+                            alloca != nullptr && alloca->use_empty() && !preexisting(alloca))
                         {
                             if (compiler->unwindScratchAllocas_ != nullptr)
                                 std::erase(*compiler->unwindScratchAllocas_, alloca);

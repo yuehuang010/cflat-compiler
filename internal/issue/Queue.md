@@ -281,6 +281,7 @@ ruling); STRJOIN bare all-move join statement keeps both arms.
 | p3/lsp-slow-after-aborted-interop-compile | LSP ~491 s after an aborted interop compile |
 | p3/edge-fill-winui + p3/listview-dark-column-rules | Windows UI; Windows box only |
 | p3/clang-tidy-performance-backlog | ~232 string building left; profile-gated or turn the check off |
+| p3/pending-declaration-flush-rechecks-every-parked-decl | compile time: 2.5M re-checks per test_basic compile (~6% after the 2026-12-12 constant-factor fix); needs a type-mapping epoch to stay exact |
 
 ### New or rewritten 2026-09-29 (leftovers from landed rows)
 

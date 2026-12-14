@@ -95,21 +95,21 @@ std::string LLVMBackend::CxxRefusalArgumentText(const NamedVariable& argument,
         // `move x` shows its operand; the peel follows single-child rules only (shape, never text).
         for (auto* walk = node; walk != nullptr;)
         {
-            if (auto* moved = dynamic_cast<CFlatParser::MoveExpressionContext*>(walk))
+            if (auto* moved = RuleAs<CFlatParser::MoveExpressionContext>(walk))
             {
                 node = moved->unaryExpression();
                 break;
             }
-            auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(walk);
+            auto* rule = TreeAs<antlr4::ParserRuleContext>(walk);
             walk = rule != nullptr && rule->children.size() == 1 ? rule->children[0] : nullptr;
         }
-        auto* expression = dynamic_cast<antlr4::ParserRuleContext*>(node);
+        auto* expression = TreeAs<antlr4::ParserRuleContext>(node);
         if (expression == nullptr || BareIdentifierInExpression(expression) != nullptr) return fallback;
         // The tree's tokens only (comments stay on the hidden channel); any gap becomes one space.
         std::string text;
         size_t previousStop = 0;
         std::function<void(antlr4::tree::ParseTree*)> append = [&](antlr4::tree::ParseTree* child) {
-            if (auto* terminal = dynamic_cast<antlr4::tree::TerminalNode*>(child))
+            if (auto* terminal = TreeAs<antlr4::tree::TerminalNode>(child))
             {
                 auto* token = terminal->getSymbol();
                 if (token == nullptr || token->getType() == cflat::kTokenEOF) return;

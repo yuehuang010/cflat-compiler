@@ -43,9 +43,9 @@ std::string ForwardRefScanner::ResolveTupleTypeSpecifier(
             }
         }
         std::string tupleName = MangleGenericInstance(*compiler, "tuple", typeArgs);
-        auto* parentType = dynamic_cast<CFlatParser::TypeSpecifierContext*>(tupleSpec->parent);
+        auto* parentType = RuleAs<CFlatParser::TypeSpecifierContext>(tupleSpec->parent);
         for (auto* parent = tupleSpec->parent; parent != nullptr; parent = parent->parent)
-            if (auto* function = dynamic_cast<CFlatParser::FunctionDefinitionContext*>(parent))
+            if (auto* function = RuleAs<CFlatParser::FunctionDefinitionContext>(parent))
             {
                 const auto localEnumNames = CollectFunctionLocalEnumNames(function);
                 if (parentType != nullptr
@@ -73,13 +73,13 @@ std::string ForwardRefScanner::ResolveTupleTypeSpecifier(
         bool inSignature = false;
         for (antlr4::tree::ParseTree* p = tupleSpec->parent; p != nullptr; p = p->parent)
         {
-            if (dynamic_cast<CFlatParser::ParameterDeclarationContext*>(p) != nullptr
-                || dynamic_cast<CFlatParser::FunctionDefinitionContext*>(p) != nullptr)
+            if (RuleAs<CFlatParser::ParameterDeclarationContext>(p) != nullptr
+                || RuleAs<CFlatParser::FunctionDefinitionContext>(p) != nullptr)
             {
                 inSignature = true;
                 break;
             }
-            if (dynamic_cast<CFlatParser::CompoundStatementContext*>(p) != nullptr) break;
+            if (RuleAs<CFlatParser::CompoundStatementContext>(p) != nullptr) break;
         }
         if (namesUnknownElement && !inSignature)
             return tupleName;
@@ -100,7 +100,7 @@ TupleTypeElementResolveContext ForwardRefScanner::TupleTypeElementContext(
         const std::string namespaceName = compiler->GetCurrentNamespace();
         std::unordered_set<std::string> localTypes;
         for (antlr4::tree::ParseTree* parent = site; parent != nullptr; parent = parent->parent)
-            if (auto* function = dynamic_cast<CFlatParser::FunctionDefinitionContext*>(parent))
+            if (auto* function = RuleAs<CFlatParser::FunctionDefinitionContext>(parent))
             {
                 localTypes = CollectFunctionLocalEnumNames(function);
                 break;
@@ -171,7 +171,7 @@ std::string ForwardRefScanner::ResolveTupleTypeElementSpecifier(
             if (std::string enumName = compiler->ResolveEnumTypeName(base); !enumName.empty())
                 return enumName;
             for (antlr4::tree::ParseTree* parent = typeSpec; parent != nullptr; parent = parent->parent)
-                if (auto* function = dynamic_cast<CFlatParser::FunctionDefinitionContext*>(parent))
+                if (auto* function = RuleAs<CFlatParser::FunctionDefinitionContext>(parent))
                 {
                     if (CollectFunctionLocalEnumNames(function).count(base) != 0) return base;
                     break;
@@ -197,7 +197,7 @@ std::string ForwardRefScanner::ResolveGenericTemplateBaseAtUse(
         };
         auto isLater = [&](const std::string& key)
         {
-            auto* use = dynamic_cast<antlr4::ParserRuleContext*>(useSite);
+            auto* use = TreeAs<antlr4::ParserRuleContext>(useSite);
             auto* definition = definitionFor(key);
             return use != nullptr && use->getStart() != nullptr && definition != nullptr
                 && definition->getStart() != nullptr
@@ -286,7 +286,7 @@ std::string ForwardRefScanner::ResolveGenericTemplateSpellingAtUse(
             if (std::string msg = compiler->UnusableUniqueSpellingError(spelledBase, args); !msg.empty())
                 // The declaration's own rule context (a use site is always inside one).
                 for (auto* node = useSite; node != nullptr; node = node->parent)
-                    if (auto* site = dynamic_cast<antlr4::ParserRuleContext*>(node))
+                    if (auto* site = TreeAs<antlr4::ParserRuleContext>(node))
                     { MainListener::LogErrorContext(compiler, site, msg); break; }
         std::string base = ResolveGenericTemplateBaseAtUse(compiler, spelledBase, useSite, lookupName, refusal);
         if (base.empty() || base == spelledBase)
@@ -314,11 +314,11 @@ bool ForwardRefScanner::IsLocalDeclarationSpecifiers(
 {
         for (auto* parent = declSpecs->parent; parent != nullptr; parent = parent->parent)
         {
-            if (dynamic_cast<CFlatParser::FunctionDefinitionContext*>(parent) != nullptr)
+            if (RuleAs<CFlatParser::FunctionDefinitionContext>(parent) != nullptr)
                 return declSpecs->parent != parent;
-            if (dynamic_cast<CFlatParser::AggregateMemberContext*>(parent) != nullptr)
+            if (RuleAs<CFlatParser::AggregateMemberContext>(parent) != nullptr)
                 return false;
-            if (dynamic_cast<CFlatParser::ParameterDeclarationContext*>(parent) != nullptr)
+            if (RuleAs<CFlatParser::ParameterDeclarationContext>(parent) != nullptr)
                 return false;
         }
         return false;
@@ -852,11 +852,11 @@ LLVMBackend::DeclTypeAndValue ForwardRefScanner::ParseDeclarationSpecifiers(CFla
                 }
                 // Keep this mirror of the MainListener rewrite for parameters and return types.
                 // Struct fields are parsed in the main pass.
-                bool isParameterDecl = dynamic_cast<CFlatParser::ParameterDeclarationContext*>(
+                bool isParameterDecl = RuleAs<CFlatParser::ParameterDeclarationContext>(
                     declSpecs->parent) != nullptr;
                 const bool isReturnDecl =
-                    dynamic_cast<CFlatParser::FunctionDefinitionContext*>(declSpecs->parent) != nullptr
-                    || dynamic_cast<CFlatParser::InterfaceMethodContext*>(declSpecs->parent) != nullptr;
+                    RuleAs<CFlatParser::FunctionDefinitionContext>(declSpecs->parent) != nullptr
+                    || RuleAs<CFlatParser::InterfaceMethodContext>(declSpecs->parent) != nullptr;
                 bool hasExternSpecifier = false;
                 for (auto candidate : declSpecs->declarationSpecifier())
                     if (candidate->storageClassSpecifier() != nullptr
@@ -1024,7 +1024,7 @@ std::vector<LLVMBackend::DeclTypeAndValue> ForwardRefScanner::ParseParameterType
 static bool TupleTypeSpecifierNamesUnknownElement(LLVMBackend* compiler, antlr4::tree::ParseTree* node)
 {
         if (node == nullptr) return false;
-        if (auto* tts = dynamic_cast<CFlatParser::TupleTypeSpecifierContext*>(node); tts != nullptr)
+        if (auto* tts = RuleAs<CFlatParser::TupleTypeSpecifierContext>(node); tts != nullptr)
         {
             if (tts->tupleTypePackEntry() != nullptr) return false;
             for (auto* entry : tts->tupleTypeEntry())
@@ -1072,11 +1072,11 @@ static int IdentityReturnParamIndex(CFlatParser::FunctionDefinitionContext* func
         CFlatParser::PrimaryExpressionContext* primary = nullptr;
         while (primary == nullptr)
         {
-            auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node);
+            auto* rule = TreeAs<antlr4::ParserRuleContext>(node);
             if (rule == nullptr) return -1;
-            if (auto* paren = dynamic_cast<CFlatParser::PrimaryExpressionContext*>(rule); paren != nullptr)
+            if (auto* paren = RuleAs<CFlatParser::PrimaryExpressionContext>(rule); paren != nullptr)
             {
-                if (paren->children.size() != 3 || dynamic_cast<CFlatParser::ExpressionContext*>(paren->children[1]) == nullptr)
+                if (paren->children.size() != 3 || RuleAs<CFlatParser::ExpressionContext>(paren->children[1]) == nullptr)
                     primary = paren;
                 else
                     node = paren->children[1];
@@ -1115,7 +1115,7 @@ void ForwardRefScanner::ScanFunctionDefinition(CFlatParser::FunctionDefinitionCo
             {
                 auto* node = pending.back();
                 pending.pop_back();
-                if (auto* primary = dynamic_cast<CFlatParser::PrimaryExpressionContext*>(node))
+                if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node))
                     if (auto* identifier = primary->genericIdentifier(); identifier != nullptr
                         && identifier->Identifier() != nullptr)
                         namespaceFunctionValueNames_.insert(identifier->Identifier()->getText());
@@ -1300,12 +1300,12 @@ void ForwardRefScanner::ScanFunctionDefinition(CFlatParser::FunctionDefinitionCo
             auto directIdentifier = [](CFlatParser::ExpressionContext* expression) -> std::string {
                 antlr4::tree::ParseTree* node = expression;
                 while (node != nullptr
-                    && dynamic_cast<CFlatParser::UnaryExpressionContext*>(node) == nullptr)
+                    && RuleAs<CFlatParser::UnaryExpressionContext>(node) == nullptr)
                 {
                     if (node->children.size() != 1) return {};
                     node = node->children.front();
                 }
-                auto* unary = dynamic_cast<CFlatParser::UnaryExpressionContext*>(node);
+                auto* unary = RuleAs<CFlatParser::UnaryExpressionContext>(node);
                 if (unary == nullptr || unary->unaryOperator() != nullptr
                     || unary->postfixExpression() == nullptr
                     || unary->postfixExpression()->children.size() != 1)
@@ -1328,13 +1328,13 @@ void ForwardRefScanner::ScanFunctionDefinition(CFlatParser::FunctionDefinitionCo
                 for (antlr4::tree::ParseTree* ancestor = loop->parent;
                      ancestor != nullptr && ancestor != func; ancestor = ancestor->parent)
                 {
-                    if (auto* lambda = dynamic_cast<CFlatParser::LambdaExpressionContext*>(ancestor))
+                    if (auto* lambda = RuleAs<CFlatParser::LambdaExpressionContext>(ancestor))
                         if (lambda->lambdaParamList() != nullptr)
                             for (auto* param : lambda->lambdaParamList()->lambdaParam())
                                 if (param->Identifier() != nullptr
                                     && param->Identifier()->getText() == parameterName)
                                     return false;
-                    if (auto* compound = dynamic_cast<CFlatParser::CompoundStatementContext*>(ancestor))
+                    if (auto* compound = RuleAs<CFlatParser::CompoundStatementContext>(ancestor))
                     {
                         auto* items = compound->blockItemList();
                         const size_t itemCount = items != nullptr ? items->blockItem().size() : 0;
@@ -1358,7 +1358,7 @@ void ForwardRefScanner::ScanFunctionDefinition(CFlatParser::FunctionDefinitionCo
                                     return false;
                         }
                     }
-                    if (auto* parentLoop = dynamic_cast<CFlatParser::IterationStatementContext*>(ancestor))
+                    if (auto* parentLoop = RuleAs<CFlatParser::IterationStatementContext>(ancestor))
                     {
                         if (parentLoop->In() != nullptr && parentLoop->Identifier() != nullptr
                             && parentLoop->Identifier()->getText() == parameterName
@@ -1383,7 +1383,7 @@ void ForwardRefScanner::ScanFunctionDefinition(CFlatParser::FunctionDefinitionCo
             };
             auto scanLoops = [&](auto&& self, antlr4::tree::ParseTree* node) -> void {
                 if (node == nullptr) return;
-                if (auto* loop = dynamic_cast<CFlatParser::IterationStatementContext*>(node);
+                if (auto* loop = RuleAs<CFlatParser::IterationStatementContext>(node);
                     loop != nullptr && loop->In() != nullptr && loop->expression() != nullptr)
                 {
                     const std::string collection = directIdentifier(loop->expression());
@@ -1877,44 +1877,6 @@ void ForwardRefScanner::FinalizeViewFieldMoveInference()
     }
 }
 
-namespace
-{
-// Rule index per context class. CFlat.g4 has no labeled alternatives, so one
-// index names exactly one generated class; the scan avoids dynamic_cast.
-template <class Ctx> struct RuleIndexOf;
-#define CFLAT_RULE_INDEX_OF(Ctx, Rule) \
-    template <> struct RuleIndexOf<CFlatParser::Ctx> \
-    { static constexpr size_t value = CFlatParser::Rule; }
-CFLAT_RULE_INDEX_OF(ExpectErrorDeclarationContext, RuleExpectErrorDeclaration);
-CFLAT_RULE_INDEX_OF(FunctionDefinitionContext, RuleFunctionDefinition);
-CFLAT_RULE_INDEX_OF(AggregateMemberContext, RuleAggregateMember);
-CFLAT_RULE_INDEX_OF(DeclarationContext, RuleDeclaration);
-CFLAT_RULE_INDEX_OF(CastExpressionContext, RuleCastExpression);
-CFLAT_RULE_INDEX_OF(PostfixExpressionContext, RulePostfixExpression);
-CFLAT_RULE_INDEX_OF(NewExpressionContext, RuleNewExpression);
-CFLAT_RULE_INDEX_OF(PrimaryExpressionContext, RulePrimaryExpression);
-CFLAT_RULE_INDEX_OF(MemberNameTokenContext, RuleMemberNameToken);
-CFLAT_RULE_INDEX_OF(NamespaceDefinitionContext, RuleNamespaceDefinition);
-CFLAT_RULE_INDEX_OF(JumpStatementContext, RuleJumpStatement);
-CFLAT_RULE_INDEX_OF(LambdaExpressionContext, RuleLambdaExpression);
-CFLAT_RULE_INDEX_OF(CompoundStatementContext, RuleCompoundStatement);
-CFLAT_RULE_INDEX_OF(IterationStatementContext, RuleIterationStatement);
-CFLAT_RULE_INDEX_OF(StructDefinitionContext, RuleStructDefinition);
-CFLAT_RULE_INDEX_OF(ClassDefinitionContext, RuleClassDefinition);
-CFLAT_RULE_INDEX_OF(AssignmentExpressionContext, RuleAssignmentExpression);
-CFLAT_RULE_INDEX_OF(InitDeclaratorContext, RuleInitDeclarator);
-#undef CFLAT_RULE_INDEX_OF
-
-// Same result as dynamic_cast<Ctx*>(node) for CFlat rule contexts.
-template <class Ctx>
-Ctx* AsRule(antlr4::tree::ParseTree* node)
-{
-    if (node == nullptr || !antlr4::RuleContext::is(*node)) return nullptr;
-    return static_cast<const antlr4::RuleContext*>(node)->getRuleIndex()
-        == RuleIndexOf<Ctx>::value ? static_cast<Ctx*>(node) : nullptr;
-}
-} // namespace
-
 LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitializerStores(
         CFlatParser::TranslationUnitContext* tu, bool allowUnresolvedGlobals)
 {
@@ -1973,11 +1935,11 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
     };
     auto collectGlobalNames = [&](auto&& self, antlr4::tree::ParseTree* node) -> void {
         if (node == nullptr
-            || AsRule<CFlatParser::ExpectErrorDeclarationContext>(node) != nullptr
-            || AsRule<CFlatParser::FunctionDefinitionContext>(node) != nullptr
-            || AsRule<CFlatParser::AggregateMemberContext>(node) != nullptr)
+            || RuleAs<CFlatParser::ExpectErrorDeclarationContext>(node) != nullptr
+            || RuleAs<CFlatParser::FunctionDefinitionContext>(node) != nullptr
+            || RuleAs<CFlatParser::AggregateMemberContext>(node) != nullptr)
             return;
-        if (auto* declaration = AsRule<CFlatParser::DeclarationContext>(node))
+        if (auto* declaration = RuleAs<CFlatParser::DeclarationContext>(node))
         {
             auto* list = declaration->initDeclaratorList();
             if (list != nullptr)
@@ -2033,7 +1995,7 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
         bool wantMember = false;
         for (size_t i = 1; i < postfix->children.size(); ++i)
         {
-            auto* terminal = dynamic_cast<antlr4::tree::TerminalNode*>(postfix->children[i]);
+            auto* terminal = TreeAs<antlr4::tree::TerminalNode>(postfix->children[i]);
             if (terminal != nullptr)
             {
                 const std::string token = terminal->getText();
@@ -2045,7 +2007,7 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
                 else return {};
                 continue;
             }
-            if (auto* member = AsRule<CFlatParser::MemberNameTokenContext>(postfix->children[i]))
+            if (auto* member = RuleAs<CFlatParser::MemberNameTokenContext>(postfix->children[i]))
             {
                 if (!wantMember) return {};
                 path += "." + member->getText();
@@ -2060,7 +2022,7 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
         bool found = false;
         auto visit = [&](auto&& self, antlr4::tree::ParseTree* node) -> void {
             if (node == nullptr || found) return;
-            if (auto* cast = AsRule<CFlatParser::CastExpressionContext>(node);
+            if (auto* cast = RuleAs<CFlatParser::CastExpressionContext>(node);
                 cast != nullptr && cast->castTypeName() != nullptr
                 && cast->castTypeName()->abstractDeclarator() != nullptr)
             {
@@ -2081,7 +2043,7 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
         bool found = false;
         auto visit = [&](auto&& self, antlr4::tree::ParseTree* node) -> void {
             if (node == nullptr || found) return;
-            if (auto* postfix = AsRule<CFlatParser::PostfixExpressionContext>(node);
+            if (auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(node);
                 postfix != nullptr && !postfix->LeftParen().empty())
                 found = true;
             for (antlr4::tree::ParseTree* child : node->children) self(self, child);
@@ -2093,7 +2055,7 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
         bool found = false;
         auto visit = [&](auto&& self, antlr4::tree::ParseTree* node) -> void {
             if (node == nullptr || found) return;
-            if (auto* allocation = AsRule<CFlatParser::NewExpressionContext>(node);
+            if (auto* allocation = RuleAs<CFlatParser::NewExpressionContext>(node);
                 allocation != nullptr && allocation->LeftBracket() != nullptr)
                 found = true;
             for (antlr4::tree::ParseTree* child : node->children) self(self, child);
@@ -2105,12 +2067,12 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
         -> CFlatParser::PrimaryExpressionContext* {
         auto* node = expression;
         while (node != nullptr
-            && AsRule<CFlatParser::PrimaryExpressionContext>(node) == nullptr)
+            && RuleAs<CFlatParser::PrimaryExpressionContext>(node) == nullptr)
         {
             if (node->children.size() != 1) return nullptr;
             node = node->children.front();
         }
-        return AsRule<CFlatParser::PrimaryExpressionContext>(node);
+        return RuleAs<CFlatParser::PrimaryExpressionContext>(node);
     };
     auto simpleIdentifierExpression = [&](antlr4::tree::ParseTree* expression) -> std::string {
         auto* primary = simplePrimaryExpression(expression);
@@ -2124,12 +2086,12 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
     auto simpleMemberPathExpression = [&](antlr4::tree::ParseTree* expression) -> std::string {
         auto* node = expression;
         while (node != nullptr
-            && AsRule<CFlatParser::PostfixExpressionContext>(node) == nullptr)
+            && RuleAs<CFlatParser::PostfixExpressionContext>(node) == nullptr)
         {
             if (node->children.size() != 1) return {};
             node = node->children.front();
         }
-        auto* postfix = AsRule<CFlatParser::PostfixExpressionContext>(node);
+        auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(node);
         if (postfix == nullptr || postfix->primaryExpression() == nullptr
             || postfix->primaryExpression()->children.size() != 1
             || postfix->primaryExpression()->genericIdentifier() == nullptr
@@ -2140,14 +2102,14 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
         bool wantMember = false;
         for (size_t i = 1; i < postfix->children.size(); ++i)
         {
-            if (auto* terminal = dynamic_cast<antlr4::tree::TerminalNode*>(postfix->children[i]))
+            if (auto* terminal = TreeAs<antlr4::tree::TerminalNode>(postfix->children[i]))
             {
                 if (wantMember || (terminal->getText() != "." && terminal->getText() != "->"))
                     return {};
                 wantMember = true;
                 continue;
             }
-            if (auto* member = AsRule<CFlatParser::MemberNameTokenContext>(postfix->children[i]))
+            if (auto* member = RuleAs<CFlatParser::MemberNameTokenContext>(postfix->children[i]))
             {
                 if (!wantMember) return {};
                 path += "." + member->getText();
@@ -2167,7 +2129,7 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
         std::vector<std::vector<std::string>> parts;
         for (auto* parent = node != nullptr ? node->parent : nullptr;
              parent != nullptr; parent = parent->parent)
-            if (auto* scope = AsRule<CFlatParser::NamespaceDefinitionContext>(parent))
+            if (auto* scope = RuleAs<CFlatParser::NamespaceDefinitionContext>(parent))
             {
                 std::vector<std::string> names;
                 for (auto* identifier : scope->Identifier())
@@ -2186,7 +2148,7 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
     std::unordered_map<std::string, bool> knownArrayViewReturnFunctions;
     auto collectKnownViewReturns = [&](auto&& self, antlr4::tree::ParseTree* node) -> void {
         if (node == nullptr) return;
-        if (auto* function = AsRule<CFlatParser::FunctionDefinitionContext>(node))
+        if (auto* function = RuleAs<CFlatParser::FunctionDefinitionContext>(node))
         {
             if (function->compoundStatement() == nullptr) return;
             const std::string rawName = getFunctionName(function, compilerLLVM);
@@ -2212,7 +2174,7 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
                 && !containsCallExpression(function->compoundStatement());
             auto inspectReturns = [&](auto&& inspect, antlr4::tree::ParseTree* body) -> void {
                 if (body == nullptr) return;
-                if (auto* jump = AsRule<CFlatParser::JumpStatementContext>(body);
+                if (auto* jump = RuleAs<CFlatParser::JumpStatementContext>(body);
                     jump != nullptr && jump->Return() != nullptr)
                 {
                     sawReturn = true;
@@ -2274,13 +2236,13 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
         for (antlr4::tree::ParseTree* ancestor = assignment->parent;
              ancestor != nullptr && ancestor != function; ancestor = ancestor->parent)
         {
-            if (auto* lambda = AsRule<CFlatParser::LambdaExpressionContext>(ancestor))
+            if (auto* lambda = RuleAs<CFlatParser::LambdaExpressionContext>(ancestor))
                 if (lambda->lambdaParamList() != nullptr)
                     for (auto* parameter : lambda->lambdaParamList()->lambdaParam())
                         if (parameter->Identifier() != nullptr
                             && parameter->Identifier()->getText() == name)
                             return true;
-            if (auto* compound = AsRule<CFlatParser::CompoundStatementContext>(ancestor))
+            if (auto* compound = RuleAs<CFlatParser::CompoundStatementContext>(ancestor))
             {
                 auto scope = compoundScopes.find(compound);
                 if (scope != compoundScopes.end())
@@ -2293,7 +2255,7 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
                         return true;
                 }
             }
-            if (auto* loop = AsRule<CFlatParser::IterationStatementContext>(ancestor))
+            if (auto* loop = RuleAs<CFlatParser::IterationStatementContext>(ancestor))
             {
                 if (loop->In() != nullptr && loop->Identifier() != nullptr
                     && loop->Identifier()->getText() == name
@@ -2330,13 +2292,13 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
         for (antlr4::tree::ParseTree* ancestor = assignment->parent;
              ancestor != nullptr && ancestor != function; ancestor = ancestor->parent)
         {
-            if (auto* lambda = AsRule<CFlatParser::LambdaExpressionContext>(ancestor))
+            if (auto* lambda = RuleAs<CFlatParser::LambdaExpressionContext>(ancestor))
                 if (lambda->lambdaParamList() != nullptr)
                     for (auto* parameter : lambda->lambdaParamList()->lambdaParam())
                         if (parameter->Identifier() != nullptr
                             && parameter->Identifier()->getText() == name)
                             return {};
-            if (auto* compound = AsRule<CFlatParser::CompoundStatementContext>(ancestor))
+            if (auto* compound = RuleAs<CFlatParser::CompoundStatementContext>(ancestor))
             {
                 auto scope = compoundScopes.find(compound);
                 if (scope != compoundScopes.end())
@@ -2353,7 +2315,7 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
                     }
                 }
             }
-            if (auto* loop = AsRule<CFlatParser::IterationStatementContext>(ancestor))
+            if (auto* loop = RuleAs<CFlatParser::IterationStatementContext>(ancestor))
             {
                 if (loop->In() != nullptr && loop->Identifier() != nullptr
                     && loop->Identifier()->getText() == name
@@ -2388,13 +2350,13 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
         for (antlr4::tree::ParseTree* ancestor = site; ancestor != nullptr && ancestor != function;
              ancestor = ancestor->parent)
         {
-            if (auto* lambda = AsRule<CFlatParser::LambdaExpressionContext>(ancestor))
+            if (auto* lambda = RuleAs<CFlatParser::LambdaExpressionContext>(ancestor))
                 if (lambda->lambdaParamList() != nullptr)
                     for (auto* parameter : lambda->lambdaParamList()->lambdaParam())
                         if (parameter->Identifier() != nullptr
                             && parameter->Identifier()->getText() == name)
                             return LocalBinding{ nullptr, true };
-            if (auto* compound = AsRule<CFlatParser::CompoundStatementContext>(ancestor))
+            if (auto* compound = RuleAs<CFlatParser::CompoundStatementContext>(ancestor))
             {
                 auto scope = compoundScopes.find(compound);
                 if (scope != compoundScopes.end())
@@ -2411,7 +2373,7 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
                     }
                 }
             }
-            if (auto* loop = AsRule<CFlatParser::IterationStatementContext>(ancestor))
+            if (auto* loop = RuleAs<CFlatParser::IterationStatementContext>(ancestor))
                 if (loop->In() != nullptr && loop->Identifier() != nullptr
                     && loop->Identifier()->getText() == name && loop->statement() != nullptr
                     && isWithin(site, loop->statement()))
@@ -2439,13 +2401,13 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
             for (antlr4::tree::ParseTree* owner = function->parent;
                  owner != nullptr; owner = owner->parent)
             {
-                if (auto* definition = AsRule<CFlatParser::StructDefinitionContext>(owner))
+                if (auto* definition = RuleAs<CFlatParser::StructDefinitionContext>(owner))
                 {
                     CollectFieldNames(definition, implicitThisFields);
                     implicitThisType = getDirectDeclName(definition->directDeclarator());
                     break;
                 }
-                if (auto* definition = AsRule<CFlatParser::ClassDefinitionContext>(owner))
+                if (auto* definition = RuleAs<CFlatParser::ClassDefinitionContext>(owner))
                 {
                     CollectFieldNames(definition, implicitThisFields);
                     implicitThisType = getDirectDeclName(definition->directDeclarator());
@@ -2458,7 +2420,7 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
         std::vector<CFlatParser::AssignmentExpressionContext*> candidateAssignments;
         auto collectCandidates = [&](auto&& self, antlr4::tree::ParseTree* node) -> void {
             if (node == nullptr) return;
-            if (auto* declaration = AsRule<CFlatParser::DeclarationContext>(node))
+            if (auto* declaration = RuleAs<CFlatParser::DeclarationContext>(node))
             {
                 bool isStatic = false;
                 if (auto* specs = declaration->declarationSpecifiers())
@@ -2478,7 +2440,7 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
                                 if (isStatic) candidateStatics.insert(std::move(name));
                             }
             }
-            if (auto* assignment = AsRule<CFlatParser::AssignmentExpressionContext>(node);
+            if (auto* assignment = RuleAs<CFlatParser::AssignmentExpressionContext>(node);
                 assignment != nullptr && assignment->assignmentOperator() != nullptr)
                 candidateAssignments.push_back(assignment);
             for (antlr4::tree::ParseTree* child : node->children) self(self, child);
@@ -2542,7 +2504,7 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
         CompoundScopeTable compoundScopes;
         auto indexCompoundScopes = [&](auto&& self, antlr4::tree::ParseTree* node) -> void {
             if (node == nullptr) return;
-            if (auto* compound = AsRule<CFlatParser::CompoundStatementContext>(node))
+            if (auto* compound = RuleAs<CFlatParser::CompoundStatementContext>(node))
             {
                 CompoundScopeInfo info;
                 auto* items = compound->blockItemList();
@@ -2551,9 +2513,9 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
                     auto mapItemNodes = [&](auto&& mapSelf, antlr4::tree::ParseTree* child,
                                             size_t itemIndex) -> void {
                         if (child == nullptr) return;
-                        if (AsRule<CFlatParser::AssignmentExpressionContext>(child) != nullptr
-                            || AsRule<CFlatParser::InitDeclaratorContext>(child) != nullptr
-                            || AsRule<CFlatParser::PostfixExpressionContext>(child) != nullptr)
+                        if (RuleAs<CFlatParser::AssignmentExpressionContext>(child) != nullptr
+                            || RuleAs<CFlatParser::InitDeclaratorContext>(child) != nullptr
+                            || RuleAs<CFlatParser::PostfixExpressionContext>(child) != nullptr)
                             info.ItemIndex.try_emplace(child, itemIndex);
                         for (antlr4::tree::ParseTree* descendant : child->children)
                             mapSelf(mapSelf, descendant, itemIndex);
@@ -2618,12 +2580,12 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
             -> std::optional<bool> {
             auto* node = expression;
             while (node != nullptr
-                && AsRule<CFlatParser::PostfixExpressionContext>(node) == nullptr)
+                && RuleAs<CFlatParser::PostfixExpressionContext>(node) == nullptr)
             {
                 if (node->children.size() != 1) return std::nullopt;
                 node = node->children.front();
             }
-            auto* call = AsRule<CFlatParser::PostfixExpressionContext>(node);
+            auto* call = RuleAs<CFlatParser::PostfixExpressionContext>(node);
             if (call == nullptr || call->LeftParen().size() != 1
                 || call->primaryExpression() == nullptr)
                 return std::nullopt;
@@ -2639,10 +2601,10 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
                 && primary->genericIdentifier() != nullptr
                 && primary->genericIdentifier()->Identifier() != nullptr
                 && primary->genericIdentifier()->genericTypeParameters() == nullptr
-                && dynamic_cast<antlr4::tree::TerminalNode*>(call->children[1]) != nullptr
+                && TreeAs<antlr4::tree::TerminalNode>(call->children[1]) != nullptr
                 && (call->children[1]->getText() == "."
                     || call->children[1]->getText() == "->")
-                && AsRule<CFlatParser::MemberNameTokenContext>(call->children[2]) != nullptr
+                && RuleAs<CFlatParser::MemberNameTokenContext>(call->children[2]) != nullptr
                 && call->children[3]->getText() == "(")
             {
                 calleeName = call->children[2]->getText();
@@ -2684,7 +2646,7 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
                 if (auto cached = unknownCallResults.find(node);
                     cached != unknownCallResults.end()) return cached->second;
                 bool unknown = false;
-                if (auto* postfix = AsRule<CFlatParser::PostfixExpressionContext>(node);
+                if (auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(node);
                     postfix != nullptr && !postfix->LeftParen().empty())
                 {
                     const auto known = directCallHasKnownLength(postfix);
@@ -2700,7 +2662,7 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
         auto assignmentAfterReturn = [&](CFlatParser::AssignmentExpressionContext* assignment) {
             for (antlr4::tree::ParseTree* ancestor = assignment->parent;
                  ancestor != nullptr && ancestor != function; ancestor = ancestor->parent)
-                if (auto* compound = AsRule<CFlatParser::CompoundStatementContext>(ancestor))
+                if (auto* compound = RuleAs<CFlatParser::CompoundStatementContext>(ancestor))
                 {
                     auto scope = compoundScopes.find(compound);
                     if (scope == compoundScopes.end()) continue;
@@ -2715,7 +2677,7 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
         std::vector<std::pair<const void*, const void*>> localCopyEdges;
         auto collectLocalUnknowns = [&](auto&& self, antlr4::tree::ParseTree* node) -> void {
             if (node == nullptr) return;
-            if (auto* declaration = AsRule<CFlatParser::DeclarationContext>(node);
+            if (auto* declaration = RuleAs<CFlatParser::DeclarationContext>(node);
                 declaration != nullptr && declaration->initDeclaratorList() != nullptr)
                 for (auto* init : declaration->initDeclaratorList()->initDeclarator())
                     if (init->initializer() != nullptr
@@ -2750,7 +2712,7 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
                                 unknownLocalViews.insert(init->getStart());
                         }
                     }
-            if (auto* assignment = AsRule<CFlatParser::AssignmentExpressionContext>(node);
+            if (auto* assignment = RuleAs<CFlatParser::AssignmentExpressionContext>(node);
                 assignment != nullptr && assignment->assignmentOperator() != nullptr
                 && !assignmentAfterReturn(assignment)
                 && assignment->assignmentOperator()->getStart()->getType() == CFlatParser::Assign)
@@ -2800,7 +2762,7 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
 
         auto visit = [&](auto&& self, antlr4::tree::ParseTree* node) -> void {
             if (node == nullptr) return;
-            if (auto* assignment = AsRule<CFlatParser::AssignmentExpressionContext>(node);
+            if (auto* assignment = RuleAs<CFlatParser::AssignmentExpressionContext>(node);
                 assignment != nullptr && assignment->assignmentOperator() != nullptr)
             {
                 if (assignmentAfterReturn(assignment))
@@ -2981,7 +2943,7 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
 
     auto visit = [&](auto&& self, antlr4::tree::ParseTree* node) -> void {
         if (node == nullptr) return;
-        if (auto* function = AsRule<CFlatParser::FunctionDefinitionContext>(node))
+        if (auto* function = RuleAs<CFlatParser::FunctionDefinitionContext>(node))
         {
             scanFunction(function);
             return;
@@ -3214,7 +3176,7 @@ void ForwardRefScanner::ValidateIsolatedIntegralPointerCasts(antlr4::tree::Parse
         return;
     std::unordered_set<std::string> integralNames;
     auto collectIntegralNames = [&](auto&& self, antlr4::tree::ParseTree* node) -> void {
-        if (auto* declaration = dynamic_cast<CFlatParser::DeclarationContext*>(node))
+        if (auto* declaration = RuleAs<CFlatParser::DeclarationContext>(node))
         {
             auto* specs = declaration->declarationSpecifiers();
             std::string typeName;
@@ -3234,7 +3196,7 @@ void ForwardRefScanner::ValidateIsolatedIntegralPointerCasts(antlr4::tree::Parse
                         if (init->declarator())
                             integralNames.insert(getDirectDeclName(init->declarator()->directDeclarator()));
         }
-        if (auto* parameter = dynamic_cast<CFlatParser::ParameterDeclarationContext*>(node))
+        if (auto* parameter = RuleAs<CFlatParser::ParameterDeclarationContext>(node))
         {
             auto* specs = parameter->declarationSpecifiers();
             std::string typeName;
@@ -3256,7 +3218,7 @@ void ForwardRefScanner::ValidateIsolatedIntegralPointerCasts(antlr4::tree::Parse
     };
     collectIntegralNames(collectIntegralNames, tree);
     auto validateCasts = [&](auto&& self, antlr4::tree::ParseTree* node) -> void {
-        if (auto* cast = dynamic_cast<CFlatParser::CastExpressionContext*>(node))
+        if (auto* cast = RuleAs<CFlatParser::CastExpressionContext>(node))
         {
         auto* castTypeName = cast->castTypeName();
         auto* targetDecl = castTypeName ? castTypeName->abstractDeclarator() : nullptr;
@@ -3265,7 +3227,7 @@ void ForwardRefScanner::ValidateIsolatedIntegralPointerCasts(antlr4::tree::Parse
         bool sourceIntegral = cast->castExpression() != nullptr
             && ScannerFoldIfConst(cast->castExpression()).has_value();
         if (!sourceIntegral && cast->castExpression() != nullptr)
-            if (auto* sourceCast = dynamic_cast<CFlatParser::CastExpressionContext*>(cast->castExpression());
+            if (auto* sourceCast = RuleAs<CFlatParser::CastExpressionContext>(cast->castExpression());
                 sourceCast != nullptr && sourceCast->castTypeName() != nullptr)
             {
                 LLVMBackend::TypeAndValue source;
@@ -3305,7 +3267,7 @@ void ForwardRefScanner::ValidateIsolatedIntegralPointerCasts(antlr4::tree::Parse
 void ForwardRefScanner::PreRegisterRenameAliases(antlr4::RuleContext* ctx) {
         for (auto* child : ctx->children)
         {
-            auto* ruleCtx = dynamic_cast<antlr4::RuleContext*>(child);
+            auto* ruleCtx = TreeAs<antlr4::RuleContext>(child);
             if (ruleCtx == nullptr) continue;
             switch (ruleCtx->getRuleIndex())
             {
@@ -3911,7 +3873,7 @@ int ForwardRefScanner::ScannerDecideIfConst(CFlatParser::ExpressionContext* expr
 void ForwardRefScanner::CollectGenericTemplateDeclsIfConst(CFlatParser::IfConstDeclarationContext* ctx, bool certain,
                                             bool ifConstUnfoldable, const std::string& ns) {
         RequireRecursiveWalkHeadroom(compilerLLVM,
-            dynamic_cast<antlr4::ParserRuleContext*>(ctx));
+            TreeAs<antlr4::ParserRuleContext>(ctx));
         int decision = ScannerDecideIfConst(ctx->expression());
         if (auto recorded = compilerLLVM->GetSourceOrderedIfConstDecision(ctx))
             decision = *recorded;
@@ -3938,7 +3900,7 @@ void ForwardRefScanner::CollectGenericTemplateDeclsIfConstMember(CFlatParser::If
                                                  bool ifConstUnfoldable, const std::string& ns,
                                                  const std::string& typePath, bool unkeyable) {
         RequireRecursiveWalkHeadroom(compilerLLVM,
-            dynamic_cast<antlr4::ParserRuleContext*>(ctx));
+            TreeAs<antlr4::ParserRuleContext>(ctx));
         int decision = ScannerDecideIfConst(ctx->expression());
         auto ifBlocks = ctx->ifConstMemberBlock();
         if (ifBlocks.empty()) return;
@@ -3995,7 +3957,7 @@ void ForwardRefScanner::CollectGenericTemplateDecls(antlr4::RuleContext* ctx, bo
         };
         for (auto* child : ctx->children)
         {
-            auto* ruleCtx = dynamic_cast<antlr4::RuleContext*>(child);
+            auto* ruleCtx = TreeAs<antlr4::RuleContext>(child);
             if (!ruleCtx) continue;
             switch (ruleCtx->getRuleIndex())
             {
@@ -4040,7 +4002,7 @@ void ForwardRefScanner::CollectGenericTemplateDecls(antlr4::RuleContext* ctx, bo
                     {
                         bool insideFunction = false;
                         for (auto* parent = ruleCtx->parent; parent != nullptr; parent = parent->parent)
-                            if (dynamic_cast<CFlatParser::FunctionDefinitionContext*>(parent) != nullptr)
+                            if (RuleAs<CFlatParser::FunctionDefinitionContext>(parent) != nullptr)
                             {
                                 insideFunction = true;
                                 break;
@@ -4258,14 +4220,14 @@ void ForwardRefScanner::PreRegisterCppStructNames(antlr4::RuleContext* ctx)
             else if (auto* str = ext->structDefinition()) visitStruct(str, ns);
             else if (auto* cls = ext->classDefinition()) visitClass(cls, ns);
         };
-        if (auto* tu = dynamic_cast<CFlatParser::TranslationUnitContext*>(ctx))
+        if (auto* tu = RuleAs<CFlatParser::TranslationUnitContext>(ctx))
             for (auto* ext : tu->externalDeclaration()) visitExternal(ext, {});
 }
 
 void ForwardRefScanner::ScanGenericTypeUses(antlr4::RuleContext* ctx,
                                             const std::unordered_set<std::string>* localEnumNames) {
         RequireRecursiveWalkHeadroom(compilerLLVM,
-            dynamic_cast<antlr4::ParserRuleContext*>(ctx));
+            TreeAs<antlr4::ParserRuleContext>(ctx));
         struct ScanScope
         {
             unsigned& depth;
@@ -4274,7 +4236,7 @@ void ForwardRefScanner::ScanGenericTypeUses(antlr4::RuleContext* ctx,
         } scanScope(genericTypeUseScanDepth_);
         for (auto* child : ctx->children)
         {
-            auto* ruleCtx = dynamic_cast<antlr4::RuleContext*>(child);
+            auto* ruleCtx = TreeAs<antlr4::RuleContext>(child);
             if (!ruleCtx) continue;
 
             auto tryPreDeclare = [&](const std::string& spelledBase, CFlatParser::GenericTypeParametersContext* genericParams)
@@ -4383,7 +4345,7 @@ void ForwardRefScanner::ScanGenericTypeUses(antlr4::RuleContext* ctx,
             {
                 // Statement-level `if const`: the taken arm splices into the body frame like `#if`;
                 // scan the dead arm separately so its aliases cannot affect later type uses.
-                auto* sel = dynamic_cast<CFlatParser::SelectionStatementContext*>(ruleCtx);
+                auto* sel = RuleAs<CFlatParser::SelectionStatementContext>(ruleCtx);
                 if (sel != nullptr && sel->If() != nullptr && sel->Const() != nullptr)
                 {
                     int decision = ScannerDecideIfConst(sel->expression());
@@ -4504,12 +4466,12 @@ void ForwardRefScanner::ScanGenericTypeUses(antlr4::RuleContext* ctx,
                     std::string qualified = primary->getText();
                     for (size_t i = 1; i + 1 < postfix->children.size(); i += 2)
                     {
-                        auto* dot = dynamic_cast<antlr4::tree::TerminalNode*>(postfix->children[i]);
-                        auto* member = dynamic_cast<CFlatParser::MemberNameTokenContext*>(postfix->children[i + 1]);
+                        auto* dot = TreeAs<antlr4::tree::TerminalNode>(postfix->children[i]);
+                        auto* member = RuleAs<CFlatParser::MemberNameTokenContext>(postfix->children[i + 1]);
                         if (dot == nullptr || member == nullptr || dot->getText() != ".") break;
                         qualified += "." + member->getText();
                         if (i + 2 < postfix->children.size())
-                            if (auto* params = dynamic_cast<CFlatParser::GenericTypeParametersContext*>(postfix->children[i + 2]))
+                            if (auto* params = RuleAs<CFlatParser::GenericTypeParametersContext>(postfix->children[i + 2]))
                             {
                                 auto* c = Compiler(params);
                                 const std::string resolvedBase = c->ResolveGenericTemplateBase(qualified);
@@ -5568,15 +5530,15 @@ void ForwardRefScanner::ScanNamespace(CFlatParser::NamespaceDefinitionContext* c
 
 void ForwardRefScanner::PrepareWinrtClasses(antlr4::RuleContext* ctx, const std::string& namespaceName)
 {
-        if (auto* context = dynamic_cast<antlr4::ParserRuleContext*>(ctx))
+        if (auto* context = TreeAs<antlr4::ParserRuleContext>(ctx))
             RequireRecursiveWalkHeadroom(compilerLLVM, context);
-        if (auto* tu = dynamic_cast<CFlatParser::TranslationUnitContext*>(ctx))
+        if (auto* tu = RuleAs<CFlatParser::TranslationUnitContext>(ctx))
         {
             for (auto* decl : tu->externalDeclaration())
                 PrepareWinrtClasses(decl, namespaceName);
             return;
         }
-        if (auto* ext = dynamic_cast<CFlatParser::ExternalDeclarationContext*>(ctx))
+        if (auto* ext = RuleAs<CFlatParser::ExternalDeclarationContext>(ctx))
         {
             if (auto* ns = ext->namespaceDefinition())
             {
@@ -5593,7 +5555,7 @@ void ForwardRefScanner::PrepareWinrtClasses(antlr4::RuleContext* ctx, const std:
                 PrepareWinrtClasses(str, namespaceName);
             return;
         }
-        if (auto* cls = dynamic_cast<CFlatParser::ClassDefinitionContext*>(ctx))
+        if (auto* cls = RuleAs<CFlatParser::ClassDefinitionContext>(ctx))
         {
             std::string typeName = cls->directDeclarator()->getText();
             if (!namespaceName.empty()) typeName = namespaceName + "." + typeName;
@@ -5624,7 +5586,7 @@ void ForwardRefScanner::PrepareWinrtClasses(antlr4::RuleContext* ctx, const std:
                 PrepareWinrtClasses(nested, typeName);
             return;
         }
-        if (auto* str = dynamic_cast<CFlatParser::StructDefinitionContext*>(ctx))
+        if (auto* str = RuleAs<CFlatParser::StructDefinitionContext>(ctx))
         {
             std::string typeName = str->directDeclarator()->getText();
             if (!namespaceName.empty()) typeName = namespaceName + "." + typeName;
@@ -5726,8 +5688,8 @@ std::string ForwardRefScanner::ResolveMemberTypeSpecifier(CFlatParser::MemberTyp
                             outerTemplate = it->second;
                         else
                             outerTemplate = compiler->MaterializeGenericStruct(resolvedBase);
-                        auto* outerStruct = dynamic_cast<CFlatParser::StructDefinitionContext*>(outerTemplate);
-                        auto* outerClass = dynamic_cast<CFlatParser::ClassDefinitionContext*>(outerTemplate);
+                        auto* outerStruct = RuleAs<CFlatParser::StructDefinitionContext>(outerTemplate);
+                        auto* outerClass = RuleAs<CFlatParser::ClassDefinitionContext>(outerTemplate);
                         CFlatParser::StructDefinitionContext* nestedStruct = nullptr;
                         CFlatParser::ClassDefinitionContext* nestedClass = nullptr;
                         if (outerStruct != nullptr)
@@ -5812,8 +5774,8 @@ bool ForwardRefScanner::ScanTemplateAggregateAliases(const std::string& owner, c
             templateCtx = sd;
         else
             templateCtx = compiler->MaterializeGenericClass(base);
-        auto* structCtx = dynamic_cast<CFlatParser::StructDefinitionContext*>(templateCtx);
-        auto* classCtx = dynamic_cast<CFlatParser::ClassDefinitionContext*>(templateCtx);
+        auto* structCtx = RuleAs<CFlatParser::StructDefinitionContext>(templateCtx);
+        auto* classCtx = RuleAs<CFlatParser::ClassDefinitionContext>(templateCtx);
         if (structCtx == nullptr && classCtx == nullptr) return false;
         auto* generic = structCtx != nullptr ? structCtx->genericTypeParameters()
                                              : classCtx->genericTypeParameters();

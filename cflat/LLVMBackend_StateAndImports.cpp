@@ -910,6 +910,7 @@ void LLVMBackend::RegisterLocalNamespaceAlias(const std::string& alias, const st
 void LLVMBackend::RegisterEnumBackingType(const std::string& enumName, const std::string& backingType)
 {
         enumBackingTypes[enumName] = backingType;
+        enumLeafNames_.emplace(LeafName(enumName));
     }
 
 void LLVMBackend::RegisterScopedEnumType(const std::string& enumName)
@@ -1282,7 +1283,7 @@ bool ParseEnumLiteralMagnitude(const std::string& raw, llvm::APInt& out)
 void CollectEnumTerminals(antlr4::tree::ParseTree* node,
                           std::vector<antlr4::tree::TerminalNode*>& out)
 {
-    if (auto* t = dynamic_cast<antlr4::tree::TerminalNode*>(node)) { out.push_back(t); return; }
+    if (auto* t = TreeAs<antlr4::tree::TerminalNode>(node)) { out.push_back(t); return; }
     for (auto* c : node->children) CollectEnumTerminals(c, out);
 }
 
@@ -1497,6 +1498,21 @@ void LLVMBackend::RegisterEnumSpecifier(CFlatParser::EnumSpecifierContext* ctx,
 std::string LLVMBackend::ResolveEnumTypeName(const std::string& spelled) const
 {
         if (spelled.empty()) return {};
+        if (!enumLeafNames_.contains(LeafName(spelled)))
+        {
+            // No probe of `spelled` itself can match; replay only the alias hops and the final
+            // probe below (ResolveTypeAlias can materialize a C++ typedef, so the calls stay).
+            if (const std::string aliased = ResolveTypeAlias(spelled); aliased != spelled)
+            {
+                if (std::string enumKey = FirstVisibleScopedKey(aliased,
+                        [this](const std::string& c) { return enumBackingTypes.count(c) != 0; },
+                        ScopedLookupOptions{ .PrefixDottedNames = true });
+                    !enumKey.empty())
+                    return enumKey;
+                (void)ResolveTypeAlias(aliased);
+            }
+            return enumBackingTypes.count(spelled) != 0 ? spelled : std::string();
+        }
         for (auto it = activeLocalEnumScopes_.rbegin(); it != activeLocalEnumScopes_.rend(); ++it)
         {
             const std::string local = *it + "." + spelled;
@@ -2353,6 +2369,19 @@ static void PruneAgedCxxCacheResidue(const std::filesystem::path& versionDir)
     std::error_code ec;
     const auto now = fs::file_time_type::clock::now();
     constexpr auto requestAge = std::chrono::hours(24 * 30);
+    // The scan stats every entry (1.5 s per compile at 100k entries on Windows), and its
+    // 30-day cutoff moves by a day between scans: run it once a day per folder (stamp file).
+    const fs::path stamp = versionDir / ".residue-prune";
+    const auto lastScan = fs::last_write_time(stamp, ec);
+    if (!ec && lastScan <= now && now - lastScan < std::chrono::hours(24)) return;
+    ec.clear();
+    if (!fs::is_directory(versionDir, ec) || ec) return;
+    {
+        std::ofstream touch(stamp, std::ios::binary | std::ios::trunc);
+        if (!touch) return;
+    }
+    fs::last_write_time(stamp, now, ec);
+    ec.clear();
     fs::directory_iterator it(versionDir, ec), end;
     if (ec) return;
     for (; it != end; it.increment(ec))
@@ -2367,7 +2396,8 @@ static void PruneAgedCxxCacheResidue(const std::filesystem::path& versionDir)
         if (!request && !sigbase && !companion) continue;
         std::error_code te;
         if (!it->is_regular_file(te) || te) continue;
-        const auto written = fs::last_write_time(path, te);
+        // The entry's cached time: Windows fills it from the directory listing, no extra stat.
+        const auto written = it->last_write_time(te);
         if (te || now - written < requestAge) continue;
         if (request)
         {

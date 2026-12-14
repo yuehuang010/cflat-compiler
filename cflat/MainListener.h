@@ -635,14 +635,14 @@ static void WalkLexicalBindings(antlr4::tree::ParseTree* use, const std::string&
          node = node->parent)
     {
         auto* parent = node->parent;
-        if (auto* lambda = dynamic_cast<CFlatParser::LambdaExpressionContext*>(parent);
+        if (auto* lambda = RuleAs<CFlatParser::LambdaExpressionContext>(parent);
             lambda != nullptr && LexicalLambdaHasParameter(lambda, name))
             if (visit(LexicalBindingEvent{ LexicalBindingEventKind::LambdaParameter })) return;
-        if (auto* arm = dynamic_cast<CFlatParser::LabeledStatementContext*>(parent);
+        if (auto* arm = RuleAs<CFlatParser::LabeledStatementContext>(parent);
             arm != nullptr && arm->typeSpecifier() != nullptr && arm->Identifier() != nullptr
             && node == arm->statement() && arm->Identifier()->getText() == name)
             if (visit(LexicalBindingEvent{ LexicalBindingEventKind::CaseBinding })) return;
-        if (auto* loop = dynamic_cast<CFlatParser::IterationStatementContext*>(parent))
+        if (auto* loop = RuleAs<CFlatParser::IterationStatementContext>(parent))
         {
             if (loop->In() != nullptr && node == loop->statement() && loop->Identifier() != nullptr
                 && loop->Identifier()->getText() == name)
@@ -663,17 +663,17 @@ static void WalkLexicalBindings(antlr4::tree::ParseTree* use, const std::string&
                     }
                 }
         }
-        if (auto* fn = dynamic_cast<CFlatParser::FunctionDefinitionContext*>(parent))
+        if (auto* fn = RuleAs<CFlatParser::FunctionDefinitionContext>(parent))
         {
             if (LexicalFunctionHasParameter(fn, name))
                 if (visit(LexicalBindingEvent{ LexicalBindingEventKind::FunctionParameter })) return;
             if (LexicalGenericParamNamed(fn->genericTypeParameters(), name))
                 if (visit(LexicalBindingEvent{ LexicalBindingEventKind::GenericParameter })) return;
         }
-        if (auto* sd = dynamic_cast<CFlatParser::StructDefinitionContext*>(parent))
+        if (auto* sd = RuleAs<CFlatParser::StructDefinitionContext>(parent))
             if (LexicalGenericParamNamed(sd->genericTypeParameters(), name))
                 if (visit(LexicalBindingEvent{ LexicalBindingEventKind::GenericParameter })) return;
-        if (auto* list = dynamic_cast<CFlatParser::BlockItemListContext*>(parent))
+        if (auto* list = RuleAs<CFlatParser::BlockItemListContext>(parent))
         {
             const auto binding = FindLexicalBlockBinding(list, node, name);
             if (binding.Kind != LexicalBlockBindingKind::None)
@@ -1266,7 +1266,7 @@ std::vector<CFlatParser::BaseSpecifierContext*> BaseClauseIdentifiers(CFlatParse
 template <typename TCtx>
 inline bool IsGeneratedCppStruct(TCtx* ctx)
 {
-    if (dynamic_cast<CFlatParser::StructDefinitionContext*>(ctx) == nullptr) return false;
+    if (RuleAs<CFlatParser::StructDefinitionContext>(ctx) == nullptr) return false;
     const auto annotations = ExtractAnnotations(ctx->annotationList());
     return !BaseClauseIdentifiers(ctx).empty()
         || std::any_of(annotations.begin(), annotations.end(),
@@ -1515,9 +1515,9 @@ inline Ctx* AsRuleCtx(antlr4::tree::ParseTree* node)
 inline bool IsStatementIfConstArm(antlr4::tree::ParseTree* compound)
 {
     auto* statement = compound != nullptr
-        ? dynamic_cast<CFlatParser::StatementContext*>(compound->parent) : nullptr;
+        ? RuleAs<CFlatParser::StatementContext>(compound->parent) : nullptr;
     auto* selection = statement != nullptr
-        ? dynamic_cast<CFlatParser::SelectionStatementContext*>(statement->parent) : nullptr;
+        ? RuleAs<CFlatParser::SelectionStatementContext>(statement->parent) : nullptr;
     return selection != nullptr && selection->If() != nullptr && selection->Const() != nullptr;
 }
 
@@ -1694,6 +1694,23 @@ void SetPointerBorrowReturnSummaries(
     bool returnsGlobal, bool returnsParameter, int singleParameterIndex,
     bool returnsInferredOwned = false, bool returnsFreshOnly = false);
 
+/*
+ * While one is alive on this thread, ReturnsInferredOwned finds a callee's definitions through a
+ * per-parse-tree name index built once (one tree walk) instead of walking the whole tree per
+ * returned call. Lives for one LLVMBackend::Compile, during which every tree it indexes stays
+ * alive and unchanged; the outermost scope owns the index.
+ */
+class FunctionDefinitionIndexScope
+{
+public:
+    FunctionDefinitionIndexScope();
+    ~FunctionDefinitionIndexScope();
+    FunctionDefinitionIndexScope(const FunctionDefinitionIndexScope&) = delete;
+    FunctionDefinitionIndexScope& operator=(const FunctionDefinitionIndexScope&) = delete;
+    struct Index;
+private:
+    std::unique_ptr<Index> owned_;
+};
 // Inferred ownership of a plain pointer return (see the definition).
 bool ReturnsInferredOwned(CFlatParser::FunctionDefinitionContext* func,
                           const std::vector<LLVMBackend::TypeAndValue>& allParams,
@@ -1929,13 +1946,13 @@ private:
 
     static bool Is(antlr4::tree::ParseTree* node, size_t rule)
     {
-        auto* ctx = dynamic_cast<antlr4::ParserRuleContext*>(node);
+        auto* ctx = TreeAs<antlr4::ParserRuleContext>(node);
         return ctx != nullptr && ctx->getRuleIndex() == rule;
     }
     static antlr4::tree::TerminalNode* Terminal(antlr4::tree::ParseTree* node)
     {
         return node != nullptr && node->getTreeType() == antlr4::tree::ParseTreeType::TERMINAL
-            ? dynamic_cast<antlr4::tree::TerminalNode*>(node) : nullptr;
+            ? TreeAs<antlr4::tree::TerminalNode>(node) : nullptr;
     }
 
     static void Step(Value& v, const std::string& step)
@@ -1987,13 +2004,13 @@ private:
         Value none;
         while (node != nullptr)
         {
-            auto* ctx = dynamic_cast<antlr4::ParserRuleContext*>(node);
+            auto* ctx = TreeAs<antlr4::ParserRuleContext>(node);
             if (ctx == nullptr) return none;
             const size_t rule = ctx->getRuleIndex();
             if (rule == CFlatParser::RulePostfixExpression) return Postfix(ctx, nullptr);
             if (rule == CFlatParser::RuleUnaryExpression && ctx->children.size() == 2)
             {
-                auto* op = dynamic_cast<CFlatParser::UnaryOperatorContext*>(ctx->children[0]);
+                auto* op = RuleAs<CFlatParser::UnaryOperatorContext>(ctx->children[0]);
                 if (op == nullptr) return none;
                 Value inner = Of(ctx->children[1]);
                 if (!inner.Ok) return none;
@@ -2088,7 +2105,7 @@ private:
             {
                 CFlatParser::ArgumentExpressionListContext* args = nullptr;
                 if (i + 1 < children.size())
-                    args = dynamic_cast<CFlatParser::ArgumentExpressionListContext*>(children[i + 1]);
+                    args = RuleAs<CFlatParser::ArgumentExpressionListContext>(children[i + 1]);
                 if (record != nullptr) RecordCall(primary, bareName, calleeName, member, beforeMember, args, term);
                 // A call on the receiver: its result may be an alias / pointer into it.
                 v = Value{};
@@ -2119,7 +2136,7 @@ private:
     // The postfix expression a single-child chain reduces to.
     static antlr4::ParserRuleContext* PostfixOf(antlr4::tree::ParseTree* node)
     {
-        while (auto* ctx = dynamic_cast<antlr4::ParserRuleContext*>(node))
+        while (auto* ctx = TreeAs<antlr4::ParserRuleContext>(node))
         {
             if (ctx->getRuleIndex() == CFlatParser::RulePostfixExpression) return ctx;
             if (ctx->children.size() != 1) return nullptr;
@@ -2279,7 +2296,7 @@ private:
      */
     void Walk(antlr4::tree::ParseTree* node)
     {
-        auto* ctx = dynamic_cast<antlr4::ParserRuleContext*>(node);
+        auto* ctx = TreeAs<antlr4::ParserRuleContext>(node);
         if (ctx == nullptr) return;
         const size_t rule = ctx->getRuleIndex();
         if (rule != CFlatParser::RuleCompoundStatement && rule != CFlatParser::RuleIterationStatement)
@@ -2460,7 +2477,7 @@ private:
     void RecordReturn(antlr4::tree::ParseTree* expr)
     {
         antlr4::tree::ParseTree* node = expr;
-        while (auto* ctx = dynamic_cast<antlr4::ParserRuleContext*>(node))
+        while (auto* ctx = TreeAs<antlr4::ParserRuleContext>(node))
         {
             if (ctx->getRuleIndex() == CFlatParser::RuleConditionalExpression && ctx->children.size() == 5)
             {
@@ -2495,7 +2512,7 @@ private:
         else
         {
             node = expr;
-            while (auto* ctx = dynamic_cast<antlr4::ParserRuleContext*>(node))
+            while (auto* ctx = TreeAs<antlr4::ParserRuleContext>(node))
             {
                 if (ctx->getRuleIndex() == CFlatParser::RuleNewExpression) { r.Kind = 1; break; }
                 if (ctx->getRuleIndex() == CFlatParser::RulePrimaryExpression)
@@ -2705,7 +2722,7 @@ void ScanInterfaceDefinition(CFlatParser::InterfaceDefinitionContext* ctx,
         std::string typeName = baseTypeName;
         if (!namespaceName.empty())
             typeName = namespaceName + "." + typeName;
-        const bool isStructDefinition = dynamic_cast<CFlatParser::StructDefinitionContext*>(ctx) != nullptr;
+        const bool isStructDefinition = RuleAs<CFlatParser::StructDefinitionContext>(ctx) != nullptr;
         const auto baseClauses = BaseClauseIdentifiers(ctx);
         const bool isCppStruct = IsGeneratedCppStruct(ctx);
         if (isCppStruct) compiler->RegisterCppStructName(typeName);
@@ -3747,7 +3764,7 @@ private:
                     inInitializer = true;
                     break;
                 }
-                if (dynamic_cast<CFlatParser::LambdaExpressionContext*>(node) != nullptr)
+                if (RuleAs<CFlatParser::LambdaExpressionContext>(node) != nullptr)
                     inLambda = true;
             }
             const bool sameFunction = it->Function == backend->currentFunction;
@@ -3770,7 +3787,7 @@ private:
     const PendingCallVisibleLocal* FindPendingInitializerReadLocal(
         LLVMBackend* backend, const std::string& name, antlr4::tree::ParseTree* use) const
     {
-        while (use != nullptr && dynamic_cast<antlr4::ParserRuleContext*>(use) == nullptr) use = use->parent;
+        while (use != nullptr && TreeAs<antlr4::ParserRuleContext>(use) == nullptr) use = use->parent;
         return FindPendingCallVisibleLocal(backend, name, use, true);
     }
     struct PendingCallVisibleLocalScope

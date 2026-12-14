@@ -210,6 +210,7 @@ void LLVMBackend::RegisterTypeAlias(const std::string& alias, const std::string&
             return;
         }
         RegisterScopedName(typeAliases, alias, target);
+        NoteTypeAliasKey(alias);   // the scoped key keeps alias's last segment
         RegisterScopedName(typeAliasConstMasks, alias, constMask);
     }
 
@@ -230,7 +231,9 @@ std::string LLVMBackend::ResolveTypeAlias(const std::string& name) const
             auto it = frame.typeAliases.find(name);
             if (it != frame.typeAliases.end()) return it->second;
         }
-        if (const std::string* found = FindFirstVisibleScoped(typeAliases, name)) return *found;
+        // A leaf no typeAliases key has cannot match any scoped candidate of `name`.
+        if (typeAliasLeafNames_.contains(LeafName(name)))
+            if (const std::string* found = FindFirstVisibleScoped(typeAliases, name)) return *found;
         if (!cxxLazyGlobalTypedefs_.empty() && cxxLazyGlobalTypedefs_.count(name) != 0
             && const_cast<LLVMBackend*>(this)->MaterializeCxxGlobalTypedef(name))
             if (const std::string* found = FindFirstVisibleScoped(typeAliases, name)) return *found;

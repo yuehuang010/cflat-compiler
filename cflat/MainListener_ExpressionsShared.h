@@ -489,27 +489,27 @@ inline std::string_view MirrorRelationSpelling(std::string_view op)
 }
 inline bool IsBinaryExpressionRuleWithOperator(antlr4::tree::ParseTree* node)
 {
-    if (auto* p = dynamic_cast<CFlatParser::MultiplicativeExpressionContext*>(node))
+    if (auto* p = RuleAs<CFlatParser::MultiplicativeExpressionContext>(node))
         return p->castExpression().size() > 1;
-    if (auto* p = dynamic_cast<CFlatParser::AdditiveExpressionContext*>(node))
+    if (auto* p = RuleAs<CFlatParser::AdditiveExpressionContext>(node))
         return p->multiplicativeExpression().size() > 1;
-    if (auto* p = dynamic_cast<CFlatParser::ShiftExpressionContext*>(node))
+    if (auto* p = RuleAs<CFlatParser::ShiftExpressionContext>(node))
         return p->additiveExpression().size() > 1;
-    if (auto* p = dynamic_cast<CFlatParser::SpaceshipExpressionContext*>(node))
+    if (auto* p = RuleAs<CFlatParser::SpaceshipExpressionContext>(node))
         return p->shiftExpression().size() > 1;
-    if (auto* p = dynamic_cast<CFlatParser::RelationalExpressionContext*>(node))
+    if (auto* p = RuleAs<CFlatParser::RelationalExpressionContext>(node))
         return p->spaceshipExpression().size() > 1;
-    if (auto* p = dynamic_cast<CFlatParser::EqualityExpressionContext*>(node))
+    if (auto* p = RuleAs<CFlatParser::EqualityExpressionContext>(node))
         return p->typeCheckExpression().size() > 1;
-    if (auto* p = dynamic_cast<CFlatParser::AndExpressionContext*>(node))
+    if (auto* p = RuleAs<CFlatParser::AndExpressionContext>(node))
         return p->equalityExpression().size() > 1;
-    if (auto* p = dynamic_cast<CFlatParser::ExclusiveOrExpressionContext*>(node))
+    if (auto* p = RuleAs<CFlatParser::ExclusiveOrExpressionContext>(node))
         return p->andExpression().size() > 1;
-    if (auto* p = dynamic_cast<CFlatParser::InclusiveOrExpressionContext*>(node))
+    if (auto* p = RuleAs<CFlatParser::InclusiveOrExpressionContext>(node))
         return p->exclusiveOrExpression().size() > 1;
-    if (auto* p = dynamic_cast<CFlatParser::LogicalAndExpressionContext*>(node))
+    if (auto* p = RuleAs<CFlatParser::LogicalAndExpressionContext>(node))
         return p->inclusiveOrExpression().size() > 1;
-    if (auto* p = dynamic_cast<CFlatParser::LogicalOrExpressionContext*>(node))
+    if (auto* p = RuleAs<CFlatParser::LogicalOrExpressionContext>(node))
         return p->logicalAndExpression().size() > 1;
     return false;
 }
@@ -540,10 +540,10 @@ inline bool TernaryIsBinaryOperand(CFlatParser::ConditionalExpressionContext* ct
     {
         // A postfix suffix consumes the ternary before any surrounding built-in operator sees it;
         // only a bare parenthesized ternary is an operand of that operator.
-        if (auto* postfix = dynamic_cast<CFlatParser::PostfixExpressionContext*>(parent))
+        if (auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(parent))
             if (postfix->children.size() > 1) return false;
         if (IsBinaryExpressionRuleWithOperator(parent)) return true;
-        if (auto* assignment = dynamic_cast<CFlatParser::AssignmentExpressionContext*>(parent))
+        if (auto* assignment = RuleAs<CFlatParser::AssignmentExpressionContext>(parent))
             if (HasAssignmentOperator(assignment)) return true;
     }
     return false;
@@ -555,20 +555,20 @@ inline bool TernaryIsAddressOperand(CFlatParser::ConditionalExpressionContext* c
          node != nullptr; from = node, node = node->parent)
     {
         // `unaryOperator castExpression` is the two-child form; a one-child unary is a pass-through.
-        if (auto* unary = dynamic_cast<CFlatParser::UnaryExpressionContext*>(node);
+        if (auto* unary = RuleAs<CFlatParser::UnaryExpressionContext>(node);
             unary != nullptr && unary->children.size() == 2)
             return unary->children[0]->getText() == "&";
-        if (auto* primary = dynamic_cast<CFlatParser::PrimaryExpressionContext*>(node);
+        if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node);
             primary != nullptr && primary->children.size() == 3 && primary->expression() != nullptr)
             continue;
-        if (auto* cond = dynamic_cast<CFlatParser::ConditionalExpressionContext*>(node);
+        if (auto* cond = RuleAs<CFlatParser::ConditionalExpressionContext>(node);
             cond != nullptr && cond->children.size() > 1)
         {
             // Only a `?:` arm passes the address on; its condition (children[0]) yields a bool.
             if (cond->Question() == nullptr || cond->children[0] == from) return false;
             continue;
         }
-        auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node);
+        auto* rule = TreeAs<antlr4::ParserRuleContext>(node);
         if (rule == nullptr || rule->children.size() != 1) return false;
     }
     return false;
@@ -581,24 +581,24 @@ inline bool TernaryIsAssignmentTarget(CFlatParser::ConditionalExpressionContext*
     for (antlr4::tree::ParseTree* node = ctx != nullptr ? ctx->parent : nullptr;
          node != nullptr; from = node, node = node->parent)
     {
-        if (auto* assignment = dynamic_cast<CFlatParser::AssignmentExpressionContext*>(node))
+        if (auto* assignment = RuleAs<CFlatParser::AssignmentExpressionContext>(node))
         {
             if (!HasAssignmentOperator(assignment)) continue;
             return assignment->unaryExpression() == from;
         }
-        if (auto* postfix = dynamic_cast<CFlatParser::PostfixExpressionContext*>(node);
+        if (auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(node);
             postfix != nullptr && postfix->children.size() > 1)
         {
-            auto* op = dynamic_cast<antlr4::tree::TerminalNode*>(postfix->children.back());
+            auto* op = TreeAs<antlr4::tree::TerminalNode>(postfix->children.back());
             return postfix->children[0] == from && op != nullptr
                 && (op->getSymbol()->getType() == CFlatParser::PlusPlus
                     || op->getSymbol()->getType() == CFlatParser::MinusMinus)
                 && postfix->children.size() == 2;
         }
-        if (auto* primary = dynamic_cast<CFlatParser::PrimaryExpressionContext*>(node);
+        if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node);
             primary != nullptr && primary->expression() != nullptr && primary->LeftParen() != nullptr)
             continue;
-        auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node);
+        auto* rule = TreeAs<antlr4::ParserRuleContext>(node);
         if (rule == nullptr || rule->children.size() != 1) return false;
     }
     return false;
@@ -612,7 +612,7 @@ inline bool TernaryIsAssignmentTargetLhs(CFlatParser::ConditionalExpressionConte
     for (antlr4::tree::ParseTree* node = ctx != nullptr ? ctx->parent : nullptr;
          node != nullptr; from = node, node = node->parent)
     {
-        if (auto* assignment = dynamic_cast<CFlatParser::AssignmentExpressionContext*>(node))
+        if (auto* assignment = RuleAs<CFlatParser::AssignmentExpressionContext>(node))
         {
             if (!HasAssignmentOperator(assignment)) continue;
             if (assignment->unaryExpression() != from || assignment->assignmentOperator() == nullptr) return false;
@@ -620,16 +620,16 @@ inline bool TernaryIsAssignmentTargetLhs(CFlatParser::ConditionalExpressionConte
                 *compoundOut = assignment->assignmentOperator()->getStart()->getType() != CFlatParser::Assign;
             return true;
         }
-        if (auto* primary = dynamic_cast<CFlatParser::PrimaryExpressionContext*>(node);
+        if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node);
             primary != nullptr && primary->expression() != nullptr && primary->LeftParen() != nullptr)
             continue;
-        if (auto* cond = dynamic_cast<CFlatParser::ConditionalExpressionContext*>(node);
+        if (auto* cond = RuleAs<CFlatParser::ConditionalExpressionContext>(node);
             cond != nullptr && cond->children.size() > 1)
         {
             if (cond->Question() == nullptr || cond->children[0] == from) return false;
             continue;
         }
-        auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node);
+        auto* rule = TreeAs<antlr4::ParserRuleContext>(node);
         if (rule == nullptr || rule->children.size() != 1) return false;
     }
     return false;
@@ -640,27 +640,27 @@ inline bool TernaryIsMemberReceiver(CFlatParser::ConditionalExpressionContext* c
     for (antlr4::tree::ParseTree* node = ctx != nullptr ? ctx->parent : nullptr;
          node != nullptr; from = node, node = node->parent)
     {
-        if (auto* postfix = dynamic_cast<CFlatParser::PostfixExpressionContext*>(node))
+        if (auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(node))
         {
             // A one-child postfix is a pass-through (a parenthesized arm's own postfix node).
             if (postfix->children.size() > 1)
             {
-                auto* op = dynamic_cast<antlr4::tree::TerminalNode*>(postfix->children[1]);
+                auto* op = TreeAs<antlr4::tree::TerminalNode>(postfix->children[1]);
                 return postfix->children[0] == from && op != nullptr
                     && op->getSymbol()->getType() == CFlatParser::Dot;
             }
             continue;
         }
-        if (auto* primary = dynamic_cast<CFlatParser::PrimaryExpressionContext*>(node);
+        if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node);
             primary != nullptr && primary->children.size() == 3 && primary->expression() != nullptr)
             continue;
-        if (auto* cond = dynamic_cast<CFlatParser::ConditionalExpressionContext*>(node);
+        if (auto* cond = RuleAs<CFlatParser::ConditionalExpressionContext>(node);
             cond != nullptr && cond->children.size() > 1)
         {
             if (cond->Question() == nullptr || cond->children[0] == from) return false;
             continue;
         }
-        auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node);
+        auto* rule = TreeAs<antlr4::ParserRuleContext>(node);
         if (rule == nullptr || rule->children.size() != 1) return false;
     }
     return false;
@@ -679,13 +679,13 @@ inline bool TernaryMemberReceiverIsAssignmentTarget(
             return false;
         for (size_t i = 1; i < postfix->children.size();)
         {
-            auto* op = dynamic_cast<antlr4::tree::TerminalNode*>(postfix->children[i]);
+            auto* op = TreeAs<antlr4::tree::TerminalNode>(postfix->children[i]);
             if (op == nullptr) return false;
             const size_t token = op->getSymbol()->getType();
             if (token == CFlatParser::Dot)
             {
                 if (i + 1 >= postfix->children.size()) return false;
-                auto* member = dynamic_cast<CFlatParser::MemberNameTokenContext*>(postfix->children[i + 1]);
+                auto* member = RuleAs<CFlatParser::MemberNameTokenContext>(postfix->children[i + 1]);
                 if (member == nullptr || currentType.Pointer || currentType.PointerDepth != 0
                     || currentType.IsArrayView || currentType.ConstArraySize != 0
                     || currentType.AliasArraySize != 0)
@@ -701,9 +701,9 @@ inline bool TernaryMemberReceiverIsAssignmentTarget(
             if (token == CFlatParser::LeftBracket)
             {
                 if (i + 2 >= postfix->children.size()
-                    || dynamic_cast<CFlatParser::ExpressionContext*>(postfix->children[i + 1]) == nullptr)
+                    || RuleAs<CFlatParser::ExpressionContext>(postfix->children[i + 1]) == nullptr)
                     return false;
-                auto* close = dynamic_cast<antlr4::tree::TerminalNode*>(postfix->children[i + 2]);
+                auto* close = TreeAs<antlr4::tree::TerminalNode>(postfix->children[i + 2]);
                 if (close == nullptr || close->getSymbol()->getType() != CFlatParser::RightBracket
                     || currentType.IsArrayView || currentType.IsFlexibleArrayMember
                     || (currentType.ConstArraySize == 0 && currentType.AliasArraySize == 0))
@@ -735,11 +735,11 @@ inline bool TernaryMemberReceiverIsAssignmentTarget(
     for (antlr4::tree::ParseTree* node = ctx != nullptr ? ctx->parent : nullptr;
          node != nullptr; from = node, node = node->parent)
     {
-        if (auto* postfix = dynamic_cast<CFlatParser::PostfixExpressionContext*>(node))
+        if (auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(node))
         {
             if (postfix->children.size() > 1)
             {
-                auto* op = dynamic_cast<antlr4::tree::TerminalNode*>(postfix->children[1]);
+                auto* op = TreeAs<antlr4::tree::TerminalNode>(postfix->children[1]);
                 if (postfix->children[0] != from || op == nullptr
                     || op->getSymbol()->getType() != CFlatParser::Dot
                     || !advancePostfix(postfix, from))
@@ -749,16 +749,16 @@ inline bool TernaryMemberReceiverIsAssignmentTarget(
             }
             continue;
         }
-        if (auto* primary = dynamic_cast<CFlatParser::PrimaryExpressionContext*>(node);
+        if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node);
             primary != nullptr && primary->children.size() == 3 && primary->expression() != nullptr)
             continue;
-        if (auto* cond = dynamic_cast<CFlatParser::ConditionalExpressionContext*>(node);
+        if (auto* cond = RuleAs<CFlatParser::ConditionalExpressionContext>(node);
             cond != nullptr && cond->children.size() > 1)
         {
             if (cond->Question() == nullptr || cond->children[0] == from) return false;
             continue;
         }
-        auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node);
+        auto* rule = TreeAs<antlr4::ParserRuleContext>(node);
         if (rule == nullptr || rule->children.size() != 1) return false;
     }
     if (memberPostfix == nullptr) return false;
@@ -767,18 +767,18 @@ inline bool TernaryMemberReceiverIsAssignmentTarget(
     for (antlr4::tree::ParseTree* node = memberPostfix->parent;
          node != nullptr; from = node, node = node->parent)
     {
-        if (auto* assignment = dynamic_cast<CFlatParser::AssignmentExpressionContext*>(node);
+        if (auto* assignment = RuleAs<CFlatParser::AssignmentExpressionContext>(node);
             assignment != nullptr && HasAssignmentOperator(assignment))
             return assignment->unaryExpression() == from;
-        if (auto* postfix = dynamic_cast<CFlatParser::PostfixExpressionContext*>(node))
+        if (auto* postfix = RuleAs<CFlatParser::PostfixExpressionContext>(node))
         {
             if (postfix->children.size() > 1 && !advancePostfix(postfix, from)) return false;
             continue;
         }
-        if (auto* primary = dynamic_cast<CFlatParser::PrimaryExpressionContext*>(node);
+        if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(node);
             primary != nullptr && primary->expression() != nullptr && primary->LeftParen() != nullptr)
             continue;
-        auto* rule = dynamic_cast<antlr4::ParserRuleContext*>(node);
+        auto* rule = TreeAs<antlr4::ParserRuleContext>(node);
         if (rule == nullptr || rule->children.size() != 1) return false;
     }
     return false;
@@ -786,7 +786,7 @@ inline bool TernaryMemberReceiverIsAssignmentTarget(
 inline bool ParseTreeContainsTernary(antlr4::tree::ParseTree* node)
 {
     if (node == nullptr) return false;
-    if (auto* conditional = dynamic_cast<CFlatParser::ConditionalExpressionContext*>(node))
+    if (auto* conditional = RuleAs<CFlatParser::ConditionalExpressionContext>(node))
         if (conditional->Question() != nullptr) return true;
     for (auto* child : node->children)
         if (ParseTreeContainsTernary(child)) return true;
@@ -794,7 +794,7 @@ inline bool ParseTreeContainsTernary(antlr4::tree::ParseTree* node)
 }
 inline bool ParseTreeContainsDefault(antlr4::tree::ParseTree* node)
 {
-    if (auto* terminal = dynamic_cast<antlr4::tree::TerminalNode*>(node))
+    if (auto* terminal = TreeAs<antlr4::tree::TerminalNode>(node))
         return terminal->getSymbol()->getType() == CFlatParser::Default;
     if (node == nullptr) return false;
     for (auto* child : node->children)
@@ -806,33 +806,33 @@ inline bool IsParenthesizedBinaryOperandShape(antlr4::ParserRuleContext* ctx)
     bool sawParens = false;
     for (antlr4::tree::ParseTree* node = ctx->parent; node != nullptr; node = node->parent)
     {
-        if (dynamic_cast<CFlatParser::MultiplicativeExpressionContext*>(node) != nullptr
-            || dynamic_cast<CFlatParser::AdditiveExpressionContext*>(node) != nullptr
-            || dynamic_cast<CFlatParser::ShiftExpressionContext*>(node) != nullptr
-            || dynamic_cast<CFlatParser::SpaceshipExpressionContext*>(node) != nullptr
-            || dynamic_cast<CFlatParser::RelationalExpressionContext*>(node) != nullptr
-            || dynamic_cast<CFlatParser::EqualityExpressionContext*>(node) != nullptr
-            || dynamic_cast<CFlatParser::AndExpressionContext*>(node) != nullptr
-            || dynamic_cast<CFlatParser::ExclusiveOrExpressionContext*>(node) != nullptr
-            || dynamic_cast<CFlatParser::InclusiveOrExpressionContext*>(node) != nullptr)
+        if (RuleAs<CFlatParser::MultiplicativeExpressionContext>(node) != nullptr
+            || RuleAs<CFlatParser::AdditiveExpressionContext>(node) != nullptr
+            || RuleAs<CFlatParser::ShiftExpressionContext>(node) != nullptr
+            || RuleAs<CFlatParser::SpaceshipExpressionContext>(node) != nullptr
+            || RuleAs<CFlatParser::RelationalExpressionContext>(node) != nullptr
+            || RuleAs<CFlatParser::EqualityExpressionContext>(node) != nullptr
+            || RuleAs<CFlatParser::AndExpressionContext>(node) != nullptr
+            || RuleAs<CFlatParser::ExclusiveOrExpressionContext>(node) != nullptr
+            || RuleAs<CFlatParser::InclusiveOrExpressionContext>(node) != nullptr)
         {
             if (node->children.size() > 1) return sawParens;
             continue;
         }
-        if (auto* unary = dynamic_cast<CFlatParser::UnaryExpressionContext*>(node);
+        if (auto* unary = RuleAs<CFlatParser::UnaryExpressionContext>(node);
             unary != nullptr && unary->children.size() == 2)
         {
             // `unaryOperator castExpression`: only operators that route to overloads.
-            auto* op = dynamic_cast<CFlatParser::UnaryOperatorContext*>(unary->children[0]);
+            auto* op = RuleAs<CFlatParser::UnaryOperatorContext>(unary->children[0]);
             if (op == nullptr) return false;
             const std::string text = op->getText();
             return sawParens && (text == "-" || text == "+" || text == "~" || text == "!"
                 || text == "*");
         }
-        if (dynamic_cast<CFlatParser::PrimaryExpressionContext*>(node) != nullptr)
+        if (RuleAs<CFlatParser::PrimaryExpressionContext>(node) != nullptr)
         {
             auto* open = node->children.size() == 3
-                ? dynamic_cast<antlr4::tree::TerminalNode*>(node->children[0]) : nullptr;
+                ? TreeAs<antlr4::tree::TerminalNode>(node->children[0]) : nullptr;
             if (open == nullptr || open->getSymbol()->getType() != CFlatParser::LeftParen)
                 return false;
             sawParens = true;
@@ -876,13 +876,13 @@ inline std::string UnrelatedPointerJoinDiagnostic(
 }
 inline CFlatParser::ConditionalExpressionContext* ArmTernaryThroughParens(
         antlr4::tree::ParseTree* node) {
-        if (auto* cond = dynamic_cast<CFlatParser::ConditionalExpressionContext*>(node);
+        if (auto* cond = RuleAs<CFlatParser::ConditionalExpressionContext>(node);
             cond != nullptr && cond->Question() != nullptr)
             return cond;
-        auto* ctx = dynamic_cast<antlr4::ParserRuleContext*>(node);
+        auto* ctx = TreeAs<antlr4::ParserRuleContext>(node);
         if (ctx == nullptr) return nullptr;
         if (ctx->children.size() == 1) return ArmTernaryThroughParens(ctx->children[0]);
-        if (auto* primary = dynamic_cast<CFlatParser::PrimaryExpressionContext*>(ctx);
+        if (auto* primary = RuleAs<CFlatParser::PrimaryExpressionContext>(ctx);
             primary != nullptr && primary->expression() != nullptr && primary->children.size() == 3
             && primary->children[0]->getText() == "(")
             return ArmTernaryThroughParens(primary->expression());

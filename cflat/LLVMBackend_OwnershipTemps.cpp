@@ -4999,8 +4999,6 @@ void LLVMBackend::DropRetainedJoinArmPtrTemps(llvm::Value* callResult,
         // A derived argument (&(new T)->v) is followed to its temp only once the callee's body is
         // complete: a later-declared callee keeps the deferred answer of the return flush (T234).
         const bool bodyProven = callee == nullptr || FunctionBodyIsComplete(callee);
-        const FunctionSymbol* calleeSymbol = callee != nullptr
-            ? FindSymbolForFunction(callee) : nullptr;
         // A call in a `return` operand of a pointer-returning function keeps the return flush's own
         // deferral (T234): gating its temp here would race that answer. Elsewhere it gates like a void one.
         const bool inReturnOperand = returnOperandFunction_ != nullptr
@@ -5008,6 +5006,11 @@ void LLVMBackend::DropRetainedJoinArmPtrTemps(llvm::Value* callResult,
             && TypeHoldsPointer(returnOperandFunction_->getReturnType());
         const bool gateSite = !inReturnOperand || callee == nullptr
             || callee->getReturnType()->isVoidTy();
+        // The symbol only feeds the two later-body cases below; FindSymbolForFunction scans the
+        // whole function table, so a call into a finished CFlat body skips it.
+        const bool needsSymbol = callee != nullptr && ((!bodyProven && gateSite)
+            || (callee->isDeclaration() && callee->hasName() && !callee->isVarArg()));
+        const FunctionSymbol* calleeSymbol = needsSymbol ? FindSymbolForFunction(callee) : nullptr;
         // A CFlat function declared ahead of its body: an llvm declaration, not a C prototype.
         const bool cflatLaterBody = callee != nullptr && !bodyProven && calleeSymbol != nullptr
             && gateSite && !calleeSymbol->IsCxx
@@ -11832,6 +11835,22 @@ void LLVMBackend::DropValue(const NamedVariable& namedVar)
         }
     }
 
+/*
+ * True only where DropValue returns before emitting anything: its leading early returns, read
+ * in the same order. A non-pointer miss in dataStructures counts only for a non-aggregate
+ * BaseType, so a struct registered later (mid cleanup chain) cannot turn the answer stale.
+ * Keep in step with DropValue.
+ */
+bool LLVMBackend::DropValueEmitsNothing(const NamedVariable& namedVar) const
+{
+        if (namedVar.IsStaticLocal || namedVar.IsRangeForBorrow) return true;
+        if (!IsOwnedAtScopeExit(namedVar) && namedVar.BaseType != nullptr && namedVar.BaseType->isPointerTy()) return true;
+        if (IsOwningUniqueArray(namedVar) || IsOwningInterfaceValue(namedVar)) return false;
+        if (namedVar.TypeAndValue.Pointer) return !IsOwnedAtScopeExit(namedVar);
+        return namedVar.BaseType != nullptr && !namedVar.BaseType->isAggregateType()
+            && dataStructures.find(namedVar.TypeAndValue.TypeName) == dataStructures.end();
+    }
+
 bool LLVMBackend::OwnsDroppableResource(const NamedVariable& namedVar) const
 {
         if (namedVar.IsStaticLocal) return false;   // never dropped; see DropValue
@@ -12469,6 +12488,8 @@ void LLVMBackend::CollectScopeCleanupUnits(std::vector<CleanupUnit>& units, bool
             });
             for (const NamedVariable* local : locals)
             {
+                // Its link would be an empty region that resolves to its continuation.
+                if (DropValueEmitsNothing(*local)) continue;
                 std::string key = context + "L";
                 AppendCleanupKey(key, *local);
                 units.push_back({ [this, local] { DropValue(*local); }, std::move(key) });
@@ -12523,6 +12544,7 @@ void LLVMBackend::AppendCleanupKey(std::string& key, const NamedVariable& v) con
             v.IsStaticLocal, v.IsRangeForBorrow, v.IsOwning, v.OwnsInterfaceBox,
             v.AllocatedByRawNewArray, v.BorrowsOwnedString, v.IsAliasBorrow, v.IsMoved,
             v.ExplicitlyMovedNull, v.OwnFlagActive, v.IsOwningString, v.IsOwningStruct,
+            v.BorrowSuppressedOwner,
             t.Pointer, t.ElemPointer, t.IsInterface, t.IsInterfacePointer, t.IsArrayView,
             t.IsUnique, t.IsAlias, t.IsNullable };
         AppendKeyBytes(key, flags);
@@ -12530,6 +12552,36 @@ void LLVMBackend::AppendCleanupKey(std::string& key, const NamedVariable& v) con
         AppendKeyBytes(key, t.ConstArraySize);
         AppendKeyBytes(key, t.AllocAlignValue);
         AppendKeyString(key, t.TypeName);
+        // DropNonLocalViewFields: the view-field ownership entries rooted at this storage, in the
+        // order it reads them (an entry registered after a memoized emission must miss the memo).
+        if (v.Storage == nullptr) return;
+        for (auto it = nonLocalViewOwnershipStates_.rbegin(); it != nonLocalViewOwnershipStates_.rend(); ++it)
+        {
+            if (it->RootStorage != v.Storage) continue;
+            AppendKeyBytes(key, it->Function);
+            AppendKeyBytes(key, it->BaseType);
+            AppendKeyBytes(key, it->OwnFlag);
+            AppendKeyBytes(key, it->RawArrayLengthStorage);
+            AppendKeyBytes(key, it->RefCountStorage);
+            AppendKeyBytes(key, it->AllocAlignment);
+            const TypeAndValue& f = it->FieldType;
+            const bool fieldFlags[] = { f.Pointer, f.ElemPointer, f.IsInterface, f.IsInterfacePointer,
+                f.IsArrayView, f.IsUnique, f.IsAlias, f.IsNullable };
+            AppendKeyBytes(key, fieldFlags);
+            AppendKeyBytes(key, f.PointerDepth);
+            AppendKeyBytes(key, f.ConstArraySize);
+            AppendKeyBytes(key, f.AllocAlignValue);
+            AppendKeyString(key, f.TypeName);
+            AppendKeyBytes(key, it->AddressPath.size());
+            for (const auto& step : it->AddressPath)
+            {
+                AppendKeyBytes(key, step.IsLoad);
+                AppendKeyBytes(key, step.SourceType);
+                AppendKeyBytes(key, step.LoadType);
+                AppendKeyBytes(key, step.Indices.size());
+                for (llvm::Value* index : step.Indices) AppendKeyBytes(key, index);
+            }
+        }
     }
 
 size_t LLVMBackend::UnwindChainState::MemoKeyHash::operator()(const std::string& key) const

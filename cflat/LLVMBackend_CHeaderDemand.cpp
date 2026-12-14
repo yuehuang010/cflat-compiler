@@ -1720,6 +1720,8 @@ std::string LLVMBackend::CheckCxxDemand(const std::string& symbol)
         // A group's latest request scope can lose dependency headers on warm registration.
         // Verdicts persist against the whole import cohort as well, independent of that order.
         CxxVerdictFile* cohortFile = GetCxxVerdictFile({}, true, {}, generatedSource);
+        // The slot a later compile reaching this point with the same failures looks up.
+        const std::string entryDigest = priorDigest();
         if (cohortFile != nullptr && known(*cohortFile))
         {
             const std::string& verdict = cxxBodyChecks_[symbol];
@@ -1792,6 +1794,9 @@ std::string LLVMBackend::CheckCxxDemand(const std::string& symbol)
             return result < 0 ? error : std::string{};
         }
         storeVerdict(cohortFile, "ok", {}, {});
+        // The bare slot is read only by a failure-free compile; without this a compile with
+        // failures replays every group's TU on each warm run to find the symbol unbound again.
+        if (!entryDigest.empty()) storeVerdict(cohortFile, "ok", {}, entryDigest);
         cxxBodyChecks_[symbol] = "ok";
         return {};
 }
