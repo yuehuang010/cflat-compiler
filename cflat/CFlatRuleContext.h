@@ -113,21 +113,11 @@ private:
 
     static void AppendText(antlr4::tree::ParseTree& tree, std::string& out)
     {
-        std::vector<antlr4::tree::ParseTree*> pending;
-        for (auto it = tree.children.rbegin(); it != tree.children.rend(); ++it)
-            pending.push_back(*it);
-        while (!pending.empty())
+        // Recursion over the parse tree, which the parser itself built recursively with larger frames.
+        for (auto* child : tree.children)
         {
-            auto* node = pending.back();
-            pending.pop_back();
-            if (antlr4::RuleContext::is(*node))
-            {
-                const auto& children = node->children;
-                for (auto it = children.rbegin(); it != children.rend(); ++it)
-                    pending.push_back(*it);
-            }
-            else
-                out += node->getText();
+            if (antlr4::RuleContext::is(*child)) AppendText(*child, out);
+            else out += child->getText();
         }
     }
 };

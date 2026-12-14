@@ -1462,54 +1462,12 @@ bool ComputeReturnsOwned(const LLVMBackend::DeclTypeAndValue& returnType,
                                 CFlatParser::FunctionDefinitionContext* func,
                                 const std::vector<LLVMBackend::TypeAndValue>& allParams);
 
-// Map a generated parser context type to its rule index, so a node-type test is an integer
-// compare instead of the RTTI hierarchy walk dynamic_cast performs on every tree node.
-// LOAD-BEARING INVARIANT: this is exact only because CFlat.g4 has NO labeled alternatives
-// (`# Label`). ANTLR generates a context SUBCLASS per labeled alternative, and such a subclass
-// shares its parent's rule index - dynamic_cast would distinguish the two, AsRuleCtx cannot.
-// If a labeled alternative is ever added to the grammar, revisit every AsRuleCtx call site.
-template <typename Ctx> struct RuleIndexOf;
-
-template <> struct RuleIndexOf<CFlatParser::LambdaExpressionContext>
-{ static constexpr size_t value = CFlatParser::RuleLambdaExpression; };
-template <> struct RuleIndexOf<CFlatParser::JumpStatementContext>
-{ static constexpr size_t value = CFlatParser::RuleJumpStatement; };
-template <> struct RuleIndexOf<CFlatParser::SelectionStatementContext>
-{ static constexpr size_t value = CFlatParser::RuleSelectionStatement; };
-template <> struct RuleIndexOf<CFlatParser::IterationStatementContext>
-{ static constexpr size_t value = CFlatParser::RuleIterationStatement; };
-template <> struct RuleIndexOf<CFlatParser::LabeledStatementContext>
-{ static constexpr size_t value = CFlatParser::RuleLabeledStatement; };
-template <> struct RuleIndexOf<CFlatParser::ConditionalExpressionContext>
-{ static constexpr size_t value = CFlatParser::RuleConditionalExpression; };
-template <> struct RuleIndexOf<CFlatParser::MoveExpressionContext>
-{ static constexpr size_t value = CFlatParser::RuleMoveExpression; };
-template <> struct RuleIndexOf<CFlatParser::FunctionDefinitionContext>
-{ static constexpr size_t value = CFlatParser::RuleFunctionDefinition; };
-template <> struct RuleIndexOf<CFlatParser::AssignmentExpressionContext>
-{ static constexpr size_t value = CFlatParser::RuleAssignmentExpression; };
-template <> struct RuleIndexOf<CFlatParser::InitDeclaratorContext>
-{ static constexpr size_t value = CFlatParser::RuleInitDeclarator; };
-template <> struct RuleIndexOf<CFlatParser::InitializerContext>
-{ static constexpr size_t value = CFlatParser::RuleInitializer; };
-template <> struct RuleIndexOf<CFlatParser::PostfixExpressionContext>
-{ static constexpr size_t value = CFlatParser::RulePostfixExpression; };
-template <> struct RuleIndexOf<CFlatParser::CompoundStatementContext>
-{ static constexpr size_t value = CFlatParser::RuleCompoundStatement; };
-template <> struct RuleIndexOf<CFlatParser::ParameterDeclarationContext>
-{ static constexpr size_t value = CFlatParser::RuleParameterDeclaration; };
-template <> struct RuleIndexOf<CFlatParser::StructDefinitionContext>
-{ static constexpr size_t value = CFlatParser::RuleStructDefinition; };
-template <> struct RuleIndexOf<CFlatParser::ClassDefinitionContext>
-{ static constexpr size_t value = CFlatParser::RuleClassDefinition; };
-
+// A generated parser context of type Ctx, or null: RuleAs's vtable compare (RuleCast.h), with no
+// virtual getRuleIndex() call per node. Exact because CFlat.g4 has no labeled alternatives.
 template <typename Ctx>
 inline Ctx* AsRuleCtx(antlr4::tree::ParseTree* node)
 {
-    if (node == nullptr || node->getTreeType() != antlr4::tree::ParseTreeType::RULE)
-        return nullptr;
-    auto* rule = static_cast<antlr4::RuleContext*>(node);
-    return rule->getRuleIndex() == RuleIndexOf<Ctx>::value ? static_cast<Ctx*>(rule) : nullptr;
+    return RuleAs<Ctx>(node);
 }
 
 // True for a node no statement can sit under except inside a lambda: an expression, a declaration or
@@ -2478,7 +2436,14 @@ private:
             if (v.Ok) { v.WholeLocal = false; Step(v, "*"); RecordWrite(v, ctx); }
         }
         if (rule == CFlatParser::RulePostfixExpression)
-            Postfix(ctx, &facts_);
+        {
+            // A suffix-free chain records nothing and its value is unused, unless a parenthesized
+            // primary holds a call; skip the name lookup Postfix would make.
+            auto* primary = ctx->children.size() == 1
+                ? static_cast<CFlatParser::PostfixExpressionContext*>(ctx)->primaryExpression() : nullptr;
+            if (ctx->children.size() != 1 || (primary != nullptr && primary->expression() != nullptr))
+                Postfix(ctx, &facts_);
+        }
         if (ctx->children.size() >= 3
             && (rule == CFlatParser::RuleEqualityExpression || rule == CFlatParser::RuleRelationalExpression
                 || rule == CFlatParser::RuleAdditiveExpression || rule == CFlatParser::RuleMultiplicativeExpression
@@ -4409,14 +4374,14 @@ private:
     // failure). Every binary/ternary level withdraws the context unless it is a pure pass-through.
     struct DeclExpectedTypeGate {
         LLVMBackend::TypeAndValue* slot;
-        LLVMBackend::TypeAndValue saved;
-        bool armed;
+        // Engaged only when armed: a pass-through gate builds no TypeAndValue at all.
+        std::optional<LLVMBackend::TypeAndValue> saved;
         DeclExpectedTypeGate(LLVMBackend::TypeAndValue* s, bool passthrough)
-            : slot(s), armed(!passthrough)
+            : slot(s)
         {
-            if (armed) { saved = *slot; *slot = {}; }
+            if (!passthrough) { saved.emplace(*slot); *slot = {}; }
         }
-        ~DeclExpectedTypeGate() { if (armed) *slot = saved; }
+        ~DeclExpectedTypeGate() { if (saved) *slot = *saved; }
     };
 
     // Increments suppressExplicitNullDerefGuard_ for the ctor->dtor lifetime, unwinding even if

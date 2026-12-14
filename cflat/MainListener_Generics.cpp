@@ -3598,10 +3598,11 @@ void MainListener::PreDeclareInstantiationMembers(
             // generic-class instantiation registers its FunctionSymbol HERE, so the flag must be
             // set now (ParseFunctionDefinition sees alreadyDeclared and does not re-register). The
             // if-const evaluator lets a move inside a live if-const branch mark the param a sink.
-            ApplyOwningSinkInference(compiler, func, declAllParams, SinkIfConstEvaluator());
+            // One evaluator for both scans: nothing between them can change a decided condition.
+            const auto ifConst = SinkIfConstEvaluator();
+            ApplyOwningSinkInference(compiler, func, declAllParams, ifConst);
             if (!isStaticLike)
-                RecordReceiverScan(compiler, func, declName, declReturnType, declAllParams, declVarargs,
-                                   SinkIfConstEvaluator());
+                RecordReceiverScan(compiler, func, declName, declReturnType, declAllParams, declVarargs, ifConst);
             bool declReturnsOwned = ComputeReturnsOwned(declReturnType, func, declAllParams);
             compiler->CreateFunctionDeclaration(declName, declReturnType, declAllParams, declReturnType.external, declVarargs, declReturnsOwned, !isStaticLike);
             if (!declReturnType.external && declReturnType.Pointer)

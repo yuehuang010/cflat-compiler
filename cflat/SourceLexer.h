@@ -21,7 +21,8 @@ public:
 
     std::string getText() const override
     {
-        antlr4::CharStream* input = getInputStream();
+        // Only SourceLexer makes these, over a SourceInputStream: size() and getText() bind directly.
+        auto* input = static_cast<SourceInputStream*>(getInputStream());
         const size_t size = input->size();
         return start_ < size && stop_ < size ? input->getText(antlr4::misc::Interval(getStartIndex(), getStopIndex()))
                                              : "<EOF>";

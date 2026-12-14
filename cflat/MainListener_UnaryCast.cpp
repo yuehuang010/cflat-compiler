@@ -232,6 +232,13 @@ LLVMBackend::NamedVariable MainListener::ParseCastAssignmentTarget(
 
 LLVMBackend::NamedVariable MainListener::ParseCastExpression(CFlatParser::CastExpressionContext* ctx, bool lvalue,
                                                    ResultUse use) {
+        // A lone unary operand (the grammar's second alternative) is no cast and no cast-call spelling.
+        if (ctx->children.size() == 1)
+            if (auto* unary = RuleAs<CFlatParser::UnaryExpressionContext>(ctx->children.front()))
+            {
+                Compiler(ctx);
+                return ParseUnaryExpression(unary, use);
+            }
         LLVMBackend::NamedVariable rerouted;
         if (TryReparseCastAsCall(ctx, lvalue, use, rerouted)) return rerouted;
         auto result = [&] {

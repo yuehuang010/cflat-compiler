@@ -869,7 +869,9 @@ LLVMBackend::NamedVariable MainListener::ParseAssignmentExpressionNamedRest(
         // body reaches this named path directly. Route the same top-level spelling through the
         // existing implementation so the remedy named by the owning-return diagnostic remains
         // writable in expression-body position (and in a parenthesized wrapper around it).
-        if (ctx->assignmentOperator() != nullptr && ctx->assignmentOperator()->getText() == "="
+        // Both spellings below begin with the token `_`; test it before spelling the whole expression.
+        if (ctx->assignmentOperator() != nullptr && ctx->getStart() != nullptr
+            && ctx->getStart()->getText() == "_" && ctx->assignmentOperator()->getText() == "="
             && (ctx->unaryExpression() != nullptr && ctx->unaryExpression()->getText() == "_"
                 || ctx->getText().starts_with("_=")))
         {

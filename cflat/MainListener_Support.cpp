@@ -6421,8 +6421,11 @@ bool NameShadowedByEnclosingLocal(antlr4::tree::ParseTree* use, const std::strin
         }
         auto* block = RuleAs<CFlatParser::CompoundStatementContext>(parent);
         if (block == nullptr || block->blockItemList() == nullptr) continue;
-        for (auto* item : block->blockItemList()->blockItem())
+        // Walk the children in place: blockItem() would first copy every later statement too.
+        for (auto* child : block->blockItemList()->children)
         {
+            auto* item = RuleAs<CFlatParser::BlockItemContext>(child);
+            if (item == nullptr) continue;
             if (item->getStart() == nullptr || (size_t)item->getStart()->getTokenIndex() >= token)
                 break; // items are in token order
             if (auto* declaration = item->declaration())
@@ -6540,6 +6543,7 @@ char FirstSourceChar(antlr4::ParserRuleContext* ctx)
     const std::string first = ctx->getStart()->getText();
     return first.empty() ? '\0' : first[0];
 }
+static bool BodyMayContain(antlr4::tree::ParseTree* body, std::string_view word);
 void CollectAddressAliasWholeNameStores(
         antlr4::tree::ParseTree* body,
         const std::vector<LLVMBackend::TypeAndValue>& params,
@@ -6549,6 +6553,8 @@ void CollectAddressAliasWholeNameStores(
 {
     if (std::none_of(params.begin(), params.end(), [](const auto& p) { return !p.VariableName.empty(); }))
         return;
+    // Every alias source and every escaping address below begins with a `&` token.
+    if (!BodyMayContain(body, "&")) return;
     struct AddressedParam { std::string name; size_t token; };
     std::unordered_map<std::string, AddressedParam> pointerRoots;
     auto collectAddressAliases = [&](auto&& self, antlr4::tree::ParseTree* node) -> void {
@@ -6610,7 +6616,7 @@ void CollectAddressAliasWholeNameStores(
         }
         for (auto* child : node->children) self(self, child);
     };
-    collectDerefWrites(collectDerefWrites, body);
+    if (!pointerRoots.empty()) collectDerefWrites(collectDerefWrites, body);
     if (!addressMayWrite) return;
     // `&param...` that is the whole source of a local pointer alias is tracked by the alias
     // passes (deref stores above, container mutators in the caller); any other `&param...` use
@@ -6711,7 +6717,6 @@ std::string SimpleIdentifierPrimaryName(CFlatParser::PrimaryExpressionContext* p
         return {};
     return generic->Identifier()->getText();
 }
-static bool BodyMayContain(antlr4::tree::ParseTree* body, std::string_view word);
 std::unordered_set<CFlatParser::DirectDeclaratorContext*> ClassifyThisReceiverAliasLocals(
     CFlatParser::FunctionDefinitionContext* func)
 {

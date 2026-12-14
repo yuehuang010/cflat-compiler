@@ -397,40 +397,42 @@ LLVMBackend::DeclTypeAndValue ForwardRefScanner::ParseDeclarationSpecifiers(CFla
                         || compiler->IsGenericDerivedTypeAlias(
                             ResolveQualifiedTypeSpecifierName(
                                 compiler, typeSpec, writtenTypeName));
+                    // One spelling per specifier: each getText() walks the subtree and builds a new string.
+                    const std::string specSpelling = typeSpec->getText();
                     // Soft keywords are parsed as Identifiers in typeSpecifier context.
                     // in typeSpecifier context
-                    if (typeSpec->getText() == "move")
+                    if (specSpelling == "move")
                     {
                         declType.IsMove = true;
                         continue;  // not a type; look for the actual type in next specifier
                     }
-                    if (typeSpec->getText() == "virtual" || typeSpec->getText() == "override")
+                    if (specSpelling == "virtual" || specSpelling == "override")
                         continue;  // validated by the main pass at the member function site
-                    if (typeSpec->getText() == "adopt")
+                    if (specSpelling == "adopt")
                     {
                         declType.IsAdopt = true;
                         continue;  // not a type; look for the actual type in next specifier
                     }
-                    if (typeSpec->getText() == "alias")
+                    if (specSpelling == "alias")
                     {
                         declType.IsAlias = true;
                         continue;  // not a type; look for the actual type in next specifier
                     }
-                    if (typeSpec->getText() == "bond")
+                    if (specSpelling == "bond")
                     {
                         declType.IsBond = true;
                         continue;  // not a type; look for the actual type in next specifier
                     }
                     // Position validity is checked in the MainListener copy, which is the pass
                     // whose diagnostics expect_error observes.
-                    if (typeSpec->getText() == "unique")
+                    if (specSpelling == "unique")
                     {
                         hasUniqueSpecifier = true;
                         continue;  // not a type; look for the actual type in next specifier
                     }
-                    if (typeSpec->getText() == "manifest")
+                    if (specSpelling == "manifest")
                         continue;  // collected by the main pass; not a runtime type
-                    if (typeSpec->getText() == "application")
+                    if (specSpelling == "application")
                         continue;  // collected by the main pass; not a runtime type
                     // tuple type sugar: (T1, T2) -> tuple<T1, T2>
                     if (typeSpec->tupleTypeSpecifier() != nullptr)
@@ -2409,37 +2411,8 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
 
     auto scanFunction = [&](CFlatParser::FunctionDefinitionContext* function) {
         if (function == nullptr || function->compoundStatement() == nullptr) return;
-        std::unordered_set<std::string> functionParameters;
         auto* parameterList = function->parameterTypeList() != nullptr
             ? function->parameterTypeList()->parameterList() : nullptr;
-        if (parameterList != nullptr)
-            for (auto* parameter : parameterList->parameterDeclaration())
-                if (parameter != nullptr && parameter->declarator() != nullptr
-                    && parameter->declarator()->directDeclarator() != nullptr)
-                    if (std::string name = getDirectDeclName(
-                            parameter->declarator()->directDeclarator());
-                        !name.empty()) functionParameters.insert(std::move(name));
-
-        std::unordered_set<std::string> implicitThisFields;
-        std::string implicitThisType;
-        if (!isFunctionStatic(function))
-            for (antlr4::tree::ParseTree* owner = function->parent;
-                 owner != nullptr; owner = owner->parent)
-            {
-                if (auto* definition = RuleAs<CFlatParser::StructDefinitionContext>(owner))
-                {
-                    CollectFieldNames(definition, implicitThisFields);
-                    implicitThisType = getDirectDeclName(definition->directDeclarator());
-                    break;
-                }
-                if (auto* definition = RuleAs<CFlatParser::ClassDefinitionContext>(owner))
-                {
-                    CollectFieldNames(definition, implicitThisFields);
-                    implicitThisType = getDirectDeclName(definition->directDeclarator());
-                    break;
-                }
-            }
-
         std::unordered_set<std::string> candidateLocals;
         std::unordered_set<std::string> candidateStatics;
         std::vector<CFlatParser::AssignmentExpressionContext*> candidateAssignments;
@@ -2471,6 +2444,37 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
             for (antlr4::tree::ParseTree* child : node->children) self(self, child);
         };
         collectCandidates(collectCandidates, function->compoundStatement());
+        // No assignment, no persistent store: skip naming the parameters and receiver fields.
+        if (candidateAssignments.empty()) return;
+        std::unordered_set<std::string> functionParameters;
+        if (parameterList != nullptr)
+            for (auto* parameter : parameterList->parameterDeclaration())
+                if (parameter != nullptr && parameter->declarator() != nullptr
+                    && parameter->declarator()->directDeclarator() != nullptr)
+                    if (std::string name = getDirectDeclName(
+                            parameter->declarator()->directDeclarator());
+                        !name.empty()) functionParameters.insert(std::move(name));
+
+        std::unordered_set<std::string> implicitThisFields;
+        std::string implicitThisType;
+        if (!isFunctionStatic(function))
+            for (antlr4::tree::ParseTree* owner = function->parent;
+                 owner != nullptr; owner = owner->parent)
+            {
+                if (auto* definition = RuleAs<CFlatParser::StructDefinitionContext>(owner))
+                {
+                    CollectFieldNames(definition, implicitThisFields);
+                    implicitThisType = getDirectDeclName(definition->directDeclarator());
+                    break;
+                }
+                if (auto* definition = RuleAs<CFlatParser::ClassDefinitionContext>(owner))
+                {
+                    CollectFieldNames(definition, implicitThisFields);
+                    implicitThisType = getDirectDeclName(definition->directDeclarator());
+                    break;
+                }
+            }
+
         bool hasPersistentStore = false;
         for (auto* assignment : candidateAssignments)
         {
@@ -2774,16 +2778,11 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
         std::unordered_map<const void*, std::unordered_set<std::string>> knownLocalFieldStores;
         std::unordered_map<const void*, std::unordered_set<std::string>> unknownLocalFieldStores;
 
-        auto visit = [&](auto&& self, antlr4::tree::ParseTree* node) -> void {
-            if (node == nullptr) return;
-            if (auto* assignment = RuleAs<CFlatParser::AssignmentExpressionContext>(node);
-                assignment != nullptr && assignment->assignmentOperator() != nullptr)
+        // collectCandidates gathered exactly these assignments, in the same preorder a body walk visits.
+        for (auto* assignment : candidateAssignments)
+        {
             {
-                if (assignmentAfterReturn(assignment))
-                {
-                    for (antlr4::tree::ParseTree* child : node->children) self(self, child);
-                    return;
-                }
+                if (assignmentAfterReturn(assignment)) continue;
                 const std::string name = directIdentifier(assignment->unaryExpression());
                 const std::string path = directPathTarget(assignment->unaryExpression());
                 const bool shadowed = !name.empty()
@@ -2950,9 +2949,7 @@ LLVM_ATTRIBUTE_NOINLINE void ForwardRefScanner::CollectGlobalArrayViewNonInitial
                         || unresolvedGlobalSource))
                     staticGlobalStoreEdges.emplace_back(staticDeclarator, qualifiedSource);
             }
-            for (antlr4::tree::ParseTree* child : node->children) self(self, child);
-        };
-        visit(visit, function->compoundStatement());
+        }
     };
 
     auto visit = [&](auto&& self, antlr4::tree::ParseTree* node) -> void {
@@ -4482,6 +4479,10 @@ void ForwardRefScanner::ScanGenericTypeUses(antlr4::RuleContext* ctx,
                     auto* primary = postfix->primaryExpression();
                     if (primary == nullptr || primary->genericIdentifier() == nullptr
                         || primary->genericIdentifier()->genericTypeParameters() != nullptr) break;
+                    // Only a `<...>` step after a member pre-declares: skip spelling the chain otherwise.
+                    if (std::none_of(postfix->children.begin(), postfix->children.end(), [](auto* child) {
+                            return RuleAs<CFlatParser::GenericTypeParametersContext>(child) != nullptr; }))
+                        break;
                     std::string qualified = primary->getText();
                     for (size_t i = 1; i + 1 < postfix->children.size(); i += 2)
                     {

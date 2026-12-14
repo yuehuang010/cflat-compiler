@@ -65,14 +65,12 @@ struct TypeManglingAccess
             g.plainArityHintLengths.assign(lengths.begin(), lengths.end());
             g.arityHintLengthsFor = g.mangledArityHints.size();
         }
-        std::string probe;
         // Only a '$'-free hint can prefix a '$'-free name.
         const bool plain = remaining.find('$') == std::string_view::npos;
         for (const size_t length : plain ? g.plainArityHintLengths : g.arityHintLengths)
         {
             if (length > remaining.size()) continue;
-            probe.assign(remaining.substr(0, length));
-            if (auto it = g.mangledArityHints.find(probe); it != g.mangledArityHints.end())
+            if (auto it = g.mangledArityHints.find(remaining.substr(0, length)); it != g.mangledArityHints.end())
                 return it->second;
         }
         return std::nullopt;
@@ -105,13 +103,6 @@ struct TypeManglingAccess
         if (auto it = compiler.gts.genericStructTypeParams.find(key);
             it != compiler.gts.genericStructTypeParams.end())
             return it->second.size();
-        if (auto it = compiler.gts.genericClassTemplates.find(key);
-            it != compiler.gts.genericClassTemplates.end())
-        {
-            if (auto params = compiler.gts.genericStructTypeParams.find(key);
-                params != compiler.gts.genericStructTypeParams.end())
-                return params->second.size();
-        }
         if (auto it = compiler.gts.genericInterfaceTypeParams.find(key);
             it != compiler.gts.genericInterfaceTypeParams.end())
             return it->second.size();

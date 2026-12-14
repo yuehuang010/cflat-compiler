@@ -429,7 +429,13 @@ struct GenericTemplateState
     // (including the forward-ref pre-scan) so a destructure can lazily instantiate the fields
     // when the tuple is reached only via a return type before its producer was code-generated.
     std::unordered_map<std::string, std::vector<std::string>>                   tupleTypeArgs;
-    mutable std::unordered_map<std::string, size_t>                             mangledArityHints;
+    // Transparent: TypeMangling probes key prefixes as string_view, with the same hash as std::string.
+    struct ArityHintHash
+    {
+        using is_transparent = void;
+        size_t operator()(std::string_view s) const { return std::hash<std::string_view>{}(s); }
+    };
+    mutable std::unordered_map<std::string, size_t, ArityHintHash, std::equal_to<>> mangledArityHints;
     // Indexes for TypeMangling's prefix scans, rebuilt when a source map changes size (these maps
     // only grow). Distinct non-zero mangledArityHints key lengths, longest first.
     mutable std::vector<size_t>                                                 arityHintLengths;
@@ -1915,7 +1921,8 @@ public:
         bool SameUniqueString(const TypeAndValue& other, const LLVMBackend& compiler) const;
 
         bool operator==(const TypeAndValue&) const = default;
-        bool IsColdFieldDefault() const { return *this == TypeAndValue{}; }
+        // The name test first: most values carry one, and it settles the comparison without a temporary.
+        bool IsColdFieldDefault() const { return TypeName.empty() && *this == TypeAndValue{}; }
 
     };
 
@@ -9995,6 +10002,9 @@ private:
     // True once any `import cpp` header has been bound in this analysis: the only situation in
     // which an unknown dotted type name is worth resolving as a C++ type.
     bool HasCxxImportGroup() const { return !cxxImportGroups_.empty(); }
+    // True when spelling a type may change state: a pending lazy C++ typedef materializes, a C++
+    // using-directive lookup may report. A caller may skip a spelling it does not need only when false.
+    bool SpellingMayHaveSideEffects() const { return !cxxLazyGlobalTypedefs_.empty() || !cxxUsingDirectives_.empty(); }
     // True when the LEADING segment of a dotted name is a namespace a C++ import group brought in.
     // A purely CFlat namespace must not pay for C++-only lookup behaviour.
     bool IsCxxForeignNamespace(const std::string& dottedName) const

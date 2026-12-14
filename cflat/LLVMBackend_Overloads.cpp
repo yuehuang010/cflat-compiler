@@ -109,20 +109,19 @@ bool LLVMBackend::IsImplicitIntegerPointeePointerConversion(
     // Array-view destinations use their own element-compatibility diagnostic. A view or fixed
     // array source decays only when the destination is an ordinary pointer.
     if (to.IsArrayView) return false;
-    auto decayed = [](const TypeAndValue& value) {
-        TypeAndValue result = value;
-        const bool fixedArrayObject = result.ConstArraySize > 0 && !result.IsArrayView
-            && (!result.Pointer || result.PointerDepth > 0 || result.ElemPointer);
-        if (result.IsArrayView || fixedArrayObject)
-        {
-            result.Pointer = true;
-            result.IsArrayView = false;
-            result.ConstArraySize = 0;
-            if (result.Rare.engaged()) result.Rare.mut().ConstInnerDimensions.clear();
-        }
+    // A source that does not decay is read in place; only a decaying one is copied and adjusted.
+    std::optional<TypeAndValue> decayedStorage;
+    const TypeAndValue& fromPointer = [&]() -> const TypeAndValue& {
+        const bool fixedArrayObject = from.ConstArraySize > 0 && !from.IsArrayView
+            && (!from.Pointer || from.PointerDepth > 0 || from.ElemPointer);
+        if (!from.IsArrayView && !fixedArrayObject) return from;
+        TypeAndValue& result = decayedStorage.emplace(from);
+        result.Pointer = true;
+        result.IsArrayView = false;
+        result.ConstArraySize = 0;
+        if (result.Rare.engaged()) result.Rare.mut().ConstInnerDimensions.clear();
         return result;
-    };
-    const TypeAndValue fromPointer = decayed(from);
+    }();
     const TypeAndValue& toPointer = to;
     const bool functionPointerPair = fromPointer.IsFunctionPointer && toPointer.IsFunctionPointer;
     if ((!fromPointer.Pointer && !functionPointerPair) || (!toPointer.Pointer && !functionPointerPair)
@@ -161,6 +160,10 @@ bool LLVMBackend::IsImplicitIntegerPointeePointerConversion(
             }
         }
     }
+    // The same resolved pointee is never an unrelated one: every test below then answers false,
+    // except the depth-mismatch ones, which this leaves to them.
+    if (fromBase == toBase && (!includeDepthMismatch || fromDepth == toDepth))
+        return false;
     const bool functionPointerDepthComparable = functionPointerPair
         && !from.IsArrayView && !to.IsArrayView && !from.IsSimd && !to.IsSimd
         && !from.IsInterface && !to.IsInterface && !from.IsInterfacePointer && !to.IsInterfacePointer
@@ -1771,9 +1774,14 @@ LLVMBackend::ScalarArgConversion LLVMBackend::ClassifyScalarArgConversion(
                 return ScalarArgConversion::EnumMismatch;
         }
 
-        TypeAndValue paramType = param;
+        // Copy the parameter only to swap an enum for its backing type; otherwise read it in place.
+        std::optional<TypeAndValue> enumParam;
         if (auto it = enumBackingTypes.find(param.TypeName); it != enumBackingTypes.end())
-            paramType.TypeName = it->second;
+        {
+            enumParam.emplace(param);
+            enumParam->TypeName = it->second;
+        }
+        const TypeAndValue& paramType = enumParam ? *enumParam : param;
         const bool paramBool = paramType.TypeName == "bool";
         const int paramBits = paramType.IsInteger();
         const int paramFloat = FloatingBitsOfName(paramType.TypeName);
@@ -5627,22 +5635,25 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                 const bool cflatPointerValueParam = !candidate.IsCxx
                     && (candidateParamItr->Pointer || candidateParamItr->IsFunctionPointer)
                     && !candidateParamItr->IsArrayView;
-                auto scalarSourceType = arg.TypeAndValue;
-                if (scalarSourceType.TypeName.empty())
-                    scalarSourceType.TypeName = arg.InferSourceTypeName;
-                llvm::Type* scalarSourceLLVMType = arg.BaseType;
-                if (scalarSourceLLVMType == nullptr && arg.Primary != nullptr)
-                    scalarSourceLLVMType = arg.Primary->getType();
-                const bool cflatArithmeticValue = !arg.TypeAndValue.Pointer
-                    && !arg.TypeAndValue.ElemPointer && !arg.TypeAndValue.IsArrayView
-                    && arg.TypeAndValue.ConstArraySize == 0
-                    && ((scalarSourceLLVMType != nullptr
-                            && (scalarSourceLLVMType->isIntegerTy()
-                                || scalarSourceLLVMType->isFloatingPointTy()))
-                        || scalarSourceType.TypeName == "bool"
-                        || scalarSourceType.IsInteger() != -1
-                        || scalarSourceType.IsFloatingPoint() != -1);
-                if (cflatPointerValueParam && cflatArithmeticValue
+                // Asked only for a native pointer parameter, so the source copy is made only then.
+                auto cflatArithmeticValue = [&] {
+                    auto scalarSourceType = arg.TypeAndValue;
+                    if (scalarSourceType.TypeName.empty())
+                        scalarSourceType.TypeName = arg.InferSourceTypeName;
+                    llvm::Type* scalarSourceLLVMType = arg.BaseType;
+                    if (scalarSourceLLVMType == nullptr && arg.Primary != nullptr)
+                        scalarSourceLLVMType = arg.Primary->getType();
+                    return !arg.TypeAndValue.Pointer
+                        && !arg.TypeAndValue.ElemPointer && !arg.TypeAndValue.IsArrayView
+                        && arg.TypeAndValue.ConstArraySize == 0
+                        && ((scalarSourceLLVMType != nullptr
+                                && (scalarSourceLLVMType->isIntegerTy()
+                                    || scalarSourceLLVMType->isFloatingPointTy()))
+                            || scalarSourceType.TypeName == "bool"
+                            || scalarSourceType.IsInteger() != -1
+                            || scalarSourceType.IsFloatingPoint() != -1);
+                };
+                if (cflatPointerValueParam && cflatArithmeticValue()
                     && !IsNullPointerConstantArgument(arg, false))
                 {
                     perfectMatch = false;
@@ -6304,7 +6315,10 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                         result = refToPointerBind
                             ? 0 : CompareUpconvert(arg.BaseType, candidateParam);
                     }
-                    if (arg.BaseType != nullptr && arg.BaseType->isPointerTy()
+                    // Only sets 0, so an exact match skips the spelling - unless spelling may change
+                    // state (SpellingMayHaveSideEffects).
+                    if ((result != 0 || SpellingMayHaveSideEffects())
+                        && arg.BaseType != nullptr && arg.BaseType->isPointerTy()
                         && (arg.IsStringLiteral || isStringLiteralValue(arg.Primary))
                         && SpellType(*this, *candidateParamItr) == "char*")
                         result = 0;
@@ -8168,6 +8182,13 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
             const std::vector<NamedVariable>& args = winner.pair->first;
             if (won.IsCxx || won.Variadic || won.Parameters.size() != args.size())
                 return nullptr;
+            // A differing parameter ties only where the winner pays an integer conversion: with none,
+            // no candidate can tie, so skip comparing every candidate's parameters.
+            bool winnerConverts = false;
+            for (size_t i = 0; i < args.size() && i < winner.integerCosts.size(); ++i)
+                winnerConverts = winnerConverts || winner.integerCosts[i] >= kIntegerConversionCost;
+            if (!winnerConverts)
+                return nullptr;
             auto viable = [&](const Result* pair) {
                 return std::any_of(perfect.begin(), perfect.end(), [&](const Ranked& r) { return r.pair == pair; })
                     || std::any_of(possible.begin(), possible.end(), [&](const Ranked& r) { return r.pair == pair; });
@@ -8410,6 +8431,11 @@ std::pair<std::vector<LLVMBackend::NamedVariable>, LLVMBackend::FunctionSymbol> 
                 // The rank flag is set only where the conversion rank is above identity, so an identity
                 // bind (`gi(i)` with `const int&` and `int`) is never a temporary.
                 int count = 0;
+                // A native candidate never binds a const-ref temporary, and outside C++ ranking nothing
+                // reads cxxRanks later; with no C++ records or typedefs, ranking it has no side effect.
+                if (!cxxRanking && !r.pair->second.IsCxx && cxxRecords_.empty() && cxxRecordEntries_.empty()
+                    && cxxLazyGlobalTypedefs_.empty())
+                    return count;
                 auto found = cxxRanks.find(r.pair);
                 if (found == cxxRanks.end())
                 {

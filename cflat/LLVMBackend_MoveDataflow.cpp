@@ -86,10 +86,10 @@ namespace
     struct ConstAnalysisContext
     {
         const LLVMBackend* Backend = nullptr;
-        std::unordered_map<ConstLevelKey, ConstLevelResult, ConstLevelKeyHash> Levels;
-        std::unordered_set<ConstLevelKey, ConstLevelKeyHash> ActiveLevels;
-        std::unordered_map<const llvm::Value*, LLVMBackend::ConstWriteCause> Causes;
-        std::unordered_set<const llvm::Value*> ActiveCauses;
+        // An entry without a value is a walk still in progress: re-entering it reads as no const level.
+        std::unordered_map<ConstLevelKey, std::optional<ConstLevelResult>, ConstLevelKeyHash> Levels;
+        // The same for FindConstWriteCause: an entry without a value reads as no cause.
+        std::unordered_map<const llvm::Value*, std::optional<LLVMBackend::ConstWriteCause>> Causes;
     };
 
     constexpr int kConstAnalysisMaxDepth = 128;
@@ -152,9 +152,7 @@ namespace
             ConstAnalysisContext& spare = Spare();
             spare.Backend = nullptr;
             ResetConstAnalysisTable(spare.Levels);
-            ResetConstAnalysisTable(spare.ActiveLevels);
             ResetConstAnalysisTable(spare.Causes);
-            ResetConstAnalysisTable(spare.ActiveCauses);
             SpareInUse() = false;
         }
 
@@ -3081,8 +3079,10 @@ LLVMBackend::ConstWriteCause LLVMBackend::FindConstWriteCause(const llvm::Value*
         ConstAnalysisScope queryScope(this);
         auto& query = queryScope.Query();
         if (address == nullptr) return {};
-        if (auto it = query.Causes.find(address); it != query.Causes.end()) return it->second;
-        if (!query.ActiveCauses.insert(address).second) return {};
+        auto [slot, inserted] = query.Causes.try_emplace(address);
+        if (!inserted) return slot->second ? *slot->second : ConstWriteCause{};
+        // A reference, not the iterator: the walk below may rehash the table.
+        std::optional<ConstWriteCause>& result = slot->second;
         ConstWriteCause shallowField;   // innermost C / C++ const field on the chain (shallow)
         auto compute = [&]() -> ConstWriteCause {
         ConstWriteCause cause;
@@ -3240,8 +3240,7 @@ LLVMBackend::ConstWriteCause LLVMBackend::FindConstWriteCause(const llvm::Value*
         ConstWriteCause cause = compute();
         // Nothing above it: the shallow field's own storage stays read-only (`gcs2.p = nullptr`).
         if (cause.Kind == ConstWriteCause::CauseKind::None) cause = shallowField;
-        query.ActiveCauses.erase(address);
-        query.Causes.emplace(address, cause);
+        result = cause;
         return cause;
 }
 
@@ -3348,13 +3347,15 @@ uint32_t LLVMBackend::StoredConstLevels(const llvm::Value* address, std::string&
         ConstAnalysisScope queryScope(this);
         auto& query = queryScope.Query();
         if (address == nullptr || depth > kConstAnalysisMaxDepth) return 0;
-        ConstLevelKey key{ address, depth, true, name };
-        if (auto it = query.Levels.find(key); it != query.Levels.end())
+        auto [slot, inserted] = query.Levels.try_emplace(ConstLevelKey{ address, depth, true, name });
+        if (!inserted)
         {
-            name = it->second.Name;
-            return it->second.Levels;
+            if (!slot->second) return 0;
+            name = slot->second->Name;
+            return slot->second->Levels;
         }
-        if (!query.ActiveLevels.insert(key).second) return 0;
+        // A reference, not the iterator: the walk below may rehash the table.
+        std::optional<ConstLevelResult>& result = slot->second;
         auto compute = [&]() -> uint32_t {
         if (IsStringLiteralGlobal(address)) return ValueConstLevels(address, name, depth + 1);
         if (auto* inst = llvm::dyn_cast<llvm::Instruction>(address);
@@ -3416,8 +3417,7 @@ uint32_t LLVMBackend::StoredConstLevels(const llvm::Value* address, std::string&
         return ValueConstLevels(address, name, depth + 1);
         };
         const uint32_t levels = compute();
-        query.ActiveLevels.erase(key);
-        query.Levels.emplace(std::move(key), ConstLevelResult{ levels, name });
+        result = ConstLevelResult{ levels, name };
         return levels;
 }
 
@@ -3431,13 +3431,15 @@ uint32_t LLVMBackend::ValueConstLevels(const llvm::Value* pointer, std::string& 
         ConstAnalysisScope queryScope(this);
         auto& query = queryScope.Query();
         if (pointer == nullptr || depth > kConstAnalysisMaxDepth) return 0;
-        ConstLevelKey key{ pointer, depth, false, name };
-        if (auto it = query.Levels.find(key); it != query.Levels.end())
+        auto [slot, inserted] = query.Levels.try_emplace(ConstLevelKey{ pointer, depth, false, name });
+        if (!inserted)
         {
-            name = it->second.Name;
-            return it->second.Levels;
+            if (!slot->second) return 0;
+            name = slot->second->Name;
+            return slot->second->Levels;
         }
-        if (!query.ActiveLevels.insert(key).second) return 0;
+        // A reference, not the iterator: the walk below may rehash the table.
+        std::optional<ConstLevelResult>& result = slot->second;
         auto compute = [&]() -> uint32_t {
         // A string literal is a `(const char)*` (R11): its characters are read-only.
         if (IsStringLiteralGlobal(pointer))
@@ -3518,8 +3520,7 @@ uint32_t LLVMBackend::ValueConstLevels(const llvm::Value* pointer, std::string& 
         return 0;
         };
         const uint32_t levels = compute();
-        query.ActiveLevels.erase(key);
-        query.Levels.emplace(std::move(key), ConstLevelResult{ levels, name });
+        result = ConstLevelResult{ levels, name };
         return levels;
 }
 

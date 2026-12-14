@@ -121,6 +121,15 @@ public:
             && std::constructible_from<T, U&&>)
     ColdField& operator=(U&& value)
     {
+        // A disengaged field takes an lvalue T straight to the heap, with no intermediate copy.
+        if constexpr (std::is_same_v<std::remove_cvref_t<U>, T> && std::is_lvalue_reference_v<U>)
+        {
+            if (value_ == nullptr)
+            {
+                if (!coldfield_detail::IsEmptyValue(value)) value_ = CopyValue(value);
+                return *this;
+            }
+        }
         T converted(std::forward<U>(value));
         if (value_ == nullptr)
         {

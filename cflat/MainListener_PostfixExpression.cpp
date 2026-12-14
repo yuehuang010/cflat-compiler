@@ -3960,6 +3960,12 @@ void MainListener::DiagnoseSameVariableModified(antlr4::ParserRuleContext* regio
 
 void MainListener::DiagnoseBraceListsUnder(antlr4::ParserRuleContext* ctx)
 {
+        // Every initializerList follows a '{' token in its own rule: a span without '{' has none.
+        if (ctx->start != nullptr && ctx->stop != nullptr)
+            if (auto* source = dynamic_cast<SourceInputStream*>(ctx->start->getInputStream());
+                source != nullptr && source == ctx->stop->getInputStream()
+                && !source->Contains(ctx->start->getStartIndex(), ctx->stop->getStopIndex(), "{"))
+                return;
         std::vector<antlr4::tree::ParseTree*> pending(ctx->children.rbegin(), ctx->children.rend());
         while (!pending.empty())
         {
@@ -7701,10 +7707,10 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                         {
                             std::string idName = prevPrimary->genericIdentifier()->Identifier()->getText();
                             const std::string resolvedTypeAlias = Compiler(ctx)->ResolveTypeAlias(
-                                prevPrimary->getText());
+                                primaryIdentifier);
                             // `using H = Hue; H.Red`: an alias of an enum (CFlat or imported)
                             // qualifies its enumerators the way the enum's own name does.
-                            if (resolvedTypeAlias != prevPrimary->getText()
+                            if (resolvedTypeAlias != primaryIdentifier
                                 && IsFollowedByDot(ctx, parseTree)
                                 && (Compiler(ctx)->IsDataStructure(resolvedTypeAlias)
                                     || (!Compiler(ctx)->GetEnumBackingType(resolvedTypeAlias).empty()
@@ -8030,8 +8036,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     namedVar.Storage = nullptr;
                                     if (namedVar.Primary == nullptr)
                                     {
-                                        const std::string memberName =
-                                            prevPrimary->genericIdentifier()->Identifier()->getText();
+                                        const std::string& memberName = idName;
                                         if (auto thisVar = FindImplicitCxxTemplateThis(memberName);
                                             thisVar.GetValue() != nullptr)
                                         {
@@ -14252,6 +14257,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 if (argumentList.size() > 0)
                                 {
                                     auto namedArgCtx = argumentList[functionArgCounter]->argumentNamedExpression();
+                                    // One slot per written argument up front; no reference into it is live yet.
+                                    arguments.reserve(arguments.size() + namedArgCtx.size());
                                     if (!functionName.starts_with("std."))
                                     {
                                         auto it = Compiler(ctx)->functionTable.find(functionName);
@@ -14400,7 +14407,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 std::vector<int64_t> declaredIdx(namedArgCtx.size());
                                 for (size_t i = 0; i < declaredIdx.size(); ++i)
                                     declaredIdx[i] = (int64_t)(i + paramOffset);
-                                if (funcSym != nullptr)
+                                // All-positional arguments bind in order: the binder would return this map.
+                                if (funcSym != nullptr
+                                    && std::ranges::any_of(namedArgCtx, [](auto* na) { return na->Identifier() != nullptr; }))
                                 {
                                     std::vector<std::string> argNames;
                                     argNames.reserve(namedArgCtx.size());
@@ -14493,7 +14502,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     // source text as well. Imported C++ records use the same grammar
                                     // spelling but must be forwarded through a generated C++ wrapper.
                                     auto* argNameToken = namedArgument->Identifier();
-                                    const std::string braceText = namedArgument->getText();
+                                    // No expression spells `{}`: only a braces-only argument is spelled.
+                                    const std::string braceText = namedArgument->assignmentExpression() == nullptr
+                                        ? namedArgument->getText() : std::string();
                                     const bool emptyBrace = braceText == "{}"
                                         || (argNameToken != nullptr
                                             && braceText == argNameToken->getText() + ":{}");
@@ -15591,7 +15602,8 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     };
                                     // T391: a bound C++ class parameter is an rvalue-ref or const& wrapper slot; a
                                     // default argument, or a const& `?:` with a same-class local arm, joins into the class.
-                                    LLVMBackend::TypeAndValue ternaryArgDest = argExpectedDest;
+                                    // Read in place: only a by-value C++ reference wrapper needs an adjusted copy.
+                                    std::optional<LLVMBackend::TypeAndValue> adjustedTernaryArgDest;
                                     if (funcSym != nullptr && funcSym->IsCxx
                                         && declaredIdx[argIdx] >= 0
                                         && argExpectedDest.Pointer && argExpectedDest.PointerDepth == 0
@@ -15601,10 +15613,13 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                             || (argExpectedDest.CxxConstRef()
                                                 && sameClassLocalOtherArm())))
                                     {
-                                        ternaryArgDest.Pointer = false;
-                                        ternaryArgDest.IsRvalueRef = false;
-                                        ternaryArgDest.IsAlias = false;
+                                        adjustedTernaryArgDest.emplace(argExpectedDest);
+                                        adjustedTernaryArgDest->Pointer = false;
+                                        adjustedTernaryArgDest->IsRvalueRef = false;
+                                        adjustedTernaryArgDest->IsAlias = false;
                                     }
+                                    const LLVMBackend::TypeAndValue& ternaryArgDest = adjustedTernaryArgDest
+                                        ? *adjustedTernaryArgDest : argExpectedDest;
                                     // r5: a one-parameter default-argument wrapper forwards a copy to a longer overload.
                                     bool ternaryLongerOverload = false;
                                     if (funcSym != nullptr && funcSymFamily != nullptr)
@@ -17378,11 +17393,10 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         argVar.TypeAndValue.IsScopedEnum = true;
                                     }
                                     // Preserve source literal identity across lowered-width inference.
+                                    const std::string operandText = namedArgument->assignmentExpression()->getText();
                                     argVar.LiteralIdentity = LLVMBackend::LiteralIdentityForOverload(
-                                        namedArgument->assignmentExpression()->getText(),
-                                        &argVar.LiteralIdentitySuffixed);
-                                    argVar.LiteralSigned = LLVMBackend::LiteralTextHasSign(
-                                        namedArgument->assignmentExpression()->getText());
+                                        operandText, &argVar.LiteralIdentitySuffixed);
+                                    argVar.LiteralSigned = LLVMBackend::LiteralTextHasSign(operandText);
                                     // Preserve unsigned-integer TypeName so Upconvert can choose ZExt over SExt.
                                     if (argNV.TypeAndValue.Rare.engaged() || argVar.TypeAndValue.Rare.engaged())
                                         argVar.TypeAndValue.Rare.mut().EnumBacking = argNV.TypeAndValue.Rare.get().EnumBacking;
@@ -17513,8 +17527,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     argVar.HasOwnedStructTempRange = true;
                                     // Canonical lock path of the argument as written, so a lock(a.mtx)
                                     // clause keys on 'o.inner.mtx' for bump(&o.inner, ...).
-                                    argVar.CallerLockPath = LockPathForOperandText(
-                                        namedArgument->assignmentExpression()->getText());
+                                    argVar.CallerLockPath = LockPathForOperandText(operandText);
                                     Compiler(ctx)->EndCastOccurrence(savedCastOcc);
                                     if (argVar.IsUnboundCxxTypeDefault)
                                         unboundTypeDefaultContext = namedArgument;
@@ -19655,6 +19668,9 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                     }
                                     return *cached;
                                 };
+                                // Built once for every candidate; the arity test runs before the argument copy.
+                                const std::string implicitSelfName = methodOwner + "__";
+                                const std::string ownerMethodName = methodOwner + "." + methodName;
                                 auto checkPlainMethods = [&](const auto& candidates)
                                 {
                                     for (const auto& sym : candidates)
@@ -19662,22 +19678,22 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                         const bool hasImplicitSelf = sym.IsMethod
                                             && !sym.Parameters.empty()
                                             && sym.Parameters.front().TypeName == methodOwner
-                                            && sym.Parameters.front().VariableName == methodOwner + "__"
+                                            && sym.Parameters.front().VariableName == implicitSelfName
                                             && sym.Parameters.front().Pointer;
                                         const bool sameOwnerStaticMethod = !hasImplicitSelf
-                                            && sym.SourceName == methodOwner + "." + methodName;
+                                            && sym.SourceName == ownerMethodName;
                                         if (!hasImplicitSelf && !sameOwnerStaticMethod) continue;
+                                        const bool prependReceiver = hasImplicitSelf && bareImplicitCall;
+                                        if (prependReceiver && implicitCallReceiver.GetValue() == nullptr) continue;
+                                        const size_t argumentCount = arguments.size() + (prependReceiver ? 1 : 0);
+                                        if (sym.Variadic
+                                            ? sym.Parameters.size() > argumentCount
+                                            : sym.Parameters.size() != argumentCount)
+                                            continue;
                                         std::vector<LLVMBackend::NamedVariable> plainMethodArguments = arguments;
-                                        if (hasImplicitSelf && bareImplicitCall)
-                                        {
-                                            if (implicitCallReceiver.GetValue() == nullptr) continue;
+                                        if (prependReceiver)
                                             plainMethodArguments.insert(plainMethodArguments.begin(),
                                                 implicitCallReceiver);
-                                        }
-                                        if (sym.Variadic
-                                            ? sym.Parameters.size() > plainMethodArguments.size()
-                                            : sym.Parameters.size() != plainMethodArguments.size())
-                                            continue;
                                         auto matchedArguments = Compiler(primaryCtx)->MatchFunction(
                                             plainMethodArguments, sym.Parameters, sym.Variadic,
                                             true, &sym.DefaultArguments);
@@ -19743,7 +19759,7 @@ LLVMBackend::NamedVariable MainListener::ParsePostfixExpressionInner(CFlatParser
                                 if (auto it = Compiler(primaryCtx)->functionTable.find(functionName);
                                     it != Compiler(primaryCtx)->functionTable.end())
                                     checkPlainMethods(it->second);
-                                const std::string qualifiedMethodName = methodOwner + "." + methodName;
+                                const std::string& qualifiedMethodName = ownerMethodName;
                                 if (!receiverHasViablePlainMethod && qualifiedMethodName != functionName)
                                     if (auto it = Compiler(primaryCtx)->functionTable.find(qualifiedMethodName);
                                         it != Compiler(primaryCtx)->functionTable.end())

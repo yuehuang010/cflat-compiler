@@ -58,15 +58,18 @@ public:
 
     uint32_t Next(uint32_t node, uint32_t symbol) const
     {
-        uint32_t low = edgeBegin[node];
-        uint32_t high = edgeBegin[node + 1];
-        while (low < high)
+        // Branchless: a node's symbols are sorted and unique, so the match (if any) stays inside
+        // [first, first + length) while the window halves, and one compare at the end settles it.
+        uint32_t length = edgeBegin[node + 1] - edgeBegin[node];
+        if (length == 0) return kMiss;
+        const Edge* first = edges.data() + edgeBegin[node];
+        while (length > 1)
         {
-            const uint32_t middle = low + (high - low) / 2;
-            if (edges[middle].symbol < symbol) low = middle + 1;
-            else high = middle;
+            const uint32_t half = length / 2;
+            first = first[half].symbol <= symbol ? first + half : first;
+            length -= half;
         }
-        return low < edgeBegin[node + 1] && edges[low].symbol == symbol ? edges[low].target : kMiss;
+        return first->symbol == symbol ? first->target : kMiss;
     }
 
 private:

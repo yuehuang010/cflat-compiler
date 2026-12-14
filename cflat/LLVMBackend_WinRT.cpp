@@ -5395,11 +5395,24 @@ llvm::Value* LLVMBackend::LowerByValueArg(llvm::Value* value, const TypeAndValue
             // per-argument scoring (interface dispatch, a variadic candidate's declared
             // parameters) reach the check only here.
             bool argIsUnsigned = arg.TypeAndValue.IsUnsignedInteger() != -1;
-            std::string what = param.VariableName.empty()
-                ? std::string("a by-value parameter")
-                : std::format("parameter '{}'", param.VariableName);
-            value = ConvertIntegerCallArgument(value, GetType(param), argIsUnsigned,
-                SpellType(*this, param), what, arg.ArithNarrowWidth,
+            llvm::Type* destType = GetType(param);
+            // The two texts feed only the narrowing error; they stay eager when spelling may change
+            // state (SpellingMayHaveSideEffects).
+            const bool mayNarrow = SpellingMayHaveSideEffects()
+                || (value != nullptr && destType != nullptr && value->getType()->isIntegerTy()
+                    && destType->isIntegerTy()
+                    && value->getType()->getIntegerBitWidth() > destType->getIntegerBitWidth());
+            std::string what;
+            std::string spelled;
+            if (mayNarrow)
+            {
+                what = param.VariableName.empty()
+                    ? std::string("a by-value parameter")
+                    : std::format("parameter '{}'", param.VariableName);
+                spelled = SpellType(*this, param);
+            }
+            value = ConvertIntegerCallArgument(value, destType, argIsUnsigned,
+                spelled, what, arg.ArithNarrowWidth,
                 IntegerLiteralFitsParameter(arg, ScalarArgumentReferent(param)));
         }
 

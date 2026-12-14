@@ -1774,31 +1774,33 @@ LLVMBackend::DeclTypeAndValue MainListener::ParseDeclarationSpecifiers(CFlatPars
                 // Set when the spec names a generic interface instantiation, whose interfaceTable
                 // entry is only built by the next ProcessPendingInstantiations.
                 bool genericSpecIsInterface = false;
+                // One spelling per specifier: each getText() walks the subtree and builds a new string.
+                const std::string specSpelling = typeSpec->getText();
                 // Soft keywords are parsed as Identifiers in typeSpecifier context.
                 // in typeSpecifier context
-                if (typeSpec->getText() == "move")
+                if (specSpelling == "move")
                 {
                     declType.IsMove = true;
                     continue;  // not a type; look for the actual type in next specifier
                 }
-                if (typeSpec->getText() == "virtual" || typeSpec->getText() == "override")
+                if (specSpelling == "virtual" || specSpelling == "override")
                     continue;  // validated by the member function site
-                if (typeSpec->getText() == "adopt")
+                if (specSpelling == "adopt")
                 {
                     declType.IsAdopt = true;
                     continue;  // not a type; look for the actual type in next specifier
                 }
-                if (typeSpec->getText() == "alias")
+                if (specSpelling == "alias")
                 {
                     declType.IsAlias = true;
                     continue;  // not a type; look for the actual type in next specifier
                 }
-                if (typeSpec->getText() == "bond")
+                if (specSpelling == "bond")
                 {
                     declType.IsBond = true;
                     continue;  // not a type; look for the actual type in next specifier
                 }
-                if (typeSpec->getText() == "unique")
+                if (specSpelling == "unique")
                 {
                     // `unique` is now legal on a field (validated by ValidateUniqueField) and on a
                     // local/param (an owning location, validated at the end of this function once the
@@ -1806,9 +1808,9 @@ LLVMBackend::DeclTypeAndValue MainListener::ParseDeclarationSpecifiers(CFlatPars
                     hasUniqueSpecifier = true;
                     continue;  // not a type; look for the actual type in next specifier
                 }
-                if (typeSpec->getText() == "manifest")
+                if (specSpelling == "manifest")
                     continue;  // collected by ParseDeclaration at file scope
-                if (typeSpec->getText() == "application")
+                if (specSpelling == "application")
                     continue;  // collected by ParseDeclaration at file scope
                 // tuple type sugar: (T1, T2) -> tuple<T1, T2>
                 if (typeSpec->tupleTypeSpecifier() != nullptr)
@@ -2475,12 +2477,26 @@ LLVMBackend::DeclTypeAndValue MainListener::ParseDeclarationSpecifiers(CFlatPars
                         declType.ElemPointer = elementPointer || declType.ElemPointer;
                     }
                 }
-                LLVMBackend::TypeAndValue baseType = declType;
-                baseType.Pointer = false;
-                baseType.ElemPointer = false;
-                baseType.PointerDepth = 0;
-                baseType.IsArrayView = false;
-                const std::string baseSpelling = SpellType(*Compiler(declSpecs), baseType);
+                // The base spelling feeds only the errors below, so it is made on first use - eagerly,
+                // as before, when spelling may change state (SpellingMayHaveSideEffects).
+                const bool baseIsInterface = declType.IsInterface;
+                std::string baseSpellingText;
+                bool baseSpelled = false;
+                auto baseSpellingOf = [&]() -> const std::string& {
+                    if (!baseSpelled)
+                    {
+                        LLVMBackend::TypeAndValue baseType = declType;
+                        baseType.Pointer = false;
+                        baseType.ElemPointer = false;
+                        baseType.PointerDepth = 0;
+                        baseType.IsArrayView = false;
+                        baseType.IsInterface = baseIsInterface;
+                        baseSpellingText = SpellType(*Compiler(declSpecs), baseType);
+                        baseSpelled = true;
+                    }
+                    return baseSpellingText;
+                };
+                if (Compiler(declSpecs)->SpellingMayHaveSideEffects()) baseSpellingOf();
                 if (ArrayPtrOf(declSpecWithSuffix))
                 {
                     if (declType.IsArrayView)
@@ -2488,12 +2504,12 @@ LLVMBackend::DeclTypeAndValue MainListener::ParseDeclarationSpecifiers(CFlatPars
                             "pointer to array-view '{}[]*' is not a valid type. "
                             "To return several results, return one 'T[]' and pass the rest as out-parameters: "
                             "a 'T[]' for arrays (each keeps its noalias contract) and a 'T*' for scalars.",
-                            baseSpelling));
+                            baseSpellingOf()));
                     else
                         LogErrorContext(declSpec, std::format(
                             "pointer to fixed array '{}[N]*' is not a valid type; "
                             "pass '{}*' (a fixed array decays to a pointer to its first element).",
-                            baseSpelling, baseSpelling));
+                            baseSpellingOf(), baseSpellingOf()));
                 }
                 // A pointer to an aliased fixed array (Vec3* where Vec3 = float[3]) is the same
                 // T[N]* ban, but the dimension lives on the alias, not the declarator - so the
@@ -2502,12 +2518,12 @@ LLVMBackend::DeclTypeAndValue MainListener::ParseDeclarationSpecifiers(CFlatPars
                     LogErrorContext(declSpec, std::format(
                         "pointer to fixed array '{}[N]*' is not a valid type; "
                         "pass '{}*' (a fixed array decays to a pointer to its first element).",
-                        baseSpelling, baseSpelling));
+                        baseSpellingOf(), baseSpellingOf()));
                 declType.IsInterface = genericSpecIsInterface
                                     || Compiler(declSpecs)->IsInterfaceType(declType.TypeName);
                 if (declType.IsInterface && hasExplicitPointer && activeTypeSubstitutions.empty())
                     LogErrorContext(declSpec, std::format("pointer '*' is not allowed on interface type '{}'",
-                        SpellType(*Compiler(declSpecs), baseType)));
+                        baseSpellingOf()));
                 // Past the throwing checks: this spec really does name a generic interface.
                 if (genericSpecIsInterface)
                     Compiler(declSpecs)->gts.genericInterfaceInstances.insert(declType.TypeName);

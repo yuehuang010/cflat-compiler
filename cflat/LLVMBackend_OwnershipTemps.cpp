@@ -5287,10 +5287,15 @@ void LLVMBackend::RegisterDirectOwningPtrArgsBeforeCall(const llvm::Function* ca
                                                         llvm::ArrayRef<llvm::Value*> args)
     {
         if (callee == nullptr) return;
-        const FunctionSymbol* calleeSymbol = FindSymbolForFunction(callee);
-        const bool unknownExternal = callee->isDeclaration() && calleeSymbol != nullptr
+        // Both symbol questions are about a declaration: a defined callee needs no lookup.
+        const FunctionSymbol* calleeSymbol = callee->isDeclaration() ? FindSymbolForFunction(callee) : nullptr;
+        const bool unknownExternal = calleeSymbol != nullptr
             && (calleeSymbol->IsCInteropDeclaration
                 || (calleeSymbol->External && !calleeSymbol->HasCFlatBody));
+        // CFlatBodyArrivesLater on the same symbol.
+        const bool bodyArrivesLater = calleeSymbol != nullptr && !calleeSymbol->IsCxx
+            && !calleeSymbol->IsCInteropDeclaration
+            && (!calleeSymbol->External || calleeSymbol->HasCFlatBody);
         if (unknownExternal)
         {
             std::vector<TypeAndValue> params(args.size());
@@ -5306,7 +5311,7 @@ void LLVMBackend::RegisterDirectOwningPtrArgsBeforeCall(const llvm::Function* ca
             && currentFunction == returnOperandFunction_
             && TypeHoldsPointer(returnOperandFunction_->getReturnType());
         const bool gateSite = !inReturnOperand || callee->getReturnType()->isVoidTy();
-        const bool cflatLaterBody = gateSite && CFlatBodyArrivesLater(callee);
+        const bool cflatLaterBody = gateSite && bodyArrivesLater;
         if (callee->isDeclaration())
         {
             if (!callee->hasName()) return;

@@ -405,11 +405,12 @@ void NormalizeForInitTree(CFlatParser& parser, antlr4::tree::ParseTree* root)
         antlr4::tree::ParseTree* node = pending.back();
         pending.pop_back();
         if (!antlr4::RuleContext::is(*node)) continue;
-        if (IsRelationalReparseUnit(node))
+        // One rule-index read per node: a re-parsed unit keeps its rule, which is not a for declaration.
+        const size_t rule = static_cast<antlr4::RuleContext*>(node)->getRuleIndex();
+        if (rule == CFlatParser::RuleArgumentExpressionList || rule == CFlatParser::RuleInitializerList)
             node = NormalizeRelationalGenericUnit(parser, static_cast<antlr4::ParserRuleContext*>(node));
-        auto* ctx = static_cast<antlr4::RuleContext*>(node);
-        if (ctx->getRuleIndex() == CFlatParser::RuleForDeclaration)
-            SplitForInitDeclarator(parser, static_cast<CFlatParser::ForDeclarationContext*>(ctx));
+        else if (rule == CFlatParser::RuleForDeclaration)
+            SplitForInitDeclarator(parser, static_cast<CFlatParser::ForDeclarationContext*>(node));
         pending.insert(pending.end(), node->children.begin(), node->children.end());
     }
 }
