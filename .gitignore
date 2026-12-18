@@ -372,7 +372,7 @@ fuzz/
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
 .antlr
-/MyCompiler/out.ll
+/cflat/out.ll
 *.exe
 *.ll
 /out32/results
