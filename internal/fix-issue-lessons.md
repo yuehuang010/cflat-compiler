@@ -3785,7 +3785,7 @@ statically known (not owed).
 RULED 2026-12-05 (maintainer): a `char` value formatted to text is the CHARACTER (`"{'z'}"`, `"{c}"` give `z`, `c.toString()` is the
 one-character string); `i8` / `u8` stay numbers (`"{k}"` for `i8 k = 122` is `122`). Prior art: C++ std::format, C# interpolation, Rust
 format! all print the character; precedent 2026-09-20 "char literal is char everywhere". Rejected: printing the code (122). NOT decided:
-c8/c16/c32/wchar formatting. RULED 2026-12-24: stringbuilder.append(char) appends the character too (RULLIB c50072c4b). Landed: NARROWSTR 9e1e9910c (an integer / float is never viable for
+c8/c16/c32/wchar formatting. RULED 2026-12-24: stringbuilder.append(char) appends the character too (RULLIB d6465c93a). Landed: NARROWSTR 9e1e9910c (an integer / float is never viable for
 a char* parameter), CHARFMT 9e1e9910c + FMTLOOKUP e00e61cbb (the ruling), NARROWRES 9e1e9910c (u32/ulong ambiguities), NARROWMSG
 f71830dec (no-viable message names the real argument type and the narrowing-only candidate, verified by re-running the resolver with
 that argument at the parameter type). Calls still never narrow implicitly (2026-09-04 ruling); f(3000000000u) into f(int) is accepted
@@ -3803,7 +3803,7 @@ help both toolchains.
 RULED 2026-12-16 and 2026-12-24 (delegated; veto open): every assignment operator evaluates its RIGHT operand completely, then the destination (index, receiver, call),
 then drops the old value and stores - C++17, one order for native and C++ targets. The safety reason decides it over C#'s left-first order: no destination address is
 held across user code (`l[i] = grow(l)`). Binary operators and call arguments stay left to right; inside a destination left to right (`a[f()][g()] = h()` runs h, f, g).
-Landed: native 62a359fc5, C++ classes 1b4af1130, stepped names 18f74c6c3. Destination first only where nothing can tell (no call, no shared stepped name).
+Landed: native 8c8c6ded2, C++ classes 8c8c6ded2, stepped names 8c8c6ded2. Destination first only where nothing can tell (no call, no shared stepped name).
 Still old order: `??=`; a whole fixed array; `v[bump(&i)] = v[i]` (a call in the destination changes what a call-free right side reads); a call-free right side that only names an
 object (`addErr(v) = v[0]`: right first is a use after free, in clang++ too); an argument a C++ compound operator converts; a move-only struct from an lvalue; a right side that moves
 a name the destination reads (`d[m.key] = wrap(move m)`).

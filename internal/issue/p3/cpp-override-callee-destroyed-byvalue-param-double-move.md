@@ -6,7 +6,7 @@ C++ dispatch into an override now enters a cloned body entry that does not destr
 repro below now gives 108/1/0/2, matching clang. The T331 33101/33102 and T340 34003 Windows pins
 were removed in the same change.
 
-## FIXED (box 23 TRITEMP, 090a0354b): caller side
+## FIXED (box 23 TRITEMP, 1e7642d5b): caller side
 
 Every register-passed class value has one owner: `sink(move x)` runs the move constructor like clang, a named argument is copied,
 a `?:` / `?.` / call result is handed to the callee right before the call, also when a later argument's constructor throws, and a
@@ -16,14 +16,14 @@ a `?:` / `?.` / call result is handed to the callee right before the call, also 
 
 - FIXED (box 23 OVRGIVE): `override rv.T give(rv.T r) { return r; }` crashed the compiler; the thunk now
   gives the body a temporary result slot, also for alignas and empty classes.
-- FIXED (box 23 CLOABI, d0f3b84ea): a lambda or named function handed to C++ as a thin pointer with a register-passed class
+- FIXED (box 23 CLOABI, 1e7642d5b): a lambda or named function handed to C++ as a thin pointer with a register-passed class
   (`[[clang::trivial_abi]]`, or a trivial copy and destructor with a user `operator=`) crashed, and a C++ function pointer called
   from CFlat read garbage. Thin pointers now use clang's convention per slot; fat closures keep the CFlat one.
 - OPEN, refused with a located error: a capturing closure with such a class in its signature passed to `std::function` (needs a
   thunk that carries the environment), and a named function whose signature the C++ header registered as a callback.
 - OPEN, exceptions only: a throwing function value that returns such a class destroys it once too often (as before CLOABI; not
   re-measured after TRITEMP).
-- FIXED (box 23 CPPCTORARG, b575b6fd4): a `[cpp] struct` constructor with a by-value class parameter read a dead object (ordinary
+- FIXED (box 23 CPPCTORARG, 23e17e873): a `[cpp] struct` constructor with a by-value class parameter read a dead object (ordinary
   class) or leaked it (`trivial_abi`). The generated C++ constructor hands over the parameter's own address. Legs: "CtorR1" in
   Test/test_cpp_interop_bridge.cb. Still open: `_ = move u` on such a parameter destroys it twice, `: rv.Base(move u)` is refused.
 - Quality: for a callee-destroyed but trivially destructible class (every POD class on MS ABI),

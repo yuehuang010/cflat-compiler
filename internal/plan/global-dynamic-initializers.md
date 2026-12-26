@@ -1,19 +1,19 @@
 # Dynamic initializers for file-scope globals
 
-Status: PHASE 1 LANDED (box 23 GLOBDYN, c12d29f7b, 2026-12-22): scalars, pointers and CFlat structs without a destructor.
+Status: PHASE 1 LANDED (box 23 GLOBDYN, 1e7642d5b, 2026-12-22): scalars, pointers and CFlat structs without a destructor.
 An initializer that does not fold is lowered as the local `T g = expr;` in an init function; init functions and C++ class
 globals run in one declaration-ordered list. A namespace initializer that reads its own name is refused, as for a local.
 Open: `S g = 0;` stays refused until the constant-zero question of `converting-constructors.md` is ruled (patch ready:
 scratch/box23/held/zero_ctor.patch). Known gaps: with `-g` the init functions have no line table; a folding initializer above
 a later inner const reads the inner one (`int h = lim2 * 2;`, C++ reads the outer). 
-Phase 2 LANDED (box 23 GLOBCXX, fac74be99, 2026-12-22): by-value globals of an imported C++ class take every initializer a local takes
+Phase 2 LANDED (box 23 GLOBCXX, 1e7642d5b, 2026-12-22): by-value globals of an imported C++ class take every initializer a local takes
 (converting value, constructor call, brace list, `= default`, CFlat function into `std.function`), built once in place before `main`.
 A reference member binds a global object, or a number / pointer that gets static storage; a brace list that would bind it to a
 temporary is refused (clang decides it for an omitted member with a default). Still refused: arrays whose elements need a constructor
 at run time, `std.initializer_list`, and `thread_local` class globals with an initializer. Known gaps, older than the phase: an
 anonymous struct / union member ahead of a reference member reads 0; `RH b = {a.r, 1};` and `RH g = {*p, 1};` are refused; a
 `std::function` reference member whose signature has a reference parameter, a pointer to const, a function pointer or another
-`std::function` is refused at its read (REFMEM, 8b417300c): the closure type cannot name that C++ class.
+`std::function` is refused at its read (REFMEM, 23e17e873): the closure type cannot name that C++ class.
 Phase 3 LANDED (GLOBOWN round 1, steps A-D on fix/globown): owning globals and statics (`string`, `unique T*`, `unique<T>`,
 destructor structs) from a call, `new`, a constructor, a concatenation, designated or container brace lists, and owning
 fixed arrays (positional) run once before `main`, in declaration order. Still refused: an inferred view of owning elements

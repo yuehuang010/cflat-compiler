@@ -4,8 +4,8 @@ T528 fixed array element state after explicit move (R3: `_ = move arr[i]` leaves
 
 ## Member-initializer spelling gap
 
-Step 1 LANDED (CTORINIT, 70aa66d09): `: field(value)` / `field()` on every plain struct and class constructor, generic ones and C++
-class fields included. Step 2 LANDED (CTORIN2, 4e053130a): several arguments `k(a, 2)`, evaluated as the call `K(a, 2)`, and const
+Step 1 LANDED (CTORINIT, 8c8c6ded2): `: field(value)` / `field()` on every plain struct and class constructor, generic ones and C++
+class fields included. Step 2 LANDED (CTORIN2, 8c8c6ded2): several arguments `k(a, 2)`, evaluated as the call `K(a, 2)`, and const
 fields (a `const char*` field counts as one). Still refused, each with its own text (steps 3-5): an array from a value, union and
 anonymous members, delegating `: P(a)`, a plain field of a `[cpp]` struct.
 
@@ -30,7 +30,7 @@ struct P2 { K k = K(0); int y = 0; P2(int a) { k = K(a); y = a + 1; } };        
 // h9.hpp: namespace h9 { inline int cc=0, cp=0, mv=0, dd=0; struct C { int v; C(int a):v(a){cc++;} C(const C& o):v(o.v){cp++;}
 //   C(C&& o):v(o.v){o.v=-1;mv++;} ~C(){dd++;} }; inline int cft(C c) { return c.v; } }
 ```
-Measured 2026-12-24 on master 3d918ddb8 (Release, -o).
+Measured 2026-12-24 on master d6465c93a (Release, -o).
 
 ## Pointer-reached element discard (pre-existing)
 

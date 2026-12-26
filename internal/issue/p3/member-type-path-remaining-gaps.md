@@ -7,7 +7,7 @@ arguments. Items 1 and 2 remain; item 3 moved to p4.
 Member-template and closure-alias coverage: `Test/test_generics.cb`, `Test/test_cpp_interop_template.cb`,
 and `Test/library/cpp_t37_member_types.hpp`.
 
-## 1. `static` on a CFlat struct field - phase 1 LANDED ac2818e5f (STATFLD)
+## 1. `static` on a CFlat struct field - phase 1 LANDED 1e7642d5b (STATFLD)
 
 Shared storage for non-generic structs with constant initializers. What still stays per instance (generic structs, owning
 types, dynamic initializers) is phases 2 and 3 of `internal/plan/cflat-static-fields.md`.

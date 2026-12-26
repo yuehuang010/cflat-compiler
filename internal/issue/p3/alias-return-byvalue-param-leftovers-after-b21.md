@@ -118,7 +118,7 @@ new one. Scalar field stores (`x.n = 4`) stay accepted and stay local to `x`. Re
 owning store (the origin `a` still frees the same block). Test consequence: c02 becomes an err_ leg beside the ALIASRET
 "cannot read 'x' after 'a.u' was reassigned" legs; the fix is `T x = move f(a);` or a store through `a`. Turns a compiling
 program into an error (one that aborts today). NOT decided: stores through a pointer field of `x` (`x.p->u = ...`).
-FIXED: c02 itself and field stores (`x.u = call / new / move call / join`) by OWNRET ec3cb5d56; ALIASC02 adds an
+FIXED: c02 itself and field stores (`x.u = call / new / move call / join`) by OWNRET 1513f6f26; ALIASC02 adds an
 owning store into an ELEMENT of a fixed-array field (`x.arr[0] = mk()`, `x.arr[i] = move t`, `= default`, string elements;
 master rc 133). ALIASC03 refuses null owning stores (`x.u = nullptr`, `x.arr[0].u = nullptr`) and string compound appends
 (`x.s += "d"`, `x.ss[0] += "d"`) into an alias-return copy; both have no old value the copy may drop. ALIASC04 extends

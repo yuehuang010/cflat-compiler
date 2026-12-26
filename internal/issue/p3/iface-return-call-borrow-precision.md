@@ -79,7 +79,7 @@ pre-loop frame stores keep the old loop-writer leniency. Guard facts memoized pe
 Conservative by ruling-class (Rust NLL refuses alike, no trip-count reasoning): a constant `j < 2` loop overwriting on its last
 trip (KC3/KC8), a guard variable written in an inner loop, an overwrite inside a `for (b2 < 1)` inner loop, and an overwrite
 skipped by `continue` on the first trip are refused though safe (base accepted).
-## Box 23 IFACETRIP (886a69584, 2026-12-22)
+## Box 23 IFACETRIP (1e7642d5b, 2026-12-22)
 CLOSED: an early `return r;` inside a loop that is reachable on the FIRST trip from a pre-loop frame store is refused. The walk
 (`InterfaceFrameWalk`, LLVMBackend_MoveDataflow.cpp) knows local integers, floats and null / non-null pointers, enum members and
 const globals. It only adds refusals to the older rule.
@@ -118,7 +118,7 @@ int unknown() { return 1; }
 // a7  int i = 0; do { r = heap(); i++; } while (i < n); return r;                             rc 0, safe
 // a8  Square* r = &loc; for (int i = 0; i < n; i++) { r = &gS; } return r;                    rc 1 "cannot return the address of a local through 'r'"
 ```
-Measured 2026-12-24 on master 3d918ddb8 (Release, -o).
+Measured 2026-12-24 on master d6465c93a (Release, -o).
 
 ## Ruling 2026-12-16 (`T* q = o; return q;`)
 
@@ -144,7 +144,7 @@ extern int main() { Th* p = f1(); printf("%d\n", p->v); return 0; }
 ## After OWNRET (2026-12-16, review repros in scratch/repro_keep/ownret/rev/r1/p/ and p4/)
 
 - p08b_giveup14 (step cap): the walk gives up and ACCEPTS when a function's path states pass 2048 + 4 per block; p08b itself is refused now (facts on values no later test reads are dropped), but about 11+ independent two-way tests on values a later test re-reads, before the return, still reach the cap.
-- CLOSED by ZEROTRIP (ad79392dc) - p07_innerscope (owner freed before the return): `{ unique Th* o = new Th(); q = o; } return q;` is accepted; the inner scope's destructor frees o before the return and the walk only asks about owners live at the return.
+- CLOSED by ZEROTRIP (d6465c93a) - p07_innerscope (owner freed before the return): `{ unique Th* o = new Th(); q = o; } return q;` is accepted; the inner scope's destructor frees o before the return and the walk only asks about owners live at the return.
 - `o = nullptr;` / `o = new Th();` on a unique local after `q = o;`: accepted, but the store frees what q points to; the walk counts the store as ending the borrow.
 - c01_rebound_false (c02 hole): `T x = f(a); if (zero == 1) { x = mk(3); } x.u = nr(9);` is accepted (a copy re-bound on some path counts as owning) and frees a.u.
 - c02_nullstore (c02 hole): `T x = f(a); x.u = nullptr;` is accepted and frees a.u (no ruling for the null store yet).
@@ -154,7 +154,7 @@ extern int main() { Th* p = f1(); printf("%d\n", p->v); return 0; }
   from the entry is accepted. Repro scratch/repro_keep/ownret/rev/r1/p4/n12_starve.cb (control n12c_starvectl.cb, refused). Fix: a
   minimum share per origin, or let each walk finish the returns it reaches within a few steps.
 
-## Box 23 ZEROTRIP (ad79392dc, 2026-12-24)
+## Box 23 ZEROTRIP (d6465c93a, 2026-12-24)
 CLOSED: the zero-trip / break-before-store / ternary-in-loop interface returns (a1, a2, a9 above) and the return of a borrow of an
 owner whose inner scope ended (`{ unique T* o = new T(); q = o; } return q;`, pointer, struct field, interface, `o as I`, get()).
 Three legs of test_interface.cb start `r` from nullptr by the ruling. Of 950 generated programs that run clean on master, 946 stay accepted; the other 4 are the cost below.

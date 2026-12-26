@@ -7,7 +7,7 @@ brace element, field default, return) landed 2c0221a2b (CONVCTOR2); phase 2 part
 user-defined conversion ranked below every standard one, position-aware ambiguity, function values / lambdas, param
 defaults; unconvertible struct defaults refused) landed 2c0221a2b (CONVCTOR3); phase 4 (docs) open. Known CONVCTOR3
 divergences from clang, all from point 4 (CFlat call rules): os/od/om/on cells in the CONVCTOR3 matrix
-(scratch/repro_keep/convctor3/); constant zero landed 2035c33b6 (ZEROCTOR, ruling below).
+(scratch/repro_keep/convctor3/); constant zero landed d6465c93a (ZEROCTOR, ruling below).
 Replaces the p4 issue `cpp-converting-constructor-at-copy-init-and-assignment.md` (deleted; its
 repro is below).
 
@@ -178,7 +178,7 @@ constructor that takes the zero; `nullptr` is unchanged. Rejected: `= 0` as a ze
 runtime zero giving different objects). Changes a running program: with `T(int a) { v = a + 100; }`, `T a = 0;` and `c = 0` give
 100, were 0; `f(0)` into `f(T)` is accepted, was refused; `f(0)` over `f(S)` / `f(T)` becomes ambiguous. Test consequence:
 test_basic dyn_zero_* legs, the err zero leg dropped.
-LANDED 2035c33b6 (2026-12-24, ZEROCTOR). A literal keeps its int identity at parameter defaults, function values, compound
+LANDED d6465c93a (2026-12-24, ZEROCTOR). A literal keeps its int identity at parameter defaults, function values, compound
 assignment on native receivers and `new` arguments. Left as before: `P c = b ? 0 : 0` into `P(int*)` refused; a static member
 `static S s = 0;` stays per object (cflat-static-fields.md); an owning global `= 0` refused like `= 5`.
 

@@ -351,7 +351,7 @@ IR unchanged. Changes a running program: only the order of destructor side effec
 consequence: the repro prints `kdtor 7` then `kdtor 6` (today 6 then 7, clang 7 then 6); the fix run lists every Test leg that pins
 the old order before changing it. NOT decided: by-value parameter slots of CFlat callees (keep master).
 
-LANDED as TEMPORDER e4a250f46 (2026-12-25): reverse creation order for all CFlat struct temporaries of a statement, legs
+LANDED as TEMPORDER 8c8c6ded2 (2026-12-25): reverse creation order for all CFlat struct temporaries of a statement, legs
 testTemporderCfl in Test/test_move.cb and CFlatMixTempOrderCases in Test/test_cpp_interop.cb. By-value argument slots reverse
 too, placed where their value was made (ASSUMPTION of the box, veto open): anything else leaves `two(mk(1), mk(2))` and
 `mk(1) + mk(2)` different from C++. 1200 random statements equal clang++. Still different from C++, on master before too: a

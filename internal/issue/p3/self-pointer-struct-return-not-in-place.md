@@ -66,7 +66,7 @@ Fixed for every construction site in the probe (local and `new`, field default, 
 garbage at `-O1` / `-O2`, for a local and for `new FA()`. `Test/test_basic.cb -O2` stops with rc 133 after "typed local self address
 initializer" for the same reason, so that fixture cannot run optimized until this lands.
 
-Probe of `p == &obj.v` (0 = dangling) on f0fcc096d - every row is 0: field default, struct and class with a ctor body, with a dtor, as a
+Probe of `p == &obj.v` (0 = dangling) on 1513f6f26 - every row is 0: field default, struct and class with a ctor body, with a dtor, as a
 nested field, as array elements, each for a local and for `new`. Storing `this` in a global keeps the dead frame too, for a local and for `new`.
 
 ```cflat
@@ -120,7 +120,7 @@ value (owned-return, launder, produced-temp) seeing the slot instead. The box-22
 ReturnsViaInPlaceSret (the C++ route) crashed new/nested/return shapes (rc 139/133), so a native recipe is the way in.
 Generic instances (unique<T>, list<T> elements) also keep the by-value ctor ABI.
 
-2026-12-22 (SELFNEST eae2af028): a by-value struct field with a constructor is built in its slot (sibling defaults, generic
+2026-12-22 (SELFNEST 1e7642d5b): a by-value struct field with a constructor is built in its slot (sibling defaults, generic
 members, `[cpp]` structs, brace defaults, any declaration order). Still copied: `H mk() { H x; return x; }` with a `[cpp]` H (no NRVO,
 counts are right), a ternary field default `M o = a > 1 ? M(7) : M(8);`.
 
@@ -133,7 +133,7 @@ their defaults in declaration order. Rejected: construct the default, then repla
 constructor the program did not ask for, and for a raw pointer default it leaks the first object). Changes a running program:
 constructor / destructor counts and side effects of the skipped default. Test consequence: legs that pin the extra construction
 move to clang's counts.
-LANDED 75ac23840 (box 23 BRACEDEF): the probe prints clang's counts; 1010 generated programs against clang++ twins / master. The
+LANDED d6465c93a (box 23 BRACEDEF): the probe prints clang's counts; 1010 generated programs against clang++ twins / master. The
 rule looks at the brace list's OWN type: with a written constructor (any arguments) construct-then-replace stays where a bare
 `new T()` default or a member's constructor is the only effect. Assumption (main session, veto open): legs moved by exactly the
 default objects no longer built; what still differs from clang there is CFlat's older drop of replaced / moved-out values.

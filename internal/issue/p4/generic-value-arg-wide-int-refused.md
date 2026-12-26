@@ -70,8 +70,8 @@ extern int main() {
 }
 ```
 
-## Residue of CONSTFOLD (a60bcb86c, landed 2026-12-24)
+## Residue of CONSTFOLD (d6465c93a, landed 2026-12-24)
 A 128-bit value above INT64_MAX used inside a generic value argument folds only in function, constructor, method and lambda bodies.
 In a signature, field, global, parameter default, destructor body, or through a const local it is refused with a located error, where
-master before a60bcb86c ran right: `const u128 K = 18446744073709551615; void f(Y<((u64)K)> y)`. A plain `K`, and every value that
+master before d6465c93a ran right: `const u128 K = 18446744073709551615; void f(Y<((u64)K)> y)`. A plain `K`, and every value that
 fits i64, is accepted. Accepted as a rare residue (veto open); a full fix needs a 128-bit compile-time fold. Workaround: a u64 const.

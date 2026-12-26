@@ -1,6 +1,6 @@
 # Lambda captures: borrow while it stays, move when it leaves (design, 2026-12-16)
 
-Status: PHASES 0-3 LANDED (box 22 LAMSELF, LAMMOVE, LAMMOVE3; phase 3 by assumption), PHASE 4 LANDED b3a0be17f (box 23 LAMMOVE4), 5 RULED 2026-12-24 (holds lifted, see "Rulings 2026-12-24" at the end). Fable design 2026-12-16, main-session reviewed. The section 7 questions were put to the
+Status: PHASES 0-3 LANDED (box 22 LAMSELF, LAMMOVE, LAMMOVE3; phase 3 by assumption), PHASE 4 LANDED 8c8c6ded2 (box 23 LAMMOVE4), 5 RULED 2026-12-24 (holds lifted, see "Rulings 2026-12-24" at the end). Fable design 2026-12-16, main-session reviewed. The section 7 questions were put to the
 maintainer the same day; answer: "I don't have time to answer questions. Carry on what can do." Nothing here is a maintainer ruling
 except the fixed direction below. Working assumptions (main session, veto open), chosen so that no program that compiles today
 changes its result: (1) a plain-data struct MOVES into a leaving closure; (2) closure `.copy()` unchanged until phase 5; then a compile
@@ -207,7 +207,7 @@ taken (2026-09-03 slot-move rule); raw pointer and `this` captures stay untracke
 Not filed anywhere (read-only run), worth an issue each: p31 / q10 use-after-free through an escaping closure; p13b closure outliving
 a borrowed interface value's object; p33 garbage in an uninitialized `Lambda<>` local.
 
-### Leave completion as landed (box 23 LAMLEAVE cd39efda3, 2026-12-25)
+### Leave completion as landed (box 23 LAMLEAVE 8c8c6ded2, 2026-12-25)
 
 A closure LITERAL moves its captures wherever a borrow would be refused: a field or a store through a pointer, an element,
 `list.add` / `d[k] =`, a consuming argument, a wider scope, also in a loop when the source is declared in the loop. Kept refused:

@@ -134,7 +134,7 @@ for a real aggregate, `struct AG { int a; int b; };` in the same header, `h9.AG 
 LANDED box 22 (CXXLIST): `return {args};` into a C++ class builds `T tmp = {args};` in the return slot (P2 7, `explicit` refused with
 clang's text, aggregate AG 3 4, copy-only, move-only, std::string, nested, generic, method, lambda; counts match clang++ -std=c++20).
 `return {};` into a C++ class is not supported: `return {}` is the return-block form in CFlat's grammar; changing that is a separate decision.
-Measured 2026-12-24 (master 8e7180b33): it is NOT always refused. `std.string f(bool b) { if (b) return {}; return std.string("x"); }`
+Measured 2026-12-24 (master d6465c93a): it is NOT always refused. `std.string f(bool b) { if (b) return {}; return std.string("x"); }`
 compiles and `f(true)` gives "x" (the empty return block does nothing and the function goes on; clang ""). The same with a CFlat struct
 `P f(bool b) { if (b) return {}; P q = {a = 1}; return q; }` gives 1. Silent wrong value; at least refuse `return {}` in a function
 that returns a value. Meaning `T()` there NEEDS A RULING.

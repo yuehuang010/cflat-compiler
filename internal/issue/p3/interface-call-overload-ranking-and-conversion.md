@@ -43,7 +43,7 @@ Remaining:
   `300` is refused.
 - Literal typing (DEFERRED 2026-10-13): `{f(u8), f(float)}` with `(1.0)` -> f(float) (clang ambiguous); single `f(float)`
   takes `(1.0)` (as clang) but refuses `double v = 1.0; f(v)` (clang accepts: narrowing at a call is refused natively).
-- Const twins `get()` / `get() const` on a native struct: fixed by CONSTTWIN 447689304 (box 23); the receiver's written name decides.
+- Const twins `get()` / `get() const` on a native struct: fixed by CONSTTWIN 8c8c6ded2 (box 23); the receiver's written name decides.
   Left: twins that are generic methods or members of a `[cpp]` struct are still refused, and beside a const alias two
   spellings of the mutable object still take the const twin (prints `100 100`, wanted `1 1`):
   `namespace ns { struct S { int n = 0; int bump() { n++; return n; } int bump() const { return 100; } }; S g = default; }`

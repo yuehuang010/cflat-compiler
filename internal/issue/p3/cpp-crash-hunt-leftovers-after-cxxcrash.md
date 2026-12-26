@@ -656,7 +656,7 @@ the block came from the C++ family is the user's contract until internal/plan/cp
 family. Rejected: refusing it like `delete p`. No leg moves. Measured: `h8.Opaque* p = h8.mkOpaque(); delete[_] p;` rc 0, runs
 (macOS); `delete p;` rc 1 "cannot 'delete' 'h8.Opaque': its type is incomplete here ..."; clang++ accepts `delete p` (warning).
 
-C2 `gen<T>` returning `CM(1, v)`. LANDED 161c7bcc1 (CMRET): a function-like header macro's pointer result is a plain borrow in
+C2 `gen<T>` returning `CM(1, v)`. LANDED 1e7642d5b (CMRET): a function-like header macro's pointer result is a plain borrow in
 returns, operands, casts, `?:`, `??`, `*`, `[]`, `->`. `return (1, v);` stays refused (tuple). MACBOR (owning argument) not decided.
 Open, all as master before it: `#define CMF(a, v) ((a), (v))` with a `fnp*` argument (`int (*)(int)` pointer to pointer) - the
 argument is spelled to C++ with one star too few and the header boundary has no type for `fnp*` (`static inline fnp* t(int, fnp*)`
@@ -706,7 +706,7 @@ common names). Test consequence: the `hq((long)5)` probe prints 1. Changes a run
 C4. RULED 2026-12-24 (Fable, delegated by the maintainer; PRECEDENT B11 2026-12-05 (maintainer), clang's verdict; veto open): CONFIRMED as ruled
 2026-12-16 - both orders are ambiguous for the RI shape. Refuses a running program: only a class that has BOTH a converting
 constructor and `operator int`, used with a CFlat free operator on it and a scalar operand (`a - 5` 100 and `5 - a` -2 on master
-3d918ddb8: one expression, two meanings by operand order). Worth it: the silent split is the worse result, and the fix is one cast
+d6465c93a: one expression, two meanings by operand order). Worth it: the silent split is the worse result, and the fix is one cast
 at the call. Test consequence as written under C4: two err_ legs, `5 - j` for RJ becomes 200, `a - a` stays 100. Ready to build.
 
 C6, same signature in CFlat and in an imported C++ header. RULED 2026-12-24 (Fable, delegated by the maintainer; PRECEDENT B1 2026-12-05 (maintainer) "CFlat owns its name" + 2026-09-30 libc-name override; veto open):
@@ -714,7 +714,7 @@ CONFIRMED as ruled 2026-12-16 - the native definition wins in CFlat code, C++ co
 Changes a running program: `hq((long)5)` prints 1, was 2 (the user's own function was silently ignored). Worth it: a definition
 the user wrote in the calling file must not lose to a header. Test consequence: one value leg in test_cpp_interop.cb. Ready to build.
 
-## Box 23 RULCXX (ec14b6688, 2026-12-24)
+## Box 23 RULCXX (d6465c93a, 2026-12-24)
 C6 CLOSED: the CFlat definition wins in CFlat code (calls, operators, function pointers, namespaces, extern "C" names, defined before or
 after the call); C++ code keeps its own; a prototype without a body does not shadow.
 C4 still OPEN: a first version was taken out again because it refused programs that master and clang run. The next try must keep:

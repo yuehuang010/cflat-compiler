@@ -47,7 +47,7 @@ container, a pointer repointed in a loop at another same-scope object).
 Compile time: the second look at chains in a loop is quadratic in the number of chains through one repointed pointer in one loop (4800
 chains: 12 s, 8.5 s before); it does not show below a thousand.
 
-## Box 23 HOLDESC (6e40f43ec, 2026-12-25): a holder that escapes after the chain keeps the block
+## Box 23 HOLDESC (8c8c6ded2, 2026-12-25): a holder that escapes after the chain keeps the block
 
 `l.head = a = new N(); l.head.next = b = new N(); return l;` and its relatives (returned, copied out, published, freed by the holder's
 destructor or by a callee) are right for chains up to seven levels. Legs: Test/test_collection_leaks.cb HOLDESC. Still a use after

@@ -190,7 +190,7 @@ zero-fill is not used where a C++ member needs its move constructor (rule A). Ch
 more, `item.v` -1 instead of 0). Native structs unchanged. Test consequence: one value leg in test_cpp_interop.cb. Ready to build.
 
 Item 3. RULED 2026-12-24 (Fable, delegated by the maintainer; PRECEDENT 2026-09-03 (maintainer) "a mixed owning / borrow ?: join is a compile error"; veto open): STAYS
-REFUSED; the 2026-12-16 proposal to accept it is dropped. Measured on master 3d918ddb8: the plain declaration `N x = j ? MkN(4) :
+REFUSED; the 2026-12-16 proposal to accept it is dropped. Measured on master d6465c93a: the plain declaration `N x = j ? MkN(4) :
 nl;` is refused with the same text, so the member form is no special case, and 2026-09-21 #1 covers two lvalues only. The
 accepted spelling exists and has clang's counts: `int s = j ? cft(MkN(4).a) : cft(nl.a);` rc 0, j=true r=4 2/0/1/3. No program
 changes, no leg moves. NOT decided: mixed value joins of copyable structs in general (would need the maintainer to narrow 2026-09-03).

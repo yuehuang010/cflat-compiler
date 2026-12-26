@@ -1,6 +1,6 @@
 # CFlat `static` struct fields: shared storage
 
-Status: phases 1-4 DONE (phase 1 ac2818e5f, phase 2 36214d1f5; phase 3 STATDYN 45f225c1f; phase 4 STATNEST r1-r5).
+Status: phases 1-4 DONE (phase 1 1e7642d5b, phase 2 1e7642d5b; phase 3 STATDYN 4be9c9dc5; phase 4 STATNEST r1-r5).
 Phase 3: a static data member is one storage per owner (per instantiation) when the file-scope global path builds it with
 the right value. A run-time initializer (scalar, pointer, plain struct) runs once before `main`, in declaration order,
 through the GLOBDYN list. An owning type without a written constructor (`string`, `unique`, `list<T>`, a struct with a

@@ -1,11 +1,11 @@
 # Lambda literal return-type inference
 
-Status: ALL PHASES LANDED. Phase 1 (box 23 LAMRET, d673825f4, 2026-12-22): `auto f = () => ...` and immediately invoked literals.
+Status: ALL PHASES LANDED. Phase 1 (box 23 LAMRET, 1e7642d5b, 2026-12-22): `auto f = () => ...` and immediately invoked literals.
 The inferred type is a value type (C++ `auto`); `new T()`, a unique local and an all-owning `?:` give `move T*`; a one-line body whose
 value cannot be returned by value stays void; a literal without a written type inside a typed outer literal infers its own type.
 Known gaps: `Lambda<unique<A>()>` returning a `unique A*` local, and `z ?? (d > 0 ? new A() : p)`, crash as before; block bodies that
 join `&global`, a string pointer or an immediately invoked literal say "a function that returns 'i8'" instead of naming the type.
-Phases 2 and 3 landed (box 23 LAMGEN, f294cd9b3, 2026-12-22): lambdas and named functions bind `Lambda<U(int)>`, `Lambda<move U*(int)>`
+Phases 2 and 3 landed (box 23 LAMGEN, 1e7642d5b, 2026-12-22): lambdas and named functions bind `Lambda<U(int)>`, `Lambda<move U*(int)>`
 and bare `F` parameters; an owning lambda picks the `move` slot beside a borrowing or bare one; an overloaded or defaulted function at a
 bare `F` is one located error; C++ templates that return the closure they were given (`std.for_each`) give an owning Lambda.
 Open: a `function<move int*(int)>` value converted to `Lambda<move int*(int)>` segfaults, and a `move` slot whose lambda returns a

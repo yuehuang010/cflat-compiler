@@ -32,7 +32,7 @@ Remaining limitations (each one is a kept refusal, with the clang result it diff
   lambda copy constructor is deleted. A by-reference capture of a move-only value is also refused
   for a non-copying callee such as `apply_n(F&&)`, which clang accepts; the existing legs pin that refusal.
   `std::move_only_function` remains outside this issue's scope.
-- Global `std.function` initialization from a function or a non-constant value: landed (box 23 GLOBCXX, fac74be99).
+- Global `std.function` initialization from a function or a non-constant value: landed (box 23 GLOBCXX, 1e7642d5b).
   Inline value-returning lambdas still need a `Lambda<...>` or `function<...>` target to infer the
   return type.
 
